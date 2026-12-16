@@ -1704,11 +1704,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_memcpy",
-      sexp(
-        sexp(al_sym("dst"), al_sym("i64")),
-        sexp(al_sym("src"), al_sym("i64")),
-        sexp(al_sym("n"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("dst"), al_sym("src"), al_sym("n"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -1722,11 +1718,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_detach_cstr",
-      sexp(
-        sexp(al_sym("src"), al_sym("i64")),
-        sexp(al_sym("slen"), al_sym("i64")),
-        sexp(al_sym("stack_buf"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("src"), al_sym("slen"), al_sym("stack_buf"))),
       al_sym("->"),
       sexp(al_sym("i64"), al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -1737,16 +1729,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("while"),
           sexp(al_sym("<"), al_sym("k"), al_sym("slen")),
           sexp(
-            al_sym("if"),
-            sexp(
-              al_sym("=="),
-              sexp(
-                al_sym("zext"),
-                al_sym("i64"),
-                sexp(al_sym("load"), al_sym("i8"), sexp(al_sym("i64->ptr"), al_sym("src")), al_sym("k"))
-              ),
-              int64_t{0}
-            ),
+            al_sym("$x13"),
+            sexp(al_sym("$x5"), sexp(al_sym("i64->ptr"), al_sym("src")), al_sym("k")),
             sexp(al_sym("ret"), int64_t{0}, int64_t{0})
           ),
           sexp(al_sym("set!"), al_sym("k"), sexp(al_sym("+"), al_sym("k"), int64_t{1}))
@@ -1765,39 +1749,32 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("slen")
           ),
           sexp(
-            al_sym("store"),
-            al_sym("i8"),
+            al_sym("$x4"),
             sexp(al_sym("i64->ptr"), al_sym("stack_buf")),
             al_sym("slen"),
-            sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
+            int64_t{0}
           ),
           sexp(al_sym("ret"), al_sym("stack_buf"), int64_t{0})
         ),
         sexp(
-          al_sym("let*"),
+          al_sym("$x8"),
           sexp(
+            al_sym("cap"),
             sexp(
-              al_sym("cap"),
-              al_sym("i64"),
-              sexp(
-                al_sym("and"),
-                sexp(al_sym("+"), sexp(al_sym("+"), al_sym("slen"), int64_t{1}), int64_t{4095}),
-                int64_t{-4096}
-              )
+              al_sym("and"),
+              sexp(al_sym("+"), sexp(al_sym("+"), al_sym("slen"), int64_t{1}), int64_t{4095}),
+              int64_t{-4096}
             ),
+            al_sym("buf"),
             sexp(
-              al_sym("buf"),
-              al_sym("i64"),
-              sexp(
-                al_sym("sys"),
-                al_sym("mmap"),
-                int64_t{0},
-                al_sym("cap"),
-                int64_t{3},
-                int64_t{34},
-                int64_t{-1},
-                int64_t{0}
-              )
+              al_sym("sys"),
+              al_sym("mmap"),
+              int64_t{0},
+              al_sym("cap"),
+              int64_t{3},
+              int64_t{34},
+              int64_t{-1},
+              int64_t{0}
             )
           ),
           sexp(
@@ -1816,13 +1793,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("src"),
             al_sym("slen")
           ),
-          sexp(
-            al_sym("store"),
-            al_sym("i8"),
-            sexp(al_sym("i64->ptr"), al_sym("buf")),
-            al_sym("slen"),
-            sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
-          ),
+          sexp(al_sym("$x4"), sexp(al_sym("i64->ptr"), al_sym("buf")), al_sym("slen"), int64_t{0}),
           sexp(al_sym("ret"), al_sym("buf"), al_sym("cap"))
         )
       )
@@ -1830,11 +1801,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_detach_bytes",
-      sexp(
-        sexp(al_sym("src"), al_sym("i64")),
-        sexp(al_sym("dlen"), al_sym("i64")),
-        sexp(al_sym("stack_buf"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("src"), al_sym("dlen"), al_sym("stack_buf"))),
       al_sym("->"),
       sexp(al_sym("i64"), al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -1853,26 +1820,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("ret"), al_sym("stack_buf"), int64_t{0})
         ),
         sexp(
-          al_sym("let*"),
+          al_sym("$x8"),
           sexp(
+            al_sym("cap"),
+            sexp(al_sym("and"), sexp(al_sym("+"), al_sym("dlen"), int64_t{4095}), int64_t{-4096}),
+            al_sym("buf"),
             sexp(
+              al_sym("sys"),
+              al_sym("mmap"),
+              int64_t{0},
               al_sym("cap"),
-              al_sym("i64"),
-              sexp(al_sym("and"), sexp(al_sym("+"), al_sym("dlen"), int64_t{4095}), int64_t{-4096})
-            ),
-            sexp(
-              al_sym("buf"),
-              al_sym("i64"),
-              sexp(
-                al_sym("sys"),
-                al_sym("mmap"),
-                int64_t{0},
-                al_sym("cap"),
-                int64_t{3},
-                int64_t{34},
-                int64_t{-1},
-                int64_t{0}
-              )
+              int64_t{3},
+              int64_t{34},
+              int64_t{-1},
+              int64_t{0}
             )
           ),
           sexp(
@@ -1898,7 +1859,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_free_buf",
-      sexp(sexp(al_sym("buf"), al_sym("i64")), sexp(al_sym("cap"), al_sym("i64"))),
+      sexp(sexp(al_sym("$x7"), al_sym("buf"), al_sym("cap"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -2174,72 +2135,64 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Emit argv detachment and buffer growth for sys-exec.
 // local
 [[nodiscard]] AlVal xa_acr_dio_pool_exec_buffers() {
-  return sexp(sexp(
-    al_sym("routine"),
-    "rt_acr_dio_detach_argv",
-    sexp(sexp(al_sym("argv"), al_sym("val")), sexp(al_sym("stack_buf"), al_sym("i64"))),
-    al_sym("->"),
-    sexp(al_sym("i64"), al_sym("i64")),
+  return sexp(
     sexp(
-      al_sym("if"),
+      al_sym("routine"),
+      "rt_acr_dio_detach_argv",
+      sexp(sexp(al_sym("argv"), al_sym("val")), sexp(al_sym("stack_buf"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("i64"), al_sym("i64")),
       sexp(
-        al_sym("!="),
-        sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("argv")), int64_t{7}),
-        int64_t{1}
-      ),
-      sexp(
-        al_sym("progn"),
-        sexp(al_sym("call-void"), "rt_err_pair"),
-        sexp(al_sym("ret"), int64_t{0}, int64_t{0})
-      )
-    ),
-    sexp(
-      al_sym("let"),
-      sexp(
-        sexp(al_sym("cur"), al_sym("val"), al_sym("argv")),
-        sexp(al_sym("argc"), al_sym("i64"), int64_t{0}),
-        sexp(al_sym("str_tot"), al_sym("i64"), int64_t{0})
-      ),
-      sexp(
-        al_sym("while"),
+        al_sym("$x11"),
         sexp(
-          al_sym("=="),
-          sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{7}),
+          al_sym("!="),
+          sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("argv")), int64_t{7}),
           int64_t{1}
         ),
+        sexp(al_sym("call-void"), "rt_err_pair"),
+        sexp(al_sym("ret"), int64_t{0}, int64_t{0})
+      ),
+      sexp(
+        al_sym("let"),
         sexp(
-          al_sym("if"),
-          sexp(al_sym(">="), al_sym("argc"), int64_t{1048576}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_fatal_str", sexp(al_sym("data"), "acr_d_dio_argv_big")),
-            sexp(al_sym("ret"), int64_t{0}, int64_t{0})
-          )
+          sexp(al_sym("cur"), al_sym("val"), al_sym("argv")),
+          sexp(al_sym("$x2"), al_sym("argc"), int64_t{0}, al_sym("str_tot"), int64_t{0})
         ),
         sexp(
-          al_sym("let"),
+          al_sym("while"),
           sexp(
-            sexp(
-              al_sym("elem"),
-              al_sym("val"),
-              sexp(
-                al_sym("load"),
-                al_sym("val"),
-                sexp(
-                  al_sym("i64->ptr"),
-                  sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{1})
-                ),
-                int64_t{8}
-              )
-            )
+            al_sym("=="),
+            sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{7}),
+            int64_t{1}
           ),
-          sexp(al_sym("call-void"), "rt_w1s_str_check_no_nul", al_sym("elem")),
+          sexp(
+            al_sym("$x11"),
+            sexp(al_sym(">="), al_sym("argc"), int64_t{1048576}),
+            sexp(al_sym("call-void"), "rt_fatal_str", sexp(al_sym("data"), "acr_d_dio_argv_big")),
+            sexp(al_sym("ret"), int64_t{0}, int64_t{0})
+          ),
           sexp(
             al_sym("let"),
             sexp(
               sexp(
+                al_sym("elem"),
+                al_sym("val"),
+                sexp(
+                  al_sym("load"),
+                  al_sym("val"),
+                  sexp(
+                    al_sym("i64->ptr"),
+                    sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{1})
+                  ),
+                  int64_t{8}
+                )
+              )
+            ),
+            sexp(al_sym("call-void"), "rt_w1s_str_check_no_nul", al_sym("elem")),
+            sexp(
+              al_sym("$x9"),
+              sexp(
                 al_sym("slen"),
-                al_sym("i64"),
                 sexp(
                   al_sym("load"),
                   al_sym("i64"),
@@ -2249,129 +2202,157 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   ),
                   int64_t{8}
                 )
-              )
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(
-                al_sym("and"),
-                sexp(al_sym("=="), al_sym("argc"), int64_t{0}),
-                sexp(al_sym(">="), al_sym("slen"), int64_t{480})
               ),
               sexp(
-                al_sym("progn"),
+                al_sym("$x11"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym("=="), al_sym("argc"), int64_t{0}),
+                  sexp(al_sym(">="), al_sym("slen"), int64_t{480})
+                ),
                 sexp(al_sym("call-void"), "rt_prim_oob"),
                 sexp(al_sym("ret"), int64_t{0}, int64_t{0})
-              )
-            ),
-            sexp(
-              al_sym("set!"),
-              al_sym("str_tot"),
-              sexp(al_sym("+"), sexp(al_sym("+"), al_sym("str_tot"), al_sym("slen")), int64_t{1})
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym(">"), al_sym("str_tot"), int64_t{16777216}),
+              ),
               sexp(
-                al_sym("progn"),
+                al_sym("set!"),
+                al_sym("str_tot"),
+                sexp(al_sym("$x40"), al_sym("str_tot"), al_sym("slen"), int64_t{1})
+              ),
+              sexp(
+                al_sym("$x11"),
+                sexp(al_sym(">"), al_sym("str_tot"), int64_t{16777216}),
                 sexp(al_sym("call-void"), "rt_fatal_str", sexp(al_sym("data"), "acr_d_dio_argv_bytes")),
                 sexp(al_sym("ret"), int64_t{0}, int64_t{0})
-              )
-            ),
-            sexp(al_sym("set!"), al_sym("argc"), sexp(al_sym("+"), al_sym("argc"), int64_t{1})),
-            sexp(
-              al_sym("set!"),
-              al_sym("cur"),
+              ),
+              sexp(al_sym("set!"), al_sym("argc"), sexp(al_sym("+"), al_sym("argc"), int64_t{1})),
               sexp(
-                al_sym("load"),
-                al_sym("val"),
+                al_sym("set!"),
+                al_sym("cur"),
                 sexp(
-                  al_sym("i64->ptr"),
-                  sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{1})
-                ),
-                int64_t{16}
+                  al_sym("load"),
+                  al_sym("val"),
+                  sexp(
+                    al_sym("i64->ptr"),
+                    sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{1})
+                  ),
+                  int64_t{16}
+                )
               )
             )
           )
-        )
-      ),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{7}),
+        ),
         sexp(
-          al_sym("progn"),
+          al_sym("$x11"),
+          sexp(al_sym("!="), sexp(al_sym("val->i64"), al_sym("cur")), int64_t{7}),
           sexp(al_sym("call-void"), "rt_err_pair"),
           sexp(al_sym("ret"), int64_t{0}, int64_t{0})
-        )
-      ),
-      sexp(
-        al_sym("let*"),
+        ),
         sexp(
+          al_sym("$x8"),
           sexp(
             al_sym("hdr_bytes"),
-            al_sym("i64"),
-            sexp(al_sym("shl"), sexp(al_sym("+"), al_sym("argc"), int64_t{1}), int64_t{3})
-          ),
-          sexp(
+            sexp(al_sym("shl"), sexp(al_sym("+"), al_sym("argc"), int64_t{1}), int64_t{3}),
             al_sym("need"),
-            al_sym("i64"),
-            sexp(al_sym("+"), al_sym("hdr_bytes"), al_sym("str_tot"))
+            sexp(al_sym("+"), al_sym("hdr_bytes"), al_sym("str_tot")),
+            al_sym("buf"),
+            int64_t{0},
+            al_sym("cap"),
+            int64_t{0}
           ),
-          sexp(al_sym("buf"), al_sym("i64"), int64_t{0}),
-          sexp(al_sym("cap"), al_sym("i64"), int64_t{0})
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("<="), al_sym("need"), int64_t{4096}),
-          sexp(al_sym("set!"), al_sym("buf"), al_sym("stack_buf")),
           sexp(
-            al_sym("progn"),
+            al_sym("if"),
+            sexp(al_sym("<="), al_sym("need"), int64_t{4096}),
+            sexp(al_sym("set!"), al_sym("buf"), al_sym("stack_buf")),
             sexp(
-              al_sym("set!"),
-              al_sym("cap"),
-              sexp(al_sym("and"), sexp(al_sym("+"), al_sym("need"), int64_t{4095}), int64_t{-4096})
-            ),
-            sexp(
-              al_sym("set!"),
-              al_sym("buf"),
+              al_sym("progn"),
               sexp(
-                al_sym("sys"),
-                al_sym("mmap"),
-                int64_t{0},
+                al_sym("$x10"),
                 al_sym("cap"),
-                int64_t{3},
-                int64_t{34},
-                int64_t{-1},
-                int64_t{0}
-              )
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(
-                al_sym("or"),
-                sexp(al_sym("<="), al_sym("buf"), int64_t{0}),
-                sexp(al_sym("u>"), al_sym("buf"), int64_t{-4096})
+                sexp(al_sym("and"), sexp(al_sym("+"), al_sym("need"), int64_t{4095}), int64_t{-4096}),
+                al_sym("buf"),
+                sexp(
+                  al_sym("sys"),
+                  al_sym("mmap"),
+                  int64_t{0},
+                  al_sym("cap"),
+                  int64_t{3},
+                  int64_t{34},
+                  int64_t{-1},
+                  int64_t{0}
+                )
               ),
-              sexp(al_sym("ret"), int64_t{0}, int64_t{0})
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("or"),
+                  sexp(al_sym("<="), al_sym("buf"), int64_t{0}),
+                  sexp(al_sym("u>"), al_sym("buf"), int64_t{-4096})
+                ),
+                sexp(al_sym("ret"), int64_t{0}, int64_t{0})
+              )
             )
-          )
-        ),
-        sexp(
-          al_sym("let"),
-          sexp(
-            sexp(al_sym("c2"), al_sym("val"), al_sym("argv")),
-            sexp(al_sym("idx"), al_sym("i64"), int64_t{0}),
-            sexp(al_sym("off"), al_sym("i64"), al_sym("hdr_bytes"))
           ),
           sexp(
-            al_sym("while"),
-            sexp(al_sym("<"), al_sym("idx"), al_sym("argc")),
+            al_sym("let"),
             sexp(
-              al_sym("let*"),
+              sexp(al_sym("c2"), al_sym("val"), al_sym("argv")),
+              sexp(al_sym("$x2"), al_sym("idx"), int64_t{0}, al_sym("off"), al_sym("hdr_bytes"))
+            ),
+            sexp(
+              al_sym("while"),
+              sexp(al_sym("<"), al_sym("idx"), al_sym("argc")),
               sexp(
+                al_sym("let*"),
                 sexp(
-                  al_sym("el"),
-                  al_sym("val"),
+                  sexp(
+                    al_sym("el"),
+                    al_sym("val"),
+                    sexp(
+                      al_sym("load"),
+                      al_sym("val"),
+                      sexp(
+                        al_sym("i64->ptr"),
+                        sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("c2")), int64_t{1})
+                      ),
+                      int64_t{8}
+                    )
+                  ),
+                  sexp(
+                    al_sym("$x2"),
+                    al_sym("eo"),
+                    sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("el")), int64_t{2}),
+                    al_sym("slen"),
+                    sexp(al_sym("$x6"), al_sym("eo"), int64_t{8}),
+                    al_sym("dst"),
+                    sexp(al_sym("+"), al_sym("buf"), al_sym("off"))
+                  )
+                ),
+                sexp(
+                  al_sym("call-void"),
+                  "rt_acr_dio_memcpy",
+                  al_sym("dst"),
+                  sexp(al_sym("+"), al_sym("eo"), int64_t{16}),
+                  al_sym("slen")
+                ),
+                sexp(al_sym("$x4"), sexp(al_sym("i64->ptr"), al_sym("dst")), al_sym("slen"), int64_t{0}),
+                sexp(
+                  al_sym("storex"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("buf")),
+                  al_sym("idx"),
+                  int64_t{8},
+                  int64_t{0},
+                  al_sym("dst")
+                ),
+                sexp(
+                  al_sym("set!"),
+                  al_sym("off"),
+                  sexp(al_sym("$x40"), al_sym("off"), al_sym("slen"), int64_t{1})
+                ),
+                sexp(al_sym("set!"), al_sym("idx"), sexp(al_sym("+"), al_sym("idx"), int64_t{1})),
+                sexp(
+                  al_sym("set!"),
+                  al_sym("c2"),
                   sexp(
                     al_sym("load"),
                     al_sym("val"),
@@ -2379,151 +2360,100 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       al_sym("i64->ptr"),
                       sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("c2")), int64_t{1})
                     ),
-                    int64_t{8}
+                    int64_t{16}
                   )
-                ),
-                sexp(
-                  al_sym("eo"),
-                  al_sym("i64"),
-                  sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("el")), int64_t{2})
-                ),
-                sexp(
-                  al_sym("slen"),
-                  al_sym("i64"),
-                  sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("eo")), int64_t{8})
-                ),
-                sexp(al_sym("dst"), al_sym("i64"), sexp(al_sym("+"), al_sym("buf"), al_sym("off")))
-              ),
-              sexp(
-                al_sym("call-void"),
-                "rt_acr_dio_memcpy",
-                al_sym("dst"),
-                sexp(al_sym("+"), al_sym("eo"), int64_t{16}),
-                al_sym("slen")
-              ),
-              sexp(
-                al_sym("store"),
-                al_sym("i8"),
-                sexp(al_sym("i64->ptr"), al_sym("dst")),
-                al_sym("slen"),
-                sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
-              ),
-              sexp(
-                al_sym("storex"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("buf")),
-                al_sym("idx"),
-                int64_t{8},
-                int64_t{0},
-                al_sym("dst")
-              ),
-              sexp(
-                al_sym("set!"),
-                al_sym("off"),
-                sexp(al_sym("+"), sexp(al_sym("+"), al_sym("off"), al_sym("slen")), int64_t{1})
-              ),
-              sexp(al_sym("set!"), al_sym("idx"), sexp(al_sym("+"), al_sym("idx"), int64_t{1})),
-              sexp(
-                al_sym("set!"),
-                al_sym("c2"),
-                sexp(
-                  al_sym("load"),
-                  al_sym("val"),
-                  sexp(
-                    al_sym("i64->ptr"),
-                    sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("c2")), int64_t{1})
-                  ),
-                  int64_t{16}
                 )
               )
-            )
-          ),
-          sexp(
-            al_sym("storex"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("buf")),
-            al_sym("argc"),
-            int64_t{8},
-            int64_t{0},
-            int64_t{0}
-          ),
-          sexp(al_sym("ret"), al_sym("buf"), al_sym("cap"))
+            ),
+            sexp(
+              al_sym("storex"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("buf")),
+              al_sym("argc"),
+              int64_t{8},
+              int64_t{0},
+              int64_t{0}
+            ),
+            sexp(al_sym("ret"), al_sym("buf"), al_sym("cap"))
+          )
         )
       )
-    )
-  ), sexp(
-    al_sym("routine"),
-    "rt_acr_dio_grow_buf",
-    sexp(
-      sexp(al_sym("old_p"), al_sym("i64")),
-      sexp(al_sym("used"), al_sym("i64")),
-      sexp(al_sym("cap"), al_sym("i64")),
-      sexp(al_sym("other_cap"), al_sym("i64")),
-      sexp(al_sym("sb_rem"), al_sym("i64"))
     ),
-    al_sym("->"),
-    sexp(al_sym("i64")),
-    sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
-      al_sym("let"),
-      sexp(sexp(al_sym("ncap"), al_sym("i64"), sexp(al_sym("shl"), al_sym("cap"), int64_t{1}))),
+      al_sym("routine"),
+      "rt_acr_dio_grow_buf",
       sexp(
-        al_sym("if"),
         sexp(
-          al_sym("or"),
-          sexp(al_sym("<="), al_sym("ncap"), int64_t{0}),
-          sexp(al_sym("u>"), al_sym("ncap"), int64_t{536870880})
-        ),
-        sexp(al_sym("ret"), int64_t{-1})
+          al_sym("$x7"),
+          al_sym("old_p"),
+          al_sym("used"),
+          al_sym("cap"),
+          al_sym("other_cap"),
+          al_sym("sb_rem")
+        )
       ),
+      al_sym("i64"),
       sexp(
-        al_sym("if"),
-        sexp(al_sym(">="), al_sym("sb_rem"), int64_t{0}),
+        al_sym("let"),
+        sexp(sexp(al_sym("ncap"), al_sym("i64"), sexp(al_sym("shl"), al_sym("cap"), int64_t{1}))),
         sexp(
           al_sym("if"),
           sexp(
             al_sym("or"),
-            sexp(al_sym("u>"), al_sym("ncap"), al_sym("sb_rem")),
-            sexp(al_sym("u>"), al_sym("other_cap"), al_sym("sb_rem")),
-            sexp(
-              al_sym("u>"),
-              sexp(al_sym("+"), al_sym("ncap"), al_sym("other_cap")),
-              al_sym("sb_rem")
-            )
+            sexp(al_sym("<="), al_sym("ncap"), int64_t{0}),
+            sexp(al_sym("u>"), al_sym("ncap"), int64_t{536870880})
           ),
-          sexp(al_sym("ret"), int64_t{-2})
-        )
-      ),
-      sexp(
-        al_sym("let"),
-        sexp(
-          sexp(
-            al_sym("nbuf"),
-            al_sym("i64"),
-            sexp(al_sym("call"), "rt_w1s_mmap_anon", al_sym("ncap"), int64_t{0})
-          )
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("<="), al_sym("nbuf"), int64_t{0}),
           sexp(al_sym("ret"), int64_t{-1})
         ),
         sexp(
           al_sym("if"),
-          sexp(al_sym(">"), al_sym("used"), int64_t{0}),
+          sexp(al_sym(">="), al_sym("sb_rem"), int64_t{0}),
           sexp(
-            al_sym("call-void"),
-            "rt_acr_dio_memcpy",
-            al_sym("nbuf"),
-            al_sym("old_p"),
-            al_sym("used")
+            al_sym("if"),
+            sexp(
+              al_sym("or"),
+              sexp(al_sym("u>"), al_sym("ncap"), al_sym("sb_rem")),
+              sexp(al_sym("u>"), al_sym("other_cap"), al_sym("sb_rem")),
+              sexp(
+                al_sym("u>"),
+                sexp(al_sym("+"), al_sym("ncap"), al_sym("other_cap")),
+                al_sym("sb_rem")
+              )
+            ),
+            sexp(al_sym("ret"), int64_t{-2})
           )
         ),
-        sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("old_p"), al_sym("cap")),
-        sexp(al_sym("ret"), al_sym("nbuf"))
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(
+              al_sym("nbuf"),
+              al_sym("i64"),
+              sexp(al_sym("call"), "rt_w1s_mmap_anon", al_sym("ncap"), int64_t{0})
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("<="), al_sym("nbuf"), int64_t{0}),
+            sexp(al_sym("ret"), int64_t{-1})
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym(">"), al_sym("used"), int64_t{0}),
+            sexp(
+              al_sym("call-void"),
+              "rt_acr_dio_memcpy",
+              al_sym("nbuf"),
+              al_sym("old_p"),
+              al_sym("used")
+            )
+          ),
+          sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("old_p"), al_sym("cap")),
+          sexp(al_sym("ret"), al_sym("nbuf"))
+        )
       )
     )
-  ));
+  );
 }
 
 /// Emit readiness waits, lookahead, and stdin mode probing.
@@ -2533,30 +2463,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_wait_fd",
+      sexp(sexp(al_sym("$x7"), al_sym("fd"), al_sym("events"), al_sym("job"))),
+      al_sym("i64"),
       sexp(
-        sexp(al_sym("fd"), al_sym("i64")),
-        sexp(al_sym("events"), al_sym("i64")),
-        sexp(al_sym("job"), al_sym("i64"))
-      ),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
-      sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(
-            al_sym("pfd"),
-            al_sym("i64"),
-            sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{8}))
-          ),
-          sexp(
-            al_sym("ts"),
-            al_sym("i64"),
-            sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{16}))
-          ),
-          sexp(al_sym("scnt"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_slow")),
-          sexp(al_sym("blocked"), al_sym("i64"), int64_t{0}),
-          sexp(al_sym("rc"), al_sym("i64"), int64_t{1})
+          al_sym("pfd"),
+          sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{8})),
+          al_sym("ts"),
+          sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{16})),
+          al_sym("scnt"),
+          sexp(al_sym("sym-addr"), "acr_dio_slow"),
+          al_sym("blocked"),
+          int64_t{0},
+          al_sym("rc"),
+          int64_t{1}
         ),
         sexp(
           al_sym("while"),
@@ -2596,16 +2517,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("trunc"), al_sym("i16"), int64_t{0})
           ),
           sexp(
-            al_sym("store"),
-            al_sym("i64"),
+            al_sym("$x3"),
             sexp(al_sym("i64->ptr"), al_sym("ts")),
             int64_t{0},
-            int64_t{0}
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("ts")),
+            int64_t{0},
             int64_t{8},
             int64_t{20000000}
           ),
@@ -2637,13 +2552,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("break"))
             ),
             sexp(
-              al_sym("if"),
-              sexp(al_sym("=="), al_sym("prc"), int64_t{0}),
+              al_sym("$x13"),
+              al_sym("prc"),
               sexp(
                 al_sym("progn"),
                 sexp(
-                  al_sym("if"),
-                  sexp(al_sym("=="), al_sym("blocked"), int64_t{0}),
+                  al_sym("$x13"),
+                  al_sym("blocked"),
                   sexp(
                     al_sym("progn"),
                     sexp(al_sym("set!"), al_sym("blocked"), int64_t{1}),
@@ -2662,8 +2577,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
-          al_sym("if"),
-          sexp(al_sym("!="), al_sym("blocked"), int64_t{0}),
+          al_sym("$x12"),
+          al_sym("blocked"),
           sexp(
             al_sym("xadd"),
             al_sym("i64"),
@@ -2678,35 +2593,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_rl_lookahead",
-      sexp(sexp(al_sym("fd"), al_sym("i64")), sexp(al_sym("job"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("fd"), al_sym("job"))),
+      al_sym("i64"),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(
-            al_sym("bp"),
-            al_sym("i64"),
-            sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{8}))
-          ),
-          sexp(al_sym("seen_cr"), al_sym("i64"), int64_t{0})
+          al_sym("bp"),
+          sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{8})),
+          al_sym("seen_cr"),
+          int64_t{0}
         ),
         sexp(
           al_sym("while"),
           sexp(al_sym("=="), int64_t{1}, int64_t{1}),
           sexp(
-            al_sym("let"),
+            al_sym("$x9"),
             sexp(
+              al_sym("rc"),
               sexp(
-                al_sym("rc"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("if"),
-                  sexp(al_sym("=="), al_sym("fd"), int64_t{0}),
-                  sexp(al_sym("call"), "rt_acr_dio_stdin_read1", al_sym("bp"), al_sym("job")),
-                  sexp(al_sym("sys"), al_sym("read"), al_sym("fd"), al_sym("bp"), int64_t{1})
-                )
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("fd"), int64_t{0}),
+                sexp(al_sym("call"), "rt_acr_dio_stdin_read1", al_sym("bp"), al_sym("job")),
+                sexp(al_sym("sys"), al_sym("read"), al_sym("fd"), al_sym("bp"), int64_t{1})
               )
             ),
             sexp(
@@ -2720,21 +2628,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("continue"))
             ),
             sexp(
-              al_sym("if"),
+              al_sym("$x11"),
               sexp(al_sym("=="), al_sym("rc"), int64_t{-11}),
               sexp(
-                al_sym("progn"),
-                sexp(
-                  al_sym("if"),
-                  sexp(
-                    al_sym("=="),
-                    sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{1}, al_sym("job")),
-                    int64_t{0}
-                  ),
-                  sexp(al_sym("ret"), int64_t{4})
-                ),
-                sexp(al_sym("continue"))
-              )
+                al_sym("$x13"),
+                sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{1}, al_sym("job")),
+                sexp(al_sym("ret"), int64_t{4})
+              ),
+              sexp(al_sym("continue"))
             ),
             sexp(
               al_sym("if"),
@@ -2800,15 +2701,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_acr_dio_stdin_mode",
       nullptr,
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(al_sym("cell"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_stdin_mode")),
-          sexp(al_sym("lk"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_init_lock")),
-          sexp(al_sym("m"), al_sym("i64"), int64_t{0})
+          al_sym("cell"),
+          sexp(al_sym("sym-addr"), "acr_dio_stdin_mode"),
+          al_sym("lk"),
+          sexp(al_sym("sym-addr"), "acr_dio_init_lock"),
+          al_sym("m"),
+          int64_t{0}
         ),
         sexp(
           al_sym("set!"),
@@ -2837,46 +2739,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("m"), int64_t{0}),
+          al_sym("$x13"),
+          al_sym("m"),
           sexp(
-            al_sym("let*"),
+            al_sym("$x8"),
             sexp(
+              al_sym("st_i"),
+              sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{48})),
+              al_sym("src"),
+              sexp(al_sym("call"), "rt_acr_dio_stat_fd", int64_t{0}, al_sym("st_i")),
+              al_sym("fmt"),
               sexp(
-                al_sym("st_i"),
-                al_sym("i64"),
-                sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{48}))
-              ),
-              sexp(
-                al_sym("src"),
-                al_sym("i64"),
-                sexp(al_sym("call"), "rt_acr_dio_stat_fd", int64_t{0}, al_sym("st_i"))
-              ),
-              sexp(
-                al_sym("fmt"),
-                al_sym("i64"),
+                al_sym("if"),
+                sexp(al_sym("<"), al_sym("src"), int64_t{0}),
+                int64_t{-1},
                 sexp(
-                  al_sym("if"),
-                  sexp(al_sym("<"), al_sym("src"), int64_t{0}),
-                  int64_t{-1},
+                  al_sym("and"),
                   sexp(
-                    al_sym("and"),
-                    sexp(
-                      al_sym("load"),
-                      al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), al_sym("st_i")),
-                      int64_t{0}
-                    ),
-                    int64_t{61440}
-                  )
+                    al_sym("load"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("st_i")),
+                    int64_t{0}
+                  ),
+                  int64_t{61440}
                 )
               )
             ),
             sexp(al_sym("set!"), al_sym("m"), int64_t{4}),
             sexp(
-              al_sym("if"),
+              al_sym("$x15"),
               sexp(al_sym("=="), al_sym("fmt"), int64_t{49152}),
-              sexp(al_sym("set!"), al_sym("m"), int64_t{3})
+              al_sym("m"),
+              int64_t{3}
             ),
             sexp(
               al_sym("if"),
@@ -2886,13 +2780,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("=="), al_sym("fmt"), int64_t{8192})
               ),
               sexp(
-                al_sym("let"),
+                al_sym("$x9"),
                 sexp(
-                  sexp(
-                    al_sym("fl"),
-                    al_sym("i64"),
-                    sexp(al_sym("sys"), al_sym("fcntl"), int64_t{0}, int64_t{3}, int64_t{0})
-                  )
+                  al_sym("fl"),
+                  sexp(al_sym("sys"), al_sym("fcntl"), int64_t{0}, int64_t{3}, int64_t{0})
                 ),
                 sexp(
                   al_sym("if"),
@@ -2903,36 +2794,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   ),
                   sexp(al_sym("set!"), al_sym("m"), int64_t{2}),
                   sexp(
-                    al_sym("let"),
+                    al_sym("$x9"),
                     sexp(
+                      al_sym("nfd"),
                       sexp(
-                        al_sym("nfd"),
-                        al_sym("i64"),
-                        sexp(
-                          al_sym("sys"),
-                          al_sym("openat"),
-                          int64_t{-100},
-                          sexp(al_sym("val->i64"), sexp(al_sym("data"), "acr_d_dio_stdin_path")),
-                          int64_t{526592},
-                          int64_t{0}
-                        )
+                        al_sym("sys"),
+                        al_sym("openat"),
+                        int64_t{-100},
+                        sexp(al_sym("val->i64"), sexp(al_sym("data"), "acr_d_dio_stdin_path")),
+                        int64_t{526592},
+                        int64_t{0}
                       )
                     ),
                     sexp(
-                      al_sym("if"),
+                      al_sym("$x15"),
                       sexp(al_sym(">"), al_sym("nfd"), int64_t{0}),
-                      sexp(
-                        al_sym("set!"),
-                        al_sym("m"),
-                        sexp(al_sym("or"), sexp(al_sym("shl"), al_sym("nfd"), int64_t{8}), int64_t{2})
-                      )
+                      al_sym("m"),
+                      sexp(al_sym("$x28"), al_sym("nfd"), int64_t{8}, int64_t{2})
                     )
                   )
                 )
               )
             ),
             sexp(
-              al_sym("if"),
+              al_sym("$x15"),
               sexp(
                 al_sym("and"),
                 sexp(al_sym(">="), al_sym("fmt"), int64_t{0}),
@@ -2940,7 +2825,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("!="), al_sym("fmt"), int64_t{4096}),
                 sexp(al_sym("!="), al_sym("fmt"), int64_t{8192})
               ),
-              sexp(al_sym("set!"), al_sym("m"), int64_t{1})
+              al_sym("m"),
+              int64_t{1}
             ),
             sexp(
               al_sym("store-rel"),
@@ -2964,57 +2850,48 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return sexp(sexp(
     al_sym("routine"),
     "rt_acr_dio_stdin_read1",
-    sexp(sexp(al_sym("bp"), al_sym("i64")), sexp(al_sym("job"), al_sym("i64"))),
-    al_sym("->"),
-    sexp(al_sym("i64")),
-    sexp(al_sym("attrs"), al_sym("noguard")),
+    sexp(sexp(al_sym("$x7"), al_sym("bp"), al_sym("job"))),
+    al_sym("i64"),
     sexp(
-      al_sym("let*"),
+      al_sym("$x8"),
       sexp(
-        sexp(al_sym("m"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_dio_stdin_mode")),
-        sexp(al_sym("kind"), al_sym("i64"), sexp(al_sym("and"), al_sym("m"), int64_t{255})),
-        sexp(al_sym("fd"), al_sym("i64"), sexp(al_sym("shr"), al_sym("m"), int64_t{8}))
+        al_sym("m"),
+        sexp(al_sym("call"), "rt_acr_dio_stdin_mode"),
+        al_sym("kind"),
+        sexp(al_sym("and"), al_sym("m"), int64_t{255}),
+        al_sym("fd"),
+        sexp(al_sym("shr"), al_sym("m"), int64_t{8})
       ),
       sexp(
         al_sym("while"),
         sexp(al_sym("=="), int64_t{1}, int64_t{1}),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(al_sym("=="), al_sym("kind"), int64_t{4}),
           sexp(
-            al_sym("progn"),
-            sexp(
-              al_sym("if"),
-              sexp(
-                al_sym("=="),
-                sexp(al_sym("call"), "rt_acr_dio_wait_fd", int64_t{0}, int64_t{1}, al_sym("job")),
-                int64_t{0}
-              ),
-              sexp(al_sym("ret"), int64_t{-2})
-            )
+            al_sym("$x13"),
+            sexp(al_sym("call"), "rt_acr_dio_wait_fd", int64_t{0}, int64_t{1}, al_sym("job")),
+            sexp(al_sym("ret"), int64_t{-2})
           )
         ),
         sexp(
-          al_sym("let"),
+          al_sym("$x9"),
           sexp(
+            al_sym("rc"),
             sexp(
-              al_sym("rc"),
-              al_sym("i64"),
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("kind"), int64_t{3}),
               sexp(
-                al_sym("if"),
-                sexp(al_sym("=="), al_sym("kind"), int64_t{3}),
-                sexp(
-                  al_sym("sys"),
-                  al_sym("recvfrom"),
-                  al_sym("fd"),
-                  al_sym("bp"),
-                  int64_t{1},
-                  int64_t{64},
-                  int64_t{0},
-                  int64_t{0}
-                ),
-                sexp(al_sym("sys"), al_sym("read"), al_sym("fd"), al_sym("bp"), int64_t{1})
-              )
+                al_sym("sys"),
+                al_sym("recvfrom"),
+                al_sym("fd"),
+                al_sym("bp"),
+                int64_t{1},
+                int64_t{64},
+                int64_t{0},
+                int64_t{0}
+              ),
+              sexp(al_sym("sys"), al_sym("read"), al_sym("fd"), al_sym("bp"), int64_t{1})
             )
           ),
           sexp(
@@ -3023,21 +2900,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("continue"))
           ),
           sexp(
-            al_sym("if"),
+            al_sym("$x11"),
             sexp(al_sym("=="), al_sym("rc"), int64_t{-11}),
             sexp(
-              al_sym("progn"),
-              sexp(
-                al_sym("if"),
-                sexp(
-                  al_sym("=="),
-                  sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{1}, al_sym("job")),
-                  int64_t{0}
-                ),
-                sexp(al_sym("ret"), int64_t{-2})
-              ),
-              sexp(al_sym("continue"))
-            )
+              al_sym("$x13"),
+              sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{1}, al_sym("job")),
+              sexp(al_sym("ret"), int64_t{-2})
+            ),
+            sexp(al_sym("continue"))
           ),
           sexp(
             al_sym("if"),
@@ -3120,20 +2990,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     sexp(al_sym("call-void"), "rt_w1s_proc_unlock")
-  ), sexp(al_sym("routine"), "rt_acr_dio_fd_read_line", sexp(
-    sexp(al_sym("fd"), al_sym("i64")),
-    sexp(al_sym("ctx"), al_sym("i64")),
-    sexp(al_sym("sb_rem"), al_sym("i64")),
-    sexp(al_sym("job"), al_sym("i64"))
-  ), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(
-    al_sym("if"),
+  ), sexp(
+    al_sym("routine"),
+    "rt_acr_dio_fd_read_line",
+    sexp(sexp(al_sym("$x7"), al_sym("fd"), al_sym("ctx"), al_sym("sb_rem"), al_sym("job"))),
+    al_sym("->"),
+    nullptr,
+    sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
-      al_sym("and"),
-      sexp(al_sym(">="), al_sym("sb_rem"), int64_t{0}),
-      sexp(al_sym("u>"), int64_t{65536}, al_sym("sb_rem"))
-    ),
-    sexp(
-      al_sym("progn"),
+      al_sym("$x11"),
+      sexp(
+        al_sym("and"),
+        sexp(al_sym(">="), al_sym("sb_rem"), int64_t{0}),
+        sexp(al_sym("u>"), int64_t{65536}, al_sym("sb_rem"))
+      ),
       sexp(
         al_sym("store"),
         al_sym("i64"),
@@ -3142,68 +3012,66 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{2}
       ),
       sexp(al_sym("ret"))
-    )
-  ), sexp(al_sym("let"), sexp(
-    sexp(
-      al_sym("buf"),
-      al_sym("i64"),
-      sexp(al_sym("call"), "rt_w1s_mmap_anon", int64_t{65536}, int64_t{0})
-    )
-  ), sexp(
-    al_sym("if"),
-    sexp(al_sym("<="), al_sym("buf"), int64_t{0}),
-    sexp(
-      al_sym("progn"),
-      sexp(
-        al_sym("store"),
-        al_sym("i64"),
-        sexp(al_sym("i64->ptr"), al_sym("job")),
-        int64_t{88},
-        int64_t{1}
-      ),
-      sexp(al_sym("ret"))
-    )
-  ), sexp(
-    al_sym("let"),
-    sexp(
-      sexp(al_sym("cap"), al_sym("i64"), int64_t{65536}),
-      sexp(al_sym("n"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("got"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("lim"), al_sym("i64"), int64_t{0})
     ),
     sexp(
-      al_sym("while"),
-      sexp(al_sym("=="), int64_t{1}, int64_t{1}),
+      al_sym("let"),
       sexp(
-        al_sym("if"),
-        sexp(al_sym("=="), al_sym("n"), al_sym("cap")),
         sexp(
-          al_sym("progn"),
+          al_sym("buf"),
+          al_sym("i64"),
+          sexp(al_sym("call"), "rt_w1s_mmap_anon", int64_t{65536}, int64_t{0})
+        )
+      ),
+      sexp(
+        al_sym("$x11"),
+        sexp(al_sym("<="), al_sym("buf"), int64_t{0}),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), al_sym("job")),
+          int64_t{88},
+          int64_t{1}
+        ),
+        sexp(al_sym("ret"))
+      ),
+      sexp(
+        al_sym("$x9"),
+        sexp(
+          al_sym("cap"),
+          int64_t{65536},
+          al_sym("n"),
+          int64_t{0},
+          al_sym("got"),
+          int64_t{0},
+          al_sym("lim"),
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("while"),
+          sexp(al_sym("=="), int64_t{1}, int64_t{1}),
           sexp(
-            al_sym("if"),
-            sexp(al_sym("u>="), al_sym("cap"), int64_t{16777216}),
+            al_sym("$x11"),
+            sexp(al_sym("=="), al_sym("n"), al_sym("cap")),
             sexp(
-              al_sym("progn"),
+              al_sym("$x11"),
+              sexp(al_sym("u>="), al_sym("cap"), int64_t{16777216}),
               sexp(
                 al_sym("set!"),
                 al_sym("lim"),
                 sexp(al_sym("call"), "rt_acr_dio_rl_lookahead", al_sym("fd"), al_sym("job"))
               ),
               sexp(al_sym("break"))
-            )
-          ),
-          sexp(
-            al_sym("let"),
-            sexp(sexp(al_sym("ncap"), al_sym("i64"), sexp(al_sym("shl"), al_sym("cap"), int64_t{1}))),
+            ),
             sexp(
-              al_sym("if"),
+              al_sym("let"),
+              sexp(sexp(al_sym("ncap"), al_sym("i64"), sexp(al_sym("shl"), al_sym("cap"), int64_t{1}))),
               sexp(
-                al_sym("and"),
-                sexp(al_sym(">="), al_sym("sb_rem"), int64_t{0}),
-                sexp(al_sym("u>"), sexp(al_sym("+"), al_sym("cap"), al_sym("ncap")), al_sym("sb_rem"))
-              ),
-              sexp(
-                al_sym("progn"),
+                al_sym("$x11"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym(">="), al_sym("sb_rem"), int64_t{0}),
+                  sexp(al_sym("u>"), sexp(al_sym("+"), al_sym("cap"), al_sym("ncap")), al_sym("sb_rem"))
+                ),
                 sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
                 sexp(
                   al_sym("store"),
@@ -3213,22 +3081,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   int64_t{2}
                 ),
                 sexp(al_sym("ret"))
-              )
-            ),
-            sexp(
-              al_sym("let"),
-              sexp(
-                sexp(
-                  al_sym("nbuf"),
-                  al_sym("i64"),
-                  sexp(al_sym("call"), "rt_w1s_mmap_anon", al_sym("ncap"), int64_t{0})
-                )
               ),
               sexp(
-                al_sym("if"),
-                sexp(al_sym("<="), al_sym("nbuf"), int64_t{0}),
+                al_sym("let"),
                 sexp(
-                  al_sym("progn"),
+                  sexp(
+                    al_sym("nbuf"),
+                    al_sym("i64"),
+                    sexp(al_sym("call"), "rt_w1s_mmap_anon", al_sym("ncap"), int64_t{0})
+                  )
+                ),
+                sexp(
+                  al_sym("$x11"),
+                  sexp(al_sym("<="), al_sym("nbuf"), int64_t{0}),
                   sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
                   sexp(
                     al_sym("store"),
@@ -3238,254 +3103,198 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     int64_t{1}
                   ),
                   sexp(al_sym("ret"))
-                )
-              ),
-              sexp(
-                al_sym("call-void"),
-                "rt_acr_dio_memcpy",
-                al_sym("nbuf"),
-                al_sym("buf"),
-                al_sym("n")
-              ),
-              sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
-              sexp(al_sym("set!"), al_sym("buf"), al_sym("nbuf")),
-              sexp(al_sym("set!"), al_sym("cap"), al_sym("ncap"))
-            )
-          )
-        )
-      ),
-      sexp(
-        al_sym("if"),
-        sexp(
-          al_sym("and"),
-          sexp(al_sym("=="), sexp(al_sym("and"), al_sym("n"), int64_t{4095}), int64_t{0}),
-          sexp(
-            al_sym("!="),
-            sexp(al_sym("call"), "rt_acr_dio_cancelled", al_sym("job")),
-            int64_t{0}
-          )
-        ),
-        sexp(
-          al_sym("progn"),
-          sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
-          sexp(al_sym("break"))
-        )
-      ),
-      sexp(
-        al_sym("let"),
-        sexp(
-          sexp(
-            al_sym("rc"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("=="), al_sym("ctx"), int64_t{0}),
-              sexp(
-                al_sym("call"),
-                "rt_acr_dio_stdin_read1",
-                sexp(al_sym("+"), al_sym("buf"), al_sym("n")),
-                al_sym("job")
-              ),
-              sexp(
-                al_sym("sys"),
-                al_sym("read"),
-                al_sym("fd"),
-                sexp(al_sym("+"), al_sym("buf"), al_sym("n")),
-                int64_t{1}
+                ),
+                sexp(
+                  al_sym("call-void"),
+                  "rt_acr_dio_memcpy",
+                  al_sym("nbuf"),
+                  al_sym("buf"),
+                  al_sym("n")
+                ),
+                sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
+                sexp(al_sym("$x10"), al_sym("buf"), al_sym("nbuf"), al_sym("cap"), al_sym("ncap"))
               )
             )
-          )
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("rc"), int64_t{-2}),
+          ),
           sexp(
-            al_sym("progn"),
-            sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
-            sexp(al_sym("break"))
-          )
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("rc"), int64_t{-4}),
-          sexp(al_sym("continue"))
-        ),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("rc"), int64_t{-11}),
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("=="), sexp(al_sym("and"), al_sym("n"), int64_t{4095}), int64_t{0}),
+              sexp(
+                al_sym("!="),
+                sexp(al_sym("call"), "rt_acr_dio_cancelled", al_sym("job")),
+                int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("progn"),
+              sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
+              sexp(al_sym("break"))
+            )
+          ),
           sexp(
-            al_sym("progn"),
+            al_sym("$x9"),
+            sexp(
+              al_sym("rc"),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("ctx"), int64_t{0}),
+                sexp(
+                  al_sym("call"),
+                  "rt_acr_dio_stdin_read1",
+                  sexp(al_sym("+"), al_sym("buf"), al_sym("n")),
+                  al_sym("job")
+                ),
+                sexp(
+                  al_sym("sys"),
+                  al_sym("read"),
+                  al_sym("fd"),
+                  sexp(al_sym("+"), al_sym("buf"), al_sym("n")),
+                  int64_t{1}
+                )
+              )
+            ),
             sexp(
               al_sym("if"),
-              sexp(
-                al_sym("=="),
-                sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{1}, al_sym("job")),
-                int64_t{0}
-              ),
+              sexp(al_sym("=="), al_sym("rc"), int64_t{-2}),
               sexp(
                 al_sym("progn"),
                 sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
                 sexp(al_sym("break"))
               )
             ),
-            sexp(al_sym("continue"))
-          )
-        ),
-        sexp(al_sym("if"), sexp(al_sym("=="), al_sym("rc"), int64_t{0}), sexp(al_sym("break"))),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("<"), al_sym("rc"), int64_t{0}),
-          sexp(
-            al_sym("progn"),
-            sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
-            sexp(al_sym("break"))
-          )
-        ),
-        sexp(al_sym("set!"), al_sym("got"), int64_t{1}),
-        sexp(
-          al_sym("if"),
-          sexp(
-            al_sym("=="),
             sexp(
-              al_sym("zext"),
-              al_sym("i64"),
-              sexp(al_sym("load"), al_sym("i8"), sexp(al_sym("i64->ptr"), al_sym("buf")), al_sym("n"))
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("rc"), int64_t{-4}),
+              sexp(al_sym("continue"))
             ),
-            int64_t{10}
-          ),
-          sexp(al_sym("break"))
-        ),
-        sexp(al_sym("set!"), al_sym("n"), sexp(al_sym("+"), al_sym("n"), int64_t{1}))
-      )
-    ),
-    sexp(
-      al_sym("if"),
-      sexp(al_sym("=="), al_sym("lim"), int64_t{3}),
-      sexp(
-        al_sym("progn"),
-        sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
-        sexp(al_sym("call-void"), "rt_acr_dio_rl_poison", al_sym("ctx")),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
-          int64_t{88},
-          int64_t{3}
-        ),
-        sexp(al_sym("ret"))
-      )
-    ),
-    sexp(
-      al_sym("if"),
-      sexp(al_sym("=="), al_sym("lim"), int64_t{4}),
-      sexp(al_sym("set!"), al_sym("got"), int64_t{0})
-    ),
-    sexp(
-      al_sym("if"),
-      sexp(al_sym("=="), al_sym("got"), int64_t{0}),
-      sexp(
-        al_sym("progn"),
-        sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
-          int64_t{56},
-          int64_t{0}
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
-          int64_t{64},
-          int64_t{0}
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
-          int64_t{72},
-          int64_t{0}
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
-          int64_t{80},
-          int64_t{0}
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
-          int64_t{88},
-          int64_t{0}
-        ),
-        sexp(al_sym("ret"))
-      )
-    ),
-    sexp(
-      al_sym("if"),
-      sexp(
-        al_sym("and"),
-        sexp(al_sym("!="), al_sym("lim"), int64_t{2}),
-        sexp(
-          al_sym("and"),
-          sexp(al_sym(">"), al_sym("n"), int64_t{0}),
-          sexp(
-            al_sym("=="),
             sexp(
-              al_sym("zext"),
-              al_sym("i64"),
+              al_sym("$x11"),
+              sexp(al_sym("=="), al_sym("rc"), int64_t{-11}),
               sexp(
-                al_sym("load"),
-                al_sym("i8"),
-                sexp(al_sym("i64->ptr"), al_sym("buf")),
-                sexp(al_sym("-"), al_sym("n"), int64_t{1})
+                al_sym("$x13"),
+                sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{1}, al_sym("job")),
+                sexp(
+                  al_sym("progn"),
+                  sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
+                  sexp(al_sym("break"))
+                )
+              ),
+              sexp(al_sym("continue"))
+            ),
+            sexp(al_sym("if"), sexp(al_sym("=="), al_sym("rc"), int64_t{0}), sexp(al_sym("break"))),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("<"), al_sym("rc"), int64_t{0}),
+              sexp(
+                al_sym("progn"),
+                sexp(al_sym("set!"), al_sym("got"), int64_t{0}),
+                sexp(al_sym("break"))
               )
             ),
-            int64_t{13}
+            sexp(al_sym("set!"), al_sym("got"), int64_t{1}),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("=="),
+                sexp(
+                  al_sym("zext"),
+                  al_sym("i64"),
+                  sexp(al_sym("load"), al_sym("i8"), sexp(al_sym("i64->ptr"), al_sym("buf")), al_sym("n"))
+                ),
+                int64_t{10}
+              ),
+              sexp(al_sym("break"))
+            ),
+            sexp(al_sym("set!"), al_sym("n"), sexp(al_sym("+"), al_sym("n"), int64_t{1}))
           )
+        ),
+        sexp(
+          al_sym("$x11"),
+          sexp(al_sym("=="), al_sym("lim"), int64_t{3}),
+          sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
+          sexp(al_sym("call-void"), "rt_acr_dio_rl_poison", al_sym("ctx")),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{88},
+            int64_t{3}
+          ),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("lim"), int64_t{4}),
+          sexp(al_sym("set!"), al_sym("got"), int64_t{0})
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("got"), int64_t{0}),
+          sexp(
+            al_sym("progn"),
+            sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("buf"), al_sym("cap")),
+            sexp(
+              al_sym("$x3"),
+              sexp(al_sym("i64->ptr"), al_sym("job")),
+              int64_t{56},
+              int64_t{0},
+              int64_t{64},
+              int64_t{0},
+              int64_t{72},
+              int64_t{0},
+              int64_t{80},
+              int64_t{0},
+              int64_t{88},
+              int64_t{0}
+            ),
+            sexp(al_sym("ret"))
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("!="), al_sym("lim"), int64_t{2}),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym(">"), al_sym("n"), int64_t{0}),
+              sexp(
+                al_sym("=="),
+                sexp(
+                  al_sym("zext"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("load"),
+                    al_sym("i8"),
+                    sexp(al_sym("i64->ptr"), al_sym("buf")),
+                    sexp(al_sym("-"), al_sym("n"), int64_t{1})
+                  )
+                ),
+                int64_t{13}
+              )
+            )
+          ),
+          sexp(al_sym("set!"), al_sym("n"), sexp(al_sym("-"), al_sym("n"), int64_t{1}))
+        ),
+        sexp(
+          al_sym("$x3"),
+          sexp(al_sym("i64->ptr"), al_sym("job")),
+          int64_t{56},
+          al_sym("buf"),
+          int64_t{64},
+          al_sym("n"),
+          int64_t{72},
+          al_sym("cap"),
+          int64_t{80},
+          int64_t{1},
+          int64_t{88},
+          int64_t{0}
         )
-      ),
-      sexp(al_sym("set!"), al_sym("n"), sexp(al_sym("-"), al_sym("n"), int64_t{1}))
-    ),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), al_sym("job")),
-      int64_t{56},
-      al_sym("buf")
-    ),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), al_sym("job")),
-      int64_t{64},
-      al_sym("n")
-    ),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), al_sym("job")),
-      int64_t{72},
-      al_sym("cap")
-    ),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), al_sym("job")),
-      int64_t{80},
-      int64_t{1}
-    ),
-    sexp(
-      al_sym("store"),
-      al_sym("i64"),
-      sexp(al_sym("i64->ptr"), al_sym("job")),
-      int64_t{88},
-      int64_t{0}
+      )
     )
-  ))));
+  ));
 }
 
 /// Emit the Darwin directory scan, which uses libSystem rather than getdents64.
@@ -4047,14 +3856,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_acr_dio_exec_fail_job",
       sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("cmd0"), al_sym("i64")),
-        sexp(al_sym("in_rd"), al_sym("i64")),
-        sexp(al_sym("in_wr"), al_sym("i64")),
-        sexp(al_sym("out_rd"), al_sym("i64")),
-        sexp(al_sym("out_wr"), al_sym("i64")),
-        sexp(al_sym("err_rd"), al_sym("i64")),
-        sexp(al_sym("err_wr"), al_sym("i64"))
+        sexp(
+          al_sym("$x7"),
+          al_sym("job"),
+          al_sym("cmd0"),
+          al_sym("in_rd"),
+          al_sym("in_wr"),
+          al_sym("out_rd"),
+          al_sym("out_wr"),
+          al_sym("err_rd"),
+          al_sym("err_wr")
+        )
       ),
       al_sym("->"),
       nullptr,
@@ -4066,47 +3878,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("sys-void"), al_sym("close"), al_sym("err_rd")),
       sexp(al_sym("sys-void"), al_sym("close"), al_sym("err_wr")),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(
-            al_sym("ob"),
-            al_sym("i64"),
-            sexp(al_sym("call"), "rt_w1s_mmap_anon", int64_t{65536}, int64_t{0})
-          ),
-          sexp(
-            al_sym("eb"),
-            al_sym("i64"),
-            sexp(al_sym("call"), "rt_w1s_mmap_anon", int64_t{65536}, int64_t{0})
-          )
+          al_sym("ob"),
+          sexp(al_sym("call"), "rt_w1s_mmap_anon", int64_t{65536}, int64_t{0}),
+          al_sym("eb"),
+          sexp(al_sym("call"), "rt_w1s_mmap_anon", int64_t{65536}, int64_t{0})
         ),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(
             al_sym("or"),
             sexp(al_sym("<="), al_sym("ob"), int64_t{0}),
             sexp(al_sym("<="), al_sym("eb"), int64_t{0})
           ),
           sexp(
-            al_sym("progn"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym(">"), al_sym("ob"), int64_t{0}),
-              sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("ob"), int64_t{65536})
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym(">"), al_sym("eb"), int64_t{0}),
-              sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("eb"), int64_t{65536})
-            ),
-            sexp(
-              al_sym("store"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{88},
-              int64_t{1}
-            ),
-            sexp(al_sym("ret"))
-          )
+            al_sym("if"),
+            sexp(al_sym(">"), al_sym("ob"), int64_t{0}),
+            sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("ob"), int64_t{65536})
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym(">"), al_sym("eb"), int64_t{0}),
+            sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("eb"), int64_t{65536})
+          ),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{88},
+            int64_t{1}
+          ),
+          sexp(al_sym("ret"))
         ),
         sexp(
           al_sym("let"),
@@ -4124,14 +3927,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(al_sym("jp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("job")))
           ),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{56}, int64_t{127}),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{64}, al_sym("ob")),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{72}, int64_t{0}),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{80}, int64_t{65536}),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{96}, al_sym("eb")),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{104}, al_sym("el")),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{112}, int64_t{65536}),
-          sexp(al_sym("store"), al_sym("i64"), al_sym("jp"), int64_t{88}, int64_t{0})
+          sexp(
+            al_sym("$x3"),
+            al_sym("jp"),
+            int64_t{56},
+            int64_t{127},
+            int64_t{64},
+            al_sym("ob"),
+            int64_t{72},
+            int64_t{0},
+            int64_t{80},
+            int64_t{65536},
+            int64_t{96},
+            al_sym("eb"),
+            int64_t{104},
+            al_sym("el"),
+            int64_t{112},
+            int64_t{65536},
+            int64_t{88},
+            int64_t{0}
+          )
         )
       )
     )
@@ -5032,20 +4847,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_publish_child",
-      sexp(sexp(al_sym("job"), al_sym("i64")), sexp(al_sym("pid"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("pid"))),
+      al_sym("i64"),
       sexp(
-        al_sym("let*"),
+        al_sym("$x8"),
         sexp(
-          sexp(
-            al_sym("act"),
-            al_sym("i64"),
-            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
-          ),
-          sexp(al_sym("mlk"), al_sym("i64"), sexp(al_sym("+"), al_sym("act"), int64_t{64})),
-          sexp(al_sym("marked"), al_sym("i64"), int64_t{0})
+          al_sym("act"),
+          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8}),
+          al_sym("mlk"),
+          sexp(al_sym("+"), al_sym("act"), int64_t{64}),
+          al_sym("marked"),
+          int64_t{0}
         ),
         sexp(al_sym("call-void"), "rt_spin_lock", al_sym("mlk")),
         sexp(
@@ -5056,7 +4868,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("pid")
         ),
         sexp(
-          al_sym("if"),
+          al_sym("$x15"),
           sexp(
             al_sym("=="),
             sexp(
@@ -5067,7 +4879,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             int64_t{2}
           ),
-          sexp(al_sym("set!"), al_sym("marked"), int64_t{1})
+          al_sym("marked"),
+          int64_t{1}
         ),
         sexp(al_sym("call-void"), "rt_spin_unlock", al_sym("mlk")),
         sexp(
@@ -5082,17 +4895,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_acr_dio_cancelled",
       sexp(sexp(al_sym("job"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(
-            al_sym("act"),
-            al_sym("i64"),
-            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
-          )
+          al_sym("act"),
+          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
         ),
         sexp(
           al_sym("if"),
@@ -5134,13 +4942,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{-1}
       ),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(
-            al_sym("act"),
-            al_sym("i64"),
-            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
-          )
+          al_sym("act"),
+          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
         ),
         sexp(
           al_sym("if"),
@@ -5157,24 +4962,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_reap_child",
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("pid"), al_sym("wst"), al_sym("slot"))),
+      al_sym("i64"),
       sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("pid"), al_sym("i64")),
-        sexp(al_sym("wst"), al_sym("i64")),
-        sexp(al_sym("slot"), al_sym("i64"))
-      ),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
-      sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(
-            al_sym("si"),
-            al_sym("i64"),
-            sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{128}))
-          ),
-          sexp(al_sym("wrc"), al_sym("i64"), int64_t{0})
+          al_sym("si"),
+          sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{128})),
+          al_sym("wrc"),
+          int64_t{0}
         ),
         sexp(
           al_sym("impl"),
@@ -5195,13 +4991,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("trunc"), al_sym("i32"), int64_t{0})
             ),
             sexp(
-              al_sym("let"),
+              al_sym("$x9"),
               sexp(
-                sexp(
-                  al_sym("nh"),
-                  al_sym("i64"),
-                  sexp(al_sym("call"), "rt_pal_waitid_exited_nowait_nohang", al_sym("pid"), al_sym("si"))
-                )
+                al_sym("nh"),
+                sexp(al_sym("call"), "rt_pal_waitid_exited_nowait_nohang", al_sym("pid"), al_sym("si"))
               ),
               sexp(
                 al_sym("if"),
@@ -5219,8 +5012,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   )
                 ),
                 sexp(
-                  al_sym("let"),
-                  sexp(sexp(al_sym("scnt"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_slow"))),
+                  al_sym("$x9"),
+                  sexp(al_sym("scnt"), sexp(al_sym("sym-addr"), "acr_dio_slow")),
                   sexp(
                     al_sym("xadd"),
                     al_sym("i64"),
@@ -5259,20 +5052,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("trunc"), al_sym("i32"), int64_t{0})
             ),
             sexp(
-              al_sym("let"),
+              al_sym("$x9"),
               sexp(
+                al_sym("nh"),
                 sexp(
-                  al_sym("nh"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("sys"),
-                    al_sym("waitid"),
-                    int64_t{1},
-                    al_sym("pid"),
-                    al_sym("si"),
-                    int64_t{16777221},
-                    int64_t{0}
-                  )
+                  al_sym("sys"),
+                  al_sym("waitid"),
+                  int64_t{1},
+                  al_sym("pid"),
+                  al_sym("si"),
+                  int64_t{16777221},
+                  int64_t{0}
                 )
               ),
               sexp(
@@ -5291,8 +5081,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   )
                 ),
                 sexp(
-                  al_sym("let"),
-                  sexp(sexp(al_sym("scnt"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_slow"))),
+                  al_sym("$x9"),
+                  sexp(al_sym("scnt"), sexp(al_sym("sym-addr"), "acr_dio_slow")),
                   sexp(
                     al_sym("xadd"),
                     al_sym("i64"),
@@ -5335,34 +5125,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("if"),
           sexp(al_sym(">="), al_sym("slot"), int64_t{0}),
           sexp(
-            al_sym("let"),
+            al_sym("$x9"),
             sexp(
+              al_sym("ref_addr"),
               sexp(
-                al_sym("ref_addr"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("+"),
-                  sexp(al_sym("sym-addr"), "acr_dio_proc_refs"),
-                  sexp(al_sym("shl"), al_sym("slot"), int64_t{3})
-                )
+                al_sym("+"),
+                sexp(al_sym("sym-addr"), "acr_dio_proc_refs"),
+                sexp(al_sym("shl"), al_sym("slot"), int64_t{3})
               ),
-              sexp(
-                al_sym("ts"),
-                al_sym("i64"),
-                sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{16}))
-              )
+              al_sym("ts"),
+              sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{16}))
             ),
             sexp(
-              al_sym("store"),
-              al_sym("i64"),
+              al_sym("$x3"),
               sexp(al_sym("i64->ptr"), al_sym("ts")),
               int64_t{0},
-              int64_t{0}
-            ),
-            sexp(
-              al_sym("store"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("ts")),
+              int64_t{0},
               int64_t{8},
               int64_t{1000000}
             ),
@@ -5926,121 +5704,88 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let*"),
+        al_sym("$x8"),
         sexp(
+          al_sym("hi"),
+          sexp(al_sym("$x6"), al_sym("job"), int64_t{24}),
+          al_sym("dbuf"),
           sexp(
-            al_sym("hi"),
+            al_sym("load"),
             al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{24}
-            )
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{32}
           ),
+          al_sym("dlen"),
           sexp(
-            al_sym("dbuf"),
+            al_sym("load"),
             al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{32}
-            )
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{40}
           ),
+          al_sym("slot"),
+          sexp(al_sym("and"), al_sym("hi"), int64_t{63}),
+          al_sym("sp_i"),
           sexp(
-            al_sym("dlen"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{40}
-            )
-          ),
-          sexp(al_sym("slot"), al_sym("i64"), sexp(al_sym("and"), al_sym("hi"), int64_t{63})),
-          sexp(
-            al_sym("sp_i"),
-            al_sym("i64"),
-            sexp(
-              al_sym("+"),
-              sexp(al_sym("sym-addr"), "rt_proc_tab"),
-              sexp(al_sym("shl"), al_sym("slot"), int64_t{5})
-            )
+            al_sym("+"),
+            sexp(al_sym("sym-addr"), "rt_proc_tab"),
+            sexp(al_sym("shl"), al_sym("slot"), int64_t{5})
           )
         ),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(al_sym("<"), al_sym("dlen"), int64_t{0}),
+          sexp(al_sym("call-void"), "rt_w1s_proc_lock"),
           sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_w1s_proc_lock"),
+            al_sym("$x11"),
             sexp(
-              al_sym("if"),
+              al_sym("!="),
               sexp(
-                al_sym("!="),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                  int64_t{0}
-                ),
-                al_sym("hi")
-              ),
-              sexp(
-                al_sym("progn"),
-                sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
-                  int64_t{88},
-                  int64_t{5}
-                ),
-                sexp(al_sym("ret"))
-              )
-            ),
-            sexp(
-              al_sym("let"),
-              sexp(
-                sexp(
-                  al_sym("old_fd"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("load"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                    int64_t{16}
-                  )
-                )
-              ),
-              sexp(
-                al_sym("store"),
+                al_sym("load"),
                 al_sym("i64"),
                 sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{16},
-                int64_t{-1}
-              ),
-              sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-              sexp(
-                al_sym("if"),
-                sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
-                sexp(al_sym("sys-void"), al_sym("close"), al_sym("old_fd"))
-              ),
-              sexp(
-                al_sym("store"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("job")),
-                int64_t{88},
                 int64_t{0}
               ),
-              sexp(al_sym("ret"))
-            )
+              al_sym("hi")
+            ),
+            sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("job")),
+              int64_t{88},
+              int64_t{5}
+            ),
+            sexp(al_sym("ret"))
+          ),
+          sexp(
+            al_sym("$x9"),
+            sexp(al_sym("old_fd"), sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{16})),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("sp_i")),
+              int64_t{16},
+              int64_t{-1}
+            ),
+            sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym(">="), al_sym("old_fd"), int64_t{0}),
+              sexp(al_sym("sys-void"), al_sym("close"), al_sym("old_fd"))
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("job")),
+              int64_t{88},
+              int64_t{0}
+            ),
+            sexp(al_sym("ret"))
           )
         ),
         sexp(al_sym("call-void"), "rt_w1s_proc_lock"),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(
             al_sym("!="),
             sexp(
@@ -6051,58 +5796,36 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             al_sym("hi")
           ),
+          sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
           sexp(
-            al_sym("progn"),
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{88},
+            int64_t{5}
+          ),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("$x9"),
+          sexp(
+            al_sym("fd"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{16}),
+            al_sym("pid"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{8})
+          ),
+          sexp(
+            al_sym("$x11"),
+            sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
             sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
             sexp(
               al_sym("store"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), al_sym("job")),
               int64_t{88},
-              int64_t{5}
+              int64_t{1}
             ),
             sexp(al_sym("ret"))
-          )
-        ),
-        sexp(
-          al_sym("let"),
-          sexp(
-            sexp(
-              al_sym("fd"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{16}
-              )
-            ),
-            sexp(
-              al_sym("pid"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{8}
-              )
-            )
-          ),
-          sexp(
-            al_sym("if"),
-            sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-              sexp(
-                al_sym("store"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("job")),
-                int64_t{88},
-                int64_t{1}
-              ),
-              sexp(al_sym("ret"))
-            )
           ),
           sexp(
             al_sym("let"),
@@ -6114,20 +5837,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
               )
             ),
             sexp(
-              al_sym("if"),
+              al_sym("$x11"),
               sexp(al_sym("<"), al_sym("dupfd"), int64_t{0}),
+              sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
               sexp(
-                al_sym("progn"),
-                sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
-                  int64_t{88},
-                  int64_t{1}
-                ),
-                sexp(al_sym("ret"))
-              )
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("job")),
+                int64_t{88},
+                int64_t{1}
+              ),
+              sexp(al_sym("ret"))
             ),
             sexp(
               al_sym("xadd"),
@@ -6146,19 +5866,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
             sexp(al_sym("call"), "rt_acr_dio_publish_child", al_sym("job"), al_sym("pid")),
             sexp(
-              al_sym("let"),
+              al_sym("$x9"),
               sexp(
+                al_sym("rc"),
                 sexp(
-                  al_sym("rc"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("call"),
-                    "rt_acr_dio_write_all",
-                    al_sym("dupfd"),
-                    al_sym("dbuf"),
-                    al_sym("dlen"),
-                    al_sym("job")
-                  )
+                  al_sym("call"),
+                  "rt_acr_dio_write_all",
+                  al_sym("dupfd"),
+                  al_sym("dbuf"),
+                  al_sym("dlen"),
+                  al_sym("job")
                 )
               ),
               sexp(al_sym("sys-void"), al_sym("close"), al_sym("dupfd")),
@@ -6185,29 +5902,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("if"), sexp(al_sym("<"), al_sym("rc"), int64_t{0}), int64_t{1}, int64_t{0})
               ),
               sexp(
-                al_sym("if"),
+                al_sym("$x11"),
                 sexp(
                   al_sym("!="),
                   sexp(al_sym("call"), "rt_acr_dio_cancelled", al_sym("job")),
                   int64_t{0}
                 ),
+                sexp(al_sym("call-void"), "rt_acr_dio_cancel_proc", al_sym("job"), al_sym("hi")),
                 sexp(
-                  al_sym("progn"),
-                  sexp(al_sym("call-void"), "rt_acr_dio_cancel_proc", al_sym("job"), al_sym("hi")),
-                  sexp(
-                    al_sym("store"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), al_sym("job")),
-                    int64_t{56},
-                    int64_t{0}
-                  ),
-                  sexp(
-                    al_sym("store"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), al_sym("job")),
-                    int64_t{88},
-                    int64_t{6}
-                  )
+                  al_sym("$x3"),
+                  sexp(al_sym("i64->ptr"), al_sym("job")),
+                  int64_t{56},
+                  int64_t{0},
+                  int64_t{88},
+                  int64_t{6}
                 )
               )
             )
@@ -6223,42 +5931,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let*"),
+        al_sym("$x8"),
         sexp(
+          al_sym("hi"),
+          sexp(al_sym("$x6"), al_sym("job"), int64_t{24}),
+          al_sym("sb_rem"),
           sexp(
-            al_sym("hi"),
+            al_sym("load"),
             al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{24}
-            )
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{32}
           ),
+          al_sym("slot"),
+          sexp(al_sym("and"), al_sym("hi"), int64_t{63}),
+          al_sym("sp_i"),
           sexp(
-            al_sym("sb_rem"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{32}
-            )
-          ),
-          sexp(al_sym("slot"), al_sym("i64"), sexp(al_sym("and"), al_sym("hi"), int64_t{63})),
-          sexp(
-            al_sym("sp_i"),
-            al_sym("i64"),
-            sexp(
-              al_sym("+"),
-              sexp(al_sym("sym-addr"), "rt_proc_tab"),
-              sexp(al_sym("shl"), al_sym("slot"), int64_t{5})
-            )
+            al_sym("+"),
+            sexp(al_sym("sym-addr"), "rt_proc_tab"),
+            sexp(al_sym("shl"), al_sym("slot"), int64_t{5})
           )
         ),
         sexp(al_sym("call-void"), "rt_w1s_proc_lock"),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(
             al_sym("!="),
             sexp(
@@ -6269,74 +5964,49 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             al_sym("hi")
           ),
+          sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
           sexp(
-            al_sym("progn"),
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{88},
+            int64_t{5}
+          ),
+          sexp(al_sym("ret"))
+        ),
+        sexp(
+          al_sym("$x9"),
+          sexp(
+            al_sym("fd"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{24}),
+            al_sym("pid"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{8})
+          ),
+          sexp(
+            al_sym("$x11"),
+            sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
             sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
             sexp(
               al_sym("store"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), al_sym("job")),
               int64_t{88},
-              int64_t{5}
+              int64_t{1}
             ),
             sexp(al_sym("ret"))
-          )
-        ),
-        sexp(
-          al_sym("let"),
-          sexp(
-            sexp(
-              al_sym("fd"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{24}
-              )
-            ),
-            sexp(
-              al_sym("pid"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{8}
-              )
-            )
           ),
           sexp(
-            al_sym("if"),
-            sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-              sexp(
-                al_sym("store"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("job")),
-                int64_t{88},
-                int64_t{1}
-              ),
-              sexp(al_sym("ret"))
-            )
-          ),
-          sexp(
-            al_sym("if"),
+            al_sym("$x11"),
             sexp(al_sym("!="), sexp(al_sym("shr"), al_sym("fd"), int64_t{32}), int64_t{0}),
+            sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
             sexp(
-              al_sym("progn"),
-              sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-              sexp(
-                al_sym("store"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("job")),
-                int64_t{88},
-                int64_t{3}
-              ),
-              sexp(al_sym("ret"))
-            )
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("job")),
+              int64_t{88},
+              int64_t{3}
+            ),
+            sexp(al_sym("ret"))
           ),
           sexp(
             al_sym("let"),
@@ -6348,20 +6018,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
               )
             ),
             sexp(
-              al_sym("if"),
+              al_sym("$x11"),
               sexp(al_sym("<"), al_sym("dupfd"), int64_t{0}),
+              sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
               sexp(
-                al_sym("progn"),
-                sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
-                  int64_t{88},
-                  int64_t{1}
-                ),
-                sexp(al_sym("ret"))
-              )
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("job")),
+                int64_t{88},
+                int64_t{1}
+              ),
+              sexp(al_sym("ret"))
             ),
             sexp(
               al_sym("xadd"),
@@ -6425,27 +6092,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     int64_t{0}
                   ),
                   sexp(
-                    al_sym("let"),
+                    al_sym("$x9"),
                     sexp(
+                      al_sym("rbuf"),
                       sexp(
-                        al_sym("rbuf"),
+                        al_sym("load"),
                         al_sym("i64"),
-                        sexp(
-                          al_sym("load"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), al_sym("job")),
-                          int64_t{56}
-                        )
+                        sexp(al_sym("i64->ptr"), al_sym("job")),
+                        int64_t{56}
                       ),
+                      al_sym("rcap"),
                       sexp(
-                        al_sym("rcap"),
+                        al_sym("load"),
                         al_sym("i64"),
-                        sexp(
-                          al_sym("load"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), al_sym("job")),
-                          int64_t{72}
-                        )
+                        sexp(al_sym("i64->ptr"), al_sym("job")),
+                        int64_t{72}
                       )
                     ),
                     sexp(
@@ -6460,30 +6121,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   )
                 ),
                 sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
+                  al_sym("$x3"),
                   sexp(al_sym("i64->ptr"), al_sym("job")),
                   int64_t{56},
-                  int64_t{0}
-                ),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
+                  int64_t{0},
                   int64_t{64},
-                  int64_t{0}
-                ),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
+                  int64_t{0},
                   int64_t{72},
-                  int64_t{0}
-                ),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
+                  int64_t{0},
                   int64_t{80},
                   int64_t{0}
                 ),
@@ -6511,11 +6156,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_write_nonblock",
-      sexp(
-        sexp(al_sym("fd"), al_sym("i64")),
-        sexp(al_sym("buf"), al_sym("i64")),
-        sexp(al_sym("n"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("fd"), al_sym("buf"), al_sym("n"))),
       al_sym("->"),
       sexp(al_sym("i64"), al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -6564,15 +6205,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_write_all",
-      sexp(
-        sexp(al_sym("fd"), al_sym("i64")),
-        sexp(al_sym("buf"), al_sym("i64")),
-        sexp(al_sym("n"), al_sym("i64")),
-        sexp(al_sym("job"), al_sym("i64"))
-      ),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("fd"), al_sym("buf"), al_sym("n"), al_sym("job"))),
+      al_sym("i64"),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("off"), al_sym("i64"), int64_t{0})),
@@ -6609,21 +6243,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("continue"))
             ),
             sexp(
-              al_sym("if"),
+              al_sym("$x11"),
               sexp(al_sym("=="), al_sym("rc"), int64_t{-11}),
               sexp(
-                al_sym("progn"),
-                sexp(
-                  al_sym("if"),
-                  sexp(
-                    al_sym("=="),
-                    sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{4}, al_sym("job")),
-                    int64_t{0}
-                  ),
-                  sexp(al_sym("ret"), int64_t{-1})
-                ),
-                sexp(al_sym("continue"))
-              )
+                al_sym("$x13"),
+                sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("fd"), int64_t{4}, al_sym("job")),
+                sexp(al_sym("ret"), int64_t{-1})
+              ),
+              sexp(al_sym("continue"))
             ),
             sexp(
               al_sym("if"),
@@ -6639,42 +6266,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_cancel_proc",
-      sexp(sexp(al_sym("job"), al_sym("i64")), sexp(al_sym("hi"), al_sym("i64"))),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("hi"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
+          al_sym("a0"),
+          sexp(al_sym("$x6"), al_sym("job"), int64_t{24}),
+          al_sym("r0"),
           sexp(
-            al_sym("a0"),
+            al_sym("load"),
             al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{24}
-            )
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{56}
           ),
+          al_sym("e0"),
           sexp(
-            al_sym("r0"),
+            al_sym("load"),
             al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{56}
-            )
-          ),
-          sexp(
-            al_sym("e0"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{88}
-            )
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{88}
           )
         ),
         sexp(
@@ -6686,23 +6299,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ),
         sexp(al_sym("call-void"), "rt_acr_dio_exec_proc_wait", al_sym("job")),
         sexp(
-          al_sym("store"),
-          al_sym("i64"),
+          al_sym("$x3"),
           sexp(al_sym("i64->ptr"), al_sym("job")),
           int64_t{24},
-          al_sym("a0")
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
+          al_sym("a0"),
           int64_t{56},
-          al_sym("r0")
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
+          al_sym("r0"),
           int64_t{88},
           al_sym("e0")
         )
@@ -6716,32 +6318,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let*"),
+        al_sym("$x8"),
         sexp(
+          al_sym("hi"),
+          sexp(al_sym("$x6"), al_sym("job"), int64_t{24}),
+          al_sym("slot"),
+          sexp(al_sym("and"), al_sym("hi"), int64_t{63}),
+          al_sym("sp_i"),
           sexp(
-            al_sym("hi"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{24}
-            )
-          ),
-          sexp(al_sym("slot"), al_sym("i64"), sexp(al_sym("and"), al_sym("hi"), int64_t{63})),
-          sexp(
-            al_sym("sp_i"),
-            al_sym("i64"),
-            sexp(
-              al_sym("+"),
-              sexp(al_sym("sym-addr"), "rt_proc_tab"),
-              sexp(al_sym("shl"), al_sym("slot"), int64_t{5})
-            )
+            al_sym("+"),
+            sexp(al_sym("sym-addr"), "rt_proc_tab"),
+            sexp(al_sym("shl"), al_sym("slot"), int64_t{5})
           )
         ),
         sexp(al_sym("call-void"), "rt_w1s_proc_lock"),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(
             al_sym("!="),
             sexp(
@@ -6752,88 +6344,42 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             al_sym("hi")
           ),
+          sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
           sexp(
-            al_sym("progn"),
-            sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
-            sexp(
-              al_sym("store"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{88},
-              int64_t{5}
-            ),
-            sexp(al_sym("ret"))
-          )
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("job")),
+            int64_t{88},
+            int64_t{5}
+          ),
+          sexp(al_sym("ret"))
         ),
         sexp(
-          al_sym("let*"),
+          al_sym("$x8"),
           sexp(
+            al_sym("pid"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{8}),
+            al_sym("in_w"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{16}),
+            al_sym("out_raw"),
+            sexp(al_sym("$x6"), al_sym("sp_i"), int64_t{24}),
+            al_sym("out_r"),
             sexp(
-              al_sym("pid"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{8}
-              )
-            ),
-            sexp(
-              al_sym("in_w"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{16}
-              )
-            ),
-            sexp(
-              al_sym("out_raw"),
-              al_sym("i64"),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("sp_i")),
-                int64_t{24}
-              )
-            ),
-            sexp(
-              al_sym("out_r"),
-              al_sym("i64"),
-              sexp(
-                al_sym("if"),
-                sexp(al_sym("<"), al_sym("out_raw"), int64_t{0}),
-                int64_t{-1},
-                sexp(al_sym("and"), al_sym("out_raw"), int64_t{2147483647})
-              )
+              al_sym("if"),
+              sexp(al_sym("<"), al_sym("out_raw"), int64_t{0}),
+              int64_t{-1},
+              sexp(al_sym("and"), al_sym("out_raw"), int64_t{2147483647})
             )
           ),
           sexp(
-            al_sym("store"),
-            al_sym("i64"),
+            al_sym("$x3"),
             sexp(al_sym("i64->ptr"), al_sym("sp_i")),
             int64_t{0},
-            int64_t{-1}
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("sp_i")),
+            int64_t{-1},
             int64_t{8},
-            int64_t{0}
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("sp_i")),
+            int64_t{0},
             int64_t{16},
-            int64_t{-1}
-          ),
-          sexp(
-            al_sym("store"),
-            al_sym("i64"),
-            sexp(al_sym("i64->ptr"), al_sym("sp_i")),
+            int64_t{-1},
             int64_t{24},
             int64_t{-1}
           ),
@@ -6883,21 +6429,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     sexp(al_sym("continue"))
                   ),
                   sexp(
-                    al_sym("if"),
+                    al_sym("$x11"),
                     sexp(al_sym("=="), al_sym("rc"), int64_t{-11}),
                     sexp(
-                      al_sym("progn"),
-                      sexp(
-                        al_sym("if"),
-                        sexp(
-                          al_sym("=="),
-                          sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("out_r"), int64_t{1}, al_sym("job")),
-                          int64_t{0}
-                        ),
-                        sexp(al_sym("break"))
-                      ),
-                      sexp(al_sym("continue"))
-                    )
+                      al_sym("$x13"),
+                      sexp(al_sym("call"), "rt_acr_dio_wait_fd", al_sym("out_r"), int64_t{1}, al_sym("job")),
+                      sexp(al_sym("break"))
+                    ),
+                    sexp(al_sym("continue"))
                   ),
                   sexp(al_sym("if"), sexp(al_sym("<="), al_sym("rc"), int64_t{0}), sexp(al_sym("break")))
                 )
@@ -6905,14 +6444,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
             )
           ),
           sexp(
-            al_sym("let"),
+            al_sym("$x9"),
             sexp(
-              sexp(
-                al_sym("wst"),
-                al_sym("i64"),
-                sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{8}))
-              ),
-              sexp(al_sym("wrc"), al_sym("i64"), int64_t{0})
+              al_sym("wst"),
+              sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{8})),
+              al_sym("wrc"),
+              int64_t{0}
             ),
             sexp(
               al_sym("store"),
@@ -6948,59 +6485,45 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(al_sym("call-void"), "rt_w1s_proc_unlock"),
             sexp(
-              al_sym("if"),
+              al_sym("$x11"),
               sexp(al_sym("<"), al_sym("wrc"), int64_t{0}),
               sexp(
-                al_sym("progn"),
-                sexp(
-                  al_sym("store"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("job")),
-                  int64_t{88},
-                  int64_t{1}
-                ),
-                sexp(al_sym("ret"))
-              )
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("job")),
+                int64_t{88},
+                int64_t{1}
+              ),
+              sexp(al_sym("ret"))
             ),
             sexp(
-              al_sym("let*"),
+              al_sym("$x8"),
               sexp(
+                al_sym("status"),
                 sexp(
-                  al_sym("status"),
-                  al_sym("i64"),
+                  al_sym("and"),
                   sexp(
-                    al_sym("and"),
-                    sexp(
-                      al_sym("sext"),
-                      al_sym("i64"),
-                      sexp(al_sym("load"), al_sym("i32"), sexp(al_sym("i64->ptr"), al_sym("wst")), int64_t{0})
-                    ),
-                    int64_t{65535}
-                  )
+                    al_sym("sext"),
+                    al_sym("i64"),
+                    sexp(al_sym("load"), al_sym("i32"), sexp(al_sym("i64->ptr"), al_sym("wst")), int64_t{0})
+                  ),
+                  int64_t{65535}
                 ),
-                sexp(al_sym("sig"), al_sym("i64"), sexp(al_sym("and"), al_sym("status"), int64_t{127})),
+                al_sym("sig"),
+                sexp(al_sym("and"), al_sym("status"), int64_t{127}),
+                al_sym("code"),
                 sexp(
-                  al_sym("code"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("if"),
-                    sexp(al_sym("=="), al_sym("sig"), int64_t{0}),
-                    sexp(al_sym("and"), sexp(al_sym("shr"), al_sym("status"), int64_t{8}), int64_t{255}),
-                    sexp(al_sym("+"), int64_t{128}, al_sym("sig"))
-                  )
+                  al_sym("if"),
+                  sexp(al_sym("=="), al_sym("sig"), int64_t{0}),
+                  sexp(al_sym("and"), sexp(al_sym("shr"), al_sym("status"), int64_t{8}), int64_t{255}),
+                  sexp(al_sym("+"), int64_t{128}, al_sym("sig"))
                 )
               ),
               sexp(
-                al_sym("store"),
-                al_sym("i64"),
+                al_sym("$x3"),
                 sexp(al_sym("i64->ptr"), al_sym("job")),
                 int64_t{56},
-                al_sym("code")
-              ),
-              sexp(
-                al_sym("store"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("job")),
+                al_sym("code"),
                 int64_t{88},
                 int64_t{0}
               )
@@ -8221,14 +7744,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_flock_identity",
-      sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("fd"), al_sym("i64")),
-        sexp(al_sym("capture"), al_sym("i64"))
-      ),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("fd"), al_sym("capture"))),
+      al_sym("i64"),
       sexp(
         al_sym("impl"),
         sexp(al_sym("apple"), sexp(al_sym("ret"), int64_t{-9})),
@@ -8238,49 +7755,33 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("let"),
             sexp(sexp(al_sym("st"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{144}))),
             sexp(
-              al_sym("if"),
+              al_sym("$x12"),
               sexp(
-                al_sym("!="),
-                sexp(
-                  al_sym("sys"),
-                  al_sym("fstat"),
-                  al_sym("fd"),
-                  sexp(al_sym("ptr->i64"), al_sym("st"))
-                ),
-                int64_t{0}
+                al_sym("sys"),
+                al_sym("fstat"),
+                al_sym("fd"),
+                sexp(al_sym("ptr->i64"), al_sym("st"))
               ),
               sexp(al_sym("ret"), int64_t{-9})
             ),
             sexp(
-              al_sym("let"),
+              al_sym("$x9"),
               sexp(
-                sexp(
-                  al_sym("dev"),
-                  al_sym("i64"),
-                  sexp(al_sym("load"), al_sym("i64"), al_sym("st"), int64_t{0})
-                ),
-                sexp(
-                  al_sym("ino"),
-                  al_sym("i64"),
-                  sexp(al_sym("load"), al_sym("i64"), al_sym("st"), int64_t{8})
-                )
+                al_sym("dev"),
+                sexp(al_sym("load"), al_sym("i64"), al_sym("st"), int64_t{0}),
+                al_sym("ino"),
+                sexp(al_sym("load"), al_sym("i64"), al_sym("st"), int64_t{8})
               ),
               sexp(
-                al_sym("if"),
-                sexp(al_sym("!="), al_sym("capture"), int64_t{0}),
+                al_sym("$x12"),
+                al_sym("capture"),
                 sexp(
                   al_sym("progn"),
                   sexp(
-                    al_sym("store"),
-                    al_sym("i64"),
+                    al_sym("$x3"),
                     sexp(al_sym("i64->ptr"), al_sym("job")),
                     int64_t{40},
-                    al_sym("dev")
-                  ),
-                  sexp(
-                    al_sym("store"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), al_sym("job")),
+                    al_sym("dev"),
                     int64_t{48},
                     al_sym("ino")
                   )
@@ -8322,14 +7823,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_flock_wait",
-      sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("fd"), al_sym("i64")),
-        sexp(al_sym("op"), al_sym("i64"))
-      ),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("fd"), al_sym("op"))),
+      al_sym("i64"),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("rc"), al_sym("i64"), int64_t{-4})),
@@ -8337,20 +7832,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("while"),
           sexp(al_sym("=="), al_sym("rc"), int64_t{-4}),
           sexp(
-            al_sym("if"),
+            al_sym("$x14"),
             sexp(
               al_sym("!="),
               sexp(al_sym("call"), "rt_acr_dio_cancelled", al_sym("job")),
               int64_t{0}
             ),
-            sexp(al_sym("ret"), int64_t{-125})
+            int64_t{-125}
           ),
           sexp(
             al_sym("impl"),
             sexp(
               al_sym("acr-lib"),
               sexp(
-                al_sym("if"),
+                al_sym("$x14"),
                 sexp(
                   al_sym("!="),
                   sexp(
@@ -8361,21 +7856,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   ),
                   int64_t{0}
                 ),
-                sexp(al_sym("ret"), int64_t{-125})
+                int64_t{-125}
               )
             )
           ),
           sexp(
-            al_sym("if"),
+            al_sym("$x12"),
             sexp(
-              al_sym("!="),
-              sexp(
-                al_sym("call"),
-                "rt_acr_dio_flock_identity",
-                al_sym("job"),
-                al_sym("fd"),
-                int64_t{0}
-              ),
+              al_sym("call"),
+              "rt_acr_dio_flock_identity",
+              al_sym("job"),
+              al_sym("fd"),
               int64_t{0}
             ),
             sexp(al_sym("ret"), int64_t{-9})
@@ -8393,24 +7884,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_acr_dio_sync_dir",
       sexp(sexp(al_sym("cpath"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
+          al_sym("flags"),
           sexp(
-            al_sym("flags"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{0}),
-              int64_t{589824},
-              int64_t{540672}
-            )
+            al_sym("if"),
+            sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{0}),
+            int64_t{589824},
+            int64_t{540672}
           ),
-          sexp(al_sym("fd"), al_sym("i64"), int64_t{-4}),
-          sexp(al_sym("rc"), al_sym("i64"), int64_t{-4})
+          al_sym("fd"),
+          int64_t{-4},
+          al_sym("rc"),
+          int64_t{-4}
         ),
         sexp(
           al_sym("while"),
@@ -8445,12 +7933,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_exec_fd",
-      sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("op"), al_sym("i64")),
-        sexp(al_sym("arg0"), al_sym("i64")),
-        sexp(al_sym("arg1"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("op"), al_sym("arg0"), al_sym("arg1"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -9093,11 +8576,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_append_locked",
-      sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("head"), al_sym("i64")),
-        sexp(al_sym("tail"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("head"), al_sym("tail"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
@@ -9109,19 +8588,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{0}
       ),
       sexp(
-        al_sym("let"),
-        sexp(
-          sexp(
-            al_sym("prev"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("tail")),
-              int64_t{0}
-            )
-          )
-        ),
+        al_sym("$x9"),
+        sexp(al_sym("prev"), sexp(al_sym("$x6"), al_sym("tail"), int64_t{0})),
         sexp(
           al_sym("if"),
           sexp(al_sym("=="), al_sym("prev"), int64_t{0}),
@@ -9152,24 +8620,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_unlink_locked",
-      sexp(
-        sexp(al_sym("job"), al_sym("i64")),
-        sexp(al_sym("prev"), al_sym("i64")),
-        sexp(al_sym("head"), al_sym("i64")),
-        sexp(al_sym("tail"), al_sym("i64"))
-      ),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("prev"), al_sym("head"), al_sym("tail"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let"),
-        sexp(
-          sexp(
-            al_sym("next"),
-            al_sym("i64"),
-            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{0})
-          )
-        ),
+        al_sym("$x9"),
+        sexp(al_sym("next"), sexp(al_sym("$x6"), al_sym("job"), int64_t{0})),
         sexp(
           al_sym("store"),
           al_sym("i64"),
@@ -9213,34 +8670,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("i64"), al_sym("i64"), al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let*"),
+        al_sym("$x8"),
         sexp(
-          sexp(al_sym("short_head"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_d_head")),
-          sexp(
-            al_sym("long_head"),
-            al_sym("i64"),
-            sexp(al_sym("sym-addr"), "acr_dio_d_backoff_head")
-          ),
-          sexp(
-            al_sym("short_job"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("short_head")),
-              int64_t{0}
-            )
-          ),
-          sexp(
-            al_sym("long_job"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("long_head")),
-              int64_t{0}
-            )
-          )
+          al_sym("short_head"),
+          sexp(al_sym("sym-addr"), "acr_dio_d_head"),
+          al_sym("long_head"),
+          sexp(al_sym("sym-addr"), "acr_dio_d_backoff_head"),
+          al_sym("short_job"),
+          sexp(al_sym("$x6"), al_sym("short_head"), int64_t{0}),
+          al_sym("long_job"),
+          sexp(al_sym("$x6"), al_sym("long_head"), int64_t{0})
         ),
         sexp(
           al_sym("if"),
@@ -9252,18 +8691,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("!="), al_sym("short_job"), int64_t{0}),
               sexp(
                 al_sym("<="),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("short_job")),
-                  int64_t{96}
-                ),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("long_job")),
-                  int64_t{96}
-                )
+                sexp(al_sym("$x6"), al_sym("short_job"), int64_t{96}),
+                sexp(al_sym("$x6"), al_sym("long_job"), int64_t{96})
               )
             )
           ),
@@ -9286,14 +8715,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("routine"),
       "rt_acr_dio_defer_flock",
       sexp(sexp(al_sym("job"), al_sym("i64"))),
-      al_sym("->"),
-      sexp(al_sym("i64")),
-      sexp(al_sym("attrs"), al_sym("noguard")),
+      al_sym("i64"),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
-          sexp(al_sym("qlk"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_q_lock")),
-          sexp(al_sym("dcnt"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_deferred"))
+          al_sym("qlk"),
+          sexp(al_sym("sym-addr"), "acr_dio_q_lock"),
+          al_sym("dcnt"),
+          sexp(al_sym("sym-addr"), "acr_dio_deferred")
         ),
         sexp(al_sym("call-void"), "rt_spin_lock", al_sym("qlk")),
         sexp(
@@ -9303,27 +8732,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("if"),
             sexp(al_sym(">="), al_sym("now"), int64_t{0}),
             sexp(
-              al_sym("let*"),
+              al_sym("$x8"),
               sexp(
+                al_sym("n"),
+                sexp(al_sym("$x6"), al_sym("dcnt"), int64_t{0}),
+                al_sym("step"),
                 sexp(
-                  al_sym("n"),
+                  al_sym("load"),
                   al_sym("i64"),
-                  sexp(
-                    al_sym("load"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), al_sym("dcnt")),
-                    int64_t{0}
-                  )
-                ),
-                sexp(
-                  al_sym("step"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("load"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), al_sym("job")),
-                    int64_t{104}
-                  )
+                  sexp(al_sym("i64->ptr"), al_sym("job")),
+                  int64_t{104}
                 )
               ),
               sexp(
@@ -9407,131 +8825,105 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Emit the shared worker loop, including the slow lane's exclusive retry role.
 // local
 [[nodiscard]] AlVal xa_acr_dio_pool_worker() {
-  return sexp(sexp(al_sym("routine"), "rt_acr_dio_worker_loop", sexp(sexp(al_sym("lane"), al_sym("i64")), sexp(al_sym("wid"), al_sym("i64"))), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("let"), sexp(
+  return sexp(sexp(al_sym("routine"), "rt_acr_dio_worker_loop", sexp(sexp(al_sym("$x7"), al_sym("lane"), al_sym("wid"))), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("$x9"), sexp(
+    al_sym("qlk"),
     sexp(
-      al_sym("qlk"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_q_lock"),
-        sexp(al_sym("sym-addr"), "acr_dio_q_lock")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_q_lock"),
+      sexp(al_sym("sym-addr"), "acr_dio_q_lock")
     ),
+    al_sym("qhd"),
     sexp(
-      al_sym("qhd"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_q_head"),
-        sexp(al_sym("sym-addr"), "acr_dio_q_head")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_q_head"),
+      sexp(al_sym("sym-addr"), "acr_dio_q_head")
     ),
+    al_sym("qtl"),
     sexp(
-      al_sym("qtl"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_q_tail"),
-        sexp(al_sym("sym-addr"), "acr_dio_q_tail")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_q_tail"),
+      sexp(al_sym("sym-addr"), "acr_dio_q_tail")
     ),
+    al_sym("qft"),
     sexp(
-      al_sym("qft"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_q_futex"),
-        sexp(al_sym("sym-addr"), "acr_dio_q_futex")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_q_futex"),
+      sexp(al_sym("sym-addr"), "acr_dio_q_futex")
     ),
+    al_sym("qcnt"),
     sexp(
-      al_sym("qcnt"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_queued"),
-        sexp(al_sym("sym-addr"), "acr_dio_queued")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_queued"),
+      sexp(al_sym("sym-addr"), "acr_dio_queued")
     ),
+    al_sym("rcnt"),
     sexp(
-      al_sym("rcnt"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_running"),
-        sexp(al_sym("sym-addr"), "acr_dio_running")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_running"),
+      sexp(al_sym("sym-addr"), "acr_dio_running")
     ),
+    al_sym("bcnt"),
     sexp(
-      al_sym("bcnt"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        sexp(al_sym("sym-addr"), "acr_dio_fast_readers"),
-        sexp(al_sym("sym-addr"), "acr_dio_readers")
-      )
+      al_sym("$x12"),
+      al_sym("lane"),
+      sexp(al_sym("sym-addr"), "acr_dio_fast_readers"),
+      sexp(al_sym("sym-addr"), "acr_dio_readers")
     ),
-    sexp(
-      al_sym("bcap"),
-      al_sym("i64"),
-      sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("lane"), int64_t{0}),
-        int64_t{24},
-        int64_t{56}
-      )
-    ),
-    sexp(al_sym("dcnt"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_deferred")),
-    sexp(al_sym("owner"), al_sym("i64"), sexp(al_sym("sym-addr"), "acr_dio_retry_owner")),
-    sexp(
-      al_sym("ts"),
-      al_sym("i64"),
-      sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{16}))
-    ),
-    sexp(al_sym("token"), al_sym("i64"), sexp(al_sym("+"), al_sym("wid"), int64_t{1})),
-    sexp(al_sym("last_ready"), al_sym("i64"), int64_t{0})
+    al_sym("bcap"),
+    sexp(al_sym("$x12"), al_sym("lane"), int64_t{24}, int64_t{56}),
+    al_sym("dcnt"),
+    sexp(al_sym("sym-addr"), "acr_dio_deferred"),
+    al_sym("owner"),
+    sexp(al_sym("sym-addr"), "acr_dio_retry_owner"),
+    al_sym("ts"),
+    sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{16})),
+    al_sym("token"),
+    sexp(al_sym("+"), al_sym("wid"), int64_t{1}),
+    al_sym("last_ready"),
+    int64_t{0}
   ), sexp(al_sym("while"), sexp(al_sym("=="), int64_t{1}, int64_t{1}), sexp(
-    al_sym("let"),
+    al_sym("$x9"),
     sexp(
-      sexp(al_sym("job"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("first"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("dhead"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("dtail"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("flock_ns"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("prev"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("blk"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("can_cancel"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("wait_ns"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("wake_retry"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("stopping"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("seq"), al_sym("i64"), int64_t{0}),
-      sexp(al_sym("picked_cnt"), al_sym("i64"), al_sym("qcnt"))
+      al_sym("job"),
+      int64_t{0},
+      al_sym("first"),
+      int64_t{0},
+      al_sym("dhead"),
+      int64_t{0},
+      al_sym("dtail"),
+      int64_t{0},
+      al_sym("flock_ns"),
+      int64_t{0},
+      al_sym("prev"),
+      int64_t{0},
+      al_sym("blk"),
+      int64_t{0},
+      al_sym("can_cancel"),
+      int64_t{0},
+      al_sym("wait_ns"),
+      int64_t{0},
+      al_sym("wake_retry"),
+      int64_t{0},
+      al_sym("stopping"),
+      int64_t{0},
+      al_sym("seq"),
+      int64_t{0},
+      al_sym("picked_cnt"),
+      al_sym("qcnt")
     ),
     sexp(al_sym("call-void"), "rt_spin_lock", al_sym("qlk")),
     sexp(
-      al_sym("if"),
-      sexp(al_sym("=="), al_sym("lane"), int64_t{0}),
+      al_sym("$x13"),
+      al_sym("lane"),
       sexp(
-        al_sym("let"),
-        sexp(
-          sexp(
-            al_sym("who"),
-            al_sym("i64"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("owner")),
-              int64_t{0}
-            )
-          )
-        ),
+        al_sym("$x9"),
+        sexp(al_sym("who"), sexp(al_sym("$x6"), al_sym("owner"), int64_t{0})),
         sexp(
           al_sym("if"),
           sexp(
@@ -9541,20 +8933,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("=="), al_sym("who"), sexp(al_sym("-"), int64_t{0}, al_sym("token")))
           ),
           sexp(
-            al_sym("if"),
+            al_sym("$x13"),
+            sexp(al_sym("$x6"), al_sym("dcnt"), int64_t{0}),
             sexp(
-              al_sym("=="),
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("dcnt")),
-                int64_t{0}
-              ),
-              int64_t{0}
-            ),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("!="), al_sym("who"), int64_t{0}),
+              al_sym("$x12"),
+              al_sym("who"),
               sexp(
                 al_sym("store"),
                 al_sym("i64"),
@@ -9571,29 +8954,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("tail_cell"), al_sym("i64"))
               ),
               sexp(al_sym("call"), "rt_acr_dio_retry_head_locked"),
-              sexp(al_sym("set!"), al_sym("first"), al_sym("head_job")),
-              sexp(al_sym("set!"), al_sym("dhead"), al_sym("head_cell")),
-              sexp(al_sym("set!"), al_sym("dtail"), al_sym("tail_cell")),
+              sexp(
+                al_sym("$x10"),
+                al_sym("first"),
+                al_sym("head_job"),
+                al_sym("dhead"),
+                al_sym("head_cell"),
+                al_sym("dtail"),
+                al_sym("tail_cell")
+              ),
               sexp(
                 al_sym("let"),
                 sexp(sexp(al_sym("now"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_now_ns"))),
                 sexp(
-                  al_sym("if"),
+                  al_sym("$x15"),
                   sexp(al_sym(">="), al_sym("now"), int64_t{0}),
-                  sexp(
-                    al_sym("set!"),
-                    al_sym("flock_ns"),
-                    sexp(
-                      al_sym("-"),
-                      sexp(
-                        al_sym("load"),
-                        al_sym("i64"),
-                        sexp(al_sym("i64->ptr"), al_sym("first")),
-                        int64_t{96}
-                      ),
-                      al_sym("now")
-                    )
-                  )
+                  al_sym("flock_ns"),
+                  sexp(al_sym("-"), sexp(al_sym("$x6"), al_sym("first"), int64_t{96}), al_sym("now"))
                 )
               )
             )
@@ -9602,68 +8979,59 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     sexp(
-      al_sym("if"),
+      al_sym("$x11"),
       sexp(
         al_sym("or"),
         sexp(al_sym("=="), al_sym("last_ready"), int64_t{0}),
         sexp(al_sym("=="), al_sym("first"), int64_t{0}),
         sexp(al_sym(">"), al_sym("flock_ns"), int64_t{0})
       ),
+      sexp(al_sym("set!"), al_sym("job"), sexp(al_sym("$x6"), al_sym("qhd"), int64_t{0})),
       sexp(
-        al_sym("progn"),
+        al_sym("while"),
+        sexp(al_sym("!="), al_sym("job"), int64_t{0}),
         sexp(
           al_sym("set!"),
-          al_sym("job"),
-          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("qhd")), int64_t{0})
+          al_sym("blk"),
+          sexp(al_sym("call"), "rt_acr_dio_job_blocking", al_sym("job"))
+        ),
+        sexp(al_sym("if"), sexp(al_sym("=="), al_sym("blk"), int64_t{0}), sexp(al_sym("break"))),
+        sexp(
+          al_sym("$x11"),
+          sexp(
+            al_sym("!="),
+            sexp(al_sym("call"), "rt_acr_dio_cancelled", al_sym("job")),
+            int64_t{0}
+          ),
+          sexp(al_sym("set!"), al_sym("can_cancel"), int64_t{1}),
+          sexp(al_sym("break"))
         ),
         sexp(
-          al_sym("while"),
-          sexp(al_sym("!="), al_sym("job"), int64_t{0}),
+          al_sym("if"),
           sexp(
-            al_sym("set!"),
-            al_sym("blk"),
-            sexp(al_sym("call"), "rt_acr_dio_job_blocking", al_sym("job"))
-          ),
-          sexp(al_sym("if"), sexp(al_sym("=="), al_sym("blk"), int64_t{0}), sexp(al_sym("break"))),
-          sexp(
-            al_sym("if"),
+            al_sym("<"),
             sexp(
-              al_sym("!="),
-              sexp(al_sym("call"), "rt_acr_dio_cancelled", al_sym("job")),
+              al_sym("load-acq"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), al_sym("bcnt")),
               int64_t{0}
             ),
-            sexp(
-              al_sym("progn"),
-              sexp(al_sym("set!"), al_sym("can_cancel"), int64_t{1}),
-              sexp(al_sym("break"))
-            )
+            al_sym("bcap")
           ),
-          sexp(
-            al_sym("if"),
-            sexp(
-              al_sym("<"),
-              sexp(
-                al_sym("load-acq"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("bcnt")),
-                int64_t{0}
-              ),
-              al_sym("bcap")
-            ),
-            sexp(al_sym("break"))
-          ),
-          sexp(al_sym("set!"), al_sym("prev"), al_sym("job")),
-          sexp(
-            al_sym("set!"),
-            al_sym("job"),
-            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{0})
-          )
+          sexp(al_sym("break"))
+        ),
+        sexp(
+          al_sym("$x10"),
+          al_sym("prev"),
+          al_sym("job"),
+          al_sym("job"),
+          sexp(al_sym("$x6"), al_sym("job"), int64_t{0})
         )
       )
     ),
     sexp(
-      al_sym("if"),
-      sexp(al_sym("!="), al_sym("job"), int64_t{0}),
+      al_sym("$x12"),
+      al_sym("job"),
       sexp(
         al_sym("progn"),
         sexp(al_sym("set!"), al_sym("last_ready"), int64_t{1}),
@@ -9676,25 +9044,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("qtl")
         ),
         sexp(
-          al_sym("if"),
+          al_sym("$x11"),
           sexp(al_sym("!="), al_sym("first"), int64_t{0}),
           sexp(
-            al_sym("progn"),
-            sexp(
-              al_sym("store"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("owner")),
-              int64_t{0},
-              int64_t{0}
-            ),
-            sexp(al_sym("set!"), al_sym("wake_retry"), int64_t{1}),
-            sexp(
-              al_sym("xadd"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("qft")),
-              int64_t{0},
-              int64_t{1}
-            )
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("owner")),
+            int64_t{0},
+            int64_t{0}
+          ),
+          sexp(al_sym("set!"), al_sym("wake_retry"), int64_t{1}),
+          sexp(
+            al_sym("xadd"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("qft")),
+            int64_t{0},
+            int64_t{1}
           )
         )
       ),
@@ -9727,12 +9092,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), al_sym("first"), int64_t{0}),
+          al_sym("$x13"),
+          al_sym("first"),
           sexp(
-            al_sym("if"),
+            al_sym("$x15"),
             sexp(al_sym("!="), al_sym("prev"), int64_t{0}),
-            sexp(al_sym("set!"), al_sym("wait_ns"), int64_t{20000000})
+            al_sym("wait_ns"),
+            int64_t{20000000}
           ),
           sexp(
             al_sym("if"),
@@ -9743,9 +9109,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(
               al_sym("progn"),
-              sexp(al_sym("set!"), al_sym("job"), al_sym("first")),
-              sexp(al_sym("set!"), al_sym("blk"), int64_t{0}),
-              sexp(al_sym("set!"), al_sym("last_ready"), int64_t{0}),
+              sexp(
+                al_sym("$x10"),
+                al_sym("job"),
+                al_sym("first"),
+                al_sym("blk"),
+                int64_t{0},
+                al_sym("last_ready"),
+                int64_t{0}
+              ),
               sexp(
                 al_sym("store"),
                 al_sym("i64"),
@@ -9788,8 +9160,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     sexp(
-      al_sym("if"),
-      sexp(al_sym("!="), al_sym("job"), int64_t{0}),
+      al_sym("$x12"),
+      al_sym("job"),
       sexp(
         al_sym("progn"),
         sexp(
@@ -9797,16 +9169,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("i64"),
           sexp(al_sym("i64->ptr"), al_sym("picked_cnt")),
           int64_t{0},
-          sexp(
-            al_sym("-"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("picked_cnt")),
-              int64_t{0}
-            ),
-            int64_t{1}
-          )
+          sexp(al_sym("-"), sexp(al_sym("$x6"), al_sym("picked_cnt"), int64_t{0}), int64_t{1})
         ),
         sexp(
           al_sym("xadd"),
@@ -9834,8 +9197,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     sexp(al_sym("call-void"), "rt_spin_unlock", al_sym("qlk")),
     sexp(
-      al_sym("if"),
-      sexp(al_sym("!="), al_sym("wake_retry"), int64_t{0}),
+      al_sym("$x12"),
+      al_sym("wake_retry"),
       sexp(
         al_sym("sys-void"),
         al_sym("futex"),
@@ -9848,31 +9211,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     sexp(
-      al_sym("if"),
-      sexp(al_sym("=="), al_sym("job"), int64_t{0}),
+      al_sym("$x13"),
+      al_sym("job"),
       sexp(
         al_sym("progn"),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym("!="), al_sym("stopping"), int64_t{0}),
-          sexp(al_sym("break"))
-        ),
+        sexp(al_sym("$x12"), al_sym("stopping"), sexp(al_sym("break"))),
         sexp(
           al_sym("if"),
           sexp(al_sym(">"), al_sym("wait_ns"), int64_t{0}),
           sexp(
             al_sym("progn"),
             sexp(
-              al_sym("store"),
-              al_sym("i64"),
+              al_sym("$x3"),
               sexp(al_sym("i64->ptr"), al_sym("ts")),
               int64_t{0},
-              int64_t{0}
-            ),
-            sexp(
-              al_sym("store"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("ts")),
+              int64_t{0},
               int64_t{8},
               al_sym("wait_ns")
             ),
@@ -9902,13 +9255,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     sexp(
-      al_sym("let"),
+      al_sym("$x9"),
       sexp(
-        sexp(
-          al_sym("act"),
-          al_sym("i64"),
-          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
-        )
+        al_sym("act"),
+        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("job")), int64_t{8})
       ),
       sexp(
         al_sym("store-rel"),
@@ -9918,8 +9268,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{-1}
       ),
       sexp(
-        al_sym("if"),
-        sexp(al_sym("!="), al_sym("can_cancel"), int64_t{0}),
+        al_sym("$x12"),
+        al_sym("can_cancel"),
         sexp(al_sym("call-void"), "rt_acr_dio_cancel_job", al_sym("job")),
         sexp(al_sym("call-void"), "rt_acr_dio_exec_job", al_sym("job"))
       ),
@@ -9950,16 +9300,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(
           al_sym("and"),
           sexp(al_sym("=="), al_sym("lane"), int64_t{0}),
-          sexp(
-            al_sym("=="),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("job")),
-              int64_t{16}
-            ),
-            int64_t{23}
-          ),
+          sexp(al_sym("=="), sexp(al_sym("$x6"), al_sym("job"), int64_t{16}), int64_t{23}),
           sexp(
             al_sym("=="),
             sexp(
@@ -9972,14 +9313,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
-          al_sym("let"),
-          sexp(
-            sexp(
-              al_sym("rc"),
-              al_sym("i64"),
-              sexp(al_sym("call"), "rt_acr_dio_defer_flock", al_sym("job"))
-            )
-          ),
+          al_sym("$x9"),
+          sexp(al_sym("rc"), sexp(al_sym("call"), "rt_acr_dio_defer_flock", al_sym("job"))),
           sexp(
             al_sym("if"),
             sexp(al_sym("=="), al_sym("rc"), int64_t{0}),
@@ -10055,62 +9390,47 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_enqueue",
-      sexp(sexp(al_sym("job"), al_sym("i64")), sexp(al_sym("fast"), al_sym("i64"))),
+      sexp(sexp(al_sym("$x7"), al_sym("job"), al_sym("fast"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
+          al_sym("qlk"),
           sexp(
-            al_sym("qlk"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
-              sexp(al_sym("sym-addr"), "acr_dio_fast_q_lock"),
-              sexp(al_sym("sym-addr"), "acr_dio_q_lock")
-            )
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
+            sexp(al_sym("sym-addr"), "acr_dio_fast_q_lock"),
+            sexp(al_sym("sym-addr"), "acr_dio_q_lock")
           ),
+          al_sym("qhd"),
           sexp(
-            al_sym("qhd"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
-              sexp(al_sym("sym-addr"), "acr_dio_fast_q_head"),
-              sexp(al_sym("sym-addr"), "acr_dio_q_head")
-            )
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
+            sexp(al_sym("sym-addr"), "acr_dio_fast_q_head"),
+            sexp(al_sym("sym-addr"), "acr_dio_q_head")
           ),
+          al_sym("qtl"),
           sexp(
-            al_sym("qtl"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
-              sexp(al_sym("sym-addr"), "acr_dio_fast_q_tail"),
-              sexp(al_sym("sym-addr"), "acr_dio_q_tail")
-            )
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
+            sexp(al_sym("sym-addr"), "acr_dio_fast_q_tail"),
+            sexp(al_sym("sym-addr"), "acr_dio_q_tail")
           ),
+          al_sym("qft"),
           sexp(
-            al_sym("qft"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
-              sexp(al_sym("sym-addr"), "acr_dio_fast_q_futex"),
-              sexp(al_sym("sym-addr"), "acr_dio_q_futex")
-            )
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
+            sexp(al_sym("sym-addr"), "acr_dio_fast_q_futex"),
+            sexp(al_sym("sym-addr"), "acr_dio_q_futex")
           ),
+          al_sym("qcnt"),
           sexp(
-            al_sym("qcnt"),
-            al_sym("i64"),
-            sexp(
-              al_sym("if"),
-              sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
-              sexp(al_sym("sym-addr"), "acr_dio_fast_queued"),
-              sexp(al_sym("sym-addr"), "acr_dio_queued")
-            )
+            al_sym("if"),
+            sexp(al_sym("!="), al_sym("fast"), int64_t{0}),
+            sexp(al_sym("sym-addr"), "acr_dio_fast_queued"),
+            sexp(al_sym("sym-addr"), "acr_dio_queued")
           )
         ),
         sexp(al_sym("call-void"), "rt_spin_lock", al_sym("qlk")),
@@ -10126,16 +9446,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("i64"),
           sexp(al_sym("i64->ptr"), al_sym("qcnt")),
           int64_t{0},
-          sexp(
-            al_sym("+"),
-            sexp(
-              al_sym("load"),
-              al_sym("i64"),
-              sexp(al_sym("i64->ptr"), al_sym("qcnt")),
-              int64_t{0}
-            ),
-            int64_t{1}
-          )
+          sexp(al_sym("+"), sexp(al_sym("$x6"), al_sym("qcnt"), int64_t{0}), int64_t{1})
         ),
         sexp(
           al_sym("xadd"),
@@ -10160,26 +9471,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       al_sym("routine"),
       "rt_acr_dio_submit_and_wait",
-      sexp(sexp(al_sym("act"), al_sym("i64")), sexp(al_sym("job"), al_sym("i64"))),
+      sexp(sexp(al_sym("$x7"), al_sym("act"), al_sym("job"))),
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let"),
+        al_sym("$x9"),
         sexp(
+          al_sym("fast"),
           sexp(
-            al_sym("fast"),
-            al_sym("i64"),
-            sexp(
-              al_sym("call"),
-              "rt_acr_dio_op_is_fast",
-              sexp(
-                al_sym("load"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), al_sym("job")),
-                int64_t{16}
-              )
-            )
+            al_sym("call"),
+            "rt_acr_dio_op_is_fast",
+            sexp(al_sym("$x6"), al_sym("job"), int64_t{16})
           )
         ),
         sexp(
@@ -10189,16 +9492,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("call-void"), "rt_acr_dio_ensure")
         ),
         sexp(
-          al_sym("store"),
-          al_sym("i64"),
+          al_sym("$x3"),
           sexp(al_sym("i64->ptr"), al_sym("job")),
           int64_t{8},
-          al_sym("act")
-        ),
-        sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), al_sym("job")),
+          al_sym("act"),
           int64_t{120},
           int64_t{0}
         ),
@@ -10210,10 +9507,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           int64_t{0}
         ),
         sexp(
-          al_sym("let"),
+          al_sym("$x9"),
           sexp(
-            sexp(al_sym("mlk"), al_sym("i64"), sexp(al_sym("+"), al_sym("act"), int64_t{64})),
-            sexp(al_sym("tc"), al_sym("i64"), int64_t{0})
+            al_sym("mlk"),
+            sexp(al_sym("+"), al_sym("act"), int64_t{64}),
+            al_sym("tc"),
+            int64_t{0}
           ),
           sexp(al_sym("call-void"), "rt_spin_lock", al_sym("mlk")),
           sexp(
@@ -10261,10 +9560,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("call-void"), "rt_acr_park_wait_io", al_sym("act"))
         ),
         sexp(
-          al_sym("let"),
+          al_sym("$x9"),
           sexp(
-            sexp(al_sym("mlk"), al_sym("i64"), sexp(al_sym("+"), al_sym("act"), int64_t{64})),
-            sexp(al_sym("tc"), al_sym("i64"), int64_t{0})
+            al_sym("mlk"),
+            sexp(al_sym("+"), al_sym("act"), int64_t{64}),
+            al_sym("tc"),
+            int64_t{0}
           ),
           sexp(al_sym("call-void"), "rt_spin_lock", al_sym("mlk")),
           sexp(
@@ -10310,85 +9611,90 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Collect detached-buffer, job, and worker routines in declaration order.
 [[nodiscard]] AlVal xa_acr_dio_pool_routines() {
-  return xa_air_rt_tmpl_subst(
-    sexp(
-      sexp(al_sym("$@"), al_sym("$__0")),
-      sexp(al_sym("$@"), al_sym("$__1")),
-      sexp(al_sym("$@"), al_sym("$__2")),
-      sexp(al_sym("$@"), al_sym("$__3")),
-      sexp(al_sym("$@"), al_sym("$__4")),
-      sexp(al_sym("$@"), al_sym("$__5")),
-      sexp(al_sym("$@"), al_sym("$__6")),
-      sexp(al_sym("$@"), al_sym("$__7")),
-      sexp(al_sym("$@"), al_sym("$__8")),
-      sexp(al_sym("$@"), al_sym("$__9")),
-      sexp(al_sym("$@"), al_sym("$__10")),
-      sexp(al_sym("$@"), al_sym("$__11")),
-      sexp(al_sym("$@"), al_sym("$__12")),
-      sexp(al_sym("$@"), al_sym("$__13")),
-      sexp(al_sym("$@"), al_sym("$__14")),
-      sexp(al_sym("$@"), al_sym("$__15")),
-      sexp(al_sym("$@"), al_sym("$__16")),
-      sexp(al_sym("$@"), al_sym("$__17")),
-      sexp(al_sym("$@"), al_sym("$__18")),
-      sexp(al_sym("$@"), al_sym("$__19")),
-      sexp(al_sym("$@"), al_sym("$__20")),
-      sexp(al_sym("$@"), al_sym("$__21")),
-      sexp(al_sym("$@"), al_sym("$__22")),
-      sexp(al_sym("$@"), al_sym("$__23"))
+  return xa_air_rt_w1n_expand_list(
+    xa_air_rt_tmpl_subst(
+      sexp(
+        sexp(al_sym("$@"), al_sym("$__0")),
+        sexp(al_sym("$@"), al_sym("$__1")),
+        sexp(al_sym("$@"), al_sym("$__2")),
+        sexp(al_sym("$@"), al_sym("$__3")),
+        sexp(al_sym("$@"), al_sym("$__4")),
+        sexp(al_sym("$@"), al_sym("$__5")),
+        sexp(al_sym("$@"), al_sym("$__6")),
+        sexp(al_sym("$@"), al_sym("$__7")),
+        sexp(al_sym("$@"), al_sym("$__8")),
+        sexp(al_sym("$@"), al_sym("$__9")),
+        sexp(al_sym("$@"), al_sym("$__10")),
+        sexp(al_sym("$@"), al_sym("$__11")),
+        sexp(al_sym("$@"), al_sym("$__12")),
+        sexp(al_sym("$@"), al_sym("$__13")),
+        sexp(al_sym("$@"), al_sym("$__14")),
+        sexp(al_sym("$@"), al_sym("$__15")),
+        sexp(al_sym("$@"), al_sym("$__16")),
+        sexp(al_sym("$@"), al_sym("$__17")),
+        sexp(al_sym("$@"), al_sym("$__18")),
+        sexp(al_sym("$@"), al_sym("$__19")),
+        sexp(al_sym("$@"), al_sym("$__20")),
+        sexp(al_sym("$@"), al_sym("$__21")),
+        sexp(al_sym("$@"), al_sym("$__22")),
+        sexp(al_sym("$@"), al_sym("$__23"))
+      ),
+      sexp(
+        al_sym("$__0"),
+        al_sym("$__1"),
+        al_sym("$__2"),
+        al_sym("$__3"),
+        al_sym("$__4"),
+        al_sym("$__5"),
+        al_sym("$__6"),
+        al_sym("$__7"),
+        al_sym("$__8"),
+        al_sym("$__9"),
+        al_sym("$__10"),
+        al_sym("$__11"),
+        al_sym("$__12"),
+        al_sym("$__13"),
+        al_sym("$__14"),
+        al_sym("$__15"),
+        al_sym("$__16"),
+        al_sym("$__17"),
+        al_sym("$__18"),
+        al_sym("$__19"),
+        al_sym("$__20"),
+        al_sym("$__21"),
+        al_sym("$__22"),
+        al_sym("$__23")
+      ),
+      al_list(
+        xa_acr_dio_pool_buffers(),
+        xa_acr_dio_pool_streams(),
+        xa_acr_dio_pool_stat(),
+        xa_acr_dio_pool_exec_buffers(),
+        xa_acr_dio_pool_line_readiness(),
+        xa_acr_dio_pool_lines(),
+        xa_acr_dio_pool_readdir(),
+        xa_acr_dio_pool_exec_failure(),
+        xa_acr_dio_pool_exec(),
+        xa_acr_dio_pool_child_state(),
+        xa_acr_dio_pool_proc_spawn(),
+        xa_acr_dio_pool_proc_pipes(),
+        xa_acr_dio_pool_proc_wait(),
+        xa_acr_dio_pool_write_slow(),
+        xa_acr_dio_pool_fd(),
+        xa_acr_dio_pool_dispatch(),
+        xa_acr_dio_pool_spawn(),
+        xa_acr_dio_pool_grow(),
+        xa_acr_dio_pool_cancel(),
+        xa_acr_dio_pool_queues(),
+        xa_acr_dio_pool_worker(),
+        xa_acr_dio_pool_worker_entries(),
+        xa_acr_dio_pool_init(),
+        xa_acr_dio_pool_submit()
+      )
     ),
-    sexp(
-      al_sym("$__0"),
-      al_sym("$__1"),
-      al_sym("$__2"),
-      al_sym("$__3"),
-      al_sym("$__4"),
-      al_sym("$__5"),
-      al_sym("$__6"),
-      al_sym("$__7"),
-      al_sym("$__8"),
-      al_sym("$__9"),
-      al_sym("$__10"),
-      al_sym("$__11"),
-      al_sym("$__12"),
-      al_sym("$__13"),
-      al_sym("$__14"),
-      al_sym("$__15"),
-      al_sym("$__16"),
-      al_sym("$__17"),
-      al_sym("$__18"),
-      al_sym("$__19"),
-      al_sym("$__20"),
-      al_sym("$__21"),
-      al_sym("$__22"),
-      al_sym("$__23")
-    ),
-    al_list(
-      xa_acr_dio_pool_buffers(),
-      xa_acr_dio_pool_streams(),
-      xa_acr_dio_pool_stat(),
-      xa_acr_dio_pool_exec_buffers(),
-      xa_acr_dio_pool_line_readiness(),
-      xa_acr_dio_pool_lines(),
-      xa_acr_dio_pool_readdir(),
-      xa_acr_dio_pool_exec_failure(),
-      xa_acr_dio_pool_exec(),
-      xa_acr_dio_pool_child_state(),
-      xa_acr_dio_pool_proc_spawn(),
-      xa_acr_dio_pool_proc_pipes(),
-      xa_acr_dio_pool_proc_wait(),
-      xa_acr_dio_pool_write_slow(),
-      xa_acr_dio_pool_fd(),
-      xa_acr_dio_pool_dispatch(),
-      xa_acr_dio_pool_spawn(),
-      xa_acr_dio_pool_grow(),
-      xa_acr_dio_pool_cancel(),
-      xa_acr_dio_pool_queues(),
-      xa_acr_dio_pool_worker(),
-      xa_acr_dio_pool_worker_entries(),
-      xa_acr_dio_pool_init(),
-      xa_acr_dio_pool_submit()
-    )
+    nullptr,
+    xa_air_rt_w1n_stmpl(),
+    nullptr
   );
 }
 
