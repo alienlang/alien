@@ -1087,6 +1087,171 @@
       0
       (progn (print "FAIL: test-fts-empty-phrase-bm25\n") 1))))
 
+;; Build n documents with distinct term counts so multi-term AND/OR/optional-boost/RRF rankings are strictly ordered.
+(def- mk-affine-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((txt (cond
+                 ((fx= i 0) "alpha beta gamma")
+                 ((fx= i 1) "alpha beta gamma delta delta delta")
+                 ((fx= i 2) "alpha beta gamma delta")
+                 ((fx= i 3) "alpha alpha beta gamma eps")
+                 ((fx= i 4) "alpha beta gamma delta delta delta delta")
+                 (t "alpha beta gamma"))))
+      (mk-affine-docs (fx+ i 1) n (vec-set v i txt)))))
+
+;; Build 40-doc corpus where ONLY every 4th doc (i % 4 == 0) has all 3 required terms (alpha, beta, gamma).
+(def- mk-and-oracle-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let* ((rem (fxand i 3))
+           (txt (cond
+                  ((fx= i 0) "alpha beta gamma p0 p1 p2 p3 p4")
+                  ((fx= i 8) "alpha alpha alpha alpha alpha beta beta beta gamma gamma gamma delta")
+                  ((fx= i 12) "alpha beta gamma delta delta p0 p1 p2 p3 p4 p5 p6")
+                  ((fx= i 36) "alpha beta gamma delta delta delta delta")
+                  ((fx= rem 0) (cat "alpha beta gamma" (if (fx= (fxand i 4) 0) " alpha" " beta")
+                                    (if (fx> i 20) " delta" "")))
+                  ((fx= i 39) "zeta zeta zeta zeta")
+                  ((fx= rem 1) "alpha alpha alpha alpha beta beta delta delta delta delta")
+                  ((fx= rem 2) "beta beta beta gamma gamma delta delta delta")
+                  (t "alpha alpha alpha alpha alpha gamma delta delta"))))
+      (mk-and-oracle-docs (fx+ i 1) n (vec-set v i txt)))))
+
+;; Build n 2D vectors with strictly increasing cosine similarity to (1.0, 0.0).
+(def- mk-affine-vecs ((i i64) (n i64) (fv vec/FlatVecIndex)) -> vec/FlatVecIndex
+  (if (fx>= i n) fv
+    (let ((x (f64/ (f64 (fx+ i 1)) (f64 (fx+ n 1)))))
+      (mk-affine-vecs (fx+ i 1) n
+        (vec/flat-vec-insert fv i (f32-vec-from-list (list x (f64- 1.0 x))))))))
+
+;; Verify strictly descending scores across a ranked (doc_id . score) list.
+(def- scores-desc? ((xs (list (pair i64 f64))) (prev f64)) -> bool
+  (if (null xs) t
+    (let ((sc (cdr (car xs))))
+      (and (not (f64> sc prev)) (scores-desc? (cdr xs) sc)))))
+
+;; Lookup score of doc-id in a ranked (doc_id . score) list, returning -1.0 if absent.
+(def- assoc-score ((xs (list (pair i64 f64))) (doc-id i64)) -> f64
+  (cond
+    ((null xs) -1.0)
+    ((fx= (car (car xs)) doc-id) (cdr (car xs)))
+    (t (assoc-score (cdr xs) doc-id))))
+
+;; True when every doc ID in ids satisfies (d % 4 == 0).
+(def- all-mult4? ((ids (list i64))) -> bool
+  (if (null ids) t (and (fx= (fxand (car ids) 3) 0) (all-mult4? (cdr ids)))))
+
+;; True when every multiple of 4 in [0, n) appears in ids.
+(def- has-all-mult4? ((i i64) (n i64) (ids (list i64))) -> bool
+  (if (fx>= i n) t (and (list-has-i64? i ids) (has-all-mult4? (fx+ i 4) n ids))))
+
+;; Brute-force RRF score accumulation into a map for independent oracle verification.
+(def- oracle-rrf-add ((xs (list (pair i64 f64))) (rank i64) (w f64) (rrf-k f64) (m (map i64 f64))) -> (map i64 f64)
+  (if (null xs) m
+    (let* ((d (car (car xs)))
+           (add (f64/ w (f64+ rrf-k (f64 rank))))
+           (prev (get m d))
+           (next (if (null prev) add (f64+ prev add))))
+      (oracle-rrf-add (cdr xs) (fx+ rank 1) w rrf-k (put m d next)))))
+
+;; Insert (doc_id . score) into a descending score-sorted list.
+(def- oracle-insert-desc ((p (pair i64 f64)) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (cond
+    ((null xs) (list p))
+    ((f64> (cdr p) (cdr (car xs))) (cons p xs))
+    (t (cons (car xs) (oracle-insert-desc p (cdr xs))))))
+
+;; Sort all (doc_id . score) entries of m descending by score via insertion sort.
+(def- oracle-sort-map ((ks (list i64)) (m (map i64 f64)) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (null ks) acc
+    (let* ((d (car ks))
+           (v (get m d))
+           (sc (if (null v) 0.0 v)))
+      (oracle-sort-map (cdr ks) m (oracle-insert-desc (cons d sc) acc)))))
+
+;; Take first k elements of a ranked list.
+(def- take-pairs ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-pairs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Verify exact doc-ID and score parity between two ranked lists (with strictly distinct scores).
+(def- ranked-exact-match? ((got (list (pair i64 f64))) (exp (list (pair i64 f64)))) -> bool
+  (cond
+    ((and (null got) (null exp)) t)
+    ((or (null got) (null exp)) nil)
+    (t (and (fx= (car (car got)) (car (car exp)))
+            (f64< (f64-abs-diff (cdr (car got)) (cdr (car exp))) 1.0e-12)
+            (ranked-exact-match? (cdr got) (cdr exp))))))
+
+;; Verify strictly distinct consecutive scores in a descending ranked list.
+(def- scores-strict-desc? ((xs (list (pair i64 f64))) (prev f64)) -> bool
+  (if (null xs) t
+    (let ((sc (cdr (car xs))))
+      (and (f64< sc prev) (scores-strict-desc? (cdr xs) sc)))))
+
+;; Compute brute-force top-k RRF oracle from flat-vec-search and fts-search-bm25 at pool size 40.
+(def- oracle-rrf-top ((ix fts/FtsIndex) (fv vec/FlatVecIndex) (q-text str) (q-vec f32-vec)
+                      (k i64) (rrf-k f64) (w-vec f64) (w-fts f64)) -> (list (pair i64 f64))
+  (let* ((vres (vec/flat-vec-search fv q-vec 40))
+         (fres (fts/fts-search-bm25 ix q-text 40))
+         (m1 (oracle-rrf-add vres 1 w-vec rrf-k (make-map)))
+         (m2 (oracle-rrf-add fres 1 w-fts rrf-k m1))
+         (sorted (oracle-sort-map (map-keys m2) m2 nil)))
+    (take-pairs sorted k nil)))
+
+;; Regression: exact 40-doc 3-term AND doc-set, +req opt boost, 4-term OR, and brute-force RRF oracle at pool=40.
+(def- test-fts-and-and-rrf-oracle () -> i64 !io
+  (let* ((n 40)
+         (ix (fts/fts-build (fts/fts-config-default) (mk-and-oracle-docs 0 n (vec-make n ""))))
+         (r-and (fts/fts-search-and ix (list "alpha" "beta" "gamma") 40))
+         (and-ids (res-ids r-and nil))
+         (r-and-top3 (fts/fts-search-and ix (list "alpha" "beta" "gamma") 3))
+         (r-opt (fts/fts-search-bm25 ix "+alpha +beta +gamma delta" 40))
+         (opt-ids (res-ids r-opt nil))
+         (r-or (fts/fts-search-or ix (list "alpha" "beta" "gamma" "zeta") 40))
+         (or-ids (res-ids r-or nil))
+         (fv (mk-affine-vecs 0 n (vec/flat-vec-new (vec/VecDistCosine) 2)))
+         (qv1 (f32-vec-from-list (list 1.0 0.0)))
+         (qv2 (f32-vec-from-list (list 0.0 1.0)))
+         (exp1 (oracle-rrf-top ix fv "alpha beta gamma delta" qv1 10 60.0 1.0 1.37))
+         (got1 (fts/fts-hybrid-rrf-flat ix fv "alpha beta gamma delta" qv1 10 60.0 1.0 1.37))
+         (exp2 (oracle-rrf-top ix fv "alpha beta gamma delta" qv2 5 60.0 1.0 1.37))
+         (got2 (fts/fts-hybrid-rrf-flat ix fv "alpha beta gamma delta" qv2 5 60.0 1.0 1.37))
+         (sc-and-8 (assoc-score r-and 8))
+         (sc-opt-8 (assoc-score r-opt 8))
+         (sc-opt-12 (assoc-score r-opt 12))
+         (sc-and-36 (assoc-score r-and 36))
+         (sc-opt-36 (assoc-score r-opt 36))
+         (ok (and (fx= (len r-and) 10) (all-mult4? and-ids) (has-all-mult4? 0 n and-ids)
+                  (scores-desc? r-and 1.0e300)
+                  (fx= (len r-and-top3) 3) (fx= (car (car r-and-top3)) 8)
+                  (fx= (len r-opt) 10) (all-mult4? opt-ids) (has-all-mult4? 0 n opt-ids)
+                  (scores-desc? r-opt 1.0e300)
+                  (f64> sc-opt-8 sc-and-8) (f64> sc-opt-8 sc-opt-12) (f64> sc-opt-36 sc-and-36)
+                  (fx= (len r-or) 40) (list-has-i64? 39 or-ids)
+                  (fx= (len got1) 10) (scores-strict-desc? exp1 1.0e300) (ranked-exact-match? got1 exp1)
+                  (fx= (len got2) 5) (scores-strict-desc? exp2 1.0e300) (ranked-exact-match? got2 exp2))))
+    (if ok 0 (progn (print "FAIL: test-fts-and-and-rrf-oracle\n") 1))))
+
+;; Scale regression: 1,000-doc in-place affine accum-and-extract, accum-opt-slice, and rrf-heap-driver.
+(def- test-fts-affine-accum-and-rrf () -> i64 !io
+  (let* ((n 1000)
+         (ix0 (fts/fts-build (fts/fts-config-default) (mk-affine-docs 0 n (vec-make n ""))))
+         (ix (fts/fts-delete-doc ix0 4))
+         (r-and (fts/fts-search-and ix (list "alpha" "beta" "gamma") 5))
+         (r-or (fts/fts-search-or ix (list "alpha" "beta" "gamma" "eps") 5))
+         (r-opt (fts/fts-search-bm25 ix "+alpha +beta +gamma delta" 5))
+         (fv (mk-affine-vecs 0 n (vec/flat-vec-new (vec/VecDistCosine) 2)))
+         (r-rrf (fts/fts-hybrid-rrf-flat ix fv "+alpha +beta +gamma delta"
+                  (f32-vec-from-list (list (f64/ 2.0 1001.0) (f64/ 999.0 1001.0))) 50 60.0 1.0 1.0))
+         (ok (and (fx= (len r-and) 5) (scores-desc? r-and 1.0e300)
+                  (not (list-has-i64? 4 (res-ids r-and nil)))
+                  (fx= (len r-or) 5) (fx= (car (car r-or)) 3) (scores-desc? r-or 1.0e300)
+                  (fx= (len r-opt) 5) (fx= (car (car r-opt)) 1) (fx= (car (car (cdr r-opt))) 2)
+                  (not (list-has-i64? 4 (res-ids r-opt nil)))
+                  (scores-desc? r-opt 1.0e300)
+                  (fx= (len r-rrf) 50) (scores-desc? r-rrf 1.0e300)
+                  (fx= (car (car r-rrf)) 1) (fx= (car (car (cdr r-rrf))) 2))))
+    (if ok 0 (progn (print "FAIL: test-fts-affine-accum-and-rrf\n") 1))))
+
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io
   (let* ((f1 (test-fts-bm25))
@@ -1108,7 +1273,9 @@
          (f17 (test-fts-forged-index))
          (f18 (test-fts-codec-bounds))
          (f19 (test-fts-empty-phrase-bm25))
-         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) f19))))))))))
+         (f20 (test-fts-affine-accum-and-rrf))
+         (f21 (test-fts-and-and-rrf-oracle))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) (+ (+ f19 f20) f21)))))))))))
     (progn
       (if (fx= tot 0)
         (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")

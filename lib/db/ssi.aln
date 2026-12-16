@@ -608,18 +608,7 @@
                 ((dbt/DbErrNotFound _) (res/Ok (cons mgr2 nil)))
                 (_ (res/Err (SsiDbErr e)))))))))))
 
-  ;; Filter rows to those whose PK lies within [lo-pk, hi-pk] inclusive.
-  (def- filter-pk-range ((rows (list dbt/DbRow)) (lo-pk i64) (hi-pk i64)
-                         (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-    (if (null rows)
-      (reverse acc)
-      (let* ((r (car rows))
-             (k (dbt/dbrow-pk r)))
-        (if (and (fx>= k lo-pk) (fx<= k hi-pk))
-          (filter-pk-range (cdr rows) lo-pk hi-pk (cons r acc))
-          (filter-pk-range (cdr rows) lo-pk hi-pk acc)))))
-
-  ;; Scan rows in PK range [lo-pk, hi-pk] inside an SSI transaction, acquiring a PredRange SIREAD lock.
+  ;; Scan rows in PK range [lo-pk, hi-pk] in O(log N + K) via the ordered PK index, acquiring a PredRange SIREAD lock.
   (def ssi-range-scan ((mgr SsiMgr) (txn-id i64) (table-id i64) (lo-pk i64) (hi-pk i64))
       -> (res/Result (pair SsiMgr (list dbt/DbRow)) SsiErr)
     (match (register-read-lock mgr txn-id (PredRange table-id lo-pk hi-pk))
@@ -629,8 +618,7 @@
               (stg (if (null tx) nil (ssitxn-staging tx))))
          (if (null stg)
            (res/Err (SsiTxnNotActive txn-id))
-           (let ((rows (filter-pk-range (st/db-snap-all-rows stg table-id) lo-pk hi-pk nil)))
-             (res/Ok (cons mgr2 rows))))))))
+           (res/Ok (cons mgr2 (st/db-pk-range stg table-id lo-pk hi-pk -1))))))))
 
   ;; Scan all rows of table-id inside an SSI transaction, acquiring a PredTable SIREAD lock.
   (def ssi-table-scan ((mgr SsiMgr) (txn-id i64) (table-id i64))
