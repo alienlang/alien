@@ -6,6 +6,7 @@
 ;;;     throughput, each printed next to the baseline measured before the crypto rewrite
 
 (import acr_tls :as tls)
+(import acr_tls_crypto :as tc)
 (import acr_net :as net)
 
 ;; ============================================================================
@@ -146,8 +147,8 @@
     (print "  test cases 1-4: PASS")
     t))
 
-;; FIPS 180-4 / NIST CSRC SHA-256 examples, plus the HKDF-SHA256 RFC 5869 test case 1 PRK and OKM.
-(def- test-sha256 () -> bool !io
+;; FIPS 180-4 / NIST CSRC SHA-256 examples, plus RFC 5869 HKDF-SHA256 & OpenSSL-verified HKDF-SHA384 vectors.
+(def- test-sha256 () -> bool (!io !try)
   (print "[FIPS 180-4 SHA-256 / RFC 5869 HKDF]")
   (assert-eq "sha256 empty" (sha256 "") (hex "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
   (assert-eq "sha256 abc" (sha256 "abc") (hex "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
@@ -155,10 +156,63 @@
     (hex "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
   (assert-eq "sha256 million a" (sha256 (repeat-str "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 25000 nil))
     (hex "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"))
-  (let ((prk (tls/hkdf-extract (hex "000102030405060708090a0b0c") (hex "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"))))
+  (let* ((salt (hex "000102030405060708090a0b0c"))
+         (ikm (hex "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"))
+         (prk (tls/hkdf-extract salt ikm))
+         (info (hex "f0f1f2f3f4f5f6f7f8f9"))
+         (okm42 (tls/hkdf-expand prk info 42))
+         (okm-max (tls/hkdf-expand prk info 8160))
+         (b1 (tc/tls-hmac 32 prk (cat "" info (bytes-byte 1))))
+         (b254 (sub okm-max (fx* 253 32) (fx* 254 32)))
+         (b255 (tc/tls-hmac 32 prk (cat b254 info (bytes-byte 255))))
+         (prk48 (tc/hkdf-extract-h 48 salt ikm))
+         (okm384-max (tc/hkdf-expand-label-h 48 prk48 "c9" "" 12240)))
     (assert-eq "hkdf prk" prk (hex "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"))
-    (assert-eq "hkdf okm" (tls/hkdf-expand prk (hex "f0f1f2f3f4f5f6f7f8f9") 42)
-      (hex "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")))
+    (assert-eq "hkdf okm" okm42
+      (hex "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"))
+    ;; Regression C9: exact length/prefix parity across 0, 1, 31, 32, 33, 42, 64, and max 255 blocks (SHA-256).
+    (assert-eq "hkdf-c9 len=0" (tls/hkdf-expand prk info 0) "")
+    (assert-eq "hkdf-c9 len=1" (tls/hkdf-expand prk info 1) (hex "3c"))
+    (assert-eq "hkdf-c9 len=31" (tls/hkdf-expand prk info 31) (sub okm-max 0 31))
+    (assert-eq "hkdf-c9 len=32" (tls/hkdf-expand prk info 32) b1)
+    (assert-eq "hkdf-c9 len=33" (tls/hkdf-expand prk info 33) (sub okm-max 0 33))
+    (assert-eq "hkdf-c9 len=42 prefix" okm42 (sub okm-max 0 42))
+    (assert-eq "hkdf-c9 len=64" (tls/hkdf-expand prk info 64) (sub okm-max 0 64))
+    (assert-ok "hkdf-c9 255-block sha256 len" (fx= (len okm-max) 8160))
+    (assert-eq "hkdf-c9 block 255 exact" (sub okm-max (fx* 254 32) 8160) b255)
+    ;; Regression C9 + Codex L2: exact OpenSSL 3.5.9-verified SHA-384 HKDF-Extract & HKDF-Expand-Label vectors.
+    (assert-eq "hkdf-c9 sha384 prk" prk48
+      (hex (cat "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8de"
+                "c70ee9a7e1f3e293ef68eceb072a5ade")))
+    (assert-eq "hkdf-c9 sha384 len=0" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 0) "")
+    (assert-eq "hkdf-c9 sha384 len=1" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 1) (hex "63"))
+    (assert-eq "hkdf-c9 sha384 len=47" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 47)
+      (hex (cat "0f5ddf9f173288f4764e4326c32ec6e4fb5597e27f7135e4a8bd15a37348c364"
+                "e49adfb7bb98a1487415b79a8f9355")))
+    (assert-eq "hkdf-c9 sha384 len=48" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 48)
+      (hex (cat "99c2f55369ebab007319be4e686a4467472833db12fb6c7e9530aa8b75f4c7fc"
+                "02176109d5b68e6e61caf29288278d29")))
+    (assert-eq "hkdf-c9 sha384 len=49" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 49)
+      (hex (cat "c1ed0cc305b58796a12aa9199a38baab83938ce09dea484470b3eae30c34d007"
+                "7cb03f80f7d9e977a06877477656ba5633")))
+    (assert-eq "hkdf-c9 sha384 len=100" (tc/hkdf-expand-label-h 48 prk48 "c9" "" 100)
+      (hex (cat "b56e46dc4bafd25407816f8904937ff7c5e6a1f8189b54dc9803b559e0a10e36"
+                "8242d141b45fd9227535f4e12690c22c16c267394dee511b2bb9ea8c2732048c"
+                "a9a8761bb92882fa6b0b22b424fd04018c17ff168af1ef4d9b4ff8decdf50b50"
+                "f50f28e5")))
+    (assert-ok "hkdf-c9 255-block sha384 len" (fx= (len okm384-max) 12240))
+    (assert-eq "hkdf-c9 sha384 255-block digest" (sha256 okm384-max)
+      (hex "3e4905a4e2f3d2eb392569bcee77dd193bebc7f0ed82a2692b01071b6ff2e634"))
+    (assert-eq "hkdf-c9 sha384 block 255 exact" (sub okm384-max (fx* 254 48) 12240)
+      (hex (cat "52f0e883f3c75a45cf44c7332a1b62d491cff18510758d0d6bbbef9db2845cd2"
+                "ba147a5bece87b78e1b464b800144311")))
+    ;; Negative length & > 255*bsz bounds rejection (including unsupported hl=64 -> bsz=32 cap, Neon L1).
+    (assert-err "hkdf-c9 sha256 neg len" (lambda () (tls/hkdf-expand prk info -1)))
+    (assert-err "hkdf-c9 sha256 over 8160" (lambda () (tls/hkdf-expand prk info 8161)))
+    (assert-err "hkdf-c9 sha256 label over 8160" (lambda () (tc/hkdf-expand-label-h 32 prk "c9" "" 8161)))
+    (assert-err "hkdf-c9 sha384 neg len" (lambda () (tc/hkdf-expand-label-h 48 prk48 "c9" "" -1)))
+    (assert-err "hkdf-c9 sha384 over 12240" (lambda () (tc/hkdf-expand-label-h 48 prk48 "c9" "" 12241)))
+    (assert-err "hkdf-c9 hl=64 capped at 8160" (lambda () (tc/hkdf-expand-label-h 64 prk "c9" "" 8161))))
   (print "  SHA-256 and HKDF vectors: PASS")
   t)
 

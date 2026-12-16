@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 131 fns, 10 structs | 0 effectful]
+% [Alien pure view (erlang) | 146 fns, 10 structs | 0 effectful]
 -module(acr_tls_sansio_core).
 -export([sansio_cs_aes128_gcm/0, sansio_cs_aes256_gcm/0, sansio_cs_chacha20/0, sansio_suite_gcm/0, sansio_suite_chacha/0, sansio_limit_gcm/0, sansio_limit_chacha/0, sansio_stage_ch_sent/0, sansio_stage_sh_done/0, sansio_stage_ee_done/0, sansio_stage_cert_done/0, sansio_stage_cv_done/0, sansio_stage_ready/0, sansio_stage_hrr_sent/0, sansio_stage_cr_done/0, sansio_hrr_stage_ok_p/1, sansio_record_len_ok_p/2, sansio_wipe_ctx_slots_bang/1, sansio_ctx_slots_live_p/1, sansio_build_record/3, sansio_hkdf_label/3, sansio_tls_nonce/2, sansio_strip_inner_ct/1, sansio_x509_pubkey_pin/1, sansio_init_ch/3, sansio_on_hs_record_mtls/8, sansio_on_hs_record/7, sansio_open_app/3, sansio_seal_app/3, sansio_seal_key_update/3, sansio_seal_close_notify/2, sansio_scrub_ctx_bang/1, sansio_build_server_flight/6, sansio_self_test_fixture/0]).
 
@@ -11,11 +11,12 @@
 %% Authenticated server certificate and session facts produced on HANDSHAKE_DONE.
 -record(sansiopeerinfo, {leaf_pubkey, cert_verify_pubkey, san_dns, san_ip, san_ok, chain_ok, pin_ok, kex_hybrid, alpn, not_before_ms, not_after_ms, cert_count, cert_chain_bytes, cert_bounds, aead_limit}).
 
-%% Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state.
--record(sansiocorectx, {ctx_id, epoch, tx_seq, rx_seq, aead_limit, suite_id, wiped, slot_handle, hs_state}).
+%% Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state + structured HS fragments.
+-record(sansiocorectx, {ctx_id, epoch, tx_seq, rx_seq, aead_limit, suite_id, wiped, slot_handle, hs_state, hs_frag_pieces, hs_frag_len}).
 
 %% Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
--record(hsstate, {stage, kex_hybrid, hs_rx_seq, wrapped_sec, transcript, frag_buf, alpn, cert_ders, cv_pubkey, cr_ctx}).
+%% Pending encrypted HS fragments are stored as a reversed piece stack (newest first) + exact byte length.
+-record(hsstate, {stage, kex_hybrid, hs_rx_seq, wrapped_sec, transcript, frag_pieces, frag_len, alpn, cert_ders, cv_pubkey, cr_ctx}).
 
 %% Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
 -record(slotbag, {ctag, s0, s1, s2, s3}).
@@ -226,7 +227,7 @@ sansiopeerinfo_with_cert_bounds(Rec, Val) -> Rec#sansiopeerinfo{cert_bounds = Va
 sansiopeerinfo_aead_limit(#sansiopeerinfo{aead_limit = Val}) -> Val.
 sansiopeerinfo_with_aead_limit(Rec, Val) -> Rec#sansiopeerinfo{aead_limit = Val}.
 
-make_sansiocorectx(CtxId, Epoch, TxSeq, RxSeq, AeadLimit, SuiteId, Wiped, SlotHandle, HsState) -> #sansiocorectx{ctx_id = CtxId, epoch = Epoch, tx_seq = TxSeq, rx_seq = RxSeq, aead_limit = AeadLimit, suite_id = SuiteId, wiped = Wiped, slot_handle = SlotHandle, hs_state = HsState}.
+make_sansiocorectx(CtxId, Epoch, TxSeq, RxSeq, AeadLimit, SuiteId, Wiped, SlotHandle, HsState, HsFragPieces, HsFragLen) -> #sansiocorectx{ctx_id = CtxId, epoch = Epoch, tx_seq = TxSeq, rx_seq = RxSeq, aead_limit = AeadLimit, suite_id = SuiteId, wiped = Wiped, slot_handle = SlotHandle, hs_state = HsState, hs_frag_pieces = HsFragPieces, hs_frag_len = HsFragLen}.
 sansiocorectx_p(X) -> is_record(X, sansiocorectx).
 sansiocorectx_ctx_id(#sansiocorectx{ctx_id = Val}) -> Val.
 sansiocorectx_with_ctx_id(Rec, Val) -> Rec#sansiocorectx{ctx_id = Val}.
@@ -246,8 +247,12 @@ sansiocorectx_slot_handle(#sansiocorectx{slot_handle = Val}) -> Val.
 sansiocorectx_with_slot_handle(Rec, Val) -> Rec#sansiocorectx{slot_handle = Val}.
 sansiocorectx_hs_state(#sansiocorectx{hs_state = Val}) -> Val.
 sansiocorectx_with_hs_state(Rec, Val) -> Rec#sansiocorectx{hs_state = Val}.
+sansiocorectx_hs_frag_pieces(#sansiocorectx{hs_frag_pieces = Val}) -> Val.
+sansiocorectx_with_hs_frag_pieces(Rec, Val) -> Rec#sansiocorectx{hs_frag_pieces = Val}.
+sansiocorectx_hs_frag_len(#sansiocorectx{hs_frag_len = Val}) -> Val.
+sansiocorectx_with_hs_frag_len(Rec, Val) -> Rec#sansiocorectx{hs_frag_len = Val}.
 
-make_hsstate(Stage, KexHybrid, HsRxSeq, WrappedSec, Transcript, FragBuf, Alpn, CertDers, CvPubkey, CrCtx) -> #hsstate{stage = Stage, kex_hybrid = KexHybrid, hs_rx_seq = HsRxSeq, wrapped_sec = WrappedSec, transcript = Transcript, frag_buf = FragBuf, alpn = Alpn, cert_ders = CertDers, cv_pubkey = CvPubkey, cr_ctx = CrCtx}.
+make_hsstate(Stage, KexHybrid, HsRxSeq, WrappedSec, Transcript, FragPieces, FragLen, Alpn, CertDers, CvPubkey, CrCtx) -> #hsstate{stage = Stage, kex_hybrid = KexHybrid, hs_rx_seq = HsRxSeq, wrapped_sec = WrappedSec, transcript = Transcript, frag_pieces = FragPieces, frag_len = FragLen, alpn = Alpn, cert_ders = CertDers, cv_pubkey = CvPubkey, cr_ctx = CrCtx}.
 hsstate_p(X) -> is_record(X, hsstate).
 hsstate_stage(#hsstate{stage = Val}) -> Val.
 hsstate_with_stage(Rec, Val) -> Rec#hsstate{stage = Val}.
@@ -259,8 +264,10 @@ hsstate_wrapped_sec(#hsstate{wrapped_sec = Val}) -> Val.
 hsstate_with_wrapped_sec(Rec, Val) -> Rec#hsstate{wrapped_sec = Val}.
 hsstate_transcript(#hsstate{transcript = Val}) -> Val.
 hsstate_with_transcript(Rec, Val) -> Rec#hsstate{transcript = Val}.
-hsstate_frag_buf(#hsstate{frag_buf = Val}) -> Val.
-hsstate_with_frag_buf(Rec, Val) -> Rec#hsstate{frag_buf = Val}.
+hsstate_frag_pieces(#hsstate{frag_pieces = Val}) -> Val.
+hsstate_with_frag_pieces(Rec, Val) -> Rec#hsstate{frag_pieces = Val}.
+hsstate_frag_len(#hsstate{frag_len = Val}) -> Val.
+hsstate_with_frag_len(Rec, Val) -> Rec#hsstate{frag_len = Val}.
 hsstate_alpn(#hsstate{alpn = Val}) -> Val.
 hsstate_with_alpn(Rec, Val) -> Rec#hsstate{alpn = Val}.
 hsstate_cert_ders(#hsstate{cert_ders = Val}) -> Val.
@@ -368,14 +375,7 @@ read_lv32(Blob, Off) ->
 % !unique: Sb: !strbuf, -> !strbuf
 % -spec push_u64_be(strbuf(), integer()) -> strbuf().
 push_u64_be(Sb, V) ->
-    S1 = strbuf_push_byte_bang(Sb, ((V bsr 56) band 255)),
-    S2 = strbuf_push_byte_bang(S1, ((V bsr 48) band 255)),
-    S3 = strbuf_push_byte_bang(S2, ((V bsr 40) band 255)),
-    S4 = strbuf_push_byte_bang(S3, ((V bsr 32) band 255)),
-    S5 = strbuf_push_byte_bang(S4, ((V bsr 24) band 255)),
-    S6 = strbuf_push_byte_bang(S5, ((V bsr 16) band 255)),
-    S7 = strbuf_push_byte_bang(S6, ((V bsr 8) band 255)),
-    strbuf_push_byte_bang(S7, (V band 255)).
+    push_u32_be(push_u32_be(Sb, (V bsr 32)), V).
 
 %% Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i.
 % local
@@ -516,6 +516,8 @@ ready_slot_stag(Ctx) ->
     case (al_truthy(sansiocorectx_wiped(Ctx)) orelse
         (sansiocorectx_epoch(Ctx) < 1) orelse
         (not (sansiocorectx_hs_state(Ctx) =:= "")) orelse
+        (not al_null(sansiocorectx_hs_frag_pieces(Ctx))) orelse
+        (not (sansiocorectx_hs_frag_len(Ctx) =:= 0)) orelse
         (Sh =< 0) orelse
         (not al_truthy(secret_slot_live_p(Sh)))) of
         true -> 0;
@@ -662,7 +664,8 @@ decode_der_list(Blob) ->
         false -> decode_der_list_loop(Blob, 2, acr_tls_crypto:u16_be_at(Blob, 0), nil)
     end.
 
-%% Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake.
+%% Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake;
+%% live pending fragments stay structured on SansIoCoreCtx.hs-frag-pieces (embedded frag-buf stays empty).
 % local
 % -spec encode_hs_state(hsstate()) -> string().
 encode_hs_state(Hs) ->
@@ -679,7 +682,7 @@ encode_hs_state(Hs) ->
     Sb_3 = push_u32_be(Sb_2, hsstate_hs_rx_seq(Hs)),
     Sb_4 = push_lv32(Sb_3, hsstate_wrapped_sec(Hs)),
     Sb_5 = push_lv32(Sb_4, hsstate_transcript(Hs)),
-    Sb_6 = push_lv32(Sb_5, hsstate_frag_buf(Hs)),
+    Sb_6 = push_u32_be(Sb_5, 0),
     Sb_7 = push_lv32(Sb_6, hsstate_alpn(Hs)),
     Sb_8 = push_lv32(Sb_7, CdBlob),
     Sb_9 = push_lv32(Sb_8, hsstate_cv_pubkey(Hs)),
@@ -739,13 +742,18 @@ decode_hs_state(S) ->
                 false ->
                     case decode_der_list(al_car(P5)) of
                         _ -> nil;
-                        _ -> make_hsstate(
+                        _ -> Fl = al_len(al_car(P3)),
+                        make_hsstate(
                             Stage,
                             Hyb,
                             RxSeq,
                             al_car(P1),
                             al_car(P2),
-                            al_car(P3),
+                            case (Fl =:= 0) of
+                                true -> nil;
+                                false -> [al_car(P3)]
+                            end,
+                            Fl,
                             al_car(P4),
                             ders,
                             al_car(P6),
@@ -1772,7 +1780,7 @@ end of
                             false ->
                                 Cid = seed_to_ctx_id(Seed32),
                                 Bag0 = make_slotbag(0, EphSlot, 0, 0, 0),
-                                Hs0 = make_hsstate(sansio_stage_ch_sent(), nil, 0, Wrapped, ChMsg, "", "", nil, "", ""),
+                                Hs0 = make_hsstate(sansio_stage_ch_sent(), nil, 0, Wrapped, ChMsg, nil, 0, "", nil, "", ""),
                                 Ctx0 = make_sansiocorectx(
                                     Cid,
                                     0,
@@ -1782,7 +1790,9 @@ end of
                                     sansio_suite_gcm(),
                                     nil,
                                     EphSlot,
-                                    encode_hs_blob(Bag0, Hs0)
+                                    encode_hs_blob(Bag0, Hs0),
+                                    nil,
+                                    0
                                 ),
                                 result:ok(al_cons(Ctx0, ChRec))
                         end
@@ -1882,7 +1892,8 @@ end of
                                     HrrPin,
                                     hsstate_wrapped_sec(Hs),
                                     TrHrr,
-                                    "",
+                                    nil,
+                                    0,
                                     "",
                                     nil,
                                     "",
@@ -1897,7 +1908,9 @@ end of
                                     cipher_to_suite_id(Cipher),
                                     nil,
                                     EphSlot,
-                                    encode_hs_blob(Bag0, Hs1)
+                                    encode_hs_blob(Bag0, Hs1),
+                                    nil,
+                                    0
                                 ),
                                 {sansstepok, Ctx1, Ch2Rec, {sansevnone}}
                         end;
@@ -1998,7 +2011,8 @@ step_server_hello(Ctx, Cfg, Bag0, Hs, Rec, OutCap) ->
                                                     0,
                                                     WrappedChs,
                                                     Tr1,
-                                                    "",
+                                                    nil,
+                                                    0,
                                                     "",
                                                     nil,
                                                     "",
@@ -2013,7 +2027,9 @@ step_server_hello(Ctx, Cfg, Bag0, Hs, Rec, OutCap) ->
                                                     cipher_to_suite_id(Cipher),
                                                     nil,
                                                     slotbag_s3(Bag1),
-                                                    encode_hs_blob(Bag1, Hs1)
+                                                    encode_hs_blob(Bag1, Hs1),
+                                                    nil,
+                                                    0
                                                 ),
                                                 {sansstepok, Ctx1, "", {sansevnone}}
                                         end;
@@ -2206,7 +2222,9 @@ end))))
                                                     cipher_to_suite_id(Cipher),
                                                     nil,
                                                     PairSl,
-                                                    ""
+                                                    "",
+                                                    nil,
+                                                    0
                                                 ),
                                                 {sansstepdone, CtxRdy, CfinRec, pinfo}
                                         end
@@ -2217,10 +2235,268 @@ end))))
             end
     end.
 
+%% Push fragment s onto reversed piece stack (newest first), keeping O(log N) pieces and O(N log N) copies.
+% local
+% -spec frag_piece_push(list(string()), string()) -> list(string()).
+frag_piece_push(Pieces, S) ->
+    case ((not (Pieces =:= nil orelse Pieces =:= [])) andalso
+        (al_len(al_car(Pieces)) < al_wrap((2 * al_len(S))))) of
+        true -> frag_piece_push(al_cdr(Pieces), (al_car(Pieces) ++ S));
+        false -> al_cons(S, Pieces)
+    end.
+
+%% Sum byte lengths across piece stack (O(log N) <= 14 pieces) to validate hs-frag-len integrity.
+% local
+% -spec frag_pieces_sum(list(string()), integer()) -> integer().
+frag_pieces_sum(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false -> frag_pieces_sum(al_cdr(Ps), al_wrap((Acc + al_len(al_car(Ps)))))
+    end.
+
+%% Collect the first need (<= 4) bytes from oldest-first piece list into sb without flattening large fragments.
+% local
+% !unique: Sb: !strbuf
+% -spec frag_head4(list(string()), integer(), strbuf()) -> string().
+frag_head4(Ps, Need, Sb) ->
+    case ((Need =< 0) orelse (Ps =:= nil orelse Ps =:= [])) of
+        true -> strbuf_to_str(Sb);
+        false ->
+            P = al_car(Ps),
+            Pl = al_len(P),
+            K = case (Pl < Need) of
+                true -> Pl;
+                false -> Need
+            end,
+            frag_head4(
+                al_cdr(Ps),
+                al_wrap((Need - K)),
+                strbuf_push_str_bang(
+                    Sb,
+                    case (K =:= Pl) of
+                        true -> P;
+                        false -> al_sub(P, 0, K)
+                    end
+                )
+            )
+    end.
+
+%% Read 4 + u24_be(frag[1..4]) from reversed piece stack (requires frag-len >= 4) without joining the full buffer.
+% local
+% -spec frag_peek_mlen(list(string())) -> integer().
+frag_peek_mlen(Pieces) ->
+    Rev = lists:reverse(Pieces),
+    H = case (al_len(al_car(Rev)) >= 4) of
+        true -> al_car(Rev);
+        false -> frag_head4(Rev, 4, strbuf_new(4))
+    end,
+    al_wrap((4 + acr_tls_crypto:u24_be_at(H, 1))).
+
+%% Flatten reversed piece stack into one contiguous string (O(1) for 0/1 pieces, single bytes-concat otherwise).
+% local
+% -spec frag_join(list(string())) -> string().
+frag_join(Pieces) ->
+    case (Pieces =:= nil orelse Pieces =:= []) of
+        true -> "";
+        false -> case al_null(al_cdr(Pieces)) of
+            true -> al_car(Pieces);
+            false -> bytes_concat(lists:reverse(Pieces))
+        end
+    end.
+
+%% True iff stage is one of the post-ServerHello encrypted handshake stages.
+% local
+% -spec enc_hs_stage_p(integer()) -> boolean().
+enc_hs_stage_p(St) ->
+    ((St =:= sansio_stage_sh_done()) orelse
+        (St =:= sansio_stage_ee_done()) orelse
+        (St =:= sansio_stage_cert_done()) orelse
+        (St =:= sansio_stage_cv_done()) orelse
+        (St =:= sansio_stage_cr_done())).
+
+%% Advance past one u32-be length-prefixed field in s[off..lim), returning next offset or -1 on error.
+% local
+% -spec skip_lv32(string(), integer(), integer()) -> integer().
+skip_lv32(S, Off, Lim) ->
+    case ((Off < 0) orelse (al_wrap((Off + 4)) > Lim)) of
+        true -> -1;
+        false ->
+            L = u32_be_at(S, Off),
+            Nxt = al_wrap((al_wrap((Off + 4)) + L)),
+            case ((L < 0) orelse (Nxt > Lim)) of
+                true -> -1;
+                false -> Nxt
+            end
+    end.
+
+%% Zero-alloc structural validation of an encoded DER certificate list inside s[off..lim).
+% local
+% -spec der_list_valid_loop(string(), integer(), integer(), integer()) -> boolean().
+der_list_valid_loop(S, Off, Lim, Rem) ->
+    case (Rem =< 0) of
+        true -> (Off =:= Lim);
+        false ->
+            Nxt = skip_lv32(S, Off, Lim),
+            case (Nxt < 0) of
+                true -> nil;
+                false -> der_list_valid_loop(S, Nxt, Lim, al_wrap((Rem - 1)))
+            end
+    end.
+
+%% True iff ctx's structured hs-frag-pieces/hs-frag-len invariants hold (checked before CCS and HS fast paths).
+% local
+% -spec ctx_frags_valid_p(sansiocorectx()) -> boolean().
+ctx_frags_valid_p(Ctx) ->
+    Ps = sansiocorectx_hs_frag_pieces(Ctx),
+    Fl = sansiocorectx_hs_frag_len(Ctx),
+    ((Fl >= 0) andalso (Fl =< max_hs_frag()) andalso (frag_pieces_sum(Ps, 0) =:= Fl)).
+
+%% O(1) zero-alloc probe: validate full HsState framing (p1..p7 + DER list + exact end) in an encrypted HS stage
+%% with empty embedded frag-buf; return blob rx-seq, or -1 if malformed/non-fast.
+% local
+% -spec enc_hs_fast_seq(string()) -> integer().
+enc_hs_fast_seq(S) ->
+    N = al_len(S),
+    case ((N < 44) orelse (not al_truthy(enc_hs_stage_p(al_at(S, 34))))) of
+        true -> -1;
+        false ->
+            O1 = skip_lv32(S, 40, N),
+            O2 = case (O1 < 0) of
+                true -> -1;
+                false -> skip_lv32(S, O1, N)
+            end,
+            O3 = case ((O2 >= 0) andalso (al_wrap((O2 + 4)) =< N) andalso (u32_be_at(S, O2) =:= 0)) of
+                true -> al_wrap((O2 + 4));
+                false -> -1
+            end,
+            O4 = case (O3 < 0) of
+                true -> -1;
+                false -> skip_lv32(S, O3, N)
+            end,
+            O5 = case (O4 < 0) of
+                true -> -1;
+                false -> skip_lv32(S, O4, N)
+            end,
+            O6 = case (O5 < 0) of
+                true -> -1;
+                false -> skip_lv32(S, O5, N)
+            end,
+            O7 = case (O6 < 0) of
+                true -> -1;
+                false -> skip_lv32(S, O6, N)
+            end,
+            D5s = al_wrap((O4 + 4)),
+            case ((O7 =:= N) andalso
+                (al_wrap((O5 - D5s)) >= 2) andalso
+                al_truthy(der_list_valid_loop(S, al_wrap((D5s + 2)), O5, acr_tls_crypto:u16_be_at(S, D5s)))) of
+                true -> u32_be_at(S, 36);
+                false -> -1
+            end
+    end.
+
+%% Decode (bag . hs) from ctx, merging live structured hs-frag-pieces/rx-seq or honoring an embedded frag-buf.
+% local
+% -spec decode_ctx_hs(sansiocorectx()) -> {slotbag(), hsstate()} | nil.
+decode_ctx_hs(Ctx) ->
+    Cur = decode_hs_blob(sansiocorectx_hs_state(Ctx)),
+    case (Cur =:= nil orelse Cur =:= []) of
+        true -> nil;
+        false ->
+            Bag = al_car(Cur),
+            Hs = al_cdr(Cur),
+            St = hsstate_stage(Hs),
+            Cseq = sansiocorectx_rx_seq(Ctx),
+            Bseq = hsstate_hs_rx_seq(Hs),
+            Cps = sansiocorectx_hs_frag_pieces(Ctx),
+            Cfl = sansiocorectx_hs_frag_len(Ctx),
+            HasLive = ((not (Cps =:= nil orelse Cps =:= [])) orelse (not (Cfl =:= 0))),
+            case ((Cseq < 0) orelse (Cfl < 0) orelse (Cfl > max_hs_frag())) of
+                true -> nil;
+                false -> case (not al_truthy(enc_hs_stage_p(St))) of
+                    true -> case al_truthy(HasLive) of
+                        true -> nil;
+                        false -> Cur
+                    end;
+                    false -> case ((al_truthy(HasLive) orelse (Cseq > 0)) andalso (Cseq < Bseq)) of
+                        true -> nil;
+                        false -> case (al_truthy(HasLive) andalso
+                            ((hsstate_frag_len(Hs) > 0) orelse (not (frag_pieces_sum(Cps, 0) =:= Cfl)))) of
+                            true -> nil;
+                            false -> al_cons(Bag, make_hsstate(
+    St,
+    hsstate_kex_hybrid(Hs),
+    case (Cseq > Bseq) of
+        true -> Cseq;
+        false -> Bseq
+    end,
+    hsstate_wrapped_sec(Hs),
+    hsstate_transcript(Hs),
+    case al_truthy(HasLive) of
+        true -> Cps;
+        false -> hsstate_frag_pieces(Hs)
+    end,
+    case al_truthy(HasLive) of
+        true -> Cfl;
+        false -> hsstate_frag_len(Hs)
+    end,
+    hsstate_alpn(Hs),
+    hsstate_cert_ders(Hs),
+    hsstate_cv_pubkey(Hs),
+    hsstate_cr_ctx(Hs)
+))
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return ctx updated with serialized (bag, hs) metadata (empty embedded frag-buf) + structured hs-frag-pieces.
+% local
+% -spec ctx_with_hs(sansiocorectx(), slotbag(), hsstate()) -> sansiocorectx().
+ctx_with_hs(Ctx, Bag, Hs) ->
+    make_sansiocorectx(
+        sansiocorectx_ctx_id(Ctx),
+        0,
+        0,
+        hsstate_hs_rx_seq(Hs),
+        sansiocorectx_aead_limit(Ctx),
+        sansiocorectx_suite_id(Ctx),
+        nil,
+        sansiocorectx_slot_handle(Ctx),
+        encode_hs_blob(Bag, Hs),
+        hsstate_frag_pieces(Hs),
+        hsstate_frag_len(Hs)
+    ).
+
+%% Advance only rx-seq + structured hs-frag-pieces/hs-frag-len on partial HS records, reusing hs-state by pointer.
+% local
+% -spec ctx_with_frags(sansiocorectx(), integer(), list(string()), integer()) -> sansiocorectx().
+ctx_with_frags(Ctx, RxSeq, Ps, Fl) ->
+    make_sansiocorectx(
+        sansiocorectx_ctx_id(Ctx),
+        0,
+        0,
+        RxSeq,
+        sansiocorectx_aead_limit(Ctx),
+        sansiocorectx_suite_id(Ctx),
+        nil,
+        sansiocorectx_slot_handle(Ctx),
+        sansiocorectx_hs_state(Ctx),
+        Ps,
+        Fl
+    ).
+
+%% Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+% local
+% -spec fail_step(sansiocorectx(), string()) -> sansiostep().
+fail_step(Ctx, Code) ->
+    sansio_wipe_ctx_slots_bang(Ctx),
+    {sansstepfatal, sansiocorectx_ctx_id(Ctx), Code}.
+
 %% Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
 % local
-% -spec apply_enc_hs_msg(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), hsstate(), string(), string(), integer(), integer(), integer(), integer()) -> result:result({hsstate(), result:option(sansiostep())}, string()).
-apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap) ->
+% -spec apply_enc_hs_msg(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), hsstate(), string(), list(string()), integer(), integer(), integer(), integer(), integer()) -> result:result({hsstate(), result:option(sansiostep())}, string()).
+apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestPs, RestLen, Tq, LoMs, HiMs, OutCap) ->
     Stage = hsstate_stage(Hs),
     Typ = al_at(Msg, 0),
     Tr0 = hsstate_transcript(Hs),
@@ -2239,7 +2515,8 @@ apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap
                             hsstate_hs_rx_seq(Hs),
                             hsstate_wrapped_sec(Hs),
                             Tr1,
-                            RestFrag,
+                            RestPs,
+                            RestLen,
                             Alpn,
                             nil,
                             "",
@@ -2260,7 +2537,8 @@ apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap
                                 hsstate_hs_rx_seq(Hs),
                                 hsstate_wrapped_sec(Hs),
                                 Tr1,
-                                RestFrag,
+                                RestPs,
+                                RestLen,
                                 hsstate_alpn(Hs),
                                 nil,
                                 "",
@@ -2281,7 +2559,8 @@ apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap
                                     hsstate_hs_rx_seq(Hs),
                                     hsstate_wrapped_sec(Hs),
                                     Tr1,
-                                    RestFrag,
+                                    RestPs,
+                                    RestLen,
                                     hsstate_alpn(Hs),
                                     Ders,
                                     "",
@@ -2310,7 +2589,8 @@ apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap
                                                     hsstate_hs_rx_seq(Hs),
                                                     hsstate_wrapped_sec(Hs),
                                                     Tr1,
-                                                    RestFrag,
+                                                    RestPs,
+                                                    RestLen,
                                                     hsstate_alpn(Hs),
                                                     Ders_1,
                                                     spki_canonical_bytes(Pub),
@@ -2322,7 +2602,7 @@ apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap
                                 end
                         end;
                         false -> case ((Stage =:= sansio_stage_cv_done()) andalso (Typ =:= 20)) of
-                            true -> case (al_len(RestFrag) > 0) of
+                            true -> case (RestLen > 0) of
                                 true -> result:err("ERR_NET_PROTO");
                                 false -> result:ok(al_cons(Hs, result:some(finish_handshake(Ctx, Cfg, Cred, Bag0, Hs, Msg, Tq, LoMs, HiMs, OutCap))))
                             end;
@@ -2334,72 +2614,47 @@ apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestFrag, Tq, LoMs, HiMs, OutCap
         end
     end.
 
-%% Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
+%% Drain all complete 4-byte-framed handshake messages buffered in hs.frag-pieces, joining only once ready.
 % local
-% -spec drain_enc_hs_msgs(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), hsstate(), integer(), integer(), integer(), integer()) -> sansiostep().
+% -spec drain_enc_hs_msgs(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), hsstate(), integer(), integer(), integer(), integer()) -> result:result({hsstate(), result:option(sansiostep())}, string()).
 drain_enc_hs_msgs(Ctx, Cfg, Cred, Bag0, Hs, Tq, LoMs, HiMs, OutCap) ->
-    Fb = hsstate_frag_buf(Hs),
-    Fl = al_len(Fb),
-    Cid = sansiocorectx_ctx_id(Ctx),
-    Sh = sansiocorectx_slot_handle(Ctx),
+    Fl = hsstate_frag_len(Hs),
     case (Fl < 4) of
-        true -> Ctx1 = make_sansiocorectx(
-            Cid,
-            0,
-            0,
-            0,
-            sansiocorectx_aead_limit(Ctx),
-            sansiocorectx_suite_id(Ctx),
-            nil,
-            Sh,
-            encode_hs_blob(Bag0, Hs)
-        ),
-        {sansstepok, Ctx1, "", {sansevnone}};
-        false -> Mlen = al_wrap((4 + acr_tls_crypto:u24_be_at(Fb, 1))),
-        case (Mlen > max_hs_frag()) of
-            true -> wipe_slot_bag_bang(Bag0),
-            {sansstepfatal, Cid, "ERR_SIZE"};
-            false -> case (Fl < Mlen) of
-                true -> Ctx1_1 = make_sansiocorectx(
-                    Cid,
-                    0,
-                    0,
-                    0,
-                    sansiocorectx_aead_limit(Ctx),
-                    sansiocorectx_suite_id(Ctx),
-                    nil,
-                    Sh,
-                    encode_hs_blob(Bag0, Hs)
-                ),
-                {sansstepok, Ctx1_1, "", {sansevnone}};
-                false -> Msg = al_sub(Fb, 0, Mlen),
-                Rest = al_sub(Fb, Mlen, Fl),
-                case apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, Rest, Tq, LoMs, HiMs, OutCap) of
-                    _ -> wipe_slot_bag_bang(Bag0),
-                    {sansstepfatal, Cid, e};
-                    _ -> case al_cdr(pr) of
-                        _ -> done;
-                        _ -> drain_enc_hs_msgs(Ctx, Cfg, Cred, Bag0, al_car(pr), Tq, LoMs, HiMs, OutCap);
+        true -> result:ok(al_cons(Hs, result:none()));
+        false ->
+            Mlen = frag_peek_mlen(hsstate_frag_pieces(Hs)),
+            case (Mlen > max_hs_frag()) of
+                true -> result:err("ERR_SIZE");
+                false -> case (Fl < Mlen) of
+                    true -> result:ok(al_cons(Hs, result:none()));
+                    false -> Fb = frag_join(hsstate_frag_pieces(Hs)),
+                    Msg = al_sub(Fb, 0, Mlen),
+                    Rem = al_wrap((Fl - Mlen)),
+                    RestPs = case (Rem =:= 0) of
+                        true -> nil;
+                        false -> [al_sub(Fb, Mlen, Fl)]
+                    end,
+                    case apply_enc_hs_msg(Ctx, Cfg, Cred, Bag0, Hs, Msg, RestPs, Rem, Tq, LoMs, HiMs, OutCap) of
+                        _ -> result:err(e);
+                        _ -> case al_cdr(pr) of
+                            _ -> result:ok(pr);
+                            _ -> drain_enc_hs_msgs(Ctx, Cfg, Cred, Bag0, al_car(pr), Tq, LoMs, HiMs, OutCap);
+                            _ -> nil
+                        end;
                         _ -> nil
-                    end;
-                    _ -> nil
+                    end
                 end
             end
-        end
     end.
 
-%% Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
+%% Decrypt and validate one encrypted server handshake record (type 23), returning its non-empty HS fragment.
 % local
-% -spec step_enc_hs_record(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), hsstate(), string(), integer(), integer(), integer(), integer()) -> sansiostep().
-step_enc_hs_record(Ctx, Cfg, Cred, Bag0, Hs, Rec, Tq, LoMs, HiMs, OutCap) ->
-    Cid = sansiocorectx_ctx_id(Ctx),
-    Ctag = slotbag_ctag(Bag0),
-    Cipher = ctag_to_cipher(Ctag),
+% -spec decrypt_hs_frag(slotbag(), integer(), integer(), string()) -> result:result(string(), string()).
+decrypt_hs_frag(Bag0, Seq, Fl, Rec) ->
+    Cipher = ctag_to_cipher(slotbag_ctag(Bag0)),
     Halg = cipher_to_halg(Cipher),
     SShs = slotbag_s2(Bag0),
     SShk = slotbag_s3(Bag0),
-    FailBang = fun(Code) -> wipe_slot_bag_bang(Bag0),
-        {sansstepfatal, Cid, Code} end,
     case ((al_len(Rec) < 22) orelse
         (not (al_at(Rec, 0) =:= 23)) orelse
         (not (al_at(Rec, 1) =:= 3)) orelse
@@ -2411,43 +2666,27 @@ step_enc_hs_record(Ctx, Cfg, Cred, Bag0, Hs, Rec, Tq, LoMs, HiMs, OutCap) ->
         (SShk =< 0) orelse
         (not al_truthy(secret_slot_live_p(SShs))) orelse
         (not al_truthy(secret_slot_live_p(SShk)))) of
-        true -> FailBang("ERR_NET_PROTO");
-        false -> case (hsstate_hs_rx_seq(Hs) >= 64) of
-            true -> FailBang("ERR_LIMIT");
+        true -> result:err("ERR_NET_PROTO");
+        false -> case (Seq >= 64) of
+            true -> result:err("ERR_LIMIT");
             false -> Hdr = al_sub(Rec, 0, 5),
             Ct = al_sub(Rec, 5, al_len(Rec)),
             Iv = secret_slot_hkdf_iv12(Halg, SShs, sansio_hkdf_label(12, "iv", "")),
-            Seq = hsstate_hs_rx_seq(Hs),
             Inner = case (al_len(Iv) =:= 12) of
                 true -> acr_tls_pqc:tls_slot_open(Cipher, SShk, sansio_tls_nonce(Iv, Seq), Hdr, Ct);
                 false -> nil
             end,
             case (Inner =:= nil orelse Inner =:= []) of
-                true -> FailBang("ERR_TLS_BAD_RECORD_MAC");
+                true -> result:err("ERR_TLS_BAD_RECORD_MAC");
                 false ->
                     Sp = strip_inner(Inner),
-                    case (Sp =:= nil orelse Sp =:= []) of
-                        true -> FailBang("ERR_NET_PROTO");
-                        false -> case (not (al_car(Sp) =:= 22)) of
-                            true -> FailBang("ERR_NET_PROTO");
-                            false -> case ((al_len(al_cdr(Sp)) =:= 0) orelse (al_len(al_cdr(Sp)) > max_plaintext())) of
-                                true -> FailBang("ERR_NET_PROTO");
-                                false -> case (al_wrap((al_len(hsstate_frag_buf(Hs)) + al_len(al_cdr(Sp)))) > max_hs_frag()) of
-                                    true -> FailBang("ERR_SIZE");
-                                    false -> Hs1 = make_hsstate(
-                                        hsstate_stage(Hs),
-                                        hsstate_kex_hybrid(Hs),
-                                        al_wrap((Seq + 1)),
-                                        hsstate_wrapped_sec(Hs),
-                                        hsstate_transcript(Hs),
-                                        (hsstate_frag_buf(Hs) ++ al_cdr(Sp)),
-                                        hsstate_alpn(Hs),
-                                        hsstate_cert_ders(Hs),
-                                        hsstate_cv_pubkey(Hs),
-                                        hsstate_cr_ctx(Hs)
-                                    ),
-                                    drain_enc_hs_msgs(Ctx, Cfg, Cred, Bag0, Hs1, Tq, LoMs, HiMs, OutCap)
-                                end
+                    case ((Sp =:= nil orelse Sp =:= []) orelse (not (al_car(Sp) =:= 22))) of
+                        true -> result:err("ERR_NET_PROTO");
+                        false -> case ((al_len(al_cdr(Sp)) =:= 0) orelse (al_len(al_cdr(Sp)) > max_plaintext())) of
+                            true -> result:err("ERR_NET_PROTO");
+                            false -> case (al_wrap((Fl + al_len(al_cdr(Sp)))) > max_hs_frag()) of
+                                true -> result:err("ERR_SIZE");
+                                false -> result:ok(al_cdr(Sp))
                             end
                         end
                     end
@@ -2455,39 +2694,99 @@ step_enc_hs_record(Ctx, Cfg, Cred, Bag0, Hs, Rec, Tq, LoMs, HiMs, OutCap) ->
         end
     end.
 
-%% Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
+%% Decrypt one encrypted server handshake record (type 23) and push its inner HS fragment onto the piece stack.
 % local
-% -spec step_single_hs_rec(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, string(), integer(), integer(), integer(), integer()) -> sansiostep().
-step_single_hs_rec(Ctx, Cfg, Cred, Rec, Tq, LoMs, HiMs, OutCap) ->
-    Cid = sansiocorectx_ctx_id(Ctx),
-    case (al_truthy(sansiocorectx_wiped(Ctx)) orelse
-        (sansiocorectx_epoch(Ctx) > 0) orelse
-        (sansiocorectx_slot_handle(Ctx) =< 0)) of
-        true -> sansio_wipe_ctx_slots_bang(Ctx),
-        {sansstepfatal, Cid, "ERR_STATE"};
-        false -> case ((al_len(Rec) =:= 6) andalso
-            (al_at(Rec, 0) =:= 20) andalso
-            (al_at(Rec, 1) =:= 3) andalso
-            (al_at(Rec, 2) =:= 3) andalso
-            (al_at(Rec, 3) =:= 0) andalso
-            (al_at(Rec, 4) =:= 1) andalso
-            (al_at(Rec, 5) =:= 1)) of
-            true -> {sansstepok, Ctx, "", {sansevnone}};
-            false -> Dec = decode_hs_blob(sansiocorectx_hs_state(Ctx)),
-            case (Dec =:= nil orelse Dec =:= []) of
-                true ->
-                    sansio_wipe_ctx_slots_bang(Ctx),
-                    {sansstepfatal, Cid, "ERR_STATE"};
-                false ->
-                    Bag0 = al_car(Dec),
-                    Hs = al_cdr(Dec),
-                    case ((hsstate_stage(Hs) =:= sansio_stage_ch_sent()) orelse
-                        (hsstate_stage(Hs) =:= sansio_stage_hrr_sent())) of
-                        true -> step_server_hello(Ctx, Cfg, Bag0, Hs, Rec, OutCap);
-                        false -> step_enc_hs_record(Ctx, Cfg, Cred, Bag0, Hs, Rec, Tq, LoMs, HiMs, OutCap)
-                    end
+% -spec step_enc_hs_record(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), hsstate(), string(), integer(), integer(), integer(), integer()) -> result:result({hsstate(), result:option(sansiostep())}, string()).
+step_enc_hs_record(Ctx, Cfg, Cred, Bag0, Hs, Rec, Tq, LoMs, HiMs, OutCap) ->
+    Seq = hsstate_hs_rx_seq(Hs),
+    Fl = hsstate_frag_len(Hs),
+    case decrypt_hs_frag(Bag0, Seq, Fl, Rec) of
+        _ -> result:err(e);
+        _ -> drain_enc_hs_msgs(
+            Ctx,
+            Cfg,
+            Cred,
+            Bag0,
+            make_hsstate(
+                hsstate_stage(Hs),
+                hsstate_kex_hybrid(Hs),
+                al_wrap((Seq + 1)),
+                hsstate_wrapped_sec(Hs),
+                hsstate_transcript(Hs),
+                frag_piece_push(hsstate_frag_pieces(Hs), frag),
+                al_wrap((Fl + al_len(frag))),
+                hsstate_alpn(Hs),
+                hsstate_cert_ders(Hs),
+                hsstate_cv_pubkey(Hs),
+                hsstate_cr_ctx(Hs)
+            ),
+            Tq,
+            LoMs,
+            HiMs,
+            OutCap
+        );
+        _ -> nil
+    end.
+
+%% Zero-reencode fast path for encrypted HS records when dec is nil and hs-state has empty embedded frag-buf:
+%% partial fragments update only ctx.(rx-seq, hs-frag-pieces, hs-frag-len) in O(log N); decodes hs-state only once ready.
+% local
+% -spec step_enc_hs_fast(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, slotbag(), integer(), list(string()), integer(), string(), integer(), integer(), integer(), integer()) -> result:result({sansiocorectx(), result:option({hsstate(), result:option(sansiostep())})}, string()).
+step_enc_hs_fast(Ctx, Cfg, Cred, Bag0, Cseq, Ps0, Fl0, Rec, Tq, LoMs, HiMs, OutCap) ->
+    case (not al_truthy(ctx_frags_valid_p(Ctx))) of
+        true -> result:err("ERR_STATE");
+        false ->
+            case decrypt_hs_frag(Bag0, Cseq, Fl0, Rec) of
+                _ -> result:err(e);
+                _ -> Ps1 = frag_piece_push(Ps0, frag),
+                Fl1 = al_wrap((Fl0 + al_len(frag))),
+                Nseq = al_wrap((Cseq + 1)),
+                case (Fl1 < 4) of
+                    true -> result:ok(al_cons(ctx_with_frags(Ctx, Nseq, Ps1, Fl1), result:none()));
+                    false ->
+                        Mlen = frag_peek_mlen(Ps1),
+                        case (Mlen > max_hs_frag()) of
+                            true -> result:err("ERR_SIZE");
+                            false -> case (Fl1 < Mlen) of
+                                true -> result:ok(al_cons(ctx_with_frags(Ctx, Nseq, Ps1, Fl1), result:none()));
+                                false -> Blob = sansiocorectx_hs_state(Ctx),
+                                Hs0 = decode_hs_state(al_sub(Blob, 34, al_len(Blob))),
+                                case (Hs0 =:= nil orelse Hs0 =:= []) of
+                                    true -> result:err("ERR_STATE");
+                                    false ->
+                                        case drain_enc_hs_msgs(
+    Ctx,
+    Cfg,
+    Cred,
+    Bag0,
+    make_hsstate(
+        hsstate_stage(Hs0),
+        hsstate_kex_hybrid(Hs0),
+        Nseq,
+        hsstate_wrapped_sec(Hs0),
+        hsstate_transcript(Hs0),
+        Ps1,
+        Fl1,
+        hsstate_alpn(Hs0),
+        hsstate_cert_ders(Hs0),
+        hsstate_cv_pubkey(Hs0),
+        hsstate_cr_ctx(Hs0)
+    ),
+    Tq,
+    LoMs,
+    HiMs,
+    OutCap
+) of
+                                            _ -> result:err(e);
+                                            _ -> result:ok(al_cons(Ctx, result:some(pr)));
+                                            _ -> nil
+                                        end
+                                end
+                            end
+                        end
+                end;
+                _ -> nil
             end
-        end
     end.
 
 %% True iff rec is the 6-byte RFC 8446 Section D.4 middlebox ChangeCipherSpec dummy record.
@@ -2502,51 +2801,175 @@ ccs_record_p(Rec) ->
         (al_at(Rec, 4) =:= 1) andalso
         (al_at(Rec, 5) =:= 1)).
 
-%% Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
-%% only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+%% Finalize a terminal SansIoStep returned by drain-enc-hs-msgs, rejecting trailing bytes on Done/Ok fail-closed.
 % local
-% -spec on_hs_records_loop(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, string(), integer(), string(), integer(), integer(), integer(), integer()) -> sansiostep().
-on_hs_records_loop(Ctx, Cfg, Cred, Buf, Off, OutAcc, Tq, LoMs, HiMs, OutCap) ->
+% -spec finish_enc_step(sansiostep(), sansiocorectx(), {slotbag(), hsstate()} | nil, slotbag(), hsstate() | nil, integer(), integer(), integer(), string()) -> sansiostep().
+finish_enc_step(Step, Ctx, Dec, Bag0, Hs0, Cid, End, N, OutAcc) ->
+    case Step of
+        {sansstepdone, CtxRdy, Cfin, Pinfo} -> case ((End =:= N) andalso (al_len(OutAcc) =:= 0)) of
+            true -> {sansstepdone, CtxRdy, Cfin, Pinfo};
+            false -> fail_step(CtxRdy, "ERR_NET_PROTO")
+        end;
+        {sansstepretry, _, Code} -> {sansstepretry, case ((Dec =:= nil orelse Dec =:= []) orelse (Hs0 =:= nil orelse Hs0 =:= [])) of
+    true -> Ctx;
+    false -> ctx_with_hs(Ctx, Bag0, Hs0)
+end, Code};
+        {sansstepfatal, _, Code_1} -> fail_step(Ctx, Code_1);
+        {sansstepok, Ctx1, Out1, _} -> case (End =:= N) of
+            true -> {sansstepok, Ctx1, Out1, {sansevnone}};
+            false -> fail_step(Ctx1, "ERR_NET_PROTO")
+        end;
+        _ -> nil
+    end.
+
+%% Loop over one or more concatenated 5-byte-framed handshake records, retaining structured fragments across
+%% both batched records and single-record provider calls with zero per-record closure or hs-state re-encoding.
+% local
+% -spec on_hs_records_loop(sansiocorectx(), sansiocfg(), sansioclientcred() | nil, string(), integer(), string(), {slotbag(), hsstate()} | nil, integer(), integer(), integer(), integer()) -> sansiostep().
+on_hs_records_loop(Ctx, Cfg, Cred, Buf, Off, OutAcc, Dec, Tq, LoMs, HiMs, OutCap) ->
     N = al_len(Buf),
     Cid = sansiocorectx_ctx_id(Ctx),
     case (Off =:= N) of
-        true -> {sansstepok, Ctx, OutAcc, {sansevnone}};
+        true -> {sansstepok, case (Dec =:= nil orelse Dec =:= []) of
+    true -> Ctx;
+    false -> ctx_with_hs(Ctx, al_car(Dec), al_cdr(Dec))
+end, OutAcc, {sansevnone}};
         false -> case (al_wrap((Off + 5)) > N) of
-            true -> sansio_wipe_ctx_slots_bang(Ctx),
-            {sansstepfatal, Cid, "ERR_NET_PROTO"};
+            true -> fail_step(Ctx, "ERR_NET_PROTO");
             false -> Plen = acr_tls_crypto:u16_be_at(Buf, al_wrap((Off + 3))),
             End = al_wrap((al_wrap((Off + 5)) + Plen)),
             case ((Plen > max_ciphertext()) orelse (End > N)) of
-                true ->
-                    sansio_wipe_ctx_slots_bang(Ctx),
-                    {sansstepfatal, Cid, "ERR_NET_PROTO"};
-                false ->
-                    Rec = al_sub(Buf, Off, End),
+                true -> fail_step(Ctx, "ERR_NET_PROTO");
+                false -> case (al_truthy(sansiocorectx_wiped(Ctx)) orelse
+                    (sansiocorectx_epoch(Ctx) > 0) orelse
+                    (sansiocorectx_slot_handle(Ctx) =< 0)) of
+                    true -> fail_step(Ctx, "ERR_STATE");
+                    false -> Rec = al_sub(Buf, Off, End),
                     case ((al_len(OutAcc) > 0) andalso (not al_truthy(ccs_record_p(Rec)))) of
-                        true ->
-                            sansio_wipe_ctx_slots_bang(Ctx),
-                            {sansstepfatal, Cid, "ERR_NET_PROTO"};
-                        false ->
-                            case step_single_hs_rec(Ctx, Cfg, Cred, Rec, Tq, LoMs, HiMs, OutCap) of
-                                {sansstepok, Ctx1, Out1, _} -> Acc1 = case (al_len(Out1) =:= 0) of
-                                    true -> OutAcc;
-                                    false -> (OutAcc ++ Out1)
-                                end,
-                                case (End =:= N) of
-                                    true -> {sansstepok, Ctx1, Acc1, {sansevnone}};
-                                    false -> on_hs_records_loop(Ctx1, Cfg, Cred, Buf, End, Acc1, Tq, LoMs, HiMs, OutCap)
-                                end;
-                                {sansstepdone, CtxRdy, Cfin, Pinfo} -> case ((End =:= N) andalso (al_len(OutAcc) =:= 0)) of
-                                    true -> {sansstepdone, CtxRdy, Cfin, Pinfo};
-                                    false ->
-                                        sansio_wipe_ctx_slots_bang(CtxRdy),
-                                        {sansstepfatal, Cid, "ERR_NET_PROTO"}
-                                end;
-                                {sansstepretry, CtxR, Code} -> {sansstepretry, CtxR, Code};
-                                {sansstepfatal, Fid, Code_1} -> {sansstepfatal, Fid, Code_1};
-                                _ -> nil
+                        true -> fail_step(Ctx, "ERR_NET_PROTO");
+                        false -> case al_truthy(ccs_record_p(Rec)) of
+                            true -> case ((Dec =:= nil orelse Dec =:= []) andalso (not al_truthy(ctx_frags_valid_p(Ctx)))) of
+                                true -> fail_step(Ctx, "ERR_STATE");
+                                false -> on_hs_records_loop(Ctx, Cfg, Cred, Buf, End, OutAcc, Dec, Tq, LoMs, HiMs, OutCap)
+                            end;
+                            false -> HsBlob = sansiocorectx_hs_state(Ctx),
+                            BagF = case (Dec =:= nil orelse Dec =:= []) of
+                                true -> decode_slot_bag(HsBlob, 72);
+                                false -> nil
+                            end,
+                            Bseq = case (BagF =:= nil orelse BagF =:= []) of
+                                true -> -1;
+                                false -> enc_hs_fast_seq(HsBlob)
+                            end,
+                            Cseq = sansiocorectx_rx_seq(Ctx),
+                            case ((Dec =:= nil orelse Dec =:= []) andalso
+                                (not (BagF =:= nil orelse BagF =:= [])) andalso
+                                (Bseq >= 0) andalso
+                                (Cseq >= Bseq)) of
+                                true ->
+                                    case step_enc_hs_fast(
+    Ctx,
+    Cfg,
+    Cred,
+    BagF,
+    Cseq,
+    sansiocorectx_hs_frag_pieces(Ctx),
+    sansiocorectx_hs_frag_len(Ctx),
+    Rec,
+    Tq,
+    LoMs,
+    HiMs,
+    OutCap
+) of
+                                        _ -> wipe_slot_bag_bang(BagF),
+                                        fail_step(Ctx, e);
+                                        _ -> case al_cdr(fr) of
+                                            _ -> on_hs_records_loop(al_car(fr), Cfg, Cred, Buf, End, OutAcc, nil, Tq, LoMs, HiMs, OutCap);
+                                            _ -> case al_cdr(pr) of
+                                                _ -> on_hs_records_loop(
+                                                    Ctx,
+                                                    Cfg,
+                                                    Cred,
+                                                    Buf,
+                                                    End,
+                                                    OutAcc,
+                                                    al_cons(BagF, al_car(pr)),
+                                                    Tq,
+                                                    LoMs,
+                                                    HiMs,
+                                                    OutCap
+                                                );
+                                                _ -> finish_enc_step(step, Ctx, nil, BagF, nil, Cid, End, N, OutAcc);
+                                                _ -> nil
+                                            end;
+                                            _ -> nil
+                                        end;
+                                        _ -> nil
+                                    end;
+                                false ->
+                                    Cur = case (Dec =:= nil orelse Dec =:= []) of
+                                        true -> decode_ctx_hs(Ctx);
+                                        false -> Dec
+                                    end,
+                                    case (Cur =:= nil orelse Cur =:= []) of
+                                        true -> fail_step(Ctx, "ERR_STATE");
+                                        false ->
+                                            Bag0 = al_car(Cur),
+                                            Hs = al_cdr(Cur),
+                                            case ((hsstate_stage(Hs) =:= sansio_stage_ch_sent()) orelse
+                                                (hsstate_stage(Hs) =:= sansio_stage_hrr_sent())) of
+                                                true ->
+                                                    case step_server_hello(Ctx, Cfg, Bag0, Hs, Rec, OutCap) of
+                                                        {sansstepok, Ctx1, Out1, _} -> on_hs_records_loop(
+                                                            Ctx1,
+                                                            Cfg,
+                                                            Cred,
+                                                            Buf,
+                                                            End,
+                                                            case (al_len(Out1) =:= 0) of
+                                                                true -> OutAcc;
+                                                                false -> (OutAcc ++ Out1)
+                                                            end,
+                                                            nil,
+                                                            Tq,
+                                                            LoMs,
+                                                            HiMs,
+                                                            OutCap
+                                                        );
+                                                        {sansstepdone, CtxRdy, _, _} -> fail_step(CtxRdy, "ERR_NET_PROTO");
+                                                        {sansstepretry, CtxR, Code} -> {sansstepretry, CtxR, Code};
+                                                        {sansstepfatal, Fid, Code_1} -> {sansstepfatal, Fid, Code_1};
+                                                        _ -> nil
+                                                    end;
+                                                false ->
+                                                    case step_enc_hs_record(Ctx, Cfg, Cred, Bag0, Hs, Rec, Tq, LoMs, HiMs, OutCap) of
+                                                        _ -> wipe_slot_bag_bang(Bag0),
+                                                        fail_step(Ctx, e);
+                                                        _ -> case al_cdr(pr) of
+                                                            _ -> on_hs_records_loop(
+                                                                Ctx,
+                                                                Cfg,
+                                                                Cred,
+                                                                Buf,
+                                                                End,
+                                                                OutAcc,
+                                                                al_cons(Bag0, al_car(pr)),
+                                                                Tq,
+                                                                LoMs,
+                                                                HiMs,
+                                                                OutCap
+                                                            );
+                                                            _ -> finish_enc_step(step, Ctx, Dec, Bag0, Hs, Cid, End, N, OutAcc);
+                                                            _ -> nil
+                                                        end;
+                                                        _ -> nil
+                                                    end
+                                            end
+                                    end
                             end
+                        end
                     end
+                end
             end
         end
     end.
@@ -2567,7 +2990,7 @@ sansio_on_hs_record_mtls(Ctx, Cfg, Cred, RecBytes, Tq, LoMs, HiMs, OutCap) ->
             end,
             case (al_truthy(Multi) andalso (OutCap < MinCap)) of
                 true -> {sansstepretry, Ctx, "ERR_SIZE"};
-                false -> on_hs_records_loop(Ctx, Cfg, Cred, RecBytes, 0, "", Tq, LoMs, HiMs, OutCap)
+                false -> on_hs_records_loop(Ctx, Cfg, Cred, RecBytes, 0, "", nil, Tq, LoMs, HiMs, OutCap)
             end
     end.
 
@@ -2610,13 +3033,6 @@ valid_nst_loop(Body, Off, N, Cnt) ->
 valid_nst_p(Body) ->
     valid_nst_loop(Body, 0, al_len(Body), 0).
 
-%% Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
-% local
-% -spec fail_step(sansiocorectx(), string()) -> sansiostep().
-fail_step(Ctx, Code) ->
-    sansio_wipe_ctx_slots_bang(Ctx),
-    {sansstepfatal, sansiocorectx_ctx_id(Ctx), Code}.
-
 %% Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
 %% Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
 %% secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
@@ -2655,7 +3071,9 @@ sansio_open_app(Ctx, RecBytes, OutCap) ->
                                     sansiocorectx_suite_id(Ctx),
                                     nil,
                                     PairSl,
-                                    ""
+                                    "",
+                                    nil,
+                                    0
                                 ),
                                 case (Ict =:= 23) of
                                     true -> case (al_len(Body) > max_plaintext()) of
@@ -2716,7 +3134,9 @@ sansio_open_app(Ctx, RecBytes, OutCap) ->
                                                             sansiocorectx_suite_id(Ctx),
                                                             nil,
                                                             NewPair,
-                                                            ""
+                                                            "",
+                                                            nil,
+                                                            0
                                                         ),
                                                         {sansstepok, CtxKu, "", {sansevkeyupdate, Req}}
                                                 end;
@@ -2743,41 +3163,36 @@ seal_inner_record(Ctx, Ict, Body, OutCap) ->
     PairSl = sansiocorectx_slot_handle(Ctx),
     Need = al_wrap((22 + al_len(Body))),
     case (al_truthy(sansiocorectx_wiped(Ctx)) orelse (PairSl =< 0)) of
-        true -> sansio_wipe_ctx_slots_bang(Ctx),
-        {sansstepfatal, Cid, "ERR_STATE"};
+        true -> fail_step(Ctx, "ERR_STATE");
         false -> case (sansiocorectx_epoch(Ctx) < 1) of
             true -> {sansstepretry, Ctx, "ERR_STATE"};
             false -> Stag = ready_slot_stag(Ctx),
             case (Stag =< 0) of
-                true -> sansio_wipe_ctx_slots_bang(Ctx),
-                {sansstepfatal, Cid, "ERR_STATE"};
+                true -> fail_step(Ctx, "ERR_STATE");
                 false -> case ((sansiocorectx_tx_seq(Ctx) < 0) orelse
                     (sansiocorectx_tx_seq(Ctx) >= sansiocorectx_aead_limit(Ctx))) of
-                    true -> sansio_wipe_ctx_slots_bang(Ctx),
-                    {sansstepfatal, Cid, "ERR_LIMIT"};
+                    true -> fail_step(Ctx, "ERR_LIMIT");
                     false -> case (al_len(Body) > max_plaintext()) of
-                        true -> sansio_wipe_ctx_slots_bang(Ctx),
-                        {sansstepfatal, Cid, "ERR_SIZE"};
+                        true -> fail_step(Ctx, "ERR_SIZE");
                         false -> case (OutCap < Need) of
                             true -> {sansstepretry, Ctx, "ERR_SIZE"};
                             false -> Wire = secret_slot_tls13_seal(Stag, PairSl, sansiocorectx_tx_seq(Ctx), Ict, Body),
                             case (not (al_len(Wire) =:= Need)) of
-                                true ->
-                                    sansio_wipe_ctx_slots_bang(Ctx),
-                                    {sansstepfatal, Cid, "ERR_STATE"};
+                                true -> fail_step(Ctx, "ERR_STATE");
                                 false ->
-                                    Ctx1 = make_sansiocorectx(
-                                        Cid,
-                                        sansiocorectx_epoch(Ctx),
-                                        al_wrap((sansiocorectx_tx_seq(Ctx) + 1)),
-                                        sansiocorectx_rx_seq(Ctx),
-                                        sansiocorectx_aead_limit(Ctx),
-                                        sansiocorectx_suite_id(Ctx),
-                                        nil,
-                                        PairSl,
-                                        ""
-                                    ),
-                                    {sansstepok, Ctx1, Wire, {sansevnone}}
+                                    {sansstepok, make_sansiocorectx(
+    Cid,
+    sansiocorectx_epoch(Ctx),
+    al_wrap((sansiocorectx_tx_seq(Ctx) + 1)),
+    sansiocorectx_rx_seq(Ctx),
+    sansiocorectx_aead_limit(Ctx),
+    sansiocorectx_suite_id(Ctx),
+    nil,
+    PairSl,
+    "",
+    nil,
+    0
+), Wire, {sansevnone}}
                             end
                         end
                     end
@@ -2806,13 +3221,11 @@ sansio_seal_key_update(Ctx, UpdateReq, OutCap) ->
         )
     ),
     case (not al_truthy(sansio_ctx_slots_live_p(Ctx))) of
-        true -> sansio_wipe_ctx_slots_bang(Ctx),
-        {sansstepfatal, Cid, "ERR_STATE"};
+        true -> fail_step(Ctx, "ERR_STATE");
         false -> case (OutCap < 27) of
             true -> {sansstepretry, Ctx, "ERR_SIZE"};
             false -> case seal_inner_record(Ctx, 22, KuBody, OutCap) of
-                {sansstepok, _, Wire, _} -> Plen = secret_slot_len(PairSl),
-                Cipher = ready_slot_cipher(sansiocorectx_suite_id(Ctx), Plen),
+                {sansstepok, _, Wire, _} -> Cipher = ready_slot_cipher(sansiocorectx_suite_id(Ctx), secret_slot_len(PairSl)),
                 Hl = acr_tls_crypto:tls_cipher_hash_len(Cipher),
                 Halg = cipher_to_halg(Cipher),
                 TxSec = secret_slot_slice(PairSl, 0, Hl),
@@ -2827,28 +3240,26 @@ sansio_seal_key_update(Ctx, UpdateReq, OutCap) ->
                 end,
                 _W = acr_tls_pqc:tls_slot_wipe_all_bang(TxSec, RxSec, NtxSec, 0),
                 case (NewPair =< 0) of
-                    true ->
-                        sansio_wipe_ctx_slots_bang(Ctx),
-                        {sansstepfatal, Cid, "ERR_STATE"};
+                    true -> fail_step(Ctx, "ERR_STATE");
                     false ->
                         secret_slot_wipe_bang(PairSl),
-                        Ctx1 = make_sansiocorectx(
-                            Cid,
-                            al_wrap((sansiocorectx_epoch(Ctx) + 1)),
-                            0,
-                            sansiocorectx_rx_seq(Ctx),
-                            sansiocorectx_aead_limit(Ctx),
-                            sansiocorectx_suite_id(Ctx),
-                            nil,
-                            NewPair,
-                            ""
-                        ),
-                        {sansstepok, Ctx1, Wire, {sansevnone}}
+                        {sansstepok, make_sansiocorectx(
+    Cid,
+    al_wrap((sansiocorectx_epoch(Ctx) + 1)),
+    0,
+    sansiocorectx_rx_seq(Ctx),
+    sansiocorectx_aead_limit(Ctx),
+    sansiocorectx_suite_id(Ctx),
+    nil,
+    NewPair,
+    "",
+    nil,
+    0
+), Wire, {sansevnone}}
                 end;
                 {sansstepretry, CtxR, Code} -> {sansstepretry, CtxR, Code};
                 {sansstepfatal, Fid, Code_1} -> {sansstepfatal, Fid, Code_1};
-                {sansstepdone, _, _, _} -> sansio_wipe_ctx_slots_bang(Ctx),
-                {sansstepfatal, Cid, "ERR_STATE"};
+                {sansstepdone, _, _, _} -> fail_step(Ctx, "ERR_STATE");
                 _ -> nil
             end
         end
@@ -2858,9 +3269,7 @@ sansio_seal_key_update(Ctx, UpdateReq, OutCap) ->
 % -spec sansio_seal_close_notify(sansiocorectx(), integer()) -> sansiostep().
 sansio_seal_close_notify(Ctx, OutCap) ->
     case (not al_truthy(sansio_ctx_slots_live_p(Ctx))) of
-        true ->
-            sansio_wipe_ctx_slots_bang(Ctx),
-            {sansstepfatal, sansiocorectx_ctx_id(Ctx), "ERR_STATE"};
+        true -> fail_step(Ctx, "ERR_STATE");
         false -> seal_inner_record(Ctx, 21, (bytes_byte(1) ++ bytes_byte(0)), OutCap)
     end.
 
@@ -2877,26 +3286,22 @@ sansio_scrub_ctx_bang(Ctx) ->
         sansiocorectx_suite_id(Ctx),
         true,
         0,
-        ""
+        "",
+        nil,
+        0
     ).
 
 %% Build an RFC 8446 ServerHello handshake message for (sh-rand, cipher, group, server-share).
 % local
 % -spec build_server_hello_msg(string(), integer(), integer(), string()) -> string().
 build_server_hello_msg(ShRand, Cipher, Grp, Share) ->
-    SvExt = tls_ext(43, (bytes_byte(3) ++ bytes_byte(4))),
-    KsExt = tls_ext(51, encode_key_share_entry(Grp, Share)),
-    Exts = (SvExt ++ KsExt),
+    Exts = (tls_ext(43, (bytes_byte(3) ++ bytes_byte(4))) ++ tls_ext(51, encode_key_share_entry(Grp, Share))),
     Sb = strbuf_new(al_wrap((48 + al_len(Exts)))),
-    Sb_1 = strbuf_push_byte_bang(Sb, 3),
-    Sb_2 = strbuf_push_byte_bang(Sb_1, 3),
-    Sb_3 = strbuf_push_str_bang(Sb_2, ShRand),
-    Sb_4 = strbuf_push_byte_bang(Sb_3, 0),
-    Sb_5 = push_u16_be(Sb_4, Cipher),
-    Sb_6 = strbuf_push_byte_bang(Sb_5, 0),
-    Sb_7 = push_u16_be(Sb_6, al_len(Exts)),
-    Sb_8 = strbuf_push_str_bang(Sb_7, Exts),
-    hs_msg(2, strbuf_to_str(Sb_8)).
+    Sb_1 = strbuf_push_byte_bang(strbuf_push_byte_bang(Sb, 3), 3),
+    Sb_2 = strbuf_push_byte_bang(strbuf_push_str_bang(Sb_1, ShRand), 0),
+    Sb_3 = strbuf_push_byte_bang(push_u16_be(Sb_2, Cipher), 0),
+    Sb_4 = strbuf_push_str_bang(push_u16_be(Sb_3, al_len(Exts)), Exts),
+    hs_msg(2, strbuf_to_str(Sb_4)).
 
 %% Build an RFC 8446 Certificate handshake message from DER cert list.
 % local
@@ -2907,10 +3312,8 @@ build_cert_entries_loop(Ders, Sb) ->
         true -> strbuf_to_str(Sb);
         false ->
             D = al_car(Ders),
-            S1 = push_u24_be(Sb, al_len(D)),
-            S2 = strbuf_push_str_bang(S1, D),
-            S3 = push_u16_be(S2, 0),
-            build_cert_entries_loop(al_cdr(Ders), S3)
+            S1 = push_u16_be(strbuf_push_str_bang(push_u24_be(Sb, al_len(D)), D), 0),
+            build_cert_entries_loop(al_cdr(Ders), S1)
     end.
 
 %% Encode an RFC 8446 Certificate handshake message with empty context.
@@ -2918,11 +3321,11 @@ build_cert_entries_loop(Ders, Sb) ->
 % -spec build_cert_msg(list(string())) -> string().
 build_cert_msg(Ders) ->
     Entries = build_cert_entries_loop(Ders, strbuf_new(256)),
-    Sb = strbuf_new(al_wrap((4 + al_len(Entries)))),
-    Sb_1 = strbuf_push_byte_bang(Sb, 0),
-    Sb_2 = push_u24_be(Sb_1, al_len(Entries)),
-    Sb_3 = strbuf_push_str_bang(Sb_2, Entries),
-    hs_msg(11, strbuf_to_str(Sb_3)).
+    Sb = strbuf_push_str_bang(
+        push_u24_be(strbuf_push_byte_bang(strbuf_new(al_wrap((4 + al_len(Entries)))), 0), al_len(Entries)),
+        Entries
+    ),
+    hs_msg(11, strbuf_to_str(Sb)).
 
 %% Parse ClientHello record header & first key_share entry with full bounds checks.
 % local
@@ -2940,18 +3343,15 @@ extract_ch_first_kex(ChRec) ->
                 (not (al_wrap((4 + acr_tls_crypto:u24_be_at(ChMsg, 1))) =:= Clen))) of
                 true -> result:err("ERR_NET_PROTO");
                 false ->
-                    SidLen = al_at(ChMsg, 38),
-                    CsOff = al_wrap((39 + SidLen)),
+                    CsOff = al_wrap((39 + al_at(ChMsg, 38))),
                     case (al_wrap((CsOff + 2)) > Clen) of
                         true -> result:err("ERR_NET_PROTO");
                         false ->
-                            CsLen = acr_tls_crypto:u16_be_at(ChMsg, CsOff),
-                            CompOff = al_wrap((al_wrap((CsOff + 2)) + CsLen)),
+                            CompOff = al_wrap((al_wrap((CsOff + 2)) + acr_tls_crypto:u16_be_at(ChMsg, CsOff))),
                             case (al_wrap((CompOff + 1)) > Clen) of
                                 true -> result:err("ERR_NET_PROTO");
                                 false ->
-                                    CompLen = al_at(ChMsg, CompOff),
-                                    ExtOff = al_wrap((al_wrap((CompOff + 1)) + CompLen)),
+                                    ExtOff = al_wrap((al_wrap((CompOff + 1)) + al_at(ChMsg, CompOff))),
                                     case (ExtOff > Clen) of
                                         true -> result:err("ERR_NET_PROTO");
                                         false ->
@@ -3026,8 +3426,11 @@ sansio_build_server_flight(ChRec, Cipher, Alpn, CertDers, Ed25519Seed32, SrvSeed
                     TrSh = (ChMsg ++ ShMsg),
                     ThSh = acr_tls_crypto:tls_hash(Hl, TrSh),
                     SHs = acr_tls_crypto:hkdf_expand_label_h(Hl, HsSec, "s hs traffic", ThSh, Hl),
-                    DHs = acr_tls_crypto:hkdf_expand_label_h(Hl, HsSec, "derived", EmptyH, Hl),
-                    Master = acr_tls_crypto:hkdf_extract_h(Hl, DHs, Z),
+                    Master = acr_tls_crypto:hkdf_extract_h(
+                        Hl,
+                        acr_tls_crypto:hkdf_expand_label_h(Hl, HsSec, "derived", EmptyH, Hl),
+                        Z
+                    ),
                     EeExts = build_alpn_ext(Alpn),
                     EeMsg = hs_msg(8, (acr_tls_crypto:bytes_u16_be(al_len(EeExts)) ++ EeExts)),
                     CertMsg = build_cert_msg(CertDers),
@@ -3044,8 +3447,7 @@ sansio_build_server_flight(ChRec, Cipher, Alpn, CertDers, Ed25519Seed32, SrvSeed
                         ThCv = acr_tls_crypto:tls_hash(Hl, TrCv),
                         Sfk = acr_tls_crypto:hkdf_expand_label_h(Hl, SHs, "finished", "", Hl),
                         SfinMsg = hs_msg(20, acr_tls_crypto:tls_hmac(Hl, Sfk, ThCv)),
-                        TrSf = (TrCv ++ SfinMsg),
-                        ThSf = acr_tls_crypto:tls_hash(Hl, TrSf),
+                        ThSf = acr_tls_crypto:tls_hash(Hl, (TrCv ++ SfinMsg)),
                         SAp = acr_tls_crypto:hkdf_expand_label_h(Hl, Master, "s ap traffic", ThSf, Hl),
                         CAp = acr_tls_crypto:hkdf_expand_label_h(Hl, Master, "c ap traffic", ThSf, Hl),
                         Inner = (EeMsg ++ (CertMsg ++ (CvMsg ++ (SfinMsg ++ bytes_byte(22))))),
@@ -3064,10 +3466,7 @@ sansio_build_server_flight(ChRec, Cipher, Alpn, CertDers, Ed25519Seed32, SrvSeed
                                 _W = secret_slot_wipe_bang(SkeySl),
                                 case (not (al_len(Ct) =:= al_wrap((al_len(Inner) + 16)))) of
                                     true -> result:err("ERR_STATE");
-                                    false ->
-                                        ShRec = sansio_build_record(22, 3, ShMsg),
-                                        Flight = (ShRec ++ (Aad ++ Ct)),
-                                        result:ok([Flight | al_cons(SAp, CAp)])
+                                    false -> result:ok([(sansio_build_record(22, 3, ShMsg) ++ (Aad ++ Ct)) | al_cons(SAp, CAp)])
                                 end
                         end;
                         _ -> nil
@@ -3124,11 +3523,9 @@ sansio_self_test_fixture() ->
     Cfg = make_sansiocfg(3, 1, "selftest.lan", "http/1.1", nil, [Pin32], 100),
     case sansio_init_ch(Cfg, CliSeed32, 4096) of
         _ -> al_cons("", "");
-        _ -> Ctx0 = al_car('init-pr'),
-        ChRec = al_cdr('init-pr'),
-        _W = sansio_scrub_ctx_bang(Ctx0),
+        _ -> _W = sansio_scrub_ctx_bang(al_car('init-pr')),
         case sansio_build_server_flight(
-    ChRec,
+    al_cdr('init-pr'),
     sansio_cs_aes128_gcm(),
     "http/1.1",
     [CertDer],

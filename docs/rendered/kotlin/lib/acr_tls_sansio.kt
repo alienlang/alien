@@ -47,7 +47,9 @@ object AcrTlsSansio {
             Tls.tlscryptoctxCipherSuiteId(ctx),
             Tls.tlscryptoctxWiped(ctx),
             Tls.tlscryptoctxSlotHandle(ctx),
-            Tls.tlscryptoctxHsState(ctx)
+            Tls.tlscryptoctxHsState(ctx),
+            Tls.tlscryptoctxHsFragPieces(ctx),
+            Tls.tlscryptoctxHsFragLen(ctx)
         )
     }
 
@@ -62,7 +64,9 @@ object AcrTlsSansio {
             Core.sansiocorectxSuiteId(c),
             Core.sansiocorectxWiped(c),
             Core.sansiocorectxSlotHandle(c),
-            Core.sansiocorectxHsState(c)
+            Core.sansiocorectxHsState(c),
+            Core.sansiocorectxHsFragPieces(c),
+            Core.sansiocorectxHsFragLen(c)
         )
     }
 
