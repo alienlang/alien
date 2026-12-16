@@ -1366,15 +1366,34 @@ Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quant
   (car (cdr r)))
 ```
 
-[`bench/ml/bench_qdecode_llamacpp.aln`](../bench/ml/bench_qdecode_llamacpp.aln) runs interleaved rep-by-rep comparisons on identical GGUF files (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, 128-tok prefill, 128-tok decode, median of 5 reps on 16 idle CPUs of a 192-vCPU AMD EPYC Genoa host):
+[`bench/ml/bench_qdecode_llamacpp.aln`](../bench/ml/bench_qdecode_llamacpp.aln) runs interleaved rep-by-rep comparisons on identical GGUF files (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, separate `pp128` prefill and decode, median of 5 reps on 16 contiguous idle CPUs of a 192-vCPU AMD EPYC Genoa host).
 
+Per-rep fractional `loadavg`, full `llama.cpp` revision, `reproduce_command`, and binary/weight SHA-256 digests are recorded in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json):
+
+- **Protocol scope**:
+  - Both arms time separate standalone `pp128` prefill and decode from fresh KV on identical GGUF files and pinned CPU sets.
+  - Alien runs `static-gen-prefill!` (`128` tokens) and `static-gen-generate!` (1-token BOS prefill excluded; times and divides by `127` post-BOS decode steps); `llama.cpp` runs `llama-bench -p 128 -n 128` (`n_prompt=128, n_gen=0` and `n_prompt=0, n_gen=128` `tg128`).
+  - RSS compares `alien-ml-rt` daemon `VmHWM` (packed buffers, GGUF unmapped after load) against `llama-bench` `VmHWM` (`mmap`-backed GGUF + KV cache).
+  - Full `llama.cpp` revision, runtime binary SHA-256, `reproduce_command`, per-rep fractional `loadavg`, and GGUF weight SHA-256 digests are recorded in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json).
+  - Diagnostic override: set `ALIEN_ML_QD_DISABLE_FAST=1` on the daemon to force stepwise `PLAN_RUN` replay inside `PLAN_DECODE_GREEDY` for differential parity checks.
 - **`Q8_0` vs llama.cpp**:
-  - Decode: **1.13x-1.50x** faster (`130.0` vs `114.9 tok/s` at 16T).
-  - Prefill: **3.08x-4.27x** faster (`2,012` vs `653 tok/s` at 16T).
+  - Decode `1T`: **1.49x** faster (`27.3` vs `18.4 tok/s`).
+  - Decode `8T`: **1.32x** faster (`121.6` vs `92.1 tok/s`).
+  - Decode `16T`: **1.15x** faster (`165.3` vs `143.1 tok/s`).
+  - Prefill `16T`: **3.05x** faster (`2,455.5` vs `805.9 tok/s`).
+  - Prefill range (`1T-16T`): **3.05x-3.97x** faster.
+  - Load time `16T`: **`153.6 ms`** via single-pass `mmap`-backed `CPU_QD_PACK_FILE`.
+  - Load time `8T`: **`162.6 ms`** via single-pass `mmap`-backed `CPU_QD_PACK_FILE`.
+  - Memory `16T`: `~same` RSS (`1,321.0` vs `1,345.5 MiB`).
 - **`Q4_0` vs llama.cpp**:
-  - Decode: **1.08x-1.42x** faster (`192.9` vs `178.8 tok/s` at 16T).
-  - Prefill: **1.93x-2.11x** faster (`2,170` vs `1,117 tok/s` at 16T).
-  - Memory: **~half the RSS** (`736` vs `1,419 MiB`, reading packed buffers instead of mmap'ing the whole file).
+  - Decode `1T`: **1.76x** faster (`46.3` vs `26.2 tok/s`).
+  - Decode `8T`: **1.34x** faster (`203.9` vs `151.8 tok/s`).
+  - Decode `16T`: **1.06x** faster (`208.8` vs `196.5 tok/s`).
+  - Prefill `16T`: **1.86x** faster (`2,521.4` vs `1,354.3 tok/s`).
+  - Prefill range (`1T-16T`): **1.86x-2.05x** faster.
+  - Load time `16T`: **`99.6 ms`** via single-pass `mmap`-backed `CPU_QD_PACK_FILE`.
+  - Load time `8T`: **`113.5 ms`** via single-pass `mmap`-backed `CPU_QD_PACK_FILE`.
+  - Memory `16T`: **~half the RSS** (`732.5` vs `1,420.5 MiB`, packed buffers with GGUF unmapped after load).
 - **Greedy parity ("The capital of France is")**:
   - `Q4_0` agrees on 32/32 tokens.
   - `Q8_0` agrees teacher-forced on 30/32 steps, with both differences near-ties (llama.cpp top-2 logit gap `0.071`/`0.014`, Alien `0.011`/`0.030`, matching the shift from changing Alien's KV page size).
@@ -1384,64 +1403,70 @@ Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quant
 
 - **Q8_0:**
   - **Threads:** 1
-  - **Alien decode tok/s:** 26.2
-  - **llama.cpp decode tok/s:** 17.5
-  - **Decode:** 1.50x
-  - **Alien prefill tok/s:** 210
-  - **llama.cpp prefill tok/s:** 49.2
-  - **Prefill:** 4.27x
-  - **Alien RSS MiB:** 1,335
-  - **llama.cpp RSS MiB:** 1,353
+  - **Alien decode tok/s:** 27.3
+  - **llama.cpp decode tok/s:** 18.4
+  - **Decode:** 1.49x
+  - **Alien prefill tok/s:** 221.3
+  - **llama.cpp prefill tok/s:** 55.7
+  - **Prefill:** 3.97x
+  - **Alien load ms:** 516.4
+  - **Alien RSS MiB:** 1,320.8
+  - **llama.cpp RSS MiB:** 1,354.5
 - **Q8_0:**
   - **Threads:** 8
-  - **Alien decode tok/s:** 104.7
-  - **llama.cpp decode tok/s:** 89.4
-  - **Decode:** 1.17x
-  - **Alien prefill tok/s:** 1,119
-  - **llama.cpp prefill tok/s:** 354
-  - **Prefill:** 3.16x
-  - **Alien RSS MiB:** 1,330
-  - **llama.cpp RSS MiB:** 1,349
+  - **Alien decode tok/s:** 121.6
+  - **llama.cpp decode tok/s:** 92.1
+  - **Decode:** 1.32x
+  - **Alien prefill tok/s:** 1,393.9
+  - **llama.cpp prefill tok/s:** 408.6
+  - **Prefill:** 3.41x
+  - **Alien load ms:** 162.6
+  - **Alien RSS MiB:** 1,320.9
+  - **llama.cpp RSS MiB:** 1,351.5
 - **Q8_0:**
   - **Threads:** 16
-  - **Alien decode tok/s:** 130.0
-  - **llama.cpp decode tok/s:** 114.9
-  - **Decode:** 1.13x
-  - **Alien prefill tok/s:** 2,012
-  - **llama.cpp prefill tok/s:** 653
-  - **Prefill:** 3.08x
-  - **Alien RSS MiB:** 1,330
-  - **llama.cpp RSS MiB:** 1,346
+  - **Alien decode tok/s:** 165.3
+  - **llama.cpp decode tok/s:** 143.1
+  - **Decode:** 1.15x
+  - **Alien prefill tok/s:** 2,455.5
+  - **llama.cpp prefill tok/s:** 805.9
+  - **Prefill:** 3.05x
+  - **Alien load ms:** 153.6
+  - **Alien RSS MiB:** 1,321.0
+  - **llama.cpp RSS MiB:** 1,345.5
 - **Q4_0:**
   - **Threads:** 1
-  - **Alien decode tok/s:** 42.8
-  - **llama.cpp decode tok/s:** 30.1
-  - **Decode:** 1.42x
-  - **Alien prefill tok/s:** 219
-  - **llama.cpp prefill tok/s:** 104
-  - **Prefill:** 2.11x
-  - **Alien RSS MiB:** 740
-  - **llama.cpp RSS MiB:** 1,419
+  - **Alien decode tok/s:** 46.3
+  - **llama.cpp decode tok/s:** 26.2
+  - **Decode:** 1.76x
+  - **Alien prefill tok/s:** 227.2
+  - **llama.cpp prefill tok/s:** 110.9
+  - **Prefill:** 2.05x
+  - **Alien load ms:** 329.3
+  - **Alien RSS MiB:** 732.3
+  - **llama.cpp RSS MiB:** 1,420.6
 - **Q4_0:**
   - **Threads:** 8
-  - **Alien decode tok/s:** 157.7
-  - **llama.cpp decode tok/s:** 134.1
-  - **Decode:** 1.18x
-  - **Alien prefill tok/s:** 1,236
-  - **llama.cpp prefill tok/s:** 639
-  - **Prefill:** 1.93x
-  - **Alien RSS MiB:** 736
-  - **llama.cpp RSS MiB:** 1,419
+  - **Alien decode tok/s:** 203.9
+  - **llama.cpp decode tok/s:** 151.8
+  - **Decode:** 1.34x
+  - **Alien prefill tok/s:** 1,479.2
+  - **llama.cpp prefill tok/s:** 772.8
+  - **Prefill:** 1.91x
+  - **Alien load ms:** 113.5
+  - **Alien RSS MiB:** 732.4
+  - **llama.cpp RSS MiB:** 1,420.6
 - **Q4_0:**
   - **Threads:** 16
-  - **Alien decode tok/s:** 192.9
-  - **llama.cpp decode tok/s:** 178.8
-  - **Decode:** 1.08x
-  - **Alien prefill tok/s:** 2,170
-  - **llama.cpp prefill tok/s:** 1,117
-  - **Prefill:** 1.94x
-  - **Alien RSS MiB:** 736
-  - **llama.cpp RSS MiB:** 1,419
+  - **Alien decode tok/s:** 208.8
+  - **llama.cpp decode tok/s:** 196.5
+  - **Decode:** 1.06x
+  - **Alien prefill tok/s:** 2,521.4
+  - **llama.cpp prefill tok/s:** 1,354.3
+  - **Prefill:** 1.86x
+  - **Alien load ms:** 99.6
+  - **Alien RSS MiB:** 732.5
+  - **llama.cpp RSS MiB:** 1,420.5
 
 </details>
 
@@ -1816,35 +1841,52 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 #### Alien-ML Quantized Inference, Radix Prefix Cache & CoW Fork (`llama`, 2L / `d=128`)
 
 - **FP32:**
-  - **Metric:** 0.14 ms TTFT / 0.03 ms TPOT (29,215 tok/s)
-  - **Storage / Speedup:** 1,152 KiB (1.00x)
+  - **TTFT:** 0.15 ms
+  - **TPOT:** 0.04 ms
+  - **Decode:** 28,384 tok/s
+  - **Weights:** 1,152 KiB
+  - **Compression:** 1.00x
   - **Notes:** Baseline weights
 - **Q8_0:**
-  - **Metric:** 0.16 ms TTFT / 0.03 ms TPOT (36,326 tok/s)
-  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **TTFT:** 0.14 ms
+  - **TPOT:** 0.03 ms
+  - **Decode:** 35,792 tok/s
+  - **Weights:** 296 KiB
+  - **Compression:** 3.89x
   - **Notes:** 74% smaller linear weights
 - **Q8_VNNI:**
-  - **Metric:** 0.11 ms TTFT / 0.02 ms TPOT (**45,320 tok/s**)
-  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **TTFT:** 0.12 ms
+  - **TPOT:** 0.02 ms
+  - **Decode:** **42,551 tok/s**
+  - **Weights:** 296 KiB
+  - **Compression:** 3.89x
   - **Notes:** AVX-512 VNNI int8 path
 - **Q4_G32:**
-  - **Metric:** 0.15 ms TTFT / 0.03 ms TPOT (33,845 tok/s)
-  - **Storage / Speedup:** **180 KiB (6.40x)**
+  - **TTFT:** 0.15 ms
+  - **TPOT:** 0.03 ms
+  - **Decode:** 32,540 tok/s
+  - **Weights:** **180 KiB**
+  - **Compression:** **6.40x**
   - **Notes:** 84% smaller linear weights
 - **Radix Prefix Cache (32-tok prefix):**
-  - **Metric:** 0.62 ms cold -> **0.08 ms** warm TTFT
-  - **Storage / Speedup:** **8.12x faster**
-  - **Notes:** 88% lower warm TTFT
+  - **Cold TTFT:** 0.60 ms
+  - **Warm TTFT:** **0.08 ms**
+  - **Speedup:** **7.43x faster**
+  - **Notes:** 87% lower warm TTFT
 - **CoW Fork Rollouts (4x8 tok, 23 shared):**
-  - **Metric:** 1.51 ms indep -> **1.08 ms** fork
-  - **Storage / Speedup:** **1.39x faster**
+  - **Independent:** 1.43 ms
+  - **Fork:** **1.08 ms**
+  - **Speedup:** **1.33x faster**
   - **Notes:** Copy-on-write KV sharing
 - **Speculative Decode (Q4 draft `k=4` -> FP32):**
-  - **Metric:** 1.27 ms vs **0.76 ms** FP32 ref (12 tok)
-  - **Storage / Speedup:** 0.60x
-  - **Notes:** Exact speculative-decode parity verified
+  - **Speculative:** 0.74 ms (12 tok)
+  - **FP32 ref:** **0.55 ms**
+  - **Speedup:** 0.75x
+  - **Notes:** Exact speculative-decode parity verified (Active WIP)
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `6c67009c2`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+- **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results.json`)
+- **Peak inference tensor pool:** `6.94 MiB`
+- **Active handles after all benchmarks:** `0` (0 leaks)
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 </details>
@@ -1855,7 +1897,11 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **8.12x** with radix prefix caching (`0.08` vs `0.62 ms`), and speeds up CoW fork rollouts by **1.39x** (`1.08` vs `1.51 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` trials, fork median of `5` trials; radix/spec rows are single-trial, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML:
+
+- shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`).
+- accelerates warm TTFT by **7.43x** with radix prefix caching (`0.08` vs `0.60 ms`).
+- speeds up CoW fork rollouts by **1.33x** (`1.08` vs `1.43 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### Scale CPU LLM Inference Scorecard (192-vCPU AMD EPYC-Genoa)
@@ -1873,13 +1919,42 @@ Across Llama-3.2 `1B` and `3B` at `8` and `16` threads (`prompt_len=32`, `max_ne
   - `1B 16T Q4_G32`: `70.0 tok/s` (`21.32 ms` TTFT / `14.29 ms` TPOT).
   - `3B 16T Q4_G32`: `44.6 tok/s` (`42.44 ms` TTFT / `22.43 ms` TPOT).
 - **`B=4` continuous batching (32/32 sweep)**:
-  - `1B 16T`: `BF16` `242.0` vs `123.8 tok/s` compile (**1.95x**); `INT8` `244.3` vs `182.6 tok/s` (**1.34x**).
-  - `3B 16T`: `BF16` `97.6` vs `56.2 tok/s` (**1.74x**); `INT8` `125.5` vs `97.9 tok/s` (**1.28x**).
-- **4 remaining losses (honest breakdown)**:
-  - `3B 8T B=1 q8_0` (FP32-act) TTFT vs PyTorch `int8`: `167.48` vs `139.94 ms` (`+19.7%`; `Q8_VNNI` wins `2.18x` at `64.28 ms`).
-  - `3B 16T B=1 fp32` TPOT: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`).
-  - `3B 16T` continuous-batch `B=1 fp32` step: `76.36` vs `72.17 ms` (`+5.8%`).
-  - `1B 16T` continuous-batch `B=1 fp32` step: `32.57` vs `28.87 ms` (`+12.8%` step latency / `-11.3%` throughput).
+  - `1B 16T BF16`: `242.0` vs `123.8 tok/s` compile (**1.95x**).
+  - `1B 16T INT8`: `244.3` vs `182.6 tok/s` (**1.34x**).
+  - `3B 16T BF16`: `97.6` vs `56.2 tok/s` (**1.74x**).
+  - `3B 16T INT8`: `125.5` vs `97.9 tok/s` (**1.28x**).
+- **Lossless CPU speculative decoding on synthetic Llama-3.2-shaped weights (`k=4`, `exact_parity=true`, cold KV reset, 5 steady-state warmups, median of 5 interleaved reps vs shared single-call persistent-pool FP32 ref `k_draft=0` via [`lib/ml/spec_fast.aln`](../lib/ml/spec_fast.aln))**:
+  - `1B 16T ggml_q8_0 -> fp32`:
+    - Speedup: **1.17x** (`242.8` vs `283.2 ms`).
+    - Acceptance: `11/13` draft tokens.
+  - `1B 8T ggml_q8_0 -> fp32`:
+    - Speedup: **1.05x** (`369.7` vs `388.7 ms`).
+    - Acceptance: `11/13` draft tokens.
+  - `3B 16T ggml_q8_0 -> fp32` (Active WIP):
+    - Speedup: `0.96x` (`767.3` vs `738.2 ms`).
+    - Acceptance: `8/16` draft tokens.
+  - `3B 8T ggml_q8_0 -> fp32` (Active WIP):
+    - Speedup: `0.80x` (`1,234.9` vs `992.9 ms`).
+    - Acceptance: `8/16` draft tokens.
+  - `1B 16T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.71x` (`401.1` vs `283.2 ms`).
+    - Acceptance: `4/14` draft tokens.
+  - `1B 8T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.68x` (`567.5` vs `388.7 ms`).
+    - Acceptance: `4/14` draft tokens.
+  - `3B 16T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.79x` (`939.8` vs `738.2 ms`).
+    - Acceptance: `0/7` draft tokens.
+  - `3B 8T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.73x` (`1,358.6` vs `992.9 ms`).
+    - Acceptance: `0/7` draft tokens.
+- **Compact 2-layer speculative decode smoke ([`bench/ml/results.json`](../bench/ml/results.json), single timed trial after 1 warmup)**:
+  - `q4_g32 -> fp32`: `0.75x` (`0.74` vs `0.55 ms`, `exact_parity=true`, Active WIP).
+- **4 remaining losses (Active WIP, optimization in progress)**:
+  - `3B 8T B=1 q8_0` (FP32-act) TTFT vs PyTorch `int8`: `167.48` vs `139.94 ms` (`+19.7%`, Active WIP).
+  - `3B 16T B=1 fp32` TPOT: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`, Active WIP).
+  - `3B 16T` continuous-batch `B=1 fp32` step: `76.36` vs `72.17 ms` (`+5.8%`, Active WIP).
+  - `1B 16T` continuous-batch `B=1 fp32` step: `32.57` vs `28.87 ms` (`+12.8%` step latency, Active WIP).
 
 Additional verified CPU microkernel, compiler, and RecSys capabilities:
 
@@ -2311,7 +2386,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 318 `.aln` modules total; 191 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 319 `.aln` modules total; 192 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 391 hand-modeled in `bench/verify/ml/*.lean` = 600 total, `0 sorry`).
@@ -2326,11 +2401,11 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
     - CUDA RecSys loss & gating: `cuda_recsys_loss.aln` (multi-task BCE/Focal loss+grad), `cuda_fused_ce_retrieval.aln` (chunked linear + CE / sampled-softmax retrieval loss), `cuda_retrieval_infonce.aln` (two-tower InfoNCE/Log-Q & L2-norm fwd+bwd), `cuda_listwise_rank_loss.aln` (fused ListNet Softmax-CE & pairwise LambdaRank loss), `cuda_recsys_mmoe.aln` (multi-task MMoE/PLE gate & combine), `cuda_ple_multilevel.aln` (multi-level Tang 2020 PLE L=1..4).
     - CUDA RecSys embedding & attention: `cuda_recsys_sparse_emb.aln` (jagged EmbeddingBag + sparse Adagrad), `cuda_recsys_hstu.aln` (TensorCore HSTU sequential attention), `cuda_hstu_prefix_cache.aln` (prefix-cached multi-candidate Flash-HSTU serving), `cuda_hstu_sm90a.aln` (Hopper `sm_90a` 4-stage `wgmma` Jagged Flash-HSTU), `cuda_listwise_attn.aln`, and `cuda_listwise_attn_tc.aln` (Short-List Self-Attn & PMA Cross-Attn).
     - CUDA tabular, GBDT & Metal/Vulkan: `cuda_ple.aln`, `cuda_node_tree.aln`, `cuda_node_flash.aln`, `cuda_gbdt_oblivious.aln` (14-kernel oblivious GBDT train & branchless infer), `cuda_gbdt_hist_leafwise.aln` (leaf-wise GBDT with `s64` histogram subtraction), `cuda_gbdt_multitask.aln` (multi-task vector-leaf GBDT with missing-value routing), `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
-  - **Runtime bridge, execution & static planning (17)**:
+  - **Runtime bridge, execution & static planning (18)**:
     - Daemon & exec: `runtime.aln`, `runtime_build.aln`, `runtime_bulk.aln`, `runtime_ffi.aln`, `exec_rt.aln`, `exec_rt_cuda.aln`, `exec_rt_lower.aln`, `exec_wire.aln`, plus C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c).
-    - Fusion & planning: `fuse_rt.aln`, `fuse_rt_cpu.aln`, `fuse_rt_preload.aln`, `fuse_rt_util.aln`, `fuse_rt_wire.aln`, `static_gen.aln`, `static_plan.aln`, `plan_opt_rt.aln`, `plan_dcn_fuse.aln`.
+    - Fusion & planning: `fuse_rt.aln`, `fuse_rt_cpu.aln`, `fuse_rt_preload.aln`, `fuse_rt_util.aln`, `fuse_rt_wire.aln`, `spec_fast.aln`, `static_gen.aln`, `static_plan.aln`, `plan_opt_rt.aln`, `plan_dcn_fuse.aln`.
   - **Tensors, autograd, donation, fusion & PyTorch import (12)**: `tensor.aln`, `shape_fast.aln`, `shape_rank.aln`, `ops.aln`, `autograd.aln`, `autograd_index.aln`, `pytree_keys.aln`, `pytree_uniq.aln`, `graph.aln`, `fuse.aln`, `fx_import.aln`, `pt_import.aln`.
-  - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` beating `llama.cpp`), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
+  - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` CPU inference), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & multi-GPU scale serving (17)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `tp4_qwen3_engine.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
     - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local model directory to its family, weight format, exact shard set and bytes, minimum TP degree and matching serving engine, failing closed with `res/Err` (tested by [`tests/ml/m15_model_detect_and_size_test.aln`](../tests/ml/m15_model_detect_and_size_test.aln), which also drives the [`check-ml-rt-size.aln`](../tools/scripts/check-ml-rt-size.aln) `alien-ml-rt` header, embedded-PTX and binary size ratchet).

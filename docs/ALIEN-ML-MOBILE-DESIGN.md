@@ -67,7 +67,15 @@
 
 ## 2. Ground Truth: What Exists Today
 
-- **GGUF on x86.** [`ext/ml/rt_qdecode.h`](../ext/ml/rt_qdecode.h) runs GGUF `Q8_0` and `Q4_0` weights with exact int32 block dots on AVX-512 VNNI, AVX2 and scalar tiers, bit-identical across tiers, threads and batch sizes. Its guarded activation quantizer (`rt_qd_quant_row`) is the model for AMPK's `A8_32` (Section 5.4). [`docs/ML-GUIDE.md`](ML-GUIDE.md#gguf-q8_0--q4_0-llama-inference-head-to-head-with-llamacpp) reports it beating llama.cpp on a 192-vCPU x86 host.
+- **GGUF on x86.** [`ext/ml/rt_qdecode.h`](../ext/ml/rt_qdecode.h) runs GGUF `Q8_0` and `Q4_0` weights with exact int32 block dots on AVX-512 VNNI, AVX2 and scalar tiers, bit-identical across tiers, threads and batch sizes.
+  - Its guarded activation quantizer (`rt_qd_quant_row`) is the model for AMPK's `A8_32` (Section 5.4).
+  - Head-to-head `llama.cpp` results on a 192-vCPU x86 host are tracked in [`docs/ML-GUIDE.md`](ML-GUIDE.md#gguf-q8_0--q4_0-llama-inference-head-to-head-with-llamacpp):
+    - `Q8_0` decode (`1T-16T`): `1.15x-1.49x` faster.
+    - `Q8_0` prefill (`1T-16T`): `3.05x-3.97x` faster.
+    - `Q8_0` memory (`16T`): `~same` RSS.
+    - `Q4_0` decode (`1T-16T`): `1.06x-1.76x` faster.
+    - `Q4_0` prefill (`1T-16T`): `1.86x-2.05x` faster.
+    - `Q4_0` memory (`16T`): `~half` RSS.
 - **Existing mobile kernels and packaging.** [`ext/ml/rt_neon_ops.h`](../ext/ml/rt_neon_ops.h) has NEON and `sdot` kernels for the datacenter runtime's own per-row `q8_0` and group-of-32 `q4_g32` formats (not GGUF blocks). [`tests/multi_target/mobile_ml_e2e_test.aln`](../tests/multi_target/mobile_ml_e2e_test.aln) covers three separate artifacts: it packages the Alien C-ABI sampler into an Android `.aar` and checks the 16 KiB `PT_LOAD` alignment of the extracted `.so` files; it builds a JNI library from the NEON kernel benchmark and audits it for `sdot`; and it runs a static Bionic harness built from the same benchmark source under `qemu-aarch64`. It also packages the sampler as an Apple XCFramework. AMPK reuses these packaging and audit techniques.
 - **Existing in-process runtime.** Besides the daemon, `make ml-runtime` builds `libalien_ml_rt.so`, which [`lib/ml/runtime_ffi.aln`](../lib/ml/runtime_ffi.aln) calls in process with no IPC. It is the datacenter runtime as a library: per-slot `malloc`, an ASCII command protocol, CUDA, Vulkan and Metal dispatch, and embedded GPU kernels. Anyone can reproduce its scale: at this design's baseline commit `69b03b567`, `make ml-runtime` on x86-64 Linux with GCC 11.5 (default `-O2`, Vulkan enabled) gave a `size ext/ml/build/libalien_ml_rt.so` text column of 34,122,363 bytes in a single reference build (the exact number varies with the linker and its version), a different metric from the one in Section 7.11. AMPK needs one admitted slab, GGUF block layouts for ARM and WebAssembly, and a 200,000-byte budget, so it is a new component that shares numerics, not code.
 - **Metal and Vulkan sessions.** [`ext/ml/rt_metal_ops.m`](../ext/ml/rt_metal_ops.m) runs `Q8_0_GEMV`, `Q4_G32_GEMV` and attention for the datacenter formats. [`tests/ml/m13_metal_msl_emu_test.aln`](../tests/ml/m13_metal_msl_emu_test.aln) shows how to test MSL kernels on a CPU emulator.
