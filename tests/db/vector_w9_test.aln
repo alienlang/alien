@@ -773,6 +773,29 @@
     (print "Vector IO mmap negative-row guard test PASSED\n")
     0))
 
+;; Regression: flat-vec-insert after flat-vec-build with empty identity ids materializes 0..n-1 without OOB.
+(def- test-flat-vec-insert-identity-ids () -> i64 !io
+  (let* ((v0 (f32-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 0.0 1.0 0.0 0.0)))
+         (v2 (f32-vec-from-list (list 0.0 0.0 1.0 0.0)))
+         (v3 (f32-vec-from-list (list 0.0 0.0 0.0 1.0)))
+         (fb0 (vec/flat-vec-build (vec/VecDistL2) 4 (i64-vec-make 0 0) (vec v0 v1)))
+         (fb1 (vec/flat-vec-insert fb0 99 v2))
+         (fb2 (vec/flat-vec-insert fb1 105 v3))
+         (ex0 (vec/flat-vec-build (vec/VecDistL2) 4 (i64-vec-from-list (list 10 20)) (vec v0 v1)))
+         (ex1 (vec/flat-vec-insert ex0 30 v2)))
+    (assert-true (fx= (vec/flat-vec-count fb2) 4) "flat-vec-insert on identity-ids updates count")
+    (assert-true (fx= (car (car (vec/flat-vec-search fb2 v0 1))) 0) "identity id 0 preserved after insert")
+    (assert-true (fx= (car (car (vec/flat-vec-search fb2 v1 1))) 1) "identity id 1 preserved after insert")
+    (assert-true (fx= (car (car (vec/flat-vec-search fb2 v2 1))) 99) "inserted id 99 searchable after identity build")
+    (assert-true (fx= (car (car (vec/flat-vec-search fb2 v3 1))) 105) "second insert id 105 preserved")
+    (assert-true (and (fx= (car (car (vec/flat-vec-search ex1 v0 1))) 10)
+                      (fx= (car (car (vec/flat-vec-search ex1 v1 1))) 20)
+                      (fx= (car (car (vec/flat-vec-search ex1 v2 1))) 30))
+                 "explicit ids still preserved on flat-vec-insert")
+    (print "FlatVecIndex identity-id insert regression test PASSED\n")
+    0))
+
 ;; Run all Wave 9 Track 2 vector tests.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_ (test-filter-planner))
@@ -789,6 +812,7 @@
          (_ (test-vector-and-compact-entry-guards))
          (_ (test-vector-io-mmap-neg-row))
          (_ (test-ivf-chunk-tail-parity))
+         (_ (test-flat-vec-insert-identity-ids))
          (_ (print "All vector W9 tests PASSED\n")))
     0))
 
