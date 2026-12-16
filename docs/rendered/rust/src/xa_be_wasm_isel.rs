@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 171 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3499,25 +3499,37 @@ fn xa_be_wasm_cf_entry_imm(xs: Val, np: Val, sc: Val, tc: Val, seen: Val, imm: V
     }
 }
 
-/// Invalidate all straight-line copy entries whose key or source equals written local `w`.
+/// Delete every dependent local `d` in `ds` whose active source in `av` is still `w`.
 // local
-fn xa_be_wasm_cf_kill(ks: Val, w: Val, av: Val) -> Val {
-    if ks.is_none() {
+fn xa_be_wasm_cf_kill_deps(ds: Val, w: Val, av: Val) -> Val {
+    if ds.is_none() {
         av
-    } else if ((head(ks) == w) || (av.get(head(ks)) == w)) {
-        xa_be_wasm_cf_kill(tail(ks), w, map_del(av, head(ks)))
     } else {
-        xa_be_wasm_cf_kill(tail(ks), w, av)
+        let d = head(ds);
+        let cur = av.get(d);
+        xa_be_wasm_cf_kill_deps(tail(ds), w, (if ((!cur.is_none()) && (cur == w)) { map_del(av, d) } else { av }))
     }
 }
 
-/// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+/// Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`).
 // local
-fn xa_be_wasm_cf_rw(xs: Val, imm: Val, av: Val, acc: Val) -> Val {
+fn xa_be_wasm_cf_kill(w: Val, av: Val, rev: Val) -> Val {
+    let av1 = (if av.get(w).is_none() { av } else { map_del(av, w) });
+    let ds = rev.get(w);
+    if ds.is_none() {
+        cons(av1, rev)
+    } else {
+        cons(xa_be_wasm_cf_kill_deps(ds, w, av1), map_del(rev, w))
+    }
+}
+
+/// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N).
+// local
+fn xa_be_wasm_cf_rw(xs: Val, imm: Val, av: Val, rev: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else if pairp(head(xs)) {
-        xa_be_wasm_cf_rw(tail(xs), imm, av, cons(head(xs), acc))
+        xa_be_wasm_cf_rw(tail(xs), imm, av, rev, cons(head(xs), acc))
     } else if (head(xs) == 32) {
         let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
         let v = head(r1);
@@ -3545,24 +3557,27 @@ fn xa_be_wasm_cf_rw(xs: Val, imm: Val, av: Val, acc: Val) -> Val {
             let d = head(d1);
             let da = xa_obj_wasm_bs(reverse(tail(sk)), acc);
             if (d == u) {
-                xa_be_wasm_cf_rw(tail(d1), imm, av, (if (op2 == 33) { da } else { xa_obj_wasm_local_get(u, da) }))
+                xa_be_wasm_cf_rw(tail(d1), imm, av, rev, (if (op2 == 33) { da } else { xa_obj_wasm_local_get(u, da) }))
             } else {
-                let av1 = map_put(xa_be_wasm_cf_kill(map_keys(av), d, av), d, u);
+                let kr = xa_be_wasm_cf_kill(d, av, rev);
+                let av1 = map_put(head(kr), d, u);
+                let prev = tail(kr).get(u);
+                let rev1 = map_put(tail(kr), u, cons(d, (if prev.is_none() { None } else { prev })));
                 let a1 = xa_obj_wasm_op_u(op2, d, xa_obj_wasm_bs(reverse(tail(sk)), xa_obj_wasm_local_get(u, acc)));
-                xa_be_wasm_cf_rw(tail(d1), imm, av1, a1)
+                xa_be_wasm_cf_rw(tail(d1), imm, av1, rev1, a1)
             }
         } else {
-            xa_be_wasm_cf_rw(tail(r1), imm, av, xa_obj_wasm_local_get(u, acc))
+            xa_be_wasm_cf_rw(tail(r1), imm, av, rev, xa_obj_wasm_local_get(u, acc))
         }
     } else if ((head(xs) == 33) || (head(xs) == 34)) {
         let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-        let av1 = xa_be_wasm_cf_kill(map_keys(av), head(r1), av);
-        xa_be_wasm_cf_rw(tail(r1), imm, av1, xa_obj_wasm_op_u(head(xs), head(r1), acc))
+        let kr = xa_be_wasm_cf_kill(head(r1), av, rev);
+        xa_be_wasm_cf_rw(tail(r1), imm, head(kr), tail(kr), xa_obj_wasm_op_u(head(xs), head(r1), acc))
     } else {
         let op = head(xs);
         let cp = xa_obj_wasm_pp_copy_imm(op, tail(xs), cons(op, acc));
-        let av1 = (if al_truthy(&(xa_obj_wasm_pp_copy_barrier_p(op))) { HashMap::new() } else { av });
-        xa_be_wasm_cf_rw(head(cp), imm, av1, tail(cp))
+        let bar = xa_obj_wasm_pp_copy_barrier_p(op);
+        xa_be_wasm_cf_rw(head(cp), imm, (if al_truthy(&(bar)) { HashMap::new() } else { av }), (if al_truthy(&(bar)) { HashMap::new() } else { rev }), tail(cp))
     }
 }
 
@@ -3570,7 +3585,7 @@ fn xa_be_wasm_cf_rw(xs: Val, imm: Val, av: Val, acc: Val) -> Val {
 pub fn xa_be_wasm_peep_copy_fwd(xs: Val, np: Val) -> Val {
     let cnt = xa_be_wasm_peep_count(xs, HashMap::new(), HashMap::new(), HashMap::new());
     let imm = xa_be_wasm_cf_entry_imm(xs, np, nth(1, cnt), nth(2, cnt), HashMap::new(), HashMap::new());
-    xa_be_wasm_cf_rw(xs, imm, HashMap::new(), None)
+    xa_be_wasm_cf_rw(xs, imm, HashMap::new(), HashMap::new(), None)
 }
 
 /// Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.

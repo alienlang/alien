@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3734,25 +3734,41 @@ func xaBeWasmCfEntryImm(xs any, np any, sc any, tc any, seen any, imm any) any {
 	}
 }
 
-// Invalidate all straight-line copy entries whose key or source equals written local `w`.
+// Delete every dependent local `d` in `ds` whose active source in `av` is still `w`.
 // local
-func xaBeWasmCfKill(ks any, w any, av any) any {
-	if (ks == nil) {
+func xaBeWasmCfKillDeps(ds any, w any, av any) any {
+	if (ds == nil) {
 		return av
-	} else if ((alHead(ks) == w) || (alGet(av, alHead(ks)) == w)) {
-		return xaBeWasmCfKill(alTail(ks), w, alDel(av, alHead(ks)))
 	} else {
-		return xaBeWasmCfKill(alTail(ks), w, av)
+		d := alHead(ds)
+		cur := alGet(av, d)
+		return xaBeWasmCfKillDeps(
+			alTail(ds),
+			w,
+			func() any { if ((!(cur == nil)) && (cur == w)) { return alDel(av, d) }; return av }(),
+		)
 	}
 }
 
-// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+// Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`).
 // local
-func xaBeWasmCfRw(xs any, imm any, av any, acc any) any {
+func xaBeWasmCfKill(w any, av any, rev any) any {
+	av1 := func() any { if (alGet(av, w) == nil) { return av }; return alDel(av, w) }()
+	ds := alGet(rev, w)
+	if (ds == nil) {
+		return alCons(av1, rev)
+	} else {
+		return alCons(xaBeWasmCfKillDeps(ds, w, av1), alDel(rev, w))
+	}
+}
+
+// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N).
+// local
+func xaBeWasmCfRw(xs any, imm any, av any, rev any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else if pairp(alHead(xs)) {
-		return xaBeWasmCfRw(alTail(xs), imm, av, alCons(alHead(xs), acc))
+		return xaBeWasmCfRw(alTail(xs), imm, av, rev, alCons(alHead(xs), acc))
 	} else if (alHead(xs) == 32) {
 		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
 		v := alHead(r1)
@@ -3784,25 +3800,35 @@ func xaBeWasmCfRw(xs any, imm any, av any, acc any) any {
 					alTail(d1),
 					imm,
 					av,
+					rev,
 					func() any { if (op2 == 33) { return da }; return xaObjWasmLocalGet(u, da) }(),
 				)
 			} else {
-				av1 := alPut(xaBeWasmCfKill(mapKeys(av), d, av), d, u)
+				kr := xaBeWasmCfKill(d, av, rev)
+				av1 := alPut(alHead(kr), d, u)
+				prev := alGet(alTail(kr), u)
+				rev1 := alPut(alTail(kr), u, alCons(d, func() any { if (prev == nil) { return nil }; return prev }()))
 				a1 := xaObjWasmOpU(op2, d, xaObjWasmBs(reverse(alTail(sk)), xaObjWasmLocalGet(u, acc)))
-				return xaBeWasmCfRw(alTail(d1), imm, av1, a1)
+				return xaBeWasmCfRw(alTail(d1), imm, av1, rev1, a1)
 			}
 		} else {
-			return xaBeWasmCfRw(alTail(r1), imm, av, xaObjWasmLocalGet(u, acc))
+			return xaBeWasmCfRw(alTail(r1), imm, av, rev, xaObjWasmLocalGet(u, acc))
 		}
 	} else if ((alHead(xs) == 33) || (alHead(xs) == 34)) {
 		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
-		av1 := xaBeWasmCfKill(mapKeys(av), alHead(r1), av)
-		return xaBeWasmCfRw(alTail(r1), imm, av1, xaObjWasmOpU(alHead(xs), alHead(r1), acc))
+		kr := xaBeWasmCfKill(alHead(r1), av, rev)
+		return xaBeWasmCfRw(alTail(r1), imm, alHead(kr), alTail(kr), xaObjWasmOpU(alHead(xs), alHead(r1), acc))
 	} else {
 		op := alHead(xs)
 		cp := xaObjWasmPpCopyImm(op, alTail(xs), alCons(op, acc))
-		av1 := func() any { if alTruthy(xaObjWasmPpCopyBarrierP(op)) { return map[any]any{} }; return av }()
-		return xaBeWasmCfRw(alHead(cp), imm, av1, alTail(cp))
+		bar := xaObjWasmPpCopyBarrierP(op)
+		return xaBeWasmCfRw(
+			alHead(cp),
+			imm,
+			func() any { if alTruthy(bar) { return map[any]any{} }; return av }(),
+			func() any { if alTruthy(bar) { return map[any]any{} }; return rev }(),
+			alTail(cp),
+		)
 	}
 }
 
@@ -3810,7 +3836,7 @@ func xaBeWasmCfRw(xs any, imm any, av any, acc any) any {
 func xaBeWasmPeepCopyFwd(xs any, np any) any {
 	cnt := xaBeWasmPeepCount(xs, map[any]any{}, map[any]any{}, map[any]any{})
 	imm := xaBeWasmCfEntryImm(xs, np, nth(1, cnt), nth(2, cnt), map[any]any{}, map[any]any{})
-	return xaBeWasmCfRw(xs, imm, map[any]any{}, nil)
+	return xaBeWasmCfRw(xs, imm, map[any]any{}, map[any]any{}, nil)
 }
 
 // Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.

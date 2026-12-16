@@ -2158,18 +2158,27 @@
     (t (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)))
          (xa-be-wasm-cf-entry-imm (car cp) np sc tc seen imm)))))
 
-;; Invalidate all straight-line copy entries whose key or source equals written local `w`.
-(def- xa-be-wasm-cf-kill (ks w av)
-  (cond
-    ((null ks) av)
-    ((or (fx= (car ks) w) (fx= (get av (car ks)) w)) (xa-be-wasm-cf-kill (cdr ks) w (del av (car ks))))
-    (t (xa-be-wasm-cf-kill (cdr ks) w av))))
+;; Delete every dependent local `d` in `ds` whose active source in `av` is still `w`.
+(def- xa-be-wasm-cf-kill-deps (ds w av)
+  (if (null ds)
+    av
+    (let* ((d (car ds))
+           (cur (get av d)))
+      (xa-be-wasm-cf-kill-deps (cdr ds) w (if (and (not (null cur)) (fx= cur w)) (del av d) av)))))
 
-;; Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
-(def- xa-be-wasm-cf-rw (xs imm av acc)
+;; Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`).
+(def- xa-be-wasm-cf-kill (w av rev)
+  (let* ((av1 (if (null (get av w)) av (del av w)))
+         (ds (get rev w)))
+    (if (null ds)
+      (cons av1 rev)
+      (cons (xa-be-wasm-cf-kill-deps ds w av1) (del rev w)))))
+
+;; Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N).
+(def- xa-be-wasm-cf-rw (xs imm av rev acc)
   (cond
     ((null xs) (reverse acc))
-    ((pairp (car xs)) (xa-be-wasm-cf-rw (cdr xs) imm av (cons (car xs) acc)))
+    ((pairp (car xs)) (xa-be-wasm-cf-rw (cdr xs) imm av rev (cons (car xs) acc)))
     ((fx= (car xs) 32)
      (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
             (v (car r1))
@@ -2183,25 +2192,28 @@
                 (d (car d1))
                 (da (xa-obj-wasm-bs (reverse (cdr sk)) acc)))
            (if (fx= d u)
-             (xa-be-wasm-cf-rw (cdr d1) imm av (if (fx= op2 33) da (xa-obj-wasm-local-get u da)))
-             (let ((av1 (put (xa-be-wasm-cf-kill (map-keys av) d av) d u))
-                   (a1 (xa-obj-wasm-op-u op2 d (xa-obj-wasm-bs (reverse (cdr sk)) (xa-obj-wasm-local-get u acc)))))
-               (xa-be-wasm-cf-rw (cdr d1) imm av1 a1))))
-         (xa-be-wasm-cf-rw (cdr r1) imm av (xa-obj-wasm-local-get u acc)))))
+             (xa-be-wasm-cf-rw (cdr d1) imm av rev (if (fx= op2 33) da (xa-obj-wasm-local-get u da)))
+             (let* ((kr (xa-be-wasm-cf-kill d av rev))
+                    (av1 (put (car kr) d u))
+                    (prev (get (cdr kr) u))
+                    (rev1 (put (cdr kr) u (cons d (if (null prev) nil prev))))
+                    (a1 (xa-obj-wasm-op-u op2 d (xa-obj-wasm-bs (reverse (cdr sk)) (xa-obj-wasm-local-get u acc)))))
+               (xa-be-wasm-cf-rw (cdr d1) imm av1 rev1 a1))))
+         (xa-be-wasm-cf-rw (cdr r1) imm av rev (xa-obj-wasm-local-get u acc)))))
     ((or (fx= (car xs) 33) (fx= (car xs) 34))
      (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
-            (av1 (xa-be-wasm-cf-kill (map-keys av) (car r1) av)))
-       (xa-be-wasm-cf-rw (cdr r1) imm av1 (xa-obj-wasm-op-u (car xs) (car r1) acc))))
+            (kr (xa-be-wasm-cf-kill (car r1) av rev)))
+       (xa-be-wasm-cf-rw (cdr r1) imm (car kr) (cdr kr) (xa-obj-wasm-op-u (car xs) (car r1) acc))))
     (t (let* ((op (car xs))
               (cp (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc)))
-              (av1 (if (xa-obj-wasm-pp-copy-barrier-p op) (map) av)))
-         (xa-be-wasm-cf-rw (car cp) imm av1 (cdr cp))))))
+              (bar (xa-obj-wasm-pp-copy-barrier-p op)))
+         (xa-be-wasm-cf-rw (car cp) imm (if bar (map) av) (if bar (map) rev) (cdr cp))))))
 
 ;; Entry-prefix immutable-param copy propagation and straight-line basic-block copy forwarding (pre-pp).
 (def xa-be-wasm-peep-copy-fwd (xs np)
   (let* ((cnt (xa-be-wasm-peep-count xs (map) (map) (map)))
          (imm (xa-be-wasm-cf-entry-imm xs np (nth 1 cnt) (nth 2 cnt) (map) (map))))
-    (xa-be-wasm-cf-rw xs imm (map) nil)))
+    (xa-be-wasm-cf-rw xs imm (map) (map) nil)))
 
 ;; Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.
 (def- xa-be-wasm-pcp-swap-op (op)

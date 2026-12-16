@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 171 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3460,25 +3460,37 @@ function xaBeWasmCfEntryImm(xs: unknown, np: unknown, sc: unknown, tc: unknown, 
   }
 }
 
-/** Invalidate all straight-line copy entries whose key or source equals written local `w`. */
+/** Delete every dependent local `d` in `ds` whose active source in `av` is still `w`. */
 // local
-function xaBeWasmCfKill(ks: unknown, w: unknown, av: unknown): unknown {
-  if ((ks === null)) {
+function xaBeWasmCfKillDeps(ds: unknown, w: unknown, av: unknown): unknown {
+  if ((ds === null)) {
     return av;
-  } else if (((head(ks) === w) || ((av.get(head(ks)) ?? null) === w))) {
-    return xaBeWasmCfKill(tail(ks), w, mapDel(av, head(ks)));
   } else {
-    return xaBeWasmCfKill(tail(ks), w, av);
+    const d = head(ds);
+    const cur = (av.get(d) ?? null);
+    return xaBeWasmCfKillDeps(tail(ds), w, (((!(cur === null)) && (cur === w)) ? mapDel(av, d) : av));
   }
 }
 
-/** Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases. */
+/** Invalidate `w` as both copy destination and copy source in amortized O(1) via reverse map `rev` (`src -> dsts`). */
 // local
-function xaBeWasmCfRw(xs: unknown, imm: unknown, av: unknown, acc: unknown): unknown {
+function xaBeWasmCfKill(w: unknown, av: unknown, rev: unknown): unknown {
+  const av1 = (((av.get(w) ?? null) === null) ? av : mapDel(av, w));
+  const ds = (rev.get(w) ?? null);
+  if ((ds === null)) {
+    return cons(av1, rev);
+  } else {
+    return cons(xaBeWasmCfKillDeps(ds, w, av1), mapDel(rev, w));
+  }
+}
+
+/** Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases in O(N). */
+// local
+function xaBeWasmCfRw(xs: unknown, imm: unknown, av: unknown, rev: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else if (pairp(head(xs))) {
-    return xaBeWasmCfRw(tail(xs), imm, av, cons(head(xs), acc));
+    return xaBeWasmCfRw(tail(xs), imm, av, rev, cons(head(xs), acc));
   } else if ((head(xs) === 32n)) {
     const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
     const v = head(r1);
@@ -3506,24 +3518,27 @@ function xaBeWasmCfRw(xs: unknown, imm: unknown, av: unknown, acc: unknown): unk
       const d = head(d1);
       const da = xaObjWasmBs(reverse(tail(sk)), acc);
       if ((d === u)) {
-        return xaBeWasmCfRw(tail(d1), imm, av, ((op2 === 33n) ? da : xaObjWasmLocalGet(u, da)));
+        return xaBeWasmCfRw(tail(d1), imm, av, rev, ((op2 === 33n) ? da : xaObjWasmLocalGet(u, da)));
       } else {
-        const av1 = mapPut(xaBeWasmCfKill(mapKeys(av), d, av), d, u);
+        const kr = xaBeWasmCfKill(d, av, rev);
+        const av1 = mapPut(head(kr), d, u);
+        const prev = (tail(kr).get(u) ?? null);
+        const rev1 = mapPut(tail(kr), u, cons(d, ((prev === null) ? null : prev)));
         const a1 = xaObjWasmOpU(op2, d, xaObjWasmBs(reverse(tail(sk)), xaObjWasmLocalGet(u, acc)));
-        return xaBeWasmCfRw(tail(d1), imm, av1, a1);
+        return xaBeWasmCfRw(tail(d1), imm, av1, rev1, a1);
       }
     } else {
-      return xaBeWasmCfRw(tail(r1), imm, av, xaObjWasmLocalGet(u, acc));
+      return xaBeWasmCfRw(tail(r1), imm, av, rev, xaObjWasmLocalGet(u, acc));
     }
   } else if (((head(xs) === 33n) || (head(xs) === 34n))) {
     const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
-    const av1 = xaBeWasmCfKill(mapKeys(av), head(r1), av);
-    return xaBeWasmCfRw(tail(r1), imm, av1, xaObjWasmOpU(head(xs), head(r1), acc));
+    const kr = xaBeWasmCfKill(head(r1), av, rev);
+    return xaBeWasmCfRw(tail(r1), imm, head(kr), tail(kr), xaObjWasmOpU(head(xs), head(r1), acc));
   } else {
     const op = head(xs);
     const cp = xaObjWasmPpCopyImm(op, tail(xs), cons(op, acc));
-    const av1 = (al_truthy(xaObjWasmPpCopyBarrierP(op)) ? new Map() : av);
-    return xaBeWasmCfRw(head(cp), imm, av1, tail(cp));
+    const bar = xaObjWasmPpCopyBarrierP(op);
+    return xaBeWasmCfRw(head(cp), imm, (al_truthy(bar) ? new Map() : av), (al_truthy(bar) ? new Map() : rev), tail(cp));
   }
 }
 
@@ -3531,7 +3546,7 @@ function xaBeWasmCfRw(xs: unknown, imm: unknown, av: unknown, acc: unknown): unk
 export function xaBeWasmPeepCopyFwd(xs: unknown, np: unknown): unknown {
   const cnt = xaBeWasmPeepCount(xs, new Map(), new Map(), new Map());
   const imm = xaBeWasmCfEntryImm(xs, np, nth(1n, cnt), nth(2n, cnt), new Map(), new Map());
-  return xaBeWasmCfRw(xs, imm, new Map(), null);
+  return xaBeWasmCfRw(xs, imm, new Map(), new Map(), null);
 }
 
 /** Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1. */
