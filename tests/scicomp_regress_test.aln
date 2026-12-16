@@ -1779,6 +1779,28 @@
                    (f64= (f64-vec-ref (ode/oderesult-y res0) 2) 0.0))))))
     (and ok-pos ok-at0 ok-hostile ok-dz)))
 
+;; Verifies csr-get and csr-diagonal reject unsorted, duplicate, out-of-range, and non-finite CSR rows.
+(def reg-sparse-get-diag-validate () -> bool
+  (let* ((uns (sp/make-csrmatrix 1 3 (i32-vec-from-list '(0 3)) (i32-vec-from-list '(2 0 1)) (f64-vec-from-list '(10.0 20.0 30.0))))
+         (dup (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 2 2)) (i32-vec-from-list '(0 0)) (f64-vec-from-list '(1.0 2.0))))
+         (oob (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 1)) (i32-vec-from-list '(5)) (f64-vec-from-list '(1.0))))
+         (nan (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 1)) (f64-vec-from-list (list (f64/ 0.0 0.0) 1.0))))
+         (inf (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 1)) (f64-vec-from-list (list 1.0 (f64/ 1.0 0.0)))))
+         (ok (match (sp/csr-from-coo 2 2 (i64-vec-from-list '(0 1)) (i64-vec-from-list '(1 1)) (f64-vec-from-list '(4.0 9.0)))
+               ((res/Ok m) m) ((res/Err _e) uns))))
+    (and (match (sp/csr-get uns 0 2) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-get dup 0 0) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-get oob 0 0) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-get nan 0 0) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-get inf 1 0) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-diagonal uns) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-diagonal dup) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-diagonal oob) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-diagonal nan) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-diagonal inf) ((res/Err _e) t) ((res/Ok _v) nil))
+         (match (sp/csr-get ok 0 1) ((res/Ok v) (f64= v 4.0)) ((res/Err _e) nil))
+         (match (sp/csr-diagonal ok) ((res/Ok d) (and (f64= (f64-vec-ref d 0) 0.0) (f64= (f64-vec-ref d 1) 9.0))) ((res/Err _e) nil)))))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1848,5 +1870,6 @@
                     (tally "rodas-large-t0-minstep" (reg-rodas-large-t0-minstep))
                     (tally "rodas-2d-midrun-subnormal" (reg-rodas-2d-midrun-subnormal))
                     (tally "rodas-cbrt-domain" (reg-rodas-cbrt-domain))
-                    (tally "ork-3d-err2-scale" (reg-ork-3d-err2-scale)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=68 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ork-3d-err2-scale" (reg-ork-3d-err2-scale))
+                    (tally "sparse-get-diag-validate" (reg-sparse-get-diag-validate)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=69 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
