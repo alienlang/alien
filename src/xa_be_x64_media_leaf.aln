@@ -456,7 +456,7 @@
 ;;; Hardware IEEE CRC-32 Leaf: Short-Buffer PCLMULQDQ + 256-bit AVX2 VPCLMULQDQ
 ;;; ----------------------------------------------------------------------------
 ;;; Frameless, zero-STLF pure register constants and zero-memory pshufb tail fold.
-;;; Uses numeric local labels 1..13 (within the 32 labels reserved by xa-x64-compile-media-leaf).
+;;; Uses numeric local labels 1..13 (within the 2048 labels reserved by xa-x64-compile-media-leaf).
 
 ;; Emit legacy `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
 (def- xa-crcx-pclmul (acc dst src imm)
