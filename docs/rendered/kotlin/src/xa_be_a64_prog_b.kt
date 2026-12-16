@@ -1935,6 +1935,7 @@ fun xaBeA64EncTextXaoTbzFar(isNz: Any?, rt: Any?, bit: Any?, sym: Any?, pos: Any
 }
 
 // Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 fun xaBeA64EncTextXaoLoop(forms: Any?, pos: Any?, tbl: Any?, chs: Any?, defs: Any?, rels: Any?): Any? {
     if (forms == null) {
         return listOf(pos, reverse(chs), reverse(defs), reverse(rels))
@@ -1950,9 +1951,39 @@ fun xaBeA64EncTextXaoLoop(forms: Any?, pos: Any?, tbl: Any?, chs: Any?, defs: An
                     pos,
                     tbl,
                     chs,
-                    if (stringp(nm)) Pair(Pair(nm, pos), defs) else defs,
+                    run {
+                        if (stringp(nm)) {
+                            val info = tbl[nm]
+                            Pair(Pair(nm, if (pairp(info)) info.first else pos), defs)
+                        } else {
+                            defs
+                        }
+                    },
                     rels
                 )
+            }
+            (op == "align8" || op == "align16" || op == "align32") -> {
+                val pad = xaBeA64AlignPad(
+                    pos,
+                    run {
+                        when {
+                            op == "align32" -> {
+                                32L
+                            }
+                            op == "align16" -> {
+                                16L
+                            }
+                            else -> {
+                                8L
+                            }
+                        }
+                    }
+                )
+                if (!((pad and 3L) == 0L)) {
+                    error("Unaligned AArch64 XAO1 code alignment pad: " + pad.toString())
+                } else {
+                    return xaBeA64EncTextXaoLoop(rem, pos + pad, tbl, xaBeA64PushNopsEnc(pad shr 2L, chs), defs, rels)
+                }
             }
             (op == "bl" && !(tbl.containsKey(nth(1L, ins)))) -> {
                 return xaBeA64EncTextXaoLoop(
@@ -2910,11 +2941,11 @@ private fun xaBeA64TrampShCatchO2(acc: Any?): Any? {
 // Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 fun xaBeA64TrampSharedHelpersO2(libP: Any?, tgtDesc: Any?, lseP: Any?): Any? {
     val specs = xaBeA64TrampTcSpecs()
-    val a0 = xaBeA64TrampRestTcX9(specs, listOf(listOf("lbl", "__xa_a64_tramp_tc_rest")))
-    val a1 = xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, a0)
-    val a2 = xaBeA64TrampShExitO2(libP, lseP, a1)
-    val a3 = xaBeA64TrampShCatchO2(a2)
-    return reverse(a3)
+    val __th_1 = xaBeA64TrampRestTcX9(specs, listOf(listOf("lbl", "__xa_a64_tramp_tc_rest")))
+    val __th_2 = xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, __th_1)
+    val __th_3 = xaBeA64TrampShExitO2(libP, lseP, __th_2)
+    val __th_4 = xaBeA64TrampShCatchO2(__th_3)
+    return reverse(__th_4)
 }
 
 // Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.

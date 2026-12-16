@@ -3342,82 +3342,85 @@ xa_air_rt_w1s_gc_arena_routines_b_part_10() ->
                             ],
                             [
                                 'let',
-                                [[cur, i64, [load, i64, slot, 0]]],
-                                ['if', ['!=', cur, 0], [progn, ['store-rel', i64, lp, 0, 0], [ret, cur]]]
-                            ],
-                            [
-                                'let',
-                                [[m, i64, [sys, mmap, 0, 16384, 3, 34, -1, 0]]],
+                                [[res, i64, [load, i64, slot, 0]]],
                                 [
                                     'if',
-                                    ['or', ['<=', m, 0], ['u>', m, -4096]],
-                                    [progn, ['store-rel', i64, lp, 0, 0], ['call-void', "rt_gc_oom"], [ret, 0]]
-                                ],
-                                [
-                                    'let',
-                                    [[base, i64, m]],
+                                    ['==', res, 0],
                                     [
-                                        impl,
-                                        [static, [progn]],
+                                        'let',
+                                        [[m, i64, [sys, mmap, 0, 16384, 3, 34, -1, 0]]],
                                         [
-                                            portable,
+                                            'if',
+                                            ['and', ['>', m, 0], ['u<=', m, -4096]],
                                             [
                                                 'let',
-                                                [[hp, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
-                                                [store, i64, ['i64->ptr', m], 0, [load, i64, hp, 0]],
-                                                [store, i64, ['i64->ptr', m], 8, 16384],
-                                                [store, i64, hp, 0, m],
-                                                ['set!', base, ['+', m, 16]]
+                                                [[base, i64, m]],
+                                                [
+                                                    impl,
+                                                    [static, [progn]],
+                                                    [
+                                                        portable,
+                                                        [
+                                                            'let',
+                                                            [[hp, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                                            [store, i64, ['i64->ptr', m], 0, [load, i64, hp, 0]],
+                                                            [store, i64, ['i64->ptr', m], 8, 16384],
+                                                            [store, i64, hp, 0, m],
+                                                            ['set!', base, ['+', m, 16]]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    'let',
+                                                    [[i, i64, 0], [p, i64, base]],
+                                                    [
+                                                        while,
+                                                        ['<', i, 100],
+                                                        [
+                                                            'let',
+                                                            [[pp, ptr, ['i64->ptr', p]]],
+                                                            [store, i64, pp, 0, 6160],
+                                                            [
+                                                                'if',
+                                                                ['<', i, 10],
+                                                                [progn, [store, i64, pp, 8, 1], [store, i64, pp, 16, ['+', i, 48]]],
+                                                                [
+                                                                    'let*',
+                                                                    [[q, i64, [shr, ['*', i, 103], 10]], [r, i64, ['-', i, ['*', q, 10]]]],
+                                                                    [store, i64, pp, 8, 2],
+                                                                    [store, i64, pp, 16, ['or', ['+', q, 48], [shl, ['+', r, 48], 8]]]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        ['set!', i, ['+', i, 1]],
+                                                        ['set!', p, ['+', p, 24]]
+                                                    ]
+                                                ],
+                                                [
+                                                    'let',
+                                                    [[b, i64, 0], [p, i64, ['+', base, 2400]]],
+                                                    [
+                                                        while,
+                                                        ['<', b, 256],
+                                                        [
+                                                            'let',
+                                                            [[pp, ptr, ['i64->ptr', p]]],
+                                                            [store, i64, pp, 0, 6160],
+                                                            [store, i64, pp, 8, 1],
+                                                            [store, i64, pp, 16, b]
+                                                        ],
+                                                        ['set!', b, ['+', b, 1]],
+                                                        ['set!', p, ['+', p, 24]]
+                                                    ]
+                                                ],
+                                                ['store-rel', i64, slot, 0, base],
+                                                ['set!', res, base]
                                             ]
                                         ]
-                                    ],
-                                    [
-                                        'let',
-                                        [[i, i64, 0], [p, i64, base]],
-                                        [
-                                            while,
-                                            ['<', i, 100],
-                                            [
-                                                'let',
-                                                [[pp, ptr, ['i64->ptr', p]]],
-                                                [store, i64, pp, 0, 6160],
-                                                [
-                                                    'if',
-                                                    ['<', i, 10],
-                                                    [progn, [store, i64, pp, 8, 1], [store, i64, pp, 16, ['+', i, 48]]],
-                                                    [
-                                                        'let*',
-                                                        [[q, i64, [shr, ['*', i, 103], 10]], [r, i64, ['-', i, ['*', q, 10]]]],
-                                                        [store, i64, pp, 8, 2],
-                                                        [store, i64, pp, 16, ['or', ['+', q, 48], [shl, ['+', r, 48], 8]]]
-                                                    ]
-                                                ]
-                                            ],
-                                            ['set!', i, ['+', i, 1]],
-                                            ['set!', p, ['+', p, 24]]
-                                        ]
-                                    ],
-                                    [
-                                        'let',
-                                        [[b, i64, 0], [p, i64, ['+', base, 2400]]],
-                                        [
-                                            while,
-                                            ['<', b, 256],
-                                            [
-                                                'let',
-                                                [[pp, ptr, ['i64->ptr', p]]],
-                                                [store, i64, pp, 0, 6160],
-                                                [store, i64, pp, 8, 1],
-                                                [store, i64, pp, 16, b]
-                                            ],
-                                            ['set!', b, ['+', b, 1]],
-                                            ['set!', p, ['+', p, 24]]
-                                        ]
-                                    ],
-                                    ['store-rel', i64, slot, 0, base],
-                                    ['store-rel', i64, lp, 0, 0],
-                                    [ret, base]
-                                ]
+                                    ]
+                                ],
+                                ['store-rel', i64, lp, 0, 0],
+                                [ret, res]
                             ]
                         ]
                     ]

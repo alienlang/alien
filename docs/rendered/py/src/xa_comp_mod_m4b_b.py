@@ -112,6 +112,7 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
             "rt_w2s_qs_prefault",
             "rt_w2s_qs_pf_kick",
             "rt_w2p_alloc_vec_nil",
+            "rt_rem_slot",
             "rt_b_cons",
             "rt_b_map_from_pairs",
             "rt_f64_box",

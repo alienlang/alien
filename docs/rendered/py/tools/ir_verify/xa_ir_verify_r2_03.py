@@ -1576,10 +1576,14 @@ def xav_air_mir_pos_nilm() -> list[Any]:
                     [
                         "xfn_nilm_pos_2",
                         0,
-                        0,
+                        16,
                         True,
                         [
                             [0, "xfn_nilm_pos_2"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 0],
+                            [12, 4, 8],
                             [1, 0, 2],
                             [36, 7, 3],
                             [4, 6, 7],
@@ -1602,6 +1606,8 @@ def xav_air_mir_pos_nilm() -> list[Any]:
                             [11, 7, 2],
                             [1, 6, 0],
                             [9, "rt_b_string_ref"],
+                            [1, 4, 5],
+                            [19, 5],
                             [21]
                         ]
                     ]

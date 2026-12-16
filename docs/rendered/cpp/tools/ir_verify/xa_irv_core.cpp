@@ -2358,7 +2358,6 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_length",
       "rt_b_char_code",
       "rt_b_char_code_at",
-      "rt_b_string_ref",
       "rt_b_eq",
       "rt_b_equal",
       "rt_equal_bool",
@@ -2672,7 +2671,6 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_u8_vec_sum",
       "rt_b_char_code",
       "rt_b_char_code_at",
-      "rt_b_string_ref",
       "rt_b_slice_ref",
       "rt_b_symbol_to_string",
       "rt_b_bytes_byte",
@@ -2726,12 +2724,13 @@ template <typename K = AlVal, typename V = AlVal>
 /// fails closed to 65535.
 [[nodiscard]] XaiStrIntMap xav_rt_xmm_partial_map() {
   [[maybe_unused]] const auto _x_th_1 = AlMap{};
-  [[maybe_unused]] const auto _x_th_2 = xav_build_mask_map_loop(
+  [[maybe_unused]] const auto _x_th_2 = xav_build_mask_map_loop(al_list("rt_b_string_ref"), int64_t{1}, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xav_build_mask_map_loop(
     al_list("rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"),
     int64_t{3},
-    _x_th_1
+    _x_th_2
   );
-  [[maybe_unused]] const auto _x_th_3 = xav_build_mask_map_loop(
+  [[maybe_unused]] const auto _x_th_4 = xav_build_mask_map_loop(
     al_list(
       "rt_b_f64_i64",
       "rt_b_f64_sqrt",
@@ -2744,9 +2743,9 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_format_sexp"
     ),
     int64_t{15},
-    _x_th_2
+    _x_th_3
   );
-  [[maybe_unused]] const auto _x_th_4 = xav_build_mask_map_loop(
+  [[maybe_unused]] const auto _x_th_5 = xav_build_mask_map_loop(
     al_list(
       "rt_b_f64",
       "rt_b_f64_add",
@@ -2764,12 +2763,12 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_fbip_f64_vec_set"
     ),
     int64_t{32783},
-    _x_th_3
+    _x_th_4
   );
   return xav_build_mask_map_loop(
     al_list("rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"),
     int64_t{32767},
-    _x_th_4
+    _x_th_5
   );
 }
 

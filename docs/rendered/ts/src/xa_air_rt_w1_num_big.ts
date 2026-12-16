@@ -3435,6 +3435,11 @@ function xaAirRtW1nBigPart10(): unknown {
           [
             sym("let"),
             [[sym("tbl"), sym("i64"), [sym("call"), "rt_str_cache_ensure"]]],
+            [
+              sym("if"),
+              [sym("=="), sym("tbl"), 0n],
+              [sym("tailcall"), "rt_w1n_fmt_u64", [sym("shr"), sym("w"), 3n], 0n]
+            ],
             [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("tbl"), [sym("*"), sym("w"), 3n]], 2n]]]
           ]
         ]

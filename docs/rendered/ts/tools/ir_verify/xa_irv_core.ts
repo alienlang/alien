@@ -1729,7 +1729,6 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_b_length",
     "rt_b_char_code",
     "rt_b_char_code_at",
-    "rt_b_string_ref",
     "rt_b_eq",
     "rt_b_equal",
     "rt_equal_bool",
@@ -2034,7 +2033,6 @@ export function xavRtXmmPreserveSet(): XaiStrSet {
     "rt_b_u8_vec_sum",
     "rt_b_char_code",
     "rt_b_char_code_at",
-    "rt_b_string_ref",
     "rt_b_slice_ref",
     "rt_b_symbol_to_string",
     "rt_b_bytes_byte",
@@ -2088,8 +2086,9 @@ export function xavRtXmmPreserveSet(): XaiStrSet {
  */
 export function xavRtXmmPartialMap(): XaiStrIntMap {
   const __th_1 = new Map();
-  const __th_2 = xavBuildMaskMapLoop(["rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"], 3n, __th_1);
-  const __th_3 = xavBuildMaskMapLoop([
+  const __th_2 = xavBuildMaskMapLoop(["rt_b_string_ref"], 1n, __th_1);
+  const __th_3 = xavBuildMaskMapLoop(["rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"], 3n, __th_2);
+  const __th_4 = xavBuildMaskMapLoop([
     "rt_b_f64_i64",
     "rt_b_f64_sqrt",
     "rt_b_f64_to_int",
@@ -2099,8 +2098,8 @@ export function xavRtXmmPartialMap(): XaiStrIntMap {
     "rt_b_print_err",
     "rt_b_at",
     "rt_b_format_sexp"
-  ], 15n, __th_2);
-  const __th_4 = xavBuildMaskMapLoop([
+  ], 15n, __th_3);
+  const __th_5 = xavBuildMaskMapLoop([
     "rt_b_f64",
     "rt_b_f64_add",
     "rt_b_f64_sub",
@@ -2115,8 +2114,8 @@ export function xavRtXmmPartialMap(): XaiStrIntMap {
     "rt_b_int",
     "rt_b_f64_vec_set",
     "rt_fbip_f64_vec_set"
-  ], 32783n, __th_3);
-  return xavBuildMaskMapLoop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767n, __th_4);
+  ], 32783n, __th_4);
+  return xavBuildMaskMapLoop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767n, __th_5);
 }
 
 /** Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map) */

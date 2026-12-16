@@ -1559,7 +1559,6 @@ xav_rt_strict_noalloc_set() ->
             "rt_b_length",
             "rt_b_char_code",
             "rt_b_char_code_at",
-            "rt_b_string_ref",
             "rt_b_eq",
             "rt_b_equal",
             "rt_equal_bool",
@@ -1865,7 +1864,6 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_u8_vec_sum",
             "rt_b_char_code",
             "rt_b_char_code_at",
-            "rt_b_string_ref",
             "rt_b_slice_ref",
             "rt_b_symbol_to_string",
             "rt_b_bytes_byte",
@@ -1919,12 +1917,13 @@ xav_rt_xmm_preserve_set() ->
 % -spec xav_rt_xmm_partial_map() -> xai_str_int_map().
 xav_rt_xmm_partial_map() ->
     _Th1 = #{},
-    _Th2 = xav_build_mask_map_loop(
+    _Th2 = xav_build_mask_map_loop(["rt_b_string_ref"], 1, _Th1),
+    _Th3 = xav_build_mask_map_loop(
         ["rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"],
         3,
-        _Th1
+        _Th2
     ),
-    _Th3 = xav_build_mask_map_loop(
+    _Th4 = xav_build_mask_map_loop(
         [
             "rt_b_f64_i64",
             "rt_b_f64_sqrt",
@@ -1937,9 +1936,9 @@ xav_rt_xmm_partial_map() ->
             "rt_b_format_sexp"
         ],
         15,
-        _Th2
+        _Th3
     ),
-    _Th4 = xav_build_mask_map_loop(
+    _Th5 = xav_build_mask_map_loop(
         [
             "rt_b_f64",
             "rt_b_f64_add",
@@ -1957,9 +1956,9 @@ xav_rt_xmm_partial_map() ->
             "rt_fbip_f64_vec_set"
         ],
         32783,
-        _Th3
+        _Th4
     ),
-    xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767, _Th4).
+    xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 32767, _Th5).
 
 %% Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
 % -spec xav_make_rt_tables() -> list().

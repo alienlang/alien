@@ -1017,7 +1017,7 @@ fn xa_air_rt_qval_push_map(ks: Val, m: Val, slot: Val, stk: Val) -> Val {
 
 /// Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 /// 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-/// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+/// 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 // local
 fn xa_air_rt_scan_qval_loop(stk: Val, flags: Val) -> Val {
     if stk.is_none() {
@@ -1082,7 +1082,7 @@ pub fn xa_air_rt_qflags_to_roots(flags: Val, f64_p: Val, acc: Val) -> Val {
     };
     let a1 = (if (!((flags & 2) == 0)) { cons("rt_cstr_to_num", a0) } else { a0 });
     let a2 = (if (!((flags & 4) == 0)) { cons("rt_b_map_from_pairs", a1) } else { a1 });
-    let a3 = (if (!((flags & 8) == 0)) { cons("rt_w2p_alloc_vec_nil", a2) } else { a2 });
+    let a3 = (if (!((flags & 8) == 0)) { cons("rt_w2p_alloc_vec_nil", cons("rt_rem_slot", a2)) } else { a2 });
     let a4 = (if (!((flags & 64) == 0)) { cons("rt_b_vec", a3) } else { a3 });
     let a5 = (if (!((flags & 128) == 0)) { cons("rt_intern_buf", a4) } else { a4 });
     if (!((flags & 16) == 0)) {

@@ -1556,7 +1556,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       sexp("rt_b_f64_vec_len", int64_t{4038}, int64_t{0}),
       sexp("rt_b_slice_len", int64_t{4038}, int64_t{0}),
       sexp("rt_sandbox_tick", int64_t{4038}, int64_t{0}),
-      sexp("rt_b_string_ref", int64_t{4038}, int64_t{0}),
+      sexp("rt_b_string_ref", int64_t{4038}, int64_t{1}),
       sexp("rt_b_car", int64_t{0}, int64_t{0}),
       sexp("rt_b_char_code_at", int64_t{70}, int64_t{0}),
       sexp("rt_b_f64_sqrt", int64_t{4038}, int64_t{15})

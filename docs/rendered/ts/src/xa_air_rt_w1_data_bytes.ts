@@ -2014,7 +2014,7 @@ function xaAirRtW1dBgrp1(): unknown {
                 [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_bss_str_cache"]], 0n]
               ]
             ],
-            [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]],
+            [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("tailcall"), "rt_w1d_byte_str_init_ng", sym("b")]],
             [
               sym("ret"),
               [
@@ -2065,7 +2065,7 @@ function xaAirRtW1dBgrp1(): unknown {
                   [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_bss_str_cache"]], 0n]
                 ]
               ],
-              [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("tailcall"), "rt_w1d_byte_str_init_get", sym("b")]],
+              [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("tailcall"), "rt_w1d_byte_str_init_ng", sym("b")]],
               [
                 sym("ret"),
                 [

@@ -980,7 +980,7 @@ private fun xaAirRtQvalPushMap(ks: Any?, m: Any?, slot: Any?, stk: Any?): Any? {
 
 // Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 // 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+// 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 private fun xaAirRtScanQvalLoop(stk: Any?, flags: Any?): Any? {
     if (stk == null) {
         return flags
@@ -1081,7 +1081,7 @@ fun xaAirRtQflagsToRoots(flags: Any?, f64P: Any?, acc: Any?): Any? {
     val a0 = if (!((flags and 1L) == 0L)) Pair(if (f64P != null) "rt_b_f64" else "rt_f64_box", a00) else a00
     val a1 = if (!((flags and 2L) == 0L)) Pair("rt_cstr_to_num", a0) else a0
     val a2 = if (!((flags and 4L) == 0L)) Pair("rt_b_map_from_pairs", a1) else a1
-    val a3 = if (!((flags and 8L) == 0L)) Pair("rt_w2p_alloc_vec_nil", a2) else a2
+    val a3 = if (!((flags and 8L) == 0L)) Pair("rt_w2p_alloc_vec_nil", Pair("rt_rem_slot", a2)) else a2
     val a4 = if (!((flags and 64L) == 0L)) Pair("rt_b_vec", a3) else a3
     val a5 = if (!((flags and 128L) == 0L)) Pair("rt_intern_buf", a4) else a4
     if (!((flags and 16L) == 0L)) {

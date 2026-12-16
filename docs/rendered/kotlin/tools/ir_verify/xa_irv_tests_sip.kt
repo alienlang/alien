@@ -1113,7 +1113,7 @@ private fun xavRunRtClobUnitTests(): Pair<Boolean, String?> {
             listOf("rt_b_f64_vec_len", 4038L, 0L),
             listOf("rt_b_slice_len", 4038L, 0L),
             listOf("rt_sandbox_tick", 4038L, 0L),
-            listOf("rt_b_string_ref", 4038L, 0L),
+            listOf("rt_b_string_ref", 4038L, 1L),
             listOf("rt_b_car", 0L, 0L),
             listOf("rt_b_char_code_at", 70L, 0L),
             listOf("rt_b_f64_sqrt", 4038L, 15L)

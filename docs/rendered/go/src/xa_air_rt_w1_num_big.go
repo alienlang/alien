@@ -4777,6 +4777,11 @@ func xaAirRtW1nBigPart10() any {
 						alSym("let"),
 						[]any{[]any{alSym("tbl"), alSym("i64"), []any{alSym("call"), "rt_str_cache_ensure"}}},
 						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("tbl"), 0},
+							[]any{alSym("tailcall"), "rt_w1n_fmt_u64", []any{alSym("shr"), alSym("w"), 3}, 0},
+						},
+						[]any{
 							alSym("ret"),
 							[]any{
 								alSym("i64->val"),

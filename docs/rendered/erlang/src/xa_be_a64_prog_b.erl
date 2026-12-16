@@ -2156,6 +2156,7 @@ xa_be_a64_enc_text_xao_tbz_far(IsNz, Rt, Bit, Sym, Pos, Tbl, Chs, Rels) ->
     end.
 
 %% Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+%% Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 xa_be_a64_enc_text_xao_loop(Forms, Pos, Tbl, Chs, Defs, Rels) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> [Pos, lists:reverse(Chs), lists:reverse(Defs), lists:reverse(Rels)];
@@ -2171,74 +2172,103 @@ xa_be_a64_enc_text_xao_loop(Forms, Pos, Tbl, Chs, Defs, Rels) ->
                     Tbl,
                     Chs,
                     case is_list(Nm) of
-                        true -> al_cons(al_cons(Nm, Pos), Defs);
+                        true ->
+                            Info = maps:get(Nm, Tbl, nil),
+                            al_cons(al_cons(Nm, case (is_list(Info) andalso Info =/= []) of
+                        true -> al_car(Info);
+                        false -> Pos
+                    end), Defs);
                         false -> Defs
                     end,
                     Rels
                 );
-                false -> case ((Op =:= bl) andalso (not maps:is_key(al_nth(1, Ins), Tbl))) of
-                    true -> xa_be_a64_enc_text_xao_loop(
-                        Rem,
-                        (Pos + 4),
-                        Tbl,
-                        al_cons(xa_pk_u32(2483027968), Chs),
-                        Defs,
-                        al_cons(["TEXT_REL_A64_CALL26", Pos, al_nth(1, Ins)], Rels)
-                    );
-                    false -> case ((Op =:= b) andalso (not maps:is_key(al_nth(1, Ins), Tbl))) of
+                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= align32)) of
+                    true -> Pad = xa_be_a64_align_pad(
+                        Pos,
+                        case (Op =:= align32) of
+                            true -> 32;
+                            false -> case (Op =:= align16) of
+                                true -> 16;
+                                false -> 8
+                            end
+                        end
+                    ),
+                    case (not ((Pad band 3) =:= 0)) of
+                        true -> error(("Unaligned AArch64 XAO1 code alignment pad: " ++ al_str(Pad)));
+                        false ->
+                            xa_be_a64_enc_text_xao_loop(
+                                Rem,
+                                al_wrap((Pos + Pad)),
+                                Tbl,
+                                xa_be_a64_push_nops_enc((Pad bsr 2), Chs),
+                                Defs,
+                                Rels
+                            )
+                    end;
+                    false -> case ((Op =:= bl) andalso (not maps:is_key(al_nth(1, Ins), Tbl))) of
                         true -> xa_be_a64_enc_text_xao_loop(
                             Rem,
                             (Pos + 4),
                             Tbl,
-                            al_cons(xa_pk_u32(335544320), Chs),
+                            al_cons(xa_pk_u32(2483027968), Chs),
                             Defs,
-                            al_cons(["TEXT_REL_A64_JUMP26", Pos, al_nth(1, Ins)], Rels)
+                            al_cons(["TEXT_REL_A64_CALL26", Pos, al_nth(1, Ins)], Rels)
                         );
-                        false -> case (Op =:= 'adr-lbl') of
-                            true -> Rd = al_nth(1, Ins),
-                            W0 = xa_be_a64_u32((2415919104 bor xa_be_a64_chk_reg31(Rd, "adrp rd"))),
-                            W1 = xa_be_a64_imm12_word(2432696320, Rd, Rd, 0),
-                            xa_be_a64_enc_text_xao_loop(
+                        false -> case ((Op =:= b) andalso (not maps:is_key(al_nth(1, Ins), Tbl))) of
+                            true -> xa_be_a64_enc_text_xao_loop(
                                 Rem,
-                                (Pos + 8),
+                                (Pos + 4),
                                 Tbl,
-                                [xa_pk_u32(W1) | al_cons(xa_pk_u32(W0), Chs)],
+                                al_cons(xa_pk_u32(335544320), Chs),
                                 Defs,
-                                al_cons(["TEXT_REL_A64_ADR21", Pos, al_nth(2, Ins)], Rels)
+                                al_cons(["TEXT_REL_A64_JUMP26", Pos, al_nth(1, Ins)], Rels)
                             );
-                            false -> case (Op =:= 'bcond-far') of
-                                true -> R = xa_be_a64_enc_text_xao_bcond_far(al_nth(1, Ins), al_nth(2, Ins), Pos, Tbl, Chs, Rels),
-                                xa_be_a64_enc_text_xao_loop(Rem, (Pos + 8), Tbl, al_nth(0, R), Defs, al_nth(1, R));
-                                false -> case ((Op =:= 'cbz-far') orelse (Op =:= 'cbnz-far')) of
-                                    true -> R_1 = xa_be_a64_enc_text_xao_cbz_far(
-                                        (Op =:= 'cbnz-far'),
-                                        al_nth(1, Ins),
-                                        al_nth(2, Ins),
-                                        Pos,
-                                        Tbl,
-                                        Chs,
-                                        Rels
-                                    ),
-                                    xa_be_a64_enc_text_xao_loop(Rem, (Pos + 8), Tbl, al_nth(0, R_1), Defs, al_nth(1, R_1));
-                                    false -> case ((Op =:= 'tbz-far') orelse (Op =:= 'tbnz-far')) of
-                                        true -> R_2 = xa_be_a64_enc_text_xao_tbz_far(
-                                            (Op =:= 'tbnz-far'),
+                            false -> case (Op =:= 'adr-lbl') of
+                                true -> Rd = al_nth(1, Ins),
+                                W0 = xa_be_a64_u32((2415919104 bor xa_be_a64_chk_reg31(Rd, "adrp rd"))),
+                                W1 = xa_be_a64_imm12_word(2432696320, Rd, Rd, 0),
+                                xa_be_a64_enc_text_xao_loop(
+                                    Rem,
+                                    (Pos + 8),
+                                    Tbl,
+                                    [xa_pk_u32(W1) | al_cons(xa_pk_u32(W0), Chs)],
+                                    Defs,
+                                    al_cons(["TEXT_REL_A64_ADR21", Pos, al_nth(2, Ins)], Rels)
+                                );
+                                false -> case (Op =:= 'bcond-far') of
+                                    true -> R = xa_be_a64_enc_text_xao_bcond_far(al_nth(1, Ins), al_nth(2, Ins), Pos, Tbl, Chs, Rels),
+                                    xa_be_a64_enc_text_xao_loop(Rem, (Pos + 8), Tbl, al_nth(0, R), Defs, al_nth(1, R));
+                                    false -> case ((Op =:= 'cbz-far') orelse (Op =:= 'cbnz-far')) of
+                                        true -> R_1 = xa_be_a64_enc_text_xao_cbz_far(
+                                            (Op =:= 'cbnz-far'),
                                             al_nth(1, Ins),
                                             al_nth(2, Ins),
-                                            al_nth(3, Ins),
                                             Pos,
                                             Tbl,
                                             Chs,
                                             Rels
                                         ),
-                                        xa_be_a64_enc_text_xao_loop(Rem, (Pos + 8), Tbl, al_nth(0, R_2), Defs, al_nth(1, R_2));
-                                        false -> case (((Op =:= bcond) orelse (Op =:= cbz) orelse (Op =:= cbnz)) andalso
-                                            (not maps:is_key(al_nth(2, Ins), Tbl))) of
-                                            true -> error(("AArch64 XAO1 conditional branch to external symbol: " ++ al_str(al_nth(2, Ins))));
-                                            false -> case (((Op =:= tbz) orelse (Op =:= tbnz)) andalso (not maps:is_key(al_nth(3, Ins), Tbl))) of
-                                                true -> error(("AArch64 XAO1 tbz/tbnz branch to external symbol: " ++ al_str(al_nth(3, Ins))));
-                                                false -> W = xa_be_a64_inst_word(Ins, Pos, Tbl),
-                                                xa_be_a64_enc_text_xao_loop(Rem, (Pos + 4), Tbl, al_cons(xa_pk_u32(W), Chs), Defs, Rels)
+                                        xa_be_a64_enc_text_xao_loop(Rem, (Pos + 8), Tbl, al_nth(0, R_1), Defs, al_nth(1, R_1));
+                                        false -> case ((Op =:= 'tbz-far') orelse (Op =:= 'tbnz-far')) of
+                                            true -> R_2 = xa_be_a64_enc_text_xao_tbz_far(
+                                                (Op =:= 'tbnz-far'),
+                                                al_nth(1, Ins),
+                                                al_nth(2, Ins),
+                                                al_nth(3, Ins),
+                                                Pos,
+                                                Tbl,
+                                                Chs,
+                                                Rels
+                                            ),
+                                            xa_be_a64_enc_text_xao_loop(Rem, (Pos + 8), Tbl, al_nth(0, R_2), Defs, al_nth(1, R_2));
+                                            false -> case (((Op =:= bcond) orelse (Op =:= cbz) orelse (Op =:= cbnz)) andalso
+                                                (not maps:is_key(al_nth(2, Ins), Tbl))) of
+                                                true -> error(("AArch64 XAO1 conditional branch to external symbol: " ++ al_str(al_nth(2, Ins))));
+                                                false -> case (((Op =:= tbz) orelse (Op =:= tbnz)) andalso (not maps:is_key(al_nth(3, Ins), Tbl))) of
+                                                    true -> error(("AArch64 XAO1 tbz/tbnz branch to external symbol: " ++ al_str(al_nth(3, Ins))));
+                                                    false -> W = xa_be_a64_inst_word(Ins, Pos, Tbl),
+                                                    xa_be_a64_enc_text_xao_loop(Rem, (Pos + 4), Tbl, al_cons(xa_pk_u32(W), Chs), Defs, Rels)
+                                                end
                                             end
                                         end
                                     end
@@ -3110,11 +3140,11 @@ xa_be_a64_tramp_sh_catch_o2(Acc) ->
 %% Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 xa_be_a64_tramp_shared_helpers_o2(LibP, TgtDesc, LseP) ->
     Specs = xa_be_a64_tramp_tc_specs(),
-    A0 = xa_be_a64_tramp_rest_tc_x9(Specs, [[lbl, "__xa_a64_tramp_tc_rest"]]),
-    A1 = xa_be_a64_tramp_sh_entry_o2(Specs, LibP, TgtDesc, LseP, A0),
-    A2 = xa_be_a64_tramp_sh_exit_o2(LibP, LseP, A1),
-    A3 = xa_be_a64_tramp_sh_catch_o2(A2),
-    lists:reverse(A3).
+    _Th1 = xa_be_a64_tramp_rest_tc_x9(Specs, [[lbl, "__xa_a64_tramp_tc_rest"]]),
+    _Th2 = xa_be_a64_tramp_sh_entry_o2(Specs, LibP, TgtDesc, LseP, _Th1),
+    _Th3 = xa_be_a64_tramp_sh_exit_o2(LibP, LseP, _Th2),
+    _Th4 = xa_be_a64_tramp_sh_catch_o2(_Th3),
+    lists:reverse(_Th4).
 
 %% Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.
 %% When `out-p == 'size` (`-Os`), calls `__xa_a64_tramp_enter_os`; when `out-p` is truthy (`-O1`/`-O2`), calls

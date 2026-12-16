@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 68 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_run_fs_irv_tests/2, xav_a64_pos_gfp_guard_cases/0, xav_a64_neg_gfp_guard_cases/0, xav_run_a64_selftest/4]).
 
@@ -7046,6 +7046,481 @@ xav_a64_gfp_run_real(Comp, Td, RtA) ->
         end
     end.
 
+%% Build an A-CSP dump exercising chained `l.select` with CSE-shared `h.const t`/`h.const nil` registers (`mode`: `'ok`,
+%% `'wrong-const`, or `'wrong-outer`).
+% local
+% -spec xav_a64_csp_lsel_cse_dump(string(), atom()) -> list().
+xav_a64_csp_lsel_cse_dump(Fname, Mode) ->
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-lsel-cse",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[a, val], [x, i64]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[a, val], [x, i64]],
+                    ['=', [vt1, val], ['h.const', true]],
+                    ['=', [vn1, val], ['h.const', nil]],
+                    ['=', [vz, val], ['h.const', [i, 0]]],
+                    ['=', [vt2, val], ['h.const', true]],
+                    ['=', [vn2, val], ['h.const', nil]],
+                    ['=', [c1, b1], ['l.eq', x, [i, 8]]],
+                    ['=', [s1, val], ['l.select', c1, vt1, vn2]],
+                    ['=', [c2, b1], ['l.eq', x, [i, 16]]],
+                    ['=', [s2, val], ['l.select', c2, vt2, vn2]],
+                    ['=', [c3, b1], ['l.eq', x, [i, 24]]],
+                    ['=', [s3, val], ['l.select', c3, s1, s2]],
+                    [ret, s3]
+                ]
+            ]
+        ],
+        [
+            [
+                Fname,
+                0,
+                0,
+                nil,
+                [
+                    [lbl, Fname],
+                    ['adr-ldr-x', 2, "rt_val_t"],
+                    [movz, 4, 7, 0],
+                    [movz, 5, 0, 0],
+                    ['cmp-i', 1, 8],
+                    case (Mode =:= 'wrong-const') of
+                        true -> [csel, 0, 2, 5, "eq"];
+                        false -> [csel, 0, 2, 4, "eq"]
+                    end,
+                    ['cmp-i', 1, 16],
+                    case (Mode =:= 'wrong-const') of
+                        true -> [csel, 3, 2, 5, "eq"];
+                        false -> [csel, 3, 2, 4, "eq"]
+                    end,
+                    ['cmp-i', 1, 24],
+                    case (Mode =:= 'wrong-outer') of
+                        true -> [csel, 0, 0, 2, "eq"];
+                        false -> [csel, 0, 0, 3, "eq"]
+                    end,
+                    ['cmp-i', 0, 7],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        0,
+                        -1,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [0, 0, main, 1, 2],
+                            [0, 1, main, 2, 3],
+                            [0, 2, main, 3, 4],
+                            [0, 3, main, 4, 4],
+                            [0, 4, main, 4, 4],
+                            [0, 5, main, 4, 5],
+                            [0, 6, main, 5, 6],
+                            [0, 7, main, 6, 7],
+                            [0, 8, main, 7, 8],
+                            [0, 9, main, 8, 9],
+                            [0, 10, main, 9, 10],
+                            [0, 11, main, 10, 12]
+                        ],
+                        [
+                            def,
+                            ["vt1", [[main, 1, 0]], "x2"],
+                            ["vn1", [[main, 2, 0]], "x4"],
+                            ["vz", [[main, 3, 0]], "x5"],
+                            ["s1", [[main, 5, 0]], "x0"],
+                            ["s2", [[main, 7, 0]], "x3"],
+                            ["s3", [[main, 9, 0]], "x0"]
+                        ],
+                        [use],
+                        [calls]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, i64], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, i64, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build an A-CSP dump exercising a `dup` anchor on a fused `l.mul.ovf`+`br` terminator (`mode`: `'ok`, `'non-ovf`,
+%% or `'unfused`).
+% local
+% -spec xav_a64_csp_ovf_dup_dump(string(), atom()) -> list().
+xav_a64_csp_ovf_dup_dump(Fname, Mode) ->
+    AirOp = case (Mode =:= 'non-ovf') of
+        true -> 'l.add';
+        false -> 'l.mul.ovf'
+    end,
+    Unf = (Mode =:= unfused),
+    S0 = case (Mode =:= unfused) of
+        true -> 15;
+        false -> 12
+    end,
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-ovf-dup",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[a, val], [x, i64]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[a, val], [x, i64]],
+                    case (Mode =:= 'non-ovf') of
+                        true -> ['=', [m, i64], ['l.add', x, [i, 8]]];
+                        false -> ['=', [[m, i64], [ov, b1]], [AirOp, x, [i, 8]]]
+                    end,
+                    case (Mode =:= 'non-ovf') of
+                        true -> [jump, b2];
+                        false -> [br, ov, b1, b2]
+                    end
+                ],
+                [block, b1, nil, [attrs, cold], [ret, a]],
+                [
+                    block,
+                    b2,
+                    nil,
+                    [attrs, cold],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], a, a]],
+                    ['=', [sh, i64], ['l.sub', m, [i, 8]]],
+                    ['=', [fv, val], ['l.fix.word', sh], [attr, tag0, true]],
+                    [ret, fv]
+                ]
+            ]
+        ],
+        [
+            [
+                Fname,
+                2,
+                48,
+                true,
+                [
+                    [lbl, Fname],
+                    [ubfm, 16, 1, 61, 60],
+                    ['cmp-r-asr', 1, 16, 3],
+                    ['mov-rr', 8, 16],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [b, ".Lb2"],
+                    [lbl, ".Lm"],
+                    [ubfm, 16, 1, 61, 60],
+                    ['cmp-r-asr', 1, 16, 3],
+                    ['mov-rr', 8, 16],
+                    [bcond, "ne", ".Lb1"],
+                    [lbl, ".Lb2"],
+                    ['stur-x', 8, 29, -32],
+                    ['stur-x', 0, 29, -24],
+                    ['mov-rr', 1, 0],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 8, 29, -32],
+                    ['ldur-x', 0, 29, -24],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['sub-i', 0, 8, 8],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret],
+                    [lbl, ".Lb1"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        10,
+                        append(
+                            [imap, [fn, Fname]],
+                            case al_truthy(Unf) of
+                                true -> [[0, 0, [dup, 1], 1, 3], [0, 1, [dup, 1], 3, 4]];
+                                false -> [[0, 1, [dup, 1], 1, 4]]
+                            end,
+                            [
+                                [-1, -1, [pro], 4, 12],
+                                [0, 0, main, 12, S0],
+                                [0, 1, main, S0, 17],
+                                [2, 0, main, 17, 26],
+                                [2, 1, main, 26, 27],
+                                [2, 2, main, 27, 27],
+                                [2, 3, main, 27, 31],
+                                [1, 0, main, 31, 36]
+                            ]
+                        ),
+                        [
+                            def,
+                            [
+                                "m",
+                                [
+                                    [dup, 3, 0, "x8"],
+                                    [
+                                        main,
+                                        case al_truthy(Unf) of
+                                            true -> 13;
+                                            false -> 15
+                                        end,
+                                        0
+                                    ]
+                                ],
+                                case al_truthy(Unf) of
+                                    true -> "x16";
+                                    false -> "x8"
+                                end
+                            ],
+                            ["r", [[main, 21, 0]], "x0"],
+                            ["sh", [[main, 26, 0]], "x0"],
+                            ["fv", [[main, -1, 0]], "=sh"]
+                        ],
+                        [use],
+                        [calls, [21, [air, 2, 0, main], 1]],
+                        [site, 21, [plan, ["x0", val, -24], ["x8", raw, -32]]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, val, i64], [rets, val], legacy],
+                        [layout, [0, val, gpr, 0], [1, i64, gpr, 1]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Build an A-CSP dump for fused `l.shl`+`l.add` spilling its result to a raw slot before `l.fix.word (attr tag0 t)`
+%% spills it into a GC slot across a cold call (`good-p` anchors `sum`; `nil` mis-anchors the fused shift `sh`).
+% local
+% -spec xav_a64_csp_fused_spill_dump(string(), boolean()) -> list().
+xav_a64_csp_fused_spill_dump(Fname, GoodP) ->
+    [
+        'xa-air-a64-mir-dump-v2',
+        "a64-fused-spill",
+        nil,
+        [
+            'air-module',
+            m,
+            [
+                func,
+                al_sym(Fname),
+                [[x, i64]],
+                '->',
+                [val],
+                [attrs],
+                [
+                    block,
+                    entry,
+                    [[x, i64]],
+                    ['=', [bv, val], ['h.const', [i, 2]]],
+                    ['=', [b, i64], ['l.val.bits', bv]],
+                    [jump, b0, [i, 0]]
+                ],
+                [
+                    block,
+                    b0,
+                    [[k, i64]],
+                    ['=', [sh, i64], ['l.shl', k, [i, 2]]],
+                    ['=', [sum, i64], ['l.add', b, sh]],
+                    ['=', [k2, i64], ['l.add', k, [i, 8]]],
+                    ['=', [done, b1], ['l.eq', x, [i, 0]]],
+                    [br, done, b1, [b0, k2]]
+                ],
+                [
+                    block,
+                    b1,
+                    nil,
+                    [attrs, cold],
+                    ['=', [fv, val], ['l.fix.word', sum], [attr, tag0, true]],
+                    ['=', [r, val], ['call.rt', [sym, rt_b_cons], fv, fv]],
+                    [ret, fv]
+                ]
+            ]
+        ],
+        [
+            [
+                Fname,
+                2,
+                48,
+                true,
+                [
+                    [lbl, Fname],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 48],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    [movz, 2, 16, 0],
+                    [movz, 3, 0, 0],
+                    [lbl, ".Lb0"],
+                    ['add-r-lsl', 16, 2, 3, 2],
+                    ['stur-x', 16, 29, -32],
+                    ['add-i', 3, 3, 8],
+                    [cbnz, 0, ".Lb0"],
+                    [lbl, ".Lb1"],
+                    ['ldur-x', 1, 29, -32],
+                    ['stur-x', 1, 29, -24],
+                    ['mov-rr', 0, 1],
+                    [bl, "rt_b_cons"],
+                    ['ldur-x', 1, 29, -24],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['mov-rr', 0, 1],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ],
+                nil,
+                [
+                    ev,
+                    1,
+                    [
+                        'csp-v1',
+                        2,
+                        7,
+                        [
+                            imap,
+                            [fn, Fname],
+                            [-1, -1, [pro], 1, 8],
+                            [0, 0, main, 8, 9],
+                            [0, 1, main, 9, 9],
+                            [0, 2, main, 9, 10],
+                            [1, 0, main, 10, 13],
+                            [1, 1, main, 13, 13],
+                            [1, 2, main, 13, 14],
+                            [1, 3, main, 14, 14],
+                            [1, 4, main, 14, 15],
+                            [2, 0, main, 15, 17],
+                            [2, 1, main, 17, 23],
+                            [2, 2, main, 23, 28]
+                        ],
+                        [
+                            def,
+                            ["k", [[main, -2, 0]], "x3"],
+                            ["bv", [[main, 8, 0]], "x2"],
+                            ["b", [[main, -1, 0]], "=bv"],
+                            [
+                                case al_truthy(GoodP) of
+                                    true -> "sum";
+                                    false -> "sh"
+                                end,
+                                [[main, 11, 0]],
+                                "x16"
+                            ],
+                            ["k2", [[main, 13, 0]], "x3"],
+                            ["fv", [[main, 16, 0]], "x1"],
+                            ["r", [[main, 19, 0]], "x0"]
+                        ],
+                        [use],
+                        [calls, [19, [air, 2, 1, main], 1]],
+                        [site, 19, [plan, ["x1", val, -24]]]
+                    ],
+                    ['air-fn', Fname],
+                    [
+                        'tier2-v1',
+                        [sig, [params, i64], [rets, val], legacy],
+                        [layout, [0, i64, gpr, 0]],
+                        0,
+                        0,
+                        ['entry-copy', 0, 0],
+                        [calls]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Positive fixtures for CSE-shared `l.select` constant chains, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+% local
+% -spec xav_a64_csp_pos_lsel_ovf_cases() -> list().
+xav_a64_csp_pos_lsel_ovf_cases() ->
+    [
+        ["a64-csp-pos-lsel-cse-const-chain", nil, xav_a64_csp_lsel_cse_dump("xfn_lcse_p1", ok)],
+        ["a64-csp-pos-ovf-br-dup-anchor", nil, xav_a64_csp_ovf_dup_dump("xfn_ovfd_p1", ok)],
+        ["a64-csp-pos-fused-spill-tag0-gc-slot", nil, xav_a64_csp_fused_spill_dump("xfn_fsp_p1", true)]
+    ].
+
+%% Negative fixtures sealing CSE-shared `l.select` constants, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+% local
+% -spec xav_a64_csp_neg_lsel_ovf_cases() -> list().
+xav_a64_csp_neg_lsel_ovf_cases() ->
+    [
+        [
+            "a64-csp-neg-lsel-cse-wrong-const",
+            nil,
+            xav_a64_csp_lsel_cse_dump("xfn_lcse_n1", 'wrong-const'),
+            "x0 read after a call clobbered it"
+        ],
+        [
+            "a64-csp-neg-lsel-cse-wrong-outer-op",
+            nil,
+            xav_a64_csp_lsel_cse_dump("xfn_lcse_n2", 'wrong-outer'),
+            "x0 read after a call clobbered it"
+        ],
+        [
+            "a64-csp-neg-non-ovf-term-dup-anchor",
+            nil,
+            xav_a64_csp_ovf_dup_dump("xfn_ovfd_n1", 'non-ovf'),
+            "duplicate def anchor of m lies outside the duplicates of its AIR instruction"
+        ],
+        [
+            "a64-csp-neg-unfused-ovf-term-dup-anchor",
+            nil,
+            xav_a64_csp_ovf_dup_dump("xfn_ovfd_n2", unfused),
+            "duplicate def anchor of m lies outside the duplicates of its AIR instruction"
+        ],
+        [
+            "a64-csp-neg-fused-spill-wrong-anchor",
+            nil,
+            xav_a64_csp_fused_spill_dump("xfn_fsp_n1", nil),
+            "stur-x stores the raw i64 value sh into a GC slot"
+        ]
+    ].
+
 %% Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 %% Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 % !caps: (!fs !exec !try)
@@ -7054,11 +7529,11 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ (xav_a64_w2_d4a_neg_cases() ++ (xav_a64_neg_r191_staged_cases() ++ (xav_a64_neg_r191_unwritten_cases() ++ (xav_a64_neg_r191b_cd_cases() ++ (xav_a64_neg_r191c_cases_a() ++ (xav_a64_neg_r191c_cases_b() ++ (xav_a64_neg_r191d_cases_a() ++ (xav_a64_neg_r191d_cases_b() ++ (xav_a64_neg_r191e_cases_a() ++ (xav_a64_neg_r191e_cases_b() ++ (xav_a64_neg_r191f_cases_a() ++ (xav_a64_neg_r191f_cases_b() ++ (xav_a64_neg_r191g_cases_a() ++ (xav_a64_neg_r191g_cases_b() ++ (xav_a64_neg_r191h_cases_a() ++ (xav_a64_neg_r191h_cases_b() ++ (xav_a64_neg_r191h_cases_c() ++ (xav_a64_neg_r191i_cases() ++ (xav_a64_neg_m8_interproc_cases() ++ (xav_a64_neg_r1074_cases() ++ (xav_a64_neg_gfp_guard_cases() ++ xav_a64_neg_csp_cases())))))))))))))))))))))))))))))))))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ (xav_a64_w2_d4a_neg_cases() ++ (xav_a64_neg_r191_staged_cases() ++ (xav_a64_neg_r191_unwritten_cases() ++ (xav_a64_neg_r191b_cd_cases() ++ (xav_a64_neg_r191c_cases_a() ++ (xav_a64_neg_r191c_cases_b() ++ (xav_a64_neg_r191d_cases_a() ++ (xav_a64_neg_r191d_cases_b() ++ (xav_a64_neg_r191e_cases_a() ++ (xav_a64_neg_r191e_cases_b() ++ (xav_a64_neg_r191f_cases_a() ++ (xav_a64_neg_r191f_cases_b() ++ (xav_a64_neg_r191g_cases_a() ++ (xav_a64_neg_r191g_cases_b() ++ (xav_a64_neg_r191h_cases_a() ++ (xav_a64_neg_r191h_cases_b() ++ (xav_a64_neg_r191h_cases_c() ++ (xav_a64_neg_r191i_cases() ++ (xav_a64_neg_m8_interproc_cases() ++ (xav_a64_neg_r1074_cases() ++ (xav_a64_neg_gfp_guard_cases() ++ (xav_a64_csp_neg_lsel_ovf_cases() ++ xav_a64_neg_csp_cases()))))))))))))))))))))))))))))))))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ (xav_a64_w2_d4a_pos_cases() ++ (xav_a64_r191_pos_cases() ++ (xav_a64_r191d_pos_cases() ++ (xav_a64_r191e_pos_cases() ++ (xav_a64_r191f_pos_cases() ++ (xav_a64_r191g_pos_cases() ++ (xav_a64_r191h_pos_cases() ++ (xav_a64_pos_r1074_cases() ++ (xav_a64_pos_gfp_guard_cases() ++ xav_a64_csp_pos_cases()))))))))))))))))))))))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ (xav_a64_w2_d4a_pos_cases() ++ (xav_a64_r191_pos_cases() ++ (xav_a64_r191d_pos_cases() ++ (xav_a64_r191e_pos_cases() ++ (xav_a64_r191f_pos_cases() ++ (xav_a64_r191g_pos_cases() ++ (xav_a64_r191h_pos_cases() ++ (xav_a64_pos_r1074_cases() ++ (xav_a64_pos_gfp_guard_cases() ++ (xav_a64_csp_pos_lsel_ovf_cases() ++ xav_a64_csp_pos_cases())))))))))))))))))))))))))
     ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, xav_a64_csp_legacy_tbls(RtA), xav_a64_csp_legacy_tbls(RtB), 0),
     case (Okp =:= nil orelse Okp =:= []) of
