@@ -87,6 +87,8 @@ Top-level keys (unknown keys rejected in v3):
 
 - **Multi-target formats (`tools/scripts/perf_guard/formats.aln`):**
   - Cross-target compiles: `aarch64-apple-ios -Os --lib`, `aarch64-apple-darwin -O2`, `aarch64-linux-android -Os --lib`, `x86-64-pc-windows-msvc -O2 --lib`, `wasm32-wasi -O1`.
+  - Leaf-promoted C-ABI anti-bloat targets (`bench/leaf_cabi/kernels.aln`, frozen in `workloads`): `leaf_cabi_x64` (`quick`, `gs` TLS TC), `leaf_cabi_x64_r15` (`full1`, `--lib-tc=r15`), `leaf_cabi_a64` (`full1`), and `leaf_cabi_win64` (`full1`, `--win64-leaf-tier2`) with full ELF64 and COFF/PE64 section budgets (`.bytes`, `.text`, `.rodata`/`.rdata`, `.data`, `.bss`, `.rela`, `.pdata`, `.xdata`, `.dirty_pages`).
+  - Source and template volume anti-bloat budgets (`+2%`): `size.src.loc` (hand-written `src/*.aln`), `size.lib.loc` (all `lib/**/*.aln`), and `size.rt_templates.bytes` (all generator-owned `src/xa_air_rt_x64_tmpl_*.aln` shards).
   - Pure-Alien structural validators and section extractors for ELF64 (`.text`, `.rodata`, `.data`, `.bss`, `.rela`, dirty pages), Mach-O64 (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`, `__DATA_CONST`), COFF/PE64 (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`, `.bss`), and Wasm32 (`.code`, `.data`, `.custom`, `gz9`).
 - **5 isolated single-codec `--lib -Os` tree-shaking targets (`bench/perf_guard/codecs/`):**
   - `codec_webp_only_a64`, `codec_jpeg_only_a64`, `codec_png_only_a64`, `codec_gif_only_a64`, `codec_yuv_only_a64` targeting `aarch64-linux-android -Os --lib`.

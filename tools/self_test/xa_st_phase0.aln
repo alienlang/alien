@@ -990,9 +990,17 @@
 (def- xat-sl-take (xs k acc)
   (if (or (null xs) (fx<= k 0)) (reverse acc) (xat-sl-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-;; Report whether a path names a generated compiler source exempt from the size policy.
+;; Report whether a path names a generator-owned compiler source exempt from the size policy
+;; (exact 7-shard manifest matching tests/run_air_m4b_gen_templates.aln and tools/scripts/perf_guard/formats.aln).
 (def- xat-sl-generated-p (p)
-  (or (equal p "src/xa_compiler_all.aln") (xat-startswith p "src/xa_air_rt_x64_tmpl_")))
+  (or (equal p "src/xa_compiler_all.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_core.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_num.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_data.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_sys.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_sb.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_par.aln")
+      (equal p "src/xa_air_rt_x64_tmpl_pal.aln")))
 
 ;; Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
 (def- xat-sl-ls (dir prefix ents files dirs) !fs-ro
