@@ -221,30 +221,29 @@
   (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n) (or (fx< (byte s i) 32) (has-ctrl-byte-p s (fx+ i 1) n))))
 
-  ;; Check whether a rule name already exists in seen list.
-  (def- seen-name-p ((seen (list str)) (k str)) -> bool
-    (and (not (null seen)) (or (equal (car seen) k) (seen-name-p (cdr seen) k))))
-
   ;; Validate every rule in a policy (range bounds, unique names, non-zero role mask for role modes).
-  (def- validate-rules-loop ((rs (list FieldPrivacyRule)) (seen (list str))) -> (res/Result bool str)
+  (def- validate-rules-loop ((rs (list FieldPrivacyRule)) (seen (!map str bool))) -> (res/Result bool str)
     (if (null rs)
       (res/Ok t)
       (let* ((r (car rs))
              (nm (fieldprivacyrule-name r))
              (vis (fieldprivacyrule-vis r))
              (purp (fieldprivacyrule-purposes r))
-             (rr (fieldprivacyrule-req-roles r)))
-        (cond
-          ((or (fx= (len nm) 0) (has-ctrl-byte-p nm 0 (len nm))) (res/Err "privacy-policy: empty or control-char field name"))
-          ((seen-name-p seen nm) (res/Err (cat "privacy-policy: duplicate field '" nm "'")))
-          ((or (fx< vis 0) (fx> vis 5)) (res/Err (cat "privacy-policy: invalid vis for '" nm "'")))
-          ((not (privacy-valid-purp-mask-p purp))
-           (res/Err (cat "privacy-policy: invalid purposes mask for '" nm "'")))
-          ((not (privacy-valid-role-mask-p rr))
-           (res/Err (cat "privacy-policy: invalid req-roles mask for '" nm "'")))
-          ((and (or (fx= vis 3) (fx= vis 4)) (fx<= rr 0))
-           (res/Err (cat "privacy-policy: role-gated field '" nm "' requires req-roles > 0")))
-          (t (validate-rules-loop (cdr rs) (cons nm seen)))))))
+             (rr (fieldprivacyrule-req-roles r))
+             (prev-len (len seen)))
+        (if (or (fx= (len nm) 0) (has-ctrl-byte-p nm 0 (len nm)))
+          (res/Err "privacy-policy: empty or control-char field name")
+          (let (((seen1 (!map str bool)) (put seen nm t)))
+            (cond
+              ((fx= (len seen1) prev-len) (res/Err (cat "privacy-policy: duplicate field '" nm "'")))
+              ((or (fx< vis 0) (fx> vis 5)) (res/Err (cat "privacy-policy: invalid vis for '" nm "'")))
+              ((not (privacy-valid-purp-mask-p purp))
+               (res/Err (cat "privacy-policy: invalid purposes mask for '" nm "'")))
+              ((not (privacy-valid-role-mask-p rr))
+               (res/Err (cat "privacy-policy: invalid req-roles mask for '" nm "'")))
+              ((and (or (fx= vis 3) (fx= vis 4)) (fx<= rr 0))
+               (res/Err (cat "privacy-policy: role-gated field '" nm "' requires req-roles > 0")))
+              (t (validate-rules-loop (cdr rs) seen1))))))))
 
   ;; Construct and validate a PrivacyPolicy (fail-closed on any malformed or duplicate rule).
   (def privacy-policy-new ((name str) (table-id i64) (owner-field str)
@@ -255,9 +254,10 @@
       ((or (fx= (len owner-field) 0) (has-ctrl-byte-p owner-field 0 (len owner-field))) (res/Err "privacy-policy: empty or control-char owner-field"))
       ((null rules) (res/Err "privacy-policy: rules list must be non-empty"))
       (t
-       (match (validate-rules-loop rules nil)
-         ((res/Err e) (res/Err e))
-         ((res/Ok _) (res/Ok (make-privacypolicy name table-id owner-field rules)))))))
+       (let (((seen0 (!map str bool)) (make-map)))
+         (match (validate-rules-loop rules seen0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (res/Ok (make-privacypolicy name table-id owner-field rules))))))))
 
   ;; Linear lookup of a rule by field name (returns nil if undeclared -> deny by default).
   (def- find-rule-loop ((rs (list FieldPrivacyRule)) (k str)) -> (? FieldPrivacyRule)
@@ -288,44 +288,61 @@
       -> (list (pair str (pair i64 (pair i64 (pair i64 i64)))))
     (encode-rules-loop (privacypolicy-rules pol)))
 
-  ;; Build a canonical SHA-256 fingerprint over policy identity and every rule.
-  (def- rules-canon-str ((rs (list FieldPrivacyRule)) (acc str)) -> str
+  ;; Append canonical fingerprint fields for every rule into sb.
+  (def- rules-canon-sb ((rs (list FieldPrivacyRule)) (sb !strbuf)) -> !strbuf
     (if (null rs)
-      acc
+      sb
       (let* ((r (car rs))
-             (nm (fieldprivacyrule-name r)))
-        (rules-canon-str
-          (cdr rs)
-          (cat acc "|" (str (len nm)) ":" nm ":"
-               (str (fieldprivacyrule-vis r)) ":"
-               (str (fieldprivacyrule-purposes r)) ":"
-               (str (fieldprivacyrule-req-roles r)) ":"
-               (if (fieldprivacyrule-req-consent r) "1" "0"))))))
+             (nm (fieldprivacyrule-name r))
+             ((sb1 !strbuf) (strbuf-push-byte! sb 124))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (str (len nm))))
+             ((sb3 !strbuf) (strbuf-push-byte! sb2 58))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 nm))
+             ((sb5 !strbuf) (strbuf-push-byte! sb4 58))
+             ((sb6 !strbuf) (strbuf-push-str! sb5 (str (fieldprivacyrule-vis r))))
+             ((sb7 !strbuf) (strbuf-push-byte! sb6 58))
+             ((sb8 !strbuf) (strbuf-push-str! sb7 (str (fieldprivacyrule-purposes r))))
+             ((sb9 !strbuf) (strbuf-push-byte! sb8 58))
+             ((sb10 !strbuf) (strbuf-push-str! sb9 (str (fieldprivacyrule-req-roles r))))
+             ((sb11 !strbuf) (strbuf-push-byte! sb10 58))
+             ((sb12 !strbuf) (strbuf-push-byte! sb11 (if (fieldprivacyrule-req-consent r) 49 48))))
+        (rules-canon-sb (cdr rs) sb12))))
 
-  ;; Lowercase hex-encode a byte string (used for SHA-256 digests so outputs are pure ASCII).
-  (def- hex-nib ((n i64)) -> str
-    (sub "0123456789abcdef" n (fx+ n 1)))
+  ;; Return lowercase ASCII hex byte for a 4-bit nibble in 0..15.
+  (def- hex-byte ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
 
-  (def- bytes->hex-loop ((raw str) (i i64) (n i64) (acc str)) -> str
+  ;; Append lowercase hex bytes of raw[i..n) into sb.
+  (def- bytes->hex-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      acc
-      (let ((b (byte raw i)))
-        (bytes->hex-loop raw (fx+ i 1) n
-                         (cat acc (hex-nib (fxshr b 4)) (hex-nib (fxand b 15)))))))
+      (strbuf-to-str sb)
+      (let* ((b (byte raw i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-byte (fxshr b 4))))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-byte (fxand b 15)))))
+        (bytes->hex-loop raw (fx+ i 1) n sb2))))
 
   ;; Compute lowercase 64-char ASCII hex SHA-256 digest of s.
   (def privacy-sha256-hex ((s str)) -> str
     (let ((d (sha256 s)))
-      (bytes->hex-loop d 0 (len d) "")))
+      (bytes->hex-loop d 0 (len d) (strbuf-new (fxshl (len d) 1)))))
 
   ;; Deterministic SHA-256 provenance digest of a PrivacyPolicy.
   (def privacy-policy-fingerprint ((pol PrivacyPolicy)) -> str
-    (let ((pn (privacypolicy-name pol)) (of (privacypolicy-owner-field pol)))
-      (privacy-sha256-hex
-        (cat "priv-pol-v2|" (str (len pn)) ":" pn "|"
-             (str (privacypolicy-table-id pol)) "|"
-             (str (len of)) ":" of
-             (rules-canon-str (privacypolicy-rules pol) "")))))
+    (let* ((pn (privacypolicy-name pol))
+           (of (privacypolicy-owner-field pol))
+           ((sb0 !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "priv-pol-v2|"))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (str (len pn))))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 58))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 pn))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 124))
+           ((sb6 !strbuf) (strbuf-push-str! sb5 (str (privacypolicy-table-id pol))))
+           ((sb7 !strbuf) (strbuf-push-byte! sb6 124))
+           ((sb8 !strbuf) (strbuf-push-str! sb7 (str (len of))))
+           ((sb9 !strbuf) (strbuf-push-byte! sb8 58))
+           ((sb10 !strbuf) (strbuf-push-str! sb9 of))
+           ((sb11 !strbuf) (rules-canon-sb (privacypolicy-rules pol) sb10)))
+      (privacy-sha256-hex (strbuf-to-str sb11))))
 
   ;; Strict canonical positive decimal ID parser in [1, 2^52 - 1] (rejects "0", "007", "+7", spaces).
   (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
@@ -463,19 +480,21 @@
     (let ((n (len s)))
       (and (fx>= n 1) (fx<= n 64) (ident-start-p (byte s 0)) (ident-loop-p s 1 n))))
 
-  ;; Sanitize policy/field name into a safe lowercase/underscore Lean identifier segment.
-  (def- sanitize-ident-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  ;; Sanitize policy/field name bytes into a safe Lean identifier segment in sb.
+  (def- sanitize-ident-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      acc
+      (strbuf-to-str sb)
       (let ((b (byte s i)))
-        (sanitize-ident-loop
-          s (fx+ i 1) n
-          (cat acc (if (ident-char-p b) (sub s i (fx+ i 1)) "_"))))))
+        (sanitize-ident-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (ident-char-p b) b 95))))))
+
+  ;; Sanitize policy or field name into a safe Lean identifier segment.
+  (def- sanitize-ident ((s str)) -> str
+    (let ((n (len s)))
+      (sanitize-ident-loop s 0 n (strbuf-new n))))
 
   ;; Emit Lean theorems for one FieldPrivacyRule inside policy pslug.
-  (def- emit-rule-theorems ((pslug str) (r FieldPrivacyRule)) -> str
-    (let* ((fslug (sanitize-ident-loop (fieldprivacyrule-name r) 0 (len (fieldprivacyrule-name r)) ""))
-           (vis (fieldprivacyrule-vis r))
+  (def- emit-rule-theorems ((pslug str) (fslug str) (r FieldPrivacyRule)) -> str
+    (let* ((vis (fieldprivacyrule-vis r))
            (ap (fieldprivacyrule-purposes r))
            (rr (fieldprivacyrule-req-roles r))
            (rc (if (fieldprivacyrule-req-consent r) 1 0))
@@ -547,42 +566,51 @@
                "")))
       (cat t-owner t-restricted t-no-wh t-no-ml t-no-ai)))
 
-  ;; Emit all rules for one policy, failing closed on sanitized field-slug collisions.
-  (def- emit-policy-theorems ((pslug str) (rs (list FieldPrivacyRule)) (seen (list str)) (acc str))
+  ;; Emit all rules for one policy into sb, failing closed on sanitized field-slug collisions.
+  (def- emit-policy-theorems ((pslug str) (rs (list FieldPrivacyRule)) (seen (!map str bool)) (sb !strbuf))
       -> (res/Result str str)
     (if (null rs)
-      (res/Ok acc)
+      (res/Ok (strbuf-to-str sb))
       (let* ((r (car rs))
-             (fslug (sanitize-ident-loop (fieldprivacyrule-name r) 0 (len (fieldprivacyrule-name r)) "")))
-        (cond
-          ((not (privacy-lean-ident-valid-p fslug))
-           (res/Err (cat "privacy-emit-lean-cert: invalid field ident '" fslug "'")))
-          ((seen-name-p seen fslug)
-           (res/Err (cat "privacy-emit-lean-cert: colliding sanitized field slug '" fslug "'")))
-          (t (emit-policy-theorems pslug (cdr rs) (cons fslug seen)
-                                   (cat acc (emit-rule-theorems pslug r))))))))
+             (fslug (sanitize-ident (fieldprivacyrule-name r)))
+             (prev-len (len seen)))
+        (if (not (privacy-lean-ident-valid-p fslug))
+          (res/Err (cat "privacy-emit-lean-cert: invalid field ident '" fslug "'"))
+          (let (((seen1 (!map str bool)) (put seen fslug t)))
+            (if (fx= (len seen1) prev-len)
+              (res/Err (cat "privacy-emit-lean-cert: colliding sanitized field slug '" fslug "'"))
+              (emit-policy-theorems pslug (cdr rs) seen1
+                                    (strbuf-push-str! sb (emit-rule-theorems pslug fslug r)))))))))
 
-  ;; Emit all policies into Lean certificate body (rejecting duplicate policy/field slugs & raw newlines).
-  (def- emit-policies-loop ((pols (list PrivacyPolicy)) (seen (list str)) (acc str)) -> (res/Result str str)
+  ;; Emit all policies into sb (rejecting duplicate policy/field slugs & raw newlines).
+  (def- emit-policies-loop ((pols (list PrivacyPolicy)) (seen (!map str bool)) (sb !strbuf) (module-name str))
+      -> (res/Result str str)
     (if (null pols)
-      (res/Ok acc)
+      (res/Ok (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "end ") module-name) "\n")))
       (let* ((pol (car pols))
-             (pslug (sanitize-ident-loop (privacypolicy-name pol) 0 (len (privacypolicy-name pol)) ""))
-             (oslug (sanitize-ident-loop (privacypolicy-owner-field pol) 0 (len (privacypolicy-owner-field pol)) "")))
-        (cond
-          ((not (privacy-lean-ident-valid-p pslug))
-           (res/Err (cat "privacy-emit-lean-cert: invalid policy ident '" pslug "'")))
-          ((seen-name-p seen pslug)
-           (res/Err (cat "privacy-emit-lean-cert: duplicate policy slug '" pslug "'")))
-          (t
-           (match (emit-policy-theorems pslug (privacypolicy-rules pol) nil "")
-             ((res/Err e) (res/Err e))
-             ((res/Ok body)
-              (let ((hdr (cat "-- Policy: " pslug
-                              " (table_id=" (str (privacypolicy-table-id pol))
-                              ", owner_field=" oslug
-                              ", sha256=" (privacy-policy-fingerprint pol) ")\n\n")))
-                (emit-policies-loop (cdr pols) (cons pslug seen) (cat acc hdr body))))))))))
+             (pslug (sanitize-ident (privacypolicy-name pol)))
+             (oslug (sanitize-ident (privacypolicy-owner-field pol)))
+             (prev-len (len seen)))
+        (if (not (privacy-lean-ident-valid-p pslug))
+          (res/Err (cat "privacy-emit-lean-cert: invalid policy ident '" pslug "'"))
+          (let (((seen1 (!map str bool)) (put seen pslug t)))
+            (if (fx= (len seen1) prev-len)
+              (res/Err (cat "privacy-emit-lean-cert: duplicate policy slug '" pslug "'"))
+              (let (((fseen (!map str bool)) (make-map)))
+                (match (emit-policy-theorems pslug (privacypolicy-rules pol) fseen (strbuf-new 2048))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok body)
+                   (let* (((sb1 !strbuf) (strbuf-push-str! sb "-- Policy: "))
+                          ((sb2 !strbuf) (strbuf-push-str! sb1 pslug))
+                          ((sb3 !strbuf) (strbuf-push-str! sb2 " (table_id="))
+                          ((sb4 !strbuf) (strbuf-push-str! sb3 (str (privacypolicy-table-id pol))))
+                          ((sb5 !strbuf) (strbuf-push-str! sb4 ", owner_field="))
+                          ((sb6 !strbuf) (strbuf-push-str! sb5 oslug))
+                          ((sb7 !strbuf) (strbuf-push-str! sb6 ", sha256="))
+                          ((sb8 !strbuf) (strbuf-push-str! sb7 (privacy-policy-fingerprint pol)))
+                          ((sb9 !strbuf) (strbuf-push-str! sb8 ")\n\n"))
+                          ((sb10 !strbuf) (strbuf-push-str! sb9 body)))
+                     (emit-policies-loop (cdr pols) seen1 sb10 module-name)))))))))))
 
   ;; Emit a standalone, Init-only Lean 4 proof certificate for a list of app PrivacyPolicies.
   (def privacy-emit-lean-cert ((module-name str) (policies (list PrivacyPolicy))) -> (res/Result str str)
@@ -592,17 +620,16 @@
       ((null policies)
        (res/Err "privacy-emit-lean-cert: policies list must be non-empty"))
       (t
-       (match (emit-policies-loop policies nil "")
-         ((res/Err e) (res/Err e))
-         ((res/Ok body)
-          (res/Ok
-            (cat "import PrivacyPolicyExtracted\n"
-                 "import PrivacySafety\n\n"
-                 "-- Auto-generated per-app Lean 4 privacy certificate (Init-only, 0 sorry).\n"
-                 "-- Generated directly from runtime PrivacyPolicy definitions (proofs free as a byproduct of checks).\n"
-                 "-- Scope: certifies policy decision properties directly over the extracted Alien kernel.\n\n"
-                 "namespace " module-name "\n\n"
-                 "open AlienPrelude\n"
-                 "open PrivacyPolicyExtracted\n\n"
-                 body
-                 "end " module-name "\n"))))))))
+       (let* (((seen0 (!map str bool)) (make-map))
+              ((sb0 !strbuf) (strbuf-new 4096))
+              ((sb1 !strbuf)
+               (strbuf-push-str! sb0
+                 (cat "import PrivacyPolicyExtracted\n"
+                      "import PrivacySafety\n\n"
+                      "-- Auto-generated per-app Lean 4 privacy certificate (Init-only, 0 sorry).\n"
+                      "-- Generated directly from runtime PrivacyPolicy definitions (proofs free as a byproduct of checks).\n"
+                      "-- Scope: certifies policy decision properties directly over the extracted Alien kernel.\n\n"
+                      "namespace " module-name "\n\n"
+                      "open AlienPrelude\n"
+                      "open PrivacyPolicyExtracted\n\n"))))
+         (emit-policies-loop policies seen0 sb1 module-name))))))

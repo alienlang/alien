@@ -515,10 +515,10 @@
        (let ((cfd (net/acr-tcp-accept-opt lfd 20)))
          (if (null cfd)
            (acceptor-loop lfd port hub active)
-           (let ((a1 (if (fx>= (len (map-keys active)) (DEV-RELOAD-MAX-CONNS))
+           (let ((a1 (if (fx>= (len active) (DEV-RELOAD-MAX-CONNS))
                        (reap-pending-downs active)
                        active)))
-             (if (fx>= (len (map-keys a1)) (DEV-RELOAD-MAX-CONNS))
+             (if (fx>= (len a1) (DEV-RELOAD-MAX-CONNS))
                (progn
                  (net/acr-tcp-close cfd)
                  (acceptor-loop lfd port hub a1))

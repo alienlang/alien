@@ -494,23 +494,57 @@
             (clip-for-box-go cs (fx+ k 1) nc box-idx q scroll (intersect-clip cur cx0 cy0 cx1 cy1)))
           (clip-for-box-go cs (fx+ k 1) nc box-idx q scroll cur)))))
 
-  ;; Prepend `rev-prefix` in reverse onto `tail` (tail-recursive).
+  ;; Prepend `rev-prefix` in reverse onto `tail` (tail-recursive, O(1) stack).
   (def- rev-append-clips ((rev-prefix (list PaintClip)) (tail (list PaintClip))) -> (list PaintClip)
     (if (null rev-prefix) tail (rev-append-clips (cdr rev-prefix) (cons (car rev-prefix) tail))))
 
-  ;; Stable insertion of clip `c` into `sorted` ordered by ascending `b0` (tail-recursive, O(1) stack).
-  (def- insert-paint-clip ((c PaintClip) (sorted (list PaintClip)) (pref (list PaintClip))) -> (list PaintClip)
-    (if (or (null sorted) (fx< (paintclip-b0 c) (paintclip-b0 (car sorted))))
-      (rev-append-clips pref (cons c sorted))
-      (insert-paint-clip c (cdr sorted) (cons (car sorted) pref))))
+  ;; True when clip list `cs` is already non-decreasing in `b0`.
+  (def- clips-sorted? ((cs (list PaintClip)) (prev-b0 i64)) -> bool
+    (if (null cs)
+      t
+      (let ((b0 (paintclip-b0 (car cs))))
+        (if (fx< b0 prev-b0) nil (clips-sorted? (cdr cs) b0)))))
 
-  ;; Stable sort of clip list `cs` into ascending `b0` order (bounded by <= 513 entries).
-  (def- sort-clips-go ((cs (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
-    (if (null cs) acc (sort-clips-go (cdr cs) (insert-paint-clip (car cs) acc nil))))
+  ;; Merge two ascending PaintClip runs stably (`a` wins ties over `b`, tail-recursive O(1) stack).
+  (def- merge-clip-runs ((a (list PaintClip)) (b (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
+    (cond
+      ((null a) (rev-append-clips acc b))
+      ((null b) (rev-append-clips acc a))
+      ((fx<= (paintclip-b0 (car a)) (paintclip-b0 (car b)))
+       (merge-clip-runs (cdr a) b (cons (car a) acc)))
+      (t (merge-clip-runs a (cdr b) (cons (car b) acc)))))
+
+  ;; Partition `cs` into sorted 2-element runs in left-to-right order (stable on ties).
+  (def- init-clip-runs ((cs (list PaintClip)) (acc (list (list PaintClip)))) -> (list (list PaintClip))
+    (cond
+      ((null cs) (reverse acc))
+      ((null (cdr cs)) (reverse (cons cs acc)))
+      (t
+       (let* ((a (car cs)) (t1 (cdr cs)) (b (car t1))
+              (run (if (fx<= (paintclip-b0 a) (paintclip-b0 b)) (list a b) (list b a))))
+         (init-clip-runs (cdr t1) (cons run acc))))))
+
+  ;; Merge adjacent pairs of ascending runs left-to-right, preserving run order for stability.
+  (def- merge-clip-pass ((runs (list (list PaintClip))) (acc (list (list PaintClip)))) -> (list (list PaintClip))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-clip-pass (cdr (cdr runs))
+           (cons (merge-clip-runs (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge adjacent clip runs bottom-up until a single sorted list remains.
+  (def- merge-clip-all ((runs (list (list PaintClip)))) -> (list PaintClip)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-clip-all (merge-clip-pass runs nil)))))
 
   ;; Return `cs` (document-order clip list) stably sorted by ascending `b0` as a vector for O(1)-amortized paint lookup.
   (def sort-paint-clips ((cs (list PaintClip))) -> (vec PaintClip)
-    (if (null cs) (vec) (apply vec (sort-clips-go cs nil))))
+    (cond
+      ((null cs) (vec))
+      ((or (null (cdr cs)) (clips-sorted? (cdr cs) (paintclip-b0 (car cs)))) (apply vec cs))
+      (t (apply vec (merge-clip-all (init-clip-runs cs nil))))))
 
   ;; Validate paint scroll bounds once per frame via Lean-verified `vs/sec-media-scroll-ok`.
   (def clip-scroll-ok? ((scroll i64)) -> bool

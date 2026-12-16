@@ -5,7 +5,7 @@
 
   ;; Require all and only the keys of a publication variant.
   (def- exact ((m any) (keys (list str))) -> bool
-    (and (mapp m) (fx= (len (map-keys m)) (len keys)) (all-keys m keys)))
+    (and (mapp m) (fx= (len m) (len keys)) (all-keys m keys)))
 
   ;; Check presence without substituting defaults for required keys.
   (def- all-keys ((m (map str any)) (keys (list str))) -> bool

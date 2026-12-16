@@ -556,7 +556,7 @@ def acr_swim__refute_self(st: AcrSwim__SwimState, rinc: int) -> AcrSwim__SwimSta
     m2 = map_put(acr_swim__swimstate_members(st), my_id, self_mb)
     st2 = acr_swim__with_inc_members(st, new_inc, m2)
     refute_rumor = acr_swim__make_swimrumor(my_id, acr_swim__swimstate_me(st), sym("alive"), new_inc)
-    rng2 = acr_swim__gossip_to_peers(st2, [refute_rumor], acr_swim__state_crdt_wire(st2), al_wrap((1 + al_len(map_keys(m2)))))
+    rng2 = acr_swim__gossip_to_peers(st2, [refute_rumor], acr_swim__state_crdt_wire(st2), al_wrap((1 + al_len(m2))))
     return acr_swim__with_rng(st2, rng2)
 
 # Merge one incoming SwimRumor into SwimState. Out-of-range incarnations and unknown statuses are
@@ -725,7 +725,7 @@ def acr_swim__cap_dead(m: dict[str, AcrSwim__SwimMember]) -> dict[str, AcrSwim__
 def acr_swim__retire_dead(st: AcrSwim__SwimState, now: int) -> AcrSwim__SwimState:
     m = acr_swim__swimstate_members(st)
     m2 = acr_swim__cap_dead(acr_swim__drop_expired_dead(map_keys(m), m, acr_swim__swimstate_id(st), now, acr_swim__swim_dead_retention_ns(acr_swim__swimstate_cfg(st))))
-    if al_num_eq(al_len(map_keys(m2)), al_len(map_keys(m))):
+    if al_num_eq(al_len(m2), al_len(m)):
         return st
     else:
         return acr_swim__with_members(st, m2)

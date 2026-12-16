@@ -1224,7 +1224,7 @@ struct SwimState;
     st2,
     std::vector<SwimRumor>{refute_rumor},
     state_crdt_wire(st2),
-    al_fx_add(int64_t{1}, al_len(al_map_keys(m2)))
+    al_fx_add(int64_t{1}, al_len(m2))
   );
   return with_rng(st2, rng2);
 }
@@ -1427,7 +1427,7 @@ struct SwimState;
 [[nodiscard]] SwimState retire_dead(SwimState st, int64_t now) {
   const auto m = st.members;
   const auto m2 = cap_dead(drop_expired_dead(al_map_keys(m), m, st.id, now, swim_dead_retention_ns(st.cfg)));
-  if (al_len(al_map_keys(m2)) == al_len(al_map_keys(m))) {
+  if (al_len(m2) == al_len(m)) {
     return st;
   } else {
     return with_members(st, m2);

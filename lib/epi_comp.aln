@@ -857,43 +857,55 @@
     (or (fx= j nn)
       (and (f64> (f64-vec-ref k j) lo) (uniformly-positive? k lo (fx+ j 1) nn))))
 
-  ;; Finish order for the infection graph j -> i, whose outgoing arcs are stored in columns.
-  (struct Finish (seen i64-vec) (order i64-vec) (count i64))
+  ;; Finish each vertex after visiting its outgoing arcs using an explicit stack packed in [seen|order|count|sv|sw].
+  (def- finish-dfs ((k f64-vec) (n i64) (sp i64) (v i64) (w i64) (st !i64-vec)) -> !i64-vec
+    (let ((vbase (fx+ (fxshl n 1) 1)))
+      (cond
+        ((fx= w n)
+         (let* ((cidx (fxshl n 1))
+                (c (i64-vec-ref st cidx))
+                ((st1 !i64-vec) (i64-vec-set st (fx+ n c) v))
+                ((st2 !i64-vec) (i64-vec-set st1 cidx (fx+ c 1)))
+                (sp1 (fx- sp 1)))
+           (if (fx< sp1 0) st2
+             (finish-dfs k n sp1 (i64-vec-ref st2 (fx+ vbase sp1))
+               (i64-vec-ref st2 (fx+ (fx+ vbase n) sp1)) st2))))
+        ((and (fx= (i64-vec-ref st w) 0) (f64> (f64-vec-ref k (fx+ (fx* w n) v)) 0.0))
+         (let* ((wbase (fx+ vbase n))
+                ((st1 !i64-vec) (i64-vec-set st (fx+ vbase sp) v))
+                ((st2 !i64-vec) (i64-vec-set st1 (fx+ wbase sp) (fx+ w 1)))
+                ((st3 !i64-vec) (i64-vec-set st2 w 1)))
+           (finish-dfs k n (fx+ sp 1) w 0 st3)))
+        (t (finish-dfs k n sp v (fx+ w 1) st)))))
 
-  ;; Finish each vertex after visiting all its outgoing arcs. Depth is bounded by the group limit.
-  (def- finish-edges ((k f64-vec) (n i64) (v i64) (w i64) (s Finish)) -> Finish
-    (if (fx= w n)
-      (let ((i (finish-count s)))
-        (make-finish (finish-seen s) (i64-vec-set (finish-order s) i v) (fx+ i 1)))
-      (let ((next (if (and (fx= (i64-vec-ref (finish-seen s) w) 0)
-                           (f64> (f64-vec-ref k (fx+ (fx* w n) v)) 0.0))
-                    (finish-edges k n w 0 (make-finish (i64-vec-set (finish-seen s) w 1) (finish-order s) (finish-count s)))
-                    s)))
-        (finish-edges k n v (fx+ w 1) next))))
+  ;; Run the first Kosaraju scan over all vertices; returns packed state with finish order at [n..2n-1].
+  (def- finish-all ((k f64-vec) (n i64) (v i64) (st !i64-vec)) -> i64-vec
+    (cond
+      ((fx= v n) st)
+      ((fx= (i64-vec-ref st v) 0)
+       (finish-all k n (fx+ v 1) (finish-dfs k n 0 v 0 (i64-vec-set st v 1))))
+      (t (finish-all k n (fx+ v 1) st))))
 
-  ;; Run the first Kosaraju scan even when all vertices are not reachable from group zero.
-  (def- finish-all ((k f64-vec) (n i64) (rem i64) (s Finish)) -> i64-vec
-    (if (fx= rem 0) (finish-order s)
-      (let* ((v (fx- n rem))
-             (next (if (fx= (i64-vec-ref (finish-seen s) v) 0)
-                     (finish-edges k n v 0 (make-finish (i64-vec-set (finish-seen s) v 1) (finish-order s) (finish-count s)))
-                     s)))
-        (finish-all k n (fx- rem 1) next))))
+  ;; Visit the reverse graph via an explicit stack packed in [labels|stack] so SCC IDs follow topological order.
+  (def- label-scan ((k f64-vec) (n i64) (v i64) (w i64) (id i64) (top i64) (st !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= w n)
+       (if (fx= top 0) st
+         (let* ((top1 (fx- top 1)) (u (i64-vec-ref st (fx+ n top1))))
+           (label-scan k n u 0 id top1 st))))
+      ((and (fx< (i64-vec-ref st w) 0) (f64> (f64-vec-ref k (fx+ (fx* v n) w)) 0.0))
+       (let* (((st1 !i64-vec) (i64-vec-set st w id))
+              ((st2 !i64-vec) (i64-vec-set st1 (fx+ n top) w)))
+         (label-scan k n v (fx+ w 1) id (fx+ top 1) st2)))
+      (t (label-scan k n v (fx+ w 1) id top st))))
 
-  ;; Visit the reverse graph so SCC IDs follow a topological order from sources to sinks.
-  (def- label-edges ((k f64-vec) (n i64) (v i64) (w i64) (id i64) (labels i64-vec)) -> i64-vec
-    (if (fx= w n) labels
-      (let ((next (if (and (fx< (i64-vec-ref labels w) 0) (f64> (f64-vec-ref k (fx+ (fx* v n) w)) 0.0))
-                    (label-edges k n w 0 id (i64-vec-set labels w id)) labels)))
-        (label-edges k n v (fx+ w 1) id next))))
-
-  ;; The second Kosaraju scan partitions every vertex using decreasing finish times.
-  (def- label-all ((k f64-vec) (n i64) (order i64-vec) (i i64) (id i64) (labels i64-vec)) -> (pair i64-vec i64)
-    (if (fx< i 0) (cons labels id)
-      (let ((v (i64-vec-ref order i)))
-        (if (fx< (i64-vec-ref labels v) 0)
-          (label-all k n order (fx- i 1) (fx+ id 1) (label-edges k n v 0 id (i64-vec-set labels v id)))
-          (label-all k n order (fx- i 1) id labels)))))
+  ;; The second Kosaraju scan partitions every vertex using decreasing finish times in order-st[n..2n-1].
+  (def- label-all ((k f64-vec) (n i64) (order-st i64-vec) (i i64) (id i64) (st !i64-vec)) -> (pair i64-vec i64)
+    (if (fx< i 0) (cons st id)
+      (let ((v (i64-vec-ref order-st (fx+ n i))))
+        (if (fx< (i64-vec-ref st v) 0)
+          (label-all k n order-st (fx- i 1) (fx+ id 1) (label-scan k n v 0 id 0 (i64-vec-set st v id)))
+          (label-all k n order-st (fx- i 1) id st)))))
 
   ;; Read a dense SCC by its original group indices; never scale until its own spectrum is considered.
   (def- block-matrix ((k f64-vec) (n i64) (nodes i64-vec) (m0 i64) (i i64) (out !f64-vec)) -> f64-vec
@@ -1223,8 +1235,8 @@
     (let* ((nn (fx* n n)) (work (fx- (at lim 3) (fx* 8 nn))) (cap (at lim 2))
            (share (fx/ (fx/ work 2) nn)) (passes (if (fx< share cap) share cap)) (ni (f64/ -1.0 0.0)))
       (if (fx< work 0) (r/Err "ngm: SCC decomposition exceeds work limit")
-        (let* ((order (finish-all k n n (make-finish (i64-vec-make n 0) (i64-vec-make n 0) 0)))
-               (labels (label-all k n order (fx- n 1) 0 (i64-vec-make n -1))))
+        (let* ((order (finish-all k n 0 (i64-vec-make (fx+ (fxshl n 2) 1) 0)))
+               (labels (label-all k n order (fx- n 1) 0 (i64-vec-make (fxshl n 1) -1))))
           (let-result ((blocks (solve-blocks k n (car labels) 0 (cdr labels) passes (at lim 0) nil 0.0)))
             (let* ((rho (cdr blocks)) (chosen (last-critical (car blocks) rho nil)))
               (if (null chosen) (r/Err "ngm: no critical component")

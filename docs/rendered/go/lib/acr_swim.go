@@ -855,7 +855,7 @@ func refuteSelf(st SwimState, rinc int64) SwimState {
 	m2 := alPut(swimstateMembers(st), myId, selfMb)
 	st2 := withIncMembers(st, newInc, m2)
 	refuteRumor := makeSwimrumor(myId, swimstateMe(st), alSym("alive"), newInc)
-	rng2 := gossipToPeers(st2, []any{refuteRumor}, stateCrdtWire(st2), alWrap((1 + alLen(mapKeys(m2)))))
+	rng2 := gossipToPeers(st2, []any{refuteRumor}, stateCrdtWire(st2), alWrap((1 + alLen(m2))))
 	return withRng(st2, rng2)
 }
 
@@ -1045,7 +1045,7 @@ func capDead(m map[string]SwimMember) map[string]SwimMember {
 func retireDead(st SwimState, now int64) SwimState {
 	m := swimstateMembers(st)
 	m2 := capDead(dropExpiredDead(mapKeys(m), m, swimstateId(st), now, swimDeadRetentionNs(swimstateCfg(st))))
-	if (alLen(mapKeys(m2)) == alLen(mapKeys(m))) {
+	if (alLen(m2) == alLen(m)) {
 		return st
 	} else {
 		return withMembers(st, m2)

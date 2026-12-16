@@ -1398,7 +1398,7 @@
   ;; Wait for in-flight requests to finish (bounded), then close with H3_NO_ERROR. Budget requests keep
   ;; being answered so uploads already in flight can complete during the drain.
   (def- conn-drain ((c q/QuicConn) (active (map (pid H3WkCmd) i64)) (deadline i64) (bud H3Budget)) -> bool (!io !actors)
-    (if (or (fx= (len (map-keys active)) 0) (fx>= (sys-time-ns) deadline))
+    (if (or (fx= (len active) 0) (fx>= (sys-time-ns) deadline))
       (q/quic-close c 256 "server shutdown")
       (recv-match
         ((H3WkDone w _ reuse)

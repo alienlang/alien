@@ -88,20 +88,22 @@
             (dbt/make-coldef "acked_sinks_mask" 'i64 nil ""))
       nil 'full))
 
-  ;; Encode CleanupTarget list into canonical JSON array of {"t":tid,"k":pk}.
-  (def- targets->json-loop ((ts (list CleanupTarget)) (first bool) (acc str)) -> str
+  ;; Encode CleanupTarget list into canonical JSON array of {"t":tid,"k":pk} in sb.
+  (def- targets->json-loop ((ts (list CleanupTarget)) (first bool) (sb !strbuf)) -> str
     (if (null ts)
-      (cat acc "]")
-      (let ((t0 (car ts)))
-        (targets->json-loop
-          (cdr ts) nil
-          (cat acc (if first "" ",")
-               "{\"t\":" (str (cleanuptarget-table-id t0))
-               ",\"k\":" (str (cleanuptarget-pk t0)) "}")))))
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((t0 (car ts))
+             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 "{\"t\":"))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 (str (cleanuptarget-table-id t0))))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 ",\"k\":"))
+             ((sb5 !strbuf) (strbuf-push-str! sb4 (str (cleanuptarget-pk t0))))
+             ((sb6 !strbuf) (strbuf-push-byte! sb5 125)))
+        (targets->json-loop (cdr ts) nil sb6))))
 
   ;; Encode target list as canonical JSON string.
   (def- encode-targets-json ((ts (list CleanupTarget))) -> str
-    (targets->json-loop ts t "["))
+    (targets->json-loop ts t (strbuf-push-byte! (strbuf-new 64) 91)))
 
   ;; Exact fixnum stored under key k of a decoded target object, or nil when absent or not an integer: two distinct
   ;; fallbacks expose a missing key, and fixnump rejects floats (json/get-int passes in-range floats through).

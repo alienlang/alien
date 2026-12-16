@@ -1591,7 +1591,7 @@
 
   ;; Drain active connection workers cleanly during acceptor shutdown.
   (def- shutdown-drain-workers ((am (map (pid sym) i64)) (dl-ns i64)) -> bool (!io !actors)
-    (if (fx= (len (map-keys am)) 0)
+    (if (fx= (len am) 0)
       t
       (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
         (if (fx<= rem-ms 0)

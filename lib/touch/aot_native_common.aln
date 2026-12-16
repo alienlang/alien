@@ -1587,24 +1587,6 @@
   (def- mf-env-shadow-many ((env (list (pair str MfBindVal))) (nms (list str))) -> (list (pair str MfBindVal))
     (if (null nms) env (mf-env-shadow-many (mf-env-shadow env (car nms)) (cdr nms))))
 
-  ;; Look up a lexical let-binding presentation flag by name in penv.
-  (def- mf-penv-get ((env (list (pair str bool))) (nm str)) -> (? (pair str bool))
-    (cond
-      ((null env) nil)
-      ((equal (car (car env)) nm) (car env))
-      (t (mf-penv-get (cdr env) nm))))
-
-  ;; Remove a shadowed variable binding from a lexical presentation-flag association list.
-  (def- mf-penv-shadow ((env (list (pair str bool))) (nm str)) -> (list (pair str bool))
-    (cond
-      ((null env) nil)
-      ((equal (car (car env)) nm) (mf-penv-shadow (cdr env) nm))
-      (t (cons (car env) (mf-penv-shadow (cdr env) nm)))))
-
-  ;; Shadow a list of pattern-bound variable names from penv.
-  (def- mf-penv-shadow-many ((env (list (pair str bool))) (nms (list str))) -> (list (pair str bool))
-    (if (null nms) env (mf-penv-shadow-many (mf-penv-shadow env (car nms)) (cdr nms))))
-
   ;; Scan elements of a binds vector; return exact event bitmask or -1 if any element is dynamic.
   (def- mf-scan-bind-elems ((es (list fe/MirExpr)) (acc i64)) -> i64
     (if (null es)
@@ -1793,115 +1775,124 @@
       (let ((i (fe/mirfn-fn-idx (car fns))))
         (mf-max-fn-idx (cdr fns) (if (fx> i mx) i mx)))))
 
-  ;; Check whether any expression in a list of MECase arms can return a non-VNode (presentations).
-  (def- mf-case-may-present? ((arms (list fe/MirCaseArm)) (env (list (pair str bool)))
-                              (memo &i64-vec) (depth i64)) -> bool
-    (if (null arms)
-      nil
-      (or (mf-expr-may-present? (fe/mircasearm-body (car arms)) env memo depth)
-          (mf-case-may-present? (cdr arms) env memo depth))))
+  ;; Remove a list of pattern-bound variable names from the bound lexical variable set.
+  (def- mf-del-names ((m (map str bool)) (nms (list str))) -> (map str bool)
+    (if (null nms) m (mf-del-names (del m (car nms)) (cdr nms))))
 
-  ;; Check whether any expression in a list of MEMatch arms can return a non-VNode (presentations).
-  (def- mf-match-may-present? ((arms (list fe/MirMatchArm)) (env (list (pair str bool)))
-                               (memo &i64-vec) (depth i64)) -> bool
-    (if (null arms)
-      nil
-      (let* ((a (car arms))
-             (env1 (mf-penv-shadow-many env (fe/mirmatcharm-bind-vars a))))
-        (or (mf-expr-may-present? (fe/mirmatcharm-body a) env1 memo depth)
-            (mf-match-may-present? (cdr arms) env memo depth)))))
+  ;; Collect MELet bindings in reverse evaluation order paired with each initializer's defining lexical scope.
+  (def- mf-pres-let-rev ((bs (list fe/MirBind)) (bnd (map str bool))
+                         (rev (list (pair fe/MirBind (map str bool))))) -> (pair (map str bool) (list (pair fe/MirBind (map str bool))))
+    (if (null bs) (cons bnd rev)
+      (let ((b (car bs))) (mf-pres-let-rev (cdr bs) (put bnd (fe/mirbind-name b) t) (cons (cons b bnd) rev)))))
 
-  ;; Extend lexical penv across MELet bindings by evaluating each initializer in its defining scope.
-  (def- mf-let-may-present? ((bs (list fe/MirBind)) (env (list (pair str bool)))
-                             (body fe/MirExpr) (memo &i64-vec) (depth i64)) -> bool
-    (if (null bs)
-      (mf-expr-may-present? body env memo depth)
-      (let* ((b (car bs))
-             (bn (fe/mirbind-name b))
-             (mp (mf-expr-may-present? (fe/mirbind-val b) env memo depth))
-             (env1 (cons (cons bn mp) (mf-penv-shadow env bn))))
-        (mf-let-may-present? (cdr bs) env1 body memo depth))))
+  ;; Walk reversed MELet bindings backward so only variables flowing into return position pull in their initializers.
+  (def- mf-pres-let-back ((rbs (list (pair fe/MirBind (map str bool)))) (depth i64)
+                          (pres &u8-vec) (acc (res/Option (pair (map str bool) (list i64))))) -> (res/Option (pair (map str bool) (list i64)))
+    (if (null rbs) acc
+      (match acc
+        ((res/None) (res/None))
+        ((res/Some st)
+         (let* ((item (car rbs)) (b (car item)) (bn (fe/mirbind-name b))
+                (u (car st)) (u1 (del u bn)) (st1 (res/Some (cons u1 (cdr st)))))
+           (mf-pres-let-back (cdr rbs) depth pres
+                             (if (has u bn) (mf-pres-expr (fe/mirbind-val b) (cdr item) depth pres st1) st1)))))))
+
+  ;; Collect direct presentation flags and return-position callees across MECase arms.
+  (def- mf-pres-case ((arms (list fe/MirCaseArm)) (bnd (map str bool)) (depth i64)
+                      (pres &u8-vec) (acc (res/Option (pair (map str bool) (list i64))))) -> (res/Option (pair (map str bool) (list i64)))
+    (if (or (null arms) (res/none-p acc)) acc
+      (mf-pres-case (cdr arms) bnd depth pres (mf-pres-expr (fe/mircasearm-body (car arms)) bnd depth pres acc))))
+
+  ;; Collect direct presentation flags and return-position callees across MEMatch arms while shadowing bind-vars.
+  (def- mf-pres-match ((arms (list fe/MirMatchArm)) (bnd (map str bool)) (depth i64)
+                       (pres &u8-vec) (acc (res/Option (pair (map str bool) (list i64))))) -> (res/Option (pair (map str bool) (list i64)))
+    (if (or (null arms) (res/none-p acc)) acc
+      (let* ((a (car arms)) (bnd1 (mf-del-names bnd (fe/mirmatcharm-bind-vars a))))
+        (mf-pres-match (cdr arms) bnd depth pres (mf-pres-expr (fe/mirmatcharm-body a) bnd1 depth pres acc)))))
 
   ;; Return the last MirExpr in a non-empty MEProgn sequence.
   (def- mf-last-expr ((es (list fe/MirExpr))) -> fe/MirExpr
     (if (null (cdr es)) (car es) (mf-last-expr (cdr es))))
 
-  ;; Conservatively determine if e in return position can evaluate to a non-VNode given per-fn memo.
-  (def- mf-expr-may-present? ((e fe/MirExpr) (env (list (pair str bool)))
-                              (memo &i64-vec) (depth i64)) -> bool
-    (if (fx> depth 12)
-      t
-      (match e
-        ((fe/MEMkVNode _ _ _ _ _ _ _) nil)
-        ((fe/METrap _) nil)
-        ((fe/MELet bs body) (mf-let-may-present? bs env body memo (fx+ depth 1)))
-        ((fe/MEIf _ t-e e-e)
-         (or (mf-expr-may-present? t-e env memo (fx+ depth 1))
-             (mf-expr-may-present? e-e env memo (fx+ depth 1))))
-        ((fe/MECase _ arms dflt)
-         (or (mf-case-may-present? arms env memo (fx+ depth 1))
-             (mf-expr-may-present? dflt env memo (fx+ depth 1))))
-        ((fe/MEMatch _ arms)
-         (mf-match-may-present? arms env memo (fx+ depth 1)))
-        ((fe/MEProgn es)
-         (if (null es) t (mf-expr-may-present? (mf-last-expr es) env memo (fx+ depth 1))))
-        ((fe/MEVar nm)
-         (let ((hit (mf-penv-get env nm)))
-           (if (null hit) t (cdr hit))))
-        ((fe/MECall _ fidx _ _ _)
-         (if (or (fx< fidx 0) (fx>= fidx (i64-vec-len memo)))
-           t
-           (not (fx= (i64-vec-ref memo fidx) 0))))
-        (_ t))))
+  ;; Collect direct non-VNode returns (None) or return-position (used-vars . callees) for e in O(|e|) linear time.
+  (def- mf-pres-expr ((e fe/MirExpr) (bnd (map str bool)) (depth i64) (pres &u8-vec)
+                      (acc (res/Option (pair (map str bool) (list i64))))) -> (res/Option (pair (map str bool) (list i64)))
+    (match acc
+      ((res/None) (res/None))
+      ((res/Some st)
+       (if (fx> depth 12) (res/None)
+         (match e
+           ((fe/MEMkVNode _ _ _ _ _ _ _) acc)
+           ((fe/METrap _) acc)
+           ((fe/MELet bs body)
+            (let* ((d1 (fx+ depth 1)) (rb (mf-pres-let-rev bs bnd nil))
+                   (a0 (mf-pres-expr body (car rb) d1 pres (res/Some (cons (map) (cdr st)))))
+                   (a1 (mf-pres-let-back (cdr rb) d1 pres a0)))
+              (match a1
+                ((res/None) (res/None))
+                ((res/Some st1)
+                 (let ((ou (car st)) (nu (car st1)))
+                   (res/Some (cons (cond ((fx= (len ou) 0) nu) ((fx= (len nu) 0) ou) (t (map-merge ou nu))) (cdr st1))))))))
+           ((fe/MEIf _ t-e e-e) (mf-pres-expr e-e bnd (fx+ depth 1) pres (mf-pres-expr t-e bnd (fx+ depth 1) pres acc)))
+           ((fe/MECase _ arms dflt) (mf-pres-expr dflt bnd (fx+ depth 1) pres (mf-pres-case arms bnd (fx+ depth 1) pres acc)))
+           ((fe/MEMatch _ arms) (mf-pres-match arms bnd (fx+ depth 1) pres acc))
+           ((fe/MEProgn es) (if (null es) (res/None) (mf-pres-expr (mf-last-expr es) bnd (fx+ depth 1) pres acc)))
+           ((fe/MEVar nm) (if (has bnd nm) (res/Some (cons (put (car st) nm t) (cdr st))) (res/None)))
+           ((fe/MECall _ fidx _ _ _)
+            (if (or (fx< fidx 0) (fx>= fidx (u8-vec-len pres)) (not (fx= (u8-vec-ref pres fidx) 0)))
+              (res/None)
+              (res/Some (cons (car st) (cons fidx (cdr st))))))
+           (_ (res/None)))))))
 
-  ;; Run one monotone pass over fns flipping memo[fn-idx] 0->1 when fn may return a non-VNode.
-  (def- mf-pres-pass ((fns (list fe/MirFn)) (memo i64-vec) (changed bool)) -> (pair i64-vec bool)
-    (if (null fns)
-      (cons memo changed)
-      (let* ((fn (car fns))
-             (idx (fe/mirfn-fn-idx fn)))
-        (cond
-          ((or (fx< idx 0) (fx>= idx (i64-vec-len memo)) (not (fx= (i64-vec-ref memo idx) 0)))
-           (mf-pres-pass (cdr fns) memo changed))
-          ((mf-expr-may-present? (fe/mirfn-body fn) nil memo 0)
-           (mf-pres-pass (cdr fns) (i64-vec-set memo idx 1) t))
-          (t (mf-pres-pass (cdr fns) memo changed))))))
+  ;; Record caller on each callee's reverse adjacency list in place via !vec.
+  (def- mf-pres-add-rev ((deps (list i64)) (caller i64) (rev (!vec (list i64)))) -> (!vec (list i64))
+    (if (null deps) rev
+      (let ((d (car deps)))
+        (if (and (fx>= d 0) (fx< d (len rev)))
+          (let ((cur (at rev d))) (mf-pres-add-rev (cdr deps) caller (put rev d (cons caller cur))))
+          (mf-pres-add-rev (cdr deps) caller rev)))))
 
-  ;; Iterate monotone presentation fixpoint over fns until convergence (bounded by fuel).
-  (def- mf-pres-fixpoint ((fns (list fe/MirFn)) (memo i64-vec) (fuel i64)) -> i64-vec
-    (if (fx<= fuel 0)
-      memo
-      (let ((res (mf-pres-pass fns memo nil)))
-        (if (cdr res)
-          (mf-pres-fixpoint fns (car res) (fx- fuel 1))
-          (car res)))))
+  ;; Propagate non-VNode reachability backward over reverse-caller edges in O(V + E) via !u8-vec.
+  (def- mf-pres-bfs ((cs (list i64)) (todo (list i64)) (rev (vec (list i64))) (pres !u8-vec)) -> !u8-vec
+    (cond
+      ((not (null cs))
+       (let ((c (car cs)))
+         (if (and (fx>= c 0) (fx< c (u8-vec-len pres)) (fx= (u8-vec-ref pres c) 0))
+           (mf-pres-bfs (cdr cs) (cons c todo) rev (u8-vec-set pres c 1))
+           (mf-pres-bfs (cdr cs) todo rev pres))))
+      ((null todo) pres)
+      (t
+       (let ((u (car todo)))
+         (mf-pres-bfs (if (and (fx>= u 0) (fx< u (len rev))) (at rev u) nil) (cdr todo) rev pres)))))
 
-  ;; Initialize presentation memo vector to 1 (conservative) and clear entries for fns present in MirMod.
-  (def- mf-init-pres-memo ((fns (list fe/MirFn)) (memo i64-vec)) -> i64-vec
-    (if (null fns)
-      memo
+  ;; Scan each MirFn once to seed direct presenters and reverse-caller edges, then run reverse-caller BFS.
+  (def- mf-pres-build ((fns (list fe/MirFn)) (pres !u8-vec) (rev (!vec (list i64))) (todo (list i64))) -> !u8-vec
+    (if (null fns) (mf-pres-bfs nil todo rev pres)
+      (let* ((fn (car fns)) (idx (fe/mirfn-fn-idx fn)))
+        (if (or (fx< idx 0) (fx>= idx (u8-vec-len pres)) (not (fx= (u8-vec-ref pres idx) 0)))
+          (mf-pres-build (cdr fns) pres rev todo)
+          (match (mf-pres-expr (fe/mirfn-body fn) (map) 0 pres (res/Some (cons (map) nil)))
+            ((res/None) (mf-pres-build (cdr fns) (u8-vec-set pres idx 1) rev (cons idx todo)))
+            ((res/Some st) (mf-pres-build (cdr fns) pres (mf-pres-add-rev (cdr st) idx rev) todo)))))))
+
+  ;; Initialize presentation !u8-vec to 1 (conservative) and clear entries for fns present in MirMod in place.
+  (def- mf-init-pres-u8 ((fns (list fe/MirFn)) (pres !u8-vec)) -> !u8-vec
+    (if (null fns) pres
       (let ((idx (fe/mirfn-fn-idx (car fns))))
-        (if (or (fx< idx 0) (fx>= idx (i64-vec-len memo)))
-          (mf-init-pres-memo (cdr fns) memo)
-          (mf-init-pres-memo (cdr fns) (i64-vec-set memo idx 0))))))
+        (mf-init-pres-u8 (cdr fns)
+                         (if (or (fx< idx 0) (fx>= idx (u8-vec-len pres))) pres (u8-vec-set pres idx 0))))))
 
   ;; Analyze a validated MirMod and return its sound conservative MirFeatures bitmask.
   (def analyze-mir-features ((m fe/MirMod)) -> MirFeatures
     (let* ((fns (fe/mirmod-fns m))
            (base (mf-walk-fns fns (make-mirfeatures 0 0 0 nil nil)))
-           (mx (mf-max-fn-idx fns 0))
+           (sz (fx+ (mf-max-fn-idx fns 0) 1))
            (vidx (fe/mirmod-entry-view m))
-           (memo0 (mf-init-pres-memo fns (i64-vec-make (fx+ mx 1) 1)))
-           (memo (mf-pres-fixpoint fns memo0 (fx+ (length fns) 2)))
-           (pres (if (or (fx< vidx 0) (fx>= vidx (i64-vec-len memo)))
-                   t
-                   (not (fx= (i64-vec-ref memo vidx) 0)))))
-      (make-mirfeatures
-        (mirfeatures-vnode-mask base)
-        (mirfeatures-event-mask base)
-        (mirfeatures-prop-mask base)
-        pres
-        (mirfeatures-has-flow base))))
+           ((pres0 !u8-vec) (mf-init-pres-u8 fns (u8-vec-make sz 1)))
+           (pres-v (mf-pres-build fns pres0 (vec-make sz nil) nil))
+           (pres (or (fx< vidx 0) (fx>= vidx (u8-vec-len pres-v)) (not (fx= (u8-vec-ref pres-v vidx) 0)))))
+      (make-mirfeatures (mirfeatures-vnode-mask base) (mirfeatures-event-mask base)
+                        (mirfeatures-prop-mask base) pres (mirfeatures-has-flow base))))
 
   ;; True iff VNode kind k (0..12) is reachable in mf.
   (def mf-has-vnode? ((mf MirFeatures) (k i64)) -> bool
