@@ -31023,31 +31023,8 @@
 ;; gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
 ;; diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 (def xa-air-l-ro-upd-idx (bn argc)
-  (cond
-    ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
-    ((and (fx= argc 9) (equal bn "ext-bytes-f32-dot-batch")) 8)
-    ((and (fx= argc 4) (equal bn "ext-bytes-f32-beam-search")) 3)
-    ((and (fx= argc 9) (equal bn "u8-vec-png-unfilter-row")) 2)
-    ((or (and (fx= argc 8) (equal bn "u8-vec-byte-op")) (and (fx= argc 6) (or (equal bn "i32-vec-vp8l-xform") (equal bn "u8-vec-vp8-lpf"))) (and (fx= argc 5) (equal bn "i32-vec-simd-batch"))) 1)
-    ((or (and (fx= argc 8) (or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-h") (equal bn "u8-vec-resample-v16") (equal bn "secret-slot-quic-1rtt-seal-into")))
-         (and (fx= argc 7) (or (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave") (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into") (equal bn "secret-slot-quic-1rtt-open-into") (equal bn "i32-vec-argon2-fill-block") (equal bn "i64-vec-jpeg-fdct8x8")))
-         (and (fx= argc 6) (or (equal bn "u8-vec-lut256") (equal bn "u8-vec-swizzle4")))
-         (and (fx= argc 5) (or (equal bn "u8-vec-copy") (equal bn "i32-vec-jpeg-idct8x8") (equal bn "i32-vec-cms3-add")))) 0)
-    ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
-    ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
-    ((or (and (fx= argc 4) (equal bn "f64-beam-reset"))
-       (and (fx= argc 7) (equal bn "f64-beam-merge"))
-       (and (fx= argc 2) (equal bn "f64-beam-pop"))
-       (and (fx= argc 3) (equal bn "f64-beam-sort"))
-       (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
-       (and (fx= argc 10) (equal bn "f32-beam-step"))
-       (and (fx= argc 10) (equal bn "f32-beam-search"))
-       (and (fx= argc 4)
-         (or (equal bn "i64-vec-ntt")
-           (equal bn "i64-vec-pqmul")
-           (equal bn "i64-vec-ecc"))))
-     0)
-    (t -1)))
+  (let ((code (xa-kv-uint bn " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 ")))
+    (if (and (fx>= code 0) (fx= argc (fxshr code 4))) (fxand code 15) -1)))
 
 ;; Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 ;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
@@ -64425,21 +64402,7 @@
 
 ;; Allowlist of user runtime calls proven not to allocate compound values or need generic formatting/symbol interning.
 (def- xa-air-rt-cli-min-u-ref-ok-p (nm)
-  (or (not (stringp nm))
-      (equal nm "rt_b_print_str") (equal nm "rt_b_print_err_str") (equal nm "rt_b_write_stdout")
-      (equal nm "rt_b_null") (equal nm "rt_b_not") (equal nm "rt_b_eq")
-      (equal nm "rt_div_zero") (equal nm "rt_prim_oob") (equal nm "rt_sb_stack_err")
-      (equal nm "rt_err_type") (equal nm "rt_err_i64_val") (equal nm "rt_err_not_num")
-      (equal nm "rt_err_pair") (equal nm "rt_err_arity") (equal nm "rt_err_notfn")
-      (equal nm "rt_b_fx_add") (equal nm "rt_b_fx_sub") (equal nm "rt_b_fx_mul")
-      (equal nm "rt_b_fx_div") (equal nm "rt_b_fx_mod")
-      (equal nm "rt_b_fx_lt") (equal nm "rt_b_fx_gt") (equal nm "rt_b_fx_le")
-      (equal nm "rt_b_fx_ge") (equal nm "rt_b_fx_eq")
-      (equal nm "rt_b_fxand") (equal nm "rt_b_fxor") (equal nm "rt_b_fxxor")
-      (equal nm "rt_b_fxshl") (equal nm "rt_b_fxshr")
-      (equal nm "rt_b_string_length") (equal nm "rt_b_char_code_at")
-      (equal nm "rt_b_string_eq_at") (equal nm "rt_b_str_eq") (equal nm "rt_b_string_find")
-      (equal nm "rt_write_all") (equal nm "rt_write_cstr")))
+  (or (not (stringp nm)) (xa-set-has nm " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr ")))
 
 ;; True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist.
 (def- xa-air-rt-cli-min-u-refs-ok-p (refs)
@@ -145285,17 +145248,7 @@ gI U2 ^ !gI0 xA8w
 ;; closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 ;; leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 (def xa-air-opt-h-inline-leaf-rt-p (rt-name)
-  (if (not (stringp rt-name))
-    nil
-    (or (equal rt-name "rt_ffi_find_json_special") (equal rt-name "rt_ffi_skip_json_ws")
-        (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_memeq") (equal rt-name "rt_ffi_copy_at")
-        (equal rt-name "rt_ffi_memcpy") (equal rt-name "rt_ffi_memset")
-        (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8") (equal rt-name "rt_ffi_read_i64_fx") (equal rt-name "rt_ffi_read_i32") (equal rt-name "rt_ffi_read_u32") (equal rt-name "rt_ffi_write_i32") (equal rt-name "rt_ffi_read_u32_be") (equal rt-name "rt_ffi_write_u32_be") (equal rt-name "rt_ffi_read_u64_be") (equal rt-name "rt_ffi_write_u64_be")
-        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_read_f64") (equal rt-name "rt_ffi_write_f64") (equal rt-name "rt_ffi_read_f32") (equal rt-name "rt_ffi_write_f32") (equal rt-name "rt_ffi_f64_dot_ptr")
-        (equal rt-name "rt_ffi_scan_copy_json_str") (equal rt-name "rt_ffi_parse_i64_to") (equal rt-name "rt_ffi_read_leb128_to") (equal rt-name "rt_ffi_read_zigzag_to") (equal rt-name "rt_ffi_read_zigzag_array")
-        (equal rt-name "rt_ffi_parse_f64_to") (equal rt-name "rt_ffi_write_leb128") (equal rt-name "rt_ffi_write_zigzag") (equal rt-name "rt_ffi_write_zigzag_from") (equal rt-name "rt_ffi_write_zigzag_array")
-        (equal rt-name "rt_ffi_write_bytes") (equal rt-name "rt_ffi_write_i64_dec")
-        (equal rt-name "rt_ffi_crc32c") (equal rt-name "rt_ffi_xxh64") (equal rt-name "rt_ffi_find_byte") (equal rt-name "rt_ffi_write_i32_vec"))))
+  (and (stringp rt-name) (string-eq-at rt-name 0 "rt_ffi_") (xa-set-has rt-name " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ")))
 
 ;; True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
 ;; Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion
@@ -160310,42 +160263,16 @@ gI U2 ^ !gI0 xA8w
   (if (null xs) m (xa-air-ipa-svnm-rt-set (cdr xs) (put m (car xs) t))))
 
 ;; O(1) membership map of audited single-value non-closure runtime entries (built once per module pass).
+(def- xa-air-ipa-svnm-rt-set-flat (s (i i64) (n i64) m)
+  (if (fx>= i n)
+    m
+    (let* ((sp (string-find s " " i))
+           (end (if (fx< sp 0) n sp)))
+      (xa-air-ipa-svnm-rt-set-flat s (fx+ end 1) n (put m (sub s i end) t)))))
+
 (def xa-air-ipa-svnm-x64-rt-map ()
-  (xa-air-ipa-svnm-rt-set
-    '("rt_prim_oob" "rt_prim_oob_val" "rt_err_i32_rng" "rt_err_u8_rng" "rt_err_type" "rt_err_type_val"
-      "rt_err_pair" "rt_err_pair_val" "rt_err_not_num" "rt_err_not_num_val" "rt_err_not_str" "rt_err_not_str_val"
-      "rt_err_not_vec" "rt_err_arity" "rt_err_notfn" "rt_err_i64_val" "rt_err_len_type" "rt_err_str_big"
-      "rt_div_zero" "rt_sb_stack_err" "rt_sb_cap_err" "rt_b_error" "rt_fatal_str" "rt_rem_slot"
-      "rt_alloc" "rt_alloc_slow" "rt_alloc_clo" "rt_cons_slow" "rt_str_alloc" "rt_str_alloc_slow"
-      "rt_vec_slow" "rt_f64_box" "rt_i64_to_val" "rt_val_to_i64" "rt_val_to_raw_i64" "rt_try_unbox_i64"
-      "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_arena_enter" "rt_arena_exit"
-      "rt_b_car" "rt_b_cdr" "rt_b_list" "rt_b_length" "rt_b_len" "rt_b_nth" "rt_b_elt" "rt_b_append"
-      "rt_b_member" "rt_b_assoc" "rt_b_vec" "rt_b_vec_len" "rt_b_vec_set" "rt_fbip_vec_set"
-      "rt_b_list_to_vec" "rt_b_put" "rt_b_make_map" "rt_b_map_has" "rt_b_map_del" "rt_b_map_keys"
-      "rt_b_map_len" "rt_fbip_map_put" "rt_b_string_length" "rt_b_string_append" "rt_b_string_join"
-      "rt_b_string_ref" "rt_b_char_code" "rt_b_char_code_at" "rt_b_string_downcase" "rt_b_string_eq_at" "rt_b_str_eq"
-      "rt_b_string_find" "rt_b_symbol_to_string" "rt_b_string_to_symbol" "rt_b_number_to_string"
-      "rt_b_string_to_number" "rt_b_int" "rt_b_str" "rt_b_sym" "rt_b_f64" "rt_b_format_sexp"
-      "rt_b_format_program" "rt_b_parse_lisp" "rt_b_print" "rt_b_print_str" "rt_b_print_err"
-      "rt_b_print_err_str" "rt_b_write_stdout" "rt_b_read_file" "rt_b_write_file" "rt_b_read_line"
-      "rt_b_bytes_write_file" "rt_b_write_elf_raw" "rt_b_sys_time_ns" "rt_b_sys_wall_seconds"
-      "rt_b_sys_argv" "rt_b_cli_args" "rt_b_sys_stat" "rt_b_sys_exec" "rt_b_add" "rt_b_sub" "rt_b_mul"
-      "rt_b_lt" "rt_b_gt" "rt_b_le" "rt_b_ge" "rt_b_num_eq" "rt_b_numberp" "rt_b_null" "rt_b_not"
-      "rt_b_pairp" "rt_b_symbolp" "rt_b_stringp" "rt_b_functionp" "rt_b_vecp" "rt_b_eq"
-      "rt_b_fx_add" "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_div" "rt_b_fx_mod" "rt_b_fx_lt" "rt_b_fx_gt"
-      "rt_b_fx_le" "rt_b_fx_ge" "rt_b_fx_eq" "rt_b_fxand" "rt_b_fxor" "rt_b_fxxor" "rt_b_fxshl"
-      "rt_b_fxshr" "rt_b_fxmulhi" "rt_b_i64_vec_make" "rt_b_i64_vec_len" "rt_b_i64_vec_ref"
-      "rt_b_i64_vec_set" "rt_fbip_i64_vec_set" "rt_b_i32_vec_make" "rt_b_i32_vec_len" "rt_b_i32_vec_ref"
-      "rt_b_i32_vec_set" "rt_fbip_i32_vec_set" "rt_b_u8_vec_make" "rt_b_u8_vec_len" "rt_b_u8_vec_ref"
-      "rt_b_u8_vec_set" "rt_fbip_u8_vec_set" "rt_b_u8_vec_copy" "rt_fbip_u8_vec_copy"
-      "rt_b_f64_vec_make" "rt_b_f64_vec_len" "rt_b_f64_vec_ref" "rt_b_f64_vec_set" "rt_fbip_f64_vec_set"
-      "rt_b_f32_vec_make" "rt_b_f32_vec_len" "rt_b_f32_vec_ref" "rt_b_f32_vec_set" "rt_fbip_f32_vec_set"
-      "rt_b_strbuf_make" "rt_b_strbuf_push" "rt_b_strbuf_push_byte" "rt_b_strbuf_finish"
-      "rt_fbip_strbuf_push" "rt_fbip_strbuf_push_byte" "rt_b_bytes_len" "rt_b_bytes_byte"
-      "rt_b_bytes_concat" "rt_b_bytes_u32" "rt_b_bytes_u64" "rt_b_bytes_from_str" "rt_b_bytes_to_str"
-      "rt_b_bytes_sub" "rt_b_pvec_make" "rt_b_pvec_len" "rt_b_pvec_get" "rt_b_pvec_set" "rt_b_pvec_push"
-      "rt_b_slice_len" "rt_b_slice_ref" "rt_b_slice_to_string")
-    (map)))
+  (let ((s "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "))
+    (xa-air-ipa-svnm-rt-set-flat s 0 (len s) (make-map))))
 
 ;; Strict O(1) allowlist check for runtime entries proven single-value and `gs:[224]`-neutral.
 (def- xa-air-ipa-svnm-x64-rt-ok-p (rtn rt-m)
@@ -199535,30 +199462,8 @@ gI U2 ^ !gI0 xA8w
 ;; Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 (def xa-be-x64-inst-may-use-tmp-p (ins)
   (let ((op (str (xa-air-inst-op ins))))
-    (or (equal op "l.bswap") (equal op "l.rotr32")
-        (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins))))
-        (equal op "l.fence") (equal op "l.sys")
-        (equal op "l.xchg") (equal op "l.xadd") (equal op "l.cas")
-        (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fsqrt")
-        (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
-        (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")
-        (equal op "l.fmin") (equal op "l.fmax")
-        (equal op "l.fcmp") (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64")
-        (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")
-        (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")
-        (equal op "l.add.c") (equal op "l.sub.c")
-        (equal op "l.load") (equal op "l.load.imm") (equal op "l.load.vol")
-        (equal op "l.load.acq") (equal op "l.load.sc") (equal op "l.loadx")
-        (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc")
-        (equal op "l.storex") (equal op "l.tc.load") (equal op "l.tc.store")
-        (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
-        (equal op "v.min") (equal op "v.max") (equal op "v.div") (equal op "v.sqrt")
-        (equal op "v.fma") (equal op "v.umulhs") (equal op "v.shr") (equal op "v.shl")
-        (equal op "v.cmpeq") (equal op "v.cmpgt") (equal op "v.movemask")
-        (equal op "v.broadcast") (equal op "v.pack") (equal op "v.packh") (equal op "v.reduce")
-        (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-        (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-        (equal op "l.ugt") (equal op "l.uge"))))
+    (or (xa-set-has op " l.bswap l.rotr32 l.fence l.sys l.xchg l.xadd l.cas l.fma l.fmsub l.fsqrt l.ffloor l.fceil l.ftrunc l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax l.fcmp l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.store l.store.vol l.store.rel l.store.sc l.storex l.tc.load l.tc.store v.load v.store v.add v.mul v.min v.max v.div v.sqrt v.fma v.umulhs v.shr v.shl v.cmpeq v.cmpgt v.movemask v.broadcast v.pack v.packh v.reduce l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+        (and (equal op "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p (xa-air-inst-args ins)))))))
 
 ;; Conservatively detect terminators (multi-arg tailcalls, jump-table switches, MV ret)
 ;; that may require rbp-relative scratch slots.
