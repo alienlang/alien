@@ -1408,6 +1408,82 @@
       (ck "control: a reused never-indexed field object stays a never-indexed literal in every block"
           (fx= (len nev) 3)))))
 
+;; Verifies shared static pair-LUT huff-push-str parity against one-shot huff-encode across every length 0..45 and byte class.
+(def- huff-parity-ok ((tbl i32-vec) (s str)) -> bool
+  (let* ((got (strbuf-to-str (hf/huff-push-str (strbuf-new 64) tbl s 1)))
+         (ref (hf/huff-encode s))
+         (rl (len ref)))
+    (and (fx< rl 127) (equal got (cat (bytes-byte (fxor 128 rl)) ref)))))
+
+;; Sweeps prefixes 0..45 of s verifying huff-push-str (8B/4B/2B/1B + 56-bit rollovers) matches huff-encode byte-for-byte.
+(def- huff-prefix-sweep ((tbl i32-vec) (s str) (i i64) (n i64)) -> bool
+  (if (fx> i n) t (and (huff-parity-ok tbl (sub s 0 i)) (huff-prefix-sweep tbl s (fx+ i 1) n))))
+
+;; Regressions for the shared static .rodata ASCII pair LUT: parity on 0..45 prefixes, >13-bit ASCII (<, \, `, {, }, ^, DEL),
+;; high-bit binary bytes (0x00, 0x1f, 0x80, 0xff), and exact full-encode parity on >40 B payloads.
+(def- t-hpack-shared-lut-edge ((tl Tally)) -> Tally
+  (let* ((tbl (hf/huff-enc32-table-new))
+         (s-ascii "/v1/users/123456789/profile?tab=settings&k=99")
+         (s-edge (cat "a<b\\c`d{e}f^g" (cat (bytes-byte 127) (cat "hi" (cat (bytes-byte 0) (cat (bytes-byte 31) (cat (bytes-byte 128) (bytes-byte 255))))))))
+         (s-long (cat (rep "session=0123456789abcdef; theme=dark; " 3) (cat "<\\`{}" (bytes-byte 255))))
+         (full-got (strbuf-to-str (hf/huff-encode-full (strbuf-new 256) tbl s-long))))
+    (->> tl
+      (ck "control: shared pair-LUT huff-push-str matches huff-encode across all ASCII lengths 0..45"
+          (huff-prefix-sweep tbl s-ascii 0 (len s-ascii)))
+      (ck "repro: shared pair-LUT handles >13-bit ASCII (<\\`{}^DEL), control bytes (0x00/0x1f) and high-bit octets (0x80/0xff)"
+          (huff-prefix-sweep tbl s-edge 0 (len s-edge)))
+      (ck "control: shared pair-LUT huff-encode-full matches huff-encode on >40 B mixed ASCII/edge/high-bit strings"
+          (equal full-got (hf/huff-encode s-long))))))
+
+;; The 89 printable octets whose RFC 7541 codes are <= 13 bits (every shared pair-LUT entry is valid).
+(def- pin-ok-syms () -> str
+  " !\"#$%&'()*+,-./0123456789:;=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]_abcdefghijklmnopqrstuvwxyz|~")
+
+;; MINSTD step (products stay below 2^47 on every target).
+(def- pin-nx ((x i64)) -> i64 (mod (fx* x 48271) 2147483647))
+
+;; Appends n symbols of syms drawn from MINSTD state x.
+(def- pin-gen ((syms str) (x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let ((x1 (pin-nx x)))
+      (pin-gen syms x1 (fx- n 1) (strbuf-push-byte! sb (byte syms (mod (fxshr x1 7) (len syms))))))))
+
+;; Counts huff-push-str parity failures over k MINSTD strings of 1..40 octets (8-byte arm, 3rd/4th-word rollovers).
+(def- pin-lcg-sweep ((tbl i32-vec) (syms str) (x i64) (k i64) (bad i64)) -> i64
+  (if (fx<= k 0) bad
+    (let* ((x1 (pin-nx x)) (n (fx+ 1 (mod (fxshr x1 5) 40))) (s (pin-gen syms x1 n (strbuf-new 48))))
+      (pin-lcg-sweep tbl syms (pin-nx (fx+ x1 n)) (fx- k 1) (if (huff-parity-ok tbl s) bad (fx+ bad 1))))))
+
+;; Places octet b at every position of an n-octet ASCII prefix (SWAR high-bit checks of the 8/4/2-byte arms).
+(def- pin-hi-sweep ((tbl i32-vec) (n i64) (pos i64) (b i64)) -> bool
+  (let ((base (sub "abcdefgh01234567ABCDEFGH-.:/=+%&abcdefgh" 0 n)))
+    (if (fx>= pos n) t
+      (and (huff-parity-ok tbl (cat (sub base 0 pos) (cat (bytes-byte b) (sub base (fx+ pos 1) n))))
+           (pin-hi-sweep tbl n (fx+ pos 1) b)))))
+
+;; Runs pin-hi-sweep for every prefix length n down to 1 (every 8/4/2/1-byte arm and word rollover).
+(def- pin-hi-lens ((tbl i32-vec) (n i64) (b i64)) -> bool
+  (if (fx< n 1) t (and (pin-hi-sweep tbl n 0 b) (pin-hi-lens tbl (fx- n 1) b))))
+
+;; Review pins for the shared pair-LUT encoder and the static :method/:scheme fast match.
+(def- t-hpack-review-pins ((tl Tally)) -> Tally
+  (let* ((tbl (hf/huff-enc32-table-new))
+         (near (list (hp/hpack-field ":method" "GEX") (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "httpx")
+                     (hp/hpack-field ":scheme" "https") (hp/hpack-field ":method" "POSX") (hp/hpack-field ":scheme" "http")))
+         (b1 (list (hp/hpack-field ":method" "PATCH") (hp/hpack-field ":scheme" "wss") (hp/hpack-field ":path" "/aaaa")))
+         (b2 (list (hp/hpack-field "x-a" (rep "v" 60))))
+         (near-run (eqc-run (hp/hpack-encoder-new) (hp/hpack-decoder-new) (list near near) nil))
+         (stale-run (eqc-run (hp/hpack-encoder-new-opts 4096 128 2) (hp/hpack-decoder-new) (list b1 b1 b2 b1 b1 b2 b1) nil)))
+    (->> tl
+      (ck "repro: pair-LUT huff-push-str matches huff-encode on 4,096 MINSTD strings of 1..40 <= 13-bit octets"
+          (fx= (pin-lcg-sweep tbl (pin-ok-syms) 251 4096 0) 0))
+      (ck "repro: one 0xC3 / 0x80 / 0xFF octet at every position of 1..40-octet strings falls back, never encoded as ASCII"
+          (and (pin-hi-lens tbl 40 195) (pin-hi-lens tbl 40 128) (pin-hi-lens tbl 40 255)))
+      (ck "repro: :method GEX/POSX and :scheme httpx round-trip next to the static GET/https/http hits"
+          (fx= (len near-run) 2))
+      (ck "repro: evicted dynamic :method/:scheme/:path slots are never reused by the static fast match"
+          (fx= (len stale-run) 7)))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -1435,7 +1511,9 @@
               (t-h2-recv-window-ceiling)
               (t-ws-output-ceiling)
               (t-hpack-resp-and-long-huff)
-              (t-hpack-eqcache))))
+              (t-hpack-eqcache)
+              (t-hpack-shared-lut-edge)
+              (t-hpack-review-pins))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
