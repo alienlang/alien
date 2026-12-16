@@ -65216,7 +65216,8 @@
     (xa-air-rt-emit-routine-groups (cdr indexed) (car indexed) nil)))
 
 ;; Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
-(def xa-air-rt-raw-worklist-indexed (wl visited alias-m body-m target bclo-tbl index)
+;; Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
+(def- xa-air-rt-raw-worklist-indexed-loop (wl visited alias-m body-m target bclo-tbl index cache)
   (if (null wl)
     visited
     (let* ((sym (car wl))
@@ -65224,17 +65225,25 @@
            (canon (if (stringp sym) (xa-sb-get-val sym alias-m) nil))
            (key (if (null canon) sym canon)))
       (if (or (not (stringp key)) (xa-sb-has-p key visited))
-        (xa-air-rt-raw-worklist-indexed rest visited alias-m body-m target bclo-tbl index)
+        (xa-air-rt-raw-worklist-indexed-loop rest visited alias-m body-m target bclo-tbl index cache)
         (let* ((visited1 (xa-sb-put key t visited))
-               (deps (if (null canon) nil (xa-air-m4b-tmpl-deps index canon rest)))
-               (next (cond
-                       ((null canon)
-                        (let ((clo (if (and (fx>= (len key) 7) (equal (sub key 0 7) "rt_clo_"))
-                                     (xa-sb-get-val key bclo-tbl) nil)))
-                          (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
-                       (deps (cdr deps))
-                       (t (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (xa-sb-get-val canon body-m)) target bclo-tbl rest)))))
-          (xa-air-rt-raw-worklist-indexed next visited1 alias-m body-m target bclo-tbl index))))))
+               (deps (if (null canon) nil (xa-air-m4b-tmpl-deps index canon rest))))
+          (cond
+            ((null canon)
+             (let* ((clo (if (and (fx>= (len key) 7) (equal (sub key 0 7) "rt_clo_"))
+                           (xa-sb-get-val key bclo-tbl) nil))
+                    (next (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
+               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index cache)))
+            (deps
+             (xa-air-rt-raw-worklist-indexed-loop (cdr deps) visited1 alias-m body-m target bclo-tbl index cache))
+            (t
+             (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (xa-sb-get-val canon body-m) cache))
+                    (next (xa-air-rt-raw-scan-body (car bc) target bclo-tbl rest)))
+               (xa-air-rt-raw-worklist-indexed-loop next visited1 alias-m body-m target bclo-tbl index (cdr bc))))))))))
+
+;; Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
+(def xa-air-rt-raw-worklist-indexed (wl visited alias-m body-m target bclo-tbl index)
+  (xa-air-rt-raw-worklist-indexed-loop wl visited alias-m body-m target bclo-tbl index nil))
 
 ;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
 (def xa-air-rt-raw-live-data (data visited acc)
@@ -65300,11 +65309,11 @@
          (r1 (xa-air-rt-merge-fn-bclo-lists data-lists (car r0) (cdr r0))))
     (reverse (cdr r1))))
 
-;; Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+;; Map routine names (a template-selected runtime carries names) back to their merged lazy forms; forms pass through.
 (def xa-air-rt-named-forms (rforms)
   (if (or (null rforms) (not (stringp (car rforms))))
     rforms
-    (xa-air-rt-names-to-forms rforms (xa-air-rt-index-forms-by-name (xa-air-rt-full-merged-forms) (map)) nil)))
+    (xa-air-rt-names-to-forms rforms (xa-air-rt-index-forms-by-name (xa-air-rt-full-merged-forms-lazy) (map)) nil)))
 
 ;; Index the merged raw routine forms by routine name.
 (def xa-air-rt-index-forms-by-name (forms m)
@@ -75409,18 +75418,29 @@
   (let ((nvec (xa-air-rt-w1n-fill-nmap ntbl (map))))
     (xa-air-rt-w1n-lazy-loop rs kind nvec acc)))
 
-;; Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
-(def xa-air-rt-w1n-expand-lazy-tag (ltag)
+;; Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+;; Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+(def xa-air-rt-w1n-expand-lazy-tag-cached (ltag cache)
   (let* ((kind (car (cdr ltag)))
          (it (car (cdr (cdr ltag))))
-         (ntbl (cond
-                 ((eq kind 'w1n) (xa-air-rt-w1n-ntbl))
-                 ((eq kind 'w1d) (xa-air-rt-w1d-bytes-ntbl))
-                 ((eq kind 'w2p) nil)
-                 (t (error "xa-air-rt-w1n: unknown lazy routine kind"))))
-         (nvec (xa-air-rt-w1n-fill-nmap ntbl (map)))
-         (smap (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl))))
-    (xa-air-rt-w1n-expand-one it nvec smap)))
+         (smap0 (if (null cache) nil (car cache)))
+         (w1n0 (if (null cache) nil (car (cdr cache))))
+         (w1d0 (if (null cache) nil (car (cdr (cdr cache)))))
+         (emp0 (if (null cache) nil (car (cdr (cdr (cdr cache))))))
+         (smap1 (if (null smap0) (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl)) smap0))
+         (w1n1 (if (and (eq kind 'w1n) (null w1n0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map)) w1n0))
+         (w1d1 (if (and (eq kind 'w1d) (null w1d0)) (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1d-bytes-ntbl) (map)) w1d0))
+         (emp1 (if (and (eq kind 'w2p) (null emp0)) (map) emp0))
+         (nvec (cond
+                 ((eq kind 'w1n) w1n1)
+                 ((eq kind 'w1d) w1d1)
+                 ((eq kind 'w2p) emp1)
+                 (t (error "xa-air-rt-w1n: unknown lazy routine kind")))))
+    (cons (xa-air-rt-w1n-expand-one it nvec smap1) (list smap1 w1n1 w1d1 emp1))))
+
+;; Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+(def xa-air-rt-w1n-expand-lazy-tag (ltag)
+  (car (xa-air-rt-w1n-expand-lazy-tag-cached ltag nil)))
 
 ;; Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
 (def- xa-air-rt-w1n-form-lazy-tag (f)
@@ -75439,19 +75459,33 @@
   (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
     (if (null lt) f (xa-air-rt-w1n-expand-lazy-tag lt))))
 
+;; Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
+(def xa-air-rt-w1n-expand-lazy-body-cached (b cache)
+  (if (and (pairp b) (pairp (car b)) (eq (car (car b)) 'xa-lazy-rt))
+    (let* ((res (xa-air-rt-w1n-expand-lazy-tag-cached (car b) cache))
+           (full (car res))
+           (r5 (cdr (cdr (cdr (cdr (cdr full)))))))
+      (cons (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (cdr r5) r5) (cdr res)))
+    (cons b cache)))
+
 ;; If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
 (def xa-air-rt-w1n-expand-lazy-body (b)
-  (if (and (pairp b) (pairp (car b)) (eq (car (car b)) 'xa-lazy-rt))
-    (let* ((full (xa-air-rt-w1n-expand-lazy-tag (car b)))
-           (r5 (cdr (cdr (cdr (cdr (cdr full)))))))
-      (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (cdr r5) r5))
-    b))
+  (car (xa-air-rt-w1n-expand-lazy-body-cached b nil)))
+
+;; Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand.
+(def- xa-air-rt-w1n-expand-lazy-forms-loop (fs acc cache)
+  (if (null fs)
+    (reverse acc)
+    (let* ((f (car fs))
+           (lt (xa-air-rt-w1n-form-lazy-tag f)))
+      (if (null lt)
+        (xa-air-rt-w1n-expand-lazy-forms-loop (cdr fs) (cons f acc) cache)
+        (let ((res (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
+          (xa-air-rt-w1n-expand-lazy-forms-loop (cdr fs) (cons (car res) acc) (cdr res)))))))
 
 ;; Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
 (def xa-air-rt-w1n-expand-lazy-forms (fs acc)
-  (if (null fs)
-    (reverse acc)
-    (xa-air-rt-w1n-expand-lazy-forms (cdr fs) (cons (xa-air-rt-w1n-expand-if-lazy (car fs)) acc))))
+  (xa-air-rt-w1n-expand-lazy-forms-loop fs acc nil))
 
 ;; Numeric AIR routine/sub-form templates (part 1).
 (def- xa-air-rt-w1n-ntmpl-1 ()
