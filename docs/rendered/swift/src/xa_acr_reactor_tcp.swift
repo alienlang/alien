@@ -3,75 +3,77 @@
 
 /// Return Alien-S v2 routines for the worker-local hazard-pinned TCP read fast path.
 private func xaAcrReactorTcpPinnedRoutines() -> Any? {
-    return [["routine", "rt_acr_tcp_read_pinned", [["th", "i64"], ["max_b", "i64"], ["tmo_ms", "i64"], ["pins", "i64"]], "->", ["val"], [
+    return [["routine", "rt_acr_tcp_read_pinned", [["$x7", "th", "max_b", "tmo_ms", "pins"]], "->", ["val"], [
         "if",
         ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0], 0],
         ["call-void", "rt_acr_reactor_ensure"]
-    ], ["let", [
-        ["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
-        ["fdst", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0]],
-        ["deadline", "i64", -1],
-        ["dlp", "i64", ["ptr->i64", ["alloca", 8]]],
-        ["rel_used", "i64", 0],
-        ["checked_dtok", "i64", 0]
-    ], ["if", ["==", "tbl", 0], ["ret", [nil]]], ["let", [
-        ["tslot", "i64", ["+", "tbl", ["shl", ["and", "th", 1048575], 6]]],
-        ["want_gen", "i64", ["shr", "th", 20]]
-    ], ["while", ["==", 1, 1], [
-        "if",
+    ], ["$x9", [
+        "tbl",
+        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
+        "fdst",
+        ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0],
+        "deadline",
+        -1,
+        "dlp",
+        ["ptr->i64", ["alloca", 8]],
+        "rel_used",
+        0,
+        "checked_dtok",
+        0
+    ], ["if", ["==", "tbl", 0], ["ret", [nil]]], ["$x9", ["tslot", ["+", "tbl", ["shl", ["and", "th", 1048575], 6]], "want_gen", ["shr", "th", 20]], [
+        "while",
+        ["==", 1, 1],
         [
-            "and",
-            ["!=", "checked_dtok", 0],
-            ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0], 0]
-        ],
-        [
-            "tailcall",
+            "$x16",
+            [
+                "and",
+                ["!=", "checked_dtok", 0],
+                ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0], 0]
+            ],
             "rt_acr_tcp_read_core",
             ["fix-word", ["shl", "th", 3]],
             ["fix-word", ["shl", "max_b", 3]],
             ["fix-word", ["shl", "tmo_ms", 3]],
             0
-        ]
-    ], [
-        "let*",
-        [
-            ["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
-            ["wid_p", "i64", ["load", "i64", ["i64->ptr", "cw"], 72]],
-            ["ps", "i64", ["+", "pins", ["shl", "wid_p", 6]]]
         ],
-        ["store-rel", "i64", ["i64->ptr", "ps"], 0, "th"],
         [
-            "let",
-            [["st", "i64", ["load-acq", "i64", ["i64->ptr", "tslot"], 8]]],
+            "$x8",
             [
-                "if",
-                [
-                    "or",
-                    ["==", ["and", "st", 2097151], 0],
-                    ["!=", ["and", "st", 2097152], 0],
-                    ["!=", ["load-acq", "i64", ["i64->ptr", "tslot"], 0], "want_gen"]
-                ],
-                ["progn", ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]]
+                "cw",
+                ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0],
+                "wid_p",
+                ["load", "i64", ["i64->ptr", "cw"], 72],
+                "ps",
+                ["+", "pins", ["shl", "wid_p", 6]]
             ],
+            ["store-rel", "i64", ["i64->ptr", "ps"], 0, "th"],
             [
-                "if",
+                "$x9",
+                ["st", ["load-acq", "i64", ["i64->ptr", "tslot"], 8]],
                 [
-                    "or",
-                    ["==", ["and", "st", 4194304], 0],
-                    ["!=", ["and", ["shr", "st", 54], 511], ["+", "wid_p", 1]]
+                    "$x11",
+                    [
+                        "or",
+                        ["==", ["and", "st", 2097151], 0],
+                        ["!=", ["and", "st", 2097152], 0],
+                        ["!=", ["load-acq", "i64", ["i64->ptr", "tslot"], 0], "want_gen"]
+                    ],
+                    ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0],
+                    ["ret", [nil]]
                 ],
                 [
-                    "progn",
+                    "$x11",
+                    ["or", ["==", ["and", "st", 4194304], 0], ["!=", ["$x21", "st", 54, 511], ["+", "wid_p", 1]]],
                     ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0],
                     [
-                        "let",
-                        [["rem_ms", "i64", "tmo_ms"]],
+                        "$x9",
+                        ["rem_ms", "tmo_ms"],
                         [
                             "if",
                             [">", "deadline", 0],
                             [
-                                "let",
-                                [["left", "i64", ["-", "deadline", ["call", "rt_acr_now_ns"]]]],
+                                "$x9",
+                                ["left", ["-", "deadline", ["call", "rt_acr_now_ns"]]],
                                 ["if", ["<=", "left", 0], ["ret", [nil]]],
                                 ["set!", "rem_ms", ["sdiv", ["+", "left", 999999], 1000000]]
                             ]
@@ -85,81 +87,70 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                             0
                         ]
                     ]
-                ]
-            ],
-            [
-                "let*",
+                ],
                 [
-                    ["fd", "i64", ["-", ["and", "st", 2097151], 1]],
+                    "$x8",
                     [
+                        "fd",
+                        ["-", ["and", "st", 2097151], 1],
                         "epp",
-                        "i64",
                         [
                             "if",
                             ["and", ["!=", "fdst", 0], ["u<", "fd", 1048576]],
-                            ["+", ["+", "fdst", 4], ["shl", "fd", 6]],
+                            ["$x40", "fdst", 4, ["shl", "fd", 6]],
                             0
-                        ]
-                    ],
-                    [
+                        ],
                         "e0",
-                        "i64",
-                        ["if", ["==", "epp", 0], 0, ["zext", "i64", ["load-acq", "i32", ["i64->ptr", "epp"], 0]]]
+                        ["if", ["==", "epp", 0], 0, ["zext", "i64", ["load-acq", "i32", ["i64->ptr", "epp"], 0]]],
+                        "wtok",
+                        0
                     ],
-                    ["wtok", "i64", 0]
-                ],
-                [
-                    "if",
-                    ["==", "checked_dtok", 0],
                     [
-                        "let",
-                        [["dtok", "i64", ["load", "i64", ["i64->ptr", "tslot"], 16]]],
-                        ["set!", "checked_dtok", 1],
+                        "$x13",
+                        "checked_dtok",
                         [
-                            "if",
-                            ["!=", "dtok", 0],
+                            "$x9",
+                            ["dtok", ["$x6", "tslot", 16]],
+                            ["set!", "checked_dtok", 1],
                             [
-                                "progn",
-                                ["store", "i64", ["i64->ptr", "tslot"], 16, 0],
+                                "$x12",
+                                "dtok",
                                 [
-                                    "if",
-                                    ["and", ["!=", "epp", 0], ["!=", "tmo_ms", 0], ["==", "e0", ["-", "dtok", 1]]],
-                                    ["set!", "wtok", "dtok"]
+                                    "progn",
+                                    ["store", "i64", ["i64->ptr", "tslot"], 16, 0],
+                                    [
+                                        "$x15",
+                                        ["and", ["!=", "epp", 0], ["!=", "tmo_ms", 0], ["==", "e0", ["-", "dtok", 1]]],
+                                        "wtok",
+                                        "dtok"
+                                    ]
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                [
-                    "if",
-                    ["==", "wtok", 0],
+                    ],
                     [
-                        "let*",
+                        "$x13",
+                        "wtok",
                         [
-                            ["rb_pages", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_rbufs"]], 0]],
+                            "$x8",
                             [
+                                "rb_pages",
+                                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_rbufs"]], 0],
                                 "buf",
-                                "i64",
                                 [
-                                    "if",
-                                    ["!=", "rb_pages", 0],
+                                    "$x12",
+                                    "rb_pages",
                                     ["+", "rb_pages", ["shl", ["+", "wid_p", ["shl", "wid_p", 1]], 16]],
                                     ["call", "rt_acr_tcp_rbuf"]
-                                ]
+                                ],
+                                "rc",
+                                -4
                             ],
-                            ["rc", "i64", -4]
-                        ],
-                        [
-                            "if",
-                            ["==", "buf", 0],
-                            ["progn", ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]]
-                        ],
-                        ["while", ["==", "rc", -4], ["set!", "rc", ["sys", "recvfrom", "fd", "buf", "max_b", 64, 0, 0]]],
-                        [
-                            "if",
-                            ["!=", "rc", -11],
+                            ["$x11", ["==", "buf", 0], ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]],
+                            ["while", ["==", "rc", -4], ["set!", "rc", ["sys", "recvfrom", "fd", "buf", "max_b", 64, 0, 0]]],
                             [
-                                "progn",
+                                "$x11",
+                                ["!=", "rc", -11],
                                 [
                                     "if",
                                     ["and", [">", "rc", 0], ["<", "rc", "max_b"], ["!=", "epp", 0], ["<", "e0", 2147483648]],
@@ -175,95 +166,69 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                                     ["set!", "rc", -1]
                                 ],
                                 ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0],
-                                [
-                                    "if",
-                                    ["<=", "rc", 0],
-                                    ["ret", ["if", ["==", "rc", 0], ["data", "acr_d_reactor_empty"], [nil]]]
-                                ],
+                                ["$x14", ["<=", "rc", 0], ["if", ["==", "rc", 0], ["data", "acr_d_reactor_empty"], [nil]]],
                                 ["ret", ["call", "rt_w1s_str_from_buf", "buf", "rc"]]
                             ]
                         ]
-                    ]
-                ],
-                [
-                    "if",
-                    ["==", "tmo_ms", 0],
-                    ["progn", ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]]
-                ],
-                [
-                    "let",
-                    [["wdl", "i64", -1], ["relp", "i64", 0]],
+                    ],
+                    ["$x11", ["==", "tmo_ms", 0], ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]],
                     [
-                        "if",
-                        [">", "tmo_ms", 0],
+                        "$x9",
+                        ["wdl", -1, "relp", 0],
                         [
                             "if",
-                            ["==", "rel_used", 0],
+                            [">", "tmo_ms", 0],
                             [
-                                "progn",
-                                ["set!", "rel_used", 1],
+                                "$x13",
+                                "rel_used",
                                 [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", "dlp"],
-                                    0,
-                                    ["*", ["if", [">", "tmo_ms", 86400000], 86400000, "tmo_ms"], 1000000]
-                                ],
-                                ["set!", "relp", "dlp"]
-                            ],
-                            [
-                                "let-mv",
-                                [["d2", "i64"], ["w2", "i64"]],
-                                ["call", "rt_acr_net_wait_dl", "deadline", "tmo_ms"],
-                                ["set!", "deadline", "d2"],
-                                ["set!", "wdl", "w2"]
-                            ]
-                        ]
-                    ],
-                    [
-                        "if",
-                        ["and", [">", "tmo_ms", 0], ["==", "relp", 0], ["<", "wdl", 0]],
-                        ["progn", ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]]
-                    ],
-                    [
-                        "let*",
-                        [
-                            ["pdl", "i64", ["if", ["!=", "relp", 0], ["-", 0, "relp"], ["if", ["<", "wdl", 0], 0, "wdl"]]],
-                            [
-                                "wr",
-                                "i64",
-                                [
-                                    "if",
-                                    ["and", ["!=", "relp", 0], [">=", "tmo_ms", 50], ["u<", "fd", 1048576]],
-                                    ["call", "rt_acr_reactor_wait_park_fast", "fd", "th", "tslot", "relp", "cw", "wtok"],
+                                    "progn",
+                                    ["set!", "rel_used", 1],
                                     [
-                                        "call",
-                                        "rt_acr_reactor_wait_park",
-                                        "fd",
-                                        1,
-                                        "pdl",
-                                        ["+", "th", 1],
+                                        "store",
+                                        "i64",
+                                        ["i64->ptr", "dlp"],
                                         0,
-                                        ["or", 1, ["shl", "wtok", 1]]
-                                    ]
+                                        ["*", ["if", [">", "tmo_ms", 86400000], 86400000, "tmo_ms"], 1000000]
+                                    ],
+                                    ["set!", "relp", "dlp"]
+                                ],
+                                [
+                                    "let-mv",
+                                    [["d2", "i64"], ["w2", "i64"]],
+                                    ["call", "rt_acr_net_wait_dl", "deadline", "tmo_ms"],
+                                    ["set!", "deadline", "d2"],
+                                    ["set!", "wdl", "w2"]
                                 ]
                             ]
                         ],
                         [
-                            "if",
-                            ["!=", "relp", 0],
-                            [
-                                "let",
-                                [["d", "i64", ["load", "i64", ["i64->ptr", "dlp"], 0]]],
-                                ["if", [">", "d", 0], ["set!", "deadline", "d"]]
-                            ]
+                            "$x11",
+                            ["and", [">", "tmo_ms", 0], ["==", "relp", 0], ["<", "wdl", 0]],
+                            ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0],
+                            ["ret", [nil]]
                         ],
-                        ["if", ["<=", "wr", 0], ["ret", [nil]]]
+                        [
+                            "$x8",
+                            [
+                                "pdl",
+                                ["$x12", "relp", ["-", 0, "relp"], ["if", ["<", "wdl", 0], 0, "wdl"]],
+                                "wr",
+                                [
+                                    "if",
+                                    ["and", ["!=", "relp", 0], [">=", "tmo_ms", 50], ["u<", "fd", 1048576]],
+                                    ["call", "rt_acr_reactor_wait_park_fast", "fd", "th", "tslot", "relp", "cw", "wtok"],
+                                    ["call", "rt_acr_reactor_wait_park", "fd", 1, "pdl", ["+", "th", 1], 0, ["$x20", 1, "wtok", 1]]
+                                ]
+                            ],
+                            ["$x12", "relp", ["$x9", ["d", ["$x6", "dlp", 0]], ["$x15", [">", "d", 0], "deadline", "d"]]],
+                            ["if", ["<=", "wr", 0], ["ret", [nil]]]
+                        ]
                     ]
                 ]
             ]
         ]
-    ]]]]]]
+    ]]]]]
 }
 
 /// Return Alien-S v2 routines for the worker-local hazard-pinned io_uring pbuf read fast path.
@@ -602,16 +567,18 @@ private func xaAcrReactorTcpReadCoreRoutines() -> Any? {
         "routine",
         "rt_acr_tcp_rbuf",
         nil,
-        "->",
-        ["i64"],
-        ["attrs", "noguard"],
+        "i64",
         [
-            "let*",
+            "$x8",
             [
-                ["slot", "i64", ["sym-addr", "acr_tcp_rbufs"]],
-                ["pages", "i64", ["load-acq", "i64", ["i64->ptr", "slot"], 0]],
-                ["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
-                ["warr", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]]
+                "slot",
+                ["sym-addr", "acr_tcp_rbufs"],
+                "pages",
+                ["load-acq", "i64", ["i64->ptr", "slot"], 0],
+                "cw",
+                ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0],
+                "warr",
+                ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0]
             ],
             [
                 "if",
@@ -619,11 +586,11 @@ private func xaAcrReactorTcpReadCoreRoutines() -> Any? {
                 ["ret", 0]
             ],
             [
-                "if",
-                ["==", "pages", 0],
+                "$x13",
+                "pages",
                 [
-                    "let",
-                    [["m", "i64", ["sys", "mmap", 0, 50200576, 3, 16418, -1, 0]]],
+                    "$x9",
+                    ["m", ["sys", "mmap", 0, 50200576, 3, 16418, -1, 0]],
                     ["if", ["or", ["<=", "m", 0], ["u>", "m", -4096]], ["ret", 0]],
                     [
                         "impl",
@@ -656,191 +623,168 @@ private func xaAcrReactorTcpReadCoreRoutines() -> Any? {
             [["sbuf", "i64", ["ptr->i64", ["alloca", 4096]]]],
             ["ret", ["call", "rt_acr_tcp_read_core", "fd_val", "max_bytes_val", "timeout_ms_val", "sbuf"]]
         ]
-    ], ["routine", "rt_acr_tcp_read_core", [["fd_val", "val"], ["max_bytes_val", "val"], ["timeout_ms_val", "val"], ["sbuf", "i64"]], "->", ["val"], ["call-void", "rt_w1s_chk_cap", 8], ["let", [
-        ["fw", "i64", ["val->i64", "fd_val"]],
-        ["mw", "i64", ["val->i64", "max_bytes_val"]],
-        ["tw", "i64", ["val->i64", "timeout_ms_val"]]
+    ], ["routine", "rt_acr_tcp_read_core", [["fd_val", "val"], ["max_bytes_val", "val"], ["timeout_ms_val", "val"], ["sbuf", "i64"]], "->", ["val"], ["call-void", "rt_w1s_chk_cap", 8], ["$x9", [
+        "fw",
+        ["val->i64", "fd_val"],
+        "mw",
+        ["val->i64", "max_bytes_val"],
+        "tw",
+        ["val->i64", "timeout_ms_val"]
     ], [
         "if",
         ["or", ["!=", ["and", "fw", 7], 0], ["!=", ["and", "mw", 7], 0], ["!=", ["and", "tw", 7], 0]],
         ["progn", ["call-void", "rt_err_not_num"], ["ret", [nil]]]
-    ], ["let", [
-        ["max_b", "i64", ["sar", "mw", 3]],
-        ["tmo_ms", "i64", ["sar", "tw", 3]],
-        ["th", "i64", ["sar", "fw", 3]]
-    ], ["if", ["or", ["<", "max_b", 0], [">", "max_b", 16777216]], ["ret", [nil]]], [
-        "if",
+    ], [
+        "$x9",
+        ["max_b", ["sar", "mw", 3], "tmo_ms", ["sar", "tw", 3], "th", ["sar", "fw", 3]],
+        ["if", ["or", ["<", "max_b", 0], [">", "max_b", 16777216]], ["ret", [nil]]],
         [
-            "and",
-            ["==", "sbuf", 0],
-            [">", "max_b", 0],
-            ["<=", "max_b", 65536],
-            [">=", "th", 1048576],
-            ["u<", "th", 1152921504606846976]
-        ],
-        [
-            "let",
+            "if",
             [
-                ["pins", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0]],
-                ["tbl_p", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
-                ["cw_p", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
-                ["upb_on", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_uring_pbuf_on"]], 0]]
+                "and",
+                ["==", "sbuf", 0],
+                [">", "max_b", 0],
+                ["<=", "max_b", 65536],
+                [">=", "th", 1048576],
+                ["u<", "th", 1152921504606846976]
             ],
             [
-                "if",
-                ["and", ["!=", "pins", 0], ["!=", "tbl_p", 0], ["!=", "cw_p", 0]],
+                "$x9",
                 [
-                    "let",
+                    "pins",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0],
+                    "tbl_p",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
+                    "cw_p",
+                    ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0],
+                    "upb_on",
+                    ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_uring_pbuf_on"]], 0]
+                ],
+                [
+                    "if",
+                    ["and", ["!=", "pins", 0], ["!=", "tbl_p", 0], ["!=", "cw_p", 0]],
                     [
+                        "$x9",
                         [
                             "st0",
-                            "i64",
                             ["load-acq", "i64", ["i64->ptr", ["+", "tbl_p", ["shl", ["and", "th", 1048575], 6]]], 8]
-                        ]
-                    ],
-                    [
-                        "if",
-                        [
-                            "and",
-                            ["!=", ["and", "st0", 4194304], 0],
-                            ["==", ["and", ["shr", "st0", 54], 511], ["+", ["load", "i64", ["i64->ptr", "cw_p"], 72], 1]]
                         ],
                         [
                             "if",
-                            ["==", "upb_on", 0],
-                            ["tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", "tmo_ms", "pins"],
                             [
-                                "if",
-                                ["and", ["<=", "max_b", 4096], ["or", ["<", "tmo_ms", 0], [">=", "tmo_ms", 50]]],
+                                "and",
+                                ["!=", ["and", "st0", 4194304], 0],
+                                ["==", ["$x21", "st0", 54, 511], ["+", ["$x6", "cw_p", 72], 1]]
+                            ],
+                            [
+                                "$x13",
+                                "upb_on",
+                                ["tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", "tmo_ms", "pins"],
                                 [
-                                    "let",
-                                    [["ur", "val", ["call", "rt_acr_upb_read_pinned", "th", "max_b", "tmo_ms", "pins"]]],
-                                    ["if", ["!=", ["val->i64", "ur"], 0], ["ret", "ur"]]
+                                    "if",
+                                    ["and", ["<=", "max_b", 4096], ["or", ["<", "tmo_ms", 0], [">=", "tmo_ms", 50]]],
+                                    [
+                                        "let",
+                                        [["ur", "val", ["call", "rt_acr_upb_read_pinned", "th", "max_b", "tmo_ms", "pins"]]],
+                                        ["$x12", ["val->i64", "ur"], ["ret", "ur"]]
+                                    ]
                                 ]
                             ]
                         ]
                     ]
                 ]
             ]
-        ]
-    ], [
-        "let",
-        [["fd", "i64", ["call", "rt_acr_tcp_fd_get", "th"]]],
-        ["if", ["<", "fd", 0], ["ret", [nil]]],
-        [
-            "if",
-            ["==", "max_b", 0],
-            ["progn", ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", ["data", "acr_d_reactor_empty"]]]
         ],
         [
-            "let",
-            [["u", "val", ["call", "rt_acr_upb_read", "th", "fd", "max_b", "tmo_ms"]]],
-            ["if", ["!=", ["val->i64", "u"], 0], ["ret", "u"]]
-        ],
-        [
-            "let*",
+            "$x9",
+            ["fd", ["call", "rt_acr_tcp_fd_get", "th"]],
+            ["if", ["<", "fd", 0], ["ret", [nil]]],
             [
-                ["buf", "i64", 0],
-                ["mcap", "i64", 0],
-                ["deadline", "i64", -1],
-                ["rc", "i64", -1],
+                "$x13",
+                "max_b",
+                ["progn", ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", ["data", "acr_d_reactor_empty"]]]
+            ],
+            [
+                "let",
+                [["u", "val", ["call", "rt_acr_upb_read", "th", "fd", "max_b", "tmo_ms"]]],
+                ["$x12", ["val->i64", "u"], ["ret", "u"]]
+            ],
+            [
+                "$x8",
                 [
+                    "buf",
+                    0,
+                    "mcap",
+                    0,
+                    "deadline",
+                    -1,
+                    "rc",
+                    -1,
                     "tslot",
-                    "i64",
                     [
                         "+",
                         ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
                         ["shl", ["and", "th", 1048575], 6]
-                    ]
-                ],
-                ["epp", "i64", ["call", "rt_acr_reactor_fdep_ptr", "fd"]],
-                [
+                    ],
+                    "epp",
+                    ["call", "rt_acr_reactor_fdep_ptr", "fd"],
                     "dtok",
-                    "i64",
-                    [
-                        "if",
-                        ["==", ["load", "i64", ["i64->ptr", "tslot"], 24], 1],
-                        ["load", "i64", ["i64->ptr", "tslot"], 16],
-                        0
-                    ]
-                ],
-                [
+                    ["if", ["==", ["load", "i64", ["i64->ptr", "tslot"], 24], 1], ["$x6", "tslot", 16], 0],
                     "wtok",
-                    "i64",
-                    ["if", ["and", ["!=", "dtok", 0], ["!=", "epp", 0], ["!=", "tmo_ms", 0]], "dtok", 0]
+                    ["if", ["and", ["!=", "dtok", 0], ["!=", "epp", 0], ["!=", "tmo_ms", 0]], "dtok", 0],
+                    "dlp",
+                    ["ptr->i64", ["alloca", 8]],
+                    "rel_used",
+                    0
                 ],
-                ["dlp", "i64", ["ptr->i64", ["alloca", 8]]],
-                ["rel_used", "i64", 0]
-            ],
-            ["if", ["!=", "dtok", 0], ["store", "i64", ["i64->ptr", "tslot"], 16, 0]],
-            [
-                "if",
-                ["<=", "max_b", ["if", ["==", "sbuf", 0], 65536, 4096]],
-                ["set!", "buf", "sbuf"],
-                [
-                    "let*",
-                    [
-                        ["cap", "i64", ["and", ["+", "max_b", 4095], -4096]],
-                        ["m", "i64", ["sys", "mmap", 0, "cap", 3, 34, -1, 0]]
-                    ],
-                    [
-                        "if",
-                        ["or", ["<=", "m", 0], ["u>", "m", -4096]],
-                        ["progn", ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", [nil]]]
-                    ],
-                    ["set!", "buf", "m"],
-                    ["set!", "mcap", "cap"]
-                ]
-            ],
-            [
-                "while",
-                ["==", 1, 1],
+                ["if", ["!=", "dtok", 0], ["store", "i64", ["i64->ptr", "tslot"], 16, 0]],
                 [
                     "if",
-                    ["and", ["==", "sbuf", 0], ["==", "mcap", 0], ["==", "wtok", 0]],
+                    ["<=", "max_b", ["if", ["==", "sbuf", 0], 65536, 4096]],
+                    ["set!", "buf", "sbuf"],
                     [
-                        "progn",
-                        ["set!", "buf", ["call", "rt_acr_tcp_rbuf"]],
-                        ["if", ["==", "buf", 0], ["progn", ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", [nil]]]]
+                        "$x8",
+                        ["cap", ["and", ["+", "max_b", 4095], -4096], "m", ["sys", "mmap", 0, "cap", 3, 34, -1, 0]],
+                        [
+                            "$x11",
+                            ["or", ["<=", "m", 0], ["u>", "m", -4096]],
+                            ["call-void", "rt_acr_tcp_fd_put", "th"],
+                            ["ret", [nil]]
+                        ],
+                        ["$x10", "buf", "m", "mcap", "cap"]
                     ]
                 ],
                 [
-                    "let",
+                    "while",
+                    ["==", 1, 1],
                     [
+                        "$x11",
+                        ["and", ["==", "sbuf", 0], ["==", "mcap", 0], ["==", "wtok", 0]],
+                        ["set!", "buf", ["call", "rt_acr_tcp_rbuf"]],
+                        ["$x11", ["==", "buf", 0], ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", [nil]]]
+                    ],
+                    [
+                        "$x9",
                         [
                             "e0",
-                            "i64",
                             ["if", ["==", "epp", 0], 0, ["zext", "i64", ["load-acq", "i32", ["i64->ptr", "epp"], 0]]]
-                        ]
-                    ],
-                    [
-                        "if",
-                        ["and", ["!=", "wtok", 0], ["!=", "e0", ["-", "wtok", 1]]],
+                        ],
                         [
-                            "progn",
+                            "$x11",
+                            ["and", ["!=", "wtok", 0], ["!=", "e0", ["-", "wtok", 1]]],
                             ["set!", "wtok", 0],
                             [
-                                "if",
+                                "$x11",
                                 ["and", ["==", "sbuf", 0], ["==", "mcap", 0]],
-                                [
-                                    "progn",
-                                    ["set!", "buf", ["call", "rt_acr_tcp_rbuf"]],
-                                    ["if", ["==", "buf", 0], ["progn", ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", [nil]]]]
-                                ]
+                                ["set!", "buf", ["call", "rt_acr_tcp_rbuf"]],
+                                ["$x11", ["==", "buf", 0], ["call-void", "rt_acr_tcp_fd_put", "th"], ["ret", [nil]]]
                             ]
-                        ]
-                    ],
-                    [
-                        "set!",
-                        "rc",
-                        ["if", ["!=", "wtok", 0], -11, ["sys", "recvfrom", "fd", "buf", "max_b", 64, 0, 0]]
-                    ],
-                    ["if", ["==", "rc", -4], ["continue"]],
-                    [
-                        "if",
-                        ["!=", "rc", -11],
+                        ],
+                        ["set!", "rc", ["$x12", "wtok", -11, ["sys", "recvfrom", "fd", "buf", "max_b", 64, 0, 0]]],
+                        ["if", ["==", "rc", -4], ["continue"]],
                         [
-                            "progn",
+                            "$x11",
+                            ["!=", "rc", -11],
                             [
                                 "if",
                                 [
@@ -855,47 +799,44 @@ private func xaAcrReactorTcpReadCoreRoutines() -> Any? {
                             ],
                             ["break"]
                         ]
-                    ]
-                ],
-                ["if", ["==", "tmo_ms", 0], ["break"]],
-                [
-                    "let",
-                    [["wdl", "i64", -1], ["tk", "i64", "wtok"], ["relp", "i64", 0]],
-                    ["set!", "wtok", 0],
+                    ],
+                    ["if", ["==", "tmo_ms", 0], ["break"]],
                     [
-                        "if",
-                        [">", "tmo_ms", 0],
+                        "$x9",
+                        ["wdl", -1, "tk", "wtok", "relp", 0],
+                        ["set!", "wtok", 0],
                         [
                             "if",
-                            ["==", "rel_used", 0],
+                            [">", "tmo_ms", 0],
                             [
-                                "progn",
-                                ["set!", "rel_used", 1],
+                                "$x13",
+                                "rel_used",
                                 [
-                                    "store",
-                                    "i64",
-                                    ["i64->ptr", "dlp"],
-                                    0,
-                                    ["*", ["if", [">", "tmo_ms", 86400000], 86400000, "tmo_ms"], 1000000]
+                                    "progn",
+                                    ["set!", "rel_used", 1],
+                                    [
+                                        "store",
+                                        "i64",
+                                        ["i64->ptr", "dlp"],
+                                        0,
+                                        ["*", ["if", [">", "tmo_ms", 86400000], 86400000, "tmo_ms"], 1000000]
+                                    ],
+                                    ["set!", "relp", "dlp"]
                                 ],
-                                ["set!", "relp", "dlp"]
-                            ],
-                            [
-                                "let-mv",
-                                [["d2", "i64"], ["w2", "i64"]],
-                                ["call", "rt_acr_net_wait_dl", "deadline", "tmo_ms"],
-                                ["set!", "deadline", "d2"],
-                                ["set!", "wdl", "w2"]
+                                [
+                                    "let-mv",
+                                    [["d2", "i64"], ["w2", "i64"]],
+                                    ["call", "rt_acr_net_wait_dl", "deadline", "tmo_ms"],
+                                    ["set!", "deadline", "d2"],
+                                    ["set!", "wdl", "w2"]
+                                ]
                             ]
-                        ]
-                    ],
-                    ["if", ["and", [">", "tmo_ms", 0], ["==", "relp", 0], ["<", "wdl", 0]], ["break"]],
-                    [
-                        "let",
+                        ],
+                        ["if", ["and", [">", "tmo_ms", 0], ["==", "relp", 0], ["<", "wdl", 0]], ["break"]],
                         [
+                            "$x9",
                             [
                                 "wr",
-                                "i64",
                                 [
                                     "if",
                                     ["!=", "relp", 0],
@@ -907,58 +848,52 @@ private func xaAcrReactorTcpReadCoreRoutines() -> Any? {
                                         ["call", "rt_acr_reactor_wait_fd_tok", "fd", 1, "wdl", ["+", "th", 1], "tk"]
                                     ]
                                 ]
-                            ]
-                        ],
-                        [
-                            "if",
-                            ["!=", "relp", 0],
-                            [
-                                "let",
-                                [["d", "i64", ["load", "i64", ["i64->ptr", "dlp"], 0]]],
-                                ["if", [">", "d", 0], ["set!", "deadline", "d"]]
-                            ]
-                        ],
-                        ["if", ["<=", "wr", 0], ["break"]]
+                            ],
+                            ["$x12", "relp", ["$x9", ["d", ["$x6", "dlp", 0]], ["$x15", [">", "d", 0], "deadline", "d"]]],
+                            ["if", ["<=", "wr", 0], ["break"]]
+                        ]
                     ]
-                ]
-            ],
-            [
-                "if",
-                [
-                    "and",
-                    ["==", "rc", 0],
-                    ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "tslot"], 8], 2097152], 0]
                 ],
-                ["set!", "rc", -1]
-            ],
-            ["call-void", "rt_acr_tcp_fd_put", "th"],
-            [
-                "if",
-                ["<=", "rc", 0],
                 [
-                    "progn",
+                    "if",
+                    [
+                        "and",
+                        ["==", "rc", 0],
+                        ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "tslot"], 8], 2097152], 0]
+                    ],
+                    ["set!", "rc", -1]
+                ],
+                ["call-void", "rt_acr_tcp_fd_put", "th"],
+                [
+                    "$x11",
+                    ["<=", "rc", 0],
                     ["if", [">", "mcap", 0], ["sys-void", "munmap", "buf", "mcap"]],
                     ["ret", ["if", ["==", "rc", 0], ["data", "acr_d_reactor_empty"], [nil]]]
+                ],
+                [
+                    "let",
+                    [["out", "val", ["call", "rt_w1s_str_from_buf", "buf", "rc"]]],
+                    ["if", [">", "mcap", 0], ["sys-void", "munmap", "buf", "mcap"]],
+                    ["ret", "out"]
                 ]
-            ],
-            [
-                "let",
-                [["out", "val", ["call", "rt_w1s_str_from_buf", "buf", "rc"]]],
-                ["if", [">", "mcap", 0], ["sys-void", "munmap", "buf", "mcap"]],
-                ["ret", "out"]
             ]
         ]
-    ]]]]]
+    ]]]]
 }
 
 /// Assemble the worker scratch-region, pinned fast-path, stack-buffer, and general TCP read routines.
 func xaAcrReactorTcpReadRoutines() -> Any? {
-    return xaAcrReactorConcat(
-        [
-            xaAcrReactorTcpPinnedRoutines(),
-            xaAcrReactorTcpUpbPinnedRoutines(),
-            xaAcrReactorTcpReadCoreRoutines()
-        ]
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(
+            [
+                xaAcrReactorTcpPinnedRoutines(),
+                xaAcrReactorTcpUpbPinnedRoutines(),
+                xaAcrReactorTcpReadCoreRoutines()
+            ]
+        ),
+        nil,
+        xaAirRtW1nStmpl(),
+        nil
     )
 }
 
