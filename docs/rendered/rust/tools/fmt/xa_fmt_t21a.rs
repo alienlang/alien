@@ -198,6 +198,12 @@ pub fn xaf_run_wave_t21a_self_tests() -> Val {
             concat("(newtype VeryLongAccountTransactionIdentifier\n", "  (i64 p (and (>= p 1) (<= p 999999999999)))\n", "  transaction-id)\n"),
             flags
         ),
+        xaf_st_case(
+            "t21a-newtype-affine-no-peel",
+            concat("(newtype Buf (!vec i64))\n", "(macros/newtype QBuf (!vec i64))\n", "(newtype Chain Buf)\n", "(newtype (Box a) (!vec a))\n", "(module m\n", "  (export MBuf)\n", "  (newtype MBuf (!vec i64)))\n", "(import m :as mm)\n", "(def f1 ((v Buf))\n", "  (let* ((a (step1 1 v))\n", "         (b (step2 10 a)))\n", "    (step3 20 b)))\n", "(def f2 ((v Chain))\n", "  (let* ((a (step1 1 v))\n", "         (b (step2 10 a)))\n", "    (step3 20 b)))\n", "(def f3 ((v (Box i64)))\n", "  (let* ((a (step1 1 v))\n", "         (b (step2 10 a)))\n", "    (step3 20 b)))\n", "(def f4 ((v mm/MBuf))\n", "  (let* ((a (step1 1 v))\n", "         (b (step2 10 a)))\n", "    (step3 20 b)))\n", "(def f5 ((v QBuf))\n", "  (let* ((a (step1 1 v))\n", "         (b (step2 10 a)))\n", "    (step3 20 b)))\n"),
+            concat("(newtype Buf (!vec i64))\n", "(macros/newtype QBuf (!vec i64))\n", "(newtype Chain Buf)\n", "(newtype (Box a) (!vec a))\n", "(module m\n", "  (export MBuf)\n", "  (newtype MBuf (!vec i64)))\n", "(import m :as mm)\n", "(def f1 ((v Buf))\n", "  (->> (step1 1 v)\n", "    (step2 10)\n", "    (step3 20)))\n", "(def f2 ((v Chain))\n", "  (->> (step1 1 v)\n", "    (step2 10)\n", "    (step3 20)))\n", "(def f3 ((v (Box i64)))\n", "  (->> (step1 1 v)\n", "    (step2 10)\n", "    (step3 20)))\n", "(def f4 ((v mm/MBuf))\n", "  (->> (step1 1 v)\n", "    (step2 10)\n", "    (step3 20)))\n", "(def f5 ((v QBuf))\n", "  (->> (step1 1 v)\n", "    (step2 10)\n", "    (step3 20)))\n"),
+            flags
+        ),
         {
             let s1 = concat("(newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999)))\n", "  transaction-id)\n");
             let ok_idem = xaf_st_unchanged("t21a-newtype-wrap-idempotent", s1, flags);

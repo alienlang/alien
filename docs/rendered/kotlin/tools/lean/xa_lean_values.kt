@@ -4282,7 +4282,11 @@ fun xalVecKnownLenRange(vexpr: Any?, vt: Any?): Any? {
                             return Pair(0L, null)
                         }
                     }
-                    (((hd == "i64-vec-set" || hd == "i32-vec-set" || hd == "u8-vec-set" || hd == "f32-vec-set") &&
+                    (((hd == "i64-vec-set" ||
+                                hd == "i32-vec-set" ||
+                                hd == "u8-vec-set" ||
+                                hd == "f32-vec-set" ||
+                                hd == "put") &&
                             alen == 4L) ||
                         (hd == "f32-vec-scale" && alen == 3L)) -> {
                         return xalVecKnownLenRange(nth(1L, vexpr), vt)
@@ -4425,12 +4429,14 @@ fun xalVecSameLenP(va: Any?, vb: Any?, vt: Any?): Any? {
 
 // Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 fun xalVtBindI64vecInfoIn(vt: Any?, sym: Any?, valExpr: Any?, evVt: Any?, boundSet: Any?): Any? {
+    val vk = xalT21cAuditVecKind(valExpr, evVt)
+    val vt0 = if (vk == "i64vec" || vk == "i32vec" || vk == "u8vec" || vk == "f32vec" || vk == "f64vec") (vt + (sym to vk)) else vt
     val rg = xalVecKnownLenRange(valExpr, evVt)
     val ml = rg.first
     val ex = rg.second
     val bs = xalVecBaseSym(valExpr, evVt)
     val lsym = xalVecExprLenSym(valExpr, evVt)
-    val vt1 = if (ml > 0L) xalVtMarkVlenMin(vt, sym, ml) else vt
+    val vt1 = if (ml > 0L) xalVtMarkVlenMin(vt0, sym, ml) else vt0
     val vt2 = if (ex != null) xalVtMarkVlenExact(vt1, sym, ex) else vt1
     val vt3 = if (bs != null && !(bs == sym) && (boundSet == null || !boundSet.containsKey(bs))) xalVtMarkVlenAlias(vt2, sym, bs) else vt2
     val vt4 = if (lsym != null && !(lsym == sym) && (boundSet == null || !boundSet.containsKey(lsym))) xalVtMarkVlenSym(vt3, sym, lsym) else vt3

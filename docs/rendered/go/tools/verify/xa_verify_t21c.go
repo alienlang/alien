@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -910,29 +910,63 @@ func xanT21cVecxOpP(op any) any {
 		alEq(op, alSym("vec-tail")))
 }
 
-// Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
-// Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+// Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+// Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+// the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
 // local
-func xanT21cVecFam(k any, expK any, op any) any {
+func xanT21cVecFam(vid any, k any, st any, expK any, op any, checkEmpty any) any {
 	if alEq(k, alSym("i64vec")) {
-		return alCons(true, []any{alSym("i64vec"), xanI64vecCap(), alSym("i64vec"), alSym("int"), nil})
+		return alCons(true, []any{alSym("i64vec"), xanI64vecCap(), alSym("i64vec"), alSym("int"), nil, st})
 	} else if alEq(k, alSym("i32vec")) {
-		return alCons(true, []any{alSym("i32vec"), xanI32vecCap(), alSym("i32vec"), alSym("int"), nil})
+		return alCons(true, []any{alSym("i32vec"), xanI32vecCap(), alSym("i32vec"), alSym("int"), nil, st})
 	} else if alEq(k, alSym("u8vec")) {
-		return alCons(true, []any{alSym("u8vec"), xanU8vecCap(), alSym("u8vec"), alSym("int"), nil})
+		return alCons(true, []any{alSym("u8vec"), xanU8vecCap(), alSym("u8vec"), alSym("int"), nil, st})
 	} else if alEq(k, alSym("f32vec")) {
-		return alCons(true, []any{alSym("f32vec"), xanF32vecCap(), alSym("f32vec"), alSym("float"), nil})
+		return alCons(true, []any{alSym("f32vec"), xanF32vecCap(), alSym("f32vec"), alSym("float"), nil, st})
 	} else if alEq(k, alSym("f64vec")) {
 		return xanT21cC10(alStr(op), "f64-vec is an unmodelled float lane")
 	} else if (pairp(k) && alEq(alHead(k), alSym("vec"))) {
-		return alCons(true, []any{alSym("vec"), 33554432, k, alTail(k), xanT18RefContainerElemRef(k)})
-	} else if (alTruthy(xanTupleKindP(k)) && alTruthy(xanAllKindsEqualP(alTail(k)))) {
+		return alCons(true, []any{alSym("vec"), 33554432, k, alTail(k), xanT18RefContainerElemRef(k), st})
+	} else if (alTruthy(xanTupleKindP(k)) && pairp(alTail(k)) && alTruthy(xanAllKindsEqualP(alTail(k)))) {
 		ek := alHead(alTail(k))
-		return alCons(true, []any{alSym("vec"), 33554432, alCons(alSym("vec"), ek), ek, nil})
+		return alCons(true, []any{alSym("vec"), 33554432, alCons(alSym("vec"), ek), ek, nil, st})
 	} else if (alEq(k, alSym("vec")) && pairp(expK) && alEq(alHead(expK), alSym("vec"))) {
-		return alCons(true, []any{alSym("vec"), 33554432, expK, alTail(expK), xanT18RefContainerElemRef(expK)})
+		if alTruthy(checkEmpty) {
+			lr := xanStVlen(st, vid)
+			pr := xanVcProveLe(
+				alTail(lr),
+				xanLinVar(alHead(lr)),
+				alCat(alStr(op), " requires empty vec to promote unparameterized vec"),
+			)
+			if alTruthy(alHead(pr)) {
+				return alCons(true, []any{alSym("vec"), 33554432, expK, alTail(expK), xanT18RefContainerElemRef(expK), alTail(pr)})
+			} else {
+				return alCons(nil, alCat(alStr(op), " cannot promote non-empty unparameterized vec to ", alStr(expK)))
+			}
+		} else {
+			return alCons(true, []any{alSym("vec"), 33554432, expK, alTail(expK), xanT18RefContainerElemRef(expK), st})
+		}
 	} else {
 		return alCons(nil, alCat(alStr(op), " requires a modelled vector family, got ", alStr(k)))
+	}
+}
+
+// Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`.
+// local
+func xanT21cCheckUnparamEmptyRes(op any, vk any, expK any, st any, resLenLin any) any {
+	if alEq(vk, alSym("vec")) {
+		pr := xanVcProveLe(
+			st,
+			resLenLin,
+			alCat(alStr(op), " requires empty result to promote unparameterized vec"),
+		)
+		if alTruthy(alHead(pr)) {
+			return pr
+		} else {
+			return alCons(nil, alCat(alStr(op), " cannot promote non-empty unparameterized vec to ", alStr(expK)))
+		}
+	} else {
+		return alCons(true, st)
 	}
 }
 
@@ -949,7 +983,7 @@ func xanT21cVlenOf(st any, vid any, k any) any {
 // local
 func xanT21cAppendOne(aId any, bId any, ka any, kb any, st any, expK any) any {
 	return xanLetOk(
-		(fa(xanT21cVecFam(ka, expK, alSym("vec-append"))))(fb(xanT21cVecFam(kb, expK, alSym("vec-append")))),
+		(fa(xanT21cVecFam(aId, ka, st, expK, alSym("vec-append"), true)))(fb(xanT21cVecFam(bId, kb, alAt(fa, 5), expK, alSym("vec-append"), true))),
 		func() any {
 			if (!(alEq(alAt(fa, 0), alAt(fb, 0)))) {
 				return alCons(nil, alCat("vec-append family mismatch: ", alStr(alAt(fa, 0)), " vs ", alStr(alAt(fb, 0))))
@@ -958,7 +992,7 @@ func xanT21cAppendOne(aId any, bId any, ka any, kb any, st any, expK any) any {
 			} else {
 				cap_2 := alAt(fa, 1)
 				rk := alAt(fa, 2)
-				la := xanT21cVlenOf(st, aId, ka)
+				la := xanT21cVlenOf(alAt(fb, 5), aId, ka)
 				lb := xanT21cVlenOf(alTail(la), bId, kb)
 				sumLe := xanLinAdd(xanLinAdd(xanLinVar(alHead(la)), xanLinVar(alHead(lb))), xanLinConst((0 - cap_2)))
 				return xanLetOk(
@@ -1040,14 +1074,14 @@ func xanT21cPushElemVc(st any, fam any, ek any, refK any, xId any, xk any, genv 
 // local
 func xanT21cPushOne(vId any, xId any, vk any, xk any, st any, expK any, genv any) any {
 	return xanLetOk(
-		(fv(xanT21cVecFam(vk, expK, alSym("vec-push"))))(),
+		(fv(xanT21cVecFam(vId, vk, st, expK, alSym("vec-push"), true)))(),
 		func() any {
 			fam := alAt(fv, 0)
 			cap_2 := alAt(fv, 1)
 			rk := alAt(fv, 2)
 			ek := alAt(fv, 3)
 			refK := alAt(fv, 4)
-			lv := xanT21cVlenOf(st, vId, vk)
+			lv := xanT21cVlenOf(alAt(fv, 5), vId, vk)
 			szLe := xanLinAdd(xanLinVar(alHead(lv)), xanLinConst((1 - cap_2)))
 			return xanLetOk(
 				(r1(xanVcProveLe(alTail(lv), szLe, alCat("vec-push result length <= max-len (", alStr(cap_2), ")"))))(r2(xanT21cPushElemVc(r1, fam, ek, refK, xId, xk, genv))),
@@ -1071,25 +1105,27 @@ func xanT21cPushOne(vId any, xId any, vk any, xk any, st any, expK any, genv any
 // local
 func xanT21cSubOne(vId any, loId any, hiId any, vk any, lok any, hik any, st any, expK any) any {
 	return xanLetOk(
-		(fv(xanT21cVecFam(vk, expK, alSym("vec-sub"))))(),
+		(fv(xanT21cVecFam(vId, vk, st, expK, alSym("vec-sub"), nil)))(),
 		func() any {
 			if (!(alTruthy(xanT21cIntKP(lok)) && alTruthy(xanT21cIntKP(hik)))) {
 				return alCons(nil, alCat("vec-sub requires int bounds, got ", alStr(lok), " and ", alStr(hik)))
 			} else {
 				fam := alAt(fv, 0)
 				rk := alAt(fv, 2)
-				lv := xanT21cVlenOf(st, vId, vk)
+				lv := xanT21cVlenOf(alAt(fv, 5), vId, vk)
 				lid := alHead(lv)
+				resLen := xanLinDiff(hiId, loId)
 				return xanLetOk(
 					(r1(xanVcProveLe(alTail(lv), xanLinVarC(loId, -1), "vec-sub lo >= 0")))(
 						r2(xanVcProveLe(r1, xanLinDiff(loId, hiId), "vec-sub lo <= hi")),
 						r3(xanVcProveLe(r2, xanLinDiff(hiId, lid), "vec-sub hi <= len")),
+						r4(xanT21cCheckUnparamEmptyRes(alSym("vec-sub"), vk, expK, r3, resLen)),
 					),
 					func() any {
-						ar := xanStApp(r3, alCat("vsub:", alStr(fam)), alCons(alSym("vsub"), fam), []any{vId, loId, hiId}, rk)
+						ar := xanStApp(r4, alCat("vsub:", alStr(fam)), alCons(alSym("vsub"), fam), []any{vId, loId, hiId}, rk)
 						nid := alHead(ar)
 						nlr := xanStVlen(alTail(ar), nid)
-						s4 := xanStAddEqInt(alTail(nlr), xanLinSub(xanLinVar(alHead(nlr)), xanLinDiff(hiId, loId)))
+						s4 := xanStAddEqInt(alTail(nlr), xanLinSub(xanLinVar(alHead(nlr)), resLen))
 						return alCons(true, []any{nid, rk, s4})
 					}(),
 				)
@@ -1102,22 +1138,25 @@ func xanT21cSubOne(vId any, loId any, hiId any, vk any, lok any, hik any, st any
 // local
 func xanT21cTakedropOne(op any, vId any, kId any, vk any, kk any, st any, expK any) any {
 	return xanLetOk(
-		(fv(xanT21cVecFam(vk, expK, op)))(),
+		(fv(xanT21cVecFam(vId, vk, st, expK, op, nil)))(),
 		func() any {
 			if (!alTruthy(xanT21cIntKP(kk))) {
 				return alCons(nil, alCat(alStr(op), " requires int count, got ", alStr(kk)))
 			} else {
 				fam := alAt(fv, 0)
 				rk := alAt(fv, 2)
-				lv := xanT21cVlenOf(st, vId, vk)
+				lv := xanT21cVlenOf(alAt(fv, 5), vId, vk)
 				lid := alHead(lv)
+				lenRhs := func() any { if alEq(op, alSym("vec-take")) { return xanLinVar(kId) }; return xanLinDiff(lid, kId) }()
 				return xanLetOk(
-					(r1(xanVcProveLe(alTail(lv), xanLinVarC(kId, -1), alCat(alStr(op), " k >= 0"))))(r2(xanVcProveLe(r1, xanLinDiff(kId, lid), alCat(alStr(op), " k <= len")))),
+					(r1(xanVcProveLe(alTail(lv), xanLinVarC(kId, -1), alCat(alStr(op), " k >= 0"))))(
+						r2(xanVcProveLe(r1, xanLinDiff(kId, lid), alCat(alStr(op), " k <= len"))),
+						r3(xanT21cCheckUnparamEmptyRes(op, vk, expK, r2, lenRhs)),
+					),
 					func() any {
-						ar := xanStApp(r2, alCat(alStr(op), ":", alStr(fam)), alCons(op, fam), []any{vId, kId}, rk)
+						ar := xanStApp(r3, alCat(alStr(op), ":", alStr(fam)), alCons(op, fam), []any{vId, kId}, rk)
 						nid := alHead(ar)
 						nlr := xanStVlen(alTail(ar), nid)
-						lenRhs := func() any { if alEq(op, alSym("vec-take")) { return xanLinVar(kId) }; return xanLinDiff(lid, kId) }()
 						s3 := xanStAddEqInt(alTail(nlr), xanLinSub(xanLinVar(alHead(nlr)), lenRhs))
 						return alCons(true, []any{nid, rk, s3})
 					}(),
@@ -1131,22 +1170,20 @@ func xanT21cTakedropOne(op any, vId any, kId any, vk any, kk any, st any, expK a
 // local
 func xanT21cTailOne(vId any, vk any, st any, expK any) any {
 	return xanLetOk(
-		(fv(xanT21cVecFam(vk, expK, alSym("vec-tail"))))(),
+		(fv(xanT21cVecFam(vId, vk, st, expK, alSym("vec-tail"), nil)))(),
 		func() any {
 			fam := alAt(fv, 0)
 			rk := alAt(fv, 2)
-			lv := xanT21cVlenOf(st, vId, vk)
+			lv := xanT21cVlenOf(alAt(fv, 5), vId, vk)
 			lid := alHead(lv)
+			resLen := xanLinAdd(xanLinVar(lid), xanLinConst(-1))
 			return xanLetOk(
-				(r1(xanVcProveLe(alTail(lv), xanLinAdd(xanLinVarC(lid, -1), xanLinConst(1)), "vec-tail len >= 1")))(),
+				(r1(xanVcProveLe(alTail(lv), xanLinAdd(xanLinVarC(lid, -1), xanLinConst(1)), "vec-tail len >= 1")))(r2(xanT21cCheckUnparamEmptyRes(alSym("vec-tail"), vk, expK, r1, resLen))),
 				func() any {
-					ar := xanStApp(r1, alCat("vtail:", alStr(fam)), alCons(alSym("vtail"), fam), []any{vId}, rk)
+					ar := xanStApp(r2, alCat("vtail:", alStr(fam)), alCons(alSym("vtail"), fam), []any{vId}, rk)
 					nid := alHead(ar)
 					nlr := xanStVlen(alTail(ar), nid)
-					s2 := xanStAddEqInt(
-						alTail(nlr),
-						xanLinSub(xanLinVar(alHead(nlr)), xanLinAdd(xanLinVar(lid), xanLinConst(-1))),
-					)
+					s2 := xanStAddEqInt(alTail(nlr), xanLinSub(xanLinVar(alHead(nlr)), resLen))
 					return alCons(true, []any{nid, rk, s2})
 				}(),
 			)

@@ -845,7 +845,7 @@ fun xafCollectScopeDefs(items: Any?, topdefs: Any?, mcnts: Any?): Any? {
                     val t2 = if (sn == null) topdefs else xafAddStructFormDefs(sn, hdrNd, cddr(xs), topdefs)
                     return xafCollectScopeDefs(items.second, t2, mcnts)
                 }
-                (hn == "newtype" && pairp(xs.second)) -> {
+                ((hn == "newtype" || hn == "macros/newtype") && pairp(xs.second)) -> {
                     val sn = xafTypeHdrName(xafItemNode(cadr(xs)))
                     val t2 = if (sn == null) topdefs else xafT21aAddNewtypeDefs(sn, cddr(xs), topdefs)
                     return xafCollectScopeDefs(items.second, t2, mcnts)

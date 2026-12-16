@@ -676,13 +676,33 @@ function xanT18EvalVecMakeBrs(brs: unknown, expK: unknown, genv: unknown, acc: u
               })()
             )
             : (() => {
-              const ek = ((pairp(expK) && al_eq(head(expK), sym("vec"))) ? tail(expK) : xanStripUtd(vk));
+              const hasExp = (pairp(expK) && al_eq(head(expK), sym("vec")));
+              const ek = (al_truthy(hasExp) ? tail(expK) : xanStripUtd(vk));
               const rk = cons(sym("vec"), ek);
-              const s2 = xanT18MarkUtdElem(s1, vid, vk);
-              const ar = xanStApp(s2, "vec-make", sym("vec-make"), [nid, vid], rk);
-              const lr = xanStVlen(tail(ar), head(ar));
-              const s3 = xanStAddEqInt(tail(lr), xanLinSub(xanLinVar(head(lr)), xanLinVar(nid)));
-              return xanT18EvalVecMakeBrs(tail(brs), expK, genv, cons([head(ar), rk, s3], acc));
+              if ((al_truthy(hasExp) && (!(al_truthy(xanKindGuardCompatP(vk, ek, true)))))) {
+                return cons(null, ("vec-make element type mismatch: expected " + al_str(ek) + ", got " + al_str(vk)));
+              } else {
+                return xanLetOk(
+                  (s1b(
+                    (
+                      ((al_eq(vk, sym("int")) &&
+                          ((!al_truthy(hasExp)) || al_eq(ek, sym("int")) || al_truthy(xanKindOptOrUnionHasIntP(ek)))) ||
+                        (al_eq(vk, sym("exint")) &&
+                          al_truthy(hasExp) &&
+                          (al_eq(ek, sym("int")) || al_truthy(xanKindOptOrUnionHasIntP(ek)))))
+                        ? xanVcProveRange(s1, vid, xanFxMin(), xanFxMax(), "vec-make i64 fix61")
+                        : cons(true, s1)
+                    )
+                  ))(),
+                  (() => {
+                    const s2 = xanT18MarkUtdElem(s1b, vid, vk);
+                    const ar = xanStApp(s2, "vec-make", sym("vec-make"), [nid, vid], rk);
+                    const lr = xanStVlen(tail(ar), head(ar));
+                    const s3 = xanStAddEqInt(tail(lr), xanLinSub(xanLinVar(head(lr)), xanLinVar(nid)));
+                    return xanT18EvalVecMakeBrs(tail(brs), expK, genv, cons([head(ar), rk, s3], acc));
+                  })()
+                );
+              }
             })()
         )
       );
@@ -1438,7 +1458,7 @@ export function xanT18EvalOp(hd: unknown, args: unknown, alen: unknown, env: unk
       return cons(null, "vec-make requires 2 args");
     } else {
       const refK = ((pairp(expK) && al_eq(head(expK), sym("vec"))) ? xanT18RefContainerElemRef(expK) : null);
-      const ek = ((refK === null) ? null : xanT12RefKBase(refK));
+      const ek = ((!(refK === null)) ? xanT12RefKBase(refK) : ((pairp(expK) && al_eq(head(expK), sym("vec"))) ? tail(expK) : null));
       return xanLetOk(
         (ar(xanVcEvalArgsTyped(args, [sym("int"), ek], env, st, genv)))(),
         xanT18EvalVecMakeBrs(ar, expK, genv, null)

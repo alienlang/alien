@@ -3184,7 +3184,8 @@ def xal_vec_known_len_range(vexpr, vt):
             elif (((al_eq(hd, sym("i64-vec-set")) or
                         al_eq(hd, sym("i32-vec-set")) or
                         al_eq(hd, sym("u8-vec-set")) or
-                        al_eq(hd, sym("f32-vec-set"))) and
+                        al_eq(hd, sym("f32-vec-set")) or
+                        al_eq(hd, sym("put"))) and
                     al_num_eq(alen, 4)) or
                 (al_eq(hd, sym("f32-vec-scale")) and al_num_eq(alen, 3))):
                 return xal_vec_known_len_range(nth(1, vexpr), vt)
@@ -3285,12 +3286,22 @@ def xal_vec_same_len_p(va, vb, vt):
 
 # Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 def xal_vt_bind_i64vec_info_in(vt, sym_2, val_expr, ev_vt, bound_set):
+    vk = xal_t21c_audit_vec_kind(val_expr, ev_vt)
+    vt0 = (
+        map_put(vt, sym_2, vk)
+        if (al_eq(vk, sym("i64vec")) or
+            al_eq(vk, sym("i32vec")) or
+            al_eq(vk, sym("u8vec")) or
+            al_eq(vk, sym("f32vec")) or
+            al_eq(vk, sym("f64vec")))
+        else vt
+    )
     rg = xal_vec_known_len_range(val_expr, ev_vt)
     ml = head(rg)
     ex = tail(rg)
     bs = xal_vec_base_sym(val_expr, ev_vt)
     lsym = xal_vec_expr_len_sym(val_expr, ev_vt)
-    vt1 = (xal_vt_mark_vlen_min(vt, sym_2, ml) if (ml > 0) else vt)
+    vt1 = (xal_vt_mark_vlen_min(vt0, sym_2, ml) if (ml > 0) else vt0)
     vt2 = (xal_vt_mark_vlen_exact(vt1, sym_2, ex) if (not (ex is None)) else vt1)
     vt3 = (
         xal_vt_mark_vlen_alias(vt2, sym_2, bs)

@@ -487,23 +487,41 @@
   (or (eq op 'vec-append) (eq op 'vec-push) (eq op 'vec-sub)
       (eq op 'vec-take) (eq op 'vec-drop) (eq op 'vec-tail)))
 
-;; Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
-;; Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
-(def- xan-t21c-vec-fam (k exp-k op)
+;; Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+;; Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+;; the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
+(def- xan-t21c-vec-fam (vid k st exp-k op check-empty)
   (cond
-    ((eq k 'i64vec) (cons t (vec 'i64vec (xan-i64vec-cap) 'i64vec 'int nil)))
-    ((eq k 'i32vec) (cons t (vec 'i32vec (xan-i32vec-cap) 'i32vec 'int nil)))
-    ((eq k 'u8vec) (cons t (vec 'u8vec (xan-u8vec-cap) 'u8vec 'int nil)))
-    ((eq k 'f32vec) (cons t (vec 'f32vec (xan-f32vec-cap) 'f32vec 'float nil)))
+    ((eq k 'i64vec) (cons t (vec 'i64vec (xan-i64vec-cap) 'i64vec 'int nil st)))
+    ((eq k 'i32vec) (cons t (vec 'i32vec (xan-i32vec-cap) 'i32vec 'int nil st)))
+    ((eq k 'u8vec) (cons t (vec 'u8vec (xan-u8vec-cap) 'u8vec 'int nil st)))
+    ((eq k 'f32vec) (cons t (vec 'f32vec (xan-f32vec-cap) 'f32vec 'float nil st)))
     ((eq k 'f64vec) (xan-t21c-c10 (str op) "f64-vec is an unmodelled float lane"))
     ((and (pairp k) (eq (car k) 'vec))
-     (cons t (vec 'vec 33554432 k (cdr k) (xan-t18-ref-container-elem-ref k))))
-    ((and (xan-tuple-kind-p k) (xan-all-kinds-equal-p (cdr k)))
+     (cons t (vec 'vec 33554432 k (cdr k) (xan-t18-ref-container-elem-ref k) st)))
+    ((and (xan-tuple-kind-p k) (pairp (cdr k)) (xan-all-kinds-equal-p (cdr k)))
      (let ((ek (car (cdr k))))
-       (cons t (vec 'vec 33554432 (cons 'vec ek) ek nil))))
+       (cons t (vec 'vec 33554432 (cons 'vec ek) ek nil st))))
     ((and (eq k 'vec) (pairp exp-k) (eq (car exp-k) 'vec))
-     (cons t (vec 'vec 33554432 exp-k (cdr exp-k) (xan-t18-ref-container-elem-ref exp-k))))
+     (if check-empty
+       (let* ((lr (xan-st-vlen st vid))
+              (pr (xan-vc-prove-le (cdr lr) (xan-lin-var (car lr))
+                    (cat (str op) " requires empty vec to promote unparameterized vec"))))
+         (if (car pr)
+           (cons t (vec 'vec 33554432 exp-k (cdr exp-k) (xan-t18-ref-container-elem-ref exp-k) (cdr pr)))
+           (cons nil (cat (str op) " cannot promote non-empty unparameterized vec to " (str exp-k)))))
+       (cons t (vec 'vec 33554432 exp-k (cdr exp-k) (xan-t18-ref-container-elem-ref exp-k) st))))
     (t (cons nil (cat (str op) " requires a modelled vector family, got " (str k))))))
+
+;; Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`.
+(def- xan-t21c-check-unparam-empty-res (op vk exp-k st res-len-lin)
+  (if (eq vk 'vec)
+    (let ((pr (xan-vc-prove-le st res-len-lin
+                (cat (str op) " requires empty result to promote unparameterized vec"))))
+      (if (car pr)
+        pr
+        (cons nil (cat (str op) " cannot promote non-empty unparameterized vec to " (str exp-k)))))
+    (cons t st)))
 
 ;; Intern the vector length of vid, pinning fixed tuple lengths when needed.
 (def- xan-t21c-vlen-of (st vid k)
@@ -511,8 +529,8 @@
 
 ;; Evaluate (vec-append a b) on one branch: check family/element match and sum <= max-len, then add length law.
 (def- xan-t21c-append-one (a-id b-id ka kb st exp-k)
-  (xan-let-ok ((fa (xan-t21c-vec-fam ka exp-k 'vec-append))
-               (fb (xan-t21c-vec-fam kb exp-k 'vec-append)))
+  (xan-let-ok ((fa (xan-t21c-vec-fam a-id ka st exp-k 'vec-append t))
+               (fb (xan-t21c-vec-fam b-id kb (at fa 5) exp-k 'vec-append t)))
     (cond
       ((not (eq (at fa 0) (at fb 0)))
        (cons nil (cat "vec-append family mismatch: " (str (at fa 0)) " vs " (str (at fb 0)))))
@@ -521,7 +539,7 @@
       (t
        (let* ((cap (at fa 1))
               (rk (at fa 2))
-              (la (xan-t21c-vlen-of st a-id ka))
+              (la (xan-t21c-vlen-of (at fb 5) a-id ka))
               (lb (xan-t21c-vlen-of (cdr la) b-id kb))
               (sum-le (xan-lin-add (xan-lin-add (xan-lin-var (car la)) (xan-lin-var (car lb)))
                                    (xan-lin-const (- 0 cap)))))
@@ -568,13 +586,13 @@
 
 ;; Evaluate (vec-push v x) on one branch: prove len(v)+1 <= max-len and element range before len = len(v)+1.
 (def- xan-t21c-push-one (v-id x-id vk xk st exp-k genv)
-  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k 'vec-push)))
+  (xan-let-ok ((fv (xan-t21c-vec-fam v-id vk st exp-k 'vec-push t)))
     (let* ((fam (at fv 0))
            (cap (at fv 1))
            (rk (at fv 2))
            (ek (at fv 3))
            (ref-k (at fv 4))
-           (lv (xan-t21c-vlen-of st v-id vk))
+           (lv (xan-t21c-vlen-of (at fv 5) v-id vk))
            (sz-le (xan-lin-add (xan-lin-var (car lv)) (xan-lin-const (- 1 cap)))))
       (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) sz-le
                          (cat "vec-push result length <= max-len (" (str cap) ")")))
@@ -590,56 +608,60 @@
 
 ;; Evaluate (vec-sub v lo hi) on one branch: prove 0 <= lo <= hi <= len(v) before len = hi - lo.
 (def- xan-t21c-sub-one (v-id lo-id hi-id vk lok hik st exp-k)
-  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k 'vec-sub)))
+  (xan-let-ok ((fv (xan-t21c-vec-fam v-id vk st exp-k 'vec-sub nil)))
     (if (not (and (xan-t21c-int-k-p lok) (xan-t21c-int-k-p hik)))
       (cons nil (cat "vec-sub requires int bounds, got " (str lok) " and " (str hik)))
       (let* ((fam (at fv 0))
              (rk (at fv 2))
-             (lv (xan-t21c-vlen-of st v-id vk))
-             (lid (car lv)))
+             (lv (xan-t21c-vlen-of (at fv 5) v-id vk))
+             (lid (car lv))
+             (res-len (xan-lin-diff hi-id lo-id)))
         (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) (xan-lin-var-c lo-id -1) "vec-sub lo >= 0"))
                      (r2 (xan-vc-prove-le r1 (xan-lin-diff lo-id hi-id) "vec-sub lo <= hi"))
-                     (r3 (xan-vc-prove-le r2 (xan-lin-diff hi-id lid) "vec-sub hi <= len")))
-          (let* ((ar (xan-st-app r3 (cat "vsub:" (str fam)) (cons 'vsub fam) (list v-id lo-id hi-id) rk))
+                     (r3 (xan-vc-prove-le r2 (xan-lin-diff hi-id lid) "vec-sub hi <= len"))
+                     (r4 (xan-t21c-check-unparam-empty-res 'vec-sub vk exp-k r3 res-len)))
+          (let* ((ar (xan-st-app r4 (cat "vsub:" (str fam)) (cons 'vsub fam) (list v-id lo-id hi-id) rk))
                  (nid (car ar))
                  (nlr (xan-st-vlen (cdr ar) nid))
                  (s4 (xan-st-add-eq-int (cdr nlr)
-                       (xan-lin-sub (xan-lin-var (car nlr)) (xan-lin-diff hi-id lo-id)))))
+                       (xan-lin-sub (xan-lin-var (car nlr)) res-len))))
             (cons t (vec nid rk s4))))))))
 
 ;; Evaluate (vec-take v k) or (vec-drop v k) on one branch: prove 0 <= k <= len(v) before length law.
 (def- xan-t21c-takedrop-one (op v-id k-id vk kk st exp-k)
-  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k op)))
+  (xan-let-ok ((fv (xan-t21c-vec-fam v-id vk st exp-k op nil)))
     (if (not (xan-t21c-int-k-p kk))
       (cons nil (cat (str op) " requires int count, got " (str kk)))
       (let* ((fam (at fv 0))
              (rk (at fv 2))
-             (lv (xan-t21c-vlen-of st v-id vk))
-             (lid (car lv)))
+             (lv (xan-t21c-vlen-of (at fv 5) v-id vk))
+             (lid (car lv))
+             (len-rhs (if (eq op 'vec-take) (xan-lin-var k-id) (xan-lin-diff lid k-id))))
         (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) (xan-lin-var-c k-id -1) (cat (str op) " k >= 0")))
-                     (r2 (xan-vc-prove-le r1 (xan-lin-diff k-id lid) (cat (str op) " k <= len"))))
-          (let* ((ar (xan-st-app r2 (cat (str op) ":" (str fam)) (cons op fam) (list v-id k-id) rk))
+                     (r2 (xan-vc-prove-le r1 (xan-lin-diff k-id lid) (cat (str op) " k <= len")))
+                     (r3 (xan-t21c-check-unparam-empty-res op vk exp-k r2 len-rhs)))
+          (let* ((ar (xan-st-app r3 (cat (str op) ":" (str fam)) (cons op fam) (list v-id k-id) rk))
                  (nid (car ar))
                  (nlr (xan-st-vlen (cdr ar) nid))
-                 (len-rhs (if (eq op 'vec-take) (xan-lin-var k-id) (xan-lin-diff lid k-id)))
                  (s3 (xan-st-add-eq-int (cdr nlr) (xan-lin-sub (xan-lin-var (car nlr)) len-rhs))))
             (cons t (vec nid rk s3))))))))
 
 ;; Evaluate (vec-tail v) on one branch: prove 1 <= len(v) before len = len(v) - 1.
 (def- xan-t21c-tail-one (v-id vk st exp-k)
-  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k 'vec-tail)))
+  (xan-let-ok ((fv (xan-t21c-vec-fam v-id vk st exp-k 'vec-tail nil)))
     (let* ((fam (at fv 0))
            (rk (at fv 2))
-           (lv (xan-t21c-vlen-of st v-id vk))
-           (lid (car lv)))
+           (lv (xan-t21c-vlen-of (at fv 5) v-id vk))
+           (lid (car lv))
+           (res-len (xan-lin-add (xan-lin-var lid) (xan-lin-const -1))))
       (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) (xan-lin-add (xan-lin-var-c lid -1) (xan-lin-const 1))
-                         "vec-tail len >= 1")))
-        (let* ((ar (xan-st-app r1 (cat "vtail:" (str fam)) (cons 'vtail fam) (list v-id) rk))
+                         "vec-tail len >= 1"))
+                   (r2 (xan-t21c-check-unparam-empty-res 'vec-tail vk exp-k r1 res-len)))
+        (let* ((ar (xan-st-app r2 (cat "vtail:" (str fam)) (cons 'vtail fam) (list v-id) rk))
                (nid (car ar))
                (nlr (xan-st-vlen (cdr ar) nid))
                (s2 (xan-st-add-eq-int (cdr nlr)
-                     (xan-lin-sub (xan-lin-var (car nlr))
-                                  (xan-lin-add (xan-lin-var lid) (xan-lin-const -1))))))
+                     (xan-lin-sub (xan-lin-var (car nlr)) res-len))))
           (cons t (vec nid rk s2)))))))
 
 ;; Evaluate one Pillar C vector builtin across all argument branches.

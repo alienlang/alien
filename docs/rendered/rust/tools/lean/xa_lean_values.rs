@@ -3624,7 +3624,8 @@ pub fn xal_vec_known_len_range(vexpr: Val, vt: Val) -> Val {
             } else if (((al_eq(hd, sym("i64-vec-set")) ||
                         al_eq(hd, sym("i32-vec-set")) ||
                         al_eq(hd, sym("u8-vec-set")) ||
-                        al_eq(hd, sym("f32-vec-set"))) &&
+                        al_eq(hd, sym("f32-vec-set")) ||
+                        al_eq(hd, sym("put"))) &&
                     (alen == 4)) ||
                 (al_eq(hd, sym("f32-vec-scale")) && (alen == 3))) {
                 xal_vec_known_len_range(nth(1, vexpr), vt)
@@ -3743,12 +3744,22 @@ pub fn xal_vec_same_len_p(va: Val, vb: Val, vt: Val) -> Val {
 
 /// Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 pub fn xal_vt_bind_i64vec_info_in(vt: Val, sym_2: Val, val_expr: Val, ev_vt: Val, bound_set: Val) -> Val {
+    let vk = xal_t21c_audit_vec_kind(val_expr, ev_vt);
+    let vt0 = if (al_eq(vk, sym("i64vec")) ||
+            al_eq(vk, sym("i32vec")) ||
+            al_eq(vk, sym("u8vec")) ||
+            al_eq(vk, sym("f32vec")) ||
+            al_eq(vk, sym("f64vec"))) {
+        map_put(vt, sym_2, vk)
+    } else {
+        vt
+    };
     let rg = xal_vec_known_len_range(val_expr, ev_vt);
     let ml = head(rg);
     let ex = tail(rg);
     let bs = xal_vec_base_sym(val_expr, ev_vt);
     let lsym = xal_vec_expr_len_sym(val_expr, ev_vt);
-    let vt1 = (if (ml > 0) { xal_vt_mark_vlen_min(vt, sym_2, ml) } else { vt });
+    let vt1 = (if (ml > 0) { xal_vt_mark_vlen_min(vt0, sym_2, ml) } else { vt0 });
     let vt2 = (if (!ex.is_none()) { xal_vt_mark_vlen_exact(vt1, sym_2, ex) } else { vt1 });
     let vt3 = if ((!bs.is_none()) &&
             (!(al_eq(bs, sym_2))) &&
