@@ -176,20 +176,37 @@
            ((or (fx< mi 1) (fx> mi (max-iter-cap))) (res/Err "sparse: maxiter must be in [1, 100000000]"))
            (t (res/Ok (if (fx= (f64-vec-len x0) 0) (f64-vec-make n 0.0) x0))))))))
 
-  ;; Validates the preconditioner and returns (diag . 1/diag) lanes for it.
+  ;; Binary search for column j among lanes [lo, hi) of a pre-validated canonical row; returns the lane or -1.
+  (def- diag-find ((ind i32-vec) (lo i64) (hi i64) (j i64)) -> i64
+    (if (fx>= lo hi)
+      -1
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+             (c (i32-vec-ref ind mid)))
+        (cond
+          ((fx= c j) mid)
+          ((fx< c j) (diag-find ind (fx+ mid 1) hi j))
+          (t (diag-find ind lo mid j))))))
+
+  ;; Collects A[i, i] for i in [0, n) from a matrix already validated by precheck/scaled-run-ab.
+  (def- diag-extract ((p i32-vec) (ind i32-vec) (dat f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let ((k (diag-find ind (i32-vec-ref p i) (i32-vec-ref p (fx+ i 1)) i)))
+        (diag-extract p ind dat (if (fx< k 0) out (f64-vec-set out i (f64-vec-ref dat k))) (fx+ i 1) n))))
+
+  ;; Validates the preconditioner and returns (diag . 1/diag) lanes for an already-validated square matrix.
   (def- precond-setup ((a sc/CsrMatrix) (kind i64) (pos-p bool)) -> (res/Result (pair f64-vec f64-vec) str)
     (let ((n (sc/csrmatrix-nrows a)))
       (cond
         ((fx< kind 0) (res/Err "sparse: unknown preconditioner (use 'none, 'jacobi or 'sgs)"))
         ((fx= kind 0) (res/Ok (cons (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
         (t
-         (match (sc/csr-diagonal a)
-           ((res/Err e) (res/Err e))
-           ((res/Ok d)
-            (if (diag-ok d 0 n pos-p)
-              (res/Ok (cons d (invert-diag d (f64-vec-make n 0.0) 0 n)))
-              (res/Err (if pos-p "sparse: preconditioner needs a positive finite diagonal"
-                         "sparse: preconditioner needs a non-zero finite diagonal")))))))))
+         (let ((d (diag-extract (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a) (sc/csrmatrix-data a)
+                                (f64-vec-make n 0.0) 0 n)))
+           (if (diag-ok d 0 n pos-p)
+             (res/Ok (cons d (invert-diag d (f64-vec-make n 0.0) 0 n)))
+             (res/Err (if pos-p "sparse: preconditioner needs a positive finite diagonal"
+                        "sparse: preconditioner needs a non-zero finite diagonal"))))))))
 
   ;; Convergence threshold max(rtol * ||b||, atol).
   (def- threshold ((b f64-vec) (opts SolveOpts)) -> f64
