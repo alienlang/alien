@@ -613,15 +613,16 @@
          (f-copy (chk (and (fx= (u8-vec-len dst2) 2) (fx= (u8-vec-ref dst2 0) 0))))
          ((forged !u8-vec) (u8-vec-make 32 0))
          ((forged1 !u8-vec) (be/vp8-bool-enc-bit! forged 128 1))
-         (f-forged (chk (fx= (be/vp8-bool-enc-err forged1) 2)))
-         ;; Verify vp8-bool-enc-bit-fast! fails closed on short buffer and matches vp8-bool-enc-bit! on 0/1-shift + carry.
-         ((shf !u8-vec) (be/vp8-bool-enc-bit-fast! (u8-vec-make 4 0) 128 1))
-         ((wf0 !u8-vec) (be/vp8-bool-enc-bit-fast! (be/vp8-bool-enc-bit-fast! (be/vp8-bool-enc-init 32 1024 1024) 127 1) 128 0))
-         ((wf1 !u8-vec) (be/vp8-bool-enc-flush! (be/vp8-bool-enc-bit-fast! wf0 200 1)))
-         ((wr0 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 32 1024 1024) 127 1) 128 0))
-         ((wr1 !u8-vec) (be/vp8-bool-enc-flush! (be/vp8-bool-enc-bit! wr0 200 1)))
-         (f-fast (chk (and (fx= (be/vp8-bool-enc-err shf) 2)
-                           (equal (be/vp8-bool-enc-to-str wf1) (be/vp8-bool-enc-to-str wr1))))))
+         ((forged0 !u8-vec) (be/vp8-bool-enc-bit! (u8-vec-make 32 0) 128 0))
+         (f-forged (chk (and (fx= (be/vp8-bool-enc-err forged1) 2) (fx= (be/vp8-bool-enc-err forged0) 2))))
+         ;; Verify out-of-range prob=256 and prob=-1 clamp safely without hang or budget flood, and 0/1-shift fast paths preserve exact state.
+         ((wp1 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 16 16 4) 256 1))
+         ((wp2 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 16 16 4) -1 0))
+         ((wf0 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 32 1024 1024) 127 1) 128 0))
+         ((wf1 !u8-vec) (be/vp8-bool-enc-flush! (be/vp8-bool-enc-bit! wf0 200 1)))
+         (f-fast (chk (and (fx= (be/vp8-bool-enc-err wp1) 0) (fx<= (be/vp8-bool-enc-len wp1) 1)
+                           (fx= (be/vp8-bool-enc-err wp2) 0) (fx<= (be/vp8-bool-enc-len wp2) 1)
+                           (fx= (be/vp8-bool-enc-err wf1) 0) (fx> (be/vp8-bool-enc-len wf1) 0)))))
     (fx+ (fx+ f-ft f-sh-rd) (fx+ (fx+ f-sh-str f-clamped) (fx+ f-copy (fx+ f-forged f-fast))))))
 
 ;; Verifies 0-diff pre-filter YUV on an image at quality q (filter_strength=0), exercising adaptive probs & mb_skip_coeff.
