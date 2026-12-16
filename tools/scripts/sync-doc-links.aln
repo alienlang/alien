@@ -1116,6 +1116,8 @@
               (index-quoted-at buf (fx+ lp 8) end "" ln idx))
              ((and (fx>= rem 14) (string-eq-at buf lp "(list 'label \""))
               (index-quoted-at buf (fx+ lp 14) end "" ln idx))
+             ((and (fx>= rem 6) (string-eq-at buf lp "(lbl \""))
+              (index-quoted-at buf (fx+ lp 6) end "" ln idx))
              ((and (fx>= rem 12) (string-eq-at buf lp "(list 'lbl \""))
               (index-quoted-at buf (fx+ lp 12) end "" ln idx))
              ((and (fx>= rem 10) (string-eq-at buf lp "(list \"rt_"))
