@@ -2254,12 +2254,8 @@
 
 ;; Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
 (def- xa-fs-hl-op-p (op is-x64)
-  (or (equal op "l.mul") (equal op "l.mulh") (equal op "l.umulh")
-      (equal op "l.add") (equal op "l.sub")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-      (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-      (equal op "l.ugt") (equal op "l.uge")
-      (and is-x64 (or (equal op "l.and") (equal op "l.or") (equal op "l.xor")))))
+  (or (xa-set-has op " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+      (and is-x64 (xa-set-has op " l.and l.or l.xor "))))
 
 ;; Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.
 (def- xa-fs-hl-big-imm (op arg)

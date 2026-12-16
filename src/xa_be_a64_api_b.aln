@@ -587,17 +587,8 @@
 
 ;; Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 (def xa-be-a64-ccsw-rt-arg-mask (lbl)
-  (cond
-    ((equal lbl "rt_neg") 1)
-    ((or (equal lbl "rt_b_char_code_at") (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_string_ref")
-         (equal lbl "rt_add2") (equal lbl "rt_sub2") (equal lbl "rt_mul2") (equal lbl "rt_div2") (equal lbl "rt_mod2")
-         (equal lbl "rt_add2_fold") (equal lbl "rt_sub2_fold") (equal lbl "rt_mul2_fold")
-         (equal lbl "rt_cmp") (equal lbl "rt_b_lt") (equal lbl "rt_b_gt") (equal lbl "rt_b_le") (equal lbl "rt_b_ge")
-         (equal lbl "rt_b_num_eq") (equal lbl "rt_b_at"))
-     3)
-    ((or (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_scan_atom")) 7)
-    ((equal lbl "rt_b_bytes_find_byte") 15)
-    (t 255)))
+  (let ((v (xa-kv-uint lbl " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 ")))
+    (if (fx>= v 0) v 255)))
 
 ;; Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s).
 (def xa-be-a64-ccsw-items-mask (items call-use-m mask)
