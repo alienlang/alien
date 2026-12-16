@@ -2,7 +2,7 @@
 (module autodiff_rules
   (export AdLimits make-adlimits adlimits-max-vars adlimits-max-outputs adlimits-max-elems
           adlimits-max-nodes ad-limits ad-limits-valid? ad-shape? ad-finite? ad-finite-vec?
-          abs-f64 product bad-f64 Rule rule-v rule-x rule-y rule-xx rule-xy rule-yy unary binary)
+          abs-f64 product bad-f64 atan-val atan2-val Rule rule-v rule-x rule-y rule-xx rule-xy rule-yy unary binary)
   (import ml.math_pure :as math)
   (import raster_math :as rm)
 
@@ -117,6 +117,12 @@
       (t (f64+ (atan-value (f64/ y x))
            (if (or (f64< y 0.0) (and (f64= y 0.0) (= (f64->bits y) 9223372036854775808)))
              -3.141592653589793 3.141592653589793)))))
+
+  ;; Pure atan value with large-argument reduction, exposed for direct dual/hyper-dual paths.
+  (def atan-val ((x f64)) -> f64 (atan-value x))
+
+  ;; Pure atan2 value in (y,x) order for finite arguments not both zero, exposed for direct dual/hyper-dual paths.
+  (def atan2-val ((y f64) (x f64)) -> f64 (atan2-value y x))
 
   ;; The large-argument branch avoids squaring an unscaled input to atan.
   (def- atan-rule ((x f64)) -> Rule
