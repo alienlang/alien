@@ -24,6 +24,7 @@
 (import ml.sampling :as samp)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml.spec_fast :as sf)
 (import ml.kv_pager :as kp)
 
 ;; ---------------------------------------------------------------------------
@@ -56,16 +57,23 @@
 (def- list-at-f64 ((xs (list f64)) (i i64)) -> f64
   (if (fx= i 0) (car xs) (list-at-f64 (cdr xs) (fx- i 1))))
 
-;; Inserts v into an ascending-sorted list of f64.
-(def- insert-sorted ((v f64) (xs (list f64))) -> (list f64)
-  (cond
-    ((null xs) (list v))
-    ((not (f64> v (car xs))) (cons v xs))
-    (t (cons (car xs) (insert-sorted v (cdr xs))))))
+;; Splits an f64 list into two halves for O(R log R) merge sort.
+(def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+  (if (null xs) (cons a b) (split-f64 (cdr xs) b (cons (car xs) a))))
 
-;; Sorts a list of f64 in ascending order.
+;; Tail-recursively merges two ascending-sorted f64 lists.
+(def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((not (f64> (car a) (car b))) (merge-f64 (cdr a) b (cons (car a) acc)))
+    (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+
+;; Sorts a list of f64 in ascending order in O(R log R) via merge sort.
 (def- sort-f64 ((xs (list f64))) -> (list f64)
-  (if (null xs) nil (insert-sorted (car xs) (sort-f64 (cdr xs)))))
+  (if (or (null xs) (null (cdr xs))) xs
+    (let ((sp (split-f64 xs nil nil)))
+      (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
 
 ;; Computes nearest-rank percentile p in [0.0, 1.0] of a non-empty f64 list.
 (def- percentile-f64 ((xs (list f64)) (p f64)) -> f64
@@ -1130,72 +1138,250 @@
     (error (cat "incomplete speculative run: reason=" (str (nth 4 result))
                 " tokens=" (str (length (car result))) " expected=" (str want) " " (nth 7 result)))))
 
-;; Runs lossless speculative decoding (q4_g32 draft -> FP32 target) verifying exact greedy parity.
-(def- bench-spec-decode! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
-                          (params (map str ten/Tensor)) (prompt-len i64) (max-new i64)
-                          (scfg samp/SamplingConfig) (draft-mode sym) (wpack bool)) -> (map str any) (!io !fs !net !try)
-  (let* ((block-sz 64) ; Daemon page cap; longer prompts span scheduler steps.
-         (num-blks 64)
-         (vocab (mdl/infermodelconfig-vocab-size cfg))
-         (prompt (make-prompt-tokens prompt-len vocab 3))
-         (d-eng0 (assert-ok "spec draft init"
-                            (eng/infer-engine-init-live! sess cfg params draft-mode num-blks block-sz nil)))
-         (t-eng0 (assert-ok "spec target init"
-                            (eng/infer-engine-init-live! sess cfg params 'none num-blks block-sz nil)))
-         (r-eng0 (assert-ok "spec ref init"
-                            (eng/infer-engine-init-live! sess cfg params 'none num-blks block-sz nil)))
-         ;; Target and reference share the FP32 weights, so one f32 pack set serves both arms equally.
-         (packs (append (wpack-engine! sess d-eng0 cfg draft-mode (if wpack "f32" ""))
-                        (wpack-engine! sess t-eng0 cfg 'none (if wpack "f32" ""))))
-         (wp (make-prompt-tokens prompt-len vocab 11))
-         (warm-new (if (fx< max-new 4) max-new 4))
-         (rw1 (aln-run-timed! r-eng0 (list wp) scfg warm-new))
-         (r-eng1 (nth 0 rw1))
-         (sw1 (checked-spec-result (assert-ok "spec warm" (eng/infer-spec-generate! d-eng0 t-eng0 wp scfg 4 warm-new)) warm-new))
-         (d-eng1 (nth 5 sw1))
-         (t-eng1 (nth 6 sw1))
-         (t-ref0 (sys-time-ns))
-         (rref (aln-run-timed! r-eng1 (list prompt) scfg max-new))
-         (t-ref1 (sys-time-ns))
-         (r-eng2 (nth 0 rref))
-         (ref-toks (nth 4 rref))
-         (t-sp0 (sys-time-ns))
-         (rspec0 (assert-ok "spec run" (eng/infer-spec-generate! d-eng1 t-eng1 prompt scfg 4 max-new)))
-         (t-sp1 (sys-time-ns))
-         (rspec (checked-spec-result rspec0 max-new))
-         (spec-toks (nth 0 rspec))
+;; Runs one cold single-call persistent-pool FP32 trial (prefill + CPU_LLAMA_SPEC_RUN k_draft=0).
+(def- spec-ref-once! ((eng eng/InferEngine) (prompt (list i64)) (scfg samp/SamplingConfig)
+                      (max-new i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((eng0 (cold-engine eng))
+         (t0 (sys-time-ns))
+         (sub (submit-batch! eng0 (list prompt) scfg max-new nil))
+         (eng1 (car sub))
+         (rid (car (cdr sub)))
+         (chunk (eng/inferengine-prefill-chunk-size eng1))
+         (pre-steps (fx/ (fx+ (length prompt) (fx- chunk 1)) chunk))
+         (eng2 (step-count! eng1 "spec ref prefill" pre-steps))
+         (req (trial-req eng2 rid))
+         (tok0 (car (eng/inferrequest-gen-ids req)))
+         (toks
+           (if (fx<= max-new 1) (list tok0)
+             (let* ((pager (eng/inferengine-pager eng2))
+                    (sid (car (map-keys (kp/kvpagerstate-seq-tables pager))))
+                    (base (kp/pager-seq-len pager sid))
+                    (bsz (eng/inferengine-block-size eng2))
+                    (rprep (assert-ok "spec ref prepare" (kp/pager-prepare-writes pager (list (cons sid (fx- max-new 1))))))
+                    (p2 (car rprep))
+                    (w0 (fx/ (fx+ (fx+ base (fx- max-new 1)) (fx- bsz 1)) bsz))
+                    (w (if (fx> w0 0) w0 1))
+                    (tbt (kp/pager-seq-block-table p2 sid w))
+                    (ws (car (eng/inferengine-weight-snaps eng2)))
+                    (eos (samp/samplingconfig-eos-ids scfg))
+                    (r (sf/spec-target-only-run! (eng/inferengine-sess eng2)
+                         (eng/weightsnapshot-weights ws) (eng/weightsnapshot-plan ws)
+                         (eng/inferengine-k-pools eng2) (eng/inferengine-v-pools eng2)
+                         tbt bsz base nil tok0 base eos max-new))
+                    (_ok (assert-true "spec ref single-call k_draft=0 path active" (eq (car r) 'ok))))
+               (nth 0 (cdr r)))))
+         (eng3 (assert-ok "spec ref cancel" (eng/infer-cancel-request! eng2 rid)))
+         (eng4 (assert-ok "spec ref forget" (eng/infer-forget-request eng3 rid)))
+         (t1 (sys-time-ns)))
+    (list eng4 toks (f64/ (f64 (fx- t1 t0)) 1.0e6))))
+
+;; Runs one cold single-call persistent-pool speculative trial (prefill + CPU_LLAMA_SPEC_RUN k=4),
+;; failing closed if the draft arm cannot execute on CPU_LLAMA_SPEC_RUN (zero silent fallback).
+(def- spec-arm-once! ((d-eng eng/InferEngine) (d-mw mdl/ModelWeights) (t-eng eng/InferEngine)
+                      (prompt (list i64)) (scfg samp/SamplingConfig) (max-new i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((d0 (cold-engine d-eng))
+         (t0-eng (cold-engine t-eng))
+         (ts0 (sys-time-ns))
+         (d-sub (submit-batch! d0 (list prompt) scfg max-new nil))
+         (d1 (car d-sub))
+         (d-rid (car (cdr d-sub)))
+         (d-chunk (eng/inferengine-prefill-chunk-size d1))
+         (d-pre (fx/ (fx+ (length prompt) (fx- d-chunk 1)) d-chunk))
+         (d2 (step-count! d1 "spec arm draft prefill" d-pre))
+         (t-sub (submit-batch! t0-eng (list prompt) scfg max-new nil))
+         (t1 (car t-sub))
+         (t-rid (car (cdr t-sub)))
+         (t-chunk (eng/inferengine-prefill-chunk-size t1))
+         (t-pre (fx/ (fx+ (length prompt) (fx- t-chunk 1)) t-chunk))
+         (t2 (step-count! t1 "spec arm target prefill" t-pre))
+         (t-req (trial-req t2 t-rid))
+         (tok0 (car (eng/inferrequest-gen-ids t-req)))
+         (d-pg (eng/inferengine-pager d2))
+         (t-pg (eng/inferengine-pager t2))
+         (d-sid (car (map-keys (kp/kvpagerstate-seq-tables d-pg))))
+         (t-sid (car (map-keys (kp/kvpagerstate-seq-tables t-pg))))
+         (d-base (kp/pager-seq-len d-pg d-sid))
+         (t-base (kp/pager-seq-len t-pg t-sid))
+         (d-bsz (eng/inferengine-block-size d2))
+         (t-bsz (eng/inferengine-block-size t2))
+         (n-res (if (fx> max-new 1) (fx- max-new 1) 1))
+         (d-pr (assert-ok "spec arm d-prep" (kp/pager-prepare-writes d-pg (list (cons d-sid n-res)))))
+         (t-pr (assert-ok "spec arm t-prep" (kp/pager-prepare-writes t-pg (list (cons t-sid n-res)))))
+         (d-w0 (fx/ (fx+ (fx+ d-base n-res) (fx- d-bsz 1)) d-bsz))
+         (t-w0 (fx/ (fx+ (fx+ t-base n-res) (fx- t-bsz 1)) t-bsz))
+         (d-bt (kp/pager-seq-block-table (car d-pr) d-sid (if (fx> d-w0 0) d-w0 1)))
+         (t-bt (kp/pager-seq-block-table (car t-pr) t-sid (if (fx> t-w0 0) t-w0 1)))
+         (d-ws (car (eng/inferengine-weight-snaps d2)))
+         (t-ws (car (eng/inferengine-weight-snaps t2)))
+         (eos (samp/samplingconfig-eos-ids scfg))
+         (r (sf/spec-run-in-daemon! (eng/inferengine-sess t2)
+              d-mw (eng/weightsnapshot-plan d-ws)
+              (eng/inferengine-k-pools d2) (eng/inferengine-v-pools d2) d-bt d-bsz d-base nil
+              (eng/weightsnapshot-weights t-ws) (eng/weightsnapshot-plan t-ws)
+              (eng/inferengine-k-pools t2) (eng/inferengine-v-pools t2) t-bt t-bsz t-base nil
+              tok0 t-base eos 4 max-new))
+         (_ok (assert-true "spec arm single-call CPU_LLAMA_SPEC_RUN path active" (eq (car r) 'ok)))
+         (rv (cdr r))
+         (d3 (assert-ok "spec arm d-cancel" (eng/infer-cancel-request! d2 d-rid)))
+         (d4 (assert-ok "spec arm d-forget" (eng/infer-forget-request d3 d-rid)))
+         (t3 (assert-ok "spec arm t-cancel" (eng/infer-cancel-request! t2 t-rid)))
+         (t4 (assert-ok "spec arm t-forget" (eng/infer-forget-request t3 t-rid)))
+         (ts1 (sys-time-ns))
+         (res (list (nth 0 rv) (nth 1 rv) (nth 2 rv) (nth 3 rv) (nth 4 rv) d4 t4 "")))
+    (list res (f64/ (f64 (fx- ts1 ts0)) 1.0e6))))
+
+;; Prepares one quantized draft engine with optional weight packs and lazy lm_head.f16, returning (eng mw pack-hs).
+(def- spec-init-draft! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (params (map str ten/Tensor))
+                        (draft-mode sym) (wpack bool) (num-blks i64) (block-sz i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((d-eng (assert-ok "spec draft init"
+                           (eng/infer-engine-init-live! sess cfg params draft-mode num-blks block-sz nil)))
+         (packs0 (wpack-engine! sess d-eng cfg draft-mode (if wpack "f32" "")))
+         (d-mw0 (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps d-eng))))
+         (had-f16 (has (mdl/modelweights-fp-handles d-mw0) "lm_head.f16"))
+         (d-mw1 (assert-ok "spec draft f16" (mdl/infer-ensure-lm-head-f16! sess d-mw0)))
+         (f16-h (if (and (not had-f16) (has (mdl/modelweights-fp-handles d-mw1) "lm_head.f16"))
+                  (list (get (mdl/modelweights-fp-handles d-mw1) "lm_head.f16")) nil)))
+    (list d-eng d-mw1 (append f16-h packs0))))
+
+;; Builds the JSON summary map for one speculative-decoding draft arm using a precomputed ref median.
+(def- build-spec-arm-map ((draft-mode sym) (rspec (list any)) (spec-samples (list f64))
+                          (ref-samples (list f64)) (ref-ms f64) (n-reps i64)) -> (map str any)
+  (let* ((spec-ms (percentile-f64 spec-samples 0.5))
+         (ntok (length (nth 0 rspec)))
          (accepted (nth 1 rspec))
          (drafted (nth 2 rspec))
          (rounds (nth 3 rspec))
-         (d-eng2 (nth 5 rspec))
-         (t-eng2 (nth 6 rspec))
-         (_fp (free-handles! sess packs))
-         (_td1 (assert-ok "spec td draft" (eng/infer-engine-teardown! d-eng2)))
-         (_td2 (assert-ok "spec td target" (eng/infer-engine-teardown! t-eng2)))
-         (_td3 (assert-ok "spec td ref" (eng/infer-engine-teardown! r-eng2)))
-         (parity-ok (equal spec-toks ref-toks))
-         (_chk (assert-true "spec decode exact greedy parity vs standalone fp32" parity-ok))
-         (ref-ms (f64/ (f64 (fx- t-ref1 t-ref0)) 1.0e6))
-         (spec-ms (f64/ (f64 (fx- t-sp1 t-sp0)) 1.0e6))
-         (ntok (length spec-toks))
          (spec-tps (if (f64> spec-ms 0.0) (f64/ (f64* (f64 ntok) 1000.0) spec-ms) 0.0))
          (ref-tps (if (f64> ref-ms 0.0) (f64/ (f64* (f64 ntok) 1000.0) ref-ms) 0.0))
          (speedup (if (f64> spec-ms 0.0) (f64/ ref-ms spec-ms) 0.0))
          (acc-rate (if (fx> drafted 0) (f64/ (f64 accepted) (f64 drafted)) 0.0)))
-    (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
-                                                                      "draft_mode" (symbol-to-string draft-mode))
-                                                                 "target_mode" "fp32")
-                                                            "draft_k" 4)
-                                                       "tokens" ntok)
-                                                  "accepted" accepted)
-                                             "drafted" drafted)
-                                        "rounds" rounds)
-                                   "acceptance_rate" acc-rate)
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                                                                                    "draft_mode" (symbol-to-string draft-mode))
+                                                                                               "target_mode" "fp32")
+                                                                                          "arm_path" "single_call_persistent_pool")
+                                                                                     "exact_parity" (sjson/json-true))
+                                                                                "interleaved_reps" (sjson/json-true))
+                                                                           "draft_k" 4)
+                                                                      "tokens" ntok)
+                                                                 "accepted" accepted)
+                                                            "drafted" drafted)
+                                                       "rounds" rounds)
+                                                  "acceptance_rate" acc-rate)
+                                             "n_trials" n-reps)
+                                        "spec_reps_ms" (list-to-jvec spec-samples))
+                                   "ref_reps_ms" (list-to-jvec ref-samples))
                               "spec_total_ms" spec-ms)
                          "ref_total_ms" ref-ms)
                     "spec_tok_per_sec" spec-tps)
                "ref_tok_per_sec" ref-tps)
          "speedup" speedup)))
+
+;; Interleaves ref (k_draft=0) -> ggml_q8_0 -> (optional q4_g32 when run-q4 is true) on every rep.
+(def- spec-interleaved-loop! ((t-eng eng/InferEngine) (q8-eng eng/InferEngine) (q8-mw mdl/ModelWeights)
+                              (q4-eng (? eng/InferEngine)) (q4-mw (? mdl/ModelWeights)) (run-q4 bool)
+                              (prompt (list i64)) (scfg samp/SamplingConfig) (max-new i64) (want (list i64))
+                              (left i64) (last-q8 (? (list any))) (last-q4 (? (list any)))
+                              (ref-acc (list f64)) (q8-acc (list f64)) (q4-acc (list f64)))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx<= left 0)
+    (list t-eng q8-eng q4-eng last-q8 last-q4 (reverse ref-acc) (reverse q8-acc) (reverse q4-acc))
+    (let* ((r-ref (spec-ref-once! t-eng prompt scfg max-new))
+           (_p0 (assert-true "single-call fp32 ref exact parity vs standalone fp32" (equal (nth 1 r-ref) want)))
+           (r-q8-run (spec-arm-once! q8-eng q8-mw (nth 0 r-ref) prompt scfg max-new))
+           (r-q8 (checked-spec-result (nth 0 r-q8-run) max-new))
+           (_p1 (assert-true "spec decode exact greedy parity vs standalone fp32" (equal (nth 0 r-q8) want))))
+      (if (and run-q4 (not (null q4-eng)) (not (null q4-mw)))
+        (let* ((r-q4-run (spec-arm-once! q4-eng q4-mw (nth 6 r-q8) prompt scfg max-new))
+               (r-q4 (checked-spec-result (nth 0 r-q4-run) max-new))
+               (_p2 (assert-true "spec decode exact greedy parity vs standalone fp32" (equal (nth 0 r-q4) want))))
+          (spec-interleaved-loop! (nth 6 r-q4) (nth 5 r-q8) q8-mw (nth 5 r-q4) q4-mw t
+                                  prompt scfg max-new want (fx- left 1) r-q8 r-q4
+                                  (cons (nth 2 r-ref) ref-acc) (cons (nth 1 r-q8-run) q8-acc)
+                                  (cons (nth 1 r-q4-run) q4-acc)))
+        (spec-interleaved-loop! (nth 6 r-q8) (nth 5 r-q8) q8-mw q4-eng q4-mw nil
+                                prompt scfg max-new want (fx- left 1) r-q8 last-q4
+                                (cons (nth 2 r-ref) ref-acc) (cons (nth 1 r-q8-run) q8-acc) q4-acc)))))
+
+;; Runs left full-length interleaved warmup reps so CPU boost clocks and caches settle before timed rep 1.
+(def- spec-warmup-loop! ((t-eng eng/InferEngine) (q8-eng eng/InferEngine) (q8-mw mdl/ModelWeights)
+                         (q4-eng (? eng/InferEngine)) (q4-mw (? mdl/ModelWeights)) (run-q4 bool)
+                         (prompt (list i64)) (scfg samp/SamplingConfig) (max-new i64) (left i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx<= left 0)
+    (list t-eng q8-eng q4-eng)
+    (let* ((w-ref (spec-ref-once! t-eng prompt scfg max-new))
+           (w-q8 (checked-spec-result (nth 0 (spec-arm-once! q8-eng q8-mw (nth 0 w-ref) prompt scfg max-new)) max-new)))
+      (if (and run-q4 (not (null q4-eng)) (not (null q4-mw)))
+        (let ((w-q4 (checked-spec-result (nth 0 (spec-arm-once! q4-eng q4-mw (nth 6 w-q8) prompt scfg max-new)) max-new)))
+          (spec-warmup-loop! (nth 6 w-q4) (nth 5 w-q8) q8-mw (nth 5 w-q4) q4-mw t prompt scfg max-new (fx- left 1)))
+        (spec-warmup-loop! (nth 6 w-q8) (nth 5 w-q8) q8-mw q4-eng q4-mw nil prompt scfg max-new (fx- left 1))))))
+
+;; Builds a structured JSON record for a draft arm unsupported on a portable (non-AVX-512) runtime.
+(def- build-spec-unsupported-map ((draft-mode sym) (reason str)) -> (map str any)
+  (put (put (put (put (put (make-map)
+                           "draft_mode" (symbol-to-string draft-mode))
+                      "target_mode" "fp32")
+                 "native_path_supported" (sjson/json-false))
+            "status" "unsupported_on_portable_rt")
+       "reason" reason))
+
+;; Runs n-reps interleaved lossless speculative decoding (ref -> ggml_q8_0 -> optional q4_g32 per rep),
+;; gating q4_g32 weight/engine allocation strictly on cpu_avx512 == 1 so portable runs allocate zero Q4 state.
+(def- bench-spec-interleaved! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (params (map str ten/Tensor))
+                               (n-base-hs i64) (prompt-len i64) (max-new i64) (scfg samp/SamplingConfig)
+                               (wpack bool) (n-reps i64)) -> (list (map str any)) (!io !fs !fs-ro !net !try)
+  (let* ((block-sz 64)
+         (num-blks 64)
+         (info (assert-ok "spec rt-info" (rt/rt-info sess)))
+         (avx512-ok (equal (map-get-or info "cpu_avx512" "0") "1"))
+         (vocab (mdl/infermodelconfig-vocab-size cfg))
+         (prompt (make-prompt-tokens prompt-len vocab 3))
+         (t-eng0 (assert-ok "spec target init"
+                            (eng/infer-engine-init-live! sess cfg params 'none num-blks block-sz nil)))
+         (t-packs (wpack-engine! sess t-eng0 cfg 'none (if wpack "f32" "")))
+         (q8-init (spec-init-draft! sess cfg params 'ggml_q8_0 wpack num-blks block-sz))
+         (q4-init (if avx512-ok (spec-init-draft! sess cfg params 'q4_g32 wpack num-blks block-sz) nil))
+         (q4-eng0 (if (null q4-init) nil (nth 0 q4-init)))
+         (q4-mw (if (null q4-init) nil (nth 1 q4-init)))
+         (q4-packs (if (null q4-init) nil (nth 2 q4-init)))
+         (all-packs (append t-packs (append (nth 2 q8-init) q4-packs)))
+         (r-std (aln-run-timed! t-eng0 (list prompt) scfg max-new))
+         (want (nth 4 r-std))
+         (wp (make-prompt-tokens prompt-len vocab 11))
+         (warmed (spec-warmup-loop! (nth 0 r-std) (nth 0 q8-init) (nth 1 q8-init)
+                                    q4-eng0 q4-mw avx512-ok wp scfg max-new 5))
+         (res (spec-interleaved-loop! (nth 0 warmed) (nth 1 warmed) (nth 1 q8-init)
+                                      (nth 2 warmed) q4-mw avx512-ok
+                                      prompt scfg max-new want n-reps nil nil nil nil nil))
+         (_fp (free-handles! sess all-packs))
+         (_td0 (assert-ok "spec td target" (eng/infer-engine-teardown! (nth 0 res))))
+         (_td1 (assert-ok "spec td q8" (eng/infer-engine-teardown! (nth 1 res))))
+         (_td2 (if (null (nth 2 res)) t (assert-ok "spec td q4" (eng/infer-engine-teardown! (nth 2 res)))))
+         (_ah (assert-active-handles! "after spec" sess n-base-hs))
+         (ref-ms (percentile-f64 (nth 5 res) 0.5))
+         (q4-map (if avx512-ok
+                   (build-spec-arm-map 'q4_g32 (nth 4 res) (nth 7 res) (nth 5 res) ref-ms n-reps)
+                   (build-spec-unsupported-map 'q4_g32 "q4_g32 CPU_LLAMA_SPEC_RUN requires cpu_avx512=1")))
+         (q8-map (build-spec-arm-map 'ggml_q8_0 (nth 3 res) (nth 6 res) (nth 5 res) ref-ms n-reps))
+         (_p1 (print-spec-summary! 'q4_g32 q4-map n-reps))
+         (_p2 (print-spec-summary! 'ggml_q8_0 q8-map n-reps)))
+    (list q4-map q8-map)))
+
+;; Prints one human-readable speculative decoding summary line (or [SKIP] when unsupported on portable runtime).
+(def- print-spec-summary! ((draft-mode sym) (sm (map str any)) (n-reps i64)) -> bool !io
+  (let ((st (sjson/jget-str sm "status" "")))
+    (if (equal st "unsupported_on_portable_rt")
+      (print (cat "[SKIP] Speculative Decode (" (symbol-to-string draft-mode) " -> fp32): " st
+                  " (" (sjson/jget-str sm "reason" "") ")"))
+      (print (cat "Speculative Decode (" (symbol-to-string draft-mode) " -> fp32, k=4, interleaved med/" (str n-reps)
+                  "): spec=" (fmt2 (sjson/jget-f64 sm "spec_total_ms" 0.0)) " ms, ref="
+                  (fmt2 (sjson/jget-f64 sm "ref_total_ms" 0.0)) " ms, speedup="
+                  (fmt2 (sjson/jget-f64 sm "speedup" 0.0)) "x, accept="
+                  (str (sjson/jget-int sm "accepted" 0)) "/" (str (sjson/jget-int sm "drafted" 0))
+                  ", exact_parity=PASS"))))
+  t)
 
 ;; ---------------------------------------------------------------------------
 ;; Separate BF16 GEMM Roofline Microbenchmark (7*L + lm_head ONLY: ALN vs PT)
@@ -1606,20 +1792,6 @@
          (_p (print (cat "Alien pool pinned to idle CPUs: " (format-sexp xs)))))
     xs))
 
-;; Runs one lossless speculative-decoding trial for draft-mode and prints its summary.
-(def- run-spec! ((sess rt/RtSession) (cfg mdl/InferModelConfig) (params (map str ten/Tensor)) (n-base-hs i64)
-                 (prompt-len i64) (max-new i64) (scfg samp/SamplingConfig) (draft-mode sym) (wpack bool))
-  -> (map str any) (!io !fs !net !try)
-  (let* ((sm (bench-spec-decode! sess cfg params prompt-len max-new scfg draft-mode wpack))
-         (_ah (assert-active-handles! "after spec" sess n-base-hs)))
-    (print (cat "Speculative Decode (" (symbol-to-string draft-mode) " -> fp32, k=4): spec="
-                (fmt2 (sjson/jget-f64 sm "spec_total_ms" 0.0)) " ms, ref="
-                (fmt2 (sjson/jget-f64 sm "ref_total_ms" 0.0)) " ms, speedup="
-                (fmt2 (sjson/jget-f64 sm "speedup" 0.0)) "x, accept="
-                (str (sjson/jget-int sm "accepted" 0)) "/" (str (sjson/jget-int sm "drafted" 0))
-                ", exact_parity=PASS"))
-    sm))
-
 ;; Runs all requested full-model ALN & PT modes + separate BF16 GEMM roofline for one (preset, threads) cell.
 (def- run-cell! ((scr-dir str) (rt-bin str) (py-bin (? str)) (pt-script str) (preset str)
                  (layers-ov i64) (vocab-ov i64) (threads i64)
@@ -1682,9 +1854,13 @@
                            (print (fmt-metric-row "PT oneDNN BF16 GEMMs" pm)))))
                rm)
              nil))
-         ;; 7. Lossless speculative decode (q4_g32 and higher-acceptance q8_vnni drafts -> FP32 target)
-         (spec-res (if (str-member-p "spec" modes) (run-spec! sess cfg params n-base-hs prompt-len max-new scfg 'q4_g32 wpack) nil))
-         (spec-q8 (if (str-member-p "spec" modes) (run-spec! sess cfg params n-base-hs prompt-len max-new scfg 'q8_vnni wpack) nil))
+         ;; 7. Lossless speculative decode: interleaved per-rep (ref -> ggml_q8_0 -> q4_g32)
+         (spec-reps (if (fx>= reps 3) reps 3))
+         (spec-pair (if (str-member-p "spec" modes)
+                      (bench-spec-interleaved! sess cfg params n-base-hs prompt-len max-new scfg wpack spec-reps)
+                      nil))
+         (spec-res (if (null spec-pair) nil (nth 0 spec-pair)))
+         (spec-q8 (if (null spec-pair) nil (nth 1 spec-pair)))
          (batch-map (bench-cell-batches! sess cfg params n-base-hs scfg pc reps modes batch-sizes wpack))
          (warnings (b1-consistency-warnings aln-res pt-res batch-map))
          ;; Print full-vocab 2-prompt parity confirmation
@@ -1725,7 +1901,44 @@
                      "weight_pack" (sjson/json-bool wpack))
                 "alien_pool_cpus" (if (null pinned) (sjson/json-null) (list-to-jvec pinned))))
          (cell4 (if (null roofline-res) cell3 (put cell3 "gemm_roofline_microbench" roofline-res)))
-         (cell5 (if (null spec-res) cell4 (put (put cell4 "spec_decode" spec-res) "spec_decode_q8_draft" spec-q8)))
+         (spec-prov (if (null spec-res) nil
+                      (let* ((gp (git-provenance))
+                             (la (if (sh/file-p "/proc/loadavg") (strx/trim (read-file "/proc/loadavg")) "unknown"))
+                             (rt-sha-raw (cmd-stdout (list "sha256sum" rt-bin)))
+                             (rt-sha0 (if (null rt-sha-raw) "unknown"
+                                        (let ((sp (string-find rt-sha-raw " " 0)))
+                                          (if (fx> sp 0) (sub rt-sha-raw 0 sp) rt-sha-raw))))
+                             (rt-sha (if (and (fx> (len rt-sha0) 0) (fx= (at rt-sha0 0) 92))
+                                       (sub rt-sha0 1 (len rt-sha0)) rt-sha0))
+                             (avx512 (if (equal (map-get-or info0 "cpu_avx512" "0") "1") 1 0))
+                             (ov-flags (cat (if (fx> layers-ov 0) (cat " --layers " (str layers-ov)) "")
+                                            (if (fx> vocab-ov 0) (cat " --vocab " (str vocab-ov)) "")
+                                            (if (not (fx= seed 42)) (cat " --seed " (str seed)) "")
+                                            (if (not wpack) " --wpack off" "")
+                                            (if (not (str-member-p "pin_off" modes)) " --pin idle" "")))
+                             (rt-flag (if (strx/starts-with rt-bin scr-dir) "" (cat " --rt-bin " (shell-quote rt-bin))))
+                             (rcmd (cat "build/alien-run --lib-dir lib bench/ml/bench_llm_scale_cpu.aln --"
+                                        rt-flag " --model "
+                                        preset ov-flags " --threads " (str threads)
+                                        " --prompt-len " (str prompt-len) " --max-new " (str max-new)
+                                        " --modes spec --skip-pt --reps " (str spec-reps))))
+                        (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                                                                         "git_commit" (map-get-or gp "git_commit" "unknown"))
+                                                                                    "git_dirty" (map-get-or gp "git_dirty" (sjson/json-null)))
+                                                                               "generated_utc" (host-field (list "date" "-u" "+%Y-%m-%dT%H:%M:%SZ")))
+                                                                          "rt_bin_sha256" rt-sha)
+                                                                     "rt_cpu_avx512" avx512)
+                                                                "warmup_reps" 5)
+                                                           "timed_reps" spec-reps)
+                                                      "interleaved_reps" (sjson/json-true))
+                                                 "shared_fp32_ref" (sjson/json-true))
+                                            "ref_path" "single_call_persistent_pool_fp32")
+                                       "reproduce_command" rcmd)
+                                  "alien_pool_cpus" (if (null pinned) (sjson/json-null) (list-to-jvec pinned)))
+                             "host_loadavg" la))))
+         (cell5 (if (null spec-res) cell4
+                  (put (put (put cell4 "spec_decode" spec-res) "spec_decode_q8_draft" spec-q8)
+                       "speculative_decode_provenance" spec-prov)))
          (cell6 (if (null batch-map) cell5 (put cell5 "same_precision_continuous_batch" batch-map))))
     (put (put cell6 "alien_pool_threads" (if (null pool-threads) (sjson/json-null) pool-threads))
          "fp32_b1_consistency_warnings" (list-to-jvec warnings))))
@@ -1766,14 +1979,13 @@
   (if (null argv) acc
     (quote-cli (cdr argv) (cat acc " " (shell-quote (car argv))))))
 
-;; Replaces host-specific interpreter and binary paths with placeholders so published scorecards
-;; carry no local paths (the JSON output path is kept as given).
+;; Replaces host-specific Python interpreter paths with a placeholder so published scorecards
+;; carry no local interpreter paths (explicit --rt-bin and --json paths are kept verbatim).
 (def- redact-path-args ((argv (list str)) (acc (list str))) -> (list str)
   (cond
     ((null argv) (reverse acc))
-    ((and (or (equal (car argv) "--python") (equal (car argv) "--rt-bin")) (not (null (cdr argv))))
-     (redact-path-args (cddr argv)
-       (cons (if (equal (car argv) "--python") "<python3-with-torch>" "<alien-ml-rt>") (cons (car argv) acc))))
+    ((and (equal (car argv) "--python") (not (null (cdr argv))))
+     (redact-path-args (cddr argv) (cons "<python3-with-torch>" (cons "--python" acc))))
     (t (redact-path-args (cdr argv) (cons (car argv) acc)))))
 
 ;; Last path component of p (the interpreter name without its host-specific directory).
@@ -1839,6 +2051,168 @@
     ((equal (car argv) key) (car (cdr argv)))
     (t (cli-opt (cdr argv) key dflt))))
 
+;; Tail-recursively scans argv for key, rejecting duplicates and missing/empty/flag-like values.
+(def- cli-opt-strict-loop ((argv (list str)) (key str) (seen (? str))) -> (? str)
+  (cond
+    ((null argv) seen)
+    ((equal (car argv) key)
+     (cond
+       ((not (null seen)) (error (cat key " given more than once")))
+       ((or (null (cdr argv)) (fx= (len (car (cdr argv))) 0) (strx/starts-with (car (cdr argv)) "-"))
+        (error (cat key " requires a non-empty executable path")))
+       (t (cli-opt-strict-loop (cdr (cdr argv)) key (car (cdr argv))))))
+    (t (cli-opt-strict-loop (cdr argv) key seen))))
+
+;; Strictly parses a path option: returns nil when key is absent, or raises on duplicates or bad values.
+(def- cli-opt-strict ((argv (list str)) (key str)) -> (? str)
+  (cli-opt-strict-loop argv key nil))
+
+;; Rejects any --rt-bin=* equals-form token in raw argv before runtime-flag stripping.
+(def- reject-rt-bin-eq! ((args (list str))) -> bool
+  (cond
+    ((null args) t)
+    ((strx/starts-with (car args) "--rt-bin=") (error (cat "unknown argument: " (car args))))
+    (t (reject-rt-bin-eq! (cdr args)))))
+
+;; Drops Alien runtime flags (--call, --args, --gc-size, --bench, --gc-stats, --profile) before parsing.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args))
+          (fx> (len (car (cdr args))) 0)
+          (not (strx/starts-with (car (cdr args)) "-")))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Returns t iff every byte in s[i..n) is an ASCII decimal digit '0'..'9'.
+(def- ascii-digits-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (ascii-digits-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Returns t iff s is a non-empty string of ASCII decimal digits '0'..'9'.
+(def- ascii-digits-p ((s str)) -> bool
+  (let ((n (len s)))
+    (and (fx> n 0) (ascii-digits-loop s 0 n))))
+
+;; Strictly parses a positive (> 0) ASCII decimal integer for flag, raising on any invalid token.
+(def- parse-pos-int-strict! ((flag str) (raw str)) -> i64
+  (let ((v (if (ascii-digits-p raw) (strx/parse-int-strict raw) nil)))
+    (if (and (fixnump v) (fx> v 0)) v
+      (error (cat flag " requires a positive integer, got: " raw)))))
+
+;; Tail helper validating every CSV element as a unique positive ASCII decimal integer (O(1) map dedup).
+(def- validate-pos-int-csv-loop! ((flag str) (parts (list str)) (max-v i64) (seen (map i64 bool))) -> bool
+  (if (null parts) t
+    (let ((v (parse-pos-int-strict! flag (car parts))))
+      (cond
+        ((and (fx> max-v 0) (fx> v max-v))
+         (error (cat flag " exceeds runtime pool limit of " (str max-v) ", got: " (str v))))
+        ((has seen v)
+         (error (cat flag " contains duplicate value: " (str v))))
+        (t (validate-pos-int-csv-loop! flag (cdr parts) max-v (put seen v t)))))))
+
+;; Strictly validates a non-empty CSV of unique positive (> 0) ASCII decimal integers (capped at max-v if > 0).
+(def- validate-pos-int-csv! ((flag str) (raw str) (max-v i64)) -> bool
+  (let ((parts (strx/split-char raw 44)))
+    (if (null parts)
+      (error (cat flag " requires a positive integer CSV, got: " raw))
+      (validate-pos-int-csv-loop! flag parts max-v (make-map)))))
+
+;; Returns t iff flag is a recognized value-taking option of bench_llm_scale_cpu.
+(def- known-val-opt-p ((flag str)) -> bool
+  (str-member-p flag (list "--model" "--layers" "--vocab" "--threads" "--prompt-len" "--max-new"
+                           "--reps" "--warmup" "--seed" "--modes" "--wpack" "--pin" "--pt-modes"
+                           "--batch-sizes" "--python" "--pt-script" "--json" "--recsys-json" "--rt-bin")))
+
+;; Returns t iff flag expects a single positive ASCII decimal integer.
+(def- pos-int-opt-p ((flag str)) -> bool
+  (str-member-p flag (list "--layers" "--vocab" "--prompt-len" "--max-new" "--reps" "--warmup" "--seed")))
+
+;; Tail helper validating every CSV element belongs to allowed enum tokens.
+(def- validate-enum-csv-loop! ((flag str) (parts (list str)) (allowed (list str))) -> bool
+  (if (null parts) t
+    (let ((tok (car parts)))
+      (if (and (fx> (len tok) 0) (str-member-p tok allowed))
+        (validate-enum-csv-loop! flag (cdr parts) allowed)
+        (error (cat flag " contains unknown value: " tok))))))
+
+;; Strictly validates a non-empty CSV against allowed enum tokens.
+(def- validate-enum-csv! ((flag str) (raw str) (allowed (list str))) -> bool
+  (let ((parts (strx/split-char raw 44)))
+    (if (null parts)
+      (error (cat flag " requires a non-empty value"))
+      (validate-enum-csv-loop! flag parts allowed))))
+
+;; Validates one option value for flag (rejects empty/flag-like tokens, bad ints, and unknown enum values).
+(def- validate-opt-val! ((flag str) (val str)) -> bool
+  (cond
+    ((or (fx= (len val) 0) (strx/starts-with val "-"))
+     (error (cat flag " requires a non-empty non-flag value")))
+    ((equal flag "--max-new")
+     (let ((v (parse-pos-int-strict! flag val)))
+       (if (fx>= v 2) t (error (cat flag " must be >= 2, got: " val)))))
+    ((pos-int-opt-p flag) (let ((_v (parse-pos-int-strict! flag val))) t))
+    ((equal flag "--threads") (validate-pos-int-csv! flag val 16))
+    ((equal flag "--batch-sizes") (validate-pos-int-csv! flag val 0))
+    ((equal flag "--model")
+     (if (equal val "all") t (validate-enum-csv! flag val (list "mini" "1b" "3b"))))
+    ((equal flag "--modes")
+     (validate-enum-csv! flag val (list "fp32" "q8_0" "q8_vnni" "q4_g32" "bf16" "bf16_roofline" "spec" "batch")))
+    ((equal flag "--pt-modes")
+     (validate-enum-csv! flag val
+       (list "fp32" "fp32_onednn" "int8" "int8_onednn_head" "bf16" "bf16_onednn" "compile_bf16")))
+    ((equal flag "--wpack")
+     (if (or (equal val "on") (equal val "off")) t (error (cat "--wpack must be on or off, got: " val))))
+    ((equal flag "--pin")
+     (if (or (equal val "off") (equal val "idle")) t (error (cat "--pin must be off or idle, got: " val))))
+    (t t)))
+
+;; Tail helper rejecting unknown/positional tokens, duplicate flags, bad option values, and bad ints.
+(def- validate-cli-argv-loop! ((argv (list str)) (seen (list str))) -> bool
+  (cond
+    ((null argv) t)
+    ((equal (car argv) "--skip-pt")
+     (if (str-member-p "--skip-pt" seen)
+       (error "--skip-pt given more than once")
+       (validate-cli-argv-loop! (cdr argv) (cons "--skip-pt" seen))))
+    ((known-val-opt-p (car argv))
+     (cond
+       ((str-member-p (car argv) seen) (error (cat (car argv) " given more than once")))
+       ((null (cdr argv)) (error (cat (car argv) " requires a non-empty non-flag value")))
+       (t (let ((_ok (validate-opt-val! (car argv) (car (cdr argv)))))
+            (validate-cli-argv-loop! (cdr (cdr argv)) (cons (car argv) seen))))))
+    (t (error (cat "unknown argument: " (car argv))))))
+
+;; Rejects unknown/positional tokens, duplicate flags, missing/empty/flag-like values, and bad ints before temp dirs.
+(def- validate-cli-argv! ((argv (list str))) -> bool
+  (validate-cli-argv-loop! argv nil))
+
+;; Reads the highest-precedence set runtime env var; nil if all 3 are unset, or raises if explicitly empty.
+(def- resolve-rt-env-opt! () -> (? str) !exec
+  (let* ((a (sh/getenv "ALIEN_ML_RT"))
+         (b (if (stringp a) a (sh/getenv "ALIEN_TEST_RT_BIN")))
+         (v (if (stringp b) b (sh/getenv "ALIEN_ML_RT_BIN"))))
+    (cond
+      ((null v) nil)
+      ((fx= (len v) 0) (error "explicit runtime env override is empty"))
+      (t v))))
+
+;; Resolves and validates --rt-bin or env overrides before creating any scratch directory; returns "" to build.
+(def- resolve-rt-override! ((argv (list str))) -> str (!fs-ro !exec)
+  (let* ((rt-flag-val (cli-opt-strict argv "--rt-bin"))
+         (_chk (validate-cli-argv! argv))
+         (rt-opt (if (not (null rt-flag-val)) rt-flag-val (resolve-rt-env-opt!))))
+    (cond
+      ((null rt-opt) "")
+      ((and (sh/file-p rt-opt) (sh/exec-p rt-opt)) rt-opt)
+      (t (error (cat "specified runtime binary is missing or not executable: " rt-opt))))))
+
 ;; Returns t iff flag appears in argv.
 (def- cli-flag ((argv (list str)) (flag str)) -> bool
   (cond
@@ -1898,7 +2272,11 @@
 
 ;; CLI entrypoint for bench/ml/bench_llm_scale_cpu.aln with guaranteed temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((argv (cli-args))
+  (let* ((raw-argv (sys-argv))
+         (tail-argv (if (pairp raw-argv) (cdr raw-argv) nil))
+         (_no-eq (reject-rt-bin-eq! tail-argv))
+         (argv (drop-runtime-flags tail-argv nil))
+         (rt-cli (resolve-rt-override! argv))
          (git-info (git-provenance))
          (model-opt (cli-opt argv "--model" "1b"))
          (presets (if (equal model-opt "all") (list "1b" "3b") (parse-str-csv model-opt)))
@@ -1930,11 +2308,10 @@
          (json-out (cli-opt argv "--json" ""))
          (recsys-json (cli-opt argv "--recsys-json" ""))
          (scr-dir (sh/mktemp-dir "llm_scale_cpu_"))
-         (rt-cli (cli-opt argv "--rt-bin" ""))
          (run-res
            (xa-try
              (lambda ()
-               (let* ((rt-bin (if (and (fx> (len rt-cli) 0) (sh/exec-p rt-cli))
+               (let* ((rt-bin (if (fx> (len rt-cli) 0)
                                 rt-cli
                                 (assert-ok "rt-build-daemon"
                                            (rt/rt-build-daemon (sh/path-join scr-dir "alien-ml-rt") nil))))

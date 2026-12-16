@@ -23,7 +23,8 @@ typedef struct {
 static void *run_rpc(void *arg) {
     RpcJob *j = (RpcJob *)arg;
     uint64_t n = 0;
-    j->rc = alien_ml_ffi_rpc(j->h, j->cmd, strlen(j->cmd), j->out, sizeof(j->out), &n);
+    j->rc = alien_ml_ffi_rpc(j->h, j->cmd, strlen(j->cmd), j->out, sizeof(j->out) - 1, &n);
+    j->out[n < sizeof(j->out) ? n : sizeof(j->out) - 1] = '\0';
     return NULL;
 }
 
@@ -31,9 +32,11 @@ static void *run_rpc(void *arg) {
 static uint64_t rpc_handle(RtFfiState *h, const char *cmd) {
     char out[512];
     uint64_t n = 0, hv = 0;
-    if (alien_ml_ffi_rpc(h, cmd, strlen(cmd), out, sizeof(out), &n) != RT_FFI_OK) return 0;
+    if (alien_ml_ffi_rpc(h, cmd, strlen(cmd), out, sizeof(out) - 1, &n) != RT_FFI_OK) return 0;
+    out[n < sizeof(out) ? n : sizeof(out) - 1] = '\0';
+    if (strncmp(out, "OK ", 3) != 0) return 0;
     char *sp = strchr(out + 3, ' ');
-    if (strncmp(out, "OK ", 3) != 0 || !sp || sscanf(sp + 1, "%" SCNu64, &hv) != 1) return 0;
+    if (!sp || sscanf(sp + 1, "%" SCNu64, &hv) != 1) return 0;
     return hv;
 }
 
