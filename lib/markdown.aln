@@ -25,7 +25,7 @@
     table-delim-possible-p skip-blank-lines push-blank-lvs make-lineview lineview-s lineview-pos lineview-end
     listmarker-ordered listmarker-start listmarker-delim listmarker-content-col listmarker-first-lv
     listmarker-empty-first lineview-vspaces try-fence-open bq-nested-open-para-p para-state st-open? st-closed
-    prescan-ref-defs))
+    prescan-ref-defs interrupts-paragraph-p try-parse-ref-def))
   (import markdown_links :only (normalize-label scan-link-label-loop scan-autolink-scheme
     scan-autolink-uri-end scan-email-autolink skip-link-ws shortcut-label-valid-p parse-link-dest parse-link-title
     try-parse-autolink parse-inline-link-tail))
@@ -231,70 +231,9 @@
                 (let ((hcells (split-table-cells-range (lineview-s lv0) p0 (lineview-end lv0))))
                   (if (fx= (len hcells) (len aligns)) (vec aligns hcells) nil)))))))))
 
-  ;; Parses a single-line or multi-line link reference definition starting at lines[i], or returns nil.
-  (def- try-parse-ref-def ((lines LineBuf) (i i64) (end i64) (cont bool)) -> (? (tuple i64 str str str))
-    (let* ((ai0 (lv-after-indent (lb-at lines i))) (ind0 (at ai0 0)) (s0 (lv-to-str (at ai0 1))) (n0 (len s0)))
-      (if (or (and (fx> ind0 3) (not cont)) (fx< n0 4) (not (fx= (byte s0 0) 91))) nil
-        (let ((lbl (scan-link-label-loop s0 1 n0 1 1000 nil)))
-          (if (null lbl) nil
-            (let ((raw-lbl (at lbl 0)) (after-r (at lbl 1)))
-              (if (or (fx>= after-r n0) (not (fx= (byte s0 after-r) 58))) nil
-                (let ((norm (normalize-label raw-lbl)) (p-dest (skip-hws-fwd s0 (fx+ after-r 1) n0)))
-                  (cond ((fx< p-dest n0) (finish-ref-def-same-line lines i end s0 p-dest n0 norm))
-                        ((fx< (fx+ i 1) end)
-                         (let ((s1 (trim-hws (lv-to-str (lb-at lines (fx+ i 1))))))
-                           (if (fx= (len s1) 0) nil (finish-ref-def-same-line lines (fx+ i 1) end s1 0 (len s1) norm))))
-                        (t nil))))))))))
-
-  ;; Completes destination and optional same-line or next-line title for a link reference definition.
-  (def- finish-ref-def-same-line ((lines LineBuf) (cur-line i64) (end i64)
-                                  (s str) (pos i64) (n i64) (norm str)) -> (? (tuple i64 str str str))
-    (let ((dr (parse-link-dest s pos n)))
-      (if (null dr) nil
-        (let* ((url (at dr 0)) (after-d (at dr 1)) (p-t (skip-hws-fwd s after-d n)))
-          (cond
-            ((fx= p-t n)
-             (if (fx< (fx+ cur-line 1) end)
-               (let* ((s2 (trim-hws (lv-to-str (lb-at lines (fx+ cur-line 1))))) (n2 (len s2)) (tr (parse-link-title s2 0 n2)))
-                 (if (and (not (null tr)) (all-hws-p s2 (at tr 1) n2)) (vec (fx+ cur-line 2) norm url (at tr 0))
-                   (vec (fx+ cur-line 1) norm url "")))
-               (vec (fx+ cur-line 1) norm url "")))
-            ((fx= p-t after-d) nil)
-            (t (let ((tr (parse-link-title s p-t n)))
-                 (if (and (not (null tr)) (all-hws-p s (at tr 1) n)) (vec (fx+ cur-line 1) norm url (at tr 0)) nil))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Block collection routines (code, blockquote, list, table, paragraph)
   ;; ---------------------------------------------------------------------------
-
-  ;; Fast 1-byte-prefiltered check for whether lines[i] interrupts an open paragraph (excluding Setext underline).
-  (def- interrupts-paragraph-p ((lines LineBuf) (i i64) (end i64)) -> bool
-    (let ((lv (lb-at lines i)))
-      (if (lv-lazy-chunk-p lv)
-        nil
-        (bind (ind p _c) (lv-indent-info lv)
-          (let ((s (lineview-s lv)) (n (lineview-end lv)))
-            (cond
-              ((fx>= p n) t)
-              ((fx> ind 3) nil)
-              (t
-               (let ((c (byte s p)))
-                 (cond
-                   ((fx= c 62) t)
-                   ((and (fx= c 35) (not (null (try-atx-heading lv)))) t)
-                   ((and (or (fx= c 96) (fx= c 126)) (not (null (try-fence-open lv)))) t)
-                   ((and (or (fx= c 45) (fx= c 42) (fx= c 95)) (thematic-break-p lv)) t)
-                   ((and (or (fx= c 45) (fx= c 42) (fx= c 43) (fx= c 49))
-                         (let ((lm (try-list-marker lv)))
-                           (and (not (null lm))
-                                (not (listmarker-empty-first lm))
-                                (or (not (listmarker-ordered lm)) (fx= (listmarker-start lm) 1)))))
-                    t)
-                   ((and (fx< (fx+ i 1) end)
-                         (table-delim-possible-p (lb-at lines (fx+ i 1)))
-                         (not (null (try-table-start lines i end))))
-                    t)
-                   (t nil))))))))))
 
   ;; True when lines[i] stops a lazy continuation run: a blank line, a line indented stop-col or more (item content
   ;; again), or any block start, list markers included (the unmatched container ends, so a list may start there). A
