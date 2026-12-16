@@ -2102,10 +2102,12 @@ def xa_be_wasm_stub_specs():
     )
 
 # Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+# Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 def xa_be_wasm_buf_append(buf, cap, len_addr, lsrc, ln, lt, nul_term_p, acc):
-    base = xa_be_wasm_asm(acc, i32(cap), i32(len_addr), mem(40, 2, 0), op(107), lget(ln), op(167), ltee(lt), i32(cap), i32(len_addr), mem(40, 2, 0), op(107), lget(lt), op(73), select(), lset(lt), i32(buf), i32(len_addr), mem(40, 2, 0), op(106), lget(lsrc), op(167), lget(lt), mcopy(), i32(len_addr), i32(len_addr), mem(40, 2, 0), lget(lt), op(106))
+    ll = al_wrap((lt + 1))
+    base = xa_be_wasm_asm(acc, i32(cap), i32(len_addr), mem(40, 2, 0), ltee(ll), op(107), lget(ln), op(167), ltee(lt), i32(cap), lget(ll), op(107), lget(lt), op(73), select(), lset(lt), i32(buf), lget(ll), op(106), lget(lsrc), op(167), lget(lt), mcopy(), i32(len_addr), lget(ll), lget(lt), op(106))
     if al_truthy(nul_term_p):
-        return xa_be_wasm_asm(base, ltee(lt), mem(54, 2, 0), i32(buf), lget(lt), op(106), i32(0), mem(58, 0, 0))
+        return xa_be_wasm_asm(base, ltee(lt), mem(54, 2, 0), lget(lt), i32(0), mem(58, 0, buf))
     else:
         return xa_obj_wasm_mem(54, 2, 0, base)
 
@@ -2131,7 +2133,7 @@ def xa_be_wasm_call_vector_body(mc):
 # Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 def xa_be_wasm_wasi_fd_io(scr, wasi_fn, mc, pre):
     return [
-        [127],
+        [127, 127],
         xa_be_wasm_asm(pre, i32((scr + 16)), lget(1), op(167), mem(54, 2, 0), i32((scr + 20)), lget(2), op(167), mem(54, 2, 0), lget(0), op(167), i32((scr + 16)), i32(1), i32((scr + 32)), call_fn(wasi_fn, mc), ltee(3), if_(126), i64(0), lget(3), op(173), op(125), else_(), i32((scr + 32)), mem(53, 2, 0), end())
     ]
 
@@ -2176,7 +2178,7 @@ def xa_be_wasm_stub_body(nm, mc):
                     xa_be_wasm_wasi_fd_io(scr, "wasi_fd_write", mc, pre)
                     if al_truthy(wasi)
                     else [
-                        [127],
+                        [127, 127],
                         xa_be_wasm_asm(pre, lget(0), i64(1), op(81), lget(0), i64(2), op(81), op(114), op(69), if_(64), i64(-9), ret(), end(), xa_be_wasm_buf_append(xa_be_wasm_outbuf(mc), xa_be_wasm_outbuf_cap(mc), scr, 1, 2, 3, None), lget(2))
                     ]
                 )

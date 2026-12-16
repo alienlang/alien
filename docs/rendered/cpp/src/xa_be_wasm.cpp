@@ -3725,35 +3725,35 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+/// Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 [[nodiscard]] AlVal xa_be_wasm_buf_append(auto buf, auto cap, auto len_addr, auto lsrc, auto ln, auto lt, auto nul_term_p, auto acc) {
+  const auto ll = al_fx_add(lt, int64_t{1});
   const auto base = xa_be_wasm_asm(
     acc,
     i32(cap),
     i32(len_addr),
     mem(int64_t{40}, int64_t{2}, int64_t{0}),
+    ltee(ll),
     op(int64_t{107}),
     lget(ln),
     op(int64_t{167}),
     ltee(lt),
     i32(cap),
-    i32(len_addr),
-    mem(int64_t{40}, int64_t{2}, int64_t{0}),
+    lget(ll),
     op(int64_t{107}),
     lget(lt),
     op(int64_t{73}),
     select(),
     lset(lt),
     i32(buf),
-    i32(len_addr),
-    mem(int64_t{40}, int64_t{2}, int64_t{0}),
+    lget(ll),
     op(int64_t{106}),
     lget(lsrc),
     op(int64_t{167}),
     lget(lt),
     mcopy(),
     i32(len_addr),
-    i32(len_addr),
-    mem(int64_t{40}, int64_t{2}, int64_t{0}),
+    lget(ll),
     lget(lt),
     op(int64_t{106})
   );
@@ -3762,11 +3762,9 @@ inline std::string al_string_downcase(std::string s) {
       base,
       ltee(lt),
       mem(int64_t{54}, int64_t{2}, int64_t{0}),
-      i32(buf),
       lget(lt),
-      op(int64_t{106}),
       i32(int64_t{0}),
-      mem(int64_t{58}, int64_t{0}, int64_t{0})
+      mem(int64_t{58}, int64_t{0}, buf)
     );
   } else {
     return xa_obj_wasm_mem(int64_t{54}, int64_t{2}, int64_t{0}, base);
@@ -3866,7 +3864,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 [[nodiscard]] AlVal xa_be_wasm_wasi_fd_io(auto scr, auto wasi_fn, auto mc, auto pre) {
   return al_list(
-    al_list(int64_t{127}),
+    al_list(int64_t{127}, int64_t{127}),
     xa_be_wasm_asm(
       pre,
       i32((scr + int64_t{16})),
@@ -4016,7 +4014,7 @@ inline std::string al_string_downcase(std::string s) {
         return xa_be_wasm_wasi_fd_io(scr, "wasi_fd_write", mc, pre);
       } else {
         return al_list(
-          al_list(int64_t{127}),
+          al_list(int64_t{127}, int64_t{127}),
           xa_be_wasm_asm(
             pre,
             lget(int64_t{0}),

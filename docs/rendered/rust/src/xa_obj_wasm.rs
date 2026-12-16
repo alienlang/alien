@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 186 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1175,9 +1175,23 @@ pub fn xa_obj_wasm_pp_rw_get(xs: Val, v: Val, lp: Val, d: Val, w: Val, pend: Val
     }
 }
 
+/// True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space.
+// local
+fn xa_obj_wasm_pp_next_end_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (pairp(head(xs)) && al_eq(head(head(xs)), sym("dbg"))) {
+        xa_obj_wasm_pp_next_end_p(tail(xs))
+    } else {
+        ((!pairp(head(xs))) && (head(xs) == 11))
+    }
+}
+
 /// Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 pub fn xa_obj_wasm_pp_rw_op(op: Val, xs: Val, lp: Val, d: Val, w: Val, cs: Val, acc: Val) -> Val {
-    if ((op == 12) || (op == 13)) {
+    if ((op == 5) && al_truthy(&(xa_obj_wasm_pp_next_end_p(xs)))) {
+        xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, acc)
+    } else if ((op == 12) || (op == 13)) {
         let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
         xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
     } else if (op == 14) {
