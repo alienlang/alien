@@ -2342,11 +2342,17 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                         (not (Exts =:= nil orelse Exts =:= [])) orelse
                         (not (Cbs =:= nil orelse Cbs =:= []))),
                     ExtraRoots = xa_append_fast(
-                        case al_truthy(LibP) of
-                            true -> xa_ffi_eb_rt_roots();
+                        case (is_list(Exps) andalso Exps =/= []) of
+                            true -> ["rt_lib_exit_maybe_trim"];
                             false -> nil
                         end,
-                        xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP, HasFfi, BcloFlbls))
+                        xa_append_fast(
+                            case al_truthy(LibP) of
+                                true -> xa_ffi_eb_rt_roots();
+                                false -> nil
+                            end,
+                            xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP, HasFfi, BcloFlbls))
+                        )
                     ),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
                     RtMod = al_car(RtPr),

@@ -510,15 +510,14 @@
         (call-ext-raw-void "GetCurrentThreadStackLimits" 0 (ptr->i64 lo) (ptr->i64 hi))
         (let ((v i64 (load i64 lo 0))
               (h i64 (load i64 hi 0)))
-          (if (== v 0) (ret 0))
-          (if (u> h v)
+          (if (and (!= v 0) (u> h v))
             (let ((sz i64 (- h v)))
               (if (u>= sz 131072) (ret (+ v 65536)))
               (if (u>= sz 16384) (ret (+ v (shr sz 1))))))
           (ret (- (fp-get) 524288)))))
 
     ;; No-TC variant of rt_pal_stack_limit (also used by the Win64 standalone C main for TC[504]). Fails closed (-1)
-    ;; when bounds are inverted, < 16 KiB, or fp lies outside the reported stack.
+    ;; when bounds are null, inverted, < 16 KiB, or fp lies outside the reported stack.
     (routine "rt_pal_stack_limit_raw" () -> (i64)
       (attrs noguard no-tc)
       (let ((fp i64 (fp-get))
@@ -529,11 +528,9 @@
         (call-ext-raw-void "GetCurrentThreadStackLimits" 0 (ptr->i64 lo) (ptr->i64 hi))
         (let ((v i64 (load i64 lo 0))
               (h i64 (load i64 hi 0)))
-          (if (== v 0) (ret 0))
-          (if (u> h v)
-            (let* ((sz i64 (- h v))
-                   (top i64 (if (u<= h -4097) (+ h 4096) -1)))
-              (if (and (u> fp v) (u< fp top))
+          (if (and (!= v 0) (u> h v))
+            (let ((sz i64 (- h v)))
+              (if (and (u> fp v) (u< fp h))
                 (progn
                   (if (u>= sz 131072) (ret (+ v 65536)))
                   (if (u>= sz 16384) (ret (+ v (shr sz 1))))))))
@@ -1237,6 +1234,22 @@
         (call-void "rt_lib_lock_release")
         (ret 0)))
 
+    ;; Advise unused TC pages on Windows (contract-preserving no-op: -1 if uninitialized/reentrant/runtime thread, 0 idle).
+    (routine "rt_lib_thread_trim" () -> (i64)
+      (attrs noguard no-tc)
+      ;; Fast unlocked check: avoids deadlocking on rt_lib_lifecycle_lock if called re-entrantly during Win64 init.
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1) (ret -1))
+      (call-void "rt_lib_lock_acquire")
+      (let ((res i64 -1))
+        (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+          (let ((tc i64 (call-ext-raw "TlsGetValue" 0 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))))
+            (if (or (== tc 0)
+                    (and (== (load i64 (i64->ptr (+ tc 70040)) 0) 0)
+                         (== (load i64 (i64->ptr (+ tc 70072)) 0) 0)))
+              (set! res 0))))
+        (call-void "rt_lib_lock_release")
+        (ret res)))
+
     ;; Shut down library runtime on Windows, freeing TLS slot via TlsFree.
     (routine "rt_lib_shutdown" () -> (i64)
       (attrs noguard no-tc)
@@ -1324,6 +1337,7 @@
             (let ((n i64 (- b a)))
               (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
         (portable
+          (if (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0) (ret 0))
           (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
             (if (or (u< a lo) (u<= b a)) (ret 0))
             (let ((n i64 (- b a)))
@@ -1442,17 +1456,21 @@
       (impl
         (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
         (portable
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1) (ret -1))
+          (call-void "rt_lib_lock_acquire")
+          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+            (progn (call-void "rt_lib_lock_release") (ret -1)))
           (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
                  (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
-            (if (== tc 0) (ret 0))
-            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)) (ret -1))
-            (let* ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0))
-                   (advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576 1048576)))
-              (impl
-                (apple
-                  (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))
-                        (shl i64 (load i64 (i64->ptr (+ tc 70024)) 0)))
-                    (if (and (!= rlo 0) (u>= rlo hp) (u< rlo shl))
-                      (store i64 (i64->ptr (+ tc 70024)) 0 rlo)))))
-              (ret advised))))))))
+            (if (== tc 0) (progn (call-void "rt_lib_lock_release") (ret 0)))
+            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
+              (progn (call-void "rt_lib_lock_release") (ret -1)))
+            (let ((hp i64 (load i64 (i64->ptr (+ tc 70016)) 0)))
+              (call-void "rt_lib_lock_release")
+              (let ((advised i64 (call "rt_lib_trim_tc_unused" tc hp 1048576 1048576)))
+                (impl
+                  (apple
+                    (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))
+                          (shl i64 (load i64 (i64->ptr (+ tc 70024)) 0)))
+                      (if (and (!= rlo 0) (u>= rlo hp) (u< rlo shl))
+                        (store i64 (i64->ptr (+ tc 70024)) 0 rlo)))))
+                (ret advised)))))))))

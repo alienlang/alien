@@ -2214,11 +2214,10 @@ function xaAirRtPalSyncNetStackAndYield() {
                   [sym("and"), [sym("u>"), sym("fp"), sym("base")], [sym("u<"), sym("fp"), sym("top")]],
                   [sym("$x14"), [sym("u>="), sym("sz"), 131072n], [sym("+"), sym("base"), 65536n]],
                   [sym("$x14"), [sym("u>="), sym("sz"), 16384n], [sym("+"), sym("base"), [sym("shr"), sym("sz"), 1n]]]
-                ],
-                [sym("ret"), -1n]
+                ]
               ]
             ],
-            [sym("ret"), [sym("-"), sym("fp"), 524288n]]
+            [sym("ret"), -1n]
           ]
         ],
         [
@@ -4071,6 +4070,30 @@ function xaAirRtPalVdsoClock() {
       [[sym("entry"), sym("i64")]],
       sym("i64"),
       [sym("if"), [sym("=="), [sym("tc-load"), sym("sandbox")], 2n], [sym("ret"), 0n]],
+      [
+        sym("impl"),
+        [sym("static"), [sym("progn")]],
+        [
+          sym("portable"),
+          [
+            sym("$x9"),
+            [sym("slim"), [sym("tc-load"), sym("stack-limit")]],
+            [
+              sym("$x14"),
+              [
+                sym("and"),
+                [sym("!="), sym("slim"), 0n],
+                [
+                  sym("or"),
+                  [sym("u>"), sym("slim"), -8193n],
+                  [sym("u<="), [sym("fp-get")], [sym("+"), sym("slim"), 8192n]]
+                ]
+              ],
+              0n
+            ]
+          ]
+        ]
+      ],
       [
         sym("let-mv"),
         [[sym("old"), sym("i64")], [sym("won"), sym("b1")]],
@@ -6959,12 +6982,13 @@ function xaAirRtPalLibExitTrimRoutines() {
             0n
           ]
         ],
+        [sym("ad0"), sym("b1"), [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n]],
         [
           sym("need_gc"),
           sym("b1"),
           [
             sym("and"),
-            [sym("=="), [sym("tc-load"), sym("arena-depth")], 0n],
+            sym("ad0"),
             [sym("or"), [sym("u>"), sym("u_nur"), sym("thr")], [sym("u>"), sym("delta_ten"), sym("thr")]]
           ]
         ],
@@ -7016,6 +7040,7 @@ function xaAirRtPalLibExitTrimRoutines() {
             sym("b1"),
             [
               sym("and"),
+              sym("ad0"),
               [sym("!="), sym("ep"), [sym("$x6"), [sym("+"), sym("tc"), 70136n], 0n]],
               [
                 sym("or"),
@@ -7034,7 +7059,11 @@ function xaAirRtPalLibExitTrimRoutines() {
             [sym("u>"), sym("pool_b"), 0n],
             [sym("impl"), [sym("linux-kernel"), [sym("call"), "rt_w1s_slab_pool_op", 2n, 0n, 0n]]]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70136n]], 0n, sym("ep")],
+          [
+            sym("if"),
+            sym("ad0"),
+            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70136n]], 0n, sym("ep")]
+          ],
           [sym("ret")]
         ]
       ],

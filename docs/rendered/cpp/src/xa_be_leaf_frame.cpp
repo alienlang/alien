@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -481,7 +481,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
-[[nodiscard]] AlVal xa_be_leaf_ro_err_mir_loop(auto bs, auto i, auto blks, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_nojt_arms(auto bs, auto i, auto valtbl, auto a64_p, auto acc);
 [[nodiscard]] AlVal xa_be_leaf_nojt_bmap(auto bs, auto i, auto m);
 [[nodiscard]] AlVal xa_be_leaf_nojt_succs(auto tm);
@@ -579,34 +578,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     return xa_be_leaf_merge_ro_bail(al_tail(xs), isa, bail, ro_bail, al_cons(ins1, acc));
-  }
-}
-
-/// Map AIR `R8e` block names in `blks` to their reserved MIR block label ids (`1 + bid` on fresh `(xa-cmod-new)`).
-[[nodiscard]] AlVal xa_be_leaf_ro_err_mir_lbls(auto lfn, auto blks) {
-  if (!al_is_map(blks)) {
-    return nullptr;
-  } else {
-    const auto bs = xa_air_fn_blocks(lfn);
-    const auto m = xa_be_leaf_ro_err_mir_loop(bs, int64_t{0}, blks, AlMap{});
-    if (al_len(m) > int64_t{0}) {
-      return al_cons(xa_air_v_nblks(bs), m);
-    } else {
-      return nullptr;
-    }
-  }
-}
-
-[[nodiscard]] AlVal xa_be_leaf_ro_err_mir_loop(auto bs, auto i, auto blks, auto acc) {
-  if (i >= xa_air_v_nblks(bs)) {
-    return acc;
-  } else {
-    return xa_be_leaf_ro_err_mir_loop(
-      bs,
-      al_fx_add(i, int64_t{1}),
-      blks,
-      al_if(al_has(blks, xa_air_blk_name(xa_air_v_blk_at(bs, i))), [&]() { return al_put(acc, al_fx_add(int64_t{1}, i), true); }, [&]() { return acc; })
-    );
   }
 }
 
@@ -766,7 +737,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-lbls])` carried by data-map, or nil outside a clone compile.
+/// The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-err-blks])` carried by data-map, or nil outside a clone compile.
 [[nodiscard]] AlVal xa_be_leaf_ctx_of(auto data_map) {
   if (al_is_map(data_map) && al_has(data_map, al_sym("xa-leaf-clone-ctx"))) {
     const auto c = al_get(data_map, al_sym("xa-leaf-clone-ctx"));
@@ -783,45 +754,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Nearest preceding reserved block label in `[1, nblks]` from newest-first code list `xs` (for per-site `R8e`).
-[[nodiscard]] AlVal xa_be_leaf_last_lbl(auto xs, auto lbl_op, auto nblks) {
-  if (al_is_null(xs)) {
-    return nullptr;
-  } else if (al_is_pair(al_head(xs)) &&
-    al_equal(al_head(al_head(xs)), lbl_op) &&
-    al_is_int(al_nth(int64_t{1}, al_head(xs))) &&
-    (al_nth(int64_t{1}, al_head(xs)) >= int64_t{1}) &&
-    (al_nth(int64_t{1}, al_head(xs)) <= nblks)) {
-    return al_nth(int64_t{1}, al_head(xs));
-  } else {
-    return xa_be_leaf_last_lbl(al_tail(xs), lbl_op, nblks);
-  }
-}
-
-/// Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-/// every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-[[nodiscard]] AlVal xa_be_x64_leaf_bail_lower(auto data_map, auto st) {
+/// Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+/// and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+[[nodiscard]] AlVal xa_be_x64_leaf_bail_lower(auto data_map, auto bname, auto st) {
   const auto c = xa_be_leaf_ctx_of(data_map);
   if (al_is_null(c)) {
     throw std::runtime_error(al_str("x86-64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context"));
   } else {
-    const auto rl = al_if((al_len(c) >= int64_t{6}), [&]() { return al_at_c<5>(c); }, [&]() { return nullptr; });
-    const auto cur = al_if(al_is_pair(rl), [&]() { return xa_be_leaf_last_lbl(al_head(st), int64_t{0}, al_head(rl)); }, [&]() { return nullptr; });
-    const auto tgt = al_if((al_truthy(cur) && al_has(al_tail(rl), cur)), [&]() { return al_at_c<4>(c); }, [&]() { return al_at_c<2>(c); });
+    const auto rb = al_if((al_len(c) >= int64_t{6}), [&]() { return al_at_c<5>(c); }, [&]() { return nullptr; });
+    const auto tgt = al_if((al_is_map(rb) && al_is_str(bname) && al_has(rb, bname)), [&]() { return al_at_c<4>(c); }, [&]() { return al_at_c<2>(c); });
     return xa_be_x64_emit(al_list(int64_t{7}, tgt), st);
   }
 }
 
-/// Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-/// every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-[[nodiscard]] AlVal xa_be_a64_leaf_bail_lower(auto data_map, auto st) {
+/// Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+/// and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+[[nodiscard]] AlVal xa_be_a64_leaf_bail_lower(auto data_map, auto bname, auto st) {
   const auto c = xa_be_leaf_ctx_of(data_map);
   if (al_is_null(c)) {
     throw std::runtime_error(al_str("aarch64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context"));
   } else {
-    const auto rl = al_if((al_len(c) >= int64_t{6}), [&]() { return al_at_c<5>(c); }, [&]() { return nullptr; });
-    const auto cur = al_if(al_is_pair(rl), [&]() { return xa_be_leaf_last_lbl(al_head(st), al_sym("lbl"), al_head(rl)); }, [&]() { return nullptr; });
-    const auto tgt = al_if((al_truthy(cur) && al_has(al_tail(rl), cur)), [&]() { return al_at_c<4>(c); }, [&]() { return al_at_c<2>(c); });
+    const auto rb = al_if((al_len(c) >= int64_t{6}), [&]() { return al_at_c<5>(c); }, [&]() { return nullptr; });
+    const auto tgt = al_if((al_is_map(rb) && al_is_str(bname) && al_has(rb, bname)), [&]() { return al_at_c<4>(c); }, [&]() { return al_at_c<2>(c); });
     return xa_be_a64_emit(al_list(al_sym("b"), tgt), st);
   }
 }
@@ -4774,7 +4728,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto rbl = al_if((al_truthy(rp) && (xa_list_len(plan) > int64_t{4})), [&]() { return al_nth(int64_t{4}, plan); }, [&]() { return nullptr; });
   const auto fm = al_put(AlMap{}, xa_air_fn_name(lfn), al_list(flbl, ""));
   const auto dm0 = [&]() -> AlVal {
-    if (al_is_pair(rbl)) {
+    if (al_is_map(rbl) && (al_len(rbl) > int64_t{0})) {
       return al_put(AlMap{}, al_sym("xa-leaf-clone-ctx"), std::vector<AlVal>{
         al_sym("leaf-ctx"),
         c_sym,
@@ -4991,7 +4945,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         int64_t{-4096},
         fhi0,
-        nullptr,
+        win64_p,
         true,
         mem_p,
         int64_t{0},
@@ -5121,9 +5075,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto mdata = xa_be_leaf_idx_mod_data(idx);
       const auto ro = xa_be_leaf_md_ro(mdata);
       const auto ro_names = xa_be_leaf_fn_ro_lbls(lfn, mdata);
-      const auto ro_err_lbls = xa_be_leaf_ro_err_mir_lbls(lfn, xa_be_leaf_wits_ro_err_blks(wits));
+      const auto ro_err_blks = xa_be_leaf_wits_ro_err_blks(wits);
       const auto plan0 = al_if(al_truthy(has_stk_p), [&]() { return std::vector<AlVal>{al_sym("leaf-c-abi"), cls_list, tags, td0}; }, [&]() { return nullptr; });
-      const auto plan = al_if((al_is_pair(ro_names) || al_is_pair(ro_err_lbls)), [&]() { return al_list(al_sym("plan-ro"), plan0, ro_names, ro, ro_err_lbls); }, [&]() { return plan0; });
+      const auto plan = al_if((al_is_pair(ro_names) || al_is_map(ro_err_blks)), [&]() { return al_list(al_sym("plan-ro"), plan0, ro_names, ro, ro_err_blks); }, [&]() { return plan0; });
       const auto eps = xa_be_leaf_entry_params(params, tags);
       const auto fixr = [&]() -> AlVal {
         if (al_truthy(has_stk_p)) {

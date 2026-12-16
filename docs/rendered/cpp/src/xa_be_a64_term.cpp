@@ -473,7 +473,7 @@ inline std::string al_string_downcase(std::string s) {
   return s;
 }
 
-[[nodiscard]] AlVal xa_be_a64_lower_term_g2(auto st, auto opstr, auto args, auto data_map, auto loc_map, auto vmap, auto fr);
+[[nodiscard]] AlVal xa_be_a64_lower_term_g2(auto st, auto bid, auto air_fn, auto opstr, auto args, auto data_map, auto loc_map, auto vmap, auto fr);
 [[nodiscard]] AlVal xa_be_a64_ty64_p(auto ty);
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts_fuse(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st, auto ins, auto op0, auto c0);
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st);
@@ -2590,7 +2590,7 @@ inline std::string al_string_downcase(std::string s) {
         }
       }
     } else {
-      return xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr);
+      return xa_be_a64_lower_term_g2(st, bid, air_fn, opstr, args, data_map, loc_map, vmap, fr);
     }
   }
 }
@@ -2598,7 +2598,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 /// respect the function size cap; it also holds the original fallback.
 // local
-[[nodiscard]] AlVal xa_be_a64_lower_term_g2(auto st, auto opstr, auto args, auto data_map, auto loc_map, auto vmap, auto fr) {
+[[nodiscard]] AlVal xa_be_a64_lower_term_g2(auto st, auto bid, auto air_fn, auto opstr, auto args, auto data_map, auto loc_map, auto vmap, auto fr) {
   if (al_equal(opstr, "h.catch-ret")) {
     const auto m = xa_list_len(args);
     if (m == int64_t{0}) {
@@ -2729,7 +2729,11 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(opstr, "trap")) {
     const auto kind = xa_be_a64_op_str(xa_air_v_op_arg1(al_head(args)));
     if (al_equal(kind, "leaf_bail")) {
-      return xa_be_a64_leaf_bail_lower(data_map, st);
+      return xa_be_a64_leaf_bail_lower(
+        data_map,
+        xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), bid)),
+        st
+      );
     } else if (al_equal(kind, "user")) {
       const auto targs = al_tail(args);
       const auto argc = xa_list_len(targs);

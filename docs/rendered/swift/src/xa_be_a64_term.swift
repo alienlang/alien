@@ -1653,14 +1653,14 @@ func xaBeA64LowerTerm(_ bid: Any?, _ term: Any?, _ nextBid: Any?, _ airFn: Any?,
                 }
             }
         } else {
-            return xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr)
+            return xaBeA64LowerTermG2(st, bid, airFn, opstr, args, dataMap, locMap, vmap, fr)
         }
     }
 }
 
 /// Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 /// respect the function size cap; it also holds the original fallback.
-private func xaBeA64LowerTermG2(_ st: Any?, _ opstr: Any?, _ args: Any?, _ dataMap: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?) -> Any? {
+private func xaBeA64LowerTermG2(_ st: Any?, _ bid: Any?, _ airFn: Any?, _ opstr: Any?, _ args: Any?, _ dataMap: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?) -> Any? {
     if opstr == "h.catch-ret" {
         let m = xaListLen(args)
         if m == 0 {
@@ -1715,7 +1715,7 @@ private func xaBeA64LowerTermG2(_ st: Any?, _ opstr: Any?, _ args: Any?, _ dataM
     } else if opstr == "trap" {
         let kind = xaBeA64OpStr(xaAirVOpArg1(args.0))
         if kind == "leaf_bail" {
-            return xaBeA64LeafBailLower(dataMap, st)
+            return xaBeA64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
         } else if kind == "user" {
             let targs = args.1
             let argc = xaListLen(targs)

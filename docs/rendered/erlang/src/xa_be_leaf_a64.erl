@@ -2757,7 +2757,7 @@ xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, RaTgt, Plan) ->
         false -> nil
     end,
     Fm = al_put(#{}, xa_air_fn_name(Lfn), [Flbl, ""]),
-    Dm0 = case (is_list(Rbl) andalso Rbl =/= []) of
+    Dm0 = case (is_map(Rbl) andalso (al_len(Rbl) > 0)) of
         true -> al_put(#{}, 'xa-leaf-clone-ctx', al_vec(['leaf-ctx', CSym, xa_be_leaf_bail_lbl(CSym), P0, (".Lleaf_bail_ro_" ++ CSym), Rbl]));
         false -> xa_be_leaf_ctx_data_map(CSym, P0)
     end,
@@ -2967,7 +2967,7 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
         Mdata = xa_be_leaf_idx_mod_data(Idx),
         Ro = xa_be_leaf_md_ro(Mdata),
         RoNames = xa_be_leaf_fn_ro_lbls(Lfn, Mdata),
-        RoErrLbls = xa_be_leaf_ro_err_mir_lbls(Lfn, xa_be_leaf_wits_ro_err_blks(Wits)),
+        RoErrBlks = xa_be_leaf_wits_ro_err_blks(Wits),
         Fplan0 = al_vec([
             'leaf-c-abi',
             ClsList,
@@ -2977,14 +2977,14 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
                 false -> Td
             end
         ]),
-        Fplan = case ((is_list(RoNames) andalso RoNames =/= []) orelse (is_list(RoErrLbls) andalso RoErrLbls =/= [])) of
-            true -> ['plan-ro', Fplan0, RoNames, Ro, RoErrLbls];
+        Fplan = case ((is_list(RoNames) andalso RoNames =/= []) orelse is_map(RoErrBlks)) of
+            true -> ['plan-ro', Fplan0, RoNames, Ro, RoErrBlks];
             false -> Fplan0
         end,
         Plan = case al_truthy(HasStkP) of
             true -> Fplan;
-            false -> case ((is_list(RoNames) andalso RoNames =/= []) orelse (is_list(RoErrLbls) andalso RoErrLbls =/= [])) of
-                true -> ['plan-ro', nil, RoNames, Ro, RoErrLbls];
+            false -> case ((is_list(RoNames) andalso RoNames =/= []) orelse is_map(RoErrBlks)) of
+                true -> ['plan-ro', nil, RoNames, Ro, RoErrBlks];
                 false -> nil
             end
         end,

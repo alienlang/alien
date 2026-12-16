@@ -1832,7 +1832,7 @@ fun xaBeA64LowerTerm(bid: Any?, term: Any?, nextBid: Any?, airFn: Any?, ctx: Any
                 }
             }
             else -> {
-                return xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr)
+                return xaBeA64LowerTermG2(st, bid, airFn, opstr, args, dataMap, locMap, vmap, fr)
             }
         }
     }
@@ -1840,7 +1840,7 @@ fun xaBeA64LowerTerm(bid: Any?, term: Any?, nextBid: Any?, airFn: Any?, ctx: Any
 
 // Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 // respect the function size cap; it also holds the original fallback.
-private fun xaBeA64LowerTermG2(st: Any?, opstr: Any?, args: Any?, dataMap: Any?, locMap: Any?, vmap: Any?, fr: Any?): Any? {
+private fun xaBeA64LowerTermG2(st: Any?, bid: Any?, airFn: Any?, opstr: Any?, args: Any?, dataMap: Any?, locMap: Any?, vmap: Any?, fr: Any?): Any? {
     when {
         opstr == "h.catch-ret" -> {
             val m = xaListLen(args)
@@ -1902,7 +1902,7 @@ private fun xaBeA64LowerTermG2(st: Any?, opstr: Any?, args: Any?, dataMap: Any?,
             val kind = xaBeA64OpStr(xaAirVOpArg1(args.first))
             when {
                 kind == "leaf_bail" -> {
-                    return xaBeA64LeafBailLower(dataMap, st)
+                    return xaBeA64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st)
                 }
                 kind == "user" -> {
                     val targs = args.second

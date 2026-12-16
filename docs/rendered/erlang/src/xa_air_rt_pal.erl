@@ -1558,11 +1558,10 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                                     ['and', ['u>', fp, base], ['u<', fp, top]],
                                     ['$x14', ['u>=', sz, 131072], ['+', base, 65536]],
                                     ['$x14', ['u>=', sz, 16384], ['+', base, [shr, sz, 1]]]
-                                ],
-                                [ret, -1]
+                                ]
                             ]
                         ],
-                        [ret, ['-', fp, 524288]]
+                        [ret, -1]
                     ]
                 ],
                 [
@@ -2815,6 +2814,22 @@ xa_air_rt_pal_vdso_clock() ->
             [[entry, i64]],
             i64,
             ['if', ['==', ['tc-load', sandbox], 2], [ret, 0]],
+            [
+                impl,
+                [static, [progn]],
+                [
+                    portable,
+                    [
+                        '$x9',
+                        [slim, ['tc-load', 'stack-limit']],
+                        [
+                            '$x14',
+                            ['and', ['!=', slim, 0], ['or', ['u>', slim, -8193], ['u<=', ['fp-get'], ['+', slim, 8192]]]],
+                            0
+                        ]
+                    ]
+                ]
+            ],
             [
                 'let-mv',
                 [[old, i64], [won, b1]],
@@ -4724,11 +4739,8 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 delta_ten,
                                 ['if', ['u>', u_ten, idle_live], ['-', u_ten, idle_live], 0]
                             ],
-                            [
-                                need_gc,
-                                b1,
-                                ['and', ['==', ['tc-load', 'arena-depth'], 0], ['or', ['u>', u_nur, thr], ['u>', delta_ten, thr]]]
-                            ],
+                            [ad0, b1, ['==', ['tc-load', 'arena-depth'], 0]],
+                            [need_gc, b1, ['and', ad0, ['or', ['u>', u_nur, thr], ['u>', delta_ten, thr]]]],
                             ['$x2', pool_b, 0, nf, 8388608, nf_loc, 8388608]
                         ],
                         ['if', ['u<', u_ten, idle0], [store, i64, ['i64->ptr', ['+', tc, 73800]], 0, u_ten]],
@@ -4762,6 +4774,7 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                     b1,
                                     [
                                         'and',
+                                        ad0,
                                         ['!=', ep, ['$x6', ['+', tc, 70136], 0]],
                                         ['or', ['u>', f_old, 4194304], ['u>', f_alt, 4194304], ['u>', f_nur, nf_loc]]
                                     ]
@@ -4771,7 +4784,7 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
                                 '$x11',
                                 ['and', ['not', need_gc], ['not', loc_trim]],
                                 ['if', ['u>', pool_b, 0], [impl, ['linux-kernel', [call, "rt_w1s_slab_pool_op", 2, 0, 0]]]],
-                                [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep],
+                                ['if', ad0, [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, ep]],
                                 [ret]
                             ]
                         ],

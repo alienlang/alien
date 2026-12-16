@@ -3101,9 +3101,23 @@ xa_air_rt_w2p_pool_g_14() ->
         '->',
         nil,
         [
-            '$x9',
-            [save_buf, ['ptr->i64', [alloca, 3088]], jn, [load, i64, ['i64->ptr', job], 8]],
-            ['call-void', "rt_w2p_pool_enter_steal", save_buf, 0],
+            '$x8',
+            [
+                save_buf,
+                ['ptr->i64', [alloca, 3088]],
+                jn,
+                [load, i64, ['i64->ptr', job], 8],
+                slim,
+                ['tc-load', 'stack-limit'],
+                can_steal,
+                [
+                    'if',
+                    ['or', ['==', slim, 0], ['and', ['u<=', slim, -8193], ['u>', ['fp-get'], ['+', slim, 8192]]]],
+                    1,
+                    0
+                ]
+            ],
+            ['$x12', can_steal, ['call-void', "rt_w2p_pool_enter_steal", save_buf, 0]],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_done"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_job"]], 0, job],
             [xadd, i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_gen"]], 0, 1],
@@ -3118,15 +3132,22 @@ xa_air_rt_w2p_pool_g_14() ->
                 0,
                 0
             ],
-            ['call-void', "rt_w2p_pool_grow", ['-', jn, 1]],
             [
-                while,
-                ['==', 1, 1],
+                '$x12',
+                can_steal,
                 [
-                    '$x9',
-                    [idx, [xadd, i64, ['i64->ptr', job], 16, 1]],
-                    ['if', ['u>=', idx, jn], [break]],
-                    ['call-void', "rt_pool_exec_task", job, idx]
+                    progn,
+                    ['call-void', "rt_w2p_pool_grow", ['-', jn, 1]],
+                    [
+                        while,
+                        ['==', 1, 1],
+                        [
+                            '$x9',
+                            [idx, [xadd, i64, ['i64->ptr', job], 16, 1]],
+                            ['if', ['u>=', idx, jn], [break]],
+                            ['call-void', "rt_pool_exec_task", job, idx]
+                        ]
+                    ]
                 ]
             ],
             [
@@ -3155,7 +3176,7 @@ xa_air_rt_w2p_pool_g_14() ->
                 ]
             ],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_job"]], 0, 0],
-            ['call-void', "rt_w2p_pool_exit_steal", save_buf]
+            ['$x12', can_steal, ['call-void', "rt_w2p_pool_exit_steal", save_buf]]
         ]
     ], [routine, "rt_b_pmap", [[fn, val], [xs, val]], '->', [val], ['if', ['==', ['tc-load', sandbox], 2], [progn, ['call-void', "rt_sb_cap_err"], [ret, [nil]]]], [
         'if',

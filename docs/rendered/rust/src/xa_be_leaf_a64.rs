@@ -2335,7 +2335,7 @@ pub fn xa_be_a64_leaf_u_compile_plan(lfn: Val, flbl: Val, c_sym: Val, ra_tgt: Va
     let ro = (if al_truthy(&(rp)) { nth(3, plan) } else { None });
     let rbl = (if (al_truthy(&(rp)) && (xa_list_len(plan) > 4)) { nth(4, plan) } else { None });
     let fm = map_put(HashMap::new(), xa_air_fn_name(lfn), vec![flbl, ""]);
-    let dm0 = if pairp(rbl) {
+    let dm0 = if (mapp(rbl) && (rbl.len() > 0)) {
         map_put(HashMap::new(), sym("xa-leaf-clone-ctx"), vec![sym("leaf-ctx"), c_sym, xa_be_leaf_bail_lbl(c_sym), p0, concat(".Lleaf_bail_ro_", c_sym), rbl])
     } else {
         xa_be_leaf_ctx_data_map(c_sym, p0)
@@ -2506,19 +2506,19 @@ pub fn xa_be_a64_leaf_u_try_td_opt_u(d: Val, flbl: Val, idx: Val, td: Val, untag
                 let mdata = xa_be_leaf_idx_mod_data(idx);
                 let ro = xa_be_leaf_md_ro(mdata);
                 let ro_names = xa_be_leaf_fn_ro_lbls(lfn, mdata);
-                let ro_err_lbls = xa_be_leaf_ro_err_mir_lbls(lfn, xa_be_leaf_wits_ro_err_blks(wits));
+                let ro_err_blks = xa_be_leaf_wits_ro_err_blks(wits);
                 let fplan0 = vec![
                     sym("leaf-c-abi"),
                     cls_list,
                     tags,
                     (if td.is_none() { xa_tgt_lookup("aarch64-linux") } else { td })
                 ];
-                let fplan = if (pairp(ro_names) || pairp(ro_err_lbls)) {
-                    vec![sym("plan-ro"), fplan0, ro_names, ro, ro_err_lbls]
+                let fplan = if (pairp(ro_names) || mapp(ro_err_blks)) {
+                    vec![sym("plan-ro"), fplan0, ro_names, ro, ro_err_blks]
                 } else {
                     fplan0
                 };
-                let plan = (if al_truthy(&(has_stk_p)) { fplan } else { (if (pairp(ro_names) || pairp(ro_err_lbls)) { vec![sym("plan-ro"), None, ro_names, ro, ro_err_lbls] } else { None }) });
+                let plan = (if al_truthy(&(has_stk_p)) { fplan } else { (if (pairp(ro_names) || mapp(ro_err_blks)) { vec![sym("plan-ro"), None, ro_names, ro, ro_err_blks] } else { None }) });
                 let eps = xa_be_leaf_entry_params(ps, tags);
                 let fixr = if al_truthy(&(has_stk_p)) {
                     xa_be_a64_leaf_fix_regs_cls(cls_list, tags, None)

@@ -5907,7 +5907,7 @@ func xaAirLR1wCntB(blocks any, b any, nb any, watch any, cnt any) any {
 	}
 }
 
-// Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+// Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
 // local
 func xaAirLR1wNcI(is any, j any, n any, nc any) any {
 	if (j >= n) {
@@ -5918,7 +5918,14 @@ func xaAirLR1wNcI(is any, j any, n any, nc any) any {
 			is,
 			alWrap((j + 1)),
 			n,
-			func() any { if alTruthy(xaAirLR1wClearsP(ins)) { return nc }; return xaAirLR1wCntOps(xaAirInstArgs(ins), nil, nc) }(),
+			func() any {
+				if (alTruthy(xaAirLR1wClearsP(ins)) &&
+					(!(alEqual(alStr(xaAirInstOp(ins)), "l.and") && (xaAirVOpArg1(nth(1, xaAirInstArgs(ins))) == -8)))) {
+					return nc
+				} else {
+					return xaAirLR1wCntOps(xaAirInstArgs(ins), nil, nc)
+				}
+			}(),
 		)
 	}
 }
@@ -5941,15 +5948,20 @@ func xaAirLR1wNcB(blocks any, b any, nb any, nc any) any {
 	}
 }
 
-// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+// If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 // local
 func xaAirLR1wSmPair(av any, ac any, p any, fx_2 any, rt0 any, nc any, sar3m any, cm any, okCm any) any {
 	w := func() any { if alEq(xaAirVOpTag(av), alSym("var")) { return alGet(sar3m, xaAirVOpArg1(av)) }; return nil }()
-	if ((w == nil) || (!(alHas(fx_2, w) || (alHas(rt0, w) && (!(alHas(nc, p))))))) {
+	fxp := ((!(w == nil)) && alHas(fx_2, w))
+	if ((w == nil) || (!(alTruthy(fxp) || (alHas(rt0, w) && (!(alHas(nc, p))))))) {
 		return nil
 	} else if alEq(xaAirVOpTag(ac), alSym("imm-i")) {
 		c := xaAirVOpArg1(ac)
-		if (numberp(c) && (!f64p(c)) && (!(c == 0)) && (alMod(c, 8) == 0)) {
+		if (numberp(c) &&
+			(!f64p(c)) &&
+			(!(c == 0)) &&
+			(alTruthy(fxp) || (!(c == 8))) &&
+			(alMod(c, 8) == 0)) {
 			return []any{w, []any{alSym("imm-i"), alDiv(c, 8)}, nil}
 		} else {
 			return nil
@@ -5958,7 +5970,7 @@ func xaAirLR1wSmPair(av any, ac any, p any, fx_2 any, rt0 any, nc any, sar3m any
 		kn := xaAirVOpArg1(ac)
 		c := func() any { if alEqual(kn, w) { return nil }; return alGet(cm, kn) }()
 		c8 := func() any { if (c == nil) { return 0 }; return alDiv(c, 8) }()
-		if (c == nil) {
+		if ((c == nil) || ((!alTruthy(fxp)) && (c == 8))) {
 			return nil
 		} else if ((c8 >= -2147483648) && (c8 <= 2147483647)) {
 			return []any{w, []any{alSym("imm-i"), c8}, kn}

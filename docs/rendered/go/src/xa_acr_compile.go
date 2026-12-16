@@ -3986,8 +3986,11 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			cbs := xaFfiCollectCallbacks(cmod0b)
 			hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 			extraRoots := xaAppendFast(
-				func() any { if alTruthy(libP) { return xaFfiEbRtRoots() }; return nil }(),
-				xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls)),
+				func() any { if pairp(exps) { return []any{"rt_lib_exit_maybe_trim"} }; return nil }(),
+				xaAppendFast(
+					func() any { if alTruthy(libP) { return xaFfiEbRtRoots() }; return nil }(),
+					xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls)),
+				),
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
