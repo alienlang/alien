@@ -3469,7 +3469,6 @@ fun xaAirRtPalDarwinReuseRoutines(): Any? {
             listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "impl",
-                listOf("static", listOf("ret", 0L)),
                 listOf("windows", listOf("ret", 0L)),
                 listOf("wasm32", listOf("ret", 0L)),
                 listOf(
@@ -3534,7 +3533,6 @@ fun xaAirRtPalDarwinReuseRoutines(): Any? {
             listOf("attrs", "noguard", "no-tc"),
             listOf(
                 "impl",
-                listOf("static", listOf("ret", 0L)),
                 listOf("windows", listOf("ret", 0L)),
                 listOf("wasm32", listOf("ret", 0L)),
                 listOf(
@@ -3881,7 +3879,6 @@ fun xaAirRtPalLibTrimRoutines(): Any? {
         listOf("attrs", "noguard"),
         listOf(
             "impl",
-            listOf("static", listOf("ret")),
             listOf("windows", listOf("ret")),
             listOf("wasm32", listOf("ret")),
             listOf(

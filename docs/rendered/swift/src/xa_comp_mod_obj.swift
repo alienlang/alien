@@ -1303,7 +1303,7 @@ private func xaObjX64CompactStubsLive(_ alts: Any?, _ rtFns: Any?, _ refM: Any?,
 private func xaObjX64ImplStaticArmP(_ arms: Any?) -> Any? {
     if arms == nil {
         return nil
-    } else if (pairp(arms.0) && symbolp(arms.0.0) && stringDowncase(String(arms.0.0)) == "static") {
+    } else if (pairp(arms.0) && arms.0.0 == "static") {
         return true
     } else {
         return xaObjX64ImplStaticArmP(arms.1)
@@ -1319,7 +1319,7 @@ private func xaObjX64HasStaticImplP(_ stk: Any?) -> Any? {
         let rem = stk.1
         if !pairp(x) {
             return xaObjX64HasStaticImplP(rem)
-        } else if (symbolp(x.0) && stringDowncase(String(x.0)) == "impl" && xaObjX64ImplStaticArmP(x.1) != nil) {
+        } else if (x.0 == "impl" && xaObjX64ImplStaticArmP(x.1) != nil) {
             return true
         } else {
             return xaObjX64HasStaticImplP((x.0, (x.1, rem)))

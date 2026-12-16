@@ -11079,7 +11079,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       )
     )
-  ), sexp(al_sym("routine"), "rt_lib_exit_maybe_trim_slow", nullptr, al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("impl"), sexp(al_sym("static"), sexp(al_sym("ret"))), sexp(al_sym("windows"), sexp(al_sym("ret"))), sexp(al_sym("wasm32"), sexp(al_sym("ret"))), sexp(al_sym("portable"), sexp(
+  ), sexp(al_sym("routine"), "rt_lib_exit_maybe_trim_slow", nullptr, al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("impl"), sexp(al_sym("windows"), sexp(al_sym("ret"))), sexp(al_sym("wasm32"), sexp(al_sym("ret"))), sexp(al_sym("portable"), sexp(
     al_sym("let*"),
     sexp(
       sexp(
@@ -11519,7 +11519,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
       al_sym("impl"),
-      sexp(al_sym("static"), sexp(al_sym("ret"))),
       sexp(al_sym("windows"), sexp(al_sym("ret"))),
       sexp(al_sym("wasm32"), sexp(al_sym("ret"))),
       sexp(

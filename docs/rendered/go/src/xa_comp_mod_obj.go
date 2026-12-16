@@ -1625,9 +1625,7 @@ func xaObjX64CompactStubsLive(alts any, rtFns any, refM any, seen any, acc any) 
 func xaObjX64ImplStaticArmP(arms any) any {
 	if (arms == nil) {
 		return nil
-	} else if (pairp(alHead(arms)) &&
-		symbolp(alHead(alHead(arms))) &&
-		alEqual(stringDowncase(alStr(alHead(alHead(arms)))), "static")) {
+	} else if (pairp(alHead(arms)) && alEq(alHead(alHead(arms)), alSym("static"))) {
 		return true
 	} else {
 		return xaObjX64ImplStaticArmP(alTail(arms))
@@ -1644,9 +1642,7 @@ func xaObjX64HasStaticImplP(stk any) any {
 		rem := alTail(stk)
 		if (!pairp(x)) {
 			return xaObjX64HasStaticImplP(rem)
-		} else if (symbolp(alHead(x)) &&
-			alEqual(stringDowncase(alStr(alHead(x))), "impl") &&
-			alTruthy(xaObjX64ImplStaticArmP(alTail(x)))) {
+		} else if (alEq(alHead(x), alSym("impl")) && alTruthy(xaObjX64ImplStaticArmP(alTail(x)))) {
 			return true
 		} else {
 			return xaObjX64HasStaticImplP(alCons(alHead(x), alCons(alTail(x), rem)))

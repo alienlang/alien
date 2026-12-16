@@ -104,8 +104,8 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
                 listOf(
                     "portable",
                     listOf(
-                        "\$x9",
-                        listOf("cur", listOf("\$x6", listOf("sym-addr", "rt_perm_chunk_head"), 0L)),
+                        "\$x8",
+                        listOf("hp", listOf("sym-addr", "rt_perm_chunk_head"), "cur", listOf("\$x6", "hp", 0L)),
                         listOf(
                             "while",
                             listOf("!=", "cur", 0L),
@@ -121,7 +121,7 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
                                 listOf("set!", "cur", "nxt")
                             )
                         ),
-                        listOf("\$x45", listOf("sym-addr", "rt_perm_chunk_head"), 0L, 0L),
+                        listOf("\$x45", "hp", 0L, 0L),
                         listOf("\$x45", listOf("sym-addr", "rt_perm_ptr"), 0L, 0L),
                         listOf("\$x45", listOf("sym-addr", "rt_perm_end"), 0L, 0L),
                         listOf("\$x45", listOf("sym-addr", "rt_bss_str_cache"), 0L, 0L)
@@ -830,20 +830,17 @@ private fun xaAirRtPalLibInitAndRollback(): Any? {
                 listOf(
                     "portable",
                     listOf(
-                        "let",
+                        "let*",
                         listOf(
-                            listOf(
-                                "sb",
-                                "i64",
-                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L)
-                            )
+                            listOf("sbp", "i64", listOf("sym-addr", "rt_sym_buckets")),
+                            listOf("sb", "i64", listOf("load", "i64", listOf("i64->ptr", "sbp"), 0L))
                         ),
                         listOf(
                             "if",
                             listOf("!=", "sb", 0L),
                             listOf(
                                 "progn",
-                                listOf("\$x45", listOf("sym-addr", "rt_sym_buckets"), 0L, 0L),
+                                listOf("\$x45", "sbp", 0L, 0L),
                                 listOf("call-void", "rt_pal_munmap_raw", "sb", 135168L)
                             )
                         )
@@ -1032,20 +1029,18 @@ private fun xaAirRtPalLibInitAndAttach(): Any? {
                     "portable",
                     listOf(
                         "let",
-                        listOf(listOf("spins", "i64", 0L)),
+                        listOf(
+                            listOf("spins", "i64", 0L),
+                            listOf("ist", "i64", listOf("sym-addr", "rt_lib_init_state")),
+                            listOf("iow", "i64", listOf("sym-addr", "rt_lib_init_owner"))
+                        ),
                         listOf(
                             "while",
                             listOf("==", 1L, 1L),
                             listOf("call-void", "rt_lib_lock_acquire"),
                             listOf(
                                 "let",
-                                listOf(
-                                    listOf(
-                                        "st",
-                                        "i64",
-                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L)
-                                    )
-                                ),
+                                listOf(listOf("st", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "ist"), 0L))),
                                 listOf(
                                     "if",
                                     listOf("==", "st", 1L),
@@ -1056,19 +1051,14 @@ private fun xaAirRtPalLibInitAndAttach(): Any? {
                                     "st",
                                     listOf(
                                         "progn",
-                                        listOf(
-                                            "\$x45",
-                                            listOf("sym-addr", "rt_lib_init_owner"),
-                                            0L,
-                                            listOf("call-ext-raw", "pthread_self", 0L)
-                                        ),
-                                        listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 2L),
+                                        listOf("\$x45", "iow", 0L, listOf("call-ext-raw", "pthread_self", 0L)),
+                                        listOf("\$x48", "ist", 0L, 2L),
                                         listOf("call-void", "rt_lib_lock_release"),
                                         listOf(
                                             "\$x9",
                                             listOf("rc", listOf("call", "rt_lib_do_init")),
                                             listOf("call-void", "rt_lib_lock_acquire"),
-                                            listOf("\$x45", listOf("sym-addr", "rt_lib_init_owner"), 0L, 0L),
+                                            listOf("\$x45", "iow", 0L, 0L),
                                             listOf(
                                                 "if",
                                                 listOf("==", "rc", 0L),
@@ -1083,14 +1073,9 @@ private fun xaAirRtPalLibInitAndAttach(): Any? {
                                                         0L,
                                                         listOf("trunc", "i8", 0L)
                                                     ),
-                                                    listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 1L)
+                                                    listOf("\$x48", "ist", 0L, 1L)
                                                 ),
-                                                listOf(
-                                                    "\$x48",
-                                                    listOf("sym-addr", "rt_lib_init_state"),
-                                                    0L,
-                                                    listOf("if", listOf("==", "rc", -4L), 0L, "rc")
-                                                )
+                                                listOf("\$x48", "ist", 0L, listOf("if", listOf("==", "rc", -4L), 0L, "rc"))
                                             ),
                                             listOf("call-void", "rt_lib_lock_release"),
                                             listOf("ret", listOf("if", listOf("==", "rc", 0L), 0L, -1L))
@@ -1102,11 +1087,7 @@ private fun xaAirRtPalLibInitAndAttach(): Any? {
                                     listOf("==", "st", 2L),
                                     listOf(
                                         "\$x11",
-                                        listOf(
-                                            "==",
-                                            listOf("\$x6", listOf("sym-addr", "rt_lib_init_owner"), 0L),
-                                            listOf("call-ext-raw", "pthread_self", 0L)
-                                        ),
+                                        listOf("==", listOf("\$x6", "iow", 0L), listOf("call-ext-raw", "pthread_self", 0L)),
                                         listOf(
                                             "call-void",
                                             "rt_lib_set_init_err",
@@ -2469,13 +2450,11 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                     "portable",
                     listOf("call-void", "rt_lib_lock_acquire"),
                     listOf(
-                        "let",
+                        "let*",
                         listOf(
-                            listOf(
-                                "st",
-                                "i64",
-                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L)
-                            )
+                            listOf("ist", "i64", listOf("sym-addr", "rt_lib_init_state")),
+                            listOf("tcc", "i64", listOf("sym-addr", "rt_lib_tc_count")),
+                            listOf("st", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "ist"), 0L))
                         ),
                         listOf(
                             "if",
@@ -2487,7 +2466,7 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                             listOf("==", "st", 0L),
                             listOf(
                                 "progn",
-                                listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
+                                listOf("\$x48", "ist", 0L, -2L),
                                 listOf("call-void", "rt_lib_lock_release"),
                                 listOf("ret", 0L)
                             )
@@ -2512,14 +2491,14 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                                 ),
                                 listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", -1L))
                             ),
-                            listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
+                            listOf("\$x48", "ist", 0L, -2L),
                             listOf("call-void", "rt_lib_lock_release"),
                             listOf("ret", 0L)
                         ),
                         listOf(
                             "\$x11",
                             listOf("==", "st", -3L),
-                            listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 4L),
+                            listOf("\$x48", "ist", 0L, 4L),
                             listOf("call-void", "rt_lib_lock_release"),
                             listOf(
                                 "\$x9",
@@ -2528,11 +2507,11 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                                 listOf(
                                     "\$x11",
                                     listOf("!=", "frc", 0L),
-                                    listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -3L),
+                                    listOf("\$x48", "ist", 0L, -3L),
                                     listOf("call-void", "rt_lib_lock_release"),
                                     listOf("ret", -1L)
                                 ),
-                                listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
+                                listOf("\$x48", "ist", 0L, -2L),
                                 listOf("call-void", "rt_lib_release_globals"),
                                 listOf("call-void", "rt_lib_lock_release"),
                                 listOf("ret", 0L)
@@ -2545,37 +2524,29 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                         ),
                         listOf(
                             "if",
-                            listOf(
-                                "!=",
-                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_tc_count")), 0L),
-                                0L
-                            ),
+                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", "tcc"), 0L), 0L),
                             listOf("progn", listOf("call-void", "rt_lib_lock_release"), listOf("ret", -1L))
                         ),
-                        listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 3L),
-                        listOf("call-void", "rt_lib_lock_release")
-                    ),
-                    listOf(
-                        "\$x9",
-                        listOf("src", listOf("call", "rt_lib_stop_threads")),
-                        listOf("call-void", "rt_lib_lock_acquire"),
+                        listOf("\$x48", "ist", 0L, 3L),
+                        listOf("call-void", "rt_lib_lock_release"),
                         listOf(
-                            "\$x11",
+                            "\$x9",
+                            listOf("src", listOf("call", "rt_lib_stop_threads")),
+                            listOf("call-void", "rt_lib_lock_acquire"),
                             listOf(
-                                "or",
-                                listOf("!=", "src", 0L),
+                                "\$x11",
                                 listOf(
-                                    "!=",
-                                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_tc_count")), 0L),
-                                    0L
-                                )
-                            ),
-                            listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, 1L),
-                            listOf("call-void", "rt_lib_lock_release"),
-                            listOf("ret", -1L)
-                        )
+                                    "or",
+                                    listOf("!=", "src", 0L),
+                                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", "tcc"), 0L), 0L)
+                                ),
+                                listOf("\$x48", "ist", 0L, 1L),
+                                listOf("call-void", "rt_lib_lock_release"),
+                                listOf("ret", -1L)
+                            )
+                        ),
+                        listOf("\$x48", "ist", 0L, -2L)
                     ),
-                    listOf("\$x48", listOf("sym-addr", "rt_lib_init_state"), 0L, -2L),
                     listOf(
                         "let",
                         listOf(
@@ -2607,55 +2578,70 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                 listOf(
                     "portable",
                     listOf(
-                        "if",
+                        "let",
                         listOf(
-                            "==",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L),
-                            1L
+                            listOf("ist", "i64", listOf("sym-addr", "rt_lib_init_state")),
+                            listOf("tkp", "i64", listOf("sym-addr", "rt_lib_tc_key"))
                         ),
                         listOf(
-                            "\$x8",
+                            "if",
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ist"), 0L), 1L),
                             listOf(
-                                "key",
-                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_tc_key")), 0L),
-                                "tc",
-                                listOf("call-ext-raw", "pthread_getspecific", 0L, "key")
-                            ),
-                            listOf(
-                                "if",
-                                listOf("!=", "tc", 0L),
+                                "\$x8",
                                 listOf(
-                                    "ret",
+                                    "key",
+                                    listOf("load", "i64", listOf("i64->ptr", "tkp"), 0L),
+                                    "tc",
+                                    listOf("call-ext-raw", "pthread_getspecific", 0L, "key")
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf("!=", "tc", 0L),
                                     listOf(
-                                        "if",
-                                        listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L), 0L),
-                                        listOf("+", "tc", 65536L),
-                                        0L
+                                        "ret",
+                                        listOf(
+                                            "if",
+                                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L), 0L),
+                                            listOf("+", "tc", 65536L),
+                                            0L
+                                        )
                                     )
                                 )
                             )
-                        )
-                    ),
-                    listOf("call-void", "rt_lib_lock_acquire"),
-                    listOf(
-                        "\$x9",
-                        listOf(
-                            "st",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L),
-                            "res",
-                            0L
                         ),
+                        listOf("call-void", "rt_lib_lock_acquire"),
                         listOf(
-                            "\$x13",
-                            "st",
+                            "\$x9",
+                            listOf("st", listOf("load-acq", "i64", listOf("i64->ptr", "ist"), 0L), "res", 0L, "chk_eb", 1L),
                             listOf(
-                                "\$x9",
-                                listOf("eb0", listOf("sym-addr", "rt_lib_init_errbuf")),
-                                listOf("\$x12", listOf("\$x5", listOf("i64->ptr", "eb0"), 0L), listOf("set!", "res", "eb0"))
+                                "if",
+                                listOf("==", "st", 1L),
+                                listOf(
+                                    "\$x8",
+                                    listOf(
+                                        "key",
+                                        listOf("load", "i64", listOf("i64->ptr", "tkp"), 0L),
+                                        "tc",
+                                        listOf("call-ext-raw", "pthread_getspecific", 0L, "key")
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf("!=", "tc", 0L),
+                                        listOf(
+                                            "progn",
+                                            listOf("set!", "chk_eb", 0L),
+                                            listOf(
+                                                "if",
+                                                listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L), 0L),
+                                                listOf("set!", "res", listOf("+", "tc", 65536L))
+                                            )
+                                        )
+                                    )
+                                )
                             ),
                             listOf(
                                 "if",
-                                listOf("!=", "st", 1L),
+                                listOf("!=", "chk_eb", 0L),
                                 listOf(
                                     "let",
                                     listOf(listOf("eb", "i64", listOf("sym-addr", "rt_lib_init_errbuf"))),
@@ -2664,38 +2650,11 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                                         listOf("!=", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "eb"), 0L)), 0L),
                                         listOf("set!", "res", "eb")
                                     )
-                                ),
-                                listOf(
-                                    "\$x8",
-                                    listOf(
-                                        "key",
-                                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_tc_key")), 0L),
-                                        "tc",
-                                        listOf("call-ext-raw", "pthread_getspecific", 0L, "key")
-                                    ),
-                                    listOf(
-                                        "if",
-                                        listOf("==", "tc", 0L),
-                                        listOf(
-                                            "let",
-                                            listOf(listOf("eb", "i64", listOf("sym-addr", "rt_lib_init_errbuf"))),
-                                            listOf(
-                                                "if",
-                                                listOf("!=", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "eb"), 0L)), 0L),
-                                                listOf("set!", "res", "eb")
-                                            )
-                                        ),
-                                        listOf(
-                                            "if",
-                                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L), 0L),
-                                            listOf("set!", "res", listOf("+", "tc", 65536L))
-                                        )
-                                    )
                                 )
-                            )
-                        ),
-                        listOf("call-void", "rt_lib_lock_release"),
-                        listOf("ret", "res")
+                            ),
+                            listOf("call-void", "rt_lib_lock_release"),
+                            listOf("ret", "res")
+                        )
                     )
                 )
             )

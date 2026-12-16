@@ -7369,7 +7369,7 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                 ]
             ]
         ]
-    ], vec![sym("routine"), "rt_lib_exit_maybe_trim_slow", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("impl"), vec![sym("static"), vec![sym("ret")]], vec![sym("windows"), vec![sym("ret")]], vec![sym("wasm32"), vec![sym("ret")]], vec![sym("portable"), vec![
+    ], vec![sym("routine"), "rt_lib_exit_maybe_trim_slow", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("impl"), vec![sym("windows"), vec![sym("ret")]], vec![sym("wasm32"), vec![sym("ret")]], vec![sym("portable"), vec![
         sym("let*"),
         vec![
             vec![
@@ -7699,7 +7699,6 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
         vec![sym("attrs"), sym("noguard")],
         vec![
             sym("impl"),
-            vec![sym("static"), vec![sym("ret")]],
             vec![sym("windows"), vec![sym("ret")]],
             vec![sym("wasm32"), vec![sym("ret")]],
             vec![
