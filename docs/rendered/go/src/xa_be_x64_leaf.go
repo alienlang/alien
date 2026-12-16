@@ -914,6 +914,7 @@ func xaBeX64LeafReadsRegP(ins any, r any) any {
 			6,
 			7,
 			8,
+			15,
 			16,
 			51,
 			80,
