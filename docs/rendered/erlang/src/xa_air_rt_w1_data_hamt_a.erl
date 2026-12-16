@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 31 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_arch_arms/3, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_hamt_a_routines_lazy/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
+-export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_arch_arms/3, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_tmpls_ctx/0, xa_air_rt_w1d_hamt_a_expand_one/3, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_hamt_a_routines_lazy/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
 
 %% Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
 % local
@@ -4191,6 +4191,60 @@ xa_air_rt_w1d_hamt_a_with(P01, P16) ->
         ]
     ).
 
+%% Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells.
+% local
+xa_air_rt_w1d_hamt_a_hdr_map() ->
+    xa_air_rt_w1n_index_tmpls(
+        [
+            ['alloc-s', arg0, [val], [attrs, noguard]],
+            ['alloc-f', arg0, [val], [attrs, noguard]],
+            ['str-leaf', arg0, [val], [attrs, noguard]],
+            ['map-str', [[root, val], [k, val]], [val], [attrs, noguard]],
+            ['map-str-sub', [[node, val], [k, val], [h0, i64]], [val], [attrs, noguard]],
+            ['no-nan', [[hn, val]], [i64], [attrs, noguard]],
+            ['no-nan-sb', [[hn, val]], [i64], [attrs, noguard]],
+            ['hnode-eq', [[hn1, val], [hn2, val], ['rem', i64], [slim, i64]], [i64], [attrs, noguard]],
+            ['hnode-eq-sb', [[hn1, val], [hn2, val], ['rem', i64], [slim, i64]], [i64], [attrs, noguard]],
+            ['map-raw', [[m, val], [k, val]], [val], [attrs, noguard]],
+            ['map-chk', [[m, val], [k, val]], [val], [attrs, noguard]],
+            ['map-sym', [[m, val], [k, val]], [val], [attrs, noguard]],
+            ['map-id-sub', [[node, val], [k, val], [h0, i64]], [val], [attrs, noguard]]
+        ],
+        #{}
+    ).
+
+%% Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand.
+xa_air_rt_w1d_hamt_a_tmpls_ctx() ->
+    Fg = xa_air_rt_w1d_hamt_a_frags(),
+    Fk = al_car(Fg),
+    Fv = [al_cdr(Fg)],
+    T0 = xa_air_rt_w1d_concat([xa_air_rt_w1d_hamt_a_tmpls_1(), xa_air_rt_w1d_hamt_a_tmpls_2()]),
+    T1 = al_car(xa_air_rt_sub_rows(T0, Fk, Fv, nil)),
+    Tmpls = al_car(xa_air_rt_sub_rows(T1, Fk, Fv, nil)),
+    [xa_air_rt_w1n_index_tmpls(Tmpls, #{}), Fk, Fv].
+
+%% Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup).
+xa_air_rt_w1d_hamt_a_expand_one(It, Ctx, IsP03) ->
+    It1 = case al_truthy(IsP03) of
+        true -> al_car(xa_air_rt_sub_rows(It, al_nth(1, Ctx), al_nth(2, Ctx), nil));
+        false -> It
+    end,
+    case (al_nth(3, It1) =:= '->') of
+        true -> It1;
+        false ->
+            E = maps:get(al_nth(2, It1), al_nth(0, Ctx), nil),
+            case (E =:= nil orelse E =:= []) of
+                true -> error("xa-air-rt-w1d-hamt-a-find: unknown template");
+                false -> nil
+            end,
+            al_car(xa_air_rt_sub_rows(
+    al_nth(2, E),
+    al_nth(1, E),
+    [al_cons(al_nth(1, It1), al_cdr(al_cdr(al_cdr(It1))))],
+    nil
+))
+    end.
+
 %% Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
 xa_air_rt_w1d_hamt_a_routines() ->
     xa_air_rt_w1d_hamt_a_with(
@@ -4198,11 +4252,30 @@ xa_air_rt_w1d_hamt_a_routines() ->
         xa_air_rt_w1n_expand_list(xa_air_rt_w1d_hamt_part_16(), nil, xa_air_rt_w1n_stmpl(), nil)
     ).
 
-%% Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+%% Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy.
 xa_air_rt_w1d_hamt_a_routines_lazy() ->
-    xa_air_rt_w1d_hamt_a_with(
-        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), w2p, nil, nil),
-        xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), w2p, nil, nil)
+    Hm = xa_air_rt_w1d_hamt_a_hdr_map(),
+    xa_air_rt_w1d_concat(
+        [
+            xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_01(), w2p, nil, nil),
+            [xa_air_rt_w1d_hash_d_form(), xa_air_rt_w1d_hash_d_pack_form()],
+            xa_air_rt_w1n_lazy_tmpl_parts([xa_air_rt_w1d_hamt_part_02()], nil, 'hamt-a', Hm, nil),
+            xa_air_rt_w1n_lazy_tmpl_parts([xa_air_rt_w1d_hamt_part_03()], nil, 'hamt-a3', nil, nil),
+            xa_air_rt_w1n_lazy_tmpl_parts(
+                [
+                    xa_air_rt_w1d_hamt_part_05(),
+                    xa_air_rt_w1d_hamt_part_06(),
+                    xa_air_rt_w1d_hamt_part_08(),
+                    xa_air_rt_w1d_hamt_part_11(),
+                    xa_air_rt_w1d_hamt_part_12()
+                ],
+                nil,
+                'hamt-a',
+                Hm,
+                nil
+            ),
+            xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_hamt_part_16(), w2p, nil, nil)
+        ]
     ).
 
 %% Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.

@@ -1669,17 +1669,69 @@
           nil tmpls nil)
         p16))))
 
+;; Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells.
+(def- xa-air-rt-w1d-hamt-a-hdr-map ()
+  (xa-air-rt-w1n-index-tmpls
+    '((alloc-s arg0 (val) (attrs noguard))
+      (alloc-f arg0 (val) (attrs noguard))
+      (str-leaf arg0 (val) (attrs noguard))
+      (map-str ((root val) (k val)) (val) (attrs noguard))
+      (map-str-sub ((node val) (k val) (h0 i64)) (val) (attrs noguard))
+      (no-nan ((hn val)) (i64) (attrs noguard))
+      (no-nan-sb ((hn val)) (i64) (attrs noguard))
+      (hnode-eq ((hn1 val) (hn2 val) (rem i64) (slim i64)) (i64) (attrs noguard))
+      (hnode-eq-sb ((hn1 val) (hn2 val) (rem i64) (slim i64)) (i64) (attrs noguard))
+      (map-raw ((m val) (k val)) (val) (attrs noguard))
+      (map-chk ((m val) (k val)) (val) (attrs noguard))
+      (map-sym ((m val) (k val)) (val) (attrs noguard))
+      (map-id-sub ((node val) (k val) (h0 i64)) (val) (attrs noguard)))
+    (map)))
+
+;; Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand.
+(def xa-air-rt-w1d-hamt-a-tmpls-ctx ()
+  (let* ((fg (xa-air-rt-w1d-hamt-a-frags))
+         (fk (car fg))
+         (fv (list (cdr fg)))
+         (t0 (xa-air-rt-w1d-concat
+               (list (xa-air-rt-w1d-hamt-a-tmpls-1) (xa-air-rt-w1d-hamt-a-tmpls-2))))
+         (t1 (car (xa-air-rt-sub-rows t0 fk fv nil)))
+         (tmpls (car (xa-air-rt-sub-rows t1 fk fv nil))))
+    (list (xa-air-rt-w1n-index-tmpls tmpls (map)) fk fv)))
+
+;; Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup).
+(def xa-air-rt-w1d-hamt-a-expand-one (it ctx is-p03)
+  (let ((it1 (if is-p03 (car (xa-air-rt-sub-rows it (nth 1 ctx) (nth 2 ctx) nil)) it)))
+    (if (eq (nth 3 it1) '->)
+      it1
+      (let ((e (get (nth 0 ctx) (nth 2 it1))))
+        (if (null e) (error "xa-air-rt-w1d-hamt-a-find: unknown template"))
+        (car (xa-air-rt-sub-rows (nth 2 e) (nth 1 e)
+               (list (cons (nth 1 it1) (cdr (cdr (cdr it1))))) nil))))))
+
 ;; Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
 (def xa-air-rt-w1d-hamt-a-routines ()
   (xa-air-rt-w1d-hamt-a-with
     (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-hamt-part-01) nil (xa-air-rt-w1n-stmpl) nil)
     (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-hamt-part-16) nil (xa-air-rt-w1n-stmpl) nil)))
 
-;; Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+;; Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy.
 (def xa-air-rt-w1d-hamt-a-routines-lazy ()
-  (xa-air-rt-w1d-hamt-a-with
-    (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-hamt-part-01) 'w2p nil nil)
-    (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-hamt-part-16) 'w2p nil nil)))
+  (let ((hm (xa-air-rt-w1d-hamt-a-hdr-map)))
+    (xa-air-rt-w1d-concat
+      (list
+        (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-hamt-part-01) 'w2p nil nil)
+        (list (xa-air-rt-w1d-hash-d-form) (xa-air-rt-w1d-hash-d-pack-form))
+        (xa-air-rt-w1n-lazy-tmpl-parts (list (xa-air-rt-w1d-hamt-part-02)) nil 'hamt-a hm nil)
+        (xa-air-rt-w1n-lazy-tmpl-parts (list (xa-air-rt-w1d-hamt-part-03)) nil 'hamt-a3 nil nil)
+        (xa-air-rt-w1n-lazy-tmpl-parts
+          (list
+            (xa-air-rt-w1d-hamt-part-05)
+            (xa-air-rt-w1d-hamt-part-06)
+            (xa-air-rt-w1d-hamt-part-08)
+            (xa-air-rt-w1d-hamt-part-11)
+            (xa-air-rt-w1d-hamt-part-12))
+          nil 'hamt-a hm nil)
+        (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-hamt-part-16) 'w2p nil nil)))))
 
 ;; Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints.
 (def xa-air-rt-w1d-ext-bytes-f32-beam-api ()

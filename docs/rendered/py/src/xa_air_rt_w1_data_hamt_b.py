@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -8412,29 +8412,118 @@ def xa_air_rt_w1d_map_tail_raw():
         ]
     )
 
-# Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
+# Exact ABI header map `{tmpl-sym -> (params rets attrs)}` for HAMT-B lazy shells.
 # local
-def xa_air_rt_w1d_map_routines_with(hamt_a_rs, tail_rs):
-    return xa_air_rt_w1d_concat(
+def xa_air_rt_w1d_hamt_b_hdr_map():
+    return xa_air_rt_w1n_index_tmpls(
         [
-            hamt_a_rs,
-            xa_air_rt_w1d_hamt_expand([
-                xa_air_rt_w1d_hamt_p17(),
-                xa_air_rt_w1d_hamt_p18(),
-                xa_air_rt_w1d_hamt_p19(),
-                xa_air_rt_w1d_hamt_p20(),
-                xa_air_rt_w1d_hamt_p21(),
-                xa_air_rt_w1d_hamt_p22()
-            ], None, xa_air_rt_w1d_hamt_tmpls(), None),
-            tail_rs
-        ]
+            [
+                sym("split"),
+                [
+                    [sym("m"), sym("val")],
+                    [sym("k"), sym("val")],
+                    [sym("v"), sym("val")],
+                    [sym("h"), sym("i64")],
+                    [sym("sflag"), sym("i64")]
+                ],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("leaf"),
+                [
+                    sym("app-ev"),
+                    [sym("m"), sym("val")],
+                    [sym("k"), sym("val")],
+                    [sym("v"), sym("val")],
+                    [sym("h"), sym("i64")],
+                    [sym("sflag"), sym("i64")]
+                ],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("lvl2"),
+                [
+                    [sym("m"), sym("val")],
+                    [sym("k"), sym("val")],
+                    [sym("v"), sym("val")],
+                    [sym("h"), sym("i64")],
+                    [sym("r_slot"), sym("i64")]
+                ],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("fbip"),
+                [
+                    [sym("m"), sym("val")],
+                    [sym("k"), sym("val")],
+                    [sym("v"), sym("val")],
+                    [sym("h"), sym("i64")],
+                    [sym("r_slot"), sym("i64")]
+                ],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("mid"),
+                [[sym("m"), sym("val")], [sym("k"), sym("val")], [sym("v"), sym("val")], [sym("slen"), sym("i64")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ],
+            [
+                sym("upd"),
+                [sym("app-p3"), [sym("m"), sym("val")], [sym("k"), sym("val")], [sym("v"), sym("val")]],
+                [sym("val")],
+                [sym("attrs"), sym("noguard")]
+            ]
+        ],
+        {}
     )
+
+# Public indexed template map for lazy HAMT-B routine expansion (expected O(1) lookup).
+def xa_air_rt_w1d_hamt_b_tmpls():
+    return xa_air_rt_w1n_index_tmpls(xa_air_rt_w1d_hamt_tmpls(), {})
+
+# Public helper expanding a single HAMT-B template item on demand (expected O(1) map lookup).
+def xa_air_rt_w1d_hamt_b_expand_one(it, tmpls_m):
+    if al_eq(nth(3, it), sym("->")):
+        return it
+    else:
+        e = tmpls_m.get(nth(2, it))
+        if (e is None):
+            raise RuntimeError("xa-air-rt-w1d-hamt-find: unknown template")
+        return head(xa_air_rt_sub_rows(nth(2, e), nth(1, e), [cons(nth(1, it), tail(tail(tail(it))))], None))
+
+# Raw HAMT-B template part list (parts 17..22).
+# local
+def xa_air_rt_w1d_hamt_b_parts():
+    return [
+        xa_air_rt_w1d_hamt_p17(),
+        xa_air_rt_w1d_hamt_p18(),
+        xa_air_rt_w1d_hamt_p19(),
+        xa_air_rt_w1d_hamt_p20(),
+        xa_air_rt_w1d_hamt_p21(),
+        xa_air_rt_w1d_hamt_p22()
+    ]
+
+# Internal helper assembling HAMT map routines with caller-supplied hamt-a, mid, and tail (eager or lazy).
+# local
+def xa_air_rt_w1d_map_routines_with(hamt_a_rs, mid_rs, tail_rs):
+    return xa_air_rt_w1d_concat([hamt_a_rs, mid_rs, tail_rs])
 
 # Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 def xa_air_rt_w1d_map_routines():
-    return xa_air_rt_w1d_map_routines_with(xa_air_rt_w1d_hamt_a_routines(), xa_air_rt_w1n_expand_list(xa_air_rt_w1d_map_tail_raw(), None, xa_air_rt_w1n_stmpl(), None))
+    return xa_air_rt_w1d_map_routines_with(xa_air_rt_w1d_hamt_a_routines(), xa_air_rt_w1d_hamt_expand(xa_air_rt_w1d_hamt_b_parts(), None, xa_air_rt_w1d_hamt_tmpls(), None), xa_air_rt_w1n_expand_list(xa_air_rt_w1d_map_tail_raw(), None, xa_air_rt_w1n_stmpl(), None))
 
-# Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
+# Lazy HAMT map routines keeping hamt-a, hamt-b template parts, and tail bodies unexpanded until reachable.
 def xa_air_rt_w1d_map_routines_lazy():
-    return xa_air_rt_w1d_map_routines_with(xa_air_rt_w1d_hamt_a_routines_lazy(), xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_map_tail_raw(), sym("w2p"), None, None))
+    return xa_air_rt_w1d_map_routines_with(xa_air_rt_w1d_hamt_a_routines_lazy(), xa_air_rt_w1n_lazy_tmpl_parts(
+        xa_air_rt_w1d_hamt_b_parts(),
+        None,
+        sym("hamt-b"),
+        xa_air_rt_w1d_hamt_b_hdr_map(),
+        None
+    ), xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_map_tail_raw(), sym("w2p"), None, None))
 

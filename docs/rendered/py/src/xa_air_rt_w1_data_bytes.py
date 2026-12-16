@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 35 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 36 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -11081,6 +11081,10 @@ def xa_air_rt_w1d_bgrp_all():
             )
         )
     )
+
+# Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy.
+def xa_air_rt_w1d_simd_mask_f64_raw():
+    return xa_air_rt_w1d_mgrp_1()
 
 # SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
 def xa_air_rt_w1d_simd_mask_f64():
