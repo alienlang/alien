@@ -672,6 +672,7 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                     ['$x48', ['sym-addr', "rt_const_frozen"], 0, 0],
                     ['call-void', "rt_lib_free_orphans_raw"],
                     ['call-void', "rt_lib_free_perm_slabs"],
+                    ['call-void', "rt_ffi_slab_shutdown"],
                     [
                         'let',
                         [['_dr', i64, [call, "rt_w1s_slab_pool_op", 2, 0, 0]]],
@@ -2075,6 +2076,24 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                 [static, [ret, 0]],
                 [
                     portable,
+                    [
+                        'if',
+                        ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
+                        [
+                            '$x8',
+                            [
+                                key,
+                                [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0],
+                                tc,
+                                ['call-ext-raw', "pthread_getspecific", 0, key]
+                            ],
+                            [
+                                'if',
+                                ['!=', tc, 0],
+                                [ret, ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0], ['+', tc, 65536], 0]]
+                            ]
+                        ]
+                    ],
                     ['call-void', "rt_lib_lock_acquire"],
                     [
                         '$x9',

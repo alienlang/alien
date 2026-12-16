@@ -861,6 +861,7 @@ private fun xaAirRtPalLibInitAndRollback(): Any? {
                     listOf("\$x48", listOf("sym-addr", "rt_const_frozen"), 0L, 0L),
                     listOf("call-void", "rt_lib_free_orphans_raw"),
                     listOf("call-void", "rt_lib_free_perm_slabs"),
+                    listOf("call-void", "rt_ffi_slab_shutdown"),
                     listOf(
                         "let",
                         listOf(listOf("_dr", "i64", listOf("call", "rt_w1s_slab_pool_op", 2L, 0L, 0L))),
@@ -2614,6 +2615,36 @@ private fun xaAirRtPalLibShutdownAndError(): Any? {
                 listOf("static", listOf("ret", 0L)),
                 listOf(
                     "portable",
+                    listOf(
+                        "if",
+                        listOf(
+                            "==",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_init_state")), 0L),
+                            1L
+                        ),
+                        listOf(
+                            "\$x8",
+                            listOf(
+                                "key",
+                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_lib_tc_key")), 0L),
+                                "tc",
+                                listOf("call-ext-raw", "pthread_getspecific", 0L, "key")
+                            ),
+                            listOf(
+                                "if",
+                                listOf("!=", "tc", 0L),
+                                listOf(
+                                    "ret",
+                                    listOf(
+                                        "if",
+                                        listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 70048L)), 0L), 0L),
+                                        listOf("+", "tc", 65536L),
+                                        0L
+                                    )
+                                )
+                            )
+                        )
+                    ),
                     listOf("call-void", "rt_lib_lock_acquire"),
                     listOf(
                         "\$x9",
