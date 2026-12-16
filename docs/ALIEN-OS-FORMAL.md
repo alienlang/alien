@@ -254,8 +254,8 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - Any eligible peer below cap can reserve immediately whenever `other` is below the guaranteed headroom (`32` by default).
 - **T38 ([`sdk_audit_fifo_and_wasm_recovery`](../bench/verify/os/KernelInvariants.lean#L7521)):**
   - [`ref-audit`](../lib/os_ref.aln#L75) appends in FIFO order and drops the oldest entry on overflow, retaining the last `min(n, 64)` of any `n` events.
-  - The Wasm reset model follows [`xa-be-wasm-reset-state-body`](../src/xa_be_wasm.aln#L1758): unwinding pops arena/FFI records to the saved mark (mark 0 empties the stack; nonzero keeps records below it).
-  - Unwind returns to idle when no host import record is suspended, or restores the innermost record via [`xa-be-wasm-restore-imp-rec`](../src/xa_be_wasm.aln#L1734).
+  - The Wasm reset model follows [`xa-be-wasm-reset-state-body`](../src/xa_be_wasm.aln#L1768): unwinding pops arena/FFI records to the saved mark (mark 0 empties the stack; nonzero keeps records below it).
+  - Unwind returns to idle when no host import record is suspended, or restores the innermost record via [`xa-be-wasm-restore-imp-rec`](../src/xa_be_wasm.aln#L1744).
   - The `alien_wasm_reset` export clears all import records so it always reaches idle; the [browser host](../examples/alien_os/web/os_demo.mjs) calls it after a trap while retaining its snapshot, so the next service call runs from the retained root.
   - Modeled scratch state fields:
     - `imports` (`$imp_rec` chain, cleared to 0 by the export).

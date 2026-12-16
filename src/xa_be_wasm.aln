@@ -620,6 +620,16 @@
       (attrs noguard noreturn)
       (call-void "rt_wasm_stack_trap")
       (ret))
+
+    ;; Sandbox mode 2 is unreachable on Wasm32 (TC sandbox stays 0); stub out dead BigInt sandbox helpers.
+    (routine "rt_w1n_sb_charge" ((cost i64)) -> () (attrs noguard) (ret))
+    (routine "rt_w1n_s2n_ws_fuel" ((buf i64) (n i64)) -> () (attrs noguard) (ret))
+    (routine "rt_w1n_fatal_sb_mem" () -> () (attrs noguard noreturn) (call-void "rt_err_type") (ret))
+    (routine "rt_w1n_s2n_sb" ((s val) (i0 i64) (slen i64) (neg i64)) -> (val) (attrs noguard) (ret (nil)))
+    (routine "rt_w1n_mul_gen" ((a val) (b val)) -> (val) (attrs noguard) (ret (nil)))
+    (routine "rt_w1n_sub_sb" ((a val) (b val)) -> (val) (attrs noguard) (ret (nil)))
+    (routine "rt_w1n_cmp_sb" ((a val) (b val) (sa i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_w1n_fmt_big_sb" ((n val) (nl i64) (sign i64)) -> (val) (attrs noguard) (ret (nil)))
    ))
 
 ;;; ============================================================================

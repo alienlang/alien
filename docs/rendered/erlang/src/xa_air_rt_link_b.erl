@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext_btbl/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed_exp/7, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
@@ -359,6 +359,197 @@ xa_air_rt_refs_use_big_p(Refs) ->
         end
     end.
 
+%% True when every compile-time BigInt literal in `bigord` has fewer than `lim` decimal digits.
+% local
+xa_air_rt_bigs_all_small_p(Bigord, Lim) ->
+    case (Bigord =:= nil orelse Bigord =:= []) of
+        true -> true;
+        false -> case (al_len(al_cdr(al_car(Bigord))) >= Lim) of
+            true -> nil;
+            false -> xa_air_rt_bigs_all_small_p(al_cdr(Bigord), Lim)
+        end
+    end.
+
+%% True when any string symbol in `refs` appears in space-delimited `set`.
+% local
+xa_air_rt_refs_in_p(Refs, Set) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> nil;
+        false -> case (is_list(al_car(Refs)) andalso al_truthy(xa_set_has(al_car(Refs), Set))) of
+            true -> true;
+            false -> xa_air_rt_refs_in_p(al_cdr(Refs), Set)
+        end
+    end.
+
+%% True when compiler-module type code `rt` may hold an arbitrary-precision BigInt (not strictly scalar/SIMD).
+% local
+xa_air_rt_rt_may_big_p(Rt) ->
+    case ((Rt =:= nil orelse Rt =:= []) orelse (Rt =:= 0)) of
+        true -> true;
+        false -> case ((Rt =:= 1) orelse
+            (not is_list(Rt)) orelse
+            al_truthy(xa_set_has(Rt, " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec "))) of
+            true -> nil;
+            false -> case xa_air_rt_diet_has_sub_p(Rt, "int") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_rt_diet_has_sub_p(Rt, "num") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xa_air_rt_diet_has_sub_p(Rt, "i64b") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case xa_air_rt_diet_has_sub_p(Rt, "any") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case xa_air_rt_diet_has_sub_p(Rt, "list") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case xa_air_rt_diet_has_sub_p(Rt, "pair") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case xa_air_rt_diet_has_sub_p(Rt, "map") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case xa_air_rt_diet_has_sub_p(Rt, "struct:") of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case xa_air_rt_diet_has_sub_p(Rt, "adt:") of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    case xa_air_rt_diet_has_sub_p(Rt, "pvec") of
+                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                        _ ->
+                                                                                            xa_air_rt_diet_has_sub_p(Rt, "rec:")
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+        end
+    end.
+
+%% Push every `(var init)` binding init expression from `bs` onto `stk` for `xa-air-rt-trivial-work-p`.
+% local
+xa_air_rt_push_let_inits(Bs, Stk) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Stk;
+        false ->
+            B = al_car(Bs),
+            xa_air_rt_push_let_inits(
+                al_cdr(Bs),
+                case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                    true -> al_cons(al_car(al_cdr(B)), Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
+%% True when every S-expression in `stk` is a pure constructor/accessor/predicate that cannot synthesize a BigInt.
+% local
+xa_air_rt_trivial_work_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false ->
+            E = al_car(Stk),
+            case ((E =:= nil orelse E =:= []) orelse is_atom(E) orelse is_number(E) orelse is_list(E)) of
+                true -> xa_air_rt_trivial_work_p(al_cdr(Stk));
+                false -> case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))) of
+                    true -> S0 = al_str(al_car(E)),
+                    S = case ((al_len(S0) >= 7) andalso (al_sub(S0, 0, 7) =:= "__xa_b_")) of
+                        true -> al_sub(S0, 7, al_len(S0));
+                        false -> S0
+                    end,
+                    case (S =:= "quote") of
+                        true -> xa_air_rt_trivial_work_p(al_cdr(Stk));
+                        false -> case (((S =:= "let") orelse (S =:= "let*")) andalso al_pairp(al_cdr(E))) of
+                            true -> xa_air_rt_trivial_work_p(xa_air_rt_push_let_inits(al_car(al_cdr(E)), xa_append_fast(al_cdr(al_cdr(E)), al_cdr(Stk))));
+                            false -> case al_truthy(xa_set_has(
+                                S,
+                                " vec vec-ref vec-set vec-len vecp eq fx= fx>= fx< fx<= fx> and or not if progn error null pairp __xa_vec_lit __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_raw_f64_struct __xa_raw_i64_struct __xa_raw_f64_ref __xa_raw_i64_ref "
+                            )) of
+                                true -> xa_air_rt_trivial_work_p(xa_append_fast(al_cdr(E), al_cdr(Stk)));
+                                false -> nil
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when any exported function in `cmod` has a BigInt-capable return type and a non-trivial body.
+% local
+xa_air_rt_exports_compute_big_loop(Names, Cmod, Funs, Ftypes) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false ->
+            Nm = al_car(Names),
+            case ((not al_truthy(xa_air_m4b_export_p(Cmod, Nm))) orelse
+                al_truthy(xa_set_has(Nm, " vec-get-or pvec-get-or map-get-or get-or list-head-or "))) of
+                true -> xa_air_rt_exports_compute_big_loop(al_cdr(Names), Cmod, Funs, Ftypes);
+                false ->
+                    Rec = xa_sb_get_val(Nm, Funs),
+                    Thit = xa_sb_get(Nm, Ftypes),
+                    Rt = case ((is_list(Thit) andalso Thit =/= []) andalso al_pairp(al_cdr(Thit))) of
+                        true -> al_cdr(al_cdr(Thit));
+                        false -> 0
+                    end,
+                    case (al_truthy(xa_air_rt_rt_may_big_p(Rt)) andalso
+                        (not al_truthy(xa_air_rt_trivial_work_p(
+                            case (is_list(Rec) andalso Rec =/= []) of
+                                true -> al_nth(3, Rec);
+                                false -> nil
+                            end
+                        )))) of
+                        true -> true;
+                        false -> xa_air_rt_exports_compute_big_loop(al_cdr(Names), Cmod, Funs, Ftypes)
+                    end
+            end
+    end.
+
+%% Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports.
+% local
+xa_air_rt_append_dc_alts(ParP, Cmod, R1, R2, ReqNoQuos, LibP, Acc) ->
+    case (al_truthy(ParP) orelse
+        (Cmod =:= nil orelse Cmod =:= []) orelse
+        (al_truthy(ReqNoQuos) andalso (not al_null(xa_cmod_xcmquos(Cmod))))) of
+        true -> Acc;
+        false ->
+            Bigs = xa_cmod_xcmbigord(Cmod),
+            S2nSet = " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ",
+            FmtSet = " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ",
+            A1 = case (al_truthy(xa_air_rt_bigs_all_small_p(Bigs, 4000)) andalso
+                (not al_truthy(xa_air_rt_refs_in_p(R1, S2nSet))) andalso
+                (not al_truthy(xa_air_rt_refs_in_p(R2, S2nSet)))) of
+                true -> al_cons(["rt_w1n_s2n_dc" | "rt_w1n_s2n_big_loop"], Acc);
+                false -> Acc
+            end,
+            Tt = xa_cmod_typtbl(Cmod),
+            Ft = case (is_list(Tt) andalso Tt =/= []) of
+                true -> al_car(Tt);
+                false -> nil
+            end,
+            NoExp = case LibP of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    ((not (Ft =:= nil orelse Ft =:= [])) andalso
+                        (not al_truthy(xa_air_rt_exports_compute_big_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), Ft))))
+            end,
+            case (al_truthy(NoExp) andalso
+                al_truthy(xa_air_rt_bigs_all_small_p(Bigs, 2300)) andalso
+                (not al_truthy(xa_air_rt_refs_in_p(R1, FmtSet))) andalso
+                (not al_truthy(xa_air_rt_refs_in_p(R2, FmtSet)))) of
+                true -> al_cons(["rt_w1n_fmt_big_dc" | "rt_w1n_fmt_big_quad"], A1);
+                false -> A1
+            end
+    end.
+
 %% Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 % local
 xa_air_rt_append_cli_zero_alts(UAll, Cmod, CliMainP, AllZeroP, HasReplP, ScalarP, CliArgsP, Ubits, Acc) ->
@@ -666,7 +857,8 @@ end),
                 true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A5)]];
                 false -> A5
             end,
-            A6 = xa_air_rt_append_sub_elf_alts(Bits, A5b),
+            A5d = xa_air_rt_append_dc_alts(ParP, Cmod, UBoth, nil, nil, nil, A5b),
+            A6 = xa_air_rt_append_sub_elf_alts(Bits, A5d),
             case ((not al_truthy(ArenaP)) andalso
                 (not al_truthy(ParP)) andalso
                 (not al_truthy(TryP)) andalso
@@ -1001,9 +1193,10 @@ xa_air_rt_compact_obj_alts_ext_btbl(URefs, ExtraRoots, LibP, HasFfi, AllValP, Ff
                         true -> al_cons(["rt_w1n_fmt_big" | "rt_err_type"], A4);
                         false -> A4
                     end,
+                    A4a3 = xa_air_rt_append_dc_alts(ParP, Cmod, URefs, ExtraRoots, true, LibP, A4a),
                     A4b = case ((Bits band 508) =:= 0) of
-                        true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A4a)]];
-                        false -> A4a
+                        true -> [["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"] | [["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"], A4a3)]];
+                        false -> A4a3
                     end,
                     xa_air_rt_append_sub_obj_alts(Bits, A4b)
             end
@@ -2222,6 +2415,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

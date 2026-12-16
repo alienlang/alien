@@ -1,8 +1,9 @@
-// [Alien pure view (ts) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 77 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -449,6 +450,179 @@ function xaAirRtRefsUseBigP(refs: unknown): unknown {
   }
 }
 
+/** True when every compile-time BigInt literal in `bigord` has fewer than `lim` decimal digits. */
+// local
+function xaAirRtBigsAllSmallP(bigord: unknown, lim: unknown): unknown {
+  if ((bigord === null)) {
+    return true;
+  } else if ((al_len(tail(head(bigord))) >= lim)) {
+    return null;
+  } else {
+    return xaAirRtBigsAllSmallP(tail(bigord), lim);
+  }
+}
+
+/** True when any string symbol in `refs` appears in space-delimited `set`. */
+// local
+function xaAirRtRefsInP(refs: unknown, set_2: unknown): unknown {
+  if ((refs === null)) {
+    return null;
+  } else if ((stringp(head(refs)) && al_truthy(xaSetHas(head(refs), set_2)))) {
+    return true;
+  } else {
+    return xaAirRtRefsInP(tail(refs), set_2);
+  }
+}
+
+/** True when compiler-module type code `rt` may hold an arbitrary-precision BigInt (not strictly scalar/SIMD). */
+// local
+function xaAirRtRtMayBigP(rt: unknown): unknown {
+  if (((rt === null) || al_equal(rt, 0n))) {
+    return true;
+  } else if ((al_equal(rt, 1n) ||
+    (!stringp(rt)) ||
+    al_truthy(xaSetHas(rt, " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec ")))) {
+    return null;
+  } else {
+    return al_or(
+      xaAirRtDietHasSubP(rt, "int"),
+      () => al_or(
+        xaAirRtDietHasSubP(rt, "num"),
+        () => al_or(
+          xaAirRtDietHasSubP(rt, "i64b"),
+          () => al_or(
+            xaAirRtDietHasSubP(rt, "any"),
+            () => al_or(
+              xaAirRtDietHasSubP(rt, "list"),
+              () => al_or(
+                xaAirRtDietHasSubP(rt, "pair"),
+                () => al_or(
+                  xaAirRtDietHasSubP(rt, "map"),
+                  () => al_or(
+                    xaAirRtDietHasSubP(rt, "struct:"),
+                    () => al_or(
+                      xaAirRtDietHasSubP(rt, "adt:"),
+                      () => al_or(xaAirRtDietHasSubP(rt, "pvec"), () => xaAirRtDietHasSubP(rt, "rec:"))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+}
+
+/** Push every `(var init)` binding init expression from `bs` onto `stk` for `xa-air-rt-trivial-work-p`. */
+// local
+function xaAirRtPushLetInits(bs: unknown, stk: unknown): unknown {
+  if ((bs === null)) {
+    return stk;
+  } else {
+    const b = head(bs);
+    return xaAirRtPushLetInits(tail(bs), ((pairp(b) && pairp(tail(b))) ? cons(head(tail(b)), stk) : stk));
+  }
+}
+
+/** True when every S-expression in `stk` is a pure constructor/accessor/predicate that cannot synthesize a BigInt. */
+// local
+function xaAirRtTrivialWorkP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const e = head(stk);
+    if (((e === null) || symbolp(e) || numberp(e) || stringp(e))) {
+      return xaAirRtTrivialWorkP(tail(stk));
+    } else if ((pairp(e) && symbolp(head(e)))) {
+      const s0 = al_str(head(e));
+      const s = (
+        ((al_len(s0) >= 7n) && al_equal(al_sub(s0, 0n, 7n), "__xa_b_"))
+          ? al_sub(s0, 7n, al_len(s0))
+          : s0
+      );
+      if (al_equal(s, "quote")) {
+        return xaAirRtTrivialWorkP(tail(stk));
+      } else if (((al_equal(s, "let") || al_equal(s, "let*")) && pairp(tail(e)))) {
+        return xaAirRtTrivialWorkP(xaAirRtPushLetInits(head(tail(e)), xaAppendFast(tail(tail(e)), tail(stk))));
+      } else if (al_truthy(xaSetHas(
+        s,
+        " vec vec-ref vec-set vec-len vecp eq fx= fx>= fx< fx<= fx> and or not if progn error null pairp __xa_vec_lit __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_raw_f64_struct __xa_raw_i64_struct __xa_raw_f64_ref __xa_raw_i64_ref "
+      ))) {
+        return xaAirRtTrivialWorkP(xaAppendFast(tail(e), tail(stk)));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when any exported function in `cmod` has a BigInt-capable return type and a non-trivial body. */
+// local
+function xaAirRtExportsComputeBigLoop(names: unknown, cmod: unknown, funs: unknown, ftypes: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const nm = head(names);
+    if (((!(al_truthy(xaAirM4bExportP(cmod, nm)))) ||
+      al_truthy(xaSetHas(nm, " vec-get-or pvec-get-or map-get-or get-or list-head-or ")))) {
+      return xaAirRtExportsComputeBigLoop(tail(names), cmod, funs, ftypes);
+    } else {
+      const rec = xaSbGetVal(nm, funs);
+      const thit = xaSbGet(nm, ftypes);
+      const rt = ((pairp(thit) && pairp(tail(thit))) ? tail(tail(thit)) : 0n);
+      if ((al_truthy(xaAirRtRtMayBigP(rt)) &&
+        (!(al_truthy(xaAirRtTrivialWorkP((pairp(rec) ? nth(3n, rec) : null))))))) {
+        return true;
+      } else {
+        return xaAirRtExportsComputeBigLoop(tail(names), cmod, funs, ftypes);
+      }
+    }
+  }
+}
+
+/** Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports. */
+// local
+function xaAirRtAppendDcAlts(parP: unknown, cmod: unknown, r1: unknown, r2: unknown, reqNoQuos: unknown, libP: unknown, acc: unknown): unknown {
+  if ((al_truthy(parP) ||
+    (cmod === null) ||
+    (al_truthy(reqNoQuos) && (!(xaCmodXcmquos(cmod) === null))))) {
+    return acc;
+  } else {
+    const bigs = xaCmodXcmbigord(cmod);
+    const s2nSet = " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ";
+    const fmtSet = " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ";
+    const a1 = (
+      (al_truthy(xaAirRtBigsAllSmallP(bigs, 4000n)) &&
+        (!(al_truthy(xaAirRtRefsInP(r1, s2nSet)))) &&
+        (!(al_truthy(xaAirRtRefsInP(r2, s2nSet)))))
+        ? cons(cons("rt_w1n_s2n_dc", "rt_w1n_s2n_big_loop"), acc)
+        : acc
+    );
+    const tt = xaCmodTyptbl(cmod);
+    const ft = (pairp(tt) ? head(tt) : null);
+    const noExp = (
+      al_truthy(libP)
+        ? libP
+        : (
+          al_bool((!(ft === null))) &&
+          al_bool((!(al_truthy(xaAirRtExportsComputeBigLoop(xaCmodXcmfunord(cmod), cmod, xaCmodXcmfuns(cmod), ft)))))
+        )
+    );
+    if ((al_truthy(noExp) &&
+      al_truthy(xaAirRtBigsAllSmallP(bigs, 2300n)) &&
+      (!(al_truthy(xaAirRtRefsInP(r1, fmtSet)))) &&
+      (!(al_truthy(xaAirRtRefsInP(r2, fmtSet)))))) {
+      return cons(cons("rt_w1n_fmt_big_dc", "rt_w1n_fmt_big_quad"), a1);
+    } else {
+      return a1;
+    }
+  }
+}
+
 /** Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`. */
 // local
 function xaAirRtAppendCliZeroAlts(uAll: unknown, cmod: unknown, cliMainP: unknown, allZeroP: unknown, hasReplP: unknown, scalarP: unknown, cliArgsP: unknown, ubits: unknown, acc: unknown): unknown {
@@ -728,7 +902,8 @@ export function xaAirRtCompactElfAltsExt(uRefs: unknown, uAll: unknown, extraRoo
         )
         : a5
     );
-    const a6 = xaAirRtAppendSubElfAlts(bits, a5b);
+    const a5d = xaAirRtAppendDcAlts(parP, cmod, uBoth, null, null, null, a5b);
+    const a6 = xaAirRtAppendSubElfAlts(bits, a5d);
     if (((!al_truthy(arenaP)) &&
       (!al_truthy(parP)) &&
       (!al_truthy(tryP)) &&
@@ -1108,16 +1283,17 @@ export function xaAirRtCompactObjAltsExtBtbl(uRefs: unknown, extraRoots: unknown
         )
       );
       const a4a = (al_truthy(noBigP) ? cons(cons("rt_w1n_fmt_big", "rt_err_type"), a4) : a4);
+      const a4a3 = xaAirRtAppendDcAlts(parP, cmod, uRefs, extraRoots, true, libP, a4a);
       const a4b = (
         ((bits & 508n) === 0n)
           ? cons(
             cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
             cons(
               cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
-              cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a)
+              cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a3)
             )
           )
-          : a4a
+          : a4a3
       );
       return xaAirRtAppendSubObjAlts(bits, a4b);
     }

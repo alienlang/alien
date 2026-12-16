@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -430,6 +430,160 @@ def xa_air_rt_refs_use_big_p(refs):
     else:
         return xa_air_rt_refs_use_big_p(tail(refs))
 
+# True when every compile-time BigInt literal in `bigord` has fewer than `lim` decimal digits.
+# local
+def xa_air_rt_bigs_all_small_p(bigord, lim):
+    if (bigord is None):
+        return True
+    elif (al_len(tail(head(bigord))) >= lim):
+        return None
+    else:
+        return xa_air_rt_bigs_all_small_p(tail(bigord), lim)
+
+# True when any string symbol in `refs` appears in space-delimited `set`.
+# local
+def xa_air_rt_refs_in_p(refs, set_2):
+    if (refs is None):
+        return None
+    elif (stringp(head(refs)) and al_truthy(xa_set_has(head(refs), set_2))):
+        return True
+    else:
+        return xa_air_rt_refs_in_p(tail(refs), set_2)
+
+# True when compiler-module type code `rt` may hold an arbitrary-precision BigInt (not strictly scalar/SIMD).
+# local
+def xa_air_rt_rt_may_big_p(rt):
+    if ((rt is None) or al_equal(rt, 0)):
+        return True
+    elif (al_equal(rt, 1) or
+        (not stringp(rt)) or
+        al_truthy(xa_set_has(rt, " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec "))):
+        return None
+    else:
+        return al_or(
+            xa_air_rt_diet_has_sub_p(rt, "int"),
+            lambda: al_or(
+                xa_air_rt_diet_has_sub_p(rt, "num"),
+                lambda: al_or(
+                    xa_air_rt_diet_has_sub_p(rt, "i64b"),
+                    lambda: al_or(
+                        xa_air_rt_diet_has_sub_p(rt, "any"),
+                        lambda: al_or(
+                            xa_air_rt_diet_has_sub_p(rt, "list"),
+                            lambda: al_or(
+                                xa_air_rt_diet_has_sub_p(rt, "pair"),
+                                lambda: al_or(
+                                    xa_air_rt_diet_has_sub_p(rt, "map"),
+                                    lambda: al_or(
+                                        xa_air_rt_diet_has_sub_p(rt, "struct:"),
+                                        lambda: al_or(
+                                            xa_air_rt_diet_has_sub_p(rt, "adt:"),
+                                            lambda: al_or(xa_air_rt_diet_has_sub_p(rt, "pvec"), lambda: xa_air_rt_diet_has_sub_p(rt, "rec:"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
+# Push every `(var init)` binding init expression from `bs` onto `stk` for `xa-air-rt-trivial-work-p`.
+# local
+def xa_air_rt_push_let_inits(bs, stk):
+    if (bs is None):
+        return stk
+    else:
+        b = head(bs)
+        return xa_air_rt_push_let_inits(tail(bs), (cons(head(tail(b)), stk) if (pairp(b) and pairp(tail(b))) else stk))
+
+# True when every S-expression in `stk` is a pure constructor/accessor/predicate that cannot synthesize a BigInt.
+# local
+def xa_air_rt_trivial_work_p(stk):
+    if (stk is None):
+        return True
+    else:
+        e = head(stk)
+        if ((e is None) or symbolp(e) or numberp(e) or stringp(e)):
+            return xa_air_rt_trivial_work_p(tail(stk))
+        elif (pairp(e) and symbolp(head(e))):
+            s0 = str(head(e))
+            s = (
+                al_sub(s0, 7, al_len(s0))
+                if ((al_len(s0) >= 7) and al_equal(al_sub(s0, 0, 7), "__xa_b_"))
+                else s0
+            )
+            if al_equal(s, "quote"):
+                return xa_air_rt_trivial_work_p(tail(stk))
+            elif ((al_equal(s, "let") or al_equal(s, "let*")) and pairp(tail(e))):
+                return xa_air_rt_trivial_work_p(xa_air_rt_push_let_inits(head(tail(e)), xa_append_fast(tail(tail(e)), tail(stk))))
+            elif al_truthy(xa_set_has(
+                s,
+                " vec vec-ref vec-set vec-len vecp eq fx= fx>= fx< fx<= fx> and or not if progn error null pairp __xa_vec_lit __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_raw_f64_struct __xa_raw_i64_struct __xa_raw_f64_ref __xa_raw_i64_ref "
+            )):
+                return xa_air_rt_trivial_work_p(xa_append_fast(tail(e), tail(stk)))
+            else:
+                return None
+        else:
+            return None
+
+# True when any exported function in `cmod` has a BigInt-capable return type and a non-trivial body.
+# local
+def xa_air_rt_exports_compute_big_loop(names, cmod, funs, ftypes):
+    if (names is None):
+        return None
+    else:
+        nm = head(names)
+        if ((not al_truthy(xa_air_m4b_export_p(cmod, nm))) or
+            al_truthy(xa_set_has(nm, " vec-get-or pvec-get-or map-get-or get-or list-head-or "))):
+            return xa_air_rt_exports_compute_big_loop(tail(names), cmod, funs, ftypes)
+        else:
+            rec = xa_sb_get_val(nm, funs)
+            thit = xa_sb_get(nm, ftypes)
+            rt = (tail(tail(thit)) if (pairp(thit) and pairp(tail(thit))) else 0)
+            if (al_truthy(xa_air_rt_rt_may_big_p(rt)) and
+                (not al_truthy(xa_air_rt_trivial_work_p((nth(3, rec) if pairp(rec) else None))))):
+                return True
+            else:
+                return xa_air_rt_exports_compute_big_loop(tail(names), cmod, funs, ftypes)
+
+# Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports.
+# local
+def xa_air_rt_append_dc_alts(par_p, cmod, r1, r2, req_no_quos, lib_p, acc):
+    if (al_truthy(par_p) or
+        (cmod is None) or
+        (al_truthy(req_no_quos) and (not (xa_cmod_xcmquos(cmod) is None)))):
+        return acc
+    else:
+        bigs = xa_cmod_xcmbigord(cmod)
+        s2n_set = " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp "
+        fmt_set = " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err "
+        a1 = (
+            cons(cons("rt_w1n_s2n_dc", "rt_w1n_s2n_big_loop"), acc)
+            if (al_truthy(xa_air_rt_bigs_all_small_p(bigs, 4000)) and
+                (not al_truthy(xa_air_rt_refs_in_p(r1, s2n_set))) and
+                (not al_truthy(xa_air_rt_refs_in_p(r2, s2n_set))))
+            else acc
+        )
+        tt = xa_cmod_typtbl(cmod)
+        ft = (head(tt) if pairp(tt) else None)
+        no_exp = (
+            lib_p
+            if al_truthy(lib_p)
+            else (
+                al_bool((not (ft is None))) and
+                al_bool((not al_truthy(xa_air_rt_exports_compute_big_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), ft))))
+            )
+        )
+        if (al_truthy(no_exp) and
+            al_truthy(xa_air_rt_bigs_all_small_p(bigs, 2300)) and
+            (not al_truthy(xa_air_rt_refs_in_p(r1, fmt_set))) and
+            (not al_truthy(xa_air_rt_refs_in_p(r2, fmt_set)))):
+            return cons(cons("rt_w1n_fmt_big_dc", "rt_w1n_fmt_big_quad"), a1)
+        else:
+            return a1
+
 # Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 # local
 def xa_air_rt_append_cli_zero_alts(u_all, cmod, cli_main_p, all_zero_p, has_repl_p, scalar_p, cli_args_p, ubits, acc):
@@ -747,7 +901,8 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
             if al_num_eq((bits & 508), 0)
             else a5
         )
-        a6 = xa_air_rt_append_sub_elf_alts(bits, a5b)
+        a5d = xa_air_rt_append_dc_alts(par_p, cmod, u_both, None, None, None, a5b)
+        a6 = xa_air_rt_append_sub_elf_alts(bits, a5d)
         if ((not al_truthy(arena_p)) and
             (not al_truthy(par_p)) and
             (not al_truthy(try_p)) and
@@ -1122,16 +1277,17 @@ def xa_air_rt_compact_obj_alts_ext_btbl(u_refs, extra_roots, lib_p, has_ffi, all
                 )
             )
             a4a = (cons(cons("rt_w1n_fmt_big", "rt_err_type"), a4) if al_truthy(no_big_p) else a4)
+            a4a3 = xa_air_rt_append_dc_alts(par_p, cmod, u_refs, extra_roots, True, lib_p, a4a)
             a4b = (
                 cons(
                     cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
                     cons(
                         cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
-                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a)
+                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a3)
                     )
                 )
                 if al_num_eq((bits & 508), 0)
-                else a4a
+                else a4a3
             )
             return xa_air_rt_append_sub_obj_alts(bits, a4b)
 
