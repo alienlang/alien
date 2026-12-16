@@ -2166,9 +2166,12 @@ export namespace acr_h3_qpack {
     }
   }
 
-  /** Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first. */
+  /**
+   * Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+   * Returns ((name . value) . (next-off . ref-abs)), with ref-abs = -1 when no dynamic entry is referenced.
+   */
   // local
-  function decFieldDyn(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint, rem: bigint): [[string, string], bigint] | null {
+  function decFieldDyn(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint, rem: bigint): [[string, string], [bigint, bigint]] | null {
     if ((rem < 0n)) {
       return null;
     } else {
@@ -2183,14 +2186,15 @@ export namespace acr_h3_qpack {
           if (((head(r) < 0n) || (head(r) >= 99n))) {
             return null;
           } else {
-            return cons(cons(qpackStaticName(head(r)), qpackStaticVal(head(r))), tail(r));
+            return cons(cons(qpackStaticName(head(r)), qpackStaticVal(head(r))), cons(tail(r), -1n));
           }
         } else {
-          const e = dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
+          const abs_2 = al_wrap((al_wrap((base - 1n)) - head(r)));
+          const e = dynChecked(tbl, abs_2, ric);
           if ((e === null)) {
             return null;
           } else {
-            return cons(cons(qpackentryName(e), qpackentryValue(e)), tail(r));
+            return cons(cons(qpackentryName(e), qpackentryValue(e)), cons(tail(r), abs_2));
           }
         }
       } else if (((b & 240n) === 16n)) {
@@ -2198,11 +2202,12 @@ export namespace acr_h3_qpack {
         if ((r === null)) {
           return null;
         } else {
-          const e = dynChecked(tbl, al_wrap((base + head(r))), ric);
+          const abs_2 = al_wrap((base + head(r)));
+          const e = dynChecked(tbl, abs_2, ric);
           if ((e === null)) {
             return null;
           } else {
-            return cons(cons(qpackentryName(e), qpackentryValue(e)), tail(r));
+            return cons(cons(qpackentryName(e), qpackentryValue(e)), cons(tail(r), abs_2));
           }
         }
       } else if (((b & 192n) === 64n)) {
@@ -2211,11 +2216,12 @@ export namespace acr_h3_qpack {
         if ((r === null)) {
           return null;
         } else {
+          const abs_2 = (al_truthy(isSt) ? -1n : al_wrap((al_wrap((base - 1n)) - head(r))));
           const nm = (
             al_truthy(isSt)
               ? (((head(r) < 0n) || (head(r) >= 99n)) ? null : qpackStaticName(head(r)))
               : (() => {
-                const e = dynChecked(tbl, al_wrap((al_wrap((base - 1n)) - head(r))), ric);
+                const e = dynChecked(tbl, abs_2, ric);
                 if ((e === null)) {
                   return null;
                 } else {
@@ -2234,7 +2240,7 @@ export namespace acr_h3_qpack {
               if ((v === null)) {
                 return null;
               } else {
-                return cons(cons(nm, head(v)), tail(v));
+                return cons(cons(nm, head(v)), cons(tail(v), abs_2));
               }
             }
           }
@@ -2252,7 +2258,7 @@ export namespace acr_h3_qpack {
             if ((v === null)) {
               return null;
             } else {
-              return cons(cons(head(nm), head(v)), tail(v));
+              return cons(cons(head(nm), head(v)), cons(tail(v), -1n));
             }
           }
         }
@@ -2261,7 +2267,8 @@ export namespace acr_h3_qpack {
         if ((r === null)) {
           return null;
         } else {
-          const e = dynChecked(tbl, al_wrap((base + head(r))), ric);
+          const abs_2 = al_wrap((base + head(r)));
+          const e = dynChecked(tbl, abs_2, ric);
           if ((e === null)) {
             return null;
           } else {
@@ -2273,7 +2280,7 @@ export namespace acr_h3_qpack {
               if ((v === null)) {
                 return null;
               } else {
-                return cons(cons(qpackentryName(e), head(v)), tail(v));
+                return cons(cons(qpackentryName(e), head(v)), cons(tail(v), abs_2));
               }
             }
           }
@@ -2284,11 +2291,15 @@ export namespace acr_h3_qpack {
     }
   }
 
-  /** Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals. */
+  /** Decode dynamic field lines until end of section, enforcing size, line-count, and exact RFC 9204 Section 4.5.1.1 RIC. */
   // local
-  function decFieldsDynLoop(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint, size: bigint, n: bigint, acc: readonly [string, string][]): QpackDecRes {
+  function decFieldsDynLoop(tbl: QpackTable, base: bigint, ric: bigint, s: string, off: bigint, size: bigint, n: bigint, maxRef: bigint, acc: readonly [string, string][]): QpackDecRes {
     if ((off >= al_len(s))) {
-      return makeQpackdecres(0n, reverse(acc), ric, 0n);
+      if ((al_wrap((maxRef + 1n)) === ric)) {
+        return makeQpackdecres(0n, reverse(acc), ric, 0n);
+      } else {
+        return makeQpackdecres(2n, null, 0n, 512n);
+      }
     } else if ((n >= maxFieldLines())) {
       return makeQpackdecres(2n, null, 0n, 512n);
     } else {
@@ -2296,11 +2307,15 @@ export namespace acr_h3_qpack {
       if ((r === null)) {
         return makeQpackdecres(2n, null, 0n, 512n);
       } else {
-        const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
+        const fld = head(r);
+        const nxt = head(tail(r));
+        const ref = tail(tail(r));
+        const m2 = ((ref > maxRef) ? ref : maxRef);
+        const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(fld)) + al_len(tail(fld))))))));
         if ((sz > maxFieldSectionSize())) {
           return makeQpackdecres(2n, null, 0n, 512n);
         } else {
-          return decFieldsDynLoop(tbl, base, ric, s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));
+          return decFieldsDynLoop(tbl, base, ric, s, nxt, sz, al_wrap((n + 1n)), m2, cons(fld, acc));
         }
       }
     }
@@ -2331,7 +2346,7 @@ export namespace acr_h3_qpack {
           if ((base < 0n)) {
             return makeQpackdecres(2n, null, 0n, 512n);
           } else {
-            return decFieldsDynLoop(tbl, base, ric, s, tail(db), 0n, 0n, null);
+            return decFieldsDynLoop(tbl, base, ric, s, tail(db), 0n, 0n, -1n, null);
           }
         }
       }
