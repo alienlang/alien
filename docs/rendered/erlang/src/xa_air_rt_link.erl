@@ -216,7 +216,10 @@ xa_air_rt_full_merged_forms_for_opt(Target, LazyP) ->
                 false -> xa_air_rt_pal_routines()
             end,
             xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
-            xa_air_rt_pal_win_routines()
+            case al_truthy(LazyP) of
+                true -> xa_air_rt_pal_win_routines_lazy();
+                false -> xa_air_rt_pal_win_routines()
+            end
         ],
         Dlist = xa_air_rt_flatten_data(DataList, nil),
         Routines = xa_air_rt_merge_routine_groups(RoutineLists, nil),

@@ -278,7 +278,7 @@ function xaAirRtFullMergedFormsForOpt(target, lazyP) {
       (al_truthy(lazyP) ? xaAirRtW2pRoutinesLazy() : xaAirRtW2pRoutines()),
       (al_truthy(lazyP) ? xaAirRtPalRoutinesLazy() : xaAirRtPalRoutines()),
       xaAirRtPalFfiBmi2Nonx64Stubs(),
-      xaAirRtPalWinRoutines()
+      (al_truthy(lazyP) ? xaAirRtPalWinRoutinesLazy() : xaAirRtPalWinRoutines())
     ];
     const dlist = xaAirRtFlattenData(dataList, null);
     const routines = xaAirRtMergeRoutineGroups(routineLists, null);
