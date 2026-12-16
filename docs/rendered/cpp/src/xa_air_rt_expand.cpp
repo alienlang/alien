@@ -517,6 +517,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_binding(auto x, auto env) {
   const auto nm = xa_air_rt_s_name(x);
   const auto entry = xa_sb_get(nm, env);
@@ -528,6 +529,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_slice(auto x, auto env) {
   const auto b = xa_air_rt_s_binding(x, env);
   if (al_is_pair(b)) {
@@ -538,6 +540,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_mut_slice(auto x, auto env) {
   const auto b = xa_air_rt_s_binding(x, env);
   if (al_is_pair(b) && al_truthy(al_nth(int64_t{2}, b))) {
@@ -548,6 +551,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_params(auto ps, auto env, auto abi_rev, auto ptr_rev) {
   if (al_is_null(ps)) {
     return al_list(env, al_reverse(abi_rev), al_reverse(ptr_rev));
@@ -617,6 +621,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_fact_add_loop(auto fs, auto xs, auto a, auto b, auto c, auto acc) {
   if (al_is_null(xs)) {
     return al_cons(al_list(a, b, c), fs);
@@ -650,6 +655,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_relax(auto cs, auto dist, auto changed) {
   if (al_is_null(cs)) {
     return al_cons(changed, dist);
@@ -671,6 +677,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_dists_loop(auto fs, auto dist, auto rounds) {
   const auto r = xa_air_rt_s_relax(fs, dist, nullptr);
   if (al_is_null(al_head(r))) {
@@ -683,6 +690,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_dists(auto fs, auto src) {
   return xa_air_rt_s_dists_loop(fs, xa_sb_put(src, int64_t{0}, AlMap{}), xa_list_len(fs));
 }
@@ -702,6 +710,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_direct_p(auto fs, auto a, auto b, auto c) {
   if (al_is_null(fs)) {
     return nullptr;
@@ -725,6 +734,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rev(auto fs, auto acc) {
   if (al_is_null(fs)) {
     return acc;
@@ -769,6 +779,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_feasible_p(auto fs) {
   return (!(al_is_null(xa_air_rt_s_dists(
     xa_air_rt_s_src_edges(xa_air_rt_s_atoms(fs, nullptr), "xa-s-src", fs),
@@ -779,6 +790,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
 /// (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
 /// contradiction without mentioning x.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_split(auto fs, auto x, auto ins, auto outs, auto rest) {
   if (al_is_null(fs)) {
     return al_list(ins, outs, rest);
@@ -801,6 +813,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_elim_pair(auto in, auto outs, auto fs) {
   if (al_is_null(outs)) {
     return fs;
@@ -819,6 +832,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Combines every (u x c1) fact with every (x v c2) fact.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_elim_ins(auto ins, auto outs, auto fs) {
   if (al_is_null(ins)) {
     return fs;
@@ -864,6 +878,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sar_atoms_for(auto atoms, auto len_nm, auto acc) {
   if (al_is_null(atoms)) {
     return acc;
@@ -878,6 +893,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_elim_one(auto fs, auto x) {
   const auto sp = xa_air_rt_s_split(fs, x, nullptr, nullptr, nullptr);
   return xa_air_rt_s_elim_ins(
@@ -897,6 +913,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_elim_mmio_align(auto fs, auto len_nm) {
   return xa_air_rt_s_elim_ones(
     fs,
@@ -921,6 +938,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Eliminates every atom named in xs.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_elim_all(auto fs, auto xs) {
   if (al_is_null(xs)) {
     return fs;
@@ -931,6 +949,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
 /// (x x c) is unchanged by the shift.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_shift(auto fs, auto x, auto k, auto acc) {
   if (al_is_null(fs)) {
     return acc;
@@ -959,6 +978,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns the larger of two bounds.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_max(auto a, auto b) {
   if (a > b) {
     return a;
@@ -968,6 +988,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds the join of both paths' bounds of each a - src (a in atoms) to acc.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_join_dst(auto atoms, auto src, auto d1, auto d2, auto acc) {
   if (al_is_null(atoms)) {
     return acc;
@@ -986,6 +1007,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds joined bounds for every source atom in srcs.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_join_src(auto srcs, auto atoms, auto f1, auto f2, auto acc) {
   if (al_is_null(srcs)) {
     return acc;
@@ -1002,6 +1024,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Keeps the atoms of xs that also occur in ys.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_common(auto xs, auto ys, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -1014,6 +1037,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Facts holding after either of two paths: every bound derivable on both, at the weaker constant
 /// (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_join(auto f1, auto f2) {
   if (al_equal(f1, f2)) {
     return f1;
@@ -1041,6 +1065,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true if the source expression x mentions any symbol in names.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_mentions_p(auto stk, auto names) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -1085,6 +1110,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
 /// Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
 /// e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_room_p(auto fs, auto p, auto k) {
   if (al_equal(p, xa_air_rt_s_zero()) || (k == int64_t{0})) {
     return true;
@@ -1112,6 +1138,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_room_keys(auto ks, auto d, auto p, auto lim, auto zcap) {
   if (al_is_null(ks) || al_is_null(d)) {
     return nullptr;
@@ -1134,6 +1161,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_syms(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -1186,6 +1214,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_value_syms(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -1227,6 +1256,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds the symbols of xs missing from rel; returns (changed . rel).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_add(auto xs, auto rel, auto changed) {
   if (al_is_null(xs)) {
     return al_cons(changed, rel);
@@ -1238,6 +1268,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true if any symbol of xs is in rel.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_any_p(auto xs, auto rel) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -1250,6 +1281,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
 /// e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_flow(auto x, auto e, auto rel, auto changed) {
   const auto xs = xa_air_rt_s_value_syms(al_list(e), nullptr);
   if (al_truthy(xa_air_rt_in_list_p(x, rel))) {
@@ -1262,6 +1294,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_binds(auto bs, auto rel, auto changed) {
   if (!al_is_pair(bs)) {
     return al_cons(changed, rel);
@@ -1415,6 +1448,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Repeats relevance passes over the body until no symbol is added.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_fix(auto body, auto rel) {
   const auto r = xa_air_rt_s_rel_pass(body, rel, nullptr);
   if (al_truthy(al_head(r))) {
@@ -1427,11 +1461,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
 /// parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
 /// the fact graph small and only ever loses precision.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_relevant(auto body, auto seeds) {
   return xa_air_rt_s_rel_map(xa_air_rt_s_rel_fix(body, seeds), AlMap{});
 }
 
 /// Symbols of the slice parameters in a typed parameter list (the relevance seeds).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_slice_syms(auto ps, auto acc) {
   if (!al_is_pair(ps)) {
     return acc;
@@ -1445,6 +1481,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Converts a symbol list into a name-string set.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_map(auto syms, auto m) {
   if (al_is_null(syms)) {
     return m;
@@ -1478,6 +1515,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_small_lit(auto x) {
   if (al_is_int(x) && (!al_is_f64(x)) && al_truthy(xa_air_rt_s_small_p(x))) {
     return x;
@@ -1487,6 +1525,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_const_form(auto x, auto env) {
   const auto stbl = xa_sb_get_val("xa-s-structs", env);
   if (al_is_null(stbl) || (!al_is_pair(x))) {
@@ -1521,6 +1560,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_small_lit_env(auto x, auto env) {
   const auto k = xa_air_rt_s_small_lit(x);
   if (!al_is_null(k)) {
@@ -1536,11 +1576,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sar_atom(auto k, auto len_nm) {
   return al_cat("xa-s-sar-", al_cat(al_str(k), al_cat("-", len_nm)));
 }
 
 /// Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_lin_atom(auto x, auto env) {
   const auto k = xa_air_rt_s_small_lit_env(x, env);
   if (!al_is_null(k)) {
@@ -1584,6 +1626,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 /// Returns (innermost-term . constants innermost-first).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_lin_peel(auto x, auto env, auto ks) {
   if (al_truthy(xa_air_rt_s_form_p(x, int64_t{3})) &&
     (al_eq(al_head(x), al_sym("+")) || al_eq(al_head(x), al_sym("-")))) {
@@ -1606,6 +1649,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_lin_sum(auto fs, auto p, auto k, auto ks) {
   if (al_is_null(ks)) {
     return al_cons(p, k);
@@ -1620,6 +1664,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_lin(auto x, auto env, auto fs) {
   const auto pk = xa_air_rt_s_lin_peel(x, env, nullptr);
   const auto base = xa_air_rt_s_lin_atom(al_head(pk), env);
@@ -1631,6 +1676,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Records lin(a) - lin(b) <= c when both sides are linear terms.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_fact_lin(auto fs, auto la, auto lb, auto c) {
   if (al_is_null(la) || al_is_null(lb)) {
     return fs;
@@ -1640,6 +1686,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_rel_lin(auto x, auto env, auto fs) {
   const auto l = xa_air_rt_s_lin(x, env, fs);
   if ((!al_is_null(l)) && al_truthy(xa_air_rt_s_rel_p(al_head(l), env))) {
@@ -1650,6 +1697,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true if linear term l is provably >= 0.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_nonneg_p(auto fs, auto l) {
   return al_and(
     (!al_is_null(l)),
@@ -1660,6 +1708,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds the facts implied by comparison `(op a b)` evaluating to pol.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_cmp_facts(auto op, auto a, auto b, auto pol, auto env, auto fs) {
   if (al_eq(op, al_sym(">"))) {
     return xa_air_rt_s_cmp_facts_lin(al_sym("<"), b, a, pol, env, fs);
@@ -1675,6 +1724,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_cmp_facts_lin(auto op, auto a, auto b, auto pol, auto env, auto fs) {
   const auto fa = xa_air_rt_s_after_read(a, env, fs, fs);
   const auto fs_2 = xa_air_rt_s_after_read(b, env, fs, fa);
@@ -1766,6 +1816,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_conj_facts(auto cs, auto pol, auto env, auto fs) {
   if (al_is_null(cs)) {
     return fs;
@@ -1780,6 +1831,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Facts after local x takes the value of an if-expression: the join of both arms under their conditions.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_assign_if(auto fs, auto x, auto e, auto env) {
   return xa_air_rt_s_join(
     xa_air_rt_s_assign(
@@ -1798,6 +1850,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns the absolute upper bound of a linear expression, if known against zero.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_upper(auto e, auto env, auto fs) {
   const auto l = xa_air_rt_s_lin(e, env, fs);
   const auto hi = al_if(al_is_null(l), [&]() { return nullptr; }, [&]() { return xa_air_rt_s_bound(fs, al_head(l), xa_air_rt_s_zero()); });
@@ -1809,6 +1862,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// A nonnegative AND operand bounds the result above and clears its sign bit.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_mask_upper(auto e, auto env, auto fs) {
   const auto c = xa_air_rt_s_const_form(e, env);
   const auto k = al_if(al_is_int(e), [&]() { return e; }, [&]() { return c; });
@@ -1823,6 +1877,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_upper_atom(auto e, auto env, auto fs) {
   const auto span = xa_air_rt_s_read_span(e, env);
   if (!al_is_null(span)) {
@@ -1846,6 +1901,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Combines two bounds, rejecting additions and multiplications that can wrap into the signed range.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_upper_merge(auto op, auto a, auto b) {
   if (al_eq(op, al_sym("bit-and"))) {
     if (al_is_null(a)) {
@@ -1870,6 +1926,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_upper_loop(auto work, auto vals, auto env, auto fs) {
   if (al_is_null(work)) {
     return al_head(vals);
@@ -1925,11 +1982,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_unsigned_upper(auto e, auto env, auto fs) {
   return xa_air_rt_s_upper_loop(al_list(al_list(al_sym("expr"), e)), nullptr, env, fs);
 }
 
 /// Returns exponent k (1..30) when c == 2^k, or nil otherwise.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_pow2_shift(auto c) {
   if (al_is_int(c) && (!al_is_f64(c)) && (c >= int64_t{2}) && (c <= int64_t{1073741824})) {
     const auto k = xa_air_opt_u64_pow2_exp(c);
@@ -1944,6 +2003,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_scale_expr(auto e, auto env) {
   if (!(al_truthy(xa_air_rt_s_form_p(e, int64_t{3})))) {
     return nullptr;
@@ -1974,6 +2034,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
 /// Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sar_margin(auto fs, auto lb, auto sar_atom, auto k) {
   if (!(al_truthy(xa_air_rt_s_nonneg_p(fs, lb)))) {
     return nullptr;
@@ -2000,6 +2061,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sar_bounds_loop(auto atoms, auto pfx, auto plen, auto fs, auto lb, auto k, auto acc) {
   if (al_is_null(atoms)) {
     return acc;
@@ -2023,6 +2085,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sar_add_bounds(auto fs, auto x, auto bs) {
   if (al_is_null(bs)) {
     return fs;
@@ -2037,6 +2100,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sar_bounds(auto fs, auto e, auto env) {
   const auto sc = xa_air_rt_s_scale_expr(e, env);
   if (al_is_null(sc)) {
@@ -2062,6 +2126,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_disp_safe_p(auto ks, auto cur, auto max_disp) {
   if (al_is_null(ks)) {
     return true;
@@ -2076,6 +2141,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_scaled_inbounds_p(auto idx, auto n, auto w, auto env, auto fs) {
   const auto pk = xa_air_rt_s_lin_peel(idx, env, nullptr);
   const auto sc = xa_air_rt_s_scale_expr(al_head(pk), env);
@@ -2101,6 +2167,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_assign(auto fs, auto x, auto e, auto env) {
   if (!(al_truthy(xa_air_rt_s_rel_p(x, env)))) {
     return xa_air_rt_s_elim(fs, x);
@@ -2125,6 +2192,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_assign_lin(auto fs, auto x, auto l) {
   if (al_is_null(l) || al_truthy(xa_air_rt_s_sum_has_p(al_head(l), x))) {
     return xa_air_rt_s_elim(fs, x);
@@ -2172,6 +2240,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
 /// guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_small_top_p(auto fs, auto l, auto w) {
   const auto u = xa_air_rt_s_bound(fs, al_head(l), xa_air_rt_s_zero());
   return ((!al_is_null(u)) && ((u + (al_tail(l) + w)) <= int64_t{4611686018427387904LL}));
@@ -2203,6 +2272,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_cands_ys(auto ys, auto x, auto dfw, auto dbw, auto assigned, auto acc) {
   if (al_is_null(ys)) {
     return acc;
@@ -2223,6 +2293,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_loop_cands(auto xs, auto fs, auto assigned, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -2245,6 +2316,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Drops facts about names from the break-point fact sets recorded since old (they leave a let scope).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_brk_elim(auto brk, auto old, auto names, auto acc) {
   if (al_eq(brk, old) || (!al_is_pair(brk))) {
     return xa_rev_prepend(acc, brk);
@@ -2270,6 +2342,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bool_args(auto xs, auto pol, auto env, auto fs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -2493,6 +2566,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true if op is a whitelisted total 64-bit unary ALU operator.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_unop_p(auto op) {
   return xa_air_rt_in_list_p(
     op,
@@ -2509,6 +2583,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_binop_p(auto op) {
   return xa_air_rt_in_list_p(
     op,
@@ -2536,6 +2611,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_binop_target(auto op) {
   if (al_eq(op, al_sym("bit-and"))) {
     return al_sym("and");
@@ -2551,11 +2627,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_shift_p(auto op) {
   return xa_air_rt_in_list_p(op, sexp(al_sym("shl"), al_sym("shr"), al_sym("sar")));
 }
 
 /// Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_shift_expr(auto op, auto a, auto b) {
   const auto n = al_if(al_is_int(b), [&]() { return al_mod((al_mod(b, int64_t{64}) + int64_t{64}), int64_t{64}); }, [&]() { return b; });
   if (al_eq(op, al_sym("shl")) && al_is_int(a) && al_is_int(n)) {
@@ -2567,6 +2645,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_if_value(auto c, auto a, auto b) {
   if (al_is_int(a) && al_is_int(b)) {
     const auto flip = (a == int64_t{0});
@@ -2599,6 +2678,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
 /// such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_eq_root(auto fs, auto cur, auto atom, auto base_k, auto max_off, auto env, auto best_r, auto best_d) {
   if (al_is_null(cur)) {
     if (al_is_null(best_r)) {
@@ -2627,6 +2707,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
 /// canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_split_base_off(auto idx_src, auto extra_off, auto w, auto env, auto fs) {
   const auto l = xa_air_rt_s_lin(idx_src, env, fs);
   if (al_is_null(l)) {
@@ -2655,6 +2736,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_mem_sym(auto w) {
   if (w == int64_t{1}) {
     return al_sym("i8");
@@ -2668,6 +2750,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_vmax(auto w) {
   if (w == int64_t{1}) {
     return int64_t{255};
@@ -2681,6 +2764,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_val_atom_in_range_p(auto e, auto vmax, auto env, auto fs) {
   if (al_is_int(e) && (!al_is_f64(e))) {
     return ((e >= int64_t{0}) && (e <= vmax));
@@ -2696,6 +2780,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_val_range_loop(auto stk, auto env, auto fuel) {
   if (al_is_null(stk)) {
     return true;
@@ -2772,6 +2857,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_val_in_range_p(auto e, auto vmax, auto env, auto fs, auto fuel) {
   return xa_air_rt_s_val_range_loop(
     al_list(al_list(e, vmax, fs)),
@@ -2781,6 +2867,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_emit_elided_load(auto w, auto extra_off, auto sl, auto idx_src, auto idx, auto env, auto fs) {
   const auto ptr = al_head(sl);
   const auto slen = al_nth(int64_t{1}, sl);
@@ -2817,6 +2904,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_emit_elided_store(auto w, auto extra_off, auto sl, auto idx_src, auto idx, auto val_src, auto val, auto env, auto fs) {
   const auto ptr = al_head(sl);
   const auto slen = al_nth(int64_t{1}, sl);
@@ -2957,6 +3045,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Describes a checked read as (slice index span width), or nil for a different expression.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_read_span(auto e, auto env) {
   if (!al_is_pair(e)) {
     return nullptr;
@@ -3004,6 +3093,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Learns the minimum length and index bounds on the continuation of a checked access.
 /// Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_after_access(auto sl, auto index, auto span, auto env, auto entry, auto fs) {
   const auto n = al_str(al_nth(int64_t{1}, sl));
   const auto z = xa_air_rt_s_zero();
@@ -3022,6 +3112,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_after_read_loop(auto stk, auto env, auto entry, auto fs) {
   if (al_is_null(stk)) {
     return fs;
@@ -3078,11 +3169,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_after_read(auto e, auto env, auto entry, auto fs) {
   return xa_air_rt_s_after_read_loop(al_list(e), env, entry, fs);
 }
 
 /// Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bindings(auto bs, auto env, auto fs, auto acc, auto names) {
   if (al_is_null(bs)) {
     return al_list(al_reverse(acc), env, fs, names);
@@ -3112,6 +3205,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 /// Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
 /// Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_let_bindings(auto bs, auto outer_env, auto body_env, auto fs0, auto fs, auto seen, auto acc, auto syms) {
   if (al_is_null(bs)) {
     return al_list(al_reverse(acc), body_env, fs, xa_air_rt_s_sym_names(syms, nullptr));
@@ -3150,6 +3244,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Converts bound symbols to their name strings.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sym_names(auto syms, auto acc) {
   if (al_is_null(syms)) {
     return acc;
@@ -3212,6 +3307,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_scope(auto head, auto b, auto body, auto brk) {
   const auto r = xa_air_rt_s_stmts(
     body,
@@ -3231,6 +3327,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_arm(auto x, auto env, auto fs, auto brk) {
   const auto r = xa_air_rt_s_stmts(al_list(x), env, fs, brk, nullptr, nullptr);
   return al_list(
@@ -3322,6 +3419,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
 /// `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_atomic_form(auto x, auto env, auto fs) {
   const auto op = al_head(x);
   const auto is_ld = al_eq(op, al_sym("atomic-load-acq-u64"));
@@ -3360,6 +3458,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 /// Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_mmio_form(auto x, auto env, auto fs, auto write_p) {
   const auto op = al_head(x);
   const auto w = [&]() -> AlVal {
@@ -3402,6 +3501,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 /// of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_stmt(auto x, auto env, auto fs, auto brk) {
   if (!(al_is_pair(x) && al_truthy(xa_air_proper_list_p(x)))) {
     throw std::runtime_error(al_str("Alien-S: expected a statement"));
@@ -3720,6 +3820,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when x is an integer literal in the i64 range (the only literals xa-air-rt-s-expr-type accepts).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_i64_lit_p(auto x) {
   return (al_is_int(x) &&
     (!al_is_f64(x)) &&
@@ -3728,6 +3829,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when x is an integer literal or an i64 local: an operand that costs nothing to evaluate and cannot trap.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_atom_p(auto x, auto env) {
   if (al_is_int(x)) {
     return xa_air_rt_s_i64_lit_p(x);
@@ -3740,6 +3842,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_term_p(auto x, auto env) {
   if (al_truthy(xa_air_rt_s_bl_atom_p(x, env))) {
     return true;
@@ -3770,6 +3873,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Worklist check for xa-air-rt-s-bl-cond-p: k counts the comparisons seen so far (at most 4 are eager).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_cond_loop(auto stk, auto env, auto k) {
   if (k > int64_t{4}) {
     return nullptr;
@@ -3819,11 +3923,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// True when condition c is at most 4 comparisons of trap-free terms joined by and/or/not, so evaluating all of it
 /// eagerly (no short circuit) has the same result and no effect.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_cond_p(auto c, auto env) {
   return xa_air_rt_s_bl_cond_loop(al_list(c), env, int64_t{0});
 }
 
 /// The comparison that holds exactly when `(op a b)` does not.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_neg_cmp(auto op) {
   if (al_eq(op, al_sym("<"))) {
     return al_sym(">=");
@@ -3850,6 +3956,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Expands an eager condition (xa-air-rt-s-bl-cond-p) to an i64 that is 1 when c evaluates to pol and 0 otherwise:
 /// each comparison (negated for pol false) becomes a zext bit and and/or become bitwise and/or (De Morgan).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_bits(auto c, auto pol, auto env, auto fs) {
   const auto op = al_head(c);
   if (al_eq(op, al_sym("not"))) {
@@ -3885,6 +3992,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands each operand of an eager and/or with xa-air-rt-s-bl-bits.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_bits_args(auto xs, auto pol, auto env, auto fs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -3900,6 +4008,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_if(auto c, auto a, auto b, auto env, auto fs) {
   if (!(al_truthy(xa_air_rt_s_bl_cond_p(c, env)))) {
     return nullptr;
@@ -3947,6 +4056,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
 /// xa-air-rt-s-bl-if can then expand branch-free; other statement lists are returned unchanged.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_bl_ret_pair(auto xs, auto env) {
   const auto s1 = al_head(xs);
   const auto s2 = al_if(al_is_pair(al_tail(xs)), [&]() { return al_head(al_tail(xs)); }, [&]() { return nullptr; });
@@ -3974,6 +4084,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_proven_p(auto c, auto env, auto fs) {
   return al_and(
     xa_air_rt_s_bl_cond_p(c, env),
@@ -4004,6 +4115,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Keeps each operand of xs not proven by fs, threading every operand's facts left to right.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_fold_and_loop(auto xs, auto env, auto fs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -4018,6 +4130,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Counts the residual bounds guards (accesses with a mode other than none) in an expanded statement worklist.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_guard_count(auto stk, auto k) {
   if (al_is_null(stk)) {
     return k;
@@ -4085,6 +4198,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_loop_lens(auto syms, auto env, auto fs, auto acc) {
   if (al_is_null(syms)) {
     return acc;
@@ -4123,6 +4237,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_nonneg_lens(auto lens, auto fs) {
   if (al_is_null(lens)) {
     return fs;
@@ -4284,6 +4399,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when x is an integer literal or a symbol the loop never assigns (names in assigned).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_inv_atom_p(auto x, auto assigned) {
   if (al_is_int(x)) {
     return (!al_is_f64(x));
@@ -4296,6 +4412,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 /// are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_inv_p(auto x, auto assigned) {
   return al_and(
     xa_air_rt_s_form_p(x, int64_t{3}),
@@ -4333,6 +4450,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
 /// st is (next-K . reversed let bindings). Returns (x' . st').
+// local
 [[nodiscard]] AlVal xa_air_rt_s_inv_term(auto x, auto assigned, auto pfx, auto st) {
   if (al_truthy(xa_air_rt_s_inv_p(x, assigned))) {
     const auto nm = al_sym(al_cat(pfx, al_str(al_head(st))));
@@ -4346,6 +4464,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Applies xa-air-rt-s-inv-term to each operand of a routine-DSL form.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_inv_args(auto xs, auto assigned, auto pfx, auto st, auto acc) {
   if (al_is_null(xs)) {
     return al_cons(al_reverse(acc), st);
@@ -5765,6 +5884,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_while(auto x, auto env, auto fs, auto brk) {
   const auto ur = xa_air_rt_s_try_unroll_const(x, env, fs, brk);
   if (!al_is_null(ur)) {
@@ -5835,6 +5955,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_lookup_struct(auto sname, auto env) {
   const auto nm = xa_air_rt_s_name(sname);
   const auto stbl = xa_sb_get_val("xa-s-structs", env);
@@ -5847,6 +5968,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_lookup_field(auto sname, auto fname, auto env) {
   const auto sd = xa_air_rt_s_lookup_struct(sname, env);
   const auto fnm = xa_air_rt_s_name(fname);
@@ -5924,6 +6046,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_parse_struct(auto form, auto stbl) {
   const auto rest = al_tail(form);
   const auto packed_p = (al_is_pair(rest) && al_is_sym(al_head(rest)) && al_equal(al_str(al_head(rest)), ":packed"));
@@ -5951,6 +6074,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_mod_fn_name(auto x) {
   const auto nm = xa_air_rt_s_name(x);
   if (al_truthy(xa_air_rt_s_pfx_p(nm, "rt_")) ||
@@ -5968,6 +6092,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_param_kinds(auto ps, auto kinds_rev, auto nwords) {
   if (al_is_null(ps)) {
     if (nwords > int64_t{6}) {
@@ -6010,6 +6135,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_call_args(auto args, auto kinds, auto env, auto fs, auto seen_sl, auto acc) {
   if (al_is_null(args) && al_is_null(kinds)) {
     return al_reverse(acc);
@@ -6085,6 +6211,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_check_def_attrs(auto as, auto isr_p) {
   if (al_is_null(as)) {
     return isr_p;
@@ -6100,6 +6227,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 /// Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_expand_call_leaf(auto callee, auto args, auto env, auto fs) {
   const auto cnm = xa_air_rt_s_name(callee);
   const auto ftbl = xa_sb_get_val("xa-s-fns", env);
@@ -6124,6 +6252,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_io_op_p(auto op) {
   return al_or(
     al_eq(op, al_sym("fence-acq")),
@@ -6209,6 +6338,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Pushes let initializers, not bindings themselves: a variable name is not an operator.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_push_inits(auto bindings, auto stk) {
   if (!al_is_pair(bindings)) {
     return stk;
@@ -6259,6 +6389,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Queries already-completed callees in dependency order to propagate synchronization transitively.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sync_callee_p(auto callees, auto state) {
   if (al_is_null(callees)) {
     return nullptr;
@@ -6270,6 +6401,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_dag_dfs(auto stk, auto edges, auto state) {
   if (al_is_null(stk)) {
     return state;
@@ -6315,6 +6447,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Pushes `(visit . callee)` entries onto the DFS worklist.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_push_visits(auto cs, auto stk) {
   if (al_is_null(cs)) {
     return stk;
@@ -6327,6 +6460,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Checks every leaf and returns the finalized name-to-sync-mark map.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_check_dag(auto names, auto edges, auto state) {
   if (al_is_null(names)) {
     return state;
@@ -6340,6 +6474,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_scan_mod(auto forms, auto stbl, auto ftbl, auto edges, auto defs, auto names) {
   if (al_is_null(forms)) {
     return al_list(stbl, ftbl, edges, al_reverse(defs), al_reverse(names));
@@ -6389,6 +6524,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_expand_in(auto form, auto stbl, auto ftbl, auto syncs) {
   if (!(al_is_pair(form) &&
     al_truthy(xa_air_proper_list_p(form)) &&
@@ -6441,6 +6577,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands all def forms in a scanned module into routine ASTs in declaration order.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_expand_defs(auto defs, auto stbl, auto ftbl, auto syncs, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
@@ -6610,6 +6747,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
 /// `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_fold_cond(auto c, auto env, auto fs) {
   if (al_is_pair(c) && al_eq(al_head(c), al_sym("and")) && al_is_pair(al_tail(c))) {
     const auto c1 = xa_air_rt_s_fold_and(c, env, fs);
@@ -6648,6 +6786,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_fold_or_loop(auto cs, auto env, auto fs, auto acc) {
   if (al_is_null(cs)) {
     if (al_is_null(al_tail(acc))) {
@@ -6672,6 +6811,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
 /// `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
 /// Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_emit_if_fused(auto c, auto then_s, auto else_s, auto has_else) {
   if (al_is_pair(c) &&
     al_eq(al_head(c), al_sym("or")) &&
@@ -6740,6 +6880,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_has_continue_p(auto wl) {
   if (!al_is_pair(wl)) {
     return nullptr;
@@ -6758,6 +6899,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
+// local
 [[nodiscard]] AlVal xa_air_rt_s_sym_eq_p(auto a, auto b, auto fs) {
   return al_or(
     al_eq(a, b),
@@ -6870,6 +7012,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_emit_versioned(auto lens, auto slow, auto fast, auto fs, auto depth, auto assigned) {
   const auto slow_h = xa_air_rt_s_hoist_while(slow, assigned, depth);
   const auto inv = xa_air_rt_s_try_invert_versioned(lens, slow_h, fast, fs, depth, assigned);
@@ -6886,6 +7029,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_isa_expr_p(auto op) {
   return xa_air_rt_in_list_p(
     op,
@@ -6901,6 +7045,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when `op` is a void Typed Alien-S ISA statement intrinsic.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_isa_stmt_p(auto op) {
   return xa_air_rt_in_list_p(
     op,
@@ -6925,6 +7070,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_isa_mv_p(auto op) {
   return xa_air_rt_in_list_p(
     op,
@@ -6979,6 +7125,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_expand_isa_expr(auto x, auto env, auto fs) {
   const auto op = al_head(x);
   const auto n = xa_list_len(x);
@@ -7002,6 +7149,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_expand_isa_stmt(auto x, auto env, auto fs) {
   const auto op = al_head(x);
   const auto n = xa_list_len(x);
@@ -7107,6 +7255,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
+// local
 [[nodiscard]] AlVal xa_air_rt_s_expand_let_mv(auto x, auto env, auto fs, auto brk) {
   const auto bs_raw = al_nth(int64_t{1}, x);
   const auto mve = al_nth(int64_t{2}, x);

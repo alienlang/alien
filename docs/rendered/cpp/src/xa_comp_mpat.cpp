@@ -442,12 +442,14 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for a `(: p T)` type pattern.
+// local
 [[nodiscard]] AlVal xa_mpat_ty_p(auto p) {
   return al_equal(xa_mpat_hn(p), ":");
 }
 
 /// Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
 /// probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
+// local
 [[nodiscard]] AlVal xa_mpat_many(auto e) {
   return al_list(
     al_sym("__xa_uniq"),
@@ -459,11 +461,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`.
+// local
 [[nodiscard]] AlVal xa_mpat_mark(auto e, auto spec) {
   return al_list(al_sym("__xa_uniq"), nullptr, e, nullptr, al_list(al_sym("quote"), spec));
 }
 
 /// Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item.
+// local
 [[nodiscard]] AlVal xa_mpat_rec_items(auto args, auto acc) {
   if (al_is_null(args)) {
     return al_cons(al_reverse(acc), nullptr);
@@ -481,11 +485,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Raises the malformed record field diagnostic for field item `it`.
+// local
 [[nodiscard]] AlVal xa_mpat_bad_field(auto it) {
   throw std::runtime_error(al_str(al_cat("Match error: malformed record field pattern ", al_cat(al_format_sexp(it), ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)"))));
 }
 
 /// True for `t` and `nil`, the literal patterns that may never bind.
+// local
 [[nodiscard]] AlVal xa_mpat_tnil_p(auto x) {
   return al_or(
     al_is_null(x),
@@ -506,11 +512,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Rejects a pun or a defaulted binder that would bind `t` or `nil`.
+// local
 [[nodiscard]] AlVal xa_mpat_tnil_err(auto it, auto kstr, auto nm) {
   throw std::runtime_error(al_str(al_cat("Match error: record pattern pun ", al_cat(al_format_sexp(it), al_cat(" cannot bind ", al_cat(nm, al_cat("; write (", al_cat(kstr, " name)"))))))));
 }
 
 /// Parses the defaulted field `(:k :opt x dflt)`, whose binder slot must be a variable symbol or `_`.
+// local
 [[nodiscard]] AlVal xa_mpat_parse_dflt(auto it, auto kstr) {
   const auto x = al_nth(int64_t{2}, it);
   if (al_truthy(xa_mpat_tnil_p(x))) {
@@ -528,6 +536,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Parses one record pattern field into `(key mode sub dflt [pun])` with mode "req", "opt" or "dflt"; a pun's
 /// sub-pattern is the binder named after the key, flagged so validation can reject a pun naming a variant.
+// local
 [[nodiscard]] AlVal xa_mpat_parse_field(auto it) {
   if (al_is_null(al_is_pair(it)) || al_is_null(xa_asm_proper_list_p(it))) {
     return xa_mpat_bad_field(it);
@@ -557,6 +566,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Parses field items in written order, rejecting a repeated key.
+// local
 [[nodiscard]] AlVal xa_mpat_parse_fields(auto items, auto seen, auto acc) {
   if (al_is_null(items)) {
     return al_reverse(acc);
@@ -578,6 +588,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Validates a type pattern `(: p T)` and returns `(p . T)`.
+// local
 [[nodiscard]] AlVal xa_mpat_parse_ty(auto p) {
   if (al_truthy(xa_asm_proper_list_p(p)) && al_equal(xa_list_len(p), int64_t{3})) {
     return al_cons(al_nth(int64_t{1}, p), al_nth(int64_t{2}, p));
@@ -596,6 +607,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when a parsed field list holds a defaulted field.
+// local
 [[nodiscard]] AlVal xa_mpat_has_dflt_p(auto fs) {
   if (al_is_null(fs)) {
     return nullptr;
@@ -608,6 +620,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
 /// (never its type), every argument of another compound pattern, and none for literals.
+// local
 [[nodiscard]] AlVal xa_mpat_kids(auto p) {
   const auto hn = xa_mpat_hn(p);
   if (al_equal(hn, "") || al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit")) {
@@ -625,6 +638,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Validates every record and type pattern inside a pattern: shapes, keys, defaults only on binders and never
 /// under an `or`, and no pun or defaulted binder naming a variant. Frames are `(pattern . under-or-p)`.
+// local
 [[nodiscard]] AlVal xa_mpat_validate_loop(auto stk, auto stbl) {
   if (al_is_null(stk)) {
     return true;
@@ -660,6 +674,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Rejects a pun or a defaulted binder whose name is a variant: as a pattern symbol it would test the variant
 /// instead of binding the field.
+// local
 [[nodiscard]] AlVal xa_mpat_chk_var_binders(auto fs, auto stbl) {
   if (al_is_null(fs)) {
     return true;
@@ -695,6 +710,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Explicit-stack scan for a record pattern (`want-rec`) or for any record or type pattern; never parses, so it
 /// is safe on malformed input.
+// local
 [[nodiscard]] AlVal xa_mpat_has_loop(auto stk, auto want_rec) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -729,6 +745,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when a pattern contains a record pattern at any depth.
+// local
 [[nodiscard]] AlVal xa_mpat_has_rec_p(auto p) {
   return xa_mpat_has_loop(al_list(p), true);
 }
@@ -736,6 +753,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Explicit-stack rewrite of a pattern for the existing scanners. Mode "dup" keeps binders (a record becomes a
 /// `vec` pattern over its field sub-patterns, a type pattern its inner pattern); mode "mat" replaces every record
 /// and type pattern with a refutable literal, so the ADT matrix never counts them as covering.
+// local
 [[nodiscard]] AlVal xa_mpat_view_eval(auto p, auto mode, auto kstk) {
   const auto hn = xa_mpat_hn(p);
   if (al_equal(hn, "") ||
@@ -760,6 +778,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Starts the rewrite of the items of a compound pattern headed by `hd`.
+// local
 [[nodiscard]] AlVal xa_mpat_view_list(auto hd, auto items, auto mode, auto kstk) {
   if (al_is_null(items)) {
     return xa_mpat_view_cont(al_list(hd), mode, kstk);
@@ -773,6 +792,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten.
+// local
 [[nodiscard]] AlVal xa_mpat_view_cont(auto val, auto mode, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -793,6 +813,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view.
+// local
 [[nodiscard]] AlVal xa_mpat_view_scls(auto scls, auto mode, auto acc) {
   if (al_is_null(scls)) {
     return al_reverse(acc);
@@ -807,6 +828,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Binder symbols of a pattern in a stable order (first `or` alternative), read from its binder-preserving view.
+// local
 [[nodiscard]] AlVal xa_mpat_binders(auto p, auto allow_adt, auto stbl) {
   const auto vw = xa_mpat_view_eval(p, "dup", nullptr);
   return xa_mac_strs_to_syms(
@@ -819,6 +841,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Rebuilds a record field item around a rewritten sub-pattern `s`.
+// local
 [[nodiscard]] AlVal xa_mpat_field_item(auto f, auto s) {
   const auto k = al_sym(al_head(f));
   const auto mode = al_nth(int64_t{1}, f);
@@ -832,6 +855,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Rebuilds record field items from parsed fields and rewritten sub-patterns (same order).
+// local
 [[nodiscard]] AlVal xa_mpat_field_items(auto fs, auto subs, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -845,6 +869,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Splits a compound pattern into `(data . kids)`: data is `("gen" hd)`, `(":" hd T)` or `("rec" hd fields open)`.
+// local
 [[nodiscard]] AlVal xa_mpat_decompose(auto p) {
   const auto hn = xa_mpat_hn(p);
   if (al_equal(hn, ":")) {
@@ -859,6 +884,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Inverse of `xa-mpat-decompose` over rewritten kids.
+// local
 [[nodiscard]] AlVal xa_mpat_recompose(auto data, auto kids) {
   const auto kind = al_head(data);
   if (al_equal(kind, ":")) {
@@ -872,6 +898,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Prepends every alternative of one child to one partial reversed kid list.
+// local
 [[nodiscard]] AlVal xa_mpat_cross_one(auto part, auto alts, auto acc) {
   if (al_is_null(alts)) {
     return acc;
@@ -881,6 +908,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Cartesian step: extends every partial kid list with every alternative of the next child (capped at 128).
+// local
 [[nodiscard]] AlVal xa_mpat_cross(auto parts, auto alts, auto acc) {
   if (xa_list_len(acc) > int64_t{128}) {
     throw std::runtime_error(al_str("Match error: or-pattern expansion exceeds 128 branches"));
@@ -892,6 +920,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Recomposes every partial kid list into a full pattern.
+// local
 [[nodiscard]] AlVal xa_mpat_recompose_all(auto data, auto parts, auto acc) {
   if (al_is_null(parts)) {
     return al_reverse(acc);
@@ -906,6 +935,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Explicit-stack expansion of a pattern into its `or`-free alternatives, descending only into sub-pattern
 /// positions (never types, keys or defaults).
+// local
 [[nodiscard]] AlVal xa_mpat_alts_eval(auto p, auto kstk) {
   const auto hn = xa_mpat_hn(p);
   if (al_equal(hn, "") ||
@@ -936,6 +966,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Continuation of `xa-mpat-alts-eval` combining child alternatives.
+// local
 [[nodiscard]] AlVal xa_mpat_alts_cont(auto val, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -968,11 +999,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...).
+// local
 [[nodiscard]] AlVal xa_mpat_untestable(auto rt) {
   throw std::runtime_error(al_str(al_cat("Match error: type pattern cannot test ", al_format_sexp(rt))));
 }
 
 /// Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`.
+// local
 [[nodiscard]] AlVal xa_mpat_fix_test(auto v) {
   return al_list(
     al_sym("and"),
@@ -985,6 +1018,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Test for a builtin type name (bare containers test their kind only); nil when `nm` is not a builtin. `bool` is
 /// strict everywhere: exactly `t` or `nil`.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_prim(auto nm, auto v) {
   if (al_equal(nm, "any")) {
     return true;
@@ -1052,6 +1086,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Disjunction of the header tests of every variant of a data type record `drec` over symbol `v`.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_variants(auto vmeta, auto v, auto stbl, auto gid, auto acc) {
   if (al_is_null(vmeta)) {
     return al_cons(xa_mac_mk_or(al_reverse(acc)), gid);
@@ -1073,6 +1108,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 /// structs), or nil when `nm` names neither.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_nominal(auto nm, auto v, auto stbl, auto gid) {
   const auto drec = xa_sb_get_val(al_cat("__data_type:", nm), stbl);
   const auto shit = xa_avl_get(nm, stbl);
@@ -1096,6 +1132,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Test of a type name: a declared nominal shadows only `num` / `number`; otherwise builtins first.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_name(auto rt, auto v, auto stbl, auto gid) {
   const auto nm = al_string_downcase(al_str(rt));
   const auto nom = al_if((al_is_null(xa_builtin_type_name_p(nm)) || al_truthy(xa_num_prim_name_p(nm))), [&]() { return xa_mpat_tt_nominal(nm, v, stbl, gid); }, [&]() { return nullptr; });
@@ -1155,6 +1192,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_rec_start(auto rt, auto v, auto stbl, auto gid, auto kstk) {
   const auto pr = xa_rec_parse(rt);
   const auto fr = al_list(
@@ -1172,6 +1210,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Emits the probes of the next record field and evaluates its type test, or finishes the record test.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_rec_next(auto fr, auto stbl, auto gid, auto kstk) {
   const auto v = al_nth(int64_t{1}, fr);
   const auto fields = al_nth(int64_t{2}, fr);
@@ -1204,6 +1243,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Closes a record test frame into its final expression.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_rec_done(auto fr) {
   const auto v = al_nth(int64_t{1}, fr);
   const auto conj = al_nth(int64_t{3}, fr);
@@ -1222,6 +1262,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Expected `map-len` of a closed record: `nreq` plus one for each presence flag in `hs` that holds.
+// local
 [[nodiscard]] AlVal xa_mpat_count_expr(auto nreq, auto hs) {
   if (al_is_null(hs)) {
     return nreq;
@@ -1238,6 +1279,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Explicit-stack builder of the runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_eval(auto rt, auto v, auto stbl, auto gid, auto kstk) {
   if (al_is_null(rt)) {
     return xa_mpat_tt_cont(al_list(al_sym("__xa_b_null"), v), stbl, gid, kstk);
@@ -1329,6 +1371,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Continuation of `xa-mpat-tt-eval`: `or` disjunctions, `?` wrappers and record field conjuncts.
+// local
 [[nodiscard]] AlVal xa_mpat_tt_cont(auto val, auto stbl, auto gid, auto kstk) {
   if (al_is_null(kstk)) {
     return al_cons(val, gid);
@@ -1394,17 +1437,20 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for the wildcard symbol `_`.
+// local
 [[nodiscard]] AlVal xa_mpat_wild_p(auto p) {
   return (al_is_sym(p) && (!al_is_null(p)) && al_equal(al_str(p), "_"));
 }
 
 /// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+// local
 [[nodiscard]] AlVal xa_mpat_fsdx(auto msdx, auto kstr, auto mode, auto pri, auto rsum) {
   return xa_mpat_mark(nullptr, al_list(al_sym("__xa_mfld"), msdx, al_sym(kstr), mode, pri, rsum));
 }
 
 /// Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 /// `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_slots(auto kids, auto i, auto v, auto sdx, auto rds, auto sds, auto stk, auto steps, auto gid) {
   if (al_is_null(kids)) {
     return al_list(stk, steps, gid);
@@ -1441,6 +1487,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
+// local
 [[nodiscard]] AlVal xa_mpat_vref_reads(auto n, auto i, auto v, auto acc) {
   if (n <= int64_t{0}) {
     return al_reverse(acc);
@@ -1455,6 +1502,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
+// local
 [[nodiscard]] AlVal xa_mpat_var_sds(auto n, auto i, auto vs, auto nsdx, auto vname, auto stbl, auto acc) {
   if (n <= int64_t{0}) {
     return al_reverse(acc);
@@ -1479,6 +1527,7 @@ inline std::string al_string_downcase(std::string s) {
 /// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
 /// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
 /// newtype over the nominal); a struct's fields then read that narrowed value.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_nominal(auto p, auto v, auto sdx, auto apri, auto rem, auto steps, auto gid, auto ctx) {
   const auto stbl = al_nth(int64_t{3}, ctx);
   const auto hn = xa_mpat_hn(p);
@@ -1552,6 +1601,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+// local
 [[nodiscard]] AlVal xa_mpat_nom_in_stbl_p(auto nm, auto stbl) {
   const auto shit = xa_avl_get(nm, stbl);
   return (al_is_pair(xa_sb_get_val(al_cat("__data_type:", nm), stbl)) ||
@@ -1563,6 +1613,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
 /// (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+// local
 [[nodiscard]] AlVal xa_mpat_rawt_nonnil_loop(auto stk, auto stbl, auto tps) {
   if (al_is_null(stk)) {
     return true;
@@ -1685,12 +1736,14 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+// local
 [[nodiscard]] AlVal xa_mpat_rawt_nonnil_p(auto rt, auto stbl) {
   return xa_mpat_rawt_nonnil_loop(al_list(rt), stbl, xa_sb_get_val("__fn_tparams", stbl));
 }
 
 /// True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
 /// `map-has` presence test without changing absent vs present-`nil` behavior.
+// local
 [[nodiscard]] AlVal xa_mpat_rejects_nil_p(auto p, auto allow_adt, auto stbl) {
   if (al_is_null(p)) {
     return nullptr;
@@ -1738,6 +1791,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
 /// non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+// local
 [[nodiscard]] AlVal xa_mpat_srt_fields_loop(auto items, auto acc) {
   if (al_is_null(items)) {
     return al_reverse(acc);
@@ -1777,6 +1831,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+// local
 [[nodiscard]] AlVal xa_mpat_srt_rec(auto srt) {
   if (al_truthy(xa_rec_type_p(srt)) && al_truthy(xa_asm_proper_list_p(srt))) {
     const auto fs = xa_mpat_srt_fields_loop(al_tail(srt), nullptr);
@@ -1794,6 +1849,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
 /// `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+// local
 [[nodiscard]] AlVal xa_mpat_field_hkind(auto f, auto closed, auto top, auto ctx) {
   const auto kstr = al_head(f);
   const auto mode = al_nth(int64_t{1}, f);
@@ -1840,6 +1896,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_fields(auto fs, auto m, auto msdx, auto top, auto closed, auto rsum, auto ctx, auto items, auto hks, auto nreq, auto gid) {
   if (al_is_null(fs)) {
     return al_list(al_reverse(items), hks, nreq, gid);
@@ -1887,6 +1944,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
 /// per-field probe items and the closed count test.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_record(auto p, auto v, auto sdx, auto top, auto rem, auto steps, auto gid, auto ctx) {
   const auto pr = xa_mpat_parse_rec(p);
   const auto closed = (!(al_truthy(al_nth(int64_t{1}, pr))));
@@ -1924,6 +1982,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
 /// defaulted field probes to Phase 2 so failing arms never touch them.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_field(auto it, auto rem, auto steps, auto dflts, auto gid, auto ctx) {
   const auto f = al_nth(int64_t{1}, it);
   const auto m = al_nth(int64_t{2}, it);
@@ -2031,6 +2090,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compiles one pattern item; returns `(stk steps outs gid)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_pat(auto it, auto rem, auto steps, auto outs, auto gid, auto ctx) {
   const auto p = al_nth(int64_t{1}, it);
   const auto v = al_nth(int64_t{2}, it);
@@ -2137,6 +2197,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).
+// local
 [[nodiscard]] AlVal xa_mpat_pc_loop(auto stk, auto steps, auto dflts, auto outs, auto gid, auto ctx) {
   if (al_is_null(stk)) {
     return al_list(steps, dflts, outs, gid);
@@ -2177,6 +2238,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
 /// `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pc_dflts(auto ds, auto binds, auto outs, auto gid, auto stbl) {
   if (al_is_null(ds)) {
     return al_list(al_reverse(binds), outs, gid);
@@ -2229,6 +2291,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
+// local
 [[nodiscard]] AlVal xa_mpat_probe(auto pat, auto g, auto ctx, auto gid) {
   const auto r = xa_mpat_pc_loop(
     al_list(al_list(int64_t{0}, pat, g, g, true)),
@@ -2255,6 +2318,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
 /// (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
+// local
 [[nodiscard]] AlVal xa_mpat_fold(auto steps, auto acc, auto fail) {
   if (al_is_null(steps)) {
     return acc;
@@ -2289,6 +2353,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively.
+// local
 [[nodiscard]] AlVal xa_mpat_out_of(auto x, auto outs) {
   if (al_is_null(outs)) {
     throw std::runtime_error(al_str(al_cat("Match error: or-pattern alternatives must bind identical variables, missing ", al_str(x))));
@@ -2300,6 +2365,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Temporaries (and descriptors) of every binder in `vnames` order: returns `(tmps . sdxs)`.
+// local
 [[nodiscard]] AlVal xa_mpat_outs_for(auto vnames, auto outs, auto tmps, auto sdxs) {
   if (al_is_null(vnames)) {
     return al_cons(al_reverse(tmps), al_reverse(sdxs));
@@ -2315,6 +2381,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Success and failure results of an alternative's probe for `nv` binders.
+// local
 [[nodiscard]] AlVal xa_mpat_succ(auto nv, auto tmps) {
   if (al_equal(nv, int64_t{0})) {
     return true;
@@ -2326,6 +2393,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Failure result matching `xa-mpat-succ`.
+// local
 [[nodiscard]] AlVal xa_mpat_fail(auto nv) {
   if ((nv > int64_t{0}) && (nv <= int64_t{7})) {
     return al_cons(al_sym("values"), xa_mac_mk_nils((nv + int64_t{1}), nullptr));
@@ -2335,6 +2403,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order.
+// local
 [[nodiscard]] AlVal xa_mpat_alt_codes(auto alts, auto vnames, auto nv, auto ctx, auto gid, auto codes, auto sdxl) {
   if (al_is_null(alts)) {
     return al_list(al_reverse(codes), al_reverse(sdxl), gid);
@@ -2357,6 +2426,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Fresh gensyms, `n` of them; returns `(syms . gid)`.
+// local
 [[nodiscard]] AlVal xa_mpat_gensyms(auto n, auto gid, auto acc) {
   if (n <= int64_t{0}) {
     return al_cons(al_reverse(acc), gid);
@@ -2367,6 +2437,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Chains alternative probes (reversed list) so the first that matches supplies the binder values.
+// local
 [[nodiscard]] AlVal xa_mpat_chain_alts(auto rcodes, auto nv, auto acc, auto gid) {
   if (al_is_null(rcodes)) {
     return al_cons(acc, gid);
@@ -2411,6 +2482,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// The i-th descriptor of every alternative, de-duplicated, as an `__xa_msrc` spec.
+// local
 [[nodiscard]] AlVal xa_mpat_msrc(auto sdxl, auto i, auto acc) {
   if (al_is_null(sdxl)) {
     return al_cons(al_sym("__xa_msrc"), al_reverse(acc));
@@ -2425,6 +2497,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Binder bindings at the arm site: each binder reads its slot through an `__xa_msrc` typing marker.
+// local
 [[nodiscard]] AlVal xa_mpat_site_binds(auto vnames, auto slots, auto sdxl, auto i, auto acc) {
   if (al_is_null(vnames)) {
     return al_reverse(acc);
@@ -2440,6 +2513,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Slot reads of a packed binder vector `pk` (slot 0 is the success flag).
+// local
 [[nodiscard]] AlVal xa_mpat_pk_slots(auto n, auto pk, auto i, auto acc) {
   if (i > n) {
     return al_reverse(acc);
@@ -2454,6 +2528,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Symbols occurring in an expression (explicit stack), added to an AVL set.
+// local
 [[nodiscard]] AlVal xa_mpat_syms_in(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -2470,6 +2545,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Keeps the temporaries (newest-first steps) that binders need, transitively; returns binds in order.
+// local
 [[nodiscard]] AlVal xa_mpat_needed_binds(auto steps, auto need, auto acc) {
   if (al_is_null(steps)) {
     return acc;
@@ -2486,6 +2562,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Wraps `e` in `let*` over `bnds` when there are any.
+// local
 [[nodiscard]] AlVal xa_mpat_let_star_(auto bnds, auto e) {
   if (al_is_null(bnds)) {
     return e;
@@ -2496,6 +2573,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
 /// inside the accepted branch, exactly like an ordinary pattern arm.
+// local
 [[nodiscard]] AlVal xa_mpat_simple_arm(auto alt, auto vnames, auto hasg, auto guard, auto body, auto next, auto ctx, auto gid) {
   const auto pr = xa_mpat_probe(alt, al_nth(int64_t{0}, ctx), ctx, gid);
   const auto ts = xa_mpat_outs_for(vnames, al_nth(int64_t{2}, pr), nullptr, nullptr);
@@ -2520,11 +2598,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+// local
 [[nodiscard]] AlVal xa_mpat_trivial_fail_p(auto e) {
   return ((!al_is_pair(e)) || al_equal(e, al_list(al_sym("__xa_b_error"), "Match failure")));
 }
 
 /// Number of non-trivial `'t` test steps in `steps`.
+// local
 [[nodiscard]] AlVal xa_mpat_count_tests(auto steps, auto acc) {
   if (al_is_null(steps)) {
     return acc;
@@ -2537,6 +2617,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+// local
 [[nodiscard]] AlVal xa_mpat_small_expr_loop(auto stk, auto n, auto lim) {
   if (n > lim) {
     return nullptr;
@@ -2554,12 +2635,14 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when `e` fits within `lim` AST nodes.
+// local
 [[nodiscard]] AlVal xa_mpat_small_expr_p(auto e, auto lim) {
   return xa_mpat_small_expr_loop(al_list(e), int64_t{0}, lim);
 }
 
 /// Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
 /// defaults and binder bindings without `mv-let` / `values` scaffolding.
+// local
 [[nodiscard]] AlVal xa_mpat_direct_rec_arm(auto alt, auto vnames, auto body, auto next, auto ctx, auto gid) {
   const auto pr = xa_mpat_probe(alt, al_nth(int64_t{0}, ctx), ctx, gid);
   const auto ts = xa_mpat_outs_for(vnames, al_nth(int64_t{2}, pr), nullptr, nullptr);
@@ -2588,6 +2671,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+// local
 [[nodiscard]] AlVal xa_mpat_mv_wrap(auto code, auto sdxl, auto vnames, auto nv, auto hasg, auto guard, auto body, auto next, auto gid) {
   if (al_equal(nv, int64_t{0})) {
     return al_cons(al_list(
@@ -2625,6 +2709,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
+// local
 [[nodiscard]] AlVal xa_mpat_rich_arm(auto pat, auto hasg, auto guard, auto body, auto next, auto ctx, auto gid) {
   const auto allow_adt = al_nth(int64_t{2}, ctx);
   const auto stbl = al_nth(int64_t{3}, ctx);
@@ -2648,6 +2733,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Arm with records or several alternatives: one probe expression yields the success flag and binder values
 /// (`mv-let` up to 7 binders, a packed vector beyond), so nothing is re-probed and no default runs twice.
+// local
 [[nodiscard]] AlVal xa_mpat_mv_arm(auto alts, auto vnames, auto nv, auto hasg, auto guard, auto body, auto next, auto ctx, auto gid) {
   const auto ac = xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, nullptr, nullptr);
   const auto rc = al_reverse(al_nth(int64_t{0}, ac));
@@ -2666,6 +2752,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for an irrefutable sub-pattern: a binder or `_`.
+// local
 [[nodiscard]] AlVal xa_mpat_irref_p(auto p, auto allow_adt, auto stbl) {
   return al_or(
     xa_mpat_wild_p(p),
@@ -2676,6 +2763,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when every pattern of `ps` is irrefutable.
+// local
 [[nodiscard]] AlVal xa_mpat_all_irref_p(auto ps, auto allow_adt, auto stbl) {
   if (al_is_null(ps)) {
     return true;
@@ -2687,6 +2775,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Summary of a literal or quoted atom pattern.
+// local
 [[nodiscard]] AlVal xa_mpat_sum_atom(auto p) {
   if (al_is_null(p)) {
     return al_list("nil");
@@ -2725,6 +2814,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Summary of a struct or variant pattern (`args` nil for a nullary variant symbol).
+// local
 [[nodiscard]] AlVal xa_mpat_sum_nominal(auto hn, auto args, auto allow_adt, auto stbl) {
   const auto shit = xa_avl_get(hn, stbl);
   const auto vrec = xa_sb_get_val(al_cat("__data_var:", hn), stbl);
@@ -2738,6 +2828,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Explicit-stack summary builder (records and `or` recurse through frames).
+// local
 [[nodiscard]] AlVal xa_mpat_sum_eval(auto p, auto allow_adt, auto stbl, auto kstk) {
   const auto hn = xa_mpat_hn(p);
   if (al_truthy(xa_mpat_irref_p(p, allow_adt, stbl))) {
@@ -2822,6 +2913,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Continuation of `xa-mpat-sum-eval`.
+// local
 [[nodiscard]] AlVal xa_mpat_sum_cont(auto val, auto allow_adt, auto stbl, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -2865,16 +2957,19 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Summary of a top-level arm pattern.
+// local
 [[nodiscard]] AlVal xa_mpat_summary(auto p, auto allow_adt, auto stbl) {
   return xa_mpat_sum_eval(p, allow_adt, stbl, nullptr);
 }
 
 /// Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil.
+// local
 [[nodiscard]] AlVal xa_mpat_sum_data(auto s) {
   return xa_mpat_sum_data_loop(al_list(s), nullptr);
 }
 
 /// Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type.
+// local
 [[nodiscard]] AlVal xa_mpat_sum_data_loop(auto stk, auto d) {
   if (al_is_null(stk)) {
     return d;
@@ -2892,6 +2987,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Distinct data types of top-level variant summaries.
+// local
 [[nodiscard]] AlVal xa_mpat_sum_datas(auto sums, auto acc) {
   if (al_is_null(sums)) {
     return al_reverse(acc);
@@ -2905,6 +3001,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Matrix-view clauses whose top-level summary is a variant arm of data type `d`.
+// local
 [[nodiscard]] AlVal xa_mpat_data_scls(auto mscls, auto sums, auto d, auto acc) {
   if (al_is_null(mscls)) {
     return al_reverse(acc);
@@ -2919,6 +3016,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Variants of `vmeta` that the unguarded variant arms `dscls` do not cover (Maranget matrix per variant).
+// local
 [[nodiscard]] AlVal xa_mpat_missing_vars(auto vmeta, auto drec, auto dscls, auto stbl, auto acc) {
   if (al_is_null(vmeta)) {
     return al_reverse(acc);
@@ -2951,6 +3049,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Per data type of the arms: `(data (variants ...) (uncovered-by-variant-arms ...))`.
+// local
 [[nodiscard]] AlVal xa_mpat_adt_info(auto datas, auto mscls, auto sums, auto stbl, auto acc) {
   if (al_is_null(datas)) {
     return al_reverse(acc);
@@ -2974,11 +3073,13 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm.
+// local
 [[nodiscard]] AlVal xa_mpat_syn_p(auto p) {
   return (al_is_sym(p) && (!al_is_null(p)) && al_equal(al_str(p), "__xa_msyn"));
 }
 
 /// Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil.
+// local
 [[nodiscard]] AlVal xa_mpat_top_data(auto p, auto stbl) {
   const auto hn = [&]() -> AlVal {
     if (al_is_sym(p) && (!al_is_null(p)) && (!(al_eq(p, true)))) {
@@ -3008,6 +3109,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Top-level alternatives of a clause pattern: the leaves of nested top-level `or` patterns, else the pattern.
+// local
 [[nodiscard]] AlVal xa_mpat_top_alts(auto stk, auto acc, auto n) {
   if (al_is_null(stk) || (n > int64_t{4096})) {
     return al_reverse(acc);
@@ -3024,6 +3126,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Scans split clauses for the typed-match triggers; returns `(rich-any rich-top nil-arm datas)`.
+// local
 [[nodiscard]] AlVal xa_mpat_scan_scls(auto scls, auto stbl, auto rich, auto top, auto nilp, auto datas) {
   if (al_is_null(scls)) {
     return al_list(rich, top, nilp, datas);
@@ -3042,6 +3145,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Folds the top-level alternatives of one clause into the scan state, then continues with the next clause.
+// local
 [[nodiscard]] AlVal xa_mpat_scan_alts(auto scls, auto stbl, auto rich, auto top, auto nilp, auto datas, auto alts) {
   if (al_is_null(alts)) {
     return xa_mpat_scan_scls(scls, stbl, rich, top, nilp, datas);
@@ -3105,6 +3209,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
+// local
 [[nodiscard]] AlVal xa_mpat_rich_loop(auto rscls, auto g, auto allow_adt, auto stbl, auto rinfo, auto fcache, auto sm, auto gid, auto acc) {
   if (al_is_null(rscls)) {
     return al_cons(acc, gid);
@@ -3153,6 +3258,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
+// local
 [[nodiscard]] AlVal xa_mpat_priors(auto scls, auto sums, auto acc, auto out) {
   if (al_is_null(scls)) {
     return al_reverse(out);
@@ -3168,6 +3274,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 /// binder arm binds the residual; record and type arms go through the probe compiler.
+// local
 [[nodiscard]] AlVal xa_mpat_typed_arm(auto scl, auto sum, auto pri, auto g, auto allow_adt, auto stbl, auto rinfo, auto fcache, auto sm, auto gid, auto next) {
   const auto pat = al_nth(int64_t{0}, scl);
   const auto hasg = al_nth(int64_t{1}, scl);
@@ -3218,6 +3325,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Typed chain over reversed clauses with their summaries and priors (all reversed).
+// local
 [[nodiscard]] AlVal xa_mpat_typed_loop(auto rscls, auto rsums, auto rpris, auto g, auto allow_adt, auto stbl, auto rinfo, auto fcache, auto sm, auto gid, auto acc) {
   if (al_is_null(rscls)) {
     return al_cons(acc, gid);
@@ -3253,6 +3361,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+// local
 [[nodiscard]] AlVal xa_mpat_count_rec_fields(auto fs, auto first_p, auto fset, auto cnts, auto order) {
   if (al_is_null(fs)) {
     return al_list(fset, cnts, order);
@@ -3267,6 +3376,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+// local
 [[nodiscard]] AlVal xa_mpat_run_key_stats(auto scls, auto first_p, auto fset, auto cnts, auto order) {
   if (al_is_null(scls)) {
     return al_list(fset, cnts, al_reverse(order));
@@ -3284,6 +3394,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+// local
 [[nodiscard]] AlVal xa_mpat_select_hoist(auto order, auto fset, auto cnts, auto lim, auto acc) {
   if (al_is_null(order) || (lim <= int64_t{0})) {
     return al_reverse(acc);
@@ -3299,6 +3410,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+// local
 [[nodiscard]] AlVal xa_mpat_alloc_fcache(auto keys, auto g, auto mok, auto gid, auto fcache, auto binds) {
   if (al_is_null(keys)) {
     return al_list(fcache, al_reverse(binds), gid);
@@ -3321,6 +3433,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
 /// top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+// local
 [[nodiscard]] AlVal xa_mpat_chunk_arms(auto scls, auto sums, auto pris, auto r_scls, auto r_sums, auto r_pris, auto acc) {
   if (al_is_null(scls)) {
     return xa_mpat_flush_run(r_scls, r_sums, r_pris, acc);
@@ -3354,6 +3467,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+// local
 [[nodiscard]] AlVal xa_mpat_flush_run(auto r_scls, auto r_sums, auto r_pris, auto acc) {
   if (al_is_null(r_scls)) {
     return acc;
@@ -3370,6 +3484,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+// local
 [[nodiscard]] AlVal xa_mpat_compile_rec_run(auto ch, auto g, auto allow_adt, auto stbl, auto rinfo, auto typed_p, auto gid, auto acc) {
   const auto rscls = al_nth(int64_t{1}, ch);
   const auto rsums = al_nth(int64_t{2}, ch);
@@ -3445,6 +3560,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+// local
 [[nodiscard]] AlVal xa_mpat_compile_chunks(auto rchunks, auto g, auto allow_adt, auto stbl, auto rinfo, auto typed_p, auto gid, auto acc) {
   if (al_is_null(rchunks)) {
     return al_cons(acc, gid);
@@ -3517,6 +3633,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Summaries of every clause.
+// local
 [[nodiscard]] AlVal xa_mpat_summaries(auto scls, auto allow_adt, auto stbl, auto acc) {
   if (al_is_null(scls)) {
     return al_reverse(acc);
@@ -3531,6 +3648,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// `(pat summary guarded-p synthetic-p)` per arm for the `__xa_mexh` marker.
+// local
 [[nodiscard]] AlVal xa_mpat_mexh_arms(auto scls, auto sums, auto synidx, auto i, auto acc) {
   if (al_is_null(scls)) {
     return al_reverse(acc);
@@ -3551,6 +3669,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
+// local
 [[nodiscard]] AlVal xa_mpat_syn_split(auto scls) {
   const auto n = xa_list_len(scls);
   if ((n > int64_t{0}) && al_truthy(xa_mpat_syn_p(al_head(al_nth((n - int64_t{1}), scls))))) {
@@ -3614,6 +3733,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Validates the record and type patterns of every clause.
+// local
 [[nodiscard]] AlVal xa_mpat_validate_all(auto scls, auto stbl) {
   if (al_is_null(scls)) {
     return true;
@@ -3629,6 +3749,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty.
+// local
 [[nodiscard]] AlVal xa_mpat_var_ok_p(auto x) {
   return al_and(
     al_is_sym(x),
@@ -3655,6 +3776,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True for a binding entry `(x e)` or `((x T) e)`.
+// local
 [[nodiscard]] AlVal xa_mpat_bnd_ok_p(auto b) {
   return al_and(
     al_is_pair(b),
@@ -3695,6 +3817,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when every entry of a binding list is well formed.
+// local
 [[nodiscard]] AlVal xa_mpat_bnds_ok_p(auto bs) {
   if (al_is_null(bs)) {
     return true;
@@ -3708,6 +3831,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Normalizes the binding spec of `if-some` / `when-some` into a binding list, or raises the shape diagnostic.
+// local
 [[nodiscard]] AlVal xa_mpat_some_bnds(auto nm, auto spec) {
   if (al_is_pair(spec) && al_is_sym(al_head(spec)) && al_truthy(xa_mpat_bnd_ok_p(spec))) {
     return al_list(spec);
@@ -3719,12 +3843,14 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding.
+// local
 [[nodiscard]] AlVal xa_mpat_bnd_as(auto b, auto e) {
   return al_list(al_head(b), e);
 }
 
 /// `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
 /// marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
+// local
 [[nodiscard]] AlVal xa_mpat_some_binds(auto bs, auto gs, auto acc) {
   if (al_is_null(bs)) {
     return al_reverse(acc);
@@ -3738,6 +3864,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// The `let*` chain of gensyms: g1 = e1, gi = (if (null g{i-1}) nil (let (<b1..b{i-1}>) ei)).
+// local
 [[nodiscard]] AlVal xa_mpat_some_chain(auto bs, auto gs, auto done, auto dgs, auto acc) {
   if (al_is_null(bs)) {
     return al_reverse(acc);
@@ -3852,6 +3979,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Pushes record field items as `(item . "f")` frames, first item on top.
+// local
 [[nodiscard]] AlVal xa_mpat_push_items(auto ritems, auto rem) {
   if (al_is_null(ritems)) {
     return rem;
@@ -3862,6 +3990,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
 /// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pslot_item(auto it, auto rem, auto full) {
   if (al_is_null(xa_asm_proper_list_p(it))) {
     return al_cons(nullptr, rem);
@@ -3885,6 +4014,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
 /// record-and-type-free sub-pattern is a `("P" p)` slot (not descended) and every pun a `("B" sym)` slot.
+// local
 [[nodiscard]] AlVal xa_mpat_pslots_loop(auto stk, auto acc, auto full) {
   if (al_is_null(stk)) {
     return al_reverse(acc);
@@ -3944,6 +4074,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
 /// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pfill_item(auto it, auto vals, auto full) {
   if (al_is_null(xa_asm_proper_list_p(it))) {
     return al_cons(it, vals);
@@ -3975,6 +4106,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Rebuilds record items in order; returns `(items . vals)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pfill_items(auto items, auto vals, auto acc, auto full) {
   if (al_is_null(items)) {
     return al_cons(al_reverse(acc), vals);
@@ -3985,6 +4117,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Explicit-stack pattern rebuild consuming new slot values in pre-order; returns `(pattern . vals)`.
+// local
 [[nodiscard]] AlVal xa_mpat_pfill_eval(auto p, auto vals, auto kstk, auto full) {
   const auto hn = xa_mpat_hn(p);
   if (al_truthy(full) && al_is_null(xa_mpat_rich_p(p))) {
@@ -4031,6 +4164,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Continuation of `xa-mpat-pfill-eval`.
+// local
 [[nodiscard]] AlVal xa_mpat_pfill_cont(auto val, auto vals, auto kstk, auto full) {
   if (al_is_null(kstk)) {
     return al_cons(val, vals);
@@ -4081,6 +4215,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Keeps the values of `("D" e)` slots.
+// local
 [[nodiscard]] AlVal xa_mpat_dflt_exprs_loop(auto slots, auto acc) {
   if (al_is_null(slots)) {
     return al_reverse(acc);
@@ -4096,6 +4231,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Refined-alias marking for `xa-ref-desugar`: wraps the type of every type pattern that names a refined alias in
 /// `(__xa_refined T)`, since refined aliases are erased to their base type before the checker sees the pattern.
+// local
 [[nodiscard]] AlVal xa_mpat_ref_mark_slots(auto slots, auto rtab, auto acc) {
   if (al_is_null(slots)) {
     return al_reverse(acc);
@@ -4111,6 +4247,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// True when a raw type mentions a refined alias name of `rtab` (outside quotes).
+// local
 [[nodiscard]] AlVal xa_mpat_names_refined_p(auto stk, auto rtab) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4131,6 +4268,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild).
+// local
 [[nodiscard]] AlVal xa_mpat_ref_mark_eval(auto e, auto rtab, auto kstk) {
   if (al_is_null(al_is_pair(e))) {
     return xa_mpat_ref_mark_cont(e, rtab, kstk);
@@ -4159,6 +4297,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
+// local
 [[nodiscard]] AlVal xa_mpat_ref_mark_cont(auto val, auto rtab, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -4180,6 +4319,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Restores the head a marking sentinel stands for.
+// local
 [[nodiscard]] AlVal xa_mpat_ref_unsentinel(auto r) {
   if (al_eq(al_head(r), al_sym("__xa_mrm_match"))) {
     return al_cons(al_sym("match"), al_tail(r));
@@ -4193,6 +4333,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Marks the patterns of match clauses.
+// local
 [[nodiscard]] AlVal xa_mpat_ref_mark_cls(auto cls, auto rtab, auto acc) {
   if (al_is_null(al_is_pair(cls))) {
     return xa_rev_prepend(acc, cls);
@@ -4224,6 +4365,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 /// or in a module body.
+// local
 [[nodiscard]] AlVal xa_mpat_alias_defs(auto stk, auto acc, auto n) {
   if (al_is_null(stk) || (n > int64_t{1000000})) {
     return acc;
@@ -4261,6 +4403,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// One closure pass; returns `(rtab . changed-p)`.
+// local
 [[nodiscard]] AlVal xa_mpat_ref_closure_step(auto defs, auto rtab, auto changed) {
   if (al_is_null(defs)) {
     return al_cons(rtab, changed);

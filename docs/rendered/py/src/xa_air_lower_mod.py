@@ -49,6 +49,7 @@ def xa_air_l_cmod_in_str_list_p(s: str, xs: XaAirLStrList) -> bool:
         return xa_air_l_cmod_in_str_list_p(s, tail(xs))
 
 # Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
+# local
 def xa_air_l_cmod_tag_sym_name(pt: str) -> str:
     low = string_downcase(pt)
     if ((al_len(low) >= 7) and al_equal(al_sub(low, 0, 7), "struct:")):
@@ -66,6 +67,7 @@ def xa_air_l_cmod_body_expr(body: list[Any]):
         return cons(sym("progn"), body)
 
 # Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+# local
 def xa_air_l_parse_uint_loop(s, i, n, acc):
     if (i >= n):
         return acc
@@ -77,6 +79,7 @@ def xa_air_l_parse_uint_loop(s, i, n, acc):
             return None
 
 # Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+# local
 def xa_air_l_parse_uint(s):
     if (stringp(s) and (al_len(s) > 0)):
         return xa_air_l_parse_uint_loop(s, 0, al_len(s), 0)
@@ -91,11 +94,13 @@ def xa_air_l_strip_opt_pfx(s):
         return s
 
 # True when string `s` starts with prefix `p` and carries at least one byte after it.
+# local
 def xa_air_l_vn_pfx_p(s, p):
     return (al_bool((al_len(s) > al_len(p))) and al_equal(al_sub(s, 0, al_len(p)), p))
 
 # Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 # when the suffix is not a decimal count.
+# local
 def xa_air_l_vn_mk(kind, ns):
     if al_truthy(xa_vecn_sym_suffix_p(ns)):
         return cons(kind, None)
@@ -323,6 +328,7 @@ def xa_air_l_ty_opt_p(pt):
 
 # Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 # `(list 'opt inner)` one.
+# local
 def xa_air_l_ty_opt_inner(pt):
     d = tail(pt)
     if (not pairp(d)):
@@ -337,6 +343,7 @@ def xa_air_l_ty_opt_inner(pt):
 # Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 # `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 # single `nil` short-circuit, so one guard chain covers the whole type.
+# local
 def xa_air_l_ty_flatten_loop(stk, nullable, acc):
     if (stk is None):
         return cons(nullable, reverse(acc))
@@ -374,6 +381,7 @@ def xa_air_l_cmod_member_guard_expr(var_sym, m, cmod):
 
 # Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 # an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+# local
 def xa_air_l_cmod_or_guard_loop(var_sym, ms, cmod, acc):
     if (ms is None):
         return reverse(acc)
@@ -386,6 +394,7 @@ def xa_air_l_cmod_or_guard_loop(var_sym, ms, cmod, acc):
 
 # Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 # `tup:<N>`, `pvec`, struct or ADT).
+# local
 def xa_air_l_cmod_str_guard_expr(var_sym, pt, cmod):
     if ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "opt:")):
         inner = xa_air_l_strip_opt_pfx(pt)
@@ -436,6 +445,7 @@ def xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod):
 
 # Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 # runtime guard.
+# local
 def xa_air_l_cmod_has_struct_param_p(ptypes, cmod):
     if (ptypes is None):
         return None
@@ -541,6 +551,7 @@ def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
 
 # Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 # struct/ADT guards.
+# local
 def xa_air_l_cmod_any_reserved_param_p(params: list[Any]) -> bool:
     if (params is None):
         return None
@@ -552,6 +563,7 @@ def xa_air_l_cmod_any_reserved_param_p(params: list[Any]) -> bool:
 
 # Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 # by user parameters.
+# local
 def xa_air_l_cmod_guard_fresh_params(params: list[Any], idx: int, acc: XaAirLSymList) -> XaAirLSymList:
     if (params is None):
         return reverse(acc)
@@ -608,6 +620,7 @@ def xa_air_l_cmod_guard_kind_str(s):
         return xa_air_l_guard_kind_sym(s)
 
 # Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
+# local
 def xa_air_l_cmod_collect_params(ps, ptypes, allowbig, seen, raws_rev):
     if (ps is None):
         return xa_air_ok(cons(reverse(raws_rev), seen))
@@ -629,6 +642,7 @@ def xa_air_l_cmod_collect_params(ps, ptypes, allowbig, seen, raws_rev):
                 return xa_air_l_cmod_collect_params(tail(ps), npt, allowbig, xa_sb_put(nm, True, seen), cons(cons(nm, gk), raws_rev))
 
 # Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
+# local
 def xa_air_l_cmod_caps_mask(dcaps, mask):
     if (dcaps is None):
         return xa_air_ok(mask)
@@ -697,6 +711,7 @@ def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
 
 # Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 # descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+# local
 def xa_air_l_cmod_member_ret_guard(m, cmod):
     if al_equal(m, 1):
         return "fix"
@@ -707,6 +722,7 @@ def xa_air_l_cmod_member_ret_guard(m, cmod):
 
 # Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 # unconstrained, so no guard may be emitted for it).
+# local
 def xa_air_l_cmod_or_ret_guard_loop(ms, cmod, acc):
     if (ms is None):
         return reverse(acc)
@@ -888,6 +904,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
 
 # FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 # uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+# local
 def xa_air_l_cmod_fbip_slot(fname, pnames, cmod):
     pn = (
         xa_air_l_cmod_fbip_pnames_loop(fname, pnames, cmod, None, None)
@@ -905,6 +922,7 @@ def xa_air_l_cmod_fbip_slot(fname, pnames, cmod):
 
 # Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 # affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
+# local
 def xa_air_l_cmod_uniq_params(fname, params, cmod):
     uhit = xa_uq_utbl_get(fname, xa_cmod_utbl(cmod))
     if ((uhit is None) or (not pairp(tail(uhit)))):
@@ -913,6 +931,7 @@ def xa_air_l_cmod_uniq_params(fname, params, cmod):
         return xa_air_l_cmod_uniq_params_loop(params, head(tail(uhit)), None)
 
 # Zip parameter names with their unique container kinds.
+# local
 def xa_air_l_cmod_uniq_params_loop(params, puniqs, acc):
     if ((params is None) or (not pairp(puniqs))):
         return reverse(acc)
@@ -921,6 +940,7 @@ def xa_air_l_cmod_uniq_params_loop(params, puniqs, acc):
         return xa_air_l_cmod_uniq_params_loop(tail(params), tail(puniqs), (cons([pn, sym("uniq"), head(puniqs)], acc) if (stringp(pn) and stringp(head(puniqs))) else acc))
 
 # Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
+# local
 def xa_air_l_cmod_param_descs(params, ptypes, cmod, acc):
     if (params is None):
         return reverse(acc)
@@ -930,6 +950,7 @@ def xa_air_l_cmod_param_descs(params, ptypes, cmod, acc):
 # Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 # fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 # whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
+# local
 def xa_air_l_cmod_raw_struct_params(params, ptypes, cmod, acc):
     if ((params is None) or (not pairp(ptypes))):
         return reverse(acc)
@@ -940,6 +961,7 @@ def xa_air_l_cmod_raw_struct_params(params, ptypes, cmod, acc):
 
 # Iterate over a compiler module's ordered function names to build normalized AIR def records and
 # signature entries.
+# local
 def xa_air_l_cmod_scan_defs_loop(names, funs, cmod, ftypes, fncaps, tfn, fn_sigs, defs_rev):
     if (names is None):
         return xa_air_ok(cons(fn_sigs, defs_rev))
@@ -960,6 +982,7 @@ def xa_air_l_cmod_scan_defs_loop(names, funs, cmod, ftypes, fncaps, tfn, fn_sigs
                 return xa_air_l_cmod_scan_defs_loop(tail(names), funs, cmod, ftypes, fncaps, tfn, nsigs, cons(d, defs_rev))
 
 # Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
+# local
 def xa_air_l_cmod_parse_plist(xs, mn, pc, es):
     if ((xs is None) or (tail(xs) is None)):
         return [mn, pc, es]
@@ -1002,16 +1025,19 @@ def xa_air_l_cmod_parse_opts(opts):
         return ["module", al_bool((not (opts is None))), None]
 
 # True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
+# local
 def xa_air_l_cw_list_k_p(k):
     return (
         al_equal(k, "pair") or
         (al_equal(k, "nil") or (al_equal(k, "list") or (al_equal(k, "plist") or al_equal(k, "ppair"))))
     )
 
+# local
 def xa_air_l_cw_plist_k_p(k):
     return (al_equal(k, "nil") or (al_equal(k, "plist") or al_equal(k, "ppair")))
 
 # True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
+# local
 def xa_air_l_cw_num_k_p(k):
     return (
         al_equal(k, "fix") or
@@ -1025,6 +1051,7 @@ def xa_air_l_cw_st_p(k):
     return (pairp(k) and (al_eq(head(k), sym("s")) or al_eq(head(k), sym("r"))))
 
 # True for an optional nullable kind `(O . inner)`.
+# local
 def xa_air_l_cw_opt_p(k):
     return (pairp(k) and al_eq(head(k), sym("o")))
 
@@ -1049,6 +1076,7 @@ def xa_air_l_cw_st_plain_len(k):
 
 # AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 # own subtag kind, the others are plain vectors.
+# local
 def xa_air_l_cw_st_base(k):
     if (al_eq(head(k), sym("m")) or al_eq(head(k), sym("l"))):
         return "map"
@@ -1064,6 +1092,7 @@ def xa_air_l_cw_st_base(k):
 # Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 # `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 # unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+# local
 def xa_air_l_cw_desc_kind_nonopt(d):
     if stringp(d):
         return d
@@ -1097,6 +1126,7 @@ def xa_air_l_cw_desc_kind(d):
 
 # True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 # range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
+# local
 def xa_air_l_cw_st_sat_p(k, g):
     if al_equal(k, g):
         return True
@@ -1113,6 +1143,7 @@ def xa_air_l_cw_st_sat_p(k, g):
 
 # Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 # a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
+# local
 def xa_air_l_cw_st_join(a, b):
     if al_equal(a, b):
         return a
@@ -1144,6 +1175,7 @@ def xa_air_l_cw_st_join(a, b):
 # True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 # struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 # their own header subtags and fail a plain `vec` check.
+# local
 def xa_air_l_cw_vec_k_p(k):
     return (
         True
@@ -1177,6 +1209,7 @@ def xa_air_l_cw_k1(k):
         return "nil"
 
 # Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
+# local
 def xa_air_l_cw_nonnil(k):
     k1 = xa_air_l_cw_k1(k)
     if al_equal(k1, "nil"):
@@ -1191,6 +1224,7 @@ def xa_air_l_cw_nonnil(k):
         return k1
 
 # Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
+# local
 def xa_air_l_cw_join_slots(as_, bs, acc):
     if ((as_ is None) and (bs is None)):
         return cons(sym("mv"), reverse(acc))
@@ -1200,6 +1234,7 @@ def xa_air_l_cw_join_slots(as_, bs, acc):
         return xa_air_l_cw_join_slots(tail(as_), tail(bs), cons(xa_air_l_cw_join(head(as_), head(bs)), acc))
 
 # Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
+# local
 def xa_air_l_cw_wrap_opt(j):
     if (al_eq(j, sym("none")) or al_truthy(xa_air_l_cw_mv_p(j))):
         return sym("none")
@@ -1328,6 +1363,7 @@ def xa_air_l_cw_sat_p(k, g):
 # A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 # so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 # `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
+# local
 def xa_air_l_cw_datum_kind(d):
     if (d is None):
         return "nil"
@@ -1457,6 +1493,7 @@ def xa_air_l_cw_bi_kind(bn, argc, kinds):
 
 # Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 # every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
+# local
 def xa_air_l_cw_ret_kind(nm, ctx):
     return xa_air_l_cw_ret_kind_rk(xa_sb_get_val(nm, ctx[1]), xa_sb_get_val(nm, ctx[4]))
 
@@ -1484,6 +1521,7 @@ def xa_air_l_cw_all_symlit_p(ms):
 
 # xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 # already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+# local
 def xa_air_l_cw_ret_kind_rk(sig, rk):
     rg = (
         head(tail(tail(tail(sig))))
@@ -1529,6 +1567,7 @@ def xa_air_l_cw_ctx_set(ctx, i, v):
 
 # Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 # mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
+# local
 def xa_air_l_cw_escape(nm, ctx):
     if (al_truthy(xa_sb_has_p(nm, ctx[0])) or al_truthy(xa_cwh_elig_p(nm, ctx))):
         lg = ctx[7]
@@ -1543,10 +1582,12 @@ def xa_air_l_cw_escape(nm, ctx):
 
 # While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 # inferred kind re-queues it.
+# local
 def xa_air_l_cw_note_call(nm, ctx):
     return xa_air_l_cw_note_call_rk(nm, xa_sb_has_p(nm, ctx[4]), ctx)
 
 # xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
+# local
 def xa_air_l_cw_note_call_rk(nm, in_rk, ctx):
     cur = ctx[6]
     if ((not stringp(cur)) or (not al_truthy(in_rk))):
@@ -1560,6 +1601,7 @@ def xa_air_l_cw_note_call_rk(nm, in_rk, ctx):
 
 # Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 # binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+# local
 def xa_air_l_cw_bind(nm, k, env, ctx):
     sq = tail(env)
     vm = head(env)
@@ -1576,6 +1618,7 @@ def xa_air_l_cw_bind(nm, k, env, ctx):
     )
 
 # Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
+# local
 def xa_air_l_cw_bind_all(names, kinds, env, ctx):
     if (names is None):
         return cons(env, ctx)
@@ -1584,6 +1627,7 @@ def xa_air_l_cw_bind_all(names, kinds, env, ctx):
         return xa_air_l_cw_bind_all(tail(names), (tail(kinds) if pairp(kinds) else None), head(br), tail(br))
 
 # Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
+# local
 def xa_air_l_cw_bind_unknown(ps, env, ctx):
     if (not pairp(ps)):
         return cons(env, ctx)
@@ -1598,6 +1642,7 @@ def xa_air_l_cw_bind_unknown(ps, env, ctx):
 
 # Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 # value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
+# local
 def xa_air_l_cw_bind_mv(vars, p, env, ctx):
     if (not pairp(vars)):
         return cons(env, ctx)
@@ -1611,6 +1656,7 @@ def xa_air_l_cw_bind_mv(vars, p, env, ctx):
 
 # Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 # other captured variable keeps its kind).
+# local
 def xa_air_l_cw_forget(names, vm):
     if (names is None):
         return vm
@@ -1620,6 +1666,7 @@ def xa_air_l_cw_forget(names, vm):
 
 # Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 # Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
+# local
 def xa_air_l_cw_sym_kind(e, env, ctx):
     vk = head(env).get(e)
     if (not (vk is None)):
@@ -1644,6 +1691,7 @@ def xa_air_l_cw_sym_kind(e, env, ctx):
 
 # Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 # re-queues the rest), leaving one kind per expression on the kind stack.
+# local
 def xa_air_l_cw_push_args(exprs, env, ks):
     if pairp(exprs):
         return cons(cons(sym("evs"), cons(exprs, env)), ks)
@@ -1652,6 +1700,7 @@ def xa_air_l_cw_push_args(exprs, env, ks):
 
 # Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 # body yields `nil`.
+# local
 def xa_air_l_cw_push_seq(body, env, ks):
     if (body is None):
         return cons([sym("push"), "nil"], ks)
@@ -1659,6 +1708,7 @@ def xa_air_l_cw_push_seq(body, env, ks):
         return xa_air_l_cw_push_seq_rev(reverse(body), env, ks, True)
 
 # Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
+# local
 def xa_air_l_cw_push_seq_rev(rbody, env, ks, last_p):
     if (rbody is None):
         return ks
@@ -1677,6 +1727,7 @@ def xa_air_l_cw_take(vs, n, acc):
         return xa_air_l_cw_take(tail(vs), al_wrap((n - 1)), cons(head(vs), acc))
 
 # Pop `n` kinds and push their join.
+# local
 def xa_air_l_cw_pop_join(vs, n, acc):
     if ((n <= 0) or (vs is None)):
         return cons(acc, vs)
@@ -1684,6 +1735,7 @@ def xa_air_l_cw_pop_join(vs, n, acc):
         return xa_air_l_cw_pop_join(tail(vs), al_wrap((n - 1)), xa_air_l_cw_join(acc, head(vs)))
 
 # Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
+# local
 def xa_air_l_cw_bi_head(hd, env, ctx):
     if ((hd is None) or (not symbolp(hd))):
         return None
@@ -1700,6 +1752,7 @@ def xa_air_l_cw_bi_head(hd, env, ctx):
 
 # Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 # reassigned (`__xa_setq`) or unbound names alone.
+# local
 def xa_air_l_cw_narrow(x, k, env):
     vm = head(env)
     cur = vm.get(x)
@@ -1713,6 +1766,7 @@ def xa_air_l_cw_narrow(x, k, env):
 
 # Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 # `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
+# local
 def xa_air_l_cw_refine_atom(tst, env, ctx):
     if (pairp(tst) and
         (al_eq(head(tst), sym("__xa_raw_f64_struct_p")) or
@@ -1775,6 +1829,7 @@ def xa_air_l_cw_refine_atom(tst, env, ctx):
         return cons(env, env)
 
 # Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
+# local
 def xa_air_l_cw_refine_and(conj, env, ctx):
     if (not pairp(conj)):
         return env
@@ -1782,6 +1837,7 @@ def xa_air_l_cw_refine_and(conj, env, ctx):
         return xa_air_l_cw_refine_and(tail(conj), head(xa_air_l_cw_refine_atom(head(conj), env, ctx)), ctx)
 
 # Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
+# local
 def xa_air_l_cw_refine(tst, env, ctx):
     bn = (
         xa_air_l_cw_bi_head(head(tst), env, ctx)
@@ -1799,6 +1855,7 @@ def xa_air_l_cw_refine(tst, env, ctx):
         return xa_air_l_cw_refine_atom(tst, env, ctx)
 
 # Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
+# local
 def xa_air_l_cw_and_scopes(args, env, ctx, acc):
     if (not pairp(args)):
         return acc
@@ -1806,6 +1863,7 @@ def xa_air_l_cw_and_scopes(args, env, ctx, acc):
         return xa_air_l_cw_and_scopes(tail(args), head(xa_air_l_cw_refine_atom(head(args), env, ctx)), ctx, cons(cons(head(args), env), acc))
 
 # Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
+# local
 def xa_air_l_cw_push_scoped_rev(rpairs, ks, last_p):
     if (rpairs is None):
         return ks
@@ -1817,6 +1875,7 @@ def xa_air_l_cw_push_scoped_rev(rpairs, ks, last_p):
         ), None)
 
 # Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
+# local
 def xa_air_l_cw_push_or_rev(rargs, env, ks, last_p):
     if (rargs is None):
         return ks
@@ -1824,6 +1883,7 @@ def xa_air_l_cw_push_or_rev(rargs, env, ks, last_p):
         return xa_air_l_cw_push_or_rev(tail(rargs), env, cons([sym("ev"), head(rargs), env], (ks if al_truthy(last_p) else cons([sym("one-nonnil")], ks))), None)
 
 # True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
+# local
 def xa_air_l_cw_cond_has_def(cls, env, fn_sigs):
     if (cls is None):
         return None
@@ -1841,6 +1901,7 @@ def xa_air_l_cw_cond_has_def(cls, env, fn_sigs):
 
 # Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 # any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
+# local
 def xa_air_l_cw_push_cond_rev(rcls, env, ctx, ks):
     if (rcls is None):
         return ks
@@ -1869,6 +1930,7 @@ def xa_air_l_cw_push_cond_rev(rcls, env, ctx, ks):
         ))
 
 # Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
+# local
 def xa_air_l_cw_push_case_rev(rcls, env, ks):
     if (rcls is None):
         return ks
@@ -1881,6 +1943,7 @@ def xa_air_l_cw_push_case_rev(rcls, env, ks):
         ))
 
 # True when some `case` clause is a `t`/`else` default.
+# local
 def xa_air_l_cw_case_has_def(cls):
     if (cls is None):
         return None
@@ -1890,6 +1953,7 @@ def xa_air_l_cw_case_has_def(cls):
         return xa_air_l_cw_case_has_def(tail(cls))
 
 # Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
+# local
 def xa_air_l_cw_lets_step(bs, body, env, ks, vs, ctx):
     if (bs is None):
         return xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, ks), vs, ctx)
@@ -1932,6 +1996,7 @@ def xa_air_l_cw_thread(steps, env, ks, vs, ctx):
 
 # Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 # function (a direct call site, or an escape on an arity mismatch), then builtin.
+# local
 def xa_air_l_cw_ev_call(hd, args, argc, env, ks, vs, ctx):
     if (hd in head(env)):
         return xa_air_l_cw_run(xa_air_l_cw_push_args(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx)
@@ -1965,6 +2030,7 @@ def xa_air_l_cw_plen(xs, n: int) -> int:
 
 # Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 # lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
+# local
 def xa_air_l_cw_ev_list(e, env, ks, vs, ctx):
     return xa_air_l_cw_ev_form(e, xa_air_l_cw_plen(tail(e), 0), env, ks, vs, ctx)
 
@@ -2117,6 +2183,7 @@ def xa_air_l_cw_ev_form(e, argc, env, ks, vs, ctx):
             return xa_air_l_cw_ev_call(hd, args, argc, env, ks, vs, ctx)
 
 # Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
+# local
 def xa_air_l_cw_ev(e, env, ks, vs, ctx):
     if (e is None):
         return xa_air_l_cw_run(ks, cons("nil", vs), ctx)
@@ -2133,6 +2200,7 @@ def xa_air_l_cw_ev(e, env, ks, vs, ctx):
         return xa_air_l_cw_run(ks, cons(xa_air_l_cw_datum_kind(e), vs), ctx)
 
 # Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
+# local
 def xa_air_l_cw_and_proofs(pg, kinds, old, acc):
     if (pg is None):
         return reverse(acc)
@@ -2154,6 +2222,7 @@ def xa_air_l_cw_and_proofs(pg, kinds, old, acc):
 
 # Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 # guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
+# local
 def xa_air_l_cw_record(nm, kinds, ctx0):
     lg = ctx0[7]
     if (not (lg is None)):
@@ -2190,6 +2259,7 @@ def xa_air_l_cw_k1_all(ks, acc):
 
 # True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 # (`list`, `vec`); every other builtin's result kind depends on its name alone.
+# local
 def xa_air_l_cw_bi_dep_p(bn):
     return (
         al_equal(bn, "put") or
@@ -2207,6 +2277,7 @@ def xa_air_l_cw_bi_dep_p(bn):
 
 # Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 # nil, so a nil read is a miss). Returns `(kind . ctx)`.
+# local
 def xa_air_l_cw_bi_memo(bn, ctx):
     hit = xa_sb_get_val(bn, ctx[8])
     if (not (hit is None)):
@@ -2217,6 +2288,7 @@ def xa_air_l_cw_bi_memo(bn, ctx):
 
 # Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 # `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
+# local
 def xa_air_l_cw_run(ks, vs, ctx):
     if (ks is None):
         return cons(vs, ctx)
@@ -2311,6 +2383,7 @@ def xa_air_l_cw_run(ks, vs, ctx):
             return xa_air_l_cw_run(rem, vs, ctx)
 
 # Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+# local
 # !unique: vm: !map, -> !map
 def xa_air_l_cw_param_env(rnames, pguards, sq, vm: dict[Any, Any]) -> dict[Any, Any]:
     if (not pairp(rnames)):
@@ -2322,6 +2395,7 @@ def xa_air_l_cw_param_env(rnames, pguards, sq, vm: dict[Any, Any]) -> dict[Any, 
         return xa_air_l_cw_param_env(tail(rnames), (tail(pguards) if pairp(pguards) else None), sq, (vm if al_truthy(xa_bi_alias_p(nm)) else map_put(vm, string_to_symbol(nm), k)))
 
 # Mark candidates shadowed by a definition's parameter names as escaped.
+# local
 def xa_air_l_cw_mark_names(rnames, ctx):
     if (not pairp(rnames)):
         return ctx
@@ -2351,6 +2425,7 @@ def xa_air_l_cw_scan_defs(defs, sqs, ctx, bks):
         return xa_air_l_cw_scan_defs(tail(defs), tail(sqs), tail(r), (bks if (not stringp(nm)) else (xa_sb_put(nm, sym("none"), bks) if al_truthy(xa_sb_has_p(nm, bks)) else xa_sb_put(nm, head(r), bks))))
 
 # The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
+# local
 def xa_air_l_cw_setq_sets(defs, acc):
     if (defs is None):
         return reverse(acc)
@@ -2391,6 +2466,7 @@ def xa_air_l_cw_bot_kinds(names, acc):
 
 # Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 # with flag `tl`, every other element (an improper tail atom included) non-tail.
+# local
 def xa_air_l_cw_tself_seq(forms, tl, stk):
     if (forms is None):
         return stk
@@ -2402,6 +2478,7 @@ def xa_air_l_cw_tself_seq(forms, tl, stk):
         return xa_air_l_cw_tself_seq(tail(forms), tl, cons(cons(head(forms), None), stk))
 
 # Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
+# local
 def xa_air_l_cw_tself_all(xs, stk):
     if (xs is None):
         return stk
@@ -2411,6 +2488,7 @@ def xa_air_l_cw_tself_all(xs, stk):
         return xa_air_l_cw_tself_all(tail(xs), cons(cons(head(xs), None), stk))
 
 # Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
+# local
 def xa_air_l_cw_tself_cond(cls, tl, stk):
     if (not pairp(cls)):
         return xa_air_l_cw_tself_all(cls, stk)
@@ -2423,6 +2501,7 @@ def xa_air_l_cw_tself_cond(cls, tl, stk):
         ))
 
 # Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
+# local
 def xa_air_l_cw_tself_case(cls, tl, stk):
     if (not pairp(cls)):
         return xa_air_l_cw_tself_all(cls, stk)
@@ -2436,6 +2515,7 @@ def xa_air_l_cw_tself_case(cls, tl, stk):
 
 # Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 # of a tail-position call.
+# local
 def xa_air_l_cw_tself_loop(stk, self):
     if (stk is None):
         return True
@@ -2481,6 +2561,7 @@ def xa_air_l_cw_tself_loop(stk, self):
 
 # Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 # non-tail, so a binding is never mistaken for a form headed by its name.
+# local
 def xa_air_l_cw_tself_binds(bs, stk):
     if (not pairp(bs)):
         if (bs is None):
@@ -2588,6 +2669,7 @@ def xa_air_l_cw_guards(d):
         return xa_air_l_cw_guards_loop(nth(6, d), nth(3, sg), None)
 
 # Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
+# local
 def xa_air_l_cw_guards_loop(pg, sd, acc):
     if ((pg is None) and (sd is None)):
         return reverse(acc)
@@ -2649,6 +2731,7 @@ def xa_air_l_cw_init_proofs(names, cands, acc):
         return xa_air_l_cw_init_proofs(tail(names), cands, xa_sb_put(head(names), xa_air_l_cw_trues(xa_sb_get_val(head(names), cands), None), acc))
 
 # One `t` per element of `xs`.
+# local
 def xa_air_l_cw_trues(xs, acc):
     if (xs is None):
         return acc
@@ -2657,6 +2740,7 @@ def xa_air_l_cw_trues(xs, acc):
 
 # Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 # unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
+# local
 def xa_air_l_cw_kind_fact(g):
     if al_equal(g, "fix"):
         return "fix"
@@ -2670,6 +2754,7 @@ def xa_air_l_cw_kind_fact(g):
 # Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 # dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 # returns `(params . pguards)`.
+# local
 def xa_air_l_cw_rewrite_params(ps, cg, pg, proofs, pacc, gacc):
     if (ps is None):
         return cons(reverse(pacc), reverse(gacc))
@@ -2681,6 +2766,7 @@ def xa_air_l_cw_rewrite_params(ps, cg, pg, proofs, pacc, gacc):
         return xa_air_l_cw_rewrite_params(tail(ps), (tail(cg) if pairp(cg) else None), (tail(pg) if pairp(pg) else None), (tail(proofs) if pairp(proofs) else None), cons((p if (f is None) else [nth(0, p), nth(1, p), [f]]), pacc), cons((None if (al_truthy(ok) or (not pairp(pg))) else head(pg)), gacc))
 
 # Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
+# local
 def xa_air_l_cw_st_drops(cg, proofs, acc):
     if (cg is None):
         return reverse(acc)
@@ -2699,6 +2785,7 @@ def xa_air_l_cw_st_drops(cg, proofs, acc):
 
 # AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 # (the `int` union included: no single kind covers both a fixnum and a BigInt).
+# local
 def xa_air_l_cw_opt_refine_kind(inner):
     if al_equal(inner, "fix"):
         return "fix"
@@ -2716,6 +2803,7 @@ def xa_air_l_cw_opt_refine_kind(inner):
 
 # Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 # struct) and optional (`(pn 'opt kind)`) parameters.
+# local
 def xa_air_l_cw_dropped_kst(rnames, cg, proofs, acc):
     if ((rnames is None) or (cg is None)):
         return acc
@@ -2744,6 +2832,7 @@ def xa_air_l_cw_rewrap_body(sgi, drops, cmod):
     return xa_air_l_strip_contracts(xa_vlin_wrap_param_guards(head(rp), tail(rp), nth(0, sgi), cmod, nth(4, sgi)))
 
 # True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
+# local
 def xa_air_l_cw_ret_proven_p(rg, rc, bk):
     return (
         (
@@ -2843,6 +2932,7 @@ def xa_air_l_cw_rewrite_defs(defs, ctx, bks, cmod, tfn, acc):
 
 # True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 # `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
+# local
 def xa_air_l_rcc_body_bad_p(stk):
     if (stk is None):
         return None
@@ -2867,6 +2957,7 @@ def xa_air_l_rcc_body_bad_p(stk):
             return xa_air_l_rcc_body_bad_p(xa_air_l_rcc_push_items(e, tail(stk)))
 
 # Push the last body form of each `cond`/`case` clause (clauses with a body only).
+# local
 def xa_air_l_rcc_push_clauses(cls, stk):
     if (not pairp(cls)):
         return stk
@@ -2920,6 +3011,7 @@ def xa_air_l_rcc_tails(stk, fn_sigs, acc):
                 return xa_air_l_rcc_tails(rem, fn_sigs, (xa_sb_put(hn, True, acc) if al_truthy(xa_sb_has_p(hn, fn_sigs)) else acc))
 
 # Every `lambda` form inside an AST (worklist walk), as a list.
+# local
 def xa_air_l_rcc_lambdas(stk, acc):
     if (stk is None):
         return acc
@@ -2948,6 +3040,7 @@ def xa_air_l_rcc_tail_map(defs, fn_sigs, skip, acc):
         return xa_air_l_rcc_tail_map(tail(defs), fn_sigs, skip, xa_air_l_rcc_lam_tails(lams, fn_sigs, acc1))
 
 # Record each lambda body's tail callees with caller "".
+# local
 def xa_air_l_rcc_lam_tails(lams, fn_sigs, acc):
     if (lams is None):
         return acc
@@ -2958,6 +3051,7 @@ def xa_air_l_rcc_lam_tails(lams, fn_sigs, acc):
         return xa_air_l_rcc_lam_tails(tail(lams), fn_sigs, xa_air_l_rcc_add_callers((None if (t1 is None) else map_keys(t1)), "", acc))
 
 # Add `caller` to the caller set of every callee in `callees`.
+# local
 def xa_air_l_rcc_add_callers(callees, caller, acc):
     if (callees is None):
         return acc
@@ -2966,6 +3060,7 @@ def xa_air_l_rcc_add_callers(callees, caller, acc):
         return xa_air_l_rcc_add_callers(tail(callees), caller, xa_sb_put(head(callees), xa_sb_put(caller, True, ({} if (cs is None) else cs)), acc))
 
 # True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
+# local
 def xa_air_l_rcc_bad_caller_p(callers, self, rset):
     if (callers is None):
         return None
@@ -2975,6 +3070,7 @@ def xa_air_l_rcc_bad_caller_p(callers, self, rset):
         return xa_air_l_rcc_bad_caller_p(tail(callers), self, rset)
 
 # One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
+# local
 def xa_air_l_rcc_ret_pass(names, tmap, rset, changed):
     if (names is None):
         return cons(rset, changed)
@@ -2987,6 +3083,7 @@ def xa_air_l_rcc_ret_pass(names, tmap, rset, changed):
             return xa_air_l_rcc_ret_pass(tail(names), tmap, rset, changed)
 
 # Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
+# local
 def xa_air_l_rcc_ret_fix(tmap, rset, iters):
     if al_num_eq(al_len(rset), 0):
         return rset
@@ -3001,6 +3098,7 @@ def xa_air_l_rcc_ret_fix(tmap, rset, iters):
 
 # Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 # the body never reassigns the parameter, else "val".
+# local
 def xa_air_l_rcc_ptys(cg, proofs, rnames, sq, acc):
     if (cg is None):
         return reverse(acc)
@@ -3055,6 +3153,7 @@ def xa_air_l_rcc_cap_ptys(ptys, k, acc):
         return xa_air_l_rcc_cap_ptys(tail(ptys), k, cons(head(ptys), acc))
 
 # Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+# local
 def xa_air_l_rcc_cap_map(ks, pm, k, acc):
     if (ks is None):
         return acc
@@ -3065,6 +3164,7 @@ def xa_air_l_rcc_cap_map(ks, pm, k, acc):
 # First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 # FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 # return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
+# local
 def xa_air_l_rcc_seed(defs, ctx, pm, rset):
     if (defs is None):
         return cons(pm, rset)
@@ -3114,6 +3214,7 @@ def xa_air_l_rcc_seed(defs, ctx, pm, rset):
         ), (xa_sb_put(nm, True, rset) if al_truthy(rraw) else rset))
 
 # Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
+# local
 def xa_air_l_rcc_head(e):
     if (pairp(e) and symbolp(head(e))):
         return xa_bi_name(symbol_to_string(head(e)))
@@ -3150,6 +3251,7 @@ def xa_air_l_rcc_f64_op_class(hn, fn_sigs):
 
 # True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 # a call to a function with a single `f64` return guard.
+# local
 def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
     if f64p(e):
         return True
@@ -3225,6 +3327,7 @@ def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
             )
 
 # Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
+# local
 def xa_air_l_rcc_push_body(forms, ctx, shad, stk):
     if (not pairp(forms)):
         return stk
@@ -3234,6 +3337,7 @@ def xa_air_l_rcc_push_body(forms, ctx, shad, stk):
         return xa_air_l_rcc_push_body(tail(forms), ctx, shad, cons(cons(head(forms), cons(sym("none"), shad)), stk))
 
 # Push every element of a (possibly improper) list with context 'none under `shad`.
+# local
 def xa_air_l_rcc_push_none(xs, shad, stk):
     if pairp(xs):
         return xa_air_l_rcc_push_none(tail(xs), shad, cons(cons(head(xs), cons(sym("none"), shad)), stk))
@@ -3242,6 +3346,7 @@ def xa_air_l_rcc_push_none(xs, shad, stk):
 
 # Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 # `case-p` (keys are data), under `shad`.
+# local
 def xa_air_l_rcc_push_clauses_ctx(cls, ctx, case_p, shad, stk):
     if (not pairp(cls)):
         return stk
@@ -3254,6 +3359,7 @@ def xa_air_l_rcc_push_clauses_ctx(cls, ctx, case_p, shad, stk):
 
 # True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 # `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+# local
 def xa_air_l_rcc_known_f64_tails_p(stk, fpar, fn_sigs):
     if (stk is None):
         return True
@@ -3273,6 +3379,7 @@ def xa_air_l_rcc_known_f64_tails_p(stk, fpar, fn_sigs):
 
 # The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 # `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+# local
 def xa_air_l_rcc_cond_tails(cls, stk):
     if (not pairp(cls)):
         return cons(None, stk)
@@ -3289,6 +3396,7 @@ def xa_air_l_rcc_cond_tails(cls, stk):
 # Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 # 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 # the box), the others 'none.
+# local
 def xa_air_l_rcc_push_f64_args(args, cls, fpar, fn_sigs, shad, stk):
     if (al_num_eq(cls, 2) and pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
         a = head(args)
@@ -3321,6 +3429,7 @@ def xa_air_l_rcc_push_f64_args(args, cls, fpar, fn_sigs, shad, stk):
 
 # Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 # unboxes it), the others 'none.
+# local
 def xa_air_l_rcc_push_call_args(args, ptys, shad, stk):
     if (not pairp(args)):
         return stk
@@ -3364,6 +3473,7 @@ def xa_air_l_rcc_push_let(bs, star, body, tl, p, shad, oshad, stk):
 # `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 # of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 # object identity. Worklist items are `(expr ctx . shad)`.
+# local
 def xa_air_l_rcc_uses_ok_p(stk, p, rraw, fpar, pm, fn_sigs):
     if (stk is None):
         return True
@@ -3431,6 +3541,7 @@ def xa_air_l_rcc_uses_ok_p(stk, p, rraw, fpar, pm, fn_sigs):
 
 # True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 # (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+# local
 def xa_air_l_rcc_fset_p(hn, args, fn_sigs):
     return (
         (
@@ -3450,6 +3561,7 @@ def xa_air_l_rcc_fset_p(hn, args, fn_sigs):
     )
 
 # Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
+# local
 def xa_air_l_rcc_push_set_args(args, shad, stk):
     return cons(
         cons(nth(2, args), cons(sym("f64"), shad)),
@@ -3460,6 +3572,7 @@ def xa_air_l_rcc_push_set_args(args, shad, stk):
     )
 
 # Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
+# local
 def xa_air_l_rcc_push_none_ctx(xs, ctx, shad, stk):
     if pairp(xs):
         return xa_air_l_rcc_push_none_ctx(tail(xs), ctx, shad, cons(cons(head(xs), cons(ctx, shad)), stk))
@@ -3467,6 +3580,7 @@ def xa_air_l_rcc_push_none_ctx(xs, ctx, shad, stk):
         return stk
 
 # Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
+# local
 def xa_air_l_rcc_fpar(names, ptys, acc):
     if ((names is None) or (ptys is None)):
         return acc
@@ -3478,6 +3592,7 @@ def xa_air_l_rcc_fpar(names, ptys, acc):
         ))
 
 # Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
+# local
 def xa_air_l_rcc_recheck(names, ptys, body, rraw, fpar, pm, fn_sigs, shad0, acc):
     if (ptys is None):
         return reverse(acc)
@@ -3490,6 +3605,7 @@ def xa_air_l_rcc_recheck(names, ptys, body, rraw, fpar, pm, fn_sigs, shad0, acc)
         return xa_air_l_rcc_recheck(tail(names), tail(ptys), body, rraw, fpar, pm, fn_sigs, shad0, cons((head(ptys) if al_truthy(ok) else "val"), acc))
 
 # One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
+# local
 def xa_air_l_rcc_param_pass(defs, pm0, pm, rset, fpars, fn_sigs, changed):
     if (defs is None):
         return cons(pm, changed)
@@ -3505,6 +3621,7 @@ def xa_air_l_rcc_param_pass(defs, pm0, pm, rset, fpars, fn_sigs, changed):
             return xa_air_l_rcc_param_pass(tail(defs), pm0, (pm if al_truthy(same) else (xa_sb_put(nm, np, pm) if al_truthy(xa_air_l_rcc_any_f64_p(np)) else map_del(pm, nm))), rset, fpars, fn_sigs, (changed if al_truthy(changed) else al_bool((not al_truthy(same)))))
 
 # Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
+# local
 def xa_air_l_rcc_param_fix(defs, pm, rset, fpars, fn_sigs, iters):
     if al_num_eq(al_len(pm), 0):
         return pm
@@ -3519,6 +3636,7 @@ def xa_air_l_rcc_param_fix(defs, pm, rset, fpars, fn_sigs, iters):
 
 # Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 # xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
+# local
 def xa_air_l_rcc_fpars(defs, pm, fn_sigs, acc):
     if (defs is None):
         return acc
@@ -3540,6 +3658,7 @@ def xa_air_l_rcc_fpars(defs, pm, fn_sigs, acc):
 # name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 # such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 # a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
+# local
 def xa_air_l_rcc_let_fpar(body, fpar, fn_sigs, iters: int):
     r = xa_air_l_rcc_let_scan([body], fpar, fn_sigs, {}, {})
     nf = xa_air_l_rcc_let_merge(map_keys(head(r)), tail(r), fpar)
@@ -3549,6 +3668,7 @@ def xa_air_l_rcc_let_fpar(body, fpar, fn_sigs, iters: int):
         return xa_air_l_rcc_let_fpar(body, nf, fn_sigs, al_wrap((iters - 1)))
 
 # Adds the names of `ks` absent from `bad` to `fpar`.
+# local
 def xa_air_l_rcc_let_merge(ks, bad, fpar):
     if (ks is None):
         return fpar
@@ -3559,6 +3679,7 @@ def xa_air_l_rcc_let_merge(ks, bad, fpar):
 
 # Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 # not (`bad`); returns `(good . bad)`.
+# local
 def xa_air_l_rcc_let_scan(stk, fpar, fn_sigs, good, bad):
     if (stk is None):
         return cons(good, bad)
@@ -3579,6 +3700,7 @@ def xa_air_l_rcc_let_scan(stk, fpar, fn_sigs, good, bad):
 
 # Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 # onto `stk`; returns `(good bad stk)`.
+# local
 def xa_air_l_rcc_let_binds(bs, fpar, fn_sigs, good, bad, body, stk):
     if (not pairp(bs)):
         return [good, bad, xa_air_l_rcc_push_all(body, stk)]
@@ -3632,6 +3754,7 @@ def xa_air_l_rcc_apply(defs, ctx, fcap, fn_sigs):
         return xa_air_l_rcc_attach_direct(names, pm, rset, fn_sigs)
 
 # Names of `xs` plus the keys of `m` not already in `xs`.
+# local
 def xa_air_l_rcc_union(xs, m):
     return xa_air_l_rcc_union_loop(map_keys(m), xa_air_l_rcc_name_set(xs, {}), xs)
 
@@ -3643,6 +3766,7 @@ def xa_air_l_rcc_name_set(xs, acc):
         return xa_air_l_rcc_name_set(tail(xs), xa_sb_put(head(xs), True, acc))
 
 # Append the names not in `seen`.
+# local
 def xa_air_l_rcc_union_loop(ks, seen, acc):
     if (ks is None):
         return acc
@@ -3660,6 +3784,7 @@ def xa_air_l_rcc_of(nm, fn_sigs):
         return None
 
 # True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
+# local
 def xa_air_l_cw_any_retguard_p(defs, tfn):
     if (defs is None):
         return None
@@ -3719,6 +3844,7 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
 
 # True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 # `xa-air-l-sacc-gk-ok-p` accepts.
+# local
 def xa_air_l_sacc_rg_ok_p(rgs):
     if (rgs is None):
         return True
@@ -3733,6 +3859,7 @@ def xa_air_l_sacc_rg_ok_p(rgs):
 # (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 # or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 # nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+# local
 def xa_air_l_sacc_gk_ok_p(gk):
     if stringp(gk):
         return al_or(xa_air_l_gk_int_p(gk), lambda: xa_air_l_kind_testable_p(xa_air_l_gk_expand(gk)))
@@ -3770,6 +3897,7 @@ def xa_air_l_sacc_gk_ok_p(gk):
         )
 
 # True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+# local
 def xa_air_l_sacc_gks_ok_p(ms):
     if (ms is None):
         return True
@@ -3782,6 +3910,7 @@ def xa_air_l_sacc_gks_ok_p(ms):
 
 # Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 # `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
+# local
 def xa_air_l_sacc_body_slot(params, body, fn_sigs):
     if ((not pairp(params)) or
         (not (tail(params) is None)) or
@@ -3846,6 +3975,7 @@ def xa_air_l_sacc_entry(d, fn_sigs, cmod):
         return None
 
 # Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+# local
 def xa_air_l_sacc_sigs(defs, fn_sigs, cmod):
     if (defs is None):
         return fn_sigs
@@ -3874,6 +4004,7 @@ def xa_air_l_sacc_sigs(defs, fn_sigs, cmod):
 
 # Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 # instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+# local
 def xa_air_l_sacc_apply(sd, cmod):
     if ((not al_truthy(xa_cmod_o2_p(cmod))) or
         (xa_cmod_typtbl(cmod) is None) or
@@ -3898,6 +4029,7 @@ def xa_air_l_bce_apply(sd, cmod):
         return [nth(0, sd), xa_air_l_bce_defs(nth(1, sd), bt, None)]
 
 # Rebuild every definition record that has a `bcetbl` entry.
+# local
 def xa_air_l_bce_defs(defs, bt, acc):
     if (defs is None):
         return reverse(acc)
@@ -3907,6 +4039,7 @@ def xa_air_l_bce_defs(defs, bt, acc):
         return xa_air_l_bce_defs(tail(defs), bt, cons((xa_air_l_bce_def(d, ent) if pairp(ent) else d), acc))
 
 # One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+# local
 def xa_air_l_bce_def(d, ent):
     groups = xa_air_l_bce_classes(nth(2, ent), None)
     return cons(
@@ -3915,6 +4048,7 @@ def xa_air_l_bce_def(d, ent):
     )
 
 # Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+# local
 def xa_air_l_bce_classes(prs, groups):
     if (prs is None):
         return groups
@@ -3922,6 +4056,7 @@ def xa_air_l_bce_classes(prs, groups):
         return xa_air_l_bce_classes(tail(prs), xa_air_l_bce_link(head(head(prs)), tail(head(prs)), groups))
 
 # Merge the classes of names `a` and `b`.
+# local
 def xa_air_l_bce_link(a, b, groups):
     ga = xa_air_l_bce_group_of(a, groups)
     gb = xa_air_l_bce_group_of(b, groups)
@@ -3934,6 +4069,7 @@ def xa_air_l_bce_link(a, b, groups):
         )
 
 # The class containing `nm`, else nil.
+# local
 def xa_air_l_bce_group_of(nm, groups):
     if (groups is None):
         return None
@@ -3943,6 +4079,7 @@ def xa_air_l_bce_group_of(nm, groups):
         return xa_air_l_bce_group_of(nm, tail(groups))
 
 # `groups` without classes `ga` and `gb`.
+# local
 def xa_air_l_bce_drop_groups(groups, ga, gb, acc):
     if (groups is None):
         return reverse(acc)
@@ -3952,6 +4089,7 @@ def xa_air_l_bce_drop_groups(groups, ga, gb, acc):
         return xa_air_l_bce_drop_groups(tail(groups), ga, gb, cons(head(groups), acc))
 
 # Index of the class containing `nm` in `groups`, else nil.
+# local
 def xa_air_l_bce_group_idx(nm, groups, i):
     if (groups is None):
         return None
@@ -3970,6 +4108,7 @@ def xa_air_l_bce_assoc(nm, al):
         return xa_air_l_bce_assoc(nm, tail(al))
 
 # Parameter specs `(name type facts)` with the facts of each name added.
+# local
 def xa_air_l_bce_params(ps, ge0s, lenks, groups, acc):
     if (ps is None):
         return reverse(acc)
@@ -4022,6 +4161,7 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
 
 # Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 # else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
+# local
 def xa_air_l_loop_opt_apply(sd, cmod):
     lo0 = (
         (sym("acr-preempt") if al_truthy(xa_cmod_acr_preempt_p(cmod)) else True)
@@ -4042,6 +4182,7 @@ def xa_air_l_loop_opt_apply(sd, cmod):
         return sd
 
 # Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+# local
 def xa_air_l_loop_opt_defs(defs, tag, acc):
     if (defs is None):
         return reverse(acc)
@@ -4087,6 +4228,7 @@ def xa_air_l_lower_mod_cmod_opts(cmod, top_fn, opts):
             return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
 
 # Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
+# local
 def xa_air_lower_mod_forms_opts(mod_name, forms, top_fn_name, pure_clo_verified):
     return xa_air_lower_mod_forms_ext(mod_name, forms, top_fn_name, pure_clo_verified, None)
 
@@ -4095,6 +4237,7 @@ def xa_air_lower_mod_forms(mod_name, forms, top_fn_name):
     return xa_air_lower_mod_forms_opts(mod_name, forms, top_fn_name, None)
 
 # Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
+# local
 def xa_air_lower_forms(mod_name, forms):
     return xa_air_lower_mod_forms(mod_name, forms, "xa_main")
 

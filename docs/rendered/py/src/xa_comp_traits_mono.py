@@ -42,6 +42,7 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 
 # Returns the recorded gradual type of a local binding, or nil when it is unknown.
+# local
 def xa_tr_env_ty(nm, env):
     hit = xa_avl_get(nm, env)
     if (hit is None):
@@ -56,6 +57,7 @@ def xa_tr_env_has_p(nm, env):
 
 # Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
 # binder would capture the impl helper or specialization calls Pass B writes inside its scope.
+# local
 def xa_tr_chk_local(nm):
     if al_truthy(xa_tr_reserved_name_p(nm)):
         raise RuntimeError(("Trait error: forbidden internal compiler name " + (nm + ": the __xat_ prefix is reserved for trait lowering")))
@@ -63,6 +65,7 @@ def xa_tr_chk_local(nm):
         return nm
 
 # Binds every parameter of a definition or lambda to its declared type for call-site inference.
+# local
 def xa_tr_params_env(ps, env):
     if (pairp(ps) is None):
         return env
@@ -90,6 +93,7 @@ def xa_tr_pat_env(stk, env):
 
 # Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
 # yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
+# local
 def xa_tr_ty_args(ty, owner):
     if (pairp(ty) and
         al_truthy(xa_asm_proper_list_p(ty)) and
@@ -107,10 +111,12 @@ def xa_tr_bind_ty_args(tps, tys, acc):
         return xa_tr_bind_ty_args(tail(tps), tail(tys), xa_avl_put(head(tps), head(tys), acc))
 
 # Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
+# local
 def xa_tr_vecref_head_p(hn):
     return xa_str_in(hn, "vec-ref", "__xa_b_vec-ref")
 
 # Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
+# local
 def xa_tr_vecref_var(e):
     if (pairp(e) and
         symbolp(head(e)) and
@@ -128,6 +134,7 @@ def xa_tr_vecref_var(e):
 
 # Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
 # (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
+# local
 def xa_tr_case_tag_var(e):
     if (pairp(e) and
         symbolp(head(e)) and
@@ -143,6 +150,7 @@ def xa_tr_case_tag_var(e):
         return None
 
 # Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
+# local
 def xa_tr_case_arm_env(sv, keys, env):
     if (al_truthy(sv) and
         pairp(keys) and
@@ -155,6 +163,7 @@ def xa_tr_case_arm_env(sv, keys, env):
         return env
 
 # Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
+# local
 def xa_tr_name_low(x):
     if (x is None):
         return None
@@ -166,6 +175,7 @@ def xa_tr_name_low(x):
         return None
 
 # Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
+# local
 def xa_tr_rawvar_tys(vname, rvs):
     if (pairp(rvs) is None):
         return None
@@ -182,6 +192,7 @@ def xa_tr_meta_tps(xs, acc):
         return xa_tr_meta_tps(tail(xs), cons(xa_tr_name_low(head(xs)), acc))
 
 # Records `(owner tparams field-types)` under each variant's runtime tag.
+# local
 def xa_tr_add_vtags(vm, rvs, owner, tps, ctx):
     if (pairp(vm) is None):
         return ctx
@@ -212,6 +223,7 @@ def xa_tr_collect_dmeta(f, ctx):
         return xa_tr_add_vtags(nth(3, f), rvs, owner, tps, xa_avl_put(("dv:" + owner), [tps, xa_tr_rawvar_list(rvs, None)], ctx))
 
 # Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
+# local
 def xa_tr_rawvar_list(rvs, acc):
     if (pairp(rvs) is None):
         return reverse(acc)
@@ -219,6 +231,7 @@ def xa_tr_rawvar_list(rvs, acc):
         return xa_tr_rawvar_list(tail(rvs), cons((tail(head(rvs)) if pairp(head(rvs)) else None), acc))
 
 # Collects every expanded ADT's variant tags before Pass B rewrites the program.
+# local
 def xa_tr_collect_dmetas(forms, ctx):
     if (forms is None):
         return ctx
@@ -246,6 +259,7 @@ def xa_tr_ty_head(ty):
         return None
 
 # Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
+# local
 def xa_tr_common_field_ty(vs, i, cur, first):
     if (pairp(vs) is None):
         if al_truthy(first):
@@ -262,6 +276,7 @@ def xa_tr_common_field_ty(vs, i, cur, first):
             return xa_tr_common_field_ty(tail(vs), i, fty, None)
 
 # `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
+# local
 def xa_tr_vtag_field(vt, i):
     fty = xa_nth_safe(i, nth(2, vt))
     if (fty is None):
@@ -270,6 +285,7 @@ def xa_tr_vtag_field(vt, i):
         return [nth(0, vt), nth(1, vt), fty]
 
 # The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
+# local
 def xa_tr_dv_field(owner, i, ctx):
     h = (None if (owner is None) else xa_avl_get(("dv:" + owner), ctx))
     if (h is None):
@@ -285,6 +301,7 @@ def xa_tr_dv_field(owner, i, ctx):
 # variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 # the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
 # (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
+# local
 def xa_tr_adt_field_ty(e0, env, ctx):
     e = (
         nth(2, e0)
@@ -307,6 +324,7 @@ def xa_tr_adt_field_ty(e0, env, ctx):
             return xa_tr_inst_ty(nth(2, fr), xa_tr_bind_ty_args(tps, xa_tr_ty_args(vty, nth(0, fr)), None), xa_str_list_to_avl(tps, None))
 
 # Keeps the type parameters of `tpset` that `tyenv` leaves unbound.
+# local
 def xa_tr_unbound_loop(ks, tyenv, acc):
     if (ks is None):
         return acc
@@ -326,6 +344,7 @@ def xa_tr_inst_ty(raw, tyenv, tpset):
         return xa_tr_subst_env(raw, tyenv)
 
 # Joins the result types of two branches: identical types survive, anything else widens to unknown.
+# local
 def xa_tr_join_ty(a, b):
     if (a is None):
         return None
@@ -376,6 +395,7 @@ def xa_tr_elem_ty(ty):
 
 # Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
 # `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
+# local
 def xa_tr_slot_tys(ty):
     if (pairp(ty) and
         al_truthy(xa_asm_proper_list_p(ty)) and
@@ -388,6 +408,7 @@ def xa_tr_slot_tys(ty):
         return None
 
 # The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
+# local
 def xa_tr_pair_tys(ty):
     if (pairp(ty) and
         al_truthy(xa_asm_proper_list_p(ty)) and
@@ -401,6 +422,7 @@ def xa_tr_pair_tys(ty):
 
 # Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
 # non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
+# local
 def xa_tr_lit_idx(args):
     i = xa_nth_safe(1, args)
     if (numberp(i) and (f64p(i) is None) and (i >= 0)):
@@ -411,12 +433,14 @@ def xa_tr_lit_idx(args):
 # Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
 # receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
 # vector's own reader, which `at` is statically rejected on.
+# local
 def xa_tr_elem_read_head_p(hn):
     return xa_str_in(hn, "vec-ref", "at", "vec-get-or", "pvec-ref", "pvec-get", "pvec-get-or", "list-head-or")
 
 # Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
 # component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
 # the index into a positional one, is unknown, which leaves the call untyped exactly as before.
+# local
 def xa_tr_elem_read_ty(cty, args):
     e = xa_tr_elem_ty(cty)
     if (not (e is None)):
@@ -430,6 +454,7 @@ def xa_tr_elem_read_ty(cty, args):
             return xa_nth_safe(i, slots)
 
 # Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
+# local
 def xa_tr_car_ty(cty):
     e = xa_tr_elem_ty(cty)
     if (not (e is None)):
@@ -443,6 +468,7 @@ def xa_tr_car_ty(cty):
 
 # Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
 # has no type expression of its own, so it stays unknown.
+# local
 def xa_tr_cdr_ty(cty):
     if al_truthy(xa_tr_list_ty_p(cty)):
         return cty
@@ -454,6 +480,7 @@ def xa_tr_cdr_ty(cty):
             return nth(1, p)
 
 # Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
+# local
 def xa_tr_list_ty_p(ty):
     return (pairp(ty) and (symbolp(head(ty)) and al_equal(string_downcase(str(head(ty))), "list")))
 
@@ -518,6 +545,7 @@ def xa_tr_builtin_ty(hn, tys):
         return None
 
 # Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+# local
 def xa_tr_rec_ty(ty, tps, ctx):
     if (ty is None):
         return None
@@ -534,6 +562,7 @@ def xa_tr_rec_ty(ty, tps, ctx):
             return None
 
 # Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+# local
 def xa_tr_rec_key(arg, kt):
     if (pairp(arg) and
         symbolp(head(arg)) and
@@ -549,6 +578,7 @@ def xa_tr_rec_key(arg, kt):
         return None
 
 # Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil.
+# local
 def xa_tr_map_val_ty(ty, tps, ctx):
     et = (None if (ty is None) else (ty if (pairp(ty) and
         al_truthy(xa_asm_proper_list_p(ty)) and
@@ -569,6 +599,7 @@ def xa_tr_map_val_ty(ty, tps, ctx):
 
 # Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
 # `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
+# local
 def xa_tr_map_read_ty(is_or, tys, args, tps, ctx):
     vt = (xa_tr_map_val_ty(head(tys), tps, ctx) if pairp(tys) else None)
     if (vt is None):
@@ -589,6 +620,7 @@ def xa_tr_map_read_ty(is_or, tys, args, tps, ctx):
 
 # Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
 # `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
+# local
 def xa_tr_rec_read_ty(is_or, tys, args, tps, ctx):
     rty = (xa_tr_rec_ty(head(tys), tps, ctx) if pairp(tys) else None)
     k = (None if (rty is None) else xa_tr_rec_key(xa_nth_safe(1, args), xa_nth_safe(1, tys)))
@@ -675,6 +707,7 @@ def xa_tr_unify(pat, ty, tpset, tyenv):
         return tyenv
 
 # Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+# local
 def xa_tr_unify_pairs(prs, tpset, tyenv):
     if (prs is None):
         return tyenv
@@ -682,10 +715,12 @@ def xa_tr_unify_pairs(prs, tpset, tyenv):
         return xa_tr_unify_pairs(tail(prs), tpset, xa_tr_unify1(head(head(prs)), tail(head(prs)), tpset, tyenv))
 
 # Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
+# local
 def xa_tr_unify1(pat, ty, tpset, tyenv):
     return xa_tr_unify(pat, ty, tpset, tyenv)
 
 # Unifies the tails of two type expressions position by position.
+# local
 def xa_tr_unify_l(ps, ts, tpset, tyenv):
     if (pairp(ps) and pairp(ts)):
         return xa_tr_unify_l(tail(ps), tail(ts), tpset, xa_tr_unify1(head(ps), head(ts), tpset, tyenv))
@@ -737,6 +772,7 @@ def xa_tr_cp_comps(tys, cps, fname, acc):
             return xa_tr_cp_comps(tail(tys), tail(cps), fname, cons(c, acc))
 
 # Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
+# local
 def xa_tr_zip_env(ns, tys, acc):
     if ((ns is None) or (pairp(tys) is None)):
         return acc
@@ -809,6 +845,7 @@ def xa_tr_ty_disp_of(ty, ctx):
 
 # Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
 # type argument through the parameterized impl of its constructor.
+# local
 def xa_tr_chk_one_impl(traits, ty, ctx):
     if (traits is None):
         return True
@@ -833,6 +870,7 @@ def xa_tr_bind_cps(cps, tys, tyenv):
         return xa_tr_bind_cps(tail(cps), tail(tys), xa_avl_put(head(head(cps)), head(tys), tyenv))
 
 # Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
+# local
 def xa_tr_free_tps(alltp, cps, acc):
     if (alltp is None):
         return reverse(acc)
@@ -850,6 +888,7 @@ def xa_tr_eff_syms(xs, acc):
         return xa_tr_eff_syms(tail(xs), cons(string_to_symbol(("!" + head(xs))), acc))
 
 # Substitutes the concrete type arguments into the declared parameter list of a specialization.
+# local
 def xa_tr_subst_params(ps, tyenv, acc):
     if (pairp(ps) is None):
         return reverse(acc)
@@ -866,6 +905,7 @@ def xa_tr_subst_params(ps, tyenv, acc):
 
 # Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
 # so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
+# local
 def xa_tr_spec_owner_loop(names, acc):
     if (names is None):
         return acc
@@ -899,6 +939,7 @@ def xa_tr_enqueue(fnlow, spec, names, tyargs, benv, owner, st):
             ]
 
 # Concrete type-parameter substitution of the specialization being rewritten, or nil outside one.
+# local
 def xa_tr_sub_of(tps):
     h = xa_avl_get(" ?sub", tps)
     if (h is None):
@@ -911,6 +952,7 @@ def xa_tr_abs_p(tps):
     return xa_sb_has_p(" ?abs", tps)
 
 # Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
+# local
 def xa_tr_tv_bound_p(nm, tlow, tps):
     h = xa_avl_get(nm, tps)
     return (
@@ -920,6 +962,7 @@ def xa_tr_tv_bound_p(nm, tlow, tps):
     )
 
 # Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
+# local
 def xa_tr_subst_binder(v, sub):
     if ((sub is None) or (pairp(v) is None)):
         return v
@@ -931,6 +974,7 @@ def xa_tr_subst_binder(v, sub):
         return cons(head(v), xa_trat_subst_sub(tail(v), sub))
 
 # Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
+# local
 def xa_tr_subst_plist(ps, sub):
     if (al_truthy(sub) and pairp(ps) and al_truthy(xa_asm_proper_list_p(ps))):
         return xa_tr_subst_params(ps, sub, None)
@@ -946,6 +990,7 @@ def xa_tr_rw_args(xs, env, tps, ctx, st, acc, tacc):
         return xa_tr_rw_args(tail(xs), env, tps, ctx, nth(2, r), cons(nth(0, r), acc), cons(nth(1, r), tacc))
 
 # Rewrites a body form list, returning `(forms type-of-last state)`.
+# local
 def xa_tr_rw_body(xs, env, tps, ctx, st, acc):
     if (pairp(xs) is None):
         return [reverse(acc), None, st]
@@ -975,6 +1020,7 @@ def xa_tr_rw_bnds(bnds, ienv, benv, seq, tps, ctx, st, acc):
         return xa_tr_rw_bnds(tail(bnds), (benv2 if al_truthy(seq) else ienv), benv2, seq, tps, ctx, nth(2, r), cons(nb, acc))
 
 # Rewrites `cond` clauses, joining the result types of every arm.
+# local
 def xa_tr_rw_cls(cls, env, tps, ctx, st, acc, ty, first):
     if (pairp(cls) is None):
         return [reverse(acc), ty, st]
@@ -985,6 +1031,7 @@ def xa_tr_rw_cls(cls, env, tps, ctx, st, acc, ty, first):
 
 # Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
 # variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
+# local
 def xa_tr_rw_case_cls(cls, sv, env, tps, ctx, st, acc):
     if (pairp(cls) is None):
         return [reverse(acc), st]
@@ -995,6 +1042,7 @@ def xa_tr_rw_case_cls(cls, sv, env, tps, ctx, st, acc):
         return xa_tr_rw_case_cls(tail(cls), sv, env, tps, ctx, nth(2, r), cons((cons(head(c), nth(0, r)) if pairp(c) else c), acc))
 
 # Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
+# local
 def xa_tr_rw_match_cls(cls, env, tps, ctx, st, acc):
     if (pairp(cls) is None):
         return [reverse(acc), st]
@@ -1005,6 +1053,7 @@ def xa_tr_rw_match_cls(cls, env, tps, ctx, st, acc):
         return xa_tr_rw_match_cls(tail(cls), env, tps, ctx, nth(2, r), cons((cons(head(c), nth(0, r)) if pairp(c) else c), acc))
 
 # Checks every argument of a resolved trait method call against the instantiated signature.
+# local
 def xa_tr_chk_args(ps, tys, tp, dty, mdisp, i):
     if (ps is None):
         return True
@@ -1019,6 +1068,7 @@ def xa_tr_chk_args(ps, tys, tp, dty, mdisp, i):
             raise RuntimeError(("Type error: argument " + (str((i + 1)) + (" of trait method " + (mdisp + (" expects " + (xa_tr_ty_show(want) + (" but got " + xa_tr_ty_show(got)))))))))
 
 # Declared parameter types of a trait method instantiated at the receiver type.
+# local
 def xa_tr_stub_ptys(ps, tp, dty, acc):
     if (pairp(ps) is None):
         return reverse(acc)
@@ -1088,6 +1138,7 @@ def xa_tr_binder_syms(bnds, acc):
         return xa_tr_binder_syms(tail(bnds), cons(head(head(bnds)), acc))
 
 # Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
+# local
 def xa_tr_impl_hit(tlow, dty, hn, ctx):
     ident = xa_tr_ty_ident(dty)
     if (ident is None):
@@ -1108,6 +1159,7 @@ def xa_tr_rw_method(hn, args, tys, tps, ctx, st):
         return xa_tr_rw_method_1(hn, args, tys, tps, ctx, st)
 
 # The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
+# local
 def xa_tr_rw_method_1(hn, args, tys, tps, ctx, st):
     tlow = tail(xa_avl_get(("m:" + hn), ctx))
     trec = tail(xa_avl_get(("t:" + tlow), ctx))
@@ -1197,6 +1249,7 @@ def xa_tr_chk_conc_supers(ss, dty, tdisp, ctx):
         raise RuntimeError(("Type error: type " + (xa_tr_ty_show(dty) + (" must implement supertrait " + (xa_tr_trait_disp(head(ss), ctx) + (" required by " + tdisp))))))
 
 # Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
+# local
 def xa_tr_chk_tv_traits(traits, nm, tps):
     if (traits is None):
         return True
@@ -1208,6 +1261,7 @@ def xa_tr_chk_tv_traits(traits, nm, tps):
 # Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
 # constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
 # when an instance is built, at the concrete types the caller supplies there.
+# local
 def xa_tr_chk_abs_traits(traits, ty, ctx):
     h = (xa_tr_ty_head(ty) if (pairp(ty) and al_truthy(xa_asm_proper_list_p(ty))) else None)
     if (h is None):
@@ -1216,6 +1270,7 @@ def xa_tr_chk_abs_traits(traits, ty, ctx):
         return xa_tr_chk_abs_loop(traits, ty, h, ctx)
 
 # Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
+# local
 def xa_tr_chk_abs_loop(traits, ty, h, ctx):
     if (traits is None):
         return True
@@ -1248,6 +1303,7 @@ def xa_tr_ty_open_p(ty, tpset):
     return xa_tr_ty_open_loop([ty], tpset)
 
 # Explicit-stack scan for leftover type parameters inside a substituted type expression.
+# local
 def xa_tr_ty_open_loop(stk, tpset):
     if (stk is None):
         return None
@@ -1296,6 +1352,7 @@ def xa_tr_rw_lambda(hd, args, env, tps, ctx, st):
 
 # Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
 # any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
+# local
 def xa_tr_values_tys(pty, tps, ctx):
     if (pty is None):
         return None
@@ -1311,6 +1368,7 @@ def xa_tr_values_tys(pty, tps, ctx):
 
 # Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
 # from the producer's positional `(values T1 T2 ...)` types `ptys`.
+# local
 def xa_tr_bind_params_env(ps, ptys, env):
     if (pairp(ps) is None):
         return env
@@ -1348,6 +1406,7 @@ def xa_tr_rw_uniq(hd, args, env, tps, ctx, st):
 
 # Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
 # patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+# local
 def xa_tr_rw_mty_marker(hd, args, env, tps, ctx, st):
     spec = xa_mty_marker_spec(args)
     sub = xa_tr_sub_of(tps)
@@ -1357,6 +1416,7 @@ def xa_tr_rw_mty_marker(hd, args, env, tps, ctx, st):
 
 # Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
 # non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+# local
 def xa_tr_mty_ty(spec, ity, env):
     hd = str(head(spec))
     if al_equal(hd, "__xa_mty"):
@@ -1378,10 +1438,12 @@ def xa_tr_mty_ty(spec, ity, env):
 
 # Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
 # marker path down to the root variable is collected, then applied innermost first.
+# local
 def xa_tr_sdx_ty(sdx, env):
     return xa_tr_sdx_path(sdx, None, env)
 
 # Collects the marker path of a descriptor (innermost step first) and types its root.
+# local
 def xa_tr_sdx_path(sdx, ops, env):
     spec = (
         xa_mty_marker_spec(tail(sdx))
@@ -1400,6 +1462,7 @@ def xa_tr_sdx_path(sdx, ops, env):
         return None
 
 # Applies collected descriptor steps to a root type.
+# local
 def xa_tr_sdx_apply(ops, ty):
     if (ops is None):
         return ty
@@ -1410,6 +1473,7 @@ def xa_tr_sdx_apply(ops, ty):
 
 # Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
 # `ity` without its `?` once an earlier unguarded arm matched `nil`.
+# local
 def xa_tr_mty_clip(spec, ity):
     if ((symbolp(nth(1, spec)) and al_equal(string_downcase(str(nth(1, spec))), "any")) is None):
         return nth(1, spec)
@@ -1419,6 +1483,7 @@ def xa_tr_mty_clip(spec, ity):
         return ity
 
 # Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+# local
 def xa_tr_field_ty(ty, k, mode):
     if al_truthy(xa_rec_type_p(ty)):
         f = assoc(k, xa_rec_p_fields(xa_rec_parse(ty)))
@@ -1437,6 +1502,7 @@ def xa_tr_field_ty(ty, k, mode):
         return None
 
 # Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+# local
 def xa_tr_rw_uniq_ann(hd, args, env, tps, ctx, st):
     q0 = xa_nth_safe(2, args)
     qq = (pairp(q0) and (symbolp(head(q0)) and (al_equal(str(head(q0)), "quote") and pairp(tail(q0)))))
@@ -1470,6 +1536,7 @@ def xa_tr_rw_uniq_ann(hd, args, env, tps, ctx, st):
     return [cons(hd, na), (nth(1, q) if al_truthy(qq) else xa_nth_safe(1, nth(1, r))), nth(2, r)]
 
 # Rewrites one compound form, dispatching the binding forms before ordinary calls.
+# local
 def xa_tr_rw_form(hd, hn, args, e, env, tps, ctx, st):
     if al_truthy(xa_str_in(hn, "quote", "__xa_vec_lit")):
         return [e, (xa_tr_quote_ty(args) if al_equal(hn, "quote") else sym("vec")), st]
@@ -1524,6 +1591,7 @@ def xa_tr_rw_form(hd, hn, args, e, env, tps, ctx, st):
 # `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
 # `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
 # a receiver at all.
+# local
 def xa_tr_lit_ty(e):
     if al_truthy(xa_fixnum_fits(e)):
         return sym("i64")
@@ -1590,6 +1658,7 @@ def xa_tr_chk_traits(traits, nm, fname, ctx):
         raise RuntimeError(("Type error: unknown trait " + (head(traits) + (" in constraint on type parameter " + (nm + (" of " + fname))))))
 
 # Validates every constraint of one constrained generic header.
+# local
 def xa_tr_chk_cparams(cps, fname, ctx):
     if (cps is None):
         return True
@@ -1604,6 +1673,7 @@ def xa_tr_close_bounds(traits, ctx):
     return xa_tr_close_bounds_loop(traits, ctx, reverse(traits))
 
 # Appends the supertrait closure of each declared bound onto the reversed bound list.
+# local
 def xa_tr_close_bounds_loop(todo, ctx, acc):
     if (todo is None):
         return reverse(acc)
@@ -1611,6 +1681,7 @@ def xa_tr_close_bounds_loop(todo, ctx, acc):
         return xa_tr_close_bounds_loop(tail(todo), ctx, xa_tr_push_supers(xa_tr_all_supers(string_downcase(head(todo)), ctx), ctx, acc))
 
 # Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
+# local
 def xa_tr_push_supers(ss, ctx, acc):
     if (ss is None):
         return acc
@@ -1622,6 +1693,7 @@ def xa_tr_push_supers(ss, ctx, acc):
         ))
 
 # Closes the bounds of every constrained type parameter of one generic header under supertraits.
+# local
 def xa_tr_cps_with_supers(cps, ctx, acc):
     if (cps is None):
         return reverse(acc)
@@ -1743,6 +1815,7 @@ def xa_tr_macro_hit(forms, mset):
         return xa_tr_macro_hit(tail(forms), mset)
 
 # First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro.
+# local
 def xa_tr_macro_hit_ms(ms, tlow, mset, meta):
     if (pairp(ms) is None):
         return None
@@ -1840,6 +1913,7 @@ def xa_tr_split_ret(rawret):
 
 # Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
 # call inside an inline refinement resolves like one in the body.
+# local
 def xa_tr_rw_prefs(ps, env, tps, ctx, st, acc):
     if (pairp(ps) is None):
         return [reverse(acc), st]
@@ -1853,6 +1927,7 @@ def xa_tr_rw_prefs(ps, env, tps, ctx, st, acc):
 
 # Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
 # `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
+# local
 def xa_tr_rw_ctrs(body, env, renv, tps, ctx, st, acc):
     if (pairp(body) and
         pairp(head(body)) and
@@ -1938,6 +2013,7 @@ def xa_tr_make_spec(it, ctx, st):
     return cons(cons(nth(0, g), cons(nhdr, cons(nth(0, r), full))), [nth(0, st2), nth(1, st2), nth(2, st)])
 
 # Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained.
+# local
 def xa_tr_bounds_of(nm, cps):
     if (cps is None):
         return True
@@ -1986,6 +2062,7 @@ def xa_tr_make_chk(fnlow, ctx, st):
     return [cons(sym("defun-local"), cons(nhdr, cons(nth(0, r), full))), nth(3, r)]
 
 # Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
+# local
 def xa_tr_drain(st, ctx, acc):
     if (nth(1, st) is None):
         return cons(reverse(acc), st)
@@ -1997,6 +2074,7 @@ def xa_tr_drain(st, ctx, acc):
 # Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
 # every other definition and expression; a form left wrapped by module flattening is rewritten inside its
 # `__xa_mod_top` wrapper the same way.
+# local
 def xa_tr_rw_top(forms, ctx, st, acc):
     if (forms is None):
         return [reverse(acc), st]
@@ -2034,6 +2112,7 @@ def xa_tr_rw_top(forms, ctx, st, acc):
             return xa_tr_rw_top(tail(forms), ctx, st, cons(f, acc))
 
 # Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion.
+# local
 def xa_tr_rw_top1(forms, ctx, st):
     return xa_tr_rw_top(forms, ctx, st, None)
 
@@ -2048,6 +2127,7 @@ def xa_tr_last_xat(s, i, best):
 # Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
 # copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
 # no `__xat_` name and an impl helper name never contains `/`.
+# local
 def xa_tr_gen_qual_names(forms, acc):
     if (forms is None):
         return acc
@@ -2068,6 +2148,7 @@ def xa_tr_gen_qual_names(forms, acc):
         ))
 
 # Grants one module authorization slot per generated module-qualified name.
+# local
 def xa_tr_auth_counts(names, ac):
     if (names is None):
         return ac
@@ -2076,6 +2157,7 @@ def xa_tr_auth_counts(names, ac):
 
 # Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
 # module-private generic stays private to that module.
+# local
 def xa_tr_auth_priv(names, pm):
     if (names is None):
         return pm
@@ -2095,6 +2177,7 @@ def xa_tr_own_privs(owners, pm):
 
 # Rewrites the first module privacy record with the generated names authorized and every module impl helper's
 # owning module recorded.
+# local
 def xa_tr_auth_mod_loop(forms, names, owners, done, acc):
     if (forms is None):
         return reverse(acc)
@@ -2120,6 +2203,7 @@ def xa_tr_auth_mod_loop(forms, names, owners, done, acc):
 # name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 # helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 # carries the same record for the helpers a module's parameterized impl was monomorphized into.
+# local
 def xa_tr_auth_mod(forms, ctx, extra):
     names = xa_tr_gen_qual_names(forms, None)
     owners = xa_append_fast(xa_tr_own_ks(xa_avl_keys_stk([ctx], None), ctx, None), extra)
@@ -2131,6 +2215,7 @@ def xa_tr_auth_mod(forms, ctx, extra):
 # The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 # the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
 # is carried through the worklist rather than through the trait table.
+# local
 def xa_tr_spec_owner_ks(ks, seen, acc):
     if (ks is None):
         return reverse(acc)
@@ -2144,6 +2229,7 @@ def xa_tr_spec_owner_ks(ks, seen, acc):
 
 # Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
 # templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+# local
 def xa_tr_own_ks_cons(nm, own, acc):
     acc1 = cons(cons(nm, own), acc)
     if al_truthy(xa_tr_bimpl_name_p(nm)):
@@ -2153,6 +2239,7 @@ def xa_tr_own_ks_cons(nm, own, acc):
 
 # The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 # `io:` keys of the trait table.
+# local
 def xa_tr_own_ks(ks, ctx, acc):
     if (ks is None):
         return reverse(acc)
@@ -2184,6 +2271,7 @@ def xa_tr_pass_b_x(forms00, extra, ctx0):
     return xa_tr_auth_mod((out if (extra is None) else xa_append_fast(out, xa_tgx_chk_stubs(out, extra, ctx))), ctx, xa_tr_spec_owner_ks(xa_avl_keys_stk([seen], None), seen, None))
 
 # Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
+# local
 def xa_mac_seed_struct_meta(f, stbl):
     nstr = nth(1, f)
     nf = nth(2, f)
@@ -2202,6 +2290,7 @@ def xa_mac_seed_struct_meta(f, stbl):
     return xa_avl_put(nstr, cons(string_to_symbol(("__struct_" + nstr)), nf), st2)
 
 # Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
+# local
 def xa_mac_meta_tparams(f):
     if al_equal(head(f), sym("__xa_struct_meta")):
         if pairp(tail(tail(tail(tail(tail(tail(f))))))):
@@ -2214,6 +2303,7 @@ def xa_mac_meta_tparams(f):
         return None
 
 # Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+# local
 def xa_mac_seed_is_priv_p(nm, seed_mods):
     if (seed_mods is None):
         return None
@@ -2229,6 +2319,7 @@ def xa_mac_seed_is_priv_p(nm, seed_mods):
                 return al_bool((xa_sb_has_p(al_sub(nm, (sl + 1), al_len(nm)), nth(0, tail(mhit))) is None))
 
 # Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+# local
 def xa_mac_seed_pub_vmeta(vmeta, seed_mods, acc):
     if (vmeta is None):
         return reverse(acc)
@@ -2239,6 +2330,7 @@ def xa_mac_seed_pub_vmeta(vmeta, seed_mods, acc):
 
 # Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
 # failing closed when a different type already owns the same tag base.
+# local
 def xa_mac_seed_data_meta_vis(f, seed_mods, stbl):
     tname = string_downcase(nth(1, f))
     base = nth(2, f)
@@ -2265,6 +2357,7 @@ def xa_mac_seed_data_meta_vis(f, seed_mods, stbl):
     return xa_mac_data_put_vars(pub_vmeta, tname, base, vmeta, s0)
 
 # Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+# local
 def xa_mac_seed_metas_loop(ms, seed_mods, stbl, alltp):
     if (ms is None):
         return xa_avl_put("__all_tparams", alltp, stbl)
@@ -2474,6 +2567,7 @@ def xa_prep_std_missing(std, defs):
             return xa_prep_std_missing(tail(std), defs)
 
 # Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics.
+# local
 def xa_prep_first_std_def(forms):
     if (forms is None):
         return "xa-std-"
@@ -2515,6 +2609,7 @@ def xa_prep_shadow_names(forms, acc):
             return xa_prep_shadow_names(tail(forms), acc)
 
 # Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
+# local
 def xa_prep_delim_p(txt, e):
     if (e >= al_len(txt)):
         return True
@@ -2523,6 +2618,7 @@ def xa_prep_delim_p(txt, e):
         return (al_equal(c, 32) or (al_equal(c, 10) or (al_equal(c, 41) or al_equal(c, 9))))
 
 # Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
+# local
 def xa_prep_rename_loop(txt, pat, pos, acc):
     p = string_find(txt, pat, pos)
     if (p < 0):
@@ -2535,6 +2631,7 @@ def xa_prep_rename_loop(txt, pat, pos, acc):
             return xa_prep_rename_loop(txt, pat, e, cons(al_sub(txt, pos, e), acc))
 
 # Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin.
+# local
 def xa_prep_rename_all(txt, names):
     if (names is None):
         return txt
@@ -2575,6 +2672,7 @@ def xa_extern_c_p(nm, st):
     )
 
 # Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
+# local
 def xa_prep_rename_sub_loop(txt, pat, rep, pos, acc):
     p = string_find(txt, pat, pos)
     if (p < 0):
@@ -2607,6 +2705,7 @@ def xa_prep_std_forms_sn(names):
     return cons([sym("__xa_std_begin")], xa_append_fast(std0, [[sym("__xa_std_end")]]))
 
 # Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+# local
 def xa_prep_has_xa_def_p(forms):
     if (forms is None):
         return None
@@ -2633,6 +2732,7 @@ def xa_prep_has_xa_def_p(forms):
 
 # Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 # `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+# local
 def xa_prep_check_reserved_std(expanded):
     if (xa_prep_has_xa_def_p(expanded) is None):
         return expanded
@@ -2678,6 +2778,7 @@ def xa_prep_embed_std(expanded):
 # f64 atom inside quoted data stays as is, and an f64 case key is a compile error (case keys compare with eq/equal
 # semantics that do not exist for floats; use if with f64= instead).
 # Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
+# local
 def xa_nvl_has_vec_list(xs, rem):
     if pairp(xs):
         hd = head(xs)
@@ -2694,6 +2795,7 @@ def xa_nvl_has_vec_list(xs, rem):
         return xa_nvl_has_vec(rem)
 
 # Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
+# local
 def xa_nvl_has_vec(stk):
     if (stk is None):
         return None
@@ -2710,6 +2812,7 @@ def xa_nvl_has_vec(stk):
             return xa_nvl_has_vec(rem)
 
 # Pushes raw vector literal elements onto the normalization worklist in index order.
+# local
 def xa_nvl_push_vec_elems(v, i, mode, acc):
     if (i < 0):
         return acc
@@ -2717,6 +2820,7 @@ def xa_nvl_push_vec_elems(v, i, mode, acc):
         return xa_nvl_push_vec_elems(v, (i - 1), mode, cons(cons(mode, al_vec_ref(v, i)), acc))
 
 # push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc
+# local
 def xa_nvl_pk3(rev, i, ma, mb, mc, stk):
     if (rev is None):
         return stk
@@ -2725,6 +2829,7 @@ def xa_nvl_pk3(rev, i, ma, mb, mc, stk):
         return xa_nvl_pk3(tail(rev), (i - 1), ma, mb, mc, cons(cons(m, head(rev)), stk))
 
 # Counts the proper prefix length of a possibly dotted list during literal normalization.
+# local
 def xa_nvl_list_len(x, n):
     if pairp(x):
         return xa_nvl_list_len(tail(x), (n + 1))
@@ -2732,6 +2837,7 @@ def xa_nvl_list_len(x, n):
         return n
 
 # Returns the terminal cdr (nil or dotted atom) of a list during literal normalization.
+# local
 def xa_nvl_list_tail(x):
     if pairp(x):
         return xa_nvl_list_tail(tail(x))
@@ -2756,6 +2862,7 @@ def xa_nvl_same_p(a, b):
 
 # Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 # and wraps in `(quote <f64>)` in code.
+# local
 def xa_nvl_f64_atom(kind, x):
     if (al_equal(kind, 4) or (kind >= 10)):
         return x
@@ -2765,6 +2872,7 @@ def xa_nvl_f64_atom(kind, x):
         return [sym("quote"), x]
 
 # Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
+# local
 def xa_nvl_vec_mode(kind):
     if al_equal(kind, 6):
         return kind
@@ -2819,6 +2927,7 @@ def xa_nvl_visit_qq_pair(kind, x, stk, vals):
         return xa_nvl_loop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8, x), stk))), vals)
 
 # Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
+# local
 def xa_nvl_visit_pair(kind, x, stk, vals):
     if (kind >= 10):
         return xa_nvl_visit_qq_pair(kind, x, stk, vals)
@@ -2835,6 +2944,7 @@ def xa_nvl_visit_pair(kind, x, stk, vals):
         return xa_nvl_loop(xa_nvl_pk3(xa_air_l_rcc_push_all(x, None), (n - 1), head(md), nth(1, md), nth(2, md), stk1), vals)
 
 # Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
+# local
 def xa_nvl_visit(kind, x, stk, vals):
     if pairp(x):
         return xa_nvl_visit_pair(kind, x, stk, vals)
@@ -2848,6 +2958,7 @@ def xa_nvl_visit(kind, x, stk, vals):
 
 # Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
 # data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
+# local
 def xa_nvl_loop(stk, vals):
     if (stk is None):
         return head(vals)
@@ -2938,6 +3049,7 @@ def xa_forms_use_std_p(stk):
 
 # Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
 # Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
+# local
 def xa_fe_flag_set(flags, bit, condp):
     if (al_truthy(condp) and al_equal((flags & bit), 0)):
         return (flags | bit)
@@ -2945,6 +3057,7 @@ def xa_fe_flag_set(flags, bit, condp):
         return flags
 
 # Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1.
+# local
 def xa_fe_case_keys_has_vec(cls, flags):
     if (not al_equal((flags & 1), 0)):
         return flags
@@ -2959,6 +3072,7 @@ def xa_fe_case_keys_has_vec(cls, flags):
 
 # Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
 # binding RHS expressions onto the frontend scan stack.
+# local
 def xa_chk_let_bnds_raw(bnds, acc):
     if (bnds is None):
         return acc
@@ -2997,6 +3111,7 @@ def xa_chk_let_bnds_raw(bnds, acc):
             return xa_chk_let_bnds_raw(tail(bnds), acc)
 
 # Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform.
+# local
 def xa_chk_cond_cls_raw(cls, acc):
     if (cls is None):
         return acc
@@ -3010,6 +3125,7 @@ def xa_chk_cond_cls_raw(cls, acc):
             return xa_chk_cond_cls_raw(tail(cls), cons(cl, acc))
 
 # Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`.
+# local
 def xa_chk_case_cls_raw(cls, acc):
     if (cls is None):
         return acc
@@ -3024,6 +3140,7 @@ def xa_chk_case_cls_raw(cls, acc):
 
 # Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 # shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
+# local
 def xa_fe_scan_expr(stk, flags):
     if (stk is None):
         return flags
@@ -3143,6 +3260,7 @@ def xa_fe_scan_expr(stk, flags):
                 return xa_fe_scan_expr(xa_chk_push_proper_list(expr, rem), flags)
 
 # Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
+# local
 def xa_fe_scan_defun(hn, args, rem, flags):
     isgen = (pairp(args) and pairp(head(args)))
     fn = (xa_def_hdr_name(head(args)) if pairp(args) else None)
@@ -3345,6 +3463,7 @@ def xa_fe_scan_form_b(hd, hn, args, istop, rem, flags):
         return xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
 
 # Runs shape, duplicate-binder, and fused frontend checks on one compound form.
+# local
 def xa_fe_scan_form(hd, hn, args, istop, rem, flags):
     _shape = xa_chk_shape_form(hn, args)
     if al_equal(hn, "quote"):
@@ -3362,6 +3481,7 @@ def xa_fe_scan_form(hd, hn, args, istop, rem, flags):
 
 # Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
 # contain none and falling back on improper lists.
+# local
 def xa_nvl_forms_loop(xs, orig, acc):
     if (xs is None):
         return reverse(acc)
@@ -3381,6 +3501,7 @@ def xa_nvl_forms(forms0):
         return xa_nvl_forms_loop(forms0, forms0, None)
 
 # Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags.
+# local
 def xa_fe_scan_loop(stk, flags):
     if (stk is None):
         return flags
@@ -3435,6 +3556,7 @@ def xa_fe_scan_forms_opts(forms, allow_stash):
 
 # Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
 # individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
+# local
 def xa_fe_scan_rev_forms(rforms, base_flags, all_flags, tagged):
     if (rforms is None):
         return cons(all_flags, tagged)
@@ -3444,6 +3566,7 @@ def xa_fe_scan_rev_forms(rforms, base_flags, all_flags, tagged):
         return xa_fe_scan_rev_forms(tail(rforms), base_flags, (all_flags | ff), cons(cons(f, al_bool((not al_num_eq((ff & 1), 0)))), tagged))
 
 # Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1.
+# local
 def xa_nvl_apply_tagged(tagged, acc):
     if (tagged is None):
         return reverse(acc)

@@ -1566,7 +1566,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     );
   } else if (i < ni) {
     const auto ins = al_vec_ref(insts, i);
-    const auto ds = xa_air_inst_dsts(ins);
+    const auto ds = al_if(al_is_vec(ins), [&]() { return al_at_c<1>(ins); }, [&]() { return al_nth(int64_t{1}, ins); });
     if (al_is_null(ds)) {
       return xa_air_opt_rebuild_u(
         blocks,
@@ -1588,8 +1588,8 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
         blkidx
       );
     } else {
-      const auto op = xa_air_inst_op(ins);
-      const auto facts = xa_air_inst_facts(ins);
+      const auto op = al_if(al_is_vec(ins), [&]() { return al_at_c<2>(ins); }, [&]() { return al_nth(int64_t{2}, ins); });
+      const auto facts = al_if(al_is_vec(ins), [&]() { return al_at_c<4>(ins); }, [&]() { return al_nth(int64_t{4}, ins); });
       const auto d0 = al_head(ds);
       if (al_is_null(al_tail(ds))) {
         return xa_air_opt_rebuild_u(
@@ -1641,14 +1641,28 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     }
   } else {
     const auto blk0 = al_vec_ref(blocks, b);
-    const auto bid = xa_air_blk_id(blk0);
+    const auto bv = al_is_vec(blk0);
+    const auto bid = al_if(al_truthy(bv), [&]() { return al_at_c<1>(blk0); }, [&]() { return al_nth(int64_t{1}, blk0); });
     if ((!al_truthy(full_p)) && (!(al_equal(bid, b)))) {
       return nullptr;
     } else {
-      const auto bname = xa_air_blk_name(blk0);
-      const auto bps = xa_air_blk_params(blk0);
-      const auto is = xa_air_blk_insts(blk0);
-      const auto nblk = al_if(((!al_truthy(full_p)) || (bid == b)), [&]() { return blk0; }, [&]() { return xa_air_mk_blk(b, bname, bps, is, xa_air_blk_term(blk0), xa_air_blk_attrs(blk0)); });
+      const auto bname = al_if(al_truthy(bv), [&]() { return al_at_c<2>(blk0); }, [&]() { return al_nth(int64_t{2}, blk0); });
+      const auto bps = al_if(al_truthy(bv), [&]() { return al_at_c<3>(blk0); }, [&]() { return al_nth(int64_t{3}, blk0); });
+      const auto is = al_if(al_truthy(bv), [&]() { return al_at_c<4>(blk0); }, [&]() { return al_nth(int64_t{4}, blk0); });
+      const auto nblk = [&]() -> AlVal {
+        if ((!al_truthy(full_p)) || (bid == b)) {
+          return blk0;
+        } else {
+          return xa_air_mk_blk(
+            b,
+            bname,
+            bps,
+            is,
+            al_if(al_truthy(bv), [&]() { return al_at_c<5>(blk0); }, [&]() { return al_nth(int64_t{5}, blk0); }),
+            al_if(al_truthy(bv), [&]() { return al_at_c<6>(blk0); }, [&]() { return al_nth(int64_t{6}, blk0); })
+          );
+        }
+      }();
       return xa_air_opt_rebuild_u(
         blocks,
         al_fx_add(b, int64_t{1}),

@@ -1127,7 +1127,7 @@ func xaAirOptRebuildU(blocks []any, b int64, nb int64, fullP any, blkAcc any, bp
 		)
 	} else if (i < ni) {
 		ins := alVecRef(insts, i)
-		ds := xaAirInstDsts(ins)
+		ds := func() any { if vecp(ins) { return alVecRef(ins, 1) }; return nth(1, ins) }()
 		if (ds == nil) {
 			return xaAirOptRebuildU(
 				blocks,
@@ -1149,8 +1149,8 @@ func xaAirOptRebuildU(blocks []any, b int64, nb int64, fullP any, blkAcc any, bp
 				blkidx,
 			)
 		} else {
-			op := xaAirInstOp(ins)
-			facts := xaAirInstFacts(ins)
+			op := func() any { if vecp(ins) { return alVecRef(ins, 2) }; return nth(2, ins) }()
+			facts := func() any { if vecp(ins) { return alVecRef(ins, 4) }; return nth(4, ins) }()
 			d0 := alHead(ds)
 			if (alTail(ds) == nil) {
 				return xaAirOptRebuildU(
@@ -1202,14 +1202,28 @@ func xaAirOptRebuildU(blocks []any, b int64, nb int64, fullP any, blkAcc any, bp
 		}
 	} else {
 		blk0 := alVecRef(blocks, b)
-		bid := xaAirBlkId(blk0)
+		bv := vecp(blk0)
+		bid := func() any { if alTruthy(bv) { return alVecRef(blk0, 1) }; return nth(1, blk0) }()
 		if ((!alTruthy(fullP)) && (!(alEqual(bid, b)))) {
 			return nil
 		} else {
-			bname := xaAirBlkName(blk0)
-			bps := xaAirBlkParams(blk0)
-			is := xaAirBlkInsts(blk0)
-			nblk := func() any { if ((!alTruthy(fullP)) || (bid == b)) { return blk0 }; return xaAirMkBlk(b, bname, bps, is, xaAirBlkTerm(blk0), xaAirBlkAttrs(blk0)) }()
+			bname := func() any { if alTruthy(bv) { return alVecRef(blk0, 2) }; return nth(2, blk0) }()
+			bps := func() any { if alTruthy(bv) { return alVecRef(blk0, 3) }; return nth(3, blk0) }()
+			is := func() any { if alTruthy(bv) { return alVecRef(blk0, 4) }; return nth(4, blk0) }()
+			nblk := func() any {
+				if ((!alTruthy(fullP)) || (bid == b)) {
+					return blk0
+				} else {
+					return xaAirMkBlk(
+						b,
+						bname,
+						bps,
+						is,
+						func() any { if alTruthy(bv) { return alVecRef(blk0, 5) }; return nth(5, blk0) }(),
+						func() any { if alTruthy(bv) { return alVecRef(blk0, 6) }; return nth(6, blk0) }(),
+					)
+				}
+			}()
 			return xaAirOptRebuildU(
 				blocks,
 				alWrap((b + 1)),

@@ -571,6 +571,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
 /// `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
+// local
 [[nodiscard]] AlVal xa_air_parse_fact(auto form) {
   if (al_is_sym(form)) {
     const auto s = al_str(form);
@@ -638,6 +639,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
+// local
 [[nodiscard]] AlVal xa_air_parse_facts_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -652,6 +654,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
+// local
 [[nodiscard]] AlVal xa_air_parse_param(auto form) {
   if (al_is_sym(form)) {
     const auto nm = xa_air_val_ident_str(form);
@@ -709,6 +712,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses a parameter list into canonical (name type facts) entries.
+// local
 [[nodiscard]] AlVal xa_air_parse_params_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -723,6 +727,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rejects duplicate SSA value names within a parameter list using a balanced string map.
+// local
 [[nodiscard]] AlVal xa_air_check_dup_params_loop(auto ps, auto seen) {
   if (al_is_null(ps)) {
     return xa_air_ok(true);
@@ -737,6 +742,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses a function's return type signature list.
+// local
 [[nodiscard]] AlVal xa_air_parse_rets_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -751,6 +757,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
+// local
 [[nodiscard]] AlVal xa_air_parse_effs_loop(auto xs, auto mask) {
   if (al_is_null(xs)) {
     return xa_air_ok(mask);
@@ -779,6 +786,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
+// local
 [[nodiscard]] AlVal xa_air_parse_caps_loop(auto xs, auto mask) {
   if (al_is_null(xs)) {
     return xa_air_ok(mask);
@@ -807,6 +815,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
+// local
 [[nodiscard]] AlVal xa_air_special_float_str(auto s) {
   const auto low = al_string_downcase(s);
   if (al_equal(low, "inf") || al_equal(low, "+inf")) {
@@ -857,6 +866,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
+// local
 [[nodiscard]] AlVal xa_air_parse_simple_operand(auto form) {
   if (al_is_null(form)) {
     return xa_air_ok(al_list(al_sym("imm-nil")));
@@ -939,6 +949,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses the argument operands passed to a block target reference.
+// local
 [[nodiscard]] AlVal xa_air_parse_blk_ref_args(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -953,6 +964,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
+// local
 [[nodiscard]] AlVal xa_air_parse_blk_ref(auto form) {
   if (al_is_sym(form) || al_is_str(form)) {
     const auto bn = xa_air_ident_str(form);
@@ -979,6 +991,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
+// local
 [[nodiscard]] AlVal xa_air_parse_operand(auto form) {
   if (al_is_pair(form) &&
     al_truthy(xa_air_proper_list_p(form)) &&
@@ -991,6 +1004,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
+// local
 [[nodiscard]] AlVal xa_air_clause_head_p(auto x) {
   if (al_is_pair(x) && al_truthy(xa_air_proper_list_p(x))) {
     const auto hd = xa_air_ident_str(al_head(x));
@@ -1008,6 +1022,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+// local
 [[nodiscard]] bool xa_air_reserved_clause_p(auto hd) {
   return (al_equal(hd, "wproof") ||
     al_equal(hd, "wproof-body") ||
@@ -1024,6 +1039,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 /// `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
 /// `xa-air-v-has-tag-p` matches both shapes.
+// local
 [[nodiscard]] bool xa_air_reserved_fn_attr_p(auto x) {
   const auto k = [&]() -> AlVal {
     if (al_is_pair(x) && al_truthy(xa_air_proper_list_p(x))) {
@@ -1046,6 +1062,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rejects (attr k v) keys that have dedicated first-class clause syntax.
+// local
 [[nodiscard]] AlVal xa_air_reserved_attr_key_p(auto k) {
   return (al_equal(k, "ord") ||
     al_equal(k, "reuse") ||
@@ -1068,6 +1085,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
+// local
 [[nodiscard]] AlVal xa_air_split_tail_clauses_loop(auto rev_xs, auto clauses) {
   if (al_is_pair(rev_xs) && al_truthy(xa_air_clause_head_p(al_head(rev_xs)))) {
     return xa_air_split_tail_clauses_loop(al_tail(rev_xs), al_cons(al_head(rev_xs), clauses));
@@ -1177,6 +1195,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses a homogeneous list of general AIR operands.
+// local
 [[nodiscard]] AlVal xa_air_parse_op_list_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -1211,6 +1230,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
+// local
 [[nodiscard]] AlVal xa_air_op_takes_sym0_p(auto op) {
   return (al_equal(op, "call") ||
     al_equal(op, "call.u") ||
@@ -1228,11 +1248,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
+// local
 [[nodiscard]] AlVal xa_air_op_takes_kind0_p(auto op) {
   return (al_equal(op, "h.is") || al_equal(op, "h.check"));
 }
 
 /// Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
+// local
 [[nodiscard]] AlVal xa_air_type_form_p(auto x) {
   return al_or(
     al_and(
@@ -1253,6 +1275,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
+// local
 [[nodiscard]] AlVal xa_air_parse_type_arg0(auto a0) {
   if (al_is_pair(a0) &&
     al_truthy(xa_air_proper_list_p(a0)) &&
@@ -1269,6 +1292,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
+// local
 [[nodiscard]] AlVal xa_air_parse_sym_arg0(auto a0) {
   if (al_is_sym(a0) && (!(al_equal(a0, true)))) {
     const auto s = al_str(a0);
@@ -1289,6 +1313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
+// local
 [[nodiscard]] AlVal xa_air_guard_kind_p(auto k) {
   return (al_is_str(k) &&
     (!(al_equal(k, "t"))) &&
@@ -1300,6 +1325,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
+// local
 [[nodiscard]] AlVal xa_air_parse_kind_arg0(auto a0) {
   if (al_is_pair(a0) &&
     al_truthy(xa_air_proper_list_p(a0)) &&
@@ -1316,6 +1342,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
+// local
 [[nodiscard]] AlVal xa_air_parse_fact_arg(auto a1) {
   if (al_is_pair(a1) &&
     al_truthy(xa_air_proper_list_p(a1)) &&
@@ -1332,6 +1359,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
+// local
 [[nodiscard]] AlVal xa_air_parse_sw_key(auto k) {
   if (al_is_int(k)) {
     return xa_air_ok(k);
@@ -1370,6 +1398,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
+// local
 [[nodiscard]] AlVal xa_air_parse_sw_arm(auto arm) {
   if (!(al_is_pair(arm) &&
     al_truthy(xa_air_proper_list_p(arm)) &&
@@ -1391,6 +1420,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses a list of switch arms into sw-arm records.
+// local
 [[nodiscard]] AlVal xa_air_parse_sw_arms_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -1405,6 +1435,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
+// local
 [[nodiscard]] AlVal xa_air_grouped_sw_arm_elem_p(auto a) {
   return al_and(
     al_is_pair(a),
@@ -1420,6 +1451,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
+// local
 [[nodiscard]] AlVal xa_air_all_sw_arms_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -1431,6 +1463,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
+// local
 [[nodiscard]] AlVal xa_air_grouped_sw_arms_p(auto r1) {
   if (al_is_null(r1)) {
     return true;
@@ -1446,6 +1479,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Recognizes a (default target) clause in switch and h.case forms.
+// local
 [[nodiscard]] AlVal xa_air_default_clause_p(auto x) {
   return al_and(
     al_is_pair(x),
@@ -1461,6 +1495,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
+// local
 [[nodiscard]] AlVal xa_air_operand_tag_hd_p(auto hd) {
   return (al_equal(hd, "i") ||
     al_equal(hd, "f") ||
@@ -1474,6 +1509,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
+// local
 [[nodiscard]] AlVal xa_air_parse_hcase_flat_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -1518,6 +1554,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses h.case arms and optional default target in either grouped or flat textual syntax.
+// local
 [[nodiscard]] AlVal xa_air_parse_hcase_tail(auto rest) {
   if (al_is_null(rest)) {
     return xa_air_ok(nullptr);
@@ -1549,6 +1586,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a leading type argument followed by standard operands for typed memory and cast ops.
+// local
 [[nodiscard]] AlVal xa_air_parse_typed0_and_rest(auto a0, auto rest) {
   const auto r0 = xa_air_parse_type_arg0(a0);
   if (al_truthy(xa_air_err_p(r0))) {
@@ -1564,6 +1602,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
+// local
 [[nodiscard]] AlVal xa_air_parse_sym0_and_rest(auto a0, auto rest) {
   const auto r0 = xa_air_parse_sym_arg0(a0);
   if (al_truthy(xa_air_err_p(r0))) {
@@ -1579,6 +1618,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
+// local
 [[nodiscard]] AlVal xa_air_parse_tc_args(auto op, auto a0, auto rest, auto n) {
   if ((al_equal(op, "l.tc.load") && (al_equal(n, int64_t{2}) || al_equal(n, int64_t{3}))) ||
     (al_equal(op, "l.tc.store") && (al_equal(n, int64_t{3}) || al_equal(n, int64_t{4})))) {
@@ -1604,6 +1644,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Identifies conversion and broadcast ops that accept an optional leading target-type argument.
+// local
 [[nodiscard]] AlVal xa_air_parse_opt_width_op_p(auto op) {
   return (al_equal(op, "l.zext") ||
     al_equal(op, "l.sext") ||
@@ -1618,6 +1659,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
+// local
 [[nodiscard]] AlVal xa_air_parse_op_args(auto op, auto raw_args) {
   if (al_is_null(raw_args)) {
     return xa_air_ok(nullptr);
@@ -1742,6 +1784,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
+// local
 [[nodiscard]] AlVal xa_air_parse_dst_spec(auto spec) {
   if (al_is_sym(spec)) {
     const auto nm = xa_air_val_ident_str(spec);
@@ -1777,6 +1820,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
+// local
 [[nodiscard]] AlVal xa_air_parse_dsts_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -1791,6 +1835,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
+// local
 [[nodiscard]] AlVal xa_air_single_typed_dst_p(auto dst_form) {
   if (al_is_pair(dst_form) &&
     al_truthy(xa_air_proper_list_p(dst_form)) &&
@@ -1805,6 +1850,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
+// local
 [[nodiscard]] AlVal xa_air_parse_dsts(auto dst_form) {
   if (al_is_null(dst_form)) {
     return xa_air_ok(nullptr);
@@ -1826,6 +1872,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
+// local
 [[nodiscard]] AlVal xa_air_parse_inst(auto form) {
   if (!(al_is_pair(form) && al_truthy(xa_air_proper_list_p(form)))) {
     return xa_air_err("air-parse: malformed instruction");
@@ -1903,6 +1950,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
+// local
 [[nodiscard]] AlVal xa_air_parse_jump_term(auto raw_args) {
   if (al_is_null(raw_args)) {
     return xa_air_err("air-parse: jump requires target block");
@@ -1929,6 +1977,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a conditional br terminator's condition operand and true/false block references.
+// local
 [[nodiscard]] AlVal xa_air_parse_br_term(auto raw_args) {
   if (!(al_equal(xa_list_len(raw_args), int64_t{3}))) {
     return xa_air_err("air-parse: br requires cond and 2 branch targets");
@@ -1949,6 +1998,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
+// local
 [[nodiscard]] AlVal xa_air_split_switch_flat(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_err("air-parse: switch missing (default ...) clause");
@@ -1960,6 +2010,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
+// local
 [[nodiscard]] AlVal xa_air_parse_switch_term(auto raw_args) {
   if (xa_list_len(raw_args) < int64_t{2}) {
     return xa_air_err("air-parse: switch requires value, arms, and default");
@@ -2020,6 +2071,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
+// local
 [[nodiscard]] AlVal xa_air_finish_term(auto op, auto args, auto ci) {
   if (!(al_is_null(al_nth(int64_t{0}, ci)))) {
     return xa_air_err("air-parse: terminators cannot have (facts ...) clause");
@@ -2029,6 +2081,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
+// local
 [[nodiscard]] AlVal xa_air_parse_term(auto form) {
   if (!(al_is_pair(form) && al_truthy(xa_air_proper_list_p(form)))) {
     return xa_air_err("air-parse: malformed terminator");
@@ -2099,12 +2152,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
+// local
 [[nodiscard]] AlVal xa_air_term_op_p(auto op) {
   const auto info = xa_air_op_info_term(op);
   return (!al_is_null(info));
 }
 
 /// Tail-recursively parses a list of non-empty symbol or string attribute tags.
+// local
 [[nodiscard]] AlVal xa_air_parse_str_attrs_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_ok(al_reverse(acc));
@@ -2119,6 +2174,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
+// local
 [[nodiscard]] AlVal xa_air_parse_blk_insts_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_air_err("air-parse: block missing terminator");
@@ -2152,6 +2208,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
+// local
 [[nodiscard]] AlVal xa_air_parse_block(auto form, auto blk_id) {
   if (!(al_is_pair(form) &&
     al_truthy(xa_air_proper_list_p(form)) &&
@@ -2209,6 +2266,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
+// local
 [[nodiscard]] AlVal xa_air_reg_params_valtbl(auto params, auto blk_id, auto valtbl, auto valord_rev, auto vid) {
   if (al_is_null(params)) {
     return xa_air_ok(al_list(valtbl, valord_rev, vid));
@@ -2232,6 +2290,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
+// local
 [[nodiscard]] AlVal xa_air_reg_dsts_valtbl(auto dsts, auto op, auto facts, auto blk_id, auto idx, auto valtbl, auto valord_rev, auto vid) {
   if (al_is_null(dsts)) {
     return xa_air_ok(al_list(valtbl, valord_rev, vid));
@@ -2257,6 +2316,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walks all instructions in a block to populate the function's SSA value table and definition order.
+// local
 [[nodiscard]] AlVal xa_air_reg_insts_valtbl(auto insts, auto i, auto n, auto blk_id, auto valtbl, auto valord_rev, auto vid) {
   if (i >= n) {
     return xa_air_ok(al_list(valtbl, valord_rev, vid));
@@ -2284,6 +2344,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parses all blocks in a function while building its value table, definition order, and block-name index.
+// local
 [[nodiscard]] AlVal xa_air_parse_blocks_loop(auto bforms, auto blk_id, auto blk_acc, auto valtbl, auto valord_rev, auto vid, auto blkidx) {
   if (al_is_null(bforms)) {
     return xa_air_ok(al_list(al_reverse(blk_acc), valtbl, al_reverse(valord_rev), blkidx));
@@ -2330,11 +2391,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Validates that an (entry ...) function attribute lists at least one valid exported alias.
+// local
 [[nodiscard]] AlVal xa_air_entry_attr_valid_p(auto xs) {
   return al_and(al_is_pair(xs), [&]() -> AlVal { return xa_air_entry_aliases_ok_p(xs); });
 }
 
 /// Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
+// local
 [[nodiscard]] AlVal xa_air_entry_aliases_ok_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -2513,11 +2576,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a value is a non-float integer in the unsigned byte range 0..255.
+// local
 [[nodiscard]] AlVal xa_air_v_byte_int_p(auto x) {
   return (al_is_int(x) && (!al_is_f64(x)) && (x >= int64_t{0}) && (x <= int64_t{255}));
 }
 
 /// Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
+// local
 [[nodiscard]] AlVal xa_air_v_byte_list_ok_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -2533,6 +2598,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
+// local
 [[nodiscard]] AlVal xa_air_v_byte_vec_ok_loop(auto v, auto i, auto n) {
   if (i >= n) {
     return true;
@@ -2544,6 +2610,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tests whether a value is a vector of valid unsigned bytes (0..255).
+// local
 [[nodiscard]] AlVal xa_air_v_byte_vec_ok_p(auto v) {
   return al_and(
     al_is_vec(v),
@@ -2617,6 +2684,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
+// local
 [[nodiscard]] AlVal xa_air_parse_mod_items(auto items, auto data_acc, auto fn_acc, auto attr_acc) {
   if (al_is_null(items)) {
     return xa_air_ok(al_list(al_reverse(data_acc), al_reverse(fn_acc), al_reverse(attr_acc)));
@@ -2727,6 +2795,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
+// local
 [[nodiscard]] std::string xa_air_fmt_fact(auto f) {
   if (al_is_str(f)) {
     return xa_air_sym_repr(f);
@@ -2761,11 +2830,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively formats a list of refinement facts into printable strings.
+// local
 [[nodiscard]] XaAirStrList xa_air_fmt_facts_loop(std::vector<AlVal> fs, XaAirStrList acc) {
   return xa_air_map_list_loop(xa_air_fmt_fact, fs, acc);
 }
 
 /// Formats a function or block parameter as (name type) or (name type (facts...)).
+// local
 [[nodiscard]] std::string xa_air_fmt_param(std::vector<AlVal> p) {
   const auto nm = xa_air_sym_repr(al_nth(int64_t{0}, p));
   const auto ty = xa_air_fmt_type(al_nth(int64_t{1}, p));
@@ -2784,6 +2855,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats a parameter list as a parenthesized, space-separated sequence.
+// local
 [[nodiscard]] std::string xa_air_fmt_params_loop(std::vector<AlVal> ps, XaAirStrList acc) {
   if (al_list_empty(ps)) {
     return xa_cat3("(", xa_air_join_sp(al_reverse(acc)), ")");
@@ -2793,6 +2865,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats a function's return type list as a parenthesized, space-separated sequence.
+// local
 [[nodiscard]] std::string xa_air_fmt_rets_loop(std::vector<AlVal> rs, XaAirStrList acc) {
   if (al_list_empty(rs)) {
     return xa_cat3("(", xa_air_join_sp(al_reverse(acc)), ")");
@@ -2802,6 +2875,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
+// local
 [[nodiscard]] std::string xa_air_fmt_imm_f(std::string s) {
   if (al_truthy(xa_air_hex_imm_p(s)) || al_truthy(xa_std_fl_lit_p(s))) {
     return xa_cat3("(f ", s, ")");
@@ -2811,6 +2885,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
+// local
 [[nodiscard]] std::string xa_air_fmt_simple_operand(auto opnd) {
   if (!al_is_pair(opnd)) {
     return xa_std_format_sexp(opnd);
@@ -2847,11 +2922,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively formats a list of simple operands into canonical text fragments.
+// local
 [[nodiscard]] XaAirStrList xa_air_fmt_simple_op_list_loop(std::vector<AlVal> xs, XaAirStrList acc) {
   return xa_air_map_list_loop(xa_air_fmt_simple_operand, xs, acc);
 }
 
 /// Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
+// local
 [[nodiscard]] std::string xa_air_fmt_blk_ref_list(std::vector<AlVal> br1) {
   const auto bn = xa_air_sym_repr(al_nth(int64_t{1}, br1));
   const auto args = al_nth(int64_t{2}, br1);
@@ -2868,6 +2945,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a br target as bare label when nullary or (label args...) when passing block arguments.
+// local
 [[nodiscard]] std::string xa_air_fmt_blk_ref_br(std::vector<AlVal> br1) {
   const auto bn = xa_air_sym_repr(al_nth(int64_t{1}, br1));
   const auto args = al_nth(int64_t{2}, br1);
@@ -2884,6 +2962,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a switch arm key as a decimal integer or canonical AIR symbol.
+// local
 [[nodiscard]] std::string xa_air_fmt_sw_key(auto k) {
   if (al_is_int(k)) {
     return al_str(k);
@@ -2893,6 +2972,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a (sw-arm key blk-ref) entry as (key (label args...)).
+// local
 [[nodiscard]] std::string xa_air_fmt_sw_arm(std::vector<AlVal> arm) {
   const auto k = xa_air_fmt_sw_key(al_nth(int64_t{1}, arm));
   const auto br1 = xa_air_fmt_blk_ref_list(al_nth(int64_t{2}, arm));
@@ -2900,6 +2980,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders any instruction operand, including (blk label args...) references and sw-arm entries.
+// local
 [[nodiscard]] std::string xa_air_fmt_operand(auto opnd) {
   if (!al_is_pair(opnd)) {
     return xa_std_format_sexp(opnd);
@@ -2926,11 +3007,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively formats a list of general AIR operands into canonical strings.
+// local
 [[nodiscard]] XaAirStrList xa_air_fmt_op_list_loop(std::vector<AlVal> xs, XaAirStrList acc) {
   return xa_air_map_list_loop(xa_air_fmt_operand, xs, acc);
 }
 
 /// Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
+// local
 [[nodiscard]] AlVal xa_air_fmt_attr(auto kv) {
   if (!(al_is_pair(kv) && al_is_pair(al_tail(kv)))) {
     return xa_cat3("(attr unknown ", xa_std_format_sexp(kv), ")");
@@ -2985,6 +3068,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
+// local
 [[nodiscard]] AlVal xa_air_fmt_attrs_clauses(auto attrs, auto acc) {
   if (al_is_null(attrs)) {
     return al_reverse(acc);
@@ -2994,6 +3078,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+// local
 [[nodiscard]] AlVal xa_air_fmt_src_pos(auto src) {
   if (al_is_int(src)) {
     return src;
@@ -3005,6 +3090,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
+// local
 [[nodiscard]] AlVal xa_air_fmt_tail_clauses(auto facts, auto src, auto attrs) {
   const auto c1 = [&]() -> AlVal {
     if (al_is_null(facts)) {
@@ -3026,6 +3112,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats a single SSA destination binding as (name type).
+// local
 [[nodiscard]] AlVal xa_air_fmt_dst(auto d) {
   return xa_cat5(
     "(",
@@ -3037,6 +3124,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
+// local
 [[nodiscard]] AlVal xa_air_fmt_dsts_loop(auto ds, auto acc) {
   if (al_is_null(ds)) {
     return xa_cat3("(", xa_air_join_sp(al_reverse(acc)), ")");
@@ -3046,6 +3134,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats an instruction's destination list, omitting outer parens for single-result bindings.
+// local
 [[nodiscard]] AlVal xa_air_fmt_dsts(auto ds) {
   if (al_is_null(al_tail(ds))) {
     return xa_air_fmt_dst(al_head(ds));
@@ -3055,6 +3144,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
+// local
 [[nodiscard]] AlVal xa_air_split_hcase_args(auto xs, auto arms_acc, auto def_blk, auto extra_acc) {
   if (al_is_null(xs)) {
     return al_list(al_reverse(arms_acc), def_blk, al_reverse(extra_acc));
@@ -3087,6 +3177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats h.case into its canonical grouped-arms and (default ...) token sequence.
+// local
 [[nodiscard]] AlVal xa_air_fmt_hcase_parts(auto args) {
   if (al_is_null(args)) {
     return al_list("h.case");
@@ -3104,6 +3195,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
+// local
 [[nodiscard]] AlVal xa_air_fmt_call_str(auto op, auto args) {
   if (al_equal(op, "h.case")) {
     return xa_cat3("(", xa_air_join_sp(xa_air_fmt_hcase_parts(args)), ")");
@@ -3124,6 +3216,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
+// local
 [[nodiscard]] AlVal xa_air_fmt_inst(auto ins) {
   const auto dsts = xa_air_inst_dsts(ins);
   const auto op = xa_air_inst_op(ins);
@@ -3148,6 +3241,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Splits a switch terminator's argument tail into formatted arms and the final default block ref.
+// local
 [[nodiscard]] AlVal xa_air_fmt_switch_arms(auto xs, auto arms_acc) {
   if (al_is_null(xs)) {
     return al_cons(al_reverse(arms_acc), nullptr);
@@ -3159,6 +3253,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
+// local
 [[nodiscard]] AlVal xa_air_fmt_term(auto tm) {
   const auto op = xa_air_term_op(tm);
   const auto args = xa_air_term_args(tm);
@@ -3195,6 +3290,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail-recursively formats a list of attribute symbol names using canonical escaping.
+// local
 [[nodiscard]] AlVal xa_air_fmt_sym_list(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -3204,6 +3300,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends all formatted instructions of a basic block onto a reversed string accumulator.
+// local
 [[nodiscard]] AlVal xa_air_fmt_blk_insts(auto insts, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -3218,6 +3315,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
+// local
 [[nodiscard]] AlVal xa_air_fmt_block(auto blk, auto acc) {
   const auto bname = xa_air_sym_repr(xa_air_blk_name(blk));
   const auto pstr = xa_air_fmt_params_loop(xa_air_blk_params(blk), nullptr);
@@ -3232,6 +3330,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends all formatted basic blocks of a function onto a reversed string accumulator.
+// local
 [[nodiscard]] AlVal xa_air_fmt_fn_blocks(auto blocks, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -3246,6 +3345,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
+// local
 [[nodiscard]] AlVal xa_air_fmt_fn_extra_attrs(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -3271,6 +3371,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
+// local
 [[nodiscard]] AlVal xa_air_fmt_fn_attrs(auto fn) {
   const auto effs = xa_air_fn_effects(fn);
   const auto caps = xa_air_fn_caps(fn);
@@ -3291,6 +3392,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends a complete formatted (func ...) definition onto a reversed string accumulator.
+// local
 [[nodiscard]] AlVal xa_air_fmt_fn_into(auto fn, auto acc) {
   const auto fname = xa_air_sym_repr(xa_air_fn_name(fn));
   const auto pstr = xa_air_fmt_params_loop(xa_air_fn_params(fn), nullptr);
@@ -3310,6 +3412,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
+// local
 [[nodiscard]] AlVal xa_air_fmt_mod_data(auto ds, auto acc) {
   if (al_is_null(ds)) {
     return acc;
@@ -3327,6 +3430,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
+// local
 [[nodiscard]] AlVal xa_air_fmt_mod_funcs(auto fns, auto acc) {
   if (al_is_null(fns)) {
     return acc;
@@ -3362,6 +3466,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_h_ops_p(auto blocks, auto b) {
   if (b >= al_len(blocks)) {
     return nullptr;
@@ -3373,6 +3478,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+// local
 [[nodiscard]] AlVal xa_air_wproof_h_insts_p(auto insts, auto i) {
   if (i >= al_len(insts)) {
     return nullptr;
@@ -3389,6 +3495,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+// local
 [[nodiscard]] AlVal xa_air_wproof_blk_errs(auto blocks, auto b, auto l_p, auto fname, auto acc) {
   if (b >= al_len(blocks)) {
     return acc;
@@ -3414,6 +3521,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_ps_errs(auto ps, auto all, auto ok_place, auto l_p, auto fname, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -3430,6 +3538,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Errors of the fact list `fs` of one parameter.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fs_errs(auto fs, auto all, auto ok_place, auto l_p, auto fname, auto acc) {
   if (al_is_null(fs)) {
     return acc;
@@ -3469,6 +3578,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every `(C P)` term of `ts` names a parameter of `ps`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_peers_in_p(auto ts, auto ps) {
   if (al_is_null(ts)) {
     return true;
@@ -3481,6 +3591,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a parameter of `ps` is named `n`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_param_named_p(auto ps, auto n) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -3492,6 +3603,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+// local
 [[nodiscard]] AlVal xa_air_wproof_inst_errs(auto insts, auto i, auto fname, auto acc) {
   if (i >= al_len(insts)) {
     return acc;
@@ -3520,11 +3632,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_nt_p(auto x, auto k) {
   return xa_air_wproof_nt_loop(al_list(x), k);
 }
 
 /// Worklist loop of xa-air-wproof-nt-p.
+// local
 [[nodiscard]] AlVal xa_air_wproof_nt_loop(auto stk, auto k) {
   if (al_is_null(stk) || (k <= int64_t{0})) {
     return nullptr;
@@ -3566,6 +3680,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a parameter fact the peer drop removes.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_fact_p(auto f, auto vt) {
   if (!al_is_pair(f)) {
     return nullptr;
@@ -3608,6 +3723,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a parameter of `ps` carries a fact the peer drop removes.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_ps_p(auto ps, auto vt) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -3619,6 +3735,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the fact list `fs` holds a fact the peer drop removes.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_fs_p(auto fs, auto vt) {
   if (al_is_null(fs)) {
     return nullptr;
@@ -3630,6 +3747,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_blks_p(auto blocks, auto b, auto vt) {
   if (b >= al_len(blocks)) {
     return nullptr;
@@ -3641,6 +3759,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parameters `ps` with the dropped facts removed.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_ps(auto ps, auto vt, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3656,6 +3775,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fact list `fs` without the dropped facts.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_fs(auto fs, auto vt, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -3667,6 +3787,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Blocks `b..` with the dropped parameter facts removed.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pd_blks(auto blocks, auto b, auto vt, auto acc) {
   if (b >= al_len(blocks)) {
     return al_reverse(acc);
@@ -3696,6 +3817,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
 /// internal `(cert ...)` wrapper is never accepted from input.
+// local
 [[nodiscard]] AlVal xa_air_wproof_parse_fact(auto hd, auto form) {
   if (al_equal(hd, "cert")) {
     return xa_air_err("air-parse: reserved (cert ...) fact");
@@ -3718,6 +3840,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+// local
 [[nodiscard]] AlVal xa_air_wproof_parse_terms(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -3740,6 +3863,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_fact(auto f) {
   if (al_equal(al_head(f), "cert")) {
     return al_cat("(cert ", al_cat(xa_air_wproof_fmt_claim(al_nth(int64_t{1}, f)), ")"));
@@ -3749,6 +3873,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Canonical text of a `len-lin` or `shape` claim.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_claim(auto f) {
   if (!al_is_pair(f)) {
     return xa_std_format_sexp(f);
@@ -3760,6 +3885,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// ` (C P)` texts of named `len-lin` terms.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_named(auto ts, auto acc) {
   if (al_is_null(ts)) {
     return xa_join_rev(acc);
@@ -3773,6 +3899,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
 /// `(shape S)` of a `shape` fact.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_canon(auto cn) {
   if (al_truthy(xa_air_wproof_shape_p(cn))) {
     return al_cat("(shape ", al_cat(xa_air_sym_repr(al_str(al_nth(int64_t{1}, cn))), ")"));
@@ -3782,6 +3909,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// ` (C J)` texts of canonical terms.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_idx(auto ts, auto acc) {
   if (al_is_null(ts)) {
     return xa_join_rev(acc);
@@ -3796,6 +3924,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
 /// FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
 /// generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_clause(auto v) {
   if (!(al_is_pair(v) && al_is_pair(al_tail(v)) && al_is_pair(al_tail(al_tail(v))))) {
     return "(attr wproof ?)";
@@ -3805,6 +3934,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// ` V` texts of clause operands (`_` for a non-variable operand).
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_ops(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_join_rev(acc);
@@ -3817,6 +3947,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// ` (I KIND FACT)` texts of clause witnesses.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_wits(auto ws, auto acc) {
   if (al_is_null(ws)) {
     return xa_join_rev(acc);
@@ -3839,6 +3970,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_body(auto x) {
   const auto b = al_if(al_is_pair(al_tail(x)), [&]() { return al_nth(int64_t{1}, x); }, [&]() { return nullptr; });
   const auto k = al_if(al_is_pair(b), [&]() { return al_str(al_head(b)); }, [&]() { return "checked"; });
@@ -3851,6 +3983,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// ` (I FACT)` texts of a twin's entry facts.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fmt_entry(auto es, auto acc) {
   if (al_is_null(es)) {
     return xa_join_rev(acc);
@@ -3863,6 +3996,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+// local
 [[nodiscard]] bool xa_air_v_fcmp_pred_ok_p(auto pred) {
   const auto p = al_string_downcase(al_str(pred));
   return (al_equal(p, "eq") ||
@@ -4160,6 +4294,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+// local
 [[nodiscard]] AlVal xa_air_r2u_clone_all(int64_t k, int64_t trip, auto lbids, int64_t hbid, auto blocks, auto hname, auto lset_n, auto defkeys, auto pfx, auto exit_on_true, auto ivb_nm, int64_t start, int64_t stp, auto pin_p, auto acc) {
   if (k >= trip) {
     return acc;
@@ -5272,6 +5407,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_opt_rebuild_fn(fn, blks2);
 }
 
+// local
 [[nodiscard]] AlVal xa_air_r2j_loop_ex(auto fn, int64_t rem, int64_t max_bi) {
   if (rem <= int64_t{0}) {
     return fn;

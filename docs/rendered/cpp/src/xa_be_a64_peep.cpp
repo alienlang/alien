@@ -664,6 +664,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 /// data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
+// local
 [[nodiscard]] AlVal xa_be_a64_emit_f64_bits_fpr(auto bits, auto freg, auto tmp, auto st) {
   const auto imm8 = xa_be_a64_fmov_imm8(bits);
   if (al_equal(bits, int64_t{0})) {
@@ -802,6 +803,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
+// local
 [[nodiscard]] AlVal xa_be_a64_nhr_inst_deps(auto insts, auto i, auto n, auto deps) {
   if (al_is_null(deps) || (i >= n)) {
     return deps;
@@ -826,6 +828,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
+// local
 [[nodiscard]] AlVal xa_be_a64_nhr_blk_deps(auto blocks, auto i, auto n, auto deps) {
   if (al_is_null(deps) || (i >= n)) {
     return deps;
@@ -868,12 +871,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
+// local
 [[nodiscard]] AlVal xa_be_a64_nhr_fn_deps(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   return xa_be_a64_nhr_blk_deps(blocks, int64_t{0}, xa_air_v_nblks(blocks), true);
 }
 
 /// Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
+// local
 [[nodiscard]] AlVal xa_be_a64_nhr_init(auto funcs, auto candidates, auto edges) {
   if (al_is_null(funcs)) {
     return al_cons(candidates, edges);
@@ -974,6 +979,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_cset_neutral_p(auto ins, auto r) {
   const auto xar_case_k = al_head(ins);
   if (al_equal(xar_case_k, al_sym("movz")) || al_equal(xar_case_k, al_sym("movn")) || al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("adr-ldr-x")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add"))) {
@@ -986,6 +992,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_cset_sink_scan(auto xs, auto r, auto fuel, auto mids_rev) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -1015,6 +1022,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_pre_loop(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -1055,11 +1063,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_frame_base_p(auto b) {
   return (al_equal(b, int64_t{29}) || al_equal(b, int64_t{31}));
 }
 
 /// Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_st_ld_rep(auto ins, auto ins1) {
   const auto op = al_head(ins);
   const auto op1 = al_head(ins1);
@@ -1083,6 +1093,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_dead_mov_p(auto ins, auto ins1) {
   const auto d = al_nth(int64_t{1}, ins);
   const auto s = al_nth(int64_t{2}, ins);
@@ -1105,6 +1116,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_cmp0_br(auto ins, auto ins1, auto rest, auto flag_m) {
   if (al_eq(al_head(ins), al_sym("cmp-i")) &&
     al_equal(al_nth(int64_t{2}, ins), int64_t{0}) &&
@@ -1846,6 +1858,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_has_cmp0_br_p(auto xs) {
   if (al_is_null(xs) || al_is_null(al_tail(xs))) {
     return nullptr;
@@ -1883,6 +1896,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
+// local
 [[nodiscard]] AlVal xa_be_a64_peep_has_mov_st_p(auto xs) {
   if (al_is_null(xs) || al_is_null(al_tail(xs))) {
     return nullptr;
@@ -2927,6 +2941,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 /// object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 /// cursor (code a pass moved up; the cursor stays), else -1 (a new object).
+// local
 [[nodiscard]] AlVal xa_be_a64_own_match(auto xv, auto j, auto n, auto iv, auto p, auto ni, auto acc) {
   if (j >= n) {
     return al_reverse(acc);
@@ -2949,6 +2964,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
+// local
 [[nodiscard]] AlVal xa_be_a64_own_used(auto m, auto j, auto n, auto acc) {
   if (j >= n) {
     return acc;
@@ -2963,6 +2979,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 /// reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 /// that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_runs(auto m, auto j, auto n, auto xv, auto iv, auto ov, auto pa, auto used, auto acc) {
   if (j >= n) {
     return al_reverse(acc);
@@ -3018,6 +3035,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 /// instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 /// an owner).
+// local
 [[nodiscard]] AlVal xa_be_a64_own_new_run(auto xv, auto j0, auto j, auto e, auto iv, auto ov, auto dv, auto i, auto one, auto acc, auto long_p) {
   if (j >= e) {
     return acc;
@@ -3091,6 +3109,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+// local
 [[nodiscard]] AlVal xa_be_a64_own_all_lbls_p(auto iv, auto dv, auto i) {
   if (i >= al_len(dv)) {
     return true;
@@ -3103,6 +3122,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 /// sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_br_owner(auto iv, auto ov, auto dv, auto po) {
   const auto pblk = al_if((al_is_vec(po) && (!al_truthy(al_at_c<2>(po))) && (al_at_c<0>(po) >= int64_t{0})), [&]() { return al_at_c<0>(po); }, [&]() { return int64_t{-1}; });
   const auto same = al_if((pblk >= int64_t{0}), [&]() { return xa_be_a64_own_last_br_blk(iv, ov, dv, al_len(dv), pblk); }, [&]() { return nullptr; });
@@ -3114,6 +3134,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_last_br_blk(auto iv, auto ov, auto dv, auto e, auto blk) {
   if (e <= int64_t{0}) {
     return nullptr;
@@ -3132,6 +3153,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_uniq_br(auto iv, auto ov, auto dv, auto i, auto n, auto best) {
   if (i >= n) {
     return best;
@@ -3154,6 +3176,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every register name of `rs` is the scratch `x16` or `x17`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_scratch_only_p(auto rs) {
   if (al_is_null(rs)) {
     return true;
@@ -3165,6 +3188,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_op_count(auto xv, auto j, auto e, auto op, auto k) {
   if (j >= e) {
     return k;
@@ -3176,6 +3200,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_tail_count(auto xv, auto j, auto e, auto ins, auto k) {
   if (j >= e) {
     return k;
@@ -3189,6 +3214,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_imm_count(auto xv, auto j, auto e, auto ins, auto k) {
   if (j >= e) {
     return k;
@@ -3202,6 +3228,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_unused(auto i, auto lo, auto used, auto acc) {
   if (i <= lo) {
     return acc;
@@ -3216,6 +3243,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 /// tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 /// tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_source(auto ins, auto iv, auto dv, auto nth, auto nt, auto ni) {
   const auto ds = xa_be_a64_ev_dst_regs(ins);
   const auto kw = al_if(al_is_null(ds), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_own_last_writes(al_head(ds), iv, dv, al_len(dv)); });
@@ -3296,6 +3324,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_nth_same_tail(auto ins, auto iv, auto dv, auto i, auto k) {
   if ((k < int64_t{0}) || (i >= al_len(dv))) {
     return int64_t{-1};
@@ -3319,6 +3348,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_same_tail(auto ins, auto iv, auto dv, auto e) {
   if (e <= int64_t{0}) {
     return int64_t{-1};
@@ -3334,6 +3364,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_nth_same_imm(auto ins, auto iv, auto dv, auto i, auto k) {
   if ((k < int64_t{0}) || (i >= al_len(dv))) {
     return int64_t{-1};
@@ -3358,6 +3389,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_same_imm(auto ins, auto iv, auto dv, auto e) {
   if (e <= int64_t{0}) {
     return int64_t{-1};
@@ -3374,6 +3406,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_nth_op(auto op, auto iv, auto dv, auto i, auto k) {
   if (i >= al_len(dv)) {
     return int64_t{-1};
@@ -3387,6 +3420,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the last of dv[0, e) with opcode `op`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_last_op(auto op, auto iv, auto dv, auto e) {
   if (e <= int64_t{0}) {
     return int64_t{-1};
@@ -3398,6 +3432,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the last of dv[0, e) writing register `r`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_last_writes(auto r, auto iv, auto dv, auto e) {
   if (e <= int64_t{0}) {
     return int64_t{-1};
@@ -3410,6 +3445,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 /// later deleted `mov-rr`/`fmov-dd` that reused `r`).
+// local
 [[nodiscard]] AlVal xa_be_a64_own_last_nonmov_writes(auto r, auto iv, auto dv, auto e) {
   if (e <= int64_t{0}) {
     return int64_t{-1};
@@ -3425,6 +3461,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// End of the run of -1 entries of m starting at j (below n).
+// local
 [[nodiscard]] AlVal xa_be_a64_own_run_end(auto m, auto j, auto n) {
   if ((j >= n) || (al_at(m, j) >= int64_t{0})) {
     return j;
@@ -3434,6 +3471,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_next_fwd(auto m, auto j, auto n, auto pa, auto ni) {
   if (j >= n) {
     return ni;
@@ -3445,6 +3483,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_own_uniq(auto ov, auto dv, auto i, auto o) {
   if (i >= al_len(dv)) {
     return al_list(o);
@@ -3532,6 +3571,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_find(auto ins, auto ev, auto lo, auto hi) {
   if (lo >= hi) {
     return int64_t{-1};
@@ -3543,6 +3583,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_reg_op_p(auto op) {
   return al_member(op, sexp(
     al_sym("mov-rr"),
@@ -3575,6 +3616,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 /// (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 /// labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_sw_prefix(auto v, auto os, auto ev, auto evo) {
   const auto pp = xa_be_a64_csp_ev_push(v, int64_t{0}, al_len(v));
   const auto b0 = xa_be_a64_ev_first_owned(evo, int64_t{0}, al_len(evo));
@@ -3589,6 +3631,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 /// bridge after a frameless body).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_exit_in_p(auto v, auto i, auto e) {
   if (i >= e) {
     return nullptr;
@@ -3600,6 +3643,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the first AIR-owned entry of evo[i, n), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_first_owned(auto evo, auto i, auto n) {
   if (i >= n) {
     return int64_t{-1};
@@ -3611,6 +3655,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_sw_loop(auto v, auto os, auto ev, auto evo, auto j, auto pp, auto c, auto acc) {
   if (al_is_null(os)) {
     return al_reverse(acc);
@@ -3775,6 +3820,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 /// position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_key(auto o, auto pos) {
   if (!al_is_vec(o)) {
     return int64_t{0};
@@ -3790,6 +3836,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_hot_key(auto o, auto pos) {
   return al_fx_add(al_fx_mul(al_fx_add(xa_air_ipa_get_cnt(pos, al_at_c<0>(o)), int64_t{1}), int64_t{65536}), al_fx_add(al_at_c<1>(o), int64_t{1}));
 }
@@ -3798,6 +3845,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 /// instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 /// which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_fill(auto rv, auto ri, auto nx, auto nl, auto acc) {
   if (al_is_null(rv)) {
     return acc;
@@ -3858,6 +3906,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 /// owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_cold_lbl(auto ir, auto os, auto pv, auto acc) {
   if (al_is_null(ir) || al_is_null(os)) {
     return al_reverse(acc);
@@ -4077,6 +4126,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 /// of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 /// matching AIR call at or after the immediately preceding run's owner, from index `j`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_call_own(auto v, auto ov, auto afn, auto fn_lbl_map, auto j, auto n) {
   if (j >= n) {
     return ov;
@@ -4166,6 +4216,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 /// `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 /// `[rs2 .. j]` keeps the block contiguous; else nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prev_blk_call(auto ov, auto j, auto o, auto afn, auto m, auto fn_lbl_map) {
   if (al_eq(al_head(m), al_sym("bl")) &&
     al_is_str(al_nth(int64_t{1}, m)) &&
@@ -4185,6 +4236,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prev_blk_call_k(auto ov, auto rs, auto afn, auto m, auto fn_lbl_map, auto k) {
   if ((rs <= int64_t{0}) || (k <= int64_t{0})) {
     return nullptr;
@@ -4214,6 +4266,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `ov` with owner `nw` on every index in `[lo, hi]`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_reown_range(auto ov, auto lo, auto hi, auto nw) {
   if (lo > hi) {
     return ov;
@@ -4224,6 +4277,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 /// v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_reown_stubs(auto v, auto ov, auto lo, auto hi, auto nw, auto n) {
   if (lo > hi) {
     return ov;
@@ -4254,6 +4308,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_reown_stub_lbl(auto v, auto ov, auto tg, auto cnw, auto i, auto n) {
   if (i >= n) {
     return ov;
@@ -4276,6 +4331,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First index of the contiguous run of owner `o` ending at or after `j`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_start(auto ov, auto j, auto o) {
   if ((j <= int64_t{0}) || (!(al_equal(al_at(ov, al_fx_sub(j, int64_t{1})), o)))) {
     return j;
@@ -4285,6 +4341,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_next_call(auto afn, auto bid, auto i, auto m, auto fn_lbl_map) {
   const auto ni = xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), bid)));
   if (i >= ni) {
@@ -4297,6 +4354,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prev_call(auto afn, auto bid, auto i, auto m, auto fn_lbl_map) {
   if (i < int64_t{0}) {
     return int64_t{-1};
@@ -4308,6 +4366,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_reown(auto ov, auto j, auto o, auto nw) {
   if ((j < int64_t{0}) || (!(al_equal(al_at(ov, j), o)))) {
     return ov;
@@ -4317,6 +4376,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_blk_lbls(auto lm, auto ord, auto m) {
   if (al_is_null(ord)) {
     return m;
@@ -4331,6 +4391,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 /// (a pass may rebuild a label object, but its name keeps the block), on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_force_lbls(auto ir, auto os, auto bl_m, auto acc) {
   if (al_is_null(ir) || al_is_null(os)) {
     return al_reverse(acc);
@@ -4348,6 +4409,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 /// as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_late_pro(auto os, auto seen, auto acc) {
   if (al_is_null(os)) {
     return al_reverse(acc);
@@ -4362,6 +4424,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_fill_fwd(auto os, auto pv, auto acc) {
   if (al_is_null(os)) {
     return al_reverse(acc);
@@ -4435,6 +4498,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dup_p(auto o) {
   return (al_is_vec(o) && (al_len(o) == int64_t{4}));
 }
@@ -4444,6 +4508,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 /// neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 /// idx nil K)`, K counting from 1 in machine order).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_mark_dups(auto ir, auto os) {
   const auto ov = xa_air_list_to_vec(os);
   const auto iv = xa_air_list_to_vec(ir);
@@ -4457,6 +4522,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 /// that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_sw_push(auto iv) {
   const auto p = xa_be_a64_csp_ev_push(iv, int64_t{0}, al_len(iv));
   if (al_truthy(xa_be_a64_ev_sw_join_p(iv, p, al_len(iv)))) {
@@ -4481,6 +4547,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_after_runs(auto runs, auto pp, auto dflt) {
   const auto a = xa_be_a64_ev_runs_after(runs, pp, nullptr);
   if ((pp < int64_t{0}) || al_is_null(a)) {
@@ -4491,6 +4558,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The runs of `runs` starting after `pp`, on `acc` (in order).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_runs_after(auto runs, auto pp, auto acc) {
   if (al_is_null(runs)) {
     return al_reverse(acc);
@@ -4515,6 +4583,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 /// run's key, `s` its start).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_pos_runs(auto iv, auto ov, auto j, auto n, auto cur, auto s, auto m) {
   if (j >= n) {
     return xa_be_a64_ev_run_close(m, cur, s, n);
@@ -4539,6 +4608,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_close(auto m, auto k, auto s, auto e) {
   if (al_is_null(k) || (s < int64_t{0})) {
     return m;
@@ -4549,6 +4619,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 /// xa-be-a64-ev-run-score.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_main_run(auto iv, auto ov, auto runs) {
   const auto c = xa_be_a64_ev_call_run(iv, runs);
   if (al_is_pair(c)) {
@@ -4559,6 +4630,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First run of `runs` holding a call, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_call_run(auto iv, auto runs) {
   if (al_is_null(runs)) {
     return nullptr;
@@ -4570,6 +4642,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First run of the highest score in `runs` (best `b` of score `bs` so far).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_best_run(auto iv, auto ov, auto runs, auto b, auto bs) {
   if (al_is_null(runs)) {
     return b;
@@ -4586,6 +4659,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 /// aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 /// before it.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_score(auto iv, auto ov, auto r) {
   const auto o = al_at(ov, al_head(r));
   const auto p = xa_be_a64_ev_prev_owned(iv, ov, al_fx_sub(al_head(r), int64_t{1}));
@@ -4594,6 +4668,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prev_owned(auto iv, auto ov, auto j) {
   if (j < int64_t{0}) {
     return nullptr;
@@ -4606,6 +4681,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_next_owned(auto iv, auto ov, auto j, auto n) {
   if (j >= n) {
     return nullptr;
@@ -4620,6 +4696,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 /// marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 /// shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dup_apply(auto iv, auto ov, auto j, auto n, auto rs, auto mains, auto kd, auto acc, auto pp) {
   if (j >= n) {
     return al_reverse(acc);
@@ -4732,6 +4809,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 /// `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 /// duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_copy_like_p(auto iv, auto s, auto e, auto m) {
   const auto d = xa_be_a64_ev_ops_of(iv, s, e, nullptr);
   return al_and(
@@ -4751,6 +4829,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ops_of(auto iv, auto s, auto e, auto acc) {
   if (s >= e) {
     return acc;
@@ -4768,6 +4847,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when list `a` is a prefix of list `b`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ops_prefix_p(auto a, auto b) {
   if (al_is_null(a)) {
     return true;
@@ -4781,6 +4861,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when v[s, e) holds a branch.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_br_in_p(auto iv, auto s, auto e) {
   if (s >= e) {
     return nullptr;
@@ -4794,6 +4875,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 /// it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 /// duplicate the open copy continues).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dup_ext(auto ir, auto ds, auto ms, auto pd, auto acc) {
   if (al_is_null(ir) || al_is_null(ds)) {
     return al_reverse(acc);
@@ -4833,6 +4915,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 /// before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 /// one), from index `j`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dup_overlay(auto iv, auto bv, auto dv, auto j, auto n, auto acc, auto pp) {
   if (j >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4893,6 +4976,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 /// range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 /// duplicate), as a vector.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dup_check(auto iv, auto ov, auto j, auto n, auto acc) {
   if (j >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4940,6 +5024,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First index of ov[j, n) owned by `o` (`equal`), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_owner_at(auto ov, auto o, auto j, auto n) {
   if (j >= n) {
     return int64_t{-1};
@@ -5041,6 +5126,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of `(bid . idx)` keys that currently own a cold range in `ov`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_cold_set(auto ov, auto j, auto n, auto m) {
   if (j >= n) {
     return m;
@@ -5056,6 +5142,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Branch target label of instruction `ins`, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_br_tgt(auto ins) {
   const auto op = al_head(ins);
   if (al_eq(op, al_sym("b")) || al_eq(op, al_sym("b-far"))) {
@@ -5078,6 +5165,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_hot_br_map(auto v, auto ov, auto j, auto n, auto m) {
   if (j >= n) {
     return m;
@@ -5094,6 +5182,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when owner list `os` contains hot AIR owner `(bid, idx)`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_owners_has_p(auto os, auto bid, auto idx) {
   if (al_is_null(os)) {
     return nullptr;
@@ -5206,6 +5295,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 /// its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 /// to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_fix_cold_owners(auto v, auto ov, auto j, auto n, auto cset, auto bmap, auto acc) {
   if (j >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5317,11 +5407,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// labels, register moves and branches owned like its structural twin in the body v[re, n)
 /// (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 /// code a pass hoisted before the frame push.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prefix_twins(auto v, auto mv, auto j, auto pp, auto re, auto n, auto acc) {
   return xa_be_a64_ev_twins_loop(v, mv, j, pp, re, n, re, acc);
 }
 
 /// Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_twins_loop(auto v, auto mv, auto j, auto pp, auto re, auto n, auto c, auto acc) {
   if (j >= al_len(mv)) {
     return al_reverse(acc);
@@ -5369,6 +5461,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_twin_at(auto v, auto mv, auto ins, auto c, auto e) {
   if (c >= e) {
     return int64_t{-1};
@@ -5383,6 +5476,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 /// numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 /// copy's labels).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_twin_p(auto a, auto b) {
   return al_and(
     al_eq(al_head(a), al_head(b)),
@@ -5408,6 +5502,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_twin_ops_p(auto a, auto b, auto eq_p) {
   if (al_is_null(a) || al_is_null(b)) {
     return al_and(
@@ -5432,6 +5527,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 /// the glue a pass attaches to a position is no copy of its code).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_hot_keys(auto iv, auto ov, auto j, auto n, auto m) {
   if (j >= n) {
     return m;
@@ -5458,6 +5554,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 /// continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 /// runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prefix_dups(auto iv, auto ov, auto tv, auto j, auto e, auto ks, auto bks, auto kd, auto acc) {
   if (j >= e) {
     return al_reverse(acc);
@@ -5521,6 +5618,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 /// and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 /// `mv` ends it).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_region_end(auto iv, auto mv, auto j, auto n) {
   const auto ins = al_if((j < n), [&]() { return al_at(iv, j); }, [&]() { return nullptr; });
   if (al_is_null(ins) ||
@@ -5538,6 +5636,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// End of the run of owners equal to `o` in dv[j, n).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_same_run(auto dv, auto j, auto n, auto o) {
   if ((j >= n) || (!(al_equal(al_at(dv, j), o)))) {
     return j;
@@ -5548,6 +5647,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 /// nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_pro_before_p(auto iv, auto ov, auto j) {
   if (j < int64_t{0}) {
     return true;
@@ -5562,6 +5662,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The run `(s . e)` of `runs` holding index `j`, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_of_idx(auto runs, auto j) {
   if (al_is_null(runs)) {
     return nullptr;
@@ -5573,6 +5674,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First non-label index from `s` (the first instruction a run's copy number is counted at).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_first(auto iv, auto s) {
   if ((s >= al_len(iv)) || (!(al_eq(al_head(al_at(iv, s)), al_sym("lbl"))))) {
     return s;
@@ -5582,6 +5684,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_runs(auto ov, auto kv, auto j, auto n, auto s, auto acc) {
   if (j >= n) {
     return al_reverse(al_if((s < n), [&]() { return al_cons(al_list(al_at(ov, s), s, n), acc); }, [&]() { return acc; }));
@@ -5600,6 +5703,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_air_ins(auto air_fn, auto bid, auto idx) {
   const auto blks = xa_air_fn_blocks(air_fn);
   if ((bid < int64_t{0}) || (bid >= xa_air_v_nblks(blks))) {
@@ -5623,6 +5727,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 /// label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 /// any `bl` / `blr` for `call.ext*`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_call_match_p(auto ins, auto m, auto cold_p, auto fn_lbl_map) {
   const auto op = al_if(al_is_null(ins), [&]() { return ""; }, [&]() { return xa_be_a64_op_str(xa_air_inst_op(ins)); });
   if (al_equal(op, "call") || al_equal(op, "call.u")) {
@@ -5647,6 +5752,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_mflags(auto mfn, auto bid, auto idx) {
   const auto blks = xa_air_ra_mfn_blks(mfn);
   if ((bid < int64_t{0}) || (bid >= al_len(blks))) {
@@ -5662,6 +5768,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_path(auto o, auto two_p) {
   if (al_truthy(xa_be_a64_ev_dup_p(o)) && (al_at_c<3>(o) == int64_t{0})) {
     return "(pro)";
@@ -5681,6 +5788,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_keys(auto ov, auto pos, auto j, auto n, auto acc) {
   if (j >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5696,6 +5804,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_has_cold_p(auto runs, auto bid, auto idx) {
   if (al_is_null(runs)) {
     return nullptr;
@@ -5720,6 +5829,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_two_p(auto afn, auto runs, auto bid, auto idx) {
   const auto ins = xa_be_a64_ev_air_ins(afn, bid, idx);
   return al_and(
@@ -5736,6 +5846,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(blk idx path start end)` text of one range of owner `o`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_rng_text(auto bid, auto idx, auto path, auto s, auto e) {
   return xa_cat5(
     xa_cat4(" (", al_str(bid), " ", al_str(idx)),
@@ -5749,6 +5860,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 /// its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 /// position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_seq(auto runs, auto afn, auto n, auto cb, auto ni, auto seen, auto acc) {
   if (al_is_null(runs)) {
     return xa_be_a64_ev_seq_rest(afn, int64_t{0}, n, seen, xa_be_a64_ev_close(afn, cb, ni, n, acc));
@@ -5791,6 +5903,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_empties(auto bid, auto i, auto k, auto pos, auto acc) {
   if (i >= k) {
     return acc;
@@ -5806,6 +5919,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_close(auto afn, auto cb, auto ni, auto pos, auto acc) {
   if (al_is_null(cb) || (cb < int64_t{0})) {
     return acc;
@@ -5821,6 +5935,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_seq_rest(auto afn, auto b, auto n, auto seen, auto acc) {
   if (b >= xa_air_v_nblks(xa_air_fn_blocks(afn))) {
     return al_reverse(acc);
@@ -5836,6 +5951,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// imap range texts of the sequence entries `es`, on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_seq_text(auto es, auto afn, auto runs, auto acc) {
   if (al_is_null(es)) {
     return acc;
@@ -5857,6 +5973,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_sel_runs(auto runs, auto cold_p, auto acc) {
   if (al_is_null(runs)) {
     return al_reverse(acc);
@@ -5882,6 +5999,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 /// a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 /// and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_calls(auto v, auto j, auto n, auto own, auto kv, auto afn, auto mfn, auto runs, auto fn_lbl_map, auto used, auto acc, auto bound) {
   if (j >= n) {
     return al_cons(al_reverse(acc), al_reverse(bound));
@@ -5972,6 +6090,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 /// paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 /// safepoint (MIR flag 256, `bound`) whose call saves nothing.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_sites(auto v, auto sp, auto n, auto nn, auto bound, auto acc) {
   if (al_is_null(bound)) {
     return acc;
@@ -6013,6 +6132,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 /// (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ordinary(auto bound, auto m) {
   if (al_is_null(bound)) {
     return m;
@@ -6025,6 +6145,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_first_def(auto v, auto s, auto e, auto loc) {
   if (s >= e) {
     return int64_t{-1};
@@ -6037,6 +6158,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 /// or sp, or any FP register), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_last_def(auto v, auto s, auto e, auto loc) {
   if (e <= s) {
     return int64_t{-1};
@@ -6049,6 +6171,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 /// instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_last_def_bl(auto v, auto s, auto e, auto loc) {
   if (e <= s) {
     return int64_t{-1};
@@ -6063,6 +6186,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ra_reg(auto bind, auto nm) {
   const auto vid = xa_air_ra_vmap_get(al_at_c<7>(bind), nm);
   const auto loc = al_if(al_is_null(vid), [&]() { return nullptr; }, [&]() { return xa_be_a64_ra_loc(al_at_c<8>(bind), vid); });
@@ -6078,6 +6202,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 /// user, such as a compare feeding a branch, has none and gets no def anchor).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_loc_p(auto bind, auto nm) {
   const auto vid = xa_air_ra_vmap_get(al_at_c<7>(bind), nm);
   return ((!al_is_null(vid)) && (!(al_is_null(xa_be_a64_ra_loc(al_at_c<8>(bind), vid)))));
@@ -6228,6 +6353,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_lbls_only_p(auto v, auto s, auto e) {
   if (s >= e) {
     return true;
@@ -6241,6 +6367,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 /// register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 /// write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_spill_def(auto v, auto s, auto e) {
   const auto k = xa_be_a64_ev_last_store(v, s, e);
   const auto r = [&]() -> AlVal {
@@ -6285,6 +6412,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_last_store(auto v, auto s, auto e) {
   if (e <= s) {
     return int64_t{-1};
@@ -6328,6 +6456,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_owner_reg(auto afn, auto bind, auto o) {
   const auto ins = xa_be_a64_ev_air_ins(afn, al_at_c<0>(o), al_at_c<1>(o));
   const auto ds = al_if((al_is_null(ins) || al_truthy(xa_be_a64_ev_term_p(afn, al_at_c<0>(o), al_at_c<1>(o)))), [&]() { return nullptr; }, [&]() { return xa_air_inst_dsts(ins); });
@@ -6339,6 +6468,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The non-empty run of `hs` holding index `j`, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_of(auto hs, auto j) {
   if (al_is_null(hs)) {
     return nullptr;
@@ -6351,11 +6481,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 /// pair load anchors two values, one per register).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_claim_key(auto v, auto j, auto rloc) {
   return al_cat(al_str(j), al_cat(":", xa_be_a64_ev_anchor_reg(al_at(v, j), rloc)));
 }
 
 /// Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_last_free(auto v, auto s, auto e, auto claimed) {
   const auto j = xa_be_a64_ev_last_def(v, s, e, "");
   if (j < int64_t{0}) {
@@ -6368,6 +6500,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_prev_run(auto hs, auto bid, auto s, auto acc) {
   if (al_is_null(hs)) {
     return acc;
@@ -6381,6 +6514,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_next_run(auto hs, auto bid, auto s) {
   if (al_is_null(hs)) {
     return nullptr;
@@ -6394,6 +6528,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_writes_p(auto ins, auto loc) {
   const auto ds = xa_be_a64_ev_dst_regs(ins);
   return (al_is_pair(ds) && (al_equal(loc, "") || (!(al_is_null(al_member(loc, ds))))));
@@ -6401,6 +6536,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 /// destination (xa-be-a64-ev-dst-reg), else nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dst_regs(auto ins) {
   const auto xar_case_k = al_head(ins);
   if (al_equal(xar_case_k, al_sym("ldp-off")) || al_equal(xar_case_k, al_sym("ldp-pre")) || al_equal(xar_case_k, al_sym("ldp-post"))) {
@@ -6424,6 +6560,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_gprs_below_29(auto rs, auto acc) {
   if (al_is_null(rs)) {
     return al_reverse(acc);
@@ -6436,6 +6573,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 /// first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_anchor_reg(auto ins, auto rloc) {
   const auto ds = al_if(al_truthy(al_member(al_head(ins), sexp(al_sym("bl"), al_sym("blr")))), [&]() { return al_list("x0"); }, [&]() { return xa_be_a64_ev_dst_regs(ins); });
   if (al_is_null(ds)) {
@@ -6448,6 +6586,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Destination register name ("xN" / "dN") of a single-destination instruction, or "".
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dst_reg(auto ins) {
   const auto op = al_head(ins);
   if (al_truthy(xa_be_a64_peep_single_gpr_def_p(op)) &&
@@ -6549,6 +6688,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_call_anchors(auto bound, auto bid, auto idx, auto acc) {
   if (al_is_null(bound)) {
     return acc;
@@ -6567,6 +6707,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 /// for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 /// write of its hot range.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_defs(auto hs, auto v, auto afn, auto bound, auto acc, auto bind) {
   const auto r0 = xa_be_a64_ev_defs_loop(hs, hs, v, afn, bound, acc, bind, AlMap{}, int64_t{0});
   return al_head(xa_be_a64_ev_defs_loop(
@@ -6585,6 +6726,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 /// own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 /// neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_defs_loop(auto hr, auto hs, auto v, auto afn, auto bound, auto acc, auto bind, auto claimed, auto pass) {
   if (al_is_null(hr)) {
     return al_cons(acc, claimed);
@@ -6738,6 +6880,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_dup_texts(auto ds, auto acc) {
   if (al_is_null(ds)) {
     return acc;
@@ -6834,6 +6977,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 /// `(-1 . "main")`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_hot_call(auto bound, auto bid, auto idx) {
   if (al_is_null(bound)) {
     return al_cons(int64_t{-1}, "main");
@@ -6850,6 +6994,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_recv_csel(auto v, auto s, auto e, auto k) {
   if (s >= e) {
     return int64_t{-1};
@@ -6873,6 +7018,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 /// receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_mv_defs(auto h, auto v, auto dsts, auto hc, auto bind, auto i, auto g, auto f, auto acc, auto claimed) {
   if (al_is_null(dsts) || (al_head(hc) < int64_t{0})) {
     return al_cons(acc, claimed);
@@ -6970,6 +7116,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 /// records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_param_defs(auto afn, auto b, auto bind, auto acc) {
   const auto blks = xa_air_fn_blocks(afn);
   if (b >= xa_air_v_nblks(blks)) {
@@ -6985,6 +7132,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ra_slot_off(auto bind, auto nm) {
   const auto vid = xa_air_ra_vmap_get(al_at_c<7>(bind), nm);
   const auto loc = al_if(al_is_null(vid), [&]() { return nullptr; }, [&]() { return xa_be_a64_ra_loc(al_at_c<8>(bind), vid); });
@@ -7011,6 +7159,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_param_defs_loop(auto ps, auto bind, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -7049,6 +7198,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any operand in AIR argument list `args` is variable `nm`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_args_var_p(auto args, auto nm) {
   if (al_is_null(args)) {
     return nullptr;
@@ -7061,6 +7211,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_store_to_slot_p(auto v, auto s, auto k, auto soff, auto fr) {
   if ((k < s) || (soff > int64_t{-16})) {
     return nullptr;
@@ -7165,6 +7316,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ovf_op_p(auto op) {
   return (al_equal(op, "l.add.ovf") ||
     al_equal(op, "l.sub.ovf") ||
@@ -7174,6 +7326,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_ovf_br_fused_p(auto afn, auto hs, auto v, auto bid, auto idx) {
   const auto ins = xa_be_a64_ev_air_ins(afn, bid, idx);
   const auto r = al_if(al_is_null(ins), [&]() { return nullptr; }, [&]() { return xa_be_a64_ev_run_at(hs, bid, idx); });
@@ -7348,6 +7501,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when v[s, e) holds a call.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_has_call_p(auto v, auto s, auto e) {
   if (s >= e) {
     return nullptr;
@@ -7361,6 +7515,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 /// instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 /// the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_fused_prev(auto afn, auto hs, auto bind, auto o, auto v) {
   const auto po = al_if((al_at_c<1>(o) > int64_t{0}), [&]() { return std::vector<AlVal>{al_at_c<0>(o), al_fx_sub(al_at_c<1>(o), int64_t{1}), al_at_c<2>(o)}; }, [&]() { return nullptr; });
   const auto ph = al_if(al_is_null(po), [&]() { return nullptr; }, [&]() { return xa_be_a64_ev_run_at(hs, al_at_c<0>(po), al_at_c<1>(po)); });
@@ -7386,6 +7541,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The hot run of AIR position `(bid, idx)` in `hs`, or nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_run_at(auto hs, auto bid, auto idx) {
   if (al_is_null(hs)) {
     return nullptr;
@@ -7401,6 +7557,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 /// a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_copy_src(auto ins) {
   const auto op = xa_be_a64_op_str(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -7422,6 +7579,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `(bid, idx)` names the terminator of its block.
+// local
 [[nodiscard]] AlVal xa_be_a64_ev_term_p(auto afn, auto bid, auto idx) {
   return (idx == xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), bid))));
 }

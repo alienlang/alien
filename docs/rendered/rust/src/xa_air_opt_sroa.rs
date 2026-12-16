@@ -61,7 +61,8 @@ pub fn xa_air_sroa_dst1(ins: Val) -> Val {
 
 /// True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 /// rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
-pub fn xa_air_sroa_op_ok_p(op: Val, ty: Val) -> Val {
+// local
+fn xa_air_sroa_op_ok_p(op: Val, ty: Val) -> Val {
     let tag = (if pairp(op) { head(op) } else { None });
     if al_eq(tag, sym("var")) {
         true
@@ -80,37 +81,44 @@ pub fn xa_air_sroa_op_ok_p(op: Val, ty: Val) -> Val {
 /// Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 /// `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 /// keys the defining instruction and `del-keys` the allocation and its initializing stores.
-pub fn xa_air_sroa_mk_root(kind: Val, tag: Val, hdr: Val, slots: Val, elems: Val, ptr: Val, def_key: Val, del_keys: Val) -> Val {
+// local
+fn xa_air_sroa_mk_root(kind: Val, tag: Val, hdr: Val, slots: Val, elems: Val, ptr: Val, def_key: Val, del_keys: Val) -> Val {
     vec![kind, tag, hdr, slots, elems, ptr, def_key, del_keys]
 }
 
 /// Kind name of a root record.
-pub fn xa_air_sroa_r_kind(r: Val) -> Val {
+// local
+fn xa_air_sroa_r_kind(r: Val) -> Val {
     nth(0, r)
 }
 
 /// Pointer tag of a root record.
-pub fn xa_air_sroa_r_tag(r: Val) -> Val {
+// local
+fn xa_air_sroa_r_tag(r: Val) -> Val {
     nth(1, r)
 }
 
 /// Header word of a root record (nil for a pair).
-pub fn xa_air_sroa_r_hdr(r: Val) -> Val {
+// local
+fn xa_air_sroa_r_hdr(r: Val) -> Val {
     nth(2, r)
 }
 
 /// Tagged-offset slot map of a root record.
-pub fn xa_air_sroa_r_slots(r: Val) -> Val {
+// local
+fn xa_air_sroa_r_slots(r: Val) -> Val {
     nth(3, r)
 }
 
 /// Pair fields `(car cdr)` of a root record.
-pub fn xa_air_sroa_r_elems(r: Val) -> Val {
+// local
+fn xa_air_sroa_r_elems(r: Val) -> Val {
     nth(4, r)
 }
 
 /// Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
-pub fn xa_air_sroa_hdr_kind(hdr: Val) -> Val {
+// local
+fn xa_air_sroa_hdr_kind(hdr: Val) -> Val {
     let k = (hdr & 255);
     if (k == 152) {
         "raw-i64-struct"
@@ -126,7 +134,8 @@ pub fn xa_air_sroa_hdr_kind(hdr: Val) -> Val {
 /// Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 /// H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 /// header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
-pub fn xa_air_sroa_kind_test(r: Val, k: Val) -> Val {
+// local
+fn xa_air_sroa_kind_test(r: Val, k: Val) -> Val {
     let spec = xa_air_h2l_kind_spec(k);
     let tag = xa_air_sroa_r_tag(r);
     let hdr = xa_air_sroa_r_hdr(r);
@@ -161,7 +170,8 @@ pub fn xa_air_sroa_kind_test(r: Val, k: Val) -> Val {
 }
 
 /// Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
-pub fn xa_air_sroa_fact_test(r: Val, f: Val) -> Val {
+// local
+fn xa_air_sroa_fact_test(r: Val, f: Val) -> Val {
     if (pairp(f) && (head(f) == "kind")) {
         xa_air_sroa_kind_test(r, nth(1, f))
     } else if (pairp(f) && (head(f) == "tag")) {
@@ -176,7 +186,8 @@ pub fn xa_air_sroa_fact_test(r: Val, f: Val) -> Val {
 }
 
 /// Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds.
-pub fn xa_air_sroa_count_refs(ops: Val, keys: Val, cnt: Val) -> Val {
+// local
+fn xa_air_sroa_count_refs(ops: Val, keys: Val, cnt: Val) -> Val {
     if ops.is_none() {
         cnt
     } else {
@@ -201,7 +212,8 @@ pub fn xa_air_sroa_count_refs(ops: Val, keys: Val, cnt: Val) -> Val {
 }
 
 /// Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
-pub fn xa_air_sroa_scan_allocs(insts: Val, i: Val, n: Val, b: Val, allocs: Val) -> Val {
+// local
+fn xa_air_sroa_scan_allocs(insts: Val, i: Val, n: Val, b: Val, allocs: Val) -> Val {
     if (i >= n) {
         allocs
     } else {
@@ -231,7 +243,8 @@ pub fn xa_air_sroa_scan_allocs(insts: Val, i: Val, n: Val, b: Val, allocs: Val) 
 
 /// Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 /// `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
-pub fn xa_air_sroa_scan_ptr_uses(insts: Val, i: Val, n: Val, b: Val, allocs: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_scan_ptr_uses(insts: Val, i: Val, n: Val, b: Val, allocs: Val, st: Val) -> Val {
     if (i >= n) {
         st
     } else {
@@ -273,7 +286,8 @@ pub fn xa_air_sroa_scan_ptr_uses(insts: Val, i: Val, n: Val, b: Val, allocs: Val
 /// Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 /// 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 /// slot twice, or stores a value no read can rematerialize.
-pub fn xa_air_sroa_store_slots(sts: Val, ab: Val, ai: Val, ti: Val, size: Val, tag: Val, slots: Val, dels: Val) -> Val {
+// local
+fn xa_air_sroa_store_slots(sts: Val, ab: Val, ai: Val, ti: Val, size: Val, tag: Val, slots: Val, dels: Val) -> Val {
     if sts.is_none() {
         cons(slots, dels)
     } else {
@@ -299,7 +313,8 @@ pub fn xa_air_sroa_store_slots(sts: Val, ab: Val, ai: Val, ti: Val, size: Val, t
 
 /// Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 /// (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
-pub fn xa_air_sroa_alloc_root(p: Val, ainfo: Val, stores: Val, tags: Val, refs: Val) -> Val {
+// local
+fn xa_air_sroa_alloc_root(p: Val, ainfo: Val, stores: Val, tags: Val, refs: Val) -> Val {
     let tg = tags.get(p);
     let sts = stores.get(p);
     let nref = refs.get(p);
@@ -331,7 +346,8 @@ pub fn xa_air_sroa_alloc_root(p: Val, ainfo: Val, stores: Val, tags: Val, refs: 
 }
 
 /// Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
-pub fn xa_air_sroa_vec_slots(args: Val, k: Val, slots: Val) -> Val {
+// local
+fn xa_air_sroa_vec_slots(args: Val, k: Val, slots: Val) -> Val {
     if args.is_none() {
         slots
     } else if (!(al_truthy(&(xa_air_sroa_op_ok_p(head(args), "val"))))) {
@@ -342,7 +358,8 @@ pub fn xa_air_sroa_vec_slots(args: Val, k: Val, slots: Val) -> Val {
 }
 
 /// Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
-pub fn xa_air_sroa_value_root(op: Val, args: Val, key: Val) -> Val {
+// local
+fn xa_air_sroa_value_root(op: Val, args: Val, key: Val) -> Val {
     if ((op == "h.cons") &&
         (xa_list_len(args) == 2) &&
         al_truthy(&(xa_air_sroa_op_ok_p(nth(0, args), "val"))) &&
@@ -363,7 +380,8 @@ pub fn xa_air_sroa_value_root(op: Val, args: Val, key: Val) -> Val {
 
 /// Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 /// `h.const` integer and symbol constants. Returns `(roots names fwds)`.
-pub fn xa_air_sroa_scan_values(insts: Val, i: Val, n: Val, b: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_scan_values(insts: Val, i: Val, n: Val, b: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -382,7 +400,8 @@ pub fn xa_air_sroa_scan_values(insts: Val, i: Val, n: Val, b: Val, acc: Val) -> 
 }
 
 /// Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
-pub fn xa_air_sroa_add_alloc_roots(ps: Val, allocs: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_add_alloc_roots(ps: Val, allocs: Val, st: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
@@ -396,7 +415,8 @@ pub fn xa_air_sroa_add_alloc_roots(ps: Val, allocs: Val, st: Val, acc: Val) -> V
 }
 
 /// Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
-pub fn xa_air_sroa_values_loop(blocks: Val, b: Val, nb: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_values_loop(blocks: Val, b: Val, nb: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -406,7 +426,8 @@ pub fn xa_air_sroa_values_loop(blocks: Val, b: Val, nb: Val, acc: Val) -> Val {
 }
 
 /// Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
-pub fn xa_air_sroa_ptr_loop(blocks: Val, b: Val, nb: Val, allocs: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_ptr_loop(blocks: Val, b: Val, nb: Val, allocs: Val, st: Val) -> Val {
     if (b >= nb) {
         st
     } else {
@@ -419,7 +440,8 @@ pub fn xa_air_sroa_ptr_loop(blocks: Val, b: Val, nb: Val, allocs: Val, st: Val) 
 }
 
 /// Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
-pub fn xa_air_sroa_allocs_loop(blocks: Val, b: Val, nb: Val, allocs: Val) -> Val {
+// local
+fn xa_air_sroa_allocs_loop(blocks: Val, b: Val, nb: Val, allocs: Val) -> Val {
     if (b >= nb) {
         allocs
     } else {
@@ -429,7 +451,8 @@ pub fn xa_air_sroa_allocs_loop(blocks: Val, b: Val, nb: Val, allocs: Val) -> Val
 }
 
 /// Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
-pub fn xa_air_sroa_discover(blocks: Val, nb: Val) -> Val {
+// local
+fn xa_air_sroa_discover(blocks: Val, nb: Val) -> Val {
     let acc = xa_air_sroa_values_loop(blocks, 0, nb, vec![HashMap::new(), None, None]);
     let allocs = xa_air_sroa_allocs_loop(blocks, 0, nb, HashMap::new());
     if (allocs.len() == 0) {
@@ -441,7 +464,8 @@ pub fn xa_air_sroa_discover(blocks: Val, nb: Val) -> Val {
 }
 
 /// Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
-pub fn xa_air_sroa_edges(ops: Val, inc: Val) -> Val {
+// local
+fn xa_air_sroa_edges(ops: Val, inc: Val) -> Val {
     if ops.is_none() {
         inc
     } else {
@@ -458,7 +482,8 @@ pub fn xa_air_sroa_edges(ops: Val, inc: Val) -> Val {
 }
 
 /// Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
-pub fn xa_air_sroa_inst_targets(insts: Val, i: Val, n: Val, badt: Val) -> Val {
+// local
+fn xa_air_sroa_inst_targets(insts: Val, i: Val, n: Val, badt: Val) -> Val {
     if (i >= n) {
         badt
     } else {
@@ -467,7 +492,8 @@ pub fn xa_air_sroa_inst_targets(insts: Val, i: Val, n: Val, badt: Val) -> Val {
 }
 
 /// Adds every block-reference target name of `ops` to the set `badt`.
-pub fn xa_air_sroa_mark_edge_targets(ops: Val, badt: Val) -> Val {
+// local
+fn xa_air_sroa_mark_edge_targets(ops: Val, badt: Val) -> Val {
     if ops.is_none() {
         badt
     } else {
@@ -501,7 +527,8 @@ pub fn xa_air_sroa_cfg_loop(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val) -
 }
 
 /// Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
-pub fn xa_air_sroa_alias_fwds(fwds: Val, alias: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_alias_fwds(fwds: Val, alias: Val, chg: Val) -> Val {
     if fwds.is_none() {
         cons(alias, chg)
     } else {
@@ -516,7 +543,8 @@ pub fn xa_air_sroa_alias_fwds(fwds: Val, alias: Val, chg: Val) -> Val {
 }
 
 /// Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
-pub fn xa_air_sroa_common_root(arglists: Val, j: Val, alias: Val, root: Val) -> Val {
+// local
+fn xa_air_sroa_common_root(arglists: Val, j: Val, alias: Val, root: Val) -> Val {
     if arglists.is_none() {
         root
     } else {
@@ -532,7 +560,8 @@ pub fn xa_air_sroa_common_root(arglists: Val, j: Val, alias: Val, root: Val) -> 
 
 /// Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 /// (name -> (block . index)). Returns `(alias pmap changed)`.
-pub fn xa_air_sroa_alias_bparams(ps: Val, j: Val, bname: Val, arglists: Val, nps: Val, alias: Val, pmap: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_alias_bparams(ps: Val, j: Val, bname: Val, arglists: Val, nps: Val, alias: Val, pmap: Val, chg: Val) -> Val {
     if ps.is_none() {
         vec![alias, pmap, chg]
     } else {
@@ -552,7 +581,8 @@ pub fn xa_air_sroa_alias_bparams(ps: Val, j: Val, bname: Val, arglists: Val, nps
 }
 
 /// True when every incoming argument list has exactly `n` entries.
-pub fn xa_air_sroa_arg_lens_p(arglists: Val, n: Val) -> Val {
+// local
+fn xa_air_sroa_arg_lens_p(arglists: Val, n: Val) -> Val {
     if arglists.is_none() {
         true
     } else if (!(xa_list_len(head(arglists)) == n)) {
@@ -563,7 +593,8 @@ pub fn xa_air_sroa_arg_lens_p(arglists: Val, n: Val) -> Val {
 }
 
 /// One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
-pub fn xa_air_sroa_alias_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val, alias: Val, pmap: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_alias_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val, alias: Val, pmap: Val, chg: Val) -> Val {
     if (b >= nb) {
         vec![alias, pmap, chg]
     } else {
@@ -581,7 +612,8 @@ pub fn xa_air_sroa_alias_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Va
 
 /// Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 /// Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
-pub fn xa_air_sroa_alias_fix(blocks: Val, inc: Val, badt: Val, fwds: Val, alias: Val, pmap: Val, fuel: i64) -> Val {
+// local
+fn xa_air_sroa_alias_fix(blocks: Val, inc: Val, badt: Val, fwds: Val, alias: Val, pmap: Val, fuel: i64) -> Val {
     let fr = xa_air_sroa_alias_fwds(fwds, alias, None);
     let br = xa_air_sroa_alias_blocks(blocks, 0, blocks.len(), inc, badt, head(fr), pmap, None);
     if ((fuel > 0) && (al_truthy(&(tail(fr))) || al_truthy(&(nth(2, br))))) {
@@ -601,7 +633,8 @@ pub fn xa_air_sroa_seed_alias(names: Val, alias: Val) -> Val {
 }
 
 /// Active root record of an operand (an alias of a root in `good`), or nil.
-pub fn xa_air_sroa_op_root(op: Val, ctx: Val, good: Val) -> Val {
+// local
+fn xa_air_sroa_op_root(op: Val, ctx: Val, good: Val) -> Val {
     let nm = xa_ffi_cstr_op_var(op);
     let rn = (if nm.is_none() { None } else { (nth(1, ctx)).get(nm) });
     if ((!rn.is_none()) && good.contains_key(rn)) {
@@ -612,7 +645,8 @@ pub fn xa_air_sroa_op_root(op: Val, ctx: Val, good: Val) -> Val {
 }
 
 /// Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
-pub fn xa_air_sroa_ci_of(op: Val, ci: Val) -> Val {
+// local
+fn xa_air_sroa_ci_of(op: Val, ci: Val) -> Val {
     let k = xa_air_sroa_imm_int(op);
     if (!k.is_none()) {
         k
@@ -627,7 +661,8 @@ pub fn xa_air_sroa_ci_of(op: Val, ci: Val) -> Val {
 }
 
 /// Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
-pub fn xa_air_sroa_cv_of(op: Val, cv: Val) -> Val {
+// local
+fn xa_air_sroa_cv_of(op: Val, cv: Val) -> Val {
     let tag = (if pairp(op) { head(op) } else { None });
     if al_eq(tag, sym("imm-i")) {
         if xa_air_sroa_imm_int(op).is_none() {
@@ -664,7 +699,8 @@ pub fn xa_air_sroa_fold_i64(op: Val, args: Val, ci: Val) -> Val {
 }
 
 /// Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
-pub fn xa_air_sroa_fold_cmp(op: Val, args: Val, ci: Val) -> Val {
+// local
+fn xa_air_sroa_fold_cmp(op: Val, args: Val, ci: Val) -> Val {
     let a = xa_air_sroa_ci_of(nth(0, args), ci);
     let b = xa_air_sroa_ci_of(nth(1, args), ci);
     if (a.is_none() || b.is_none() || (a < 0) || (b < 0)) {
@@ -682,7 +718,8 @@ pub fn xa_air_sroa_fold_cmp(op: Val, args: Val, ci: Val) -> Val {
 }
 
 /// Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
-pub fn xa_air_sroa_fold_vcmp(op: Val, args: Val, cv: Val) -> Val {
+// local
+fn xa_air_sroa_fold_vcmp(op: Val, args: Val, cv: Val) -> Val {
     let a = xa_air_sroa_cv_of(nth(0, args), cv);
     let b = xa_air_sroa_cv_of(nth(1, args), cv);
     if (a.is_none() || b.is_none()) {
@@ -732,7 +769,8 @@ pub fn xa_air_sroa_fold_vcmp(op: Val, args: Val, cv: Val) -> Val {
 
 /// Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 /// `h.vec.ref` with a known non-negative index. A header read is resolved separately.
-pub fn xa_air_sroa_field_op(r: Val, op: Val, args: Val, ci: Val, cv: Val) -> Val {
+// local
+fn xa_air_sroa_field_op(r: Val, op: Val, args: Val, ci: Val, cv: Val) -> Val {
     if (op == "l.load") {
         let ty = xa_air_sroa_imm_type(nth(0, args));
         let off = xa_air_sroa_imm_int(nth(2, args));
@@ -769,7 +807,8 @@ pub fn xa_air_sroa_field_op(r: Val, op: Val, args: Val, ci: Val, cv: Val) -> Val
 }
 
 /// True when an `l.load` of root `r` reads its header word.
-pub fn xa_air_sroa_hdr_load_p(r: Val, args: Val) -> Val {
+// local
+fn xa_air_sroa_hdr_load_p(r: Val, args: Val) -> Val {
     (
         (!xa_air_sroa_r_hdr(r).is_none()) &&
         (
@@ -783,7 +822,8 @@ pub fn xa_air_sroa_hdr_load_p(r: Val, args: Val) -> Val {
 }
 
 /// Vector length of an active vector root, from its length slot, or nil.
-pub fn xa_air_sroa_vec_len(r: Val) -> Val {
+// local
+fn xa_air_sroa_vec_len(r: Val) -> Val {
     let s = xa_air_sroa_r_slots(r).get(3);
     if ((xa_air_sroa_r_kind(r) == "vec") && pairp(s) && (head(s) == "i64")) {
         xa_air_sroa_imm_int(tail(s))
@@ -794,7 +834,8 @@ pub fn xa_air_sroa_vec_len(r: Val) -> Val {
 
 /// Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 /// vector lengths and the comparisons over them. Returns `(ci cv cb)`.
-pub fn xa_air_sroa_const_inst(ins: Val, ctx: Val, good: Val, cs: Val) -> Val {
+// local
+fn xa_air_sroa_const_inst(ins: Val, ctx: Val, good: Val, cs: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
     let d0 = xa_air_sroa_dst1(ins);
@@ -895,7 +936,8 @@ pub fn xa_air_sroa_const_inst(ins: Val, ctx: Val, good: Val, cs: Val) -> Val {
 }
 
 /// Constant sweep over one block's instructions.
-pub fn xa_air_sroa_const_insts(insts: Val, i: Val, n: Val, ctx: Val, good: Val, cs: Val) -> Val {
+// local
+fn xa_air_sroa_const_insts(insts: Val, i: Val, n: Val, ctx: Val, good: Val, cs: Val) -> Val {
     if (i >= n) {
         cs
     } else {
@@ -904,7 +946,8 @@ pub fn xa_air_sroa_const_insts(insts: Val, i: Val, n: Val, ctx: Val, good: Val, 
 }
 
 /// Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
-pub fn xa_air_sroa_consts(blocks: Val, b: Val, nb: Val, ctx: Val, good: Val, cs: Val, fuel: i64, n0: i64) -> Val {
+// local
+fn xa_air_sroa_consts(blocks: Val, b: Val, nb: Val, ctx: Val, good: Val, cs: Val, fuel: i64, n0: i64) -> Val {
     if (b >= nb) {
         let n1 = al_wrap(((nth(0, cs)).len() + al_wrap(((nth(1, cs)).len() + (nth(2, cs)).len()))));
         if ((fuel > 0) && (!(n1 == n0))) {
@@ -926,7 +969,8 @@ pub fn xa_air_sroa_succ_names(blk: Val, cb: Val) -> Val {
 }
 
 /// Appends the instruction-level block-reference targets of `insts` to `acc`.
-pub fn xa_air_sroa_inst_succs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_inst_succs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -935,7 +979,8 @@ pub fn xa_air_sroa_inst_succs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Prepends the block-reference target names of `ops` to `acc`.
-pub fn xa_air_sroa_edge_names(ops: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_edge_names(ops: Val, acc: Val) -> Val {
     if ops.is_none() {
         acc
     } else {
@@ -952,7 +997,8 @@ pub fn xa_air_sroa_edge_names(ops: Val, acc: Val) -> Val {
 }
 
 /// Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
-pub fn xa_air_sroa_reach(work: Val, blocks: Val, blkidx: Val, cb: Val, seen: Val) -> Val {
+// local
+fn xa_air_sroa_reach(work: Val, blocks: Val, blkidx: Val, cb: Val, seen: Val) -> Val {
     if work.is_none() {
         seen
     } else {
@@ -972,7 +1018,8 @@ pub fn xa_air_sroa_reach(work: Val, blocks: Val, blkidx: Val, cb: Val, seen: Val
 
 /// Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
 /// a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
-pub fn xa_air_sroa_alias_args(args: Val, j: Val, ctx: Val, good: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_alias_args(args: Val, j: Val, ctx: Val, good: Val, acc: Val) -> Val {
     if args.is_none() {
         acc
     } else {
@@ -985,7 +1032,8 @@ pub fn xa_air_sroa_alias_args(args: Val, j: Val, ctx: Val, good: Val, acc: Val) 
 }
 
 /// Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
-pub fn xa_air_sroa_alias_nested(ops: Val, ctx: Val, good: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_alias_nested(ops: Val, ctx: Val, good: Val, acc: Val) -> Val {
     if ops.is_none() {
         acc
     } else {
@@ -1017,7 +1065,8 @@ pub fn xa_air_sroa_mark_bad(hits: Val, bad: Val) -> Val {
 /// Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 /// 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 /// `(val dst type operand)` for a field read.
-pub fn xa_air_sroa_use_action(r: Val, rn: Val, pos: Val, ins: Val, cs: Val, alias: Val) -> Val {
+// local
+fn xa_air_sroa_use_action(r: Val, rn: Val, pos: Val, ins: Val, cs: Val, alias: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
     let dsts = xa_air_inst_dsts(ins);
@@ -1083,7 +1132,8 @@ pub fn xa_air_sroa_use_action(r: Val, rn: Val, pos: Val, ins: Val, cs: Val, alia
 
 /// Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 /// `(key . action)`.
-pub fn xa_air_sroa_classify_insts(insts: Val, i: Val, n: Val, b: Val, ctx: Val, good: Val, cs: Val, bad: Val, acts: Val) -> Val {
+// local
+fn xa_air_sroa_classify_insts(insts: Val, i: Val, n: Val, b: Val, ctx: Val, good: Val, cs: Val, bad: Val, acts: Val) -> Val {
     if (i >= n) {
         vec![bad, acts]
     } else {
@@ -1107,7 +1157,8 @@ pub fn xa_air_sroa_classify_insts(insts: Val, i: Val, n: Val, b: Val, ctx: Val, 
 
 /// Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 /// aliases the same root. Returns the updated bad set.
-pub fn xa_air_sroa_classify_edge(bname: Val, args: Val, j: Val, ctx: Val, good: Val, bad: Val) -> Val {
+// local
+fn xa_air_sroa_classify_edge(bname: Val, args: Val, j: Val, ctx: Val, good: Val, bad: Val) -> Val {
     if args.is_none() {
         bad
     } else {
@@ -1132,7 +1183,8 @@ pub fn xa_air_sroa_classify_edge(bname: Val, args: Val, j: Val, ctx: Val, good: 
 }
 
 /// True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
-pub fn xa_air_sroa_grp_edge_p(ctx: Val, good: Val, pn: Val, rn: Val) -> Val {
+// local
+fn xa_air_sroa_grp_edge_p(ctx: Val, good: Val, pn: Val, rn: Val) -> Val {
     let gid = (if pn.is_none() { None } else { (nth(6, ctx)).get(pn) });
     if (!gid.is_none()) {
         if good.contains_key(pn) {
@@ -1150,7 +1202,8 @@ pub fn xa_air_sroa_grp_edge_p(ctx: Val, good: Val, pn: Val, rn: Val) -> Val {
 }
 
 /// Name of parameter `j` of block `bname`, or nil.
-pub fn xa_air_sroa_param_name_at(ctx: Val, bname: Val, j: Val) -> Val {
+// local
+fn xa_air_sroa_param_name_at(ctx: Val, bname: Val, j: Val) -> Val {
     let bi = (nth(3, ctx)).get(bname);
     if bi.is_none() {
         None
@@ -1165,7 +1218,8 @@ pub fn xa_air_sroa_param_name_at(ctx: Val, bname: Val, j: Val) -> Val {
 }
 
 /// Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
-pub fn xa_air_sroa_classify_term(ops: Val, ctx: Val, good: Val, bad: Val) -> Val {
+// local
+fn xa_air_sroa_classify_term(ops: Val, ctx: Val, good: Val, bad: Val) -> Val {
     if ops.is_none() {
         bad
     } else {
@@ -1182,7 +1236,8 @@ pub fn xa_air_sroa_classify_term(ops: Val, ctx: Val, good: Val, bad: Val) -> Val
 }
 
 /// Classifies every reachable block. Returns `(bad acts)`.
-pub fn xa_air_sroa_classify(blocks: Val, b: Val, nb: Val, ctx: Val, good: Val, cs: Val, reach: Val, bad: Val, acts: Val) -> Val {
+// local
+fn xa_air_sroa_classify(blocks: Val, b: Val, nb: Val, ctx: Val, good: Val, cs: Val, reach: Val, bad: Val, acts: Val) -> Val {
     if (b >= nb) {
         vec![bad, acts]
     } else {
@@ -1200,7 +1255,8 @@ pub fn xa_air_sroa_classify(blocks: Val, b: Val, nb: Val, ctx: Val, good: Val, c
 }
 
 /// Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
-pub fn xa_air_sroa_drop_bad(names: Val, bad: Val, good: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_drop_bad(names: Val, bad: Val, good: Val, chg: Val) -> Val {
     if names.is_none() {
         cons(good, chg)
     } else if (bad.contains_key(head(names)) && good.contains_key(head(names))) {
@@ -1212,7 +1268,8 @@ pub fn xa_air_sroa_drop_bad(names: Val, bad: Val, good: Val, chg: Val) -> Val {
 
 /// Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 /// root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
-pub fn xa_air_sroa_solve(ctx: Val, good: Val, fuel: i64) -> Val {
+// local
+fn xa_air_sroa_solve(ctx: Val, good: Val, fuel: i64) -> Val {
     let blocks = nth(2, ctx);
     let nb = blocks.len();
     let cs = xa_air_sroa_consts(blocks, 0, nb, ctx, good, vec![HashMap::new(), HashMap::new(), HashMap::new()], 6, 0);
@@ -1230,7 +1287,8 @@ pub fn xa_air_sroa_solve(ctx: Val, good: Val, fuel: i64) -> Val {
 
 /// Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 /// `(good . removed-any)`.
-pub fn xa_air_sroa_grp_prop(gids: Val, gmem: Val, good: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_grp_prop(gids: Val, gmem: Val, good: Val, chg: Val) -> Val {
     if gids.is_none() {
         cons(good, chg)
     } else {
@@ -1260,7 +1318,8 @@ pub fn xa_air_sroa_any_in_p(xs: Val, s: Val) -> Val {
 }
 
 /// Removes every name of `xs` from the set `s`.
-pub fn xa_air_sroa_del_all(xs: Val, s: Val) -> Val {
+// local
+fn xa_air_sroa_del_all(xs: Val, s: Val) -> Val {
     if xs.is_none() {
         s
     } else {
@@ -1270,7 +1329,8 @@ pub fn xa_air_sroa_del_all(xs: Val, s: Val) -> Val {
 
 /// Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
 /// (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
-pub fn xa_air_sroa_plan(names: Val, ctx: Val, good: Val, acts: Val, tbl: Val) -> Val {
+// local
+fn xa_air_sroa_plan(names: Val, ctx: Val, good: Val, acts: Val, tbl: Val) -> Val {
     if names.is_none() {
         tbl
     } else {
@@ -1287,7 +1347,8 @@ pub fn xa_air_sroa_plan(names: Val, ctx: Val, good: Val, acts: Val, tbl: Val) ->
 }
 
 /// Marks the defining, allocation and store instruction keys of a surviving root for deletion.
-pub fn xa_air_sroa_plan_dels(keys: Val, act: Val) -> Val {
+// local
+fn xa_air_sroa_plan_dels(keys: Val, act: Val) -> Val {
     if keys.is_none() {
         act
     } else if head(keys).is_none() {
@@ -1298,7 +1359,8 @@ pub fn xa_air_sroa_plan_dels(keys: Val, act: Val) -> Val {
 }
 
 /// Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
-pub fn xa_air_sroa_plan_acts(as_: Val, act: Val, subst: Val) -> Val {
+// local
+fn xa_air_sroa_plan_acts(as_: Val, act: Val, subst: Val) -> Val {
     if as_.is_none() {
         cons(act, subst)
     } else {
@@ -1313,7 +1375,8 @@ pub fn xa_air_sroa_plan_acts(as_: Val, act: Val, subst: Val) -> Val {
 }
 
 /// Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
-pub fn xa_air_sroa_plan_aliases(anames: Val, ctx: Val, good: Val, dead: Val, drop: Val) -> Val {
+// local
+fn xa_air_sroa_plan_aliases(anames: Val, ctx: Val, good: Val, dead: Val, drop: Val) -> Val {
     if anames.is_none() {
         cons(dead, drop)
     } else {
@@ -1354,7 +1417,8 @@ pub fn xa_air_sroa_subst_ops(ops: Val, tbl: Val, acc: Val) -> Val {
 }
 
 /// Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
-pub fn xa_air_sroa_subst_blk_ref(op: Val, tbl: Val) -> Val {
+// local
+fn xa_air_sroa_subst_blk_ref(op: Val, tbl: Val) -> Val {
     vec![
         sym("blk-ref"),
         nth(1, op),
@@ -1363,7 +1427,8 @@ pub fn xa_air_sroa_subst_blk_ref(op: Val, tbl: Val) -> Val {
 }
 
 /// Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
-pub fn xa_air_sroa_drop_args(args: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_drop_args(args: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: Val) -> Val {
     let se = (if args.is_none() { None } else { xa_air_sroa_assq(j, sp) });
     if args.is_none() {
         reverse(acc)
@@ -1377,7 +1442,8 @@ pub fn xa_air_sroa_drop_args(args: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc:
 }
 
 /// Entry `(j . specs)` of a split list, or nil.
-pub fn xa_air_sroa_assq(j: Val, sp: Val) -> Val {
+// local
+fn xa_air_sroa_assq(j: Val, sp: Val) -> Val {
     if sp.is_none() {
         None
     } else if (head(head(sp)) == j) {
@@ -1388,7 +1454,8 @@ pub fn xa_air_sroa_assq(j: Val, sp: Val) -> Val {
 }
 
 /// Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
-pub fn xa_air_sroa_expand(op: Val, specs: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_expand(op: Val, specs: Val, tbl: Val, acc: Val) -> Val {
     if specs.is_none() {
         acc
     } else {
@@ -1401,7 +1468,8 @@ pub fn xa_air_sroa_expand(op: Val, specs: Val, tbl: Val, acc: Val) -> Val {
 }
 
 /// Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
-pub fn xa_air_sroa_facts(facts: Val, subst: Val, dead: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_facts(facts: Val, subst: Val, dead: Val, acc: Val) -> Val {
     if facts.is_none() {
         reverse(acc)
     } else {
@@ -1420,7 +1488,8 @@ pub fn xa_air_sroa_facts(facts: Val, subst: Val, dead: Val, acc: Val) -> Val {
 }
 
 /// Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
-pub fn xa_air_sroa_remat(dst: Val, ty: Val, op: Val, src: Val) -> Val {
+// local
+fn xa_air_sroa_remat(dst: Val, ty: Val, op: Val, src: Val) -> Val {
     if (ty == "i64") {
         xa_air_mk_inst(vec![vec![dst, "i64"]], "l.add", vec![op, vec![sym("imm-i"), 0]], None, src, None)
     } else {
@@ -1429,7 +1498,8 @@ pub fn xa_air_sroa_remat(dst: Val, ty: Val, op: Val, src: Val) -> Val {
 }
 
 /// Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
-pub fn xa_air_sroa_rw_insts(insts: Val, i: Val, n: Val, b: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_rw_insts(insts: Val, i: Val, n: Val, b: Val, tbl: Val, acc: Val) -> Val {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -1463,7 +1533,8 @@ pub fn xa_air_sroa_rw_insts(insts: Val, i: Val, n: Val, b: Val, tbl: Val, acc: V
 
 /// Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 /// the rest renamed like instruction facts.
-pub fn xa_air_sroa_rw_params(ps: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_rw_params(ps: Val, j: Val, dj: Val, sp: Val, tbl: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_air_l_dual_has_ix_p(j, dj))) {
@@ -1525,7 +1596,8 @@ pub fn xa_air_sroa_blkidx(blocks: Val, b: Val, nb: Val, idx: Val) -> Val {
 
 /// One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 /// this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
-pub fn xa_air_sroa_round(fn_: Val, tails_ok: Val) -> Val {
+// local
+fn xa_air_sroa_round(fn_: Val, tails_ok: Val) -> Val {
     let r = xa_air_sroa_round_core(fn_);
     if al_eq(r, fn_) {
         xa_air_sroa_version_try(fn_, tails_ok)
@@ -1536,7 +1608,8 @@ pub fn xa_air_sroa_round(fn_: Val, tails_ok: Val) -> Val {
 
 /// One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 /// the rewrite. Returns `fn` itself when no root survives.
-pub fn xa_air_sroa_round_core(fn_: Val) -> Val {
+// local
+fn xa_air_sroa_round_core(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let disc = xa_air_sroa_discover(blocks, nb);
@@ -1564,7 +1637,8 @@ pub fn xa_air_sroa_round_core(fn_: Val) -> Val {
 }
 
 /// Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
-pub fn xa_air_sroa_apply(fn_: Val, blocks: Val, nb: Val, ctx: Val, af: Val, gx: Val, sv: Val) -> Val {
+// local
+fn xa_air_sroa_apply(fn_: Val, blocks: Val, nb: Val, ctx: Val, af: Val, gx: Val, sv: Val) -> Val {
     let good = nth(0, sv);
     let t0 = xa_air_sroa_plan(nth(5, ctx), ctx, good, nth(3, sv), vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()]);
     let dd = xa_air_sroa_plan_aliases(map_keys(head(af)), ctx, good, HashMap::new(), HashMap::new());
@@ -1583,7 +1657,8 @@ pub fn xa_air_sroa_apply(fn_: Val, blocks: Val, nb: Val, ctx: Val, af: Val, gx: 
 }
 
 /// Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
-pub fn xa_air_sroa_plan_split(ps: Val, good: Val, spl: Val) -> Val {
+// local
+fn xa_air_sroa_plan_split(ps: Val, good: Val, spl: Val) -> Val {
     if ps.is_none() {
         spl
     } else {
@@ -1597,7 +1672,8 @@ pub fn xa_air_sroa_plan_split(ps: Val, good: Val, spl: Val) -> Val {
 }
 
 /// Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
-pub fn xa_air_sroa_spec_params(specs: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_spec_params(specs: Val, acc: Val) -> Val {
     if specs.is_none() {
         acc
     } else {
@@ -1606,7 +1682,8 @@ pub fn xa_air_sroa_spec_params(specs: Val, acc: Val) -> Val {
 }
 
 /// Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
-pub fn xa_air_sroa_cv_insts(insts: Val, i: Val, n: Val, cvm: Val) -> Val {
+// local
+fn xa_air_sroa_cv_insts(insts: Val, i: Val, n: Val, cvm: Val) -> Val {
     if (i >= n) {
         cvm
     } else {
@@ -1636,7 +1713,8 @@ pub fn xa_air_sroa_cv_scan(blocks: Val, b: Val, nb: Val, cvm: Val) -> Val {
 }
 
 /// Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
-pub fn xa_air_sroa_op_const(op: Val, cvm: Val) -> Val {
+// local
+fn xa_air_sroa_op_const(op: Val, cvm: Val) -> Val {
     let tag = (if pairp(op) { head(op) } else { None });
     if al_eq(tag, sym("var")) {
         cvm.get(nth(1, op))
@@ -1679,7 +1757,8 @@ pub fn xa_air_sroa_defnames(blocks: Val, b: Val, nb: Val, s: Val) -> Val {
 }
 
 /// Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
-pub fn xa_air_sroa_inc_edges(ops: Val, b: Val, inc: Val) -> Val {
+// local
+fn xa_air_sroa_inc_edges(ops: Val, b: Val, inc: Val) -> Val {
     if ops.is_none() {
         inc
     } else {
@@ -1706,7 +1785,8 @@ pub fn xa_air_sroa_inc_src(blocks: Val, b: Val, nb: Val, inc: Val) -> Val {
 }
 
 /// True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
-pub fn xa_air_sroa_src_lens_p(es: Val, n: Val) -> Val {
+// local
+fn xa_air_sroa_src_lens_p(es: Val, n: Val) -> Val {
     if es.is_none() {
         true
     } else if (!(xa_list_len(tail(head(es))) == n)) {
@@ -1717,7 +1797,8 @@ pub fn xa_air_sroa_src_lens_p(es: Val, n: Val) -> Val {
 }
 
 /// Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
-pub fn xa_air_sroa_gc_params(ps: Val, j: Val, bname: Val, alias: Val, cand: Val) -> Val {
+// local
+fn xa_air_sroa_gc_params(ps: Val, j: Val, bname: Val, alias: Val, cand: Val) -> Val {
     if ps.is_none() {
         cand
     } else {
@@ -1731,7 +1812,8 @@ pub fn xa_air_sroa_gc_params(ps: Val, j: Val, bname: Val, alias: Val, cand: Val)
 }
 
 /// Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
-pub fn xa_air_sroa_gc_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val, alias: Val, cand: Val) -> Val {
+// local
+fn xa_air_sroa_gc_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val, alias: Val, cand: Val) -> Val {
     if (b >= nb) {
         cand
     } else {
@@ -1752,7 +1834,8 @@ pub fn xa_air_sroa_gc_blocks(blocks: Val, b: Val, nb: Val, inc: Val, badt: Val, 
 
 /// Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 /// variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
-pub fn xa_air_sroa_arg_class(op: Val, src: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val) -> Val {
+// local
+fn xa_air_sroa_arg_class(op: Val, src: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val) -> Val {
     let nm = xa_ffi_cstr_op_var(op);
     if nm.is_none() {
         None
@@ -1768,7 +1851,8 @@ pub fn xa_air_sroa_arg_class(op: Val, src: Val, alias: Val, roots: Val, cand: Va
 }
 
 /// True when argument `j` of every incoming edge of `es` classifies.
-pub fn xa_air_sroa_gc_args_ok(es: Val, j: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val) -> Val {
+// local
+fn xa_air_sroa_gc_args_ok(es: Val, j: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val) -> Val {
     if es.is_none() {
         true
     } else if (xa_air_sroa_arg_class(nth(j, tail(head(es))), head(head(es)), alias, roots, cand, ext_ok)).is_none() {
@@ -1779,7 +1863,8 @@ pub fn xa_air_sroa_gc_args_ok(es: Val, j: Val, alias: Val, roots: Val, cand: Val
 }
 
 /// One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
-pub fn xa_air_sroa_gc_sweep(names: Val, inc: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_gc_sweep(names: Val, inc: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val, chg: Val) -> Val {
     if names.is_none() {
         cons(cand, chg)
     } else {
@@ -1794,7 +1879,8 @@ pub fn xa_air_sroa_gc_sweep(names: Val, inc: Val, alias: Val, roots: Val, cand: 
 }
 
 /// Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
-pub fn xa_air_sroa_gc_fix(names: Val, inc: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val, fuel: i64) -> Val {
+// local
+fn xa_air_sroa_gc_fix(names: Val, inc: Val, alias: Val, roots: Val, cand: Val, ext_ok: Val, fuel: i64) -> Val {
     let r = xa_air_sroa_gc_sweep(names, inc, alias, roots, cand, ext_ok, None);
     if (!al_truthy(&(tail(r)))) {
         head(r)
@@ -1806,7 +1892,8 @@ pub fn xa_air_sroa_gc_fix(names: Val, inc: Val, alias: Val, roots: Val, cand: Va
 }
 
 /// Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
-pub fn xa_air_sroa_gc_pairs_es(es: Val, j: Val, p: Val, cand: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_gc_pairs_es(es: Val, j: Val, p: Val, cand: Val, acc: Val) -> Val {
     if es.is_none() {
         acc
     } else {
@@ -1816,7 +1903,8 @@ pub fn xa_air_sroa_gc_pairs_es(es: Val, j: Val, p: Val, cand: Val, acc: Val) -> 
 }
 
 /// Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
-pub fn xa_air_sroa_gc_pairs(names: Val, inc: Val, cand: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_gc_pairs(names: Val, inc: Val, cand: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -1839,7 +1927,8 @@ pub fn xa_air_sroa_lab_init(names: Val, k: i64, lab: Val) -> Val {
 }
 
 /// One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
-pub fn xa_air_sroa_lab_sweep(pairs: Val, lab: Val, chg: Val) -> Val {
+// local
+fn xa_air_sroa_lab_sweep(pairs: Val, lab: Val, chg: Val) -> Val {
     if pairs.is_none() {
         cons(lab, chg)
     } else {
@@ -1858,7 +1947,8 @@ pub fn xa_air_sroa_lab_sweep(pairs: Val, lab: Val, chg: Val) -> Val {
 }
 
 /// Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
-pub fn xa_air_sroa_lab_fix(pairs: Val, lab: Val, fuel: i64) -> Val {
+// local
+fn xa_air_sroa_lab_fix(pairs: Val, lab: Val, fuel: i64) -> Val {
     let r = xa_air_sroa_lab_sweep(pairs, lab, None);
     if (al_truthy(&(tail(r))) && (fuel > 0)) {
         xa_air_sroa_lab_fix(pairs, head(r), al_wrap((fuel - 1)))
@@ -1868,7 +1958,8 @@ pub fn xa_air_sroa_lab_fix(pairs: Val, lab: Val, fuel: i64) -> Val {
 }
 
 /// Surviving candidates grouped by label: label -> list of names.
-pub fn xa_air_sroa_lab_groups(names: Val, lab: Val, cand: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_lab_groups(names: Val, lab: Val, cand: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else if (!cand.contains_key(head(names))) {
@@ -1880,7 +1971,8 @@ pub fn xa_air_sroa_lab_groups(names: Val, lab: Val, cand: Val, acc: Val) -> Val 
 }
 
 /// Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
-pub fn xa_air_sroa_gf_es(es: Val, j: Val, alias: Val, roots: Val, cand: Val, fs: Val, ext: Val) -> Val {
+// local
+fn xa_air_sroa_gf_es(es: Val, j: Val, alias: Val, roots: Val, cand: Val, fs: Val, ext: Val) -> Val {
     if es.is_none() {
         cons(fs, ext)
     } else {
@@ -1891,7 +1983,8 @@ pub fn xa_air_sroa_gf_es(es: Val, j: Val, alias: Val, roots: Val, cand: Val, fs:
 }
 
 /// Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
-pub fn xa_air_sroa_gf(ps: Val, inc: Val, alias: Val, roots: Val, cand: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_gf(ps: Val, inc: Val, alias: Val, roots: Val, cand: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
@@ -1901,7 +1994,8 @@ pub fn xa_air_sroa_gf(ps: Val, inc: Val, alias: Val, roots: Val, cand: Val, acc:
 }
 
 /// True when every slot of `keys` has the same type in slot maps `a` and `b`.
-pub fn xa_air_sroa_slots_match(keys: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_sroa_slots_match(keys: Val, a: Val, b: Val) -> Val {
     if keys.is_none() {
         true
     } else if (!(b.contains_key(head(keys)) && (head(a.get(head(keys))) == head(b.get(head(keys)))))) {
@@ -1912,7 +2006,8 @@ pub fn xa_air_sroa_slots_match(keys: Val, a: Val, b: Val) -> Val {
 }
 
 /// True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
-pub fn xa_air_sroa_shapes_ok(fs: Val, roots: Val, r0: Val) -> Val {
+// local
+fn xa_air_sroa_shapes_ok(fs: Val, roots: Val, r0: Val) -> Val {
     if fs.is_none() {
         true
     } else {
@@ -1942,7 +2037,8 @@ pub fn xa_air_sroa_shapes_ok(fs: Val, roots: Val, r0: Val) -> Val {
 }
 
 /// Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
-pub fn xa_air_sroa_slot_const(fs: Val, roots: Val, k: Val, cvm: Val, c: Val) -> Val {
+// local
+fn xa_air_sroa_slot_const(fs: Val, roots: Val, k: Val, cvm: Val, c: Val) -> Val {
     if fs.is_none() {
         c
     } else {
@@ -1957,7 +2053,8 @@ pub fn xa_air_sroa_slot_const(fs: Val, roots: Val, k: Val, cvm: Val, c: Val) -> 
 
 /// Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 /// the varying `(slot . type)` in slot order.
-pub fn xa_air_sroa_slot_split(keys: Val, r0: Val, fs: Val, roots: Val, cvm: Val, consts: Val, fields: Val) -> Val {
+// local
+fn xa_air_sroa_slot_split(keys: Val, r0: Val, fs: Val, roots: Val, cvm: Val, consts: Val, fields: Val) -> Val {
     if keys.is_none() {
         cons(consts, reverse(fields))
     } else {
@@ -1973,7 +2070,8 @@ pub fn xa_air_sroa_slot_split(keys: Val, r0: Val, fs: Val, roots: Val, cvm: Val,
 }
 
 /// True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
-pub fn xa_air_sroa_on_cycle_p(bname: Val, blocks: Val, blkidx: Val) -> Val {
+// local
+fn xa_air_sroa_on_cycle_p(bname: Val, blocks: Val, blkidx: Val) -> Val {
     let bi = blkidx.get(bname);
     (
         (!bi.is_none()) &&
@@ -1982,7 +2080,8 @@ pub fn xa_air_sroa_on_cycle_p(bname: Val, blocks: Val, blkidx: Val) -> Val {
 }
 
 /// True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
-pub fn xa_air_sroa_loop_grp_p(ps: Val, cand: Val, blocks: Val, blkidx: Val) -> Val {
+// local
+fn xa_air_sroa_loop_grp_p(ps: Val, cand: Val, blocks: Val, blkidx: Val) -> Val {
     if ps.is_none() {
         None
     } else if al_truthy(&(xa_air_sroa_on_cycle_p(head(cand.get(head(ps))), blocks, blkidx))) {
@@ -1995,7 +2094,8 @@ pub fn xa_air_sroa_loop_grp_p(ps: Val, cand: Val, blocks: Val, blkidx: Val) -> V
 /// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 /// or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 /// shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
-pub fn xa_air_sroa_mk_group(ps: Val, bx: Val, inc: Val, alias: Val, roots: Val, cand: Val, cvm: Val, ext_ok: Val) -> Val {
+// local
+fn xa_air_sroa_mk_group(ps: Val, bx: Val, inc: Val, alias: Val, roots: Val, cand: Val, cvm: Val, ext_ok: Val) -> Val {
     let fe = xa_air_sroa_gf(ps, inc, alias, roots, cand, cons(HashMap::new(), None));
     let fs = map_keys(head(fe));
     let r0 = (if fs.is_none() { None } else { roots.get(head(fs)) });
@@ -2020,7 +2120,8 @@ pub fn xa_air_sroa_mk_group(ps: Val, bx: Val, inc: Val, alias: Val, roots: Val, 
 }
 
 /// Builds the groups of every component label of `labs`.
-pub fn xa_air_sroa_mk_groups(labs: Val, gm: Val, bx: Val, inc: Val, alias: Val, roots: Val, cand: Val, cvm: Val, ext_ok: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_mk_groups(labs: Val, gm: Val, bx: Val, inc: Val, alias: Val, roots: Val, cand: Val, cvm: Val, ext_ok: Val, acc: Val) -> Val {
     if labs.is_none() {
         acc
     } else {
@@ -2031,7 +2132,8 @@ pub fn xa_air_sroa_mk_groups(labs: Val, gm: Val, bx: Val, inc: Val, alias: Val, 
 
 /// Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 /// (greatest fixed point), split into connected components. Returns `(cand . groups)`.
-pub fn xa_air_sroa_groups(blocks: Val, nb: Val, inc: Val, badt: Val, alias: Val, roots: Val, cvm: Val, ext_ok: Val) -> Val {
+// local
+fn xa_air_sroa_groups(blocks: Val, nb: Val, inc: Val, badt: Val, alias: Val, roots: Val, cvm: Val, ext_ok: Val) -> Val {
     let cand0 = xa_air_sroa_gc_blocks(blocks, 0, nb, inc, badt, alias, HashMap::new());
     let names = map_keys(cand0);
     let n = al_wrap((xa_list_len(names) + 1));
@@ -2050,7 +2152,8 @@ pub fn xa_air_sroa_groups(blocks: Val, nb: Val, inc: Val, badt: Val, alias: Val,
 }
 
 /// Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
-pub fn xa_air_sroa_fnames(fields: Val, p: Val, vt: Val, taken: Val, k: i64, acc: Val) -> Val {
+// local
+fn xa_air_sroa_fnames(fields: Val, p: Val, vt: Val, taken: Val, k: i64, acc: Val) -> Val {
     if fields.is_none() {
         cons(reverse(acc), taken)
     } else {
@@ -2060,7 +2163,8 @@ pub fn xa_air_sroa_fnames(fields: Val, p: Val, vt: Val, taken: Val, k: i64, acc:
 }
 
 /// Slot map of a group parameter's root record: the constants plus one field variable per spec.
-pub fn xa_air_sroa_spec_slots(specs: Val, slots: Val) -> Val {
+// local
+fn xa_air_sroa_spec_slots(specs: Val, slots: Val) -> Val {
     if specs.is_none() {
         slots
     } else {
@@ -2069,7 +2173,8 @@ pub fn xa_air_sroa_spec_slots(specs: Val, slots: Val) -> Val {
 }
 
 /// Root record of a group parameter: the group shape read through its field variables (no defining instruction).
-pub fn xa_air_sroa_pseudo_root(r0: Val, consts: Val, specs: Val) -> Val {
+// local
+fn xa_air_sroa_pseudo_root(r0: Val, consts: Val, specs: Val) -> Val {
     if (xa_air_sroa_r_kind(r0) == "pair") {
         xa_air_sroa_mk_root("pair", 1, None, HashMap::new(), vec![vec![sym("var"), nth(2, nth(0, specs))], vec![sym("var"), nth(2, nth(1, specs))]], None, None, None)
     } else {
@@ -2078,7 +2183,8 @@ pub fn xa_air_sroa_pseudo_root(r0: Val, consts: Val, specs: Val) -> Val {
 }
 
 /// Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
-pub fn xa_air_sroa_gx_params(ps: Val, g: Val, gid: Val, cand: Val, vt: Val, gx: Val) -> Val {
+// local
+fn xa_air_sroa_gx_params(ps: Val, g: Val, gid: Val, cand: Val, vt: Val, gx: Val) -> Val {
     if ps.is_none() {
         gx
     } else {
@@ -2107,7 +2213,8 @@ pub fn xa_air_sroa_gx_feed(fs: Val, gid: Val, gfeed: Val) -> Val {
 }
 
 /// Adds every group of `gs` to the extension.
-pub fn xa_air_sroa_gx_loop(gs: Val, gid: i64, cand: Val, vt: Val, gx: Val) -> Val {
+// local
+fn xa_air_sroa_gx_loop(gs: Val, gid: i64, cand: Val, vt: Val, gx: Val) -> Val {
     if gs.is_none() {
         gx
     } else {
@@ -2127,7 +2234,8 @@ pub fn xa_air_sroa_gx_loop(gs: Val, gid: i64, cand: Val, vt: Val, gx: Val) -> Va
 
 /// Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 /// become roots of their own read through fresh field variables.
-pub fn xa_air_sroa_gx(blocks: Val, nb: Val, cfg: Val, alias: Val, disc: Val) -> Val {
+// local
+fn xa_air_sroa_gx(blocks: Val, nb: Val, cfg: Val, alias: Val, disc: Val) -> Val {
     let gr = xa_air_sroa_groups(blocks, nb, xa_air_sroa_inc_src(blocks, 0, nb, HashMap::new()), tail(cfg), alias, nth(0, disc), xa_air_sroa_cv_scan(blocks, 0, nb, HashMap::new()), None);
     let gx0 = vec![
         nth(0, disc),
@@ -2146,7 +2254,8 @@ pub fn xa_air_sroa_gx(blocks: Val, nb: Val, cfg: Val, alias: Val, disc: Val) -> 
 }
 
 /// Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
-pub fn xa_air_sroa_entry_split(fn_: Val) -> Val {
+// local
+fn xa_air_sroa_entry_split(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let inc = head(xa_air_sroa_cfg_loop(blocks, 0, nb, HashMap::new(), HashMap::new()));
@@ -2168,7 +2277,8 @@ pub fn xa_air_sroa_entry_split(fn_: Val) -> Val {
 }
 
 /// Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
-pub fn xa_air_sroa_vp_map(gs: Val, cand: Val, vp: Val) -> Val {
+// local
+fn xa_air_sroa_vp_map(gs: Val, cand: Val, vp: Val) -> Val {
     if gs.is_none() {
         vp
     } else {
@@ -2181,7 +2291,8 @@ pub fn xa_air_sroa_vp_map(gs: Val, cand: Val, vp: Val) -> Val {
 }
 
 /// Adds each parameter of group `g` to the versioning map.
-pub fn xa_air_sroa_vp_params(ps: Val, g: Val, cand: Val, vp: Val) -> Val {
+// local
+fn xa_air_sroa_vp_params(ps: Val, g: Val, cand: Val, vp: Val) -> Val {
     if ps.is_none() {
         vp
     } else {
@@ -2194,7 +2305,8 @@ pub fn xa_air_sroa_vp_params(ps: Val, g: Val, cand: Val, vp: Val) -> Val {
 /// Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 /// handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 /// tail of an earlier version guard (`tails`: block index -> failure edge).
-pub fn xa_air_sroa_vplan(fn_: Val, tails_ok: Val) -> Val {
+// local
+fn xa_air_sroa_vplan(fn_: Val, tails_ok: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let disc = xa_air_sroa_discover(blocks, nb);
@@ -2220,7 +2332,8 @@ pub fn xa_air_sroa_vplan(fn_: Val, tails_ok: Val) -> Val {
 }
 
 /// True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
-pub fn xa_air_sroa_vg_pure_p(insts: Val, i: i64, n: i64) -> Val {
+// local
+fn xa_air_sroa_vg_pure_p(insts: Val, i: i64, n: i64) -> Val {
     if (i >= n) {
         true
     } else {
@@ -2248,7 +2361,8 @@ pub fn xa_air_sroa_vg_pure_p(insts: Val, i: i64, n: i64) -> Val {
 
 /// Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 /// guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
-pub fn xa_air_sroa_vg_tail(blocks: Val, b: Val, inc: Val) -> Val {
+// local
+fn xa_air_sroa_vg_tail(blocks: Val, b: Val, inc: Val) -> Val {
     let blk = al_vec_ref(blocks, b);
     let bn = xa_air_blk_name(blk);
     let es = inc.get(bn);
@@ -2273,7 +2387,8 @@ pub fn xa_air_sroa_vg_tail(blocks: Val, b: Val, inc: Val) -> Val {
 }
 
 /// Version guard tails of blocks `b`..: block index -> failure edge.
-pub fn xa_air_sroa_vg_tails(blocks: Val, b: Val, nb: Val, inc: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_vg_tails(blocks: Val, b: Val, nb: Val, inc: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -2284,7 +2399,8 @@ pub fn xa_air_sroa_vg_tails(blocks: Val, b: Val, nb: Val, inc: Val, acc: Val) ->
 
 /// Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 /// value also feeds, kept only when SROA then replaces every guard-built copy.
-pub fn xa_air_sroa_version_try(fn_: Val, tails_ok: Val) -> Val {
+// local
+fn xa_air_sroa_version_try(fn_: Val, tails_ok: Val) -> Val {
     let d = xa_air_sroa_discover(xa_air_fn_blocks(fn_), xa_air_fn_blocks(fn_).len());
     if (nth(1, d)).is_none() {
         fn_
@@ -2311,7 +2427,8 @@ pub fn xa_air_sroa_version_try(fn_: Val, tails_ok: Val) -> Val {
 }
 
 /// Names an instruction list defines, pushed onto `acc`.
-pub fn xa_air_sroa_insts_defs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_insts_defs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2320,7 +2437,8 @@ pub fn xa_air_sroa_insts_defs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
-pub fn xa_air_sroa_cl_names(ns: Val, vt: Val, vm: Val, taken: Val) -> Val {
+// local
+fn xa_air_sroa_cl_names(ns: Val, vt: Val, vm: Val, taken: Val) -> Val {
     if ns.is_none() {
         cons(vm, taken)
     } else {
@@ -2330,7 +2448,8 @@ pub fn xa_air_sroa_cl_names(ns: Val, vt: Val, vm: Val, taken: Val) -> Val {
 }
 
 /// Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
-pub fn xa_air_sroa_cl_maps(blocks: Val, b: Val, nb: Val, vt: Val, bi: Val, vm: Val, bm: Val, taken: Val) -> Val {
+// local
+fn xa_air_sroa_cl_maps(blocks: Val, b: Val, nb: Val, vt: Val, bi: Val, vm: Val, bm: Val, taken: Val) -> Val {
     if (b >= nb) {
         vec![vm, bm, bi, taken]
     } else {
@@ -2343,7 +2462,8 @@ pub fn xa_air_sroa_cl_maps(blocks: Val, b: Val, nb: Val, vt: Val, bi: Val, vm: V
 }
 
 /// Variable operands renamed through `vm`.
-pub fn xa_air_sroa_cl_vars(ops: Val, vm: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_cl_vars(ops: Val, vm: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
     } else {
@@ -2353,7 +2473,8 @@ pub fn xa_air_sroa_cl_vars(ops: Val, vm: Val, acc: Val) -> Val {
 }
 
 /// Block reference retargeted through `bm` with renamed arguments.
-pub fn xa_air_sroa_cl_ref(op: Val, vm: Val, bm: Val) -> Val {
+// local
+fn xa_air_sroa_cl_ref(op: Val, vm: Val, bm: Val) -> Val {
     let n = bm.get(nth(1, op));
     vec![
         sym("blk-ref"),
@@ -2363,7 +2484,8 @@ pub fn xa_air_sroa_cl_ref(op: Val, vm: Val, bm: Val) -> Val {
 }
 
 /// Operands renamed through the clone maps (block references and switch arms included).
-pub fn xa_air_sroa_cl_ops(ops: Val, vm: Val, bm: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_cl_ops(ops: Val, vm: Val, bm: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
     } else {
@@ -2377,7 +2499,8 @@ pub fn xa_air_sroa_cl_ops(ops: Val, vm: Val, bm: Val, acc: Val) -> Val {
 }
 
 /// Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
-pub fn xa_air_sroa_cl_dsts(ds: Val, vm: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_cl_dsts(ds: Val, vm: Val, acc: Val) -> Val {
     if ds.is_none() {
         reverse(acc)
     } else {
@@ -2393,7 +2516,8 @@ pub fn xa_air_sroa_cl_dsts(ds: Val, vm: Val, acc: Val) -> Val {
 }
 
 /// Renamed copy of an instruction vector.
-pub fn xa_air_sroa_cl_insts(insts: Val, i: Val, n: Val, vm: Val, bm: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_cl_insts(insts: Val, i: Val, n: Val, vm: Val, bm: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -2413,7 +2537,8 @@ pub fn xa_air_sroa_cl_insts(insts: Val, i: Val, n: Val, vm: Val, bm: Val, acc: V
 }
 
 /// Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
-pub fn xa_air_sroa_cl_blocks(blocks: Val, b: Val, nb: Val, vm: Val, bm: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_cl_blocks(blocks: Val, b: Val, nb: Val, vm: Val, bm: Val, acc: Val) -> Val {
     if (b >= nb) {
         reverse(acc)
     } else {
@@ -2440,7 +2565,8 @@ pub fn xa_air_sroa_cl_blocks(blocks: Val, b: Val, nb: Val, vm: Val, bm: Val, acc
 }
 
 /// Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
-pub fn xa_air_sroa_vg_fresh(base: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_fresh(base: Val, st: Val) -> Val {
     let nm = xa_air_opt_licm_fresh(base, "", nth(3, st), nth(0, st), nth(1, st));
     cons(
         nm,
@@ -2458,7 +2584,8 @@ pub fn xa_air_sroa_vg_fresh(base: Val, st: Val) -> Val {
 }
 
 /// Fresh guard block name; returns (name . st).
-pub fn xa_air_sroa_vg_fresh_blk(st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_fresh_blk(st: Val) -> Val {
     let nm = xa_air_opt_licm_fresh_blk("sroa_vg", nth(3, st), nth(2, st));
     cons(
         nm,
@@ -2476,7 +2603,8 @@ pub fn xa_air_sroa_vg_fresh_blk(st: Val) -> Val {
 }
 
 /// Appends an instruction to the current guard block.
-pub fn xa_air_sroa_vg_emit(ins: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_emit(ins: Val, st: Val) -> Val {
     vec![
         nth(0, st),
         nth(1, st),
@@ -2490,7 +2618,8 @@ pub fn xa_air_sroa_vg_emit(ins: Val, st: Val) -> Val {
 }
 
 /// Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
-pub fn xa_air_sroa_vg_def(base: Val, ty: Val, op: Val, args: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_def(base: Val, ty: Val, op: Val, args: Val, st: Val) -> Val {
     let nr = xa_air_sroa_vg_fresh(base, st);
     cons(
         vec![sym("var"), head(nr)],
@@ -2499,19 +2628,22 @@ pub fn xa_air_sroa_vg_def(base: Val, ty: Val, op: Val, args: Val, st: Val) -> Va
 }
 
 /// Ends the current guard block with `term` and opens block `next` (nil for none).
-pub fn xa_air_sroa_vg_close(term: Val, next: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_close(term: Val, next: Val, st: Val) -> Val {
     let blk = xa_air_mk_blk(-1, nth(6, st), None, xa_air_list_to_vec(reverse(nth(7, st))), term, None);
     vec![nth(0, st), nth(1, st), nth(2, st), nth(3, st), cons(blk, nth(4, st)), nth(5, st), next, None]
 }
 
 /// Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
-pub fn xa_air_sroa_vg_br(cnd: Val, fail: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_br(cnd: Val, fail: Val, st: Val) -> Val {
     let nr = xa_air_sroa_vg_fresh_blk(st);
     xa_air_sroa_vg_close(xa_air_mk_term("br", vec![cnd, vec![sym("blk-ref"), head(nr), None], fail], None, None), head(nr), tail(nr))
 }
 
 /// Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
-pub fn xa_air_sroa_vg_consts(keys: Val, consts: Val, ur: Val, fail: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_consts(keys: Val, consts: Val, ur: Val, fail: Val, st: Val) -> Val {
     if keys.is_none() {
         st
     } else {
@@ -2531,7 +2663,8 @@ pub fn xa_air_sroa_vg_consts(keys: Val, consts: Val, ur: Val, fail: Val, st: Val
 }
 
 /// Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
-pub fn xa_air_sroa_vg_loads(fields: Val, ur: Val, st: Val, vals: Val) -> Val {
+// local
+fn xa_air_sroa_vg_loads(fields: Val, ur: Val, st: Val, vals: Val) -> Val {
     if fields.is_none() {
         cons(vals, st)
     } else {
@@ -2543,7 +2676,8 @@ pub fn xa_air_sroa_vg_loads(fields: Val, ur: Val, st: Val, vals: Val) -> Val {
 }
 
 /// Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
-pub fn xa_air_sroa_vg_slot_op(k: Val, vals: Val, consts: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_slot_op(k: Val, vals: Val, consts: Val, st: Val) -> Val {
     let v = vals.get(k);
     let c = consts.get(k);
     if (!v.is_none()) {
@@ -2557,7 +2691,8 @@ pub fn xa_air_sroa_vg_slot_op(k: Val, vals: Val, consts: Val, st: Val) -> Val {
 }
 
 /// Emits the initializing stores of a raw copy `p` for the slots `keys`.
-pub fn xa_air_sroa_vg_stores(keys: Val, p: Val, vals: Val, consts: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_stores(keys: Val, p: Val, vals: Val, consts: Val, st: Val) -> Val {
     if keys.is_none() {
         st
     } else {
@@ -2579,7 +2714,8 @@ pub fn xa_air_sroa_vg_stores(keys: Val, p: Val, vals: Val, consts: Val, st: Val)
 }
 
 /// Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
-pub fn xa_air_sroa_vg_vec(n: Val, k: Val, vals: Val, consts: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_vg_vec(n: Val, k: Val, vals: Val, consts: Val, st: Val, acc: Val) -> Val {
     if (k >= n) {
         xa_air_sroa_vg_def("sroa_vr", "val", "h.vec.new", reverse(acc), st)
     } else {
@@ -2589,7 +2725,8 @@ pub fn xa_air_sroa_vg_vec(n: Val, k: Val, vals: Val, consts: Val, st: Val, acc: 
 }
 
 /// Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
-pub fn xa_air_sroa_vg_build(ur: Val, g: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_build(ur: Val, g: Val, st: Val) -> Val {
     let r0 = nth(4, g);
     let ld = xa_air_sroa_vg_loads(nth(2, g), ur, st, HashMap::new());
     if (nth(5, r0)).is_none() {
@@ -2604,7 +2741,8 @@ pub fn xa_air_sroa_vg_build(ur: Val, g: Val, st: Val) -> Val {
 
 /// Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 /// loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
-pub fn xa_air_sroa_vg_ext(u: Val, g: Val, fail: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_vg_ext(u: Val, g: Val, fail: Val, st: Val) -> Val {
     let r0 = nth(4, g);
     let k = xa_air_sroa_r_kind(r0);
     let c1 = xa_air_sroa_vg_def("sroa_vk", "b1", "h.is", vec![vec![sym("imm-kind"), k], u], st);
@@ -2626,7 +2764,8 @@ pub fn xa_air_sroa_vg_ext(u: Val, g: Val, fail: Val, st: Val) -> Val {
 }
 
 /// Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
-pub fn xa_air_sroa_ve_exts(args: Val, j: i64, gm: Val, vx: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_ve_exts(args: Val, j: i64, gm: Val, vx: Val, acc: Val) -> Val {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -2644,7 +2783,8 @@ pub fn xa_air_sroa_ve_exts(args: Val, j: i64, gm: Val, vx: Val, acc: Val) -> Val
 }
 
 /// Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
-pub fn xa_air_sroa_vg_exts(ex: Val, args: Val, fail: Val, st: Val, subs: Val) -> Val {
+// local
+fn xa_air_sroa_vg_exts(ex: Val, args: Val, fail: Val, st: Val, subs: Val) -> Val {
     if ex.is_none() {
         cons(subs, st)
     } else {
@@ -2677,7 +2817,8 @@ pub fn xa_air_sroa_ve_subargs(args: Val, j: i64, subs: Val, acc: Val) -> Val {
 /// Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 /// value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 /// Returns (edge . st).
-pub fn xa_air_sroa_ve_edge(ref_: Val, vx: Val, bm: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_ve_edge(ref_: Val, vx: Val, bm: Val, st: Val) -> Val {
     let ex = xa_air_sroa_ve_exts(nth(2, ref_), 0, (nth(0, vx)).get(nth(1, ref_)), vx, None);
     if ex.is_none() {
         cons(ref_, st)
@@ -2697,7 +2838,8 @@ pub fn xa_air_sroa_ve_edge(ref_: Val, vx: Val, bm: Val, st: Val) -> Val {
 }
 
 /// Rewrites the entry terminator operands edge by edge. Returns (ops . st).
-pub fn xa_air_sroa_ve_ops(ops: Val, vx: Val, bm: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_ve_ops(ops: Val, vx: Val, bm: Val, st: Val, acc: Val) -> Val {
     if ops.is_none() {
         cons(reverse(acc), st)
     } else {
@@ -2716,7 +2858,8 @@ pub fn xa_air_sroa_ve_ops(ops: Val, vx: Val, bm: Val, st: Val, acc: Val) -> Val 
 }
 
 /// True when some edge of `ops` feeds an unknown value to a versioned parameter.
-pub fn xa_air_sroa_ve_any_p(ops: Val, vx: Val) -> Val {
+// local
+fn xa_air_sroa_ve_any_p(ops: Val, vx: Val) -> Val {
     if ops.is_none() {
         None
     } else if (al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) &&
@@ -2732,7 +2875,8 @@ pub fn xa_air_sroa_ve_any_p(ops: Val, vx: Val) -> Val {
 /// Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 /// copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 /// (fn . copy-names).
-pub fn xa_air_sroa_chain_extend(fn_: Val, vx: Val) -> Val {
+// local
+fn xa_air_sroa_chain_extend(fn_: Val, vx: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let st0 = vec![
@@ -2753,7 +2897,8 @@ pub fn xa_air_sroa_chain_extend(fn_: Val, vx: Val) -> Val {
 }
 
 /// Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
-pub fn xa_air_sroa_ce_blocks(blocks: Val, b: Val, nb: Val, vx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_ce_blocks(blocks: Val, b: Val, nb: Val, vx: Val, st: Val, acc: Val) -> Val {
     if (b >= nb) {
         cons(reverse(acc), st)
     } else {
@@ -2781,7 +2926,8 @@ pub fn xa_air_sroa_ce_blocks(blocks: Val, b: Val, nb: Val, vx: Val, st: Val, acc
 
 /// Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 /// original copy behind every failed guard. Returns (fn . copy-names).
-pub fn xa_air_sroa_version(fn_: Val, vx: Val) -> Val {
+// local
+fn xa_air_sroa_version(fn_: Val, vx: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let vt = xa_air_sroa_defnames(blocks, 0, nb, HashMap::new());
@@ -2834,7 +2980,8 @@ pub fn xa_air_sroa_clo_attrs_ok(attrs: Val) -> Val {
 }
 
 /// True when every parameter spec of `ps` has type `val`.
-pub fn xa_air_sroa_all_val_p(ps: Val) -> Val {
+// local
+fn xa_air_sroa_all_val_p(ps: Val) -> Val {
     if ps.is_none() {
         true
     } else if (!(xa_air_v_param_type(head(ps)).to_string() == "val")) {
@@ -2867,7 +3014,8 @@ pub fn xa_air_sroa_lam_ok_p(fn_: Val) -> Val {
 }
 
 /// Collects `l.clo.self` results of one block's instructions into the set `s`.
-pub fn xa_air_sroa_self_insts(insts: Val, i: Val, n: Val, s: Val) -> Val {
+// local
+fn xa_air_sroa_self_insts(insts: Val, i: Val, n: Val, s: Val) -> Val {
     if (i >= n) {
         s
     } else {
@@ -2882,7 +3030,8 @@ pub fn xa_air_sroa_self_insts(insts: Val, i: Val, n: Val, s: Val) -> Val {
 
 /// Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 /// loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
-pub fn xa_air_sroa_env_insts(insts: Val, i: Val, n: Val, b: Val, selfs: Val, ncaps: Val, cps: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_env_insts(insts: Val, i: Val, n: Val, b: Val, selfs: Val, ncaps: Val, cps: Val, st: Val) -> Val {
     if (i >= n) {
         st
     } else {
@@ -2928,7 +3077,8 @@ pub fn xa_air_sroa_env_insts(insts: Val, i: Val, n: Val, b: Val, selfs: Val, nca
 }
 
 /// Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
-pub fn xa_air_sroa_env_blocks(blocks: Val, b: Val, nb: Val, selfs: Val, ncaps: Val, cps: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_env_blocks(blocks: Val, b: Val, nb: Val, selfs: Val, ncaps: Val, cps: Val, st: Val) -> Val {
     if (st.is_none() || (b >= nb)) {
         st
     } else if ((xa_air_sroa_count_refs(xa_air_term_args(xa_air_blk_term(al_vec_ref(blocks, b))), selfs, HashMap::new())).len() > 0) {
@@ -2940,7 +3090,8 @@ pub fn xa_air_sroa_env_blocks(blocks: Val, b: Val, nb: Val, selfs: Val, ncaps: V
 }
 
 /// Instructions of one block without the keys of `dels`.
-pub fn xa_air_sroa_keep_insts(insts: Val, i: Val, n: Val, b: Val, dels: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_keep_insts(insts: Val, i: Val, n: Val, b: Val, dels: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -2949,7 +3100,8 @@ pub fn xa_air_sroa_keep_insts(insts: Val, i: Val, n: Val, b: Val, dels: Val, acc
 }
 
 /// Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
-pub fn xa_air_sroa_env_rebuild(blocks: Val, b: Val, nb: Val, dels: Val, pre: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_env_rebuild(blocks: Val, b: Val, nb: Val, dels: Val, pre: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -2980,7 +3132,8 @@ pub fn xa_air_sroa_cap_params(n: Val, k: i64, vt: Val, taken: Val, acc: Val) -> 
 }
 
 /// Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
-pub fn xa_air_sroa_mk_like(fn_: Val, name: Val, pre: Val, blocks: Val) -> Val {
+// local
+fn xa_air_sroa_mk_like(fn_: Val, name: Val, pre: Val, blocks: Val) -> Val {
     xa_air_opt_rebuild_fn(
         xa_air_mk_fn(
             name,
@@ -3027,12 +3180,14 @@ pub fn xa_air_sroa_self_scan(blocks: Val, b: Val, nb: Val, s: Val) -> Val {
 }
 
 /// Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
-pub fn xa_air_sroa_clo_kinds(dk: Val) -> Val {
+// local
+fn xa_air_sroa_clo_kinds(dk: Val) -> Val {
     map_put(map_put(dk, sym("rt-ok"), true), sym("trap-ok"), true)
 }
 
 /// Fresh module-unique name `<base>__sroa_env<k>`.
-pub fn xa_air_sroa_clo_name(base: Val, fm: Val, pend: Val, k: i64) -> Val {
+// local
+fn xa_air_sroa_clo_name(base: Val, fm: Val, pend: Val, k: i64) -> Val {
     let nm = concat(base, concat("__sroa_env", number_to_string(k)));
     if (fm.contains_key(nm) || pend.contains_key(nm)) {
         xa_air_sroa_clo_name(base, fm, pend, al_wrap((k + 1)))
@@ -3042,7 +3197,8 @@ pub fn xa_air_sroa_clo_name(base: Val, fm: Val, pend: Val, k: i64) -> Val {
 }
 
 /// Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
-pub fn xa_air_sroa_clo_insts(insts: Val, i: Val, n: Val, fm: Val, roots: Val) -> Val {
+// local
+fn xa_air_sroa_clo_insts(insts: Val, i: Val, n: Val, fm: Val, roots: Val) -> Val {
     if (i >= n) {
         roots
     } else {
@@ -3078,7 +3234,8 @@ pub fn xa_air_sroa_clo_insts(insts: Val, i: Val, n: Val, fm: Val, roots: Val) ->
 }
 
 /// Local closure roots of a function.
-pub fn xa_air_sroa_clo_roots(blocks: Val, b: Val, nb: Val, fm: Val, roots: Val) -> Val {
+// local
+fn xa_air_sroa_clo_roots(blocks: Val, b: Val, nb: Val, fm: Val, roots: Val) -> Val {
     if (b >= nb) {
         roots
     } else {
@@ -3088,7 +3245,8 @@ pub fn xa_air_sroa_clo_roots(blocks: Val, b: Val, nb: Val, fm: Val, roots: Val) 
 }
 
 /// Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
-pub fn xa_air_sroa_clo_alias_grps(labs: Val, gm: Val, inc: Val, alias: Val, roots: Val, cand: Val, pmap: Val) -> Val {
+// local
+fn xa_air_sroa_clo_alias_grps(labs: Val, gm: Val, inc: Val, alias: Val, roots: Val, cand: Val, pmap: Val) -> Val {
     if labs.is_none() {
         cons(alias, pmap)
     } else {
@@ -3114,7 +3272,8 @@ pub fn xa_air_sroa_clo_alias_ps(ps: Val, rn: Val, alias: Val) -> Val {
 
 /// Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 /// closure carried unchanged around a loop stays known). Returns (alias . pmap).
-pub fn xa_air_sroa_clo_alias(blocks: Val, nb: Val, badt: Val, roots: Val) -> Val {
+// local
+fn xa_air_sroa_clo_alias(blocks: Val, nb: Val, badt: Val, roots: Val) -> Val {
     let alias = xa_air_sroa_seed_alias(map_keys(roots), HashMap::new());
     let inc = xa_air_sroa_inc_src(blocks, 0, nb, HashMap::new());
     let cand0 = xa_air_sroa_gc_blocks(blocks, 0, nb, inc, badt, alias, HashMap::new());
@@ -3132,7 +3291,8 @@ pub fn xa_air_sroa_clo_alias(blocks: Val, nb: Val, badt: Val, roots: Val) -> Val
 
 /// Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 /// (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
-pub fn xa_air_sroa_clo_site(ins: Val, pos: Val, info: Val, fm: Val, fname: Val) -> Val {
+// local
+fn xa_air_sroa_clo_site(ins: Val, pos: Val, info: Val, fm: Val, fname: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
     let dsts = xa_air_inst_dsts(ins);
@@ -3164,7 +3324,8 @@ pub fn xa_air_sroa_clo_site(ins: Val, pos: Val, info: Val, fm: Val, fname: Val) 
 }
 
 /// Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
-pub fn xa_air_sroa_clo_cls_insts(insts: Val, i: Val, n: Val, b: Val, cctx: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_clo_cls_insts(insts: Val, i: Val, n: Val, b: Val, cctx: Val, st: Val) -> Val {
     if (i >= n) {
         st
     } else {
@@ -3186,7 +3347,8 @@ pub fn xa_air_sroa_clo_cls_insts(insts: Val, i: Val, n: Val, b: Val, cctx: Val, 
 
 /// Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 /// operands escape unless they are edges into a parameter aliasing the same closure.
-pub fn xa_air_sroa_clo_cls_term(term: Val, b: Val, cctx: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_clo_cls_term(term: Val, b: Val, cctx: Val, st: Val) -> Val {
     let args = xa_air_term_args(term);
     let good = nth(0, cctx);
     let hits = xa_air_sroa_alias_args(args, 0, nth(4, cctx), good, None);
@@ -3209,7 +3371,8 @@ pub fn xa_air_sroa_clo_cls_term(term: Val, b: Val, cctx: Val, st: Val) -> Val {
 }
 
 /// Classifies the closure uses of every block. Returns `(bad sites)`.
-pub fn xa_air_sroa_clo_cls(blocks: Val, b: Val, nb: Val, cctx: Val, st: Val) -> Val {
+// local
+fn xa_air_sroa_clo_cls(blocks: Val, b: Val, nb: Val, cctx: Val, st: Val) -> Val {
     if (b >= nb) {
         st
     } else {
@@ -3221,7 +3384,8 @@ pub fn xa_air_sroa_clo_cls(blocks: Val, b: Val, nb: Val, cctx: Val, st: Val) -> 
 }
 
 /// Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
-pub fn xa_air_sroa_clo_analyze(fn_: Val, roots: Val, fm: Val) -> Val {
+// local
+fn xa_air_sroa_clo_analyze(fn_: Val, roots: Val, fm: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let cfg = xa_air_sroa_cfg_loop(blocks, 0, nb, HashMap::new(), HashMap::new());
@@ -3242,7 +3406,8 @@ pub fn xa_air_sroa_clo_analyze(fn_: Val, roots: Val, fm: Val) -> Val {
 }
 
 /// First closure root of `rns` free of escapes with at least one site, or nil.
-pub fn xa_air_sroa_clo_pick(rns: Val, an: Val) -> Val {
+// local
+fn xa_air_sroa_clo_pick(rns: Val, an: Val) -> Val {
     if rns.is_none() {
         None
     } else if ((!((nth(3, an)).contains_key(head(rns)))) && pairp((nth(4, an)).get(head(rns)))) {
@@ -3253,7 +3418,8 @@ pub fn xa_air_sroa_clo_pick(rns: Val, an: Val) -> Val {
 }
 
 /// First higher-order site `(key . (hof . name))` among `sites`, or nil.
-pub fn xa_air_sroa_clo_hof_site(sites: Val) -> Val {
+// local
+fn xa_air_sroa_clo_hof_site(sites: Val) -> Val {
     if sites.is_none() {
         None
     } else if pairp(tail(head(sites))) {
@@ -3264,7 +3430,8 @@ pub fn xa_air_sroa_clo_hof_site(sites: Val) -> Val {
 }
 
 /// Instruction at key `key` of a block vector.
-pub fn xa_air_sroa_inst_at(blocks: Val, key: Val) -> Val {
+// local
+fn xa_air_sroa_inst_at(blocks: Val, key: Val) -> Val {
     al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, al_wrap(al_div(key, 1048576)))), al_mod(key, 1048576))
 }
 
@@ -3289,7 +3456,8 @@ pub fn xa_air_sroa_param_vars(ps: Val, acc: Val) -> Val {
 }
 
 /// Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
-pub fn xa_air_sroa_clo_call(ins: Val, tgt: Val, caps: Val, rest: Val) -> Val {
+// local
+fn xa_air_sroa_clo_call(ins: Val, tgt: Val, caps: Val, rest: Val) -> Val {
     xa_air_mk_inst(
         xa_air_inst_dsts(ins),
         "call",
@@ -3301,7 +3469,8 @@ pub fn xa_air_sroa_clo_call(ins: Val, tgt: Val, caps: Val, rest: Val) -> Val {
 }
 
 /// Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
-pub fn xa_air_sroa_clo_reps(sites: Val, blocks: Val, tgt: Val, caps: Val, reps: Val) -> Val {
+// local
+fn xa_air_sroa_clo_reps(sites: Val, blocks: Val, tgt: Val, caps: Val, reps: Val) -> Val {
     if sites.is_none() {
         reps
     } else {
@@ -3315,7 +3484,8 @@ pub fn xa_air_sroa_clo_reps(sites: Val, blocks: Val, tgt: Val, caps: Val, reps: 
 
 /// Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 /// direct call returning its result. Returns (treps . taken).
-pub fn xa_air_sroa_clo_treps(sites: Val, blocks: Val, tgt: Val, caps: Val, spec: Val, vt: Val, taken: Val, treps: Val) -> Val {
+// local
+fn xa_air_sroa_clo_treps(sites: Val, blocks: Val, tgt: Val, caps: Val, spec: Val, vt: Val, taken: Val, treps: Val) -> Val {
     if sites.is_none() {
         cons(treps, taken)
     } else {
@@ -3337,7 +3507,8 @@ pub fn xa_air_sroa_clo_treps(sites: Val, blocks: Val, tgt: Val, caps: Val, spec:
 }
 
 /// Dropped alias parameters of closure root `rn`: block name -> indices.
-pub fn xa_air_sroa_clo_drop(ps: Val, alias: Val, pmap: Val, rn: Val, drop: Val) -> Val {
+// local
+fn xa_air_sroa_clo_drop(ps: Val, alias: Val, pmap: Val, rn: Val, drop: Val) -> Val {
     if ps.is_none() {
         drop
     } else {
@@ -3351,7 +3522,8 @@ pub fn xa_air_sroa_clo_drop(ps: Val, alias: Val, pmap: Val, rn: Val, drop: Val) 
 }
 
 /// Instructions of one block under the replacements `reps`, reversed onto `acc`.
-pub fn xa_air_sroa_clo_rw_insts(insts: Val, i: Val, n: Val, b: Val, reps: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_clo_rw_insts(insts: Val, i: Val, n: Val, b: Val, reps: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -3362,7 +3534,8 @@ pub fn xa_air_sroa_clo_rw_insts(insts: Val, i: Val, n: Val, b: Val, reps: Val, a
 
 /// Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 /// their edge arguments dropped.
-pub fn xa_air_sroa_clo_rw(blocks: Val, b: Val, nb: Val, reps: Val, treps: Val, drop: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_clo_rw(blocks: Val, b: Val, nb: Val, reps: Val, treps: Val, drop: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -3399,7 +3572,8 @@ pub fn xa_air_sroa_clo_rw(blocks: Val, b: Val, nb: Val, reps: Val, treps: Val, d
 
 /// Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 /// as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
-pub fn xa_air_sroa_clo_apply(blocks: Val, an: Val, rn: Val, tgt: Val, caps: Val, spec: Val, drop0: Val) -> Val {
+// local
+fn xa_air_sroa_clo_apply(blocks: Val, an: Val, rn: Val, tgt: Val, caps: Val, spec: Val, drop0: Val) -> Val {
     let sites = (nth(4, an)).get(rn);
     let nb = blocks.len();
     let tr = xa_air_sroa_clo_treps(sites, blocks, tgt, caps, spec, xa_air_sroa_defnames(blocks, 0, nb, HashMap::new()), HashMap::new(), HashMap::new());
@@ -3407,7 +3581,8 @@ pub fn xa_air_sroa_clo_apply(blocks: Val, an: Val, rn: Val, tgt: Val, caps: Val,
 }
 
 /// True when no block of `blocks` ends in a direct or unknown tail call.
-pub fn xa_air_sroa_no_tail_p(blocks: Val, b: i64, nb: i64) -> Val {
+// local
+fn xa_air_sroa_no_tail_p(blocks: Val, b: i64, nb: i64) -> Val {
     if (b >= nb) {
         true
     } else if al_truthy(&({
@@ -3421,7 +3596,8 @@ pub fn xa_air_sroa_no_tail_p(blocks: Val, b: i64, nb: i64) -> Val {
 }
 
 /// True when a site list holds a tail site.
-pub fn xa_air_sroa_has_tail_p(sites: Val) -> Val {
+// local
+fn xa_air_sroa_has_tail_p(sites: Val) -> Val {
     if sites.is_none() {
         None
     } else if al_eq(tail(head(sites)), sym("tail")) {
@@ -3433,7 +3609,8 @@ pub fn xa_air_sroa_has_tail_p(sites: Val) -> Val {
 
 /// Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 /// leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
-pub fn xa_air_sroa_hof_spec(h: Val, idx: Val, tgt: Val, nparams: Val, ncaps: Val, name: Val, fm: Val) -> Val {
+// local
+fn xa_air_sroa_hof_spec(h: Val, idx: Val, tgt: Val, nparams: Val, ncaps: Val, name: Val, fm: Val) -> Val {
     let blocks = xa_air_fn_blocks(h);
     let nb = blocks.len();
     let e = blocks[0];
@@ -3478,7 +3655,8 @@ pub fn xa_air_sroa_hof_spec(h: Val, idx: Val, tgt: Val, nparams: Val, ncaps: Val
 }
 
 /// True when an operand list names one of the functions of `pend` by symbol.
-pub fn xa_air_sroa_names_pend_p(ops: Val, pend: Val) -> Val {
+// local
+fn xa_air_sroa_names_pend_p(ops: Val, pend: Val) -> Val {
     if ops.is_none() {
         None
     } else if (al_eq(xa_air_v_op_tag(head(ops)), sym("imm-sym")) &&
@@ -3490,7 +3668,8 @@ pub fn xa_air_sroa_names_pend_p(ops: Val, pend: Val) -> Val {
 }
 
 /// True when some instruction of `insts` names a function of `pend`.
-pub fn xa_air_sroa_insts_pend_p(insts: Val, i: i64, n: i64, pend: Val) -> Val {
+// local
+fn xa_air_sroa_insts_pend_p(insts: Val, i: i64, n: i64, pend: Val) -> Val {
     if (i >= n) {
         None
     } else if al_truthy(&(xa_air_sroa_names_pend_p(xa_air_inst_args(al_vec_ref(insts, i)), pend))) {
@@ -3501,7 +3680,8 @@ pub fn xa_air_sroa_insts_pend_p(insts: Val, i: i64, n: i64, pend: Val) -> Val {
 }
 
 /// True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
-pub fn xa_air_sroa_refs_pend_p(blocks: Val, b: i64, nb: i64, pend: Val) -> Val {
+// local
+fn xa_air_sroa_refs_pend_p(blocks: Val, b: i64, nb: i64, pend: Val) -> Val {
     if (b >= nb) {
         None
     } else {
@@ -3517,7 +3697,8 @@ pub fn xa_air_sroa_refs_pend_p(blocks: Val, b: i64, nb: i64, pend: Val) -> Val {
 }
 
 /// Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
-pub fn xa_air_sroa_dead_clo_insts(insts: Val, i: i64, n: i64, names: Val, uses: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_dead_clo_insts(insts: Val, i: i64, n: i64, names: Val, uses: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -3535,7 +3716,8 @@ pub fn xa_air_sroa_dead_clo_insts(insts: Val, i: i64, n: i64, names: Val, uses: 
 }
 
 /// Blocks without the unused allocations of the devirtualized closures.
-pub fn xa_air_sroa_dead_clo_blks(blocks: Val, b: i64, nb: i64, names: Val, uses: Val, acc: Val) -> Val {
+// local
+fn xa_air_sroa_dead_clo_blks(blocks: Val, b: i64, nb: i64, names: Val, uses: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -3556,7 +3738,8 @@ pub fn xa_air_sroa_dead_clo_blks(blocks: Val, b: i64, nb: i64, names: Val, uses:
 
 /// Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 /// the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
-pub fn xa_air_sroa_clo_hof(fn_: Val, an: Val, rn: Val, site: Val, ename: Val, fm: Val, dk: Val, pend: Val) -> Val {
+// local
+fn xa_air_sroa_clo_hof(fn_: Val, an: Val, rn: Val, site: Val, ename: Val, fm: Val, dk: Val, pend: Val) -> Val {
     let info = (nth(0, an)).get(rn);
     let hname = nth(1, tail(site));
     let pos = nth(2, tail(site));
@@ -3586,7 +3769,8 @@ pub fn xa_air_sroa_clo_hof(fn_: Val, an: Val, rn: Val, site: Val, ename: Val, fm
 
 /// One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 /// (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
-pub fn xa_air_sroa_clo_step(fn_: Val, an: Val, rn: Val, ef: Val, fm: Val, dk: Val, pend: Val) -> Val {
+// local
+fn xa_air_sroa_clo_step(fn_: Val, an: Val, rn: Val, ef: Val, fm: Val, dk: Val, pend: Val) -> Val {
     let sites = (nth(4, an)).get(rn);
     let hs = xa_air_sroa_clo_hof_site(sites);
     let ename = xa_air_fn_name(ef);
@@ -3608,7 +3792,8 @@ pub fn xa_air_sroa_clo_step(fn_: Val, an: Val, rn: Val, ef: Val, fm: Val, dk: Va
 
 /// Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 /// `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
-pub fn xa_air_sroa_clo_iter(fn_: Val, fm: Val, dk: Val, pend: Val, names: Val, skip: Val, fuel: i64) -> Val {
+// local
+fn xa_air_sroa_clo_iter(fn_: Val, fm: Val, dk: Val, pend: Val, names: Val, skip: Val, fuel: i64) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let roots = xa_air_sroa_del_all(map_keys(skip), xa_air_sroa_clo_roots(blocks, 0, blocks.len(), fm, HashMap::new()));
     let an = (if (roots.len() == 0) { None } else { xa_air_sroa_clo_analyze(fn_, roots, fm) });
@@ -3630,7 +3815,8 @@ pub fn xa_air_sroa_clo_iter(fn_: Val, fm: Val, dk: Val, pend: Val, names: Val, s
 
 /// Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 /// the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
-pub fn xa_air_sroa_clo_fn(fn_: Val, fm: Val, dk: Val) -> Val {
+// local
+fn xa_air_sroa_clo_fn(fn_: Val, fm: Val, dk: Val) -> Val {
     if (!(al_truthy(&(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn_), "loop-opt"))))) {
         fn_
     } else {
@@ -3682,7 +3868,8 @@ pub fn xa_air_sroa_clo_fns(fns: Val, dk: Val) -> Val {
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 /// `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 /// function that had none, so no other pass can have retargeted their failure edges.
-pub fn xa_air_sroa_fn_loop(fn_: Val, fuel: i64, tails_ok: Val) -> Val {
+// local
+fn xa_air_sroa_fn_loop(fn_: Val, fuel: i64, tails_ok: Val) -> Val {
     if (fuel <= 0) {
         fn_
     } else {
@@ -3700,13 +3887,15 @@ pub fn xa_air_sroa_fn_loop(fn_: Val, fuel: i64, tails_ok: Val) -> Val {
 }
 
 /// True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
-pub fn xa_air_sroa_has_vg_p(fn_: Val) -> Val {
+// local
+fn xa_air_sroa_has_vg_p(fn_: Val) -> Val {
     let bi = xa_air_sroa_blkidx(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len(), HashMap::new());
     xa_air_sroa_vg_name_in_p(map_keys(bi))
 }
 
 /// True when some name of `ns` starts with `sroa_vg`.
-pub fn xa_air_sroa_vg_name_in_p(ns: Val) -> Val {
+// local
+fn xa_air_sroa_vg_name_in_p(ns: Val) -> Val {
     if ns.is_none() {
         None
     } else if ((head(ns).len() > 7) &&
@@ -3870,7 +4059,8 @@ pub fn xa_air_opt_sroa_inl_kinds(fn_: Val, data_kinds: Val) -> Val {
 }
 
 /// True when every block ending in `trap` is marked `cold`.
-pub fn xa_air_sroa_traps_cold_p(blocks: Val, b: Val, nb: Val) -> Val {
+// local
+fn xa_air_sroa_traps_cold_p(blocks: Val, b: Val, nb: Val) -> Val {
     if (b >= nb) {
         true
     } else {
@@ -3887,7 +4077,8 @@ pub fn xa_air_sroa_traps_cold_p(blocks: Val, b: Val, nb: Val) -> Val {
 }
 
 /// True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
-pub fn xa_air_sroa_returns_fresh_p(blocks: Val, b: Val, nb: Val) -> Val {
+// local
+fn xa_air_sroa_returns_fresh_p(blocks: Val, b: Val, nb: Val) -> Val {
     if (b >= nb) {
         None
     } else {
@@ -3908,7 +4099,8 @@ pub fn xa_air_sroa_returns_fresh_p(blocks: Val, b: Val, nb: Val) -> Val {
 }
 
 /// True when `insts` define `v` by a fresh-record instruction.
-pub fn xa_air_sroa_defined_fresh_p(insts: Val, i: Val, n: Val, v: Val) -> Val {
+// local
+fn xa_air_sroa_defined_fresh_p(insts: Val, i: Val, n: Val, v: Val) -> Val {
     if (i >= n) {
         None
     } else if (xa_air_sroa_dst1(al_vec_ref(insts, i)) == v) {

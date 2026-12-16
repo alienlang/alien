@@ -1,8 +1,9 @@
 % [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/9, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/11, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_push_list_tbl/5, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_vec_typ_p/1, xa_o2_bce_seed_eql/3, xa_o2_bce_seed_eql_j/7, xa_o2_bce_seed_eql_k/7, xa_o2_bce_rel_param_ok_p/4, xa_o2_bce_name_count/3, xa_o2_bce_seed_lenk/6, xa_o2_bce_caller_info/3, xa_o2_bce_arg_ptype/4, xa_o2_bce_ptype_of/3, xa_o2_bce_same_var_p/3, xa_o2_bce_ext_eql_p/5, xa_o2_bce_self_pass_p/4, xa_o2_bce_eql_filter/8, xa_o2_bce_lenk_filter/8, xa_o2_bce_rel_merge/9, xa_o2_bce_collect_eql/3, xa_o2_bce_collect_lenk/3, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_borrow_rawt_p/1, xa_o2_nth_or_nil/2, xa_o2_param_index/3, xa_o2_param_borrow_p/3, xa_o2_borrow_mset/4, xa_o2_pre_cap_guard/2, xa_o2_pre_call_cap_guard/3, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4]).
+-export([xa_o2_mod_has_raw_struct_p/1, xa_o2_mres_build/3, xa_o2_total_candset_loop/2, xa_o2_bce_avl_true/2, xa_o2_bce_count_bnd/3, xa_o2_bce_push_case/4, xa_o2_bce_rel_merge/9, xa_ast_exceeds_depth_p/2, xa_ast_equal_p/2, xa_o2_split_names_loop/5, xa_o2_transform_mod_mres_opts/3, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4]).
 
 %% Scans all module functions to detect whether any raw unboxed struct is constructed.
+% local
 xa_o2_has_raw_struct_defuns(Names, Funs) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> nil;
@@ -28,6 +29,7 @@ xa_o2_mod_has_raw_struct_p(Mod) ->
     end.
 
 %% Unary builtins guaranteed never to allocate heap memory or trigger GC.
+% local
 xa_o2_noalloc_builtin1_p(Hn) ->
     xa_set_has(
         Hn,
@@ -36,6 +38,7 @@ xa_o2_noalloc_builtin1_p(Hn) ->
 
 %% Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
 %% boxing cannot occur).
+% local
 xa_o2_noalloc_builtin2_p(Hn, Args, Hasraw) ->
     case (Hn =:= "vec-ref") of
         true -> (al_nth(1, Args) =:= 0);
@@ -73,6 +76,7 @@ xa_o2_noalloc_builtin2_p(Hn, Args, Hasraw) ->
     end.
 
 %% Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
+% local
 xa_o2_noalloc_builtin_p(Hn, Args, Hasraw) ->
     Argc = xa_list_len(Args),
     case (Argc =:= 1) of
@@ -91,6 +95,7 @@ xa_o2_noalloc_builtin_p(Hn, Args, Hasraw) ->
     end.
 
 %% Validates and pushes all `cond` test and body expressions onto the `-O2` non-allocating checker stack.
+% local
 xa_o2_noalloc_push_cond(Cls, Shad, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> al_cons(true, Stk);
@@ -103,6 +108,7 @@ xa_o2_noalloc_push_cond(Cls, Shad, Stk) ->
     end.
 
 %% Validates and pushes all `case` clause bodies onto the `-O2` non-allocating checker stack.
+% local
 xa_o2_noalloc_push_case(Cls, Shad, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> al_cons(true, Stk);
@@ -115,6 +121,7 @@ xa_o2_noalloc_push_case(Cls, Shad, Stk) ->
     end.
 
 %% Sequentially pushes `let*` RHSs and extends `shad` for `-O2` non-allocating body analysis.
+% local
 xa_o2_noalloc_letstar_step(Bnds, Lbody, Shad, Rem) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> al_cons(true, xa_push_exprs_with(Shad, Rem, Lbody));
@@ -131,6 +138,7 @@ xa_o2_noalloc_letstar_step(Bnds, Lbody, Shad, Rem) ->
     end.
 
 %% Explicit-stack verifier checking that every call in a function body is a non-allocating builtin or in `curset`.
+% local
 xa_o2_noalloc_body_loop(Stk, Funs, Curset, Hasraw) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -256,6 +264,7 @@ xa_o2_noalloc_body_loop(Stk, Funs, Curset, Hasraw) ->
     end.
 
 %% Checks whether a function body performs zero heap allocations under the current candidate `noalloc` set.
+% local
 xa_o2_noalloc_body_ok_p(Params, Body, Funs, Curset, Hasraw) ->
     Shad0 = xa_sym_set_add_list(Params, nil),
     xa_o2_noalloc_body_loop(xa_push_exprs_with(Shad0, nil, Body), Funs, Curset, Hasraw).
@@ -284,6 +293,7 @@ xa_o2_mres_build(Names, Funs, Acc) ->
 
 %% Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
 %% direct user calls, reusing precomputed `mres-tbl` entries when available.
+% local
 xa_o2_noalloc_seed_with(Names, Funs, Hasraw, MresTbl, Cands, Candlist) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Cands, Candlist);
@@ -322,6 +332,7 @@ xa_o2_noalloc_seed_with(Names, Funs, Hasraw, MresTbl, Cands, Candlist) ->
     end.
 
 %% Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank.
+% local
 xa_o2_noalloc_fixpt_step(Todo, Funs, Curset, Hasraw, Nextset, Nextlist, Changed) ->
     case (Todo =:= nil orelse Todo =:= []) of
         true ->
@@ -348,6 +359,7 @@ xa_o2_noalloc_fixpt_step(Todo, Funs, Curset, Hasraw, Nextset, Nextlist, Changed)
     end.
 
 %% Greatest-fixpoint loop converging on the exact set of inter-procedurally non-allocating functions.
+% local
 xa_o2_noalloc_fixpt(Candlist, Funs, Curset, Hasraw) ->
     case (Candlist =:= nil orelse Candlist =:= []) of
         true -> nil;
@@ -355,12 +367,14 @@ xa_o2_noalloc_fixpt(Candlist, Funs, Curset, Hasraw) ->
     end.
 
 %% Top-level `-O2` non-allocating function analysis (`noalloc`) reusing precomputed `mres-tbl` entries.
+% local
 xa_o2_compute_noalloc_with(Mod, Hasraw, MresTbl) ->
     Sr = xa_o2_noalloc_seed_with(xa_cmod_xcmfunord(Mod), xa_cmod_xcmfuns(Mod), Hasraw, MresTbl, nil, nil),
     xa_o2_noalloc_fixpt(al_cdr(Sr), xa_cmod_xcmfuns(Mod), al_car(Sr), Hasraw).
 
 %% Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist,
 %% reusing precomputed `mres-tbl` entries when available.
+% local
 xa_o2_total_seed_cands_with(Names, Funs, Fncaps, Globs, Tfn, Ftypes, Stypes, MresTbl, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
@@ -430,6 +444,7 @@ xa_o2_total_candset_loop(Cands, Acc) ->
     end.
 
 %% Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
+% local
 xa_o2_total_cand_ok_p(It, Tset, Funs, Ftypes, Stypes, Globs) ->
     Fn = al_nth(0, It),
     Body = al_nth(1, It),
@@ -459,6 +474,7 @@ xa_o2_total_cand_ok_p(It, Tset, Funs, Ftypes, Stypes, Globs) ->
 
 %% Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
 %% permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
+% local
 xa_o2_total_prefilter(Cands, Candset, Funs, Ftypes, Stypes, Globs, Acc) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> lists:reverse(Acc);
@@ -472,6 +488,7 @@ xa_o2_total_prefilter(Cands, Candset, Funs, Ftypes, Stypes, Globs, Acc) ->
 
 %% Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 %% into `totaltbl`.
+% local
 xa_o2_total_round_step(Todo, Curset, Funs, Ftypes, Stypes, Globs, Nextset, Remcands, Changed) ->
     case (Todo =:= nil orelse Todo =:= []) of
         true -> [Changed, Nextset, lists:reverse(Remcands)];
@@ -507,6 +524,7 @@ xa_o2_total_round_step(Todo, Curset, Funs, Ftypes, Stypes, Globs, Nextset, Remca
     end.
 
 %% Least-fixpoint loop (up to 8 rounds) growing the set of inter-procedurally total, trap-free pure functions.
+% local
 xa_o2_total_rounds(Todo, Curset, Round, Funs, Ftypes, Stypes, Globs) ->
     case ((Todo =:= nil orelse Todo =:= []) orelse (Round >= 8)) of
         true -> Curset;
@@ -520,6 +538,7 @@ xa_o2_total_rounds(Todo, Curset, Round, Funs, Ftypes, Stypes, Globs) ->
 
 %% Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
 %% before least-fixpoint rounds.
+% local
 xa_o2_compute_totaltbl_with(Mod, MresTbl) ->
     Names = xa_cmod_xcmfunord(Mod),
     Funs = xa_cmod_xcmfuns(Mod),
@@ -563,6 +582,7 @@ xa_o2_compute_totaltbl_with(Mod, MresTbl) ->
 
 %% True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
 %% accepts every value, so the compiled entry checks nothing.
+% local
 xa_o2_ptypes_guard_free_p(Ptypes) ->
     case (Ptypes =:= nil orelse Ptypes =:= []) of
         true -> true;
@@ -575,6 +595,7 @@ xa_o2_ptypes_guard_free_p(Ptypes) ->
 %% Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
 %% runs without a type table, so it cannot match call arguments against parameter guards that every compiled
 %% build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+% local
 xa_o2_total_guard_free(Names, Totaltbl, Ftypes, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -604,6 +625,7 @@ xa_o2_total_guard_free(Names, Totaltbl, Ftypes, Acc) ->
 
 %% Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 %% bounds-check elimination.
+% local
 xa_o2_bce_ctr_typ_p(Tp) ->
     ((Tp =:= "str") orelse
         (Tp =:= "vec") orelse
@@ -615,6 +637,7 @@ xa_o2_bce_ctr_typ_p(Tp) ->
         (Tp =:= "slice")).
 
 %% Maps each length builtin to the container type whose length it returns (`"any"` for polymorphic `len`).
+% local
 xa_o2_bce_len_op_typ(Hn) ->
     case (Hn =:= "len") of
         true -> "any";
@@ -646,10 +669,12 @@ xa_o2_bce_len_op_typ(Hn) ->
     end.
 
 %% Identifies length builtins (`*-len`, `string-length`, `map-len`) whose result is guaranteed `>= 0`.
+% local
 xa_o2_bce_ge0_len_op_p(Hn) ->
     ((not al_null(xa_o2_bce_len_op_typ(Hn))) orelse (Hn =:= "map-len")).
 
 %% Verifies a builtin name is shadowed by neither local binders nor user function definitions during BCE.
+% local
 xa_o2_bce_unshad_bi_p(Hn, Shad, Funs) ->
     (al_null(xa_sb_has_p(Hn, Shad)) andalso al_null(xa_sb_has_p(Hn, Funs))).
 
@@ -658,6 +683,7 @@ xa_o2_bce_avl_true(Nm, Set) ->
     (not al_null(xa_sb_get_val(Nm, Set))).
 
 %% Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical.
+% local
 xa_o2_bce_del_key(M, Nm) ->
     case (M =:= nil orelse M =:= []) of
         true -> nil;
@@ -672,35 +698,43 @@ xa_o2_bce_del_key(M, Nm) ->
     end.
 
 %% Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`).
+% local
 xa_o2_bce_env_shad(Benv) ->
     al_nth(0, Benv).
 
 %% Extracts the local gradual type environment from slot 1 of a BCE environment (`benv`).
+% local
 xa_o2_bce_env_tenv(Benv) ->
     al_nth(1, Benv).
 
 %% Extracts the proven non-negative (`>= 0`) variable set from slot 2 of a BCE environment (`benv`).
+% local
 xa_o2_bce_env_ge0(Benv) ->
     al_nth(2, Benv).
 
 %% Extracts the `var <= (len ctr)` relation map from slot 3 of a BCE environment (`benv`).
+% local
 xa_o2_bce_env_lelen(Benv) ->
     al_nth(3, Benv).
 
 %% Extracts the strict upper-bound (`var < bnd`) map from slot 4 of a BCE environment (`benv`).
+% local
 xa_o2_bce_env_ltbnd(Benv) ->
     al_nth(4, Benv).
 
 %% Extracts the proven constant upper-bound (`var <= k`) map from slot 5 of a BCE environment (`benv`).
+% local
 xa_o2_bce_env_maxk(Benv) ->
     al_nth(5, Benv).
 
 %% Constructs a 6-slot BCE path-refinement environment `(shad tenv ge0 lelen ltbnd maxk)`.
+% local
 xa_o2_bce_env_mk(Shad, Tenv, Ge0, Lelen, Ltbnd, Maxk) ->
     [Shad, Tenv, Ge0, Lelen, Ltbnd, Maxk].
 
 %% Maps container type predicates (`stringp`, `vecp`, `*-vecp`, `slicep`) to the container type they refine
 %% on true paths.
+% local
 xa_o2_bce_pred_typ(Hn) ->
     case (Hn =:= "stringp") of
         true -> "str";
@@ -732,11 +766,13 @@ xa_o2_bce_pred_typ(Hn) ->
     end.
 
 %% Records a strict upper-bound relation `nm < bnd` (`('var . v)` or `('len . ctr)`) in `ltbnd`.
+% local
 xa_o2_bce_add_ltbnd(Nm, Bnd, Ltbnd) ->
     Cur = xa_sb_get_val(Nm, Ltbnd),
     xa_avl_put(Nm, al_cons(Bnd, Cur), Ltbnd).
 
 %% Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names.
+% local
 xa_o2_bce_add_lelen(Nm, Vk, Lelen) ->
     Cur = xa_sb_get_val(Nm, Lelen),
     case al_truthy(xa_str_in_list_p(Vk, Cur)) of
@@ -745,6 +781,7 @@ xa_o2_bce_add_lelen(Nm, Vk, Lelen) ->
     end.
 
 %% Tightens a variable's proven constant upper bound `nm <= k` in `maxk` when `k` is within safe fixnum limits.
+% local
 xa_o2_bce_add_maxk(Nm, K, Maxk) ->
     case (al_null(is_number(K)) orelse (K < -1048576) orelse (K > 1000000000)) of
         true -> Maxk;
@@ -757,6 +794,7 @@ xa_o2_bce_add_maxk(Nm, K, Maxk) ->
     end.
 
 %% Normalizes comparison ops (`<`, `<=`, `>`, `>=`, `=`, and `fx*` variants) under branch truth polarity `wt`.
+% local
 xa_o2_bce_cmp_op(Hn, Wt) ->
     case ((Hn =:= "fx<") orelse (Hn =:= "<")) of
         true -> case al_truthy(Wt) of
@@ -788,6 +826,7 @@ xa_o2_bce_cmp_op(Hn, Wt) ->
     end.
 
 %% Tests whether a comparison builtin is a fixnum-only `fx*` comparison (which also refines operands to `i64`).
+% local
 xa_o2_bce_fx_cmp_op_p(Hn) ->
     ((Hn =:= "fx<") orelse
         (Hn =:= "fx<=") orelse
@@ -796,6 +835,7 @@ xa_o2_bce_fx_cmp_op_p(Hn) ->
         (Hn =:= "fx=")).
 
 %% Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`).
+% local
 xa_o2_bce_known_fix_p(Nm, Benv) ->
     case (xa_typ_env_get(Nm, xa_o2_bce_env_tenv(Benv)) =:= 1) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -804,6 +844,7 @@ xa_o2_bce_known_fix_p(Nm, Benv) ->
     end.
 
 %% Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`.
+% local
 xa_o2_bce_len_call_var(Expr, Shad, Funs, Mset) ->
     case ((is_list(Expr) andalso Expr =/= []) andalso
         is_atom(al_car(Expr)) andalso
@@ -827,6 +868,7 @@ xa_o2_bce_len_call_var(Expr, Shad, Funs, Mset) ->
 
 %% Path-refines `benv` from an `e1 < e2` or `e1 <= e2` fact (deriving `ge0`, `maxk`, `lelen`, and `ltbnd`
 %% including `len - k`).
+% local
 xa_o2_bce_narrow_cmp_lt(Cop, Isfx, E1, E2, Benv, Funs, Mset) ->
     Shad = xa_o2_bce_env_shad(Benv),
     Tenv = xa_o2_bce_env_tenv(Benv),
@@ -950,6 +992,7 @@ xa_o2_bce_narrow_cmp_lt(Cop, Isfx, E1, E2, Benv, Funs, Mset) ->
     end.
 
 %% Path-refines `benv` from an `e1 = e2` equality against a non-negative constant or container `(len ctr)`.
+% local
 xa_o2_bce_narrow_cmp_eq(Isfx, E1, E2, Benv, Funs, Mset) ->
     Shad = xa_o2_bce_env_shad(Benv),
     Tenv = xa_o2_bce_env_tenv(Benv),
@@ -1054,6 +1097,7 @@ xa_o2_bce_narrow_cmp_eq(Isfx, E1, E2, Benv, Funs, Mset) ->
     end.
 
 %% Explicit-stack path-refiner propagating `and`/`or`/`not`, container predicates, and integer comparisons into `benv`.
+% local
 xa_o2_bce_narrow_loop(Wl, Benv, Funs, Mset) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> Benv;
@@ -1139,10 +1183,12 @@ xa_o2_bce_narrow_loop(Wl, Benv, Funs, Mset) ->
     end.
 
 %% Refines `benv` along the true (`wt=t`) or false (`wt=nil`) branch of a condition expression `tst`.
+% local
 xa_o2_bce_narrow(Tst, Wt, Benv, Funs, Mset) ->
     xa_o2_bce_narrow_loop([al_cons(Tst, Wt)], Benv, Funs, Mset).
 
 %% Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow.
+% local
 xa_o2_bce_var_bounded_p(Nm, Benv) ->
     case (al_truthy(xa_o2_bce_avl_true(Nm, xa_o2_bce_env_lelen(Benv))) orelse
         al_truthy(xa_o2_bce_avl_true(Nm, xa_o2_bce_env_maxk(Benv)))) of
@@ -1156,6 +1202,7 @@ xa_o2_bce_var_bounded_p(Nm, Benv) ->
     end.
 
 %% Checks whether any `ltbnd` target of a variable is a container length or itself upper-bounded in `lelen`/`maxk`.
+% local
 xa_o2_bce_ltbnd_bounded_p(Bnds, Benv) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> nil;
@@ -1175,6 +1222,7 @@ xa_o2_bce_ltbnd_bounded_p(Bnds, Benv) ->
 
 %% Checks whether an operand is bounded above (safe fixnum constant, bounded variable, or length call) so `+
 %% k` cannot overflow.
+% local
 xa_o2_bce_expr_bounded_p(Expr, Benv, Funs, Mset) ->
     case is_number(Expr) of
         true -> case al_truthy(xa_fixnum_fits(Expr)) of true -> (Expr =< 1000000000000); false -> nil end;
@@ -1196,6 +1244,7 @@ xa_o2_bce_expr_bounded_p(Expr, Benv, Funs, Mset) ->
     end.
 
 %% Proves `(+ a k) >= 0` without fixnum overflow when `a` is non-negative/bounded and `0 <= k <= 1024`.
+% local
 xa_o2_bce_add_ge0_pair_p(A, K, Benv, Funs, Mset) ->
     case (al_null(is_number(K)) orelse (K < 0) orelse al_null(xa_fixnum_fits(K))) of
         true -> nil;
@@ -1229,6 +1278,7 @@ xa_o2_bce_add_ge0_pair_p(A, K, Benv, Funs, Mset) ->
 
 %% Proves an argument expression is statically `>= 0` (non-negative constant, `ge0` var, length call, or
 %% bounded `a + k`).
+% local
 xa_o2_bce_arg_ge0_p(Expr, Benv, Funs, Mset) ->
     case is_number(Expr) of
         true -> case (Expr >= 0) of true -> xa_fixnum_fits(Expr); false -> nil end;
@@ -1258,6 +1308,7 @@ xa_o2_bce_arg_ge0_p(Expr, Benv, Funs, Mset) ->
     end.
 
 %% Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`).
+% local
 xa_o2_bce_expr_lelen_pairs(Expr, Benv, Funs, Mset) ->
     Lc = xa_o2_bce_len_call_var(Expr, xa_o2_bce_env_shad(Benv), Funs, Mset),
     case (not (Lc =:= nil orelse Lc =:= [])) of
@@ -1302,6 +1353,7 @@ xa_o2_bce_expr_lelen_pairs(Expr, Benv, Funs, Mset) ->
     end.
 
 %% Wraps bare container variable names as `("any" . var)` pairs for uniform `lelen` matching.
+% local
 xa_o2_bce_wrap_any_vars(Vs, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> Acc;
@@ -1310,6 +1362,7 @@ xa_o2_bce_wrap_any_vars(Vs, Acc) ->
 
 %% Verifies an argument's `lelen` proof matches container argument `vnm` and confirms `vnm` has a valid
 %% indexed container type.
+% local
 xa_o2_bce_lelen_match_vk_p(Pairs, Vnm, PtK, Tenv) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> nil;
@@ -1336,6 +1389,7 @@ xa_o2_bce_lelen_match_vk_p(Pairs, Vnm, PtK, Tenv) ->
     end.
 
 %% Builds an AVL set of shadowed variable names to purge stale relational BCE facts.
+% local
 xa_o2_bce_names_to_set(Names, Acc) ->
     case ((Names =:= nil orelse Names =:= []) orelse al_null((is_list(Names) andalso Names =/= []))) of
         true -> Acc;
@@ -1352,6 +1406,7 @@ xa_o2_bce_names_to_set(Names, Acc) ->
     end.
 
 %% Removes shadowed container variable names from one variable's `lelen` target list.
+% local
 xa_o2_bce_filter_lelen_vals(Vs, Badset, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> lists:reverse(Acc);
@@ -1368,6 +1423,7 @@ xa_o2_bce_filter_lelen_vals(Vs, Badset, Acc) ->
     end.
 
 %% Removes bounds referencing shadowed variables from one variable's `ltbnd` target list.
+% local
 xa_o2_bce_filter_ltbnd_vals(Bs, Badset, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> lists:reverse(Acc);
@@ -1384,6 +1440,7 @@ xa_o2_bce_filter_ltbnd_vals(Bs, Badset, Acc) ->
     end.
 
 %% Prunes invalidated variables from each key's `ltbnd` or `lelen` fact list in a BCE map, dropping keys whose entries empty out.
+% local
 xa_o2_bce_purge_keys(Ks, Tr, Islt, Badset, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -1409,6 +1466,7 @@ xa_o2_bce_purge_keys(Ks, Tr, Islt, Badset, Acc) ->
     end.
 
 %% Purges all relational `lelen`/`ltbnd` facts targeting any variable in `names` when those names are rebound.
+% local
 xa_o2_bce_purge_targets_benv(Names, Benv) ->
     Olel = xa_o2_bce_env_lelen(Benv),
     Oltb = xa_o2_bce_env_ltbnd(Benv),
@@ -1443,6 +1501,7 @@ xa_o2_bce_purge_targets_benv(Names, Benv) ->
     end.
 
 %% Clears all direct `tenv`/`ge0`/`lelen`/`ltbnd`/`maxk` facts for newly bound/shadowed variable names in `benv`.
+% local
 xa_o2_bce_clear_names_benv(Names, Benv) ->
     case ((Names =:= nil orelse Names =:= []) orelse al_null((is_list(Names) andalso Names =/= []))) of
         true -> Benv;
@@ -1469,11 +1528,13 @@ xa_o2_bce_clear_names_benv(Names, Benv) ->
     end.
 
 %% Soundly updates `benv` on lexical rebinding by clearing direct facts and purging relational bounds on shadowed names.
+% local
 xa_o2_bce_shadow_names_benv(Names, Mset, Benv) ->
     xa_o2_bce_purge_targets_benv(Names, xa_o2_bce_clear_names_benv(Names, Benv)).
 
 %% Propagates gradual type, `ge0`, `lelen`, `ltbnd`, and `maxk` facts from an unmutated `let`/`let*` RHS
 %% into `cur-benv`.
+% local
 xa_o2_bce_bind_one_fact(Vn, Rhs, OuterBenv, CurBenv, Tstate, Funs, Mset) ->
     case (not al_null(xa_sb_has_p(Vn, Mset))) of
         true -> CurBenv;
@@ -1510,6 +1571,7 @@ xa_o2_bce_bind_one_fact(Vn, Rhs, OuterBenv, CurBenv, Tstate, Funs, Mset) ->
     end.
 
 %% Inserts every container variable from a list of `lelen` pairs into `vn`'s `lelen` entry.
+% local
 xa_o2_bce_add_lelen_list(Vn, Ps, Lelen) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Lelen;
@@ -1527,6 +1589,7 @@ xa_o2_bce_count_bnd(Bnds, Nm, Cnt) ->
     end.
 
 %% Propagates BCE facts across all non-duplicate parallel `let` bindings.
+% local
 xa_o2_bce_bind_let_facts(Bnds, Allb, OuterBenv, CurBenv, Tstate, Funs, Mset) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> CurBenv;
@@ -1546,6 +1609,7 @@ xa_o2_bce_bind_let_facts(Bnds, Allb, OuterBenv, CurBenv, Tstate, Funs, Mset) ->
 
 %% Checks that a self-recursive call passes both bound parameter `j` and container parameter `k` unchanged
 %% and unshadowed.
+% local
 xa_o2_bce_self_pair_ok_p(Args, Pnames, J, K, Pshad) ->
     Pnj = al_nth(J, Pnames),
     Pnk = al_nth(K, Pnames),
@@ -1559,6 +1623,7 @@ xa_o2_bce_self_pair_ok_p(Args, Pnames, J, K, Pshad) ->
         al_null(xa_sb_has_p(Pnk, Pshad))).
 
 %% Retains only `(j . k)` `lelen` candidate pairs that a self-recursive call preserves unchanged.
+% local
 xa_o2_bce_self_filter_lelen(Pairs, Args, Pnames, Pshad, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> lists:reverse(Acc);
@@ -1571,6 +1636,7 @@ xa_o2_bce_self_filter_lelen(Pairs, Args, Pnames, Pshad, Acc) ->
     end.
 
 %% Filters `(j . k)` `lelen` candidate pairs against an external call site's proven `arg_j <= (len arg_k)` facts.
+% local
 xa_o2_bce_filter_ext_lelen(Pairs, Args, Ptypes, Benv, Funs, Mset, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> lists:reverse(Acc);
@@ -1613,6 +1679,7 @@ xa_o2_bce_filter_ext_lelen(Pairs, Args, Ptypes, Benv, Funs, Mset, Acc) ->
     end.
 
 %% Verifies an incremented loop index `i + k` is guarded by `i < (len ctr)` or `i < bound_j` for a proven `lelen` pair.
+% local
 xa_o2_bce_self_lelen_ub_p(Ltb, Pshad, Ge0, Lepairs, Pnames) ->
     case (Ltb =:= nil orelse Ltb =:= []) of
         true -> nil;
@@ -1636,6 +1703,7 @@ xa_o2_bce_self_lelen_ub_p(Ltb, Pshad, Ge0, Lepairs, Pnames) ->
     end.
 
 %% Checks whether parameter name `pj` is the upper-bound variable of any active `(j . k)` `lelen` pair.
+% local
 xa_o2_bce_has_pj_in_pairs_p(Pj, Pnames, Lepairs) ->
     case (Lepairs =:= nil orelse Lepairs =:= []) of
         true -> nil;
@@ -1649,6 +1717,7 @@ xa_o2_bce_has_pj_in_pairs_p(Pj, Pnames, Lepairs) ->
 
 %% Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
 %% `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
+% local
 xa_o2_bce_self_step_ge0_p(Arg, Pn, Pshad, Benv, Lepairs, Funs, Pnames) ->
     case (al_null((is_list(Arg) andalso Arg =/= [])) orelse al_null(is_atom(al_car(Arg)))) of
         true -> nil;
@@ -1695,6 +1764,7 @@ xa_o2_bce_self_step_ge0_p(Arg, Pn, Pshad, Benv, Lepairs, Funs, Pnames) ->
 %% Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
 %% or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
 %% whole list, which the step bound check searches.
+% local
 xa_o2_bce_merge_self_ge0(Flags, Args, Ps, Pnames, Pshad, Benv, Lepairs, Funs, Acc) ->
     case (Flags =:= nil orelse Flags =:= []) of
         true -> lists:reverse(Acc);
@@ -1747,6 +1817,7 @@ xa_o2_bce_merge_self_ge0(Flags, Args, Ps, Pnames, Pshad, Benv, Lepairs, Funs, Ac
     end.
 
 %% Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`.
+% local
 xa_o2_bce_merge_ext_ge0(Flags, Args, Benv, Funs, Mset, Acc) ->
     case (Flags =:= nil orelse Flags =:= []) of
         true -> lists:reverse(Acc);
@@ -1772,6 +1843,7 @@ xa_o2_bce_merge_ext_ge0(Flags, Args, Benv, Funs, Mset, Acc) ->
 
 %% Marks a function as escaped (first-class value or arity mismatch) in the BCE table, clearing all its
 %% range invariants.
+% local
 xa_o2_bce_mark_esc(Nm, Tbl) ->
     Ent = xa_sb_get_val(Nm, Tbl),
     case (Ent =:= nil orelse Ent =:= []) of
@@ -1783,6 +1855,7 @@ xa_o2_bce_mark_esc(Nm, Tbl) ->
     end.
 
 %% Return true if every flag in a BCE `ge0` flag list is already `0`.
+% local
 xa_o2_bce_flags_all_zero_p(Fs) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
@@ -1793,6 +1866,7 @@ xa_o2_bce_flags_all_zero_p(Fs) ->
     end.
 
 %% Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
+% local
 xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tstate, Tbl) ->
     Ent = xa_sb_get_val(Hn, Tbl),
     case (Ent =:= nil orelse Ent =:= []) of
@@ -1867,6 +1941,7 @@ xa_o2_bce_record_call(Hn, Args, Curfn, Mode, Benv, Pshad, Mset, Funs, Finfo, Tst
     end.
 
 %% Pushes `and`/`or` operands onto the BCE stack, refining `benv` across short-circuiting left-to-right conditions.
+% local
 xa_o2_bce_push_andor(Args, Isand, Benv, Pshad, Funs, Mset, Stk) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Stk;
@@ -1880,6 +1955,7 @@ xa_o2_bce_push_andor(Args, Isand, Benv, Pshad, Funs, Mset, Stk) ->
 
 %% Pushes `cond` clauses onto the BCE stack, refining each body with its test true and later clauses with
 %% earlier tests false.
+% local
 xa_o2_bce_push_cond(Cls, Benv, Pshad, Funs, Globs, Mset, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Stk;
@@ -1923,6 +1999,7 @@ xa_o2_bce_push_case(Cls, Benv, Pshad, Stk) ->
     end.
 
 %% Sequentially pushes `let*` RHSs, shadowing and propagating BCE facts into each subsequent binding and body.
+% local
 xa_o2_bce_push_letstar(Bnds, Lbody, Benv, Pshad, Tstate, Funs, Mset, Stk) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> xa_pure_push_items(Lbody, Benv, Pshad, Stk);
@@ -1945,6 +2022,7 @@ xa_o2_bce_push_letstar(Bnds, Lbody, Benv, Pshad, Tstate, Funs, Mset, Stk) ->
     end.
 
 %% Pushes only compound expressions and symbols present in `tbl` onto the BCE call-site scanner stack.
+% local
 xa_o2_bce_push_list_tbl(Xs, Benv, Pshad, Tbl, Stk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Stk;
@@ -1965,6 +2043,7 @@ xa_o2_bce_push_list_tbl(Xs, Benv, Pshad, Tbl, Stk) ->
 
 %% Explicit-stack BCE call-site scanner tracking flow-sensitive `>= 0` and `< (len c)` facts across `if`, `cond`,
 %% `and`/`or`, `let`/`let*`, and `while`.
+% local
 xa_o2_bce_scan_loop(Stk, Curfn, Mode, Tstate, Funs, Globs, Mset, Finfo, Tbl) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Tbl;
@@ -2241,6 +2320,7 @@ xa_o2_bce_scan_loop(Stk, Curfn, Mode, Tstate, Funs, Globs, Mset, Finfo, Tbl) ->
 
 %% Generates all candidate `(bound-param-idx . ctr-param-idx)` `lelen` pairs for unmutated parameters of a
 %% `def-` function.
+% local
 xa_o2_bce_seed_lelen(Pnames, Ptypes, Idx, Allnames, Alltypes, Mset, Seen, Acc) ->
     case (Pnames =:= nil orelse Pnames =:= []) of
         true -> lists:reverse(Acc);
@@ -2276,6 +2356,7 @@ xa_o2_bce_seed_lelen(Pnames, Ptypes, Idx, Allnames, Alltypes, Mset, Seen, Acc) -
     end.
 
 %% Pairs candidate bound parameter `j` with every distinct unmutated container-compatible parameter `k`.
+% local
 xa_o2_bce_seed_lelen_k(J, Pnj, Klist, Ktypes, K, Mset, Acc) ->
     case (Klist =:= nil orelse Klist =:= []) of
         true -> Acc;
@@ -2325,6 +2406,7 @@ xa_o2_bce_seed_lelen_k(J, Pnj, Klist, Ktypes, K, Mset, Acc) ->
     end.
 
 %% Initializes per-parameter `ge0` candidate flags (`1` for unique unmutated `any`/`i64` params, `0` otherwise).
+% local
 xa_o2_bce_seed_ge0(Pnames, Ptypes, Mset, Seen, Acc) ->
     case (Pnames =:= nil orelse Pnames =:= []) of
         true -> lists:reverse(Acc);
@@ -2356,6 +2438,7 @@ xa_o2_bce_seed_ge0(Pnames, Ptypes, Mset, Seen, Acc) ->
     end.
 
 %% True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
+% local
 xa_o2_bce_vec_typ_p(Pt) ->
     case (Pt =:= 0) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2368,6 +2451,7 @@ xa_o2_bce_vec_typ_p(Pt) ->
     end.
 
 %% Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
+% local
 xa_o2_bce_seed_eql(Pnames, Ptypes, Mset) ->
     case (xa_list_len(Pnames) > 8) of
         true -> nil;
@@ -2375,6 +2459,7 @@ xa_o2_bce_seed_eql(Pnames, Ptypes, Mset) ->
     end.
 
 %% Pairs parameter `j` (and each later one) with every later vector-typed parameter.
+% local
 xa_o2_bce_seed_eql_j(Ps, Pts, J, Allnames, Alltypes, Mset, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -2417,6 +2502,7 @@ xa_o2_bce_seed_eql_j(Ps, Pts, J, Allnames, Alltypes, Mset, Acc) ->
     end.
 
 %% Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
+% local
 xa_o2_bce_seed_eql_k(Ps, Pts, J, K, Allnames, Mset, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -2447,6 +2533,7 @@ xa_o2_bce_seed_eql_k(Ps, Pts, J, K, Allnames, Mset, Acc) ->
     end.
 
 %% A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
+% local
 xa_o2_bce_rel_param_ok_p(Pn, Pt, Allnames, Mset) ->
     case (not (Pn =:= "nil")) of
         true ->
@@ -2467,6 +2554,7 @@ xa_o2_bce_rel_param_ok_p(Pn, Pt, Allnames, Mset) ->
     end.
 
 %% Occurrences of name `nm` in a parameter name list.
+% local
 xa_o2_bce_name_count(Nm, Names, N) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> N;
@@ -2477,6 +2565,7 @@ xa_o2_bce_name_count(Nm, Names, N) ->
     end.
 
 %% Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
+% local
 xa_o2_bce_seed_lenk(Ps, Pts, J, Allnames, Mset, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -2506,6 +2595,7 @@ xa_o2_bce_seed_lenk(Ps, Pts, J, Allnames, Mset, Acc) ->
     end.
 
 %% `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
+% local
 xa_o2_bce_caller_info(Curfn, Tstate, Funs) ->
     Frec = case (Curfn =:= "") of
         true -> nil;
@@ -2522,6 +2612,7 @@ xa_o2_bce_caller_info(Curfn, Tstate, Funs) ->
 
 %% Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
 %% no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+% local
 xa_o2_bce_arg_ptype(Arg, Pshad, Mset, Cinfo) ->
     case ((Cinfo =:= nil orelse Cinfo =:= []) orelse al_null(is_atom(Arg))) of
         true -> nil;
@@ -2536,6 +2627,7 @@ xa_o2_bce_arg_ptype(Arg, Pshad, Mset, Cinfo) ->
     end.
 
 %% Type paired with name `nm` in parallel name/type lists.
+% local
 xa_o2_bce_ptype_of(Nm, Pnames, Ptypes) ->
     case ((Pnames =:= nil orelse Pnames =:= []) orelse (not (is_list(Ptypes) andalso Ptypes =/= []))) of
         true -> nil;
@@ -2546,6 +2638,7 @@ xa_o2_bce_ptype_of(Nm, Pnames, Ptypes) ->
     end.
 
 %% True when two call arguments are the same unmutated variable.
+% local
 xa_o2_bce_same_var_p(A1, A2, Mset) ->
     (is_atom(A1) andalso
         is_atom(A2) andalso
@@ -2555,6 +2648,7 @@ xa_o2_bce_same_var_p(A1, A2, Mset) ->
         al_null(xa_sb_has_p(al_str(A1), Mset))).
 
 %% True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
+% local
 xa_o2_bce_ext_eql_p(A1, A2, Pshad, Mset, Cinfo) ->
     case xa_o2_bce_same_var_p(A1, A2, Mset) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2582,12 +2676,14 @@ xa_o2_bce_ext_eql_p(A1, A2, Pshad, Mset, Cinfo) ->
     end.
 
 %% True when a self call passes parameter `j` through unchanged (its own unrebound name).
+% local
 xa_o2_bce_self_pass_p(Args, Pnames, J, Pshad) ->
     A = al_nth(J, Args),
     Pn = al_nth(J, Pnames),
     (is_atom(A) andalso (al_str(A) =:= Pn) andalso al_null(xa_sb_has_p(Pn, Pshad))).
 
 %% `eql` pairs one call keeps.
+% local
 xa_o2_bce_eql_filter(Prs, Args, Pnames, Self, Pshad, Mset, Cinfo, Acc) ->
     case (Prs =:= nil orelse Prs =:= []) of
         true -> lists:reverse(Acc);
@@ -2624,6 +2720,7 @@ xa_o2_bce_eql_filter(Prs, Args, Pnames, Self, Pshad, Mset, Cinfo, Acc) ->
 
 %% `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
 %% parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+% local
 xa_o2_bce_lenk_filter(Ens, Args, Pnames, Self, Pshad, Mset, Cinfo, Acc) ->
     case (Ens =:= nil orelse Ens =:= []) of
         true -> lists:reverse(Acc);
@@ -2690,6 +2787,7 @@ xa_o2_bce_rel_merge(Hn, Args, Curfn, Ent, Pshad, Mset, Funs, Finfo, Tstate) ->
     end.
 
 %% Maps finalized `eql` index pairs to parameter-name pairs.
+% local
 xa_o2_bce_collect_eql(Pnames, Prs, Acc) ->
     case (Prs =:= nil orelse Prs =:= []) of
         true -> lists:reverse(Acc);
@@ -2702,6 +2800,7 @@ xa_o2_bce_collect_eql(Pnames, Prs, Acc) ->
     end.
 
 %% Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
+% local
 xa_o2_bce_collect_lenk(Pnames, Ens, Acc) ->
     case (Ens =:= nil orelse Ens =:= []) of
         true -> lists:reverse(Acc);
@@ -2717,6 +2816,7 @@ xa_o2_bce_collect_lenk(Pnames, Ens, Acc) ->
 
 %% Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 %% skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
+% local
 xa_o2_bce_init_cands_with(Names, Mod, Hasexps, Expset, Tfn, Funs, Ftypes, MresTbl, Finfo, Tbl) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Finfo, Tbl);
@@ -2824,6 +2924,7 @@ xa_o2_bce_init_cands_with(Names, Mod, Hasexps, Expset, Tfn, Funs, Ftypes, MresTb
     end.
 
 %% Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
+% local
 xa_o2_bce_seed_fn_lelen(Pairs, Pnames, Lelen) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Lelen;
@@ -2837,6 +2938,7 @@ xa_o2_bce_seed_fn_lelen(Pairs, Pnames, Lelen) ->
     end.
 
 %% Populates a function's entry `benv` `ge0` set from its currently proven `ge0` parameter flags.
+% local
 xa_o2_bce_seed_fn_ge0(Pnames, Flags, Ge0) ->
     case ((Pnames =:= nil orelse Pnames =:= []) orelse (Flags =:= nil orelse Flags =:= [])) of
         true -> Ge0;
@@ -2848,6 +2950,7 @@ xa_o2_bce_seed_fn_ge0(Pnames, Flags, Ge0) ->
 
 %% Constructs a function's entry BCE environment (`benv`) combining parameter types with current
 %% inter-procedural `ge0`/`lelen` proofs.
+% local
 xa_o2_bce_fn_benv0(Fn, Funs, Ftypes, Tbl, Finfo) ->
     Fi = xa_sb_get_val(Fn, Finfo),
     case (not (Fi =:= nil orelse Fi =:= [])) of
@@ -2877,6 +2980,7 @@ xa_o2_bce_fn_benv0(Fn, Funs, Ftypes, Tbl, Finfo) ->
     end.
 
 %% Runs one BCE call-site/escape scan sweep across function bodies mentioning any BCE candidate, reusing `mres-tbl`.
+% local
 xa_o2_bce_scan_defuns_with(Names, Mode, Funs, Globs, Ftypes, Stypes, Finfo, MresTbl, Tbl) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Tbl;
@@ -2914,6 +3018,7 @@ xa_o2_bce_scan_defuns_with(Names, Mode, Funs, Globs, Ftypes, Stypes, Finfo, Mres
     end.
 
 %% Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`.
+% local
 xa_o2_bce_run_pass_with(Names, Tops, Mode, Funs, Globs, Ftypes, Stypes, Finfo, MresTbl, Tbl) ->
     T1 = xa_o2_bce_scan_defuns_with(Names, Mode, Funs, Globs, Ftypes, Stypes, Finfo, MresTbl, Tbl),
     case ((Tops =:= nil orelse Tops =:= []) orelse al_null(xa_o2_body_mentions_tbl_loop(Tops, T1))) of
@@ -2937,6 +3042,7 @@ xa_o2_bce_run_pass_with(Names, Tops, Mode, Funs, Globs, Ftypes, Stypes, Finfo, M
 
 %% Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
 %% actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
+% local
 xa_o2_bce_changed_names(Names, T1, T2, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
@@ -2958,6 +3064,7 @@ xa_o2_bce_changed_names(Names, T1, T2, Acc) ->
     end.
 
 %% Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`.
+% local
 xa_o2_bce_fixpt_dirty_with(Allnames, Dirty, Mode, Round, Funs, Globs, Ftypes, Stypes, Finfo, MresTbl, Tbl) ->
     case (Round >= 64) of
         true -> nil;
@@ -2984,6 +3091,7 @@ xa_o2_bce_fixpt_dirty_with(Allnames, Dirty, Mode, Round, Funs, Globs, Ftypes, St
     end.
 
 %% Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
+% local
 xa_o2_bce_fixpt_with(Names, Tops, Mode, Round, Funs, Globs, Ftypes, Stypes, Finfo, MresTbl, Tbl) ->
     case (Round >= 64) of
         true -> nil;
@@ -3010,6 +3118,7 @@ xa_o2_bce_fixpt_with(Names, Tops, Mode, Round, Funs, Globs, Ftypes, Stypes, Finf
     end.
 
 %% Extracts parameter names whose finalized BCE `ge0` flag remained `1`.
+% local
 xa_o2_bce_collect_ge0(Pnames, Flags, Acc) ->
     case ((Pnames =:= nil orelse Pnames =:= []) orelse (Flags =:= nil orelse Flags =:= [])) of
         true -> lists:reverse(Acc);
@@ -3025,6 +3134,7 @@ xa_o2_bce_collect_ge0(Pnames, Flags, Acc) ->
     end.
 
 %% Maps finalized `(bound-idx . ctr-idx)` BCE `lelen` pairs into `(bound-name . ctr-name)` pairs.
+% local
 xa_o2_bce_collect_lelen(Pnames, Pairs, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> lists:reverse(Acc);
@@ -3038,6 +3148,7 @@ xa_o2_bce_collect_lelen(Pnames, Pairs, Acc) ->
     end.
 
 %% Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
+% local
 xa_o2_bce_finalize(Names, Tbl, Finfo, Out) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Out;
@@ -3065,6 +3176,7 @@ xa_o2_bce_finalize(Names, Tbl, Finfo, Out) ->
     end.
 
 %% Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
+% local
 xa_o2_compute_bcetbl_with(Mod, Hasexps, Expset, MresTbl) ->
     Names = xa_cmod_xcmfunord(Mod),
     Funs = xa_cmod_xcmfuns(Mod),
@@ -3105,6 +3217,7 @@ xa_o2_compute_bcetbl_with(Mod, Hasexps, Expset, MresTbl) ->
 
 %% Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
 %% simultaneously while reusing `fseed` and cached `mres-tbl`.
+% local
 xa_o2_fbip_seed_all(Names, Mod, Funs, Hasexps, Expset, Fseed, DoC, DoR, MresTbl, C0, V0, M0, R0) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> [C0, V0, M0, R0];
@@ -3250,6 +3363,7 @@ xa_o2_fbip_seed_all(Names, Mod, Funs, Hasexps, Expset, Fseed, DoC, DoR, MresTbl,
     end.
 
 %% Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
+% local
 xa_o2_fbip_union_cands(Names, Ccand, Vcand, Mcand, Rcand, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -3265,6 +3379,7 @@ xa_o2_fbip_union_cands(Names, Ccand, Vcand, Mcand, Rcand, Acc) ->
     end.
 
 %% Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
+% local
 xa_o2_fbip_filter_callers(Names, Funs, UnionTbl, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
@@ -3284,6 +3399,7 @@ xa_o2_fbip_filter_callers(Names, Funs, UnionTbl, Acc) ->
 
 %% FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
 %% precomputed `fseed`/`mres-tbl`.
+% local
 xa_o2_lintbl_fbip(Mod, Names, Funs, Tops, Hasexps, Expset, Fseed, MresTbl) ->
     DoC = al_null(xa_o2_lin_ops_shadowed_p(Funs)),
     DoR = al_null(xa_o2_rlin_ops_shadowed_p(Funs)),
@@ -3359,6 +3475,7 @@ end)))))),
 
 %% `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
 %% bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
+% local
 xa_o2_lintbl_task(Task) ->
     Tag = al_car(Task),
     A = al_cdr(Task),
@@ -3389,6 +3506,7 @@ xa_o2_lintbl_task(Task) ->
 %% using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
 %% `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
 %% modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
+% local
 xa_o2_compute_lintbl_mres(Mod, Reuse, Noalloc0, Totaltbl0, Fseed, Hasraw, MresTbl) ->
     Names = xa_cmod_xcmfunord(Mod),
     Funs = xa_cmod_xcmfuns(Mod),
@@ -3454,6 +3572,7 @@ xa_o2_compute_lintbl_mres(Mod, Reuse, Noalloc0, Totaltbl0, Fseed, Hasraw, MresTb
     end.
 
 %% Push all elements of a vector onto the depth-check worklist at depth `d`.
+% local
 xa_ast_depth_push_vec(V, I, D, Stk) ->
     case (I < 0) of
         true -> Stk;
@@ -3462,6 +3581,7 @@ xa_ast_depth_push_vec(V, I, D, Stk) ->
 
 %% Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
 %% pushing nested pair/vector elements at depth `d + 1` onto `stk`.
+% local
 xa_ast_depth_scan_list(Xs, D, Lim, Stk) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> Hd = al_car(Xs),
@@ -3483,6 +3603,7 @@ xa_ast_depth_scan_list(Xs, D, Lim, Stk) ->
     end.
 
 %% Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth.
+% local
 xa_ast_depth_loop(Stk, Lim) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3514,6 +3635,7 @@ xa_ast_exceeds_depth_p(X, Lim) ->
     end.
 
 %% Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
+% local
 xa_ast_equal_step(A, B, Stk) ->
     case (A =:= B) of
         true -> case is_float(A) of
@@ -3598,6 +3720,7 @@ xa_ast_equal_p(A, B) ->
 
 %% Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 %% so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
+% local
 xa_o2_rw_keep_frec_p(Frec) ->
     Body = al_nth(3, Frec),
     case ((Body =:= nil orelse Body =:= []) orelse (not al_null(al_cdr(Body)))) of
@@ -3631,6 +3754,7 @@ xa_o2_rw_keep_frec_p(Frec) ->
 
 %% Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
 %% stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
+% local
 xa_o2_rw_build_stubs(Names, Funs, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -3658,6 +3782,7 @@ xa_o2_rw_build_stubs(Names, Funs, Acc) ->
     end.
 
 %% Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
+% local
 xa_o2_precompute_noalloc_retcnts(Names, Noalloc0, Funs, Globs, Retcnts) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Retcnts;
@@ -3675,6 +3800,7 @@ xa_o2_precompute_noalloc_retcnts(Names, Noalloc0, Funs, Globs, Retcnts) ->
     end.
 
 %% Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
+% local
 xa_o2_rw_collect_items(Names, Funs, MresTbl, Safe, Deep) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(lists:reverse(Safe), lists:reverse(Deep));
@@ -3702,6 +3828,7 @@ xa_o2_rw_collect_items(Names, Funs, MresTbl, Safe, Deep) ->
 
 %% Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
 %% updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
+% local
 xa_o2_rw_chunk_loop(Items, Stubs, Globs, Fseed, Tfn, Typtbl, Totaltbl0, Noalloc0, Fncaps, Hasraw, Retcnts, Utbl, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> lists:reverse(Acc);
@@ -3774,6 +3901,7 @@ end),
     end.
 
 %% `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
+% local
 xa_o2_rw_chunk_worker(Task) ->
     xa_o2_rw_chunk_loop(
         al_nth(0, Task),
@@ -3814,6 +3942,7 @@ end)),
     end.
 
 %% Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
+% local
 xa_o2_mk_rw_tasks_loop(Chunks, Stubs, Globs, Fseed, Tfn, Typtbl, Totaltbl0, Noalloc0, Fncaps, Hasraw, Retcnts, Utbl, Acc) ->
     case (Chunks =:= nil orelse Chunks =:= []) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3849,6 +3978,7 @@ xa_o2_mk_rw_tasks_loop(Chunks, Stubs, Globs, Fseed, Tfn, Typtbl, Totaltbl0, Noal
     end.
 
 %% Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
+% local
 xa_o2_apply_rw_updates_mres(Upds, Funs, Mres, Chg, Deep) ->
     case (Upds =:= nil orelse Upds =:= []) of
         true -> [Funs, Chg, Deep, Mres];
@@ -3869,6 +3999,7 @@ xa_o2_apply_rw_updates_mres(Upds, Funs, Mres, Chg, Deep) ->
     end.
 
 %% Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
+% local
 xa_o2_merge_rw_vec_mres(ResVec, Idx, N, Funs, Mres, Chg, Deep) ->
     case (Idx >= N) of
         true -> [Funs, Chg, lists:reverse(Deep), Mres];
@@ -3889,6 +4020,7 @@ xa_o2_merge_rw_vec_mres(ResVec, Idx, N, Funs, Mres, Chg, Deep) ->
 %% for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 %% The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
 %% generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
+% local
 xa_o2_rw_defuns_par_mres(Names, Funs, Globs, Fseed, Tfn, Typtbl, Totaltbl0, Noalloc0, Fncaps, Hasraw, Retcnts, MresTbl, Sb, Utbl) ->
     N = xa_list_len(Names),
     case ((Sb =:= nil orelse Sb =:= []) andalso (N >= 160)) of
@@ -4155,6 +4287,7 @@ xa_o2_param_rlin_p(Fname, Pname, Mod) ->
 
 %% True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
 %% container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+% local
 xa_o2_borrow_rawt_p(Rawt) ->
     H = case (is_list(Rawt) andalso Rawt =/= []) of
         true -> al_car(Rawt);
@@ -4182,6 +4315,7 @@ xa_o2_borrow_rawt_p(Rawt) ->
     end.
 
 %% Element `i` of a list, or nil past its end (or for a non-list).
+% local
 xa_o2_nth_or_nil(Xs, I) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
@@ -4192,6 +4326,7 @@ xa_o2_nth_or_nil(Xs, I) ->
     end.
 
 %% Index of the parameter named `pname` in `params` from `i`, or -1.
+% local
 xa_o2_param_index(Params, Pname, I) ->
     case al_null((is_list(Params) andalso Params =/= [])) of
         true -> -1;
@@ -4203,6 +4338,7 @@ xa_o2_param_index(Params, Pname, I) ->
 
 %% True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
 %% its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+% local
 xa_o2_param_borrow_p(Fname, Pname, Mod) ->
     Frec = xa_sb_get_val(Fname, xa_cmod_xcmfuns(Mod)),
     Idx = case (is_list(Frec) andalso Frec =/= []) of
@@ -4239,6 +4375,7 @@ xa_o2_param_borrow_p(Fname, Pname, Mod) ->
 
 %% `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
 %% linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+% local
 xa_o2_borrow_mset(Fname, Params, Mod, Mset) ->
     case al_null((is_list(Params) andalso Params =/= [])) of
         true -> Mset;
@@ -4249,6 +4386,7 @@ xa_o2_borrow_mset(Fname, Params, Mod, Mset) ->
     end.
 
 %% Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.
+% local
 xa_o2_pre_cap_guard(Hname, Cspec) ->
     case (Cspec =:= nil orelse Cspec =:= []) of
         true -> true;
@@ -4261,6 +4399,7 @@ xa_o2_pre_cap_guard(Hname, Cspec) ->
     end.
 
 %% `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
+% local
 xa_o2_pre_call_cap_guard(Hname, Args, Cspec) ->
     case (Cspec =:= nil orelse Cspec =:= []) of
         true -> true;
@@ -4273,6 +4412,7 @@ xa_o2_pre_call_cap_guard(Hname, Args, Cspec) ->
     end.
 
 %% Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
+% local
 xa_o2_pre_let_bnds_ok_p(Bnds) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> true;
@@ -4291,6 +4431,7 @@ xa_o2_pre_let_bnds_ok_p(Bnds) ->
     end.
 
 %% Queues `let*` RHSs and body with sequentially extended lexical scope for `-O2` precheck.
+% local
 xa_o2_pre_push_letstar(Bnds, Body, Lex, Stk) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> xa_push_exprs_with(Lex, Stk, Body);
@@ -4301,6 +4442,7 @@ xa_o2_pre_push_letstar(Bnds, Body, Lex, Stk) ->
     end.
 
 %% Validates `cond` clauses and queues expressions up to the first unconditional catch-all (`t`/`else`/`otherwise`).
+% local
 xa_o2_pre_push_cond(Cls, Lex, Funs, Globs, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Stk;
@@ -4327,6 +4469,7 @@ xa_o2_pre_push_cond(Cls, Lex, Funs, Globs, Stk) ->
     end.
 
 %% Validates `case` clauses and queues bodies up to the first default arm (`else`/`t`) during `-O2` precheck.
+% local
 xa_o2_pre_push_case(Cls, Lex, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Stk;
@@ -4344,6 +4487,7 @@ xa_o2_pre_push_case(Cls, Lex, Stk) ->
     end.
 
 %% Whitelist of compiler-synthesized internal range/paren/subtag helpers accepted by `-O2` precheck at fixed arities.
+% local
 xa_o2_pre_special_call_p(Hn, Argc) ->
     (((Hn =:= "xa-std-lparen") andalso (Argc =:= 0)) orelse
         ((Hn =:= "xa-std-rparen") andalso (Argc =:= 0)) orelse

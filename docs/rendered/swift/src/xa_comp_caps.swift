@@ -25,7 +25,7 @@ func xaCapOneMask(_ c: Any?) -> Any? {
 }
 
 /// Folds a list of capability names into a combined capability bitmask.
-func xaCapsToMaskLoop(_ caps: Any?, _ acc: Any?) -> Any? {
+private func xaCapsToMaskLoop(_ caps: Any?, _ acc: Any?) -> Any? {
     if caps == nil {
         return acc
     } else {
@@ -57,7 +57,7 @@ func xaMaskToCaps(_ mask: Any?) -> Any? {
 }
 
 /// Inserts a non-nil string into a small deduplicated capability/callee list.
-func xaFncapAddCap(_ c: Any?, _ acc: Any?) -> Any? {
+private func xaFncapAddCap(_ c: Any?, _ acc: Any?) -> Any? {
     if c == nil {
         return acc
     } else if stringp(c) {
@@ -83,7 +83,7 @@ func xaFncapUnionCaps(_ cs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Separates `"dyn"` from concrete capability names in a function's declared capability list.
-func xaFncapSplitDyn(_ cs: Any?, _ hasdyn: Any?, _ acc: Any?) -> Any? {
+private func xaFncapSplitDyn(_ cs: Any?, _ hasdyn: Any?, _ acc: Any?) -> Any? {
     if cs == nil {
         return (hasdyn, reverse(acc))
     } else if cs.0 == "dyn" {
@@ -158,12 +158,12 @@ func xaFncapPushLetstar(_ bnds: Any?, _ bnd: Any?, _ stk: Any?) -> Any? {
 
 /// Scan state: (caps_mask calset callist ind effesc escfns esclams pmapfns pmaplams escbis hasu targs evars)
 /// Allocates an empty 13-slot capability scan state seeded with initial capability mask `caps0`.
-func xaFncapStNew(_ caps0: Any?) -> Any? {
+private func xaFncapStNew(_ caps0: Any?) -> Any? {
     return [caps0, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0, nil, nil]
 }
 
 /// Sets a required capability's bit in slot 0 of the capability scan state.
-func xaFncapStCap(_ st: Any?, _ rc: Any?) -> Any? {
+private func xaFncapStCap(_ st: Any?, _ rc: Any?) -> Any? {
     if rc == nil {
         return st
     } else {
@@ -192,7 +192,7 @@ func xaFncapStCap(_ st: Any?, _ rc: Any?) -> Any? {
 }
 
 /// Bitwise-ORs a capability bitmask directly into slot 0 of the capability scan state.
-func xaFncapStMask(_ st: Any?, _ mask: Any?) -> Any? {
+private func xaFncapStMask(_ st: Any?, _ mask: Any?) -> Any? {
     let oldm = nth(0, st)
     if (oldm & mask) == mask {
         return st
@@ -216,7 +216,7 @@ func xaFncapStMask(_ st: Any?, _ mask: Any?) -> Any? {
 }
 
 /// Unions invoked polymorphic effect variable names `evs` into slot 12 (`evars`) of the capability scan state.
-func xaFncapStEvars(_ st: Any?, _ evs: Any?) -> Any? {
+private func xaFncapStEvars(_ st: Any?, _ evs: Any?) -> Any? {
     if evs == nil {
         return st
     } else {
@@ -239,7 +239,7 @@ func xaFncapStEvars(_ st: Any?, _ evs: Any?) -> Any? {
 }
 
 /// Records a typed-effect call-site argument entry in slot 11 (`targs`) of the capability scan state.
-func xaFncapStTarg(_ st: Any?, _ item: Any?) -> Any? {
+private func xaFncapStTarg(_ st: Any?, _ item: Any?) -> Any? {
     return [
         nth(0, st),
         nth(1, st),
@@ -258,7 +258,7 @@ func xaFncapStTarg(_ st: Any?, _ item: Any?) -> Any? {
 }
 
 /// Records a direct user-function call dependency in slots 1–2 of the capability scan state.
-func xaFncapStCallee(_ st: Any?, _ hn: Any?) -> Any? {
+private func xaFncapStCallee(_ st: Any?, _ hn: Any?) -> Any? {
     if (xaSbHasP(hn, nth(1, st))) != nil {
         return st
     } else {
@@ -282,7 +282,7 @@ func xaFncapStCallee(_ st: Any?, _ hn: Any?) -> Any? {
 
 /// Marks slot 3 (`ind`) when a function performs an indirect/dynamic closure call whose target carries no
 /// tracked effect; `t` always wins over an earlier effect-tracked `'tracked` marker.
-func xaFncapStInd(_ st: Any?) -> Any? {
+private func xaFncapStInd(_ st: Any?) -> Any? {
     if nth(3, st) == true {
         return st
     } else {
@@ -307,7 +307,7 @@ func xaFncapStInd(_ st: Any?) -> Any? {
 /// Marks slot 3 (`ind`) as an EFFECT-TRACKED dynamic closure call: the target's effect is published by a
 /// type the effect checker already charges the caller for (a callback read out of an `(Router !e)` field,
 /// say), so `!dyn` isolation does not have to cover it even when the module has escaping effectful closures.
-func xaFncapStIndTracked(_ st: Any?) -> Any? {
+private func xaFncapStIndTracked(_ st: Any?) -> Any? {
     if (nth(3, st)) == nil {
         return [
             nth(0, st),
@@ -331,7 +331,7 @@ func xaFncapStIndTracked(_ st: Any?) -> Any? {
 
 /// Joins two indirection markers: an untracked call (`t`) wins over an effect-tracked one (`'tracked`),
 /// which wins over no indirection at all.
-func xaFncapIndJoin(_ a: Any?, _ b: Any?) -> Any? {
+private func xaFncapIndJoin(_ a: Any?, _ b: Any?) -> Any? {
     if (a == true || b == true) {
         return true
     } else if (a == nil && b == nil) {
@@ -344,7 +344,7 @@ func xaFncapIndJoin(_ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, and `escbis`).
-func xaFncapStEscbi(_ st: Any?, _ nm: Any?, _ rc: Any?) -> Any? {
+private func xaFncapStEscbi(_ st: Any?, _ nm: Any?, _ rc: Any?) -> Any? {
     let nc = nth(0, st) | xaCapOneMask(rc)
     let nb = xaFncapAddCap(nm, nth(9, st))
     return [
@@ -366,12 +366,12 @@ func xaFncapStEscbi(_ st: Any?, _ nm: Any?, _ rc: Any?) -> Any? {
 
 /// Records an effect-carrying parameter or binding escaping as a first-class value: same bookkeeping as
 /// `xa-fncap-st-escbi`, but tagged so the `!dyn` diagnostic does not call it an effectful builtin.
-func xaFncapStEscpv(_ st: Any?, _ nm: Any?, _ rc: Any?) -> Any? {
+private func xaFncapStEscpv(_ st: Any?, _ nm: Any?, _ rc: Any?) -> Any? {
     return xaFncapStEscbi(st, " ?pv " + nm, rc)
 }
 
 /// Records a user function escaping as a first-class value in `escfns` (slot 5) for post-fixpoint effect checks.
-func xaFncapStEscfn(_ st: Any?, _ nm: Any?) -> Any? {
+private func xaFncapStEscfn(_ st: Any?, _ nm: Any?) -> Any? {
     let nf = xaFncapAddCap(nm, nth(5, st))
     return [
         nth(0, st),
@@ -391,7 +391,7 @@ func xaFncapStEscfn(_ st: Any?, _ nm: Any?) -> Any? {
 }
 
 /// Records an escaping `lambda` `(bnd body)` in `esclams` (slot 6) for deferred nested effect analysis.
-func xaFncapStEsclam(_ st: Any?, _ nbnd: Any?, _ lbody: Any?) -> Any? {
+private func xaFncapStEsclam(_ st: Any?, _ nbnd: Any?, _ lbody: Any?) -> Any? {
     return [
         nth(0, st),
         nth(1, st),
@@ -411,7 +411,7 @@ func xaFncapStEsclam(_ st: Any?, _ nbnd: Any?, _ lbody: Any?) -> Any? {
 
 /// Records a user function passed as a parallel worker (`pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) for
 /// purity verification.
-func xaFncapStPmapfn(_ st: Any?, _ nm: Any?) -> Any? {
+private func xaFncapStPmapfn(_ st: Any?, _ nm: Any?) -> Any? {
     let np = xaFncapAddCap(nm, nth(7, st))
     return [
         nth(0, st),
@@ -431,7 +431,7 @@ func xaFncapStPmapfn(_ st: Any?, _ nm: Any?) -> Any? {
 }
 
 /// Records an inline lambda passed as a parallel worker in `pmaplams` (slot 8) for worker-purity verification.
-func xaFncapStPmaplam(_ st: Any?, _ nbnd: Any?, _ lbody: Any?) -> Any? {
+private func xaFncapStPmaplam(_ st: Any?, _ nbnd: Any?, _ lbody: Any?) -> Any? {
     return [
         nth(0, st),
         nth(1, st),
@@ -451,7 +451,7 @@ func xaFncapStPmaplam(_ st: Any?, _ nbnd: Any?, _ lbody: Any?) -> Any? {
 
 /// Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
 /// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
-func xaFncapStUniqBit(_ st: Any?, _ bit: Any?) -> Any? {
+private func xaFncapStUniqBit(_ st: Any?, _ bit: Any?) -> Any? {
     let old = nth(10, st)
     if (old & bit) == bit {
         return st
@@ -476,7 +476,7 @@ func xaFncapStUniqBit(_ st: Any?, _ bit: Any?) -> Any? {
 
 /// Sets bit 1 of `hasu` (slot 10) when `__xa_uniq`, `with-arena`, or a `!T` lambda param is encountered to
 /// trigger uniqueness checking.
-func xaFncapStUniq(_ st: Any?) -> Any? {
+private func xaFncapStUniq(_ st: Any?) -> Any? {
     return xaFncapStUniqBit(st, 1)
 }
 
@@ -506,7 +506,7 @@ func xaFncapRawtFnEff(_ rawt: Any?) -> Any? {
 
 /// True when a raw union member without an explicit `(fn ... eff)` annotation may still hold an unannotated callable
 /// (`any`, bare `fn`/`function`, effect-less `(fn ...)`/`(function ...)`, or a nullable wrapper around one).
-func xaFncapRawtMayBeFnP(_ rawt: Any?) -> Any? {
+private func xaFncapRawtMayBeFnP(_ rawt: Any?) -> Any? {
     if rawt == nil {
         return nil
     } else if symbolp(rawt) {
@@ -527,7 +527,7 @@ func xaFncapRawtMayBeFnP(_ rawt: Any?) -> Any? {
 
 /// Worker of `xa-fncap-rawt-or-fn-eff` joining the effects of every effect-annotated callable member in a union,
 /// returning `nil` (opaque callable) if any member may hold an unannotated callable or if no member carries an effect.
-func xaFncapRawtOrFnEffLoop(_ ms: Any?, _ found: Any?, _ mask: Any?, _ evs: Any?) -> Any? {
+private func xaFncapRawtOrFnEffLoop(_ ms: Any?, _ found: Any?, _ mask: Any?, _ evs: Any?) -> Any? {
     if pairp(ms) == nil {
         if found != nil {
             return ["eff", mask, evs]
@@ -549,7 +549,7 @@ func xaFncapRawtOrFnEffLoop(_ ms: Any?, _ found: Any?, _ mask: Any?, _ evs: Any?
 
 /// Returns the joined effect spec of all effect-annotated `(fn ...)` members of a union annotation, or `nil` when any
 /// member is an unannotated callable (`any`/`fn`/effect-less `(fn ...)`) so impure union arms cannot masquerade as pure.
-func xaFncapRawtOrFnEff(_ ms: Any?) -> Any? {
+private func xaFncapRawtOrFnEff(_ ms: Any?) -> Any? {
     return xaFncapRawtOrFnEffLoop(ms, nil, 0, nil)
 }
 
@@ -558,7 +558,7 @@ func xaFncapRawtOrFnEff(_ ms: Any?) -> Any? {
 /// entry is read only by the effect-tracking test (`xa-fncap-eff-tracked-p`): every escape rule keeps
 /// ignoring it, because merely projecting a callback out of such a parameter is not an escape.
 /// Binds `nm` to `val` in `bnd`, recording `" ?has_eff_bnd"` whenever `val` carries an effect or tracked status.
-func xaFncapPutBnd(_ nm: Any?, _ val: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapPutBnd(_ nm: Any?, _ val: Any?, _ bnd: Any?) -> Any? {
     if val == true {
         return xaAvlPut(nm, true, bnd)
     } else {
@@ -567,7 +567,7 @@ func xaFncapPutBnd(_ nm: Any?, _ val: Any?, _ bnd: Any?) -> Any? {
 }
 
 /// Seeds the capability scanner's lexical binding map `bnd` from function parameters with effect-annotated entries marked.
-func xaFncapInitBnd(_ params: Any?, _ rawps: Any?, _ acc: Any?) -> Any? {
+private func xaFncapInitBnd(_ params: Any?, _ rawps: Any?, _ acc: Any?) -> Any? {
     if params == nil {
         return acc
     } else {
@@ -599,7 +599,7 @@ func xaFncapInitBnd(_ params: Any?, _ rawps: Any?, _ acc: Any?) -> Any? {
 /// Effect spec of a parameter whose effect-polymorphic callbacks sit inside a container type
 /// (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
 /// other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
-func xaFncapRawtContEff(_ rawt: Any?) -> Any? {
+private func xaFncapRawtContEff(_ rawt: Any?) -> Any? {
     let pe = xaFncapRawtArgEff(rawt)
     if (pairp(pe) && (nth(2, pe)) != nil && xaFncapRawtCallsEffP([rawt]) != nil) {
         return ["eff", nth(1, pe), nth(2, pe), "cont"]
@@ -610,7 +610,7 @@ func xaFncapRawtContEff(_ rawt: Any?) -> Any? {
 
 /// Extends `bnd` with lambda parameters from `rawps` as plain opaque bindings, never trusting a `(fn ... eff)`
 /// annotation on them: nothing verifies what a caller passes to a lambda, so calling one must stay an `ind`/`!dyn` call.
-func xaFncapBindLamParams(_ rawps: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapBindLamParams(_ rawps: Any?, _ bnd: Any?) -> Any? {
     if rawps == nil {
         return bnd
     } else {
@@ -627,7 +627,7 @@ func xaFncapBindLamParams(_ rawps: Any?, _ bnd: Any?) -> Any? {
 
 /// True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
 /// `error` parameter shadowing the builtin `error`.
-func xaFncapStubParamsOkP(_ ps: Any?) -> Any? {
+private func xaFncapStubParamsOkP(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if pairp(ps) == nil {
@@ -650,7 +650,7 @@ func xaFncapStubParamsOkP(_ ps: Any?) -> Any? {
 /// True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
 /// contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
 /// declared effect annotation stays sound even under `--no-typecheck`.
-func xaFncapPureErrLamP(_ val: Any?, _ bnd: Any?, _ funs: Any?) -> Any? {
+private func xaFncapPureErrLamP(_ val: Any?, _ bnd: Any?, _ funs: Any?) -> Any? {
     return (pairp(val) &&
         xaAsmProperListP(val) != nil &&
         xaListLen(val) == 5 &&
@@ -675,7 +675,7 @@ func xaFncapPureErrLamP(_ val: Any?, _ bnd: Any?, _ funs: Any?) -> Any? {
 /// Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
 /// RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
 /// `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
-func xaFncapLetBndPeff(_ b: Any?, _ notc: Any?, _ bnd: Any?, _ funs: Any?) -> Any? {
+private func xaFncapLetBndPeff(_ b: Any?, _ notc: Any?, _ bnd: Any?, _ funs: Any?) -> Any? {
     if (pairp(b) == nil || pairp(b.1) == nil) {
         return nil
     } else {
@@ -711,7 +711,7 @@ func xaFncapLetBndPeff(_ b: Any?, _ notc: Any?, _ bnd: Any?, _ funs: Any?) -> An
 /// site instantiates. Only the argument-checking path uses this wider search; a parameter's own binding
 /// keeps the narrow `xa-fncap-rawt-fn-eff` reading, and a nominal effect argument such as `(Router !e)` is
 /// left to the precise generic checker.
-func xaFncapRawtArgEff(_ rawt: Any?) -> Any? {
+private func xaFncapRawtArgEff(_ rawt: Any?) -> Any? {
     let direct = xaFncapRawtFnEff(rawt)
     if direct != nil {
         return direct
@@ -731,7 +731,7 @@ func xaFncapRawtArgEff(_ rawt: Any?) -> Any? {
 /// there is none, or `'multi` when two different ones appear (which no single positional effect can
 /// describe). Only an effect variable widens the escape rule: a container of concretely effectful callbacks
 /// keeps the historical "cannot escape as first-class value without !dyn" treatment.
-func xaFncapRawtArgEffList(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaFncapRawtArgEffList(_ xs: Any?, _ acc: Any?) -> Any? {
     if pairp(xs) == nil {
         return acc
     } else {
@@ -754,7 +754,7 @@ func xaFncapRawtArgEffList(_ xs: Any?, _ acc: Any?) -> Any? {
 /// Effect an argument at this parameter must satisfy. A direct `(fn ... eff)` annotation always counts; a
 /// container's element effect counts only when the callee itself declares every effect variable it names,
 /// because only then can the callee propagate that effect to its own caller.
-func xaFncapParamEff(_ rawt: Any?, _ decl: Any?) -> Any? {
+private func xaFncapParamEff(_ rawt: Any?, _ decl: Any?) -> Any? {
     let direct = xaFncapRawtFnEff(rawt)
     if direct != nil {
         return direct
@@ -769,7 +769,7 @@ func xaFncapParamEff(_ rawt: Any?, _ decl: Any?) -> Any? {
 }
 
 /// Tests whether every effect variable name in `evs` is declared in `target`.
-func xaFncapEvarsAllInP(_ evs: Any?, _ target: Any?) -> Any? {
+private func xaFncapEvarsAllInP(_ evs: Any?, _ target: Any?) -> Any? {
     if evs == nil {
         return true
     } else if (stringp(evs.0) && (xaStrInListP(evs.0, target)) != nil) {
@@ -780,7 +780,7 @@ func xaFncapEvarsAllInP(_ evs: Any?, _ target: Any?) -> Any? {
 }
 
 /// Collect declared effect-parameter indices for a generic function signature.
-func xaFncapEffParamsLoop(_ rawps: Any?, _ idx: Any?, _ decl: Any?, _ acc: Any?) -> Any? {
+private func xaFncapEffParamsLoop(_ rawps: Any?, _ idx: Any?, _ decl: Any?, _ acc: Any?) -> Any? {
     if rawps == nil {
         return reverse(acc)
     } else {
@@ -806,7 +806,7 @@ func xaFncapCalleeEffParams(_ callee: Any?, _ stypes: Any?) -> Any? {
 /// Checks whether `bnd` binds `nm` to an unshadowed effect-annotated parameter `("eff" mask evars)`, returning it or `nil`.
 /// A `"cont"` container binding is deliberately NOT returned here: projecting a callback out of a container
 /// is not a call of it and not an escape of it, so every caller of this lookup keeps its previous behavior.
-func xaFncapBndPeff(_ nm: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapBndPeff(_ nm: Any?, _ bnd: Any?) -> Any? {
     let pe = xaFncapBndPeffAny(nm, bnd)
     if (pe != nil && (xaNthSafe(3, pe)) == nil) {
         return pe
@@ -817,7 +817,7 @@ func xaFncapBndPeff(_ nm: Any?, _ bnd: Any?) -> Any? {
 
 /// Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
 /// whether a dynamic call target is effect-tracked.
-func xaFncapBndPeffAny(_ nm: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapBndPeffAny(_ nm: Any?, _ bnd: Any?) -> Any? {
     let bh = xaAvlGet(nm, bnd)
     if (bh != nil && pairp(bh.1) && bh.1.0 == "eff") {
         return bh.1
@@ -828,7 +828,7 @@ func xaFncapBndPeffAny(_ nm: Any?, _ bnd: Any?) -> Any? {
 
 /// Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
 /// travels with the element, so calling that element is still an accounted dynamic call.
-func xaFncapProjBiP(_ bn: Any?) -> Any? {
+private func xaFncapProjBiP(_ bn: Any?) -> Any? {
     return xaStrIn(
         bn,
         "car",
@@ -858,7 +858,7 @@ func xaFncapProjBiP(_ bn: Any?) -> Any? {
 /// no parameter mentions is bound by nothing at a call site (`(def (get-h !e) ((r any)) -> (fn (map) map !e) ...)`),
 /// and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
 /// call through the result effect-tracked.
-func xaFncapFnRetEvarsP(_ fn: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapFnRetEvarsP(_ fn: Any?, _ stypes: Any?) -> Any? {
     let ghit = (stypes == nil ? nil : xaSbGetVal(" ?gfn:" + fn, stypes))
     if ghit == nil {
         return nil
@@ -909,7 +909,7 @@ func xaFncapRawtCallsEffP(_ stk: Any?) -> Any? {
 }
 
 /// Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
-func xaFncapRawtScalarP(_ s: Any?) -> Any? {
+private func xaFncapRawtScalarP(_ s: Any?) -> Any? {
     return ((xaStrIn(
             s,
             "i64",
@@ -960,7 +960,7 @@ func xaFncapRawtNomEvars(_ stk: Any?, _ acc: Any?) -> Any? {
 /// effect argument (`(r (Router !e))`). Only a DIRECT call lets the type checker instantiate that variable from
 /// the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
 /// dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
-func xaFncapFnNomEvarsP(_ fn: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapFnNomEvarsP(_ fn: Any?, _ stypes: Any?) -> Any? {
     let ghit = (stypes == nil ? nil : xaSbGetVal(" ?gfn:" + fn, stypes))
     return (ghit != nil &&
         (xaSbGetVal(" ?fneffdecl:" + fn, stypes)) != nil &&
@@ -1006,7 +1006,7 @@ func xaFncapEffTrackedP(_ e: Any?, _ bnd: Any?, _ stypes: Any?, _ depth: Any?) -
 /// Marks `bnd` as being OUTSIDE the enclosing function's return position, so an effect-polymorphic value
 /// escaping here is not covered by the declared return type's effect variables. Only a function whose return
 /// type publishes an effect variable pays for the marker, so the common path allocates nothing.
-func xaFncapNoret(_ bnd: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapNoret(_ bnd: Any?, _ effctx: Any?) -> Any? {
     if ((xaNthSafe(4, effctx)) == nil || (xaSbHasP(" ?noret", bnd)) != nil) {
         return bnd
     } else {
@@ -1019,7 +1019,7 @@ func xaFncapNoret(_ bnd: Any?, _ effctx: Any?) -> Any? {
 /// callback reaching the return value through one of them is still published by the declared return type.
 /// `values` is excluded on purpose: nothing here says WHICH component a callback lands in, and C2's
 /// `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
-func xaFncapRetCtorP(_ hn: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapRetCtorP(_ hn: Any?, _ bnd: Any?) -> Any? {
     return ((xaSbHasP(hn, bnd)) == nil &&
         (xaStrIn(
             xaBiName(hn),
@@ -1039,7 +1039,7 @@ func xaFncapRetCtorP(_ hn: Any?, _ bnd: Any?) -> Any? {
 
 /// Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
 /// bindings nor the module declares any return-effect-polymorphic functions.
-func xaFncapEffTrackedCtxP(_ rhs: Any?, _ bnd: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapEffTrackedCtxP(_ rhs: Any?, _ bnd: Any?, _ effctx: Any?) -> Any? {
     let idx = xaNthSafe(6, effctx)
     if (idx != nil && idx[3] == nil && (xaSbHasP(" ?has_eff_bnd", bnd)) == nil) {
         return xaTrdynDynmCalleeP(rhs)
@@ -1051,7 +1051,7 @@ func xaFncapEffTrackedCtxP(_ rhs: Any?, _ bnd: Any?, _ effctx: Any?) -> Any? {
 /// Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 /// annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 /// calling the name later stays an accounted dynamic call), else an opaque `t`.
-func xaFncapLetBndVal(_ b: Any?, _ rhs: Any?, _ bnd: Any?, _ funs: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapLetBndVal(_ b: Any?, _ rhs: Any?, _ bnd: Any?, _ funs: Any?, _ effctx: Any?) -> Any? {
     let pe = xaFncapLetBndPeff(b, xaNthSafe(3, effctx), bnd, funs)
     if pe != nil {
         return pe
@@ -1063,7 +1063,7 @@ func xaFncapLetBndVal(_ b: Any?, _ rhs: Any?, _ bnd: Any?, _ funs: Any?, _ effct
 }
 
 /// Verifies every effect variable in `evars` is declared in `effdecl-set` on `curfn`, raising a capability error if missing.
-func xaFncapChkEvarsDecl(_ evars: Any?, _ effdeclSet: Any?, _ curfn: Any?, _ what: Any?) -> Any? {
+private func xaFncapChkEvarsDecl(_ evars: Any?, _ effdeclSet: Any?, _ curfn: Any?, _ what: Any?) -> Any? {
     if evars == nil {
         return true
     } else if (effdeclSet != nil && (xaSbHasP(evars.0, effdeclSet)) != nil) {
@@ -1074,7 +1074,7 @@ func xaFncapChkEvarsDecl(_ evars: Any?, _ effdeclSet: Any?, _ curfn: Any?, _ wha
 }
 
 /// Formats a capability bitmask as `()`, `!cap`, or `(!c1 !c2 ...)` for effect error diagnostics.
-func xaFncapFmtMaskLoop(_ cs: Any?, _ acc: Any?) -> Any? {
+private func xaFncapFmtMaskLoop(_ cs: Any?, _ acc: Any?) -> Any? {
     if cs == nil {
         return acc + ")"
     } else {
@@ -1084,7 +1084,7 @@ func xaFncapFmtMaskLoop(_ cs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Formats a capability bitmask into readable surface syntax (`()`, `!io`, `(!io !fs)`).
-func xaFncapFmtMask(_ mask: Any?) -> Any? {
+private func xaFncapFmtMask(_ mask: Any?) -> Any? {
     if mask == 0 {
         return "()"
     } else {
@@ -1188,13 +1188,13 @@ func xaFncapIsInlineLamP(_ x: Any?) -> Any? {
 
 /// Identifies parallel worker forms (`pmap`, `pmap-vec`, `pfold`, `__xa_future`, `__xa_par_run`) whose
 /// worker must be pure.
-func xaFncapPureWorkerKindP(_ kind: Any?) -> Any? {
+private func xaFncapPureWorkerKindP(_ kind: Any?) -> Any? {
     return (kind == 2 || kind == 4 || kind == 5 || kind == 6 || kind == 7)
 }
 
 /// Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
 /// functions (`stypes`) and recording user fns/lambdas for purity checks.
-func xaFncapScanPureArg(_ targ: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ st: Any?, _ sr: Any?) -> Any? {
+private func xaFncapScanPureArg(_ targ: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ st: Any?, _ sr: Any?) -> Any? {
     if (symbolp(targ) && (xaSbHasP(String(targ), bnd)) == nil) {
         let tn = String(targ)
         if (xaSbHasP(tn, funs)) != nil {
@@ -1236,7 +1236,7 @@ func xaFncapScanPureArg(_ targ: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _
 }
 
 /// Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
-func xaFncapScanParVec(_ elems: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ st: Any?, _ sr: Any?) -> Any? {
+private func xaFncapScanParVec(_ elems: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ st: Any?, _ sr: Any?) -> Any? {
     if elems == nil {
         return (st, sr)
     } else {
@@ -1247,7 +1247,7 @@ func xaFncapScanParVec(_ elems: Any?, _ kind: Any?, _ bnd: Any?, _ funs: Any?, _
 
 /// Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 /// for caps, indirection, and worker purity.
-func xaFncapScanHo(_ kind: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapScanHo(_ kind: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
     let st0 = xaFncapStCap(st, xaFncapHoReq(kind))
     let nbd = xaFncapNoret(bnd, effctx)
     if pairp(args) == nil {
@@ -1352,7 +1352,7 @@ func xaFncapScanHo(_ kind: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs:
 
 /// Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
 /// container constructor in an effect-checked position first so its elements are checked one by one.
-func xaFncapScanEffArgs(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ notc: Any?, _ st: Any?, _ sr: Any?) -> Any? {
+private func xaFncapScanEffArgs(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ notc: Any?, _ st: Any?, _ sr: Any?) -> Any? {
     let ex = xaFncapExpandEffArgs(args, idx, eps, bnd, nil, nil, idx)
     return xaFncapScanEffArgsLoop(callee, ex.0, idx, ex.1, bnd, funs, stypes, notc, st, sr)
 }
@@ -1362,7 +1362,7 @@ func xaFncapScanEffArgs(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: Any?, 
 /// tail-recursive scan. The non-element parts of the constructor (a `put` receiver and key) follow the
 /// elements with no effect entry, so they are still scanned as ordinary arguments. Everything else is
 /// passed through unchanged.
-func xaFncapExpandEffArgs(_ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _ aacc: Any?, _ eacc: Any?, _ nidx: Any?) -> Any? {
+private func xaFncapExpandEffArgs(_ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _ aacc: Any?, _ eacc: Any?, _ nidx: Any?) -> Any? {
     if args == nil {
         return (reverse(aacc), eacc)
     } else {
@@ -1397,7 +1397,7 @@ func xaFncapExpandEffArgs(_ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _
 }
 
 /// Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal
-func xaFncapScanEffArgsLoop(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ notc: Any?, _ st: Any?, _ sr: Any?) -> Any? {
+private func xaFncapScanEffArgsLoop(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?, _ notc: Any?, _ st: Any?, _ sr: Any?) -> Any? {
     if args == nil {
         return (st, sr)
     } else {
@@ -1528,7 +1528,7 @@ func xaFncapScanEffArgsLoop(_ callee: Any?, _ args: Any?, _ idx: Any?, _ eps: An
 /// Classifies an inline container constructor argument whose elements land in a parameter whose element
 /// type carries the callee's effect: `1` for a `list`/`vec` literal (every argument is an element), `2` for
 /// a `put`/`map-put` insertion (only the value is), `0` for anything else.
-func xaFncapContKind(_ a: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapContKind(_ a: Any?, _ bnd: Any?) -> Any? {
     if (pairp(a) == nil ||
         symbolp(a.0) == nil ||
         xaAsmProperListP(a) == nil ||
@@ -1550,12 +1550,12 @@ func xaFncapContKind(_ a: Any?, _ bnd: Any?) -> Any? {
 /// Recognizes an inline container constructor argument (`(list ...)`, `(vec ...)`, `#(...)`,
 /// `(put m k v)`) whose elements land in a parameter whose element type carries the callee's effect, so
 /// each element is checked against that effect instead of counting as an unconstrained escape.
-func xaFncapContainerCtorP(_ a: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapContainerCtorP(_ a: Any?, _ bnd: Any?) -> Any? {
     return xaFncapContKind(a, bnd) > 0
 }
 
 /// Tags each argument of a `list`/`vec` literal as an element candidate for `xa-fncap-cont-split-loop`.
-func xaFncapContItems(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaFncapContItems(_ xs: Any?, _ acc: Any?) -> Any? {
     if pairp(xs) == nil {
         return reverse(acc)
     } else {
@@ -1567,7 +1567,7 @@ func xaFncapContItems(_ xs: Any?, _ acc: Any?) -> Any? {
 /// candidate becomes an element unless it is itself a container, in which case its own parts are queued.
 /// `n` bounds the work so a pathological literal cannot blow up the scan; exceeding it gives up (`nil`),
 /// which leaves the argument opaque exactly as before this expansion existed.
-func xaFncapContSplitLoop(_ stk: Any?, _ bnd: Any?, _ elems: Any?, _ others: Any?, _ n: Any?) -> Any? {
+private func xaFncapContSplitLoop(_ stk: Any?, _ bnd: Any?, _ elems: Any?, _ others: Any?, _ n: Any?) -> Any? {
     if stk == nil {
         return (reverse(elems), reverse(others))
     } else if n > 512 {
@@ -1600,7 +1600,7 @@ func xaFncapContSplitLoop(_ stk: Any?, _ bnd: Any?, _ elems: Any?, _ others: Any
 /// element effect and the remaining sub-expressions that stay ordinary arguments, flattening nested
 /// containers so `(list (list io-fn))` and `(put (make-map) "k" io-fn)` are checked element by element.
 /// Returns `(elems . others)`, or `nil` when the argument is not a container constructor.
-func xaFncapContSplit(_ a: Any?, _ bnd: Any?) -> Any? {
+private func xaFncapContSplit(_ a: Any?, _ bnd: Any?) -> Any? {
     if (xaFncapContainerCtorP(a, bnd)) == nil {
         return nil
     } else {
@@ -1611,7 +1611,7 @@ func xaFncapContSplit(_ a: Any?, _ bnd: Any?) -> Any? {
 /// Prepends onto `acc` a positional effect entry for EVERY element of a container constructor, each
 /// carrying the element effect `pe` of the parameter the container flows into, tagged `"cont"` so the
 /// module-wide laundering check can tell a closure built into a container from one passed directly.
-func xaFncapAllEffEps(_ xs: Any?, _ idx: Any?, _ pe: Any?, _ acc: Any?) -> Any? {
+private func xaFncapAllEffEps(_ xs: Any?, _ idx: Any?, _ pe: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else {
@@ -1621,7 +1621,7 @@ func xaFncapAllEffEps(_ xs: Any?, _ idx: Any?, _ pe: Any?, _ acc: Any?) -> Any? 
 
 /// Returns `(name . eps)` when the target of a `funcall`/`apply`/`spawn` is an unshadowed user function with
 /// effect-typed callback parameters (whose arguments must be checked like a direct call's), else `nil`.
-func xaFncapCbTarget(_ args: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapCbTarget(_ args: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?) -> Any? {
     if (pairp(args) && symbolp(args.0) && args.0 != nil && (xaSbHasP(String(args.0), bnd)) == nil) {
         let tn = String(args.0)
         if (xaSbHasP(tn, funs)) != nil {
@@ -1641,7 +1641,7 @@ func xaFncapCbTarget(_ args: Any?, _ bnd: Any?, _ funs: Any?, _ stypes: Any?) ->
 
 /// Records an unchecked dynamic (`'dyn`, plus `ind`) argument for every effect-typed parameter at index >= `from`
 /// (the ones an `apply`/`spawn` feeds from a runtime list).
-func xaFncapDynEffParams(_ callee: Any?, _ eps: Any?, _ from: Any?, _ st: Any?) -> Any? {
+private func xaFncapDynEffParams(_ callee: Any?, _ eps: Any?, _ from: Any?, _ st: Any?) -> Any? {
     if eps == nil {
         return st
     } else if eps.0.0 >= from {
@@ -1659,7 +1659,7 @@ func xaFncapDynEffParams(_ callee: Any?, _ eps: Any?, _ from: Any?, _ st: Any?) 
 
 /// Scans `(funcall F a ...)`, `(apply F a ... xs)` or `(spawn F xs)` for a user function F with effect-typed
 /// callback parameters: positional arguments get the direct-call typed-effect checks, list-fed ones count as `'dyn`.
-func xaFncapScanHoCb(_ bn: Any?, _ cbt: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapScanHoCb(_ bn: Any?, _ cbt: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
     let tn = cbt.0
     let eps = cbt.1
     let rest = args.1
@@ -1694,7 +1694,7 @@ func xaFncapScanHoCb(_ bn: Any?, _ cbt: Any?, _ args: Any?, _ bnd: Any?, _ rem: 
 
 /// Pushes only compound expressions and symbols from `xs` paired with `bnd` onto the capability scan stack,
 /// skipping inert literals (numbers, strings, `nil`, `t`, floats).
-func xaFncapPushExprs(_ bnd: Any?, _ acc: Any?, _ xs: Any?) -> Any? {
+private func xaFncapPushExprs(_ bnd: Any?, _ acc: Any?, _ xs: Any?) -> Any? {
     if xs == nil {
         return acc
     } else {
@@ -1704,7 +1704,7 @@ func xaFncapPushExprs(_ bnd: Any?, _ acc: Any?, _ xs: Any?) -> Any? {
 }
 
 /// Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`.
-func xaFncapMarkUqName(_ st: Any?, _ nm: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapMarkUqName(_ st: Any?, _ nm: Any?, _ effctx: Any?) -> Any? {
     let idx = xaNthSafe(6, effctx)
     if (idx == nil || Int64(idx.count) < 5) {
         return st
@@ -1724,7 +1724,7 @@ func xaFncapMarkUqName(_ st: Any?, _ nm: Any?, _ effctx: Any?) -> Any? {
 }
 
 /// True when any name in list `nms` matches an entry in string-keyed uniqueness table `up` `(exact-map . low-map)`.
-func xaFncapNamesInUpP(_ nms: Any?, _ up: Any?) -> Any? {
+private func xaFncapNamesInUpP(_ nms: Any?, _ up: Any?) -> Any? {
     if nms == nil {
         return nil
     } else {
@@ -1740,7 +1740,7 @@ func xaFncapNamesInUpP(_ nms: Any?, _ up: Any?) -> Any? {
 }
 
 /// True when any typed-effect argument in `targs` (recursing into `'lamrec`) references a `!unique`-param function in `up`.
-func xaFncapTargsInUpP(_ stk: Any?, _ up: Any?) -> Any? {
+private func xaFncapTargsInUpP(_ stk: Any?, _ up: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -1765,7 +1765,7 @@ func xaFncapTargsInUpP(_ stk: Any?, _ up: Any?) -> Any? {
 }
 
 /// Builds a string-keyed `(exact-map . low-map)` of `!unique`-parameter function names from `utbl` for fused scanning.
-func xaFncapBuildUpstrLoop(_ ks: Any?, _ utbl: Any?, _ em: Any?, _ lm: Any?) -> Any? {
+private func xaFncapBuildUpstrLoop(_ ks: Any?, _ utbl: Any?, _ em: Any?, _ lm: Any?) -> Any? {
     if ks == nil {
         if Int64(em.count) == 0 {
             return nil
@@ -1804,7 +1804,7 @@ func xaFncapBuildUpstr(_ utbl: Any?) -> Any? {
 
 /// True when capability summary `rec1` needs uniqueness checking (uses `with-arena`/`__xa_uniq`/unique lambda or
 /// references any `!unique`-parameter function via calls, escapes, parallel workers, or typed-effect args).
-func xaFncapRecNeedsUqP(_ rec1: Any?, _ fidx: Any?) -> Any? {
+private func xaFncapRecNeedsUqP(_ rec1: Any?, _ fidx: Any?) -> Any? {
     let h = nth(9, rec1)
     if !((h & 17) == 0) {
         return true
@@ -1820,7 +1820,7 @@ func xaFncapRecNeedsUqP(_ rec1: Any?, _ fidx: Any?) -> Any? {
 
 /// Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 /// `extern-c` calls, local effect variables, and callee typed-effect arguments.
-func xaFncapScanCall(_ hn: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapScanCall(_ hn: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> Any? {
     let abnd = (((xaNthSafe(4, effctx)) == nil || (xaFncapRetCtorP(hn, bnd)) != nil) ? bnd : xaFncapNoret(bnd, effctx))
     let s1 = xaFncapPushExprs(abnd, rem, args)
     let st0 = xaFncapMarkUqName(st, hn, effctx)
@@ -1919,7 +1919,7 @@ func xaFncapScanCall(_ hn: Any?, _ args: Any?, _ bnd: Any?, _ rem: Any?, _ funs:
 }
 
 /// Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
-func xaFncapSymInListP(_ nm: Any?, _ syms: Any?) -> Any? {
+private func xaFncapSymInListP(_ nm: Any?, _ syms: Any?) -> Any? {
     if syms == nil {
         return nil
     } else if (symbolp(syms.0) && String(syms.0) == nm) {
@@ -1930,7 +1930,7 @@ func xaFncapSymInListP(_ nm: Any?, _ syms: Any?) -> Any? {
 }
 
 /// Counts bindings in `bnds` whose bound variable name equals `nm` to detect duplicate parallel `let` binders.
-func xaFncapDupBndP(_ nm: Any?, _ bnds: Any?, _ cnt: Any?) -> Any? {
+private func xaFncapDupBndP(_ nm: Any?, _ bnds: Any?, _ cnt: Any?) -> Any? {
     if pairp(bnds) == nil {
         return cnt > 1
     } else if (pairp(bnds.0) && symbolp(xaMacBndVar(bnds.0)) && String(xaMacBndVar(bnds.0)) == nm) {
@@ -1941,7 +1941,7 @@ func xaFncapDupBndP(_ nm: Any?, _ bnds: Any?, _ cnt: Any?) -> Any? {
 }
 
 /// Tests whether any parameter spec in a lambda's `rawps` carries an explicit `(fn ... eff)` effect annotation.
-func xaFncapLamHasEffParamP(_ rawps: Any?) -> Any? {
+private func xaFncapLamHasEffParamP(_ rawps: Any?) -> Any? {
     if pairp(rawps) == nil {
         return nil
     } else if (pairp(rawps.0) && pairp(rawps.0.1) && (xaFncapRawtFnEff(nth(1, rawps.0))) != nil) {
@@ -1952,7 +1952,7 @@ func xaFncapLamHasEffParamP(_ rawps: Any?) -> Any? {
 }
 
 /// Pushes every RHS of a `let` binding list onto the direct-call escape-check stack, returning `'bad` on malformed entries.
-func xaFncapDirectPushLetRhss(_ bnds: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
+private func xaFncapDirectPushLetRhss(_ bnds: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
     if bnds == nil {
         return stk
     } else if pairp(bnds) == nil {
@@ -1968,7 +1968,7 @@ func xaFncapDirectPushLetRhss(_ bnds: Any?, _ inLam: Any?, _ stk: Any?) -> Any? 
 }
 
 /// Checks whether any binding in a `let` binding list shadows `nm`, returning `'bad` on malformed binding lists.
-func xaFncapDirectLetShadowsP(_ bnds: Any?, _ nm: Any?) -> Any? {
+private func xaFncapDirectLetShadowsP(_ bnds: Any?, _ nm: Any?) -> Any? {
     if bnds == nil {
         return nil
     } else if pairp(bnds) == nil {
@@ -1983,7 +1983,7 @@ func xaFncapDirectLetShadowsP(_ bnds: Any?, _ nm: Any?) -> Any? {
 }
 
 /// Sequentially pushes `let*` RHSs (and `body` if `nm` is never shadowed) onto the direct-call escape-check stack.
-func xaFncapDirectPushLetstar(_ bnds: Any?, _ body: Any?, _ nm: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
+private func xaFncapDirectPushLetstar(_ bnds: Any?, _ body: Any?, _ nm: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
     if bnds == nil {
         return xaPushExprsWith(inLam, stk, body)
     } else if pairp(bnds) == nil {
@@ -2004,7 +2004,7 @@ func xaFncapDirectPushLetstar(_ bnds: Any?, _ body: Any?, _ nm: Any?, _ inLam: A
 }
 
 /// Pushes all `cond` clause expressions onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
-func xaFncapDirectPushCond(_ cls: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
+private func xaFncapDirectPushCond(_ cls: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
     if cls == nil {
         return stk
     } else if (pairp(cls) == nil || pairp(cls.0) == nil || xaAsmProperListP(cls.0) == nil) {
@@ -2015,7 +2015,7 @@ func xaFncapDirectPushCond(_ cls: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Pushes all `case` clause bodies (skipping key datums) onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
-func xaFncapDirectPushCase(_ cls: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
+private func xaFncapDirectPushCase(_ cls: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
     if cls == nil {
         return stk
     } else if (pairp(cls) == nil || pairp(cls.0) == nil || xaAsmProperListP(cls.0) == nil) {
@@ -2027,7 +2027,7 @@ func xaFncapDirectPushCase(_ cls: Any?, _ inLam: Any?, _ stk: Any?) -> Any? {
 
 /// Explicit-stack escape verifier proving local binding `nm` is never mutated, never captured by any nested `lambda`,
 /// and never referenced outside direct same-level call head position `(nm arg ...)`.
-func xaFncapVarDirectLoop(_ stk: Any?, _ nm: Any?) -> Any? {
+private func xaFncapVarDirectLoop(_ stk: Any?, _ nm: Any?) -> Any? {
     if stk == nil {
         return true
     } else {
@@ -2157,7 +2157,7 @@ func xaFncapVarDirectLoop(_ stk: Any?, _ nm: Any?) -> Any? {
 /// Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 /// the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 /// scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-func xaFncapScanLetBnds(_ bnds: Any?, _ allb: Any?, _ body: Any?, _ obnd: Any?, _ nbnd: Any?, _ funs: Any?, _ st: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapScanLetBnds(_ bnds: Any?, _ allb: Any?, _ body: Any?, _ obnd: Any?, _ nbnd: Any?, _ funs: Any?, _ st: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
     if pairp(bnds) == nil {
         return [nbnd, st, stk]
     } else {
@@ -2216,7 +2216,7 @@ func xaFncapScanLetBnds(_ bnds: Any?, _ allb: Any?, _ body: Any?, _ obnd: Any?, 
 
 /// Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 /// into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-func xaFncapScanLetstarBnds(_ bnds: Any?, _ body: Any?, _ cbnd: Any?, _ funs: Any?, _ st: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapScanLetstarBnds(_ bnds: Any?, _ body: Any?, _ cbnd: Any?, _ funs: Any?, _ st: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
     if pairp(bnds) == nil {
         return [cbnd, st, stk]
     } else {
@@ -2265,7 +2265,7 @@ func xaFncapScanLetstarBnds(_ bnds: Any?, _ body: Any?, _ cbnd: Any?, _ funs: An
 }
 
 /// Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
-func xaFncapPushSeq(_ bnd: Any?, _ stk: Any?, _ exprs: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapPushSeq(_ bnd: Any?, _ stk: Any?, _ exprs: Any?, _ effctx: Any?) -> Any? {
     if ((xaNthSafe(4, effctx)) == nil || (xaSbHasP(" ?noret", bnd)) != nil) {
         return xaPushExprsWith(bnd, stk, exprs)
     } else {
@@ -2275,7 +2275,7 @@ func xaFncapPushSeq(_ bnd: Any?, _ stk: Any?, _ exprs: Any?, _ effctx: Any?) -> 
 
 /// Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
 /// non-final body expressions are marked outside return position (`?noret`).
-func xaFncapPushCondRet(_ cls: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapPushCondRet(_ cls: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
     if pairp(cls) == nil {
         return stk
     } else {
@@ -2286,7 +2286,7 @@ func xaFncapPushCondRet(_ cls: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -
 }
 
 /// Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
-func xaFncapPushCaseRet(_ cls: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapPushCaseRet(_ cls: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
     if pairp(cls) == nil {
         return stk
     } else {
@@ -2297,7 +2297,7 @@ func xaFncapPushCaseRet(_ cls: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -
 }
 
 /// Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
-func xaFncapPushIfRet(_ args: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapPushIfRet(_ args: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) -> Any? {
     if pairp(args) == nil {
         return stk
     } else {
@@ -2313,7 +2313,7 @@ func xaFncapPushIfRet(_ args: Any?, _ bnd: Any?, _ stk: Any?, _ effctx: Any?) ->
 }
 
 /// Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
-func xaFncapValuesComps(_ rawret: Any?) -> Any? {
+private func xaFncapValuesComps(_ rawret: Any?) -> Any? {
     if (pairp(rawret) &&
         xaAsmProperListP(rawret) != nil &&
         symbolp(rawret.0) &&
@@ -2327,7 +2327,7 @@ func xaFncapValuesComps(_ rawret: Any?) -> Any? {
 /// Pushes the operands of a `(values ...)`, keeping return-position status only on the components whose
 /// declared return-type slot publishes an effect variable. C2 hid an effectful callback in the `(vec any)`
 /// component of a `(values (Box !e) (vec any))` return, which publishes none and must not be covered.
-func xaFncapPushValuesLoop(_ args: Any?, _ idx: Any?, _ comps: Any?, _ bnd: Any?, _ nbnd: Any?, _ stk: Any?) -> Any? {
+private func xaFncapPushValuesLoop(_ args: Any?, _ idx: Any?, _ comps: Any?, _ bnd: Any?, _ nbnd: Any?, _ stk: Any?) -> Any? {
     if pairp(args) == nil {
         return stk
     } else {
@@ -2343,7 +2343,7 @@ func xaFncapPushValuesLoop(_ args: Any?, _ idx: Any?, _ comps: Any?, _ bnd: Any?
 }
 
 /// Entry point of `xa-fncap-push-values-loop`, skipped when the function publishes no effect variable at all.
-func xaFncapPushValues(_ args: Any?, _ bnd: Any?, _ rem: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapPushValues(_ args: Any?, _ bnd: Any?, _ rem: Any?, _ effctx: Any?) -> Any? {
     if (xaNthSafe(4, effctx)) == nil {
         return xaPushExprsWith(bnd, rem, args)
     } else {
@@ -2526,7 +2526,7 @@ func xaFncapScanLoop(_ stk: Any?, _ funs: Any?, _ st: Any?, _ effctx: Any?) -> A
 }
 
 /// Extracts `'lam` payload `(nbnd lbody)` entries from `targs` onto `acc` for transitive worklist scanning.
-func xaFncapTargsLams(_ targs: Any?, _ acc: Any?) -> Any? {
+private func xaFncapTargsLams(_ targs: Any?, _ acc: Any?) -> Any? {
     if targs == nil {
         return acc
     } else {
@@ -2537,7 +2537,7 @@ func xaFncapTargsLams(_ targs: Any?, _ acc: Any?) -> Any? {
 
 /// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
 /// a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
-func xaFncapEscbisMask(_ escbis: Any?, _ stypes: Any?, _ mask: Any?) -> Any? {
+private func xaFncapEscbisMask(_ escbis: Any?, _ stypes: Any?, _ mask: Any?) -> Any? {
     if escbis == nil {
         return mask
     } else {
@@ -2581,7 +2581,7 @@ func xaFncapAnalyzeLamWork(_ work: Any?, _ funs: Any?, _ caps: Any?, _ ind: Any?
 /// Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
 /// container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
 /// and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
-func xaFncapAnalyzeTargsLoop(_ todo: Any?, _ funs: Any?, _ effctx: Any?, _ ind: Any?, _ effesc: Any?, _ escfns: Any?, _ pmapfns: Any?, _ pmaplams: Any?, _ escbis: Any?, _ hasu: Any?, _ esclams: Any?, _ acc: Any?) -> Any? {
+private func xaFncapAnalyzeTargsLoop(_ todo: Any?, _ funs: Any?, _ effctx: Any?, _ ind: Any?, _ effesc: Any?, _ escfns: Any?, _ pmapfns: Any?, _ pmaplams: Any?, _ escbis: Any?, _ hasu: Any?, _ esclams: Any?, _ acc: Any?) -> Any? {
     if todo == nil {
         return [ind, pmapfns, pmaplams, hasu, reverse(acc), effesc, escfns, escbis, esclams]
     } else {
@@ -2642,7 +2642,7 @@ func xaFncapAnalyzeTargsLoop(_ todo: Any?, _ funs: Any?, _ effctx: Any?, _ ind: 
 
 /// Analyzes a list of captured lambdas individually (including nested typed-effect call args) and aggregates
 /// their combined capabilities, dependencies, uniqueness flags, and analyzed typed-effect arguments.
-func xaFncapAnalyzeLams(_ lams: Any?, _ funs: Any?, _ caps: Any?, _ ind: Any?, _ callist: Any?, _ escfns: Any?, _ pmapfns: Any?, _ pmaplams: Any?, _ hasu: Any?, _ targs: Any?, _ effctx: Any?, _ acc: Any?) -> Any? {
+private func xaFncapAnalyzeLams(_ lams: Any?, _ funs: Any?, _ caps: Any?, _ ind: Any?, _ callist: Any?, _ escfns: Any?, _ pmapfns: Any?, _ pmaplams: Any?, _ hasu: Any?, _ targs: Any?, _ effctx: Any?, _ acc: Any?) -> Any? {
     if lams == nil {
         return [caps, ind, callist, escfns, pmapfns, pmaplams, hasu, reverse(acc), targs]
     } else {
@@ -2713,7 +2713,7 @@ func xaFncapHasUnknownExtP(_ deps: Any?, _ funs: Any?, _ globs: Any?) -> Any? {
 
 /// Transitively analyzes nested parallel-worker lambdas discovered inside outer parallel workers,
 /// preserving all nested typed-effect arguments for capability propagation and checking.
-func xaFncapCollectPlamsLoop(_ todo: Any?, _ funs: Any?, _ ind: Any?, _ pmapfns: Any?, _ pelams: Any?, _ hasu: Any?, _ ptargs: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapCollectPlamsLoop(_ todo: Any?, _ funs: Any?, _ ind: Any?, _ pmapfns: Any?, _ pelams: Any?, _ hasu: Any?, _ ptargs: Any?, _ effctx: Any?) -> Any? {
     if todo == nil {
         return [ind, pmapfns, pelams, hasu, ptargs]
     } else {
@@ -2734,7 +2734,7 @@ func xaFncapCollectPlamsLoop(_ todo: Any?, _ funs: Any?, _ ind: Any?, _ pmapfns:
 /// Pushes a function body onto the scan stack, marking every form but the last as outside return position:
 /// only the value the function actually returns is published by its declared return type, so a callback
 /// escaping into an earlier statement is not covered by the return type's effect variables.
-func xaFncapPushBodyLoop(_ bnd: Any?, _ nbnd: Any?, _ exprs: Any?, _ acc: Any?) -> Any? {
+private func xaFncapPushBodyLoop(_ bnd: Any?, _ nbnd: Any?, _ exprs: Any?, _ acc: Any?) -> Any? {
     if pairp(exprs) == nil {
         return acc
     } else if pairp(exprs.1) == nil {
@@ -2746,7 +2746,7 @@ func xaFncapPushBodyLoop(_ bnd: Any?, _ nbnd: Any?, _ exprs: Any?, _ acc: Any?) 
 
 /// Entry point of `xa-fncap-push-body-loop`, skipped entirely when the function publishes no effect
 /// variable in its return type (then no escape is ever covered and the marker would only cost work).
-func xaFncapPushBody(_ bnd: Any?, _ exprs: Any?, _ effctx: Any?) -> Any? {
+private func xaFncapPushBody(_ bnd: Any?, _ exprs: Any?, _ effctx: Any?) -> Any? {
     if (xaNthSafe(4, effctx)) == nil {
         return xaPushExprsWith(bnd, nil, exprs)
     } else {
@@ -2839,7 +2839,7 @@ func xaFncapRawtEvars(_ stk: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Early-out predicate testing whether a raw type expression tree contains any `!e` effect variable token.
-func xaFncapRawtHasEvarP(_ stk: Any?) -> Any? {
+private func xaFncapRawtHasEvarP(_ stk: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -2860,7 +2860,7 @@ func xaFncapRawtHasEvarP(_ stk: Any?) -> Any? {
 }
 
 /// True when any element of a raw parameter type list is a compound list (only compound types can carry `(fn ... eff)`).
-func xaFncapRawpsHasPairP(_ ps: Any?) -> Any? {
+private func xaFncapRawpsHasPairP(_ ps: Any?) -> Any? {
     if ps == nil {
         return nil
     } else if pairp(ps.0) {
@@ -2871,7 +2871,7 @@ func xaFncapRawpsHasPairP(_ ps: Any?) -> Any? {
 }
 
 /// Single pass over `stypes` keys indexing `" ?gfn:"` and `" ?fneffdecl:"` entries and detecting return-effect polymorphism.
-func xaFncapIndexStypes(_ ks: Any?, _ stypes: Any?, _ gfn: Any?, _ fneff: Any?, _ retp: Any?) -> Any? {
+private func xaFncapIndexStypes(_ ks: Any?, _ stypes: Any?, _ gfn: Any?, _ fneff: Any?, _ retp: Any?) -> Any? {
     if ks == nil {
         return [gfn, fneff, retp]
     } else {
@@ -2897,7 +2897,7 @@ func xaFncapIndexStypes(_ ks: Any?, _ stypes: Any?, _ gfn: Any?, _ fneff: Any?, 
 }
 
 /// Precomputes effect-annotated parameter lists for every function in `gfn` that declares compound parameter types.
-func xaFncapBuildEpm(_ ks: Any?, _ gfn: Any?, _ fneff: Any?, _ acc: Any?) -> Any? {
+private func xaFncapBuildEpm(_ ks: Any?, _ gfn: Any?, _ fneff: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -2931,7 +2931,7 @@ func xaFncapBuildIdx(_ stypes: Any?, _ upstr: Any?) -> Any? {
 }
 
 /// Scans one function into `(rec1 . has5-p)`, or `nil` for extern/bodyless declarations, using precomputed `fidx`.
-func xaFncapInitOne(_ fn: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?) -> Any? {
+private func xaFncapInitOne(_ fn: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?) -> Any? {
     let frec = xaSbGetVal(fn, funs)
     if (frec == nil || (nth(3, frec)) == nil) {
         return nil
@@ -3000,7 +3000,7 @@ func xaFncapInitOne(_ fn: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ s
 }
 
 /// True when a scanned function summary may need post-typecheck let/lambda annotation stripping.
-func xaFncapRecNeedsLaP(_ rec1: Any?, _ has5: Any?) -> Any? {
+private func xaFncapRecNeedsLaP(_ rec1: Any?, _ has5: Any?) -> Any? {
     return (has5 != nil ||
         !((nth(9, rec1) & 10) == 0) ||
         (nth(5, rec1)) != nil ||
@@ -3009,7 +3009,7 @@ func xaFncapRecNeedsLaP(_ rec1: Any?, _ has5: Any?) -> Any? {
 }
 
 /// Sequential capability-summary scanner over `names`, collecting `tbl`, `depnames`, `hasu`, and per-feature function sets.
-func xaFncapInitInfoSeq(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu: Any?, _ uqfns: Any?, _ lafns: Any?, _ sqfns: Any?) -> Any? {
+private func xaFncapInitInfoSeq(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu: Any?, _ uqfns: Any?, _ lafns: Any?, _ sqfns: Any?) -> Any? {
     if names == nil {
         return [tbl, reverse(depnames), hasu, uqfns, reverse(lafns), reverse(sqfns)]
     } else {
@@ -3059,7 +3059,7 @@ func xaFncapInitInfoSeq(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: An
 }
 
 /// Worker loop scanning one slice of function names into IPC-safe `(fn rec1 has5)` or `('deep . fn)` entries.
-func xaFncapInitChunkLoop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?, _ acc: Any?) -> Any? {
+private func xaFncapInitChunkLoop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return reverse(acc)
     } else {
@@ -3085,12 +3085,12 @@ func xaFncapInitChunkLoop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: 
 }
 
 /// `pmap-vec` worker entry scanning one slice of functions for `xa-fncap-init-info-par`.
-func xaFncapInitChunkWorker(_ task: Any?) -> Any? {
+private func xaFncapInitChunkWorker(_ task: Any?) -> Any? {
     return xaFncapInitChunkLoop(task[0], task[1], task[2], task[3], task[4], task[5], task[6], nil)
 }
 
 /// Builds the vector of chunk tasks for parallel `xa-fncap-init-info-par`.
-func xaFncapMkInitTasks(_ chunks: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?, _ acc: Any?) -> Any? {
+private func xaFncapMkInitTasks(_ chunks: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?, _ acc: Any?) -> Any? {
     if chunks == nil {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3108,7 +3108,7 @@ func xaFncapMkInitTasks(_ chunks: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: A
 }
 
 /// Merges one chunk's `(fn rec1 has5)` / `('deep . fn)` records into the capability summary tables in exact order.
-func xaFncapMergeInitItems(_ items: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu: Any?, _ uqfns: Any?, _ lafns: Any?, _ sqfns: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?) -> Any? {
+private func xaFncapMergeInitItems(_ items: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu: Any?, _ uqfns: Any?, _ lafns: Any?, _ sqfns: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?) -> Any? {
     if items == nil {
         return [tbl, depnames, hasu, uqfns, lafns, sqfns]
     } else {
@@ -3167,7 +3167,7 @@ func xaFncapMergeInitItems(_ items: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu:
 }
 
 /// Merges all parallel chunk vectors from `xa-fncap-init-info-par` in exact chunk order.
-func xaFncapMergeInitVec(_ resVec: Any?, _ idx: Any?, _ n: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu: Any?, _ uqfns: Any?, _ lafns: Any?, _ sqfns: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?) -> Any? {
+private func xaFncapMergeInitVec(_ resVec: Any?, _ idx: Any?, _ n: Any?, _ tbl: Any?, _ depnames: Any?, _ hasu: Any?, _ uqfns: Any?, _ lafns: Any?, _ sqfns: Any?, _ fncaps: Any?, _ funs: Any?, _ globs: Any?, _ stypes: Any?, _ notc: Any?, _ fidx: Any?) -> Any? {
     if idx >= n {
         return [tbl, reverse(depnames), hasu, uqfns, reverse(lafns), reverse(sqfns)]
     } else {
@@ -3258,7 +3258,7 @@ func xaFncapMergeDeps(_ deps: Any?, _ info: Any?, _ globs: Any?, _ mask: Any?) -
 }
 
 /// Explicit-worklist helper computing the transitive capability bitmask of analyzed typed-effect arguments.
-func xaFncapTargMaskWork(_ stk: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?, _ acc: Any?) -> Any? {
+private func xaFncapTargMaskWork(_ stk: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else {
@@ -3302,7 +3302,7 @@ func xaFncapTargsHasDynP(_ stk: Any?) -> Any? {
 }
 
 /// Explicit-worklist predicate testing whether any typed-effect arg invokes a polymorphic effect var, effect-poly fn, or dynamic call (`ind`).
-func xaFncapTargsHasPolyOrIndP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapTargsHasPolyOrIndP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -3443,7 +3443,7 @@ func xaFncapTargsContEeP(_ targs: Any?, _ encl: Any?, _ funs: Any?, _ info: Any?
 /// `(acr-child-spec id start)` does passing `start` on to `make-ChildSpec`. The callable then leaves `encl` only
 /// with a value whose type names those variables, so every caller instantiating them with an effectful callable
 /// is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
-func xaFncapTargRepubP(_ ta: Any?, _ encl: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapTargRepubP(_ ta: Any?, _ encl: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?) -> Any? {
     let kind = nth(3, ta)
     let aval = nth(4, ta)
     let evs = ({
@@ -3463,7 +3463,7 @@ func xaFncapTargRepubP(_ ta: Any?, _ encl: Any?, _ funs: Any?, _ info: Any?, _ g
 
 /// True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
 /// parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
-func xaFncapRetPubsEvarsP(_ callee: Any?, _ evs: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapRetPubsEvarsP(_ callee: Any?, _ evs: Any?, _ stypes: Any?) -> Any? {
     if (evs == nil || stypes == nil) {
         return nil
     } else {
@@ -3487,7 +3487,7 @@ func xaFncapAnyContEeP(_ names: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?,
 }
 
 /// Runs one inter-procedural capability propagation sweep across functions with dependencies or polymorphic effect calls.
-func xaFncapFpStep(_ names: Any?, _ fncaps: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?, _ changed: Any?) -> Any? {
+private func xaFncapFpStep(_ names: Any?, _ fncaps: Any?, _ info: Any?, _ globs: Any?, _ stypes: Any?, _ changed: Any?) -> Any? {
     if names == nil {
         return (changed, info)
     } else {
@@ -3536,7 +3536,7 @@ func xaFncapFpLoop(_ names: Any?, _ fncaps: Any?, _ info: Any?, _ globs: Any?, _
 }
 
 /// Verifies every capability declared on a function (other than `!dyn`) is permitted by the module's `--caps` allowlist.
-func xaFncapChkDeclAllowed(_ fn: Any?, _ dcaps: Any?, _ allowed: Any?) -> Any? {
+private func xaFncapChkDeclAllowed(_ fn: Any?, _ dcaps: Any?, _ allowed: Any?) -> Any? {
     if dcaps == nil {
         return true
     } else {
@@ -3550,7 +3550,7 @@ func xaFncapChkDeclAllowed(_ fn: Any?, _ dcaps: Any?, _ allowed: Any?) -> Any? {
 }
 
 /// Verifies every transitively required capability is declared on the function (enforcing pure-by-default semantics).
-func xaFncapChkInfCaps(_ fn: Any?, _ icaps: Any?, _ deffcaps: Any?, _ hasdecl: Any?, _ rawstr: Any?) -> Any? {
+private func xaFncapChkInfCaps(_ fn: Any?, _ icaps: Any?, _ deffcaps: Any?, _ hasdecl: Any?, _ rawstr: Any?) -> Any? {
     if icaps == nil {
         return true
     } else {
@@ -3631,7 +3631,7 @@ func xaFncapCheckPmapfns(_ fn: Any?, _ pmapfns: Any?, _ funs: Any?, _ info: Any?
 }
 
 /// Tests whether any dependency of a lambda is effectful, unknown-extern, or (when `chk-dyn`) carries `!dyn`.
-func xaFncapAnyDepEffP(_ deps: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ chkDyn: Any?, _ fncaps: Any?) -> Any? {
+private func xaFncapAnyDepEffP(_ deps: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, _ chkDyn: Any?, _ fncaps: Any?) -> Any? {
     if deps == nil {
         return nil
     } else {
@@ -3649,7 +3649,7 @@ func xaFncapAnyDepEffP(_ deps: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?, 
 /// Explicit-worklist predicate testing whether any typed-effect arg inside an escaping or worker lambda
 /// invokes a polymorphic effect var or passes an unknown external function (excluding plain `'dyn` indirection,
 /// which already sets `ind` and is enforced by pass 2 and `xa-fncap-check-pmap-ind`).
-func xaFncapTargsHasPolyOrUnkP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?) -> Any? {
+private func xaFncapTargsHasPolyOrUnkP(_ stk: Any?, _ funs: Any?, _ info: Any?, _ globs: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -3703,7 +3703,7 @@ func xaFncapCheckPelams(_ fn: Any?, _ pelams: Any?, _ funs: Any?, _ info: Any?, 
 /// Describes an escaping first-class value in the `!dyn` diagnostic: an effect-carrying parameter or
 /// binding recorded by `xa-fncap-st-escpv` reads as one (a struct field carrying both `!e` and a concrete
 /// effect is not a builtin), every other entry is an effectful builtin.
-func xaFncapEscWhat(_ nm: Any?) -> Any? {
+private func xaFncapEscWhat(_ nm: Any?) -> Any? {
     if (Int64(nm.count) > 5 && sub(nm, 0, 5) == " ?pv ") {
         return "effect-carrying value " + sub(nm, 5, Int64(nm.count))
     } else {
@@ -3855,7 +3855,7 @@ func xaFncapPass1Loop(_ names: Any?, _ fncaps: Any?, _ funs: Any?, _ info: Any?,
 
 /// Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
 /// it calls (`xa-fncap-deps-poly-or-ind-p`).
-func xaFncapPelamsIndP(_ pelams: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapPelamsIndP(_ pelams: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     if pelams == nil {
         return nil
     } else if (nth(1, pelams.0)) != nil {
@@ -3872,7 +3872,7 @@ func xaFncapPelamsIndP(_ pelams: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
 /// effect-tracked dynamic call of its own (`ind` = `'tracked`), whose callback the type checker charges only to that
 /// callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
 /// callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
-func xaFncapDepsPolyOrIndP(_ deps: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapDepsPolyOrIndP(_ deps: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     if deps == nil {
         return nil
     } else if (xaFncapDepPolyOrIndP(deps.0, info, stypes)) != nil {
@@ -3883,7 +3883,7 @@ func xaFncapDepsPolyOrIndP(_ deps: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
 }
 
 /// One callee of `xa-fncap-deps-poly-or-ind-p`.
-func xaFncapDepPolyOrIndP(_ d: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapDepPolyOrIndP(_ d: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     let irec = xaSbGetVal(d, info)
     return ((irec != nil && nth(1, irec) == "tracked") ||
         (stypes != nil && (xaSbGetVal(" ?fneffdecl:" + d, stypes)) != nil))
@@ -3892,7 +3892,7 @@ func xaFncapDepPolyOrIndP(_ d: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
 /// Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call, itself
 /// or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
 /// too, since its arguments (list elements, fold accumulators) are unchecked.
-func xaFncapPmapfnsIndP(_ pmapfns: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
+private func xaFncapPmapfnsIndP(_ pmapfns: Any?, _ info: Any?, _ stypes: Any?) -> Any? {
     if pmapfns == nil {
         return nil
     } else {

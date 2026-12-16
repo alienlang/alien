@@ -1,8 +1,9 @@
 % [Alien pure view (erlang) | 224 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_slot_tys/1, xa_tr_pair_tys/1, xa_tr_lit_idx/1, xa_tr_elem_read_head_p/1, xa_tr_elem_read_ty/2, xa_tr_car_ty/1, xa_tr_cdr_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_rec_ty/3, xa_tr_rec_key/2, xa_tr_map_val_ty/3, xa_tr_map_read_ty/5, xa_tr_rec_read_ty/5, xa_tr_call_ty/5, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify_pairs/3, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_zip_env/3, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_free_tps/3, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/7, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_impl_hit/4, xa_tr_rw_method/6, xa_tr_rw_method_1/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_tv_traits/3, xa_tr_chk_abs_traits/3, xa_tr_chk_abs_loop/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_values_tys/3, xa_tr_bind_params_env/3, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_mty_marker/6, xa_tr_mty_ty/3, xa_tr_sdx_ty/2, xa_tr_sdx_path/3, xa_tr_sdx_apply/2, xa_tr_mty_clip/2, xa_tr_field_ty/3, xa_tr_rw_uniq_ann/6, xa_tr_rw_form/8, xa_tr_lit_ty/1, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_close_bounds/2, xa_tr_close_bounds_loop/3, xa_tr_push_supers/3, xa_tr_cps_with_supers/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/3, xa_tr_spec_owner_ks/3, xa_tr_own_ks_cons/3, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_tr_pass_b_x/3, xa_mac_seed_struct_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_expand_macros_seeded_x/6, xa_expand_seeded_pre_b/3, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_std_forms_sn/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_same_p/2, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2]).
+-export([xa_tr_env_has_p/2, xa_tr_pat_env/2, xa_tr_bind_ty_args/3, xa_tr_meta_tps/2, xa_tr_collect_dmeta/2, xa_tr_ty_head/1, xa_tr_inst_ty/3, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_call_ty/5, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_eff_syms/2, xa_tr_enqueue/7, xa_tr_abs_p/1, xa_tr_rw_args/7, xa_tr_rw_bnds/8, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_rw_method/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_close_bounds/2, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_last_xat/3, xa_tr_own_privs/2, xa_tr_pass_b/2, xa_tr_pass_b_x/3, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_expand_macros_seeded_x/6, xa_expand_seeded_pre_b/3, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_shadow_names/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_std_forms/1, xa_prep_std_forms_sn/1, xa_prep_embed_std/1, xa_nvl_pop_n/3, xa_nvl_same_p/2, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_scan_form_b/6, xa_nvl_forms/1, xa_fe_scan_forms_opts/2, xa_prep_forms_opts/3, xa_prep_forms_with/2]).
 
 %% Returns the recorded gradual type of a local binding, or nil when it is unknown.
+% local
 xa_tr_env_ty(Nm, Env) ->
     Hit = xa_avl_get(Nm, Env),
     case (Hit =:= nil orelse Hit =:= []) of
@@ -17,6 +18,7 @@ xa_tr_env_has_p(Nm, Env) ->
 
 %% Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
 %% binder would capture the impl helper or specialization calls Pass B writes inside its scope.
+% local
 xa_tr_chk_local(Nm) ->
     case al_truthy(xa_tr_reserved_name_p(Nm)) of
         true -> error(("Trait error: forbidden internal compiler name " ++ (Nm ++ ": the __xat_ prefix is reserved for trait lowering")));
@@ -24,6 +26,7 @@ xa_tr_chk_local(Nm) ->
     end.
 
 %% Binds every parameter of a definition or lambda to its declared type for call-site inference.
+% local
 xa_tr_params_env(Ps, Env) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> Env;
@@ -70,6 +73,7 @@ xa_tr_pat_env(Stk, Env) ->
 
 %% Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
 %% yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
+% local
 xa_tr_ty_args(Ty, Owner) ->
     case ((is_list(Ty) andalso Ty =/= []) andalso
         al_truthy(xa_asm_proper_list_p(Ty)) andalso
@@ -87,10 +91,12 @@ xa_tr_bind_ty_args(Tps, Tys, Acc) ->
     end.
 
 %% Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
+% local
 xa_tr_vecref_head_p(Hn) ->
     xa_str_in(Hn, "vec-ref", "__xa_b_vec-ref").
 
 %% Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
+% local
 xa_tr_vecref_var(E) ->
     case ((is_list(E) andalso E =/= []) andalso
         is_atom(al_car(E)) andalso
@@ -108,6 +114,7 @@ xa_tr_vecref_var(E) ->
 
 %% Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
 %% (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
+% local
 xa_tr_case_tag_var(E) ->
     case ((is_list(E) andalso E =/= []) andalso
         is_atom(al_car(E)) andalso
@@ -124,6 +131,7 @@ xa_tr_case_tag_var(E) ->
     end.
 
 %% Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
+% local
 xa_tr_case_arm_env(Sv, Keys, Env) ->
     case (al_truthy(Sv) andalso
         (is_list(Keys) andalso Keys =/= []) andalso
@@ -136,6 +144,7 @@ xa_tr_case_arm_env(Sv, Keys, Env) ->
     end.
 
 %% Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
+% local
 xa_tr_name_low(X) ->
     case (X =:= nil orelse X =:= []) of
         true -> nil;
@@ -149,6 +158,7 @@ xa_tr_name_low(X) ->
     end.
 
 %% Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
+% local
 xa_tr_rawvar_tys(Vname, Rvs) ->
     case al_null((is_list(Rvs) andalso Rvs =/= [])) of
         true -> nil;
@@ -166,6 +176,7 @@ xa_tr_meta_tps(Xs, Acc) ->
     end.
 
 %% Records `(owner tparams field-types)` under each variant's runtime tag.
+% local
 xa_tr_add_vtags(Vm, Rvs, Owner, Tps, Ctx) ->
     case al_null((is_list(Vm) andalso Vm =/= [])) of
         true -> Ctx;
@@ -223,6 +234,7 @@ xa_tr_collect_dmeta(F, Ctx) ->
     end.
 
 %% Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
+% local
 xa_tr_rawvar_list(Rvs, Acc) ->
     case al_null((is_list(Rvs) andalso Rvs =/= [])) of
         true -> lists:reverse(Acc);
@@ -237,6 +249,7 @@ xa_tr_rawvar_list(Rvs, Acc) ->
     end.
 
 %% Collects every expanded ADT's variant tags before Pass B rewrites the program.
+% local
 xa_tr_collect_dmetas(Forms, Ctx) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Ctx;
@@ -267,6 +280,7 @@ xa_tr_ty_head(Ty) ->
     end.
 
 %% Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
+% local
 xa_tr_common_field_ty(Vs, I, Cur, First) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> case al_truthy(First) of
@@ -284,6 +298,7 @@ xa_tr_common_field_ty(Vs, I, Cur, First) ->
     end.
 
 %% `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
+% local
 xa_tr_vtag_field(Vt, I) ->
     Fty = xa_nth_safe(I, al_nth(2, Vt)),
     case (Fty =:= nil orelse Fty =:= []) of
@@ -292,6 +307,7 @@ xa_tr_vtag_field(Vt, I) ->
     end.
 
 %% The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
+% local
 xa_tr_dv_field(Owner, I, Ctx) ->
     H = case (Owner =:= nil orelse Owner =:= []) of
         true -> nil;
@@ -311,6 +327,7 @@ xa_tr_dv_field(Owner, I, Ctx) ->
 %% variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 %% the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
 %% (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
+% local
 xa_tr_adt_field_ty(E0, Env, Ctx) ->
     E = case ((is_list(E0) andalso E0 =/= []) andalso
         (al_car(E0) =:= '__xa_uniq') andalso
@@ -349,6 +366,7 @@ xa_tr_adt_field_ty(E0, Env, Ctx) ->
     end.
 
 %% Keeps the type parameters of `tpset` that `tyenv` leaves unbound.
+% local
 xa_tr_unbound_loop(Ks, Tyenv, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -369,6 +387,7 @@ xa_tr_inst_ty(Raw, Tyenv, Tpset) ->
     end.
 
 %% Joins the result types of two branches: identical types survive, anything else widens to unknown.
+% local
 xa_tr_join_ty(A, B) ->
     case (A =:= nil orelse A =:= []) of
         true -> nil;
@@ -427,6 +446,7 @@ xa_tr_elem_ty(Ty) ->
 
 %% Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
 %% `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
+% local
 xa_tr_slot_tys(Ty) ->
     case ((is_list(Ty) andalso Ty =/= []) andalso
         al_truthy(xa_asm_proper_list_p(Ty)) andalso
@@ -439,6 +459,7 @@ xa_tr_slot_tys(Ty) ->
     end.
 
 %% The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
+% local
 xa_tr_pair_tys(Ty) ->
     case ((is_list(Ty) andalso Ty =/= []) andalso
         al_truthy(xa_asm_proper_list_p(Ty)) andalso
@@ -452,6 +473,7 @@ xa_tr_pair_tys(Ty) ->
 
 %% Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
 %% non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
+% local
 xa_tr_lit_idx(Args) ->
     I = xa_nth_safe(1, Args),
     case (is_number(I) andalso al_null(is_float(I)) andalso (I >= 0)) of
@@ -462,12 +484,14 @@ xa_tr_lit_idx(Args) ->
 %% Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
 %% receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
 %% vector's own reader, which `at` is statically rejected on.
+% local
 xa_tr_elem_read_head_p(Hn) ->
     xa_str_in(Hn, "vec-ref", "at", "vec-get-or", "pvec-ref", "pvec-get", "pvec-get-or", "list-head-or").
 
 %% Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
 %% component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
 %% the index into a positional one, is unknown, which leaves the call untyped exactly as before.
+% local
 xa_tr_elem_read_ty(Cty, Args) ->
     E = xa_tr_elem_ty(Cty),
     case (not (E =:= nil orelse E =:= [])) of
@@ -482,6 +506,7 @@ xa_tr_elem_read_ty(Cty, Args) ->
     end.
 
 %% Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
+% local
 xa_tr_car_ty(Cty) ->
     E = xa_tr_elem_ty(Cty),
     case (not (E =:= nil orelse E =:= [])) of
@@ -496,6 +521,7 @@ xa_tr_car_ty(Cty) ->
 
 %% Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
 %% has no type expression of its own, so it stays unknown.
+% local
 xa_tr_cdr_ty(Cty) ->
     case al_truthy(xa_tr_list_ty_p(Cty)) of
         true -> Cty;
@@ -508,6 +534,7 @@ xa_tr_cdr_ty(Cty) ->
     end.
 
 %% Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
+% local
 xa_tr_list_ty_p(Ty) ->
     ((is_list(Ty) andalso Ty =/= []) andalso
         is_atom(al_car(Ty)) andalso
@@ -571,6 +598,7 @@ xa_tr_builtin_ty(Hn, Tys) ->
     end.
 
 %% Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+% local
 xa_tr_rec_ty(Ty, Tps, Ctx) ->
     case (Ty =:= nil orelse Ty =:= []) of
         true -> nil;
@@ -592,6 +620,7 @@ xa_tr_rec_ty(Ty, Tps, Ctx) ->
     end.
 
 %% Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+% local
 xa_tr_rec_key(Arg, Kt) ->
     case ((is_list(Arg) andalso Arg =/= []) andalso
         is_atom(al_car(Arg)) andalso
@@ -608,6 +637,7 @@ xa_tr_rec_key(Arg, Kt) ->
     end.
 
 %% Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil.
+% local
 xa_tr_map_val_ty(Ty, Tps, Ctx) ->
     Et = case (Ty =:= nil orelse Ty =:= []) of
         true -> nil;
@@ -638,6 +668,7 @@ xa_tr_map_val_ty(Ty, Tps, Ctx) ->
 
 %% Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
 %% `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
+% local
 xa_tr_map_read_ty(IsOr, Tys, Args, Tps, Ctx) ->
     Vt = case (is_list(Tys) andalso Tys =/= []) of
         true -> xa_tr_map_val_ty(al_car(Tys), Tps, Ctx);
@@ -665,6 +696,7 @@ xa_tr_map_read_ty(IsOr, Tys, Args, Tps, Ctx) ->
 
 %% Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
 %% `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
+% local
 xa_tr_rec_read_ty(IsOr, Tys, Args, Tps, Ctx) ->
     Rty = case (is_list(Tys) andalso Tys =/= []) of
         true -> xa_tr_rec_ty(al_car(Tys), Tps, Ctx);
@@ -774,6 +806,7 @@ xa_tr_unify(Pat, Ty, Tpset, Tyenv) ->
     end.
 
 %% Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+% local
 xa_tr_unify_pairs(Prs, Tpset, Tyenv) ->
     case (Prs =:= nil orelse Prs =:= []) of
         true -> Tyenv;
@@ -786,10 +819,12 @@ xa_tr_unify_pairs(Prs, Tpset, Tyenv) ->
     end.
 
 %% Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
+% local
 xa_tr_unify1(Pat, Ty, Tpset, Tyenv) ->
     xa_tr_unify(Pat, Ty, Tpset, Tyenv).
 
 %% Unifies the tails of two type expressions position by position.
+% local
 xa_tr_unify_l(Ps, Ts, Tpset, Tyenv) ->
     case ((is_list(Ps) andalso Ps =/= []) andalso (is_list(Ts) andalso Ts =/= [])) of
         true -> xa_tr_unify_l(al_cdr(Ps), al_cdr(Ts), Tpset, xa_tr_unify1(al_car(Ps), al_car(Ts), Tpset, Tyenv));
@@ -859,6 +894,7 @@ xa_tr_cp_comps(Tys, Cps, Fname, Acc) ->
     end.
 
 %% Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
+% local
 xa_tr_zip_env(Ns, Tys, Acc) ->
     case ((Ns =:= nil orelse Ns =:= []) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
         true -> Acc;
@@ -956,6 +992,7 @@ xa_tr_ty_disp_of(Ty, Ctx) ->
 
 %% Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
 %% type argument through the parameterized impl of its constructor.
+% local
 xa_tr_chk_one_impl(Traits, Ty, Ctx) ->
     case (Traits =:= nil orelse Traits =:= []) of
         true -> true;
@@ -982,6 +1019,7 @@ xa_tr_bind_cps(Cps, Tys, Tyenv) ->
     end.
 
 %% Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
+% local
 xa_tr_free_tps(Alltp, Cps, Acc) ->
     case (Alltp =:= nil orelse Alltp =:= []) of
         true -> lists:reverse(Acc);
@@ -1000,6 +1038,7 @@ xa_tr_eff_syms(Xs, Acc) ->
     end.
 
 %% Substitutes the concrete type arguments into the declared parameter list of a specialization.
+% local
 xa_tr_subst_params(Ps, Tyenv, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
@@ -1017,6 +1056,7 @@ xa_tr_subst_params(Ps, Tyenv, Acc) ->
 
 %% Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
 %% so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
+% local
 xa_tr_spec_owner_loop(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -1055,6 +1095,7 @@ xa_tr_enqueue(Fnlow, Spec, Names, Tyargs, Benv, Owner, St) ->
     end.
 
 %% Concrete type-parameter substitution of the specialization being rewritten, or nil outside one.
+% local
 xa_tr_sub_of(Tps) ->
     H = xa_avl_get(" ?sub", Tps),
     case (H =:= nil orelse H =:= []) of
@@ -1067,6 +1108,7 @@ xa_tr_abs_p(Tps) ->
     xa_sb_has_p(" ?abs", Tps).
 
 %% Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
+% local
 xa_tr_tv_bound_p(Nm, Tlow, Tps) ->
     H = xa_avl_get(Nm, Tps),
     case (not (H =:= nil orelse H =:= [])) of
@@ -1076,6 +1118,7 @@ xa_tr_tv_bound_p(Nm, Tlow, Tps) ->
     end.
 
 %% Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
+% local
 xa_tr_subst_binder(V, Sub) ->
     case ((Sub =:= nil orelse Sub =:= []) orelse al_null((is_list(V) andalso V =/= []))) of
         true -> V;
@@ -1089,6 +1132,7 @@ xa_tr_subst_binder(V, Sub) ->
     end.
 
 %% Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
+% local
 xa_tr_subst_plist(Ps, Sub) ->
     case (al_truthy(Sub) andalso
         (is_list(Ps) andalso Ps =/= []) andalso
@@ -1115,6 +1159,7 @@ xa_tr_rw_args(Xs, Env, Tps, Ctx, St, Acc, Tacc) ->
     end.
 
 %% Rewrites a body form list, returning `(forms type-of-last state)`.
+% local
 xa_tr_rw_body(Xs, Env, Tps, Ctx, St, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> [lists:reverse(Acc), nil, St];
@@ -1203,6 +1248,7 @@ xa_tr_rw_bnds(Bnds, Ienv, Benv, Seq, Tps, Ctx, St, Acc) ->
     end.
 
 %% Rewrites `cond` clauses, joining the result types of every arm.
+% local
 xa_tr_rw_cls(Cls, Env, Tps, Ctx, St, Acc, Ty, First) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> [lists:reverse(Acc), Ty, St];
@@ -1239,6 +1285,7 @@ xa_tr_rw_cls(Cls, Env, Tps, Ctx, St, Acc, Ty, First) ->
 
 %% Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
 %% variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
+% local
 xa_tr_rw_case_cls(Cls, Sv, Env, Tps, Ctx, St, Acc) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> [lists:reverse(Acc), St];
@@ -1274,6 +1321,7 @@ xa_tr_rw_case_cls(Cls, Sv, Env, Tps, Ctx, St, Acc) ->
     end.
 
 %% Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
+% local
 xa_tr_rw_match_cls(Cls, Env, Tps, Ctx, St, Acc) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> [lists:reverse(Acc), St];
@@ -1308,6 +1356,7 @@ xa_tr_rw_match_cls(Cls, Env, Tps, Ctx, St, Acc) ->
     end.
 
 %% Checks every argument of a resolved trait method call against the instantiated signature.
+% local
 xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, I) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -1337,6 +1386,7 @@ xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, I) ->
     end.
 
 %% Declared parameter types of a trait method instantiated at the receiver type.
+% local
 xa_tr_stub_ptys(Ps, Tp, Dty, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
@@ -1412,6 +1462,7 @@ xa_tr_binder_syms(Bnds, Acc) ->
     end.
 
 %% Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
+% local
 xa_tr_impl_hit(Tlow, Dty, Hn, Ctx) ->
     Ident = xa_tr_ty_ident(Dty),
     case (Ident =:= nil orelse Ident =:= []) of
@@ -1433,6 +1484,7 @@ xa_tr_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
     end.
 
 %% The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
+% local
 xa_tr_rw_method_1(Hn, Args, Tys, Tps, Ctx, St) ->
     Tlow = al_cdr(xa_avl_get(("m:" ++ Hn), Ctx)),
     Trec = al_cdr(xa_avl_get(("t:" ++ Tlow), Ctx)),
@@ -1559,6 +1611,7 @@ xa_tr_chk_conc_supers(Ss, Dty, Tdisp, Ctx) ->
     end.
 
 %% Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
+% local
 xa_tr_chk_tv_traits(Traits, Nm, Tps) ->
     case (Traits =:= nil orelse Traits =:= []) of
         true -> true;
@@ -1571,6 +1624,7 @@ xa_tr_chk_tv_traits(Traits, Nm, Tps) ->
 %% Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
 %% constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
 %% when an instance is built, at the concrete types the caller supplies there.
+% local
 xa_tr_chk_abs_traits(Traits, Ty, Ctx) ->
     H = case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xa_asm_proper_list_p(Ty))) of
         true -> xa_tr_ty_head(Ty);
@@ -1582,6 +1636,7 @@ xa_tr_chk_abs_traits(Traits, Ty, Ctx) ->
     end.
 
 %% Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
+% local
 xa_tr_chk_abs_loop(Traits, Ty, H, Ctx) ->
     case (Traits =:= nil orelse Traits =:= []) of
         true -> true;
@@ -1625,6 +1680,7 @@ xa_tr_ty_open_p(Ty, Tpset) ->
     xa_tr_ty_open_loop([Ty], Tpset).
 
 %% Explicit-stack scan for leftover type parameters inside a substituted type expression.
+% local
 xa_tr_ty_open_loop(Stk, Tpset) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -1699,6 +1755,7 @@ xa_tr_rw_lambda(Hd, Args, Env, Tps, Ctx, St) ->
 
 %% Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
 %% any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
+% local
 xa_tr_values_tys(Pty, Tps, Ctx) ->
     case (Pty =:= nil orelse Pty =:= []) of
         true -> nil;
@@ -1730,6 +1787,7 @@ xa_tr_values_tys(Pty, Tps, Ctx) ->
 
 %% Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
 %% from the producer's positional `(values T1 T2 ...)` types `ptys`.
+% local
 xa_tr_bind_params_env(Ps, Ptys, Env) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> Env;
@@ -1790,6 +1848,7 @@ xa_tr_rw_uniq(Hd, Args, Env, Tps, Ctx, St) ->
 
 %% Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
 %% patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+% local
 xa_tr_rw_mty_marker(Hd, Args, Env, Tps, Ctx, St) ->
     Spec = xa_mty_marker_spec(Args),
     Sub = xa_tr_sub_of(Tps),
@@ -1802,6 +1861,7 @@ xa_tr_rw_mty_marker(Hd, Args, Env, Tps, Ctx, St) ->
 
 %% Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
 %% non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+% local
 xa_tr_mty_ty(Spec, Ity, Env) ->
     Hd = al_str(al_car(Spec)),
     case (Hd =:= "__xa_mty") of
@@ -1826,10 +1886,12 @@ xa_tr_mty_ty(Spec, Ity, Env) ->
 
 %% Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
 %% marker path down to the root variable is collected, then applied innermost first.
+% local
 xa_tr_sdx_ty(Sdx, Env) ->
     xa_tr_sdx_path(Sdx, nil, Env).
 
 %% Collects the marker path of a descriptor (innermost step first) and types its root.
+% local
 xa_tr_sdx_path(Sdx, Ops, Env) ->
     Spec = case ((is_list(Sdx) andalso Sdx =/= []) andalso (al_car(Sdx) =:= '__xa_uniq')) of
         true -> xa_mty_marker_spec(al_cdr(Sdx));
@@ -1850,6 +1912,7 @@ xa_tr_sdx_path(Sdx, Ops, Env) ->
     end.
 
 %% Applies collected descriptor steps to a root type.
+% local
 xa_tr_sdx_apply(Ops, Ty) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Ty;
@@ -1864,6 +1927,7 @@ xa_tr_sdx_apply(Ops, Ty) ->
 
 %% Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
 %% `ity` without its `?` once an earlier unguarded arm matched `nil`.
+% local
 xa_tr_mty_clip(Spec, Ity) ->
     case al_null((is_atom(al_nth(1, Spec)) andalso (string:lowercase(al_str(al_nth(1, Spec))) =:= "any"))) of
         true -> al_nth(1, Spec);
@@ -1874,6 +1938,7 @@ xa_tr_mty_clip(Spec, Ity) ->
     end.
 
 %% Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+% local
 xa_tr_field_ty(Ty, K, Mode) ->
     case al_truthy(xa_rec_type_p(Ty)) of
         true -> F = assoc(K, xa_rec_p_fields(xa_rec_parse(Ty))),
@@ -1894,6 +1959,7 @@ xa_tr_field_ty(Ty, K, Mode) ->
     end.
 
 %% Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+% local
 xa_tr_rw_uniq_ann(Hd, Args, Env, Tps, Ctx, St) ->
     Q0 = xa_nth_safe(2, Args),
     Qq = ((is_list(Q0) andalso Q0 =/= []) andalso
@@ -1959,6 +2025,7 @@ xa_tr_rw_uniq_ann(Hd, Args, Env, Tps, Ctx, St) ->
     ].
 
 %% Rewrites one compound form, dispatching the binding forms before ordinary calls.
+% local
 xa_tr_rw_form(Hd, Hn, Args, E, Env, Tps, Ctx, St) ->
     case al_truthy(xa_str_in(Hn, "quote", "__xa_vec_lit")) of
         true -> [
@@ -2031,6 +2098,7 @@ xa_tr_rw_form(Hd, Hn, Args, E, Env, Tps, Ctx, St) ->
 %% `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
 %% `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
 %% a receiver at all.
+% local
 xa_tr_lit_ty(E) ->
     case al_truthy(xa_fixnum_fits(E)) of
         true -> i64;
@@ -2115,6 +2183,7 @@ xa_tr_chk_traits(Traits, Nm, Fname, Ctx) ->
     end.
 
 %% Validates every constraint of one constrained generic header.
+% local
 xa_tr_chk_cparams(Cps, Fname, Ctx) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> true;
@@ -2130,6 +2199,7 @@ xa_tr_close_bounds(Traits, Ctx) ->
     xa_tr_close_bounds_loop(Traits, Ctx, lists:reverse(Traits)).
 
 %% Appends the supertrait closure of each declared bound onto the reversed bound list.
+% local
 xa_tr_close_bounds_loop(Todo, Ctx, Acc) ->
     case (Todo =:= nil orelse Todo =:= []) of
         true -> lists:reverse(Acc);
@@ -2142,6 +2212,7 @@ xa_tr_close_bounds_loop(Todo, Ctx, Acc) ->
     end.
 
 %% Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
+% local
 xa_tr_push_supers(Ss, Ctx, Acc) ->
     case (Ss =:= nil orelse Ss =:= []) of
         true -> Acc;
@@ -2157,6 +2228,7 @@ xa_tr_push_supers(Ss, Ctx, Acc) ->
     end.
 
 %% Closes the bounds of every constrained type parameter of one generic header under supertraits.
+% local
 xa_tr_cps_with_supers(Cps, Ctx, Acc) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> lists:reverse(Acc);
@@ -2322,6 +2394,7 @@ xa_tr_macro_hit(Forms, Mset) ->
     end.
 
 %% First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro.
+% local
 xa_tr_macro_hit_ms(Ms, Tlow, Mset, Meta) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> nil;
@@ -2452,6 +2525,7 @@ xa_tr_split_ret(Rawret) ->
 
 %% Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
 %% call inside an inline refinement resolves like one in the body.
+% local
 xa_tr_rw_prefs(Ps, Env, Tps, Ctx, St, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> [lists:reverse(Acc), St];
@@ -2477,6 +2551,7 @@ xa_tr_rw_prefs(Ps, Env, Tps, Ctx, St, Acc) ->
 
 %% Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
 %% `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
+% local
 xa_tr_rw_ctrs(Body, Env, Renv, Tps, Ctx, St, Acc) ->
     case ((is_list(Body) andalso Body =/= []) andalso
         al_pairp(al_car(Body)) andalso
@@ -2627,6 +2702,7 @@ xa_tr_make_spec(It, Ctx, St) ->
     [[al_nth(0, G) | [Nhdr | al_cons(al_nth(0, R), Full)]] | [al_nth(0, St2), al_nth(1, St2), al_nth(2, St)]].
 
 %% Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained.
+% local
 xa_tr_bounds_of(Nm, Cps) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> true;
@@ -2702,6 +2778,7 @@ xa_tr_make_chk(Fnlow, Ctx, St) ->
     [['defun-local' | [Nhdr | al_cons(al_nth(0, R), Full)]], al_nth(3, R)].
 
 %% Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
+% local
 xa_tr_drain(St, Ctx, Acc) ->
     case al_null(al_nth(1, St)) of
         true -> al_cons(lists:reverse(Acc), St);
@@ -2714,6 +2791,7 @@ xa_tr_drain(St, Ctx, Acc) ->
 %% Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
 %% every other definition and expression; a form left wrapped by module flattening is rewritten inside its
 %% `__xa_mod_top` wrapper the same way.
+% local
 xa_tr_rw_top(Forms, Ctx, St, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> [lists:reverse(Acc), St];
@@ -2760,6 +2838,7 @@ xa_tr_rw_top(Forms, Ctx, St, Acc) ->
     end.
 
 %% Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion.
+% local
 xa_tr_rw_top1(Forms, Ctx, St) ->
     xa_tr_rw_top(Forms, Ctx, St, nil).
 
@@ -2774,6 +2853,7 @@ xa_tr_last_xat(S, I, Best) ->
 %% Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
 %% copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
 %% no `__xat_` name and an impl helper name never contains `/`.
+% local
 xa_tr_gen_qual_names(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
@@ -2798,6 +2878,7 @@ xa_tr_gen_qual_names(Forms, Acc) ->
     end.
 
 %% Grants one module authorization slot per generated module-qualified name.
+% local
 xa_tr_auth_counts(Names, Ac) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Ac;
@@ -2806,6 +2887,7 @@ xa_tr_auth_counts(Names, Ac) ->
 
 %% Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
 %% module-private generic stays private to that module.
+% local
 xa_tr_auth_priv(Names, Pm) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Pm;
@@ -2836,6 +2918,7 @@ xa_tr_own_privs(Owners, Pm) ->
 
 %% Rewrites the first module privacy record with the generated names authorized and every module impl helper's
 %% owning module recorded.
+% local
 xa_tr_auth_mod_loop(Forms, Names, Owners, Done, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
@@ -2866,6 +2949,7 @@ xa_tr_auth_mod_loop(Forms, Names, Owners, Done, Acc) ->
 %% name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 %% helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 %% carries the same record for the helpers a module's parameterized impl was monomorphized into.
+% local
 xa_tr_auth_mod(Forms, Ctx, Extra) ->
     Names = xa_tr_gen_qual_names(Forms, nil),
     Owners = xa_append_fast(xa_tr_own_ks(xa_avl_keys_stk([Ctx], nil), Ctx, nil), Extra),
@@ -2877,6 +2961,7 @@ xa_tr_auth_mod(Forms, Ctx, Extra) ->
 %% The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 %% the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
 %% is carried through the worklist rather than through the trait table.
+% local
 xa_tr_spec_owner_ks(Ks, Seen, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> lists:reverse(Acc);
@@ -2894,6 +2979,7 @@ xa_tr_spec_owner_ks(Ks, Seen, Acc) ->
 
 %% Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
 %% templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+% local
 xa_tr_own_ks_cons(Nm, Own, Acc) ->
     Acc1 = al_cons(al_cons(Nm, Own), Acc),
     case al_truthy(xa_tr_bimpl_name_p(Nm)) of
@@ -2903,6 +2989,7 @@ xa_tr_own_ks_cons(Nm, Own, Acc) ->
 
 %% The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 %% `io:` keys of the trait table.
+% local
 xa_tr_own_ks(Ks, Ctx, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> lists:reverse(Acc);
@@ -2951,6 +3038,7 @@ xa_tr_pass_b_x(Forms00, Extra, Ctx0) ->
     ).
 
 %% Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
+% local
 xa_mac_seed_struct_meta(F, Stbl) ->
     Nstr = al_nth(1, F),
     Nf = al_nth(2, F),
@@ -2986,6 +3074,7 @@ xa_mac_seed_struct_meta(F, Stbl) ->
     xa_avl_put(Nstr, al_cons(al_sym(("__struct_" ++ Nstr)), Nf), St2).
 
 %% Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
+% local
 xa_mac_meta_tparams(F) ->
     case (al_car(F) =:= '__xa_struct_meta') of
         true -> case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F))))))) of
@@ -2999,6 +3088,7 @@ xa_mac_meta_tparams(F) ->
     end.
 
 %% Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+% local
 xa_mac_seed_is_priv_p(Nm, SeedMods) ->
     case (SeedMods =:= nil orelse SeedMods =:= []) of
         true -> nil;
@@ -3016,6 +3106,7 @@ xa_mac_seed_is_priv_p(Nm, SeedMods) ->
     end.
 
 %% Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+% local
 xa_mac_seed_pub_vmeta(Vmeta, SeedMods, Acc) ->
     case (Vmeta =:= nil orelse Vmeta =:= []) of
         true -> lists:reverse(Acc);
@@ -3034,6 +3125,7 @@ xa_mac_seed_pub_vmeta(Vmeta, SeedMods, Acc) ->
 
 %% Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
 %% failing closed when a different type already owns the same tag base.
+% local
 xa_mac_seed_data_meta_vis(F, SeedMods, Stbl) ->
     Tname = string:lowercase(al_nth(1, F)),
     Base = al_nth(2, F),
@@ -3071,6 +3163,7 @@ xa_mac_seed_data_meta_vis(F, SeedMods, Stbl) ->
     xa_mac_data_put_vars(PubVmeta, Tname, Base, Vmeta, S0).
 
 %% Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+% local
 xa_mac_seed_metas_loop(Ms, SeedMods, Stbl, Alltp) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> xa_avl_put("__all_tparams", Alltp, Stbl);
@@ -3335,6 +3428,7 @@ xa_prep_std_missing(Std, Defs) ->
     end.
 
 %% Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics.
+% local
 xa_prep_first_std_def(Forms) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> "xa-std-";
@@ -3386,6 +3480,7 @@ xa_prep_shadow_names(Forms, Acc) ->
     end.
 
 %% Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
+% local
 xa_prep_delim_p(Txt, E) ->
     case (E >= al_len(Txt)) of
         true -> true;
@@ -3395,6 +3490,7 @@ xa_prep_delim_p(Txt, E) ->
     end.
 
 %% Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
+% local
 xa_prep_rename_loop(Txt, Pat, Pos, Acc) ->
     P = string_find(Txt, Pat, Pos),
     case (P < 0) of
@@ -3414,6 +3510,7 @@ xa_prep_rename_loop(Txt, Pat, Pos, Acc) ->
     end.
 
 %% Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin.
+% local
 xa_prep_rename_all(Txt, Names) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Txt;
@@ -3451,6 +3548,7 @@ xa_extern_c_p(Nm, St) ->
     end.
 
 %% Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
+% local
 xa_prep_rename_sub_loop(Txt, Pat, Rep, Pos, Acc) ->
     P = string_find(Txt, Pat, Pos),
     case (P < 0) of
@@ -3479,6 +3577,7 @@ xa_prep_std_forms_sn(Names) ->
     al_cons(['__xa_std_begin'], xa_append_fast(Std0, [['__xa_std_end']])).
 
 %% Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+% local
 xa_prep_has_xa_def_p(Forms) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> nil;
@@ -3509,6 +3608,7 @@ xa_prep_has_xa_def_p(Forms) ->
 
 %% Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 %% `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+% local
 xa_prep_check_reserved_std(Expanded) ->
     case al_null(xa_prep_has_xa_def_p(Expanded)) of
         true -> Expanded;
@@ -3559,6 +3659,7 @@ xa_prep_embed_std(Expanded) ->
 %% f64 atom inside quoted data stays as is, and an f64 case key is a compile error (case keys compare with eq/equal
 %% semantics that do not exist for floats; use if with f64= instead).
 %% Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
+% local
 xa_nvl_has_vec_list(Xs, Rem) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> Hd = al_car(Xs),
@@ -3577,6 +3678,7 @@ xa_nvl_has_vec_list(Xs, Rem) ->
     end.
 
 %% Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
+% local
 xa_nvl_has_vec(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3595,6 +3697,7 @@ xa_nvl_has_vec(Stk) ->
     end.
 
 %% Pushes raw vector literal elements onto the normalization worklist in index order.
+% local
 xa_nvl_push_vec_elems(V, I, Mode, Acc) ->
     case (I < 0) of
         true -> Acc;
@@ -3602,6 +3705,7 @@ xa_nvl_push_vec_elems(V, I, Mode, Acc) ->
     end.
 
 %% push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc
+% local
 xa_nvl_pk3(Rev, I, Ma, Mb, Mc, Stk) ->
     case (Rev =:= nil orelse Rev =:= []) of
         true -> Stk;
@@ -3617,6 +3721,7 @@ xa_nvl_pk3(Rev, I, Ma, Mb, Mc, Stk) ->
     end.
 
 %% Counts the proper prefix length of a possibly dotted list during literal normalization.
+% local
 xa_nvl_list_len(X, N) ->
     case (is_list(X) andalso X =/= []) of
         true -> xa_nvl_list_len(al_cdr(X), (N + 1));
@@ -3624,6 +3729,7 @@ xa_nvl_list_len(X, N) ->
     end.
 
 %% Returns the terminal cdr (nil or dotted atom) of a list during literal normalization.
+% local
 xa_nvl_list_tail(X) ->
     case (is_list(X) andalso X =/= []) of
         true -> xa_nvl_list_tail(al_cdr(X));
@@ -3651,6 +3757,7 @@ xa_nvl_same_p(A, B) ->
 
 %% Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 %% and wraps in `(quote <f64>)` in code.
+% local
 xa_nvl_f64_atom(Kind, X) ->
     case ((Kind =:= 4) orelse (Kind >= 10)) of
         true -> X;
@@ -3661,6 +3768,7 @@ xa_nvl_f64_atom(Kind, X) ->
     end.
 
 %% Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
+% local
 xa_nvl_vec_mode(Kind) ->
     case (Kind =:= 6) of
         true -> Kind;
@@ -3732,6 +3840,7 @@ xa_nvl_visit_qq_pair(Kind, X, Stk, Vals) ->
     end.
 
 %% Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
+% local
 xa_nvl_visit_pair(Kind, X, Stk, Vals) ->
     case (Kind >= 10) of
         true -> xa_nvl_visit_qq_pair(Kind, X, Stk, Vals);
@@ -3755,6 +3864,7 @@ xa_nvl_visit_pair(Kind, X, Stk, Vals) ->
     end.
 
 %% Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
+% local
 xa_nvl_visit(Kind, X, Stk, Vals) ->
     case (is_list(X) andalso X =/= []) of
         true -> xa_nvl_visit_pair(Kind, X, Stk, Vals);
@@ -3773,6 +3883,7 @@ xa_nvl_visit(Kind, X, Stk, Vals) ->
 
 %% Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
 %% data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
+% local
 xa_nvl_loop(Stk, Vals) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> al_car(Vals);
@@ -3871,6 +3982,7 @@ xa_forms_use_std_p(Stk) ->
 
 %% Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
 %% Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
+% local
 xa_fe_flag_set(Flags, Bit, Condp) ->
     case (al_truthy(Condp) andalso ((Flags band Bit) =:= 0)) of
         true -> (Flags bor Bit);
@@ -3878,6 +3990,7 @@ xa_fe_flag_set(Flags, Bit, Condp) ->
     end.
 
 %% Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1.
+% local
 xa_fe_case_keys_has_vec(Cls, Flags) ->
     case (not ((Flags band 1) =:= 0)) of
         true -> Flags;
@@ -3893,6 +4006,7 @@ xa_fe_case_keys_has_vec(Cls, Flags) ->
 
 %% Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
 %% binding RHS expressions onto the frontend scan stack.
+% local
 xa_chk_let_bnds_raw(Bnds, Acc) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> Acc;
@@ -3933,6 +4047,7 @@ xa_chk_let_bnds_raw(Bnds, Acc) ->
     end.
 
 %% Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform.
+% local
 xa_chk_cond_cls_raw(Cls, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Acc;
@@ -3947,6 +4062,7 @@ xa_chk_cond_cls_raw(Cls, Acc) ->
     end.
 
 %% Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`.
+% local
 xa_chk_case_cls_raw(Cls, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Acc;
@@ -3962,6 +4078,7 @@ xa_chk_case_cls_raw(Cls, Acc) ->
 
 %% Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 %% shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
+% local
 xa_fe_scan_expr(Stk, Flags) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Flags;
@@ -4101,6 +4218,7 @@ xa_fe_scan_expr(Stk, Flags) ->
     end.
 
 %% Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
+% local
 xa_fe_scan_defun(Hn, Args, Rem, Flags) ->
     Isgen = ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_car(Args))),
     Fn = case (is_list(Args) andalso Args =/= []) of
@@ -4442,6 +4560,7 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
     end.
 
 %% Runs shape, duplicate-binder, and fused frontend checks on one compound form.
+% local
 xa_fe_scan_form(Hd, Hn, Args, Istop, Rem, Flags) ->
     _Shape = xa_chk_shape_form(Hn, Args),
     case (Hn =:= "quote") of
@@ -4469,6 +4588,7 @@ xa_fe_scan_form(Hd, Hn, Args, Istop, Rem, Flags) ->
 
 %% Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
 %% contain none and falling back on improper lists.
+% local
 xa_nvl_forms_loop(Xs, Orig, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -4492,6 +4612,7 @@ xa_nvl_forms(Forms0) ->
     end.
 
 %% Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags.
+% local
 xa_fe_scan_loop(Stk, Flags) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Flags;
@@ -4563,6 +4684,7 @@ xa_fe_scan_forms_opts(Forms, AllowStash) ->
 
 %% Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
 %% individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
+% local
 xa_fe_scan_rev_forms(Rforms, BaseFlags, AllFlags, Tagged) ->
     case (Rforms =:= nil orelse Rforms =:= []) of
         true -> al_cons(AllFlags, Tagged);
@@ -4578,6 +4700,7 @@ xa_fe_scan_rev_forms(Rforms, BaseFlags, AllFlags, Tagged) ->
     end.
 
 %% Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1.
+% local
 xa_nvl_apply_tagged(Tagged, Acc) ->
     case (Tagged =:= nil orelse Tagged =:= []) of
         true -> lists:reverse(Acc);

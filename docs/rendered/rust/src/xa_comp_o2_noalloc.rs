@@ -19,7 +19,8 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Scans all module functions to detect whether any raw unboxed struct is constructed.
-pub fn xa_o2_has_raw_struct_defuns(names: Val, funs: Val) -> Val {
+// local
+fn xa_o2_has_raw_struct_defuns(names: Val, funs: Val) -> Val {
     if names.is_none() {
         None
     } else {
@@ -46,7 +47,8 @@ pub fn xa_o2_mod_has_raw_struct_p(mod_: Val) -> Val {
 }
 
 /// Unary builtins guaranteed never to allocate heap memory or trigger GC.
-pub fn xa_o2_noalloc_builtin1_p(hn: Val) -> Val {
+// local
+fn xa_o2_noalloc_builtin1_p(hn: Val) -> Val {
     xa_set_has(
         hn,
         " car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp slicep pidp f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep fx- string-length vec-len map-len slice-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len u8-vec-sum len length char-code "
@@ -55,7 +57,8 @@ pub fn xa_o2_noalloc_builtin1_p(hn: Val) -> Val {
 
 /// Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
 /// boxing cannot occur).
-pub fn xa_o2_noalloc_builtin2_p(hn: Val, args: Val, hasraw: Val) -> Val {
+// local
+fn xa_o2_noalloc_builtin2_p(hn: Val, args: Val, hasraw: Val) -> Val {
     if (hn == "vec-ref") {
         (nth(1, args) == 0)
     } else {
@@ -92,7 +95,8 @@ pub fn xa_o2_noalloc_builtin2_p(hn: Val, args: Val, hasraw: Val) -> Val {
 }
 
 /// Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
-pub fn xa_o2_noalloc_builtin_p(hn: Val, args: Val, hasraw: Val) -> Val {
+// local
+fn xa_o2_noalloc_builtin_p(hn: Val, args: Val, hasraw: Val) -> Val {
     let argc = xa_list_len(args);
     if (argc == 1) {
         xa_o2_noalloc_builtin1_p(hn)
@@ -110,7 +114,8 @@ pub fn xa_o2_noalloc_builtin_p(hn: Val, args: Val, hasraw: Val) -> Val {
 }
 
 /// Validates and pushes all `cond` test and body expressions onto the `-O2` non-allocating checker stack.
-pub fn xa_o2_noalloc_push_cond(cls: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_o2_noalloc_push_cond(cls: Val, shad: Val, stk: Val) -> Val {
     if cls.is_none() {
         cons(true, stk)
     } else {
@@ -124,7 +129,8 @@ pub fn xa_o2_noalloc_push_cond(cls: Val, shad: Val, stk: Val) -> Val {
 }
 
 /// Validates and pushes all `case` clause bodies onto the `-O2` non-allocating checker stack.
-pub fn xa_o2_noalloc_push_case(cls: Val, shad: Val, stk: Val) -> Val {
+// local
+fn xa_o2_noalloc_push_case(cls: Val, shad: Val, stk: Val) -> Val {
     if cls.is_none() {
         cons(true, stk)
     } else {
@@ -138,7 +144,8 @@ pub fn xa_o2_noalloc_push_case(cls: Val, shad: Val, stk: Val) -> Val {
 }
 
 /// Sequentially pushes `let*` RHSs and extends `shad` for `-O2` non-allocating body analysis.
-pub fn xa_o2_noalloc_letstar_step(bnds: Val, lbody: Val, shad: Val, rem: Val) -> Val {
+// local
+fn xa_o2_noalloc_letstar_step(bnds: Val, lbody: Val, shad: Val, rem: Val) -> Val {
     if bnds.is_none() {
         cons(true, xa_push_exprs_with(shad, rem, lbody))
     } else {
@@ -153,7 +160,8 @@ pub fn xa_o2_noalloc_letstar_step(bnds: Val, lbody: Val, shad: Val, rem: Val) ->
 }
 
 /// Explicit-stack verifier checking that every call in a function body is a non-allocating builtin or in `curset`.
-pub fn xa_o2_noalloc_body_loop(stk: Val, funs: Val, curset: Val, hasraw: Val) -> Val {
+// local
+fn xa_o2_noalloc_body_loop(stk: Val, funs: Val, curset: Val, hasraw: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -275,7 +283,8 @@ pub fn xa_o2_noalloc_body_loop(stk: Val, funs: Val, curset: Val, hasraw: Val) ->
 }
 
 /// Checks whether a function body performs zero heap allocations under the current candidate `noalloc` set.
-pub fn xa_o2_noalloc_body_ok_p(params: Val, body: Val, funs: Val, curset: Val, hasraw: Val) -> Val {
+// local
+fn xa_o2_noalloc_body_ok_p(params: Val, body: Val, funs: Val, curset: Val, hasraw: Val) -> Val {
     let shad0 = xa_sym_set_add_list(params, None);
     xa_o2_noalloc_body_loop(xa_push_exprs_with(shad0, None, body), funs, curset, hasraw)
 }
@@ -298,7 +307,8 @@ pub fn xa_o2_mres_build(names: Val, funs: Val, acc: Val) -> Val {
 
 /// Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
 /// direct user calls, reusing precomputed `mres-tbl` entries when available.
-pub fn xa_o2_noalloc_seed_with(names: Val, funs: Val, hasraw: Val, mres_tbl: Val, cands: Val, candlist: Val) -> Val {
+// local
+fn xa_o2_noalloc_seed_with(names: Val, funs: Val, hasraw: Val, mres_tbl: Val, cands: Val, candlist: Val) -> Val {
     if names.is_none() {
         cons(cands, candlist)
     } else {
@@ -327,7 +337,8 @@ pub fn xa_o2_noalloc_seed_with(names: Val, funs: Val, hasraw: Val, mres_tbl: Val
 }
 
 /// Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank.
-pub fn xa_o2_noalloc_fixpt_step(todo: Val, funs: Val, curset: Val, hasraw: Val, nextset: Val, nextlist: Val, changed: Val) -> Val {
+// local
+fn xa_o2_noalloc_fixpt_step(todo: Val, funs: Val, curset: Val, hasraw: Val, nextset: Val, nextlist: Val, changed: Val) -> Val {
     if todo.is_none() {
         if al_truthy(&(changed)) {
             xa_o2_noalloc_fixpt(nextlist, funs, nextset, hasraw)
@@ -346,7 +357,8 @@ pub fn xa_o2_noalloc_fixpt_step(todo: Val, funs: Val, curset: Val, hasraw: Val, 
 }
 
 /// Greatest-fixpoint loop converging on the exact set of inter-procedurally non-allocating functions.
-pub fn xa_o2_noalloc_fixpt(candlist: Val, funs: Val, curset: Val, hasraw: Val) -> Val {
+// local
+fn xa_o2_noalloc_fixpt(candlist: Val, funs: Val, curset: Val, hasraw: Val) -> Val {
     if candlist.is_none() {
         None
     } else {
@@ -355,14 +367,16 @@ pub fn xa_o2_noalloc_fixpt(candlist: Val, funs: Val, curset: Val, hasraw: Val) -
 }
 
 /// Top-level `-O2` non-allocating function analysis (`noalloc`) reusing precomputed `mres-tbl` entries.
-pub fn xa_o2_compute_noalloc_with(mod_: Val, hasraw: Val, mres_tbl: Val) -> Val {
+// local
+fn xa_o2_compute_noalloc_with(mod_: Val, hasraw: Val, mres_tbl: Val) -> Val {
     let sr = xa_o2_noalloc_seed_with(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), hasraw, mres_tbl, None, None);
     xa_o2_noalloc_fixpt(tail(sr), xa_cmod_xcmfuns(mod_), head(sr), hasraw)
 }
 
 /// Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist,
 /// reusing precomputed `mres-tbl` entries when available.
-pub fn xa_o2_total_seed_cands_with(names: Val, funs: Val, fncaps: Val, globs: Val, tfn: Val, ftypes: Val, stypes: Val, mres_tbl: Val, acc: Val) -> Val {
+// local
+fn xa_o2_total_seed_cands_with(names: Val, funs: Val, fncaps: Val, globs: Val, tfn: Val, ftypes: Val, stypes: Val, mres_tbl: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -418,7 +432,8 @@ pub fn xa_o2_total_candset_loop(cands: Val, acc: Val) -> Val {
 }
 
 /// Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
-pub fn xa_o2_total_cand_ok_p(it: Val, tset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val) -> Val {
+// local
+fn xa_o2_total_cand_ok_p(it: Val, tset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val) -> Val {
     let fn_ = nth(0, it);
     let body = nth(1, it);
     let lex0 = nth(2, it);
@@ -448,7 +463,8 @@ pub fn xa_o2_total_cand_ok_p(it: Val, tset: Val, funs: Val, ftypes: Val, stypes:
 
 /// Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
 /// permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
-pub fn xa_o2_total_prefilter(cands: Val, candset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val, acc: Val) -> Val {
+// local
+fn xa_o2_total_prefilter(cands: Val, candset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val, acc: Val) -> Val {
     if cands.is_none() {
         reverse(acc)
     } else {
@@ -463,7 +479,8 @@ pub fn xa_o2_total_prefilter(cands: Val, candset: Val, funs: Val, ftypes: Val, s
 
 /// Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 /// into `totaltbl`.
-pub fn xa_o2_total_round_step(todo: Val, curset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val, nextset: Val, remcands: Val, changed: Val) -> Val {
+// local
+fn xa_o2_total_round_step(todo: Val, curset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val, nextset: Val, remcands: Val, changed: Val) -> Val {
     if todo.is_none() {
         vec![changed, nextset, reverse(remcands)]
     } else {
@@ -478,7 +495,8 @@ pub fn xa_o2_total_round_step(todo: Val, curset: Val, funs: Val, ftypes: Val, st
 }
 
 /// Least-fixpoint loop (up to 8 rounds) growing the set of inter-procedurally total, trap-free pure functions.
-pub fn xa_o2_total_rounds(todo: Val, curset: Val, round: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val) -> Val {
+// local
+fn xa_o2_total_rounds(todo: Val, curset: Val, round: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val) -> Val {
     if (todo.is_none() || (round >= 8)) {
         curset
     } else {
@@ -493,7 +511,8 @@ pub fn xa_o2_total_rounds(todo: Val, curset: Val, round: Val, funs: Val, ftypes:
 
 /// Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
 /// before least-fixpoint rounds.
-pub fn xa_o2_compute_totaltbl_with(mod_: Val, mres_tbl: Val) -> Val {
+// local
+fn xa_o2_compute_totaltbl_with(mod_: Val, mres_tbl: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
     let globs = xa_cmod_xcmglobs(mod_);
@@ -522,7 +541,8 @@ pub fn xa_o2_compute_totaltbl_with(mod_: Val, mres_tbl: Val) -> Val {
 
 /// True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
 /// accepts every value, so the compiled entry checks nothing.
-pub fn xa_o2_ptypes_guard_free_p(ptypes: Val) -> Val {
+// local
+fn xa_o2_ptypes_guard_free_p(ptypes: Val) -> Val {
     if ptypes.is_none() {
         true
     } else if (head(ptypes).is_none() || (head(ptypes) == 0) || (head(ptypes) == "bool")) {
@@ -535,7 +555,8 @@ pub fn xa_o2_ptypes_guard_free_p(ptypes: Val) -> Val {
 /// Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
 /// runs without a type table, so it cannot match call arguments against parameter guards that every compiled
 /// build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
-pub fn xa_o2_total_guard_free(names: Val, totaltbl: Val, ftypes: Val, acc: Val) -> Val {
+// local
+fn xa_o2_total_guard_free(names: Val, totaltbl: Val, ftypes: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -552,7 +573,8 @@ pub fn xa_o2_total_guard_free(names: Val, totaltbl: Val, ftypes: Val, acc: Val) 
 
 /// Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 /// bounds-check elimination.
-pub fn xa_o2_bce_ctr_typ_p(tp: Val) -> Val {
+// local
+fn xa_o2_bce_ctr_typ_p(tp: Val) -> Val {
     (
         (tp == "str") ||
         (
@@ -569,7 +591,8 @@ pub fn xa_o2_bce_ctr_typ_p(tp: Val) -> Val {
 }
 
 /// Maps each length builtin to the container type whose length it returns (`"any"` for polymorphic `len`).
-pub fn xa_o2_bce_len_op_typ(hn: Val) -> Val {
+// local
+fn xa_o2_bce_len_op_typ(hn: Val) -> Val {
     if (hn == "len") {
         "any"
     } else if (hn == "string-length") {
@@ -594,12 +617,14 @@ pub fn xa_o2_bce_len_op_typ(hn: Val) -> Val {
 }
 
 /// Identifies length builtins (`*-len`, `string-length`, `map-len`) whose result is guaranteed `>= 0`.
-pub fn xa_o2_bce_ge0_len_op_p(hn: Val) -> Val {
+// local
+fn xa_o2_bce_ge0_len_op_p(hn: Val) -> Val {
     ((!xa_o2_bce_len_op_typ(hn).is_none()) || (hn == "map-len"))
 }
 
 /// Verifies a builtin name is shadowed by neither local binders nor user function definitions during BCE.
-pub fn xa_o2_bce_unshad_bi_p(hn: Val, shad: Val, funs: Val) -> Val {
+// local
+fn xa_o2_bce_unshad_bi_p(hn: Val, shad: Val, funs: Val) -> Val {
     ((xa_sb_has_p(hn, shad)).is_none() && (xa_sb_has_p(hn, funs)).is_none())
 }
 
@@ -609,7 +634,8 @@ pub fn xa_o2_bce_avl_true(nm: Val, set_2: Val) -> Val {
 }
 
 /// Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical.
-pub fn xa_o2_bce_del_key(m: Val, nm: Val) -> Val {
+// local
+fn xa_o2_bce_del_key(m: Val, nm: Val) -> Val {
     if m.is_none() {
         None
     } else if m.contains_key(nm) {
@@ -625,43 +651,51 @@ pub fn xa_o2_bce_del_key(m: Val, nm: Val) -> Val {
 }
 
 /// Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`).
-pub fn xa_o2_bce_env_shad(benv: Val) -> Val {
+// local
+fn xa_o2_bce_env_shad(benv: Val) -> Val {
     nth(0, benv)
 }
 
 /// Extracts the local gradual type environment from slot 1 of a BCE environment (`benv`).
-pub fn xa_o2_bce_env_tenv(benv: Val) -> Val {
+// local
+fn xa_o2_bce_env_tenv(benv: Val) -> Val {
     nth(1, benv)
 }
 
 /// Extracts the proven non-negative (`>= 0`) variable set from slot 2 of a BCE environment (`benv`).
-pub fn xa_o2_bce_env_ge0(benv: Val) -> Val {
+// local
+fn xa_o2_bce_env_ge0(benv: Val) -> Val {
     nth(2, benv)
 }
 
 /// Extracts the `var <= (len ctr)` relation map from slot 3 of a BCE environment (`benv`).
-pub fn xa_o2_bce_env_lelen(benv: Val) -> Val {
+// local
+fn xa_o2_bce_env_lelen(benv: Val) -> Val {
     nth(3, benv)
 }
 
 /// Extracts the strict upper-bound (`var < bnd`) map from slot 4 of a BCE environment (`benv`).
-pub fn xa_o2_bce_env_ltbnd(benv: Val) -> Val {
+// local
+fn xa_o2_bce_env_ltbnd(benv: Val) -> Val {
     nth(4, benv)
 }
 
 /// Extracts the proven constant upper-bound (`var <= k`) map from slot 5 of a BCE environment (`benv`).
-pub fn xa_o2_bce_env_maxk(benv: Val) -> Val {
+// local
+fn xa_o2_bce_env_maxk(benv: Val) -> Val {
     nth(5, benv)
 }
 
 /// Constructs a 6-slot BCE path-refinement environment `(shad tenv ge0 lelen ltbnd maxk)`.
-pub fn xa_o2_bce_env_mk(shad: Val, tenv: Val, ge0: Val, lelen: Val, ltbnd: Val, maxk: Val) -> Val {
+// local
+fn xa_o2_bce_env_mk(shad: Val, tenv: Val, ge0: Val, lelen: Val, ltbnd: Val, maxk: Val) -> Val {
     vec![shad, tenv, ge0, lelen, ltbnd, maxk]
 }
 
 /// Maps container type predicates (`stringp`, `vecp`, `*-vecp`, `slicep`) to the container type they refine
 /// on true paths.
-pub fn xa_o2_bce_pred_typ(hn: Val) -> Val {
+// local
+fn xa_o2_bce_pred_typ(hn: Val) -> Val {
     if (hn == "stringp") {
         "str"
     } else if (hn == "vecp") {
@@ -686,13 +720,15 @@ pub fn xa_o2_bce_pred_typ(hn: Val) -> Val {
 }
 
 /// Records a strict upper-bound relation `nm < bnd` (`('var . v)` or `('len . ctr)`) in `ltbnd`.
-pub fn xa_o2_bce_add_ltbnd(nm: Val, bnd: Val, ltbnd: Val) -> Val {
+// local
+fn xa_o2_bce_add_ltbnd(nm: Val, bnd: Val, ltbnd: Val) -> Val {
     let cur = xa_sb_get_val(nm, ltbnd);
     xa_avl_put(nm, cons(bnd, cur), ltbnd)
 }
 
 /// Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names.
-pub fn xa_o2_bce_add_lelen(nm: Val, vk: Val, lelen: Val) -> Val {
+// local
+fn xa_o2_bce_add_lelen(nm: Val, vk: Val, lelen: Val) -> Val {
     let cur = xa_sb_get_val(nm, lelen);
     if al_truthy(&(xa_str_in_list_p(vk, cur))) {
         lelen
@@ -702,7 +738,8 @@ pub fn xa_o2_bce_add_lelen(nm: Val, vk: Val, lelen: Val) -> Val {
 }
 
 /// Tightens a variable's proven constant upper bound `nm <= k` in `maxk` when `k` is within safe fixnum limits.
-pub fn xa_o2_bce_add_maxk(nm: Val, k: Val, maxk: Val) -> Val {
+// local
+fn xa_o2_bce_add_maxk(nm: Val, k: Val, maxk: Val) -> Val {
     if (numberp(k).is_none() || (k < -1048576) || (k > 1000000000)) {
         maxk
     } else {
@@ -716,7 +753,8 @@ pub fn xa_o2_bce_add_maxk(nm: Val, k: Val, maxk: Val) -> Val {
 }
 
 /// Normalizes comparison ops (`<`, `<=`, `>`, `>=`, `=`, and `fx*` variants) under branch truth polarity `wt`.
-pub fn xa_o2_bce_cmp_op(hn: Val, wt: Val) -> Val {
+// local
+fn xa_o2_bce_cmp_op(hn: Val, wt: Val) -> Val {
     if ((hn == "fx<") || (hn == "<")) {
         if al_truthy(&(wt)) {
             sym("lt")
@@ -749,12 +787,14 @@ pub fn xa_o2_bce_cmp_op(hn: Val, wt: Val) -> Val {
 }
 
 /// Tests whether a comparison builtin is a fixnum-only `fx*` comparison (which also refines operands to `i64`).
-pub fn xa_o2_bce_fx_cmp_op_p(hn: Val) -> Val {
+// local
+fn xa_o2_bce_fx_cmp_op_p(hn: Val) -> Val {
     ((hn == "fx<") || ((hn == "fx<=") || ((hn == "fx>") || ((hn == "fx>=") || (hn == "fx=")))))
 }
 
 /// Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`).
-pub fn xa_o2_bce_known_fix_p(nm: Val, benv: Val) -> Val {
+// local
+fn xa_o2_bce_known_fix_p(nm: Val, benv: Val) -> Val {
     if (xa_typ_env_get(nm, xa_o2_bce_env_tenv(benv)) == 1) {
         true
     } else {
@@ -763,7 +803,8 @@ pub fn xa_o2_bce_known_fix_p(nm: Val, benv: Val) -> Val {
 }
 
 /// Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`.
-pub fn xa_o2_bce_len_call_var(expr: Val, shad: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_len_call_var(expr: Val, shad: Val, funs: Val, mset: Val) -> Val {
     if (pairp(expr) && symbolp(head(expr)) && pairp(tail(expr)) && tail(tail(expr)).is_none()) {
         let hn = head(expr).to_string();
         let a0 = nth(1, expr);
@@ -785,7 +826,8 @@ pub fn xa_o2_bce_len_call_var(expr: Val, shad: Val, funs: Val, mset: Val) -> Val
 
 /// Path-refines `benv` from an `e1 < e2` or `e1 <= e2` fact (deriving `ge0`, `maxk`, `lelen`, and `ltbnd`
 /// including `len - k`).
-pub fn xa_o2_bce_narrow_cmp_lt(cop: Val, isfx: Val, e1: Val, e2: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_narrow_cmp_lt(cop: Val, isfx: Val, e1: Val, e2: Val, benv: Val, funs: Val, mset: Val) -> Val {
     let shad = xa_o2_bce_env_shad(benv);
     let tenv = xa_o2_bce_env_tenv(benv);
     let ge0 = xa_o2_bce_env_ge0(benv);
@@ -858,7 +900,8 @@ pub fn xa_o2_bce_narrow_cmp_lt(cop: Val, isfx: Val, e1: Val, e2: Val, benv: Val,
 }
 
 /// Path-refines `benv` from an `e1 = e2` equality against a non-negative constant or container `(len ctr)`.
-pub fn xa_o2_bce_narrow_cmp_eq(isfx: Val, e1: Val, e2: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_narrow_cmp_eq(isfx: Val, e1: Val, e2: Val, benv: Val, funs: Val, mset: Val) -> Val {
     let shad = xa_o2_bce_env_shad(benv);
     let tenv = xa_o2_bce_env_tenv(benv);
     let ge0 = xa_o2_bce_env_ge0(benv);
@@ -924,7 +967,8 @@ pub fn xa_o2_bce_narrow_cmp_eq(isfx: Val, e1: Val, e2: Val, benv: Val, funs: Val
 }
 
 /// Explicit-stack path-refiner propagating `and`/`or`/`not`, container predicates, and integer comparisons into `benv`.
-pub fn xa_o2_bce_narrow_loop(wl: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_narrow_loop(wl: Val, benv: Val, funs: Val, mset: Val) -> Val {
     if wl.is_none() {
         benv
     } else {
@@ -978,12 +1022,14 @@ pub fn xa_o2_bce_narrow_loop(wl: Val, benv: Val, funs: Val, mset: Val) -> Val {
 }
 
 /// Refines `benv` along the true (`wt=t`) or false (`wt=nil`) branch of a condition expression `tst`.
-pub fn xa_o2_bce_narrow(tst: Val, wt: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_narrow(tst: Val, wt: Val, benv: Val, funs: Val, mset: Val) -> Val {
     xa_o2_bce_narrow_loop(vec![cons(tst, wt)], benv, funs, mset)
 }
 
 /// Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow.
-pub fn xa_o2_bce_var_bounded_p(nm: Val, benv: Val) -> Val {
+// local
+fn xa_o2_bce_var_bounded_p(nm: Val, benv: Val) -> Val {
     if (al_truthy(&(xa_o2_bce_avl_true(nm, xa_o2_bce_env_lelen(benv)))) ||
         al_truthy(&(xa_o2_bce_avl_true(nm, xa_o2_bce_env_maxk(benv))))) {
         true
@@ -998,7 +1044,8 @@ pub fn xa_o2_bce_var_bounded_p(nm: Val, benv: Val) -> Val {
 }
 
 /// Checks whether any `ltbnd` target of a variable is a container length or itself upper-bounded in `lelen`/`maxk`.
-pub fn xa_o2_bce_ltbnd_bounded_p(bnds: Val, benv: Val) -> Val {
+// local
+fn xa_o2_bce_ltbnd_bounded_p(bnds: Val, benv: Val) -> Val {
     if bnds.is_none() {
         None
     } else {
@@ -1019,7 +1066,8 @@ pub fn xa_o2_bce_ltbnd_bounded_p(bnds: Val, benv: Val) -> Val {
 
 /// Checks whether an operand is bounded above (safe fixnum constant, bounded variable, or length call) so `+
 /// k` cannot overflow.
-pub fn xa_o2_bce_expr_bounded_p(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_expr_bounded_p(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
     if numberp(expr) {
         (if al_truthy(&(xa_fixnum_fits(expr))) { (expr <= 1000000000000) } else { None })
     } else if symbolp(expr) {
@@ -1037,7 +1085,8 @@ pub fn xa_o2_bce_expr_bounded_p(expr: Val, benv: Val, funs: Val, mset: Val) -> V
 }
 
 /// Proves `(+ a k) >= 0` without fixnum overflow when `a` is non-negative/bounded and `0 <= k <= 1024`.
-pub fn xa_o2_bce_add_ge0_pair_p(a: Val, k: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_add_ge0_pair_p(a: Val, k: Val, benv: Val, funs: Val, mset: Val) -> Val {
     if (numberp(k).is_none() || (k < 0) || xa_fixnum_fits(k).is_none()) {
         None
     } else if numberp(a) {
@@ -1068,7 +1117,8 @@ pub fn xa_o2_bce_add_ge0_pair_p(a: Val, k: Val, benv: Val, funs: Val, mset: Val)
 
 /// Proves an argument expression is statically `>= 0` (non-negative constant, `ge0` var, length call, or
 /// bounded `a + k`).
-pub fn xa_o2_bce_arg_ge0_p(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_arg_ge0_p(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
     if numberp(expr) {
         (if (expr >= 0) { xa_fixnum_fits(expr) } else { None })
     } else if symbolp(expr) {
@@ -1095,7 +1145,8 @@ pub fn xa_o2_bce_arg_ge0_p(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
 }
 
 /// Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`).
-pub fn xa_o2_bce_expr_lelen_pairs(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_expr_lelen_pairs(expr: Val, benv: Val, funs: Val, mset: Val) -> Val {
     let lc = xa_o2_bce_len_call_var(expr, xa_o2_bce_env_shad(benv), funs, mset);
     if (!lc.is_none()) {
         vec![lc]
@@ -1138,7 +1189,8 @@ pub fn xa_o2_bce_expr_lelen_pairs(expr: Val, benv: Val, funs: Val, mset: Val) ->
 }
 
 /// Wraps bare container variable names as `("any" . var)` pairs for uniform `lelen` matching.
-pub fn xa_o2_bce_wrap_any_vars(vs: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_wrap_any_vars(vs: Val, acc: Val) -> Val {
     if vs.is_none() {
         acc
     } else {
@@ -1148,7 +1200,8 @@ pub fn xa_o2_bce_wrap_any_vars(vs: Val, acc: Val) -> Val {
 
 /// Verifies an argument's `lelen` proof matches container argument `vnm` and confirms `vnm` has a valid
 /// indexed container type.
-pub fn xa_o2_bce_lelen_match_vk_p(pairs: Val, vnm: Val, pt_k: Val, tenv: Val) -> Val {
+// local
+fn xa_o2_bce_lelen_match_vk_p(pairs: Val, vnm: Val, pt_k: Val, tenv: Val) -> Val {
     if pairs.is_none() {
         None
     } else {
@@ -1171,7 +1224,8 @@ pub fn xa_o2_bce_lelen_match_vk_p(pairs: Val, vnm: Val, pt_k: Val, tenv: Val) ->
 }
 
 /// Builds an AVL set of shadowed variable names to purge stale relational BCE facts.
-pub fn xa_o2_bce_names_to_set(names: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_names_to_set(names: Val, acc: Val) -> Val {
     if (names.is_none() || pairp(names).is_none()) {
         acc
     } else {
@@ -1182,7 +1236,8 @@ pub fn xa_o2_bce_names_to_set(names: Val, acc: Val) -> Val {
 }
 
 /// Removes shadowed container variable names from one variable's `lelen` target list.
-pub fn xa_o2_bce_filter_lelen_vals(vs: Val, badset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_filter_lelen_vals(vs: Val, badset: Val, acc: Val) -> Val {
     if vs.is_none() {
         reverse(acc)
     } else {
@@ -1192,7 +1247,8 @@ pub fn xa_o2_bce_filter_lelen_vals(vs: Val, badset: Val, acc: Val) -> Val {
 }
 
 /// Removes bounds referencing shadowed variables from one variable's `ltbnd` target list.
-pub fn xa_o2_bce_filter_ltbnd_vals(bs: Val, badset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_filter_ltbnd_vals(bs: Val, badset: Val, acc: Val) -> Val {
     if bs.is_none() {
         reverse(acc)
     } else {
@@ -1202,7 +1258,8 @@ pub fn xa_o2_bce_filter_ltbnd_vals(bs: Val, badset: Val, acc: Val) -> Val {
 }
 
 /// Prunes invalidated variables from each key's `ltbnd` or `lelen` fact list in a BCE map, dropping keys whose entries empty out.
-pub fn xa_o2_bce_purge_keys(ks: Val, tr: Val, islt: Val, badset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_purge_keys(ks: Val, tr: Val, islt: Val, badset: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
@@ -1223,7 +1280,8 @@ pub fn xa_o2_bce_purge_keys(ks: Val, tr: Val, islt: Val, badset: Val, acc: Val) 
 }
 
 /// Purges all relational `lelen`/`ltbnd` facts targeting any variable in `names` when those names are rebound.
-pub fn xa_o2_bce_purge_targets_benv(names: Val, benv: Val) -> Val {
+// local
+fn xa_o2_bce_purge_targets_benv(names: Val, benv: Val) -> Val {
     let olel = xa_o2_bce_env_lelen(benv);
     let oltb = xa_o2_bce_env_ltbnd(benv);
     if (olel.is_none() && oltb.is_none()) {
@@ -1253,7 +1311,8 @@ pub fn xa_o2_bce_purge_targets_benv(names: Val, benv: Val) -> Val {
 }
 
 /// Clears all direct `tenv`/`ge0`/`lelen`/`ltbnd`/`maxk` facts for newly bound/shadowed variable names in `benv`.
-pub fn xa_o2_bce_clear_names_benv(names: Val, benv: Val) -> Val {
+// local
+fn xa_o2_bce_clear_names_benv(names: Val, benv: Val) -> Val {
     if (names.is_none() || pairp(names).is_none()) {
         benv
     } else {
@@ -1274,13 +1333,15 @@ pub fn xa_o2_bce_clear_names_benv(names: Val, benv: Val) -> Val {
 }
 
 /// Soundly updates `benv` on lexical rebinding by clearing direct facts and purging relational bounds on shadowed names.
-pub fn xa_o2_bce_shadow_names_benv(names: Val, mset: Val, benv: Val) -> Val {
+// local
+fn xa_o2_bce_shadow_names_benv(names: Val, mset: Val, benv: Val) -> Val {
     xa_o2_bce_purge_targets_benv(names, xa_o2_bce_clear_names_benv(names, benv))
 }
 
 /// Propagates gradual type, `ge0`, `lelen`, `ltbnd`, and `maxk` facts from an unmutated `let`/`let*` RHS
 /// into `cur-benv`.
-pub fn xa_o2_bce_bind_one_fact(vn: Val, rhs: Val, outer_benv: Val, cur_benv: Val, tstate: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_bind_one_fact(vn: Val, rhs: Val, outer_benv: Val, cur_benv: Val, tstate: Val, funs: Val, mset: Val) -> Val {
     if (!((xa_sb_has_p(vn, mset)).is_none())) {
         cur_benv
     } else {
@@ -1318,7 +1379,8 @@ pub fn xa_o2_bce_bind_one_fact(vn: Val, rhs: Val, outer_benv: Val, cur_benv: Val
 }
 
 /// Inserts every container variable from a list of `lelen` pairs into `vn`'s `lelen` entry.
-pub fn xa_o2_bce_add_lelen_list(vn: Val, ps: Val, lelen: Val) -> Val {
+// local
+fn xa_o2_bce_add_lelen_list(vn: Val, ps: Val, lelen: Val) -> Val {
     if ps.is_none() {
         lelen
     } else {
@@ -1338,7 +1400,8 @@ pub fn xa_o2_bce_count_bnd(bnds: Val, nm: Val, cnt: Val) -> Val {
 }
 
 /// Propagates BCE facts across all non-duplicate parallel `let` bindings.
-pub fn xa_o2_bce_bind_let_facts(bnds: Val, allb: Val, outer_benv: Val, cur_benv: Val, tstate: Val, funs: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_bind_let_facts(bnds: Val, allb: Val, outer_benv: Val, cur_benv: Val, tstate: Val, funs: Val, mset: Val) -> Val {
     if bnds.is_none() {
         cur_benv
     } else {
@@ -1359,7 +1422,8 @@ pub fn xa_o2_bce_bind_let_facts(bnds: Val, allb: Val, outer_benv: Val, cur_benv:
 
 /// Checks that a self-recursive call passes both bound parameter `j` and container parameter `k` unchanged
 /// and unshadowed.
-pub fn xa_o2_bce_self_pair_ok_p(args: Val, pnames: Val, j: Val, k: Val, pshad: Val) -> Val {
+// local
+fn xa_o2_bce_self_pair_ok_p(args: Val, pnames: Val, j: Val, k: Val, pshad: Val) -> Val {
     let pnj = nth(j, pnames);
     let pnk = nth(k, pnames);
     let aj = nth(j, args);
@@ -1377,7 +1441,8 @@ pub fn xa_o2_bce_self_pair_ok_p(args: Val, pnames: Val, j: Val, k: Val, pshad: V
 }
 
 /// Retains only `(j . k)` `lelen` candidate pairs that a self-recursive call preserves unchanged.
-pub fn xa_o2_bce_self_filter_lelen(pairs: Val, args: Val, pnames: Val, pshad: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_self_filter_lelen(pairs: Val, args: Val, pnames: Val, pshad: Val, acc: Val) -> Val {
     if pairs.is_none() {
         reverse(acc)
     } else {
@@ -1391,7 +1456,8 @@ pub fn xa_o2_bce_self_filter_lelen(pairs: Val, args: Val, pnames: Val, pshad: Va
 }
 
 /// Filters `(j . k)` `lelen` candidate pairs against an external call site's proven `arg_j <= (len arg_k)` facts.
-pub fn xa_o2_bce_filter_ext_lelen(pairs: Val, args: Val, ptypes: Val, benv: Val, funs: Val, mset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_filter_ext_lelen(pairs: Val, args: Val, ptypes: Val, benv: Val, funs: Val, mset: Val, acc: Val) -> Val {
     if pairs.is_none() {
         reverse(acc)
     } else {
@@ -1432,7 +1498,8 @@ pub fn xa_o2_bce_filter_ext_lelen(pairs: Val, args: Val, ptypes: Val, benv: Val,
 }
 
 /// Verifies an incremented loop index `i + k` is guarded by `i < (len ctr)` or `i < bound_j` for a proven `lelen` pair.
-pub fn xa_o2_bce_self_lelen_ub_p(ltb: Val, pshad: Val, ge0: Val, lepairs: Val, pnames: Val) -> Val {
+// local
+fn xa_o2_bce_self_lelen_ub_p(ltb: Val, pshad: Val, ge0: Val, lepairs: Val, pnames: Val) -> Val {
     if ltb.is_none() {
         None
     } else {
@@ -1457,7 +1524,8 @@ pub fn xa_o2_bce_self_lelen_ub_p(ltb: Val, pshad: Val, ge0: Val, lepairs: Val, p
 }
 
 /// Checks whether parameter name `pj` is the upper-bound variable of any active `(j . k)` `lelen` pair.
-pub fn xa_o2_bce_has_pj_in_pairs_p(pj: Val, pnames: Val, lepairs: Val) -> Val {
+// local
+fn xa_o2_bce_has_pj_in_pairs_p(pj: Val, pnames: Val, lepairs: Val) -> Val {
     if lepairs.is_none() {
         None
     } else {
@@ -1472,7 +1540,8 @@ pub fn xa_o2_bce_has_pj_in_pairs_p(pj: Val, pnames: Val, lepairs: Val) -> Val {
 
 /// Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
 /// `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
-pub fn xa_o2_bce_self_step_ge0_p(arg: Val, pn: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, pnames: Val) -> Val {
+// local
+fn xa_o2_bce_self_step_ge0_p(arg: Val, pn: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, pnames: Val) -> Val {
     if (pairp(arg).is_none() || symbolp(head(arg)).is_none()) {
         None
     } else {
@@ -1512,7 +1581,8 @@ pub fn xa_o2_bce_self_step_ge0_p(arg: Val, pn: Val, pshad: Val, benv: Val, lepai
 /// Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
 /// or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
 /// whole list, which the step bound check searches.
-pub fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, ps: Val, pnames: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, ps: Val, pnames: Val, pshad: Val, benv: Val, lepairs: Val, funs: Val, acc: Val) -> Val {
     if flags.is_none() {
         reverse(acc)
     } else {
@@ -1536,7 +1606,8 @@ pub fn xa_o2_bce_merge_self_ge0(flags: Val, args: Val, ps: Val, pnames: Val, psh
 }
 
 /// Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`.
-pub fn xa_o2_bce_merge_ext_ge0(flags: Val, args: Val, benv: Val, funs: Val, mset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_merge_ext_ge0(flags: Val, args: Val, benv: Val, funs: Val, mset: Val, acc: Val) -> Val {
     if flags.is_none() {
         reverse(acc)
     } else {
@@ -1552,7 +1623,8 @@ pub fn xa_o2_bce_merge_ext_ge0(flags: Val, args: Val, benv: Val, funs: Val, mset
 
 /// Marks a function as escaped (first-class value or arity mismatch) in the BCE table, clearing all its
 /// range invariants.
-pub fn xa_o2_bce_mark_esc(nm: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_mark_esc(nm: Val, tbl: Val) -> Val {
     let ent = xa_sb_get_val(nm, tbl);
     if ent.is_none() {
         tbl
@@ -1564,7 +1636,8 @@ pub fn xa_o2_bce_mark_esc(nm: Val, tbl: Val) -> Val {
 }
 
 /// Return true if every flag in a BCE `ge0` flag list is already `0`.
-pub fn xa_o2_bce_flags_all_zero_p(fs: Val) -> Val {
+// local
+fn xa_o2_bce_flags_all_zero_p(fs: Val) -> Val {
     if fs.is_none() {
         true
     } else if (head(fs) == 1) {
@@ -1575,7 +1648,8 @@ pub fn xa_o2_bce_flags_all_zero_p(fs: Val) -> Val {
 }
 
 /// Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Val, pshad: Val, mset: Val, funs: Val, finfo: Val, tstate: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Val, pshad: Val, mset: Val, funs: Val, finfo: Val, tstate: Val, tbl: Val) -> Val {
     let ent = xa_sb_get_val(hn, tbl);
     if ent.is_none() {
         tbl
@@ -1628,7 +1702,8 @@ pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Va
 }
 
 /// Pushes `and`/`or` operands onto the BCE stack, refining `benv` across short-circuiting left-to-right conditions.
-pub fn xa_o2_bce_push_andor(args: Val, isand: Val, benv: Val, pshad: Val, funs: Val, mset: Val, stk: Val) -> Val {
+// local
+fn xa_o2_bce_push_andor(args: Val, isand: Val, benv: Val, pshad: Val, funs: Val, mset: Val, stk: Val) -> Val {
     if args.is_none() {
         stk
     } else if tail(args).is_none() {
@@ -1642,7 +1717,8 @@ pub fn xa_o2_bce_push_andor(args: Val, isand: Val, benv: Val, pshad: Val, funs: 
 
 /// Pushes `cond` clauses onto the BCE stack, refining each body with its test true and later clauses with
 /// earlier tests false.
-pub fn xa_o2_bce_push_cond(cls: Val, benv: Val, pshad: Val, funs: Val, globs: Val, mset: Val, stk: Val) -> Val {
+// local
+fn xa_o2_bce_push_cond(cls: Val, benv: Val, pshad: Val, funs: Val, globs: Val, mset: Val, stk: Val) -> Val {
     if cls.is_none() {
         stk
     } else {
@@ -1679,7 +1755,8 @@ pub fn xa_o2_bce_push_case(cls: Val, benv: Val, pshad: Val, stk: Val) -> Val {
 }
 
 /// Sequentially pushes `let*` RHSs, shadowing and propagating BCE facts into each subsequent binding and body.
-pub fn xa_o2_bce_push_letstar(bnds: Val, lbody: Val, benv: Val, pshad: Val, tstate: Val, funs: Val, mset: Val, stk: Val) -> Val {
+// local
+fn xa_o2_bce_push_letstar(bnds: Val, lbody: Val, benv: Val, pshad: Val, tstate: Val, funs: Val, mset: Val, stk: Val) -> Val {
     if bnds.is_none() {
         xa_pure_push_items(lbody, benv, pshad, stk)
     } else {
@@ -1700,7 +1777,8 @@ pub fn xa_o2_bce_push_letstar(bnds: Val, lbody: Val, benv: Val, pshad: Val, tsta
 }
 
 /// Pushes only compound expressions and symbols present in `tbl` onto the BCE call-site scanner stack.
-pub fn xa_o2_bce_push_list_tbl(xs: Val, benv: Val, pshad: Val, tbl: Val, stk: Val) -> Val {
+// local
+fn xa_o2_bce_push_list_tbl(xs: Val, benv: Val, pshad: Val, tbl: Val, stk: Val) -> Val {
     if xs.is_none() {
         stk
     } else {
@@ -1715,7 +1793,8 @@ pub fn xa_o2_bce_push_list_tbl(xs: Val, benv: Val, pshad: Val, tbl: Val, stk: Va
 
 /// Explicit-stack BCE call-site scanner tracking flow-sensitive `>= 0` and `< (len c)` facts across `if`, `cond`,
 /// `and`/`or`, `let`/`let*`, and `while`.
-pub fn xa_o2_bce_scan_loop(stk: Val, curfn: Val, mode: Val, tstate: Val, funs: Val, globs: Val, mset: Val, finfo: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_scan_loop(stk: Val, curfn: Val, mode: Val, tstate: Val, funs: Val, globs: Val, mset: Val, finfo: Val, tbl: Val) -> Val {
     if stk.is_none() {
         tbl
     } else {
@@ -1869,7 +1948,8 @@ pub fn xa_o2_bce_scan_loop(stk: Val, curfn: Val, mode: Val, tstate: Val, funs: V
 
 /// Generates all candidate `(bound-param-idx . ctr-param-idx)` `lelen` pairs for unmutated parameters of a
 /// `def-` function.
-pub fn xa_o2_bce_seed_lelen(pnames: Val, ptypes: Val, idx: Val, allnames: Val, alltypes: Val, mset: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_seed_lelen(pnames: Val, ptypes: Val, idx: Val, allnames: Val, alltypes: Val, mset: Val, seen: Val, acc: Val) -> Val {
     if pnames.is_none() {
         reverse(acc)
     } else {
@@ -1896,7 +1976,8 @@ pub fn xa_o2_bce_seed_lelen(pnames: Val, ptypes: Val, idx: Val, allnames: Val, a
 }
 
 /// Pairs candidate bound parameter `j` with every distinct unmutated container-compatible parameter `k`.
-pub fn xa_o2_bce_seed_lelen_k(j: Val, pnj: Val, klist: Val, ktypes: Val, k: Val, mset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_seed_lelen_k(j: Val, pnj: Val, klist: Val, ktypes: Val, k: Val, mset: Val, acc: Val) -> Val {
     if klist.is_none() {
         acc
     } else {
@@ -1925,7 +2006,8 @@ pub fn xa_o2_bce_seed_lelen_k(j: Val, pnj: Val, klist: Val, ktypes: Val, k: Val,
 }
 
 /// Initializes per-parameter `ge0` candidate flags (`1` for unique unmutated `any`/`i64` params, `0` otherwise).
-pub fn xa_o2_bce_seed_ge0(pnames: Val, ptypes: Val, mset: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_seed_ge0(pnames: Val, ptypes: Val, mset: Val, seen: Val, acc: Val) -> Val {
     if pnames.is_none() {
         reverse(acc)
     } else {
@@ -1947,7 +2029,8 @@ pub fn xa_o2_bce_seed_ge0(pnames: Val, ptypes: Val, mset: Val, seen: Val, acc: V
 }
 
 /// True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
-pub fn xa_o2_bce_vec_typ_p(pt: Val) -> Val {
+// local
+fn xa_o2_bce_vec_typ_p(pt: Val) -> Val {
     if (pt == 0) {
         true
     } else {
@@ -1956,7 +2039,8 @@ pub fn xa_o2_bce_vec_typ_p(pt: Val) -> Val {
 }
 
 /// Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
-pub fn xa_o2_bce_seed_eql(pnames: Val, ptypes: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_seed_eql(pnames: Val, ptypes: Val, mset: Val) -> Val {
     if (xa_list_len(pnames) > 8) {
         None
     } else {
@@ -1965,7 +2049,8 @@ pub fn xa_o2_bce_seed_eql(pnames: Val, ptypes: Val, mset: Val) -> Val {
 }
 
 /// Pairs parameter `j` (and each later one) with every later vector-typed parameter.
-pub fn xa_o2_bce_seed_eql_j(ps: Val, pts: Val, j: Val, allnames: Val, alltypes: Val, mset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_seed_eql_j(ps: Val, pts: Val, j: Val, allnames: Val, alltypes: Val, mset: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -1978,7 +2063,8 @@ pub fn xa_o2_bce_seed_eql_j(ps: Val, pts: Val, j: Val, allnames: Val, alltypes: 
 }
 
 /// Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
-pub fn xa_o2_bce_seed_eql_k(ps: Val, pts: Val, j: Val, k: Val, allnames: Val, mset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_seed_eql_k(ps: Val, pts: Val, j: Val, k: Val, allnames: Val, mset: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
@@ -1991,7 +2077,8 @@ pub fn xa_o2_bce_seed_eql_k(ps: Val, pts: Val, j: Val, k: Val, allnames: Val, ms
 }
 
 /// A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
-pub fn xa_o2_bce_rel_param_ok_p(pn: Val, pt: Val, allnames: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_rel_param_ok_p(pn: Val, pt: Val, allnames: Val, mset: Val) -> Val {
     if (!(pn == "nil")) {
         if (!(pn == "t")) {
             if (xa_sb_has_p(pn, mset)).is_none() {
@@ -2008,7 +2095,8 @@ pub fn xa_o2_bce_rel_param_ok_p(pn: Val, pt: Val, allnames: Val, mset: Val) -> V
 }
 
 /// Occurrences of name `nm` in a parameter name list.
-pub fn xa_o2_bce_name_count(nm: Val, names: Val, n: Val) -> Val {
+// local
+fn xa_o2_bce_name_count(nm: Val, names: Val, n: Val) -> Val {
     if names.is_none() {
         n
     } else if (head(names) == nm) {
@@ -2019,7 +2107,8 @@ pub fn xa_o2_bce_name_count(nm: Val, names: Val, n: Val) -> Val {
 }
 
 /// Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
-pub fn xa_o2_bce_seed_lenk(ps: Val, pts: Val, j: Val, allnames: Val, mset: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_seed_lenk(ps: Val, pts: Val, j: Val, allnames: Val, mset: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -2032,7 +2121,8 @@ pub fn xa_o2_bce_seed_lenk(ps: Val, pts: Val, j: Val, allnames: Val, mset: Val, 
 }
 
 /// `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
-pub fn xa_o2_bce_caller_info(curfn: Val, tstate: Val, funs: Val) -> Val {
+// local
+fn xa_o2_bce_caller_info(curfn: Val, tstate: Val, funs: Val) -> Val {
     let frec = (if (curfn == "") { None } else { xa_sb_get_val(curfn, funs) });
     let fth = (if frec.is_none() { None } else { xa_sb_get_val(curfn, nth(1, tstate)) });
     if (frec.is_none() || fth.is_none()) {
@@ -2044,7 +2134,8 @@ pub fn xa_o2_bce_caller_info(curfn: Val, tstate: Val, funs: Val) -> Val {
 
 /// Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
 /// no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
-pub fn xa_o2_bce_arg_ptype(arg: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
+// local
+fn xa_o2_bce_arg_ptype(arg: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
     if (cinfo.is_none() || symbolp(arg).is_none()) {
         None
     } else {
@@ -2060,7 +2151,8 @@ pub fn xa_o2_bce_arg_ptype(arg: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
 }
 
 /// Type paired with name `nm` in parallel name/type lists.
-pub fn xa_o2_bce_ptype_of(nm: Val, pnames: Val, ptypes: Val) -> Val {
+// local
+fn xa_o2_bce_ptype_of(nm: Val, pnames: Val, ptypes: Val) -> Val {
     if (pnames.is_none() || (!pairp(ptypes))) {
         None
     } else if (head(pnames) == nm) {
@@ -2071,7 +2163,8 @@ pub fn xa_o2_bce_ptype_of(nm: Val, pnames: Val, ptypes: Val) -> Val {
 }
 
 /// True when two call arguments are the same unmutated variable.
-pub fn xa_o2_bce_same_var_p(a1: Val, a2: Val, mset: Val) -> Val {
+// local
+fn xa_o2_bce_same_var_p(a1: Val, a2: Val, mset: Val) -> Val {
     (
         symbolp(a1) &&
         (
@@ -2088,7 +2181,8 @@ pub fn xa_o2_bce_same_var_p(a1: Val, a2: Val, mset: Val) -> Val {
 }
 
 /// True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
-pub fn xa_o2_bce_ext_eql_p(a1: Val, a2: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
+// local
+fn xa_o2_bce_ext_eql_p(a1: Val, a2: Val, pshad: Val, mset: Val, cinfo: Val) -> Val {
     al_or(
         xa_o2_bce_same_var_p(a1, a2, mset),
         || {
@@ -2114,14 +2208,16 @@ pub fn xa_o2_bce_ext_eql_p(a1: Val, a2: Val, pshad: Val, mset: Val, cinfo: Val) 
 }
 
 /// True when a self call passes parameter `j` through unchanged (its own unrebound name).
-pub fn xa_o2_bce_self_pass_p(args: Val, pnames: Val, j: Val, pshad: Val) -> Val {
+// local
+fn xa_o2_bce_self_pass_p(args: Val, pnames: Val, j: Val, pshad: Val) -> Val {
     let a = nth(j, args);
     let pn = nth(j, pnames);
     (symbolp(a) && ((a.to_string() == pn) && (xa_sb_has_p(pn, pshad)).is_none()))
 }
 
 /// `eql` pairs one call keeps.
-pub fn xa_o2_bce_eql_filter(prs: Val, args: Val, pnames: Val, self_: Val, pshad: Val, mset: Val, cinfo: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_eql_filter(prs: Val, args: Val, pnames: Val, self_: Val, pshad: Val, mset: Val, cinfo: Val, acc: Val) -> Val {
     if prs.is_none() {
         reverse(acc)
     } else {
@@ -2145,7 +2241,8 @@ pub fn xa_o2_bce_eql_filter(prs: Val, args: Val, pnames: Val, self_: Val, pshad:
 
 /// `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
 /// parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
-pub fn xa_o2_bce_lenk_filter(ens: Val, args: Val, pnames: Val, self_: Val, pshad: Val, mset: Val, cinfo: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_lenk_filter(ens: Val, args: Val, pnames: Val, self_: Val, pshad: Val, mset: Val, cinfo: Val, acc: Val) -> Val {
     if ens.is_none() {
         reverse(acc)
     } else {
@@ -2190,7 +2287,8 @@ pub fn xa_o2_bce_rel_merge(hn: Val, args: Val, curfn: Val, ent: Val, pshad: Val,
 }
 
 /// Maps finalized `eql` index pairs to parameter-name pairs.
-pub fn xa_o2_bce_collect_eql(pnames: Val, prs: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_collect_eql(pnames: Val, prs: Val, acc: Val) -> Val {
     if prs.is_none() {
         reverse(acc)
     } else {
@@ -2199,7 +2297,8 @@ pub fn xa_o2_bce_collect_eql(pnames: Val, prs: Val, acc: Val) -> Val {
 }
 
 /// Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
-pub fn xa_o2_bce_collect_lenk(pnames: Val, ens: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_collect_lenk(pnames: Val, ens: Val, acc: Val) -> Val {
     if ens.is_none() {
         reverse(acc)
     } else if numberp(tail(head(ens))) {
@@ -2211,7 +2310,8 @@ pub fn xa_o2_bce_collect_lenk(pnames: Val, ens: Val, acc: Val) -> Val {
 
 /// Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 /// skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
-pub fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Val, tfn: Val, funs: Val, ftypes: Val, mres_tbl: Val, finfo: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Val, tfn: Val, funs: Val, ftypes: Val, mres_tbl: Val, finfo: Val, tbl: Val) -> Val {
     if names.is_none() {
         cons(finfo, tbl)
     } else {
@@ -2263,7 +2363,8 @@ pub fn xa_o2_bce_init_cands_with(names: Val, mod_: Val, hasexps: Val, expset: Va
 }
 
 /// Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
-pub fn xa_o2_bce_seed_fn_lelen(pairs: Val, pnames: Val, lelen: Val) -> Val {
+// local
+fn xa_o2_bce_seed_fn_lelen(pairs: Val, pnames: Val, lelen: Val) -> Val {
     if pairs.is_none() {
         lelen
     } else {
@@ -2273,7 +2374,8 @@ pub fn xa_o2_bce_seed_fn_lelen(pairs: Val, pnames: Val, lelen: Val) -> Val {
 }
 
 /// Populates a function's entry `benv` `ge0` set from its currently proven `ge0` parameter flags.
-pub fn xa_o2_bce_seed_fn_ge0(pnames: Val, flags: Val, ge0: Val) -> Val {
+// local
+fn xa_o2_bce_seed_fn_ge0(pnames: Val, flags: Val, ge0: Val) -> Val {
     if (pnames.is_none() || flags.is_none()) {
         ge0
     } else if (head(flags) == 1) {
@@ -2285,7 +2387,8 @@ pub fn xa_o2_bce_seed_fn_ge0(pnames: Val, flags: Val, ge0: Val) -> Val {
 
 /// Constructs a function's entry BCE environment (`benv`) combining parameter types with current
 /// inter-procedural `ge0`/`lelen` proofs.
-pub fn xa_o2_bce_fn_benv0(fn_: Val, funs: Val, ftypes: Val, tbl: Val, finfo: Val) -> Val {
+// local
+fn xa_o2_bce_fn_benv0(fn_: Val, funs: Val, ftypes: Val, tbl: Val, finfo: Val) -> Val {
     let fi = xa_sb_get_val(fn_, finfo);
     if (!fi.is_none()) {
         let pnames = nth(0, fi);
@@ -2311,7 +2414,8 @@ pub fn xa_o2_bce_fn_benv0(fn_: Val, funs: Val, ftypes: Val, tbl: Val, finfo: Val
 }
 
 /// Runs one BCE call-site/escape scan sweep across function bodies mentioning any BCE candidate, reusing `mres-tbl`.
-pub fn xa_o2_bce_scan_defuns_with(names: Val, mode: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_scan_defuns_with(names: Val, mode: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
     if names.is_none() {
         tbl
     } else {
@@ -2333,7 +2437,8 @@ pub fn xa_o2_bce_scan_defuns_with(names: Val, mode: Val, funs: Val, globs: Val, 
 }
 
 /// Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`.
-pub fn xa_o2_bce_run_pass_with(names: Val, tops: Val, mode: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_run_pass_with(names: Val, tops: Val, mode: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
     let t1 = xa_o2_bce_scan_defuns_with(names, mode, funs, globs, ftypes, stypes, finfo, mres_tbl, tbl);
     if (tops.is_none() || (xa_o2_body_mentions_tbl_loop(tops, t1)).is_none()) {
         t1
@@ -2347,7 +2452,8 @@ pub fn xa_o2_bce_run_pass_with(names: Val, tops: Val, mode: Val, funs: Val, glob
 
 /// Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
 /// actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
-pub fn xa_o2_bce_changed_names(names: Val, t1: Val, t2: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_changed_names(names: Val, t1: Val, t2: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -2370,7 +2476,8 @@ pub fn xa_o2_bce_changed_names(names: Val, t1: Val, t2: Val, acc: Val) -> Val {
 }
 
 /// Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`.
-pub fn xa_o2_bce_fixpt_dirty_with(allnames: Val, dirty: Val, mode: Val, round: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_fixpt_dirty_with(allnames: Val, dirty: Val, mode: Val, round: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
     if (round >= 64) {
         None
     } else {
@@ -2385,7 +2492,8 @@ pub fn xa_o2_bce_fixpt_dirty_with(allnames: Val, dirty: Val, mode: Val, round: V
 }
 
 /// Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
-pub fn xa_o2_bce_fixpt_with(names: Val, tops: Val, mode: Val, round: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
+// local
+fn xa_o2_bce_fixpt_with(names: Val, tops: Val, mode: Val, round: Val, funs: Val, globs: Val, ftypes: Val, stypes: Val, finfo: Val, mres_tbl: Val, tbl: Val) -> Val {
     if (round >= 64) {
         None
     } else {
@@ -2400,7 +2508,8 @@ pub fn xa_o2_bce_fixpt_with(names: Val, tops: Val, mode: Val, round: Val, funs: 
 }
 
 /// Extracts parameter names whose finalized BCE `ge0` flag remained `1`.
-pub fn xa_o2_bce_collect_ge0(pnames: Val, flags: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_collect_ge0(pnames: Val, flags: Val, acc: Val) -> Val {
     if (pnames.is_none() || flags.is_none()) {
         reverse(acc)
     } else {
@@ -2409,7 +2518,8 @@ pub fn xa_o2_bce_collect_ge0(pnames: Val, flags: Val, acc: Val) -> Val {
 }
 
 /// Maps finalized `(bound-idx . ctr-idx)` BCE `lelen` pairs into `(bound-name . ctr-name)` pairs.
-pub fn xa_o2_bce_collect_lelen(pnames: Val, pairs: Val, acc: Val) -> Val {
+// local
+fn xa_o2_bce_collect_lelen(pnames: Val, pairs: Val, acc: Val) -> Val {
     if pairs.is_none() {
         reverse(acc)
     } else {
@@ -2419,7 +2529,8 @@ pub fn xa_o2_bce_collect_lelen(pnames: Val, pairs: Val, acc: Val) -> Val {
 }
 
 /// Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
-pub fn xa_o2_bce_finalize(names: Val, tbl: Val, finfo: Val, out: Val) -> Val {
+// local
+fn xa_o2_bce_finalize(names: Val, tbl: Val, finfo: Val, out: Val) -> Val {
     if names.is_none() {
         out
     } else {
@@ -2445,7 +2556,8 @@ pub fn xa_o2_bce_finalize(names: Val, tbl: Val, finfo: Val, out: Val) -> Val {
 }
 
 /// Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
-pub fn xa_o2_compute_bcetbl_with(mod_: Val, hasexps: Val, expset: Val, mres_tbl: Val) -> Val {
+// local
+fn xa_o2_compute_bcetbl_with(mod_: Val, hasexps: Val, expset: Val, mres_tbl: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
     let globs = xa_cmod_xcmglobs(mod_);
@@ -2470,7 +2582,8 @@ pub fn xa_o2_compute_bcetbl_with(mod_: Val, hasexps: Val, expset: Val, mres_tbl:
 
 /// Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
 /// simultaneously while reusing `fseed` and cached `mres-tbl`.
-pub fn xa_o2_fbip_seed_all(names: Val, mod_: Val, funs: Val, hasexps: Val, expset: Val, fseed: Val, do_c: Val, do_r: Val, mres_tbl: Val, c0: Val, v0: Val, m0: Val, r0: Val) -> Val {
+// local
+fn xa_o2_fbip_seed_all(names: Val, mod_: Val, funs: Val, hasexps: Val, expset: Val, fseed: Val, do_c: Val, do_r: Val, mres_tbl: Val, c0: Val, v0: Val, m0: Val, r0: Val) -> Val {
     if names.is_none() {
         vec![c0, v0, m0, r0]
     } else {
@@ -2567,7 +2680,8 @@ pub fn xa_o2_fbip_seed_all(names: Val, mod_: Val, funs: Val, hasexps: Val, expse
 }
 
 /// Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
-pub fn xa_o2_fbip_union_cands(names: Val, ccand: Val, vcand: Val, mcand: Val, rcand: Val, acc: Val) -> Val {
+// local
+fn xa_o2_fbip_union_cands(names: Val, ccand: Val, vcand: Val, mcand: Val, rcand: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -2584,7 +2698,8 @@ pub fn xa_o2_fbip_union_cands(names: Val, ccand: Val, vcand: Val, mcand: Val, rc
 }
 
 /// Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
-pub fn xa_o2_fbip_filter_callers(names: Val, funs: Val, union_tbl: Val, acc: Val) -> Val {
+// local
+fn xa_o2_fbip_filter_callers(names: Val, funs: Val, union_tbl: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -2601,7 +2716,8 @@ pub fn xa_o2_fbip_filter_callers(names: Val, funs: Val, union_tbl: Val, acc: Val
 
 /// FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
 /// precomputed `fseed`/`mres-tbl`.
-pub fn xa_o2_lintbl_fbip(mod_: Val, names: Val, funs: Val, tops: Val, hasexps: Val, expset: Val, fseed: Val, mres_tbl: Val) -> Val {
+// local
+fn xa_o2_lintbl_fbip(mod_: Val, names: Val, funs: Val, tops: Val, hasexps: Val, expset: Val, fseed: Val, mres_tbl: Val) -> Val {
     let do_c = xa_o2_lin_ops_shadowed_p(funs).is_none();
     let do_r = xa_o2_rlin_ops_shadowed_p(funs).is_none();
     let seeds = xa_o2_fbip_seed_all(names, mod_, funs, hasexps, expset, fseed, do_c, do_r, mres_tbl, None, None, None, None);
@@ -2672,7 +2788,8 @@ pub fn xa_o2_lintbl_fbip(mod_: Val, names: Val, funs: Val, tops: Val, hasexps: V
 
 /// `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
 /// bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
-pub fn xa_o2_lintbl_task(task: Val) -> Val {
+// local
+fn xa_o2_lintbl_task(task: Val) -> Val {
     let tag = head(task);
     let a = tail(task);
     if al_eq(tag, sym("fbip")) {
@@ -2692,7 +2809,8 @@ pub fn xa_o2_lintbl_task(task: Val) -> Val {
 /// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
 /// `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
 /// modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
-pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0: Val, fseed: Val, hasraw: Val, mres_tbl: Val) -> Val {
+// local
+fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0: Val, fseed: Val, hasraw: Val, mres_tbl: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
     let tops = xa_cmod_xcmtops(mod_);
@@ -2743,7 +2861,8 @@ pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0
 }
 
 /// Push all elements of a vector onto the depth-check worklist at depth `d`.
-pub fn xa_ast_depth_push_vec(v: Val, i: Val, d: Val, stk: Val) -> Val {
+// local
+fn xa_ast_depth_push_vec(v: Val, i: Val, d: Val, stk: Val) -> Val {
     if (i < 0) {
         stk
     } else {
@@ -2753,7 +2872,8 @@ pub fn xa_ast_depth_push_vec(v: Val, i: Val, d: Val, stk: Val) -> Val {
 
 /// Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
 /// pushing nested pair/vector elements at depth `d + 1` onto `stk`.
-pub fn xa_ast_depth_scan_list(xs: Val, d: Val, lim: Val, stk: Val) -> Val {
+// local
+fn xa_ast_depth_scan_list(xs: Val, d: Val, lim: Val, stk: Val) -> Val {
     if pairp(xs) {
         let hd = head(xs);
         if (pairp(hd) || vecp(hd)) {
@@ -2777,7 +2897,8 @@ pub fn xa_ast_depth_scan_list(xs: Val, d: Val, lim: Val, stk: Val) -> Val {
 }
 
 /// Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth.
-pub fn xa_ast_depth_loop(stk: Val, lim: Val) -> Val {
+// local
+fn xa_ast_depth_loop(stk: Val, lim: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -2811,7 +2932,8 @@ pub fn xa_ast_exceeds_depth_p(x: Val, lim: Val) -> Val {
 }
 
 /// Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
-pub fn xa_ast_equal_step(a: Val, b: Val, stk: Val) -> Val {
+// local
+fn xa_ast_equal_step(a: Val, b: Val, stk: Val) -> Val {
     if al_eq(a, b) {
         if f64p(a) {
             if (a == b) {
@@ -2888,7 +3010,8 @@ pub fn xa_ast_equal_p(a: Val, b: Val) -> Val {
 
 /// Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 /// so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
-pub fn xa_o2_rw_keep_frec_p(frec: Val) -> Val {
+// local
+fn xa_o2_rw_keep_frec_p(frec: Val) -> Val {
     let body = nth(3, frec);
     if (body.is_none() || (!tail(body).is_none())) {
         None
@@ -2922,7 +3045,8 @@ pub fn xa_o2_rw_keep_frec_p(frec: Val) -> Val {
 
 /// Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
 /// stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
-pub fn xa_o2_rw_build_stubs(names: Val, funs: Val, acc: Val) -> Val {
+// local
+fn xa_o2_rw_build_stubs(names: Val, funs: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -2942,7 +3066,8 @@ pub fn xa_o2_rw_build_stubs(names: Val, funs: Val, acc: Val) -> Val {
 }
 
 /// Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
-pub fn xa_o2_precompute_noalloc_retcnts(names: Val, noalloc0: Val, funs: Val, globs: Val, retcnts: Val) -> Val {
+// local
+fn xa_o2_precompute_noalloc_retcnts(names: Val, noalloc0: Val, funs: Val, globs: Val, retcnts: Val) -> Val {
     if names.is_none() {
         retcnts
     } else {
@@ -2957,7 +3082,8 @@ pub fn xa_o2_precompute_noalloc_retcnts(names: Val, noalloc0: Val, funs: Val, gl
 }
 
 /// Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
-pub fn xa_o2_rw_collect_items(names: Val, funs: Val, mres_tbl: Val, safe: Val, deep: Val) -> Val {
+// local
+fn xa_o2_rw_collect_items(names: Val, funs: Val, mres_tbl: Val, safe: Val, deep: Val) -> Val {
     if names.is_none() {
         cons(reverse(safe), reverse(deep))
     } else {
@@ -2976,7 +3102,8 @@ pub fn xa_o2_rw_collect_items(names: Val, funs: Val, mres_tbl: Val, safe: Val, d
 
 /// Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
 /// updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
-pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, utbl: Val, acc: Val) -> Val {
+// local
+fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, utbl: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
     } else {
@@ -3028,7 +3155,8 @@ pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: 
 }
 
 /// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
-pub fn xa_o2_rw_chunk_worker(task: Val) -> Val {
+// local
+fn xa_o2_rw_chunk_worker(task: Val) -> Val {
     xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nth(11, task), None)
 }
 
@@ -3044,7 +3172,8 @@ pub fn xa_o2_split_names_loop(names: Val, remk: Val, q: Val, r: Val, acc: Val) -
 }
 
 /// Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
-pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, utbl: Val, acc: Val) -> Val {
+// local
+fn xa_o2_mk_rw_tasks_loop(chunks: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, utbl: Val, acc: Val) -> Val {
     if chunks.is_none() {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -3069,7 +3198,8 @@ pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, stubs: Val, globs: Val, fseed: Val, t
 }
 
 /// Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
-pub fn xa_o2_apply_rw_updates_mres(upds: Val, funs: Val, mres: Val, chg: Val, deep: Val) -> Val {
+// local
+fn xa_o2_apply_rw_updates_mres(upds: Val, funs: Val, mres: Val, chg: Val, deep: Val) -> Val {
     if upds.is_none() {
         vec![funs, chg, deep, mres]
     } else {
@@ -3087,7 +3217,8 @@ pub fn xa_o2_apply_rw_updates_mres(upds: Val, funs: Val, mres: Val, chg: Val, de
 }
 
 /// Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
-pub fn xa_o2_merge_rw_vec_mres(res_vec: Val, idx: Val, n: Val, funs: Val, mres: Val, chg: Val, deep: Val) -> Val {
+// local
+fn xa_o2_merge_rw_vec_mres(res_vec: Val, idx: Val, n: Val, funs: Val, mres: Val, chg: Val, deep: Val) -> Val {
     if (idx >= n) {
         vec![funs, chg, reverse(deep), mres]
     } else {
@@ -3100,7 +3231,8 @@ pub fn xa_o2_merge_rw_vec_mres(res_vec: Val, idx: Val, n: Val, funs: Val, mres: 
 /// for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 /// The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
 /// generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
-pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, sb: Val, utbl: Val) -> Val {
+// local
+fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, sb: Val, utbl: Val) -> Val {
     let n = xa_list_len(names);
     if (sb.is_none() && (n >= 160)) {
         let pr = xa_o2_rw_collect_items(names, funs, mres_tbl, None, None);
@@ -3315,7 +3447,8 @@ pub fn xa_o2_param_rlin_p(fname: Val, pname: Val, mod_: Val) -> Val {
 
 /// True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
 /// container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
-pub fn xa_o2_borrow_rawt_p(rawt: Val) -> Val {
+// local
+fn xa_o2_borrow_rawt_p(rawt: Val) -> Val {
     let h = (if pairp(rawt) { head(rawt) } else { rawt });
     if symbolp(h) {
         if (!h.is_none()) {
@@ -3340,7 +3473,8 @@ pub fn xa_o2_borrow_rawt_p(rawt: Val) -> Val {
 }
 
 /// Element `i` of a list, or nil past its end (or for a non-list).
-pub fn xa_o2_nth_or_nil(xs: Val, i: Val) -> Val {
+// local
+fn xa_o2_nth_or_nil(xs: Val, i: Val) -> Val {
     if pairp(xs).is_none() {
         None
     } else if (i <= 0) {
@@ -3351,7 +3485,8 @@ pub fn xa_o2_nth_or_nil(xs: Val, i: Val) -> Val {
 }
 
 /// Index of the parameter named `pname` in `params` from `i`, or -1.
-pub fn xa_o2_param_index(params: Val, pname: Val, i: Val) -> Val {
+// local
+fn xa_o2_param_index(params: Val, pname: Val, i: Val) -> Val {
     if pairp(params).is_none() {
         -1
     } else if (head(params).to_string() == pname) {
@@ -3363,7 +3498,8 @@ pub fn xa_o2_param_index(params: Val, pname: Val, i: Val) -> Val {
 
 /// True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
 /// its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
-pub fn xa_o2_param_borrow_p(fname: Val, pname: Val, mod_: Val) -> Val {
+// local
+fn xa_o2_param_borrow_p(fname: Val, pname: Val, mod_: Val) -> Val {
     let frec = xa_sb_get_val(fname, xa_cmod_xcmfuns(mod_));
     let idx = (if pairp(frec) { xa_o2_param_index(nth(2, frec), pname, 0) } else { -1 });
     let uh = xa_uq_utbl_get(fname, xa_cmod_utbl(mod_));
@@ -3384,7 +3520,8 @@ pub fn xa_o2_param_borrow_p(fname: Val, pname: Val, mod_: Val) -> Val {
 
 /// `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
 /// linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
-pub fn xa_o2_borrow_mset(fname: Val, params: Val, mod_: Val, mset: Val) -> Val {
+// local
+fn xa_o2_borrow_mset(fname: Val, params: Val, mod_: Val, mset: Val) -> Val {
     if pairp(params).is_none() {
         mset
     } else if al_truthy(&(xa_o2_param_borrow_p(fname, head(params).to_string(), mod_))) {
@@ -3395,7 +3532,8 @@ pub fn xa_o2_borrow_mset(fname: Val, params: Val, mod_: Val, mset: Val) -> Val {
 }
 
 /// Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.
-pub fn xa_o2_pre_cap_guard(hname: Val, cspec: Val) -> Val {
+// local
+fn xa_o2_pre_cap_guard(hname: Val, cspec: Val) -> Val {
     if cspec.is_none() {
         true
     } else {
@@ -3409,7 +3547,8 @@ pub fn xa_o2_pre_cap_guard(hname: Val, cspec: Val) -> Val {
 }
 
 /// `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
-pub fn xa_o2_pre_call_cap_guard(hname: Val, args: Val, cspec: Val) -> Val {
+// local
+fn xa_o2_pre_call_cap_guard(hname: Val, args: Val, cspec: Val) -> Val {
     if cspec.is_none() {
         true
     } else {
@@ -3423,7 +3562,8 @@ pub fn xa_o2_pre_call_cap_guard(hname: Val, args: Val, cspec: Val) -> Val {
 }
 
 /// Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
-pub fn xa_o2_pre_let_bnds_ok_p(bnds: Val) -> Val {
+// local
+fn xa_o2_pre_let_bnds_ok_p(bnds: Val) -> Val {
     if bnds.is_none() {
         true
     } else if pairp(bnds).is_none() {
@@ -3443,7 +3583,8 @@ pub fn xa_o2_pre_let_bnds_ok_p(bnds: Val) -> Val {
 }
 
 /// Queues `let*` RHSs and body with sequentially extended lexical scope for `-O2` precheck.
-pub fn xa_o2_pre_push_letstar(bnds: Val, body: Val, lex: Val, stk: Val) -> Val {
+// local
+fn xa_o2_pre_push_letstar(bnds: Val, body: Val, lex: Val, stk: Val) -> Val {
     if bnds.is_none() {
         xa_push_exprs_with(lex, stk, body)
     } else {
@@ -3454,7 +3595,8 @@ pub fn xa_o2_pre_push_letstar(bnds: Val, body: Val, lex: Val, stk: Val) -> Val {
 }
 
 /// Validates `cond` clauses and queues expressions up to the first unconditional catch-all (`t`/`else`/`otherwise`).
-pub fn xa_o2_pre_push_cond(cls: Val, lex: Val, funs: Val, globs: Val, stk: Val) -> Val {
+// local
+fn xa_o2_pre_push_cond(cls: Val, lex: Val, funs: Val, globs: Val, stk: Val) -> Val {
     if cls.is_none() {
         stk
     } else {
@@ -3482,7 +3624,8 @@ pub fn xa_o2_pre_push_cond(cls: Val, lex: Val, funs: Val, globs: Val, stk: Val) 
 }
 
 /// Validates `case` clauses and queues bodies up to the first default arm (`else`/`t`) during `-O2` precheck.
-pub fn xa_o2_pre_push_case(cls: Val, lex: Val, stk: Val) -> Val {
+// local
+fn xa_o2_pre_push_case(cls: Val, lex: Val, stk: Val) -> Val {
     if cls.is_none() {
         stk
     } else {
@@ -3501,7 +3644,8 @@ pub fn xa_o2_pre_push_case(cls: Val, lex: Val, stk: Val) -> Val {
 }
 
 /// Whitelist of compiler-synthesized internal range/paren/subtag helpers accepted by `-O2` precheck at fixed arities.
-pub fn xa_o2_pre_special_call_p(hn: Val, argc: Val) -> Val {
+// local
+fn xa_o2_pre_special_call_p(hn: Val, argc: Val) -> Val {
     (
         ((hn == "xa-std-lparen") && (argc == 0)) ||
         (

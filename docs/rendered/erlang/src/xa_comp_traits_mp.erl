@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 231 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trmp_budget/0, xa_trmp_trec_tps/1, xa_trmp_trec_n/1, xa_trmp_trec_smaps/1, xa_trmp_ident_smaps/2, xa_trmp_trec_assocs/1, xa_trmp_trec/2, xa_trmp_mp_trec_p/1, xa_trmp_kw_p/1, xa_trmp_type_kw_p/1, xa_trmp_assoc_entry_p/1, xa_trmp_index_of/3, xa_trmp_pick/3, xa_trmp_join/3, xa_trmp_tuple_show/1, xa_trmp_tuple_ident/1, xa_trmp_keys/2, xa_trmp_tuple_comp/2, xa_trmp_chk_tparams/4, xa_trmp_trait_form_p/1, xa_trmp_has_assoc_p/1, xa_trmp_nonident_super_p/2, xa_trmp_nonident_loop/2, xa_trmp_super_entry/5, xa_trmp_chk_arity/3, xa_trmp_super_idxs/5, xa_trmp_super_names_close/2, xa_trmp_snc_loop/5, xa_trmp_super_entries/6, xa_trmp_entry_member_p/2, xa_trmp_ident_names/3, xa_trmp_split_assocs/3, xa_trmp_add_trait/2, xa_trmp_method_dets/5, xa_trmp_dets_of/7, xa_trmp_param_mention/4, xa_trmp_mentions_p/3, xa_trmp_mentions_loop/3, xa_trmp_subst_mode/2, xa_trmp_pimpl_form_p/1, xa_trmp_impl_hdr/1, xa_trmp_impl_targets/1, xa_trmp_chk_rec_targets/2, xa_trmp_chk_rec_targets_loop/3, xa_trmp_rec_ivars/2, xa_trmp_impl_form_p/2, xa_trmp_parse_pattern/5, xa_trmp_all_in_p/2, xa_trmp_parse_patterns/6, xa_trmp_pattern_vars/2, xa_trmp_chk_linear/3, xa_trmp_chk_used/3, xa_trmp_chk_anchor/2, xa_trmp_pattern_comp/1, xa_trmp_patterns_comp/2, xa_trmp_pat_overlap_p/2, xa_trmp_overlap_p/2, xa_trmp_ip_of/2, xa_trmp_chk_overlap/4, xa_trmp_note_ip/4, xa_trmp_impl_env/6, xa_trmp_lower_impl/2, xa_trmp_reg_impl/3, xa_trmp_reg_pimpl/2, xa_trmp_notes/1, xa_trmp_note_dc/3, xa_trmp_cons_of/3, xa_trmp_unary_cons/2, xa_trmp_unary_cons_1/3, xa_trmp_close_cons/2, xa_trmp_close_loop/5, xa_trmp_con_key/1, xa_trmp_super_insts/3, xa_trmp_chk_supers/2, xa_trmp_chk_assoc_bounds/3, xa_trmp_first_unmet/4, xa_trmp_super_ok_p/4, xa_trmp_entail_pcps/4, xa_trmp_entail_ty/4, xa_trmp_mentions_cps_p/2, xa_trmp_ty_mentions_p/2, xa_trmp_chk_super_list/3, xa_trmp_pp_of/2, xa_trmp_closed_tuple_p/1, xa_trmp_pats_match/3, xa_trmp_match_pimpl/2, xa_trmp_wild/0, xa_trmp_want_get/1, xa_trmp_want_put/2, xa_trmp_want_clear/1, xa_trmp_want_hyg/2, xa_trmp_want_hyg1/2, xa_trmp_wild_p/1, xa_trmp_ptys/2, xa_trmp_want_ctor/4, xa_trmp_map_wants/4, xa_trmp_want_fields/3, xa_trmp_want_owner_p/2, xa_trmp_unopt/1, xa_trmp_want_hyg_list/4, xa_trmp_note_fields/5, xa_trmp_field_tys/5, xa_trmp_field_ty_head_p/2, xa_trmp_rw_args_w/10, xa_trmp_want_hyg_unbound/3, xa_trmp_want_hyg_unbound1/3, xa_trmp_rw_call_args/6, xa_trmp_pair_tys/2, xa_trmp_match/5, xa_trmp_match_loop/4, xa_trmp_match_sym/6, xa_trmp_rec_pairs/3, xa_trmp_rec_pairs_loop/5, xa_trmp_match_args/7, xa_trmp_match_want/5, xa_trmp_opt_ty_p/1, xa_trmp_unbound/3, xa_trmp_scope_resolve/4, xa_trmp_scope_hits/5, xa_trmp_con_in_p/2, xa_trmp_agree_p/3, xa_trmp_tuple_of/4, xa_trmp_env_vals/3, xa_trmp_cur_fn/1, xa_trmp_tuple_open_p/2, xa_trmp_con_show/2, xa_trmp_chk_entailed/5, xa_trmp_entailed_p/5, xa_trmp_entail_tcps/5, xa_trmp_entail_traits/5, xa_trmp_entailed_p1/5, xa_trmp_entail_unary/5, xa_trmp_chk_proj_args/7, xa_trmp_inst_ptys/5, xa_trmp_rw_method/6, xa_trmp_rw_open_live/11, xa_trmp_erase_env/5, xa_trmp_open_c_p/3, xa_trmp_erase_loop/3, xa_trmp_pats_inst/3, xa_trmp_stub_call/4, xa_trmp_rw_conc/9, xa_trmp_no_impl/3, xa_trmp_has_impl_p/4, xa_trmp_chk_conc_supers/4, xa_trmp_split_where/1, xa_trmp_eq_con_p/1, xa_trmp_where_cons/7, xa_trmp_cons_vars/3, xa_trmp_vars_in/3, xa_trmp_merge_cps/5, xa_trmp_un_traits/3, xa_trmp_chk_hdr_determined/5, xa_trmp_chk_proj_entail/4, xa_trmp_chk_no_proj/4, xa_trmp_first_proj/2, xa_trmp_generic_cons/7, xa_trmp_generic_cons_1/7, xa_trmp_eq_types/2, xa_trmp_rw_if_args/5, xa_trmp_values_want/1, xa_trmp_nil_marks/2, xa_trmp_rw_keep/7, xa_trmp_match_gargs/7, xa_trmp_chk_gcons/6, xa_trmp_chk_gcons_mu/4, xa_trmp_fix_list/5, xa_trmp_chk_gcons_eq/5, xa_trmp_skolems_bound_p/2, xa_trmp_rw_generic/6, xa_trmp_ret_only_set/4, xa_trmp_scope_cons/3, xa_trmp_put_some/3, xa_trmp_def_tps/3, xa_trmp_eq_keys/4, xa_trmp_chk_tps/4, xa_trmp_cons_projs/3, xa_trmp_assoc_apps/3, xa_trmp_eq_rhs/2, xa_trmp_norm_list/4, xa_trmp_norm_prot/3, xa_trmp_tv_pfx/0, xa_trmp_tv_hide/2, xa_trmp_tv_hide1/2, xa_trmp_tv_unhide/1, xa_trmp_tv_unhide1/1, xa_trmp_fix_params/4, xa_trmp_spec_env/2, xa_trmp_spec_tps/5, xa_trmp_subst_cons/3, xa_trmp_subst_all/3, xa_trmp_meta2_trait/2, xa_trmp_meta2_methods/2, xa_trmp_meta2_assocs/2, xa_trmp_defaulted/2, xa_trmp_meta2_impl_p/2, xa_trmp_meta2_impl/2, xa_trmp_iface_inh_methods/5, xa_trmp_inh_loop/5, xa_trmp_ms_has_p/2, xa_trmp_iface_add_inherited/2, xa_trmp_inh_defs/3, xa_trmp_find_trait_form/2, xa_trmp_inh_stubs/3, xa_trmp_bind_env/2, xa_trmp_inh_stub_loop/7, xa_trmp_iface_ivars/2, xa_trmp_iface_pats/3, xa_trmp_iface_pcomp/2, xa_trmp_iface_methods/5, xa_trmp_iface_binds/2, xa_trmp_impl_meta_any/3, xa_trmp_trait_meta_any/2, xa_trmp_has_meta2_p/1, xa_trmp_seed_trait2/2, xa_trmp_seed_methods2/3, xa_trmp_seed_assocs/2, xa_trmp_unpub_pat/1, xa_trmp_unpub_pats/2, xa_trmp_pat_type/1, xa_trmp_pat_types/2, xa_trmp_seed_impl2/2, xa_trmp_super_spec_names/2, xa_trmp_super_spec_list/2, xa_trmp_seed_note_old/3, xa_trmp_seed_ivars/2, xa_trmp_seed_binds/2, xa_trmp_chk_not_seeded/4, xa_trmp_chk_seeded_defaults/5]).
+-export([xa_trmp_budget/0, xa_trmp_trec_tps/1, xa_trmp_trec_n/1, xa_trmp_trec_smaps/1, xa_trmp_trec_assocs/1, xa_trmp_trec/2, xa_trmp_mp_trec_p/1, xa_trmp_kw_p/1, xa_trmp_assoc_entry_p/1, xa_trmp_join/3, xa_trmp_tuple_show/1, xa_trmp_tuple_ident/1, xa_trmp_keys/2, xa_trmp_tuple_comp/2, xa_trmp_chk_tparams/4, xa_trmp_trait_form_p/1, xa_trmp_has_assoc_p/1, xa_trmp_super_entry/5, xa_trmp_chk_arity/3, xa_trmp_super_idxs/5, xa_trmp_super_names_close/2, xa_trmp_split_assocs/3, xa_trmp_add_trait/2, xa_trmp_method_dets/5, xa_trmp_subst_mode/2, xa_trmp_pimpl_form_p/1, xa_trmp_impl_hdr/1, xa_trmp_impl_targets/1, xa_trmp_chk_rec_targets/2, xa_trmp_impl_form_p/2, xa_trmp_parse_pattern/5, xa_trmp_all_in_p/2, xa_trmp_chk_linear/3, xa_trmp_chk_anchor/2, xa_trmp_patterns_comp/2, xa_trmp_overlap_p/2, xa_trmp_ip_of/2, xa_trmp_chk_overlap/4, xa_trmp_note_ip/4, xa_trmp_lower_impl/2, xa_trmp_reg_pimpl/2, xa_trmp_notes/1, xa_trmp_chk_supers/2, xa_trmp_ty_mentions_p/2, xa_trmp_pp_of/2, xa_trmp_closed_tuple_p/1, xa_trmp_pats_match/3, xa_trmp_match_pimpl/2, xa_trmp_want_get/1, xa_trmp_want_put/2, xa_trmp_want_clear/1, xa_trmp_want_ctor/4, xa_trmp_unopt/1, xa_trmp_note_fields/5, xa_trmp_rw_args_w/10, xa_trmp_rw_call_args/6, xa_trmp_pair_tys/2, xa_trmp_match/5, xa_trmp_rec_pairs/3, xa_trmp_scope_resolve/4, xa_trmp_env_vals/3, xa_trmp_cur_fn/1, xa_trmp_chk_entailed/5, xa_trmp_entailed_p/5, xa_trmp_rw_method/6, xa_trmp_stub_call/4, xa_trmp_no_impl/3, xa_trmp_has_impl_p/4, xa_trmp_split_where/1, xa_trmp_eq_con_p/1, xa_trmp_chk_hdr_determined/5, xa_trmp_generic_cons/7, xa_trmp_rw_if_args/5, xa_trmp_values_want/1, xa_trmp_rw_generic/6, xa_trmp_def_tps/3, xa_trmp_chk_tps/4, xa_trmp_norm_prot/3, xa_trmp_fix_params/4, xa_trmp_spec_env/2, xa_trmp_spec_tps/5, xa_trmp_meta2_trait/2, xa_trmp_meta2_impl_p/2, xa_trmp_meta2_impl/2, xa_trmp_inh_loop/5, xa_trmp_ms_has_p/2, xa_trmp_iface_add_inherited/2, xa_trmp_inh_defs/3, xa_trmp_find_trait_form/2, xa_trmp_inh_stubs/3, xa_trmp_iface_ivars/2, xa_trmp_iface_pats/3, xa_trmp_iface_methods/5, xa_trmp_iface_binds/2, xa_trmp_impl_meta_any/3, xa_trmp_trait_meta_any/2, xa_trmp_has_meta2_p/1, xa_trmp_seed_trait2/2, xa_trmp_seed_impl2/2, xa_trmp_super_spec_names/2, xa_trmp_seed_note_old/3]).
 
 %% Work budget shared by projection normalization, bound checking and parameterized-impl search per resolution.
 xa_trmp_budget() ->
@@ -27,6 +27,7 @@ xa_trmp_trec_smaps(Trec) ->
     end.
 
 %% Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
+% local
 xa_trmp_ident_smaps(Ss, Acc) ->
     case al_null((is_list(Ss) andalso Ss =/= [])) of
         true -> lists:reverse(Acc);
@@ -57,6 +58,7 @@ xa_trmp_kw_p(X) ->
         (al_at(al_str(X), 0) =:= 58)).
 
 %% Tests whether a datum is the `:type` keyword that heads an associated type entry.
+% local
 xa_trmp_type_kw_p(X) ->
     (is_atom(X) andalso
         (not (X =:= nil orelse X =:= [])) andalso
@@ -67,6 +69,7 @@ xa_trmp_assoc_entry_p(E) ->
     case (is_list(E) andalso E =/= []) of true -> xa_trmp_type_kw_p(al_car(E)); false -> nil end.
 
 %% Position of a string in a list, or -1.
+% local
 xa_trmp_index_of(S, Xs, I) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> -1;
@@ -77,6 +80,7 @@ xa_trmp_index_of(S, Xs, I) ->
     end.
 
 %% Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
+% local
 xa_trmp_pick(Xs, Is, Acc) ->
     case al_null((is_list(Is) andalso Is =/= [])) of
         true -> lists:reverse(Acc);
@@ -212,6 +216,7 @@ xa_trmp_has_assoc_p(Xs) ->
     end.
 
 %% Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
+% local
 xa_trmp_nonident_super_p(Xs, Tp) ->
     case al_null(case (is_list(Xs) andalso Xs =/= []) of
         true ->
@@ -236,6 +241,7 @@ xa_trmp_nonident_super_p(Xs, Tp) ->
 
 %% Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 %% with its own diagnostics, when the declaring trait has one parameter).
+% local
 xa_trmp_nonident_loop(Es, Tp) ->
     case al_null((is_list(Es) andalso Es =/= [])) of
         true -> nil;
@@ -315,6 +321,7 @@ xa_trmp_super_names_close(Work, Ctx) ->
     xa_trmp_snc_loop(Work, Ctx, nil, nil, 0).
 
 %% Breadth-first walk of `xa-trmp-super-names-close`.
+% local
 xa_trmp_snc_loop(Work, Ctx, Seen, Acc, N) ->
     case (al_null((is_list(Work) andalso Work =/= [])) orelse (N > xa_tr_super_cap())) of
         true -> lists:reverse(Acc);
@@ -338,6 +345,7 @@ xa_trmp_snc_loop(Work, Ctx, Seen, Acc, N) ->
     end.
 
 %% Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat.
+% local
 xa_trmp_super_entries(Es, Disp, Low, Tps, Ctx, Acc) ->
     case al_null((is_list(Es) andalso Es =/= [])) of
         true -> lists:reverse(Acc);
@@ -357,6 +365,7 @@ xa_trmp_super_entries(Es, Disp, Low, Tps, Ctx, Acc) ->
     end.
 
 %% Tests whether an index-mapped supertrait entry is already in a list.
+% local
 xa_trmp_entry_member_p(E, Es) ->
     case al_null((is_list(Es) andalso Es =/= [])) of
         true -> nil;
@@ -367,6 +376,7 @@ xa_trmp_entry_member_p(E, Es) ->
     end.
 
 %% Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0.
+% local
 xa_trmp_ident_names(Sm, N, Acc) ->
     case (al_null((is_list(Sm) andalso Sm =/= [])) orelse (N > 1)) of
         true -> lists:reverse(Acc);
@@ -482,6 +492,7 @@ xa_trmp_method_dets(Recs, Tps, Disp, Ctx, Acc) ->
 
 %% Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
 %% the return type mentions it, and the Section 2.9 diagnostic when neither does.
+% local
 xa_trmp_dets_of(Tps, Ps, Ret, Mdisp, Disp, Ctx, Acc) ->
     case (Tps =:= nil orelse Tps =:= []) of
         true -> lists:reverse(Acc);
@@ -507,6 +518,7 @@ xa_trmp_dets_of(Tps, Ps, Ret, Mdisp, Disp, Ctx, Acc) ->
     end.
 
 %% Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1.
+% local
 xa_trmp_param_mention(Ps, Tp, I, Ctx) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> -1;
@@ -517,10 +529,12 @@ xa_trmp_param_mention(Ps, Tp, I, Ctx) ->
     end.
 
 %% Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
+% local
 xa_trmp_mentions_p(Ty, Tp, Ctx) ->
     xa_trmp_mentions_loop([Ty], Tp, Ctx).
 
 %% Explicit-stack walk of `xa-trmp-mentions-p`.
+% local
 xa_trmp_mentions_loop(Stk, Tp, Ctx) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -627,6 +641,7 @@ xa_trmp_chk_rec_targets(F, Ctx) ->
     xa_trmp_chk_rec_targets_loop(xa_trmp_impl_targets(F), Ivs, Ctx).
 
 %% Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
+% local
 xa_trmp_chk_rec_targets_loop(Tys, Ivs, Ctx) ->
     case al_null((is_list(Tys) andalso Tys =/= [])) of
         true -> true;
@@ -643,6 +658,7 @@ xa_trmp_chk_rec_targets_loop(Tys, Ivs, Ctx) ->
 
 %% Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
 %% here and reported by the impl's own validation.
+% local
 xa_trmp_rec_ivars(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
@@ -717,6 +733,7 @@ xa_trmp_all_in_p(Xs, Ys) ->
     end.
 
 %% Parses every target position of an impl into patterns.
+% local
 xa_trmp_parse_patterns(Tys, Ivs, Tdisp, Tydisp, Ctx, Acc) ->
     case al_null((is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
@@ -732,6 +749,7 @@ xa_trmp_parse_patterns(Tys, Ivs, Tdisp, Tydisp, Ctx, Acc) ->
     end.
 
 %% Impl variables a list of patterns mentions, in order and with repeats.
+% local
 xa_trmp_pattern_vars(Pats, Acc) ->
     case (Pats =:= nil orelse Pats =:= []) of
         true -> lists:reverse(Acc);
@@ -755,6 +773,7 @@ xa_trmp_chk_linear(Vs, Seen, Tdisp) ->
     end.
 
 %% Every declared impl variable must occur in the target, which is what binds it at an instance.
+% local
 xa_trmp_chk_used(Ivs, Vs, Tdisp) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> true;
@@ -775,6 +794,7 @@ xa_trmp_chk_anchor(Pats, Tdisp) ->
     end.
 
 %% Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
+% local
 xa_trmp_pattern_comp(P) ->
     case (al_car(P) =:= c) of
         true -> xa_tr_ty_comp(al_nth(1, P));
@@ -800,6 +820,7 @@ xa_trmp_patterns_comp(Pats, Acc) ->
 
 %% Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
 %% constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
+% local
 xa_trmp_pat_overlap_p(P, Q) ->
     case ((al_car(P) =:= v) orelse (al_car(Q) =:= v)) of
         true -> true;
@@ -847,6 +868,7 @@ xa_trmp_note_ip(Tlow, Pats, Tydisp, Ctx) ->
 %% Substitution an impl of a Wave-T15 trait instantiates the trait's signatures with: every trait parameter
 %% bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
 %% projections the substitution exposes (this impl's own bindings first, then every registered impl).
+% local
 xa_trmp_impl_env(Tps, Targets, Tlow, Pats, Binds, Ctx) ->
     xa_avl_put(" ?norm", [Ctx, Tlow, Pats, Binds], xa_tr_bind_ty_args(Tps, Targets, nil)).
 
@@ -947,6 +969,7 @@ xa_trmp_lower_impl(F, Ctx) ->
 %% Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 %% `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
 %% and a note for the supertrait check that runs once the whole top level is lowered.
+% local
 xa_trmp_reg_impl(Info, Trec, Ctx) ->
     Tlow = al_nth(0, Info),
     Pats = al_nth(2, Info),
@@ -1006,6 +1029,7 @@ xa_trmp_notes(Ctx) ->
 
 %% Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 %% resolves its still-undetermined trait calls against.
+% local
 xa_trmp_note_dc(Ds, Cl, Ctx) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> Ctx;
@@ -1023,10 +1047,12 @@ xa_trmp_note_dc(Ds, Cl, Ctx) ->
 
 %% Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
 %% supertrait closure of both, as `((trait-low . args) ...)`.
+% local
 xa_trmp_cons_of(Self, Ivars, Ctx) ->
     xa_trmp_close_cons(al_cons(Self, xa_trmp_unary_cons(Ivars, nil)), Ctx).
 
 %% Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations.
+% local
 xa_trmp_unary_cons(Cps, Acc) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> lists:reverse(Acc);
@@ -1034,6 +1060,7 @@ xa_trmp_unary_cons(Cps, Acc) ->
     end.
 
 %% Pushes `(trait-low var)` for each trait of one variable's bound list.
+% local
 xa_trmp_unary_cons_1(V, Ts, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> Acc;
@@ -1042,10 +1069,12 @@ xa_trmp_unary_cons_1(V, Ts, Acc) ->
 
 %% Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 %% bounded by `xa-tr-super-cap`.
+% local
 xa_trmp_close_cons(Cs, Ctx) ->
     xa_trmp_close_loop(Cs, Ctx, nil, nil, 0).
 
 %% Work-list walk of `xa-trmp-close-cons`.
+% local
 xa_trmp_close_loop(Work, Ctx, Seen, Acc, N) ->
     case ((Work =:= nil orelse Work =:= []) orelse (N > xa_tr_super_cap())) of
         true -> lists:reverse(Acc);
@@ -1068,10 +1097,12 @@ xa_trmp_close_loop(Work, Ctx, Seen, Acc, N) ->
     end.
 
 %% Key of one constraint: its trait and the structural keys of its arguments.
+% local
 xa_trmp_con_key(C) ->
     xa_tr_k2(al_car(C), format_sexp(xa_trmp_keys(al_cdr(C), nil))).
 
 %% The supertrait constraints one constraint's arguments induce through a trait's index maps.
+% local
 xa_trmp_super_insts(Sm, Args, Acc) ->
     case (Sm =:= nil orelse Sm =:= []) of
         true -> lists:reverse(Acc);
@@ -1097,6 +1128,7 @@ xa_trmp_chk_supers(Notes, Ctx) ->
 
 %% Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
 %% on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
+% local
 xa_trmp_chk_assoc_bounds(Assocs, Info, Ctx) ->
     case al_null((is_list(Assocs) andalso Assocs =/= [])) of
         true -> true;
@@ -1114,6 +1146,7 @@ xa_trmp_chk_assoc_bounds(Assocs, Info, Ctx) ->
     end.
 
 %% The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil.
+% local
 xa_trmp_first_unmet(Trs, Ty, Cps, Ctx) ->
     case al_null((is_list(Trs) andalso Trs =/= [])) of
         true -> nil;
@@ -1126,6 +1159,7 @@ xa_trmp_first_unmet(Trs, Ty, Cps, Ctx) ->
 %% Supertrait obligation of one Wave-T15 impl: a concrete impl needs a real impl of the required tuple (element
 %% constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
 %% constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
+% local
 xa_trmp_super_ok_p(Slow, Req, Info, Ctx) ->
     case al_null(al_nth(5, Info)) of
         true -> xa_trmp_has_impl_p(Slow, Req, Ctx, 0);
@@ -1143,6 +1177,7 @@ xa_trmp_super_ok_p(Slow, Req, Info, Ctx) ->
 
 %% Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
 %% variable is bound to, under the requiring impl's own constraints `cps`.
+% local
 xa_trmp_entail_pcps(Scps, Env, Cps, Ctx) ->
     case al_null((is_list(Scps) andalso Scps =/= [])) of
         true -> true;
@@ -1154,6 +1189,7 @@ xa_trmp_entail_pcps(Scps, Env, Cps, Ctx) ->
 
 %% Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
 %% (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
+% local
 xa_trmp_entail_ty(Need, Ty, Cps, Ctx) ->
     Nm = case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
         true -> string:lowercase(al_str(Ty));
@@ -1171,6 +1207,7 @@ xa_trmp_entail_ty(Need, Ty, Cps, Ctx) ->
     end.
 
 %% Tests whether a type mentions a variable some constraint entry of `cps` declares.
+% local
 xa_trmp_mentions_cps_p(Ty, Cps) ->
     case al_null((is_list(Cps) andalso Cps =/= [])) of
         true -> nil;
@@ -1197,6 +1234,7 @@ xa_trmp_ty_mentions_p(Stk, Nm) ->
     end.
 
 %% Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits.
+% local
 xa_trmp_chk_super_list(Sm, Info, Ctx) ->
     case (Sm =:= nil orelse Sm =:= []) of
         true -> true;
@@ -1292,6 +1330,7 @@ xa_trmp_match_pimpl(Tys, Pps) ->
     end.
 
 %% Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
+% local
 xa_trmp_wild() ->
     '__xat_w'.
 
@@ -1316,6 +1355,7 @@ xa_trmp_want_clear(Tps) ->
 
 %% Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 %% variable can never be captured by a callee parameter of the same name.
+% local
 xa_trmp_want_hyg(Ty, Tpset) ->
     case (Ty =:= nil orelse Ty =:= []) of
         true -> Ty;
@@ -1332,11 +1372,13 @@ xa_trmp_want_hyg(Ty, Tpset) ->
     end.
 
 %% Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
+% local
 xa_trmp_want_hyg1(Ty, Tpset) ->
     xa_trmp_want_hyg(Ty, Tpset).
 
 %% Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 %% bare container name.
+% local
 xa_trmp_wild_p(Ty) ->
     case (Ty =:= nil orelse Ty =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1353,6 +1395,7 @@ xa_trmp_wild_p(Ty) ->
     end.
 
 %% Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one.
+% local
 xa_trmp_ptys(Ps, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
@@ -1421,6 +1464,7 @@ xa_trmp_want_ctor(Hn0, N, W0, Ctx) ->
     end.
 
 %% Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value.
+% local
 xa_trmp_map_wants(V, N, I, Acc) ->
     case (I >= N) of
         true -> lists:reverse(Acc);
@@ -1438,6 +1482,7 @@ xa_trmp_map_wants(V, N, I, Acc) ->
 
 %% Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
 %% with the owner's type parameters bound from the expected type and any other left as the wildcard.
+% local
 xa_trmp_want_fields(Hn, W, Ctx) ->
     H = case xa_avl_get(("mkf:" ++ Hn), Ctx) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1461,6 +1506,7 @@ xa_trmp_want_fields(Hn, W, Ctx) ->
 
 %% Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 %% expected type (a union, another struct) never lends the constructor its arguments.
+% local
 xa_trmp_want_owner_p(Owner, W) ->
     Wh = case (is_atom(W) andalso (not (W =:= nil orelse W =:= []))) of
         true -> W;
@@ -1482,6 +1528,7 @@ xa_trmp_unopt(W) ->
     end.
 
 %% Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`.
+% local
 xa_trmp_want_hyg_list(Tys, Env, Tpset, Acc) ->
     case al_null((is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
@@ -1504,6 +1551,7 @@ xa_trmp_note_fields(Key, Owner, Tvs, Fields, Ctx) ->
 
 %% Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
 %% may also list positional types.
+% local
 xa_trmp_field_tys(Fs, Tvs, Adt, Ctx, Acc) ->
     case al_null((is_list(Fs) andalso Fs =/= [])) of
         true -> lists:reverse(Acc);
@@ -1536,6 +1584,7 @@ xa_trmp_field_tys(Fs, Tvs, Adt, Ctx, Acc) ->
 
 %% Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
 %% rather than a field named `list`.
+% local
 xa_trmp_field_ty_head_p(H, Ctx) ->
     case is_atom(H) of
         true ->
@@ -1590,6 +1639,7 @@ xa_trmp_rw_args_w(Xs, Dts, Tpset, Ienv, Env, Tps, Ctx, St, Acc, Tacc) ->
 
 %% Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
 %% bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
+% local
 xa_trmp_want_hyg_unbound(Ty, Tpset, Ienv) ->
     case (Ty =:= nil orelse Ty =:= []) of
         true -> Ty;
@@ -1607,6 +1657,7 @@ xa_trmp_want_hyg_unbound(Ty, Tpset, Ienv) ->
     end.
 
 %% Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
+% local
 xa_trmp_want_hyg_unbound1(Ty, Tpset, Ienv) ->
     xa_trmp_want_hyg_unbound(Ty, Tpset, Ienv).
 
@@ -1717,6 +1768,7 @@ xa_trmp_match(Pat, Ty, Tpset, Env, Ctx) ->
     xa_trmp_match_loop([al_cons(Pat, Ty)], Tpset, Env, Ctx).
 
 %% Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
+% local
 xa_trmp_match_loop(Stk, Tpset, Env, Ctx) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Env;
@@ -1761,6 +1813,7 @@ xa_trmp_match_loop(Stk, Tpset, Env, Ctx) ->
     end.
 
 %% One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
+% local
 xa_trmp_match_sym(Pat, Ty, Rem, Tpset, Env, Ctx) ->
     S = string:lowercase(al_str(Pat)),
     H = case al_truthy(xa_sb_has_p(S, Tpset)) of
@@ -1812,6 +1865,7 @@ xa_trmp_rec_pairs(Pat, Ty, Strict) ->
     end.
 
 %% Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`.
+% local
 xa_trmp_rec_pairs_loop(Pfs, Tfs, Strict, N, Acc) ->
     case (Pfs =:= nil orelse Pfs =:= []) of
         true -> al_cons(N, lists:reverse(Acc));
@@ -1834,6 +1888,7 @@ xa_trmp_rec_pairs_loop(Pfs, Tfs, Strict, N, Acc) ->
 
 %% Matches every argument of a call against its declared parameter type, failing at the first contradiction with
 %% the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
+% local
 xa_trmp_match_args(Ps, Tys, Tpset, Env, Mdisp, I, Ctx) ->
     case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
         true -> Env;
@@ -1847,6 +1902,7 @@ xa_trmp_match_args(Ps, Tys, Tpset, Env, Mdisp, I, Ctx) ->
 
 %% Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
 %% binds nothing (the typechecker reports it).
+% local
 xa_trmp_match_want(Ret, Want, Tpset, Env, Ctx) ->
     case ((Want =:= nil orelse Want =:= []) orelse (Ret =:= nil orelse Ret =:= [])) of
         true -> Env;
@@ -1863,6 +1919,7 @@ xa_trmp_match_want(Ret, Want, Tpset, Env, Ctx) ->
     end.
 
 %% Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table).
+% local
 xa_trmp_opt_ty_p(Ty) ->
     ((is_list(Ty) andalso Ty =/= []) andalso
         is_atom(al_car(Ty)) andalso
@@ -1870,6 +1927,7 @@ xa_trmp_opt_ty_p(Ty) ->
         al_pairp(al_cdr(Ty))).
 
 %% Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order.
+% local
 xa_trmp_unbound(Tps, Env, Acc) ->
     case (Tps =:= nil orelse Tps =:= []) of
         true -> lists:reverse(Acc);
@@ -1901,6 +1959,7 @@ xa_trmp_scope_resolve(Tlow, Ttps, Env, Tps) ->
     end.
 
 %% Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key).
+% local
 xa_trmp_scope_hits(Tlow, Ttps, Env, Cs, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Acc;
@@ -1913,6 +1972,7 @@ xa_trmp_scope_hits(Tlow, Ttps, Env, Cs, Acc) ->
     end.
 
 %% Tests whether a constraint (by key) is in a list.
+% local
 xa_trmp_con_in_p(C, Cs) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> nil;
@@ -1923,6 +1983,7 @@ xa_trmp_con_in_p(C, Cs) ->
     end.
 
 %% Tests whether every parameter `env` binds agrees with the constraint argument in its position.
+% local
 xa_trmp_agree_p(Ttps, Args, Env) ->
     case (Ttps =:= nil orelse Ttps =:= []) of
         true -> true;
@@ -1947,6 +2008,7 @@ xa_trmp_agree_p(Ttps, Args, Env) ->
     end.
 
 %% Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one.
+% local
 xa_trmp_tuple_of(Ttps, Env, Tdisp, Mdisp) ->
     Ub = xa_trmp_unbound(Ttps, Env, nil),
     case (is_list(Ub) andalso Ub =/= []) of
@@ -1970,6 +2032,7 @@ xa_trmp_cur_fn(Tps) ->
     end.
 
 %% Tests whether a type tuple mentions a type variable of the definition being rewritten.
+% local
 xa_trmp_tuple_open_p(Tys, Tps) ->
     case (Tys =:= nil orelse Tys =:= []) of
         true -> nil;
@@ -1980,6 +2043,7 @@ xa_trmp_tuple_open_p(Tys, Tps) ->
     end.
 
 %% Display of a constraint `(Trait T ...)`.
+% local
 xa_trmp_con_show(Tdisp, Tys) ->
     format_sexp(al_cons(al_sym(Tdisp), Tys)).
 
@@ -2016,6 +2080,7 @@ xa_trmp_entailed_p(Tlow, Tys, Tps, Ctx, D) ->
     end.
 
 %% Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type.
+% local
 xa_trmp_entail_tcps(Cps, Env, Tps, Ctx, D) ->
     case al_null((is_list(Cps) andalso Cps =/= [])) of
         true -> true;
@@ -2032,6 +2097,7 @@ xa_trmp_entail_tcps(Cps, Env, Tps, Ctx, D) ->
     end.
 
 %% Each trait of a list entailed for one type inside a template.
+% local
 xa_trmp_entail_traits(Trs, Ty, Tps, Ctx, D) ->
     case al_null((is_list(Trs) andalso Trs =/= [])) of
         true -> true;
@@ -2042,12 +2108,14 @@ xa_trmp_entail_traits(Trs, Ty, Tps, Ctx, D) ->
     end.
 
 %% Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
+% local
 xa_trmp_entailed_p1(Tlow, Tys, Tps, Ctx, D) ->
     xa_trmp_entailed_p(Tlow, Tys, Tps, Ctx, D).
 
 %% Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 %% the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 %% constraints is entailed in turn at the type arguments it binds.
+% local
 xa_trmp_entail_unary(Tlow, Ty, Tps, Ctx, D) ->
     Head = case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xa_asm_proper_list_p(Ty))) of
         true -> xa_tr_ty_head(Ty);
@@ -2080,6 +2148,7 @@ xa_trmp_entail_unary(Tlow, Ty, Tps, Ctx, D) ->
     end.
 
 %% Checks the projection-typed parameters of a resolved call once every trait parameter is bound.
+% local
 xa_trmp_chk_proj_args(Ps, Tys, Env, Tps, Ctx, Mdisp, I) ->
     case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
         true -> true;
@@ -2100,6 +2169,7 @@ xa_trmp_chk_proj_args(Ps, Tys, Env, Tps, Ctx, Mdisp, I) ->
     end.
 
 %% Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed.
+% local
 xa_trmp_inst_ptys(Ps, Env, Tps, Ctx, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
@@ -2159,6 +2229,7 @@ xa_trmp_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
 %% a free parameter) is compiled once for every instantiation, so it must never become a runtime stub: it resolves
 %% to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
 %% an open type erased to `any`), or is rejected at compile time.
+% local
 xa_trmp_rw_open_live(Hn, Args, Tlow, Tdisp, Trec, Tuple, Rty, Tps, Ctx, St, Mdisp) ->
     Pm = xa_trmp_match_pimpl(Tuple, xa_trmp_pp_of(Tlow, Ctx)),
     Env = case (Pm =:= nil orelse Pm =:= []) of
@@ -2184,6 +2255,7 @@ xa_trmp_rw_open_live(Hn, Args, Tlow, Tdisp, Trec, Tuple, Rty, Tps, Ctx, St, Mdis
 %% Checks that a parameterized impl matched against an open tuple holds for every instantiation of the open
 %% variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 %% its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
+% local
 xa_trmp_erase_env(Pats, Ivars, Tys, Env, Tps) ->
     case al_truthy(xa_trmp_open_c_p(Pats, Tys, Tps)) of
         true -> fail;
@@ -2191,6 +2263,7 @@ xa_trmp_erase_env(Pats, Ivars, Tys, Env, Tps) ->
     end.
 
 %% Tests whether some concrete pattern position of a match meets an open type.
+% local
 xa_trmp_open_c_p(Pats, Tys, Tps) ->
     case ((Pats =:= nil orelse Pats =:= []) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
         true -> nil;
@@ -2201,6 +2274,7 @@ xa_trmp_open_c_p(Pats, Tys, Tps) ->
     end.
 
 %% Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints.
+% local
 xa_trmp_erase_loop(Ivars, Env, Tps) ->
     case (Ivars =:= nil orelse Ivars =:= []) of
         true -> Env;
@@ -2216,6 +2290,7 @@ xa_trmp_erase_loop(Ivars, Env, Tps) ->
     end.
 
 %% Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols).
+% local
 xa_trmp_pats_inst(Pats, Env, Acc) ->
     case (Pats =:= nil orelse Pats =:= []) of
         true -> lists:reverse(Acc);
@@ -2258,6 +2333,7 @@ xa_trmp_stub_call(Mrec, Ptys, Rty, Args) ->
 
 %% Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
 %% parameterized impl (element constraints and supertrait obligations checked per instance).
+% local
 xa_trmp_rw_conc(Hn, Args, Tlow, Tdisp, Trec, Tuple, Rty, Ctx, St) ->
     Ident = xa_trmp_tuple_ident(Tuple),
     Im = case (Ident =:= nil orelse Ident =:= []) of
@@ -2342,6 +2418,7 @@ xa_trmp_has_impl_p(Tlow, Tys, Ctx, D) ->
     end.
 
 %% Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at.
+% local
 xa_trmp_chk_conc_supers(Sm, Tuple, Tdisp, Ctx) ->
     case (Sm =:= nil orelse Sm =:= []) of
         true -> true;
@@ -2383,6 +2460,7 @@ xa_trmp_eq_con_p(C) ->
 %% `(unary multi eqs)` where `unary` lists `(var trait-disp)` for a single-parameter constraint on a bare header
 %% variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
 %% equality constraints as `(projection . type)`.
+% local
 xa_trmp_where_cons(Cs, Fname, Alltp, Ctx, Un, Mu, Eqs) ->
     case al_null((is_list(Cs) andalso Cs =/= [])) of
         true -> [lists:reverse(Un), lists:reverse(Mu), lists:reverse(Eqs)];
@@ -2455,6 +2533,7 @@ xa_trmp_where_cons(Cs, Fname, Alltp, Ctx, Un, Mu, Eqs) ->
     end.
 
 %% Header type variables a constraint list mentions (anywhere in its arguments).
+% local
 xa_trmp_cons_vars(Cs, Alltp, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Acc;
@@ -2462,6 +2541,7 @@ xa_trmp_cons_vars(Cs, Alltp, Acc) ->
     end.
 
 %% Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
+% local
 xa_trmp_vars_in(Stk, Alltp, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -2488,6 +2568,7 @@ xa_trmp_vars_in(Stk, Alltp, Acc) ->
 %% Merges the shorthand constraints, the unary `:where` constraints and the variables the other constraints
 %% mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
 %% specialization is keyed by.
+% local
 xa_trmp_merge_cps(Alltp, Cps0, Un, Mvars, Acc) ->
     case (Alltp =:= nil orelse Alltp =:= []) of
         true -> lists:reverse(Acc);
@@ -2516,6 +2597,7 @@ xa_trmp_merge_cps(Alltp, Cps0, Un, Mvars, Acc) ->
     end.
 
 %% Trait names the unary `:where` constraints give one variable.
+% local
 xa_trmp_un_traits(V, Un, Acc) ->
     case (Un =:= nil orelse Un =:= []) of
         true -> lists:reverse(Acc);
@@ -2539,6 +2621,7 @@ xa_trmp_chk_hdr_determined(Alltp, Ptys, Ret, Fname, Ctx) ->
 
 %% Projection entailment of a signature: every projection over header variables needs a constraint (with its
 %% supertrait closure) of the trait owning the associated type at the same arguments.
+% local
 xa_trmp_chk_proj_entail(Stk, Cl, Alltp, Ctx) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -2563,6 +2646,7 @@ xa_trmp_chk_proj_entail(Stk, Cl, Alltp, Ctx) ->
     end.
 
 %% Rejects a projection in a signature outside a trait-constrained scope (a plain definition).
+% local
 xa_trmp_chk_no_proj(Ptys, Ret, Fname, Ctx) ->
     P = xa_trmp_first_proj([Ptys, Ret], Ctx),
     case (P =:= nil orelse P =:= []) of
@@ -2571,6 +2655,7 @@ xa_trmp_chk_no_proj(Ptys, Ret, Fname, Ctx) ->
     end.
 
 %% First projection inside a list of type expressions, or nil.
+% local
 xa_trmp_first_proj(Stk, Ctx) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -2601,6 +2686,7 @@ xa_trmp_generic_cons(Hdr, Fname, Alltp, Cps0, Ps, Ret, Ctx) ->
     end.
 
 %% Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types.
+% local
 xa_trmp_generic_cons_1(Hdr, Fname, Alltp, Cps0, Ps, Ret, Ctx) ->
     Wc = xa_trmp_where_cons(
         case (is_list(Hdr) andalso Hdr =/= []) of
@@ -2631,6 +2717,7 @@ xa_trmp_generic_cons_1(Hdr, Fname, Alltp, Cps0, Ps, Ret, Ctx) ->
     end.
 
 %% Both sides of every equality constraint, as one list of types.
+% local
 xa_trmp_eq_types(Eqs, Acc) ->
     case (Eqs =:= nil orelse Eqs =:= []) of
         true -> Acc;
@@ -2660,6 +2747,7 @@ xa_trmp_values_want(Bnds) ->
     end.
 
 %% Marks each element of a type list `"nil"` when absent, for the all-typed test.
+% local
 xa_trmp_nil_marks(Ts, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> Acc;
@@ -2674,6 +2762,7 @@ xa_trmp_nil_marks(Ts, Acc) ->
     end.
 
 %% Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`.
+% local
 xa_trmp_rw_keep(Xs, Env, Tps, Ctx, St, Acc, Tacc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> [lists:reverse(Acc), lists:reverse(Tacc), St];
@@ -2692,6 +2781,7 @@ xa_trmp_rw_keep(Xs, Env, Tps, Ctx, St, Acc, Tacc) ->
 
 %% Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
 %% equality constraints), failing at the first contradiction.
+% local
 xa_trmp_match_gargs(Ps, Tys, Tpset, Env, Fname, I, Ctx) ->
     case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
         true -> Env;
@@ -2710,11 +2800,13 @@ xa_trmp_match_gargs(Ps, Tys, Tpset, Env, Fname, I, Ctx) ->
 %% Checks the multi-parameter and equality constraints of one constrained generic call at the binding `benv`:
 %% inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 %% constraint must hold after projection normalization.
+% local
 xa_trmp_chk_gcons(Mu, Eqs, Benv, Tps, Ctx, Fname) ->
     _M = xa_trmp_chk_gcons_mu(Mu, Benv, Tps, Ctx),
     xa_trmp_chk_gcons_eq(Eqs, Benv, Tps, Ctx, Fname).
 
 %% Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
+% local
 xa_trmp_chk_gcons_mu(Mu, Benv, Tps, Ctx) ->
     case (Mu =:= nil orelse Mu =:= []) of
         true -> true;
@@ -2733,6 +2825,7 @@ xa_trmp_chk_gcons_mu(Mu, Benv, Tps, Ctx) ->
     end.
 
 %% Instantiates each type of a list at `benv` and fixes its projections.
+% local
 xa_trmp_fix_list(Tys, Benv, Tps, Ctx, Acc) ->
     case al_null((is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
@@ -2747,6 +2840,7 @@ xa_trmp_fix_list(Tys, Benv, Tps, Ctx, Acc) ->
     end.
 
 %% Equality constraint loop of `xa-trmp-chk-gcons`.
+% local
 xa_trmp_chk_gcons_eq(Eqs, Benv, Tps, Ctx, Fname) ->
     case (Eqs =:= nil orelse Eqs =:= []) of
         true -> true;
@@ -2761,6 +2855,7 @@ xa_trmp_chk_gcons_eq(Eqs, Benv, Tps, Ctx, Fname) ->
     end.
 
 %% True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+% local
 xa_trmp_skolems_bound_p(Stk, Tps) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -2891,6 +2986,7 @@ xa_trmp_rw_generic(Hn, Args, Tys, Tps, Ctx, St) ->
 
 %% Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 %% fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
+% local
 xa_trmp_ret_only_set(Alltp, Ptys, Ctx, Acc) ->
     case (Alltp =:= nil orelse Alltp =:= []) of
         true -> Acc;
@@ -2902,6 +2998,7 @@ xa_trmp_ret_only_set(Alltp, Ptys, Ctx, Acc) ->
 
 %% Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
 %% and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
+% local
 xa_trmp_scope_cons(Fnlow, G, Ctx) ->
     Dc = xa_avl_get(("dc:" ++ Fnlow), Ctx),
     xa_trmp_close_cons(
@@ -2919,6 +3016,7 @@ xa_trmp_scope_cons(Fnlow, G, Ctx) ->
     ).
 
 %% Puts one entry into a mode map only when its value is non-nil.
+% local
 xa_trmp_put_some(K, V, Tps) ->
     case (V =:= nil orelse V =:= []) of
         true -> Tps;
@@ -2939,6 +3037,7 @@ xa_trmp_def_tps(Fnlow, Tps, Ctx) ->
     ).
 
 %% Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads.
+% local
 xa_trmp_eq_keys(Eqs, Tps, Ctx, Acc) ->
     case (Eqs =:= nil orelse Eqs =:= []) of
         true -> lists:reverse(Acc);
@@ -2980,6 +3079,7 @@ xa_trmp_chk_tps(Fnlow, G, Tps0, Ctx) ->
 %% Every projection `(Assoc T ...)` an in-scope constraint induces (one per associated type of its trait), so a
 %% check copy declares a synthetic parameter for a projection a called method returns without the template ever
 %% writing it.
+% local
 xa_trmp_cons_projs(Cs, Ctx, Acc) ->
     case al_null((is_list(Cs) andalso Cs =/= [])) of
         true -> Acc;
@@ -2996,6 +3096,7 @@ xa_trmp_cons_projs(Cs, Ctx, Acc) ->
     end.
 
 %% `(assoc . args)` for each associated type declaration of a list.
+% local
 xa_trmp_assoc_apps(As, Args, Acc) ->
     case al_null((is_list(As) andalso As =/= [])) of
         true -> Acc;
@@ -3003,6 +3104,7 @@ xa_trmp_assoc_apps(As, Args, Acc) ->
     end.
 
 %% Right-hand sides of equality constraints `((projection . T) ...)`.
+% local
 xa_trmp_eq_rhs(Eqs, Acc) ->
     case al_null((is_list(Eqs) andalso Eqs =/= [])) of
         true -> Acc;
@@ -3010,6 +3112,7 @@ xa_trmp_eq_rhs(Eqs, Acc) ->
     end.
 
 %% Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`).
+% local
 xa_trmp_norm_list(Tys, Tps, Ctx, Acc) ->
     case (Tys =:= nil orelse Tys =:= []) of
         true -> lists:reverse(Acc);
@@ -3026,11 +3129,13 @@ xa_trmp_norm_prot(Ty, Tps, Ctx) ->
     end.
 
 %% Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler).
+% local
 xa_trmp_tv_pfx() ->
     "__xat_tv_".
 
 %% Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
 %% declared type and is kept.
+% local
 xa_trmp_tv_hide(Ty, Tps) ->
     case (Ty =:= nil orelse Ty =:= []) of
         true -> Ty;
@@ -3053,10 +3158,12 @@ xa_trmp_tv_hide(Ty, Tps) ->
     end.
 
 %% Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
+% local
 xa_trmp_tv_hide1(Ty, Tps) ->
     xa_trmp_tv_hide(Ty, Tps).
 
 %% Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
+% local
 xa_trmp_tv_unhide(Ty) ->
     case (Ty =:= nil orelse Ty =:= []) of
         true -> Ty;
@@ -3075,6 +3182,7 @@ xa_trmp_tv_unhide(Ty) ->
     end.
 
 %% Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
+% local
 xa_trmp_tv_unhide1(Ty) ->
     xa_trmp_tv_unhide(Ty).
 
@@ -3112,6 +3220,7 @@ xa_trmp_spec_tps(Fnlow, G, Tyenv, Tps0, Ctx) ->
     ).
 
 %% Instantiates the arguments of each constraint of a list at a substitution.
+% local
 xa_trmp_subst_cons(Cs, Env, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> lists:reverse(Acc);
@@ -3124,6 +3233,7 @@ xa_trmp_subst_cons(Cs, Env, Acc) ->
     end.
 
 %% Substitutes every type of a list.
+% local
 xa_trmp_subst_all(Tys, Env, Acc) ->
     case al_null((is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
@@ -3147,6 +3257,7 @@ xa_trmp_meta2_trait(Tlow, Trec) ->
     ).
 
 %% Method tuples of a meta2 trait record (the contract slot always present).
+% local
 xa_trmp_meta2_methods(Recs, Acc) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> lists:reverse(Acc);
@@ -3159,6 +3270,7 @@ xa_trmp_meta2_methods(Recs, Acc) ->
     end.
 
 %% Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record.
+% local
 xa_trmp_meta2_assocs(As, Acc) ->
     case (As =:= nil orelse As =:= []) of
         true -> lists:reverse(Acc);
@@ -3166,6 +3278,7 @@ xa_trmp_meta2_assocs(As, Acc) ->
     end.
 
 %% Names of the methods of a trait that carry a default body.
+% local
 xa_trmp_defaulted(Recs, Acc) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> lists:reverse(Acc);
@@ -3262,6 +3375,7 @@ xa_trmp_meta2_impl(F, Ctx) ->
 
 %% A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 %% helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
+% local
 xa_trmp_iface_inh_methods(Ms, Tlow, Comp, Pimpl, Ctx) ->
     R = case al_truthy(Pimpl) of
         true -> nil;
@@ -3390,6 +3504,7 @@ xa_trmp_inh_stubs(F, H, Tf) ->
     end.
 
 %% Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
+% local
 xa_trmp_bind_env(Bs, Env) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> Env;
@@ -3405,6 +3520,7 @@ xa_trmp_bind_env(Bs, Env) ->
     end.
 
 %% One `def` per default member of a trait body the impl does not define.
+% local
 xa_trmp_inh_stub_loop(Ms, Have, Tlow, Comp, Env, Sg, Acc) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> lists:reverse(Acc);
@@ -3471,6 +3587,7 @@ xa_trmp_iface_pats(Tys, Ivs, Acc) ->
     end.
 
 %% Mangled component of published patterns, the parameterized-impl naming contract.
+% local
 xa_trmp_iface_pcomp(Pats, Acc) ->
     case (Pats =:= nil orelse Pats =:= []) of
         true -> Acc;
@@ -3595,6 +3712,7 @@ xa_trmp_seed_trait2(F, Ctx) ->
     xa_trat_add_names(Assocs, Tlow, xa_tr_add_methods(Recs, Tlow, xa_avl_put(("t:" ++ Tlow), Rec, Ctx))).
 
 %% Method records of a seeded meta2 trait.
+% local
 xa_trmp_seed_methods2(Ms, Tps, Acc) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> lists:reverse(Acc);
@@ -3619,6 +3737,7 @@ xa_trmp_seed_methods2(Ms, Tps, Acc) ->
     end.
 
 %% Associated type declarations of a seeded meta2 trait.
+% local
 xa_trmp_seed_assocs(As, Acc) ->
     case (As =:= nil orelse As =:= []) of
         true -> lists:reverse(Acc);
@@ -3630,6 +3749,7 @@ xa_trmp_seed_assocs(As, Acc) ->
     end.
 
 %% Internal pattern of one published pattern.
+% local
 xa_trmp_unpub_pat(P) ->
     case is_list(P) of
         true -> [c, al_sym(P)];
@@ -3640,6 +3760,7 @@ xa_trmp_unpub_pat(P) ->
     end.
 
 %% Internal patterns of a published pattern list.
+% local
 xa_trmp_unpub_pats(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -3647,6 +3768,7 @@ xa_trmp_unpub_pats(Ps, Acc) ->
     end.
 
 %% Target type expression one published pattern stands for (display and component computation).
+% local
 xa_trmp_pat_type(P) ->
     case is_list(P) of
         true -> al_sym(P);
@@ -3657,6 +3779,7 @@ xa_trmp_pat_type(P) ->
     end.
 
 %% Display tuple of published patterns.
+% local
 xa_trmp_pat_types(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -3714,6 +3837,7 @@ xa_trmp_super_spec_names(Sp, Acc) ->
     end.
 
 %% Names of each applied header of a supertrait list.
+% local
 xa_trmp_super_spec_list(Es, Acc) ->
     case al_null((is_list(Es) andalso Es =/= [])) of
         true -> Acc;
@@ -3734,6 +3858,7 @@ xa_trmp_seed_note_old(F, Trec, Ctx) ->
     end.
 
 %% `((var trait-disp ...) ...)` declarations of a seeded parameterized impl.
+% local
 xa_trmp_seed_ivars(Es, Acc) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> lists:reverse(Acc);
@@ -3741,6 +3866,7 @@ xa_trmp_seed_ivars(Es, Acc) ->
     end.
 
 %% `((assoc . type) ...)` bindings of a seeded impl.
+% local
 xa_trmp_seed_binds(Es, Acc) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> lists:reverse(Acc);
@@ -3749,6 +3875,7 @@ xa_trmp_seed_binds(Es, Acc) ->
 
 %% Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
 %% (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+% local
 xa_trmp_chk_not_seeded(Rec, Tdisp, Tlow, Ctx) ->
     case al_null(al_nth(4, Rec)) of
         true ->
@@ -3762,6 +3889,7 @@ xa_trmp_chk_not_seeded(Rec, Tdisp, Tlow, Ctx) ->
 
 %% Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
 %% published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+% local
 xa_trmp_chk_seeded_defaults(Dl, Seen, Tdisp, Tlow, Ctx) ->
     case al_null((is_list(Dl) andalso Dl =/= [])) of
         true -> true;

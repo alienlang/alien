@@ -519,6 +519,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Folds a list of capability names into a combined capability bitmask.
+// local
 [[nodiscard]] AlVal xa_caps_to_mask_loop(auto caps, auto acc) {
   if (al_is_null(caps)) {
     return acc;
@@ -551,6 +552,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Inserts a non-nil string into a small deduplicated capability/callee list.
+// local
 [[nodiscard]] AlVal xa_fncap_add_cap(auto c, auto acc) {
   if (al_is_null(c)) {
     return acc;
@@ -577,6 +579,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Separates `"dyn"` from concrete capability names in a function's declared capability list.
+// local
 [[nodiscard]] AlVal xa_fncap_split_dyn(auto cs, auto hasdyn, auto acc) {
   if (al_is_null(cs)) {
     return al_cons(hasdyn, al_reverse(acc));
@@ -652,6 +655,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Scan state: (caps_mask calset callist ind effesc escfns esclams pmapfns pmaplams escbis hasu targs evars)
 /// Allocates an empty 13-slot capability scan state seeded with initial capability mask `caps0`.
+// local
 [[nodiscard]] AlVal xa_fncap_st_new(auto caps0) {
   return al_list(
     caps0,
@@ -671,6 +675,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sets a required capability's bit in slot 0 of the capability scan state.
+// local
 [[nodiscard]] AlVal xa_fncap_st_cap(auto st, auto rc) {
   if (al_is_null(rc)) {
     return st;
@@ -700,6 +705,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Bitwise-ORs a capability bitmask directly into slot 0 of the capability scan state.
+// local
 [[nodiscard]] AlVal xa_fncap_st_mask(auto st, auto mask) {
   const auto oldm = al_nth(int64_t{0}, st);
   if (al_equal((oldm & mask), mask)) {
@@ -724,6 +730,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Unions invoked polymorphic effect variable names `evs` into slot 12 (`evars`) of the capability scan state.
+// local
 [[nodiscard]] AlVal xa_fncap_st_evars(auto st, auto evs) {
   if (al_is_null(evs)) {
     return st;
@@ -747,6 +754,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records a typed-effect call-site argument entry in slot 11 (`targs`) of the capability scan state.
+// local
 [[nodiscard]] AlVal xa_fncap_st_targ(auto st, auto item) {
   return al_list(
     al_nth(int64_t{0}, st),
@@ -766,6 +774,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records a direct user-function call dependency in slots 1–2 of the capability scan state.
+// local
 [[nodiscard]] AlVal xa_fncap_st_callee(auto st, auto hn) {
   if (!(al_is_null(xa_sb_has_p(hn, al_nth(int64_t{1}, st))))) {
     return st;
@@ -790,6 +799,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Marks slot 3 (`ind`) when a function performs an indirect/dynamic closure call whose target carries no
 /// tracked effect; `t` always wins over an earlier effect-tracked `'tracked` marker.
+// local
 [[nodiscard]] AlVal xa_fncap_st_ind(auto st) {
   if (al_eq(al_nth(int64_t{3}, st), true)) {
     return st;
@@ -815,6 +825,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Marks slot 3 (`ind`) as an EFFECT-TRACKED dynamic closure call: the target's effect is published by a
 /// type the effect checker already charges the caller for (a callback read out of an `(Router !e)` field,
 /// say), so `!dyn` isolation does not have to cover it even when the module has escaping effectful closures.
+// local
 [[nodiscard]] AlVal xa_fncap_st_ind_tracked(auto st) {
   if (al_is_null(al_nth(int64_t{3}, st))) {
     return al_list(
@@ -839,6 +850,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Joins two indirection markers: an untracked call (`t`) wins over an effect-tracked one (`'tracked`),
 /// which wins over no indirection at all.
+// local
 [[nodiscard]] AlVal xa_fncap_ind_join(auto a, auto b) {
   if (al_eq(a, true) || al_eq(b, true)) {
     return true;
@@ -853,6 +865,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, and `escbis`).
+// local
 [[nodiscard]] AlVal xa_fncap_st_escbi(auto st, auto nm, auto rc) {
   const auto nc = (al_nth(int64_t{0}, st) | xa_cap_one_mask(rc));
   const auto nb = xa_fncap_add_cap(nm, al_nth(int64_t{9}, st));
@@ -875,11 +888,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Records an effect-carrying parameter or binding escaping as a first-class value: same bookkeeping as
 /// `xa-fncap-st-escbi`, but tagged so the `!dyn` diagnostic does not call it an effectful builtin.
+// local
 [[nodiscard]] AlVal xa_fncap_st_escpv(auto st, auto nm, auto rc) {
   return xa_fncap_st_escbi(st, al_cat(" ?pv ", nm), rc);
 }
 
 /// Records a user function escaping as a first-class value in `escfns` (slot 5) for post-fixpoint effect checks.
+// local
 [[nodiscard]] AlVal xa_fncap_st_escfn(auto st, auto nm) {
   const auto nf = xa_fncap_add_cap(nm, al_nth(int64_t{5}, st));
   return al_list(
@@ -900,6 +915,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records an escaping `lambda` `(bnd body)` in `esclams` (slot 6) for deferred nested effect analysis.
+// local
 [[nodiscard]] AlVal xa_fncap_st_esclam(auto st, auto nbnd, auto lbody) {
   return al_list(
     al_nth(int64_t{0}, st),
@@ -920,6 +936,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Records a user function passed as a parallel worker (`pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) for
 /// purity verification.
+// local
 [[nodiscard]] AlVal xa_fncap_st_pmapfn(auto st, auto nm) {
   const auto np = xa_fncap_add_cap(nm, al_nth(int64_t{7}, st));
   return al_list(
@@ -940,6 +957,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Records an inline lambda passed as a parallel worker in `pmaplams` (slot 8) for worker-purity verification.
+// local
 [[nodiscard]] AlVal xa_fncap_st_pmaplam(auto st, auto nbnd, auto lbody) {
   return al_list(
     al_nth(int64_t{0}, st),
@@ -960,6 +978,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
 /// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
+// local
 [[nodiscard]] AlVal xa_fncap_st_uniq_bit(auto st, auto bit) {
   const auto old = al_nth(int64_t{10}, st);
   if ((old & bit) == bit) {
@@ -985,6 +1004,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Sets bit 1 of `hasu` (slot 10) when `__xa_uniq`, `with-arena`, or a `!T` lambda param is encountered to
 /// trigger uniqueness checking.
+// local
 [[nodiscard]] AlVal xa_fncap_st_uniq(auto st) {
   return xa_fncap_st_uniq_bit(st, int64_t{1});
 }
@@ -1015,6 +1035,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when a raw union member without an explicit `(fn ... eff)` annotation may still hold an unannotated callable
 /// (`any`, bare `fn`/`function`, effect-less `(fn ...)`/`(function ...)`, or a nullable wrapper around one).
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_may_be_fn_p(auto rawt) {
   if (al_is_null(rawt)) {
     return nullptr;
@@ -1036,6 +1057,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Worker of `xa-fncap-rawt-or-fn-eff` joining the effects of every effect-annotated callable member in a union,
 /// returning `nil` (opaque callable) if any member may hold an unannotated callable or if no member carries an effect.
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_or_fn_eff_loop(auto ms, auto found, auto mask, auto evs) {
   if (al_is_null(al_is_pair(ms))) {
     if (al_truthy(found)) {
@@ -1063,6 +1085,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Returns the joined effect spec of all effect-annotated `(fn ...)` members of a union annotation, or `nil` when any
 /// member is an unannotated callable (`any`/`fn`/effect-less `(fn ...)`) so impure union arms cannot masquerade as pure.
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_or_fn_eff(auto ms) {
   return xa_fncap_rawt_or_fn_eff_loop(ms, nullptr, int64_t{0}, nullptr);
 }
@@ -1072,6 +1095,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// entry is read only by the effect-tracking test (`xa-fncap-eff-tracked-p`): every escape rule keeps
 /// ignoring it, because merely projecting a callback out of such a parameter is not an escape.
 /// Binds `nm` to `val` in `bnd`, recording `" ?has_eff_bnd"` whenever `val` carries an effect or tracked status.
+// local
 [[nodiscard]] AlVal xa_fncap_put_bnd(auto nm, auto val, auto bnd) {
   if (al_eq(val, true)) {
     return xa_avl_put(nm, true, bnd);
@@ -1081,6 +1105,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Seeds the capability scanner's lexical binding map `bnd` from function parameters with effect-annotated entries marked.
+// local
 [[nodiscard]] AlVal xa_fncap_init_bnd(auto params, auto rawps, auto acc) {
   if (al_is_null(params)) {
     return acc;
@@ -1113,6 +1138,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Effect spec of a parameter whose effect-polymorphic callbacks sit inside a container type
 /// (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
 /// other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_cont_eff(auto rawt) {
   const auto pe = xa_fncap_rawt_arg_eff(rawt);
   if (al_is_pair(pe) &&
@@ -1126,6 +1152,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Extends `bnd` with lambda parameters from `rawps` as plain opaque bindings, never trusting a `(fn ... eff)`
 /// annotation on them: nothing verifies what a caller passes to a lambda, so calling one must stay an `ind`/`!dyn` call.
+// local
 [[nodiscard]] AlVal xa_fncap_bind_lam_params(auto rawps, auto bnd) {
   if (al_is_null(rawps)) {
     return bnd;
@@ -1143,6 +1170,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
 /// `error` parameter shadowing the builtin `error`.
+// local
 [[nodiscard]] AlVal xa_fncap_stub_params_ok_p(auto ps) {
   if (al_is_null(ps)) {
     return true;
@@ -1166,6 +1194,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
 /// contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
 /// declared effect annotation stays sound even under `--no-typecheck`.
+// local
 [[nodiscard]] AlVal xa_fncap_pure_err_lam_p(auto val, auto bnd, auto funs) {
   return al_and(
     al_is_pair(val),
@@ -1239,6 +1268,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
 /// RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
 /// `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+// local
 [[nodiscard]] AlVal xa_fncap_let_bnd_peff(auto b, auto notc, auto bnd, auto funs) {
   if (al_is_null(al_is_pair(b)) || al_is_null(al_is_pair(al_tail(b)))) {
     return nullptr;
@@ -1276,6 +1306,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// site instantiates. Only the argument-checking path uses this wider search; a parameter's own binding
 /// keeps the narrow `xa-fncap-rawt-fn-eff` reading, and a nominal effect argument such as `(Router !e)` is
 /// left to the precise generic checker.
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_arg_eff(auto rawt) {
   const auto direct = xa_fncap_rawt_fn_eff(rawt);
   if (!al_is_null(direct)) {
@@ -1298,6 +1329,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// there is none, or `'multi` when two different ones appear (which no single positional effect can
 /// describe). Only an effect variable widens the escape rule: a container of concretely effectful callbacks
 /// keeps the historical "cannot escape as first-class value without !dyn" treatment.
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_arg_eff_list(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return acc;
@@ -1321,6 +1353,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Effect an argument at this parameter must satisfy. A direct `(fn ... eff)` annotation always counts; a
 /// container's element effect counts only when the callee itself declares every effect variable it names,
 /// because only then can the callee propagate that effect to its own caller.
+// local
 [[nodiscard]] AlVal xa_fncap_param_eff(auto rawt, auto decl) {
   const auto direct = xa_fncap_rawt_fn_eff(rawt);
   if (!al_is_null(direct)) {
@@ -1336,6 +1369,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tests whether every effect variable name in `evs` is declared in `target`.
+// local
 [[nodiscard]] AlVal xa_fncap_evars_all_in_p(auto evs, auto target) {
   if (al_is_null(evs)) {
     return true;
@@ -1347,6 +1381,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect declared effect-parameter indices for a generic function signature.
+// local
 [[nodiscard]] AlVal xa_fncap_eff_params_loop(auto rawps, auto idx, auto decl, auto acc) {
   if (al_is_null(rawps)) {
     return al_reverse(acc);
@@ -1383,6 +1418,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Checks whether `bnd` binds `nm` to an unshadowed effect-annotated parameter `("eff" mask evars)`, returning it or `nil`.
 /// A `"cont"` container binding is deliberately NOT returned here: projecting a callback out of a container
 /// is not a call of it and not an escape of it, so every caller of this lookup keeps its previous behavior.
+// local
 [[nodiscard]] AlVal xa_fncap_bnd_peff(auto nm, auto bnd) {
   const auto pe = xa_fncap_bnd_peff_any(nm, bnd);
   if ((!al_is_null(pe)) && al_is_null(xa_nth_safe(int64_t{3}, pe))) {
@@ -1394,6 +1430,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
 /// whether a dynamic call target is effect-tracked.
+// local
 [[nodiscard]] AlVal xa_fncap_bnd_peff_any(auto nm, auto bnd) {
   const auto bh = xa_avl_get(nm, bnd);
   if ((!al_is_null(bh)) && al_is_pair(al_tail(bh)) && al_equal(al_head(al_tail(bh)), "eff")) {
@@ -1405,6 +1442,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
 /// travels with the element, so calling that element is still an accounted dynamic call.
+// local
 [[nodiscard]] AlVal xa_fncap_proj_bi_p(auto bn) {
   return xa_str_in(
     bn,
@@ -1435,6 +1473,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// no parameter mentions is bound by nothing at a call site (`(def (get-h !e) ((r any)) -> (fn (map) map !e) ...)`),
 /// and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
 /// call through the result effect-tracked.
+// local
 [[nodiscard]] AlVal xa_fncap_fn_ret_evars_p(auto fn, auto stypes) {
   const auto ghit = al_if(al_is_null(stypes), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(al_cat(" ?gfn:", fn), stypes); });
   if (al_is_null(ghit)) {
@@ -1508,6 +1547,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_scalar_p(auto s) {
   return al_or(
     xa_str_in(
@@ -1569,6 +1609,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// effect argument (`(r (Router !e))`). Only a DIRECT call lets the type checker instantiate that variable from
 /// the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
 /// dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
+// local
 [[nodiscard]] AlVal xa_fncap_fn_nom_evars_p(auto fn, auto stypes) {
   const auto ghit = al_if(al_is_null(stypes), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(al_cat(" ?gfn:", fn), stypes); });
   return ((!al_is_null(ghit)) &&
@@ -1629,6 +1670,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Marks `bnd` as being OUTSIDE the enclosing function's return position, so an effect-polymorphic value
 /// escaping here is not covered by the declared return type's effect variables. Only a function whose return
 /// type publishes an effect variable pays for the marker, so the common path allocates nothing.
+// local
 [[nodiscard]] AlVal xa_fncap_noret(auto bnd, auto effctx) {
   if (al_is_null(xa_nth_safe(int64_t{4}, effctx)) ||
     (!(al_is_null(xa_sb_has_p(" ?noret", bnd))))) {
@@ -1643,6 +1685,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// callback reaching the return value through one of them is still published by the declared return type.
 /// `values` is excluded on purpose: nothing here says WHICH component a callback lands in, and C2's
 /// `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
+// local
 [[nodiscard]] AlVal xa_fncap_ret_ctor_p(auto hn, auto bnd) {
   return al_and(
     al_is_null(xa_sb_has_p(hn, bnd)),
@@ -1667,6 +1710,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
 /// bindings nor the module declares any return-effect-polymorphic functions.
+// local
 [[nodiscard]] AlVal xa_fncap_eff_tracked_ctx_p(auto rhs, auto bnd, auto effctx) {
   const auto idx = xa_nth_safe(int64_t{6}, effctx);
   if ((!al_is_null(idx)) &&
@@ -1681,6 +1725,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 /// annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 /// calling the name later stays an accounted dynamic call), else an opaque `t`.
+// local
 [[nodiscard]] AlVal xa_fncap_let_bnd_val(auto b, auto rhs, auto bnd, auto funs, auto effctx) {
   const auto pe = xa_fncap_let_bnd_peff(b, xa_nth_safe(int64_t{3}, effctx), bnd, funs);
   if (!al_is_null(pe)) {
@@ -1693,6 +1738,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verifies every effect variable in `evars` is declared in `effdecl-set` on `curfn`, raising a capability error if missing.
+// local
 [[nodiscard]] AlVal xa_fncap_chk_evars_decl(auto evars, auto effdecl_set, auto curfn, auto what) {
   if (al_is_null(evars)) {
     return true;
@@ -1704,6 +1750,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Formats a capability bitmask as `()`, `!cap`, or `(!c1 !c2 ...)` for effect error diagnostics.
+// local
 [[nodiscard]] AlVal xa_fncap_fmt_mask_loop(auto cs, auto acc) {
   if (al_is_null(cs)) {
     return al_cat(acc, ")");
@@ -1714,6 +1761,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Formats a capability bitmask into readable surface syntax (`()`, `!io`, `(!io !fs)`).
+// local
 [[nodiscard]] AlVal xa_fncap_fmt_mask(auto mask) {
   if (al_equal(mask, int64_t{0})) {
     return "()";
@@ -1838,6 +1886,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Identifies parallel worker forms (`pmap`, `pmap-vec`, `pfold`, `__xa_future`, `__xa_par_run`) whose
 /// worker must be pure.
+// local
 [[nodiscard]] AlVal xa_fncap_pure_worker_kind_p(auto kind) {
   return (al_equal(kind, int64_t{2}) ||
     al_equal(kind, int64_t{4}) ||
@@ -1848,6 +1897,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
 /// functions (`stypes`) and recording user fns/lambdas for purity checks.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_pure_arg(auto targ, auto kind, auto bnd, auto funs, auto stypes, auto st, auto sr) {
   if (al_is_sym(targ) && al_is_null(xa_sb_has_p(al_str(targ), bnd))) {
     const auto tn = al_str(targ);
@@ -1900,6 +1950,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_par_vec(auto elems, auto kind, auto bnd, auto funs, auto stypes, auto st, auto sr) {
   if (al_is_null(elems)) {
     return al_cons(st, sr);
@@ -1919,6 +1970,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 /// for caps, indirection, and worker purity.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_ho(auto kind, auto args, auto bnd, auto rem, auto funs, auto st, auto effctx) {
   const auto st0 = xa_fncap_st_cap(st, xa_fncap_ho_req(kind));
   const auto nbd = xa_fncap_noret(bnd, effctx);
@@ -2095,6 +2147,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
 /// container constructor in an effect-checked position first so its elements are checked one by one.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_eff_args(auto callee, auto args, auto idx, auto eps, auto bnd, auto funs, auto stypes, auto notc, auto st, auto sr) {
   const auto ex = xa_fncap_expand_eff_args(args, idx, eps, bnd, nullptr, nullptr, idx);
   return xa_fncap_scan_eff_args_loop(
@@ -2116,6 +2169,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// tail-recursive scan. The non-element parts of the constructor (a `put` receiver and key) follow the
 /// elements with no effect entry, so they are still scanned as ordinary arguments. Everything else is
 /// passed through unchanged.
+// local
 [[nodiscard]] AlVal xa_fncap_expand_eff_args(auto args, auto idx, auto eps, auto bnd, auto aacc, auto eacc, auto nidx) {
   if (al_is_null(args)) {
     return al_cons(al_reverse(aacc), eacc);
@@ -2151,6 +2205,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal
+// local
 [[nodiscard]] AlVal xa_fncap_scan_eff_args_loop(auto callee, auto args, auto idx, auto eps, auto bnd, auto funs, auto stypes, auto notc, auto st, auto sr) {
   if (al_is_null(args)) {
     return al_cons(st, sr);
@@ -2355,6 +2410,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Classifies an inline container constructor argument whose elements land in a parameter whose element
 /// type carries the callee's effect: `1` for a `list`/`vec` literal (every argument is an element), `2` for
 /// a `put`/`map-put` insertion (only the value is), `0` for anything else.
+// local
 [[nodiscard]] AlVal xa_fncap_cont_kind(auto a, auto bnd) {
   if (al_is_null(al_is_pair(a)) ||
     al_is_null(al_is_sym(al_head(a))) ||
@@ -2378,11 +2434,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Recognizes an inline container constructor argument (`(list ...)`, `(vec ...)`, `#(...)`,
 /// `(put m k v)`) whose elements land in a parameter whose element type carries the callee's effect, so
 /// each element is checked against that effect instead of counting as an unconstrained escape.
+// local
 [[nodiscard]] AlVal xa_fncap_container_ctor_p(auto a, auto bnd) {
   return (xa_fncap_cont_kind(a, bnd) > int64_t{0});
 }
 
 /// Tags each argument of a `list`/`vec` literal as an element candidate for `xa-fncap-cont-split-loop`.
+// local
 [[nodiscard]] AlVal xa_fncap_cont_items(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_reverse(acc);
@@ -2395,6 +2453,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// candidate becomes an element unless it is itself a container, in which case its own parts are queued.
 /// `n` bounds the work so a pathological literal cannot blow up the scan; exceeding it gives up (`nil`),
 /// which leaves the argument opaque exactly as before this expansion existed.
+// local
 [[nodiscard]] AlVal xa_fncap_cont_split_loop(auto stk, auto bnd, auto elems, auto others, auto n) {
   if (al_is_null(stk)) {
     return al_cons(al_reverse(elems), al_reverse(others));
@@ -2434,6 +2493,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// element effect and the remaining sub-expressions that stay ordinary arguments, flattening nested
 /// containers so `(list (list io-fn))` and `(put (make-map) "k" io-fn)` are checked element by element.
 /// Returns `(elems . others)`, or `nil` when the argument is not a container constructor.
+// local
 [[nodiscard]] AlVal xa_fncap_cont_split(auto a, auto bnd) {
   if (al_is_null(xa_fncap_container_ctor_p(a, bnd))) {
     return nullptr;
@@ -2445,6 +2505,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Prepends onto `acc` a positional effect entry for EVERY element of a container constructor, each
 /// carrying the element effect `pe` of the parameter the container flows into, tagged `"cont"` so the
 /// module-wide laundering check can tell a closure built into a container from one passed directly.
+// local
 [[nodiscard]] AlVal xa_fncap_all_eff_eps(auto xs, auto idx, auto pe, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -2460,6 +2521,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Returns `(name . eps)` when the target of a `funcall`/`apply`/`spawn` is an unshadowed user function with
 /// effect-typed callback parameters (whose arguments must be checked like a direct call's), else `nil`.
+// local
 [[nodiscard]] AlVal xa_fncap_cb_target(auto args, auto bnd, auto funs, auto stypes) {
   if (al_is_pair(args) &&
     al_is_sym(al_head(args)) &&
@@ -2483,6 +2545,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Records an unchecked dynamic (`'dyn`, plus `ind`) argument for every effect-typed parameter at index >= `from`
 /// (the ones an `apply`/`spawn` feeds from a runtime list).
+// local
 [[nodiscard]] AlVal xa_fncap_dyn_eff_params(auto callee, auto eps, auto from, auto st) {
   if (al_is_null(eps)) {
     return st;
@@ -2504,6 +2567,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Scans `(funcall F a ...)`, `(apply F a ... xs)` or `(spawn F xs)` for a user function F with effect-typed
 /// callback parameters: positional arguments get the direct-call typed-effect checks, list-fed ones count as `'dyn`.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_ho_cb(auto bn, auto cbt, auto args, auto bnd, auto rem, auto funs, auto st, auto effctx) {
   const auto tn = al_head(cbt);
   const auto eps = al_tail(cbt);
@@ -2539,6 +2603,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pushes only compound expressions and symbols from `xs` paired with `bnd` onto the capability scan stack,
 /// skipping inert literals (numbers, strings, `nil`, `t`, floats).
+// local
 [[nodiscard]] AlVal xa_fncap_push_exprs(auto bnd, auto acc, auto xs) {
   if (al_is_null(xs)) {
     return acc;
@@ -2553,6 +2618,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`.
+// local
 [[nodiscard]] AlVal xa_fncap_mark_uq_name(auto st, auto nm, auto effctx) {
   const auto idx = xa_nth_safe(int64_t{6}, effctx);
   if (al_is_null(idx) || (al_len(idx) < int64_t{5})) {
@@ -2573,6 +2639,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when any name in list `nms` matches an entry in string-keyed uniqueness table `up` `(exact-map . low-map)`.
+// local
 [[nodiscard]] AlVal xa_fncap_names_in_up_p(auto nms, auto up) {
   if (al_is_null(nms)) {
     return nullptr;
@@ -2589,6 +2656,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when any typed-effect argument in `targs` (recursing into `'lamrec`) references a `!unique`-param function in `up`.
+// local
 [[nodiscard]] AlVal xa_fncap_targs_in_up_p(auto stk, auto up) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -2614,6 +2682,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Builds a string-keyed `(exact-map . low-map)` of `!unique`-parameter function names from `utbl` for fused scanning.
+// local
 [[nodiscard]] AlVal xa_fncap_build_upstr_loop(auto ks, auto utbl, auto em, auto lm) {
   if (al_is_null(ks)) {
     if (al_len(em) == int64_t{0}) {
@@ -2653,6 +2722,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when capability summary `rec1` needs uniqueness checking (uses `with-arena`/`__xa_uniq`/unique lambda or
 /// references any `!unique`-parameter function via calls, escapes, parallel workers, or typed-effect args).
+// local
 [[nodiscard]] AlVal xa_fncap_rec_needs_uq_p(auto rec1, auto fidx) {
   const auto h = al_nth(int64_t{9}, rec1);
   if (!((h & int64_t{17}) == int64_t{0})) {
@@ -2682,6 +2752,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 /// `extern-c` calls, local effect variables, and callee typed-effect arguments.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_call(auto hn, auto args, auto bnd, auto rem, auto funs, auto st, auto effctx) {
   const auto abnd = al_if((al_is_null(xa_nth_safe(int64_t{4}, effctx)) || al_truthy(xa_fncap_ret_ctor_p(hn, bnd))), [&]() { return bnd; }, [&]() { return xa_fncap_noret(bnd, effctx); });
   const auto s1 = xa_fncap_push_exprs(abnd, rem, args);
@@ -2805,6 +2876,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
+// local
 [[nodiscard]] AlVal xa_fncap_sym_in_list_p(auto nm, auto syms) {
   if (al_is_null(syms)) {
     return nullptr;
@@ -2816,6 +2888,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Counts bindings in `bnds` whose bound variable name equals `nm` to detect duplicate parallel `let` binders.
+// local
 [[nodiscard]] AlVal xa_fncap_dup_bnd_p(auto nm, auto bnds, auto cnt) {
   if (al_is_null(al_is_pair(bnds))) {
     return (cnt > int64_t{1});
@@ -2829,6 +2902,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tests whether any parameter spec in a lambda's `rawps` carries an explicit `(fn ... eff)` effect annotation.
+// local
 [[nodiscard]] AlVal xa_fncap_lam_has_eff_param_p(auto rawps) {
   if (al_is_null(al_is_pair(rawps))) {
     return nullptr;
@@ -2842,6 +2916,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes every RHS of a `let` binding list onto the direct-call escape-check stack, returning `'bad` on malformed entries.
+// local
 [[nodiscard]] AlVal xa_fncap_direct_push_let_rhss(auto bnds, auto in_lam, auto stk) {
   if (al_is_null(bnds)) {
     return stk;
@@ -2862,6 +2937,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Checks whether any binding in a `let` binding list shadows `nm`, returning `'bad` on malformed binding lists.
+// local
 [[nodiscard]] AlVal xa_fncap_direct_let_shadows_p(auto bnds, auto nm) {
   if (al_is_null(bnds)) {
     return nullptr;
@@ -2878,6 +2954,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sequentially pushes `let*` RHSs (and `body` if `nm` is never shadowed) onto the direct-call escape-check stack.
+// local
 [[nodiscard]] AlVal xa_fncap_direct_push_letstar(auto bnds, auto body, auto nm, auto in_lam, auto stk) {
   if (al_is_null(bnds)) {
     return xa_push_exprs_with(in_lam, stk, body);
@@ -2901,6 +2978,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes all `cond` clause expressions onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
+// local
 [[nodiscard]] AlVal xa_fncap_direct_push_cond(auto cls, auto in_lam, auto stk) {
   if (al_is_null(cls)) {
     return stk;
@@ -2918,6 +2996,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes all `case` clause bodies (skipping key datums) onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
+// local
 [[nodiscard]] AlVal xa_fncap_direct_push_case(auto cls, auto in_lam, auto stk) {
   if (al_is_null(cls)) {
     return stk;
@@ -2936,6 +3015,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Explicit-stack escape verifier proving local binding `nm` is never mutated, never captured by any nested `lambda`,
 /// and never referenced outside direct same-level call head position `(nm arg ...)`.
+// local
 [[nodiscard]] AlVal xa_fncap_var_direct_loop(auto stk, auto nm) {
   if (al_is_null(stk)) {
     return true;
@@ -3075,6 +3155,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 /// the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 /// scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_let_bnds(auto bnds, auto allb, auto body, auto obnd, auto nbnd, auto funs, auto st, auto stk, auto effctx) {
   if (al_is_null(al_is_pair(bnds))) {
     return al_list(nbnd, st, stk);
@@ -3145,6 +3226,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 /// into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
+// local
 [[nodiscard]] AlVal xa_fncap_scan_letstar_bnds(auto bnds, auto body, auto cbnd, auto funs, auto st, auto stk, auto effctx) {
   if (al_is_null(al_is_pair(bnds))) {
     return al_list(cbnd, st, stk);
@@ -3218,6 +3300,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
+// local
 [[nodiscard]] AlVal xa_fncap_push_seq(auto bnd, auto stk, auto exprs, auto effctx) {
   if (al_is_null(xa_nth_safe(int64_t{4}, effctx)) || al_truthy(xa_sb_has_p(" ?noret", bnd))) {
     return xa_push_exprs_with(bnd, stk, exprs);
@@ -3228,6 +3311,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
 /// non-final body expressions are marked outside return position (`?noret`).
+// local
 [[nodiscard]] AlVal xa_fncap_push_cond_ret(auto cls, auto bnd, auto stk, auto effctx) {
   if (al_is_null(al_is_pair(cls))) {
     return stk;
@@ -3249,6 +3333,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
+// local
 [[nodiscard]] AlVal xa_fncap_push_case_ret(auto cls, auto bnd, auto stk, auto effctx) {
   if (al_is_null(al_is_pair(cls))) {
     return stk;
@@ -3260,6 +3345,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+// local
 [[nodiscard]] AlVal xa_fncap_push_if_ret(auto args, auto bnd, auto stk, auto effctx) {
   if (al_is_null(al_is_pair(args))) {
     return stk;
@@ -3284,6 +3370,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
+// local
 [[nodiscard]] AlVal xa_fncap_values_comps(auto rawret) {
   if (al_is_pair(rawret) &&
     al_truthy(xa_asm_proper_list_p(rawret)) &&
@@ -3298,6 +3385,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Pushes the operands of a `(values ...)`, keeping return-position status only on the components whose
 /// declared return-type slot publishes an effect variable. C2 hid an effectful callback in the `(vec any)`
 /// component of a `(values (Box !e) (vec any))` return, which publishes none and must not be covered.
+// local
 [[nodiscard]] AlVal xa_fncap_push_values_loop(auto args, auto idx, auto comps, auto bnd, auto nbnd, auto stk) {
   if (al_is_null(al_is_pair(args))) {
     return stk;
@@ -3314,6 +3402,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Entry point of `xa-fncap-push-values-loop`, skipped when the function publishes no effect variable at all.
+// local
 [[nodiscard]] AlVal xa_fncap_push_values(auto args, auto bnd, auto rem, auto effctx) {
   if (al_is_null(xa_nth_safe(int64_t{4}, effctx))) {
     return xa_push_exprs_with(bnd, rem, args);
@@ -3570,6 +3659,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Extracts `'lam` payload `(nbnd lbody)` entries from `targs` onto `acc` for transitive worklist scanning.
+// local
 [[nodiscard]] AlVal xa_fncap_targs_lams(auto targs, auto acc) {
   if (al_is_null(targs)) {
     return acc;
@@ -3584,6 +3674,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
 /// a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+// local
 [[nodiscard]] AlVal xa_fncap_escbis_mask(auto escbis, auto stypes, auto mask) {
   if (al_is_null(escbis)) {
     return mask;
@@ -3650,6 +3741,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
 /// container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
 /// and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
+// local
 [[nodiscard]] AlVal xa_fncap_analyze_targs_loop(auto todo, auto funs, auto effctx, auto ind, auto effesc, auto escfns, auto pmapfns, auto pmaplams, auto escbis, auto hasu, auto esclams, auto acc) {
   if (al_is_null(todo)) {
     return al_list(ind, pmapfns, pmaplams, hasu, al_reverse(acc), effesc, escfns, escbis, esclams);
@@ -3718,6 +3810,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Analyzes a list of captured lambdas individually (including nested typed-effect call args) and aggregates
 /// their combined capabilities, dependencies, uniqueness flags, and analyzed typed-effect arguments.
+// local
 [[nodiscard]] AlVal xa_fncap_analyze_lams(auto lams, auto funs, auto caps, auto ind, auto callist, auto escfns, auto pmapfns, auto pmaplams, auto hasu, auto targs, auto effctx, auto acc) {
   if (al_is_null(lams)) {
     return al_list(caps, ind, callist, escfns, pmapfns, pmaplams, hasu, al_reverse(acc), targs);
@@ -3820,6 +3913,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Transitively analyzes nested parallel-worker lambdas discovered inside outer parallel workers,
 /// preserving all nested typed-effect arguments for capability propagation and checking.
+// local
 [[nodiscard]] AlVal xa_fncap_collect_plams_loop(auto todo, auto funs, auto ind, auto pmapfns, auto pelams, auto hasu, auto ptargs, auto effctx) {
   if (al_is_null(todo)) {
     return al_list(ind, pmapfns, pelams, hasu, ptargs);
@@ -3854,6 +3948,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Pushes a function body onto the scan stack, marking every form but the last as outside return position:
 /// only the value the function actually returns is published by its declared return type, so a callback
 /// escaping into an earlier statement is not covered by the return type's effect variables.
+// local
 [[nodiscard]] AlVal xa_fncap_push_body_loop(auto bnd, auto nbnd, auto exprs, auto acc) {
   if (al_is_null(al_is_pair(exprs))) {
     return acc;
@@ -3871,6 +3966,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Entry point of `xa-fncap-push-body-loop`, skipped entirely when the function publishes no effect
 /// variable in its return type (then no escape is ever covered and the marker would only cost work).
+// local
 [[nodiscard]] AlVal xa_fncap_push_body(auto bnd, auto exprs, auto effctx) {
   if (al_is_null(xa_nth_safe(int64_t{4}, effctx))) {
     return xa_push_exprs_with(bnd, nullptr, exprs);
@@ -4030,6 +4126,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Early-out predicate testing whether a raw type expression tree contains any `!e` effect variable token.
+// local
 [[nodiscard]] AlVal xa_fncap_rawt_has_evar_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4051,6 +4148,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when any element of a raw parameter type list is a compound list (only compound types can carry `(fn ... eff)`).
+// local
 [[nodiscard]] AlVal xa_fncap_rawps_has_pair_p(auto ps) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -4062,6 +4160,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Single pass over `stypes` keys indexing `" ?gfn:"` and `" ?fneffdecl:"` entries and detecting return-effect polymorphism.
+// local
 [[nodiscard]] AlVal xa_fncap_index_stypes(auto ks, auto stypes, auto gfn, auto fneff, auto retp) {
   if (al_is_null(ks)) {
     return al_list(gfn, fneff, retp);
@@ -4088,6 +4187,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Precomputes effect-annotated parameter lists for every function in `gfn` that declares compound parameter types.
+// local
 [[nodiscard]] AlVal xa_fncap_build_epm(auto ks, auto gfn, auto fneff, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -4133,6 +4233,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Scans one function into `(rec1 . has5-p)`, or `nil` for extern/bodyless declarations, using precomputed `fidx`.
+// local
 [[nodiscard]] AlVal xa_fncap_init_one(auto fn, auto fncaps, auto funs, auto globs, auto stypes, auto notc, auto fidx) {
   const auto frec = xa_sb_get_val(fn, funs);
   if (al_is_null(frec) || al_is_null(al_nth(int64_t{3}, frec))) {
@@ -4218,6 +4319,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when a scanned function summary may need post-typecheck let/lambda annotation stripping.
+// local
 [[nodiscard]] AlVal xa_fncap_rec_needs_la_p(auto rec1, auto has5) {
   return al_or(
     has5,
@@ -4231,6 +4333,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Sequential capability-summary scanner over `names`, collecting `tbl`, `depnames`, `hasu`, and per-feature function sets.
+// local
 [[nodiscard]] AlVal xa_fncap_init_info_seq(auto names, auto fncaps, auto funs, auto globs, auto stypes, auto notc, auto fidx, auto tbl, auto depnames, auto hasu, auto uqfns, auto lafns, auto sqfns) {
   if (al_is_null(names)) {
     return al_list(tbl, al_reverse(depnames), hasu, uqfns, al_reverse(lafns), al_reverse(sqfns));
@@ -4281,6 +4384,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Worker loop scanning one slice of function names into IPC-safe `(fn rec1 has5)` or `('deep . fn)` entries.
+// local
 [[nodiscard]] AlVal xa_fncap_init_chunk_loop(auto names, auto fncaps, auto funs, auto globs, auto stypes, auto notc, auto fidx, auto acc) {
   if (al_is_null(names)) {
     return al_reverse(acc);
@@ -4307,6 +4411,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `pmap-vec` worker entry scanning one slice of functions for `xa-fncap-init-info-par`.
+// local
 [[nodiscard]] AlVal xa_fncap_init_chunk_worker(auto task) {
   return xa_fncap_init_chunk_loop(
     al_at_c<0>(task),
@@ -4321,6 +4426,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Builds the vector of chunk tasks for parallel `xa-fncap-init-info-par`.
+// local
 [[nodiscard]] AlVal xa_fncap_mk_init_tasks(auto chunks, auto fncaps, auto funs, auto globs, auto stypes, auto notc, auto fidx, auto acc) {
   if (al_is_null(chunks)) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4339,6 +4445,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Merges one chunk's `(fn rec1 has5)` / `('deep . fn)` records into the capability summary tables in exact order.
+// local
 [[nodiscard]] AlVal xa_fncap_merge_init_items(auto items, auto tbl, auto depnames, auto hasu, auto uqfns, auto lafns, auto sqfns, auto fncaps, auto funs, auto globs, auto stypes, auto notc, auto fidx) {
   if (al_is_null(items)) {
     return al_list(tbl, depnames, hasu, uqfns, lafns, sqfns);
@@ -4398,6 +4505,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Merges all parallel chunk vectors from `xa-fncap-init-info-par` in exact chunk order.
+// local
 [[nodiscard]] AlVal xa_fncap_merge_init_vec(auto res_vec, auto idx, auto n, auto tbl, auto depnames, auto hasu, auto uqfns, auto lafns, auto sqfns, auto fncaps, auto funs, auto globs, auto stypes, auto notc, auto fidx) {
   if (idx >= n) {
     return al_list(tbl, al_reverse(depnames), hasu, uqfns, al_reverse(lafns), al_reverse(sqfns));
@@ -4503,6 +4611,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-worklist helper computing the transitive capability bitmask of analyzed typed-effect arguments.
+// local
 [[nodiscard]] AlVal xa_fncap_targ_mask_work(auto stk, auto info, auto globs, auto stypes, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -4558,6 +4667,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Explicit-worklist predicate testing whether any typed-effect arg invokes a polymorphic effect var, effect-poly fn, or dynamic call (`ind`).
+// local
 [[nodiscard]] AlVal xa_fncap_targs_has_poly_or_ind_p(auto stk, auto funs, auto info, auto globs, auto stypes) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4750,6 +4860,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// `(acr-child-spec id start)` does passing `start` on to `make-ChildSpec`. The callable then leaves `encl` only
 /// with a value whose type names those variables, so every caller instantiating them with an effectful callable
 /// is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
+// local
 [[nodiscard]] AlVal xa_fncap_targ_repub_p(auto ta, auto encl, auto funs, auto info, auto globs, auto stypes) {
   const auto kind = al_nth(int64_t{3}, ta);
   const auto aval = al_nth(int64_t{4}, ta);
@@ -4771,6 +4882,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
 /// parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
+// local
 [[nodiscard]] AlVal xa_fncap_ret_pubs_evars_p(auto callee, auto evs, auto stypes) {
   if (al_is_null(evs) || al_is_null(stypes)) {
     return nullptr;
@@ -4808,6 +4920,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Runs one inter-procedural capability propagation sweep across functions with dependencies or polymorphic effect calls.
+// local
 [[nodiscard]] AlVal xa_fncap_fp_step(auto names, auto fncaps, auto info, auto globs, auto stypes, auto changed) {
   if (al_is_null(names)) {
     return al_cons(changed, info);
@@ -4857,6 +4970,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verifies every capability declared on a function (other than `!dyn`) is permitted by the module's `--caps` allowlist.
+// local
 [[nodiscard]] AlVal xa_fncap_chk_decl_allowed(auto fn, auto dcaps, auto allowed) {
   if (al_is_null(dcaps)) {
     return true;
@@ -4871,6 +4985,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Verifies every transitively required capability is declared on the function (enforcing pure-by-default semantics).
+// local
 [[nodiscard]] AlVal xa_fncap_chk_inf_caps(auto fn, auto icaps, auto deffcaps, auto hasdecl, auto rawstr) {
   if (al_is_null(icaps)) {
     return true;
@@ -4961,6 +5076,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Tests whether any dependency of a lambda is effectful, unknown-extern, or (when `chk-dyn`) carries `!dyn`.
+// local
 [[nodiscard]] AlVal xa_fncap_any_dep_eff_p(auto deps, auto funs, auto info, auto globs, auto chk_dyn, auto fncaps) {
   if (al_is_null(deps)) {
     return nullptr;
@@ -4979,6 +5095,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Explicit-worklist predicate testing whether any typed-effect arg inside an escaping or worker lambda
 /// invokes a polymorphic effect var or passes an unknown external function (excluding plain `'dyn` indirection,
 /// which already sets `ind` and is enforced by pass 2 and `xa-fncap-check-pmap-ind`).
+// local
 [[nodiscard]] AlVal xa_fncap_targs_has_poly_or_unk_p(auto stk, auto funs, auto info, auto globs) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -5077,6 +5194,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Describes an escaping first-class value in the `!dyn` diagnostic: an effect-carrying parameter or
 /// binding recorded by `xa-fncap-st-escpv` reads as one (a struct field carrying both `!e` and a concrete
 /// effect is not a builtin), every other entry is an effectful builtin.
+// local
 [[nodiscard]] AlVal xa_fncap_esc_what(auto nm) {
   if ((al_len(nm) > int64_t{5}) && al_equal(al_sub(nm, int64_t{0}, int64_t{5}), " ?pv ")) {
     return al_cat("effect-carrying value ", al_sub(nm, int64_t{5}, al_len(nm)));
@@ -5291,6 +5409,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
 /// it calls (`xa-fncap-deps-poly-or-ind-p`).
+// local
 [[nodiscard]] AlVal xa_fncap_pelams_ind_p(auto pelams, auto info, auto stypes) {
   if (al_is_null(pelams)) {
     return nullptr;
@@ -5308,6 +5427,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// effect-tracked dynamic call of its own (`ind` = `'tracked`), whose callback the type checker charges only to that
 /// callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
 /// callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
+// local
 [[nodiscard]] AlVal xa_fncap_deps_poly_or_ind_p(auto deps, auto info, auto stypes) {
   if (al_is_null(deps)) {
     return nullptr;
@@ -5319,6 +5439,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// One callee of `xa-fncap-deps-poly-or-ind-p`.
+// local
 [[nodiscard]] AlVal xa_fncap_dep_poly_or_ind_p(auto d, auto info, auto stypes) {
   const auto irec = xa_sb_get_val(d, info);
   return (((!al_is_null(irec)) && al_eq(al_nth(int64_t{1}, irec), al_sym("tracked"))) ||
@@ -5328,6 +5449,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call, itself
 /// or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
 /// too, since its arguments (list elements, fold accumulators) are unchecked.
+// local
 [[nodiscard]] AlVal xa_fncap_pmapfns_ind_p(auto pmapfns, auto info, auto stypes) {
   if (al_is_null(pmapfns)) {
     return nullptr;

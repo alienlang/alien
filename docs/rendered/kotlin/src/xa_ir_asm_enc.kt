@@ -11,7 +11,7 @@ private fun xaChkI32Lbl(n: Long, lbl: Any?): Any? {
 }
 
 // Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-fun xaMemTailLen(base: Long, disp: Long): Long {
+private fun xaMemTailLen(base: Long, disp: Long): Long {
     val bl = base and 7L
     val sib = if (bl == 4L) 1L else 0L
     when {
@@ -38,7 +38,7 @@ fun xaIdxDisp(ins: List<Any?>): Long {
 }
 
 // Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-fun xaIdxDispTailLen(base: Long, disp: Long): Long {
+private fun xaIdxDispTailLen(base: Long, disp: Long): Long {
     val bl = base and 7L
     when {
         (disp == 0L && !(bl == 5L)) -> {
@@ -74,7 +74,7 @@ fun xaAlign64Pad(n: Long): Long {
 }
 
 // Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos.
-fun xaAlignOpPad(ins: Any?, pos: Long, mask: Long): Long {
+private fun xaAlignOpPad(ins: Any?, pos: Long, mask: Long): Long {
     if (pairp(ins.second)) {
         return nth(1L, ins)
     } else {
@@ -402,7 +402,7 @@ fun xaMovriSize(dst: Any?, imm: Any?): Any? {
 }
 
 // Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
-fun xaTestriSize(dst: Any?, imm: Any?): Any? {
+private fun xaTestriSize(dst: Any?, imm: Any?): Any? {
     if (imm >= 0L && imm <= 127L) {
         return xaTestri8Size(dst)
     } else {
@@ -411,7 +411,7 @@ fun xaTestriSize(dst: Any?, imm: Any?): Any? {
 }
 
 // Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
-fun xaTestri8Size(dst: Any?): Any? {
+private fun xaTestri8Size(dst: Any?): Any? {
     when {
         dst == 0L -> {
             return 2L
@@ -426,7 +426,7 @@ fun xaTestri8Size(dst: Any?): Any? {
 }
 
 // Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
-fun xaImm8Or32Size(imm: Any?): Any? {
+private fun xaImm8Or32Size(imm: Any?): Any? {
     if (xaI8Fits(imm) != null) {
         return 4L
     } else {
@@ -450,7 +450,7 @@ fun xaAluriSize(dst: Any?, imm: Any?): Any? {
 }
 
 // x86 has an implicit-one immediate shift encoding that omits the count byte.
-fun xaShiftriSize(cnt: Any?): Any? {
+private fun xaShiftriSize(cnt: Any?): Any? {
     if (cnt == 1L) {
         return 3L
     } else {
@@ -459,7 +459,7 @@ fun xaShiftriSize(cnt: Any?): Any? {
 }
 
 // Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
-fun xaAluRrOpcode(op: Any?): Any? {
+private fun xaAluRrOpcode(op: Any?): Any? {
     when (op) {
         23L -> {
             return 1L
@@ -495,7 +495,7 @@ fun xaAluRrOpcode(op: Any?): Any? {
 }
 
 // Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
-fun xaAluRiExt(op: Any?): Any? {
+private fun xaAluRiExt(op: Any?): Any? {
     when (op) {
         11L -> {
             return 0L
@@ -519,7 +519,7 @@ fun xaAluRiExt(op: Any?): Any? {
 }
 
 // Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
-fun xaUnaryExt(op: Any?): Any? {
+private fun xaUnaryExt(op: Any?): Any? {
     when (op) {
         62L -> {
             return 2L
@@ -543,7 +543,7 @@ fun xaUnaryExt(op: Any?): Any? {
 }
 
 // Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
-fun xaShiftExt(op: Any?): Any? {
+private fun xaShiftExt(op: Any?): Any? {
     when (op) {
         34L -> {
             return 4L
@@ -558,7 +558,7 @@ fun xaShiftExt(op: Any?): Any? {
 }
 
 // Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
-fun xaAlistGetVal(k: Any?, xs: Any?): Any? {
+private fun xaAlistGetVal(k: Any?, xs: Any?): Any? {
     if (xs == null) {
         return null
     } else {
@@ -615,12 +615,12 @@ fun xaPushAsciiRaw(s: Any?, acc: Any?): Any? {
 }
 
 // Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
-fun xaEncRrWord(opc: Long, dst: Long, src: Long): Long {
+private fun xaEncRrWord(opc: Long, dst: Long, src: Long): Long {
     return 216172782126366792L or ((if (src >= 8L) 4L else 0L) or ((if (dst >= 8L) 1L else 0L) or ((opc shl 8L) or (((src and 7L) shl 19L) or ((dst and 7L) shl 16L)))))
 }
 
 // Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-fun xaEncMovrrRaw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncMovrrRaw(dst: Any?, src: Any?, acc: Any?): Any? {
     return Pair(xaEncRrWord(137L, dst, src), acc)
 }
 
@@ -1497,7 +1497,7 @@ private fun xaEncInstRawHigh(ins: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any
 
 // Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 // Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
-fun xaEncFenceRaw(k: Any?, acc: Any?): Any? {
+private fun xaEncFenceRaw(k: Any?, acc: Any?): Any? {
     when {
         k == 0L -> {
             return Pair(xaPk3(15L, 174L, 232L), acc)
@@ -1861,12 +1861,12 @@ fun xaGasAvx2Int(op: Any?, ins: Any?): Any? {
 }
 
 // Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
-fun xaEncGsbaseRaw(ext: Any?, r: Any?, acc: Any?): Any? {
+private fun xaEncGsbaseRaw(ext: Any?, r: Any?, acc: Any?): Any? {
     return Pair(xaPk5(243L, xaRexB(xaRegHi(r)), 15L, 174L, xaModrm(3L, ext, xaRegLo(r))), acc)
 }
 
 // Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
-fun xaEncJmpsRawTo(lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
+private fun xaEncJmpsRawTo(lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     val dst = xaLookupLabel(lbl, lbls)
     val nxt = vaddr + 2L
     val rel = dst - nxt
@@ -1878,7 +1878,7 @@ fun xaEncJmpsRawTo(lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
 }
 
 // Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
-fun xaEncJccsRaw(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
+private fun xaEncJccsRaw(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     val ccnum = xaCcCode(cc)
     val dst = xaLookupLabel(lbl, lbls)
     val nxt = vaddr + 2L
@@ -1892,7 +1892,7 @@ fun xaEncJccsRaw(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? 
 }
 
 // Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
-fun xaEncRel5Dst(opc: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaEncRel5Dst(opc: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
     val nxt = vaddr + 5L
     val rel = xaChkI32Lbl(dst - nxt, lbl)
     return Pair(360287970189639680L or (opc or ((rel and 4294967295L) shl 8L)), acc)
@@ -1904,7 +1904,7 @@ fun xaEncRel5Raw(opc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any?
 }
 
 // Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
-fun xaEncJccDst(cc: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaEncJccDst(cc: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
     val ccnum = xaCcCode(cc)
     val nxt = vaddr + 6L
     val rel = xaChkI32Lbl(dst - nxt, lbl)
@@ -1917,7 +1917,7 @@ fun xaEncJccRaw(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
 }
 
 // Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
-fun xaEncMovrr32Raw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncMovrr32Raw(dst: Any?, src: Any?, acc: Any?): Any? {
     val r = xaRegHi(src)
     val b = xaRegHi(dst)
     val mrm = xaModrm(3L, xaRegLo(src), xaRegLo(dst))
@@ -1929,7 +1929,7 @@ fun xaEncMovrr32Raw(dst: Any?, src: Any?, acc: Any?): Any? {
 }
 
 // Emit a 32-bit XOR with only the REX bits needed to address extended registers.
-fun xaEncXorrr32Raw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncXorrr32Raw(dst: Any?, src: Any?, acc: Any?): Any? {
     val r = xaRegHi(src)
     val b = xaRegHi(dst)
     val mrm = xaModrm(3L, xaRegLo(src), xaRegLo(dst))
@@ -1951,7 +1951,7 @@ fun xaChkReg16(r: Any?, what: Any?): Any? {
 
 // 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
 // Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
-fun xaEncRor32Raw(dst: Any?, cnt: Any?, acc: Any?): Any? {
+private fun xaEncRor32Raw(dst: Any?, cnt: Any?, acc: Any?): Any? {
     val d = xaChkReg16(dst, "ror-ri32")
     val mrm = xaModrm(3L, 1L, xaRegLo(d))
     val c = xaChkShift(cnt)
@@ -1974,7 +1974,7 @@ fun xaEncRor64Raw(dst: Any?, cnt: Any?, acc: Any?): Any? {
 }
 
 // Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
-fun xaEncBswap32Raw(dst: Any?, acc: Any?): Any? {
+private fun xaEncBswap32Raw(dst: Any?, acc: Any?): Any? {
     val d = xaChkReg16(dst, "bswap32")
     if (xaRegHi(d) == 1L) {
         return Pair(xaPk3(65L, 15L, 200L + xaRegLo(d)), acc)
@@ -1984,13 +1984,13 @@ fun xaEncBswap32Raw(dst: Any?, acc: Any?): Any? {
 }
 
 // Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
-fun xaEncBswap64Raw(dst: Any?, acc: Any?): Any? {
+private fun xaEncBswap64Raw(dst: Any?, acc: Any?): Any? {
     val d = xaChkReg16(dst, "bswap64")
     return Pair(xaPk3(72L + xaRegHi(d), 15L, 200L + xaRegLo(d)), acc)
 }
 
 // mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
-fun xaEncMemop32Raw(opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMemop32Raw(opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val rr = xaChkReg16(r, "mov r32,[m]")
     val bb = xaChkReg16(base, "mov r32,[m]")
     if (xaRegHi(rr) == 0L && xaRegHi(bb) == 0L) {
@@ -2001,7 +2001,7 @@ fun xaEncMemop32Raw(opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any?
 }
 
 // Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
-fun xaEncMemop32Nr(opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMemop32Nr(opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val rl = xaRegLo(r)
     val bl = xaRegLo(base)
     val hassib = bl == 4L
@@ -2032,7 +2032,7 @@ fun xaEncMemop32Nr(opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? 
 }
 
 // Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
-fun xaChkShift(n: Any?): Any? {
+private fun xaChkShift(n: Any?): Any? {
     if (n >= 0L && n <= 31L) {
         return n
     } else {
@@ -2041,14 +2041,14 @@ fun xaChkShift(n: Any?): Any? {
 }
 
 // Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
-fun xaEncShiftclRaw(ext: Any?, dst: Any?, acc: Any?): Any? {
+private fun xaEncShiftclRaw(ext: Any?, dst: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, 0L, 0L, xaRegHi(dst))
     val mrm = xaModrm(3L, ext, xaRegLo(dst))
     return Pair(xaPk3(rex, 211L, mrm), acc)
 }
 
 // Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
-fun xaEncPushpopRaw(baseop: Any?, r: Any?, acc: Any?): Any? {
+private fun xaEncPushpopRaw(baseop: Any?, r: Any?, acc: Any?): Any? {
     val opb = baseop + xaRegLo(r)
     if (xaRegHi(r) == 1L) {
         return Pair(xaPk2(65L, opb), acc)
@@ -2067,7 +2067,7 @@ fun xaEncPushiRaw(imm: Any?, acc: Any?): Any? {
 }
 
 // Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
-fun xaEncRegffRaw(ext: Any?, r: Any?, acc: Any?): Any? {
+private fun xaEncRegffRaw(ext: Any?, r: Any?, acc: Any?): Any? {
     val mrm = xaModrm(3L, ext, xaRegLo(r))
     if (xaRegHi(r) == 1L) {
         return Pair(xaPk3(65L, 255L, mrm), acc)
@@ -2077,7 +2077,7 @@ fun xaEncRegffRaw(ext: Any?, r: Any?, acc: Any?): Any? {
 }
 
 // Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
-fun xaEncCmovccRaw(cc: Any?, dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncCmovccRaw(cc: Any?, dst: Any?, src: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(dst), 0L, xaRegHi(src))
     val opc2 = 64L + xaCcCode(cc)
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
@@ -2096,7 +2096,7 @@ fun xaEncImulrriRaw(dst: Any?, src: Any?, imm: Any?, acc: Any?): Any? {
 }
 
 // Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
-fun xaEncBsfRaw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncBsfRaw(dst: Any?, src: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(dst), 0L, xaRegHi(src))
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
     return Pair(xaPk4(rex, 15L, 188L, mrm), acc)
@@ -2104,21 +2104,21 @@ fun xaEncBsfRaw(dst: Any?, src: Any?, acc: Any?): Any? {
 
 // Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
 // so the backend only selects it for an `l.ctz` operand proven nonzero.
-fun xaEncTzcntRaw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncTzcntRaw(dst: Any?, src: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(dst), 0L, xaRegHi(src))
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
     return Pair(xaPk5(243L, rex, 15L, 188L, mrm), acc)
 }
 
 // Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
-fun xaEncBsrRaw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncBsrRaw(dst: Any?, src: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(dst), 0L, xaRegHi(src))
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
     return Pair(xaPk4(rex, 15L, 189L, mrm), acc)
 }
 
 // Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
-fun xaEncPfxRexwXrRaw(pfx: Any?, opc2: Any?, xmm: Any?, gpr: Any?, acc: Any?): Any? {
+private fun xaEncPfxRexwXrRaw(pfx: Any?, opc2: Any?, xmm: Any?, gpr: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(xmm), 0L, xaRegHi(gpr))
     val mrm = xaModrm(3L, xaRegLo(xmm), xaRegLo(gpr))
     return Pair(xaPk5(pfx, rex, 15L, opc2, mrm), acc)
@@ -2137,12 +2137,12 @@ fun xaEncPfxXmemRaw(pfx: Any?, opc2: Any?, xmm: Any?, base: Any?, disp: Any?, ac
 }
 
 // Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
-fun xaEncMovdquxmRaw(xmm: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMovdquxmRaw(xmm: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     return xaEncPfxXmemRaw(243L, 111L, xmm, base, disp, acc)
 }
 
 // Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
-fun xaEncXxRaw(pfx: Any?, opc2: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
+private fun xaEncXxRaw(pfx: Any?, opc2: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "xx")
     val s = xaChkReg16(xsrc, "xx")
     val dhi = xaRegHi(d)
@@ -2156,7 +2156,7 @@ fun xaEncXxRaw(pfx: Any?, opc2: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
 }
 
 // Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
-fun xaChkU8(n: Any?, what: Any?): Any? {
+private fun xaChkU8(n: Any?, what: Any?): Any? {
     if (numberp(n) && !f64p(n) && n >= 0L && n <= 255L) {
         return n
     } else {
@@ -2165,7 +2165,7 @@ fun xaChkU8(n: Any?, what: Any?): Any? {
 }
 
 // Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
-fun xaEncXxiRaw(pfx: Any?, opc2: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): Any? {
+private fun xaEncXxiRaw(pfx: Any?, opc2: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "xxi")
     val s = xaChkReg16(xsrc, "xxi")
     val ib = xaChkU8(imm8, "xxi")
@@ -2180,7 +2180,7 @@ fun xaEncXxiRaw(pfx: Any?, opc2: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: 
 }
 
 // Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
-fun xaEncPfx0f38XxRaw(pfx: Any?, opc3: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
+private fun xaEncPfx0f38XxRaw(pfx: Any?, opc3: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "pfx-0f38")
     val s = xaChkReg16(xsrc, "pfx-0f38")
     val dhi = xaRegHi(d)
@@ -2194,7 +2194,7 @@ fun xaEncPfx0f38XxRaw(pfx: Any?, opc3: Any?, xdst: Any?, xsrc: Any?, acc: Any?):
 }
 
 // Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
-fun xaEncPfx0f3aXxiRaw(pfx: Any?, opc3: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): Any? {
+private fun xaEncPfx0f3aXxiRaw(pfx: Any?, opc3: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "pfx-0f3a")
     val s = xaChkReg16(xsrc, "pfx-0f3a")
     val ib = xaChkU8(imm8, "pfx-0f3a")
@@ -2209,7 +2209,7 @@ fun xaEncPfx0f3aXxiRaw(pfx: Any?, opc3: Any?, xdst: Any?, xsrc: Any?, imm8: Any?
 }
 
 // Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
-fun xaEnc0f38XxRaw(opc3: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
+private fun xaEnc0f38XxRaw(opc3: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "0f38-xx")
     val s = xaChkReg16(xsrc, "0f38-xx")
     val dhi = xaRegHi(d)
@@ -2223,7 +2223,7 @@ fun xaEnc0f38XxRaw(opc3: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
 }
 
 // Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
-fun xaEnc0f3aXxiRaw(opc3: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): Any? {
+private fun xaEnc0f3aXxiRaw(opc3: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "0f3a-xxi")
     val s = xaChkReg16(xsrc, "0f3a-xxi")
     val ib = xaChkU8(imm8, "0f3a-xxi")
@@ -2238,7 +2238,7 @@ fun xaEnc0f3aXxiRaw(opc3: Any?, xdst: Any?, xsrc: Any?, imm8: Any?, acc: Any?): 
 }
 
 // Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
-fun xaEnc0fXxRaw(opc2: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
+private fun xaEnc0fXxRaw(opc2: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
     val d = xaChkReg16(xdst, "0f-xx")
     val s = xaChkReg16(xsrc, "0f-xx")
     val dhi = xaRegHi(d)
@@ -2252,7 +2252,7 @@ fun xaEnc0fXxRaw(opc2: Any?, xdst: Any?, xsrc: Any?, acc: Any?): Any? {
 }
 
 // Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
-fun xaEncPmovmskbRaw(gpr: Any?, xsrc: Any?, acc: Any?): Any? {
+private fun xaEncPmovmskbRaw(gpr: Any?, xsrc: Any?, acc: Any?): Any? {
     val ghi = xaRegHi(gpr)
     val xhi = xaRegHi(xsrc)
     val mrm = xaModrm(3L, xaRegLo(gpr), xaRegLo(xsrc))
@@ -2264,29 +2264,29 @@ fun xaEncPmovmskbRaw(gpr: Any?, xsrc: Any?, acc: Any?): Any? {
 }
 
 // Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
-fun xaEncCvttsd2siRaw(gpr: Any?, xmm: Any?, acc: Any?): Any? {
+private fun xaEncCvttsd2siRaw(gpr: Any?, xmm: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(gpr), 0L, xaRegHi(xmm))
     val mrm = xaModrm(3L, xaRegLo(gpr), xaRegLo(xmm))
     return Pair(xaPk5(242L, rex, 15L, 44L, mrm), acc)
 }
 
 // Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
-fun xaVexB1(r: Any?, b: Any?, m5: Any?): Any? {
+private fun xaVexB1(r: Any?, b: Any?, m5: Any?): Any? {
     return (((1L - r) shl 7L) or 64L) or (((1L - b) shl 5L) or m5)
 }
 
 // Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
-fun xaVexB2Pp(w: Any?, vreg: Any?, l: Any?, pp: Any?): Any? {
+private fun xaVexB2Pp(w: Any?, vreg: Any?, l: Any?, pp: Any?): Any? {
     return (w shl 7L) or (((15L - (vreg and 15L)) shl 3L) or ((l shl 2L) or pp))
 }
 
 // Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
-fun xaVexB2(w: Any?, vreg: Any?): Any? {
+private fun xaVexB2(w: Any?, vreg: Any?): Any? {
     return xaVexB2Pp(w, vreg, 1L, 1L)
 }
 
 // Encode a 3-operand VEX register instruction with the selected vector length.
-fun xaEncVexRrrPpRaw(m5: Any?, pp: Any?, w: Any?, l: Any?, opc: Any?, dst: Any?, src1: Any?, src2: Any?, acc: Any?): Any? {
+private fun xaEncVexRrrPpRaw(m5: Any?, pp: Any?, w: Any?, l: Any?, opc: Any?, dst: Any?, src1: Any?, src2: Any?, acc: Any?): Any? {
     val b1 = xaVexB1(xaRegHi(dst), xaRegHi(src2), m5)
     val b2 = xaVexB2Pp(w, src1, l, pp)
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src2))
@@ -2294,17 +2294,17 @@ fun xaEncVexRrrPpRaw(m5: Any?, pp: Any?, w: Any?, l: Any?, opc: Any?, dst: Any?,
 }
 
 // Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
-fun xaEncVexYyyPpRaw(m5: Any?, pp: Any?, w: Any?, opc: Any?, ydst: Any?, ysrc1: Any?, ysrc2: Any?, acc: Any?): Any? {
+private fun xaEncVexYyyPpRaw(m5: Any?, pp: Any?, w: Any?, opc: Any?, ydst: Any?, ysrc1: Any?, ysrc2: Any?, acc: Any?): Any? {
     return xaEncVexRrrPpRaw(m5, pp, w, 1L, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 // Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
-fun xaEncVexYyyRaw(m5: Any?, w: Any?, opc: Any?, ydst: Any?, ysrc1: Any?, ysrc2: Any?, acc: Any?): Any? {
+private fun xaEncVexYyyRaw(m5: Any?, w: Any?, opc: Any?, ydst: Any?, ysrc1: Any?, ysrc2: Any?, acc: Any?): Any? {
     return xaEncVexYyyPpRaw(m5, 1L, w, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 // Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
-fun xaEncVexYmemPpRaw(m5: Any?, pp: Any?, opc: Any?, yreg: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncVexYmemPpRaw(m5: Any?, pp: Any?, opc: Any?, yreg: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val b1 = xaVexB1(xaRegHi(yreg), xaRegHi(base), m5)
     val b2 = xaVexB2Pp(0L, 0L, 1L, pp)
     val a1 = Pair(xaPk4(196L, b1, b2, opc), acc)
@@ -2312,12 +2312,12 @@ fun xaEncVexYmemPpRaw(m5: Any?, pp: Any?, opc: Any?, yreg: Any?, base: Any?, dis
 }
 
 // Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
-fun xaEncVexYmemRaw(m5: Any?, opc: Any?, yreg: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncVexYmemRaw(m5: Any?, opc: Any?, yreg: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     return xaEncVexYmemPpRaw(m5, 1L, opc, yreg, base, disp, acc)
 }
 
 // Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
-fun xaEncVexYyPpRaw(m5: Any?, pp: Any?, opc: Any?, dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncVexYyPpRaw(m5: Any?, pp: Any?, opc: Any?, dst: Any?, src: Any?, acc: Any?): Any? {
     val b1 = xaVexB1(xaRegHi(dst), xaRegHi(src), m5)
     val b2 = xaVexB2Pp(0L, 0L, 1L, pp)
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
@@ -2325,7 +2325,7 @@ fun xaEncVexYyPpRaw(m5: Any?, pp: Any?, opc: Any?, dst: Any?, src: Any?, acc: An
 }
 
 // Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
-fun xaEncFpxRaw(op: Any?, ins: Any?, acc: Any?): Any? {
+private fun xaEncFpxRaw(op: Any?, ins: Any?, acc: Any?): Any? {
     val d = xaChkReg16(nth(1L, ins), "fpx")
     val s = nth(2L, ins)
     val u = nth(3L, ins)
@@ -2407,7 +2407,7 @@ fun xaEncFpxRaw(op: Any?, ins: Any?, acc: Any?): Any? {
 }
 
 // Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
-fun xaEncVextractf128Raw(xdst: Any?, ysrc: Any?, imm8: Any?, acc: Any?): Any? {
+private fun xaEncVextractf128Raw(xdst: Any?, ysrc: Any?, imm8: Any?, acc: Any?): Any? {
     val b1 = xaVexB1(xaRegHi(ysrc), xaRegHi(xdst), 3L)
     val b2 = xaVexB2(0L, 0L)
     val mrm = xaModrm(3L, xaRegLo(ysrc), xaRegLo(xdst))
@@ -2415,13 +2415,13 @@ fun xaEncVextractf128Raw(xdst: Any?, ysrc: Any?, imm8: Any?, acc: Any?): Any? {
 }
 
 // Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
-fun xaEncAlurrRaw(ins: Any?, op: Any?, acc: Any?): Any? {
+private fun xaEncAlurrRaw(ins: Any?, op: Any?, acc: Any?): Any? {
     val operands = ins.second
     return Pair(xaEncRrWord(xaAluRrOpcode(op), operands.first, operands.second.first), acc)
 }
 
 // Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
-fun xaEncRipopDst(opc: Any?, r: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaEncRipopDst(opc: Any?, r: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
     val rex = xaRexW1(xaRegHi(r), 0L)
     val mrm = xaModrm(0L, xaRegLo(r), 5L)
     val nxt = vaddr + 7L
@@ -2435,7 +2435,7 @@ fun xaEncRipopRaw(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: A
 }
 
 // Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
-fun xaEncMovdquXripDst(xmm: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaEncMovdquXripDst(xmm: Any?, lbl: Any?, dst: Any?, vaddr: Any?, acc: Any?): Any? {
     val x = xaChkReg16(xmm, "movdqu-xrip")
     val hi = xaRegHi(x)
     val mrm = xaModrm(0L, xaRegLo(x), 5L)
@@ -2478,7 +2478,7 @@ fun xaEncMovriRaw(dst: Any?, imm: Any?, acc: Any?): Any? {
 }
 
 // Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
-fun xaEncMovriU32(hi: Any?, dlo: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaEncMovriU32(hi: Any?, dlo: Any?, imm: Any?, acc: Any?): Any? {
     val opb = 184L + dlo
     if (hi == 1L) {
         return Pair(xaPk2U32(65L, opb, imm), acc)
@@ -2488,7 +2488,7 @@ fun xaEncMovriU32(hi: Any?, dlo: Any?, imm: Any?, acc: Any?): Any? {
 }
 
 // Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
-fun xaEncMemopRaw(w: Any?, opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMemopRaw(w: Any?, opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val rex = xaRex(w, xaRegHi(r), 0L, xaRegHi(base))
     val rl = xaRegLo(r)
     val bl = xaRegLo(base)
@@ -2507,7 +2507,7 @@ fun xaEncMemopRaw(w: Any?, opc: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?
 }
 
 // Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
-fun xaEncMem0Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, acc: Any?): Any? {
+private fun xaEncMem0Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, acc: Any?): Any? {
     if (hassib != null) {
         return Pair(xaPk4(rex, opc, mrm, 36L), acc)
     } else {
@@ -2516,7 +2516,7 @@ fun xaEncMem0Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, acc: Any?): Any?
 }
 
 // Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
-fun xaEncMem8Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMem8Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
     if (hassib != null) {
         return Pair(xaPk5(rex, opc, mrm, 36L, disp), acc)
     } else {
@@ -2525,7 +2525,7 @@ fun xaEncMem8Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, disp: Any?, acc:
 }
 
 // Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
-fun xaEncMem32Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMem32Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
     val d32 = xaChkI32(disp, "mem32")
     if (hassib != null) {
         return Pair(xaPk1U32(36L, d32), Pair(xaPk3(rex, opc, mrm), acc))
@@ -2535,14 +2535,14 @@ fun xaEncMem32Raw(rex: Any?, opc: Any?, mrm: Any?, hassib: Any?, disp: Any?, acc
 }
 
 // Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
-fun xaEncPopcntRaw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncPopcntRaw(dst: Any?, src: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(dst), 0L, xaRegHi(src))
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
     return Pair(xaPk5(243L, rex, 15L, 184L, mrm), acc)
 }
 
 // Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
-fun xaEncGsopRaw(opc: Any?, r: Any?, off: Any?, acc: Any?): Any? {
+private fun xaEncGsopRaw(opc: Any?, r: Any?, off: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(r), 0L, 0L)
     val mrm = xaModrm(0L, xaRegLo(r), 4L)
     val a1 = Pair(xaPk5(101L, rex, opc, mrm, 37L), acc)
@@ -2550,7 +2550,7 @@ fun xaEncGsopRaw(opc: Any?, r: Any?, off: Any?, acc: Any?): Any? {
 }
 
 // Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
-fun xaEncMemTail0Raw(rl: Any?, bl: Any?, hassib: Any?, acc: Any?): Any? {
+private fun xaEncMemTail0Raw(rl: Any?, bl: Any?, hassib: Any?, acc: Any?): Any? {
     val mrm = xaModrm(0L, rl, bl)
     if (hassib != null) {
         return Pair(xaPk2(mrm, 36L), acc)
@@ -2560,7 +2560,7 @@ fun xaEncMemTail0Raw(rl: Any?, bl: Any?, hassib: Any?, acc: Any?): Any? {
 }
 
 // Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
-fun xaEncMemTail8Raw(rl: Any?, bl: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMemTail8Raw(rl: Any?, bl: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
     val mrm = xaModrm(1L, rl, bl)
     if (hassib != null) {
         return Pair(xaPk3(mrm, 36L, disp), acc)
@@ -2570,7 +2570,7 @@ fun xaEncMemTail8Raw(rl: Any?, bl: Any?, hassib: Any?, disp: Any?, acc: Any?): A
 }
 
 // Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
-fun xaEncMemTail32Raw(rl: Any?, bl: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMemTail32Raw(rl: Any?, bl: Any?, hassib: Any?, disp: Any?, acc: Any?): Any? {
     val d32 = xaChkI32(disp, "mem-tail32")
     val mrm = xaModrm(2L, rl, bl)
     if (hassib != null) {
@@ -2581,7 +2581,7 @@ fun xaEncMemTail32Raw(rl: Any?, bl: Any?, hassib: Any?, disp: Any?, acc: Any?): 
 }
 
 // Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
-fun xaEncMemTailRaw(rl: Any?, bl: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMemTailRaw(rl: Any?, bl: Any?, disp: Any?, acc: Any?): Any? {
     val hassib = bl == 4L
     when {
         (disp == 0L && !(bl == 5L)) -> {
@@ -2597,7 +2597,7 @@ fun xaEncMemTailRaw(rl: Any?, bl: Any?, disp: Any?, acc: Any?): Any? {
 }
 
 // Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
-fun xaEncLock0fRaw(opc2: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncLock0fRaw(opc2: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(r), 0L, xaRegHi(base))
     val rl = xaRegLo(r)
     val bl = xaRegLo(base)
@@ -2606,7 +2606,7 @@ fun xaEncLock0fRaw(opc2: Any?, r: Any?, base: Any?, disp: Any?, acc: Any?): Any?
 }
 
 // Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
-fun xaEncLockxchgRaw(r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncLockxchgRaw(r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(r), 0L, xaRegHi(base))
     val rl = xaRegLo(r)
     val bl = xaRegLo(base)
@@ -2615,7 +2615,7 @@ fun xaEncLockxchgRaw(r: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
 }
 
 // Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
-fun xaEncMovxRmRaw(opc2: Any?, rd: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMovxRmRaw(opc2: Any?, rd: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val r = xaChkReg16(rd, "movx-rm")
     val b = xaChkReg16(base, "movx-rm")
     val rex = xaRex(1L, xaRegHi(r), 0L, xaRegHi(b))
@@ -2624,7 +2624,7 @@ fun xaEncMovxRmRaw(opc2: Any?, rd: Any?, base: Any?, disp: Any?, acc: Any?): Any
 }
 
 // Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
-fun xaEncMovzxIdxDispRaw(opc2: Any?, r: Any?, base: Any?, idx: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncMovzxIdxDispRaw(opc2: Any?, r: Any?, base: Any?, idx: Any?, disp: Any?, acc: Any?): Any? {
     if (idx == 4L) {
         error("x86-64 SIB index cannot be rsp (reg 4)")
     } else {
@@ -2649,7 +2649,7 @@ fun xaEncMovzxIdxDispRaw(opc2: Any?, r: Any?, base: Any?, idx: Any?, disp: Any?,
 }
 
 // Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
-fun xaEncIdxopDispRaw(w: Any?, opc: Any?, r: Any?, base: Any?, idx: Any?, sc: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncIdxopDispRaw(w: Any?, opc: Any?, r: Any?, base: Any?, idx: Any?, sc: Any?, disp: Any?, acc: Any?): Any? {
     if (idx == 4L) {
         error("x86-64 SIB index cannot be rsp (reg 4)")
     } else {
@@ -2677,7 +2677,7 @@ fun xaEncIdxopDispRaw(w: Any?, opc: Any?, r: Any?, base: Any?, idx: Any?, sc: An
 // Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
 // store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
 // a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
-fun xaXidxSize(ins: Any?): Any? {
+private fun xaXidxSize(ins: Any?): Any? {
     return run {
         if ((ins.first >= 210L && nth(6L, ins) >= 2L) ||
             nth(1L, ins) >= 8L ||
@@ -2693,7 +2693,7 @@ fun xaXidxSize(ins: Any?): Any? {
 // Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
 // 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
 // rsp index is rejected and r12 is a legal index.
-fun xaEncPfxXidxRaw(pfx: Any?, opc2: Any?, xmm: Any?, base: Any?, idx: Any?, sc: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncPfxXidxRaw(pfx: Any?, opc2: Any?, xmm: Any?, base: Any?, idx: Any?, sc: Any?, disp: Any?, acc: Any?): Any? {
     val x = xaChkReg16(xmm, "pfx-xidx")
     val b = xaChkReg16(base, "pfx-xidx")
     val i = xaChkSibIdx(idx, sc)
@@ -2709,7 +2709,7 @@ fun xaEncPfxXidxRaw(pfx: Any?, opc2: Any?, xmm: Any?, base: Any?, idx: Any?, sc:
 }
 
 // Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
-fun xaChkSibIdx(idx: Any?, sc: Any?): Any? {
+private fun xaChkSibIdx(idx: Any?, sc: Any?): Any? {
     val i = xaChkReg16(idx, "sib-index")
     when {
         i == 4L -> {
@@ -2726,7 +2726,7 @@ fun xaChkSibIdx(idx: Any?, sc: Any?): Any? {
 
 // Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 // rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
-fun xaEncSibTailRaw(rl: Any?, b: Any?, i: Any?, sc: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaEncSibTailRaw(rl: Any?, b: Any?, i: Any?, sc: Any?, disp: Any?, acc: Any?): Any? {
     val bl = xaRegLo(b)
     val sib = ((sc * 64L) + (xaRegLo(i) * 8L)) + xaRegLo(b)
     when {
@@ -2797,7 +2797,7 @@ fun xaEncVsibRaw(ins: Any?, acc: Any?): Any? {
 }
 
 // Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
-fun xaEncSetccRaw(cc: Any?, dst: Any?, acc: Any?): Any? {
+private fun xaEncSetccRaw(cc: Any?, dst: Any?, acc: Any?): Any? {
     val d = xaChkReg16(dst, "setcc")
     val opc2 = 144L + xaCcCode(cc)
     val mrm = xaModrm(3L, 0L, xaRegLo(d))
@@ -2815,7 +2815,7 @@ fun xaEncSetccRaw(cc: Any?, dst: Any?, acc: Any?): Any? {
 }
 
 // Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
-fun xaEncMovzxRbRaw(dst: Any?, acc: Any?): Any? {
+private fun xaEncMovzxRbRaw(dst: Any?, acc: Any?): Any? {
     val d = xaChkReg16(dst, "movzx-rb")
     val dl = xaRegLo(d)
     val mrm = xaModrm(3L, dl, dl)
@@ -2833,7 +2833,7 @@ fun xaEncMovzxRbRaw(dst: Any?, acc: Any?): Any? {
 }
 
 // Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32).
-fun xaEncMovMi64Raw(base: Any?, disp: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaEncMovMi64Raw(base: Any?, disp: Any?, imm: Any?, acc: Any?): Any? {
     val b = xaChkReg16(base, "mov-mi64")
     val i32 = xaChkI32(imm, "mov-mi64")
     val rex = xaRex(1L, 0L, 0L, xaRegHi(b))
@@ -2844,7 +2844,7 @@ fun xaEncMovMi64Raw(base: Any?, disp: Any?, imm: Any?, acc: Any?): Any? {
 }
 
 // Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
-fun xaEncMovMr16Raw(base: Any?, disp: Any?, rs: Any?, acc: Any?): Any? {
+private fun xaEncMovMr16Raw(base: Any?, disp: Any?, rs: Any?, acc: Any?): Any? {
     val b = xaChkReg16(base, "mov-mr16")
     val r = xaChkReg16(rs, "mov-mr16")
     val rhi = xaRegHi(r)
@@ -2854,7 +2854,7 @@ fun xaEncMovMr16Raw(base: Any?, disp: Any?, rs: Any?, acc: Any?): Any? {
 }
 
 // Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
-fun xaEncMovsxRrRaw(wty: Any?, rd: Any?, rs: Any?, acc: Any?): Any? {
+private fun xaEncMovsxRrRaw(wty: Any?, rd: Any?, rs: Any?, acc: Any?): Any? {
     val r = xaChkReg16(rd, "movsx-rr")
     val s = xaChkReg16(rs, "movsx-rr")
     val rex = xaRex(1L, xaRegHi(r), 0L, xaRegHi(s))
@@ -2876,7 +2876,7 @@ fun xaEncMovsxRrRaw(wty: Any?, rd: Any?, rs: Any?, acc: Any?): Any? {
 }
 
 // Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
-fun xaEncMovGsi64Raw(off: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaEncMovGsi64Raw(off: Any?, imm: Any?, acc: Any?): Any? {
     val o32 = xaChkI32(off, "mov-gsi64-off")
     val i32 = xaChkI32(imm, "mov-gsi64-imm")
     val __th_1 = acc
@@ -2886,14 +2886,14 @@ fun xaEncMovGsi64Raw(off: Any?, imm: Any?, acc: Any?): Any? {
 }
 
 // Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
-fun xaEncImulrrRaw(dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaEncImulrrRaw(dst: Any?, src: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(dst), 0L, xaRegHi(src))
     val mrm = xaModrm(3L, xaRegLo(dst), xaRegLo(src))
     return Pair(xaPk4(rex, 15L, 175L, mrm), acc)
 }
 
 // Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
-fun xaEncShiftrRaw(op: Any?, dst: Any?, cnt: Any?, acc: Any?): Any? {
+private fun xaEncShiftrRaw(op: Any?, dst: Any?, cnt: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, 0L, 0L, xaRegHi(dst))
     val mrm = xaModrm(3L, xaShiftExt(op), xaRegLo(dst))
     if (cnt == 1L) {
@@ -2904,14 +2904,14 @@ fun xaEncShiftrRaw(op: Any?, dst: Any?, cnt: Any?, acc: Any?): Any? {
 }
 
 // Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
-fun xaEncUnaryRaw(op: Any?, dst: Any?, acc: Any?): Any? {
+private fun xaEncUnaryRaw(op: Any?, dst: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, 0L, 0L, xaRegHi(dst))
     val mrm = xaModrm(3L, xaUnaryExt(op), xaRegLo(dst))
     return Pair(xaPk3(rex, 247L, mrm), acc)
 }
 
 // Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
-fun xaEncDiv32Raw(dst: Any?, acc: Any?): Any? {
+private fun xaEncDiv32Raw(dst: Any?, acc: Any?): Any? {
     val mrm = xaModrm(3L, 6L, xaRegLo(dst))
     if (dst >= 8L) {
         return Pair(xaPk3(65L, 247L, mrm), acc)
@@ -2921,7 +2921,7 @@ fun xaEncDiv32Raw(dst: Any?, acc: Any?): Any? {
 }
 
 // Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
-fun xaEncTestriRaw(dst: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaEncTestriRaw(dst: Any?, imm: Any?, acc: Any?): Any? {
     if (imm >= 0L && imm <= 127L) {
         return xaEncTestri8Raw(dst, imm, acc)
     } else {
@@ -2950,7 +2950,7 @@ fun xaEncTestri8Raw(dst: Any?, imm: Any?, acc: Any?): Any? {
 }
 
 // Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
-fun xaEncAluriRaw(op: Any?, dst: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaEncAluriRaw(op: Any?, dst: Any?, imm: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, 0L, 0L, xaRegHi(dst))
     val ext = xaAluRiExt(op)
     val mrm = xaModrm(3L, ext, xaRegLo(dst))
@@ -3017,7 +3017,7 @@ fun xaPass1Data(insts: Any?, pos: Any?, vbase: Any?, tbl: Any?): Any? {
 }
 
 // Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
-fun xaPushDataU64Raw(n: Any?, acc: Any?): Any? {
+private fun xaPushDataU64Raw(n: Any?, acc: Any?): Any? {
     when {
         n == 0L -> {
             return Pair(-8L, acc)
@@ -3079,7 +3079,7 @@ fun xaPass2RawLoop(insts: Any?, pos: Any?, vbase: Any?, lbls: Any?, acc: Any?): 
 }
 
 // Round a byte offset up to the next 4096-byte Linux ELF page boundary.
-fun xaPageAlign(n: Any?): Any? {
+private fun xaPageAlign(n: Any?): Any? {
     val rem = n % 4096L
     if (rem == 0L) {
         return n
@@ -3090,7 +3090,7 @@ fun xaPageAlign(n: Any?): Any? {
 }
 
 // Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
-fun xaPushElfEhdrPhnumRaw(entry: Any?, phnum: Any?, acc: Any?): Any? {
+private fun xaPushElfEhdrPhnumRaw(entry: Any?, phnum: Any?, acc: Any?): Any? {
     val __th_1 = acc
     val __th_2 = Pair(xaPk4(127L, 69L, 76L, 70L), __th_1)
     val __th_3 = Pair(xaPk4(2L, 1L, 1L, 0L), __th_2)
@@ -3106,7 +3106,7 @@ fun xaPushElfEhdrPhnumRaw(entry: Any?, phnum: Any?, acc: Any?): Any? {
 }
 
 // Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-fun xaPushElfEhdrRaw(entry: Any?, acc: Any?): Any? {
+private fun xaPushElfEhdrRaw(entry: Any?, acc: Any?): Any? {
     return xaPushElfEhdrPhnumRaw(entry, 2L, acc)
 }
 
@@ -3172,7 +3172,7 @@ fun xaPushElfPhdrRaw(flags: Any?, off: Any?, vaddr: Any?, filesz: Any?, memsz: A
 }
 
 // Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
-fun xaAbsVal(n: Any?): Any? {
+private fun xaAbsVal(n: Any?): Any? {
     if (n < 0L) {
         return 0L - n
     } else {
@@ -3181,7 +3181,7 @@ fun xaAbsVal(n: Any?): Any? {
 }
 
 // Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
-fun xaPass1AlignLoop(insts: Any?, pos: Any?, vbase: Any?, acnt: Any?, tbl: Any?): Any? {
+private fun xaPass1AlignLoop(insts: Any?, pos: Any?, vbase: Any?, acnt: Any?, tbl: Any?): Any? {
     if (insts == null) {
         return Pair(pos, tbl)
     } else {
@@ -3231,7 +3231,7 @@ fun xaCanShortBrP(lbl: Any?, va: Any?, acnt: Any?, tbl: Any?, nearSize: Any?): A
 }
 
 // Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
-fun xaRelaxPass1Loop(insts: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any?, tbla: Any?, tbl1: Any?, acc: Any?): Any? {
+private fun xaRelaxPass1Loop(insts: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any?, tbla: Any?, tbl1: Any?, acc: Any?): Any? {
     if (insts == null) {
         return listOf(newp, tbl1, reverse(acc))
     } else {
@@ -3309,14 +3309,14 @@ fun xaRelaxPass1Loop(insts: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any
 }
 
 // Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
-fun xaRelaxP1Align16(ins: Any?, rem: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any?, tbla: Any?, tbl1: Any?, acc: Any?): Any? {
+private fun xaRelaxP1Align16(ins: Any?, rem: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any?, tbla: Any?, tbl1: Any?, acc: Any?): Any? {
     val osz = xaAlign16Pad(oldp)
     val nsz = xaAlign16Pad(newp)
     return xaRelaxPass1Loop(rem, oldp + osz, newp + nsz, vbase, acnt + 1L, tbla, tbl1, Pair(ins, acc))
 }
 
 // Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
-fun xaRelaxP1Align8(ins: Any?, rem: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any?, tbla: Any?, tbl1: Any?, acc: Any?): Any? {
+private fun xaRelaxP1Align8(ins: Any?, rem: Any?, oldp: Any?, newp: Any?, vbase: Any?, acnt: Any?, tbla: Any?, tbl1: Any?, acc: Any?): Any? {
     val osz = xaAlign8Pad(oldp)
     val nsz = xaAlign8Pad(newp)
     return xaRelaxPass1Loop(rem, oldp + osz, newp + nsz, vbase, acnt + 1L, tbla, tbl1, Pair(ins, acc))
@@ -3431,7 +3431,7 @@ fun xaStreamNew(startpos: Any?, seedtbl: Any?): Any? {
 }
 
 // Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
-fun xaStreamPushRel5(opc: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaStreamPushRel5(opc: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
     val pfx = xaPk1(opc)
     val a1 = Pair(pfx, acc)
     val nxt = vaddr + 5L
@@ -3440,7 +3440,7 @@ fun xaStreamPushRel5(opc: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
 }
 
 // Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
-fun xaStreamEncRel5(opc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
+private fun xaStreamEncRel5(opc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     val dst = xaLblGetVal(lbl, lbls)
     if (dst == null) {
         return xaStreamPushRel5(opc, lbl, vaddr, acc)
@@ -3450,7 +3450,7 @@ fun xaStreamEncRel5(opc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): A
 }
 
 // Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
-fun xaStreamPushJcc(cc: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaStreamPushJcc(cc: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
     val ccnum = xaCcCode(cc)
     val opc2 = 128L + ccnum
     val pfx = xaPk2(15L, opc2)
@@ -3461,7 +3461,7 @@ fun xaStreamPushJcc(cc: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
 }
 
 // Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
-fun xaStreamEncJcc(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
+private fun xaStreamEncJcc(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     val dst = xaLblGetVal(lbl, lbls)
     if (dst == null) {
         return xaStreamPushJcc(cc, lbl, vaddr, acc)
@@ -3471,7 +3471,7 @@ fun xaStreamEncJcc(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any
 }
 
 // Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
-fun xaStreamPushRipop(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
+private fun xaStreamPushRipop(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, acc: Any?): Any? {
     val rex = xaRexW1(xaRegHi(r), 0L)
     val mrm = xaModrm(0L, xaRegLo(r), 5L)
     val pfx = 216172782113783808L or (rex or ((opc shl 8L) or (mrm shl 16L)))
@@ -3482,7 +3482,7 @@ fun xaStreamPushRipop(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, acc: Any?): An
 }
 
 // Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
-fun xaStreamEncRipop(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
+private fun xaStreamEncRipop(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     val dst = xaLblGetVal(lbl, lbls)
     if (dst == null) {
         return xaStreamPushRipop(opc, r, lbl, vaddr, acc)
@@ -3492,7 +3492,7 @@ fun xaStreamEncRipop(opc: Any?, r: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc
 }
 
 // Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
-fun xaStreamEncMovdquXrip(xmm: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
+private fun xaStreamEncMovdquXrip(xmm: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     val dst = xaLblGetVal(lbl, lbls)
     if (dst == null) {
         val x = xaChkReg16(xmm, "movdqu-xrip")
@@ -3508,7 +3508,7 @@ fun xaStreamEncMovdquXrip(xmm: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: An
 
 // Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 // cons pair) for allocation-free short-branch checks.
-fun xaPackPosAcnt(pos: Any?, acnt: Any?): Any? {
+private fun xaPackPosAcnt(pos: Any?, acnt: Any?): Any? {
     if (pos >= 0L && pos < 1099511627776L && acnt >= 0L && acnt < 1048576L) {
         return (pos shl 20L) or acnt
     } else {
@@ -3517,7 +3517,7 @@ fun xaPackPosAcnt(pos: Any?, acnt: Any?): Any? {
 }
 
 // Apply the same rel8 bound to the compact streaming label table.
-fun xaCanShortBrPosP(lbl: Any?, pos: Any?, acnt: Any?, tbl: Any?, nearSize: Any?): Any? {
+private fun xaCanShortBrPosP(lbl: Any?, pos: Any?, acnt: Any?, tbl: Any?, nearSize: Any?): Any? {
     val info = xaLblGetVal(lbl, tbl)
     if (info == null) {
         return null
@@ -3842,7 +3842,7 @@ fun xaRelaxFnEvents(evts: Any?, newp: Any?, vbase: Any?, tbla: Any?, usemap: Any
 }
 
 // Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
-fun xaStreamFnEncInst(ins: Any?, vaddr: Any?, gtbl: Any?, ltbl: Any?, acc: Any?): Any? {
+private fun xaStreamFnEncInst(ins: Any?, vaddr: Any?, gtbl: Any?, ltbl: Any?, acc: Any?): Any? {
     val op = ins.first
     when (op) {
         7L -> {
@@ -4471,7 +4471,7 @@ fun xaAlignReqMask(insts: Any?, m: Long): Long {
 }
 
 // Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
-fun xaStreamFnPass2(insts: Any?, pos: Any?, vbase: Any?, gtbl: Any?, ltbl: Any?, brflags: Any?, acc: Any?): Any? {
+private fun xaStreamFnPass2(insts: Any?, pos: Any?, vbase: Any?, gtbl: Any?, ltbl: Any?, brflags: Any?, acc: Any?): Any? {
     if ((vbase and 63L) == 0L || (vbase and xaAlignReqMask(insts, 15L)) == 0L) {
         return xaStreamFnPass2Loop(insts, vbase + pos, gtbl, ltbl, brflags, acc)
     } else {
@@ -4542,7 +4542,7 @@ fun xaStreamAddFnIr(insts: Any?, vbase: Any?, sst: Any?): Any? {
 
 // Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 // `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
-fun xaStreamResolveRelsRev(rrels: Any?, last: Any?, cvbase: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaStreamResolveRelsRev(rrels: Any?, last: Any?, cvbase: Any?, tbl: Any?, acc: Any?): Any? {
     if (rrels == null) {
         return i64VecFromList(acc)
     } else {
@@ -4567,7 +4567,7 @@ fun xaStreamResolveRelsRev(rrels: Any?, last: Any?, cvbase: Any?, tbl: Any?, acc
 }
 
 // Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
-fun xaStreamResolveRels(rels: Any?, last: Any?, cvbase: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaStreamResolveRels(rels: Any?, last: Any?, cvbase: Any?, tbl: Any?, acc: Any?): Any? {
     when {
         rels == null -> {
             return i64VecFromList(null)
@@ -4582,7 +4582,7 @@ fun xaStreamResolveRels(rels: Any?, last: Any?, cvbase: Any?, tbl: Any?, acc: An
 }
 
 // Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
-fun xaStreamResolveChunk(el: Any?, tbl: Any?): Any? {
+private fun xaStreamResolveChunk(el: Any?, tbl: Any?): Any? {
     val pvec = el[0]
     val plen = el[1]
     val rels = el[2]
@@ -4592,7 +4592,7 @@ fun xaStreamResolveChunk(el: Any?, tbl: Any?): Any? {
 }
 
 // Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
-fun xaStreamResolveRef(el: Any?, rem: Any?, tbl: Any?, out: Any?): Any? {
+private fun xaStreamResolveRef(el: Any?, rem: Any?, tbl: Any?, out: Any?): Any? {
     val lbl = el.first
     val dst = xaLookupLabel(lbl, tbl)
     val nxt = el.second
@@ -4603,13 +4603,13 @@ fun xaStreamResolveRef(el: Any?, rem: Any?, tbl: Any?, out: Any?): Any? {
 
 // Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 // `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
-fun xaStreamResolveChunkTask(task: Any?): Any? {
+private fun xaStreamResolveChunkTask(task: Any?): Any? {
     val el = task.first
     return xaStreamResolveRels(el[2], el[1] - 1L, el[3], task.second, null)
 }
 
 // Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
-fun xaStreamCollectVecTasks(revacc: Any?, tbl: Any?, cnt: Any?, acc: Any?): Any? {
+private fun xaStreamCollectVecTasks(revacc: Any?, tbl: Any?, cnt: Any?, acc: Any?): Any? {
     if (revacc == null) {
         return Pair(cnt, acc)
     } else {
@@ -4623,7 +4623,7 @@ fun xaStreamCollectVecTasks(revacc: Any?, tbl: Any?, cnt: Any?, acc: Any?): Any?
 }
 
 // Convert a list of tasks into a vector for `pmap-vec`.
-fun xaStreamTasksToVec(xs: Any?): Any? {
+private fun xaStreamTasksToVec(xs: Any?): Any? {
     if (xs == null) {
         return emptyList()
     } else {
@@ -4633,7 +4633,7 @@ fun xaStreamTasksToVec(xs: Any?): Any? {
 
 // Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
 // patching scalar rel32 refs.
-fun xaStreamResolveParLoop(revacc: Any?, tbl: Any?, resVec: Any?, vidx: Any?, out: Any?): Any? {
+private fun xaStreamResolveParLoop(revacc: Any?, tbl: Any?, resVec: Any?, vidx: Any?, out: Any?): Any? {
     if (revacc == null) {
         return out
     } else {
@@ -4664,7 +4664,7 @@ fun xaStreamResolveParLoop(revacc: Any?, tbl: Any?, resVec: Any?, vidx: Any?, ou
 }
 
 // Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
-fun xaStreamResolveAll(revacc: Any?, tbl: Any?, out: Any?): Any? {
+private fun xaStreamResolveAll(revacc: Any?, tbl: Any?, out: Any?): Any? {
     val vc = xaStreamCollectVecTasks(revacc, tbl, 0L, null)
     val cnt = vc.first
     if (cnt >= 4L) {
@@ -4860,7 +4860,7 @@ fun xaStreamFinishJit(sst: Any?, udata: Any?, jitvbase: Any?): Any? {
 }
 
 // Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-fun xaPkHexLoop(`val`: Long, cnt: Long, acc: XaIrStrList): String {
+private fun xaPkHexLoop(`val`: Long, cnt: Long, acc: XaIrStrList): String {
     if (cnt <= 0L) {
         return xaJoinRev(acc)
     } else {
@@ -4871,7 +4871,7 @@ fun xaPkHexLoop(`val`: Long, cnt: Long, acc: XaIrStrList): String {
 }
 
 // Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-fun xaPvecChunkHexLoop(pvec: LongArray, plen: Long, rvec: LongArray, rlen: Long, pi: Long, ri: Long, acc: XaIrStrList): String {
+private fun xaPvecChunkHexLoop(pvec: LongArray, plen: Long, rvec: LongArray, rlen: Long, pi: Long, ri: Long, acc: XaIrStrList): String {
     if (pi >= plen) {
         return xaJoinRev(acc)
     } else {
@@ -4884,7 +4884,7 @@ fun xaPvecChunkHexLoop(pvec: LongArray, plen: Long, rvec: LongArray, rlen: Long,
 }
 
 // Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-fun xaChunkToHex(ch: Any?): String {
+private fun xaChunkToHex(ch: Any?): String {
     when {
         stringp(ch) -> {
             return xaHexAscii(ch)
@@ -4915,7 +4915,7 @@ fun xaChunksToHexLoop(xs: List<Any?>, acc: XaIrStrList): String {
 
 // Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
 // within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
-fun xaChunksToHexSafeLoop(xs: List<Any?>, tot: Long, acc: XaIrStrList): Any? {
+private fun xaChunksToHexSafeLoop(xs: List<Any?>, tot: Long, acc: XaIrStrList): Any? {
     if (xs == null) {
         if (tot <= 67108864L) {
             return xaJoinRev(acc)
@@ -5071,7 +5071,7 @@ fun xaObjX64Pass1(insts: Any?, pos: Any?, lmap: Any?, revOrd: Any?): Any? {
 }
 
 // Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
-fun xaObjX64NextNondotOff(ord: Any?, secEnd: Any?): Any? {
+private fun xaObjX64NextNondotOff(ord: Any?, secEnd: Any?): Any? {
     when {
         ord == null -> {
             return secEnd
@@ -5434,7 +5434,7 @@ fun xaObjX64OptGet(opts: Any?, key: Any?, defval: Any?): Any? {
 }
 
 // Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
-fun xaObjX64ApplySymNames(syms: Any?, nameM: Any?, acc: Any?): Any? {
+private fun xaObjX64ApplySymNames(syms: Any?, nameM: Any?, acc: Any?): Any? {
     if (syms == null) {
         return reverse(acc)
     } else {
@@ -5518,7 +5518,7 @@ fun xaEmitX64ObjBundle(codeInsts: Any?, dataInsts: Any?, bssSize: Any?, globalDe
 }
 
 // Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
-fun xaEncR15opRaw(opc: Any?, r: Any?, off: Any?, acc: Any?): Any? {
+private fun xaEncR15opRaw(opc: Any?, r: Any?, off: Any?, acc: Any?): Any? {
     val rex = xaRex(1L, xaRegHi(r), 0L, 1L)
     val mrm = xaModrm(2L, xaRegLo(r), 7L)
     val d32 = xaChkI32(off, "tc-r15-offset")
@@ -5526,7 +5526,7 @@ fun xaEncR15opRaw(opc: Any?, r: Any?, off: Any?, acc: Any?): Any? {
 }
 
 // Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
-fun xaEncMovR15i64Raw(off: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaEncMovR15i64Raw(off: Any?, imm: Any?, acc: Any?): Any? {
     val o32 = xaChkI32(off, "tc-r15-imm-off")
     val i32 = xaChkI32(imm, "tc-r15-imm-val")
     val __th_1 = acc
@@ -5610,7 +5610,7 @@ fun xaObjX64Pass1Opts(insts: Any?, pos: Any?, lmap: Any?, revOrd: Any?, tcR15P: 
 
 // Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
 // are resolved in place).
-fun xaObjX64Pass2CodeOpts(insts: Any?, pos: Any?, textM: Any?, dataM: Any?, bssM: Any?, extM: Any?, bytesAcc: Any?, relsAcc: Any?, tcR15P: Any?, win64P: Any?): Any? {
+private fun xaObjX64Pass2CodeOpts(insts: Any?, pos: Any?, textM: Any?, dataM: Any?, bssM: Any?, extM: Any?, bytesAcc: Any?, relsAcc: Any?, tcR15P: Any?, win64P: Any?): Any? {
     if (insts == null) {
         return Pair(bytesAcc, reverse(relsAcc))
     } else {
@@ -5753,13 +5753,13 @@ fun xaObjX64Pass2CodeOpts(insts: Any?, pos: Any?, textM: Any?, dataM: Any?, bssM
 }
 
 // Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
-fun xaObjX64Win64NonvolP(r: Any?): Any? {
+private fun xaObjX64Win64NonvolP(r: Any?): Any? {
     return (r == 3L || r == 5L || r == 6L || r == 7L || r == 12L || r == 13L || r == 14L || r == 15L)
 }
 
 // Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
 // ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
-fun xaObjX64UnwPreOkP(ins: Any?): Any? {
+private fun xaObjX64UnwPreOkP(ins: Any?): Any? {
     val op = ins.first
     when (op) {
         19L -> {
@@ -5799,7 +5799,7 @@ fun xaObjX64UnwFpClose(fn: Any?, ops: Any?, pro: Any?, nk: Any?): Any? {
 
 // Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
 // (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
-fun xaObjX64UnwDropAllocs(fn: Any?, ops: Any?, k: Any?): Any? {
+private fun xaObjX64UnwDropAllocs(fn: Any?, ops: Any?, k: Any?): Any? {
     when {
         k <= 0L -> {
             return ops
@@ -5816,7 +5816,7 @@ fun xaObjX64UnwDropAllocs(fn: Any?, ops: Any?, k: Any?): Any? {
 // Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
 // left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
 // prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
-fun xaObjX64UnwChkCutoff(fn: Any?, mode: Any?, insts: Any?): Any? {
+private fun xaObjX64UnwChkCutoff(fn: Any?, mode: Any?, insts: Any?): Any? {
     when {
         mode == "fppush" -> {
             return xaObjX64UnwChkTailPushes(fn, insts)
@@ -5831,7 +5831,7 @@ fun xaObjX64UnwChkCutoff(fn: Any?, mode: Any?, insts: Any?): Any? {
 }
 
 // Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
-fun xaObjX64UnwChkTailPushes(fn: Any?, insts: Any?): Any? {
+private fun xaObjX64UnwChkTailPushes(fn: Any?, insts: Any?): Any? {
     when {
         insts == null -> {
             return true
@@ -5852,7 +5852,7 @@ fun xaObjX64UnwChkTailPushes(fn: Any?, insts: Any?): Any? {
 }
 
 // True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save).
-fun xaObjX64UnwPrologOpP(ins: Any?): Any? {
+private fun xaObjX64UnwPrologOpP(ins: Any?): Any? {
     val op = ins.first
     return (op == 18L ||
         op == 20L ||
@@ -5864,7 +5864,7 @@ fun xaObjX64UnwPrologOpP(ins: Any?): Any? {
 }
 
 // Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
-fun xaObjX64UnwFinal(fn: Any?, mode: Any?, ops: Any?, pro: Any?, nk: Any?): Any? {
+private fun xaObjX64UnwFinal(fn: Any?, mode: Any?, ops: Any?, pro: Any?, nk: Any?): Any? {
     if (mode == "fppush") {
         return xaObjX64UnwFpClose(fn, ops, pro, nk)
     } else {
@@ -5882,7 +5882,7 @@ fun xaObjX64UnwEmit(fn: Any?, start: Any?, pos: Any?, pro: Any?, ops: Any?, acc:
 }
 
 // Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch).
-fun xaObjX64UnwZeroOffs(ops: Any?, acc: Any?): Any? {
+private fun xaObjX64UnwZeroOffs(ops: Any?, acc: Any?): Any? {
     if (ops == null) {
         return reverse(acc)
     } else {
@@ -6175,7 +6175,7 @@ fun xaObjX64CollectUnwind(insts: Any?, pos: Any?, tcR15P: Any?, fn: Any?, start:
 }
 
 // Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
-fun xaObjX64Win64Probes(k: Any?, n: Any?, acc: Any?): Any? {
+private fun xaObjX64Win64Probes(k: Any?, n: Any?, acc: Any?): Any? {
     if (k > n) {
         if ((n and 4095L) == 0L) {
             return acc

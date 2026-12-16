@@ -72,6 +72,7 @@ def xa_trmp_trec_smaps(trec):
         return xa_trmp_ident_smaps(xa_nth_safe(3, trec), None)
 
 # Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
+# local
 def xa_trmp_ident_smaps(ss, acc):
     if (pairp(ss) is None):
         return reverse(acc)
@@ -105,6 +106,7 @@ def xa_trmp_kw_p(x):
     )
 
 # Tests whether a datum is the `:type` keyword that heads an associated type entry.
+# local
 def xa_trmp_type_kw_p(x):
     return (symbolp(x) and (al_bool((not (x is None))) and al_equal(string_downcase(str(x)), ":type")))
 
@@ -113,6 +115,7 @@ def xa_trmp_assoc_entry_p(e):
     return (xa_trmp_type_kw_p(head(e)) if pairp(e) else None)
 
 # Position of a string in a list, or -1.
+# local
 def xa_trmp_index_of(s, xs, i):
     if (pairp(xs) is None):
         return -1
@@ -122,6 +125,7 @@ def xa_trmp_index_of(s, xs, i):
         return xa_trmp_index_of(s, tail(xs), (i + 1))
 
 # Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
+# local
 def xa_trmp_pick(xs, is_, acc):
     if (pairp(is_) is None):
         return reverse(acc)
@@ -237,6 +241,7 @@ def xa_trmp_has_assoc_p(xs):
         return xa_trmp_has_assoc_p(tail(xs))
 
 # Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
+# local
 def xa_trmp_nonident_super_p(xs, tp):
     if ((
         ((pairp(tail(xs)) and pairp(nth(1, xs))) if al_truthy(xa_tr_super_kw_p(head(xs))) else None)
@@ -250,6 +255,7 @@ def xa_trmp_nonident_super_p(xs, tp):
 
 # Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 # with its own diagnostics, when the declaring trait has one parameter).
+# local
 def xa_trmp_nonident_loop(es, tp):
     if (pairp(es) is None):
         return None
@@ -323,6 +329,7 @@ def xa_trmp_super_names_close(work, ctx):
     return xa_trmp_snc_loop(work, ctx, None, None, 0)
 
 # Breadth-first walk of `xa-trmp-super-names-close`.
+# local
 def xa_trmp_snc_loop(work, ctx, seen, acc, n):
     if ((pairp(work) is None) or (n > xa_tr_super_cap())):
         return reverse(acc)
@@ -336,6 +343,7 @@ def xa_trmp_snc_loop(work, ctx, seen, acc, n):
         ), ctx, xa_avl_put(head(work), True, seen), cons(head(work), acc), (n + 1))
 
 # Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat.
+# local
 def xa_trmp_super_entries(es, disp, low, tps, ctx, acc):
     if (pairp(es) is None):
         return reverse(acc)
@@ -344,6 +352,7 @@ def xa_trmp_super_entries(es, disp, low, tps, ctx, acc):
         return xa_trmp_super_entries(tail(es), disp, low, tps, ctx, (acc if al_truthy(xa_trmp_entry_member_p(e, acc)) else cons(e, acc)))
 
 # Tests whether an index-mapped supertrait entry is already in a list.
+# local
 def xa_trmp_entry_member_p(e, es):
     if (pairp(es) is None):
         return None
@@ -353,6 +362,7 @@ def xa_trmp_entry_member_p(e, es):
         return xa_trmp_entry_member_p(e, tail(es))
 
 # Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0.
+# local
 def xa_trmp_ident_names(sm, n, acc):
     if ((pairp(sm) is None) or (n > 1)):
         return reverse(acc)
@@ -457,6 +467,7 @@ def xa_trmp_method_dets(recs, tps, disp, ctx, acc):
 
 # Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
 # the return type mentions it, and the Section 2.9 diagnostic when neither does.
+# local
 def xa_trmp_dets_of(tps, ps, ret, mdisp, disp, ctx, acc):
     if (tps is None):
         return reverse(acc)
@@ -471,6 +482,7 @@ def xa_trmp_dets_of(tps, ps, ret, mdisp, disp, ctx, acc):
         return xa_trmp_dets_of(tail(tps), ps, ret, mdisp, disp, ctx, cons(cons(tp, (i if (i >= 0) else None)), acc))
 
 # Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1.
+# local
 def xa_trmp_param_mention(ps, tp, i, ctx):
     if (pairp(ps) is None):
         return -1
@@ -480,10 +492,12 @@ def xa_trmp_param_mention(ps, tp, i, ctx):
         return xa_trmp_param_mention(tail(ps), tp, (i + 1), ctx)
 
 # Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
+# local
 def xa_trmp_mentions_p(ty, tp, ctx):
     return xa_trmp_mentions_loop([ty], tp, ctx)
 
 # Explicit-stack walk of `xa-trmp-mentions-p`.
+# local
 def xa_trmp_mentions_loop(stk, tp, ctx):
     if (stk is None):
         return None
@@ -583,6 +597,7 @@ def xa_trmp_chk_rec_targets(f, ctx):
     return xa_trmp_chk_rec_targets_loop(xa_trmp_impl_targets(f), ivs, ctx)
 
 # Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
+# local
 def xa_trmp_chk_rec_targets_loop(tys, ivs, ctx):
     if (pairp(tys) is None):
         return True
@@ -596,6 +611,7 @@ def xa_trmp_chk_rec_targets_loop(tys, ivs, ctx):
 
 # Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
 # here and reported by the impl's own validation.
+# local
 def xa_trmp_rec_ivars(xs, acc):
     if (pairp(xs) is None):
         return reverse(acc)
@@ -660,6 +676,7 @@ def xa_trmp_all_in_p(xs, ys):
         return None
 
 # Parses every target position of an impl into patterns.
+# local
 def xa_trmp_parse_patterns(tys, ivs, tdisp, tydisp, ctx, acc):
     if (pairp(tys) is None):
         return reverse(acc)
@@ -667,6 +684,7 @@ def xa_trmp_parse_patterns(tys, ivs, tdisp, tydisp, ctx, acc):
         return xa_trmp_parse_patterns(tail(tys), ivs, tdisp, tydisp, ctx, cons(xa_trmp_parse_pattern(head(tys), ivs, tdisp, tydisp, ctx), acc))
 
 # Impl variables a list of patterns mentions, in order and with repeats.
+# local
 def xa_trmp_pattern_vars(pats, acc):
     if (pats is None):
         return reverse(acc)
@@ -687,6 +705,7 @@ def xa_trmp_chk_linear(vs, seen, tdisp):
         return xa_trmp_chk_linear(tail(vs), xa_avl_put(head(vs), True, seen), tdisp)
 
 # Every declared impl variable must occur in the target, which is what binds it at an instance.
+# local
 def xa_trmp_chk_used(ivs, vs, tdisp):
     if (ivs is None):
         return True
@@ -705,6 +724,7 @@ def xa_trmp_chk_anchor(pats, tdisp):
         return True
 
 # Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
+# local
 def xa_trmp_pattern_comp(p):
     if al_eq(head(p), sym("c")):
         return xa_tr_ty_comp(nth(1, p))
@@ -726,6 +746,7 @@ def xa_trmp_patterns_comp(pats, acc):
 
 # Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
 # constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
+# local
 def xa_trmp_pat_overlap_p(p, q):
     if (al_eq(head(p), sym("v")) or al_eq(head(q), sym("v"))):
         return True
@@ -769,6 +790,7 @@ def xa_trmp_note_ip(tlow, pats, tydisp, ctx):
 # Substitution an impl of a Wave-T15 trait instantiates the trait's signatures with: every trait parameter
 # bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
 # projections the substitution exposes (this impl's own bindings first, then every registered impl).
+# local
 def xa_trmp_impl_env(tps, targets, tlow, pats, binds, ctx):
     return xa_avl_put(" ?norm", [ctx, tlow, pats, binds], xa_tr_bind_ty_args(tps, targets, None))
 
@@ -854,6 +876,7 @@ def xa_trmp_lower_impl(f, ctx):
 # Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 # `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
 # and a note for the supertrait check that runs once the whole top level is lowered.
+# local
 def xa_trmp_reg_impl(info, trec, ctx):
     tlow = nth(0, info)
     pats = nth(2, info)
@@ -904,6 +927,7 @@ def xa_trmp_notes(ctx):
 
 # Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 # resolves its still-undetermined trait calls against.
+# local
 def xa_trmp_note_dc(ds, cl, ctx):
     if (ds is None):
         return ctx
@@ -913,10 +937,12 @@ def xa_trmp_note_dc(ds, cl, ctx):
 
 # Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
 # supertrait closure of both, as `((trait-low . args) ...)`.
+# local
 def xa_trmp_cons_of(self, ivars, ctx):
     return xa_trmp_close_cons(cons(self, xa_trmp_unary_cons(ivars, None)), ctx)
 
 # Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations.
+# local
 def xa_trmp_unary_cons(cps, acc):
     if (cps is None):
         return reverse(acc)
@@ -924,6 +950,7 @@ def xa_trmp_unary_cons(cps, acc):
         return xa_trmp_unary_cons(tail(cps), xa_trmp_unary_cons_1(head(head(cps)), tail(head(cps)), acc))
 
 # Pushes `(trait-low var)` for each trait of one variable's bound list.
+# local
 def xa_trmp_unary_cons_1(v, ts, acc):
     if (ts is None):
         return acc
@@ -932,10 +959,12 @@ def xa_trmp_unary_cons_1(v, ts, acc):
 
 # Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 # bounded by `xa-tr-super-cap`.
+# local
 def xa_trmp_close_cons(cs, ctx):
     return xa_trmp_close_loop(cs, ctx, None, None, 0)
 
 # Work-list walk of `xa-trmp-close-cons`.
+# local
 def xa_trmp_close_loop(work, ctx, seen, acc, n):
     if ((work is None) or (n > xa_tr_super_cap())):
         return reverse(acc)
@@ -948,10 +977,12 @@ def xa_trmp_close_loop(work, ctx, seen, acc, n):
         return xa_trmp_close_loop(xa_append_fast(tail(work), more), ctx, xa_avl_put(xa_trmp_con_key(c), True, seen), cons(c, acc), (n + 1))
 
 # Key of one constraint: its trait and the structural keys of its arguments.
+# local
 def xa_trmp_con_key(c):
     return xa_tr_k2(head(c), format_sexp(xa_trmp_keys(tail(c), None)))
 
 # The supertrait constraints one constraint's arguments induce through a trait's index maps.
+# local
 def xa_trmp_super_insts(sm, args, acc):
     if (sm is None):
         return reverse(acc)
@@ -971,6 +1002,7 @@ def xa_trmp_chk_supers(notes, ctx):
 
 # Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
 # on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
+# local
 def xa_trmp_chk_assoc_bounds(assocs, info, ctx):
     if (pairp(assocs) is None):
         return True
@@ -984,6 +1016,7 @@ def xa_trmp_chk_assoc_bounds(assocs, info, ctx):
             raise RuntimeError(("Impl error: associated type " + (nth(1, a) + (" of impl of trait " + (nth(1, info) + (" for " + (nth(4, info) + (" is bound to " + (xa_tr_ty_show(b) + (", which does not implement its bound " + xa_tr_trait_disp(bad, ctx)))))))))))
 
 # The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil.
+# local
 def xa_trmp_first_unmet(trs, ty, cps, ctx):
     if (pairp(trs) is None):
         return None
@@ -995,6 +1028,7 @@ def xa_trmp_first_unmet(trs, ty, cps, ctx):
 # Supertrait obligation of one Wave-T15 impl: a concrete impl needs a real impl of the required tuple (element
 # constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
 # constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
+# local
 def xa_trmp_super_ok_p(slow, req, info, ctx):
     if (nth(5, info) is None):
         return xa_trmp_has_impl_p(slow, req, ctx, 0)
@@ -1007,6 +1041,7 @@ def xa_trmp_super_ok_p(slow, req, info, ctx):
 
 # Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
 # variable is bound to, under the requiring impl's own constraints `cps`.
+# local
 def xa_trmp_entail_pcps(scps, env, cps, ctx):
     if (pairp(scps) is None):
         return True
@@ -1017,6 +1052,7 @@ def xa_trmp_entail_pcps(scps, env, cps, ctx):
 
 # Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
 # (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
+# local
 def xa_trmp_entail_ty(need, ty, cps, ctx):
     nm = (string_downcase(str(ty)) if (symbolp(ty) and (not (ty is None))) else None)
     if (ty is None):
@@ -1029,6 +1065,7 @@ def xa_trmp_entail_ty(need, ty, cps, ctx):
         return xa_tr_has_traits_p(need, ty, ctx, 0)
 
 # Tests whether a type mentions a variable some constraint entry of `cps` declares.
+# local
 def xa_trmp_mentions_cps_p(ty, cps):
     if (pairp(cps) is None):
         return None
@@ -1052,6 +1089,7 @@ def xa_trmp_ty_mentions_p(stk, nm):
         return xa_trmp_ty_mentions_p(tail(stk), nm)
 
 # Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits.
+# local
 def xa_trmp_chk_super_list(sm, info, ctx):
     if (sm is None):
         return True
@@ -1112,6 +1150,7 @@ def xa_trmp_match_pimpl(tys, pps):
             return cons(head(pps), env)
 
 # Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
+# local
 def xa_trmp_wild():
     return sym("__xat_w")
 
@@ -1136,6 +1175,7 @@ def xa_trmp_want_clear(tps):
 
 # Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 # variable can never be captured by a callee parameter of the same name.
+# local
 def xa_trmp_want_hyg(ty, tpset):
     if (ty is None):
         return ty
@@ -1150,11 +1190,13 @@ def xa_trmp_want_hyg(ty, tpset):
         return ty
 
 # Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
+# local
 def xa_trmp_want_hyg1(ty, tpset):
     return xa_trmp_want_hyg(ty, tpset)
 
 # Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 # bare container name.
+# local
 def xa_trmp_wild_p(ty):
     return (
         True
@@ -1171,6 +1213,7 @@ def xa_trmp_wild_p(ty):
     )
 
 # Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one.
+# local
 def xa_trmp_ptys(ps, acc):
     if (pairp(ps) is None):
         return reverse(acc)
@@ -1219,6 +1262,7 @@ def xa_trmp_want_ctor(hn0, n, w0, ctx):
         return xa_trmp_want_fields(hn0, w, ctx)
 
 # Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value.
+# local
 def xa_trmp_map_wants(v, n, i, acc):
     if (i >= n):
         return reverse(acc)
@@ -1227,6 +1271,7 @@ def xa_trmp_map_wants(v, n, i, acc):
 
 # Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
 # with the owner's type parameters bound from the expected type and any other left as the wildcard.
+# local
 def xa_trmp_want_fields(hn, w, ctx):
     h = al_or(xa_avl_get(("mkf:" + hn), ctx), lambda: xa_avl_get(("vf:" + hn), ctx))
     if ((h is None) or (xa_trmp_want_owner_p(head(tail(h)), w) is None)):
@@ -1238,6 +1283,7 @@ def xa_trmp_want_fields(hn, w, ctx):
 
 # Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 # expected type (a union, another struct) never lends the constructor its arguments.
+# local
 def xa_trmp_want_owner_p(owner, w):
     wh = (w if (symbolp(w) and (not (w is None))) else (head(w) if (pairp(w) and symbolp(head(w)) and (not (head(w) is None))) else None))
     return (al_equal(string_downcase(str(wh)), owner) if al_truthy(wh) else None)
@@ -1250,6 +1296,7 @@ def xa_trmp_unopt(w):
         return w
 
 # Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`.
+# local
 def xa_trmp_want_hyg_list(tys, env, tpset, acc):
     if (pairp(tys) is None):
         return reverse(acc)
@@ -1269,6 +1316,7 @@ def xa_trmp_note_fields(key, owner, tvs, fields, ctx):
 
 # Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
 # may also list positional types.
+# local
 def xa_trmp_field_tys(fs, tvs, adt, ctx, acc):
     if (pairp(fs) is None):
         return reverse(acc)
@@ -1288,6 +1336,7 @@ def xa_trmp_field_tys(fs, tvs, adt, ctx, acc):
 
 # Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
 # rather than a field named `list`.
+# local
 def xa_trmp_field_ty_head_p(h, ctx):
     return (
         (
@@ -1317,6 +1366,7 @@ def xa_trmp_rw_args_w(xs, dts, tpset, ienv, env, tps, ctx, st, acc, tacc):
 
 # Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
 # bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
+# local
 def xa_trmp_want_hyg_unbound(ty, tpset, ienv):
     if (ty is None):
         return ty
@@ -1335,6 +1385,7 @@ def xa_trmp_want_hyg_unbound(ty, tpset, ienv):
         return ty
 
 # Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
+# local
 def xa_trmp_want_hyg_unbound1(ty, tpset, ienv):
     return xa_trmp_want_hyg_unbound(ty, tpset, ienv)
 
@@ -1385,6 +1436,7 @@ def xa_trmp_match(pat, ty, tpset, env, ctx):
     return xa_trmp_match_loop([cons(pat, ty)], tpset, env, ctx)
 
 # Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
+# local
 def xa_trmp_match_loop(stk, tpset, env, ctx):
     if (stk is None):
         return env
@@ -1421,6 +1473,7 @@ def xa_trmp_match_loop(stk, tpset, env, ctx):
             return sym("fail")
 
 # One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
+# local
 def xa_trmp_match_sym(pat, ty, rem, tpset, env, ctx):
     s = string_downcase(str(pat))
     h = (xa_avl_get(s, env) if al_truthy(xa_sb_has_p(s, tpset)) else None)
@@ -1455,6 +1508,7 @@ def xa_trmp_rec_pairs(pat, ty, strict):
         return tail(r)
 
 # Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`.
+# local
 def xa_trmp_rec_pairs_loop(pfs, tfs, strict, n, acc):
     if (pfs is None):
         return cons(n, reverse(acc))
@@ -1469,6 +1523,7 @@ def xa_trmp_rec_pairs_loop(pfs, tfs, strict, n, acc):
 
 # Matches every argument of a call against its declared parameter type, failing at the first contradiction with
 # the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
+# local
 def xa_trmp_match_args(ps, tys, tpset, env, mdisp, i, ctx):
     if ((pairp(ps) is None) or (pairp(tys) is None)):
         return env
@@ -1481,6 +1536,7 @@ def xa_trmp_match_args(ps, tys, tpset, env, mdisp, i, ctx):
 
 # Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
 # binds nothing (the typechecker reports it).
+# local
 def xa_trmp_match_want(ret, want, tpset, env, ctx):
     if ((want is None) or (ret is None)):
         return env
@@ -1497,10 +1553,12 @@ def xa_trmp_match_want(ret, want, tpset, env, ctx):
             return env1
 
 # Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table).
+# local
 def xa_trmp_opt_ty_p(ty):
     return (pairp(ty) and (symbolp(head(ty)) and (al_equal(str(head(ty)), "?") and pairp(tail(ty)))))
 
 # Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order.
+# local
 def xa_trmp_unbound(tps, env, acc):
     if (tps is None):
         return reverse(acc)
@@ -1523,6 +1581,7 @@ def xa_trmp_scope_resolve(tlow, ttps, env, tps):
             return env
 
 # Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key).
+# local
 def xa_trmp_scope_hits(tlow, ttps, env, cs, acc):
     if (cs is None):
         return acc
@@ -1534,6 +1593,7 @@ def xa_trmp_scope_hits(tlow, ttps, env, cs, acc):
         return xa_trmp_scope_hits(tlow, ttps, env, tail(cs), acc)
 
 # Tests whether a constraint (by key) is in a list.
+# local
 def xa_trmp_con_in_p(c, cs):
     if (cs is None):
         return None
@@ -1543,6 +1603,7 @@ def xa_trmp_con_in_p(c, cs):
         return xa_trmp_con_in_p(c, tail(cs))
 
 # Tests whether every parameter `env` binds agrees with the constraint argument in its position.
+# local
 def xa_trmp_agree_p(ttps, args, env):
     if (ttps is None):
         return True
@@ -1564,6 +1625,7 @@ def xa_trmp_agree_p(ttps, args, env):
         return None
 
 # Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one.
+# local
 def xa_trmp_tuple_of(ttps, env, tdisp, mdisp):
     ub = xa_trmp_unbound(ttps, env, None)
     if pairp(ub):
@@ -1587,6 +1649,7 @@ def xa_trmp_cur_fn(tps):
         return tail(h)
 
 # Tests whether a type tuple mentions a type variable of the definition being rewritten.
+# local
 def xa_trmp_tuple_open_p(tys, tps):
     if (tys is None):
         return None
@@ -1596,6 +1659,7 @@ def xa_trmp_tuple_open_p(tys, tps):
         return xa_trmp_tuple_open_p(tail(tys), tps)
 
 # Display of a constraint `(Trait T ...)`.
+# local
 def xa_trmp_con_show(tdisp, tys):
     return format_sexp(cons(string_to_symbol(tdisp), tys))
 
@@ -1625,6 +1689,7 @@ def xa_trmp_entailed_p(tlow, tys, tps, ctx, d):
         return (xa_trmp_entail_tcps(nth(1, head(pm)), tail(pm), tps, ctx, (d + 1)) if al_truthy(pm) else None)
 
 # Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type.
+# local
 def xa_trmp_entail_tcps(cps, env, tps, ctx, d):
     if (pairp(cps) is None):
         return True
@@ -1634,6 +1699,7 @@ def xa_trmp_entail_tcps(cps, env, tps, ctx, d):
         return None
 
 # Each trait of a list entailed for one type inside a template.
+# local
 def xa_trmp_entail_traits(trs, ty, tps, ctx, d):
     if (pairp(trs) is None):
         return True
@@ -1643,12 +1709,14 @@ def xa_trmp_entail_traits(trs, ty, tps, ctx, d):
         return None
 
 # Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
+# local
 def xa_trmp_entailed_p1(tlow, tys, tps, ctx, d):
     return xa_trmp_entailed_p(tlow, tys, tps, ctx, d)
 
 # Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 # the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 # constraints is entailed in turn at the type arguments it binds.
+# local
 def xa_trmp_entail_unary(tlow, ty, tps, ctx, d):
     head_2 = (xa_tr_ty_head(ty) if (pairp(ty) and al_truthy(xa_asm_proper_list_p(ty))) else None)
     pr = (None if (head_2 is None) else xa_avl_get(("p:" + xa_tr_k2(tlow, head_2)), ctx))
@@ -1665,6 +1733,7 @@ def xa_trmp_entail_unary(tlow, ty, tps, ctx, d):
         return None
 
 # Checks the projection-typed parameters of a resolved call once every trait parameter is bound.
+# local
 def xa_trmp_chk_proj_args(ps, tys, env, tps, ctx, mdisp, i):
     if ((pairp(ps) is None) or (pairp(tys) is None)):
         return True
@@ -1685,6 +1754,7 @@ def xa_trmp_chk_proj_args(ps, tys, env, tps, ctx, mdisp, i):
             return xa_trmp_chk_proj_args(tail(ps), tail(tys), env, tps, ctx, mdisp, (i + 1))
 
 # Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed.
+# local
 def xa_trmp_inst_ptys(ps, env, tps, ctx, acc):
     if (pairp(ps) is None):
         return reverse(acc)
@@ -1737,6 +1807,7 @@ def xa_trmp_rw_method(hn, args, tys, tps, ctx, st):
 # a free parameter) is compiled once for every instantiation, so it must never become a runtime stub: it resolves
 # to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
 # an open type erased to `any`), or is rejected at compile time.
+# local
 def xa_trmp_rw_open_live(hn, args, tlow, tdisp, trec, tuple_2, rty, tps, ctx, st, mdisp):
     pm = xa_trmp_match_pimpl(tuple_2, xa_trmp_pp_of(tlow, ctx))
     env = (
@@ -1752,6 +1823,7 @@ def xa_trmp_rw_open_live(hn, args, tlow, tdisp, trec, tuple_2, rty, tps, ctx, st
 # Checks that a parameterized impl matched against an open tuple holds for every instantiation of the open
 # variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 # its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
+# local
 def xa_trmp_erase_env(pats, ivars, tys, env, tps):
     if al_truthy(xa_trmp_open_c_p(pats, tys, tps)):
         return sym("fail")
@@ -1759,6 +1831,7 @@ def xa_trmp_erase_env(pats, ivars, tys, env, tps):
         return xa_trmp_erase_loop(ivars, env, tps)
 
 # Tests whether some concrete pattern position of a match meets an open type.
+# local
 def xa_trmp_open_c_p(pats, tys, tps):
     if ((pats is None) or (pairp(tys) is None)):
         return None
@@ -1768,6 +1841,7 @@ def xa_trmp_open_c_p(pats, tys, tps):
         return xa_trmp_open_c_p(tail(pats), tail(tys), tps)
 
 # Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints.
+# local
 def xa_trmp_erase_loop(ivars, env, tps):
     if (ivars is None):
         return env
@@ -1782,6 +1856,7 @@ def xa_trmp_erase_loop(ivars, env, tps):
             return xa_trmp_erase_loop(tail(ivars), xa_avl_put(nm, sym("any"), env), tps)
 
 # Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols).
+# local
 def xa_trmp_pats_inst(pats, env, acc):
     if (pats is None):
         return reverse(acc)
@@ -1816,6 +1891,7 @@ def xa_trmp_stub_call(mrec, ptys, rty, args):
 
 # Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
 # parameterized impl (element constraints and supertrait obligations checked per instance).
+# local
 def xa_trmp_rw_conc(hn, args, tlow, tdisp, trec, tuple_2, rty, ctx, st):
     ident = xa_trmp_tuple_ident(tuple_2)
     im = (None if (ident is None) else xa_avl_get(("im:" + xa_tr_k3(tlow, ident, hn)), ctx))
@@ -1871,6 +1947,7 @@ def xa_trmp_has_impl_p(tlow, tys, ctx, d):
         )
 
 # Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at.
+# local
 def xa_trmp_chk_conc_supers(sm, tuple_2, tdisp, ctx):
     if (sm is None):
         return True
@@ -1903,6 +1980,7 @@ def xa_trmp_eq_con_p(c):
 # `(unary multi eqs)` where `unary` lists `(var trait-disp)` for a single-parameter constraint on a bare header
 # variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
 # equality constraints as `(projection . type)`.
+# local
 def xa_trmp_where_cons(cs, fname, alltp, ctx, un, mu, eqs):
     if (pairp(cs) is None):
         return [reverse(un), reverse(mu), reverse(eqs)]
@@ -1952,6 +2030,7 @@ def xa_trmp_where_cons(cs, fname, alltp, ctx, un, mu, eqs):
                 return xa_trmp_where_cons(tail(cs), fname, alltp, ctx, un, cons(cons(tlow, tail(c_2)), mu), eqs)
 
 # Header type variables a constraint list mentions (anywhere in its arguments).
+# local
 def xa_trmp_cons_vars(cs, alltp, acc):
     if (cs is None):
         return acc
@@ -1959,6 +2038,7 @@ def xa_trmp_cons_vars(cs, alltp, acc):
         return xa_trmp_cons_vars(tail(cs), alltp, xa_trmp_vars_in([tail(head(cs))], alltp, acc))
 
 # Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
+# local
 def xa_trmp_vars_in(stk, alltp, acc):
     if (stk is None):
         return acc
@@ -1977,6 +2057,7 @@ def xa_trmp_vars_in(stk, alltp, acc):
 # Merges the shorthand constraints, the unary `:where` constraints and the variables the other constraints
 # mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
 # specialization is keyed by.
+# local
 def xa_trmp_merge_cps(alltp, cps0, un, mvars, acc):
     if (alltp is None):
         return reverse(acc)
@@ -1991,6 +2072,7 @@ def xa_trmp_merge_cps(alltp, cps0, un, mvars, acc):
         ))
 
 # Trait names the unary `:where` constraints give one variable.
+# local
 def xa_trmp_un_traits(v, un, acc):
     if (un is None):
         return reverse(acc)
@@ -2012,6 +2094,7 @@ def xa_trmp_chk_hdr_determined(alltp, ptys, ret, fname, ctx):
 
 # Projection entailment of a signature: every projection over header variables needs a constraint (with its
 # supertrait closure) of the trait owning the associated type at the same arguments.
+# local
 def xa_trmp_chk_proj_entail(stk, cl, alltp, ctx):
     if (stk is None):
         return True
@@ -2029,6 +2112,7 @@ def xa_trmp_chk_proj_entail(stk, cl, alltp, ctx):
         return xa_trmp_chk_proj_entail(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), cl, alltp, ctx)
 
 # Rejects a projection in a signature outside a trait-constrained scope (a plain definition).
+# local
 def xa_trmp_chk_no_proj(ptys, ret, fname, ctx):
     p = xa_trmp_first_proj([ptys, ret], ctx)
     if (p is None):
@@ -2037,6 +2121,7 @@ def xa_trmp_chk_no_proj(ptys, ret, fname, ctx):
         raise RuntimeError(("Type error: projection " + (string_downcase(format_sexp(p)) + " used outside a trait-constrained scope")))
 
 # First projection inside a list of type expressions, or nil.
+# local
 def xa_trmp_first_proj(stk, ctx):
     if (stk is None):
         return None
@@ -2062,6 +2147,7 @@ def xa_trmp_generic_cons(hdr, fname, alltp, cps0, ps, ret, ctx):
         return xa_trmp_generic_cons_1(hdr, fname, alltp, cps0, ps, ret, ctx)
 
 # Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types.
+# local
 def xa_trmp_generic_cons_1(hdr, fname, alltp, cps0, ps, ret, ctx):
     wc = xa_trmp_where_cons((xa_trmp_split_where(tail(hdr)) if pairp(hdr) else None), fname, alltp, ctx, None, None, None)
     mu = nth(1, wc)
@@ -2079,6 +2165,7 @@ def xa_trmp_generic_cons_1(hdr, fname, alltp, cps0, ps, ret, ctx):
         return [cps, mu, eqs]
 
 # Both sides of every equality constraint, as one list of types.
+# local
 def xa_trmp_eq_types(eqs, acc):
     if (eqs is None):
         return acc
@@ -2103,6 +2190,7 @@ def xa_trmp_values_want(bnds):
         return None
 
 # Marks each element of a type list `"nil"` when absent, for the all-typed test.
+# local
 def xa_trmp_nil_marks(ts, acc):
     if (ts is None):
         return acc
@@ -2110,6 +2198,7 @@ def xa_trmp_nil_marks(ts, acc):
         return xa_trmp_nil_marks(tail(ts), cons(("nil" if (head(ts) is None) else "t"), acc))
 
 # Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`.
+# local
 def xa_trmp_rw_keep(xs, env, tps, ctx, st, acc, tacc):
     if (pairp(xs) is None):
         return [reverse(acc), reverse(tacc), st]
@@ -2119,6 +2208,7 @@ def xa_trmp_rw_keep(xs, env, tps, ctx, st, acc, tacc):
 
 # Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
 # equality constraints), failing at the first contradiction.
+# local
 def xa_trmp_match_gargs(ps, tys, tpset, env, fname, i, ctx):
     if ((pairp(ps) is None) or (pairp(tys) is None)):
         return env
@@ -2133,11 +2223,13 @@ def xa_trmp_match_gargs(ps, tys, tpset, env, fname, i, ctx):
 # Checks the multi-parameter and equality constraints of one constrained generic call at the binding `benv`:
 # inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 # constraint must hold after projection normalization.
+# local
 def xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, fname):
     _m = xa_trmp_chk_gcons_mu(mu, benv, tps, ctx)
     return xa_trmp_chk_gcons_eq(eqs, benv, tps, ctx, fname)
 
 # Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
+# local
 def xa_trmp_chk_gcons_mu(mu, benv, tps, ctx):
     if (mu is None):
         return True
@@ -2149,6 +2241,7 @@ def xa_trmp_chk_gcons_mu(mu, benv, tps, ctx):
         return xa_trmp_chk_gcons_mu(tail(mu), benv, tps, ctx)
 
 # Instantiates each type of a list at `benv` and fixes its projections.
+# local
 def xa_trmp_fix_list(tys, benv, tps, ctx, acc):
     if (pairp(tys) is None):
         return reverse(acc)
@@ -2156,6 +2249,7 @@ def xa_trmp_fix_list(tys, benv, tps, ctx, acc):
         return xa_trmp_fix_list(tail(tys), benv, tps, ctx, cons(xa_trat_fix_ty(xa_tr_subst_env(head(tys), benv), tps, ctx), acc))
 
 # Equality constraint loop of `xa-trmp-chk-gcons`.
+# local
 def xa_trmp_chk_gcons_eq(eqs, benv, tps, ctx, fname):
     if (eqs is None):
         return True
@@ -2169,6 +2263,7 @@ def xa_trmp_chk_gcons_eq(eqs, benv, tps, ctx, fname):
             raise RuntimeError(("Type error: " + (xa_tr_ty_show(raw) + (" is " + (xa_tr_ty_show(lhs) + (", but " + (fname + (" requires " + xa_tr_ty_show(rhs)))))))))
 
 # True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+# local
 def xa_trmp_skolems_bound_p(stk, tps):
     if (stk is None):
         return True
@@ -2272,6 +2367,7 @@ def xa_trmp_rw_generic(hn, args, tys, tps, ctx, st):
 
 # Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 # fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
+# local
 def xa_trmp_ret_only_set(alltp, ptys, ctx, acc):
     if (alltp is None):
         return acc
@@ -2282,6 +2378,7 @@ def xa_trmp_ret_only_set(alltp, ptys, ctx, acc):
 
 # Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
 # and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
+# local
 def xa_trmp_scope_cons(fnlow, g, ctx):
     dc = xa_avl_get(("dc:" + fnlow), ctx)
     return xa_trmp_close_cons(xa_append_fast(
@@ -2294,6 +2391,7 @@ def xa_trmp_scope_cons(fnlow, g, ctx):
     ), ctx)
 
 # Puts one entry into a mode map only when its value is non-nil.
+# local
 def xa_trmp_put_some(k, v, tps):
     if (v is None):
         return tps
@@ -2307,6 +2405,7 @@ def xa_trmp_def_tps(fnlow, tps, ctx):
     return xa_trmp_put_some(" ?cons", (None if (dc is None) else tail(dc)), xa_avl_put(" ?fn", fnlow, tps))
 
 # Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads.
+# local
 def xa_trmp_eq_keys(eqs, tps, ctx, acc):
     if (eqs is None):
         return reverse(acc)
@@ -2341,6 +2440,7 @@ def xa_trmp_chk_tps(fnlow, g, tps0, ctx):
 # Every projection `(Assoc T ...)` an in-scope constraint induces (one per associated type of its trait), so a
 # check copy declares a synthetic parameter for a projection a called method returns without the template ever
 # writing it.
+# local
 def xa_trmp_cons_projs(cs, ctx, acc):
     if (pairp(cs) is None):
         return acc
@@ -2349,6 +2449,7 @@ def xa_trmp_cons_projs(cs, ctx, acc):
         return xa_trmp_cons_projs(tail(cs), ctx, (acc if (r is None) else xa_trmp_assoc_apps(xa_trmp_trec_assocs(r), tail(head(cs)), acc)))
 
 # `(assoc . args)` for each associated type declaration of a list.
+# local
 def xa_trmp_assoc_apps(as_, args, acc):
     if (pairp(as_) is None):
         return acc
@@ -2356,6 +2457,7 @@ def xa_trmp_assoc_apps(as_, args, acc):
         return xa_trmp_assoc_apps(tail(as_), args, cons(cons(string_to_symbol(head(head(as_))), args), acc))
 
 # Right-hand sides of equality constraints `((projection . T) ...)`.
+# local
 def xa_trmp_eq_rhs(eqs, acc):
     if (pairp(eqs) is None):
         return acc
@@ -2363,6 +2465,7 @@ def xa_trmp_eq_rhs(eqs, acc):
         return xa_trmp_eq_rhs(tail(eqs), cons(tail(head(eqs)), acc))
 
 # Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`).
+# local
 def xa_trmp_norm_list(tys, tps, ctx, acc):
     if (tys is None):
         return reverse(acc)
@@ -2379,11 +2482,13 @@ def xa_trmp_norm_prot(ty, tps, ctx):
         return xa_trat_normalize(ty, ctx, None)
 
 # Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler).
+# local
 def xa_trmp_tv_pfx():
     return "__xat_tv_"
 
 # Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
 # declared type and is kept.
+# local
 def xa_trmp_tv_hide(ty, tps):
     if (ty is None):
         return ty
@@ -2403,10 +2508,12 @@ def xa_trmp_tv_hide(ty, tps):
         return ty
 
 # Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
+# local
 def xa_trmp_tv_hide1(ty, tps):
     return xa_trmp_tv_hide(ty, tps)
 
 # Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
+# local
 def xa_trmp_tv_unhide(ty):
     if (ty is None):
         return ty
@@ -2423,6 +2530,7 @@ def xa_trmp_tv_unhide(ty):
         return ty
 
 # Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
+# local
 def xa_trmp_tv_unhide1(ty):
     return xa_trmp_tv_unhide(ty)
 
@@ -2454,6 +2562,7 @@ def xa_trmp_spec_tps(fnlow, g, tyenv, tps0, ctx):
     return xa_trmp_put_some(" ?cons", xa_trmp_subst_cons(xa_trmp_scope_cons(fnlow, g, ctx), tyenv, None), xa_avl_put(" ?fn", fnlow, xa_avl_put(" ?sub", tyenv, tps0)))
 
 # Instantiates the arguments of each constraint of a list at a substitution.
+# local
 def xa_trmp_subst_cons(cs, env, acc):
     if (cs is None):
         return reverse(acc)
@@ -2461,6 +2570,7 @@ def xa_trmp_subst_cons(cs, env, acc):
         return xa_trmp_subst_cons(tail(cs), env, cons(cons(head(head(cs)), xa_trmp_subst_all(tail(head(cs)), env, None)), acc))
 
 # Substitutes every type of a list.
+# local
 def xa_trmp_subst_all(tys, env, acc):
     if (pairp(tys) is None):
         return reverse(acc)
@@ -2484,6 +2594,7 @@ def xa_trmp_meta2_trait(tlow, trec):
     )
 
 # Method tuples of a meta2 trait record (the contract slot always present).
+# local
 def xa_trmp_meta2_methods(recs, acc):
     if (recs is None):
         return reverse(acc)
@@ -2492,6 +2603,7 @@ def xa_trmp_meta2_methods(recs, acc):
         return xa_trmp_meta2_methods(tail(recs), cons([nth(1, r), xa_tr_meta_params(nth(2, r), None), nth(3, r), nth(4, r), xa_nth_safe(6, r)], acc))
 
 # Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record.
+# local
 def xa_trmp_meta2_assocs(as_, acc):
     if (as_ is None):
         return reverse(acc)
@@ -2499,6 +2611,7 @@ def xa_trmp_meta2_assocs(as_, acc):
         return xa_trmp_meta2_assocs(tail(as_), cons([head(head(as_)), nth(2, head(as_))], acc))
 
 # Names of the methods of a trait that carry a default body.
+# local
 def xa_trmp_defaulted(recs, acc):
     if (recs is None):
         return reverse(acc)
@@ -2571,6 +2684,7 @@ def xa_trmp_meta2_impl(f, ctx):
 
 # A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 # helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
+# local
 def xa_trmp_iface_inh_methods(ms, tlow, comp, pimpl, ctx):
     r = (None if al_truthy(pimpl) else xa_trmp_trec(tlow, ctx))
     if (r is None):
@@ -2673,6 +2787,7 @@ def xa_trmp_inh_stubs(f, h, tf):
         return xa_trmp_inh_stub_loop(tail(tail(tf)), have, tlow, comp, env, sg, None)
 
 # Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
+# local
 def xa_trmp_bind_env(bs, env):
     if (bs is None):
         return env
@@ -2684,6 +2799,7 @@ def xa_trmp_bind_env(bs, env):
         ))
 
 # One `def` per default member of a trait body the impl does not define.
+# local
 def xa_trmp_inh_stub_loop(ms, have, tlow, comp, env, sg, acc):
     if (pairp(ms) is None):
         return reverse(acc)
@@ -2738,6 +2854,7 @@ def xa_trmp_iface_pats(tys, ivs, acc):
         ))
 
 # Mangled component of published patterns, the parameterized-impl naming contract.
+# local
 def xa_trmp_iface_pcomp(pats, acc):
     if (pats is None):
         return acc
@@ -2832,6 +2949,7 @@ def xa_trmp_seed_trait2(f, ctx):
     return xa_trat_add_names(assocs, tlow, xa_tr_add_methods(recs, tlow, xa_avl_put(("t:" + tlow), rec, ctx)))
 
 # Method records of a seeded meta2 trait.
+# local
 def xa_trmp_seed_methods2(ms, tps, acc):
     if (ms is None):
         return reverse(acc)
@@ -2854,6 +2972,7 @@ def xa_trmp_seed_methods2(ms, tps, acc):
         ))
 
 # Associated type declarations of a seeded meta2 trait.
+# local
 def xa_trmp_seed_assocs(as_, acc):
     if (as_ is None):
         return reverse(acc)
@@ -2861,6 +2980,7 @@ def xa_trmp_seed_assocs(as_, acc):
         return xa_trmp_seed_assocs(tail(as_), cons([head(head(as_)), head(head(as_)), nth(1, head(as_))], acc))
 
 # Internal pattern of one published pattern.
+# local
 def xa_trmp_unpub_pat(p):
     if stringp(p):
         return [sym("c"), string_to_symbol(p)]
@@ -2870,6 +2990,7 @@ def xa_trmp_unpub_pat(p):
         return [sym("v"), string_downcase(str(p))]
 
 # Internal patterns of a published pattern list.
+# local
 def xa_trmp_unpub_pats(ps, acc):
     if (ps is None):
         return reverse(acc)
@@ -2877,6 +2998,7 @@ def xa_trmp_unpub_pats(ps, acc):
         return xa_trmp_unpub_pats(tail(ps), cons(xa_trmp_unpub_pat(head(ps)), acc))
 
 # Target type expression one published pattern stands for (display and component computation).
+# local
 def xa_trmp_pat_type(p):
     if stringp(p):
         return string_to_symbol(p)
@@ -2886,6 +3008,7 @@ def xa_trmp_pat_type(p):
         return p
 
 # Display tuple of published patterns.
+# local
 def xa_trmp_pat_types(ps, acc):
     if (ps is None):
         return reverse(acc)
@@ -2934,6 +3057,7 @@ def xa_trmp_super_spec_names(sp, acc):
         return acc
 
 # Names of each applied header of a supertrait list.
+# local
 def xa_trmp_super_spec_list(es, acc):
     if (pairp(es) is None):
         return acc
@@ -2951,6 +3075,7 @@ def xa_trmp_seed_note_old(f, trec, ctx):
         return ctx
 
 # `((var trait-disp ...) ...)` declarations of a seeded parameterized impl.
+# local
 def xa_trmp_seed_ivars(es, acc):
     if (es is None):
         return reverse(acc)
@@ -2958,6 +3083,7 @@ def xa_trmp_seed_ivars(es, acc):
         return xa_trmp_seed_ivars(tail(es), cons(cons(head(head(es)), tail(head(es))), acc))
 
 # `((assoc . type) ...)` bindings of a seeded impl.
+# local
 def xa_trmp_seed_binds(es, acc):
     if (es is None):
         return reverse(acc)
@@ -2966,6 +3092,7 @@ def xa_trmp_seed_binds(es, acc):
 
 # Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
 # (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
+# local
 def xa_trmp_chk_not_seeded(rec, tdisp, tlow, ctx):
     if (nth(4, rec) is None):
         why = xa_trxu_pimpl_refusal(tlow, xa_trmp_patterns_comp(nth(0, rec), None), ctx)
@@ -2978,6 +3105,7 @@ def xa_trmp_chk_not_seeded(rec, tdisp, tlow, ctx):
 
 # Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
 # published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
+# local
 def xa_trmp_chk_seeded_defaults(dl, seen, tdisp, tlow, ctx):
     if (pairp(dl) is None):
         return True

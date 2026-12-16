@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_binding/2, xa_air_rt_s_slice/2, xa_air_rt_s_mut_slice/2, xa_air_rt_s_params/4, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_loop/6, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_relax/3, xa_air_rt_s_dists_loop/3, xa_air_rt_s_dists/2, xa_air_rt_s_bound/3, xa_air_rt_s_direct_p/4, xa_air_rt_s_prove/4, xa_air_rt_s_rev/2, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_feasible_p/1, xa_air_rt_s_split/5, xa_air_rt_s_elim_pair/3, xa_air_rt_s_elim_ins/3, xa_air_rt_s_digits_p/3, xa_air_rt_s_sar_of_len_p/2, xa_air_rt_s_sar_atoms_for/3, xa_air_rt_s_elim_one/2, xa_air_rt_s_elim_ones/2, xa_air_rt_s_elim_mmio_align/2, xa_air_rt_s_elim/2, xa_air_rt_s_elim_all/2, xa_air_rt_s_shift/4, xa_air_rt_s_max/2, xa_air_rt_s_join_dst/5, xa_air_rt_s_join_src/5, xa_air_rt_s_common/3, xa_air_rt_s_join/2, xa_air_rt_s_join_all/2, xa_air_rt_s_mentions_p/2, xa_air_rt_s_assigned/2, xa_air_rt_s_room_p/3, xa_air_rt_s_room_keys/5, xa_air_rt_s_syms/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_value_syms/2, xa_air_rt_s_rel_add/3, xa_air_rt_s_rel_any_p/2, xa_air_rt_s_rel_flow/4, xa_air_rt_s_rel_binds/3, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_fix/2, xa_air_rt_s_relevant/2, xa_air_rt_s_slice_syms/2, xa_air_rt_s_rel_map/2, xa_air_rt_s_rel_p/2, xa_air_rt_s_small_lit/1, xa_air_rt_s_const_form/2, xa_air_rt_s_small_lit_env/2, xa_air_rt_s_sar_atom/2, xa_air_rt_s_lin_atom/2, xa_air_rt_s_lin_peel/3, xa_air_rt_s_lin_sum/4, xa_air_rt_s_lin/3, xa_air_rt_s_fact_lin/4, xa_air_rt_s_rel_lin/3, xa_air_rt_s_nonneg_p/2, xa_air_rt_s_cmp_facts/6, xa_air_rt_s_cmp_facts_lin/6, xa_air_rt_s_cond_facts/4, xa_air_rt_s_conj_facts/4, xa_air_rt_s_assign_if/4, xa_air_rt_s_upper/3, xa_air_rt_s_mask_upper/3, xa_air_rt_s_upper_atom/3, xa_air_rt_s_upper_merge/3, xa_air_rt_s_upper_loop/4, xa_air_rt_s_unsigned_upper/3, xa_air_rt_s_pow2_shift/1, xa_air_rt_s_scale_expr/2, xa_air_rt_s_sar_margin/4, xa_air_rt_s_sar_bounds_loop/7, xa_air_rt_s_sar_add_bounds/3, xa_air_rt_s_sar_bounds/3, xa_air_rt_s_disp_safe_p/3, xa_air_rt_s_scaled_inbounds_p/5, xa_air_rt_s_assign/4, xa_air_rt_s_assign_lin/3, xa_air_rt_s_check_mode/5, xa_air_rt_s_small_top_p/3, xa_air_rt_s_provable/3, xa_air_rt_s_cands_ys/6, xa_air_rt_s_loop_cands/4, xa_air_rt_s_brk_elim/4, xa_air_rt_s_expr/4, xa_air_rt_s_bool_args/5, xa_air_rt_s_expr_type/3, xa_air_rt_s_unop_p/1, xa_air_rt_s_binop_p/1, xa_air_rt_s_binop_target/1, xa_air_rt_s_shift_p/1, xa_air_rt_s_shift_expr/3, xa_air_rt_s_if_value/3, xa_air_rt_s_eq_root/8, xa_air_rt_s_split_base_off/5, xa_air_rt_s_mem_sym/1, xa_air_rt_s_vmax/1, xa_air_rt_s_val_atom_in_range_p/4, xa_air_rt_s_val_range_loop/3, xa_air_rt_s_val_in_range_p/5, xa_air_rt_s_emit_elided_load/7, xa_air_rt_s_emit_elided_store/9, xa_air_rt_s_add_mmio_align/4, xa_air_rt_s_mmio_aligned_p/4, xa_air_rt_s_read_span/2, xa_air_rt_s_after_access/6, xa_air_rt_s_after_read_loop/4, xa_air_rt_s_after_read/4, xa_air_rt_s_bindings/5, xa_air_rt_s_let_bindings/8, xa_air_rt_s_sym_names/2, xa_air_rt_s_stmts/6, xa_air_rt_s_scope/4, xa_air_rt_s_arm/4, xa_air_rt_s_rewrite_add_cmp/4, xa_air_rt_s_atomic_form/3, xa_air_rt_s_mmio_form/4, xa_air_rt_s_stmt/4, xa_air_rt_s_i64_lit_p/1, xa_air_rt_s_bl_atom_p/2, xa_air_rt_s_bl_term_p/2, xa_air_rt_s_bl_cond_loop/3, xa_air_rt_s_bl_cond_p/2, xa_air_rt_s_neg_cmp/1, xa_air_rt_s_bl_bits/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_bl_bits_args/5, xa_air_rt_s_bl_if/5, xa_air_rt_s_bl_ret_pair/2, xa_air_rt_s_proven_p/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_fold_and_loop/4, xa_air_rt_s_guard_count/2, xa_air_rt_s_loop_lens/4, xa_air_rt_s_nonneg_lens/2, xa_air_rt_s_lens_test/1, xa_air_rt_s_inv_atom_p/2, xa_air_rt_s_inv_p/2, xa_air_rt_s_inv_term/4, xa_air_rt_s_inv_args/5, xa_air_rt_s_hoist_while/3, xa_air_rt_s_split_last/2, xa_air_rt_s_while/4, xa_air_rt_s_lookup_struct/2, xa_air_rt_s_lookup_field/3, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_parse_struct/2, xa_air_rt_s_pfx_p/2, xa_air_rt_s_mod_fn_name/1, xa_air_rt_s_param_kinds/3, xa_air_rt_s_call_args/6, xa_air_rt_s_parse_def_attrs/1, xa_air_rt_s_check_def_attrs/2, xa_air_rt_s_expand_call_leaf/4, xa_air_rt_s_io_op_p/1, xa_air_rt_s_push_inits/2, xa_air_rt_s_collect_deps/3, xa_air_rt_s_sync_callee_p/2, xa_air_rt_s_dag_dfs/3, xa_air_rt_s_push_visits/2, xa_air_rt_s_check_dag/3, xa_air_rt_s_scan_mod/6, xa_air_rt_s_expand_in/4, xa_air_rt_s_expand/1, xa_air_rt_s_expand_defs/5, xa_air_rt_s_expand_mod/1, xa_air_rt_s_fold_cond/3, xa_air_rt_s_fold_or_loop/4, xa_air_rt_s_emit_if_fused/4, xa_air_rt_s_has_continue_p/1, xa_air_rt_s_sym_eq_p/3, xa_air_rt_s_try_invert_versioned/6, xa_air_rt_s_emit_versioned/6, xa_air_rt_s_isa_expr_p/1, xa_air_rt_s_isa_stmt_p/1, xa_air_rt_s_isa_mv_p/1, xa_air_rt_s_expand_isa_expr/3, xa_air_rt_s_expand_isa_stmt/3, xa_air_rt_s_expand_let_mv/4]).
+-export([xa_air_rt_s_form_p/2, xa_air_rt_s_name/1, xa_air_rt_s_zero/0, xa_air_rt_s_small_p/1, xa_air_rt_s_fact_add/4, xa_air_rt_s_fact_add_all/2, xa_air_rt_s_bound/3, xa_air_rt_s_prove/4, xa_air_rt_s_atoms/2, xa_air_rt_s_src_edges/3, xa_air_rt_s_digits_p/3, xa_air_rt_s_sar_of_len_p/2, xa_air_rt_s_elim_ones/2, xa_air_rt_s_elim/2, xa_air_rt_s_join_all/2, xa_air_rt_s_assigned/2, xa_air_rt_s_flow_syms/2, xa_air_rt_s_rel_pass/3, xa_air_rt_s_rel_p/2, xa_air_rt_s_cond_facts/4, xa_air_rt_s_check_mode/5, xa_air_rt_s_provable/3, xa_air_rt_s_expr/4, xa_air_rt_s_expr_type/3, xa_air_rt_s_add_mmio_align/4, xa_air_rt_s_mmio_aligned_p/4, xa_air_rt_s_stmts/6, xa_air_rt_s_rewrite_add_cmp/4, xa_air_rt_s_bl_fold/3, xa_air_rt_s_fold_and/3, xa_air_rt_s_lens_test/1, xa_air_rt_s_hoist_while/3, xa_air_rt_s_split_last/2, xa_air_rt_s_field_width/1, xa_air_rt_s_align_up/2, xa_air_rt_s_parse_fields/5, xa_air_rt_s_pfx_p/2, xa_air_rt_s_parse_def_attrs/1, xa_air_rt_s_collect_deps/3, xa_air_rt_s_expand/1, xa_air_rt_s_expand_mod/1, xa_air_rt_s_try_invert_versioned/6]).
 
 %% Returns true if form x is a proper list of exact length n.
 xa_air_rt_s_form_p(X, N) ->
@@ -26,6 +26,7 @@ xa_air_rt_s_name(X) ->
     end.
 
 %% Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
+% local
 xa_air_rt_s_binding(X, Env) ->
     Nm = xa_air_rt_s_name(X),
     Entry = xa_sb_get(Nm, Env),
@@ -35,6 +36,7 @@ xa_air_rt_s_binding(X, Env) ->
     end.
 
 %% Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+% local
 xa_air_rt_s_slice(X, Env) ->
     B = xa_air_rt_s_binding(X, Env),
     case (is_list(B) andalso B =/= []) of
@@ -43,6 +45,7 @@ xa_air_rt_s_slice(X, Env) ->
     end.
 
 %% Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+% local
 xa_air_rt_s_mut_slice(X, Env) ->
     B = xa_air_rt_s_binding(X, Env),
     case ((is_list(B) andalso B =/= []) andalso al_truthy(al_nth(2, B))) of
@@ -51,6 +54,7 @@ xa_air_rt_s_mut_slice(X, Env) ->
     end.
 
 %% Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+% local
 xa_air_rt_s_params(Ps, Env, AbiRev, PtrRev) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> [Env, lists:reverse(AbiRev), lists:reverse(PtrRev)];
@@ -105,6 +109,7 @@ xa_air_rt_s_fact_add(Fs, A, B, C) ->
     end.
 
 %% Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
+% local
 xa_air_rt_s_fact_add_loop(Fs, Xs, A, B, C, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons([A, B, C], Fs);
@@ -129,6 +134,7 @@ xa_air_rt_s_fact_add_all(Fs, Xs) ->
     end.
 
 %% One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
+% local
 xa_air_rt_s_relax(Cs, Dist, Changed) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> al_cons(Changed, Dist);
@@ -148,6 +154,7 @@ xa_air_rt_s_relax(Cs, Dist, Changed) ->
     end.
 
 %% Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts).
+% local
 xa_air_rt_s_dists_loop(Fs, Dist, Rounds) ->
     R = xa_air_rt_s_relax(Fs, Dist, nil),
     case al_null(al_car(R)) of
@@ -159,6 +166,7 @@ xa_air_rt_s_dists_loop(Fs, Dist, Rounds) ->
     end.
 
 %% Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
+% local
 xa_air_rt_s_dists(Fs, Src) ->
     xa_air_rt_s_dists_loop(Fs, xa_sb_put(Src, 0, #{}), xa_list_len(Fs)).
 
@@ -175,6 +183,7 @@ xa_air_rt_s_bound(Fs, A, B) ->
     end.
 
 %% Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search).
+% local
 xa_air_rt_s_direct_p(Fs, A, B, C) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> nil;
@@ -196,6 +205,7 @@ xa_air_rt_s_prove(Fs, A, B, C) ->
     end.
 
 %% Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
+% local
 xa_air_rt_s_rev(Fs, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> Acc;
@@ -234,12 +244,14 @@ xa_air_rt_s_src_edges(Atoms, Src, Acc) ->
     end.
 
 %% Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
+% local
 xa_air_rt_s_feasible_p(Fs) ->
     (not al_null(xa_air_rt_s_dists(xa_air_rt_s_src_edges(xa_air_rt_s_atoms(Fs, nil), "xa-s-src", Fs), "xa-s-src"))).
 
 %% Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
 %% (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
 %% contradiction without mentioning x.
+% local
 xa_air_rt_s_split(Fs, X, Ins, Outs, Rest) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> [Ins, Outs, Rest];
@@ -262,6 +274,7 @@ xa_air_rt_s_split(Fs, X, Ins, Outs, Rest) ->
     end.
 
 %% Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2.
+% local
 xa_air_rt_s_elim_pair(In, Outs, Fs) ->
     case (Outs =:= nil orelse Outs =:= []) of
         true -> Fs;
@@ -279,6 +292,7 @@ xa_air_rt_s_elim_pair(In, Outs, Fs) ->
     end.
 
 %% Combines every (u x c1) fact with every (x v c2) fact.
+% local
 xa_air_rt_s_elim_ins(Ins, Outs, Fs) ->
     case (Ins =:= nil orelse Ins =:= []) of
         true -> Fs;
@@ -316,6 +330,7 @@ xa_air_rt_s_sar_of_len_p(A, LenNm) ->
     end.
 
 %% Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
+% local
 xa_air_rt_s_sar_atoms_for(Atoms, LenNm, Acc) ->
     case (Atoms =:= nil orelse Atoms =:= []) of
         true -> Acc;
@@ -332,6 +347,7 @@ xa_air_rt_s_sar_atoms_for(Atoms, LenNm, Acc) ->
     end.
 
 %% Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
+% local
 xa_air_rt_s_elim_one(Fs, X) ->
     Sp = xa_air_rt_s_split(Fs, X, nil, nil, nil),
     xa_air_rt_s_elim_ins(al_nth(0, Sp), al_nth(1, Sp), al_nth(2, Sp)).
@@ -344,6 +360,7 @@ xa_air_rt_s_elim_ones(Fs, Xs) ->
     end.
 
 %% Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
+% local
 xa_air_rt_s_elim_mmio_align(Fs, LenNm) ->
     xa_air_rt_s_elim_ones(Fs, [("xa-s-al4-" ++ LenNm), ("xa-s-al8-" ++ LenNm)]).
 
@@ -360,6 +377,7 @@ xa_air_rt_s_elim(Fs, X) ->
     end.
 
 %% Eliminates every atom named in xs.
+% local
 xa_air_rt_s_elim_all(Fs, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Fs;
@@ -368,6 +386,7 @@ xa_air_rt_s_elim_all(Fs, Xs) ->
 
 %% Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
 %% (x x c) is unchanged by the shift.
+% local
 xa_air_rt_s_shift(Fs, X, K, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> Acc;
@@ -394,6 +413,7 @@ xa_air_rt_s_shift(Fs, X, K, Acc) ->
     end.
 
 %% Returns the larger of two bounds.
+% local
 xa_air_rt_s_max(A, B) ->
     case (A > B) of
         true -> A;
@@ -401,6 +421,7 @@ xa_air_rt_s_max(A, B) ->
     end.
 
 %% Adds the join of both paths' bounds of each a - src (a in atoms) to acc.
+% local
 xa_air_rt_s_join_dst(Atoms, Src, D1, D2, Acc) ->
     case (Atoms =:= nil orelse Atoms =:= []) of
         true -> Acc;
@@ -427,6 +448,7 @@ xa_air_rt_s_join_dst(Atoms, Src, D1, D2, Acc) ->
     end.
 
 %% Adds joined bounds for every source atom in srcs.
+% local
 xa_air_rt_s_join_src(Srcs, Atoms, F1, F2, Acc) ->
     case (Srcs =:= nil orelse Srcs =:= []) of
         true -> Acc;
@@ -442,6 +464,7 @@ xa_air_rt_s_join_src(Srcs, Atoms, F1, F2, Acc) ->
     end.
 
 %% Keeps the atoms of xs that also occur in ys.
+% local
 xa_air_rt_s_common(Xs, Ys, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -453,6 +476,7 @@ xa_air_rt_s_common(Xs, Ys, Acc) ->
 
 %% Facts holding after either of two paths: every bound derivable on both, at the weaker constant
 %% (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
+% local
 xa_air_rt_s_join(F1, F2) ->
     case (F1 =:= F2) of
         true -> F1;
@@ -474,6 +498,7 @@ xa_air_rt_s_join_all(Fss, Fs) ->
     end.
 
 %% Returns true if the source expression x mentions any symbol in names.
+% local
 xa_air_rt_s_mentions_p(Stk, Names) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -514,6 +539,7 @@ xa_air_rt_s_assigned(Stk, Acc) ->
 %% Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
 %% Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
 %% e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
+% local
 xa_air_rt_s_room_p(Fs, P, K) ->
     case ((P =:= xa_air_rt_s_zero()) orelse (K == 0)) of
         true -> true;
@@ -541,6 +567,7 @@ xa_air_rt_s_room_p(Fs, P, K) ->
     end.
 
 %% Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim.
+% local
 xa_air_rt_s_room_keys(Ks, D, P, Lim, Zcap) ->
     case ((Ks =:= nil orelse Ks =:= []) orelse (D =:= nil orelse D =:= [])) of
         true -> nil;
@@ -565,6 +592,7 @@ xa_air_rt_s_room_keys(Ks, D, P, Lim, Zcap) ->
     end.
 
 %% Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
+% local
 xa_air_rt_s_syms(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -611,6 +639,7 @@ xa_air_rt_s_flow_syms(Stk, Acc) ->
     end.
 
 %% Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
+% local
 xa_air_rt_s_value_syms(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -639,6 +668,7 @@ xa_air_rt_s_value_syms(Stk, Acc) ->
     end.
 
 %% Adds the symbols of xs missing from rel; returns (changed . rel).
+% local
 xa_air_rt_s_rel_add(Xs, Rel, Changed) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(Changed, Rel);
@@ -649,6 +679,7 @@ xa_air_rt_s_rel_add(Xs, Rel, Changed) ->
     end.
 
 %% Returns true if any symbol of xs is in rel.
+% local
 xa_air_rt_s_rel_any_p(Xs, Rel) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -660,6 +691,7 @@ xa_air_rt_s_rel_any_p(Xs, Rel) ->
 
 %% Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
 %% e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
+% local
 xa_air_rt_s_rel_flow(X, E, Rel, Changed) ->
     Xs = xa_air_rt_s_value_syms([E], nil),
     case al_truthy(xa_air_rt_in_list_p(X, Rel)) of
@@ -671,6 +703,7 @@ xa_air_rt_s_rel_flow(X, E, Rel, Changed) ->
     end.
 
 %% Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
+% local
 xa_air_rt_s_rel_binds(Bs, Rel, Changed) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> al_cons(Changed, Rel);
@@ -796,6 +829,7 @@ xa_air_rt_s_rel_pass(Stk, Rel, Changed) ->
     end.
 
 %% Repeats relevance passes over the body until no symbol is added.
+% local
 xa_air_rt_s_rel_fix(Body, Rel) ->
     R = xa_air_rt_s_rel_pass(Body, Rel, nil),
     case al_truthy(al_car(R)) of
@@ -806,10 +840,12 @@ xa_air_rt_s_rel_fix(Body, Rel) ->
 %% Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
 %% parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
 %% the fact graph small and only ever loses precision.
+% local
 xa_air_rt_s_relevant(Body, Seeds) ->
     xa_air_rt_s_rel_map(xa_air_rt_s_rel_fix(Body, Seeds), #{}).
 
 %% Symbols of the slice parameters in a typed parameter list (the relevance seeds).
+% local
 xa_air_rt_s_slice_syms(Ps, Acc) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> Acc;
@@ -822,6 +858,7 @@ xa_air_rt_s_slice_syms(Ps, Acc) ->
     end.
 
 %% Converts a symbol list into a name-string set.
+% local
 xa_air_rt_s_rel_map(Syms, M) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> M;
@@ -849,6 +886,7 @@ xa_air_rt_s_rel_p(A, Env) ->
     end.
 
 %% Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
+% local
 xa_air_rt_s_small_lit(X) ->
     case (is_number(X) andalso (not is_float(X)) andalso al_truthy(xa_air_rt_s_small_p(X))) of
         true -> X;
@@ -856,6 +894,7 @@ xa_air_rt_s_small_lit(X) ->
     end.
 
 %% Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil.
+% local
 xa_air_rt_s_const_form(X, Env) ->
     Stbl = xa_sb_get_val("xa-s-structs", Env),
     case ((Stbl =:= nil orelse Stbl =:= []) orelse (not (is_list(X) andalso X =/= []))) of
@@ -888,6 +927,7 @@ xa_air_rt_s_const_form(X, Env) ->
     end.
 
 %% Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil.
+% local
 xa_air_rt_s_small_lit_env(X, Env) ->
     K = xa_air_rt_s_small_lit(X),
     case (not (K =:= nil orelse K =:= [])) of
@@ -901,10 +941,12 @@ xa_air_rt_s_small_lit_env(X, Env) ->
     end.
 
 %% Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
+% local
 xa_air_rt_s_sar_atom(K, LenNm) ->
     ("xa-s-sar-" ++ (al_str(K) ++ ("-" ++ LenNm))).
 
 %% Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
+% local
 xa_air_rt_s_lin_atom(X, Env) ->
     K = xa_air_rt_s_small_lit_env(X, Env),
     case (not (K =:= nil orelse K =:= [])) of
@@ -953,6 +995,7 @@ xa_air_rt_s_lin_atom(X, Env) ->
 
 %% Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 %% Returns (innermost-term . constants innermost-first).
+% local
 xa_air_rt_s_lin_peel(X, Env, Ks) ->
     case (al_truthy(xa_air_rt_s_form_p(X, 3)) andalso ((al_car(X) =:= '+') orelse (al_car(X) =:= '-'))) of
         true ->
@@ -979,6 +1022,7 @@ xa_air_rt_s_lin_peel(X, Env, Ks) ->
     end.
 
 %% Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
+% local
 xa_air_rt_s_lin_sum(Fs, P, K, Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> al_cons(P, K);
@@ -990,6 +1034,7 @@ xa_air_rt_s_lin_sum(Fs, P, K, Ks) ->
     end.
 
 %% Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
+% local
 xa_air_rt_s_lin(X, Env, Fs) ->
     Pk = xa_air_rt_s_lin_peel(X, Env, nil),
     Base = xa_air_rt_s_lin_atom(al_car(Pk), Env),
@@ -999,6 +1044,7 @@ xa_air_rt_s_lin(X, Env, Fs) ->
     end.
 
 %% Records lin(a) - lin(b) <= c when both sides are linear terms.
+% local
 xa_air_rt_s_fact_lin(Fs, La, Lb, C) ->
     case ((La =:= nil orelse La =:= []) orelse (Lb =:= nil orelse Lb =:= [])) of
         true -> Fs;
@@ -1006,6 +1052,7 @@ xa_air_rt_s_fact_lin(Fs, La, Lb, C) ->
     end.
 
 %% Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
+% local
 xa_air_rt_s_rel_lin(X, Env, Fs) ->
     L = xa_air_rt_s_lin(X, Env, Fs),
     case ((not (L =:= nil orelse L =:= [])) andalso al_truthy(xa_air_rt_s_rel_p(al_car(L), Env))) of
@@ -1014,6 +1061,7 @@ xa_air_rt_s_rel_lin(X, Env, Fs) ->
     end.
 
 %% Returns true if linear term l is provably >= 0.
+% local
 xa_air_rt_s_nonneg_p(Fs, L) ->
     case (not (L =:= nil orelse L =:= [])) of
         true ->
@@ -1022,6 +1070,7 @@ xa_air_rt_s_nonneg_p(Fs, L) ->
     end.
 
 %% Adds the facts implied by comparison `(op a b)` evaluating to pol.
+% local
 xa_air_rt_s_cmp_facts(Op, A, B, Pol, Env, Fs) ->
     case (Op =:= '>') of
         true -> xa_air_rt_s_cmp_facts_lin('<', B, A, Pol, Env, Fs);
@@ -1038,6 +1087,7 @@ xa_air_rt_s_cmp_facts(Op, A, B, Pol, Env, Fs) ->
     end.
 
 %% Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
+% local
 xa_air_rt_s_cmp_facts_lin(Op, A, B, Pol, Env, Fs) ->
     Fa = xa_air_rt_s_after_read(A, Env, Fs, Fs),
     Fs_1 = xa_air_rt_s_after_read(B, Env, Fs, Fa),
@@ -1108,6 +1158,7 @@ xa_air_rt_s_cond_facts(C, Pol, Env, Fs) ->
     end.
 
 %% Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order.
+% local
 xa_air_rt_s_conj_facts(Cs, Pol, Env, Fs) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Fs;
@@ -1115,6 +1166,7 @@ xa_air_rt_s_conj_facts(Cs, Pol, Env, Fs) ->
     end.
 
 %% Facts after local x takes the value of an if-expression: the join of both arms under their conditions.
+% local
 xa_air_rt_s_assign_if(Fs, X, E, Env) ->
     xa_air_rt_s_join(
         xa_air_rt_s_assign(xa_air_rt_s_cond_facts(al_nth(1, E), true, Env, Fs), X, al_nth(2, E), Env),
@@ -1122,6 +1174,7 @@ xa_air_rt_s_assign_if(Fs, X, E, Env) ->
     ).
 
 %% Returns the absolute upper bound of a linear expression, if known against zero.
+% local
 xa_air_rt_s_upper(E, Env, Fs) ->
     L = xa_air_rt_s_lin(E, Env, Fs),
     Hi = case (L =:= nil orelse L =:= []) of
@@ -1134,6 +1187,7 @@ xa_air_rt_s_upper(E, Env, Fs) ->
     end.
 
 %% A nonnegative AND operand bounds the result above and clears its sign bit.
+% local
 xa_air_rt_s_mask_upper(E, Env, Fs) ->
     C = xa_air_rt_s_const_form(E, Env),
     K = case is_number(E) of
@@ -1153,6 +1207,7 @@ xa_air_rt_s_mask_upper(E, Env, Fs) ->
     end.
 
 %% Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions.
+% local
 xa_air_rt_s_upper_atom(E, Env, Fs) ->
     Span = xa_air_rt_s_read_span(E, Env),
     case (not (Span =:= nil orelse Span =:= [])) of
@@ -1176,6 +1231,7 @@ xa_air_rt_s_upper_atom(E, Env, Fs) ->
     end.
 
 %% Combines two bounds, rejecting additions and multiplications that can wrap into the signed range.
+% local
 xa_air_rt_s_upper_merge(Op, A, B) ->
     case (Op =:= 'bit-and') of
         true -> case (A =:= nil orelse A =:= []) of
@@ -1202,6 +1258,7 @@ xa_air_rt_s_upper_merge(Op, A, B) ->
     end.
 
 %% Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only.
+% local
 xa_air_rt_s_upper_loop(Work, Vals, Env, Fs) ->
     case (Work =:= nil orelse Work =:= []) of
         true -> al_car(Vals);
@@ -1266,10 +1323,12 @@ xa_air_rt_s_upper_loop(Work, Vals, Env, Fs) ->
     end.
 
 %% Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved.
+% local
 xa_air_rt_s_unsigned_upper(E, Env, Fs) ->
     xa_air_rt_s_upper_loop([[expr, E]], nil, Env, Fs).
 
 %% Returns exponent k (1..30) when c == 2^k, or nil otherwise.
+% local
 xa_air_rt_s_pow2_shift(C) ->
     case (is_number(C) andalso (not is_float(C)) andalso (C >= 2) andalso (C =< 1073741824)) of
         true ->
@@ -1282,6 +1341,7 @@ xa_air_rt_s_pow2_shift(C) ->
     end.
 
 %% Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
+% local
 xa_air_rt_s_scale_expr(E, Env) ->
     case (not al_truthy(xa_air_rt_s_form_p(E, 3))) of
         true -> nil;
@@ -1310,6 +1370,7 @@ xa_air_rt_s_scale_expr(E, Env) ->
 
 %% Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
 %% Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
+% local
 xa_air_rt_s_sar_margin(Fs, Lb, SarAtom, K) ->
     case (not al_truthy(xa_air_rt_s_nonneg_p(Fs, Lb))) of
         true -> nil;
@@ -1334,6 +1395,7 @@ xa_air_rt_s_sar_margin(Fs, Lb, SarAtom, K) ->
     end.
 
 %% Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
+% local
 xa_air_rt_s_sar_bounds_loop(Atoms, Pfx, Plen, Fs, Lb, K, Acc) ->
     case (Atoms =:= nil orelse Atoms =:= []) of
         true -> Acc;
@@ -1359,6 +1421,7 @@ xa_air_rt_s_sar_bounds_loop(Atoms, Pfx, Plen, Fs, Lb, K, Acc) ->
     end.
 
 %% Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
+% local
 xa_air_rt_s_sar_add_bounds(Fs, X, Bs) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> Fs;
@@ -1372,6 +1435,7 @@ xa_air_rt_s_sar_add_bounds(Fs, X, Bs) ->
     end.
 
 %% Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
+% local
 xa_air_rt_s_sar_bounds(Fs, E, Env) ->
     Sc = xa_air_rt_s_scale_expr(E, Env),
     case (Sc =:= nil orelse Sc =:= []) of
@@ -1387,6 +1451,7 @@ xa_air_rt_s_sar_bounds(Fs, E, Env) ->
     end.
 
 %% Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
+% local
 xa_air_rt_s_disp_safe_p(Ks, Cur, MaxDisp) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
@@ -1399,6 +1464,7 @@ xa_air_rt_s_disp_safe_p(Ks, Cur, MaxDisp) ->
     end.
 
 %% Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
+% local
 xa_air_rt_s_scaled_inbounds_p(Idx, N, W, Env, Fs) ->
     Pk = xa_air_rt_s_lin_peel(Idx, Env, nil),
     Sc = xa_air_rt_s_scale_expr(al_car(Pk), Env),
@@ -1424,6 +1490,7 @@ xa_air_rt_s_scaled_inbounds_p(Idx, N, W, Env, Fs) ->
     end.
 
 %% Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
+% local
 xa_air_rt_s_assign(Fs, X, E, Env) ->
     case (not al_truthy(xa_air_rt_s_rel_p(X, Env))) of
         true -> xa_air_rt_s_elim(Fs, X);
@@ -1453,6 +1520,7 @@ xa_air_rt_s_assign(Fs, X, E, Env) ->
     end.
 
 %% Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
+% local
 xa_air_rt_s_assign_lin(Fs, X, L) ->
     case ((L =:= nil orelse L =:= []) orelse al_truthy(xa_air_rt_s_sum_has_p(al_car(L), X))) of
         true -> xa_air_rt_s_elim(Fs, X);
@@ -1499,6 +1567,7 @@ xa_air_rt_s_check_mode(Idx, Sl, W, Env, Fs) ->
 
 %% True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
 %% guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
+% local
 xa_air_rt_s_small_top_p(Fs, L, W) ->
     U = xa_air_rt_s_bound(Fs, al_car(L), xa_air_rt_s_zero()),
     ((not (U =:= nil orelse U =:= [])) andalso ((U + (al_cdr(L) + W)) =< 4611686018427387904)).
@@ -1526,6 +1595,7 @@ xa_air_rt_s_provable(Fs, Cands, Acc) ->
     end.
 
 %% Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
+% local
 xa_air_rt_s_cands_ys(Ys, X, Dfw, Dbw, Assigned, Acc) ->
     case (Ys =:= nil orelse Ys =:= []) of
         true -> Acc;
@@ -1557,6 +1627,7 @@ xa_air_rt_s_cands_ys(Ys, X, Dfw, Dbw, Assigned, Acc) ->
     end.
 
 %% Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
+% local
 xa_air_rt_s_loop_cands(Xs, Fs, Assigned, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1578,6 +1649,7 @@ xa_air_rt_s_loop_cands(Xs, Fs, Assigned, Acc) ->
     end.
 
 %% Drops facts about names from the break-point fact sets recorded since old (they leave a let scope).
+% local
 xa_air_rt_s_brk_elim(Brk, Old, Names, Acc) ->
     case ((Brk =:= Old) orelse (not (is_list(Brk) andalso Brk =/= []))) of
         true -> xa_rev_prepend(Acc, Brk);
@@ -1600,6 +1672,7 @@ xa_air_rt_s_expr(X, Want, Env, Fs) ->
     end.
 
 %% Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
+% local
 xa_air_rt_s_bool_args(Xs, Pol, Env, Fs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -1763,10 +1836,12 @@ end | [xa_air_rt_s_binop_target(Op), A_1, B_1]];
     end.
 
 %% Returns true if op is a whitelisted total 64-bit unary ALU operator.
+% local
 xa_air_rt_s_unop_p(Op) ->
     xa_air_rt_in_list_p(Op, [ctz, clz, popcnt, 'popcnt-swar', bswap64, neg, 'bit-not']).
 
 %% Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
+% local
 xa_air_rt_s_binop_p(Op) ->
     xa_air_rt_in_list_p(
         Op,
@@ -1793,6 +1868,7 @@ xa_air_rt_s_binop_p(Op) ->
     ).
 
 %% Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
+% local
 xa_air_rt_s_binop_target(Op) ->
     case (Op =:= 'bit-and') of
         true -> 'and';
@@ -1809,10 +1885,12 @@ xa_air_rt_s_binop_target(Op) ->
     end.
 
 %% Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
+% local
 xa_air_rt_s_shift_p(Op) ->
     xa_air_rt_in_list_p(Op, [shl, shr, sar]).
 
 %% Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
+% local
 xa_air_rt_s_shift_expr(Op, A, B) ->
     N = case is_number(B) of
         true -> al_mod((al_mod(B, 64) + 64), 64);
@@ -1826,6 +1904,7 @@ xa_air_rt_s_shift_expr(Op, A, B) ->
     end.
 
 %% Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy.
+% local
 xa_air_rt_s_if_value(C, A, B) ->
     case (is_number(A) andalso is_number(B)) of
         true ->
@@ -1869,6 +1948,7 @@ xa_air_rt_s_if_value(C, A, B) ->
 
 %% Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
 %% such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
+% local
 xa_air_rt_s_eq_root(Fs, Cur, Atom, BaseK, MaxOff, Env, BestR, BestD) ->
     case (Cur =:= nil orelse Cur =:= []) of
         true ->
@@ -1895,6 +1975,7 @@ xa_air_rt_s_eq_root(Fs, Cur, Atom, BaseK, MaxOff, Env, BestR, BestD) ->
 
 %% Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
 %% canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
+% local
 xa_air_rt_s_split_base_off(IdxSrc, ExtraOff, W, Env, Fs) ->
     L = xa_air_rt_s_lin(IdxSrc, Env, Fs),
     case (L =:= nil orelse L =:= []) of
@@ -1920,6 +2001,7 @@ xa_air_rt_s_split_base_off(IdxSrc, ExtraOff, W, Env, Fs) ->
     end.
 
 %% Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
+% local
 xa_air_rt_s_mem_sym(W) ->
     case (W == 1) of
         true -> i8;
@@ -1933,6 +2015,7 @@ xa_air_rt_s_mem_sym(W) ->
     end.
 
 %% Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
+% local
 xa_air_rt_s_vmax(W) ->
     case (W == 1) of
         true -> 255;
@@ -1946,6 +2029,7 @@ xa_air_rt_s_vmax(W) ->
     end.
 
 %% Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
+% local
 xa_air_rt_s_val_atom_in_range_p(E, Vmax, Env, Fs) ->
     case (is_number(E) andalso (not is_float(E))) of
         true -> ((E >= 0) andalso (E =< Vmax));
@@ -1962,6 +2046,7 @@ xa_air_rt_s_val_atom_in_range_p(E, Vmax, Env, Fs) ->
     end.
 
 %% Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
+% local
 xa_air_rt_s_val_range_loop(Stk, Env, Fuel) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -2030,10 +2115,12 @@ xa_air_rt_s_val_range_loop(Stk, Env, Fuel) ->
     end.
 
 %% True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
+% local
 xa_air_rt_s_val_in_range_p(E, Vmax, Env, Fs, Fuel) ->
     xa_air_rt_s_val_range_loop([[E, Vmax, Fs]], Env, al_wrap((Fuel * 4))).
 
 %% Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
+% local
 xa_air_rt_s_emit_elided_load(W, ExtraOff, Sl, IdxSrc, Idx, Env, Fs) ->
     Ptr = al_car(Sl),
     Slen = al_nth(1, Sl),
@@ -2067,6 +2154,7 @@ xa_air_rt_s_emit_elided_load(W, ExtraOff, Sl, IdxSrc, Idx, Env, Fs) ->
     end.
 
 %% Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
+% local
 xa_air_rt_s_emit_elided_store(W, ExtraOff, Sl, IdxSrc, Idx, ValSrc, Val, Env, Fs) ->
     Ptr = al_car(Sl),
     Slen = al_nth(1, Sl),
@@ -2172,6 +2260,7 @@ xa_air_rt_s_mmio_aligned_p(Sl, Idx, W, Fs) ->
     end.
 
 %% Describes a checked read as (slice index span width), or nil for a different expression.
+% local
 xa_air_rt_s_read_span(E, Env) ->
     case (not (is_list(E) andalso E =/= [])) of
         true -> nil;
@@ -2221,6 +2310,7 @@ xa_air_rt_s_read_span(E, Env) ->
 
 %% Learns the minimum length and index bounds on the continuation of a checked access.
 %% Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
+% local
 xa_air_rt_s_after_access(Sl, Index, Span, Env, Entry, Fs) ->
     N = al_str(al_nth(1, Sl)),
     Z = xa_air_rt_s_zero(),
@@ -2238,6 +2328,7 @@ xa_air_rt_s_after_access(Sl, Index, Span, Env, Entry, Fs) ->
     end.
 
 %% Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
+% local
 xa_air_rt_s_after_read_loop(Stk, Env, Entry, Fs) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Fs;
@@ -2280,10 +2371,12 @@ xa_air_rt_s_after_read_loop(Stk, Env, Entry, Fs) ->
     end.
 
 %% Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
+% local
 xa_air_rt_s_after_read(E, Env, Entry, Fs) ->
     xa_air_rt_s_after_read_loop([E], Env, Entry, Fs).
 
 %% Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
+% local
 xa_air_rt_s_bindings(Bs, Env, Fs, Acc, Names) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> [lists:reverse(Acc), Env, Fs, Names];
@@ -2308,6 +2401,7 @@ xa_air_rt_s_bindings(Bs, Env, Fs, Acc, Names) ->
 %% Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 %% Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
 %% Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
+% local
 xa_air_rt_s_let_bindings(Bs, OuterEnv, BodyEnv, Fs0, Fs, Seen, Acc, Syms) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> [lists:reverse(Acc), BodyEnv, Fs, xa_air_rt_s_sym_names(Syms, nil)];
@@ -2341,6 +2435,7 @@ xa_air_rt_s_let_bindings(Bs, OuterEnv, BodyEnv, Fs0, Fs, Seen, Acc, Syms) ->
     end.
 
 %% Converts bound symbols to their name strings.
+% local
 xa_air_rt_s_sym_names(Syms, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
@@ -2391,6 +2486,7 @@ xa_air_rt_s_stmts(Xs, Env, Fs, Brk, Acc, Exits) ->
     end.
 
 %% Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
+% local
 xa_air_rt_s_scope(Head, B, Body, Brk) ->
     R = xa_air_rt_s_stmts(Body, al_nth(1, B), al_nth(2, B), Brk, nil, nil),
     Names = al_nth(3, B),
@@ -2402,6 +2498,7 @@ xa_air_rt_s_scope(Head, B, Body, Brk) ->
     ].
 
 %% Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt.
+% local
 xa_air_rt_s_arm(X, Env, Fs, Brk) ->
     R = xa_air_rt_s_stmts([X], Env, Fs, Brk, nil, nil),
     [al_car(al_nth(0, R)), al_nth(1, R), al_nth(2, R), al_nth(3, R)].
@@ -2474,6 +2571,7 @@ xa_air_rt_s_rewrite_add_cmp(C, Env, Fs, Assigned) ->
 
 %% Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
 %% `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
+% local
 xa_air_rt_s_atomic_form(X, Env, Fs) ->
     Op = al_car(X),
     IsLd = (Op =:= 'atomic-load-acq-u64'),
@@ -2512,6 +2610,7 @@ xa_air_rt_s_atomic_form(X, Env, Fs) ->
 
 %% Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 %% Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
+% local
 xa_air_rt_s_mmio_form(X, Env, Fs, WriteP) ->
     Op = al_car(X),
     W = case ((Op =:= 'mmio-load-u8') orelse (Op =:= 'mmio-put-u8!')) of
@@ -2544,6 +2643,7 @@ xa_air_rt_s_mmio_form(X, Env, Fs, WriteP) ->
 
 %% Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 %% of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
+% local
 xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
     case (not ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X)))) of
         true -> error("Alien-S: expected a statement");
@@ -2749,6 +2849,7 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
     end.
 
 %% True when x is an integer literal in the i64 range (the only literals xa-air-rt-s-expr-type accepts).
+% local
 xa_air_rt_s_i64_lit_p(X) ->
     (is_number(X) andalso
         (not is_float(X)) andalso
@@ -2756,6 +2857,7 @@ xa_air_rt_s_i64_lit_p(X) ->
         (X =< 9223372036854775807)).
 
 %% True when x is an integer literal or an i64 local: an operand that costs nothing to evaluate and cannot trap.
+% local
 xa_air_rt_s_bl_atom_p(X, Env) ->
     case is_number(X) of
         true -> xa_air_rt_s_i64_lit_p(X);
@@ -2767,6 +2869,7 @@ xa_air_rt_s_bl_atom_p(X, Env) ->
     end.
 
 %% True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps).
+% local
 xa_air_rt_s_bl_term_p(X, Env) ->
     case al_truthy(xa_air_rt_s_bl_atom_p(X, Env)) of
         true -> true;
@@ -2786,6 +2889,7 @@ xa_air_rt_s_bl_term_p(X, Env) ->
     end.
 
 %% Worklist check for xa-air-rt-s-bl-cond-p: k counts the comparisons seen so far (at most 4 are eager).
+% local
 xa_air_rt_s_bl_cond_loop(Stk, Env, K) ->
     case (K > 4) of
         true -> nil;
@@ -2819,10 +2923,12 @@ xa_air_rt_s_bl_cond_loop(Stk, Env, K) ->
 
 %% True when condition c is at most 4 comparisons of trap-free terms joined by and/or/not, so evaluating all of it
 %% eagerly (no short circuit) has the same result and no effect.
+% local
 xa_air_rt_s_bl_cond_p(C, Env) ->
     xa_air_rt_s_bl_cond_loop([C], Env, 0).
 
 %% The comparison that holds exactly when `(op a b)` does not.
+% local
 xa_air_rt_s_neg_cmp(Op) ->
     case (Op =:= '<') of
         true -> '>=';
@@ -2855,6 +2961,7 @@ xa_air_rt_s_neg_cmp(Op) ->
 
 %% Expands an eager condition (xa-air-rt-s-bl-cond-p) to an i64 that is 1 when c evaluates to pol and 0 otherwise:
 %% each comparison (negated for pol false) becomes a zext bit and and/or become bitwise and/or (De Morgan).
+% local
 xa_air_rt_s_bl_bits(C, Pol, Env, Fs) ->
     Op = al_car(C),
     case (Op =:= 'not') of
@@ -2893,6 +3000,7 @@ xa_air_rt_s_bl_fold(Op, Acc, Xs) ->
     end.
 
 %% Expands each operand of an eager and/or with xa-air-rt-s-bl-bits.
+% local
 xa_air_rt_s_bl_bits_args(Xs, Pol, Env, Fs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -2907,6 +3015,7 @@ xa_air_rt_s_bl_bits_args(Xs, Pol, Env, Fs, Acc) ->
     end.
 
 %% Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
+% local
 xa_air_rt_s_bl_if(C, A, B, Env, Fs) ->
     case (not al_truthy(xa_air_rt_s_bl_cond_p(C, Env))) of
         true -> nil;
@@ -2953,6 +3062,7 @@ xa_air_rt_s_bl_if(C, A, B, Env, Fs) ->
 
 %% Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
 %% xa-air-rt-s-bl-if can then expand branch-free; other statement lists are returned unchanged.
+% local
 xa_air_rt_s_bl_ret_pair(Xs, Env) ->
     S1 = al_car(Xs),
     S2 = case al_pairp(al_cdr(Xs)) of
@@ -2973,6 +3083,7 @@ xa_air_rt_s_bl_ret_pair(Xs, Env) ->
     end.
 
 %% True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory.
+% local
 xa_air_rt_s_proven_p(C, Env, Fs) ->
     case al_truthy(xa_air_rt_s_bl_cond_p(C, Env)) of
         true ->
@@ -3000,6 +3111,7 @@ xa_air_rt_s_fold_and(C, Env, Fs) ->
     end.
 
 %% Keeps each operand of xs not proven by fs, threading every operand's facts left to right.
+% local
 xa_air_rt_s_fold_and_loop(Xs, Env, Fs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -3016,6 +3128,7 @@ xa_air_rt_s_fold_and_loop(Xs, Env, Fs, Acc) ->
     end.
 
 %% Counts the residual bounds guards (accesses with a mode other than none) in an expanded statement worklist.
+% local
 xa_air_rt_s_guard_count(Stk, K) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> K;
@@ -3078,6 +3191,7 @@ xa_air_rt_s_len_in_range_p(Fs, Nm) ->
     end.
 
 %% Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
+% local
 xa_air_rt_s_loop_lens(Syms, Env, Fs, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
@@ -3113,6 +3227,7 @@ xa_air_rt_s_add_cond_bound(C, Env, Fs, Assigned, Lens) ->
     end.
 
 %% Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
+% local
 xa_air_rt_s_nonneg_lens(Lens, Fs) ->
     case (Lens =:= nil orelse Lens =:= []) of
         true -> Fs;
@@ -3249,6 +3364,7 @@ xa_air_rt_s_ivs_test(Ivs) ->
     ['<', xa_air_rt_s_or_syms(al_cdr(Ivs), al_car(Ivs)), 0].
 
 %% True when x is an integer literal or a symbol the loop never assigns (names in assigned).
+% local
 xa_air_rt_s_inv_atom_p(X, Assigned) ->
     case is_number(X) of
         true -> (not is_float(X));
@@ -3260,6 +3376,7 @@ xa_air_rt_s_inv_atom_p(X, Assigned) ->
 
 %% True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 %% are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
+% local
 xa_air_rt_s_inv_p(X, Assigned) ->
     case al_truthy(xa_air_rt_s_form_p(X, 3)) of
         true ->
@@ -3281,6 +3398,7 @@ xa_air_rt_s_inv_p(X, Assigned) ->
 
 %% Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
 %% st is (next-K . reversed let bindings). Returns (x' . st').
+% local
 xa_air_rt_s_inv_term(X, Assigned, Pfx, St) ->
     case al_truthy(xa_air_rt_s_inv_p(X, Assigned)) of
         true -> Nm = al_sym((Pfx ++ al_str(al_car(St)))),
@@ -3293,6 +3411,7 @@ xa_air_rt_s_inv_term(X, Assigned, Pfx, St) ->
     end.
 
 %% Applies xa-air-rt-s-inv-term to each operand of a routine-DSL form.
+% local
 xa_air_rt_s_inv_args(Xs, Assigned, Pfx, St, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_cons(lists:reverse(Acc), St);
@@ -4508,6 +4627,7 @@ xa_air_rt_s_try_unroll_2x_g0(X, Env, Env2, Fs, Assigned, Depth, R1) ->
     end.
 
 %% Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
+% local
 xa_air_rt_s_while(X, Env, Fs, Brk) ->
     Ur = xa_air_rt_s_try_unroll_const(X, Env, Fs, Brk),
     case (not (Ur =:= nil orelse Ur =:= [])) of
@@ -4570,6 +4690,7 @@ xa_air_rt_s_while(X, Env, Fs, Brk) ->
     end.
 
 %% Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
+% local
 xa_air_rt_s_lookup_struct(Sname, Env) ->
     Nm = xa_air_rt_s_name(Sname),
     Stbl = xa_sb_get_val("xa-s-structs", Env),
@@ -4583,6 +4704,7 @@ xa_air_rt_s_lookup_struct(Sname, Env) ->
     end.
 
 %% Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
+% local
 xa_air_rt_s_lookup_field(Sname, Fname, Env) ->
     Sd = xa_air_rt_s_lookup_struct(Sname, Env),
     Fnm = xa_air_rt_s_name(Fname),
@@ -4653,6 +4775,7 @@ xa_air_rt_s_parse_fields(Fs, PackedP, Off, Maxa, Fmap) ->
     end.
 
 %% Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
+% local
 xa_air_rt_s_parse_struct(Form, Stbl) ->
     Rest = al_cdr(Form),
     PackedP = ((is_list(Rest) andalso Rest =/= []) andalso
@@ -4680,6 +4803,7 @@ xa_air_rt_s_pfx_p(S, Pfx) ->
     ((al_len(S) >= N) andalso (al_sub(S, 0, N) =:= Pfx)).
 
 %% Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
+% local
 xa_air_rt_s_mod_fn_name(X) ->
     Nm = xa_air_rt_s_name(X),
     case (al_truthy(xa_air_rt_s_pfx_p(Nm, "rt_")) orelse
@@ -4695,6 +4819,7 @@ xa_air_rt_s_mod_fn_name(X) ->
     end.
 
 %% Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
+% local
 xa_air_rt_s_param_kinds(Ps, KindsRev, Nwords) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true ->
@@ -4722,6 +4847,7 @@ xa_air_rt_s_param_kinds(Ps, KindsRev, Nwords) ->
     end.
 
 %% Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
+% local
 xa_air_rt_s_call_args(Args, Kinds, Env, Fs, SeenSl, Acc) ->
     case ((Args =:= nil orelse Args =:= []) andalso (Kinds =:= nil orelse Kinds =:= [])) of
         true -> lists:reverse(Acc);
@@ -4792,6 +4918,7 @@ xa_air_rt_s_parse_def_attrs(Tail) ->
     end.
 
 %% Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present.
+% local
 xa_air_rt_s_check_def_attrs(As, IsrP) ->
     case (As =:= nil orelse As =:= []) of
         true -> IsrP;
@@ -4805,6 +4932,7 @@ xa_air_rt_s_check_def_attrs(As, IsrP) ->
 
 %% Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 %% Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+% local
 xa_air_rt_s_expand_call_leaf(Callee, Args, Env, Fs) ->
     Cnm = xa_air_rt_s_name(Callee),
     Ftbl = xa_sb_get_val("xa-s-fns", Env),
@@ -4831,6 +4959,7 @@ xa_air_rt_s_expand_call_leaf(Callee, Args, Env, Fs) ->
     end.
 
 %% Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
+% local
 xa_air_rt_s_io_op_p(Op) ->
     case (Op =:= 'fence-acq') of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4903,6 +5032,7 @@ xa_air_rt_s_io_op_p(Op) ->
     end.
 
 %% Pushes let initializers, not bindings themselves: a variable name is not an operator.
+% local
 xa_air_rt_s_push_inits(Bindings, Stk) ->
     case (not (is_list(Bindings) andalso Bindings =/= [])) of
         true -> Stk;
@@ -4967,6 +5097,7 @@ xa_air_rt_s_collect_deps(Stk, Callees, Sync) ->
     end.
 
 %% Queries already-completed callees in dependency order to propagate synchronization transitively.
+% local
 xa_air_rt_s_sync_callee_p(Callees, State) ->
     case (Callees =:= nil orelse Callees =:= []) of
         true -> nil;
@@ -4977,6 +5108,7 @@ xa_air_rt_s_sync_callee_p(Callees, State) ->
     end.
 
 %% Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
+% local
 xa_air_rt_s_dag_dfs(Stk, Edges, State) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> State;
@@ -5030,6 +5162,7 @@ xa_air_rt_s_dag_dfs(Stk, Edges, State) ->
     end.
 
 %% Pushes `(visit . callee)` entries onto the DFS worklist.
+% local
 xa_air_rt_s_push_visits(Cs, Stk) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Stk;
@@ -5037,6 +5170,7 @@ xa_air_rt_s_push_visits(Cs, Stk) ->
     end.
 
 %% Checks every leaf and returns the finalized name-to-sync-mark map.
+% local
 xa_air_rt_s_check_dag(Names, Edges, State) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> State;
@@ -5049,6 +5183,7 @@ xa_air_rt_s_check_dag(Names, Edges, State) ->
     end.
 
 %% Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
+% local
 xa_air_rt_s_scan_mod(Forms, Stbl, Ftbl, Edges, Defs, Names) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> [Stbl, Ftbl, Edges, lists:reverse(Defs), lists:reverse(Names)];
@@ -5088,6 +5223,7 @@ xa_air_rt_s_scan_mod(Forms, Stbl, Ftbl, Edges, Defs, Names) ->
     end.
 
 %% Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
+% local
 xa_air_rt_s_expand_in(Form, Stbl, Ftbl, Syncs) ->
     case (not ((is_list(Form) andalso Form =/= []) andalso
         al_truthy(xa_air_proper_list_p(Form)) andalso
@@ -5141,6 +5277,7 @@ xa_air_rt_s_expand(Form) ->
     xa_air_rt_s_expand_in(Form, nil, nil, nil).
 
 %% Expands all def forms in a scanned module into routine ASTs in declaration order.
+% local
 xa_air_rt_s_expand_defs(Defs, Stbl, Ftbl, Syncs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -5329,6 +5466,7 @@ xa_air_rt_s_fuse_urange(Cs, Env, OrP, Acc) ->
 
 %% Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
 %% `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
+% local
 xa_air_rt_s_fold_cond(C, Env, Fs) ->
     case ((is_list(C) andalso C =/= []) andalso (al_car(C) =:= 'and') andalso al_pairp(al_cdr(C))) of
         true -> C1 = xa_air_rt_s_fold_and(C, Env, Fs),
@@ -5365,6 +5503,7 @@ xa_air_rt_s_fold_cond(C, Env, Fs) ->
     end.
 
 %% Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
+% local
 xa_air_rt_s_fold_or_loop(Cs, Env, Fs, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> case al_null(al_cdr(Acc)) of
@@ -5388,6 +5527,7 @@ xa_air_rt_s_fold_or_loop(Cs, Env, Fs, Acc) ->
 %% Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
 %% `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
 %% Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
+% local
 xa_air_rt_s_emit_if_fused(C, ThenS, ElseS, HasElse) ->
     case ((is_list(C) andalso C =/= []) andalso
         (al_car(C) =:= 'or') andalso
@@ -5449,6 +5589,7 @@ xa_air_rt_s_emit_if_fused(C, ThenS, ElseS, HasElse) ->
     end.
 
 %% True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
+% local
 xa_air_rt_s_has_continue_p(Wl) ->
     case (not (is_list(Wl) andalso Wl =/= [])) of
         true -> nil;
@@ -5466,6 +5607,7 @@ xa_air_rt_s_has_continue_p(Wl) ->
     end.
 
 %% True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
+% local
 xa_air_rt_s_sym_eq_p(A, B, Fs) ->
     case (A =:= B) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -5558,6 +5700,7 @@ xa_air_rt_s_try_invert_versioned(Lens, SlowHoisted, FastStmt, Fs, Depth, Assigne
     end.
 
 %% Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
+% local
 xa_air_rt_s_emit_versioned(Lens, Slow, Fast, Fs, Depth, Assigned) ->
     SlowH = xa_air_rt_s_hoist_while(Slow, Assigned, Depth),
     Inv = xa_air_rt_s_try_invert_versioned(Lens, SlowH, Fast, Fs, Depth, Assigned),
@@ -5567,10 +5710,12 @@ xa_air_rt_s_emit_versioned(Lens, Slow, Fast, Fs, Depth, Assigned) ->
     end.
 
 %% True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
+% local
 xa_air_rt_s_isa_expr_p(Op) ->
     xa_air_rt_in_list_p(Op, ['x64-in8', 'x64-in16', 'x64-in32', 'x64-rdmsr', 'x64-rdtsc', 'a64-mrs']).
 
 %% True when `op` is a void Typed Alien-S ISA statement intrinsic.
+% local
 xa_air_rt_s_isa_stmt_p(Op) ->
     xa_air_rt_in_list_p(
         Op,
@@ -5594,6 +5739,7 @@ xa_air_rt_s_isa_stmt_p(Op) ->
     ).
 
 %% True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
+% local
 xa_air_rt_s_isa_mv_p(Op) ->
     xa_air_rt_in_list_p(
         Op,
@@ -5629,6 +5775,7 @@ xa_air_rt_s_isa_args(Xs, Env, Fs, Acc) ->
     end.
 
 %% Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
+% local
 xa_air_rt_s_expand_isa_expr(X, Env, Fs) ->
     Op = al_car(X),
     N = xa_list_len(X),
@@ -5645,6 +5792,7 @@ xa_air_rt_s_expand_isa_expr(X, Env, Fs) ->
     end.
 
 %% Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
+% local
 xa_air_rt_s_expand_isa_stmt(X, Env, Fs) ->
     Op = al_car(X),
     N = xa_list_len(X),
@@ -5715,6 +5863,7 @@ xa_air_rt_s_mv_binds(Bs, Env, Fs, Seen, Acc, Names) ->
     end.
 
 %% Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
+% local
 xa_air_rt_s_expand_let_mv(X, Env, Fs, Brk) ->
     BsRaw = al_nth(1, X),
     Mve = al_nth(2, X),

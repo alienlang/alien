@@ -189,6 +189,7 @@ func xaAirLCmodInStrListP(s string, xs XaAirLStrList) bool {
 }
 
 // Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
+// local
 func xaAirLCmodTagSymName(pt string) string {
 	low := stringDowncase(pt)
 	if ((alLen(low) >= 7) && alEqual(alSub(low, 0, 7), "struct:")) {
@@ -210,6 +211,7 @@ func xaAirLCmodBodyExpr(body []any) any {
 }
 
 // Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
+// local
 func xaAirLParseUintLoop(s any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -224,6 +226,7 @@ func xaAirLParseUintLoop(s any, i any, n any, acc any) any {
 }
 
 // Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
+// local
 func xaAirLParseUint(s any) any {
 	if (stringp(s) && (alLen(s) > 0)) {
 		return xaAirLParseUintLoop(s, 0, alLen(s), 0)
@@ -242,12 +245,14 @@ func xaAirLStripOptPfx(s any) any {
 }
 
 // True when string `s` starts with prefix `p` and carries at least one byte after it.
+// local
 func xaAirLVnPfxP(s any, p any) any {
 	return ((alLen(s) > alLen(p)) && alEqual(alSub(s, 0, alLen(p)), p))
 }
 
 // Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 // when the suffix is not a decimal count.
+// local
 func xaAirLVnMk(kind any, ns any) any {
 	if alTruthy(xaVecnSymSuffixP(ns)) {
 		return alCons(kind, nil)
@@ -502,6 +507,7 @@ func xaAirLTyOptP(pt any) any {
 
 // Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 // `(list 'opt inner)` one.
+// local
 func xaAirLTyOptInner(pt any) any {
 	d := alTail(pt)
 	if (!pairp(d)) {
@@ -518,6 +524,7 @@ func xaAirLTyOptInner(pt any) any {
 // Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 // `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 // single `nil` short-circuit, so one guard chain covers the whole type.
+// local
 func xaAirLTyFlattenLoop(stk any, nullable any, acc any) any {
 	if (stk == nil) {
 		return alCons(nullable, reverse(acc))
@@ -563,6 +570,7 @@ func xaAirLCmodMemberGuardExpr(varSym any, m any, cmod any) any {
 
 // Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 // an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+// local
 func xaAirLCmodOrGuardLoop(varSym any, ms any, cmod any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
@@ -578,6 +586,7 @@ func xaAirLCmodOrGuardLoop(varSym any, ms any, cmod any, acc any) any {
 
 // Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 // `tup:<N>`, `pvec`, struct or ADT).
+// local
 func xaAirLCmodStrGuardExpr(varSym any, pt any, cmod any) any {
 	if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "opt:")) {
 		inner := xaAirLStripOptPfx(pt)
@@ -639,6 +648,7 @@ func xaAirLCmodWrapRetGuard(body any, rtype any, cmod any) any {
 
 // Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 // runtime guard.
+// local
 func xaAirLCmodHasStructParamP(ptypes any, cmod any) any {
 	if (ptypes == nil) {
 		return nil
@@ -761,6 +771,7 @@ func xaAirLCmodGuardReservedNames() XaAirLStrList {
 
 // Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 // struct/ADT guards.
+// local
 func xaAirLCmodAnyReservedParamP(params []any) bool {
 	if (params == nil) {
 		return nil
@@ -774,6 +785,7 @@ func xaAirLCmodAnyReservedParamP(params []any) bool {
 
 // Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 // by user parameters.
+// local
 func xaAirLCmodGuardFreshParams(params []any, idx int64, acc XaAirLSymList) XaAirLSymList {
 	if (params == nil) {
 		return reverse(acc)
@@ -844,6 +856,7 @@ func xaAirLCmodGuardKindStr(s any) any {
 }
 
 // Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
+// local
 func xaAirLCmodCollectParams(ps any, ptypes any, allowbig any, seen any, rawsRev any) any {
 	if (ps == nil) {
 		return xaAirOk(alCons(reverse(rawsRev), seen))
@@ -875,6 +888,7 @@ func xaAirLCmodCollectParams(ps any, ptypes any, allowbig any, seen any, rawsRev
 }
 
 // Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
+// local
 func xaAirLCmodCapsMask(dcaps any, mask any) any {
 	if (dcaps == nil) {
 		return xaAirOk(mask)
@@ -948,6 +962,7 @@ func xaAirLCmodStructRetGuardNonopt(pt any, cmod any) any {
 
 // Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 // descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+// local
 func xaAirLCmodMemberRetGuard(m any, cmod any) any {
 	if alEqual(m, 1) {
 		return "fix"
@@ -960,6 +975,7 @@ func xaAirLCmodMemberRetGuard(m any, cmod any) any {
 
 // Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 // unconstrained, so no guard may be emitted for it).
+// local
 func xaAirLCmodOrRetGuardLoop(ms any, cmod any, acc any) any {
 	if (ms == nil) {
 		return reverse(acc)
@@ -1160,6 +1176,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 
 // FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 // uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+// local
 func xaAirLCmodFbipSlot(fname any, pnames any, cmod any) any {
 	pn := func() any { if alTruthy(xaCmodO2P(cmod)) { return xaAirLCmodFbipPnamesLoop(fname, pnames, cmod, nil, nil) }; return nil }()
 	ut := xaCmodUtbl(cmod)
@@ -1175,6 +1192,7 @@ func xaAirLCmodFbipSlot(fname any, pnames any, cmod any) any {
 
 // Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 // affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
+// local
 func xaAirLCmodUniqParams(fname any, params any, cmod any) any {
 	uhit := xaUqUtblGet(fname, xaCmodUtbl(cmod))
 	if ((uhit == nil) || (!pairp(alTail(uhit)))) {
@@ -1185,6 +1203,7 @@ func xaAirLCmodUniqParams(fname any, params any, cmod any) any {
 }
 
 // Zip parameter names with their unique container kinds.
+// local
 func xaAirLCmodUniqParamsLoop(params any, puniqs any, acc any) any {
 	if ((params == nil) || (!pairp(puniqs))) {
 		return reverse(acc)
@@ -1199,6 +1218,7 @@ func xaAirLCmodUniqParamsLoop(params any, puniqs any, acc any) any {
 }
 
 // Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
+// local
 func xaAirLCmodParamDescs(params any, ptypes any, cmod any, acc any) any {
 	if (params == nil) {
 		return reverse(acc)
@@ -1215,6 +1235,7 @@ func xaAirLCmodParamDescs(params any, ptypes any, cmod any, acc any) any {
 // Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 // fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 // whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
+// local
 func xaAirLCmodRawStructParams(params any, ptypes any, cmod any, acc any) any {
 	if ((params == nil) || (!pairp(ptypes))) {
 		return reverse(acc)
@@ -1244,6 +1265,7 @@ func xaAirLCmodRawStructParams(params any, ptypes any, cmod any, acc any) any {
 
 // Iterate over a compiler module's ordered function names to build normalized AIR def records and
 // signature entries.
+// local
 func xaAirLCmodScanDefsLoop(names any, funs any, cmod any, ftypes any, fncaps any, tfn any, fnSigs any, defsRev any) any {
 	if (names == nil) {
 		return xaAirOk(alCons(fnSigs, defsRev))
@@ -1277,6 +1299,7 @@ func xaAirLCmodScanDefsLoop(names any, funs any, cmod any, ftypes any, fncaps an
 }
 
 // Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
+// local
 func xaAirLCmodParsePlist(xs any, mn any, pc any, es any) any {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return []any{mn, pc, es}
@@ -1334,6 +1357,7 @@ func xaAirLCmodParseOpts(opts any) any {
 }
 
 // True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
+// local
 func xaAirLCwListKP(k any) any {
 	return (alEqual(k, "pair") ||
 		alEqual(k, "nil") ||
@@ -1342,11 +1366,13 @@ func xaAirLCwListKP(k any) any {
 		alEqual(k, "ppair"))
 }
 
+// local
 func xaAirLCwPlistKP(k any) any {
 	return (alEqual(k, "nil") || alEqual(k, "plist") || alEqual(k, "ppair"))
 }
 
 // True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
+// local
 func xaAirLCwNumKP(k any) any {
 	return (alEqual(k, "fix") ||
 		alEqual(k, "bigint") ||
@@ -1363,6 +1389,7 @@ func xaAirLCwStP(k any) any {
 }
 
 // True for an optional nullable kind `(O . inner)`.
+// local
 func xaAirLCwOptP(k any) any {
 	return (pairp(k) && alEq(alHead(k), alSym("o")))
 }
@@ -1391,6 +1418,7 @@ func xaAirLCwStPlainLen(k any) any {
 
 // AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 // own subtag kind, the others are plain vectors.
+// local
 func xaAirLCwStBase(k any) any {
 	if (alEq(alHead(k), alSym("m")) || alEq(alHead(k), alSym("l"))) {
 		return "map"
@@ -1408,6 +1436,7 @@ func xaAirLCwStBase(k any) any {
 // Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 // `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 // unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+// local
 func xaAirLCwDescKindNonopt(d any) any {
 	if stringp(d) {
 		return d
@@ -1446,6 +1475,7 @@ func xaAirLCwDescKind(d any) any {
 
 // True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 // range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
+// local
 func xaAirLCwStSatP(k any, g any) any {
 	if alEqual(k, g) {
 		return true
@@ -1464,6 +1494,7 @@ func xaAirLCwStSatP(k any, g any) any {
 
 // Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 // a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
+// local
 func xaAirLCwStJoin(a any, b any) any {
 	if alEqual(a, b) {
 		return a
@@ -1495,6 +1526,7 @@ func xaAirLCwStJoin(a any, b any) any {
 // True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 // struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 // their own header subtags and fail a plain `vec` check.
+// local
 func xaAirLCwVecKP(k any) any {
 	return alOr(
 		alEqual(k, "vec"),
@@ -1536,6 +1568,7 @@ func xaAirLCwK1(k any) any {
 }
 
 // Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
+// local
 func xaAirLCwNonnil(k any) any {
 	k1 := xaAirLCwK1(k)
 	if alEqual(k1, "nil") {
@@ -1552,6 +1585,7 @@ func xaAirLCwNonnil(k any) any {
 }
 
 // Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
+// local
 func xaAirLCwJoinSlots(as any, bs any, acc any) any {
 	if ((as == nil) && (bs == nil)) {
 		return alCons(alSym("mv"), reverse(acc))
@@ -1567,6 +1601,7 @@ func xaAirLCwJoinSlots(as any, bs any, acc any) any {
 }
 
 // Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
+// local
 func xaAirLCwWrapOpt(j any) any {
 	if (alEq(j, alSym("none")) || alTruthy(xaAirLCwMvP(j))) {
 		return alSym("none")
@@ -1707,6 +1742,7 @@ func xaAirLCwSatP(k any, g any) any {
 // A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 // so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 // `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
+// local
 func xaAirLCwDatumKind(d any) any {
 	if (d == nil) {
 		return "nil"
@@ -1858,6 +1894,7 @@ func xaAirLCwBiKind(bn any, argc any, kinds any) any {
 
 // Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 // every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
+// local
 func xaAirLCwRetKind(nm any, ctx any) any {
 	return xaAirLCwRetKindRk(xaSbGetVal(nm, alVecRef(ctx, 1)), xaSbGetVal(nm, alVecRef(ctx, 4)))
 }
@@ -1890,6 +1927,7 @@ func xaAirLCwAllSymlitP(ms any) any {
 
 // xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 // already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
+// local
 func xaAirLCwRetKindRk(sig any, rk any) any {
 	rg := func() any {
 		if (pairp(sig) &&
@@ -1945,6 +1983,7 @@ func xaAirLCwCtxSet(ctx any, i any, v any) any {
 
 // Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 // mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
+// local
 func xaAirLCwEscape(nm any, ctx any) any {
 	if (alTruthy(xaSbHasP(nm, alVecRef(ctx, 0))) || alTruthy(xaCwhEligP(nm, ctx))) {
 		lg := alVecRef(ctx, 7)
@@ -1962,11 +2001,13 @@ func xaAirLCwEscape(nm any, ctx any) any {
 
 // While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 // inferred kind re-queues it.
+// local
 func xaAirLCwNoteCall(nm any, ctx any) any {
 	return xaAirLCwNoteCallRk(nm, xaSbHasP(nm, alVecRef(ctx, 4)), ctx)
 }
 
 // xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
+// local
 func xaAirLCwNoteCallRk(nm any, inRk any, ctx any) any {
 	cur := alVecRef(ctx, 6)
 	if ((!stringp(cur)) || (!alTruthy(inRk))) {
@@ -1991,6 +2032,7 @@ func xaAirLCwNoteCallRk(nm any, inRk any, ctx any) any {
 
 // Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 // binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+// local
 func xaAirLCwBind(nm any, k any, env any, ctx any) any {
 	sq := alTail(env)
 	vm := alHead(env)
@@ -1998,6 +2040,7 @@ func xaAirLCwBind(nm any, k any, env any, ctx any) any {
 }
 
 // Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
+// local
 func xaAirLCwBindAll(names any, kinds any, env any, ctx any) any {
 	if (names == nil) {
 		return alCons(env, ctx)
@@ -2018,6 +2061,7 @@ func xaAirLCwBindAll(names any, kinds any, env any, ctx any) any {
 }
 
 // Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
+// local
 func xaAirLCwBindUnknown(ps any, env any, ctx any) any {
 	if (!pairp(ps)) {
 		return alCons(env, ctx)
@@ -2043,6 +2087,7 @@ func xaAirLCwBindUnknown(ps any, env any, ctx any) any {
 
 // Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 // value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
+// local
 func xaAirLCwBindMv(vars any, p any, env any, ctx any) any {
 	if (!pairp(vars)) {
 		return alCons(env, ctx)
@@ -2082,6 +2127,7 @@ func xaAirLCwBindMv(vars any, p any, env any, ctx any) any {
 
 // Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 // other captured variable keeps its kind).
+// local
 func xaAirLCwForget(names any, vm any) any {
 	if (names == nil) {
 		return vm
@@ -2096,6 +2142,7 @@ func xaAirLCwForget(names any, vm any) any {
 
 // Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 // Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
+// local
 func xaAirLCwSymKind(e any, env any, ctx any) any {
 	vk := alGet(alHead(env), e)
 	if (!(vk == nil)) {
@@ -2123,6 +2170,7 @@ func xaAirLCwSymKind(e any, env any, ctx any) any {
 
 // Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 // re-queues the rest), leaving one kind per expression on the kind stack.
+// local
 func xaAirLCwPushArgs(exprs any, env any, ks any) any {
 	if pairp(exprs) {
 		return alCons(alCons(alSym("evs"), alCons(exprs, env)), ks)
@@ -2133,6 +2181,7 @@ func xaAirLCwPushArgs(exprs any, env any, ks any) any {
 
 // Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 // body yields `nil`.
+// local
 func xaAirLCwPushSeq(body any, env any, ks any) any {
 	if (body == nil) {
 		return alCons([]any{alSym("push"), "nil"}, ks)
@@ -2142,6 +2191,7 @@ func xaAirLCwPushSeq(body any, env any, ks any) any {
 }
 
 // Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
+// local
 func xaAirLCwPushSeqRev(rbody any, env any, ks any, lastP any) any {
 	if (rbody == nil) {
 		return ks
@@ -2165,6 +2215,7 @@ func xaAirLCwTake(vs any, n any, acc any) any {
 }
 
 // Pop `n` kinds and push their join.
+// local
 func xaAirLCwPopJoin(vs any, n any, acc any) any {
 	if ((n <= 0) || (vs == nil)) {
 		return alCons(acc, vs)
@@ -2174,6 +2225,7 @@ func xaAirLCwPopJoin(vs any, n any, acc any) any {
 }
 
 // Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
+// local
 func xaAirLCwBiHead(hd any, env any, ctx any) any {
 	if ((hd == nil) || (!symbolp(hd))) {
 		return nil
@@ -2193,6 +2245,7 @@ func xaAirLCwBiHead(hd any, env any, ctx any) any {
 
 // Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 // reassigned (`__xa_setq`) or unbound names alone.
+// local
 func xaAirLCwNarrow(x any, k any, env any) any {
 	vm := alHead(env)
 	cur := alGet(vm, x)
@@ -2208,6 +2261,7 @@ func xaAirLCwNarrow(x any, k any, env any) any {
 
 // Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 // `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
+// local
 func xaAirLCwRefineAtom(tst any, env any, ctx any) any {
 	if (pairp(tst) &&
 		(alEq(alHead(tst), alSym("__xa_raw_f64_struct_p")) ||
@@ -2271,6 +2325,7 @@ func xaAirLCwRefineAtom(tst any, env any, ctx any) any {
 }
 
 // Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
+// local
 func xaAirLCwRefineAnd(conj any, env any, ctx any) any {
 	if (!pairp(conj)) {
 		return env
@@ -2280,6 +2335,7 @@ func xaAirLCwRefineAnd(conj any, env any, ctx any) any {
 }
 
 // Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
+// local
 func xaAirLCwRefine(tst any, env any, ctx any) any {
 	bn := func() any { if (pairp(tst) && alTruthy(xaAirProperListP(tst))) { return xaAirLCwBiHead(alHead(tst), env, ctx) }; return nil }()
 	if ((alEqual(bn, "null") || alEqual(bn, "not")) &&
@@ -2295,6 +2351,7 @@ func xaAirLCwRefine(tst any, env any, ctx any) any {
 }
 
 // Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
+// local
 func xaAirLCwAndScopes(args any, env any, ctx any, acc any) any {
 	if (!pairp(args)) {
 		return acc
@@ -2309,6 +2366,7 @@ func xaAirLCwAndScopes(args any, env any, ctx any, acc any) any {
 }
 
 // Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
+// local
 func xaAirLCwPushScopedRev(rpairs any, ks any, lastP any) any {
 	if (rpairs == nil) {
 		return ks
@@ -2322,6 +2380,7 @@ func xaAirLCwPushScopedRev(rpairs any, ks any, lastP any) any {
 }
 
 // Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
+// local
 func xaAirLCwPushOrRev(rargs any, env any, ks any, lastP any) any {
 	if (rargs == nil) {
 		return ks
@@ -2336,6 +2395,7 @@ func xaAirLCwPushOrRev(rargs any, env any, ks any, lastP any) any {
 }
 
 // True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
+// local
 func xaAirLCwCondHasDef(cls any, env any, fnSigs any) any {
 	if (cls == nil) {
 		return nil
@@ -2357,6 +2417,7 @@ func xaAirLCwCondHasDef(cls any, env any, fnSigs any) any {
 
 // Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 // any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
+// local
 func xaAirLCwPushCondRev(rcls any, env any, ctx any, ks any) any {
 	if (rcls == nil) {
 		return ks
@@ -2395,6 +2456,7 @@ func xaAirLCwPushCondRev(rcls any, env any, ctx any, ks any) any {
 }
 
 // Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
+// local
 func xaAirLCwPushCaseRev(rcls any, env any, ks any) any {
 	if (rcls == nil) {
 		return ks
@@ -2409,6 +2471,7 @@ func xaAirLCwPushCaseRev(rcls any, env any, ks any) any {
 }
 
 // True when some `case` clause is a `t`/`else` default.
+// local
 func xaAirLCwCaseHasDef(cls any) any {
 	if (cls == nil) {
 		return nil
@@ -2420,6 +2483,7 @@ func xaAirLCwCaseHasDef(cls any) any {
 }
 
 // Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
+// local
 func xaAirLCwLetsStep(bs any, body any, env any, ks any, vs any, ctx any) any {
 	if (bs == nil) {
 		return xaAirLCwRun(xaAirLCwPushSeq(body, env, ks), vs, ctx)
@@ -2497,6 +2561,7 @@ func xaAirLCwThread(steps any, env any, ks any, vs any, ctx any) any {
 
 // Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 // function (a direct call site, or an escape on an arity mismatch), then builtin.
+// local
 func xaAirLCwEvCall(hd any, args any, argc any, env any, ks any, vs any, ctx any) any {
 	if alHas(alHead(env), hd) {
 		return xaAirLCwRun(
@@ -2560,6 +2625,7 @@ func xaAirLCwPlen(xs any, n int64) int64 {
 
 // Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 // lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
+// local
 func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
 	return xaAirLCwEvForm(e, xaAirLCwPlen(alTail(e), 0), env, ks, vs, ctx)
 }
@@ -2785,6 +2851,7 @@ func xaAirLCwEvForm(e any, argc any, env any, ks any, vs any, ctx any) any {
 }
 
 // Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
+// local
 func xaAirLCwEv(e any, env any, ks any, vs any, ctx any) any {
 	if (e == nil) {
 		return xaAirLCwRun(ks, alCons("nil", vs), ctx)
@@ -2804,6 +2871,7 @@ func xaAirLCwEv(e any, env any, ks any, vs any, ctx any) any {
 }
 
 // Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
+// local
 func xaAirLCwAndProofs(pg any, kinds any, old any, acc any) any {
 	if (pg == nil) {
 		return reverse(acc)
@@ -2838,6 +2906,7 @@ func xaAirLCwAndProofs(pg any, kinds any, old any, acc any) any {
 
 // Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 // guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
+// local
 func xaAirLCwRecord(nm any, kinds any, ctx0 any) any {
 	lg := alVecRef(ctx0, 7)
 	if (!(lg == nil)) {
@@ -2881,6 +2950,7 @@ func xaAirLCwK1All(ks any, acc any) any {
 
 // True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 // (`list`, `vec`); every other builtin's result kind depends on its name alone.
+// local
 func xaAirLCwBiDepP(bn any) any {
 	return (alEqual(bn, "put") ||
 		alEqual(bn, "at") ||
@@ -2893,6 +2963,7 @@ func xaAirLCwBiDepP(bn any) any {
 
 // Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 // nil, so a nil read is a miss). Returns `(kind . ctx)`.
+// local
 func xaAirLCwBiMemo(bn any, ctx any) any {
 	hit := xaSbGetVal(bn, alVecRef(ctx, 8))
 	if (!(hit == nil)) {
@@ -2905,6 +2976,7 @@ func xaAirLCwBiMemo(bn any, ctx any) any {
 
 // Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 // `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
+// local
 func xaAirLCwRun(ks any, vs any, ctx any) any {
 	if (ks == nil) {
 		return alCons(vs, ctx)
@@ -3037,6 +3109,7 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 }
 
 // Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+// local
 // !unique: vm: !map, -> !map
 func xaAirLCwParamEnv(rnames any, pguards any, sq any, vm map[any]any) map[any]any {
 	if (!pairp(rnames)) {
@@ -3055,6 +3128,7 @@ func xaAirLCwParamEnv(rnames any, pguards any, sq any, vm map[any]any) map[any]a
 }
 
 // Mark candidates shadowed by a definition's parameter names as escaped.
+// local
 func xaAirLCwMarkNames(rnames any, ctx any) any {
 	if (!pairp(rnames)) {
 		return ctx
@@ -3102,6 +3176,7 @@ func xaAirLCwScanDefs(defs any, sqs any, ctx any, bks any) any {
 }
 
 // The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
+// local
 func xaAirLCwSetqSets(defs any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
@@ -3159,6 +3234,7 @@ func xaAirLCwBotKinds(names any, acc any) any {
 
 // Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 // with flag `tl`, every other element (an improper tail atom included) non-tail.
+// local
 func xaAirLCwTselfSeq(forms any, tl any, stk any) any {
 	if (forms == nil) {
 		return stk
@@ -3172,6 +3248,7 @@ func xaAirLCwTselfSeq(forms any, tl any, stk any) any {
 }
 
 // Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
+// local
 func xaAirLCwTselfAll(xs any, stk any) any {
 	if (xs == nil) {
 		return stk
@@ -3183,6 +3260,7 @@ func xaAirLCwTselfAll(xs any, stk any) any {
 }
 
 // Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
+// local
 func xaAirLCwTselfCond(cls any, tl any, stk any) any {
 	if (!pairp(cls)) {
 		return xaAirLCwTselfAll(cls, stk)
@@ -3197,6 +3275,7 @@ func xaAirLCwTselfCond(cls any, tl any, stk any) any {
 }
 
 // Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
+// local
 func xaAirLCwTselfCase(cls any, tl any, stk any) any {
 	if (!pairp(cls)) {
 		return xaAirLCwTselfAll(cls, stk)
@@ -3212,6 +3291,7 @@ func xaAirLCwTselfCase(cls any, tl any, stk any) any {
 
 // Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 // of a tail-position call.
+// local
 func xaAirLCwTselfLoop(stk any, self any) any {
 	if (stk == nil) {
 		return true
@@ -3277,6 +3357,7 @@ func xaAirLCwTselfLoop(stk any, self any) any {
 
 // Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 // non-tail, so a binding is never mistaken for a form headed by its name.
+// local
 func xaAirLCwTselfBinds(bs any, stk any) any {
 	if (!pairp(bs)) {
 		if (bs == nil) {
@@ -3419,6 +3500,7 @@ func xaAirLCwGuards(d any) any {
 }
 
 // Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
+// local
 func xaAirLCwGuardsLoop(pg any, sd any, acc any) any {
 	if ((pg == nil) && (sd == nil)) {
 		return reverse(acc)
@@ -3504,6 +3586,7 @@ func xaAirLCwInitProofs(names any, cands any, acc any) any {
 }
 
 // One `t` per element of `xs`.
+// local
 func xaAirLCwTrues(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
@@ -3514,6 +3597,7 @@ func xaAirLCwTrues(xs any, acc any) any {
 
 // Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 // unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
+// local
 func xaAirLCwKindFact(g any) any {
 	if alEqual(g, "fix") {
 		return "fix"
@@ -3529,6 +3613,7 @@ func xaAirLCwKindFact(g any) any {
 // Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 // dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 // returns `(params . pguards)`.
+// local
 func xaAirLCwRewriteParams(ps any, cg any, pg any, proofs any, pacc any, gacc any) any {
 	if (ps == nil) {
 		return alCons(reverse(pacc), reverse(gacc))
@@ -3564,6 +3649,7 @@ func xaAirLCwRewriteParams(ps any, cg any, pg any, proofs any, pacc any, gacc an
 }
 
 // Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
+// local
 func xaAirLCwStDrops(cg any, proofs any, acc any) any {
 	if (cg == nil) {
 		return reverse(acc)
@@ -3588,6 +3674,7 @@ func xaAirLCwStDrops(cg any, proofs any, acc any) any {
 
 // AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 // (the `int` union included: no single kind covers both a fixnum and a BigInt).
+// local
 func xaAirLCwOptRefineKind(inner any) any {
 	if alEqual(inner, "fix") {
 		return "fix"
@@ -3608,6 +3695,7 @@ func xaAirLCwOptRefineKind(inner any) any {
 
 // Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 // struct) and optional (`(pn 'opt kind)`) parameters.
+// local
 func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 	if ((rnames == nil) || (cg == nil)) {
 		return acc
@@ -3649,6 +3737,7 @@ func xaAirLCwRewrapBody(sgi any, drops any, cmod any) any {
 }
 
 // True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
+// local
 func xaAirLCwRetProvenP(rg any, rc any, bk any) any {
 	return alAnd(
 		pairp(rg),
@@ -3766,6 +3855,7 @@ func xaAirLCwRewriteDefs(defs any, ctx any, bks any, cmod any, tfn any, acc any)
 
 // True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 // `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
+// local
 func xaAirLRccBodyBadP(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -3791,6 +3881,7 @@ func xaAirLRccBodyBadP(stk any) any {
 }
 
 // Push the last body form of each `cond`/`case` clause (clauses with a body only).
+// local
 func xaAirLRccPushClauses(cls any, stk any) any {
 	if (!pairp(cls)) {
 		return stk
@@ -3877,6 +3968,7 @@ func xaAirLRccTails(stk any, fnSigs any, acc any) any {
 }
 
 // Every `lambda` form inside an AST (worklist walk), as a list.
+// local
 func xaAirLRccLambdas(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -3912,6 +4004,7 @@ func xaAirLRccTailMap(defs any, fnSigs any, skip any, acc any) any {
 }
 
 // Record each lambda body's tail callees with caller "".
+// local
 func xaAirLRccLamTails(lams any, fnSigs any, acc any) any {
 	if (lams == nil) {
 		return acc
@@ -3928,6 +4021,7 @@ func xaAirLRccLamTails(lams any, fnSigs any, acc any) any {
 }
 
 // Add `caller` to the caller set of every callee in `callees`.
+// local
 func xaAirLRccAddCallers(callees any, caller any, acc any) any {
 	if (callees == nil) {
 		return acc
@@ -3946,6 +4040,7 @@ func xaAirLRccAddCallers(callees any, caller any, acc any) any {
 }
 
 // True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
+// local
 func xaAirLRccBadCallerP(callers any, self any, rset any) any {
 	if (callers == nil) {
 		return nil
@@ -3957,6 +4052,7 @@ func xaAirLRccBadCallerP(callers any, self any, rset any) any {
 }
 
 // One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
+// local
 func xaAirLRccRetPass(names any, tmap any, rset any, changed any) any {
 	if (names == nil) {
 		return alCons(rset, changed)
@@ -3972,6 +4068,7 @@ func xaAirLRccRetPass(names any, tmap any, rset any, changed any) any {
 }
 
 // Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
+// local
 func xaAirLRccRetFix(tmap any, rset any, iters any) any {
 	if (alLen(rset) == 0) {
 		return rset
@@ -3989,6 +4086,7 @@ func xaAirLRccRetFix(tmap any, rset any, iters any) any {
 
 // Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 // the body never reassigns the parameter, else "val".
+// local
 func xaAirLRccPtys(cg any, proofs any, rnames any, sq any, acc any) any {
 	if (cg == nil) {
 		return reverse(acc)
@@ -4060,6 +4158,7 @@ func xaAirLRccCapPtys(ptys any, k any, acc any) any {
 }
 
 // Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+// local
 func xaAirLRccCapMap(ks any, pm any, k any, acc any) any {
 	if (ks == nil) {
 		return acc
@@ -4077,6 +4176,7 @@ func xaAirLRccCapMap(ks any, pm any, k any, acc any) any {
 // First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 // FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 // return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
+// local
 func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 	if (defs == nil) {
 		return alCons(pm, rset)
@@ -4130,6 +4230,7 @@ func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
 }
 
 // Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
+// local
 func xaAirLRccHead(e any) any {
 	if (pairp(e) && symbolp(alHead(e))) {
 		return xaBiName(alStr(alHead(e)))
@@ -4170,6 +4271,7 @@ func xaAirLRccF64OpClass(hn any, fnSigs any) any {
 
 // True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 // a call to a function with a single `f64` return guard.
+// local
 func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 	if f64p(e) {
 		return true
@@ -4211,6 +4313,7 @@ func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
 }
 
 // Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
+// local
 func xaAirLRccPushBody(forms any, ctx any, shad any, stk any) any {
 	if (!pairp(forms)) {
 		return stk
@@ -4227,6 +4330,7 @@ func xaAirLRccPushBody(forms any, ctx any, shad any, stk any) any {
 }
 
 // Push every element of a (possibly improper) list with context 'none under `shad`.
+// local
 func xaAirLRccPushNone(xs any, shad any, stk any) any {
 	if pairp(xs) {
 		return xaAirLRccPushNone(
@@ -4241,6 +4345,7 @@ func xaAirLRccPushNone(xs any, shad any, stk any) any {
 
 // Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 // `case-p` (keys are data), under `shad`.
+// local
 func xaAirLRccPushClausesCtx(cls any, ctx any, caseP any, shad any, stk any) any {
 	if (!pairp(cls)) {
 		return stk
@@ -4261,6 +4366,7 @@ func xaAirLRccPushClausesCtx(cls any, ctx any, caseP any, shad any, stk any) any
 
 // True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 // `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
+// local
 func xaAirLRccKnownF64TailsP(stk any, fpar any, fnSigs any) any {
 	if (stk == nil) {
 		return true
@@ -4286,6 +4392,7 @@ func xaAirLRccKnownF64TailsP(stk any, fpar any, fnSigs any) any {
 
 // The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 // `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+// local
 func xaAirLRccCondTails(cls any, stk any) any {
 	if (!pairp(cls)) {
 		return alCons(nil, stk)
@@ -4303,6 +4410,7 @@ func xaAirLRccCondTails(cls any, stk any) any {
 // Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 // 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 // the box), the others 'none.
+// local
 func xaAirLRccPushF64Args(args any, cls any, fpar any, fnSigs any, shad any, stk any) any {
 	if ((cls == 2) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
 		a := alHead(args)
@@ -4319,6 +4427,7 @@ func xaAirLRccPushF64Args(args any, cls any, fpar any, fnSigs any, shad any, stk
 
 // Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 // unboxes it), the others 'none.
+// local
 func xaAirLRccPushCallArgs(args any, ptys any, shad any, stk any) any {
 	if (!pairp(args)) {
 		return stk
@@ -4372,6 +4481,7 @@ func xaAirLRccPushLet(bs any, star any, body any, tl any, p any, shad any, oshad
 // `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 // of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 // object identity. Worklist items are `(expr ctx . shad)`.
+// local
 func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) any {
 	if (stk == nil) {
 		return true
@@ -4468,6 +4578,7 @@ func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) an
 
 // True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 // (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
+// local
 func xaAirLRccFsetP(hn any, args any, fnSigs any) any {
 	return ((alEqual(hn, "f64-vec-set") ||
 			alEqual(hn, "f32-vec-set") ||
@@ -4481,11 +4592,13 @@ func xaAirLRccFsetP(hn any, args any, fnSigs any) any {
 }
 
 // Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
+// local
 func xaAirLRccPushSetArgs(args any, shad any, stk any) any {
 	return alCons(alCons(nth(2, args), alCons(alSym("f64"), shad)), alCons(alCons(alHead(args), alCons(alSym("none"), shad)), alCons(alCons(nth(1, args), alCons(alSym("none"), shad)), stk)))
 }
 
 // Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
+// local
 func xaAirLRccPushNoneCtx(xs any, ctx any, shad any, stk any) any {
 	if pairp(xs) {
 		return xaAirLRccPushNoneCtx(alTail(xs), ctx, shad, alCons(alCons(alHead(xs), alCons(ctx, shad)), stk))
@@ -4495,6 +4608,7 @@ func xaAirLRccPushNoneCtx(xs any, ctx any, shad any, stk any) any {
 }
 
 // Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
+// local
 func xaAirLRccFpar(names any, ptys any, acc any) any {
 	if ((names == nil) || (ptys == nil)) {
 		return acc
@@ -4508,6 +4622,7 @@ func xaAirLRccFpar(names any, ptys any, acc any) any {
 }
 
 // Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
+// local
 func xaAirLRccRecheck(names any, ptys any, body any, rraw any, fpar any, pm any, fnSigs any, shad0 any, acc any) any {
 	if (ptys == nil) {
 		return reverse(acc)
@@ -4540,6 +4655,7 @@ func xaAirLRccRecheck(names any, ptys any, body any, rraw any, fpar any, pm any,
 }
 
 // One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
+// local
 func xaAirLRccParamPass(defs any, pm0 any, pm any, rset any, fpars any, fnSigs any, changed any) any {
 	if (defs == nil) {
 		return alCons(pm, changed)
@@ -4584,6 +4700,7 @@ func xaAirLRccParamPass(defs any, pm0 any, pm any, rset any, fpars any, fnSigs a
 }
 
 // Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
+// local
 func xaAirLRccParamFix(defs any, pm any, rset any, fpars any, fnSigs any, iters any) any {
 	if (alLen(pm) == 0) {
 		return pm
@@ -4601,6 +4718,7 @@ func xaAirLRccParamFix(defs any, pm any, rset any, fpars any, fnSigs any, iters 
 
 // Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 // xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
+// local
 func xaAirLRccFpars(defs any, pm any, fnSigs any, acc any) any {
 	if (defs == nil) {
 		return acc
@@ -4631,6 +4749,7 @@ func xaAirLRccFpars(defs any, pm any, fnSigs any, acc any) any {
 // name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 // such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 // a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
+// local
 func xaAirLRccLetFpar(body any, fpar any, fnSigs any, iters int64) any {
 	r := xaAirLRccLetScan([]any{body}, fpar, fnSigs, map[any]any{}, map[any]any{})
 	nf := xaAirLRccLetMerge(mapKeys(alHead(r)), alTail(r), fpar)
@@ -4642,6 +4761,7 @@ func xaAirLRccLetFpar(body any, fpar any, fnSigs any, iters int64) any {
 }
 
 // Adds the names of `ks` absent from `bad` to `fpar`.
+// local
 func xaAirLRccLetMerge(ks any, bad any, fpar any) any {
 	if (ks == nil) {
 		return fpar
@@ -4654,6 +4774,7 @@ func xaAirLRccLetMerge(ks any, bad any, fpar any) any {
 
 // Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 // not (`bad`); returns `(good . bad)`.
+// local
 func xaAirLRccLetScan(stk any, fpar any, fnSigs any, good any, bad any) any {
 	if (stk == nil) {
 		return alCons(good, bad)
@@ -4677,6 +4798,7 @@ func xaAirLRccLetScan(stk any, fpar any, fnSigs any, good any, bad any) any {
 
 // Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 // onto `stk`; returns `(good bad stk)`.
+// local
 func xaAirLRccLetBinds(bs any, fpar any, fnSigs any, good any, bad any, body any, stk any) any {
 	if (!pairp(bs)) {
 		return []any{good, bad, xaAirLRccPushAll(body, stk)}
@@ -4774,6 +4896,7 @@ func xaAirLRccApply(defs any, ctx any, fcap any, fnSigs any) any {
 }
 
 // Names of `xs` plus the keys of `m` not already in `xs`.
+// local
 func xaAirLRccUnion(xs any, m any) any {
 	return xaAirLRccUnionLoop(mapKeys(m), xaAirLRccNameSet(xs, map[any]any{}), xs)
 }
@@ -4788,6 +4911,7 @@ func xaAirLRccNameSet(xs any, acc any) any {
 }
 
 // Append the names not in `seen`.
+// local
 func xaAirLRccUnionLoop(ks any, seen any, acc any) any {
 	if (ks == nil) {
 		return acc
@@ -4809,6 +4933,7 @@ func xaAirLRccOf(nm any, fnSigs any) any {
 }
 
 // True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
+// local
 func xaAirLCwAnyRetguardP(defs any, tfn any) any {
 	if (defs == nil) {
 		return nil
@@ -4871,6 +4996,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 
 // True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 // `xa-air-l-sacc-gk-ok-p` accepts.
+// local
 func xaAirLSaccRgOkP(rgs any) any {
 	if (rgs == nil) {
 		return true
@@ -4887,6 +5013,7 @@ func xaAirLSaccRgOkP(rgs any) any {
 // (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 // or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 // nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
+// local
 func xaAirLSaccGkOkP(gk any) any {
 	if stringp(gk) {
 		return alOr(xaAirLGkIntP(gk), func() any { return xaAirLKindTestableP(xaAirLGkExpand(gk)) })
@@ -4932,6 +5059,7 @@ func xaAirLSaccGkOkP(gk any) any {
 }
 
 // True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+// local
 func xaAirLSaccGksOkP(ms any) any {
 	if (ms == nil) {
 		return true
@@ -4946,6 +5074,7 @@ func xaAirLSaccGksOkP(ms any) any {
 
 // Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 // `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
+// local
 func xaAirLSaccBodySlot(params any, body any, fnSigs any) any {
 	if ((!pairp(params)) || (!(alTail(params) == nil)) || (!pairp(body)) || (!(alTail(body) == nil))) {
 		return nil
@@ -5005,6 +5134,7 @@ func xaAirLSaccEntry(d any, fnSigs any, cmod any) any {
 }
 
 // Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
+// local
 func xaAirLSaccSigs(defs any, fnSigs any, cmod any) any {
 	if (defs == nil) {
 		return fnSigs
@@ -5041,6 +5171,7 @@ func xaAirLSaccSigs(defs any, fnSigs any, cmod any) any {
 
 // Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 // instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+// local
 func xaAirLSaccApply(sd any, cmod any) any {
 	if ((!alTruthy(xaCmodO2P(cmod))) ||
 		(xaCmodTyptbl(cmod) == nil) ||
@@ -5069,6 +5200,7 @@ func xaAirLBceApply(sd any, cmod any) any {
 }
 
 // Rebuild every definition record that has a `bcetbl` entry.
+// local
 func xaAirLBceDefs(defs any, bt any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
@@ -5084,12 +5216,14 @@ func xaAirLBceDefs(defs any, bt any, acc any) any {
 }
 
 // One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+// local
 func xaAirLBceDef(d any, ent any) any {
 	groups := xaAirLBceClasses(nth(2, ent), nil)
 	return alCons(nth(0, d), alCons(xaAirLBceParams(nth(1, d), nth(0, ent), nth(3, ent), groups, nil), alTail(alTail(d))))
 }
 
 // Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+// local
 func xaAirLBceClasses(prs any, groups any) any {
 	if (prs == nil) {
 		return groups
@@ -5099,6 +5233,7 @@ func xaAirLBceClasses(prs any, groups any) any {
 }
 
 // Merge the classes of names `a` and `b`.
+// local
 func xaAirLBceLink(a any, b any, groups any) any {
 	ga := xaAirLBceGroupOf(a, groups)
 	gb := xaAirLBceGroupOf(b, groups)
@@ -5113,6 +5248,7 @@ func xaAirLBceLink(a any, b any, groups any) any {
 }
 
 // The class containing `nm`, else nil.
+// local
 func xaAirLBceGroupOf(nm any, groups any) any {
 	if (groups == nil) {
 		return nil
@@ -5124,6 +5260,7 @@ func xaAirLBceGroupOf(nm any, groups any) any {
 }
 
 // `groups` without classes `ga` and `gb`.
+// local
 func xaAirLBceDropGroups(groups any, ga any, gb any, acc any) any {
 	if (groups == nil) {
 		return reverse(acc)
@@ -5135,6 +5272,7 @@ func xaAirLBceDropGroups(groups any, ga any, gb any, acc any) any {
 }
 
 // Index of the class containing `nm` in `groups`, else nil.
+// local
 func xaAirLBceGroupIdx(nm any, groups any, i any) any {
 	if (groups == nil) {
 		return nil
@@ -5157,6 +5295,7 @@ func xaAirLBceAssoc(nm any, al any) any {
 }
 
 // Parameter specs `(name type facts)` with the facts of each name added.
+// local
 func xaAirLBceParams(ps any, ge0s any, lenks any, groups any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -5240,6 +5379,7 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 
 // Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 // else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
+// local
 func xaAirLLoopOptApply(sd any, cmod any) any {
 	lo0 := alAnd(
 		xaCmodO2P(cmod),
@@ -5261,6 +5401,7 @@ func xaAirLLoopOptApply(sd any, cmod any) any {
 }
 
 // Tail-recursive definition loop of xa-air-l-loop-opt-apply.
+// local
 func xaAirLLoopOptDefs(defs any, tag any, acc any) any {
 	if (defs == nil) {
 		return reverse(acc)
@@ -5339,6 +5480,7 @@ func xaAirLLowerModCmodOpts(cmod any, topFn any, opts any) any {
 }
 
 // Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
+// local
 func xaAirLowerModFormsOpts(modName any, forms any, topFnName any, pureCloVerified any) any {
 	return xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, nil)
 }
@@ -5349,6 +5491,7 @@ func xaAirLowerModForms(modName any, forms any, topFnName any) any {
 }
 
 // Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
+// local
 func xaAirLowerForms(modName any, forms any) any {
 	return xaAirLowerModForms(modName, forms, "xa_main")
 }
