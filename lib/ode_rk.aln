@@ -9,7 +9,7 @@
 
 (module ode_rk
   (export rk45 VerletResult verletresult-p verletresult-t verletresult-q verletresult-v verletresult-dim
-          verletresult-status verletresult-nfev verlet rk45-3d-result rk45-3d-init rk45-3d-nan-skip define-rk45-3d)
+          verletresult-status verletresult-nfev verlet rk45-3d-result rk45-3d-init rk45-3d-nan-skip rk45-3d-err2 define-rk45-3d)
 
   (import result :as res)
   (import ode_core :as oc)
@@ -653,6 +653,37 @@
                                                               (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k02) (f64* 0.44923629829290207 k22)) (f64* 0.6510416666666666 k32)) (f64* -0.322376179245283 k42)) (f64* 0.13095238095238096 k52)) h)))))
                                               (if (fx= (f64-vec-len yn) 0) 1.0 0.0))))))))))))))))))))))))
 
+  ;; Scale-safe single-component error ratio (h * ee) / s avoiding premature overflow/underflow and 0/0.
+  (def- rk45-3d-ratio ((h f64) (ee f64) (s f64)) -> f64
+    (if (and (or (f64= ee 0.0) (f64= h 0.0)) (fin? h) (fin? ee) (f64= s s))
+      0.0
+      (let ((he (f64* h ee)))
+        (cond
+          ((and (f64= he 0.0) (f64= s 0.0)) 0.0)
+          ((and (fin? he) (not (f64< (absf he) 2.2250738585072014e-308))) (f64/ he s))
+          (t (let ((es (f64/ ee s)))
+               (if (and (fin? es) (not (f64< (absf es) 2.2250738585072014e-308)))
+                 (f64* h es)
+                 (let ((hs (f64/ h s)))
+                   (if (fin? hs) (f64* hs ee) (f64* h es))))))))))
+
+  ;; Scale-safe squared 3D RMS error norm avoiding h^2 underflow and (ee/s)^2 overflow in ode_rk/define-rk45-3d.
+  (def rk45-3d-err2 ((h f64) (ee0 f64) (ee1 f64) (ee2 f64) (s0 f64) (s1 f64) (s2 f64)) -> f64
+    (let* ((q0 (rk45-3d-ratio h ee0 s0))
+           (q1 (rk45-3d-ratio h ee1 s1))
+           (q2 (rk45-3d-ratio h ee2 s2))
+           (ss (f64+ (f64+ (f64* q0 q0) (f64* q1 q1)) (f64* q2 q2))))
+      (cond
+        ((not (f64= ss ss)) ss)
+        ((or (and (fin? ss) (f64> ss 1.0e-280)) (and (f64= q0 0.0) (f64= q1 0.0) (f64= q2 0.0)))
+         (f64* 0.3333333333333333 ss))
+        (t
+         (let ((mx (maxf (maxf (absf q0) (absf q1)) (absf q2))))
+           (if (or (f64= mx 0.0) (not (fin? mx)))
+             (f64* mx mx)
+             (let ((r0 (f64/ q0 mx)) (r1 (f64/ q1 mx)) (r2 (f64/ q2 mx)))
+               (f64* mx (f64* mx (f64* 0.3333333333333333 (f64+ (f64+ (f64* r0 r0) (f64* r1 r1)) (f64* r2 r2))))))))))))
+
   ;; Compile-time specialized 3D Dormand-Prince RK45 generator (Alien equivalent of Rust's `rk45<F>`).
   ;; Defines `(name t0 t1 y0 te opts) -> (res/Result oc/OdeResult str)` where `rhs-exprs` is `(e0 e1 e2)` in
   ;; terms of `(t-var y0-var y1-var y2-var)`. Uses a hygienic 6-param zero-allocation unboxed XMM loop with
@@ -748,10 +779,7 @@
                            (__rk_s0 (f64+ __rk_at (f64* (if (f64> __rk_ay0 __rk_ayn0) __rk_ay0 __rk_ayn0) __rk_rt)))
                            (__rk_s1 (f64+ __rk_at (f64* (if (f64> __rk_ay1 __rk_ayn1) __rk_ay1 __rk_ayn1) __rk_rt)))
                            (__rk_s2 (f64+ __rk_at (f64* (if (f64> __rk_ay2 __rk_ayn2) __rk_ay2 __rk_ayn2) __rk_rt)))
-                           (__rk_q0 (if (and (f64= __rk_ee0 0.0) (f64= __rk_s0 0.0)) 0.0 (f64/ __rk_ee0 __rk_s0)))
-                           (__rk_q1 (if (and (f64= __rk_ee1 0.0) (f64= __rk_s1 0.0)) 0.0 (f64/ __rk_ee1 __rk_s1)))
-                           (__rk_q2 (if (and (f64= __rk_ee2 0.0) (f64= __rk_s2 0.0)) 0.0 (f64/ __rk_ee2 __rk_s2)))
-                           (__rk_err2 (f64* (f64* (f64* __rk_h __rk_h) 0.3333333333333333) (f64+ (f64+ (f64* __rk_q0 __rk_q0) (f64* __rk_q1 __rk_q1)) (f64* __rk_q2 __rk_q2))))
+                           (__rk_err2 (rk45-3d-err2 __rk_h __rk_ee0 __rk_ee1 __rk_ee2 __rk_s0 __rk_s1 __rk_s2))
                            (__rk_inv10 (if (and (f64> __rk_err2 0.00390625) (f64< __rk_err2 4.0))
                                          (let* ((__rk_sc1 (if (f64< __rk_err2 0.0625) 16.0 (if (f64< __rk_err2 0.25) 4.0 (if (f64> __rk_err2 1.0) 0.25 1.0))))
                                                 (__rk_f1 (if (f64< __rk_err2 0.0625) 1.3195079107728942 (if (f64< __rk_err2 0.25) 1.148698354997035 (if (f64> __rk_err2 1.0) 0.8705505632961241 1.0))))
