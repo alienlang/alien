@@ -699,16 +699,36 @@
           (xa-be-leaf-rw-subst-term (xa-be-leaf-rb-term b) (car names) o) (xa-be-leaf-rb-attrs b))
         (cdr names) sfx))))
 
-;; True when no value defined in block b (parameter or destination) is read outside b.
-(def xa-be-leaf-rw-local-defs-p (ref b)
-  (xa-be-leaf-rw-local-names-p ref (xa-be-leaf-rb-name b)
-    (xa-append-fast (xa-be-x64-leaf-names (xa-be-leaf-rb-params b) nil) (xa-be-leaf-rw-blk-dsts (xa-be-leaf-rb-insts b) nil))))
+;; True when SSA name nm is never read outside block bn (O(1) via incremental `useb` index: dead when absent from
+;; `useb`, or strictly local when `useb[nm]` has exactly one entry, `bn`).
+(def xa-be-leaf-rw-local-name-p (ub bn nm)
+  (let ((bm (if (has ub nm) (get ub nm) nil)))
+    (or (null bm) (and (fx= (map-len bm) 1) (has bm bn)))))
 (def xa-be-leaf-rw-local-names-p (ref bn names)
+  (xa-be-leaf-rw-local-names-ub (get ref "useb") bn names))
+(def xa-be-leaf-rw-local-names-ub (ub bn names)
   (cond
     ((null names) t)
-    ((xa-be-leaf-rw-sites-all-in-p (xa-be-leaf-rw-sites ref (car names)) bn) (xa-be-leaf-rw-local-names-p ref bn (cdr names)))
+    ((xa-be-leaf-rw-local-name-p ub bn (car names)) (xa-be-leaf-rw-local-names-ub ub bn (cdr names)))
     (t nil)))
-(def xa-be-leaf-rw-sites-all-in-p (ss bn) (cond ((null ss) t) ((equal (nth 0 (car ss)) bn) (xa-be-leaf-rw-sites-all-in-p (cdr ss) bn)) (t nil)))
+;; True when no value defined in block b (parameter or destination) is read outside b (O(D) via O(1) `useb` lookups,
+;; zero intermediate list allocation, and early exit on the first escaping def).
+(def xa-be-leaf-rw-local-defs-p (ref b)
+  (let ((ub (get ref "useb")) (bn (xa-be-leaf-rb-name b)))
+    (and (xa-be-leaf-rw-local-ps-p ub bn (xa-be-leaf-rb-params b))
+         (xa-be-leaf-rw-local-is-p ub bn (xa-be-leaf-rb-insts b)))))
+(def xa-be-leaf-rw-local-ps-p (ub bn ps)
+  (cond ((null ps) t)
+        ((xa-be-leaf-rw-local-name-p ub bn (xa-air-v-param-name (car ps))) (xa-be-leaf-rw-local-ps-p ub bn (cdr ps)))
+        (t nil)))
+(def xa-be-leaf-rw-local-ds-p (ub bn ds)
+  (cond ((null ds) t)
+        ((xa-be-leaf-rw-local-name-p ub bn (xa-air-v-dst-name (car ds))) (xa-be-leaf-rw-local-ds-p ub bn (cdr ds)))
+        (t nil)))
+(def xa-be-leaf-rw-local-is-p (ub bn is)
+  (cond ((null is) t)
+        ((xa-be-leaf-rw-local-ds-p ub bn (xa-air-inst-dsts (car is))) (xa-be-leaf-rw-local-is-p ub bn (cdr is)))
+        (t nil)))
 
 ;; (R0) Split a shared `("cold")` block bn with multiple incoming references into one private copy per reference,
 ;; each repeating the original body exactly (SSA names suffixed `__e<k>`), placed at bn's position.
