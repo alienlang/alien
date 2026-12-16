@@ -597,26 +597,37 @@
     (tls-reap-killed am h2m (fx+ (net/acr-monotonic-ns) 180000000))
     nil)
 
-  ;; Drain all killed 'h1 actors AND in-flight 'hs handshakes up to handshake deadline; rejects late 'hs -> 'h1/'h2 transitions!
-  (def- tls-shutdown-drain ((am (map (pid sym) (pair sym i64))) (dl-ns i64)) -> bool (!io !actors)
-    (if (fx= (count-non-h2-rem (map-keys am) am 0) 0)
+  ;; Inner O(1)-per-message drain loop maintaining exact count of remaining non-H2 entries in am.
+  (def- tls-shutdown-drain-loop ((am (map (pid sym) (pair sym i64))) (non-h2-count i64) (dl-ns i64)) -> bool (!io !actors)
+    (if (fx<= non-h2-count 0)
       t
       (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
         (if (fx<= rem-ms 0)
           (tls-close-rem-h1 (map-keys am) am)
           (recv-match
-            ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain am dl-ns))
-            ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain am dl-ns))
+            ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain-loop am non-h2-count dl-ns))
+            ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain-loop am non-h2-count dl-ns))
             ((TlsAccH2Transferred spid _h2pid _tr)
-             (tls-shutdown-drain (if (has am spid) (put am spid (cons 'h2 -1)) am) dl-ns))
-            ((TlsAccH2Done _spid _clean) (tls-shutdown-drain am dl-ns))
+             (let ((ent (get am spid)))
+               (if (null ent)
+                 (tls-shutdown-drain-loop am non-h2-count dl-ns)
+                 (let ((was-non-h2 (not (eq (car ent) 'h2))))
+                   (tls-shutdown-drain-loop (put am spid (cons 'h2 -1))
+                     (if was-non-h2 (fx- non-h2-count 1) non-h2-count) dl-ns)))))
+            ((TlsAccH2Done _spid _clean) (tls-shutdown-drain-loop am non-h2-count dl-ns))
             ((list 'down from reason)
-             (let ((ent (get am from)))
-               (if (and (not (null ent)) (not (eq (car ent) 'h2)) (fx>= (cdr ent) 0) (not (eq reason 'normal)))
+             (let* ((ent (get am from))
+                    (was-non-h2 (and (not (null ent)) (not (eq (car ent) 'h2)))))
+               (if (and was-non-h2 (fx>= (cdr ent) 0) (not (eq reason 'normal)))
                  (net/acr-tcp-close (cdr ent))
                  nil)
-               (tls-shutdown-drain (del am from) dl-ns)))
+               (tls-shutdown-drain-loop (del am from)
+                 (if was-non-h2 (fx- non-h2-count 1) non-h2-count) dl-ns)))
             ((:after rem-ms) (tls-close-rem-h1 (map-keys am) am)))))))
+
+  ;; Drain all killed 'h1 actors AND in-flight 'hs handshakes up to handshake deadline; rejects late 'hs -> 'h1/'h2 transitions!
+  (def- tls-shutdown-drain ((am (map (pid sym) (pair sym i64))) (dl-ns i64)) -> bool (!io !actors)
+    (tls-shutdown-drain-loop am (count-non-h2-rem (map-keys am) am 0) dl-ns))
 
   ;; Deadline-bounded drain waiting for ALL 'h1, 'hs, 'h2-init, and 'h2 actors within dl-ns.
   ;; Returns t ONLY when every actor exits cleanly ('normal) before dl-ns and every H2 coordinator confirmed clean stop.

@@ -500,6 +500,102 @@
     (and (chk "admission-mint-max-global-2^58-no-wrap" ok1)
          (chk "admission-mint-duplicate-grant-rejected" (not ok2)))))
 
+;; Open n keep-alive TLS 1.3 H1 connections and return them so all stay in 'h1 state.
+(def- open-tls-h1-conns ((port i64) (pub str) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection) (!io !fs-ro)
+  (if (fx<= n 0)
+    acc
+    (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000)))
+      (if (null c)
+        (error "C4 test: tls connect failed")
+        (let* ((c1 (tls/acr-tls-write c "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"))
+               (rd (if (null c1) nil (tls/acr-tls-read c1 5000))))
+          (if (or (null rd) (not (stringp (cdr rd))) (fx< (string-find (cdr rd) "pong" 0) 0))
+            (error "C4 test: h1 keep-alive ping failed")
+            (open-tls-h1-conns port pub (fx- n 1) (cons (car rd) acc))))))))
+
+;; Close a list of TLS client connections cleanly.
+(def- close-tls-conns ((cs (list tls/TLSConnection))) -> bool !io
+  (if (null cs) t (progn (tls/acr-tls-close (car cs)) (close-tls-conns (cdr cs)))))
+
+;; Open n raw TCP connections that stay stalled in TLS 'hs handshake state, writing 1 partial TLS Handshake
+;; record byte (0x16) so the kernel completes the 3-way handshake and enqueues every FD in the listener's FIFO backlog.
+(def- open-raw-hs-fds ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (let* ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000))
+           (w (if (null fd) nil (net/acr-tcp-write-opt fd (bytes-byte 22) 5000))))
+      (if (or (null fd) (null w) (fx< w 1))
+        (error "C4 test: raw tcp connect/prime failed")
+        (open-raw-hs-fds port (fx- n 1) (cons fd acc))))))
+
+;; Close a list of raw TCP FDs.
+(def- close-raw-fds ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-raw-fds (cdr fds)))))
+
+;; Wait briefly for acceptor pid DOWN notice, returning t if exited with 'normal within timeout-ms.
+(def- wait-acc-down ((ap (pid tsplit/TlsAccMsg)) (timeout-ms i64)) -> bool !actors
+  (recv-match
+    ((list 'down p reason) :when (equal p ap) (eq reason 'normal))
+    ((:after timeout-ms) nil)))
+
+;; Open n keep-alive TLS 1.3 ALPN "h2" connections and await the server H2 SETTINGS frame so each actor has
+;; already sent TlsAccH2Transferred to the acceptor before proceeding.
+(def- open-tls-h2-conns ((port i64) (pub str) (n i64) (acc (list tls/TLSConnection))) -> (list tls/TLSConnection) (!io !fs-ro)
+  (if (fx<= n 0)
+    acc
+    (let* ((c (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2")))
+           (preface (cat "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 4)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+           (c1 (if (null c) nil (tls/acr-tls-write c preface)))
+           (rd (if (null c1) nil (tls/acr-tls-read c1 5000))))
+      (if (or (null rd) (not (stringp (cdr rd))) (fx< (len (cdr rd)) 9))
+        (error "C4 test: h2 tls connect/preface failed")
+        (open-tls-h2-conns port pub (fx- n 1) (cons (car rd) acc))))))
+
+;; Regression C4: verify O(1) non-h2-count tracking in tls-shutdown-drain under N=54 active H2/H1/'hs connections:
+;; closing 'h2 connections during drain must NOT over-decrement non-h2-count while 'hs connections stay open,
+;; and once all non-H2 connections exit the acceptor must terminate promptly even while remaining 'h2 connections stay open.
+(def- test-tls-shutdown-drain-o1 () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck))
+         (key (cdr ck))
+         (pub0 (tls/acr-tls-cert-pubkey cert))
+         (pub (if (null pub0) "" pub0))
+         (ts-r (tsplit/tls-web-server-start 0 1 cert key
+                 (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "pong")))))
+    (match ts-r
+      ((res/Err _) (chk "c4-tls-start" nil))
+      ((res/Ok ts)
+       (let* ((p (tsplit/tls-web-server-port ts))
+              (ap (car (tsplit/tlswebserver-stop-pids ts)))
+              (_m (monitor ap))
+              ;; Open H2 and raw 'hs sockets BEFORE H1: the single acceptor's FIFO accept queue + synchronous
+              ;; TlsAccH1Active/"pong" barrier on h1s deterministically proves all 4 'h2 (past TlsAccH2Transferred),
+              ;; all 16 hs-fast, both hs-hold, and all 32 'h1 sockets are tracked in am before TlsAccStop!
+              (h2-close (open-tls-h2-conns p pub 2 nil))
+              (h2-stay (open-tls-h2-conns p pub 2 nil))
+              (hs-fast (open-raw-hs-fds p 16 nil))
+              (hs-hold (open-raw-hs-fds p 2 nil))
+              (h1s (open-tls-h1-conns p pub 32 nil))
+              ;; Trigger legacy mode-1 shutdown (tls-shutdown-drain) with 4 'h2 + 32 'h1 + 18 'hs connections.
+              (_stop (tsplit/tls-web-server-stop ts))
+              ;; Close the 2 'h2 connections AND 16 fast 'hs connections while keeping 2 'hs connections open.
+              ;; If 'h2 'down over-decremented non-h2-count, acceptor would prematurely exit while hs-hold is open!
+              (_ch2 (close-tls-conns h2-close))
+              (_c1 (close-raw-fds hs-fast))
+              (premature (wait-acc-down ap 150))
+              (t0 (net/acr-monotonic-ns))
+              ;; Now close the final 2 'hs sockets while h2-stay remains open: non-h2-count hits 0 -> prompt exit!
+              (_c2 (close-raw-fds hs-hold))
+              (exited-clean (wait-acc-down ap 2500))
+              (drain-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+              (_c3 (close-tls-conns h1s))
+              (_c4 (close-tls-conns h2-stay)))
+         (and (chk "c4-drain-no-premature-exit-on-h2-down-while-hs-open" (not premature))
+              (chk "c4-drain-clean-normal-exit-on-zero-with-h2-open" exited-clean)
+              (chk "c4-drain-fast-under-2500ms" (fx< drain-ms 2500))))))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-qpack-huff)
            (test-http1-live)
@@ -507,6 +603,7 @@
            (test-data-pool-and-ka-memo)
            (test-datapool-si-lease-insert)
            (test-tls-alpn-live)
+           (test-tls-shutdown-drain-o1)
            (test-alnr-live)
            (test-admission-lease-cdc)
            (test-admission-cap-wrap-and-dup))

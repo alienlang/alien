@@ -546,11 +546,19 @@
   (def wa-sign-count-outcome ((stored i64) (presented i64)) -> sym
     (cond ((and (fx= stored 0) (fx= presented 0)) 'ok) ((fx> presented stored) 'advance) (t 'regressed)))
 
+  ;; Append WebAuthn {"type":"public-key","id":...} descriptors into an affine strbuf and close with "]".
+  (def- descs-json-loop ((ids (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null ids)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 "{\"type\":\"public-key\",\"id\":"))
+             ((s3 !strbuf) (strbuf-push-str! s2 (json/quote-str (crypto/base64url-nopad-encode (car ids)))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 125)))
+        (descs-json-loop (cdr ids) nil s4))))
+
   ;; JSON array of {"type":"public-key","id":...} descriptors.
-  (def- descs-json ((ids (list str)) (acc str)) -> str
-    (if (null ids) (cat acc "]")
-      (descs-json (cdr ids) (cat acc (if (equal acc "[") "" ",") "{\"type\":\"public-key\",\"id\":"
-                                 (json/quote-str (crypto/base64url-nopad-encode (car ids))) "}"))))
+  (def- descs-json ((ids (list str))) -> str
+    (descs-json-loop ids t (strbuf-push-byte! (strbuf-new (if (null ids) 2 64)) 91)))
 
   ;; PublicKeyCredentialCreationOptions JSON (ES256 then EdDSA, attestation none, residentKey preferred).
   (def wa-creation-options-json ((chal str) (rp-id str) (rp-name str) (user-handle str) (name str) (uv str)
@@ -561,13 +569,13 @@
          ",\"displayName\":" (json/quote-str name) "}"
          ",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8}]"
          ",\"timeout\":300000,\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"preferred\","
-         "\"userVerification\":" (json/quote-str uv) "},\"excludeCredentials\":" (descs-json exclude "[") "}"))
+         "\"userVerification\":" (json/quote-str uv) "},\"excludeCredentials\":" (descs-json exclude) "}"))
 
   ;; PublicKeyCredentialRequestOptions JSON (allowCredentials only when the uid is known).
   (def wa-request-options-json ((chal str) (rp-id str) (uv str) (allow (list str))) -> str
     (cat "{\"challenge\":" (json/quote-str (crypto/base64url-nopad-encode chal)) ",\"rpId\":" (json/quote-str rp-id)
          ",\"timeout\":300000,\"userVerification\":" (json/quote-str uv)
-         (if (null allow) "" (cat ",\"allowCredentials\":" (descs-json allow "["))) "}"))
+         (if (null allow) "" (cat ",\"allowCredentials\":" (descs-json allow))) "}"))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Factor records and the executable assurance table (section 5.7)

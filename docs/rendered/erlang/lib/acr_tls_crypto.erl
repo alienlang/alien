@@ -115,19 +115,26 @@ le32_decimal(Input) ->
 u32(X) ->
     (X band 4294967295).
 
-%% Build n zero bytes eight at a time; private so its recursion skips the exported entry checks.
+%% Fill n zero bytes into an exact-sized affine strbuf (CT-clean, zero bytes-u64 or sub calls).
 % local
-% -spec zero_bytes_run(integer()) -> string().
-zero_bytes_run(N) ->
-    case (N =< 8) of
-        true -> al_sub(bytes_u64(0), 0, N);
-        false -> (bytes_u64(0) ++ zero_bytes_run(al_wrap((N - 8))))
+% !unique: Sb: !strbuf
+% -spec zero_bytes_loop(integer(), strbuf()) -> string().
+zero_bytes_loop(N, Sb) ->
+    case (N =< 0) of
+        true -> strbuf_to_str(Sb);
+        false -> case (N >= 4) of
+            true -> zero_bytes_loop(al_wrap((N - 4)), strbuf_push_u32_bang(Sb, 0));
+            false -> zero_bytes_loop(al_wrap((N - 1)), strbuf_push_byte_bang(Sb, 0))
+        end
     end.
 
-%% Build the few zero padding bytes needed by HKDF, SHA-512 and AEAD.
+%% Build the zero padding bytes needed by HKDF, SHA-512 and AEAD.
 % -spec zero_bytes(integer()) -> string().
 zero_bytes(N) ->
-    zero_bytes_run(N).
+    case (N =< 0) of
+        true -> "";
+        false -> zero_bytes_loop(N, strbuf_new(N))
+    end.
 
 %% AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
 %% (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
@@ -204,24 +211,40 @@ hkdf_extract_h(Hl, Salt, Ikm) ->
 hkdf_extract_impl(Salt, Ikm) ->
     hmac_sha256(Salt, Ikm).
 
-%% Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
+%% Derive HKDF blocks with a one-byte counter into an exact-sized affine strbuf (zero 1-byte sub interning).
 % local
-% -spec hkdf_expand_loop(integer(), string(), string(), integer(), integer(), string(), string()) -> string().
-hkdf_expand_loop(Hl, Prk, Info, N, I, Prev, Acc) ->
-    case (al_len(Acc) >= N) of
-        true -> al_sub(Acc, 0, N);
+% !unique: Sb: !strbuf
+% -spec hkdf_expand_loop(integer(), integer(), string(), string(), integer(), integer(), integer(), string(), strbuf()) -> string().
+hkdf_expand_loop(Hl, Bsz, Prk, Info, N, Done, I, Prev, Sb) ->
+    case (Done >= N) of
+        true -> strbuf_to_str(Sb);
         false ->
-            Block = tls_hmac(Hl, Prk, (Prev ++ Info ++ bytes_byte(I))),
-            hkdf_expand_loop(Hl, Prk, Info, N, al_wrap((I + 1)), Block, (Acc ++ Block))
+            Mb = strbuf_new(al_wrap((al_wrap((al_len(Prev) + al_len(Info))) + 1))),
+            Mb_1 = strbuf_push_str_bang(Mb, Prev),
+            Mb_2 = strbuf_push_str_bang(Mb_1, Info),
+            Mb_3 = strbuf_push_byte_bang(Mb_2, I),
+            Block = tls_hmac(Hl, Prk, strbuf_to_str(Mb_3)),
+            Rem = al_wrap((N - Done)),
+            case (Rem >= Bsz) of
+                true ->
+                    Sb1 = strbuf_push_str_bang(Sb, Block),
+                    hkdf_expand_loop(Hl, Bsz, Prk, Info, N, al_wrap((Done + Bsz)), al_wrap((I + 1)), Block, Sb1);
+                false ->
+                    Sb1_1 = strbuf_push_slice_bang(Sb, Block, 0, Rem),
+                    strbuf_to_str(Sb1_1)
+            end
     end.
 
-%% Expand up to 255 hash blocks as required by RFC 5869.
+%% Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
 % local
 % -spec hkdf_expand_h(integer(), string(), string(), integer()) -> string().
 hkdf_expand_h(Hl, Prk, Info, Length) ->
-    case ((Length < 0) orelse (Length > al_wrap((255 * Hl)))) of
-        true -> error("Invalid HKDF output length");
-        false -> hkdf_expand_loop(Hl, Prk, Info, Length, 1, "", "")
+    case (not ((Hl =:= 32) orelse (Hl =:= 48))) of
+        true -> error("Invalid HKDF hash length");
+        false -> case ((Length < 0) orelse (Length > al_wrap((255 * Hl)))) of
+            true -> error("Invalid HKDF output length");
+            false -> hkdf_expand_loop(Hl, Hl, Prk, Info, Length, 0, 1, "", strbuf_new(Length))
+        end
     end.
 
 %% Expand up to 255 SHA-256 blocks as required by RFC 5869.
@@ -232,20 +255,26 @@ hkdf_expand_impl(Prk, Info, Length) ->
 %% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
 % -spec hkdf_expand_label_h(integer(), string(), string(), string(), integer()) -> string().
 hkdf_expand_label_h(Hl, Secret, Label, Context, Length) ->
-    TlsLabel = ("tls13 " ++ Label),
-    case ((Label =:= "") orelse
-        (al_len(TlsLabel) > 255) orelse
-        (al_len(Context) > 255) orelse
-        (Length < 0) orelse
-        (Length > al_wrap((255 * Hl)))) of
-        true -> error("Invalid TLS HKDF label or length");
+    case (not ((Hl =:= 32) orelse (Hl =:= 48))) of
+        true -> error("Invalid HKDF hash length");
         false ->
-            hkdf_expand_h(
-                Hl,
-                Secret,
-                (bytes_u16_be(Length) ++ bytes_byte(al_len(TlsLabel)) ++ TlsLabel ++ bytes_byte(al_len(Context)) ++ Context),
-                Length
-            )
+            TlsLabel = ("tls13 " ++ Label),
+            case ((Label =:= "") orelse
+                (al_len(TlsLabel) > 255) orelse
+                (al_len(Context) > 255) orelse
+                (Length < 0) orelse
+                (Length > al_wrap((255 * Hl)))) of
+                true -> error("Invalid TLS HKDF label or length");
+                false ->
+                    Ib = strbuf_new(al_wrap((4 + al_wrap((al_len(TlsLabel) + al_len(Context)))))),
+                    Ib_1 = strbuf_push_byte_bang(Ib, ((Length bsr 8) band 255)),
+                    Ib_2 = strbuf_push_byte_bang(Ib_1, (Length band 255)),
+                    Ib_3 = strbuf_push_byte_bang(Ib_2, al_len(TlsLabel)),
+                    Ib_4 = strbuf_push_str_bang(Ib_3, TlsLabel),
+                    Ib_5 = strbuf_push_byte_bang(Ib_4, al_len(Context)),
+                    Ib_6 = strbuf_push_str_bang(Ib_5, Context),
+                    hkdf_expand_h(Hl, Secret, strbuf_to_str(Ib_6), Length)
+            end
     end.
 
 %% Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).

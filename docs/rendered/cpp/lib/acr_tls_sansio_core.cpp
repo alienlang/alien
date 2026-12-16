@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 131 fns, 10 structs | 0 effectful]
+// [Alien pure view (cpp) | 146 fns, 10 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -195,6 +195,30 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -454,6 +478,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   else return AlVal(xs);
 }
 inline std::string al_sha256(const std::string&) { return std::string(32, '\0'); }
+template <typename C> inline std::string al_bytes_concat(const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; for (const auto& s : xs) out += al_str(s); return out;
+  } else { (void)xs; return {}; }
+}
 inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 template <template <typename...> class V, typename T> struct al_is_spec_of : std::false_type {};
 template <template <typename...> class V, typename... Args> struct al_is_spec_of<V, V<Args...>> : std::true_type {};
@@ -493,7 +522,7 @@ using AlInt = int64_t;
 
 namespace acr_tls_sansio_core {
 
-// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+// export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansiocorectx-hs-frag-pieces, sansiocorectx-hs-frag-len, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
 
 // namespace r = result  (import result)
 // namespace tc = acr_tls_crypto  (import acr_tls_crypto)
@@ -554,7 +583,7 @@ struct SansIoPeerInfo {
   return SansIoPeerInfo{std::move(leaf_pubkey), std::move(cert_verify_pubkey), std::move(san_dns), std::move(san_ip), std::move(san_ok), std::move(chain_ok), std::move(pin_ok), std::move(kex_hybrid), std::move(alpn), std::move(not_before_ms), std::move(not_after_ms), std::move(cert_count), std::move(cert_chain_bytes), std::move(cert_bounds), std::move(aead_limit)};
 }
 
-/// Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state.
+/// Core affine session context mirroring TlsCryptoCtx + opaque non-secret hs-state + structured HS fragments.
 struct SansIoCoreCtx {
   int64_t ctx_id;
   int64_t epoch;
@@ -565,10 +594,12 @@ struct SansIoCoreCtx {
   bool wiped;
   int64_t slot_handle;
   std::string hs_state;
+  std::vector<std::string> hs_frag_pieces;
+  int64_t hs_frag_len;
 };
 
-[[nodiscard]] inline SansIoCoreCtx make_sansiocorectx(int64_t ctx_id, int64_t epoch, int64_t tx_seq, int64_t rx_seq, int64_t aead_limit, int64_t suite_id, bool wiped, int64_t slot_handle, std::string hs_state) {
-  return SansIoCoreCtx{std::move(ctx_id), std::move(epoch), std::move(tx_seq), std::move(rx_seq), std::move(aead_limit), std::move(suite_id), std::move(wiped), std::move(slot_handle), std::move(hs_state)};
+[[nodiscard]] inline SansIoCoreCtx make_sansiocorectx(int64_t ctx_id, int64_t epoch, int64_t tx_seq, int64_t rx_seq, int64_t aead_limit, int64_t suite_id, bool wiped, int64_t slot_handle, std::string hs_state, std::vector<std::string> hs_frag_pieces, int64_t hs_frag_len) {
+  return SansIoCoreCtx{std::move(ctx_id), std::move(epoch), std::move(tx_seq), std::move(rx_seq), std::move(aead_limit), std::move(suite_id), std::move(wiped), std::move(slot_handle), std::move(hs_state), std::move(hs_frag_pieces), std::move(hs_frag_len)};
 }
 
 /// Decrypted post-handshake application/control event emitted ONLY post-AEAD.
@@ -616,21 +647,23 @@ struct SansStepFatal {
 using SansIoStep = std::variant<SansStepOk, SansStepDone, SansStepRetry, SansStepFatal>;
 
 /// Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
+/// Pending encrypted HS fragments are stored as a reversed piece stack (newest first) + exact byte length.
 struct HsState {
   int64_t stage;
   bool kex_hybrid;
   int64_t hs_rx_seq;
   std::string wrapped_sec;
   std::string transcript;
-  std::string frag_buf;
+  std::vector<std::string> frag_pieces;
+  int64_t frag_len;
   std::string alpn;
   std::vector<std::string> cert_ders;
   std::string cv_pubkey;
   std::string cr_ctx;
 };
 
-[[nodiscard]] inline HsState make_hsstate(int64_t stage, bool kex_hybrid, int64_t hs_rx_seq, std::string wrapped_sec, std::string transcript, std::string frag_buf, std::string alpn, std::vector<std::string> cert_ders, std::string cv_pubkey, std::string cr_ctx) {
-  return HsState{std::move(stage), std::move(kex_hybrid), std::move(hs_rx_seq), std::move(wrapped_sec), std::move(transcript), std::move(frag_buf), std::move(alpn), std::move(cert_ders), std::move(cv_pubkey), std::move(cr_ctx)};
+[[nodiscard]] inline HsState make_hsstate(int64_t stage, bool kex_hybrid, int64_t hs_rx_seq, std::string wrapped_sec, std::string transcript, std::vector<std::string> frag_pieces, int64_t frag_len, std::string alpn, std::vector<std::string> cert_ders, std::string cv_pubkey, std::string cr_ctx) {
+  return HsState{std::move(stage), std::move(kex_hybrid), std::move(hs_rx_seq), std::move(wrapped_sec), std::move(transcript), std::move(frag_pieces), std::move(frag_len), std::move(alpn), std::move(cert_ders), std::move(cv_pubkey), std::move(cr_ctx)};
 }
 
 /// Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
@@ -900,14 +933,7 @@ struct ParsedSH;
 // local
 // !unique: sb: !strbuf, -> !strbuf
 [[nodiscard]] Strbuf push_u64_be(Strbuf sb, int64_t v) {
-  const Strbuf s1 = strbuf_push_byte_bang(sb, (al_shr(v, int64_t{56}) & int64_t{255})); // !unique
-  const Strbuf s2 = strbuf_push_byte_bang(s1, (al_shr(v, int64_t{48}) & int64_t{255})); // !unique
-  const Strbuf s3 = strbuf_push_byte_bang(s2, (al_shr(v, int64_t{40}) & int64_t{255})); // !unique
-  const Strbuf s4 = strbuf_push_byte_bang(s3, (al_shr(v, int64_t{32}) & int64_t{255})); // !unique
-  const Strbuf s5 = strbuf_push_byte_bang(s4, (al_shr(v, int64_t{24}) & int64_t{255})); // !unique
-  const Strbuf s6 = strbuf_push_byte_bang(s5, (al_shr(v, int64_t{16}) & int64_t{255})); // !unique
-  const Strbuf s7 = strbuf_push_byte_bang(s6, (al_shr(v, int64_t{8}) & int64_t{255})); // !unique
-  return strbuf_push_byte_bang(s7, (v & int64_t{255}));
+  return push_u32_be(push_u32_be(sb, al_shr(v, int64_t{32})), v);
 }
 
 /// Decode an unsigned 64-bit big-endian integer (56-bit SecretSlot handle) from s at offset i.
@@ -1049,6 +1075,8 @@ struct ParsedSH;
   if (al_truthy(ctx.wiped) ||
     (ctx.epoch < int64_t{1}) ||
     (!(al_equal(ctx.hs_state, ""))) ||
+    (!al_is_null(ctx.hs_frag_pieces)) ||
+    (!(ctx.hs_frag_len == int64_t{0})) ||
     (sh <= int64_t{0}) ||
     (!al_truthy(secret_slot_live_p(sh)))) {
     return int64_t{0};
@@ -1229,7 +1257,8 @@ struct ParsedSH;
   }
 }
 
-/// Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake.
+/// Encode non-secret HsState into an opaque binary string stored on TlsCryptoCtx during handshake;
+/// live pending fragments stay structured on SansIoCoreCtx.hs-frag-pieces (embedded frag-buf stays empty).
 // local
 [[nodiscard]] std::string encode_hs_state(HsState hs) {
   const auto cd_blob = encode_der_list(hs.cert_ders);
@@ -1239,7 +1268,7 @@ struct ParsedSH;
   const Strbuf sb_4 = push_u32_be(sb_3, hs.hs_rx_seq); // !unique
   const Strbuf sb_5 = push_lv32(sb_4, hs.wrapped_sec); // !unique
   const Strbuf sb_6 = push_lv32(sb_5, hs.transcript); // !unique
-  const Strbuf sb_7 = push_lv32(sb_6, hs.frag_buf); // !unique
+  const Strbuf sb_7 = push_u32_be(sb_6, int64_t{0}); // !unique
   const Strbuf sb_8 = push_lv32(sb_7, hs.alpn); // !unique
   const Strbuf sb_9 = push_lv32(sb_8, cd_blob); // !unique
   const Strbuf sb_10 = push_lv32(sb_9, hs.cv_pubkey); // !unique
@@ -1284,13 +1313,15 @@ struct ParsedSH;
         return std::nullopt;
       }
       if (false) {
+        const auto fl = al_len(al_head(p3));
         return make_hsstate(
           stage,
           hyb,
           rx_seq,
           al_head(p1),
           al_head(p2),
-          al_head(p3),
+          al_if((fl == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(al_head(p3)); }),
+          fl,
           al_head(p4),
           ders,
           al_head(p6),
@@ -2386,7 +2417,8 @@ struct ParsedSH;
             int64_t{0},
             wrapped,
             ch_msg,
-            "",
+            nullptr,
+            int64_t{0},
             "",
             nullptr,
             "",
@@ -2401,7 +2433,9 @@ struct ParsedSH;
             sansio_suite_gcm(),
             nullptr,
             eph_slot,
-            encode_hs_blob(bag0, hs0)
+            encode_hs_blob(bag0, hs0),
+            nullptr,
+            int64_t{0}
           );
           return r::ok(al_cons(ctx0, ch_rec));
         }
@@ -2513,7 +2547,8 @@ struct ParsedSH;
             hrr_pin,
             hs.wrapped_sec,
             tr_hrr,
-            "",
+            nullptr,
+            int64_t{0},
             "",
             nullptr,
             "",
@@ -2528,7 +2563,9 @@ struct ParsedSH;
             cipher_to_suite_id(cipher),
             nullptr,
             eph_slot,
-            encode_hs_blob(bag0, hs1)
+            encode_hs_blob(bag0, hs1),
+            nullptr,
+            int64_t{0}
           );
           return SansStepOk{ctx1, ch2_rec, SansEvNone{}};
         }
@@ -2630,7 +2667,8 @@ struct ParsedSH;
                 int64_t{0},
                 wrapped_chs,
                 tr1,
-                "",
+                nullptr,
+                int64_t{0},
                 "",
                 nullptr,
                 "",
@@ -2645,7 +2683,9 @@ struct ParsedSH;
                 cipher_to_suite_id(cipher),
                 nullptr,
                 bag1.s3,
-                encode_hs_blob(bag1, hs1)
+                encode_hs_blob(bag1, hs1),
+                nullptr,
+                int64_t{0}
               );
               return SansStepOk{ctx1, "", SansEvNone{}};
             }
@@ -2845,7 +2885,9 @@ struct ParsedSH;
                 cipher_to_suite_id(cipher),
                 nullptr,
                 pair_sl,
-                ""
+                "",
+                nullptr,
+                int64_t{0}
               );
               return SansStepDone{ctx_rdy, cfin_rec, pinfo};
             }
@@ -2857,9 +2899,234 @@ struct ParsedSH;
   }
 }
 
+/// Push fragment s onto reversed piece stack (newest first), keeping O(log N) pieces and O(N log N) copies.
+// local
+[[nodiscard]] std::vector<std::string> frag_piece_push(std::vector<std::string> pieces, std::string s) {
+  if ((!al_list_empty(pieces)) && (al_len(al_head(pieces)) < al_fx_mul(int64_t{2}, al_len(s)))) {
+    return frag_piece_push(al_tail(pieces), al_cat(al_head(pieces), s));
+  } else {
+    return al_cons(s, pieces);
+  }
+}
+
+/// Sum byte lengths across piece stack (O(log N) <= 14 pieces) to validate hs-frag-len integrity.
+// local
+[[nodiscard]] int64_t frag_pieces_sum(std::vector<std::string> ps, int64_t acc) {
+  if (al_list_empty(ps)) {
+    return acc;
+  } else {
+    return frag_pieces_sum(al_tail(ps), al_fx_add(acc, al_len(al_head(ps))));
+  }
+}
+
+/// Collect the first need (<= 4) bytes from oldest-first piece list into sb without flattening large fragments.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string frag_head4(std::vector<std::string> ps, int64_t need, Strbuf sb) {
+  if ((need <= int64_t{0}) || al_list_empty(ps)) {
+    return strbuf_to_str(sb);
+  } else {
+    const auto p = al_head(ps);
+    const auto pl = al_len(p);
+    const auto k = al_if((pl < need), [&]() { return pl; }, [&]() { return need; });
+    return frag_head4(
+      al_tail(ps),
+      al_fx_sub(need, k),
+      strbuf_push_str_bang(
+        sb,
+        al_if((k == pl), [&]() { return p; }, [&]() { return al_sub(p, int64_t{0}, k); })
+      )
+    );
+  }
+}
+
+/// Read 4 + u24_be(frag[1..4]) from reversed piece stack (requires frag-len >= 4) without joining the full buffer.
+// local
+[[nodiscard]] int64_t frag_peek_mlen(std::vector<std::string> pieces) {
+  const auto rev = al_reverse(pieces);
+  const auto h = al_if((al_len(al_head(rev)) >= int64_t{4}), [&]() { return al_head(rev); }, [&]() { return frag_head4(rev, int64_t{4}, strbuf_new(int64_t{4})); });
+  return al_fx_add(int64_t{4}, tc::u24_be_at(h, int64_t{1}));
+}
+
+/// Flatten reversed piece stack into one contiguous string (O(1) for 0/1 pieces, single bytes-concat otherwise).
+// local
+[[nodiscard]] std::string frag_join(std::vector<std::string> pieces) {
+  if (al_list_empty(pieces)) {
+    return "";
+  } else if (al_list_empty(al_tail(pieces))) {
+    return al_head(pieces);
+  } else {
+    return al_bytes_concat(al_reverse(pieces));
+  }
+}
+
+/// True iff stage is one of the post-ServerHello encrypted handshake stages.
+// local
+[[nodiscard]] bool enc_hs_stage_p(int64_t st) {
+  return ((st == sansio_stage_sh_done()) ||
+    (st == sansio_stage_ee_done()) ||
+    (st == sansio_stage_cert_done()) ||
+    (st == sansio_stage_cv_done()) ||
+    (st == sansio_stage_cr_done()));
+}
+
+/// Advance past one u32-be length-prefixed field in s[off..lim), returning next offset or -1 on error.
+// local
+[[nodiscard]] int64_t skip_lv32(std::string s, int64_t off, int64_t lim) {
+  if ((off < int64_t{0}) || (al_fx_add(off, int64_t{4}) > lim)) {
+    return int64_t{-1};
+  } else {
+    const auto l = u32_be_at(s, off);
+    const auto nxt = al_fx_add(al_fx_add(off, int64_t{4}), l);
+    if ((l < int64_t{0}) || (nxt > lim)) {
+      return int64_t{-1};
+    } else {
+      return nxt;
+    }
+  }
+}
+
+/// Zero-alloc structural validation of an encoded DER certificate list inside s[off..lim).
+// local
+[[nodiscard]] bool der_list_valid_loop(std::string s, int64_t off, int64_t lim, int64_t rem) {
+  if (rem <= int64_t{0}) {
+    return (off == lim);
+  } else {
+    const auto nxt = skip_lv32(s, off, lim);
+    if (nxt < int64_t{0}) {
+      return false;
+    } else {
+      return der_list_valid_loop(s, nxt, lim, al_fx_sub(rem, int64_t{1}));
+    }
+  }
+}
+
+/// True iff ctx's structured hs-frag-pieces/hs-frag-len invariants hold (checked before CCS and HS fast paths).
+// local
+[[nodiscard]] bool ctx_frags_valid_p(SansIoCoreCtx ctx) {
+  const auto ps = ctx.hs_frag_pieces;
+  const auto fl = ctx.hs_frag_len;
+  return ((fl >= int64_t{0}) && (fl <= max_hs_frag()) && (frag_pieces_sum(ps, int64_t{0}) == fl));
+}
+
+/// O(1) zero-alloc probe: validate full HsState framing (p1..p7 + DER list + exact end) in an encrypted HS stage
+/// with empty embedded frag-buf; return blob rx-seq, or -1 if malformed/non-fast.
+// local
+[[nodiscard]] int64_t enc_hs_fast_seq(std::string s) {
+  const auto n = al_len(s);
+  if ((n < int64_t{44}) || (!enc_hs_stage_p(al_at_c<34>(s)))) {
+    return int64_t{-1};
+  } else {
+    const auto o1 = skip_lv32(s, int64_t{40}, n);
+    const auto o2 = al_if((o1 < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return skip_lv32(s, o1, n); });
+    const auto o3 = al_if(((o2 >= int64_t{0}) && (al_fx_add(o2, int64_t{4}) <= n) && (u32_be_at(s, o2) == int64_t{0})), [&]() { return al_fx_add(o2, int64_t{4}); }, [&]() { return int64_t{-1}; });
+    const auto o4 = al_if((o3 < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return skip_lv32(s, o3, n); });
+    const auto o5 = al_if((o4 < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return skip_lv32(s, o4, n); });
+    const auto o6 = al_if((o5 < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return skip_lv32(s, o5, n); });
+    const auto o7 = al_if((o6 < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return skip_lv32(s, o6, n); });
+    const auto d5s = al_fx_add(o4, int64_t{4});
+    if ((o7 == n) &&
+      (al_fx_sub(o5, d5s) >= int64_t{2}) &&
+      der_list_valid_loop(s, al_fx_add(d5s, int64_t{2}), o5, tc::u16_be_at(s, d5s))) {
+      return u32_be_at(s, int64_t{36});
+    } else {
+      return int64_t{-1};
+    }
+  }
+}
+
+/// Decode (bag . hs) from ctx, merging live structured hs-frag-pieces/rx-seq or honoring an embedded frag-buf.
+// local
+[[nodiscard]] std::optional<std::pair<SlotBag, HsState>> decode_ctx_hs(SansIoCoreCtx ctx) {
+  const auto cur = decode_hs_blob(ctx.hs_state);
+  if (al_is_null(cur)) {
+    return std::nullopt;
+  } else {
+    const auto bag = al_head(cur);
+    const auto hs = al_tail(cur);
+    const auto st = hs.stage;
+    const auto cseq = ctx.rx_seq;
+    const auto bseq = hs.hs_rx_seq;
+    const auto cps = ctx.hs_frag_pieces;
+    const auto cfl = ctx.hs_frag_len;
+    const auto has_live = ((!al_is_null(cps)) || (!(cfl == int64_t{0})));
+    if ((cseq < int64_t{0}) || (cfl < int64_t{0}) || (cfl > max_hs_frag())) {
+      return std::nullopt;
+    } else if (!enc_hs_stage_p(st)) {
+      if (al_truthy(has_live)) {
+        return std::nullopt;
+      } else {
+        return al_narrow<std::optional<std::pair<SlotBag, HsState>>>(cur);
+      }
+    } else if ((al_truthy(has_live) || (cseq > int64_t{0})) && (cseq < bseq)) {
+      return std::nullopt;
+    } else if (al_truthy(has_live) &&
+      ((hs.frag_len > int64_t{0}) || (!(frag_pieces_sum(cps, int64_t{0}) == cfl)))) {
+      return std::nullopt;
+    } else {
+      return al_cons(bag, make_hsstate(
+        st,
+        hs.kex_hybrid,
+        al_if((cseq > bseq), [&]() { return cseq; }, [&]() { return bseq; }),
+        hs.wrapped_sec,
+        hs.transcript,
+        al_if(al_truthy(has_live), [&]() { return cps; }, [&]() { return hs.frag_pieces; }),
+        al_if(al_truthy(has_live), [&]() { return cfl; }, [&]() { return hs.frag_len; }),
+        hs.alpn,
+        hs.cert_ders,
+        hs.cv_pubkey,
+        hs.cr_ctx
+      ));
+    }
+  }
+}
+
+/// Return ctx updated with serialized (bag, hs) metadata (empty embedded frag-buf) + structured hs-frag-pieces.
+// local
+[[nodiscard]] SansIoCoreCtx ctx_with_hs(SansIoCoreCtx ctx, SlotBag bag, HsState hs) {
+  return make_sansiocorectx(
+    ctx.ctx_id,
+    int64_t{0},
+    int64_t{0},
+    hs.hs_rx_seq,
+    ctx.aead_limit,
+    ctx.suite_id,
+    nullptr,
+    ctx.slot_handle,
+    encode_hs_blob(bag, hs),
+    hs.frag_pieces,
+    hs.frag_len
+  );
+}
+
+/// Advance only rx-seq + structured hs-frag-pieces/hs-frag-len on partial HS records, reusing hs-state by pointer.
+// local
+[[nodiscard]] SansIoCoreCtx ctx_with_frags(SansIoCoreCtx ctx, int64_t rx_seq, std::vector<std::string> ps, int64_t fl) {
+  return make_sansiocorectx(
+    ctx.ctx_id,
+    int64_t{0},
+    int64_t{0},
+    rx_seq,
+    ctx.aead_limit,
+    ctx.suite_id,
+    nullptr,
+    ctx.slot_handle,
+    ctx.hs_state,
+    ps,
+    fl
+  );
+}
+
+/// Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+// local
+[[nodiscard]] SansIoStep fail_step(SansIoCoreCtx ctx, std::string code) {
+  (void)(sansio_wipe_ctx_slots_bang(ctx));
+  return SansStepFatal{ctx.ctx_id, code};
+}
+
 /// Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
 // local
-[[nodiscard]] r::Result<std::pair<HsState, r::Option<SansIoStep>>, std::string> apply_enc_hs_msg(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string msg, std::string rest_frag, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] r::Result<std::pair<HsState, r::Option<SansIoStep>>, std::string> apply_enc_hs_msg(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string msg, std::vector<std::string> rest_ps, int64_t rest_len, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto stage = hs.stage;
   const auto typ = al_at_c<0>(msg);
   const auto tr0 = hs.transcript;
@@ -2878,7 +3145,8 @@ struct ParsedSH;
           hs.hs_rx_seq,
           hs.wrapped_sec,
           tr1,
-          rest_frag,
+          rest_ps,
+          rest_len,
           alpn,
           nullptr,
           "",
@@ -2898,7 +3166,8 @@ struct ParsedSH;
           hs.hs_rx_seq,
           hs.wrapped_sec,
           tr1,
-          rest_frag,
+          rest_ps,
+          rest_len,
           hs.alpn,
           nullptr,
           "",
@@ -2919,7 +3188,8 @@ struct ParsedSH;
           hs.hs_rx_seq,
           hs.wrapped_sec,
           tr1,
-          rest_frag,
+          rest_ps,
+          rest_len,
           hs.alpn,
           ders,
           "",
@@ -2951,7 +3221,8 @@ struct ParsedSH;
               hs.hs_rx_seq,
               hs.wrapped_sec,
               tr1,
-              rest_frag,
+              rest_ps,
+              rest_len,
               hs.alpn,
               ders,
               spki_canonical_bytes(pub),
@@ -2963,7 +3234,7 @@ struct ParsedSH;
       return {};
     }
   } else if ((stage == sansio_stage_cv_done()) && (typ == int64_t{20})) {
-    if (al_len(rest_frag) > int64_t{0}) {
+    if (rest_len > int64_t{0}) {
       return r::err("ERR_NET_PROTO");
     } else {
       return r::ok(al_cons(hs, r::some(finish_handshake(ctx, cfg, cred, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))));
@@ -2973,56 +3244,31 @@ struct ParsedSH;
   }
 }
 
-/// Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
+/// Drain all complete 4-byte-framed handshake messages buffered in hs.frag-pieces, joining only once ready.
 // local
-[[nodiscard]] SansIoStep drain_enc_hs_msgs(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
-  const auto fb = hs.frag_buf;
-  const auto fl = al_len(fb);
-  const auto cid = ctx.ctx_id;
-  const auto sh = ctx.slot_handle;
+[[nodiscard]] r::Result<std::pair<HsState, r::Option<SansIoStep>>, std::string> drain_enc_hs_msgs(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+  const auto fl = hs.frag_len;
   if (fl < int64_t{4}) {
-    const auto ctx1 = make_sansiocorectx(
-      cid,
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      ctx.aead_limit,
-      ctx.suite_id,
-      nullptr,
-      sh,
-      encode_hs_blob(bag0, hs)
-    );
-    return SansStepOk{ctx1, "", SansEvNone{}};
+    return r::ok(al_cons(hs, r::none()));
   } else {
-    const auto mlen = al_fx_add(int64_t{4}, tc::u24_be_at(fb, int64_t{1}));
+    const auto mlen = frag_peek_mlen(hs.frag_pieces);
     if (mlen > max_hs_frag()) {
-      (void)(wipe_slot_bag_bang(bag0));
-      return SansStepFatal{cid, "ERR_SIZE"};
+      return r::err("ERR_SIZE");
     } else if (fl < mlen) {
-      const auto ctx1 = make_sansiocorectx(
-        cid,
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        ctx.aead_limit,
-        ctx.suite_id,
-        nullptr,
-        sh,
-        encode_hs_blob(bag0, hs)
-      );
-      return SansStepOk{ctx1, "", SansEvNone{}};
+      return r::ok(al_cons(hs, r::none()));
     } else {
+      const auto fb = frag_join(hs.frag_pieces);
       const auto msg = al_sub(fb, int64_t{0}, mlen);
-      const auto rest = al_sub(fb, mlen, fl);
-      (void)(apply_enc_hs_msg(ctx, cfg, cred, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap));
+      const auto rem = al_fx_sub(fl, mlen);
+      const auto rest_ps = al_if((rem == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(al_sub(fb, mlen, fl)); });
+      (void)(apply_enc_hs_msg(ctx, cfg, cred, bag0, hs, msg, rest_ps, rem, tq, lo_ms, hi_ms, out_cap));
       if (false) {
-        (void)(wipe_slot_bag_bang(bag0));
-        return SansStepFatal{cid, e};
+        return r::err(e);
       }
       if (false) {
         (void)(al_tail(pr));
         if (false) {
-          return done;
+          return r::ok(pr);
         }
         if (false) {
           return drain_enc_hs_msgs(ctx, cfg, cred, bag0, al_head(pr), tq, lo_ms, hi_ms, out_cap);
@@ -3034,19 +3280,13 @@ struct ParsedSH;
   }
 }
 
-/// Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
+/// Decrypt and validate one encrypted server handshake record (type 23), returning its non-empty HS fragment.
 // local
-[[nodiscard]] SansIoStep step_enc_hs_record(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
-  const auto cid = ctx.ctx_id;
-  const auto ctag = bag0.ctag;
-  const auto cipher = ctag_to_cipher(ctag);
+[[nodiscard]] r::Result<std::string, std::string> decrypt_hs_frag(SlotBag bag0, int64_t seq, int64_t fl, std::string rec) {
+  const auto cipher = ctag_to_cipher(bag0.ctag);
   const auto halg = cipher_to_halg(cipher);
   const auto s_shs = bag0.s2;
   const auto s_shk = bag0.s3;
-  const auto fail_bang = [=](std::string code) -> SansIoStep {
-    (void)(wipe_slot_bag_bang(bag0));
-    return SansStepFatal{cid, code};
-  };
   if ((al_len(rec) < int64_t{22}) ||
     (!(al_at_c<0>(rec) == int64_t{23})) ||
     (!(al_at_c<1>(rec) == int64_t{3})) ||
@@ -3058,75 +3298,132 @@ struct ParsedSH;
     (s_shk <= int64_t{0}) ||
     (!al_truthy(secret_slot_live_p(s_shs))) ||
     (!al_truthy(secret_slot_live_p(s_shk)))) {
-    return fail_bang("ERR_NET_PROTO");
-  } else if (hs.hs_rx_seq >= int64_t{64}) {
-    return fail_bang("ERR_LIMIT");
+    return r::err("ERR_NET_PROTO");
+  } else if (seq >= int64_t{64}) {
+    return r::err("ERR_LIMIT");
   } else {
     const auto hdr = al_sub(rec, int64_t{0}, int64_t{5});
     const auto ct = al_sub(rec, int64_t{5}, al_len(rec));
     const auto iv = secret_slot_hkdf_iv12(halg, s_shs, sansio_hkdf_label(int64_t{12}, "iv", ""));
-    const auto seq = hs.hs_rx_seq;
     const auto inner = al_if((al_len(iv) == int64_t{12}), [&]() { return pqc::tls_slot_open(cipher, s_shk, sansio_tls_nonce(iv, seq), hdr, ct); }, [&]() { return nullptr; });
     if (al_is_null(inner)) {
-      return fail_bang("ERR_TLS_BAD_RECORD_MAC");
+      return r::err("ERR_TLS_BAD_RECORD_MAC");
     } else {
       const auto sp = strip_inner(inner);
-      if (al_is_null(sp)) {
-        return fail_bang("ERR_NET_PROTO");
-      } else if (!(al_head(sp) == int64_t{22})) {
-        return fail_bang("ERR_NET_PROTO");
+      if (al_is_null(sp) || (!(al_head(sp) == int64_t{22}))) {
+        return r::err("ERR_NET_PROTO");
       } else if ((al_len(al_tail(sp)) == int64_t{0}) || (al_len(al_tail(sp)) > max_plaintext())) {
-        return fail_bang("ERR_NET_PROTO");
-      } else if (al_fx_add(al_len(hs.frag_buf), al_len(al_tail(sp))) > max_hs_frag()) {
-        return fail_bang("ERR_SIZE");
+        return r::err("ERR_NET_PROTO");
+      } else if (al_fx_add(fl, al_len(al_tail(sp))) > max_hs_frag()) {
+        return r::err("ERR_SIZE");
       } else {
-        const auto hs1 = make_hsstate(
-          hs.stage,
-          hs.kex_hybrid,
-          al_fx_add(seq, int64_t{1}),
-          hs.wrapped_sec,
-          hs.transcript,
-          al_cat(hs.frag_buf, al_tail(sp)),
-          hs.alpn,
-          hs.cert_ders,
-          hs.cv_pubkey,
-          hs.cr_ctx
-        );
-        return drain_enc_hs_msgs(ctx, cfg, cred, bag0, hs1, tq, lo_ms, hi_ms, out_cap);
+        return r::ok(al_tail(sp));
       }
     }
   }
 }
 
-/// Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
+/// Decrypt one encrypted server handshake record (type 23) and push its inner HS fragment onto the piece stack.
 // local
-[[nodiscard]] SansIoStep step_single_hs_rec(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
-  const auto cid = ctx.ctx_id;
-  if (al_truthy(ctx.wiped) || (ctx.epoch > int64_t{0}) || (ctx.slot_handle <= int64_t{0})) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_STATE"};
-  } else if ((al_len(rec) == int64_t{6}) &&
-    (al_at_c<0>(rec) == int64_t{20}) &&
-    (al_at_c<1>(rec) == int64_t{3}) &&
-    (al_at_c<2>(rec) == int64_t{3}) &&
-    (al_at_c<3>(rec) == int64_t{0}) &&
-    (al_at_c<4>(rec) == int64_t{1}) &&
-    (al_at_c<5>(rec) == int64_t{1})) {
-    return SansStepOk{ctx, "", SansEvNone{}};
+[[nodiscard]] r::Result<std::pair<HsState, r::Option<SansIoStep>>, std::string> step_enc_hs_record(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, HsState hs, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+  const auto seq = hs.hs_rx_seq;
+  const auto fl = hs.frag_len;
+  (void)(decrypt_hs_frag(bag0, seq, fl, rec));
+  if (false) {
+    return r::err(e);
+  }
+  if (false) {
+    return drain_enc_hs_msgs(
+      ctx,
+      cfg,
+      cred,
+      bag0,
+      make_hsstate(
+        hs.stage,
+        hs.kex_hybrid,
+        al_fx_add(seq, int64_t{1}),
+        hs.wrapped_sec,
+        hs.transcript,
+        frag_piece_push(hs.frag_pieces, frag),
+        al_fx_add(fl, al_len(frag)),
+        hs.alpn,
+        hs.cert_ders,
+        hs.cv_pubkey,
+        hs.cr_ctx
+      ),
+      tq,
+      lo_ms,
+      hi_ms,
+      out_cap
+    );
+  }
+  return {};
+}
+
+/// Zero-reencode fast path for encrypted HS records when dec is nil and hs-state has empty embedded frag-buf:
+/// partial fragments update only ctx.(rx-seq, hs-frag-pieces, hs-frag-len) in O(log N); decodes hs-state only once ready.
+// local
+[[nodiscard]] r::Result<std::pair<SansIoCoreCtx, r::Option<std::pair<HsState, r::Option<SansIoStep>>>>, std::string> step_enc_hs_fast(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, SlotBag bag0, int64_t cseq, std::vector<std::string> ps0, int64_t fl0, std::string rec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+  if (!ctx_frags_valid_p(ctx)) {
+    return r::err("ERR_STATE");
   } else {
-    const auto dec = decode_hs_blob(ctx.hs_state);
-    if (al_is_null(dec)) {
-      (void)(sansio_wipe_ctx_slots_bang(ctx));
-      return SansStepFatal{cid, "ERR_STATE"};
-    } else {
-      const auto bag0 = al_head(dec);
-      const auto hs = al_tail(dec);
-      if ((hs.stage == sansio_stage_ch_sent()) || (hs.stage == sansio_stage_hrr_sent())) {
-        return step_server_hello(ctx, cfg, bag0, hs, rec, out_cap);
+    (void)(decrypt_hs_frag(bag0, cseq, fl0, rec));
+    if (false) {
+      return r::err(e);
+    }
+    if (false) {
+      const auto ps1 = frag_piece_push(ps0, frag);
+      const auto fl1 = al_fx_add(fl0, al_len(frag));
+      const auto nseq = al_fx_add(cseq, int64_t{1});
+      if (fl1 < int64_t{4}) {
+        return r::ok(al_cons(ctx_with_frags(ctx, nseq, ps1, fl1), r::none()));
       } else {
-        return step_enc_hs_record(ctx, cfg, cred, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap);
+        const auto mlen = frag_peek_mlen(ps1);
+        if (mlen > max_hs_frag()) {
+          return r::err("ERR_SIZE");
+        } else if (fl1 < mlen) {
+          return r::ok(al_cons(ctx_with_frags(ctx, nseq, ps1, fl1), r::none()));
+        } else {
+          const auto blob = ctx.hs_state;
+          const auto hs0 = decode_hs_state(al_sub(blob, int64_t{34}, al_len(blob)));
+          if (al_is_null(hs0)) {
+            return r::err("ERR_STATE");
+          } else {
+            (void)(drain_enc_hs_msgs(
+              ctx,
+              cfg,
+              cred,
+              bag0,
+              make_hsstate(
+                hs0.stage,
+                hs0.kex_hybrid,
+                nseq,
+                hs0.wrapped_sec,
+                hs0.transcript,
+                ps1,
+                fl1,
+                hs0.alpn,
+                hs0.cert_ders,
+                hs0.cv_pubkey,
+                hs0.cr_ctx
+              ),
+              tq,
+              lo_ms,
+              hi_ms,
+              out_cap
+            ));
+            if (false) {
+              return r::err(e);
+            }
+            if (false) {
+              return r::ok(al_cons(ctx, r::some(pr)));
+            }
+            return {};
+          }
+        }
       }
     }
+    return {};
   }
 }
 
@@ -3142,62 +3439,206 @@ struct ParsedSH;
     (al_at_c<5>(rec) == int64_t{1}));
 }
 
-/// Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
-/// only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+/// Finalize a terminal SansIoStep returned by drain-enc-hs-msgs, rejecting trailing bytes on Done/Ok fail-closed.
 // local
-[[nodiscard]] SansIoStep on_hs_records_loop(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, std::string buf, int64_t off, std::string out_acc, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
+[[nodiscard]] SansIoStep finish_enc_step(SansIoStep step, SansIoCoreCtx ctx, std::optional<std::pair<SlotBag, HsState>> dec, SlotBag bag0, std::optional<HsState> hs0, [[maybe_unused]] int64_t cid, int64_t end, int64_t n, std::string out_acc) {
+  const auto xar_m = step;
+  if (const auto* xar_v = std::get_if<SansStepDone>(&xar_m)) {
+    const auto ctx_rdy = xar_v->ctx;
+    const auto cfin = xar_v->out_bytes;
+    const auto pinfo = xar_v->peer;
+    if ((end == n) && (al_len(out_acc) == int64_t{0})) {
+      return SansStepDone{ctx_rdy, cfin, pinfo};
+    } else {
+      return fail_step(ctx_rdy, "ERR_NET_PROTO");
+    }
+  }
+  if (const auto* xar_v = std::get_if<SansStepRetry>(&xar_m)) {
+    const auto code = xar_v->code;
+    return SansStepRetry{al_if((al_is_null(dec) || al_is_null(hs0)), [&]() { return ctx; }, [&]() { return ctx_with_hs(ctx, bag0, (*hs0)); }), code};
+  }
+  if (const auto* xar_v = std::get_if<SansStepFatal>(&xar_m)) {
+    const auto code = xar_v->code;
+    return fail_step(ctx, code);
+  }
+  if (const auto* xar_v = std::get_if<SansStepOk>(&xar_m)) {
+    const auto ctx1 = xar_v->ctx;
+    const auto out1 = xar_v->out_bytes;
+    if (end == n) {
+      return SansStepOk{ctx1, out1, SansEvNone{}};
+    } else {
+      return fail_step(ctx1, "ERR_NET_PROTO");
+    }
+  }
+  return {};
+}
+
+/// Loop over one or more concatenated 5-byte-framed handshake records, retaining structured fragments across
+/// both batched records and single-record provider calls with zero per-record closure or hs-state re-encoding.
+// local
+[[nodiscard]] SansIoStep on_hs_records_loop(SansIoCoreCtx ctx, SansIoCfg cfg, std::optional<SansIoClientCred> cred, std::string buf, int64_t off, std::string out_acc, std::optional<std::pair<SlotBag, HsState>> dec, int64_t tq, int64_t lo_ms, int64_t hi_ms, int64_t out_cap) {
   const auto n = al_len(buf);
   const auto cid = ctx.ctx_id;
   if (off == n) {
-    return SansStepOk{ctx, out_acc, SansEvNone{}};
+    return SansStepOk{al_if(al_is_null(dec), [&]() { return ctx; }, [&]() { return ctx_with_hs(ctx, al_head(dec), al_tail(dec)); }), out_acc, SansEvNone{}};
   } else if (al_fx_add(off, int64_t{5}) > n) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_NET_PROTO"};
+    return fail_step(ctx, "ERR_NET_PROTO");
   } else {
     const auto plen = tc::u16_be_at(buf, al_fx_add(off, int64_t{3}));
     const auto end = al_fx_add(al_fx_add(off, int64_t{5}), plen);
     if ((plen > max_ciphertext()) || (end > n)) {
-      (void)(sansio_wipe_ctx_slots_bang(ctx));
-      return SansStepFatal{cid, "ERR_NET_PROTO"};
+      return fail_step(ctx, "ERR_NET_PROTO");
+    } else if (al_truthy(ctx.wiped) || (ctx.epoch > int64_t{0}) || (ctx.slot_handle <= int64_t{0})) {
+      return fail_step(ctx, "ERR_STATE");
     } else {
       const auto rec = al_sub(buf, off, end);
       if ((al_len(out_acc) > int64_t{0}) && (!ccs_record_p(rec))) {
-        (void)(sansio_wipe_ctx_slots_bang(ctx));
-        return SansStepFatal{cid, "ERR_NET_PROTO"};
+        return fail_step(ctx, "ERR_NET_PROTO");
+      } else if (ccs_record_p(rec)) {
+        if (al_is_null(dec) && (!ctx_frags_valid_p(ctx))) {
+          return fail_step(ctx, "ERR_STATE");
+        } else {
+          return on_hs_records_loop(ctx, cfg, cred, buf, end, out_acc, dec, tq, lo_ms, hi_ms, out_cap);
+        }
       } else {
-        const auto xar_m = step_single_hs_rec(ctx, cfg, cred, rec, tq, lo_ms, hi_ms, out_cap);
-        if (const auto* xar_v = al_get_if<SansStepOk>(xar_m)) {
-          const auto ctx1 = xar_v->ctx;
-          const auto out1 = xar_v->out_bytes;
-          const auto acc1 = al_if((al_len(out1) == int64_t{0}), [&]() { return out_acc; }, [&]() { return al_cat(out_acc, out1); });
-          if (end == n) {
-            return SansStepOk{ctx1, acc1, SansEvNone{}};
+        const auto hs_blob = ctx.hs_state;
+        const auto bag_f = al_if(al_is_null(dec), [&]() { return decode_slot_bag(hs_blob, int64_t{72}); }, [&]() { return nullptr; });
+        const auto bseq = al_if(al_is_null(bag_f), [&]() { return int64_t{-1}; }, [&]() { return enc_hs_fast_seq(hs_blob); });
+        const auto cseq = ctx.rx_seq;
+        if (al_is_null(dec) && (!al_is_null(bag_f)) && (bseq >= int64_t{0}) && (cseq >= bseq)) {
+          (void)(step_enc_hs_fast(
+            ctx,
+            cfg,
+            cred,
+            bag_f,
+            cseq,
+            ctx.hs_frag_pieces,
+            ctx.hs_frag_len,
+            rec,
+            tq,
+            lo_ms,
+            hi_ms,
+            out_cap
+          ));
+          if (false) {
+            (void)(wipe_slot_bag_bang(bag_f));
+            return fail_step(ctx, e);
+          }
+          if (false) {
+            (void)(al_tail(fr));
+            if (false) {
+              return on_hs_records_loop(
+                al_head(fr),
+                cfg,
+                cred,
+                buf,
+                end,
+                out_acc,
+                std::nullopt,
+                tq,
+                lo_ms,
+                hi_ms,
+                out_cap
+              );
+            }
+            if (false) {
+              (void)(al_tail(pr));
+              if (false) {
+                return on_hs_records_loop(
+                  ctx,
+                  cfg,
+                  cred,
+                  buf,
+                  end,
+                  out_acc,
+                  al_cons(bag_f, al_head(pr)),
+                  tq,
+                  lo_ms,
+                  hi_ms,
+                  out_cap
+                );
+              }
+              if (false) {
+                return finish_enc_step(step, ctx, std::nullopt, bag_f, std::nullopt, cid, end, n, out_acc);
+              }
+              return {};
+            }
+            return {};
+          }
+          return {};
+        } else {
+          const auto cur = al_if(al_is_null(dec), [&]() { return decode_ctx_hs(ctx); }, [&]() { return dec; });
+          if (al_is_null(cur)) {
+            return fail_step(ctx, "ERR_STATE");
           } else {
-            return on_hs_records_loop(ctx1, cfg, cred, buf, end, acc1, tq, lo_ms, hi_ms, out_cap);
+            const auto bag0 = al_head(cur);
+            const auto hs = al_tail(cur);
+            if ((hs.stage == sansio_stage_ch_sent()) || (hs.stage == sansio_stage_hrr_sent())) {
+              const auto xar_m = step_server_hello(ctx, cfg, bag0, hs, rec, out_cap);
+              if (const auto* xar_v = al_get_if<SansStepOk>(xar_m)) {
+                const auto ctx1 = xar_v->ctx;
+                const auto out1 = xar_v->out_bytes;
+                return on_hs_records_loop(
+                  ctx1,
+                  cfg,
+                  cred,
+                  buf,
+                  end,
+                  ((al_len(out1) == int64_t{0}) ? al_str(out_acc) : al_str(al_cat(out_acc, out1))),
+                  std::nullopt,
+                  tq,
+                  lo_ms,
+                  hi_ms,
+                  out_cap
+                );
+              }
+              if (const auto* xar_v = al_get_if<SansStepDone>(xar_m)) {
+                const auto ctx_rdy = xar_v->ctx;
+                return fail_step(ctx_rdy, "ERR_NET_PROTO");
+              }
+              if (const auto* xar_v = al_get_if<SansStepRetry>(xar_m)) {
+                const auto ctx_r = xar_v->ctx;
+                const auto code = xar_v->code;
+                return SansStepRetry{ctx_r, code};
+              }
+              if (const auto* xar_v = al_get_if<SansStepFatal>(xar_m)) {
+                const auto fid = xar_v->ctx_id;
+                const auto code = xar_v->code;
+                return SansStepFatal{fid, code};
+              }
+              return {};
+            } else {
+              (void)(step_enc_hs_record(ctx, cfg, cred, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap));
+              if (false) {
+                (void)(wipe_slot_bag_bang(bag0));
+                return fail_step(ctx, e);
+              }
+              if (false) {
+                (void)(al_tail(pr));
+                if (false) {
+                  return on_hs_records_loop(
+                    ctx,
+                    cfg,
+                    cred,
+                    buf,
+                    end,
+                    out_acc,
+                    al_cons(bag0, al_head(pr)),
+                    tq,
+                    lo_ms,
+                    hi_ms,
+                    out_cap
+                  );
+                }
+                if (false) {
+                  return finish_enc_step(step, ctx, dec, bag0, hs, cid, end, n, out_acc);
+                }
+                return {};
+              }
+              return {};
+            }
           }
         }
-        if (const auto* xar_v = al_get_if<SansStepDone>(xar_m)) {
-          const auto ctx_rdy = xar_v->ctx;
-          const auto cfin = xar_v->out_bytes;
-          const auto pinfo = xar_v->peer;
-          if ((end == n) && (al_len(out_acc) == int64_t{0})) {
-            return SansStepDone{ctx_rdy, cfin, pinfo};
-          } else {
-            (void)(sansio_wipe_ctx_slots_bang(ctx_rdy));
-            return SansStepFatal{cid, "ERR_NET_PROTO"};
-          }
-        }
-        if (const auto* xar_v = al_get_if<SansStepRetry>(xar_m)) {
-          const auto ctx_r = xar_v->ctx;
-          const auto code = xar_v->code;
-          return SansStepRetry{ctx_r, code};
-        }
-        if (const auto* xar_v = al_get_if<SansStepFatal>(xar_m)) {
-          const auto fid = xar_v->ctx_id;
-          const auto code = xar_v->code;
-          return SansStepFatal{fid, code};
-        }
-        return {};
       }
     }
   }
@@ -3215,7 +3656,19 @@ struct ParsedSH;
     if (al_truthy(multi) && (out_cap < min_cap)) {
       return SansStepRetry{ctx, "ERR_SIZE"};
     } else {
-      return on_hs_records_loop(ctx, cfg, cred, rec_bytes, int64_t{0}, "", tq, lo_ms, hi_ms, out_cap);
+      return on_hs_records_loop(
+        ctx,
+        cfg,
+        cred,
+        rec_bytes,
+        int64_t{0},
+        "",
+        std::nullopt,
+        tq,
+        lo_ms,
+        hi_ms,
+        out_cap
+      );
     }
   }
 }
@@ -3263,13 +3716,6 @@ struct ParsedSH;
   return valid_nst_loop(body, int64_t{0}, al_len(body), int64_t{0});
 }
 
-/// Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
-// local
-[[nodiscard]] SansIoStep fail_step(SansIoCoreCtx ctx, std::string code) {
-  (void)(sansio_wipe_ctx_slots_bang(ctx));
-  return SansStepFatal{ctx.ctx_id, code};
-}
-
 /// Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
 /// Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
 /// secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
@@ -3307,7 +3753,9 @@ struct ParsedSH;
           ctx.suite_id,
           nullptr,
           pair_sl,
-          ""
+          "",
+          nullptr,
+          int64_t{0}
         );
         if (ict == int64_t{23}) {
           if (al_len(body) > max_plaintext()) {
@@ -3361,7 +3809,9 @@ struct ParsedSH;
                 ctx.suite_id,
                 nullptr,
                 new_pair,
-                ""
+                "",
+                nullptr,
+                int64_t{0}
               );
               return SansStepOk{ctx_ku, "", SansEvKeyUpdate{al_truthy(req)}};
             }
@@ -3385,30 +3835,25 @@ struct ParsedSH;
   const auto pair_sl = ctx.slot_handle;
   const auto need = al_fx_add(int64_t{22}, al_len(body));
   if (al_truthy(ctx.wiped) || (pair_sl <= int64_t{0})) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_STATE"};
+    return fail_step(ctx, "ERR_STATE");
   } else if (ctx.epoch < int64_t{1}) {
     return SansStepRetry{ctx, "ERR_STATE"};
   } else {
     const auto stag = ready_slot_stag(ctx);
     if (stag <= int64_t{0}) {
-      (void)(sansio_wipe_ctx_slots_bang(ctx));
-      return SansStepFatal{cid, "ERR_STATE"};
+      return fail_step(ctx, "ERR_STATE");
     } else if ((ctx.tx_seq < int64_t{0}) || (ctx.tx_seq >= ctx.aead_limit)) {
-      (void)(sansio_wipe_ctx_slots_bang(ctx));
-      return SansStepFatal{cid, "ERR_LIMIT"};
+      return fail_step(ctx, "ERR_LIMIT");
     } else if (al_len(body) > max_plaintext()) {
-      (void)(sansio_wipe_ctx_slots_bang(ctx));
-      return SansStepFatal{cid, "ERR_SIZE"};
+      return fail_step(ctx, "ERR_SIZE");
     } else if (out_cap < need) {
       return SansStepRetry{ctx, "ERR_SIZE"};
     } else {
       const auto wire = secret_slot_tls13_seal(stag, pair_sl, ctx.tx_seq, ict, body);
       if (!(al_len(wire) == need)) {
-        (void)(sansio_wipe_ctx_slots_bang(ctx));
-        return SansStepFatal{cid, "ERR_STATE"};
+        return fail_step(ctx, "ERR_STATE");
       } else {
-        const auto ctx1 = make_sansiocorectx(
+        return SansStepOk{make_sansiocorectx(
           cid,
           ctx.epoch,
           al_fx_add(ctx.tx_seq, int64_t{1}),
@@ -3417,9 +3862,10 @@ struct ParsedSH;
           ctx.suite_id,
           nullptr,
           pair_sl,
-          ""
-        );
-        return SansStepOk{ctx1, wire, SansEvNone{}};
+          "",
+          nullptr,
+          int64_t{0}
+        ), wire, SansEvNone{}};
       }
     }
   }
@@ -3436,16 +3882,14 @@ struct ParsedSH;
   const auto pair_sl = ctx.slot_handle;
   const auto ku_body = hs_msg(int64_t{24}, al_bytes_byte((update_req ? int64_t{1} : int64_t{0})));
   if (!sansio_ctx_slots_live_p(ctx)) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_STATE"};
+    return fail_step(ctx, "ERR_STATE");
   } else if (out_cap < int64_t{27}) {
     return SansStepRetry{ctx, "ERR_SIZE"};
   } else {
     const auto xar_m = seal_inner_record(ctx, int64_t{22}, ku_body, out_cap);
     if (const auto* xar_v = al_get_if<SansStepOk>(xar_m)) {
       const auto wire = xar_v->out_bytes;
-      const auto plen = secret_slot_len(pair_sl);
-      const auto cipher = ready_slot_cipher(ctx.suite_id, plen);
+      const auto cipher = ready_slot_cipher(ctx.suite_id, secret_slot_len(pair_sl));
       const auto hl = tc::tls_cipher_hash_len(cipher);
       const auto halg = cipher_to_halg(cipher);
       const auto tx_sec = secret_slot_slice(pair_sl, int64_t{0}, hl);
@@ -3454,11 +3898,10 @@ struct ParsedSH;
       const auto new_pair = al_if(((ntx_sec > int64_t{0}) && (rx_sec > int64_t{0})), [&]() { return secret_slot_concat(ntx_sec, rx_sec); }, [&]() { return int64_t{0}; });
       [[maybe_unused]] const auto _w = pqc::tls_slot_wipe_all_bang(tx_sec, rx_sec, ntx_sec, int64_t{0});
       if (new_pair <= int64_t{0}) {
-        (void)(sansio_wipe_ctx_slots_bang(ctx));
-        return SansStepFatal{cid, "ERR_STATE"};
+        return fail_step(ctx, "ERR_STATE");
       } else {
         (void)(secret_slot_wipe_bang(pair_sl));
-        const auto ctx1 = make_sansiocorectx(
+        return SansStepOk{make_sansiocorectx(
           cid,
           al_fx_add(ctx.epoch, int64_t{1}),
           int64_t{0},
@@ -3467,9 +3910,10 @@ struct ParsedSH;
           ctx.suite_id,
           nullptr,
           new_pair,
-          ""
-        );
-        return SansStepOk{ctx1, wire, SansEvNone{}};
+          "",
+          nullptr,
+          int64_t{0}
+        ), wire, SansEvNone{}};
       }
     }
     if (const auto* xar_v = al_get_if<SansStepRetry>(xar_m)) {
@@ -3484,8 +3928,7 @@ struct ParsedSH;
     }
     if (const auto* xar_v = al_get_if<SansStepDone>(xar_m)) {
       (void)xar_v;
-      (void)(sansio_wipe_ctx_slots_bang(ctx));
-      return SansStepFatal{cid, "ERR_STATE"};
+      return fail_step(ctx, "ERR_STATE");
     }
     return {};
   }
@@ -3494,8 +3937,7 @@ struct ParsedSH;
 /// Seal a TLS 1.3 authenticated close_notify alert (level=1 warning, desc=0) under the current TX key.
 [[nodiscard]] SansIoStep sansio_seal_close_notify(SansIoCoreCtx ctx, int64_t out_cap) {
   if (!sansio_ctx_slots_live_p(ctx)) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{ctx.ctx_id, "ERR_STATE"};
+    return fail_step(ctx, "ERR_STATE");
   } else {
     return seal_inner_record(
       ctx,
@@ -3518,26 +3960,22 @@ struct ParsedSH;
     ctx.suite_id,
     true,
     int64_t{0},
-    ""
+    "",
+    nullptr,
+    int64_t{0}
   );
 }
 
 /// Build an RFC 8446 ServerHello handshake message for (sh-rand, cipher, group, server-share).
 // local
 [[nodiscard]] std::string build_server_hello_msg(std::string sh_rand, int64_t cipher, int64_t grp, std::string share) {
-  const auto sv_ext = tls_ext(int64_t{43}, al_cat(al_bytes_byte(int64_t{3}), al_bytes_byte(int64_t{4})));
-  const auto ks_ext = tls_ext(int64_t{51}, encode_key_share_entry(grp, share));
-  const auto exts = al_cat(sv_ext, ks_ext);
+  const auto exts = al_cat(tls_ext(int64_t{43}, al_cat(al_bytes_byte(int64_t{3}), al_bytes_byte(int64_t{4}))), tls_ext(int64_t{51}, encode_key_share_entry(grp, share)));
   const Strbuf sb = strbuf_new(al_fx_add(int64_t{48}, al_len(exts))); // !unique
-  const Strbuf sb_2 = strbuf_push_byte_bang(sb, int64_t{3}); // !unique
-  const Strbuf sb_3 = strbuf_push_byte_bang(sb_2, int64_t{3}); // !unique
-  const Strbuf sb_4 = strbuf_push_str_bang(sb_3, sh_rand); // !unique
-  const Strbuf sb_5 = strbuf_push_byte_bang(sb_4, int64_t{0}); // !unique
-  const Strbuf sb_6 = push_u16_be(sb_5, cipher); // !unique
-  const Strbuf sb_7 = strbuf_push_byte_bang(sb_6, int64_t{0}); // !unique
-  const Strbuf sb_8 = push_u16_be(sb_7, al_len(exts)); // !unique
-  const Strbuf sb_9 = strbuf_push_str_bang(sb_8, exts); // !unique
-  return hs_msg(int64_t{2}, strbuf_to_str(sb_9));
+  const Strbuf sb_2 = strbuf_push_byte_bang(strbuf_push_byte_bang(sb, int64_t{3}), int64_t{3}); // !unique
+  const Strbuf sb_3 = strbuf_push_byte_bang(strbuf_push_str_bang(sb_2, sh_rand), int64_t{0}); // !unique
+  const Strbuf sb_4 = strbuf_push_byte_bang(push_u16_be(sb_3, cipher), int64_t{0}); // !unique
+  const Strbuf sb_5 = strbuf_push_str_bang(push_u16_be(sb_4, al_len(exts)), exts); // !unique
+  return hs_msg(int64_t{2}, strbuf_to_str(sb_5));
 }
 
 /// Build an RFC 8446 Certificate handshake message from DER cert list.
@@ -3548,10 +3986,8 @@ struct ParsedSH;
     return strbuf_to_str(sb);
   } else {
     const auto d = al_head(ders);
-    const Strbuf s1 = push_u24_be(sb, al_len(d)); // !unique
-    const Strbuf s2 = strbuf_push_str_bang(s1, d); // !unique
-    const Strbuf s3 = push_u16_be(s2, int64_t{0}); // !unique
-    return build_cert_entries_loop(al_tail(ders), s3);
+    const Strbuf s1 = push_u16_be(strbuf_push_str_bang(push_u24_be(sb, al_len(d)), d), int64_t{0}); // !unique
+    return build_cert_entries_loop(al_tail(ders), s1);
   }
 }
 
@@ -3559,11 +3995,14 @@ struct ParsedSH;
 // local
 [[nodiscard]] std::string build_cert_msg(std::vector<std::string> ders) {
   const auto entries = build_cert_entries_loop(ders, strbuf_new(int64_t{256}));
-  const Strbuf sb = strbuf_new(al_fx_add(int64_t{4}, al_len(entries))); // !unique
-  const Strbuf sb_2 = strbuf_push_byte_bang(sb, int64_t{0}); // !unique
-  const Strbuf sb_3 = push_u24_be(sb_2, al_len(entries)); // !unique
-  const Strbuf sb_4 = strbuf_push_str_bang(sb_3, entries); // !unique
-  return hs_msg(int64_t{11}, strbuf_to_str(sb_4));
+  const Strbuf sb = strbuf_push_str_bang(
+    push_u24_be(
+      strbuf_push_byte_bang(strbuf_new(al_fx_add(int64_t{4}, al_len(entries))), int64_t{0}),
+      al_len(entries)
+    ),
+    entries
+  ); // !unique
+  return hs_msg(int64_t{11}, strbuf_to_str(sb));
 }
 
 /// Parse ClientHello record header & first key_share entry with full bounds checks.
@@ -3581,18 +4020,15 @@ struct ParsedSH;
       (!(al_fx_add(int64_t{4}, tc::u24_be_at(ch_msg, int64_t{1})) == clen))) {
       return r::err("ERR_NET_PROTO");
     } else {
-      const auto sid_len = al_at_c<38>(ch_msg);
-      const auto cs_off = al_fx_add(int64_t{39}, sid_len);
+      const auto cs_off = al_fx_add(int64_t{39}, al_at_c<38>(ch_msg));
       if (al_fx_add(cs_off, int64_t{2}) > clen) {
         return r::err("ERR_NET_PROTO");
       } else {
-        const auto cs_len = tc::u16_be_at(ch_msg, cs_off);
-        const auto comp_off = al_fx_add(al_fx_add(cs_off, int64_t{2}), cs_len);
+        const auto comp_off = al_fx_add(al_fx_add(cs_off, int64_t{2}), tc::u16_be_at(ch_msg, cs_off));
         if (al_fx_add(comp_off, int64_t{1}) > clen) {
           return r::err("ERR_NET_PROTO");
         } else {
-          const auto comp_len = al_at(ch_msg, comp_off);
-          const auto ext_off = al_fx_add(al_fx_add(comp_off, int64_t{1}), comp_len);
+          const auto ext_off = al_fx_add(al_fx_add(comp_off, int64_t{1}), al_at(ch_msg, comp_off));
           if (ext_off > clen) {
             return r::err("ERR_NET_PROTO");
           } else {
@@ -3684,8 +4120,7 @@ struct ParsedSH;
         const auto tr_sh = al_cat(ch_msg, sh_msg);
         const auto th_sh = tc::tls_hash(hl, tr_sh);
         const auto s_hs = tc::hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl);
-        const auto d_hs = tc::hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl);
-        const auto master = tc::hkdf_extract_h(hl, d_hs, z);
+        const auto master = tc::hkdf_extract_h(hl, tc::hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl), z);
         const auto ee_exts = build_alpn_ext(alpn);
         const auto ee_msg = hs_msg(int64_t{8}, al_cat(tc::bytes_u16_be(al_len(ee_exts)), ee_exts));
         const auto cert_msg = build_cert_msg(cert_ders);
@@ -3705,8 +4140,7 @@ struct ParsedSH;
           const auto th_cv = tc::tls_hash(hl, tr_cv);
           const auto sfk = tc::hkdf_expand_label_h(hl, s_hs, "finished", "", hl);
           const auto sfin_msg = hs_msg(int64_t{20}, tc::tls_hmac(hl, sfk, th_cv));
-          const auto tr_sf = al_cat(tr_cv, sfin_msg);
-          const auto th_sf = tc::tls_hash(hl, tr_sf);
+          const auto th_sf = tc::tls_hash(hl, al_cat(tr_cv, sfin_msg));
           const auto s_ap = tc::hkdf_expand_label_h(hl, master, "s ap traffic", th_sf, hl);
           const auto c_ap = tc::hkdf_expand_label_h(hl, master, "c ap traffic", th_sf, hl);
           const auto inner = al_cat(ee_msg, al_cat(cert_msg, al_cat(cv_msg, al_cat(sfin_msg, al_bytes_byte(int64_t{22})))));
@@ -3724,9 +4158,7 @@ struct ParsedSH;
             if (!(al_len(ct) == al_fx_add(al_len(inner), int64_t{16}))) {
               return r::err("ERR_STATE");
             } else {
-              const auto sh_rec = sansio_build_record(int64_t{22}, int64_t{3}, sh_msg);
-              const auto flight = al_cat(sh_rec, al_cat(aad, ct));
-              return r::ok(al_cons(flight, al_cons(s_ap, c_ap)));
+              return r::ok(al_cons(al_cat(sansio_build_record(int64_t{22}, int64_t{3}, sh_msg), al_cat(aad, ct)), al_cons(s_ap, c_ap)));
             }
           }
         }
@@ -3809,11 +4241,9 @@ struct ParsedSH;
     return std::pair<std::string, std::string>{"", ""};
   }
   if (false) {
-    const auto ctx0 = al_head(init_pr);
-    const auto ch_rec = al_tail(init_pr);
-    [[maybe_unused]] const auto _w = sansio_scrub_ctx_bang(ctx0);
+    [[maybe_unused]] const auto _w = sansio_scrub_ctx_bang(al_head(init_pr));
     (void)(sansio_build_server_flight(
-      ch_rec,
+      al_tail(init_pr),
       sansio_cs_aes128_gcm(),
       "http/1.1",
       std::vector<std::string>{cert_der},
