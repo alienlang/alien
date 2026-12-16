@@ -2263,6 +2263,99 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
         ),
         listOf(
             "r",
+            "rt_ffi_read_u16",
+            2L,
+            listOf(
+                "let",
+                listOf(listOf("w", "i16", listOf("load", "i16", listOf("i64->ptr", listOf("sar", "sum", 3L)), 0L))),
+                listOf("ret", listOf("i64->val", listOf("shl", listOf("zext", "i64", "w"), 3L)))
+            ),
+            listOf(
+                "let",
+                listOf(listOf("w", "i16", listOf("load", "i16", listOf("i64->ptr", "addr"), 0L))),
+                listOf("ret", listOf("i64->val", listOf("shl", listOf("zext", "i64", "w"), 3L)))
+            )
+        ),
+        listOf(
+            "w",
+            "rt_ffi_write_u16",
+            2L,
+            listOf(
+                "let",
+                listOf(
+                    listOf("wp", "i64", listOf("val->i64", "pv")),
+                    listOf("wo", "i64", listOf("val->i64", "offv")),
+                    listOf("wv", "i64", listOf("val->i64", "v"))
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", listOf("and", listOf("or", listOf("or", "wp", "wo"), "wv"), 7L), 0L),
+                        listOf(">", "wp", 0L)
+                    ),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf("sum", "i64", listOf("+", "wp", "wo")),
+                            listOf("iv", "i64", listOf("sar", "wv", 3L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf(">", "sum", 0L),
+                                listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp")),
+                                listOf("u<=", "iv", 65535L)
+                            ),
+                            listOf(
+                                "progn",
+                                listOf(
+                                    "store",
+                                    "i16",
+                                    listOf("i64->ptr", listOf("sar", "sum", 3L)),
+                                    0L,
+                                    listOf("trunc", "i16", "iv")
+                                ),
+                                listOf("ret", listOf(null))
+                            )
+                        )
+                    )
+                )
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("p", "i64", listOf("call", "rt_ffi_val_to_u64", "pv")),
+                    listOf("off", "i64", listOf("call", "rt_ffi_val_to_i64", "offv")),
+                    listOf("addr", "i64", listOf("call", "rt_ffi_ptr_add_raw", "p", "off")),
+                    listOf("x", "i64", listOf("call", "rt_ffi_val_to_i64", "v"))
+                ),
+                listOf("if", listOf("==", "addr", 0L), "__nul__"),
+                listOf("call", "rt_ffi_ptr_add_raw", "addr", 2L),
+                listOf("if", listOf("or", listOf("<", "x", 0L), listOf(">", "x", 65535L)), "__ovf__"),
+                listOf("store", "i16", listOf("i64->ptr", "addr"), 0L, listOf("trunc", "i16", "x")),
+                listOf("ret", listOf(null))
+            )
+        ),
+        listOf(
+            "r",
+            "rt_ffi_read_u64",
+            8L,
+            listOf(
+                "let",
+                listOf(listOf("x", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("sar", "sum", 3L)), 0L))),
+                listOf(
+                    "if",
+                    listOf("u<", "x", 1152921504606846976L),
+                    listOf("ret", listOf("i64->val", listOf("shl", "x", 3L)))
+                ),
+                listOf("tailcall", "rt_u64_to_val", "x")
+            ),
+            listOf("tailcall", "rt_ffi_u64_to_val", listOf("load", "i64", listOf("i64->ptr", "addr"), 0L))
+        ),
+        listOf(
+            "r",
             "rt_ffi_read_i32",
             4L,
             listOf(

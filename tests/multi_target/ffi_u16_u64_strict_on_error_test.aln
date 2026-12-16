@@ -1,0 +1,149 @@
+#!/usr/bin/env alien-run
+;;; Regression test: inline LE `ffi-read-u16` / `ffi-write-u16` / `ffi-read-u64` builtins
+;;; and `--strict-c-abi` fail-closed `:on-error` defaults across x86-64, AArch64, and Wasm32.
+
+(import sh :as sh)
+
+(def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (vec-ref r 0))
+         (out (vec-ref r 1))
+         (err (vec-ref r 2)))
+    (if (not (= rc 0))
+      (error (cat label (cat " failed (rc=" (cat (str rc) (cat "): " (cat out err))))))
+      out)))
+
+(def- assert-true ((cond-val bool) (msg str)) -> nil
+  (if (not cond-val) (error (cat "ASSERT FAILED: " msg)) nil))
+
+(def- test-scalar-le-runtime () -> nil (!ffi !try)
+  (let* ((buf (ffi-alloc-buf 64))
+         (_w0 (ffi-write-u16 buf 0 4660))
+         (_w1 (ffi-write-u16 buf 1 65535))
+         (_w2 (ffi-write-u16 buf 4 0))
+         (_w3 (ffi-write-u16 buf 6 65535))
+         (b0 (ffi-read-u8 buf 0))
+         (u1 (ffi-read-u16 buf 1))
+         (u4 (ffi-read-u16 buf 4))
+         (u6 (ffi-read-u16 buf 6))
+         (_w64a (ffi-write-i64 buf 8 72623859790382856))
+         (_w64b (ffi-write-i64 buf 16 -1))
+         (r64a (ffi-read-u64 buf 8))
+         (r64b (ffi-read-u64 buf 16))
+         (t-ok  (xa-try (lambda () (ffi-write-u16 buf 0 1234))))
+         (t-neg (xa-try (lambda () (ffi-write-u16 buf 0 -1))))
+         (t-big (xa-try (lambda () (ffi-write-u16 buf 0 65536))))
+         (_f (ffi-free-buf buf 64)))
+    (assert-true (= b0 52) "u16 LE low byte")
+    (assert-true (= u1 65535) "u16 unaligned read")
+    (assert-true (= u4 0) "u16 zero read")
+    (assert-true (= u6 65535) "u16 max read")
+    (assert-true (= r64a 72623859790382856) "u64 fixnum read")
+    (assert-true (= r64b 18446744073709551615) "u64 BigInt UINT64_MAX read")
+    (assert-true (eq (vec-ref t-ok 0) 'ok) "ffi-write-u16 succeeds on valid value")
+    (assert-true (eq (vec-ref t-neg 0) 'err) "ffi-write-u16 traps on -1")
+    (assert-true (eq (vec-ref t-big 0) 'err) "ffi-write-u16 traps on 65536")
+    nil))
+
+(def- resolve-cmd ((name str)) -> str (!io !exec)
+  (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " (cat name " 2>/dev/null"))) ""))
+         (out (vec-ref r 1)))
+    (if (and (= (vec-ref r 0) 0) (> (string-length out) 1))
+      (substring out 0 (- (string-length out) 1))
+      "")))
+
+(def- test-cross-target-and-strict-abi ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((u-src (cat tmp "/u16_u64_lib.aln"))
+         (u-x64 (cat tmp "/u16_u64_x64.o"))
+         (u-a64 (cat tmp "/u16_u64_a64.o"))
+         (u-w32 (cat tmp "/u16_u64_w32.wasm"))
+         (s-src (cat tmp "/strict_err.aln"))
+         (s-o   (cat tmp "/strict_err.o"))
+         (s-a64 (cat tmp "/strict_err_a64.o"))
+         (s-w32 (cat tmp "/strict_err_w32.wasm"))
+         (ns-o  (cat tmp "/nonstrict_err.o"))
+         (c-st  (cat tmp "/strict_main.c"))
+         (b-st  (cat tmp "/strict_main"))
+         (c-ns  (cat tmp "/nonstrict_main.c"))
+         (b-ns  (cat tmp "/nonstrict_main"))
+         (_wu (write-file u-src
+                (cat "(def rw16 ((p int) (off i64) (v i64)) -> i64 !ffi (ffi-write-u16 p off v) (ffi-read-u16 p off))\n"
+                  (cat "(def r64 ((p int) (off i64)) -> int !ffi (ffi-read-u64 p off))\n"
+                    (cat "(def r64-only ((p int)) -> i64 !ffi (if (> (ffi-read-u64 p 0) 0) 1 0))\n"
+                      (cat "(export-c \"rw16\" rw16 ((p c-ptr) (off i64) (v i64)) -> i64)\n"
+                        (cat "(export-c \"r64\" r64 ((p c-ptr) (off i64)) -> u64)\n"
+                             "(export-c \"r64_only\" r64-only ((p c-ptr)) -> i32)\n")))))))
+         (w-only-src (cat tmp "/u64_only_w32.aln"))
+         (w-only-out (cat tmp "/u64_only_w32.wasm"))
+         (_ww (write-file w-only-src
+                (cat "(def r64-only ((p int)) -> i64 !ffi (if (> (ffi-read-u64 p 0) 0) 1 0))\n"
+                     "(export-c \"r64_only\" r64-only ((p c-ptr)) -> i32)\n")))
+         (_ux (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi" "--verify-ir" "--file" u-src "--out-obj" u-x64) "u16/u64 x64 verify-ir"))
+         (_ua (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi" "--verify-ir" "--target" "aarch64-linux" "--file" u-src "--out-obj" u-a64) "u16/u64 a64 verify-ir"))
+         (_uw (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi" "--verify-ir" "--target" "wasm32" "--file" u-src "--out-obj" u-w32) "u16/u64 wasm32 verify-ir"))
+         (_uwo (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi" "--verify-ir" "--target" "wasm32" "--wasm-no-eh" "--wasm-no-tail-call" "--file" w-only-src "--out-obj" w-only-out) "u64-only wasm32 has-big verify-ir"))
+         (_ws (write-file s-src
+                (cat "(def b64 ((x int)) -> int (if (= x 0) (error \"boom\") x))\n"
+                  (cat "(def b32 ((x i64)) -> i64 (if (fx= x 0) (error \"boom\") x))\n"
+                    (cat "(export-c \"st_i64\" b64 ((x i64)) -> i64)\n"
+                      (cat "(export-c \"st_i32\" b32 ((x i32)) -> i32)\n"
+                        (cat "(export-c \"st_u32\" b32 ((x u32)) -> u32)\n"
+                          (cat "(export-c \"st_u64\" b64 ((x u64)) -> u64)\n"
+                            (cat "(export-c \"st_ptr\" b64 ((x i64)) -> c-ptr)\n"
+                              (cat "(export-c \"st_exp0\" b64 ((x i64)) -> i64 :on-error 0)\n"
+                                   "(export-c \"st_exp7\" b64 ((x i64)) -> i64 :on-error -7)\n"))))))))))
+         (_sx (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--verify-ir" "--file" s-src "--out-obj" s-o) "strict x64"))
+         (_sa (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--verify-ir" "--target" "aarch64-linux" "--file" s-src "--out-obj" s-a64) "strict a64"))
+         (_sw (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--verify-ir" "--target" "wasm32" "--file" s-src "--out-obj" s-w32) "strict wasm32"))
+         (_ns (must-run (list "./build/alien" "-O2" "--lib" "--verify-ir" "--file" s-src "--out-obj" ns-o) "nonstrict x64"))
+         (_wc1 (write-file c-st
+                 (cat "#include <stdint.h>\n#include <stddef.h>\n"
+                   (cat "extern int64_t st_i64(int64_t); extern int32_t st_i32(int32_t);\n"
+                     (cat "extern uint32_t st_u32(uint32_t); extern uint64_t st_u64(uint64_t);\n"
+                       (cat "extern void* st_ptr(int64_t); extern int64_t st_exp0(int64_t); extern int64_t st_exp7(int64_t);\n"
+                         (cat "int main(void) {\n"
+                           (cat "  if (st_i64(0) != -1) return 1;\n"
+                             (cat "  if (st_i32(0) != -1) return 2;\n"
+                               (cat "  if (st_u32(0) != 0xFFFFFFFFu) return 3;\n"
+                                 (cat "  if (st_u64(0) != 0xFFFFFFFFFFFFFFFFull) return 4;\n"
+                                   (cat "  if (st_ptr(0) != NULL) return 5;\n"
+                                     (cat "  if (st_exp0(0) != 0) return 6;\n"
+                                       (cat "  if (st_exp7(0) != -7) return 7;\n"
+                                         (cat "  if (st_i64(42) != 42) return 8;\n"
+                                              "  return 0;\n}\n")))))))))))))))
+         (gcc-bin (resolve-cmd "gcc"))
+         (_cc1 (if (> (string-length gcc-bin) 0)
+                 (let* ((_c1 (must-run (list gcc-bin "-O2" c-st s-o "-lpthread" "-lm" "-o" b-st) "link strict"))
+                        (_r1 (must-run (list b-st) "run strict"))
+                        (_w2 (write-file c-ns
+                               (cat "#include <stdint.h>\nextern int64_t st_i64(int64_t); extern int64_t st_exp7(int64_t);\n"
+                                    "int main(void) { return (st_i64(0) == 0 && st_exp7(0) == -7) ? 0 : 1; }\n")))
+                        (_c2 (must-run (list gcc-bin "-O2" c-ns ns-o "-lpthread" "-lm" "-o" b-ns) "link nonstrict"))
+                        (_r2 (must-run (list b-ns) "run nonstrict")))
+                   "ok")
+                 (progn (print "[SKIP] gcc unavailable; skipping live C-ABI strict/non-strict link check") "skip")))
+         (node-bin (resolve-cmd "node"))
+         (_wrun (if (> (string-length node-bin) 0)
+                  (let* ((js (cat tmp "/run_u64.mjs"))
+                         (_wj (write-file js
+                                (cat "import fs from 'fs';\n"
+                                  (cat "const bytes = fs.readFileSync(" (cat (format-sexp w-only-out) ");\n")
+                                    (cat "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                                      (cat "const ptr = instance.exports.alien_wasm_alloc(8);\n"
+                                        (cat "const dv = new DataView(instance.exports.memory.buffer);\n"
+                                          (cat "dv.setBigUint64(ptr, 0xFFFFFFFFFFFFFFFFn, true);\n"
+                                               "if (instance.exports.r64_only(ptr) !== 1) process.exit(1);\n"))))))))
+                         (_rn (must-run (list node-bin "--experimental-wasm-return_call" js) "run wasm32 u64-only BigInt")))
+                    "ok")
+                  (progn (print "[SKIP] node unavailable; skipping live wasm32 u64 BigInt check") "skip"))))
+    nil))
+
+(def xa-cli-main () (!io !exec !fs !ffi !try)
+  (let* ((_t1 (test-scalar-le-runtime))
+         (tmp-raw (must-run (list "mktemp" "-d" "/tmp/alien_ffi_u16_u64_XXXXXX") "mktemp"))
+         (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
+         (res (xa-try (lambda () (test-cross-target-and-strict-abi tmp))))
+         (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
+    (if (eq (vec-ref res 0) 'err) (error (str (vec-ref res 1))) nil)
+    (print "PASS: ffi_u16_u64_strict_on_error_test")
+    0))

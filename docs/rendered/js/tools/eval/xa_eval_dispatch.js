@@ -268,6 +268,9 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     case sym("ffi-read-i32"):
     case sym("ffi-read-u32"):
     case sym("ffi-write-i32"):
+    case sym("ffi-read-u16"):
+    case sym("ffi-write-u16"):
+    case sym("ffi-read-u64"):
     case sym("ffi-read-f64"):
     case sym("ffi-write-f64"):
     case sym("ffi-read-f32"):
@@ -1638,6 +1641,9 @@ function xaeLazyFfiBiP(sym_2) {
     case sym("ffi-read-i32"):
     case sym("ffi-read-u32"):
     case sym("ffi-write-i32"):
+    case sym("ffi-read-u16"):
+    case sym("ffi-write-u16"):
+    case sym("ffi-read-u64"):
     case sym("ffi-read-f64"):
     case sym("ffi-write-f64"):
     case sym("ffi-read-f32"):

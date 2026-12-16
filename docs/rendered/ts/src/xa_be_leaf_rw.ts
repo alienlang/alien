@@ -2561,34 +2561,43 @@ export function xaBeLeafRwScalarFfiFbP(rs: unknown): unknown {
     (
       al_equal(rs, "rt_ffi_read_u8") ||
       (
-        al_equal(rs, "rt_ffi_read_i32") ||
+        al_equal(rs, "rt_ffi_read_u16") ||
         (
-          al_equal(rs, "rt_ffi_read_u32") ||
+          al_equal(rs, "rt_ffi_read_i32") ||
           (
-            al_equal(rs, "rt_ffi_read_u32_be") ||
+            al_equal(rs, "rt_ffi_read_u32") ||
             (
-              al_equal(rs, "rt_ffi_read_i64") ||
+              al_equal(rs, "rt_ffi_read_u32_be") ||
               (
-                al_equal(rs, "rt_ffi_read_i64_fx") ||
+                al_equal(rs, "rt_ffi_read_i64") ||
                 (
-                  al_equal(rs, "rt_ffi_read_u64_be") ||
+                  al_equal(rs, "rt_ffi_read_i64_fx") ||
                   (
-                    al_equal(rs, "rt_ffi_read_f32") ||
+                    al_equal(rs, "rt_ffi_read_u64") ||
                     (
-                      al_equal(rs, "rt_ffi_read_f64") ||
+                      al_equal(rs, "rt_ffi_read_u64_be") ||
                       (
-                        al_equal(rs, "rt_ffi_write_u8") ||
+                        al_equal(rs, "rt_ffi_read_f32") ||
                         (
-                          al_equal(rs, "rt_ffi_write_i32") ||
+                          al_equal(rs, "rt_ffi_read_f64") ||
                           (
-                            al_equal(rs, "rt_ffi_write_u32_be") ||
+                            al_equal(rs, "rt_ffi_write_u8") ||
                             (
-                              al_equal(rs, "rt_ffi_write_i64") ||
+                              al_equal(rs, "rt_ffi_write_u16") ||
                               (
-                                al_equal(rs, "rt_ffi_write_u64_be") ||
+                                al_equal(rs, "rt_ffi_write_i32") ||
                                 (
-                                  al_equal(rs, "rt_ffi_write_f32") ||
-                                  (al_equal(rs, "rt_ffi_write_f64") || al_equal(rs, "rt_ffi_ptr_add"))
+                                  al_equal(rs, "rt_ffi_write_u32_be") ||
+                                  (
+                                    al_equal(rs, "rt_ffi_write_i64") ||
+                                    (
+                                      al_equal(rs, "rt_ffi_write_u64_be") ||
+                                      (
+                                        al_equal(rs, "rt_ffi_write_f32") ||
+                                        (al_equal(rs, "rt_ffi_write_f64") || al_equal(rs, "rt_ffi_ptr_add"))
+                                      )
+                                    )
+                                  )
                                 )
                               )
                             )

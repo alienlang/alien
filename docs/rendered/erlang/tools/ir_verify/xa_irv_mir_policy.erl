@@ -695,8 +695,10 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_read_i64_vec") orelse
                     (Lbl =:= "rt_ffi_read_leb128_to") orelse
                     (Lbl =:= "rt_ffi_read_str") orelse
+                    (Lbl =:= "rt_ffi_read_u16") orelse
                     (Lbl =:= "rt_ffi_read_u32") orelse
                     (Lbl =:= "rt_ffi_read_u32_be") orelse
+                    (Lbl =:= "rt_ffi_read_u64") orelse
                     (Lbl =:= "rt_ffi_read_u64_be") orelse
                     (Lbl =:= "rt_ffi_read_u8") orelse
                     (Lbl =:= "rt_ffi_read_zigzag_array") orelse
@@ -728,6 +730,7 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_write_i64_dec") orelse
                     (Lbl =:= "rt_ffi_write_i64_vec") orelse
                     (Lbl =:= "rt_ffi_write_leb128") orelse
+                    (Lbl =:= "rt_ffi_write_u16") orelse
                     (Lbl =:= "rt_ffi_write_u32_be") orelse
                     (Lbl =:= "rt_ffi_write_u64_be") orelse
                     (Lbl =:= "rt_ffi_write_u8") orelse
@@ -1992,8 +1995,10 @@ xav_amir_rt_arity_ffi(Nm) ->
                     (Nm =:= "rt_ffi_read_i64_fx") orelse
                     (Nm =:= "rt_ffi_read_i64_vec") orelse
                     (Nm =:= "rt_ffi_read_str") orelse
+                    (Nm =:= "rt_ffi_read_u16") orelse
                     (Nm =:= "rt_ffi_read_u32") orelse
                     (Nm =:= "rt_ffi_read_u32_be") orelse
+                    (Nm =:= "rt_ffi_read_u64") orelse
                     (Nm =:= "rt_ffi_read_u64_be") orelse
                     (Nm =:= "rt_ffi_read_u8")) of
                     true -> 2;
@@ -2050,6 +2055,7 @@ xav_amir_rt_arity_ffi(Nm) ->
                     (Nm =:= "rt_ffi_write_i32_vec") orelse
                     (Nm =:= "rt_ffi_write_i64") orelse
                     (Nm =:= "rt_ffi_write_i64_vec") orelse
+                    (Nm =:= "rt_ffi_write_u16") orelse
                     (Nm =:= "rt_ffi_write_u32_be") orelse
                     (Nm =:= "rt_ffi_write_u64_be") orelse
                     (Nm =:= "rt_ffi_write_u8")) of

@@ -3777,6 +3777,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{300}
     ),
     xrt_cmd_job(
+      "ffi-u16-u64-strict-on-error",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/ffi_u16_u64_strict_on_error_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "a64-branch-mulovf-pairing",
       "",
       xrt_aln_script(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nullptr),
