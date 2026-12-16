@@ -4995,11 +4995,14 @@ fn xa_be_wasm_v_count_vals(ks: Val, vt: Val, n: Val) -> Val {
 }
 
 /// Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-// local
-fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val) -> Val {
-    let vt = xa_air_fn_valtbl(f);
+pub fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val) -> Val {
+    let ns = (if (!mc.is_none()) { xa_be_wasm_o(mc, "no-simd") } else { None });
+    let f0 = (if mc.is_none() { f } else { (if al_truthy(&(ns)) { xa_air_opt_lv_avx2_strip_fn(f) } else { xa_be_wasm_w256_fn(f, mc) }) });
+    let f1 = (if al_truthy(&(ns)) { xa_be_wasm_nosimd_fn(f0) } else { f0 });
+    let f2 = xa_be_wasm_prune_fn(f1);
+    let vt = xa_air_fn_valtbl(f2);
     let nv = xa_be_wasm_v_count_vals(map_keys(vt), vt, 0);
-    let blks = xa_air_fn_blocks(f);
+    let blks = xa_air_fn_blocks(f2);
     let nb = xa_air_v_nblks(blks);
     let nogc = if mc.is_none() {
         HashMap::new()
@@ -5017,10 +5020,10 @@ fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val) ->
         let info = if (mc.is_none() || mc.get("fns").is_none()) {
             None
         } else {
-            xa_be_wasm_fn_info(xa_air_fn_name(f), mc)
+            xa_be_wasm_fn_info(xa_air_fn_name(f2), mc)
         };
         if info.is_none() {
-            xa_be_wasm_res_vts(xa_air_fn_rets(f))
+            xa_be_wasm_res_vts(xa_air_fn_rets(f2))
         } else {
             xa_be_wasm_info_rvts(info)
         }
@@ -5033,39 +5036,86 @@ fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val) ->
     let s = (if scan.is_none() { 0 } else { nth(0, scan) });
     let r = (if scan.is_none() { 0 } else { nth(1, scan) });
     let has_call = (if scan.is_none() { None } else { nth(4, scan) });
+    let fps = xa_air_fn_params(f2);
+    let np = xa_list_len(fps);
+    let np3 = al_wrap((3 * np));
+    let al = if (!al_truthy(&(has_call))) {
+        None
+    } else {
+        {
+            let eps = (if (nb > 0) { xa_air_blk_params(xa_air_v_blk_at(blks, 0)) } else { None });
+            let sp = xa_be_wasm_seed_params(fps, eps, 0, HashMap::new(), HashMap::new());
+            xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None)
+        }
+    };
+    let ntemp = (if al.is_none() { 0 } else { (if (al_truthy(&(xa_be_wasm_has_v128_local_p(nth(3, al)))) ||
+        al_truthy(&(xa_be_wasm_fn_has_sdot_p(blks, 0, nb))) ||
+        al_truthy(&(xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb)))) { 21 } else { 17 }) });
+    let nloc_raw = (if al.is_none() { 0 } else { xa_list_len(nth(3, al)) });
     let nat = if (!al_truthy(&(has_call))) {
         0
     } else {
-        {
-            let fps = xa_air_fn_params(f);
-            let np = xa_list_len(fps);
-            let eps = (if (nb > 0) { xa_air_blk_params(xa_air_v_blk_at(blks, 0)) } else { None });
-            let sp = xa_be_wasm_seed_params(fps, eps, 0, HashMap::new(), HashMap::new());
-            let al = xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None);
-            let ntemp = if (al_truthy(&(xa_be_wasm_has_v128_local_p(nth(3, al)))) ||
-                    al_truthy(&(xa_be_wasm_fn_has_sdot_p(blks, 0, nb))) ||
-                    al_truthy(&(xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb)))) {
-                21
-            } else {
-                17
-            };
-            xa_be_wasm_native_reserve(al_wrap((np + al_wrap((ntemp + xa_list_len(nth(3, al)))))))
-        }
+        xa_be_wasm_native_reserve(al_wrap((np3 + al_wrap((ntemp + nloc_raw)))))
     };
-    let rb = al_wrap((xa_be_wasm_align(r, 16) + nat));
-    let worst_tot = al_wrap((al_wrap((8 * al_wrap((al_wrap((nv + s)) + 2)))) + rb));
+    let r_al = xa_be_wasm_align(r, 16);
+    let ssp384_p = if al_truthy(&(has_call)) {
+        if (s == 0) {
+            if (r == 0) {
+                if (!mc.is_none()) {
+                    if (!mc.get("fns").is_none()) {
+                        {
+                            let ng = xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "noguard");
+                            (
+                                (!((xa_be_wasm_fn_info(
+                                    (if al_truthy(&(ng)) { "__wasm_pro_ssp384_ng" } else { "__wasm_pro_ssp384" }),
+                                    mc
+                                )).is_none())) &&
+                                (!((xa_be_wasm_fn_info("__wasm_epi_ssp384", mc)).is_none()))
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let worst_tot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((nv + s)) + 2)))) + al_wrap((r_al + nat))));
+    let worst_tot = (if (al_truthy(&(ssp384_p)) && (worst_tot0 < 384)) { 384 } else { worst_tot0 });
     if ((nv <= max_slots) && ((avail_bytes <= 0) || (worst_tot <= avail_bytes))) {
         None
     } else {
         let cfg = xa_be_wasm_cfg_info(blks, vt);
         let livein = xa_be_wasm_live_fix(nth(2, cfg), HashMap::new(), nb);
         let across = xa_be_wasm_across_all(blks, nth(2, cfg), livein, 0, nb, vt, nogc, HashMap::new());
-        let k = tail(xa_be_wasm_assign_slots(map_keys(across), across, HashMap::new(), 0));
-        let tot = al_wrap((al_wrap((8 * al_wrap((al_wrap((k + s)) + 2)))) + rb));
+        let sl = xa_be_wasm_assign_slots(map_keys(across), across, HashMap::new(), 0);
+        let k = tail(sl);
+        let nat_est = if (!al_truthy(&(has_call))) {
+            0
+        } else {
+            {
+                let kc = head(xa_be_wasm_kconst_map(blks, nb, nth(1, al), None));
+                let __th_1 = xa_be_wasm_build_trees(blks, nb, kc, HashMap::new(), head(sl));
+                let __th_2 = xa_be_wasm_est_nlocals(nloc_raw, kc, HashMap::new(), __th_1);
+                let __th_3 = al_wrap((ntemp + __th_2));
+                let __th_4 = al_wrap((np3 + __th_3));
+                xa_be_wasm_native_reserve(__th_4)
+            }
+        };
+        let tot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((k + s)) + 2)))) + al_wrap((r_al + nat_est))));
+        let tot = (if (al_truthy(&(ssp384_p)) && (k == 0) && (tot0 < 384)) { 384 } else { tot0 });
         if (k > max_slots) {
-            concat("function ", concat(xa_air_fn_name(f).to_string(), concat(" requires ", concat(k.to_string(), concat(" shadow slots exceeding target cap ", max_slots.to_string())))))
+            concat("function ", concat(xa_air_fn_name(f2).to_string(), concat(" requires ", concat(k.to_string(), concat(" shadow slots exceeding target cap ", max_slots.to_string())))))
         } else if ((avail_bytes > 0) && (tot > avail_bytes)) {
-            concat("function ", concat(xa_air_fn_name(f).to_string(), concat(" requires ", concat(tot.to_string(), concat(" shadow-frame bytes exceeding target cap ", avail_bytes.to_string())))))
+            concat("function ", concat(xa_air_fn_name(f2).to_string(), concat(" requires ", concat(tot.to_string(), concat(" shadow-frame bytes exceeding target cap ", avail_bytes.to_string())))))
         } else {
             None
         }

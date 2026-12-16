@@ -2361,17 +2361,13 @@ pub fn xa_be_wasm_inline_mem_p(bi: Val, fx: Val, mc: Val) -> Val {
                     let ilb = fx.get("in-loop-blks");
                     ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
                 },
-                || if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) {
-                    if al_truthy(&(fx.get("use-tlim8"))) {
-                        {
-                            let scfg = fx.get("scfg");
-                            (
-                                (!scfg.is_none()) &&
-                                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
-                            )
-                        }
-                    } else {
-                        None
+                || if al_truthy(&(fx.get("use-tlim8"))) {
+                    {
+                        let scfg = fx.get("scfg");
+                        (
+                            (!scfg.is_none()) &&
+                            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
+                        )
                     }
                 } else {
                     None

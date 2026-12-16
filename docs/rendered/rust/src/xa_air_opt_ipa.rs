@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1219,10 +1219,33 @@ pub fn xa_air_ipa_insts_clo_new_p(insts: Val, i: i64, n: i64) -> Val {
     }
 }
 
-/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+/// True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+// local
+fn xa_air_ipa_any_hot_loop_opt_p(fns: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if al_truthy(&({
+        let at = xa_air_fn_attrs(head(fns));
+        if al_truthy(&(xa_air_v_has_attr_p(at, "loop-opt"))) {
+            (
+                (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(at, "wasm-compact")))))
+            )
+        } else {
+            None
+        }
+    })) {
+        true
+    } else {
+        xa_air_ipa_any_hot_loop_opt_p(tail(fns))
+    }
+}
+
+/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 pub fn xa_air_ipa_hof_caller(fn_: Val, st: Val) -> Val {
     if ((!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) ||
         al_truthy(&(xa_air_ipa_top_init_p(fn_))) ||
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))) ||
         (!(al_truthy(&(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len())))))) {
         cons(fn_, st)
     } else {
@@ -1266,10 +1289,7 @@ pub fn xa_air_ipa_spec_hof_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val)
 
 /// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
-    if ((!al_truthy(&(xa_air_opt_par_any_loop_opt_p(funcs)))) ||
-        (pairp(funcs) &&
-            (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "opt-size"))) ||
-                al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "wasm-compact")))))) {
+    if (!al_truthy(&(xa_air_ipa_any_hot_loop_opt_p(funcs)))) {
         funcs
     } else {
         let fm = xa_air_sroa_fn_map(funcs, HashMap::new());

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3808,151 +3808,321 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 	return []any{cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts}
 }
 
-// True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+// Build an O(1) lookup set of lowercase user function names in `fns`.
 // local
-func xaObjWcAppCallP(cn any) any {
-	return alAnd(
-		stringp(cn),
-		func() any {
-			return alOr(
-				stringEqAt(cn, 0, "rt_b_map_"),
-				func() any {
-					return alOr(
-						stringEqAt(cn, 0, "rt_b_str"),
-						func() any {
-							return alOr(
-								stringEqAt(cn, 0, "rt_b_format"),
-								func() any {
-									return alOr(
-										stringEqAt(cn, 0, "rt_b_parse_"),
-										func() any {
-											return alOr(
-												stringEqAt(cn, 0, "rt_b_pvec_"),
-												func() any {
-													return alOr(
-														stringEqAt(cn, 0, "rt_b_bytes_"),
-														func() any {
-															return alOr(
-																stringEqAt(cn, 0, "rt_b_print"),
-																func() any {
-																	return alOr(
-																		stringEqAt(cn, 0, "rt_b_hash_"),
-																		func() any {
-																			return alOr(
-																				stringEqAt(cn, 0, "rt_b_sort"),
-																				func() any {
-																					return alOr(
-																						stringEqAt(cn, 0, "rt_b_read_"),
-																						func() any {
-																							return alOr(
-																								stringEqAt(cn, 0, "rt_b_write_"),
-																								func() any {
-																									return alOr(
-																										stringEqAt(cn, 0, "rt_b_file_"),
-																										func() any {
-																											return alOr(stringEqAt(cn, 0, "rt_b_json_"), func() any { return stringEqAt(cn, 0, "rt_strbuf_") })
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+func xaObjWcFnSet(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		return xaObjWcFnSet(alTail(fns), alPut(m, alStr(xaAirFnName(alHead(fns))), true))
+	}
 }
 
-// Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+// Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
 // local
-func xaObjWcScanInsts(insts any, i any, n any, fnm any, recP any, appP any) any {
+func xaObjWcAddCallee(cn any, fnm any, fnSet any, cmap any, cs any) any {
+	if (stringp(cn) && (!(alEqual(cn, fnm))) && alHas(fnSet, cn) && (!(alHas(cmap, cn)))) {
+		return alCons(alPut(cmap, cn, true), alCons(cn, cs))
+	} else {
+		return alCons(cmap, cs)
+	}
+}
+
+// True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
+// local
+func xaObjWcRtHofP(cn any) any {
+	return (stringp(cn) &&
+		(alEqual(cn, "rt_b_funcall") ||
+			alEqual(cn, "rt_b_apply") ||
+			alEqual(cn, "rt_apply") ||
+			alEqual(cn, "rt_b_sort") ||
+			alEqual(cn, "rt_b_map_fold") ||
+			alEqual(cn, "rt_b_pvec_fold") ||
+			alEqual(cn, "rt_b_xa_try") ||
+			alEqual(cn, "rt_b_pmap") ||
+			alEqual(cn, "rt_b_pmap_vec") ||
+			alEqual(cn, "rt_b_pfold")))
+}
+
+// Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
+// local
+func xaObjWcScanInsts(insts any, i any, n any, fnm any, fnSet any, lrP any, ccP any, cmap any, cs any, cloM any) any {
 	if (i >= n) {
-		return alCons(recP, appP)
+		return []any{lrP, ccP, cmap, cs, cloM}
 	} else {
 		ins := xaAirVInstAt(insts, i)
 		op := alStr(xaAirInstOp(ins))
 		args := xaAirInstArgs(ins)
-		cn := func() any {
-			if (alEqual(op, "call") ||
-				alEqual(op, "call.u") ||
-				alEqual(op, "call.rt") ||
-				alEqual(op, "h.call")) {
-				return xaAirVCalleeName(args)
-			} else {
-				return nil
-			}
-		}()
-		return xaObjWcScanInsts(
-			insts,
-			alWrap((i + 1)),
-			n,
-			fnm,
-			alOr(recP, func() any { return (stringp(cn) && alEqual(cn, fnm)) }),
-			alOr(appP, func() any { return xaObjWcAppCallP(cn) }),
-		)
+		if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "h.call")) {
+			cn := xaAirVCalleeName(args)
+			selfP := (stringp(cn) && alEqual(cn, fnm))
+			e := xaObjWcAddCallee(cn, fnm, fnSet, cmap, cs)
+			return xaObjWcScanInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				fnm,
+				fnSet,
+				alOr(lrP, func() any { return selfP }),
+				ccP,
+				alHead(e),
+				alTail(e),
+				cloM,
+			)
+		} else if alEqual(op, "h.clo.new") {
+			cn := xaAirVCalleeName(args)
+			ok := (stringp(cn) && (!alTruthy(xaAirVCloBuiltinNameP(cn))) && alHas(fnSet, cn))
+			cm2 := func() any { if alTruthy(ok) { return alPut(cloM, cn, true) }; return cloM }()
+			e := func() any { if alTruthy(ok) { return xaObjWcAddCallee(cn, fnm, fnSet, cmap, cs) }; return alCons(cmap, cs) }()
+			return xaObjWcScanInsts(insts, alWrap((i + 1)), n, fnm, fnSet, lrP, ccP, alHead(e), alTail(e), cm2)
+		} else if (alEqual(op, "call.clo") ||
+			alEqual(op, "h.call.clo") ||
+			(alEqual(op, "call.rt") && alTruthy(xaObjWcRtHofP(xaAirVCalleeName(args))))) {
+			return xaObjWcScanInsts(insts, alWrap((i + 1)), n, fnm, fnSet, lrP, true, cmap, cs, cloM)
+		} else {
+			return xaObjWcScanInsts(insts, alWrap((i + 1)), n, fnm, fnSet, lrP, ccP, cmap, cs, cloM)
+		}
 	}
 }
 
-// True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+// True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
 // local
-func xaObjWcBackEdgeP(xs any, bi any, blkidx any) any {
-	if (xs == nil) {
+func xaObjWcBackEdgeP(edges any, bi any) any {
+	if (edges == nil) {
 		return nil
-	} else if (pairp(alHead(xs)) &&
-		alEq(xaAirVOpTag(alHead(xs)), alSym("lbl")) &&
-		alTruthy(func() any {
-			ti := alGet(blkidx, xaAirVOpArg1(alHead(xs)))
-			return (numberp(ti) && (ti <= bi))
-		}())) {
+	} else if alTruthy(func() any {
+		ti := alHead(alHead(edges))
+		return (numberp(ti) && (ti <= bi))
+	}()) {
 		return true
 	} else {
-		return xaObjWcBackEdgeP(alTail(xs), bi, blkidx)
+		return xaObjWcBackEdgeP(alTail(edges), bi)
 	}
 }
 
-// Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+// Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
 // local
-func xaObjWcScanBlks(blks any, bi any, nb any, fnm any, blkidx any, ninst any, lrP any, appP any) any {
+func xaObjWcScanBlks(blks any, bi any, nb any, fnm any, blkidx any, fnSet any, ninst any, maxb any, lrP any, ccP any, cmap any, cs any, cloM any) any {
 	if (bi >= nb) {
-		return []any{ninst, lrP, appP}
+		return []any{ninst, maxb, lrP, ccP, cs, cloM}
 	} else {
 		b := xaAirVBlkAt(blks, bi)
 		is := xaAirBlkInsts(b)
 		ni := xaAirVNinsts(is)
-		ir := xaObjWcScanInsts(is, 0, ni, fnm, lrP, appP)
+		mb1 := func() any { if (ni > maxb) { return ni }; return maxb }()
+		lhP := xaAirVHasAttrP(xaAirBlkAttrs(b), "loop-header")
+		ir := xaObjWcScanInsts(
+			is,
+			0,
+			ni,
+			fnm,
+			fnSet,
+			alOr(lrP, func() any { return lhP }),
+			ccP,
+			cmap,
+			cs,
+			cloM,
+		)
 		tm := xaAirBlkTerm(b)
 		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
 		ta := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
-		tcn := func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u") || alEqual(top, "tailcall.rt")) { return xaAirVCalleeName(ta) }; return nil }()
+		beP := alAnd(
+			(!(tm == nil)),
+			func() any {
+				return xaObjWcBackEdgeP(xaAirVTermEdgesLoop(ta, blkidx, nil), bi)
+			},
+		)
+		tcn := func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) { return xaAirVCalleeName(ta) }; return nil }()
 		lr1 := alOr(
-			alHead(ir),
+			nth(0, ir),
+			func() any {
+				return alOr(beP, func() any { return (stringp(tcn) && alEqual(tcn, fnm)) })
+			},
+		)
+		cc1 := alOr(
+			nth(1, ir),
 			func() any {
 				return alOr(
-					(stringp(tcn) && alEqual(tcn, fnm)),
+					alEqual(top, "tailcall.clo"),
 					func() any {
-						return xaObjWcBackEdgeP(ta, bi, blkidx)
+						return alAnd(alEqual(top, "tailcall.rt"), func() any { return xaObjWcRtHofP(xaAirVCalleeName(ta)) })
 					},
 				)
 			},
 		)
-		ap1 := alOr(alTail(ir), func() any { return xaObjWcAppCallP(tcn) })
-		return xaObjWcScanBlks(blks, alWrap((bi + 1)), nb, fnm, blkidx, alWrap((ninst + ni)), lr1, ap1)
+		e := xaObjWcAddCallee(tcn, fnm, fnSet, nth(2, ir), nth(3, ir))
+		return xaObjWcScanBlks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			fnm,
+			blkidx,
+			fnSet,
+			alWrap((ninst + ni)),
+			mb1,
+			lr1,
+			cc1,
+			alHead(e),
+			alTail(e),
+			nth(4, ir),
+		)
+	}
+}
+
+// Increment call-graph indegree for each target in `cs`.
+// local
+func xaObjWcIncIndeg(cs any, indeg any) any {
+	if (cs == nil) {
+		return indeg
+	} else {
+		w := alHead(cs)
+		d := alGet(indeg, w)
+		return xaObjWcIncIndeg(
+			alTail(cs),
+			alPut(indeg, w, func() any { if (d == nil) { return 1 }; return alWrap((d + 1)) }()),
+		)
+	}
+}
+
+// Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
+// local
+func xaObjWcBuildCg(fns any, fnSet any, ninstM any, maxbM any, adjM any, indegM any, lrM any, ccM any, cloM any) any {
+	if (fns == nil) {
+		return []any{ninstM, maxbM, adjM, indegM, lrM, ccM, cloM}
+	} else {
+		fn := alHead(fns)
+		fnm := alStr(xaAirFnName(fn))
+		blks := xaAirFnBlocks(fn)
+		nb := xaAirVNblks(blks)
+		st := func() any {
+			if (nb > 0) {
+				return xaObjWcScanBlks(
+					blks,
+					0,
+					nb,
+					fnm,
+					xaAirFnBlkidx(fn),
+					fnSet,
+					0,
+					0,
+					nil,
+					nil,
+					map[any]any{},
+					nil,
+					cloM,
+				)
+			} else {
+				return []any{0, 0, nil, nil, nil, cloM}
+			}
+		}()
+		cs := nth(4, st)
+		return xaObjWcBuildCg(
+			alTail(fns),
+			fnSet,
+			alPut(ninstM, fnm, nth(0, st)),
+			alPut(maxbM, fnm, nth(1, st)),
+			alPut(adjM, fnm, cs),
+			xaObjWcIncIndeg(cs, indegM),
+			func() any { if alTruthy(nth(2, st)) { return alPut(lrM, fnm, true) }; return lrM }(),
+			func() any { if alTruthy(nth(3, st)) { return alPut(ccM, fnm, true) }; return ccM }(),
+			nth(5, st),
+		)
+	}
+}
+
+// Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
+// local
+func xaObjWcZeroIndeg(fns any, indeg any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fnm := alStr(xaAirFnName(alHead(fns)))
+		d := alGet(indeg, fnm)
+		return xaObjWcZeroIndeg(
+			alTail(fns),
+			indeg,
+			func() any { if ((d == nil) || (d == 0)) { return alCons(fnm, acc) }; return acc }(),
+		)
+	}
+}
+
+// Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
+// local
+func xaObjWcKahnStep(cs any, indeg any, q any) any {
+	if (cs == nil) {
+		return alCons(indeg, q)
+	} else {
+		w := alHead(cs)
+		d0 := alGet(indeg, w)
+		d := func() any { if numberp(d0) { return alWrap((d0 - 1)) }; return 0 }()
+		return xaObjWcKahnStep(
+			alTail(cs),
+			alPut(indeg, w, d),
+			func() any { if (d == 0) { return alCons(w, q) }; return q }(),
+		)
+	}
+}
+
+// O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
+// local
+func xaObjWcKahn(q any, adjM any, indeg any, peeled any) any {
+	if (q == nil) {
+		return peeled
+	} else {
+		u := alHead(q)
+		st := xaObjWcKahnStep(alGet(adjM, u), indeg, alTail(q))
+		return xaObjWcKahn(alTail(st), adjM, alHead(st), alPut(peeled, u, true))
+	}
+}
+
+// Enqueue all unvisited names in `ns` into `(cons hot wl)`.
+// local
+func xaObjWcEnq(ns any, hot any, wl any) any {
+	if (ns == nil) {
+		return alCons(hot, wl)
+	} else {
+		w := alHead(ns)
+		if alHas(hot, w) {
+			return xaObjWcEnq(alTail(ns), hot, wl)
+		} else {
+			return xaObjWcEnq(alTail(ns), alPut(hot, w, true), alCons(w, wl))
+		}
+	}
+}
+
+// Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
+// local
+func xaObjWcSeedHot(fns any, lrM any, peeled any, hot any, wl any) any {
+	if (fns == nil) {
+		return alCons(hot, wl)
+	} else {
+		fnm := alStr(xaAirFnName(alHead(fns)))
+		if (alHas(lrM, fnm) || (!(alHas(peeled, fnm)))) {
+			return xaObjWcSeedHot(alTail(fns), lrM, peeled, alPut(hot, fnm, true), alCons(fnm, wl))
+		} else {
+			return xaObjWcSeedHot(alTail(fns), lrM, peeled, hot, wl)
+		}
+	}
+}
+
+// O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
+// local
+func xaObjWcHotBfs(wl any, adjM any, ccM any, cloM any, cloDone any, hot any) any {
+	if (wl == nil) {
+		return hot
+	} else {
+		u := alHead(wl)
+		r1 := xaObjWcEnq(alGet(adjM, u), hot, alTail(wl))
+		needClo := ((!alTruthy(cloDone)) && alHas(ccM, u))
+		r2 := func() any { if alTruthy(needClo) { return xaObjWcEnq(mapKeys(cloM), alHead(r1), alTail(r1)) }; return r1 }()
+		return xaObjWcHotBfs(
+			alTail(r2),
+			adjM,
+			ccM,
+			cloM,
+			alOr(cloDone, func() any { return needClo }),
+			alHead(r2),
+		)
 	}
 }
 
@@ -3982,21 +4152,35 @@ func xaObjWcModInsts(fns any, lim any, acc any) any {
 	}
 }
 
-// Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
-// `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+// Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+// or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
 // local
-func xaObjWcColdOptsizeFns(fns any, acc any) any {
+func xaObjWcStampCold(fns any, ninstM any, maxbM any, lrM any, peeled any, hot any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
 		fn := alHead(fns)
-		blks := xaAirFnBlocks(fn)
-		nb := xaAirVNblks(blks)
+		fnm := alStr(xaAirFnName(fn))
 		at := xaAirFnAttrs(fn)
-		st := func() any { if (nb > 0) { return xaObjWcScanBlks(blks, 0, nb, alStr(xaAirFnName(fn)), xaAirFnBlkidx(fn), 0, nil, nil) }; return []any{0, nil, nil} }()
-		coldBig := ((nth(0, st) > 100) &&
-			(!(alTruthy(nth(1, st)))) &&
-			(!(alTruthy(xaAirVHasAttrP(at, "opt-size")))))
+		ni := alGet(ninstM, fnm)
+		mb := alGet(maxbM, fnm)
+		straightInit := (numberp(mb) && (mb >= 80) && (!(alHas(lrM, fnm))) && alHas(peeled, fnm))
+		coldBig := alAnd(
+			numberp(ni),
+			func() any {
+				return alAnd(
+					(ni > 100),
+					func() any {
+						return alAnd(
+							alOr((!(alHas(hot, fnm))), func() any { return straightInit }),
+							func() any {
+								return (!(alTruthy(xaAirVHasAttrP(at, "opt-size"))))
+							},
+						)
+					},
+				)
+			},
+		)
 		nfn := func() any {
 			if alTruthy(coldBig) {
 				return xaAirMkFn(
@@ -4005,7 +4189,7 @@ func xaObjWcColdOptsizeFns(fns any, acc any) any {
 					xaAirFnRets(fn),
 					xaAirFnEffects(fn),
 					xaAirFnCaps(fn),
-					blks,
+					xaAirFnBlocks(fn),
 					xaAirFnValtbl(fn),
 					xaAirFnValord(fn),
 					xaAirFnBlkidx(fn),
@@ -4015,24 +4199,41 @@ func xaObjWcColdOptsizeFns(fns any, acc any) any {
 				return fn
 			}
 		}()
-		return xaObjWcColdOptsizeFns(alTail(fns), alCons(nfn, acc))
+		return xaObjWcStampCold(alTail(fns), ninstM, maxbM, lrM, peeled, hot, alCons(nfn, acc))
 	}
 }
 
-// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
-// `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
-// applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+// Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+// straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+// local
+func xaObjWcColdOptsizeFns(fns any) any {
+	fnSet := xaObjWcFnSet(fns, map[any]any{})
+	cg := xaObjWcBuildCg(
+		fns,
+		fnSet,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
+	)
+	peeled := xaObjWcKahn(xaObjWcZeroIndeg(fns, nth(3, cg), nil), nth(2, cg), nth(3, cg), map[any]any{})
+	seed := xaObjWcSeedHot(fns, nth(4, cg), peeled, map[any]any{}, nil)
+	hot := xaObjWcHotBfs(alTail(seed), nth(2, cg), nth(5, cg), nth(6, cg), nil, alHead(seed))
+	return xaObjWcStampCold(fns, nth(0, cg), nth(1, cg), nth(4, cg), peeled, hot, nil)
+}
+
+// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+// get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+// larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
 func xaObjWasmCompactO2Mod(mod any) any {
 	fns := xaAirModFuncs(mod)
 	if (xaObjWcModInsts(fns, 2500, 0) > 2500) {
 		return xaObjAddFnAttrMod(mod, "wasm-compact")
 	} else {
-		return xaAirMkMod(
-			xaAirModName(mod),
-			xaAirModData(mod),
-			xaObjWcColdOptsizeFns(fns, nil),
-			xaAirModAttrs(mod),
-		)
+		return xaAirMkMod(xaAirModName(mod), xaAirModData(mod), xaObjWcColdOptsizeFns(fns), xaAirModAttrs(mod))
 	}
 }
 

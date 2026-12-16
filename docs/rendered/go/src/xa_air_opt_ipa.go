@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1553,10 +1553,32 @@ func xaAirIpaInstsCloNewP(insts any, i int64, n int64) any {
 	}
 }
 
-// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+// True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+// local
+func xaAirIpaAnyHotLoopOptP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		at := xaAirFnAttrs(alHead(fns))
+		return alAnd(
+			xaAirVHasAttrP(at, "loop-opt"),
+			func() any {
+				return ((!(alTruthy(xaAirVHasAttrP(at, "opt-size")))) &&
+					(!(alTruthy(xaAirVHasAttrP(at, "wasm-compact")))))
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaAirIpaAnyHotLoopOptP(alTail(fns))
+	}
+}
+
+// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 func xaAirIpaHofCaller(fn any, st any) any {
 	if ((!alTruthy(xaAirIpaLoopOptP(fn))) ||
 		alTruthy(xaAirIpaTopInitP(fn)) ||
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) ||
 		(!(alTruthy(xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn))))))) {
 		return alCons(fn, st)
 	} else {
@@ -1606,10 +1628,7 @@ func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 
 // Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 func xaAirIpaSpecHof(funcs any, dataKinds any) any {
-	if ((!alTruthy(xaAirOptParAnyLoopOptP(funcs))) ||
-		(pairp(funcs) &&
-			(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "opt-size")) ||
-				alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "wasm-compact"))))) {
+	if (!alTruthy(xaAirIpaAnyHotLoopOptP(funcs))) {
 		return funcs
 	} else {
 		fm := xaAirSroaFnMap(funcs, map[any]any{})

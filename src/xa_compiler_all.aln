@@ -145905,9 +145905,21 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
     ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.clo.new") t)
     (t (xa-air-ipa-insts-clo-new-p insts (fx+ i 1) n))))
 
-;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+;; True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+(def- xa-air-ipa-any-hot-loop-opt-p (fns)
+  (cond
+    ((null fns) nil)
+    ((let ((at (xa-air-fn-attrs (car fns))))
+       (and (xa-air-v-has-attr-p at "loop-opt")
+            (not (xa-air-v-has-attr-p at "opt-size"))
+            (not (xa-air-v-has-attr-p at "wasm-compact"))))
+     t)
+    (t (xa-air-ipa-any-hot-loop-opt-p (cdr fns)))))
+
+;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 (def xa-air-ipa-hof-caller (fn st)
   (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn)
+          (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")
           (not (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
@@ -145934,10 +145946,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
 
 ;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 (def xa-air-ipa-spec-hof (funcs data-kinds)
-  (if (or (not (xa-air-opt-par-any-loop-opt-p funcs))
-          (and (pairp funcs)
-               (or (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "opt-size")
-                   (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "wasm-compact"))))
+  (if (not (xa-air-ipa-any-hot-loop-opt-p funcs))
     funcs
     (let* ((fm (xa-air-sroa-fn-map funcs (map)))
            (st (list fm (map) (map) (map) 0 0 nil))
@@ -315467,41 +315476,74 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
     (t (xa-be-wasm-v-count-vals (cdr ks) vt n))))
 
 ;; Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-(def- xa-be-wasm-v-shadow-one (f max-slots avail-bytes mc)
-  (let* ((vt (xa-air-fn-valtbl f))
+(def xa-be-wasm-v-shadow-one (f max-slots avail-bytes mc)
+  (let* ((ns (and (not (null mc)) (xa-be-wasm-o mc "no-simd")))
+         (f0
+           (cond
+             ((null mc) f)
+             (ns (xa-air-opt-lv-avx2-strip-fn f))
+             (t (xa-be-wasm-w256-fn f mc))))
+         (f1 (if ns (xa-be-wasm-nosimd-fn f0) f0))
+         (f2 (xa-be-wasm-prune-fn f1))
+         (vt (xa-air-fn-valtbl f2))
          (nv (xa-be-wasm-v-count-vals (map-keys vt) vt 0))
-         (blks (xa-air-fn-blocks f))
+         (blks (xa-air-fn-blocks f2))
          (nb (xa-air-v-nblks blks))
          (nogc (if (null mc) (map) (let ((g (get mc "nogc"))) (if (null g) (map) g))))
-         (fn-res (let ((info (if (or (null mc) (null (get mc "fns"))) nil (xa-be-wasm-fn-info (xa-air-fn-name f) mc))))
-                   (if (null info) (xa-be-wasm-res-vts (xa-air-fn-rets f)) (xa-be-wasm-info-rvts info))))
+         (fn-res (let ((info (if (or (null mc) (null (get mc "fns"))) nil (xa-be-wasm-fn-info (xa-air-fn-name f2) mc))))
+                   (if (null info) (xa-be-wasm-res-vts (xa-air-fn-rets f2)) (xa-be-wasm-info-rvts info))))
          (scan (if (fx<= avail-bytes 0) nil (xa-be-wasm-scan-fn blks 0 nb fn-res mc 0 0 (map) nil nil)))
          (s (if (null scan) 0 (nth 0 scan)))
          (r (if (null scan) 0 (nth 1 scan)))
          (has-call (if (null scan) nil (nth 4 scan)))
-         (nat (if (not has-call) 0
-                (let* ((fps (xa-air-fn-params f))
-                       (np (xa-list-len fps))
-                       (eps (if (fx> nb 0) (xa-air-blk-params (xa-air-v-blk-at blks 0)) nil))
-                       (sp (xa-be-wasm-seed-params fps eps 0 (map) (map)))
-                       (al (xa-be-wasm-assign-locals blks 0 nb (car sp) (cdr sp) np nil))
-                       (ntemp (if (or (xa-be-wasm-has-v128-local-p (nth 3 al)) (xa-be-wasm-fn-has-sdot-p blks 0 nb) (xa-be-wasm-fn-has-f64-loadx-p blks 0 nb)) 21 17)))
-                  (xa-be-wasm-native-reserve (fx+ np (fx+ ntemp (xa-list-len (nth 3 al))))))))
-         (rb (fx+ (xa-be-wasm-align r 16) nat))
-         (worst-tot (fx+ (fx* 8 (fx+ (fx+ nv s) 2)) rb)))
+         (fps (xa-air-fn-params f2))
+         (np (xa-list-len fps))
+         ;; Use `3*np` (covering both `np + np-pad` in `mk-fx` and `3*np + nloc` in `xa-be-wasm-patch-nat`).
+         (np3 (fx* 3 np))
+         (al (if (not has-call) nil
+               (let* ((eps (if (fx> nb 0) (xa-air-blk-params (xa-air-v-blk-at blks 0)) nil))
+                      (sp (xa-be-wasm-seed-params fps eps 0 (map) (map))))
+                 (xa-be-wasm-assign-locals blks 0 nb (car sp) (cdr sp) np nil))))
+         (ntemp
+           (cond
+             ((null al) 0)
+             ((or (xa-be-wasm-has-v128-local-p (nth 3 al)) (xa-be-wasm-fn-has-sdot-p blks 0 nb)
+                  (xa-be-wasm-fn-has-f64-loadx-p blks 0 nb))
+              21)
+             (t 17)))
+         (nloc-raw (if (null al) 0 (xa-list-len (nth 3 al))))
+         (nat (if (not has-call) 0 (xa-be-wasm-native-reserve (fx+ np3 (fx+ ntemp nloc-raw)))))
+         (r-al (xa-be-wasm-align r 16))
+         (ssp384-p (and has-call (fx= s 0) (fx= r 0) (not (null mc)) (not (null (get mc "fns")))
+                        (let ((ng (xa-air-v-has-attr-p (xa-air-fn-attrs f2) "noguard")))
+                          (and (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ssp384_ng" "__wasm_pro_ssp384") mc)))
+                               (not (null (xa-be-wasm-fn-info "__wasm_epi_ssp384" mc)))))))
+         (worst-tot0 (fx+ (fx* 8 (fx+ (fx+ nv s) 2)) (fx+ r-al nat)))
+         (worst-tot (if (and ssp384-p (fx< worst-tot0 384)) 384 worst-tot0)))
     (if (and (fx<= nv max-slots) (or (fx<= avail-bytes 0) (fx<= worst-tot avail-bytes)))
       nil
       (let* ((cfg (xa-be-wasm-cfg-info blks vt))
              (livein (xa-be-wasm-live-fix (nth 2 cfg) (map) nb))
              (across (xa-be-wasm-across-all blks (nth 2 cfg) livein 0 nb vt nogc (map)))
-             (k (cdr (xa-be-wasm-assign-slots (map-keys across) across (map) 0)))
-             (tot (fx+ (fx* 8 (fx+ (fx+ k s) 2)) rb)))
+             (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
+             (k (cdr sl))
+             (nat-est
+               (if (not has-call)
+                 0
+                 (let ((kc (car (xa-be-wasm-kconst-map blks nb (nth 1 al) nil))))
+                   (->> (xa-be-wasm-build-trees blks nb kc (map) (car sl))
+                     (xa-be-wasm-est-nlocals nloc-raw kc (map))
+                     (fx+ ntemp)
+                     (fx+ np3)
+                     xa-be-wasm-native-reserve))))
+             (tot0 (fx+ (fx* 8 (fx+ (fx+ k s) 2)) (fx+ r-al nat-est)))
+             (tot (if (and ssp384-p (fx= k 0) (fx< tot0 384)) 384 tot0)))
         (cond
           ((fx> k max-slots)
-           (cat "function " (cat (str (xa-air-fn-name f))
+           (cat "function " (cat (str (xa-air-fn-name f2))
               (cat " requires " (cat (str k) (cat " shadow slots exceeding target cap " (str max-slots)))))))
           ((and (fx> avail-bytes 0) (fx> tot avail-bytes))
-           (cat "function " (cat (str (xa-air-fn-name f))
+           (cat "function " (cat (str (xa-air-fn-name f2))
               (cat " requires " (cat (str tot) (cat " shadow-frame bytes exceeding target cap " (str avail-bytes)))))))
           (t nil))))))
 
@@ -320089,8 +320131,7 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
        (not (get fx "rt-p"))
        (or (let ((ilb (get fx "in-loop-blks")))
              (and (not (null ilb)) (not (null (get ilb bi)))))
-           (and (not (xa-be-wasm-o mc "compact"))
-                (get fx "use-tlim8")
+           (and (get fx "use-tlim8")
                 (let ((scfg (get fx "scfg")))
                   (and (not (null scfg))
                        (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (nth 0 scfg) bi)) "cold"))))))))
@@ -461598,58 +461639,151 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
          (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
 
-;; True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
-(def- xa-obj-wc-app-call-p (cn)
-  (and (stringp cn)
-       (or (string-eq-at cn 0 "rt_b_map_") (string-eq-at cn 0 "rt_b_str")
-           (string-eq-at cn 0 "rt_b_format") (string-eq-at cn 0 "rt_b_parse_")
-           (string-eq-at cn 0 "rt_b_pvec_") (string-eq-at cn 0 "rt_b_bytes_")
-           (string-eq-at cn 0 "rt_b_print") (string-eq-at cn 0 "rt_b_hash_")
-           (string-eq-at cn 0 "rt_b_sort") (string-eq-at cn 0 "rt_b_read_")
-           (string-eq-at cn 0 "rt_b_write_") (string-eq-at cn 0 "rt_b_file_")
-           (string-eq-at cn 0 "rt_b_json_") (string-eq-at cn 0 "rt_strbuf_"))))
+;; Build an O(1) lookup set of lowercase user function names in `fns`.
+(def- xa-obj-wc-fn-set (fns m)
+  (if (null fns) m
+    (xa-obj-wc-fn-set (cdr fns) (put m (str (xa-air-fn-name (car fns))) t))))
 
-;; Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
-(def- xa-obj-wc-scan-insts (insts i n fnm rec-p app-p)
+;; Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
+(def- xa-obj-wc-add-callee (cn fnm fn-set cmap cs)
+  (if (and (stringp cn) (not (equal cn fnm)) (has fn-set cn) (not (has cmap cn)))
+    (cons (put cmap cn t) (cons cn cs))
+    (cons cmap cs)))
+
+;; True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
+(def- xa-obj-wc-rt-hof-p (cn)
+  (and (stringp cn)
+       (or (equal cn "rt_b_funcall") (equal cn "rt_b_apply") (equal cn "rt_apply")
+           (equal cn "rt_b_sort") (equal cn "rt_b_map_fold") (equal cn "rt_b_pvec_fold")
+           (equal cn "rt_b_xa_try") (equal cn "rt_b_pmap") (equal cn "rt_b_pmap_vec")
+           (equal cn "rt_b_pfold"))))
+
+;; Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
+(def- xa-obj-wc-scan-insts (insts i n fnm fn-set lr-p cc-p cmap cs clo-m)
   (if (fx>= i n)
-    (cons rec-p app-p)
+    (list lr-p cc-p cmap cs clo-m)
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
-           (cn (if (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "h.call"))
-                 (xa-air-v-callee-name args)
-                 nil)))
-      (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm
-        (or rec-p (and (stringp cn) (equal cn fnm)))
-        (or app-p (xa-obj-wc-app-call-p cn))))))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((or (equal op "call") (equal op "call.u") (equal op "h.call"))
+         (let* ((cn (xa-air-v-callee-name args))
+                (self-p (and (stringp cn) (equal cn fnm)))
+                (e (xa-obj-wc-add-callee cn fnm fn-set cmap cs)))
+           (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set (or lr-p self-p) cc-p (car e) (cdr e) clo-m)))
+        ((equal op "h.clo.new")
+         (let* ((cn (xa-air-v-callee-name args))
+                (ok (and (stringp cn) (not (xa-air-v-clo-builtin-name-p cn)) (has fn-set cn)))
+                (cm2 (if ok (put clo-m cn t) clo-m))
+                (e (if ok (xa-obj-wc-add-callee cn fnm fn-set cmap cs) (cons cmap cs))))
+           (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p (car e) (cdr e) cm2)))
+        ((or (equal op "call.clo") (equal op "h.call.clo")
+             (and (equal op "call.rt") (xa-obj-wc-rt-hof-p (xa-air-v-callee-name args))))
+         (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p t cmap cs clo-m))
+        (t (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p cmap cs clo-m))))))
 
-;; True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
-(def- xa-obj-wc-back-edge-p (xs bi blkidx)
+;; True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
+(def- xa-obj-wc-back-edge-p (edges bi)
   (cond
-    ((null xs) nil)
-    ((and (pairp (car xs)) (eq (xa-air-v-op-tag (car xs)) 'lbl)
-          (let ((ti (get blkidx (xa-air-v-op-arg1 (car xs)))))
-            (and (numberp ti) (fx<= ti bi))))
-     t)
-    (t (xa-obj-wc-back-edge-p (cdr xs) bi blkidx))))
+    ((null edges) nil)
+    ((let ((ti (car (car edges)))) (and (numberp ti) (fx<= ti bi))) t)
+    (t (xa-obj-wc-back-edge-p (cdr edges) bi))))
 
-;; Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
-(def- xa-obj-wc-scan-blks (blks bi nb fnm blkidx ninst lr-p app-p)
+;; Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
+(def- xa-obj-wc-scan-blks (blks bi nb fnm blkidx fn-set ninst maxb lr-p cc-p cmap cs clo-m)
   (if (fx>= bi nb)
-    (list ninst lr-p app-p)
+    (list ninst maxb lr-p cc-p cs clo-m)
     (let* ((b (xa-air-v-blk-at blks bi))
            (is (xa-air-blk-insts b))
            (ni (xa-air-v-ninsts is))
-           (ir (xa-obj-wc-scan-insts is 0 ni fnm lr-p app-p))
+           (mb1 (if (fx> ni maxb) ni maxb))
+           (lh-p (xa-air-v-has-attr-p (xa-air-blk-attrs b) "loop-header"))
+           (ir (xa-obj-wc-scan-insts is 0 ni fnm fn-set (or lr-p lh-p) cc-p cmap cs clo-m))
            (tm (xa-air-blk-term b))
            (top (if (null tm) "" (str (xa-air-term-op tm))))
            (ta (if (null tm) nil (xa-air-term-args tm)))
-           (tcn (if (or (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.rt"))
-                  (xa-air-v-callee-name ta)
-                  nil))
-           (lr1 (or (car ir) (and (stringp tcn) (equal tcn fnm)) (xa-obj-wc-back-edge-p ta bi blkidx)))
-           (ap1 (or (cdr ir) (xa-obj-wc-app-call-p tcn))))
-      (xa-obj-wc-scan-blks blks (fx+ bi 1) nb fnm blkidx (fx+ ninst ni) lr1 ap1))))
+           (be-p (and (not (null tm)) (xa-obj-wc-back-edge-p (xa-air-v-term-edges-loop ta blkidx nil) bi)))
+           (tcn (if (or (equal top "tailcall") (equal top "tailcall.u")) (xa-air-v-callee-name ta) nil))
+           (lr1 (or (nth 0 ir) be-p (and (stringp tcn) (equal tcn fnm))))
+           (cc1 (or (nth 1 ir) (equal top "tailcall.clo")
+                    (and (equal top "tailcall.rt") (xa-obj-wc-rt-hof-p (xa-air-v-callee-name ta)))))
+           (e (xa-obj-wc-add-callee tcn fnm fn-set (nth 2 ir) (nth 3 ir))))
+      (xa-obj-wc-scan-blks blks (fx+ bi 1) nb fnm blkidx fn-set
+        (fx+ ninst ni) mb1 lr1 cc1 (car e) (cdr e) (nth 4 ir)))))
+
+;; Increment call-graph indegree for each target in `cs`.
+(def- xa-obj-wc-inc-indeg (cs indeg)
+  (if (null cs) indeg
+    (let* ((w (car cs)) (d (get indeg w)))
+      (xa-obj-wc-inc-indeg (cdr cs) (put indeg w (if (null d) 1 (fx+ d 1)))))))
+
+;; Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
+(def- xa-obj-wc-build-cg (fns fn-set ninst-m maxb-m adj-m indeg-m lr-m cc-m clo-m)
+  (if (null fns)
+    (list ninst-m maxb-m adj-m indeg-m lr-m cc-m clo-m)
+    (let* ((fn (car fns))
+           (fnm (str (xa-air-fn-name fn)))
+           (blks (xa-air-fn-blocks fn))
+           (nb (xa-air-v-nblks blks))
+           (st (if (fx> nb 0)
+                 (xa-obj-wc-scan-blks blks 0 nb fnm (xa-air-fn-blkidx fn) fn-set 0 0 nil nil (map) nil clo-m)
+                 (list 0 0 nil nil nil clo-m)))
+           (cs (nth 4 st)))
+      (xa-obj-wc-build-cg (cdr fns) fn-set
+        (put ninst-m fnm (nth 0 st))
+        (put maxb-m fnm (nth 1 st))
+        (put adj-m fnm cs)
+        (xa-obj-wc-inc-indeg cs indeg-m)
+        (if (nth 2 st) (put lr-m fnm t) lr-m)
+        (if (nth 3 st) (put cc-m fnm t) cc-m)
+        (nth 5 st)))))
+
+;; Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
+(def- xa-obj-wc-zero-indeg (fns indeg acc)
+  (if (null fns) acc
+    (let* ((fnm (str (xa-air-fn-name (car fns))))
+           (d (get indeg fnm)))
+      (xa-obj-wc-zero-indeg (cdr fns) indeg (if (or (null d) (fx= d 0)) (cons fnm acc) acc)))))
+
+;; Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
+(def- xa-obj-wc-kahn-step (cs indeg q)
+  (if (null cs) (cons indeg q)
+    (let* ((w (car cs))
+           (d0 (get indeg w))
+           (d (if (numberp d0) (fx- d0 1) 0)))
+      (xa-obj-wc-kahn-step (cdr cs) (put indeg w d) (if (fx= d 0) (cons w q) q)))))
+
+;; O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
+(def- xa-obj-wc-kahn (q adj-m indeg peeled)
+  (if (null q) peeled
+    (let* ((u (car q))
+           (st (xa-obj-wc-kahn-step (get adj-m u) indeg (cdr q))))
+      (xa-obj-wc-kahn (cdr st) adj-m (car st) (put peeled u t)))))
+
+;; Enqueue all unvisited names in `ns` into `(cons hot wl)`.
+(def- xa-obj-wc-enq (ns hot wl)
+  (if (null ns) (cons hot wl)
+    (let ((w (car ns)))
+      (if (has hot w)
+        (xa-obj-wc-enq (cdr ns) hot wl)
+        (xa-obj-wc-enq (cdr ns) (put hot w t) (cons w wl))))))
+
+;; Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
+(def- xa-obj-wc-seed-hot (fns lr-m peeled hot wl)
+  (if (null fns) (cons hot wl)
+    (let ((fnm (str (xa-air-fn-name (car fns)))))
+      (if (or (has lr-m fnm) (not (has peeled fnm)))
+        (xa-obj-wc-seed-hot (cdr fns) lr-m peeled (put hot fnm t) (cons fnm wl))
+        (xa-obj-wc-seed-hot (cdr fns) lr-m peeled hot wl)))))
+
+;; O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
+(def- xa-obj-wc-hot-bfs (wl adj-m cc-m clo-m clo-done hot)
+  (if (null wl) hot
+    (let* ((u (car wl))
+           (r1 (xa-obj-wc-enq (get adj-m u) hot (cdr wl)))
+           (need-clo (and (not clo-done) (has cc-m u)))
+           (r2 (if need-clo (xa-obj-wc-enq (map-keys clo-m) (car r1) (cdr r1)) r1)))
+      (xa-obj-wc-hot-bfs (cdr r2) adj-m cc-m clo-m (or clo-done need-clo) (car r2)))))
 
 ;; Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
 (def- xa-obj-wc-count-blks (blks bi nb acc)
@@ -461663,34 +461797,48 @@ wI A34 ^ &27:tE &28:tE &29:tE &30:tE &31:tE !wI0 .A .LxI .QiIiIiIiIiIiIiIiIiIiIi
     (t (let ((blks (xa-air-fn-blocks (car fns))))
          (xa-obj-wc-mod-insts (cdr fns) lim (xa-obj-wc-count-blks blks 0 (xa-air-v-nblks blks) acc))))))
 
-;; Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
-;; `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
-(def- xa-obj-wc-cold-optsize-fns (fns acc)
+;; Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+;; or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
+(def- xa-obj-wc-stamp-cold (fns ninst-m maxb-m lr-m peeled hot acc)
   (if (null fns)
     (reverse acc)
     (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn))
-           (nb (xa-air-v-nblks blks))
+           (fnm (str (xa-air-fn-name fn)))
            (at (xa-air-fn-attrs fn))
-           (st (if (fx> nb 0) (xa-obj-wc-scan-blks blks 0 nb (str (xa-air-fn-name fn)) (xa-air-fn-blkidx fn) 0 nil nil) '(0 nil nil)))
-           (cold-big (and (fx> (nth 0 st) 100) (not (nth 1 st)) (not (xa-air-v-has-attr-p at "opt-size"))))
+           (ni (get ninst-m fnm))
+           (mb (get maxb-m fnm))
+           ;; Acyclic functions dominated by a single >=80-inst straight-line init block expand 5-10x under -O2
+           ;; inlining and can exceed the 8 KiB compact-TC single-frame native-reserve cap, so keep them opt-size.
+           (straight-init (and (numberp mb) (fx>= mb 80) (not (has lr-m fnm)) (has peeled fnm)))
+           (cold-big (and (numberp ni) (fx> ni 100) (or (not (has hot fnm)) straight-init)
+                          (not (xa-air-v-has-attr-p at "opt-size"))))
            (nfn (if cold-big
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-                    (xa-air-fn-effects fn) (xa-air-fn-caps fn) blks
+                    (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
                     (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                     (cons "opt-size" at))
                   fn)))
-      (xa-obj-wc-cold-optsize-fns (cdr fns) (cons nfn acc)))))
+      (xa-obj-wc-stamp-cold (cdr fns) ninst-m maxb-m lr-m peeled hot (cons nfn acc)))))
 
-;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
-;; `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
-;; applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+;; Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+;; straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+(def- xa-obj-wc-cold-optsize-fns (fns)
+  (let* ((fn-set (xa-obj-wc-fn-set fns (map)))
+         (cg (xa-obj-wc-build-cg fns fn-set (map) (map) (map) (map) (map) (map) (map)))
+         (peeled (xa-obj-wc-kahn (xa-obj-wc-zero-indeg fns (nth 3 cg) nil) (nth 2 cg) (nth 3 cg) (map)))
+         (seed (xa-obj-wc-seed-hot fns (nth 4 cg) peeled (map) nil))
+         (hot (xa-obj-wc-hot-bfs (cdr seed) (nth 2 cg) (nth 5 cg) (nth 6 cg) nil (car seed))))
+    (xa-obj-wc-stamp-cold fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot nil)))
+
+;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+;; get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+;; larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
 (def xa-obj-wasm-compact-o2-mod (mod)
   (let ((fns (xa-air-mod-funcs mod)))
     (if (fx> (xa-obj-wc-mod-insts fns 2500 0) 2500)
       (xa-obj-add-fn-attr-mod mod "wasm-compact")
       (xa-air-mk-mod (xa-air-mod-name mod) (xa-air-mod-data mod)
-        (xa-obj-wc-cold-optsize-fns fns nil) (xa-air-mod-attrs mod)))))
+        (xa-obj-wc-cold-optsize-fns fns) (xa-air-mod-attrs mod)))))
 
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 ;; so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.

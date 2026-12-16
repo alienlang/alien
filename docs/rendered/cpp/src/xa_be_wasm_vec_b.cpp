@@ -6156,11 +6156,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-// local
 [[nodiscard]] AlVal xa_be_wasm_v_shadow_one(auto f, auto max_slots, auto avail_bytes, auto mc) {
-  const auto vt = xa_air_fn_valtbl(f);
+  const auto ns = al_and((!al_is_null(mc)), [&]() -> AlVal { return xa_be_wasm_o(mc, "no-simd"); });
+  const auto f0 = [&]() -> AlVal {
+    if (al_is_null(mc)) {
+      return f;
+    } else if (al_truthy(ns)) {
+      return xa_air_opt_lv_avx2_strip_fn(f);
+    } else {
+      return xa_be_wasm_w256_fn(f, mc);
+    }
+  }();
+  const auto f1 = al_if(al_truthy(ns), [&]() { return xa_be_wasm_nosimd_fn(f0); }, [&]() { return f0; });
+  const auto f2 = xa_be_wasm_prune_fn(f1);
+  const auto vt = xa_air_fn_valtbl(f2);
   const auto nv = xa_be_wasm_v_count_vals(al_map_keys(vt), vt, int64_t{0});
-  const auto blks = xa_air_fn_blocks(f);
+  const auto blks = xa_air_fn_blocks(f2);
   const auto nb = xa_air_v_nblks(blks);
   const auto nogc = [&]() -> AlVal {
     if (al_is_null(mc)) {
@@ -6175,9 +6186,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   const auto fn_res = [&]() -> AlVal {
-    const auto info = al_if((al_is_null(mc) || al_is_null(al_get(mc, "fns"))), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(xa_air_fn_name(f), mc); });
+    const auto info = al_if((al_is_null(mc) || al_is_null(al_get(mc, "fns"))), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(xa_air_fn_name(f2), mc); });
     if (al_is_null(info)) {
-      return xa_be_wasm_res_vts(xa_air_fn_rets(f));
+      return xa_be_wasm_res_vts(xa_air_fn_rets(f2));
     } else {
       return xa_be_wasm_info_rvts(info);
     }
@@ -6203,29 +6214,64 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto s = al_if(al_is_null(scan), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{0}, scan); });
   const auto r = al_if(al_is_null(scan), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{1}, scan); });
   const auto has_call = al_if(al_is_null(scan), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{4}, scan); });
-  const auto nat = [&]() -> AlVal {
+  const auto fps = xa_air_fn_params(f2);
+  const auto np = xa_list_len(fps);
+  const auto np3 = al_fx_mul(int64_t{3}, np);
+  const auto al = [&]() -> AlVal {
     if (!al_truthy(has_call)) {
-      return int64_t{0};
+      return nullptr;
     } else {
-      const auto fps = xa_air_fn_params(f);
-      const auto np = xa_list_len(fps);
       const auto eps = al_if((nb > int64_t{0}), [&]() { return xa_air_blk_params(xa_air_v_blk_at(blks, int64_t{0})); }, [&]() { return nullptr; });
       const auto sp = xa_be_wasm_seed_params(fps, eps, int64_t{0}, AlMap{}, AlMap{});
-      const auto al = xa_be_wasm_assign_locals(blks, int64_t{0}, nb, al_head(sp), al_tail(sp), np, nullptr);
-      const auto ntemp = [&]() -> AlVal {
-        if (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(int64_t{3}, al))) ||
-          al_truthy(xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb)) ||
-          al_truthy(xa_be_wasm_fn_has_f64_loadx_p(blks, int64_t{0}, nb))) {
-          return int64_t{21};
-        } else {
-          return int64_t{17};
-        }
-      }();
-      return xa_be_wasm_native_reserve(al_fx_add(np, al_fx_add(ntemp, xa_list_len(al_nth(int64_t{3}, al)))));
+      return xa_be_wasm_assign_locals(blks, int64_t{0}, nb, al_head(sp), al_tail(sp), np, nullptr);
     }
   }();
-  const auto rb = al_fx_add(xa_be_wasm_align(r, int64_t{16}), nat);
-  const auto worst_tot = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(al_fx_add(nv, s), int64_t{2})), rb);
+  const auto ntemp = [&]() -> AlVal {
+    if (al_is_null(al)) {
+      return int64_t{0};
+    } else if (al_truthy(xa_be_wasm_has_v128_local_p(al_nth(int64_t{3}, al))) ||
+      al_truthy(xa_be_wasm_fn_has_sdot_p(blks, int64_t{0}, nb)) ||
+      al_truthy(xa_be_wasm_fn_has_f64_loadx_p(blks, int64_t{0}, nb))) {
+      return int64_t{21};
+    } else {
+      return int64_t{17};
+    }
+  }();
+  const auto nloc_raw = al_if(al_is_null(al), [&]() { return int64_t{0}; }, [&]() { return xa_list_len(al_nth(int64_t{3}, al)); });
+  const auto nat = al_if((!al_truthy(has_call)), [&]() { return int64_t{0}; }, [&]() { return xa_be_wasm_native_reserve(al_fx_add(np3, al_fx_add(ntemp, nloc_raw))); });
+  const auto r_al = xa_be_wasm_align(r, int64_t{16});
+  const auto ssp384_p = al_and(
+    has_call,
+    [&]() -> AlVal {
+      return al_and(
+        (s == int64_t{0}),
+        [&]() -> AlVal {
+          return al_and(
+            (r == int64_t{0}),
+            [&]() -> AlVal {
+              return al_and(
+                (!al_is_null(mc)),
+                [&]() -> AlVal {
+                  return al_and(
+                    (!(al_is_null(al_get(mc, "fns")))),
+                    [&]() -> AlVal {
+                      return [&]() -> AlVal {
+                        const auto ng = xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "noguard");
+                        return ((!(al_is_null(xa_be_wasm_fn_info((al_truthy(ng) ? "__wasm_pro_ssp384_ng" : "__wasm_pro_ssp384"), mc)))) &&
+                          (!(al_is_null(xa_be_wasm_fn_info("__wasm_epi_ssp384", mc)))));
+                      }();
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto worst_tot0 = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(al_fx_add(nv, s), int64_t{2})), al_fx_add(r_al, nat));
+  const auto worst_tot = al_if((al_truthy(ssp384_p) && (worst_tot0 < int64_t{384})), [&]() { return int64_t{384}; }, [&]() { return worst_tot0; });
   if ((nv <= max_slots) && ((avail_bytes <= int64_t{0}) || (worst_tot <= avail_bytes))) {
     return nullptr;
   } else {
@@ -6241,12 +6287,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nogc,
       AlMap{}
     );
-    const auto k = al_tail(xa_be_wasm_assign_slots(al_map_keys(across), across, AlMap{}, int64_t{0}));
-    const auto tot = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(al_fx_add(k, s), int64_t{2})), rb);
+    const auto sl = xa_be_wasm_assign_slots(al_map_keys(across), across, AlMap{}, int64_t{0});
+    const auto k = al_tail(sl);
+    const auto nat_est = [&]() -> AlVal {
+      if (!al_truthy(has_call)) {
+        return int64_t{0};
+      } else {
+        const auto kc = al_head(xa_be_wasm_kconst_map(blks, nb, al_nth(int64_t{1}, al), nullptr));
+        [[maybe_unused]] const auto _x_th_1 = xa_be_wasm_build_trees(blks, nb, kc, AlMap{}, al_head(sl));
+        [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_est_nlocals(nloc_raw, kc, AlMap{}, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = al_fx_add(ntemp, _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = al_fx_add(np3, _x_th_3);
+        return xa_be_wasm_native_reserve(_x_th_4);
+      }
+    }();
+    const auto tot0 = al_fx_add(al_fx_mul(int64_t{8}, al_fx_add(al_fx_add(k, s), int64_t{2})), al_fx_add(r_al, nat_est));
+    const auto tot = al_if((al_truthy(ssp384_p) && (k == int64_t{0}) && (tot0 < int64_t{384})), [&]() { return int64_t{384}; }, [&]() { return tot0; });
     if (k > max_slots) {
-      return al_cat("function ", al_cat(al_str(xa_air_fn_name(f)), al_cat(" requires ", al_cat(al_str(k), al_cat(" shadow slots exceeding target cap ", al_str(max_slots))))));
+      return al_cat("function ", al_cat(al_str(xa_air_fn_name(f2)), al_cat(" requires ", al_cat(al_str(k), al_cat(" shadow slots exceeding target cap ", al_str(max_slots))))));
     } else if ((avail_bytes > int64_t{0}) && (tot > avail_bytes)) {
-      return al_cat("function ", al_cat(al_str(xa_air_fn_name(f)), al_cat(" requires ", al_cat(al_str(tot), al_cat(" shadow-frame bytes exceeding target cap ", al_str(avail_bytes))))));
+      return al_cat("function ", al_cat(al_str(xa_air_fn_name(f2)), al_cat(" requires ", al_cat(al_str(tot), al_cat(" shadow-frame bytes exceeding target cap ", al_str(avail_bytes))))));
     } else {
       return nullptr;
     }

@@ -2973,16 +2973,12 @@ xa_be_wasm_inline_mem_p(Bi, Fx, Mc) ->
                     end of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            case (not al_truthy(xa_be_wasm_o(Mc, "compact"))) of
+                            case al_truthy(maps:get("use-tlim8", Fx, nil)) of
                                 true ->
-                                    case al_truthy(maps:get("use-tlim8", Fx, nil)) of
-                                        true ->
-                                            begin
-                                                Scfg = maps:get("scfg", Fx, nil),
-                                                ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
-                                                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
-                                            end;
-                                        false -> nil
+                                    begin
+                                        Scfg = maps:get("scfg", Fx, nil),
+                                        ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
+                                            (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
                                     end;
                                 false -> nil
                             end

@@ -1754,9 +1754,275 @@
                      (< dt-sc-ms 250))))
     (list ok-bnd ok-lo ok-hi ok-sc dt-sc-ms)))
 
+;; Build `n` dummy AIR-H `h.const` instructions prepended to `tail` for `xa-be-wasm-st-wc-o2-gate-checks`.
+(def- xa-be-wasm-st-wc-pad (n tail)
+  (if (fx<= n 0) tail
+    (xa-be-wasm-st-wc-pad (fx- n 1)
+      (cons (xa-air-mk-inst (list (list (cat "p" (str n)) "val")) "h.const" '((imm-i 1)) nil nil nil) tail))))
+
+;; Build a synthetic AIR-H function named `nm` with `blks` (list of air-blk) and `blkidx` map.
+(def- xa-be-wasm-st-wc-mk-fn (nm blks bidx)
+  (xa-air-mk-fn nm nil '("val") 0 0 (xa-air-list-to-vec blks) (map) nil bidx '("loop-opt")))
+
+;; Find function `nm` in `fns` and return whether its attrs contain `attr`.
+(def- xa-be-wasm-st-wc-has-attr (fns nm attr)
+  (cond
+    ((null fns) nil)
+    ((equal (str (xa-air-fn-name (car fns))) nm) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) attr))
+    (t (xa-be-wasm-st-wc-has-attr (cdr fns) nm attr))))
+
+;; Build a direct AIR-H `call` instruction to user function `tgt`.
+(def- xa-be-wasm-st-wc-call (tgt)
+  (xa-air-mk-inst '(("r" "val")) "call" (list (list 'imm-sym tgt)) nil nil nil))
+
+;; Build a branching 4-block acyclic AIR-H function with 108 insts (`maxb = 27 < 80`) for hot-callee testing.
+(def- xa-be-wasm-st-wc-mk-branchy (nm)
+  (let* ((p27 (xa-be-wasm-st-wc-pad 27 nil))
+         (b0 (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec p27)
+               (xa-air-mk-term "br" '((var "c") (blk-ref "b1" nil) (blk-ref "b2" nil)) nil nil) nil))
+         (b1 (xa-air-mk-blk 1 "b1" nil (xa-air-list-to-vec p27) (xa-air-mk-term "jump" '((blk-ref "b3" nil)) nil nil) nil))
+         (b2 (xa-air-mk-blk 2 "b2" nil (xa-air-list-to-vec p27) (xa-air-mk-term "jump" '((blk-ref "b3" nil)) nil nil) nil))
+         (b3 (xa-air-mk-blk 3 "b3" nil (xa-air-list-to-vec p27) (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+         (bi (put (put (put (put (map) "entry" 0) "b1" 1) "b2" 2) "b3" 3)))
+    (xa-be-wasm-st-wc-mk-fn nm (list b0 b1 b2 b3) bi)))
+
+;; Verify `xa-obj-wasm-compact-o2-mod` loop back-edge (`blk-ref`/`sw-arm`), call-graph BFS, mutual cycles,
+;; closure-callback hotness, cold acyclic + giant straight-line `"opt-size"`, and `> 2500` `"wasm-compact"` gating.
+(def- xa-be-wasm-st-wc-o2-gate-checks ()
+  (let* ((pad105 (xa-be-wasm-st-wc-pad 105 nil))
+         (b-loop (xa-be-wasm-st-wc-mk-fn "big_loop"
+                   (list (xa-air-mk-blk 0 "entry" nil
+                           (xa-air-list-to-vec
+                             (cons (xa-be-wasm-st-wc-call "big_callee")
+                                   (cons (xa-be-wasm-st-wc-call "straight_init") pad105)))
+                           (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (b-swlp (xa-be-wasm-st-wc-mk-fn "big_swloop"
+                   (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec pad105)
+                           (xa-air-mk-term "switch" '((var "x") (sw-arm 0 (blk-ref "entry" nil))) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (b-cal (xa-be-wasm-st-wc-mk-branchy "big_callee"))
+         (b-sinit (xa-be-wasm-st-wc-mk-fn "straight_init"
+                    (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec pad105)
+                            (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                    (put (map) "entry" 0)))
+         (b-ca (xa-be-wasm-st-wc-mk-fn "cyc_a"
+                 (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec (cons (xa-be-wasm-st-wc-call "cyc_b") pad105))
+                         (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                 (put (map) "entry" 0)))
+         (b-cb (xa-be-wasm-st-wc-mk-fn "cyc_b"
+                 (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec (cons (xa-be-wasm-st-wc-call "cyc_a") pad105))
+                         (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                 (put (map) "entry" 0)))
+         (b-tcal (xa-be-wasm-st-wc-mk-branchy "tc_callee"))
+         (b-tclp (xa-be-wasm-st-wc-mk-fn "tc_loop"
+                   (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec nil)
+                           (xa-air-mk-term "tailcall" '((imm-sym "tc_callee")) nil nil) '("loop-header")))
+                   (put (map) "entry" 0)))
+         (b-clolp (xa-be-wasm-st-wc-mk-fn "clo_loop"
+                    (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec nil)
+                            (xa-air-mk-term "tailcall.clo" '((var "f")) nil nil) '("loop-header")))
+                    (put (map) "entry" 0)))
+         (b-clocb (xa-be-wasm-st-wc-mk-branchy "clo_cb"))
+         (b-nob (xa-be-wasm-st-wc-mk-fn "empty_fn" nil (map)))
+         (b-init (xa-be-wasm-st-wc-mk-fn "setup_init"
+                   (list (xa-air-mk-blk 0 "entry" nil
+                           (xa-air-list-to-vec
+                             (cons (xa-air-mk-inst '(("c" "val")) "h.clo.new" '((imm-sym "clo_cb")) nil nil nil) pad105))
+                           (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (m0 (xa-obj-wasm-compact-o2-mod (xa-air-mk-mod "m0" nil nil nil)))
+         (m1 (xa-obj-wasm-compact-o2-mod
+               (xa-air-mk-mod "m" nil (list b-init b-loop b-swlp b-cal b-sinit b-ca b-cb b-tclp b-tcal b-clolp b-clocb b-nob) nil)))
+         (f1 (xa-air-mod-funcs m1))
+         (ok-small (and (null (xa-air-mod-funcs m0))
+                        (xa-be-wasm-st-wc-has-attr f1 "setup_init" "opt-size")
+                        (xa-be-wasm-st-wc-has-attr f1 "straight_init" "opt-size")
+                        (not (xa-be-wasm-st-wc-has-attr f1 "big_loop" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "big_swloop" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "big_callee" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "cyc_a" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "cyc_b" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "tc_callee" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "clo_cb" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "empty_fn" "opt-size"))
+                        (not (xa-be-wasm-st-wc-has-attr f1 "setup_init" "wasm-compact"))))
+         (big-fn (xa-be-wasm-st-wc-mk-fn "huge_fn"
+                   (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec (xa-be-wasm-st-wc-pad 2501 nil))
+                           (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+                   (put (map) "entry" 0)))
+         (m2 (xa-obj-wasm-compact-o2-mod (xa-air-mk-mod "m2" nil (list big-fn) nil)))
+         (ok-big (xa-be-wasm-st-wc-has-attr (xa-air-mod-funcs m2) "huge_fn" "wasm-compact"))
+         ;; Verify `xa-be-wasm-v-shadow-one` uses `3*np` (covering `patch-nat` at `np=4`) and subtracts `kconst` locals:
+         ;; `np=4`, 100 rematerialized `h.const` defs + 1 call -> `el=1` (`r`), `nat-est = align(10*(12+17+1)+128,16) = 432`,
+         ;; `tot = 16 + 432 = 448` (strictly >= patched `3*4 + 17` reserve, and strictly < raw un-rematerialized `1440`).
+         (ps4 '(("a0" "val") ("a1" "val") ("a2" "val") ("a3" "val")))
+         (v-fn (xa-air-mk-fn "v_sh_np4" ps4 '("val") 0 0
+                 (xa-air-list-to-vec
+                   (list (xa-air-mk-blk 0 "entry" ps4
+                           (xa-air-list-to-vec (cons (xa-be-wasm-st-wc-call "big_callee") (xa-be-wasm-st-wc-pad 100 nil)))
+                           (xa-air-mk-term "ret" '((var "r")) nil nil) nil)))
+                 (put (put (put (put (put (map) "a0" '("val" nil)) "a1" '("val" nil)) "a2" '("val" nil))
+                           "a3" '("val" nil)) "r" '("val" nil))
+                 nil (put (map) "entry" 0) nil))
+         ;; At avail=448 (exact 3*np bound), verifier must accept; at avail=447 (1 B below 3*np bound), must reject.
+         (mc-sh (put (map) "fns" (map)))
+         (ok-shv (and (null (xa-be-wasm-v-shadow-one v-fn 1024 448 mc-sh))
+                      (not (null (xa-be-wasm-v-shadow-one v-fn 1024 447 mc-sh))))))
+    (and ok-small ok-big ok-shv)))
+
+;; Build a cold >100-inst setup function creating a closure for callback `cb` via `h.clo.new`.
+(def- xa-be-wasm-st-wc-mk-setup (nm cb pad)
+  (xa-be-wasm-st-wc-mk-fn nm
+    (list (xa-air-mk-blk 0 "entry" nil
+            (xa-air-list-to-vec
+              (cons (xa-air-mk-inst '(("c" "val")) "h.clo.new" (list (list 'imm-sym cb)) nil nil nil) pad))
+            (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+    (put (map) "entry" 0)))
+
+;; Verify cross-function `h.clo.new` + hot-loop `rt_b_funcall` / `rt_b_apply` (`call.rt` & `tailcall.rt`) keep >100-inst
+;; callbacks hot (not `"opt-size"`), while cold-only closures without a hot indirect call site still get `"opt-size"`.
+(def- xa-be-wasm-st-wc-rt-hof-checks ()
+  (let* ((pad105 (xa-be-wasm-st-wc-pad 105 nil))
+         (fc-lp (xa-be-wasm-st-wc-mk-fn "fc_loop"
+                  (list (xa-air-mk-blk 0 "entry" nil
+                          (xa-air-list-to-vec
+                            (list (xa-air-mk-inst '(("r" "val")) "call.rt" '((imm-sym "rt_b_funcall") (var "f")) nil nil nil)))
+                          (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                  (put (map) "entry" 0)))
+         (ap-lp (xa-be-wasm-st-wc-mk-fn "ap_loop"
+                  (list (xa-air-mk-blk 0 "entry" nil
+                          (xa-air-list-to-vec
+                            (list (xa-air-mk-inst '(("r" "val")) "call.rt"
+                                    '((imm-sym "rt_b_apply") (var "f") (var "xs")) nil nil nil)))
+                          (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                  (put (map) "entry" 0)))
+         (tap-lp (xa-be-wasm-st-wc-mk-fn "tap_loop"
+                   (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec nil)
+                           (xa-air-mk-term "tailcall.rt" '((imm-sym "rt_b_apply") (var "f") (var "xs")) nil nil)
+                           '("loop-header")))
+                   (put (map) "entry" 0)))
+         (nc-lp (xa-be-wasm-st-wc-mk-fn "nc_loop"
+                  (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec nil)
+                          (xa-air-mk-term "jump" '((blk-ref "entry" nil)) nil nil) nil))
+                  (put (map) "entry" 0)))
+         (f-fc (xa-air-mod-funcs
+                 (xa-obj-wasm-compact-o2-mod
+                   (xa-air-mk-mod "m_fc" nil
+                     (list (xa-be-wasm-st-wc-mk-setup "setup_fc" "cb_fc" pad105) fc-lp
+                           (xa-be-wasm-st-wc-mk-branchy "cb_fc")) nil))))
+         (f-ap (xa-air-mod-funcs
+                 (xa-obj-wasm-compact-o2-mod
+                   (xa-air-mk-mod "m_ap" nil
+                     (list (xa-be-wasm-st-wc-mk-setup "setup_ap" "cb_ap" pad105) ap-lp
+                           (xa-be-wasm-st-wc-mk-branchy "cb_ap")) nil))))
+         (f-tap (xa-air-mod-funcs
+                  (xa-obj-wasm-compact-o2-mod
+                    (xa-air-mk-mod "m_tap" nil
+                      (list (xa-be-wasm-st-wc-mk-setup "setup_tap" "cb_tap" pad105) tap-lp
+                            (xa-be-wasm-st-wc-mk-branchy "cb_tap")) nil))))
+         (f-nc (xa-air-mod-funcs
+                 (xa-obj-wasm-compact-o2-mod
+                   (xa-air-mk-mod "m_nc" nil
+                     (list (xa-be-wasm-st-wc-mk-setup "setup_nc" "cb_nc" pad105) nc-lp
+                           (xa-be-wasm-st-wc-mk-branchy "cb_nc")) nil)))))
+    (and (xa-be-wasm-st-wc-has-attr f-fc "setup_fc" "opt-size")
+         (not (xa-be-wasm-st-wc-has-attr f-fc "cb_fc" "opt-size"))
+         (xa-be-wasm-st-wc-has-attr f-ap "setup_ap" "opt-size")
+         (not (xa-be-wasm-st-wc-has-attr f-ap "cb_ap" "opt-size"))
+         (xa-be-wasm-st-wc-has-attr f-tap "setup_tap" "opt-size")
+         (not (xa-be-wasm-st-wc-has-attr f-tap "cb_tap" "opt-size"))
+         (xa-be-wasm-st-wc-has-attr f-nc "setup_nc" "opt-size")
+         (xa-be-wasm-st-wc-has-attr f-nc "cb_nc" "opt-size"))))
+
+;; Build `m` blocks each containing a 3-deep `l.add` chain feeding a dead `l.cpu.has` branch into shared 1-param `dead`.
+(def- xa-be-wasm-st-prune-chain-blks (i m acc vt bidx)
+  (if (fx>= i m)
+    (let* ((b-dead (xa-air-mk-blk m "dead" '(("d" "i64")) (xa-air-list-to-vec nil)
+                     (xa-air-mk-term "ret" '((var "d")) nil nil) nil))
+           (b-live (xa-air-mk-blk (fx+ m 1) "live" nil
+                     (xa-air-list-to-vec
+                       (list (xa-air-mk-inst '(("r" "i64")) "call" '((imm-sym "ext")) nil nil nil)))
+                     (xa-air-mk-term "ret" '((var "r")) nil nil) nil))
+           (vt1 (put (put vt "d" '("d" "i64" nil)) "r" '("r" "i64" nil)))
+           (bi1 (put (put bidx "dead" m) "live" (fx+ m 1))))
+      (list (reverse (cons b-live (cons b-dead acc))) vt1 bi1))
+    (let* ((an (cat "a" (str i)))
+           (bn (cat "b" (str i)))
+           (cn (cat "c" (str i)))
+           (bnm (cat "b" (str i)))
+           (nxt (if (fx= (fx+ i 1) m) "live" (cat "b" (str (fx+ i 1)))))
+           (i1 (xa-air-mk-inst (list (list an "i64")) "l.add" '((var "x") (imm-i 1)) nil nil nil))
+           (i2 (xa-air-mk-inst (list (list bn "i64")) "l.add" (list (list 'var an) '(imm-i 2)) nil nil nil))
+           (i3 (xa-air-mk-inst (list (list cn "i64")) "l.add" (list (list 'var bn) '(imm-i 3)) nil nil nil))
+           (ins (if (fx= i 0)
+                  (list (xa-air-mk-inst '(("cond" "b1")) "l.cpu.has" '((imm-sym "avx2")) nil nil nil) i1 i2 i3)
+                  (list i1 i2 i3)))
+           (b (xa-air-mk-blk i bnm (if (fx= i 0) '(("x" "i64")) nil) (xa-air-list-to-vec ins)
+                (xa-air-mk-term "br"
+                  (list '(var "cond") (list 'blk-ref "dead" (list (list 'var cn))) (list 'blk-ref nxt nil)) nil nil)
+                nil))
+           (vt1 (put (put (put vt an (list an "i64" nil)) bn (list bn "i64" nil)) cn (list cn "i64" nil))))
+      (xa-be-wasm-st-prune-chain-blks (fx+ i 1) m (cons b acc) vt1 (put bidx bnm i)))))
+
+;; Build `m` scalarizable 128-bit `v.load` + `v.store` pairs followed by a call for `--wasm-no-simd` expansion testing.
+(def- xa-be-wasm-st-vload-insts (i acc vt)
+  (if (fx< i 0)
+    (cons acc vt)
+    (let* ((vn (cat "v" (str i)))
+           (off (fx* i 16))
+           (vty '(vec "i64" 2))
+           (ld (xa-air-mk-inst (list (list vn vty)) "v.load"
+                 (list (list 'imm-type vty) '(var "p") (list 'imm-i off)) nil nil nil))
+           (st (xa-air-mk-inst nil "v.store"
+                 (list (list 'imm-type vty) '(var "p") (list 'imm-i off) (list 'var vn)) nil nil nil)))
+      (xa-be-wasm-st-vload-insts (fx- i 1) (cons ld (cons st acc)) (put vt vn (list vn vty nil))))))
+
+;; Verify `xa-be-wasm-v-shadow-one` pre-lowering parity with `xa-be-wasm-compile-fn`: `prune-fn` dead-branch 3-deep
+;; `l.add` chains (`M=800`), `nosimd-fn` `600 v.load` local expansion under `--wasm-no-simd`, and `ssp384` >=384 B floor.
+(def- xa-be-wasm-st-vshadow-norm-checks ()
+  (let* ((mc-sh (put (map) "fns" (map)))
+         (mc-ns (put mc-sh "wo" (put (map) "no-simd" t)))
+         (mc-384 (put (map) "fns" (put (put (map) "__wasm_pro_ssp384" '(1)) "__wasm_epi_ssp384" '(2))))
+         ;; 1. `prune-fn` dead-branch 3-deep `l.add` chain (M=800): before pruning all 2400 defs tree (`tot=384`);
+         ;; after pruning 2-pass DCE leaves 800 0-use `a_i` untreed locals (`tot = 16 + align(10*(3+17+801)+128,16) = 8368`).
+         (vt0 (put (put (map) "x" '("x" "i64" nil)) "cond" '("cond" "b1" nil)))
+         (pr (xa-be-wasm-st-prune-chain-blks 0 800 nil vt0 (map)))
+         (fn-pr (xa-air-mk-fn "v_sh_prune800" '(("x" "i64")) '("i64") 0 0
+                  (xa-air-list-to-vec (nth 0 pr)) (nth 1 pr) nil (nth 2 pr) nil))
+         (ok-pr (and (not (null (xa-be-wasm-v-shadow-one fn-pr 1024 8192 mc-sh)))
+                     (not (null (xa-be-wasm-v-shadow-one fn-pr 1024 8367 mc-sh)))
+                     (null (xa-be-wasm-v-shadow-one fn-pr 1024 8368 mc-sh))))
+         ;; 2. `nosimd-fn` `600 v.load` expansion: under SIMD `tot = 16 + align(10*(3+21+601)+128,16) = 6400 <= 8192`;
+         ;; under `--wasm-no-simd` 600 v.load split into 1200 i64 l.load (`tot = 16 + align(10*(3+17+1201)+128,16) = 12368 > 8192`).
+         (rcall (list (xa-air-mk-inst '(("r" "i64")) "call" '((imm-sym "ext")) nil nil nil)))
+         (vl (xa-be-wasm-st-vload-insts 599 rcall (put (put (map) "p" '("p" "ptr" nil)) "r" '("r" "i64" nil))))
+         (fn-ns (xa-air-mk-fn "v_sh_nosimd600" '(("p" "ptr")) '("i64") 0 0
+                  (xa-air-list-to-vec
+                    (list (xa-air-mk-blk 0 "entry" '(("p" "ptr")) (xa-air-list-to-vec (car vl))
+                            (xa-air-mk-term "ret" '((var "r")) nil nil) nil)))
+                  (cdr vl) nil (put (map) "entry" 0) nil))
+         (ok-ns (and (null (xa-be-wasm-v-shadow-one fn-ns 1024 8192 mc-sh))
+                     (not (null (xa-be-wasm-v-shadow-one fn-ns 1024 8192 mc-ns)))
+                     (not (null (xa-be-wasm-v-shadow-one fn-ns 1024 12367 mc-ns)))
+                     (null (xa-be-wasm-v-shadow-one fn-ns 1024 12368 mc-ns))))
+         ;; 3. `ssp384` floor: `np=0, nloc=1` gives `tot0 = 16 + align(10*(17+1)+128,16) = 336`, but `__wasm_pro_ssp384`
+         ;; reserves fixed 384 B, so verifier must require `avail >= 384` when `ssp384` stubs exist.
+         (fn-384 (xa-air-mk-fn "v_sh_ssp384" nil '("i64") 0 0
+                   (xa-air-list-to-vec
+                     (list (xa-air-mk-blk 0 "entry" nil (xa-air-list-to-vec rcall)
+                             (xa-air-mk-term "ret" '((var "r")) nil nil) nil)))
+                   (put (map) "r" '("r" "i64" nil)) nil (put (map) "entry" 0) nil))
+         (ok-384 (and (null (xa-be-wasm-v-shadow-one fn-384 1024 336 mc-sh))
+                      (not (null (xa-be-wasm-v-shadow-one fn-384 1024 335 mc-sh)))
+                      (not (null (xa-be-wasm-v-shadow-one fn-384 1024 383 mc-384)))
+                      (null (xa-be-wasm-v-shadow-one fn-384 1024 384 mc-384)))))
+    (and ok-pr ok-ns ok-384)))
+
 ;; CLI self-test (`--call xa-be-wasm-linear-alloc-cf-selftest-cli`) verifying direct O(M + S log S + V log V)
 ;; shadow-slot linear-scan allocation, skew-heap subtree retention (M07), hybrid <=/> 2^20 threshold dispatch,
-;; O(N) reverse-indexed copy forwarding including multi-copy invalidation (M13), and O(min(|a|,|b|)) set-union.
+;; O(N) reverse-indexed copy forwarding including multi-copy invalidation (M13), O(min(|a|,|b|)) set-union,
+;; and `-O2 --wasm-compact`/`--wasm-embedded` call-graph hotness gating (`xa-obj-wasm-compact-o2-mod`).
 (def xa-be-wasm-linear-alloc-cf-selftest-cli () !io
   (let* ((sc-r (xa-be-wasm-st-scan-checks))
          (ok-ov (nth 0 sc-r))
@@ -1817,8 +2083,11 @@
          (ok-li (and (fx= (map-len (get li 0)) 1) (not (null (get (get li 0) "y"))) (null (get (get li 0) "x"))
                      (fx= (map-len (get li 1)) 2) (not (null (get (get li 1) "x"))) (not (null (get (get li 1) "y")))
                      (fx= (map-len (get li 2)) 1) (not (null (get (get li 2) "y")))))
+         (ok-wc (xa-be-wasm-st-wc-o2-gate-checks))
+         (ok-hof (xa-be-wasm-st-wc-rt-hof-checks))
+         (ok-vsn (xa-be-wasm-st-vshadow-norm-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -1829,6 +2098,7 @@
                     " bnd=" (str ok-bnd) " lo=" (str ok-lo) " hi=" (str ok-hi) " sc=" (str ok-sc)
                     " cfa=" (str ok-cfa) " cfb=" (str ok-cfb) " cfc=" (str ok-cfc) " cfd=" (str ok-cfd)
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
-                    " su=" (str ok-su) " li=" (str ok-li)
+                    " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
+                    " hof=" (str ok-hof) " vsn=" (str ok-vsn)
                     " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))
