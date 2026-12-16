@@ -5803,11 +5803,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto res = [&]() -> AlVal {
     if (al_is_null(ir1) ||
       al_truthy(has_fp_get_p) ||
-      (xa_be_x64_fr_tier2_out_bytes(fr) > int64_t{0}) ||
-      al_truthy(xa_be_x64_tier2_in_p(air_fn)) ||
       al_truthy(xa_be_x64_fr_counted_p(fr)) ||
       al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
-      (al_truthy(is_rt_fn) && (!al_truthy(raw_ok)))) {
+      (xa_be_x64_fr_tier2_out_bytes(fr) > int64_t{0}) ||
+      (al_truthy(is_rt_fn) && (!al_truthy(raw_ok))) ||
+      al_truthy(xa_be_x64_tier2_in_p(air_fn))) {
       return ir1;
     } else {
       const auto sc = xa_be_x64_crf_scan(
@@ -10508,7 +10508,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_x64_avx2_vec_wrap(auto pair, auto air_fn, auto fr) {
   const auto ir = al_head(pair);
   const auto cmod = al_tail(pair);
-  if (!(al_truthy(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod)))) {
+  if ((!(al_truthy(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod)))) ||
+    (!(al_truthy(xa_be_x64_avx_has_sblk_loop_p(ir, nullptr, int64_t{0}, nullptr))))) {
     return pair;
   } else {
     const auto ref_m = xa_be_x64_collect_ref_lbls(ir, AlMap{});

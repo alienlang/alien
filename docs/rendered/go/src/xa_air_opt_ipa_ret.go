@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7423,11 +7423,336 @@ func xaAirIpaHrelApplyOne(fn any, knm any, hrel any) any {
 				}()
 				fn2 := func() any { if (nb > 1) { return xaAirIpaHrelStampLoops(fn1) }; return fn1 }()
 				if alTruthy(hasRel) {
-					return xaAirOptLicmFn(xaAirOptLDomPropCoreRel(xaAirOptLSr(fn2), rseed))
+					return xaAirOptLicmFn(xaAirOptLDomPropCoreRel(xaAirOptLSr(xaAirOptKdFn(fn2)), rseed))
 				} else if (alTruthy(alTail(fpR)) || alTruthy(alTail(bpR))) {
-					return xaAirOptLicmFn(xaAirOptLDomPropCore(xaAirOptLSr(fn2)))
+					return xaAirOptLicmFn(xaAirOptLDomPropCore(xaAirOptLSr(xaAirOptKdFn(fn2))))
 				} else {
 					return fn2
+				}
+			}
+		}
+	}
+}
+
+// Mark call-arg counts in `cm` and non-call uses in `nm` for operands `ops`.
+// local
+func xaAirR8skMarkOps(ops any, isCallArg any, cm any, nm any) any {
+	if (ops == nil) {
+		return alCons(cm, nm)
+	} else {
+		o := alHead(ops)
+		tg := xaAirVOpTag(o)
+		if alEq(tg, alSym("var")) {
+			vn := xaAirVOpArg1(o)
+			if alTruthy(isCallArg) {
+				return xaAirR8skMarkOps(
+					alTail(ops),
+					isCallArg,
+					alPut(cm, vn, alWrap((func() any { if alHas(cm, vn) { return alGet(cm, vn) }; return 0 }() + 1))),
+					nm,
+				)
+			} else {
+				return xaAirR8skMarkOps(alTail(ops), isCallArg, cm, alPut(nm, vn, true))
+			}
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirR8skMarkOps(xaAppendFast(xaAirVOpArg2(o), alTail(ops)), nil, cm, nm)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirR8skMarkOps(alCons(nth(2, o), alTail(ops)), nil, cm, nm)
+		} else {
+			return xaAirR8skMarkOps(alTail(ops), isCallArg, cm, nm)
+		}
+	}
+}
+
+// Scan all instructions and terminators across `blks[b..nb)` collecting `(call-use-map . non-call-map)`.
+// local
+func xaAirR8skScanBlks(blks []any, b int64, nb int64, i int64, cm any, nm any) any {
+	if (b >= nb) {
+		return alCons(cm, nm)
+	} else {
+		blk := alVecRef(blks, b)
+		iv := xaAirBlkInsts(blk)
+		if (i < alLen(iv)) {
+			ins := alVecRef(iv, i)
+			op := xaAirR8Opstr(ins)
+			as := xaAirInstArgs(ins)
+			isC := ((alEqual(op, "call") || alEqual(op, "call.u")) && pairp(as))
+			r := xaAirR8skMarkOps(
+				func() any { if alTruthy(isC) { return alTail(as) }; return as }(),
+				isC,
+				cm,
+				nm,
+			)
+			return xaAirR8skScanBlks(blks, b, nb, alWrap((i + 1)), alHead(r), alTail(r))
+		} else {
+			tm := xaAirBlkTerm(blk)
+			r1 := func() any { if (tm == nil) { return alCons(cm, nm) }; return xaAirR8skMarkOps(xaAirTermArgs(tm), nil, cm, nm) }()
+			return xaAirR8skScanBlks(blks, alWrap((b + 1)), nb, 0, alHead(r1), alTail(r1))
+		}
+	}
+}
+
+// Find pure `(l.add`/`l.sub` `(var entry-param) (imm-i k))` defs used ONLY as >= 2 call args.
+// local
+func xaAirR8skFindBlks(blks []any, b int64, nb int64, i int64, ePs any, cm any, nm any, candM any) any {
+	if (b >= nb) {
+		return candM
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blks, b))
+		if (i >= alLen(iv)) {
+			return xaAirR8skFindBlks(blks, alWrap((b + 1)), nb, 0, ePs, cm, nm, candM)
+		} else {
+			ins := alVecRef(iv, i)
+			op := xaAirR8Opstr(ins)
+			as := xaAirInstArgs(ins)
+			ds := xaAirInstDsts(ins)
+			dn := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+			ok := alAnd(
+				(!(dn == nil)),
+				func() any {
+					return alAnd(
+						(xaAirInstFacts(ins) == nil),
+						func() any {
+							return alAnd(
+								(xaAirInstAttrs(ins) == nil),
+								func() any {
+									return alAnd(
+										alEqual(alStr(xaAirVParamType(alHead(ds))), "i64"),
+										func() any {
+											return alAnd(
+												(alEqual(op, "l.add") || alEqual(op, "l.sub")),
+												func() any {
+													return alAnd(
+														(xaListLen(as) == 2),
+														func() any {
+															return alAnd(
+																alEq(xaAirVOpTag(nth(0, as)), alSym("var")),
+																func() any {
+																	return alAnd(
+																		alHas(ePs, xaAirVOpArg1(nth(0, as))),
+																		func() any {
+																			return alAnd(
+																				alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")),
+																				func() any {
+																					return alAnd(
+																						xaAirS3FixnumP(xaAirVOpArg1(nth(1, as))),
+																						func() any {
+																							return ((xaAirVOpArg1(nth(1, as)) >= -4096) &&
+																								(xaAirVOpArg1(nth(1, as)) <= 4096) &&
+																								(!(alHas(nm, dn))) &&
+																								alHas(cm, dn) &&
+																								(alGet(cm, dn) >= 2))
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			return xaAirR8skFindBlks(
+				blks,
+				b,
+				nb,
+				alWrap((i + 1)),
+				ePs,
+				cm,
+				nm,
+				func() any { if alTruthy(ok) { return alPut(candM, dn, alCons(b, ins)) }; return candM }(),
+			)
+		}
+	}
+}
+
+// Clone `cand-m` defs right before each `call` argument use.
+// local
+func xaAirR8skRwCargs(args any, candM any, vt any, id int64, preIs any, outAs any) any {
+	if (args == nil) {
+		return []any{reverse(outAs), preIs, id}
+	} else {
+		a := alHead(args)
+		vn := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaAirVOpArg1(a) }; return nil }()
+		ce := func() any { if (vn == nil) { return nil }; return alGet(candM, vn) }()
+		if (ce == nil) {
+			return xaAirR8skRwCargs(alTail(args), candM, vt, id, preIs, alCons(a, outAs))
+		} else {
+			fr := xaAirOptFreshVar("_sk_a", id, vt)
+			nn := alHead(fr)
+			oi := alTail(ce)
+			ci := xaAirR8Mk(nn, "i64", xaAirInstOp(oi), xaAirInstArgs(oi))
+			return xaAirR8skRwCargs(
+				alTail(args),
+				candM,
+				vt,
+				alTail(fr),
+				alCons(ci, preIs),
+				alCons([]any{alSym("var"), nn}, outAs),
+			)
+		}
+	}
+}
+
+// Rewrite instructions of one block dropping sunk `cand-m` defs and cloning them before call sites.
+// local
+func xaAirR8skRwIv(iv []any, i int64, n int64, candM any, vt any, id int64, acc any, chg any) any {
+	if (i >= n) {
+		return []any{
+			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return iv }(),
+			id,
+			chg,
+		}
+	} else {
+		ins := alVecRef(iv, i)
+		op := xaAirR8Opstr(ins)
+		as := xaAirInstArgs(ins)
+		ds := xaAirInstDsts(ins)
+		dn := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		if ((!(dn == nil)) && alHas(candM, dn)) {
+			return xaAirR8skRwIv(iv, alWrap((i + 1)), n, candM, vt, id, acc, true)
+		} else if ((alEqual(op, "call") || alEqual(op, "call.u")) && pairp(as)) {
+			cr := xaAirR8skRwCargs(alTail(as), candM, vt, id, nil, nil)
+			if (nth(1, cr) == nil) {
+				return xaAirR8skRwIv(iv, alWrap((i + 1)), n, candM, vt, nth(2, cr), alCons(ins, acc), chg)
+			} else {
+				ni := xaAirMkInst(
+					ds,
+					xaAirInstOp(ins),
+					alCons(alHead(as), nth(0, cr)),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				)
+				return xaAirR8skRwIv(
+					iv,
+					alWrap((i + 1)),
+					n,
+					candM,
+					vt,
+					nth(2, cr),
+					alCons(ni, xaAppendFast(nth(1, cr), acc)),
+					true,
+				)
+			}
+		} else {
+			return xaAirR8skRwIv(iv, alWrap((i + 1)), n, candM, vt, id, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Apply `xa-air-r8sk-rw-iv` across `blks[b..nb)`.
+// local
+func xaAirR8skRwBlks(blks []any, b int64, nb int64, candM any, vt any, id int64, acc any, chg any) any {
+	if (b >= nb) {
+		return alCons(xaAirListToVec(reverse(acc)), chg)
+	} else {
+		blk := alVecRef(blks, b)
+		iv := xaAirBlkInsts(blk)
+		r := xaAirR8skRwIv(iv, 0, alLen(iv), candM, vt, id, nil, nil)
+		nbk := func() any {
+			if alTruthy(nth(2, r)) {
+				return xaAirMkBlk(
+					b,
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					nth(0, r),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				)
+			} else {
+				return blk
+			}
+		}()
+		return xaAirR8skRwBlks(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			candM,
+			vt,
+			nth(1, r),
+			alCons(nbk, acc),
+			alOr(chg, func() any { return nth(2, r) }),
+		)
+	}
+}
+
+// Collect entry-block `i64` parameter names into `m`.
+// local
+func xaAirR8skEntryI64(ps any, m any) any {
+	if (ps == nil) {
+		return m
+	} else {
+		p := alHead(ps)
+		return xaAirR8skEntryI64(
+			alTail(ps),
+			func() any { if alEqual(alStr(xaAirVParamType(p)), "i64") { return alPut(m, xaAirVParamName(p), true) }; return m }(),
+		)
+	}
+}
+
+// Fast zero-alloc check: true when `blks` has >= 2 `call`/`call.u` instructions.
+// local
+func xaAirR8sk2callsP(blks []any, b int64, nb int64, i int64, c int64) bool {
+	if (c >= 2) {
+		return true
+	} else if (b >= nb) {
+		return nil
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blks, b))
+		if (i >= alLen(iv)) {
+			return xaAirR8sk2callsP(blks, alWrap((b + 1)), nb, 0, c)
+		} else {
+			op := xaAirR8Opstr(alVecRef(iv, i))
+			return xaAirR8sk2callsP(
+				blks,
+				b,
+				nb,
+				alWrap((i + 1)),
+				func() any { if (alEqual(op, "call") || alEqual(op, "call.u")) { return alWrap((c + 1)) }; return c }(),
+			)
+		}
+	}
+}
+
+// Sink loop-free call-arg-only `(l.add entry_param imm)` definitions to each call site to free a callee-saved register.
+func xaAirR8SinkCallAddkFn(fn any) any {
+	blks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
+	at := xaAirFnAttrs(fn)
+	if ((!alTruthy(xaAirOptLoopEnabledP(fn))) ||
+		(nb < 3) ||
+		(nb > 160) ||
+		alTruthy(xaAirVHasAttrP(at, "opt-size")) ||
+		alTruthy(xaAirOptHasHandlerP(blks, 0, nb)) ||
+		(!(alTruthy(xaAirR8sk2callsP(blks, 0, nb, 0, 0)))) ||
+		alTruthy(xaAirM4bBlksHasCycleP(blks, xaAirFnBlkidx(fn)))) {
+		return fn
+	} else {
+		ePs := xaAirR8skEntryI64(xaAirBlkParams(alVecRef(blks, 0)), map[any]any{})
+		if (alLen(ePs) == 0) {
+			return fn
+		} else {
+			us := xaAirR8skScanBlks(blks, 0, nb, 0, map[any]any{}, map[any]any{})
+			candM := xaAirR8skFindBlks(blks, 0, nb, 0, ePs, alHead(us), alTail(us), map[any]any{})
+			if (alLen(candM) == 0) {
+				return fn
+			} else {
+				rw := xaAirR8skRwBlks(blks, 0, nb, candM, xaAirFnValtbl(fn), 0, nil, nil)
+				if (!alTruthy(alTail(rw))) {
+					return fn
+				} else {
+					return xaAirOptRebuildFn(fn, alHead(rw))
 				}
 			}
 		}

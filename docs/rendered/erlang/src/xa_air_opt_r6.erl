@@ -7002,7 +7002,8 @@ xa_air_opt_r10_post_mod_one(Fn) ->
             _Th2 = xa_air_opt_r11_untag_cmp_fn(_Th1),
             _Th3 = xa_air_opt_r13_scale_guard_fn(_Th2),
             _Th4 = xa_air_opt_r13_nonneg_ne_neg_fn(_Th3),
-            xa_air_opt_r17_post_mod_fn(_Th4)
+            _Th5 = xa_air_opt_r17_post_mod_fn(_Th4),
+            xa_air_r8_cd_strided_bce_fn(_Th5)
     end.
 
 xa_air_opt_r10_post_mod_fns(Fns, Acc) ->
@@ -7014,13 +7015,14 @@ xa_air_opt_r10_post_mod_fns(Fns, Acc) ->
         end
     end.
 
-%% Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` on unboxed functions!
+%% Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` + `sink-call-addk`!
 xa_air_opt_r6_post_r4uf_fn(Fn) ->
     U = xa_air_opt_r5_untag_affine_fn(Fn),
-    case (U =:= Fn) of
+    F1 = case (U =:= Fn) of
         true -> Fn;
         false -> xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(U, 16))))
-    end.
+    end,
+    xa_air_r8_sink_call_addk_fn(F1).
 
 %% Alien semantics helpers
 

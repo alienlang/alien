@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -421,9 +421,12 @@ function xaBeX64ImmSeedVt(ks: unknown, valtbl: unknown, nmM: unknown): unknown {
   }
 }
 
-/** Mark any `vid` that has at least one coalesced SSA name in `ks` NOT proven immediate (`nm-m`) into `bad-v`. */
+/**
+ * Mark any `vid` in `loc-map` with a `(gc-slot k)` location that has at least one coalesced SSA name in `ks`
+ * NOT proven immediate (`nm-m`) into `bad-v`.
+ */
 // local
-function xaBeX64ImmBadVids(ks: unknown, nmM: unknown, vmap: unknown, badV: unknown): unknown {
+function xaBeX64ImmBadVids(ks: unknown, nmM: unknown, vmap: unknown, locMap: unknown, badV: unknown): unknown {
   if ((ks === null)) {
     return badV;
   } else {
@@ -433,31 +436,38 @@ function xaBeX64ImmBadVids(ks: unknown, nmM: unknown, vmap: unknown, badV: unkno
         ? badV
         : (() => {
           const vid = xaAirRaVmapGet(vmap, nm);
-          if ((vid === null)) {
+          if (((vid === null) || (!(al_truthy(xaAirRaGcSlotP((locMap.get(vid) ?? null))))))) {
             return badV;
           } else {
             return mapPut(badV, vid, true);
           }
         })()
     );
-    return xaBeX64ImmBadVids(tail(ks), nmM, vmap, b1);
+    return xaBeX64ImmBadVids(tail(ks), nmM, vmap, locMap, b1);
   }
 }
 
-/** Convert `name -> t` map `nm-m` into `vid -> t` via `vmap`, excluding any `vid` in `bad-v` (coalesced with a non-imm name). */
+/** Convert `name -> t` map `nm-m` into `vid -> t` via `vmap` for `(gc-slot k)` vids, excluding any `vid` in `bad-v`. */
 // local
-function xaBeX64ImmToVids(ks: unknown, vmap: unknown, badV: unknown, m: unknown): unknown {
+function xaBeX64ImmToVids(ks: unknown, vmap: unknown, locMap: unknown, badV: unknown, m: unknown): unknown {
   if ((ks === null)) {
     return m;
   } else {
     const vid = xaAirRaVmapGet(vmap, head(ks));
-    return xaBeX64ImmToVids(tail(ks), vmap, badV, (((vid === null) || badV.has(vid)) ? m : mapPut(m, vid, true)));
+    return xaBeX64ImmToVids(tail(ks), vmap, locMap, badV, (
+      ((vid === null) || badV.has(vid) || (!(al_truthy(xaAirRaGcSlotP((locMap.get(vid) ?? null))))))
+        ? m
+        : mapPut(m, vid, true)
+    ));
   }
 }
 
-/** Build `vid -> t` for all `val` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate (`fix`/`bool`/`nil`). */
+/**
+ * Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
+ * Iterating `(map-keys vmap)` once covers every name with a non-nil `xa-air-ra-vmap-get` entry.
+ */
 // local
-function xaBeX64ImmVidMap(airFn: unknown, vmap: unknown): unknown {
+function xaBeX64ImmVidMap(airFn: unknown, vmap: unknown, locMap: unknown): unknown {
   const valtbl = xaAirFnValtbl(airFn);
   const valord = xaAirFnValord(airFn);
   const blks = xaAirFnBlocks(airFn);
@@ -465,10 +475,47 @@ function xaBeX64ImmVidMap(airFn: unknown, vmap: unknown): unknown {
   const m0 = xaBeX64ImmSeedVt(valord, valtbl, new Map());
   const m1 = xaBeX64ImmSeedBlks(blks, 0n, nb, m0);
   const m2 = xaBeX64ImmPropLoop(blks, nb, xaAirFnBlkidx(airFn), m1, 4n);
-  const bad0 = xaBeX64ImmBadVids(valord, m2, vmap, new Map());
-  const bad1 = xaBeX64ImmBadVids(mapKeys(valtbl), m2, vmap, bad0);
-  const bad2 = xaBeX64ImmBadVids(mapKeys(vmap), m2, vmap, bad1);
-  return xaBeX64ImmToVids(mapKeys(m2), vmap, bad2, new Map());
+  if ((al_len(m2) === 0n)) {
+    return new Map();
+  } else {
+    const bad = xaBeX64ImmBadVids(mapKeys(vmap), m2, vmap, locMap, new Map());
+    return xaBeX64ImmToVids(mapKeys(m2), vmap, locMap, bad, new Map());
+  }
+}
+
+/**
+ * O(1)-space single-pass pre-check for `xa-be-x64-avx2-vec-wrap`: return true iff `xs` contains at least one
+ * single-block backward-jcc loop matching `xa-be-x64-avx-rewrite-ir` + `xa-be-x64-avx-collect-loop` (`n <= 160`).
+ * Runs only after `xa-be-x64-avx-fn-ok-p` passes, strictly before CFG/liveness construction.
+ */
+export function xaBeX64AvxHasSblkLoopP(xs: unknown, curLbl: unknown, n: bigint, prevLblP: unknown): boolean {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 59n) || (op === 60n) || (op === 47n))) {
+      return null;
+    } else if ((op === 0n)) {
+      return xaBeX64AvxHasSblkLoopP(tail(xs), (
+        ((!al_truthy(prevLblP)) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))
+          ? nth(1n, ins)
+          : null
+      ), 0n, true);
+    } else if (((op === 5n) || (op === 6n))) {
+      if (((!(curLbl === null)) && (n <= 160n) && al_equal(nth(2n, ins), curLbl))) {
+        return true;
+      } else {
+        return xaBeX64AvxHasSblkLoopP(tail(xs), null, 0n, null);
+      }
+    } else if (((op === 7n) || (op === 8n) || (op === 9n) || (op === 21n))) {
+      return xaBeX64AvxHasSblkLoopP(tail(xs), null, 0n, null);
+    } else if ((!(xaBeX64XsClass(op) === 0n))) {
+      return null;
+    } else {
+      return xaBeX64AvxHasSblkLoopP(tail(xs), curLbl, ((curLbl === null) ? 0n : al_wrap((n + 1n))), null);
+    }
+  }
 }
 
 /**
@@ -652,7 +699,7 @@ export function xaBeX64BackedgeScrubMap(airFn: unknown, ctx: unknown): unknown {
         if ((!(al_truthy(xaBeX64ScrubLhsNeedImmP(lhs, ivs, locMap, vmap, kRoots, nGc))))) {
           return new Map();
         } else {
-          const immM = xaBeX64ImmVidMap(airFn, vmap);
+          const immM = xaBeX64ImmVidMap(airFn, vmap, locMap);
           const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
           return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, new Map());
         }
@@ -709,7 +756,7 @@ export function xaBeX64BackedgeScrubLocs(bref: unknown, airFn: unknown, ctx: unk
             } else {
               const ivs = xaAirRaIvinfoIvs(ivinfo);
               const locMap = al_at(ctx, 2n);
-              const immM = xaBeX64ImmVidMap(airFn, al_at(ctx, 3n));
+              const immM = xaBeX64ImmVidMap(airFn, al_at(ctx, 3n), locMap);
               const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
               const wrM = xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, new Map());
               if ((al_len(wrM) === 0n)) {

@@ -2513,11 +2513,11 @@ def xa_be_x64_compact_raw_frame_ex(ir, air_fn, fr, noguard_p, has_fp_get_p, sysv
         ir1
         if ((ir1 is None) or
             al_truthy(has_fp_get_p) or
-            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) or
-            al_truthy(xa_be_x64_tier2_in_p(air_fn)) or
             al_truthy(xa_be_x64_fr_counted_p(fr)) or
             al_truthy(xa_be_x64_fr_frameless_p(fr)) or
-            (al_truthy(is_rt_fn) and (not al_truthy(raw_ok))))
+            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) or
+            (al_truthy(is_rt_fn) and (not al_truthy(raw_ok))) or
+            al_truthy(xa_be_x64_tier2_in_p(air_fn)))
         else (
             lambda sc:
                 (
@@ -5215,7 +5215,8 @@ def xa_be_x64_avx_rewrite_ir(xs, ir_all, prev_lbl_p, blks, nb, lbl_to_bid, live_
 def xa_be_x64_avx2_vec_wrap(pair, air_fn, fr):
     ir = head(pair)
     cmod = tail(pair)
-    if (not al_truthy(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod))):
+    if ((not al_truthy(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod))) or
+        (not al_truthy(xa_be_x64_avx_has_sblk_loop_p(ir, None, 0, None)))):
         return pair
     else:
         ref_m = xa_be_x64_collect_ref_lbls(ir, {})

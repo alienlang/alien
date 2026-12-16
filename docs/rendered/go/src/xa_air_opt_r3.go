@@ -1760,7 +1760,8 @@ func xaAirOptR2PostFn(fn any) any {
 		f4s := func() any { if alEq(f4, f3u) { return f4 }; return xaAirOptR1Sar3FnEx(f4, true) }()
 		f5 := func() any { if alTruthy(szP) { return f4s }; return xaAirOptR3MlLoopFn(f4s) }()
 		f5b := xaAirOptR4PostFn(f5)
-		f6 := xaAirOptR3OrderLatchFn(f5b)
+		f6a := xaAirOptR3OrderLatchFn(f5b)
+		f6 := xaAirR8SinkCallAddkFn(f6a)
 		if alEq(f6, fn) {
 			return fn
 		} else {
@@ -6343,7 +6344,6 @@ func xaAirR3wgDomDfs(blocks []any, wl any, dchM any, instTgts any, acc any, bids
 }
 
 // Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-// local
 func xaAirR3wgDomSet(blocks []any, b int64, nb int64, b0 int64, idom any, instTgts any, acc any, n int64) any {
 	r := xaAirR3wgDomDfs(
 		blocks,
@@ -6362,7 +6362,6 @@ func xaAirR3wgDomSet(blocks []any, b int64, nb int64, b0 int64, idom any, instTg
 }
 
 // Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-// local
 func xaAirR3wgDset(bids any, b0 int64, sp int64, blocks any, dset any, bsetN any) any {
 	if (bids == nil) {
 		return alCons(dset, bsetN)
@@ -8140,7 +8139,6 @@ func xaAirOptR3MlUnboxIvFn(fn any) any {
 }
 
 // Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-// local
 func xaAirR3mlMarkCold(blocks []any, b int64, nb int64, h int64, flag any, pre int64, npre any, dset any, acc any) any {
 	if (b >= nb) {
 		return xaAirListToVec(reverse(acc))

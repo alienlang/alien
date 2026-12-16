@@ -1241,7 +1241,8 @@ def xa_air_opt_r2_post_fn(fn):
         f4s = (f4 if al_eq(f4, f3u) else xa_air_opt_r1_sar3_fn_ex(f4, True))
         f5 = (f4s if al_truthy(sz_p) else xa_air_opt_r3_ml_loop_fn(f4s))
         f5b = xa_air_opt_r4_post_fn(f5)
-        f6 = xa_air_opt_r3_order_latch_fn(f5b)
+        f6a = xa_air_opt_r3_order_latch_fn(f5b)
+        f6 = xa_air_r8_sink_call_addk_fn(f6a)
         if al_eq(f6, fn):
             return fn
         else:
@@ -5095,7 +5096,6 @@ def xa_air_r3wg_dom_dfs(blocks: list[Any], wl, dch_m, inst_tgts, acc, bids, n: i
             return xa_air_r3wg_dom_dfs(blocks, (tail(wl) if (cs is None) else xa_append_fast(cs, tail(wl))), dch_m, inst_tgts, map_put(acc, b, True), cons(b, bids), al_wrap((n + 1)))
 
 # Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-# local
 def xa_air_r3wg_dom_set(blocks: list[Any], b: int, nb: int, b0: int, idom, inst_tgts, acc, n: int):
     r = xa_air_r3wg_dom_dfs(blocks, [b0], xa_air_r5_dom_children(al_wrap((nb - 1)), idom, {}), inst_tgts, acc, None, n)
     if (r is None):
@@ -5104,7 +5104,6 @@ def xa_air_r3wg_dom_set(blocks: list[Any], b: int, nb: int, b0: int, idom, inst_
         return cons(nth(0, r), nth(2, r))
 
 # Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-# local
 def xa_air_r3wg_dset(bids, b0: int, sp: int, blocks, dset, bset_n):
     if (bids is None):
         return cons(dset, bset_n)
@@ -6403,7 +6402,6 @@ def xa_air_opt_r3_ml_unbox_iv_fn(fn):
         return xa_air_r3us_rounds((f1 if al_eq(f2, f1) else xa_air_opt_l_fn_core(f2)), 3)
 
 # Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-# local
 def xa_air_r3ml_mark_cold(blocks: list[Any], b: int, nb: int, h: int, flag, pre: int, npre, dset, acc):
     if (b >= nb):
         return xa_air_list_to_vec(reverse(acc))

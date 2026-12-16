@@ -5408,7 +5408,8 @@ def xa_air_opt_r10_post_mod_one(fn):
         __th_2 = xa_air_opt_r11_untag_cmp_fn(__th_1)
         __th_3 = xa_air_opt_r13_scale_guard_fn(__th_2)
         __th_4 = xa_air_opt_r13_nonneg_ne_neg_fn(__th_3)
-        return xa_air_opt_r17_post_mod_fn(__th_4)
+        __th_5 = xa_air_opt_r17_post_mod_fn(__th_4)
+        return xa_air_r8_cd_strided_bce_fn(__th_5)
 
 def xa_air_opt_r10_post_mod_fns(fns, acc):
     if ((acc is None) and (xa_list_len(fns) >= 8)):
@@ -5418,11 +5419,13 @@ def xa_air_opt_r10_post_mod_fns(fns, acc):
     else:
         return xa_air_opt_r10_post_mod_fns(tail(fns), cons(xa_air_opt_r10_post_mod_one(head(fns)), acc))
 
-# Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` on unboxed functions!
+# Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` + `sink-call-addk`!
 def xa_air_opt_r6_post_r4uf_fn(fn):
     u = xa_air_opt_r5_untag_affine_fn(fn)
-    if al_eq(u, fn):
-        return fn
-    else:
-        return xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(u, 16))))
+    f1 = (
+        fn
+        if al_eq(u, fn)
+        else xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(u, 16))))
+    )
+    return xa_air_r8_sink_call_addk_fn(f1)
 

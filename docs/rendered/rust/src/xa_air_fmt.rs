@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2834,16 +2834,36 @@ pub fn xa_air_wproof_peer_drop(fn_: Val) -> Val {
 
 /// True for a parameter fact the peer drop removes.
 pub fn xa_air_wproof_pd_fact_p(f: Val, vt: Val) -> Val {
-    al_or(
-        xa_air_wproof_claim_p(f),
-        || (
-            pairp(f) &&
-            (
-                (head(f).to_string() == "len-of") &&
-                (pairp(tail(f)) && (xa_air_v_val_entry((nth(1, f)).to_string(), vt)).is_none())
-            )
-        )
-    )
+    if (!pairp(f)) {
+        None
+    } else {
+        let c0 = head(f);
+        let h = (if stringp(c0) { c0 } else { c0.to_string() });
+        if (h == "len-lin") {
+            true
+        } else {
+            if (h == "shape") {
+                true
+            } else {
+                if (h == "cert") {
+                    true
+                } else {
+                    if (h == "len-of") {
+                        if pairp(tail(f)) {
+                            {
+                                let x = nth(1, f);
+                                (xa_air_v_val_entry((if stringp(x) { x } else { x.to_string() }), vt)).is_none()
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// True when a parameter of `ps` carries a fact the peer drop removes.
@@ -3675,6 +3695,100 @@ fn xa_air_r2u_keep_blks(blocks: Vec<Val>, b: i64, nb: i64, pre_bid: i64, npblk: 
 
 /// Constant-offset `v.load`/`v.store` & `l.load`/`l.store` forwarding + self-store DSE.
 /// Caps store->load forwarding distance at `<= 160` insts on large blocks (`> 64` insts) to avoid extending live ranges across hundreds of FP ops and causing XMM stack spills.
+/// Mixed-width forwarding helper for `xa-air-r2m-fwd-insts`:
+/// - `v.load (v f64 2)` from two adjacent `f64` entries at `d` and `d+8` -> `v.pack`
+/// - `l.load f64` from an enclosing `(v f64 2)` entry at `d` (lane 0) or `d-8` (lane 1) -> `v.extract`
+// local
+fn xa_air_r2m_dist_ok_p(ent: Val, i: i64, n: i64) -> Val {
+    if (!ent.is_none()) {
+        if (n <= 64) {
+            true
+        } else {
+            {
+                let hp = nth(6, ent);
+                (numberp(hp) && (al_wrap((i - hp)) <= 160))
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Forward a mixed-width f64/(v f64 2) load from a dominating store when byte ranges align.
+// local
+fn xa_air_r2m_try_mix_fwd(op: Val, ds: Val, ty0: Val, tk: Val, base: Val, d: i64, i: i64, n: i64, vt: Val, ents: Val, sub_m: Val) -> Val {
+    if ((op == "v.load") && (tk == "v:f64:2")) {
+        let h0 = xa_air_r2m_find(ents, base, "f64", d);
+        let h1 = xa_air_r2m_find(ents, base, "f64", al_wrap((d + 8)));
+        if (al_truthy(&(xa_air_r2m_dist_ok_p(h0, i, n))) &&
+            al_truthy(&(xa_air_r2m_dist_ok_p(h1, i, n))) &&
+            al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(4, h0), vt), "f64"))) &&
+            al_truthy(&(xa_air_type_eq_p(xa_air_v_op_type(nth(4, h1), vt), "f64")))) {
+            let ops = if (sub_m.len() == 0) {
+                vec![nth(4, h0), nth(4, h1)]
+            } else {
+                xa_air_opt_subst_ops(vec![nth(4, h0), nth(4, h1)], sub_m, None)
+            };
+            xa_air_mk_inst(ds, "v.pack", cons(vec![sym("imm-type"), ty0], ops), None, None, None)
+        } else {
+            None
+        }
+    } else if ((op == "l.load") && (tk == "f64")) {
+        let h0 = xa_air_r2m_find(ents, base, "v:f64:2", d);
+        let h1 = if (h0.is_none() && (d >= 8)) {
+            xa_air_r2m_find(ents, base, "v:f64:2", al_wrap((d - 8)))
+        } else {
+            None
+        };
+        let hv = (if (!h0.is_none()) { h0 } else { h1 });
+        let lane = (if (!h0.is_none()) { 0 } else { 1 });
+        if (al_truthy(&(xa_air_r2m_dist_ok_p(hv, i, n))) &&
+            (xa_air_r2m_ty_key(xa_air_v_op_type(nth(4, hv), vt)) == "v:f64:2")) {
+            let vop = if (sub_m.len() == 0) {
+                nth(4, hv)
+            } else {
+                head(xa_air_opt_subst_ops(vec![nth(4, hv)], sub_m, None))
+            };
+            xa_air_mk_inst(
+                ds,
+                "v.extract",
+                vec![vec![sym("imm-type"), "f64"], vop, vec![sym("imm-i"), lane]],
+                None,
+                None,
+                None
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when a store `(base, tk, d)` is completely overwritten by a later store in `live-st` (exact or mixed f64/(v f64 2)).
+// local
+fn xa_air_r2m_dse_dead_p(live_st: Val, base: Val, tk: Val, d: i64) -> Val {
+    (
+        (!((xa_air_r2m_find(live_st, base, tk, d)).is_none())) ||
+        (
+            (
+                (tk == "f64") &&
+                (
+                    (!((xa_air_r2m_find(live_st, base, "v:f64:2", d)).is_none())) ||
+                    ((d >= 8) && (!((xa_air_r2m_find(live_st, base, "v:f64:2", al_wrap((d - 8)))).is_none())))
+                )
+            ) ||
+            (
+                (tk == "v:f64:2") &&
+                (
+                    (!((xa_air_r2m_find(live_st, base, "f64", d)).is_none())) &&
+                    (!((xa_air_r2m_find(live_st, base, "f64", al_wrap((d + 8)))).is_none()))
+                )
+            )
+        )
+    )
+}
+
 // local
 fn xa_air_r2m_fwd_insts(insts: Vec<Val>, i: i64, n: i64, vt: Val, ents: Val, sub_m: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
@@ -3713,18 +3827,7 @@ fn xa_air_r2m_fwd_insts(insts: Vec<Val>, i: i64, n: i64, vt: Val, ents: Val, sub
             let base = xa_air_v_op_arg1(nth(1, as_));
             let d = xa_air_v_op_arg1(nth(2, as_));
             let hit = (if (sz > 0) { xa_air_r2m_find(ents, base, tk, d) } else { None });
-            let dist_ok = if (!hit.is_none()) {
-                if (n <= 64) {
-                    true
-                } else {
-                    {
-                        let hp = nth(6, hit);
-                        (numberp(hp) && (al_wrap((i - hp)) <= 160))
-                    }
-                }
-            } else {
-                None
-            };
+            let dist_ok = xa_air_r2m_dist_ok_p(hit, i, n);
             let hit_ok = if al_truthy(&(dist_ok)) {
                 if al_eq(nth(5, hit), sym("ld")) {
                     true
@@ -3738,8 +3841,16 @@ fn xa_air_r2m_fwd_insts(insts: Vec<Val>, i: i64, n: i64, vt: Val, ents: Val, sub
             } else {
                 None
             };
+            let mix = if (al_truthy(&(hit_ok)) || (sz <= 0)) {
+                None
+            } else {
+                xa_air_r2m_try_mix_fwd(op, ds, ty0, tk, base, d, i, n, vt, ents, sub_m)
+            };
             if al_truthy(&(hit_ok)) {
                 xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, ents, map_put(sub_m, xa_air_v_dst_name(head(ds)), nth(4, hit)), acc, true)
+            } else if (!mix.is_none()) {
+                let e1 = cons(vec![base, tk, d, sz, vec![sym("var"), xa_air_v_dst_name(head(ds))], sym("ld"), i], ents);
+                xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, e1, sub_m, cons(mix, acc), true)
             } else {
                 let e1 = if ((n <= 40) && (sz > 0)) {
                     cons(vec![base, tk, d, sz, vec![sym("var"), xa_air_v_dst_name(head(ds))], sym("ld"), i], ents)
@@ -3849,7 +3960,7 @@ fn xa_air_r2m_dse_insts(insts: Vec<Val>, i: i64, live_st: Val, acc: Val, chg: Va
             let d = xa_air_v_op_arg1(nth(2, as_));
             if (sz <= 0) {
                 xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), None, cons(ins, acc), chg)
-            } else if (!((xa_air_r2m_find(live_st, base, tk, d)).is_none())) {
+            } else if al_truthy(&(xa_air_r2m_dse_dead_p(live_st, base, tk, d))) {
                 xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), live_st, acc, true)
             } else {
                 xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), cons(vec![base, tk, d, sz, true], xa_air_r2m_kill(live_st, base, d, sz, None)), cons(ins, acc), chg)

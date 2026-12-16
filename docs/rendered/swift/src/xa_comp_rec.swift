@@ -4499,7 +4499,7 @@ func xaAirOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
                 let f2b = (f2 == f1 ? f2 : xaAirOptR1Sar3Fn(f2))
                 let f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
                 let f3b = (f3 == f2b ? f3 : xaAirOptR1Sar3Fn(f3))
-                let f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
+                let f4 = xaAirOptR1SinkBrFn(xaAirKdPostSeedFn(xaAirOptR2PostDomFn(f3b)))
                 let f5 = xaAirOptR1Load2WinFn(f4)
                 let f6 = xaAirOptKbLo32Fn((f5 == f4 ? f5 : xaAirOptR1SinkBrFn(f5)))
                 let f7 = ({

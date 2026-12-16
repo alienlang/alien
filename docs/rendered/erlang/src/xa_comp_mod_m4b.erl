@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 216 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 220 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs_live/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_exports_no_ret_pair_p/1, xa_air_m4b_exports_no_arg_flt_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_meta/18, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_collect/5, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3, xa_air_m4b_scan_sexp_bclos/4, xa_air_m4b_collect_blks_bclos/5, xa_air_m4b_filter_bclos/3, xa_air_m4b_base_nm/1, xa_air_m4b_blks_has_cycle_p/2, xa_air_m4b_opt_l_fn_pre/1, xa_air_m4b_opt_l_fn_post_ro/2, xa_air_m4b_opt_l_fn/1]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs_live/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_exports_no_ret_pair_p/1, xa_air_m4b_exports_no_arg_flt_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_meta/18, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_collect/5, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3, xa_air_m4b_scan_sexp_bclos/4, xa_air_m4b_collect_blks_bclos/5, xa_air_m4b_filter_bclos/3, xa_air_m4b_base_nm/1, xa_air_m4b_blks_has_cycle_p/2, xa_air_m4b_opt_l_fn_pre/1, xa_air_m4b_opt_l_fn_post_ro_lp/3, xa_air_m4b_opt_l_fn_post_ro/2, xa_air_m4b_opt_l_fn_lp/2, xa_air_m4b_opt_l_fn/1]).
 
 %% Smallest cons-cell count shipped as a global-DAG static image; 4 packs small quoted lists off `xa_init_program`.
 xa_qs_min_cells() ->
@@ -1434,6 +1434,24 @@ xa_air_m4b_any_full_rt_until_p(Cur, Stop) ->
 %% Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 %% collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
 %% optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
+%% Run AIR-L optimization (plus `-O2` `lpres` length-root CSE and fused `r2` mixed-f64 pass) in a separate frame so
+%% intermediate `afn2`/`afn3a` trees never stay pinned in the streaming worker loop's GC spill slots during x64 codegen.
+% local
+xa_air_m4b_opt_l_fn_fused(PtwP, Afn2, KdCtx) ->
+    LoopP = xa_air_opt_loop_enabled_p(Afn2),
+    Lp = case ((KdCtx =:= nil orelse KdCtx =:= []) orelse (not al_truthy(LoopP))) of
+        true -> nil;
+        false -> maps:get('__lpres__', al_car(KdCtx), nil)
+    end,
+    Afn3a = case al_truthy(PtwP) of
+        true -> xa_air_m4b_opt_l_fn_post_ro_lp(Afn2, nil, Lp);
+        false -> xa_air_m4b_opt_l_fn_lp(Afn2, Lp)
+    end,
+    case al_truthy(LoopP) of
+        true -> xa_air_m4b_fused_r2_f64_fn(Afn3a, nil);
+        false -> Afn3a
+    end.
+
 % local
 xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx, Meta, Acc) ->
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
@@ -1452,10 +1470,7 @@ xa_air_m4b_par_fused_lower_loop(Hfuncs, DataKinds, BcloTbl, JitP, BcloSeen, Bclo
                 true -> nil;
                 false -> xa_air_m4b_hrel_meta_push(Afn2, KdCtx, Meta)
             end,
-            Afn3 = case (al_car(It) =:= 'ptw-l') of
-                true -> xa_air_m4b_opt_l_fn_post_ro(Afn2, nil);
-                false -> xa_air_m4b_opt_l_fn(Afn2)
-            end,
+            Afn3 = xa_air_m4b_opt_l_fn_fused((al_car(It) =:= 'ptw-l'), Afn2, KdCtx),
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
                 true -> Afn3;
                 false -> xa_air_attach_prof_fid_one(Afn3, al_car(Pctx), al_cdr(Pctx))
@@ -1556,6 +1571,26 @@ xa_air_m4b_par_fused_be_loop(Lfuncs, FnLblMap, DataMap, Mod, Sst, Sdefs, Target,
             end
     end.
 
+%% Lower + KD-apply + AIR-L optimize one function for `xa-air-m4b-par-fused-stream-jit-loop` in its own stack frame so
+%% intermediate `l0`/`afn2`/`afn3a` IR trees are never pinned in the streaming loop's GC spill slots during x64 codegen.
+% local
+xa_air_m4b_lower_opt_jit_one(It, DataKinds, KdCtx) ->
+    PtwP = (al_car(It) =:= 'ptw-l'),
+    Afn2 = case al_truthy(PtwP) of
+        true ->
+            case (KdCtx =:= nil orelse KdCtx =:= []) of
+                true -> al_cdr(It);
+                false -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx)
+            end;
+        false ->
+            L0 = xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
+            case (KdCtx =:= nil orelse KdCtx =:= []) of
+                true -> L0;
+                false -> xa_air_opt_kd_apply_one(L0, KdCtx)
+            end
+    end,
+    xa_air_m4b_opt_l_fn_fused(PtwP, Afn2, KdCtx).
+
 %% Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 %% runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 % local
@@ -1563,24 +1598,7 @@ xa_air_m4b_par_fused_stream_jit_loop(Hfuncs, DataKinds, FnLblMap, DataMap, Mod, 
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
         true -> [Mod, Sst, Sdefs, true, BcloSeen, BcloAcc, RtAcc, nil];
         false ->
-            It = al_car(Hfuncs),
-            Afn2 = case (al_car(It) =:= 'ptw-l') of
-                true ->
-                    case (KdCtx =:= nil orelse KdCtx =:= []) of
-                        true -> al_cdr(It);
-                        false -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx)
-                    end;
-                false ->
-                    L0 = xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
-                    case (KdCtx =:= nil orelse KdCtx =:= []) of
-                        true -> L0;
-                        false -> xa_air_opt_kd_apply_one(L0, KdCtx)
-                    end
-            end,
-            Afn3 = case (al_car(It) =:= 'ptw-l') of
-                true -> xa_air_m4b_opt_l_fn_post_ro(Afn2, nil);
-                false -> xa_air_m4b_opt_l_fn(Afn2)
-            end,
+            Afn3 = xa_air_m4b_lower_opt_jit_one(al_car(Hfuncs), DataKinds, KdCtx),
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
                 true -> Afn3;
                 false -> xa_air_attach_prof_fid_one(Afn3, al_car(Pctx), al_cdr(Pctx))
@@ -1671,10 +1689,7 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                 true -> nil;
                 false -> xa_air_m4b_hrel_meta_push(Afn2, KdCtx, Meta)
             end,
-            Afn3 = case (al_car(It) =:= 'ptw-l') of
-                true -> xa_air_m4b_opt_l_fn_post_ro(Afn2, nil);
-                false -> xa_air_m4b_opt_l_fn(Afn2)
-            end,
+            Afn3 = xa_air_m4b_opt_l_fn_fused((al_car(It) =:= 'ptw-l'), Afn2, KdCtx),
             Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
                 true -> Afn3;
                 false -> xa_air_attach_prof_fid_one(Afn3, al_car(Pctx), al_cdr(Pctx))
@@ -5848,9 +5863,14 @@ xa_air_m4b_insts_abn_p(Insts, I, N) ->
     case (I >= N) of
         true -> nil;
         false ->
-            Ins = al_at(Insts, I),
-            Op = al_str(xa_air_inst_op(Ins)),
-            case ((Op =:= "h.case") orelse (Op =:= "h.catch.enter")) of
+            Op0 = xa_air_inst_op(al_at(Insts, I)),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
+            case ((al_len(Op) >= 6) andalso
+                (al_at(Op, 0) =:= 104) andalso
+                ((Op =:= "h.case") orelse (Op =:= "h.catch.enter"))) of
                 true -> true;
                 false -> xa_air_m4b_insts_abn_p(Insts, al_wrap((I + 1)), N)
             end
@@ -5938,22 +5958,26 @@ xa_air_m4b_l_op_mask_insts(Insts, I, N, M) ->
     case ((I >= N) orelse ((M band 508) =:= 508)) of
         true -> M;
         false ->
-            Op = al_str(xa_air_inst_op(al_at(Insts, I))),
-            C0 = case (al_len(Op) >= 4) of
+            Op0 = xa_air_inst_op(al_at(Insts, I)),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
+            Ln = al_len(Op),
+            C0 = case (Ln >= 4) of
                 true -> al_at(Op, 0);
                 false -> 0
             end,
-            C2 = case (al_len(Op) >= 4) of
-                true -> al_at(Op, 2);
-                false -> 0
-            end,
-            Bit = case (C0 =:= 104) of
-                true -> case ((C2 =:= 102) andalso ((Op =:= "h.f64.box") orelse (Op =:= "h.f64.unbox"))) of
-                    true -> 32;
-                    false -> 0
-                end;
-                false -> case (not (C0 =:= 108)) of
-                    true -> 0;
+            Bit = case ((C0 =:= 108) andalso (al_at(Op, 1) =:= 46)) of
+                true -> C2 = al_at(Op, 2),
+                case (C2 =:= 108) of
+                    true -> case (Op =:= "l.load") of
+                        true -> 128;
+                        false -> case (Op =:= "l.loadx") of
+                            true -> 16;
+                            false -> 0
+                        end
+                    end;
                     false -> case (C2 =:= 115) of
                         true -> case (Op =:= "l.sar") of
                             true -> 4;
@@ -5970,42 +5994,58 @@ xa_air_m4b_l_op_mask_insts(Insts, I, N, M) ->
                                     false -> 0
                                 end
                             end;
-                            false -> case (C2 =:= 108) of
-                                true -> case (Op =:= "l.load") of
-                                    true -> 128;
-                                    false -> case (Op =:= "l.loadx") of
-                                        true -> 16;
-                                        false -> 0
-                                    end
+                            false -> case (C2 =:= 111) of
+                                true -> case (Op =:= "l.or") of
+                                    true -> 256;
+                                    false -> 0
                                 end;
-                                false -> case (C2 =:= 102) of
-                                    true -> case ((Op =:= "l.fcmp") orelse
-                                        (Op =:= "l.fmin") orelse
-                                        (Op =:= "l.fmax") orelse
-                                        (Op =:= "l.fsub") orelse
-                                        (Op =:= "l.fneg") orelse
-                                        (Op =:= "l.fabs") orelse
-                                        (Op =:= "l.fadd") orelse
-                                        (Op =:= "l.fmul") orelse
-                                        (Op =:= "l.fdiv") orelse
-                                        (Op =:= "l.fsqrt") orelse
-                                        (Op =:= "l.ffloor") orelse
-                                        (Op =:= "l.fceil") orelse
-                                        (Op =:= "l.ftrunc")) of
-                                        true -> 32;
-                                        false -> 0
-                                    end;
-                                    false -> case (((C2 =:= 111) andalso (Op =:= "l.or")) orelse
-                                        ((C2 =:= 120) andalso (Op =:= "l.xor")) orelse
-                                        ((C2 =:= 116) andalso (Op =:= "l.trunc")) orelse
-                                        ((C2 =:= 98) andalso (Op =:= "l.bswap"))) of
+                                false -> case (C2 =:= 120) of
+                                    true -> case (Op =:= "l.xor") of
                                         true -> 256;
                                         false -> 0
+                                    end;
+                                    false -> case (C2 =:= 116) of
+                                        true -> case (Op =:= "l.trunc") of
+                                            true -> 256;
+                                            false -> 0
+                                        end;
+                                        false -> case (C2 =:= 98) of
+                                            true -> case (Op =:= "l.bswap") of
+                                                true -> 256;
+                                                false -> 0
+                                            end;
+                                            false -> case (C2 =:= 102) of
+                                                true -> case ((Op =:= "l.fcmp") orelse
+                                                    (Op =:= "l.fmin") orelse
+                                                    (Op =:= "l.fmax") orelse
+                                                    (Op =:= "l.fsub") orelse
+                                                    (Op =:= "l.fneg") orelse
+                                                    (Op =:= "l.fabs") orelse
+                                                    (Op =:= "l.fadd") orelse
+                                                    (Op =:= "l.fmul") orelse
+                                                    (Op =:= "l.fdiv") orelse
+                                                    (Op =:= "l.fsqrt") orelse
+                                                    (Op =:= "l.ffloor") orelse
+                                                    (Op =:= "l.fceil") orelse
+                                                    (Op =:= "l.ftrunc")) of
+                                                    true -> 32;
+                                                    false -> 0
+                                                end;
+                                                false -> 0
+                                            end
+                                        end
                                     end
                                 end
                             end
                         end
                     end
+                end;
+                false -> case ((C0 =:= 104) andalso
+                    (Ln >= 9) andalso
+                    (al_at(Op, 2) =:= 102) andalso
+                    ((Op =:= "h.f64.box") orelse (Op =:= "h.f64.unbox"))) of
+                    true -> 32;
+                    false -> 0
                 end
             end,
             xa_air_m4b_l_op_mask_insts(Insts, al_wrap((I + 1)), N, (M bor Bit))
@@ -6137,10 +6177,13 @@ xa_air_m4b_opt_l_fn_pre(Fn0) ->
             end
     end.
 
-%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
-%% (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
-xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
-    Nm = al_str(xa_air_fn_name(Fn)),
+%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro` with optional `lpres` map for length-root CSE.
+xa_air_m4b_opt_l_fn_post_ro_lp(Fn, RoFns, Lpres) ->
+    Nm0 = xa_air_fn_name(Fn),
+    Nm = case is_list(Nm0) of
+        true -> Nm0;
+        false -> al_str(Nm0)
+    end,
     Bnm = xa_air_m4b_base_nm(Nm),
     case (not (Nm =:= Bnm)) of
         true -> xa_air_opt_l_fn_post_ro(Fn, RoFns);
@@ -6228,7 +6271,7 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
                         true -> Q12;
                         false -> xa_air_opt_r1_sar3_fn(Q12)
                     end,
-                    Q14 = xa_air_opt_r2_post_dom_fn(Q13),
+                    Q14 = xa_air_kd_post_seed_fn_lp(xa_air_opt_r2_post_dom_fn(Q13), Lpres),
                     Q15 = xa_air_opt_r1_sink_br_fn(Q14),
                     Q16 = case ((Q15 =:= Q6) andalso ((Qm band 16) =:= 0)) of
                         true -> Q15;
@@ -6265,9 +6308,17 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
             end
     end.
 
+%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`.
+xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
+    xa_air_m4b_opt_l_fn_post_ro_lp(Fn, RoFns, nil).
+
+%% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn` with optional `lpres`.
+xa_air_m4b_opt_l_fn_lp(Fn0, Lpres) ->
+    xa_air_m4b_opt_l_fn_post_ro_lp(xa_air_m4b_opt_l_fn_pre(Fn0), nil, Lpres).
+
 %% Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 xa_air_m4b_opt_l_fn(Fn0) ->
-    xa_air_m4b_opt_l_fn_post_ro(xa_air_m4b_opt_l_fn_pre(Fn0), nil).
+    xa_air_m4b_opt_l_fn_post_ro_lp(xa_air_m4b_opt_l_fn_pre(Fn0), nil, nil).
 
 %% Alien semantics helpers
 

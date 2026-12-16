@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 293 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_r3_unbox_cbound_iv_fn/1, xa_air_r3sd_raw_blks/4, xa_air_opt_r3_order_latch_fn/1, xa_air_r3_ptw_twins_map/1, xa_air_opt_r2_post_fn/1, xa_air_opt_r2_post_mod_data/2, xa_air_opt_r3_sink_dom_fn/1, xa_air_opt_r3_split_dom_ule_fn/1, xa_air_r3lp_fn_hdr_safe_p_ex/5, xa_air_r3lp_mark_syms/2, xa_air_opt_r3_prop_len_ret_fns_data/2, xa_air_opt_r3_dead_storex_fn/1, xa_air_r3ic_op_ok_p/2, xa_air_opt_r3_fold_i32_cmp_fn/1, xa_air_opt_r3_pred_st_fwd_fn/1, xa_air_opt_r3_dom_sar3_fn/1, xa_air_opt_r3_wrap_cse_fn/1, xa_air_r2v_f64_lim_scan/3, xa_air_r2v_build_ld_maps/7, xa_air_opt_r3_fix_i32_param_fn/1, xa_air_r1_shl_imm_add_p/3, xa_air_opt_r3_ipa_i32_pwf_fns_data/2, xa_air_opt_r3_ipa_i32_pwf_fns/1, xa_air_opt_r3_win_guard_fn/1, xa_air_opt_r3_ml_unbox_iv_fn/1, xa_air_opt_r3_state_split_fn/1, xa_air_opt_r3_ml_bce_fn/1, xa_air_opt_r3_hoist_len_sub_fn/1, xa_air_opt_r3_ml_loop_fn/1]).
+-export([xa_air_opt_r3_unbox_cbound_iv_fn/1, xa_air_r3sd_raw_blks/4, xa_air_opt_r3_order_latch_fn/1, xa_air_r3_ptw_twins_map/1, xa_air_opt_r2_post_fn/1, xa_air_opt_r2_post_mod_data/2, xa_air_opt_r3_sink_dom_fn/1, xa_air_opt_r3_split_dom_ule_fn/1, xa_air_r3lp_fn_hdr_safe_p_ex/5, xa_air_r3lp_mark_syms/2, xa_air_opt_r3_prop_len_ret_fns_data/2, xa_air_opt_r3_dead_storex_fn/1, xa_air_r3ic_op_ok_p/2, xa_air_opt_r3_fold_i32_cmp_fn/1, xa_air_opt_r3_pred_st_fwd_fn/1, xa_air_opt_r3_dom_sar3_fn/1, xa_air_opt_r3_wrap_cse_fn/1, xa_air_r2v_f64_lim_scan/3, xa_air_r2v_build_ld_maps/7, xa_air_opt_r3_fix_i32_param_fn/1, xa_air_r1_shl_imm_add_p/3, xa_air_opt_r3_ipa_i32_pwf_fns_data/2, xa_air_opt_r3_ipa_i32_pwf_fns/1, xa_air_r3wg_dom_set/8, xa_air_r3wg_dset/6, xa_air_opt_r3_win_guard_fn/1, xa_air_opt_r3_ml_unbox_iv_fn/1, xa_air_r3ml_mark_cold/9, xa_air_opt_r3_state_split_fn/1, xa_air_opt_r3_ml_bce_fn/1, xa_air_opt_r3_hoist_len_sub_fn/1, xa_air_opt_r3_ml_loop_fn/1]).
 
 % local
 xa_air_r3u_const_fix(Op, DefM, Vt) ->
@@ -1654,7 +1654,8 @@ xa_air_opt_r2_post_fn(Fn) ->
                 false -> xa_air_opt_r3_ml_loop_fn(F4s)
             end,
             F5b = xa_air_opt_r4_post_fn(F5),
-            F6 = xa_air_opt_r3_order_latch_fn(F5b),
+            F6a = xa_air_opt_r3_order_latch_fn(F5b),
+            F6 = xa_air_r8_sink_call_addk_fn(F6a),
             case (F6 =:= Fn) of
                 true -> Fn;
                 false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F6))
@@ -1725,11 +1726,10 @@ xa_air_opt_r2_post_mod_data(Fns, ModData) ->
         false -> case (not al_truthy(xa_air_any_o2_non_size_p(Fns))) of
             true -> case (not al_truthy(xa_air_r2_any_os_elig_p(Fns))) of
                 true -> Fns;
-                false ->
-                    case (xa_list_len(Fns) < 8) of
-                        true -> xa_air_r2_os_loop(Fns, nil);
-                        false -> xa_be_x64_vec_to_list(pmap_vec(fun xa_air_r2_par_map_os_one/1, xa_air_list_to_vec(Fns)))
-                    end
+                false -> case (xa_list_len(Fns) < 8) of
+                    true -> xa_air_r2_os_loop(Fns, nil);
+                    false -> xa_be_x64_vec_to_list(pmap_vec(fun xa_air_r2_par_map_os_one/1, xa_air_list_to_vec(Fns)))
+                end
             end;
             false -> F1 = xa_air_opt_r3_inl_pwf_fns(Fns),
             F2 = xa_air_opt_r3_prop_len_ret_fns_data(xa_air_opt_r3_ipa_i32_pwf_fns_data(F1, ModData), ModData),
@@ -6403,7 +6403,6 @@ xa_air_r3wg_dom_dfs(Blocks, Wl, DchM, InstTgts, Acc, Bids, N) ->
     end.
 
 %% Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-% local
 % -spec xa_air_r3wg_dom_set(list(), integer(), integer(), integer(), any(), any(), any(), integer()) -> any().
 xa_air_r3wg_dom_set(Blocks, B, Nb, B0, Idom, InstTgts, Acc, N) ->
     R = xa_air_r3wg_dom_dfs(
@@ -6421,7 +6420,6 @@ xa_air_r3wg_dom_set(Blocks, B, Nb, B0, Idom, InstTgts, Acc, N) ->
     end.
 
 %% Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-% local
 % -spec xa_air_r3wg_dset(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_r3wg_dset(Bids, B0, Sp, Blocks, Dset, BsetN) ->
     case (Bids =:= nil orelse Bids =:= []) of
@@ -8375,7 +8373,6 @@ xa_air_opt_r3_ml_unbox_iv_fn(Fn) ->
     end.
 
 %% Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-% local
 % -spec xa_air_r3ml_mark_cold(list(), integer(), integer(), integer(), any(), integer(), any(), any(), any()) -> any().
 xa_air_r3ml_mark_cold(Blocks, B, Nb, H, Flag, Pre, Npre, Dset, Acc) ->
     case (B >= Nb) of
