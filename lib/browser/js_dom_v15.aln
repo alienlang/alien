@@ -401,15 +401,22 @@
   (def- last-at-pos ((s str) (i i64)) -> i64
     (cond ((fx< i 0) -1) ((fx= (byte s i) 64) i) (t (last-at-pos s (fx- i 1)))))
 
-  (def- valid-port-go ((s str) (i i64) (n i64) (acc i64)) -> bool
-    (cond
-      ((fx>= i n) (and (fx>= acc 0) (fx<= acc 65535)))
-      (t
-       (let ((b (byte s i)))
-         (if (and (fx>= b 48) (fx<= b 57))
-           (let ((v (fx+ (fx* acc 10) (fx- b 48))))
-             (if (fx> v 65535) nil (valid-port-go s (fx+ i 1) n v)))
-           nil)))))
+  ;; Default port for WHATWG special schemes, or -1 if none.
+  (def- default-port-for ((scheme str)) -> i64
+    (cond ((or (equal scheme "https") (equal scheme "wss")) 443)
+          ((or (equal scheme "http") (equal scheme "ws")) 80)
+          ((equal scheme "ftp") 21)
+          (t -1)))
+
+  ;; Parse decimal port string in [0, 65535], or -1 when malformed or out of range.
+  (def- parse-port-num ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((v (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> v 65535) -1 (parse-port-num s (fx+ i 1) n v)))
+          -1))))
 
   (def- host-bad-byte? ((b i64)) -> bool
     (or (fx<= b 32) (fx= b 127) (fx= b 34) (fx= b 35) (fx= b 37) (fx= b 39)
@@ -423,14 +430,132 @@
       ((host-bad-byte? (byte s i)) nil)
       (t (host-clean-go? s (fx+ i 1) n))))
 
-  (def- ipv6-body-ok? ((s str) (i i64) (end i64) (has-colon bool)) -> bool
+  ;; First index of `::` in s[i, end), or -1 if absent.
+  (def- v6-find-dcolon ((s str) (i i64) (end i64)) -> i64
+    (cond ((fx> (fx+ i 2) end) -1)
+          ((and (fx= (byte s i) 58) (fx= (byte s (fx+ i 1)) 58)) i)
+          (t (v6-find-dcolon s (fx+ i 1) end))))
+
+  ;; True when s[i, end) is 1..4 ASCII hexadecimal digits.
+  (def- v6-hex-group-ok? ((s str) (i i64) (end i64)) -> bool
+    (let ((n (fx- end i)))
+      (and (fx>= n 1) (fx<= n 4) (v6-all-hex? s i end))))
+
+  ;; True when every byte in s[i, end) is an ASCII hexadecimal digit.
+  (def- v6-all-hex? ((s str) (i i64) (end i64)) -> bool
+    (cond ((fx>= i end) t)
+          ((fx>= (_cu/hex-val (byte s i)) 0) (v6-all-hex? s (fx+ i 1) end))
+          (t nil)))
+
+  ;; Parse one strict canonical decimal IPv4 octet (0..255, no leading zeros) in s[i, end), or -1.
+  (def- v6-v4-octet ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
-      has-colon
+      acc
       (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((v (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> v 255) -1 (v6-v4-octet s (fx+ i 1) end v)))
+          -1))))
+
+  ;; True when s[i, end) is a strict 4-octet decimal IPv4 address (no leading zeros).
+  (def- v6-ipv4-ok? ((s str) (i i64) (end i64) (octs i64)) -> bool
+    (if (fx>= i end)
+      nil
+      (let* ((dot0 (bytes-find-byte s i 46))
+             (ge (if (and (fx>= dot0 0) (fx< dot0 end)) dot0 end))
+             (gl (fx- ge i))
+             (lead0 (and (fx> gl 1) (fx= (byte s i) 48)))
+             (ov (if (or (fx= gl 0) (fx> gl 3) lead0) -1 (v6-v4-octet s i ge 0))))
         (cond
-          ((fx= b 58) (ipv6-body-ok? s (fx+ i 1) end t))
-          ((or (fx= b 46) (fx>= (_cu/hex-val b) 0)) (ipv6-body-ok? s (fx+ i 1) end has-colon))
-          (t nil)))))
+          ((fx< ov 0) nil)
+          ((fx= ge end) (fx= (fx+ octs 1) 4))
+          ((or (fx>= (fx+ octs 1) 4) (fx>= (fx+ ge 1) end)) nil)
+          (t (v6-ipv4-ok? s (fx+ ge 1) end (fx+ octs 1)))))))
+
+  ;; Count valid RFC 4291 IPv6 groups in s[i, end) (optional trailing embedded IPv4 counts as 2), or -1 if invalid.
+  (def- v6-count-groups ((s str) (i i64) (end i64) (allow-v4? bool) (cnt i64)) -> i64
+    (if (or (fx>= i end) (fx> cnt 8))
+      -1
+      (let* ((c0 (bytes-find-byte s i 58))
+             (ge (if (and (fx>= c0 0) (fx< c0 end)) c0 end))
+             (d0 (bytes-find-byte s i 46))
+             (has-dot (and (fx>= d0 0) (fx< d0 ge))))
+        (cond
+          ((fx= ge i) -1)
+          (has-dot (if (and allow-v4? (fx= ge end) (v6-ipv4-ok? s i ge 0)) (fx+ cnt 2) -1))
+          ((not (v6-hex-group-ok? s i ge)) -1)
+          ((fx= ge end) (fx+ cnt 1))
+          ((fx>= (fx+ ge 1) end) -1)
+          (t (v6-count-groups s (fx+ ge 1) end allow-v4? (fx+ cnt 1)))))))
+
+  ;; Strict RFC 4291 IPv6 literal body validator (0 or 1 `::`, rejects `:::`, wrong group counts, bad hex/IPv4).
+  (def- ipv6-valid? ((s str) (start i64) (end i64)) -> bool
+    (if (fx>= start end)
+      nil
+      (let ((dc (v6-find-dcolon s start end)))
+        (if (fx< dc 0)
+          (fx= (v6-count-groups s start end t 0) 8)
+          (let ((r0 (fx+ dc 2)))
+            (if (or (fx>= (v6-find-dcolon s r0 end) 0)
+                    (and (fx< r0 end) (fx= (byte s r0) 58)))
+              nil
+              (let ((lhs (if (fx= dc start) 0 (v6-count-groups s start dc nil 0)))
+                    (rhs (if (fx= r0 end) 0 (v6-count-groups s r0 end t 0))))
+                (and (fx>= lhs 0) (fx>= rhs 0) (fx<= (fx+ lhs rhs) 7)))))))))
+
+  ;; Replace backslashes with forward slashes in special-scheme URL paths per WHATWG URL spec.
+  (def- norm-path-slashes-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (norm-path-slashes-go s (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 92) 47 b))))))
+
+  (def- norm-path-slashes ((p str)) -> str
+    (if (fx< (bytes-find-byte p 0 92) 0) p (norm-path-slashes-go p 0 (len p) (strbuf-new (len p)))))
+
+  ;; Classify a URL path segment as single-dot (1), double-dot (2), or normal (0), including `%2e` / `%2E` forms.
+  (def- dot-seg-kind ((seg str)) -> i64
+    (let ((n (len seg)))
+      (cond
+        ((fx= n 1) (if (fx= (byte seg 0) 46) 1 0))
+        ((fx= n 2) (if (and (fx= (byte seg 0) 46) (fx= (byte seg 1) 46)) 2 0))
+        ((or (fx= n 3) (fx= n 4) (fx= n 6))
+         (let ((lo (lower-s seg)))
+           (cond ((equal lo "%2e") 1)
+                 ((or (equal lo ".%2e") (equal lo "%2e.") (equal lo "%2e%2e")) 2)
+                 (t 0))))
+        (t 0))))
+
+  ;; Normalize dot-segments in URL path s[i, n) (after leading `/`) into (reversed-stack . trailing-slash?).
+  (def- canon-path-go ((s str) (i i64) (n i64) (stk (list str)) (trail bool)) -> (pair (list str) bool)
+    (if (fx>= i n)
+      (cons (reverse stk) trail)
+      (let* ((sl0 (bytes-find-byte s i 47))
+             (last? (fx< sl0 0))
+             (e (if last? n sl0))
+             (seg (sub s i e))
+             (dk (dot-seg-kind seg))
+             (ni (if last? n (fx+ e 1))))
+        (cond
+          ((fx= dk 1) (canon-path-go s ni n stk (or last? (fx= ni n))))
+          ((fx= dk 2) (canon-path-go s ni n (if (null stk) nil (cdr stk)) (or last? (fx= ni n))))
+          (t (canon-path-go s ni n (cons seg stk) (and (not last?) (fx= ni n))))))))
+
+  ;; Join normalized URL path segments with leading `/` and optional trailing `/`.
+  (def- join-url-path ((segs (list str)) (trail bool) (sb !strbuf)) -> str
+    (if (null segs)
+      (strbuf-to-str (if (or (fx= (strbuf-len sb) 0) trail) (strbuf-push-byte! sb 47) sb))
+      (join-url-path (cdr segs) trail (strbuf-push-str! (strbuf-push-byte! sb 47) (car segs)))))
+
+  ;; Normalize a hierarchical URL path (`.` / `..` / `%2e` / `%2e%2e` segments, clamping `..` at root).
+  (def- canon-url-path ((raw-path str) (special? bool)) -> str
+    (let* ((p (if special? (norm-path-slashes raw-path) raw-path))
+           (n (len p)))
+      (cond
+        ((or (fx= n 0) (not (fx= (byte p 0) 47))) (if (fx= n 0) "/" p))
+        ((fx= n 1) "/")
+        (t (let ((pr (canon-path-go p 1 n nil nil)))
+             (join-url-path (car pr) (cdr pr) (strbuf-new (fx+ n 2))))))))
 
   (def- tuple-origin-scheme? ((scheme str)) -> bool
     (or (equal scheme "http") (equal scheme "https") (equal scheme "ws")
@@ -449,6 +574,7 @@
         (res/Err "TypeError: Invalid URL")
         (let* ((scheme (lower-s (sub full 0 sc)))
                (proto (cat scheme ":"))
+               (special? (tuple-origin-scheme? scheme))
                (a0 (fx+ sc 3))
                (fn (len full))
                (hpos (bytes-find-byte full a0 35))
@@ -466,25 +592,30 @@
                (atp (last-at-pos raw-auth (fx- (len raw-auth) 1)))
                ;; Strip userinfo before host:port so https://trusted.com:x@evil.com/ resolves to evil.com!
                (auth (if (fx>= atp 0) (sub raw-auth (fx+ atp 1) (len raw-auth)) raw-auth))
-               (path (if (fx< auth-end end-nq) (sub full auth-end end-nq) "/"))
+               (raw-path (if (fx< auth-end end-nq) (sub full auth-end end-nq) "/"))
+               (path (canon-url-path raw-path special?))
                (is-v6 (and (fx> (len auth) 0) (fx= (byte auth 0) 91)))
                (rb (if is-v6 (bytes-find-byte auth 0 93) -1))
                (v6-bad (and is-v6 (or (fx< rb 2)
-                                      (not (ipv6-body-ok? auth 1 rb nil))
+                                      (not (ipv6-valid? auth 1 rb))
                                       (and (fx< (fx+ rb 1) (len auth))
                                            (not (fx= (byte auth (fx+ rb 1)) 58))))))
                (col (if is-v6
                       (if (and (fx>= rb 2) (fx< (fx+ rb 1) (len auth)) (fx= (byte auth (fx+ rb 1)) 58)) (fx+ rb 1) -1)
                       (bytes-find-byte auth 0 58)))
                (host (lower-s (if (fx< col 0) auth (sub auth 0 col))))
-               (port (if (fx< col 0) "" (sub auth (fx+ col 1) (len auth))))
+               (raw-port (if (fx< col 0) "" (sub auth (fx+ col 1) (len auth))))
+               (pnum (if (fx= (len raw-port) 0) -2 (parse-port-num raw-port 0 (len raw-port) 0)))
+               (port (cond ((fx< pnum 0) "")
+                           ((fx= pnum (default-port-for scheme)) "")
+                           (t (str pnum))))
                (host-ok (if is-v6 (not v6-bad) (and (fx> (len host) 0) (host-clean-go? host 0 (len host)))))
                (auth-canon (cat proto "//" host (if (fx> (len port) 0) (cat ":" port) "")))
-               (orig (if (tuple-origin-scheme? scheme) auth-canon "null"))
+               (orig (if special? auth-canon "null"))
                (href (cat auth-canon path search hash)))
           (cond
             ((not host-ok) (res/Err "TypeError: Invalid URL host"))
-            ((and (fx> (len port) 0) (not (valid-port-go port 0 (len port) 0))) (res/Err "TypeError: Invalid URL port"))
+            ((fx= pnum -1) (res/Err "TypeError: Invalid URL port"))
             (t (res/Ok (make-parsedurl proto host port path search hash orig href))))))))
 
   (def v15-url-rebuild-with-search ((pu ParsedUrl) (qs str)) -> ParsedUrl
