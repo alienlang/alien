@@ -603,7 +603,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_uiv2_find_vbits_body(auto bks, std::vector<AlVal> blocks, auto p);
 [[nodiscard]] AlVal xa_air_uiv2_rw_tops(auto ops, int64_t b, auto hname, auto sel_pos, auto sel_nm, auto valtbl, auto blocks, auto idom, int64_t tid, auto acc, auto adds, auto chg);
 [[nodiscard]] AlVal xa_air_uiv2_rw_ea(auto ea, int64_t j, int64_t b, auto sel_pos, auto sel_nm, auto valtbl, auto blocks, auto idom, int64_t tid, auto acc, auto adds);
-[[nodiscard]] AlVal xa_air_uiv2_hoist_inv_fix(std::vector<AlVal> iv, int64_t i, int64_t n, int64_t pre_b, int64_t hbid, auto valtbl, auto idom, auto shl_by_p, int64_t tid, auto adds, auto sub, auto qseen);
+[[nodiscard]] AlVal xa_air_uiv2_hoist_inv_fix(std::vector<AlVal> iv, int64_t i, int64_t n, int64_t pre_b, int64_t hbid, auto valtbl, auto idom, auto shl_by_p, auto fix_ops, int64_t tid, auto adds, auto sub, auto qseen);
 [[nodiscard]] AlVal xa_air_uiv2_build_sel(auto sel, auto pos_m, auto nm_m, auto shl_m, auto prep, auto f60_m);
 [[nodiscard]] AlVal xa_air_uiv2_ilist_has_p(auto insts, auto v);
 [[nodiscard]] AlVal xa_air_uiv2_rw_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, int64_t hbid, auto sel_pos, auto sel_nm, auto shl_by_p, auto prep, auto add_m, auto tm_m, auto valtbl, int64_t tid, auto sub, auto acc);
@@ -8143,7 +8143,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto tm_m = al_nth(int64_t{1}, er);
   const auto tid0 = al_nth(int64_t{2}, er);
   const auto pre_b = al_get(idom, hbid);
-  const auto hiv = xa_air_blk_insts(al_vec_ref(blocks, hbid));
+  const auto hblk = al_vec_ref(blocks, hbid);
+  const auto hiv = xa_air_blk_insts(hblk);
   const auto hr = [&]() -> AlVal {
     if ((!al_is_null(body_ks)) && (!al_is_null(pre_b)) && (!(pre_b == hbid))) {
       return xa_air_uiv2_hoist_inv_fix(
@@ -8155,6 +8156,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         valtbl,
         idom,
         shl_by_p,
+        xa_air_uiv2_collect_fix_ops(hiv, int64_t{0}, al_len(hiv), AlMap{}),
         tid0,
         nullptr,
         AlMap{},
@@ -8164,9 +8166,50 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_list(nullptr, AlMap{}, AlMap{}, tid0);
     }
   }();
-  const auto add_m = al_if(al_is_null(al_nth(int64_t{0}, hr)), [&]() { return add_m0; }, [&]() { return al_put(add_m0, pre_b, xa_append_fast(al_get(add_m0, pre_b), al_reverse(al_nth(int64_t{0}, hr)))); });
+  const auto hc = [&]() -> AlVal {
+    if ((!al_is_null(body_ks)) && (!al_is_null(pre_b)) && (!(pre_b == hbid))) {
+      return xa_air_uiv2_hoist_inv_cmp(
+        hiv,
+        int64_t{0},
+        al_len(hiv),
+        pre_b,
+        hbid,
+        valtbl,
+        idom,
+        shl_by_p,
+        al_nth(int64_t{3}, hr),
+        al_nth(int64_t{0}, hr),
+        AlMap{},
+        al_nth(int64_t{1}, hr)
+      );
+    } else {
+      return al_list(al_nth(int64_t{0}, hr), AlMap{}, al_nth(int64_t{3}, hr));
+    }
+  }();
+  const auto hsub = al_nth(int64_t{1}, hc);
+  const auto blks0 = [&]() -> AlVal {
+    if (al_len(hsub) == int64_t{0}) {
+      return blocks;
+    } else {
+      return xa_air_r2_apply_edits(
+        blocks,
+        int64_t{0},
+        nb,
+        al_put(AlMap{}, hbid, xa_air_mk_blk(
+          hbid,
+          xa_air_blk_name(hblk),
+          xa_air_blk_params(hblk),
+          xa_air_uiv2_sub_hiv(hiv, int64_t{0}, al_len(hiv), hsub, nullptr),
+          xa_air_blk_term(hblk),
+          xa_air_blk_attrs(hblk)
+        )),
+        nullptr
+      );
+    }
+  }();
+  const auto add_m = al_if(al_is_null(al_nth(int64_t{0}, hc)), [&]() { return add_m0; }, [&]() { return al_put(add_m0, pre_b, xa_append_fast(al_get(add_m0, pre_b), al_reverse(al_nth(int64_t{0}, hc)))); });
   const auto br = xa_air_uiv2_rw_blks(
-    blocks,
+    blks0,
     int64_t{0},
     nb,
     hbid,
@@ -8177,7 +8220,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     add_m,
     tm_m,
     valtbl,
-    al_nth(int64_t{3}, hr),
+    al_nth(int64_t{2}, hc),
     al_nth(int64_t{1}, hr),
     nullptr
   );
@@ -8187,9 +8230,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return al_cons(xa_air_opt_rebuild_fn_bi(fn, bv, xa_air_fn_blkidx(fn)), f60_1);
 }
 
-/// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
+/// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 // local
-[[nodiscard]] AlVal xa_air_uiv2_hoist_inv_fix(std::vector<AlVal> iv, int64_t i, int64_t n, int64_t pre_b, int64_t hbid, auto valtbl, auto idom, auto shl_by_p, int64_t tid, auto adds, auto sub, auto qseen) {
+[[nodiscard]] AlVal xa_air_uiv2_hoist_inv_fix(std::vector<AlVal> iv, int64_t i, int64_t n, int64_t pre_b, int64_t hbid, auto valtbl, auto idom, auto shl_by_p, auto fix_ops, int64_t tid, auto adds, auto sub, auto qseen) {
   if (i >= n) {
     return al_list(adds, sub, qseen, tid);
   } else {
@@ -8214,6 +8257,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         valtbl,
         idom,
         shl_by_p,
+        fix_ops,
         tid,
         adds,
         sub,
@@ -8233,22 +8277,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           valtbl,
           idom,
           shl_by_p,
+          fix_ops,
           tid,
           adds,
           al_put(sub, dn, al_list(al_sym("var"), prev)),
           qseen
         );
       } else {
-        const auto qfs = xa_air_v_val_facts(qn, valtbl);
         const auto qe = xa_air_v_val_entry(qn, valtbl);
         const auto qdef = al_if(al_is_pair(qe), [&]() { return al_nth(int64_t{3}, qe); }, [&]() { return nullptr; });
         const auto inv = al_and(
-          xa_air_v_has_fact_p(qfs, "fix"),
+          al_is_int(qdef),
           [&]() -> AlVal {
             return al_and(
-              al_is_int(qdef),
+              (!(qdef == hbid)),
               [&]() -> AlVal {
-                return al_and((!(qdef == hbid)), [&]() -> AlVal { return xa_air_v_dom_p(qdef, pre_b, idom); });
+                return al_and(
+                  xa_air_v_dom_p(qdef, pre_b, idom),
+                  [&]() -> AlVal {
+                    return al_or(
+                      al_has(fix_ops, dn),
+                      [&]() -> AlVal {
+                        return xa_air_v_has_fact_p(xa_air_v_val_facts(qn, valtbl), "fix");
+                      }
+                    );
+                  }
+                );
               }
             );
           }
@@ -8263,6 +8317,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             valtbl,
             idom,
             shl_by_p,
+            fix_ops,
             tid,
             adds,
             sub,
@@ -8308,6 +8363,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             valtbl,
             idom,
             shl_by_p,
+            fix_ops,
             al_tail(f3),
             al_cons(i3, al_cons(i2, al_cons(i1, adds))),
             al_put(sub, dn, al_list(al_sym("var"), sn)),

@@ -10775,6 +10775,10 @@ xa_air_r3mb_ver_hdrs(Hdrs, Fn, Blocks, Nb, PredsM, Hm, Bi, Idom, Pc, Rn, It, Def
                 (not (al_car(Outs) =:= H)) andalso
                 al_truthy(xa_air_v_has_attr_p(Hat, "loop-header")) andalso
                 (not al_truthy(xa_air_v_has_attr_p(Hat, "r3mlb-done"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Hat, "lv-bce-fh"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Hat, "lv-wfh"))) andalso
+                (not maps:is_key((Hnm ++ "_lf0"), Bi)) andalso
+                (not maps:is_key((Hnm ++ "_lve0"), Bi)) andalso
                 (not al_truthy(xa_air_v_has_attr_p(Hat, "cold"))) andalso
                 (not al_truthy(xa_air_v_has_attr_p(Hat, "handler"))) andalso
                 (not maps:is_key(Hnm, It)) andalso

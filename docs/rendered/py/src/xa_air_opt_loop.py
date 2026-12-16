@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 259 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 258 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1902,12 +1902,6 @@ def xa_air_opt_loop_has_clen_p(cks):
     else:
         return xa_air_opt_loop_has_clen_p(tail(cks))
 
-# True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
-# where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
-# local
-def xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx):
-    return (xa_air_opt_loop_has_clen_p(cks) if (wf is None) else None)
-
 # Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
 # exact strided BCE works on every function regardless of whether its effect set carries `div`.
 # local
@@ -1954,7 +1948,7 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok):
     c = iv[5]
     b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(dk[3]), fx)
     ml = xa_air_opt_loop_mat(iv[4], lp, fx, am, tail(b0), 0)
-    mt = (1 if ((not (wf is None)) and (cks is None) and (fcks is None)) else (2 if (not (wf is None)) else (3 if (xa_list_len(cks) >= 4) else (2 if al_truthy(xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx)) else 8))))
+    mt = (1 if ((not (wf is None)) and (cks is None) and (fcks is None)) else 2)
     le = (None if (ml is None) else xa_air_opt_loop_leff(iv, head(ml), [None, None, tail(ml)], fx, None))
     if ((le is None) or al_truthy(xa_air_opt_loop_short_trip_p(head(le), iv, fx, c, mt))):
         return None
@@ -1982,12 +1976,17 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok):
         )
         lim_t0 = (
             lambda lv:
-                (al_bool(al_num_eq((lv % 8), 0)) if numberp(lv) else xa_air_opt_tag0_i64_p(iv[4], fx))
+                (al_bool(al_num_eq((lv % 8), 0)) if numberp(lv) else xa_air_opt_tag0_lim_p(iv[4], iv[12], fx))
         )(xa_air_opt_loop_imm(lim))
+        b0_t0 = (
+            True
+            if al_equal(head(b0), [sym("imm-i"), 0])
+            else xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(iv[1], fx[2]), "fix")
+        )
         t0_s8 = (
             (
                 (
-                    ((lim_t0 if al_equal(head(b0), [sym("imm-i"), 0]) else None) if al_num_eq(iv[14], 0) else None)
+                    ((lim_t0 if al_truthy(b0_t0) else None) if al_num_eq(iv[14], 0) else None)
                     if (not al_truthy(iv[13]))
                     else None
                 )
@@ -2451,26 +2450,37 @@ def xa_air_opt_loop_bce_n(fn, fx, lp, iv, mn: int):
             else:
                 return xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, head(lc), dk, cr, tail(rg), wf)
 
-# Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
-# nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
+# Versioned region (set . ids): every block the header dominates when that subtree is small and contains no outside
+# loop header or prior BCE clone (so cloning needs no SSA repair and never duplicates another loop), else body + sinks.
 def xa_air_opt_loop_region(lp, fx):
-    dt = xa_air_opt_loop_domtree(fx[4], lp[0], fx, {}, None, 0)
+    dt = xa_air_opt_loop_domtree(fx[4], lp[0], lp[1], fx, {}, None, 0)
     if pairp(dt):
         return dt
     else:
         return xa_air_opt_loop_sinks(lp[2], lp, fx, lp[1], reverse(lp[2]), xa_list_len(lp[2]))
 
-# Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+# Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks / 400 insns or if an outside loop is hit.
 # local
-def xa_air_opt_loop_domtree(rpo, h, fx, set_2, rev, ni: int):
+def xa_air_opt_loop_domtree(rpo, h, body, fx, set_2, rev, ni: int):
     if ((xa_list_len(rev) > 40) or (ni > 400)):
         return None
     elif (rpo is None):
         return cons(set_2, reverse(rev))
     elif al_truthy(xa_air_v_dom_p(h, head(rpo), fx[5])):
-        return xa_air_opt_loop_domtree(tail(rpo), h, fx, map_put(set_2, head(rpo), True), cons(head(rpo), rev), al_wrap((ni + al_len(xa_air_blk_insts(al_vec_ref(fx[0], head(rpo)))))))
+        b = head(rpo)
+        blk = al_vec_ref(fx[0], b)
+        at = xa_air_blk_attrs(blk)
+        if ((not (b in body)) and
+            ((b in fx[6]) or
+                al_truthy(xa_air_v_has_attr_p(at, "loop-header")) or
+                al_truthy(xa_air_v_has_attr_p(at, "lv-bce-fh")) or
+                al_truthy(xa_air_v_has_attr_p(at, "lv-wfh")) or
+                al_truthy(xa_air_v_has_attr_p(at, "lv-wdisp")))):
+            return None
+        else:
+            return xa_air_opt_loop_domtree(tail(rpo), h, body, fx, map_put(set_2, b, True), cons(b, rev), al_wrap((ni + al_len(xa_air_blk_insts(blk)))))
     else:
-        return xa_air_opt_loop_domtree(tail(rpo), h, fx, set_2, rev, ni)
+        return xa_air_opt_loop_domtree(tail(rpo), h, body, fx, set_2, rev, ni)
 
 # Tail-recursive scan of xa-air-opt-loop-region over the body ids.
 # local
@@ -4123,7 +4133,9 @@ def xa_air_opt_loop_try(kind, hdrs, fn, fx, done):
         return None
     else:
         h = head(hdrs)
-        hn = xa_air_blk_name(al_vec_ref(fx[0], h))
+        hblk = al_vec_ref(fx[0], h)
+        hn = xa_air_blk_name(hblk)
+        hat = xa_air_blk_attrs(hblk)
         bi = fx[1]
         key = (str(kind) + (":" + hn))
         bce = (al_eq(kind, sym("bce")) or (al_eq(kind, sym("mbce")) or al_eq(kind, sym("wbce"))))
@@ -4132,7 +4144,18 @@ def xa_air_opt_loop_try(kind, hdrs, fn, fx, done):
             if (key in done)
             else al_or(
                 (
-                    (al_bool(((hn + "_lf0") in bi)) or al_bool(((hn + "_lve0") in bi)))
+                    (
+                        True
+                        if ((hn + "_lf0") in bi)
+                        else (
+                            True
+                            if ((hn + "_lve0") in bi)
+                            else al_or(
+                                xa_air_v_has_attr_p(hat, "lv-bce-fh"),
+                                lambda: al_or(xa_air_v_has_attr_p(hat, "lv-wfh"), lambda: xa_air_v_has_attr_p(hat, "r3mlb-done"))
+                            )
+                        )
+                    )
                     if al_truthy(bce)
                     else None
                 ),

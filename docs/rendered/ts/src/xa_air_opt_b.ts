@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 201 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5638,7 +5638,12 @@ function xaAirOptSfInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl
         al_eq(xaAirVOpTag(a0), sym("imm-i")) &&
         al_truthy(xaAirOptKbWordP(xaAirVOpArg1(a0))) &&
         (al_mod(xaAirVOpArg1(a0), 8n) === 0n)) ? [[sym("imm-i"), xaAirDpSarExact(xaAirVOpArg1(a0), 3n)], head(s1)] : null)));
-      const cm1 = mapPut(cmM, d0, [op, ((nargs === null) ? a0 : nth(0n, nargs)), ((nargs === null) ? a1 : nth(1n, nargs))]);
+      const cm1 = mapPut(cmM, d0, [
+        op,
+        ((nargs === null) ? a0 : nth(0n, nargs)),
+        ((nargs === null) ? a1 : nth(1n, nargs)),
+        ((nargs === null) ? attrs : null)
+      ]);
       if ((!(nargs === null))) {
         const nins = xaAirMkInst(dsts, op, nargs, facts, xaAirInstSrc(ins), null);
         return xaAirOptSfInsts(insts, al_wrap((i + 1n)), n, valtbl, usesM, sar3M, shl0, fit1, fit01, ltM, ge0M, cm1, len1, ak1, subst, tid, cons(nins, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null))), true);
@@ -5647,45 +5652,6 @@ function xaAirOptSfInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl
       }
     } else {
       return xaAirOptSfInsts(insts, al_wrap((i + 1n)), n, valtbl, usesM, sar3M, shl0, fit1, fit01, ltM, ge0M, cmM, len1, ak1, subst, tid, kacc, schg);
-    }
-  }
-}
-
-/** Derive `(lt-m . ge0-m)` refinements along single-pred edge `from -> tgt` of `br c T F`. */
-// local
-function xaAirOptSfEdgeLt(ci: unknown, pol: unknown, ltM: unknown, ge0M: unknown, f61: unknown, lenM: unknown, akM: unknown): unknown {
-  if ((!pairp(ci))) {
-    return cons(ltM, ge0M);
-  } else {
-    const op0 = nth(0n, ci);
-    const op = (al_truthy(pol) ? op0 : xaAirOptLDpNegCmp(op0));
-    const a = nth(1n, ci);
-    const b = nth(2n, ci);
-    const av = (al_eq(xaAirVOpTag(a), sym("var")) ? xaAirVOpArg1(a) : null);
-    const bv = (al_eq(xaAirVOpTag(b), sym("var")) ? xaAirVOpArg1(b) : null);
-    if ((al_equal(op, "l.lt") && (!(av === null)) && (!(bv === null)) && f61.has(av) && f61.has(bv))) {
-      const lt1 = ((ltM.has(av) && ((ltM.get(av) ?? null) >= 1n)) ? ltM : mapPut(ltM, av, 1n));
-      const g1 = (ge0M.has(av) ? mapPut(ge0M, bv, true) : ge0M);
-      return cons(lt1, g1);
-    } else if ((al_equal(op, "l.gt") && (!(av === null)) && (!(bv === null)) && f61.has(av) && f61.has(bv))) {
-      const lt1 = ((ltM.has(bv) && ((ltM.get(bv) ?? null) >= 1n)) ? ltM : mapPut(ltM, bv, 1n));
-      const g1 = (ge0M.has(bv) ? mapPut(ge0M, av, true) : ge0M);
-      return cons(lt1, g1);
-    } else if ((al_equal(op, "l.ult") && (!(av === null)) && (!(bv === null)) && lenM.has(bv))) {
-      const lt1 = ((ltM.has(av) && ((ltM.get(av) ?? null) >= 1n)) ? ltM : mapPut(ltM, av, 1n));
-      const g1 = mapPut(ge0M, av, true);
-      const ak = (akM.get(av) ?? null);
-      if ((pairp(ak) && f61.has(head(ak)))) {
-        const mx = al_wrap((tail(ak) + 1n));
-        return cons(
-          ((lt1.has(head(ak)) && ((lt1.get(head(ak)) ?? null) >= mx)) ? lt1 : mapPut(lt1, head(ak), mx)),
-          g1
-        );
-      } else {
-        return cons(lt1, g1);
-      }
-    } else {
-      return cons(ltM, ge0M);
     }
   }
 }
@@ -5704,7 +5670,15 @@ function xaAirOptSfRpo(rpo: unknown, blocks: readonly unknown[], blkidx: unknown
     const hnd = al_or(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"), () => al_bool(instTgts.has(bn)));
     const d = (((b > 0n) && (!al_truthy(hnd))) ? (idom.get(b) ?? null) : null);
     const inh = (al_truthy(hnd) ? null : (edgeM.has(b) ? (edgeM.get(b) ?? null) : ((!(d === null)) ? (stEm.get(d) ?? null) : null)));
-    const shlOk = (al_truthy(nomv) ? nomv : al_equal((predCnt.get(b) ?? null), 1n));
+    const shlOk = (
+      al_truthy(nomv)
+        ? nomv
+        : (
+          al_equal((predCnt.get(b) ?? null), 1n)
+            ? true
+            : xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-bce-fh")
+        )
+    );
     const shl0 = ((al_truthy(shlOk) && pairp(inh)) ? nth(0n, inh) : new Map());
     const f61a = (pairp(inh) ? nth(1n, inh) : f60Seed);
     const f60a = (pairp(inh) ? nth(2n, inh) : f60Seed);
@@ -5742,8 +5716,26 @@ function xaAirOptSfRpo(rpo: unknown, blocks: readonly unknown[], blkidx: unknown
           const fbn = (al_eq(xaAirVOpTag(nth(2n, tas)), sym("blk-ref")) ? al_str(xaAirVOpArg1(nth(2n, tas))) : null);
           const tbi = ((tbn === null) ? null : (blkidx.get(tbn) ?? null));
           const fbi = ((fbn === null) ? null : (blkidx.get(fbn) ?? null));
-          const pt = xaAirOptSfEdgeLt(ci, true, nth(7n, r), nth(8n, r), nth(5n, r), nth(10n, r), nth(11n, r));
-          const pf = xaAirOptSfEdgeLt(ci, null, nth(7n, r), nth(8n, r), nth(5n, r), nth(10n, r), nth(11n, r));
+          const pt = xaAirOptSfEdgeLtEx(
+            ci,
+            true,
+            nth(7n, r),
+            nth(8n, r),
+            nth(5n, r),
+            nth(4n, r),
+            nth(10n, r),
+            nth(11n, r)
+          );
+          const pf = xaAirOptSfEdgeLtEx(
+            ci,
+            null,
+            nth(7n, r),
+            nth(8n, r),
+            nth(5n, r),
+            nth(4n, r),
+            nth(10n, r),
+            nth(11n, r)
+          );
           const tNegOk = (
             (!(tbi === null))
               ? (

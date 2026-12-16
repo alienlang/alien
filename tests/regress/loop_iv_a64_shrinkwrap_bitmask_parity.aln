@@ -1,0 +1,258 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Cross-target parity for loop IV unboxing overflow boundaries (2^60 - 1 + 1), AArch64 cold-stub
+;; shrink-wrapping (hot zero-call and cold rt_ffi_read_u8/rt_add2 paths preserving live values),
+;; short 0..7 B scans, hoisted base offsets, find-byte, and multi-way constant bitmask folding.
+
+;; Pure 5-way HTML delimiter scanner over u8-vec (`" & ' < >`).
+(def scan-u8v ((v u8-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (u8-vec-ref v i)))
+      (if (or (fx= c 34) (fx= c 38) (fx= c 39) (fx= c 60) (fx= c 62))
+        i
+        (scan-u8v v (fx+ i 1) n)))))
+
+;; FFI 5-way byte delimiter scanner exercising cold-stub shrink-wrap and tagged bitmask fold.
+(def scan-ffi-u8 ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    i
+    (let ((c (ffi-read-u8 p i)))
+      (if (or (fx= c 34) (fx= c 38) (fx= c 39) (fx= c 60) (fx= c 62))
+        i
+        (scan-ffi-u8 p (fx+ i 1) n)))))
+
+;; Pure UTF-16LE 5-way delimiter scanner exercising hoisted +0xb/+0xc base offsets and short-trip BCE.
+(def scan-u8v-utf16 ((v u8-vec) (i i64) (n i64)) -> i64
+  (if (fx>= (fx+ i 1) n)
+    i
+    (let ((lo (u8-vec-ref v i))
+          (hi (u8-vec-ref v (fx+ i 1))))
+      (if (and (fx= hi 0) (or (fx= lo 34) (fx= lo 38) (fx= lo 39) (fx= lo 60) (fx= lo 62)))
+        i
+        (scan-u8v-utf16 v (fx+ i 2) n)))))
+
+;; FFI UTF-16LE 5-way delimiter scanner exercising cold-stub shrink-wrap and hoisted +1 hi-byte base.
+(def scan-ffi-utf16 ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= (fx+ i 1) n)
+    i
+    (let ((lo (ffi-read-u8 p i))
+          (hi (ffi-read-u8 p (fx+ i 1))))
+      (if (and (fx= hi 0) (or (fx= lo 34) (fx= lo 38) (fx= lo 39) (fx= lo 60) (fx= lo 62)))
+        i
+        (scan-ffi-utf16 p (fx+ i 2) n)))))
+
+;; Pure 5-way delimiter counter exercising unboxed IV increment (no lsl/add/asr) and 5-way bitmask.
+(def count-u8v ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (u8-vec-ref v i)))
+      (count-u8v v (fx+ i 1) n
+        (if (or (fx= c 34) (fx= c 38) (fx= c 39) (fx= c 60) (fx= c 62)) (fx+ acc 1) acc)))))
+
+;; 4-line pure-OSS FFI byte finder exercising hoisted buf >> 3, hoisted target >> 3, and unboxed IV.
+(def- find-byte ((buf int) (i i64) (n i64) (target i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (ffi-read-u8 buf i) target) i)
+    (t (find-byte buf (fx+ i 1) n target))))
+
+;; Checked `+` loop reaching `2^60 - 1` so `(+ i 1)` must promote to exact BigInt `2^60`.
+(def iv-ovf-checked ((i int) (n int) (steps i64)) -> int
+  (if (or (fx<= steps 0) (>= i n))
+    i
+    (iv-ovf-checked (+ i 1) n (fx- steps 1))))
+
+;; Wrapping `fx+` at `2^60 - 1` without a dominating `< n` bound must wrap to `-2^60`.
+(def iv-wrap-unguarded ((i i64) (k i64)) -> i64
+  (if (fx<= k 0) i (iv-wrap-unguarded (fx+ i 1) (fx- k 1))))
+
+;; Checked negative underflow `-2^60 - 1` must promote to exact BigInt `-2^60 - 1`.
+(def iv-underflow-checked ((i int) (k i64)) -> int
+  (if (fx<= k 0) i (iv-underflow-checked (- i 1) (fx- k 1))))
+
+;; Multi-way bitmask membership covering span=63 (bit 63 set), lo=0, lo>0, negative keys, and wide fallback.
+(def- bm-span63 ((c i64)) -> i64
+  (if (or (fx= c 0) (fx= c 1) (fx= c 31) (fx= c 32) (fx= c 62) (fx= c 63)) 1 0))
+
+;; Multi-way bitmask with lo > 0 (shifted range [100..162], span = 62).
+(def- bm-shifted ((c i64)) -> i64
+  (if (or (fx= c 100) (fx= c 120) (fx= c 162)) 1 0))
+
+;; Multi-way bitmask with negative keys ([-10..53], span = 63).
+(def- bm-neg ((c i64)) -> i64
+  (if (or (fx= c -10) (fx= c 0) (fx= c 10) (fx= c 53)) 1 0))
+
+;; Multi-way check with span >= 64 (must not miscompile when falling back to binary search).
+(def- bm-wide ((c i64)) -> i64
+  (if (or (fx= c 0) (fx= c 34) (fx= c 64) (fx= c 128) (fx= c 255)) 1 0))
+
+;; Exhaustive byte-range verification helper summing predicate `f` on `[i..hi]`.
+(def- sum-range ((i i64) (hi i64) (kind i64) (acc i64)) -> i64
+  (if (fx> i hi)
+    acc
+    (let ((hit (cond
+                 ((fx= kind 0) (bm-span63 i))
+                 ((fx= kind 1) (bm-shifted i))
+                 ((fx= kind 2) (bm-neg i))
+                 (t (bm-wide i)))))
+      (sum-range (fx+ i 1) hi kind (fx+ acc hit)))))
+
+;; Exercise hot zero-call FFI paths AND cold rt_ffi_read_u8 / trap paths while preserving 6 live caller values.
+(def- check-cold-shrinkwrap ((p i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (k5 i64) (k6 i64)) -> i64 (!ffi !try)
+  (let* ((r-hot1 (scan-ffi-u8 p 0 16))
+         (r-hot2 (scan-ffi-utf16 p 0 16))
+         (r-fb (find-byte p 0 16 60))
+         (r-trap (if (eq (vec-ref (xa-try (lambda () (scan-ffi-u8 0 0 8))) 0) 'err) 777 0))
+         (r-trap2 (if (eq (vec-ref (xa-try (lambda () (find-byte 0 0 8 60))) 0) 'err) 888 0))
+         (r-cold-add (iv-ovf-checked 1152921504606846974 1152921504606846977 3))
+         (ok-big (if (= r-cold-add 1152921504606846977) 1 0))
+         (ksum (fx+ k1 (fx+ k2 (fx+ k3 (fx+ k4 (fx+ k5 k6)))))))
+    (fx+ r-hot1 (fx+ r-hot2 (fx+ r-fb (fx+ r-trap (fx+ r-trap2 (fx+ ok-big ksum))))))))
+
+;; Verify short 0..17 B scans across u8-vec, FFI u8, UTF-16, count-u8v, and find-byte.
+(def- check-short-lens ((sz i64) (acc i64)) -> i64 !ffi
+  (if (fx> sz 17)
+    acc
+    (let* ((v0 (u8-vec-make sz 65))
+           (v (if (fx> sz 0) (u8-vec-set v0 (fx- sz 1) 60) v0))
+           (p (if (fx> sz 0) (ffi-alloc-buf sz) 0))
+           (_m (if (fx> sz 0) (ffi-memset p 65 sz) 0))
+           (_w (if (fx> sz 0) (ffi-write-u8 p (fx- sz 1) 60) 0))
+           (r1 (scan-u8v v 0 sz))
+           (r2 (if (fx> sz 0) (scan-ffi-u8 p 0 sz) 0))
+           (r3 (count-u8v v 0 sz 0))
+           (r4 (if (fx> sz 0) (find-byte p 0 sz 60) -1))
+           (vu0 (u8-vec-make sz 0))
+           (vu (if (fx>= sz 2) (u8-vec-set vu0 (fx- sz 2) 62) vu0))
+           (r5 (scan-u8v-utf16 vu 0 sz))
+           (_f (if (fx> sz 0) (ffi-free-buf p sz) 0)))
+      (check-short-lens (fx+ sz 1) (fx+ acc (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r4 r5)))))))))
+
+;; Adversarial pin: final chain block passes its own bool compare result `k` to a join/loop arg.
+(def- eq-chain-cn ((c i64) (flag bool)) -> i64
+  (cond
+    (flag 99)
+    ((fx= c 34) 100)
+    ((fx= c 38) 100)
+    (t
+     (let ((k (fx= c 39)))
+       (cond
+         (k 100)
+         ((fx< c 42) (eq-chain-cn (fx+ c 1) k))
+         (k 1)
+         (t 0))))))
+
+;; Adversarial pin: loop swapping its `u8-vec` base register on a rare side branch (must never hoist stale base).
+(def- swap-base-loop ((a u8-vec) (b u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((x (u8-vec-ref a i))
+           (na (if (fx= x 7) b a))
+           (nb (if (fx= x 7) a b)))
+      (swap-base-loop na nb (fx+ i 1) n (fx+ acc x)))))
+
+;; Neon C1 pre-branch pin: `t1 = (u64-and v 7)` is used BEFORE `(if (= t1 0) ... (error msg))` and must not be marked `m8`.
+(def exploit-m8-prebr ((buf u8-vec) (i i64) (k i64)) -> int
+  (let* ((v (u64+ (u8-vec-ref buf i) 0))
+         (t1 (u64-and v 7))
+         (y8 (u64-shl k 3))
+         (q (u64-or t1 y8))
+         (sm (u64-sar (u64+ q q) 3))
+         (s8 (u64-sar (u64+ q 8) 3))
+         (s16 (u64-sar (u64+ q 16) 3))
+         (msg (cat (str sm) "," (str s8) "," (str s16))))
+    (if (= t1 0)
+      (u64-sar (u64+ v 8) 3)
+      (error msg))))
+
+;; Neon C1 trap-block pin: `t1 = (u64-and v 7)` is used INSIDE the trap arm and must not inherit `m8` from the guard.
+(def exploit-m8-trap ((buf u8-vec) (i i64) (k i64)) -> int
+  (let* ((v (u64+ (u8-vec-ref buf i) 0))
+         (t1 (u64-and v 7))
+         (y8 (u64-shl k 3)))
+    (if (= t1 0)
+      (u64-sar (u64+ v 8) 3)
+      (let* ((q (u64-or t1 y8))
+             (sm (u64-sar (u64+ q q) 3))
+             (s8 (u64-sar (u64+ q 8) 3))
+             (s16 (u64-sar (u64+ q 16) 3)))
+        (error (cat (str sm) "," (str s8) "," (str s16)))))))
+
+;; Opus headroom pin: `(fx>= i 2^60 - 1)` gives headroom 1, so stepping by 3 must wrap under `fx+`.
+(def- hr-step3-wrap ((i i64) (steps i64)) -> i64
+  (cond
+    ((fx>= i 1152921504606846975) i)
+    ((fx<= steps 0) i)
+    (t (hr-step3-wrap (fx+ i 3) (fx- steps 1)))))
+
+;; Opus headroom pin: `(>= i 2^60 - 1)` gives headroom 1, so stepping by 3 must promote to BigInt under `+`.
+(def- hr-step3-chk ((i int) (steps i64)) -> int
+  (cond
+    ((>= i 1152921504606846975) i)
+    ((fx<= steps 0) i)
+    (t (hr-step3-chk (+ i 3) (fx- steps 1)))))
+
+;; Opus need-tag pin: unrefined `val` scan against fixnum constants including `0` (exercises `need-tag = t` bitmask).
+(def scan-need-tag ((xs vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((x (vec-ref xs i)))
+      (if (or (eq x 0) (eq x 1) (eq x 34) (eq x 38) (eq x 60) (eq x 62))
+        i
+        (scan-need-tag xs (fx+ i 1) n)))))
+
+;; Opus need-tag pin: unrefined `val` scan against shifted fixnum constants `[100..162]` (`lo > 0`, `need-tag = t`).
+(def scan-need-tag-hi ((xs vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((x (vec-ref xs i)))
+      (if (or (eq x 100) (eq x 120) (eq x 162))
+        i
+        (scan-need-tag-hi xs (fx+ i 1) n)))))
+
+;; Run all parity checks and print ONE checked deterministic checksum line.
+(def main () -> i64 (!ffi !io !try)
+  (let* ((big-hi (iv-ovf-checked 1152921504606846974 1152921504606846976 2))
+         (wrap-hi (iv-wrap-unguarded 1152921504606846975 1))
+         (big-lo (iv-underflow-checked -1152921504606846976 1))
+         (bm0 (sum-range -100 300 0 0))
+         (bm1 (sum-range -100 300 1 0))
+         (bm2 (sum-range -100 300 2 0))
+         (bm3 (sum-range 0 255 3 0))
+         (bm-oob (fx+ (bm-span63 64) (fx+ (bm-span63 128) (fx+ (bm-span63 -64) (bm-span63 1000000)))))
+         (p (ffi-alloc-buf 16))
+         (_m (ffi-memset p 0 16))
+         (_w0 (ffi-write-u8 p 0 65))
+         (_w2 (ffi-write-u8 p 2 66))
+         (_w4 (ffi-write-u8 p 4 60))
+         (sw (check-cold-shrinkwrap p 11 22 33 44 55 66))
+         (m8-buf (u8-vec-make 4 5))
+         (m8-ok-buf (u8-vec-make 4 8))
+         (m8-pr (xa-try (lambda () (exploit-m8-prebr m8-buf 0 0))))
+         (m8-pmsg (if (eq (vec-ref m8-pr 0) 'err) (str (vec-ref m8-pr 1)) "no-err"))
+         (m8-tr (xa-try (lambda () (exploit-m8-trap m8-buf 0 0))))
+         (m8-tmsg (if (eq (vec-ref m8-tr 0) 'err) (str (vec-ref m8-tr 1)) "no-err"))
+         (m8-ok (exploit-m8-trap m8-ok-buf 0 0))
+         (_f (ffi-free-buf p 16))
+         (sh (check-short-lens 0 0))
+         (va (u8-vec-set (u8-vec-make 16 1) 5 7))
+         (vb (u8-vec-set (u8-vec-make 16 10) 11 7))
+         (sb (swap-base-loop va vb 0 16 0))
+         (ec (fx+ (eq-chain-cn 39 nil) (eq-chain-cn 40 nil)))
+         (hr-w (hr-step3-wrap 1152921504606846971 2))
+         (hr-c (hr-step3-chk 1152921504606846971 2))
+         (nt-v0 (vec 35 0.0 34.0 nil t 1152921504606846976 "0" "a" (cons 0 nil) 34))
+         (nt-v1 (vec 35 0.0 34.0 nil t 1152921504606846976 "0" "a" (cons 0 nil)))
+         (nt-v2 (vec 0 100.0 nil t 1152921504606846976 "100" 162))
+         (nt-v3 (vec 0 100.0 nil t 1152921504606846976 "100"))
+         (nt0 (scan-need-tag nt-v0 0 10))
+         (nt1 (scan-need-tag nt-v1 0 9))
+         (nt2 (scan-need-tag-hi nt-v2 0 7))
+         (nt3 (scan-need-tag-hi nt-v3 0 6)))
+    (print (cat "ovf=" (str big-hi) "," (str wrap-hi) "," (str big-lo)
+                " bm=" (str bm0) "," (str bm1) "," (str bm2) "," (str bm3) "," (str bm-oob)
+                " sw=" (str sw) " sh=" (str sh) " sb=" (str sb) " ec=" (str ec)
+                " m8=" m8-pmsg "," m8-tmsg "," (str m8-ok)
+                " hr=" (str hr-w) "," (str hr-c)
+                " nt=" (str nt0) "," (str nt1) "," (str nt2) "," (str nt3)))
+    0))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 258 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2205,13 +2205,6 @@ fn xa_air_opt_loop_has_clen_p(cks: Val) -> Val {
     }
 }
 
-/// True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
-/// where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
-// local
-fn xa_air_opt_loop_low_mt_p(cks: Val, wf: Val, lp: Val, iv: Val, fx: Val) -> Val {
-    (if wf.is_none() { xa_air_opt_loop_has_clen_p(cks) } else { None })
-}
-
 /// Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
 /// exact strided BCE works on every function regardless of whether its effect set carries `div`.
 // local
@@ -2251,7 +2244,7 @@ fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, f
     let c = iv[5];
     let b0 = xa_air_opt_loop_b0_lp(lp, iv, dk, xa_air_opt_loop_ms(dk[3]), fx);
     let ml = xa_air_opt_loop_mat(iv[4], lp, fx, am, tail(b0), 0);
-    let mt = (if ((!wf.is_none()) && cks.is_none() && fcks.is_none()) { 1 } else { (if (!wf.is_none()) { 2 } else { (if (xa_list_len(cks) >= 4) { 3 } else { (if al_truthy(&(xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx))) { 2 } else { 8 }) }) }) });
+    let mt = (if ((!wf.is_none()) && cks.is_none() && fcks.is_none()) { 1 } else { 2 });
     let le = if ml.is_none() {
         None
     } else {
@@ -2286,17 +2279,18 @@ fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, f
             if numberp(lv) {
                 (al_mod(lv, 8) == 0)
             } else {
-                xa_air_opt_tag0_i64_p(iv[4], fx)
+                xa_air_opt_tag0_lim_p(iv[4], iv[12], fx)
             }
+        };
+        let b0_t0 = if (head(b0) == vec![sym("imm-i"), 0]) {
+            true
+        } else {
+            xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(iv[1], fx[2]), "fix")
         };
         let t0_s8 = if al_truthy(&(pval)) {
             if (c == 8) {
                 if (!al_truthy(&(iv[13]))) {
-                    if (iv[14] == 0) {
-                        (if (head(b0) == vec![sym("imm-i"), 0]) { lim_t0 } else { None })
-                    } else {
-                        None
-                    }
+                    (if (iv[14] == 0) { (if al_truthy(&(b0_t0)) { lim_t0 } else { None }) } else { None })
                 } else {
                     None
                 }
@@ -2836,10 +2830,10 @@ fn xa_air_opt_loop_bce_n(fn_: Val, fx: Val, lp: Val, iv: Val, mn: i64) -> Val {
     }
 }
 
-/// Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
-/// nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
+/// Versioned region (set . ids): every block the header dominates when that subtree is small and contains no outside
+/// loop header or prior BCE clone (so cloning needs no SSA repair and never duplicates another loop), else body + sinks.
 pub fn xa_air_opt_loop_region(lp: Val, fx: Val) -> Val {
-    let dt = xa_air_opt_loop_domtree(fx[4], lp[0], fx, HashMap::new(), None, 0);
+    let dt = xa_air_opt_loop_domtree(fx[4], lp[0], lp[1], fx, HashMap::new(), None, 0);
     if pairp(dt) {
         dt
     } else {
@@ -2847,17 +2841,29 @@ pub fn xa_air_opt_loop_region(lp: Val, fx: Val) -> Val {
     }
 }
 
-/// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+/// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks / 400 insns or if an outside loop is hit.
 // local
-fn xa_air_opt_loop_domtree(rpo: Val, h: Val, fx: Val, set_2: Val, rev: Val, ni: i64) -> Val {
+fn xa_air_opt_loop_domtree(rpo: Val, h: Val, body: Val, fx: Val, set_2: Val, rev: Val, ni: i64) -> Val {
     if ((xa_list_len(rev) > 40) || (ni > 400)) {
         None
     } else if rpo.is_none() {
         cons(set_2, reverse(rev))
     } else if al_truthy(&(xa_air_v_dom_p(h, head(rpo), fx[5]))) {
-        xa_air_opt_loop_domtree(tail(rpo), h, fx, map_put(set_2, head(rpo), true), cons(head(rpo), rev), al_wrap((ni + (xa_air_blk_insts(al_vec_ref(fx[0], head(rpo)))).len())))
+        let b = head(rpo);
+        let blk = al_vec_ref(fx[0], b);
+        let at = xa_air_blk_attrs(blk);
+        if ((!body.contains_key(b)) &&
+            (fx[6].contains_key(b) ||
+                al_truthy(&(xa_air_v_has_attr_p(at, "loop-header"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(at, "lv-bce-fh"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(at, "lv-wfh"))) ||
+                al_truthy(&(xa_air_v_has_attr_p(at, "lv-wdisp"))))) {
+            None
+        } else {
+            xa_air_opt_loop_domtree(tail(rpo), h, body, fx, map_put(set_2, b, true), cons(b, rev), al_wrap((ni + xa_air_blk_insts(blk).len())))
+        }
     } else {
-        xa_air_opt_loop_domtree(tail(rpo), h, fx, set_2, rev, ni)
+        xa_air_opt_loop_domtree(tail(rpo), h, body, fx, set_2, rev, ni)
     }
 }
 
@@ -4731,7 +4737,9 @@ fn xa_air_opt_loop_try(kind: Val, hdrs: Val, fn_: Val, fx: Val, done: Val) -> Va
         None
     } else {
         let h = head(hdrs);
-        let hn = xa_air_blk_name(al_vec_ref(fx[0], h));
+        let hblk = al_vec_ref(fx[0], h);
+        let hn = xa_air_blk_name(hblk);
+        let hat = xa_air_blk_attrs(hblk);
         let bi = fx[1];
         let key = concat(kind.to_string(), concat(":", hn));
         let bce = (al_eq(kind, sym("bce")) || (al_eq(kind, sym("mbce")) || al_eq(kind, sym("wbce"))));
@@ -4740,7 +4748,18 @@ fn xa_air_opt_loop_try(kind: Val, hdrs: Val, fn_: Val, fx: Val, done: Val) -> Va
         } else {
             al_or(
                 if al_truthy(&(bce)) {
-                    (bi.contains_key(concat(hn, "_lf0")) || bi.contains_key(concat(hn, "_lve0")))
+                    if bi.contains_key(concat(hn, "_lf0")) {
+                        true
+                    } else {
+                        if bi.contains_key(concat(hn, "_lve0")) {
+                            true
+                        } else {
+                            al_or(
+                                xa_air_v_has_attr_p(hat, "lv-bce-fh"),
+                                || al_or(xa_air_v_has_attr_p(hat, "lv-wfh"), || xa_air_v_has_attr_p(hat, "r3mlb-done"))
+                            )
+                        }
+                    }
                 } else {
                     None
                 },

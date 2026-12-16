@@ -1104,7 +1104,7 @@ def xa_air_r1_ovf_walk(wl, tid: int, def_m, vt, ovf_m):
             else:
                 return xa_air_r1_ovf_walk(rest, tid, def_m, vt, ovf_m)
 
-# Collect single-pred signed `l.lt` branch facts (`x -> (list (tid . y) ...)`) and overflow guards into `(lt-m . ovf-m)`.
+# Collect single-pred signed `<` facts from `l.lt`/`l.gt` (true arm) and `l.ge`/`l.le` (false arm), plus overflow guards.
 def xa_air_r1_collect_lt(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt_m, ovf_m):
     if (b >= nb):
         return cons(lt_m, ovf_m)
@@ -1119,38 +1119,40 @@ def xa_air_r1_collect_lt(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, d
                 al_bool(al_num_eq(xa_list_len(tas), 3)) and
                 (
                     al_eq(xa_air_v_op_tag(nth(0, tas)), sym("var")) and
-                    al_eq(xa_air_v_op_tag(nth(1, tas)), sym("blk-ref"))
+                    (
+                        al_eq(xa_air_v_op_tag(nth(1, tas)), sym("blk-ref")) and
+                        al_eq(xa_air_v_op_tag(nth(2, tas)), sym("blk-ref"))
+                    )
                 )
             )
             tid = (blkidx.get(xa_air_v_op_arg1(nth(1, tas))) if al_truthy(ok) else None)
-            if ((tid is None) or (not al_equal(pred_cnt.get(tid), 1))):
+            fid = (blkidx.get(xa_air_v_op_arg1(nth(2, tas))) if al_truthy(ok) else None)
+            t_ok = (al_bool((not (tid is None))) and al_equal(pred_cnt.get(tid), 1))
+            f_ok = (al_bool((not (fid is None))) and al_equal(pred_cnt.get(fid), 1))
+            if ((not al_truthy(t_ok)) and (not al_truthy(f_ok))):
                 return xa_air_r1_collect_lt(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt_m, ovf_m)
             else:
                 cn = xa_air_v_op_arg1(nth(0, tas))
                 ci = def_m.get(cn)
-                ovf1 = xa_air_r1_ovf_walk([cons(cn, 10)], tid, def_m, vt, ovf_m)
+                ovf1 = (xa_air_r1_ovf_walk([cons(cn, 10)], tid, def_m, vt, ovf_m) if al_truthy(t_ok) else ovf_m)
+                cop = ("" if (ci is None) else str(xa_air_inst_op(ci)))
+                cas = (None if (ci is None) else xa_air_inst_args(ci))
+                cat = (None if (ci is None) else xa_air_inst_attrs(ci))
                 lt1 = (
-                    (
-                        lambda vx:
-                            (
-                                lambda vy:
-                                    (
-                                        map_put(lt_m, vx, cons(cons(tid, vy), lt_m.get(vx)))
-                                        if (al_equal(str(xa_air_v_val_type(vx, vt)), "i64") and
-                                            al_equal(str(xa_air_v_val_type(vy, vt)), "i64") and
-                                            ((vy in m8_m) or (xa_air_r1_op_sw([sym("var"), vy], sw_m) <= 61)))
-                                        else lt_m
-                                    )
-                            )(xa_air_v_op_arg1(nth(1, xa_air_inst_args(ci))))
-                    )(xa_air_v_op_arg1(nth(0, xa_air_inst_args(ci))))
-                    if ((not (ci is None)) and
-                        al_equal(str(xa_air_inst_op(ci)), "l.lt") and
-                        al_num_eq(xa_list_len(xa_air_inst_args(ci)), 2) and
-                        al_eq(xa_air_v_op_tag(nth(0, xa_air_inst_args(ci))), sym("var")) and
-                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(ci))), sym("var")))
+                    xa_air_r1_lt_rec(cop, nth(0, cas), nth(1, cas), cat, tid, vt, m8_m, sw_m, lt_m)
+                    if (al_truthy(t_ok) and
+                        al_num_eq(xa_list_len(cas), 2) and
+                        (al_equal(cop, "l.lt") or al_equal(cop, "l.gt")))
                     else lt_m
                 )
-                return xa_air_r1_collect_lt(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt1, ovf1)
+                lt2 = (
+                    xa_air_r1_lt_rec(cop, nth(0, cas), nth(1, cas), cat, fid, vt, m8_m, sw_m, lt1)
+                    if (al_truthy(f_ok) and
+                        al_num_eq(xa_list_len(cas), 2) and
+                        (al_equal(cop, "l.ge") or al_equal(cop, "l.le")))
+                    else lt1
+                )
+                return xa_air_r1_collect_lt(blocks, al_wrap((b + 1)), nb, blkidx, pred_cnt, def_m, vt, m8_m, sw_m, lt2, ovf1)
 
 # Proven positive signed headroom (in raw fixnum steps `k >= 1`) for `y` at block `b` from `ovf-m` (depth-bounded).
 # On raw path (`raw-p` true), only look up `ovf-m` (8x tagged units) after unwrapping explicit `i64` `(l.sar y0 3)`.
@@ -1194,7 +1196,7 @@ def xa_air_r1_yh_scan(es, b: int, def_m, ovf_m, idom, nb: int, d: int, best: int
             )
             return xa_air_r1_yh_scan(tail(es), b, def_m, ovf_m, idom, nb, d, (h if (h > best) else best))
 
-# True when `v` has a dominating `(l.lt v y)` at block `b` with proven signed headroom `>= k`.
+# True when `v` has a dominating signed `v < y` at block `b` with proven signed headroom `>= k`.
 # On raw path (`raw-p` true), require `sw(y) <= 61` (never accept `m8-m`-only tagged bounds).
 def xa_air_r1_lt_ok_p(es, k: int, b: int, raw_p, sw_m, def_m, ovf_m, idom, nb: int):
     if (es is None):
@@ -1203,12 +1205,16 @@ def xa_air_r1_lt_ok_p(es, k: int, b: int, raw_p, sw_m, def_m, ovf_m, idom, nb: i
         lambda vy:
             (
                 (
-                    (al_bool((not al_truthy(raw_p))) or al_bool((xa_air_r1_op_sw([sym("var"), vy], sw_m) <= 61))) and
-                    (
-                        al_bool(al_num_eq(k, 1)) or
+                    xa_air_r1_lt_imm_ok_p(tail(vy), k, raw_p)
+                    if (pairp(vy) and al_eq(head(vy), sym("imm")))
+                    else (
+                        (al_bool((not al_truthy(raw_p))) or al_bool((xa_air_r1_op_sw([sym("var"), vy], sw_m) <= 61))) and
                         (
-                            (al_bool((not al_truthy(raw_p))) and al_bool((xa_air_r1_op_sw([sym("var"), vy], sw_m) <= 61))) or
-                            al_bool((xa_air_r1_y_headroom(vy, b, raw_p, def_m, ovf_m, idom, nb, 3) >= k))
+                            al_bool(al_num_eq(k, 1)) or
+                            (
+                                (al_bool((not al_truthy(raw_p))) and al_bool((xa_air_r1_op_sw([sym("var"), vy], sw_m) <= 61))) or
+                                al_bool((xa_air_r1_y_headroom(vy, b, raw_p, def_m, ovf_m, idom, nb, 3) >= k))
+                            )
                         )
                     )
                 )

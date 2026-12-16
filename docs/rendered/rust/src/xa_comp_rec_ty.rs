@@ -5546,10 +5546,12 @@ fn xa_air_opt_r1_sar3_once(fn_: Val) -> Val {
     let idom = nth(2, pri);
     let sc = xa_air_r1_scan_blks(blocks, 0, nb, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let in_m = xa_air_r1_collect_in(blocks, 0, nb, blkidx, HashMap::new());
-    let p1 = xa_air_r1_prop_blks(blocks, 0, nb, HashMap::new(), HashMap::new(), vt);
+    let ur = xa_air_r1_ucnt_blks(blocks, 0, nb, HashMap::new(), HashMap::new());
+    let m8_0 = xa_air_r1_seed_m8_guards(blocks, 0, nb, blkidx, nth(0, sc), nth(1, sc), head(ur), HashMap::new());
+    let p1 = xa_air_r1_prop_blks(blocks, 0, nb, HashMap::new(), m8_0, vt);
     let sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1));
     let p2 = xa_air_r1_prop_blks(blocks, 0, nb, sw1b, tail(p1), vt);
-    let sw2b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p2));
+    let sw2b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p2)));
     let len_m = xa_air_bp_objlen_def_blk(blocks, 0, nb, vt, HashMap::new());
     let pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, HashMap::new());
     let ult_m = xa_air_r1_collect_ult(blocks, 0, nb, blkidx, pred_cnt, len_m, HashMap::new());
@@ -5572,7 +5574,6 @@ fn xa_air_opt_r1_sar3_once(fn_: Val) -> Val {
             HashMap::new()
         )
     };
-    let ur = xa_air_r1_ucnt_blks(blocks, 0, nb, HashMap::new(), HashMap::new());
     let ctx = vec![
         nth(0, sc),
         sw2b,
@@ -5850,8 +5851,17 @@ fn xa_air_r2_s3_factor_fn(fn_: Val, post_p: Val) -> Val {
     let vt = xa_air_fn_valtbl(fn_);
     let sc = xa_air_r1_scan_blks(blocks, 0, nb, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let in_m = xa_air_r1_collect_in(blocks, 0, nb, xa_air_fn_blkidx(fn_), HashMap::new());
-    let p1 = xa_air_r1_prop_blks(blocks, 0, nb, HashMap::new(), HashMap::new(), vt);
-    let sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1));
+    let p1 = xa_air_r1_prop_blks(blocks, 0, nb, HashMap::new(), xa_air_r1_seed_m8_guards(
+        blocks,
+        0,
+        nb,
+        xa_air_fn_blkidx(fn_),
+        nth(0, sc),
+        nth(1, sc),
+        None,
+        HashMap::new()
+    ), vt);
+    let sw1b = xa_air_r1_prop_bparams(blocks, 0, nb, in_m, xa_air_r1_prop_bparams(blocks, 0, nb, in_m, head(p1)));
     let caps = xa_air_fn_caps(fn_);
     let allow_lh = ((!numberp(caps)) || ((caps & 512) == 0));
     let cnt_m = xa_air_r2_s3f_count(blocks, 0, nb, nth(0, sc), (if al_truthy(&(allow_lh)) { sw1b } else { head(p1) }), tail(p1), nth(2, sc), nth(1, sc), post_p, allow_lh, HashMap::new());

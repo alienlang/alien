@@ -9171,6 +9171,10 @@ fn xa_air_r3mb_ver_hdrs(hdrs: Val, fn_: Val, blocks: Vec<Val>, nb: i64, preds_m:
                 (!(head(outs) == h)) &&
                 al_truthy(&(xa_air_v_has_attr_p(hat, "loop-header"))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(hat, "r3mlb-done"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(hat, "lv-bce-fh"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(hat, "lv-wfh"))))) &&
+                (!(bi.contains_key(concat(hnm, "_lf0")))) &&
+                (!(bi.contains_key(concat(hnm, "_lve0")))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(hat, "cold"))))) &&
                 (!(al_truthy(&(xa_air_v_has_attr_p(hat, "handler"))))) &&
                 (!it.contains_key(hnm)) &&

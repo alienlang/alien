@@ -6361,10 +6361,12 @@ func xaAirOptR1Sar3Once(fn any) any {
 	idom := nth(2, pri)
 	sc := xaAirR1ScanBlks(blocks, 0, nb, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{})
 	inM := xaAirR1CollectIn(blocks, 0, nb, blkidx, map[any]any{})
-	p1 := xaAirR1PropBlks(blocks, 0, nb, map[any]any{}, map[any]any{}, vt)
+	ur := xaAirR1UcntBlks(blocks, 0, nb, map[any]any{}, map[any]any{})
+	m80 := xaAirR1SeedM8Guards(blocks, 0, nb, blkidx, nth(0, sc), nth(1, sc), alHead(ur), map[any]any{})
+	p1 := xaAirR1PropBlks(blocks, 0, nb, map[any]any{}, m80, vt)
 	sw1b := xaAirR1PropBparams(blocks, 0, nb, inM, alHead(p1))
 	p2 := xaAirR1PropBlks(blocks, 0, nb, sw1b, alTail(p1), vt)
-	sw2b := xaAirR1PropBparams(blocks, 0, nb, inM, alHead(p2))
+	sw2b := xaAirR1PropBparams(blocks, 0, nb, inM, xaAirR1PropBparams(blocks, 0, nb, inM, alHead(p2)))
 	lenM := xaAirBpObjlenDefBlk(blocks, 0, nb, vt, map[any]any{})
 	predCnt := xaAirOptLDpPredCounts(blocks, 0, nb, blkidx, map[any]any{})
 	ultM := xaAirR1CollectUlt(blocks, 0, nb, blkidx, predCnt, lenM, map[any]any{})
@@ -6389,7 +6391,6 @@ func xaAirOptR1Sar3Once(fn any) any {
 			)
 		}
 	}()
-	ur := xaAirR1UcntBlks(blocks, 0, nb, map[any]any{}, map[any]any{})
 	ctx := []any{
 		nth(0, sc),
 		sw2b,
@@ -6711,8 +6712,24 @@ func xaAirR2S3FactorFn(fn any, postP any) any {
 	vt := xaAirFnValtbl(fn)
 	sc := xaAirR1ScanBlks(blocks, 0, nb, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{})
 	inM := xaAirR1CollectIn(blocks, 0, nb, xaAirFnBlkidx(fn), map[any]any{})
-	p1 := xaAirR1PropBlks(blocks, 0, nb, map[any]any{}, map[any]any{}, vt)
-	sw1b := xaAirR1PropBparams(blocks, 0, nb, inM, alHead(p1))
+	p1 := xaAirR1PropBlks(
+		blocks,
+		0,
+		nb,
+		map[any]any{},
+		xaAirR1SeedM8Guards(
+			blocks,
+			0,
+			nb,
+			xaAirFnBlkidx(fn),
+			nth(0, sc),
+			nth(1, sc),
+			nil,
+			map[any]any{},
+		),
+		vt,
+	)
+	sw1b := xaAirR1PropBparams(blocks, 0, nb, inM, xaAirR1PropBparams(blocks, 0, nb, inM, alHead(p1)))
 	caps := xaAirFnCaps(fn)
 	allowLh := ((!numberp(caps)) || ((caps & 512) == 0))
 	cntM := xaAirR2S3fCount(

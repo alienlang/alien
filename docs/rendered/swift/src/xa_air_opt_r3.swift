@@ -8484,6 +8484,10 @@ private func xaAirR3mbVerHdrs(_ hdrs: Any?, _ fn: Any?, _ blocks: [Any], _ nb: I
                 !(outs.0 == h) &&
                 (xaAirVHasAttrP(hat, "loop-header")) != nil &&
                 !((xaAirVHasAttrP(hat, "r3mlb-done")) != nil) &&
+                !((xaAirVHasAttrP(hat, "lv-bce-fh")) != nil) &&
+                !((xaAirVHasAttrP(hat, "lv-wfh")) != nil) &&
+                !(bi.index(forKey: hnm + "_lf0") != nil) &&
+                !(bi.index(forKey: hnm + "_lve0") != nil) &&
                 !((xaAirVHasAttrP(hat, "cold")) != nil) &&
                 !((xaAirVHasAttrP(hat, "handler")) != nil) &&
                 !(it.index(forKey: hnm) != nil) &&
