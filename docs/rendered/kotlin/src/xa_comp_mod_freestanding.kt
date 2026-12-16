@@ -3,20 +3,30 @@
 
 // Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 fun xaFsArgvFreestandingP(av: Any?): Any? {
-    when {
-        av == null -> {
-            return null
-        }
-        (av.first == "--target" && pairp(av.second)) -> {
-            val td = xaTgtLookup(av.second.first)
-            if (pairp(td) && xaTgtFreestandingP(td) != null) {
-                return true
-            } else {
-                return xaFsArgvFreestandingP(av.second.second)
+    if (!pairp(av)) {
+        return null
+    } else {
+        val a = av.first
+        val rest = av.second
+        when {
+            (a == "--target" && pairp(rest)) -> {
+                val td = xaTgtLookup(rest.first)
+                if (pairp(td) && xaTgtFreestandingP(td) != null) {
+                    return true
+                } else {
+                    return xaFsArgvFreestandingP(rest.second)
+                }
             }
-        }
-        else -> {
-            return xaFsArgvFreestandingP(av.second)
+            xaFfiCliObjValFlagP(a) != null -> {
+                if (pairp(rest)) {
+                    return xaFsArgvFreestandingP(rest.second)
+                } else {
+                    return null
+                }
+            }
+            else -> {
+                return xaFsArgvFreestandingP(rest)
+            }
         }
     }
 }

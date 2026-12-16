@@ -28,15 +28,25 @@ private fun xaXaoOptHooksAirX64(localSet: Any?, force: Any?): Any? {
 
 // Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
 private fun xaCliO2Loop(av: Any?): Any? {
-    when {
-        av == null -> {
-            return null
-        }
-        (av.first == "-O2" || av.first == "--O2") -> {
-            return true
-        }
-        else -> {
-            return xaCliO2Loop(av.second)
+    if (!pairp(av)) {
+        return null
+    } else {
+        val a = av.first
+        val rest = av.second
+        when {
+            (a == "-O2" || a == "--O2") -> {
+                return true
+            }
+            xaFfiCliObjValFlagP(a) != null -> {
+                if (pairp(rest)) {
+                    return xaCliO2Loop(rest.second)
+                } else {
+                    return null
+                }
+            }
+            else -> {
+                return xaCliO2Loop(rest)
+            }
         }
     }
 }
@@ -44,41 +54,41 @@ private fun xaCliO2Loop(av: Any?): Any? {
 // True when `-O2` or `--O2` was passed after `--` to the native compiler process.
 // !caps: (!io !try)
 fun xaCliO2P(): Any? {
-    val r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaCliO2Loop(xaObjCliAfterDd(r[1].second))
-    } else {
-        return null
-    }
+    return xaCliO2Loop(xaCliArgvAfterDd())
 }
 
 // Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
 private fun xaCliAcrLoop(av: Any?, mode: Any?): Any? {
-    when {
-        av == null -> {
-            return mode
-        }
-        av.first == "--acr-coop" -> {
-            return xaCliAcrLoop(av.second, "acr-coop")
-        }
-        av.first == "--acr" -> {
-            return xaCliAcrLoop(av.second, if (mode == "acr-coop") mode else "acr")
-        }
-        else -> {
-            return xaCliAcrLoop(av.second, mode)
+    if (!pairp(av)) {
+        return mode
+    } else {
+        val a = av.first
+        val rest = av.second
+        when {
+            a == "--acr-coop" -> {
+                return xaCliAcrLoop(rest, "acr-coop")
+            }
+            a == "--acr" -> {
+                return xaCliAcrLoop(rest, if (mode == "acr-coop") mode else "acr")
+            }
+            xaFfiCliObjValFlagP(a) != null -> {
+                if (pairp(rest)) {
+                    return xaCliAcrLoop(rest.second, mode)
+                } else {
+                    return mode
+                }
+            }
+            else -> {
+                return xaCliAcrLoop(rest, mode)
+            }
         }
     }
 }
 
 // Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
 // !caps: (!io !try)
-private fun xaCliAcrMode(): Any? {
-    val r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaCliAcrLoop(xaObjCliAfterDd(r[1].second), null)
-    } else {
-        return null
-    }
+fun xaCliAcrMode(): Any? {
+    return xaCliAcrLoop(xaCliArgvAfterDd(), null)
 }
 
 // Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.

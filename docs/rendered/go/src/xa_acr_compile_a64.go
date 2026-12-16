@@ -1872,7 +1872,7 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 // --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 // !caps: (!io !fs !try !jit)
 func xaAcrCompileA64ObjCli() any {
-	av := xaObjCliAfterDd(sysArgv())
+	av := xaCliSysArgvAfterDd()
 	defaults := alPut(alPut(map[any]any{}, "target", "aarch64-apple-darwin"), "lib-prefix", "")
 	opts := xaObjCliParse(av, defaults)
 	tgt := alGet(opts, "target")
@@ -1898,7 +1898,14 @@ func xaAcrCompileA64ObjCli() any {
 			libP,
 			libPfx,
 			xaObjMainNurseryBytesTd(alGet(opts, "gc-size"), _chk3),
-			alGet(opts, "fp-contract"),
+			func() any {
+				fpc := alGet(opts, "fp-contract")
+				if stringp(fpc) {
+					return fpc
+				} else {
+					return "off"
+				}
+			}(),
 		),
 	)
 }

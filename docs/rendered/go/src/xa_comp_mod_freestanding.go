@@ -177,17 +177,27 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 func xaFsArgvFreestandingP(av any) any {
-	if (av == nil) {
+	if (!pairp(av)) {
 		return nil
-	} else if (alEqual(alHead(av), "--target") && pairp(alTail(av))) {
-		td := xaTgtLookup(alHead(alTail(av)))
-		if (pairp(td) && alTruthy(xaTgtFreestandingP(td))) {
-			return true
-		} else {
-			return xaFsArgvFreestandingP(alTail(alTail(av)))
-		}
 	} else {
-		return xaFsArgvFreestandingP(alTail(av))
+		a := alHead(av)
+		rest := alTail(av)
+		if (alEqual(a, "--target") && pairp(rest)) {
+			td := xaTgtLookup(alHead(rest))
+			if (pairp(td) && alTruthy(xaTgtFreestandingP(td))) {
+				return true
+			} else {
+				return xaFsArgvFreestandingP(alTail(rest))
+			}
+		} else if alTruthy(xaFfiCliObjValFlagP(a)) {
+			if pairp(rest) {
+				return xaFsArgvFreestandingP(alTail(rest))
+			} else {
+				return nil
+			}
+		} else {
+			return xaFsArgvFreestandingP(rest)
+		}
 	}
 }
 

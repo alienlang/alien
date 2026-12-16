@@ -1536,7 +1536,7 @@ pub fn xa_acr_compile_a64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
 /// --gc-size sets the entry point's main nursery (16 KiB aligned on Apple).
 // !caps: (!io !fs !try !jit)
 pub fn xa_acr_compile_a64_obj_cli() -> Val {
-    let av = xa_obj_cli_after_dd(sys_argv());
+    let av = xa_cli_sys_argv_after_dd();
     let defaults = map_put(map_put(HashMap::new(), "target", "aarch64-apple-darwin"), "lib-prefix", "");
     let opts = xa_obj_cli_parse(av, defaults);
     let tgt = opts.get("target");
@@ -1570,7 +1570,14 @@ pub fn xa_acr_compile_a64_obj_cli() -> Val {
     xa_acr_obj_write_outputs(
         opts,
         out_obj,
-        xa_acr_compile_a64_obj_td_fpc(forms, _chk3, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3), opts.get("fp-contract"))
+        xa_acr_compile_a64_obj_td_fpc(forms, _chk3, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), _chk3), {
+            let fpc = opts.get("fp-contract");
+            if stringp(fpc) {
+                fpc
+            } else {
+                "off"
+            }
+        })
     )
 }
 

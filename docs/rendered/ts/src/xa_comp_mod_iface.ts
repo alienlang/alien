@@ -97,58 +97,59 @@ function xaXaoOptHooksAirX64(localSet: unknown, force_2: unknown): unknown {
 /** Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable). */
 // local
 function xaCliO2Loop(av: unknown): unknown {
-  if ((av === null)) {
+  if ((!pairp(av))) {
     return null;
-  } else if ((al_equal(head(av), "-O2") || al_equal(head(av), "--O2"))) {
-    return true;
   } else {
-    return xaCliO2Loop(tail(av));
+    const a = head(av);
+    const rest = tail(av);
+    if ((al_equal(a, "-O2") || al_equal(a, "--O2"))) {
+      return true;
+    } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaCliO2Loop(tail(rest));
+      } else {
+        return null;
+      }
+    } else {
+      return xaCliO2Loop(rest);
+    }
   }
 }
 
 /** True when `-O2` or `--O2` was passed after `--` to the native compiler process. */
 /** @caps (!io !try) */
 export function xaCliO2P(): unknown {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
-    return xaCliO2Loop(xaObjCliAfterDd(tail(al_at(r, 1n))));
-  } else {
-    return null;
-  }
+  return xaCliO2Loop(xaCliArgvAfterDd());
 }
 
 /** Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`. */
 // local
 function xaCliAcrLoop(av: unknown, mode: unknown): unknown {
-  if ((av === null)) {
+  if ((!pairp(av))) {
     return mode;
-  } else if (al_equal(head(av), "--acr-coop")) {
-    return xaCliAcrLoop(tail(av), sym("acr-coop"));
-  } else if (al_equal(head(av), "--acr")) {
-    return xaCliAcrLoop(tail(av), (al_eq(mode, sym("acr-coop")) ? mode : sym("acr")));
   } else {
-    return xaCliAcrLoop(tail(av), mode);
+    const a = head(av);
+    const rest = tail(av);
+    if (al_equal(a, "--acr-coop")) {
+      return xaCliAcrLoop(rest, sym("acr-coop"));
+    } else if (al_equal(a, "--acr")) {
+      return xaCliAcrLoop(rest, (al_eq(mode, sym("acr-coop")) ? mode : sym("acr")));
+    } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaCliAcrLoop(tail(rest), mode);
+      } else {
+        return mode;
+      }
+    } else {
+      return xaCliAcrLoop(rest, mode);
+    }
   }
 }
 
 /** Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable). */
-// local
 /** @caps (!io !try) */
-function xaCliAcrMode(): unknown {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
-    return xaCliAcrLoop(xaObjCliAfterDd(tail(al_at(r, 1n))), null);
-  } else {
-    return null;
-  }
+export function xaCliAcrMode(): unknown {
+  return xaCliAcrLoop(xaCliArgvAfterDd(), null);
 }
 
 /** Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub. */

@@ -41,11 +41,6 @@ function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte cou
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
-function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
-  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
-  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -812,26 +807,24 @@ function xaBeA64UseLseP(cmod) {
  * Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
  * last flag wins, else `nil`.
  */
-function xaBeA64CliLseAfterDdP(argv, seenDd, mode) {
+function xaBeA64CliLseAfterDdP(argv, mode) {
   if ((!pairp(argv))) {
     return mode;
   } else {
     const a = head(argv);
     const rest = tail(argv);
-    if ((!al_truthy(seenDd))) {
-      return xaBeA64CliLseAfterDdP(rest, al_equal(a, "--"), mode);
-    } else if (al_equal(a, "--a64-lse")) {
-      return xaBeA64CliLseAfterDdP(rest, true, sym("on"));
+    if (al_equal(a, "--a64-lse")) {
+      return xaBeA64CliLseAfterDdP(rest, sym("on"));
     } else if (al_equal(a, "--no-a64-lse")) {
-      return xaBeA64CliLseAfterDdP(rest, true, sym("off"));
+      return xaBeA64CliLseAfterDdP(rest, sym("off"));
     } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
       if (pairp(rest)) {
-        return xaBeA64CliLseAfterDdP(tail(rest), true, mode);
+        return xaBeA64CliLseAfterDdP(tail(rest), mode);
       } else {
         return mode;
       }
     } else {
-      return xaBeA64CliLseAfterDdP(rest, true, mode);
+      return xaBeA64CliLseAfterDdP(rest, mode);
     }
   }
 }
@@ -839,40 +832,29 @@ function xaBeA64CliLseAfterDdP(argv, seenDd, mode) {
 /** Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv. */
 /** @caps (!io !try) */
 function xaBeA64CliLseP() {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && pairp(al_vec_ref(r, 1n)))) {
-    return xaBeA64CliLseAfterDdP(tail(al_vec_ref(r, 1n)), null, null);
-  } else {
-    return null;
-  }
+  return xaBeA64CliLseAfterDdP(xaCliArgvAfterDd(), null);
 }
 
-/** Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags. */
+/** Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags. */
 // local
-function xaBeA64CliDpAfterDdP(argv, seenDd, mode) {
+function xaBeA64CliDpAfterDdP(argv, mode) {
   if ((!pairp(argv))) {
     return mode;
   } else {
     const a = head(argv);
     const rest = tail(argv);
-    if ((!al_truthy(seenDd))) {
-      return xaBeA64CliDpAfterDdP(rest, al_equal(a, "--"), mode);
-    } else if (al_equal(a, "--a64-dotprod")) {
-      return xaBeA64CliDpAfterDdP(rest, true, sym("on"));
+    if (al_equal(a, "--a64-dotprod")) {
+      return xaBeA64CliDpAfterDdP(rest, sym("on"));
     } else if (al_equal(a, "--no-a64-dotprod")) {
-      return xaBeA64CliDpAfterDdP(rest, true, sym("off"));
+      return xaBeA64CliDpAfterDdP(rest, sym("off"));
     } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
       if (pairp(rest)) {
-        return xaBeA64CliDpAfterDdP(tail(rest), true, mode);
+        return xaBeA64CliDpAfterDdP(tail(rest), mode);
       } else {
         return mode;
       }
     } else {
-      return xaBeA64CliDpAfterDdP(rest, true, mode);
+      return xaBeA64CliDpAfterDdP(rest, mode);
     }
   }
 }
@@ -880,16 +862,7 @@ function xaBeA64CliDpAfterDdP(argv, seenDd, mode) {
 /** Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv. */
 /** @caps (!io !try) */
 function xaBeA64CliDotprodP() {
-  const r = xaTry(
-    (() => {
-      return sysArgv();
-    })
-  );
-  if ((al_eq(al_vec_ref(r, 0n), sym("ok")) && pairp(al_vec_ref(r, 1n)))) {
-    return xaBeA64CliDpAfterDdP(tail(al_vec_ref(r, 1n)), null, null);
-  } else {
-    return null;
-  }
+  return xaBeA64CliDpAfterDdP(xaCliArgvAfterDd(), null);
 }
 
 /**

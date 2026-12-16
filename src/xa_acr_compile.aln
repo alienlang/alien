@@ -1748,7 +1748,7 @@
 ;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o (tc-r15, epoll reactor,
 ;; Bionic pthreads); --gc-size sets the executable's main nursery.
 (def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
-  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+  (let* ((av (xa-cli-sys-argv-after-dd))
          (defaults (put (put (map) "target" "x86-64-linux-android") "lib-prefix" ""))
          (opts (xa-obj-cli-parse av defaults))
          (tgt (get opts "target"))
@@ -1769,7 +1769,7 @@
     (xa-acr-obj-write-outputs opts out-obj
       (xa-acr-compile-x64-obj-td-fpc forms tgt o2 t lib-p lib-pfx
         (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt))
-        (get opts "fp-contract")))))
+        (let ((fpc (get opts "fp-contract"))) (if (stringp fpc) fpc "off"))))))
 
 ;; Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
 (def xa-acr-obj-write-outputs (opts out-obj res) (!io !fs !try)

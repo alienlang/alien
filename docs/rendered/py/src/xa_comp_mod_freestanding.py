@@ -52,16 +52,24 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
 def xa_fs_argv_freestanding_p(av):
-    if (av is None):
+    if (not pairp(av)):
         return None
-    elif (al_equal(head(av), "--target") and pairp(tail(av))):
-        td = xa_tgt_lookup(head(tail(av)))
-        if (pairp(td) and al_truthy(xa_tgt_freestanding_p(td))):
-            return True
-        else:
-            return xa_fs_argv_freestanding_p(tail(tail(av)))
     else:
-        return xa_fs_argv_freestanding_p(tail(av))
+        a = head(av)
+        rest = tail(av)
+        if (al_equal(a, "--target") and pairp(rest)):
+            td = xa_tgt_lookup(head(rest))
+            if (pairp(td) and al_truthy(xa_tgt_freestanding_p(td))):
+                return True
+            else:
+                return xa_fs_argv_freestanding_p(tail(rest))
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_fs_argv_freestanding_p(tail(rest))
+            else:
+                return None
+        else:
+            return xa_fs_argv_freestanding_p(rest)
 
 # True when string `s` starts with prefix `pfx`.
 # local

@@ -1111,6 +1111,41 @@ func xaAirRtPalFfiErrorsAndPointers() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_ffi_null_ptr",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), []any{alSym("i64->val"), 0}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_ptr_null_p",
+			[]any{[]any{alSym("pv"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("$x8"),
+				[]any{
+					alSym("w"),
+					[]any{alSym("val->i64"), alSym("pv")},
+					alSym("tg"),
+					[]any{alSym("and"), alSym("w"), 7},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("and"), []any{alSym("!="), alSym("tg"), 0}, []any{alSym("!="), alSym("tg"), 6}},
+					[]any{alSym("tailcall"), "rt_err_not_num_val"},
+				},
+				[]any{
+					alSym("ret"),
+					[]any{alSym("if"), []any{alSym("=="), alSym("w"), 0}, []any{alSym("true")}, []any{nil}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_ffi_ptr_add",
 			[]any{[]any{alSym("pv"), alSym("val")}, []any{alSym("offv"), alSym("val")}},
 			alSym("val"),

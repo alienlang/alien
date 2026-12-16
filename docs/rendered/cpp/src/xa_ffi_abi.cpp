@@ -473,8 +473,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
-template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
-inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] AlVal xa_ffi_parse_params_loop_opts(auto ps, auto seen, auto acc, auto ctx, auto allow_cfn, auto in_cfn);
 [[nodiscard]] AlVal xa_ffi_sigs_equal_p(auto p1, auto r1, auto p2, auto r2);
@@ -1396,29 +1394,27 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_ffi_cli_obj_val_flag_p(auto a) {
   return xa_set_has(
     a,
-    " --target --out-obj --gc-size --lib-prefix --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root "
+    " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "
   );
 }
 
-/// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
-[[nodiscard]] AlVal xa_ffi_cli_strict_c_abi_after_dd_p(auto argv, auto seen_dd) {
+/// Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
+[[nodiscard]] AlVal xa_ffi_cli_strict_c_abi_after_dd_p(auto argv) {
   if (!al_is_pair(argv)) {
     return nullptr;
   } else {
     const auto a = al_head(argv);
     const auto rest = al_tail(argv);
-    if (!al_truthy(seen_dd)) {
-      return xa_ffi_cli_strict_c_abi_after_dd_p(rest, al_equal(a, "--"));
-    } else if (al_equal(a, "--strict-c-abi")) {
+    if (al_equal(a, "--strict-c-abi")) {
       return true;
     } else if (al_truthy(xa_ffi_cli_obj_val_flag_p(a))) {
       if (al_is_pair(rest)) {
-        return xa_ffi_cli_strict_c_abi_after_dd_p(al_tail(rest), true);
+        return xa_ffi_cli_strict_c_abi_after_dd_p(al_tail(rest));
       } else {
         return nullptr;
       }
     } else {
-      return xa_ffi_cli_strict_c_abi_after_dd_p(rest, true);
+      return xa_ffi_cli_strict_c_abi_after_dd_p(rest);
     }
   }
 }
@@ -1426,14 +1422,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_ffi_cli_strict_c_abi_p() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_ffi_cli_strict_c_abi_after_dd_p(al_tail(al_at_c<1>(r)), nullptr);
-  } else {
-    return nullptr;
-  }
+  return xa_ffi_cli_strict_c_abi_after_dd_p(xa_cli_argv_after_dd());
 }
 
 /// Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
@@ -3597,6 +3586,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                   "rt_prim_oob_val",
                   "rt_div_zero",
                   "rt_b_error",
+                  "rt_b_error_str",
                   "rt_sb_stack_err",
                   "rt_b_char_code_at",
                   "rt_b_string_length",

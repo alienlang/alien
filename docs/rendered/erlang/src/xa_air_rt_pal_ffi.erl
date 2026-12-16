@@ -594,6 +594,21 @@ xa_air_rt_pal_ffi_errors_and_pointers() ->
                 [ret, res]
             ]
         ],
+        [routine, "rt_ffi_null_ptr", nil, '->', [val], [attrs, noguard], [ret, ['i64->val', 0]]],
+        [
+            routine,
+            "rt_ffi_ptr_null_p",
+            [[pv, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                '$x8',
+                [w, ['val->i64', pv], tg, ['and', w, 7]],
+                ['if', ['and', ['!=', tg, 0], ['!=', tg, 6]], [tailcall, "rt_err_not_num_val"]],
+                [ret, ['if', ['==', w, 0], ['$alien:sym:true'], [nil]]]
+            ]
+        ],
         [
             routine,
             "rt_ffi_ptr_add",

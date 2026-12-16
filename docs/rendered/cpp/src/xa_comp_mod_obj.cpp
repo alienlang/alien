@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 230 fns, 0 structs | 24 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5697,36 +5697,50 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Skip argv tokens up to and including the first "--" delimiter.
+/// Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
+/// skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
 [[nodiscard]] AlVal xa_obj_cli_after_dd(auto av) {
-  if (al_is_null(av)) {
-    return nullptr;
-  } else if (al_equal(al_head(av), "--")) {
-    return al_tail(av);
-  } else {
-    return xa_obj_cli_after_dd(al_tail(av));
-  }
-}
-
-/// Match the ELF/XAO verification flag only in the first slot after the real option delimiter.
-// local
-[[nodiscard]] AlVal xa_cli_verify_ir_loop(auto av) {
-  if (al_is_null(av)) {
+  if (!al_is_pair(av)) {
     return nullptr;
   } else {
     const auto a = al_head(av);
     const auto rest = al_tail(av);
     if (al_equal(a, "--")) {
-      return (al_is_pair(rest) && al_equal(al_head(rest), "--verify-ir"));
+      return rest;
     } else if (al_truthy(xa_cli_val_flag_p(a))) {
       if (al_is_pair(rest)) {
-        return xa_cli_verify_ir_loop(al_tail(rest));
+        return xa_obj_cli_after_dd(al_tail(rest));
       } else {
         return nullptr;
       }
     } else {
-      return xa_cli_verify_ir_loop(rest);
+      return xa_obj_cli_after_dd(rest);
     }
+  }
+}
+
+/// Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
+/// value-flag arguments).
+// effects: !io
+[[nodiscard]] AlVal xa_cli_sys_argv_after_dd() {
+  const auto av = al_sys_argv();
+  if (al_is_pair(av)) {
+    return xa_obj_cli_after_dd(al_tail(av));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable.
+// effects: (!io !try)
+[[nodiscard]] AlVal xa_cli_argv_after_dd() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_sys_argv();
+  });
+  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
+    return xa_obj_cli_after_dd(al_tail(al_at_c<1>(r)));
+  } else {
+    return nullptr;
   }
 }
 
@@ -5734,14 +5748,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 // effects: (!io !try)
 [[nodiscard]] AlVal xa_cli_verify_ir_p() {
-  const auto r = al_try([=]() -> AlVal {
-    return al_sys_argv();
-  });
-  if (al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_pair(al_at_c<1>(r))) {
-    return xa_cli_verify_ir_loop(al_tail(al_at_c<1>(r)));
-  } else {
-    return nullptr;
-  }
+  const auto av = xa_cli_argv_after_dd();
+  return (al_is_pair(av) && al_equal(al_head(av), "--verify-ir"));
 }
 
 /// Split a newline-delimited manifest string into trimmed non-empty file path lines.
@@ -6018,7 +6026,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 // effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_cli() {
-  const auto av = xa_obj_cli_after_dd(al_sys_argv());
+  const auto av = xa_cli_sys_argv_after_dd();
   if (al_truthy(xa_fs_argv_freestanding_p(av))) {
     return xa_fs_compile_cli(av);
   } else {
@@ -6298,7 +6306,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     nursery_bytes,
     al_get(opts, "eval-host"),
     al_get(opts, "verify-ir"),
-    al_get(opts, "fp-contract")
+    [&]() -> AlVal {
+      const auto fpc = al_get(opts, "fp-contract");
+      if (al_is_str(fpc)) {
+        return fpc;
+      } else {
+        return "off";
+      }
+    }()
   ));
   if (al_truthy(xa_tgt_coff_p(td0)) || al_truthy(xa_tgt_wasm_p(td0))) {
     return int64_t{0};

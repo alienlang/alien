@@ -68,17 +68,27 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /** Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias). */
 export function xaFsArgvFreestandingP(av: unknown): unknown {
-  if ((av === null)) {
+  if ((!pairp(av))) {
     return null;
-  } else if ((al_equal(head(av), "--target") && pairp(tail(av)))) {
-    const td = xaTgtLookup(head(tail(av)));
-    if ((pairp(td) && al_truthy(xaTgtFreestandingP(td)))) {
-      return true;
-    } else {
-      return xaFsArgvFreestandingP(tail(tail(av)));
-    }
   } else {
-    return xaFsArgvFreestandingP(tail(av));
+    const a = head(av);
+    const rest = tail(av);
+    if ((al_equal(a, "--target") && pairp(rest))) {
+      const td = xaTgtLookup(head(rest));
+      if ((pairp(td) && al_truthy(xaTgtFreestandingP(td)))) {
+        return true;
+      } else {
+        return xaFsArgvFreestandingP(tail(rest));
+      }
+    } else if (al_truthy(xaFfiCliObjValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaFsArgvFreestandingP(tail(rest));
+      } else {
+        return null;
+      }
+    } else {
+      return xaFsArgvFreestandingP(rest);
+    }
   }
 }
 

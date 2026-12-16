@@ -782,26 +782,24 @@ func xaBeA64UseLseP(_ cmod: Any?) -> Any? {
 
 /// Scan argv tail after `--` for `--a64-lse` (`'on`) / `--no-a64-lse` (`'off`), skipping value-taking object flags;
 /// last flag wins, else `nil`.
-func xaBeA64CliLseAfterDdP(_ argv: Any?, _ seenDd: Any?, _ mode: Any?) -> Any? {
+func xaBeA64CliLseAfterDdP(_ argv: Any?, _ mode: Any?) -> Any? {
     if !pairp(argv) {
         return mode
     } else {
         let a = argv.0
         let rest = argv.1
-        if !(seenDd != nil) {
-            return xaBeA64CliLseAfterDdP(rest, a == "--", mode)
-        } else if a == "--a64-lse" {
-            return xaBeA64CliLseAfterDdP(rest, true, "on")
+        if a == "--a64-lse" {
+            return xaBeA64CliLseAfterDdP(rest, "on")
         } else if a == "--no-a64-lse" {
-            return xaBeA64CliLseAfterDdP(rest, true, "off")
+            return xaBeA64CliLseAfterDdP(rest, "off")
         } else if xaFfiCliObjValFlagP(a) != nil {
             if pairp(rest) {
-                return xaBeA64CliLseAfterDdP(rest.1, true, mode)
+                return xaBeA64CliLseAfterDdP(rest.1, mode)
             } else {
                 return mode
             }
         } else {
-            return xaBeA64CliLseAfterDdP(rest, true, mode)
+            return xaBeA64CliLseAfterDdP(rest, mode)
         }
     }
 }
@@ -809,35 +807,28 @@ func xaBeA64CliLseAfterDdP(_ argv: Any?, _ seenDd: Any?, _ mode: Any?) -> Any? {
 /// Return `'on`, `'off`, or `nil` based on `--a64-lse` / `--no-a64-lse` after `--` in compiler process argv.
 // !caps: (!io !try)
 func xaBeA64CliLseP() -> Any? {
-    let r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaBeA64CliLseAfterDdP(r[1].1, nil, nil)
-    } else {
-        return nil
-    }
+    return xaBeA64CliLseAfterDdP(xaCliArgvAfterDd(), nil)
 }
 
-/// Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
-private func xaBeA64CliDpAfterDdP(_ argv: Any?, _ seenDd: Any?, _ mode: Any?) -> Any? {
+/// Scan delimited post-`--` argv for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+private func xaBeA64CliDpAfterDdP(_ argv: Any?, _ mode: Any?) -> Any? {
     if !pairp(argv) {
         return mode
     } else {
         let a = argv.0
         let rest = argv.1
-        if !(seenDd != nil) {
-            return xaBeA64CliDpAfterDdP(rest, a == "--", mode)
-        } else if a == "--a64-dotprod" {
-            return xaBeA64CliDpAfterDdP(rest, true, "on")
+        if a == "--a64-dotprod" {
+            return xaBeA64CliDpAfterDdP(rest, "on")
         } else if a == "--no-a64-dotprod" {
-            return xaBeA64CliDpAfterDdP(rest, true, "off")
+            return xaBeA64CliDpAfterDdP(rest, "off")
         } else if xaFfiCliObjValFlagP(a) != nil {
             if pairp(rest) {
-                return xaBeA64CliDpAfterDdP(rest.1, true, mode)
+                return xaBeA64CliDpAfterDdP(rest.1, mode)
             } else {
                 return mode
             }
         } else {
-            return xaBeA64CliDpAfterDdP(rest, true, mode)
+            return xaBeA64CliDpAfterDdP(rest, mode)
         }
     }
 }
@@ -845,12 +836,7 @@ private func xaBeA64CliDpAfterDdP(_ argv: Any?, _ seenDd: Any?, _ mode: Any?) ->
 /// Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
 // !caps: (!io !try)
 func xaBeA64CliDotprodP() -> Any? {
-    let r = xaTry({ sysArgv() })
-    if (r[0] == "ok" && pairp(r[1])) {
-        return xaBeA64CliDpAfterDdP(r[1].1, nil, nil)
-    } else {
-        return nil
-    }
+    return xaBeA64CliDpAfterDdP(xaCliArgvAfterDd(), nil)
 }
 
 /// Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
