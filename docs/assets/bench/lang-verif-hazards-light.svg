@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 433" width="390" height="433" role="img" aria-label="Static Verification Hazards">
+  <title>Static Verification Hazards</title>
+  <desc>7-language static verification hazard audit (mutation, pointers, manual alloc, unsafe, FFI, int64 UB).</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="429.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Static Verification Hazards</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Mutation, ptrs, unsafe, FFI &amp; UB sites</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Linear · Lower is better</text>
+  <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien (--pure)</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">0 hazards</text>
+  <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#57606a">Erlang (OTP)</text>
+  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">2</text>
+  <text x="16.0" y="145.0" font-size="13.0" font-style="italic" fill="#6e7781">484x fewer than C11 (too small for linear bar)</text>
+  <text x="16.0" y="173.0" font-size="14.5" font-weight="600" fill="#57606a">Python</text>
+  <text x="370.0" y="173.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">106</text>
+  <rect x="16.0" y="180.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="180.0" width="38.8" height="11.0" rx="4" fill="#4f46e5"/>
+  <text x="16.0" y="211.0" font-size="14.5" font-weight="600" fill="#57606a">Rust</text>
+  <text x="370.0" y="211.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">146</text>
+  <rect x="16.0" y="218.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="218.0" width="53.4" height="11.0" rx="4" fill="#b45309"/>
+  <text x="16.0" y="249.0" font-size="14.5" font-weight="600" fill="#57606a">Go</text>
+  <text x="370.0" y="249.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">342</text>
+  <rect x="16.0" y="256.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="256.0" width="125.1" height="11.0" rx="4" fill="#0284c7"/>
+  <text x="16.0" y="287.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js</text>
+  <text x="370.0" y="287.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">526</text>
+  <rect x="16.0" y="294.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="294.0" width="192.4" height="11.0" rx="4" fill="#16a34a"/>
+  <text x="16.0" y="325.0" font-size="14.5" font-weight="600" fill="#57606a">C11</text>
+  <text x="370.0" y="325.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">968</text>
+  <rect x="16.0" y="332.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="332.0" width="354.0" height="11.0" rx="4" fill="#475569"/>
+  <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien: 0 static verification hazards</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">vs 146 Rust · 342 Go · 968 C11</text>
+</svg>
