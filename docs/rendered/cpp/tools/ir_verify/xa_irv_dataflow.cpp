@@ -4853,7 +4853,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 /// scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-// local
 [[nodiscard]] bool xav_fx_slot_skip_p(std::vector<AlVal> ins, int64_t tr) {
   const auto xar_case_k = al_head(ins);
   if (al_is_int(xar_case_k)) {
@@ -5007,13 +5006,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if ((tr < int64_t{0}) || (tr == int64_t{5}) || (!((kill_m & xav_bitm(tr)) == int64_t{0}))) {
         return nullptr;
       } else {
-        const auto prev = al_at(imap, al_fx_sub(k, int64_t{1}));
-        if ((al_head(prev) == int64_t{25}) &&
-          (al_nth(int64_t{1}, prev) == tr) &&
-          (al_fx_sub(k, int64_t{2}) >= s)) {
-          const auto r2 = al_nth(int64_t{2}, prev);
-          const auto s1 = xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), tr, nullptr);
-          const auto s2 = al_if((al_is_int(r2) && (!(r2 == int64_t{5})) && (!(r2 == tr))), [&]() { return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{2}), r2, nullptr); }, [&]() { return nullptr; });
+        const auto [oi, _ekm, killed] = xav_fx_guard_find_or(imap, s, al_fx_sub(k, int64_t{1}), tr, int64_t{0}, nullptr);
+        if ((oi >= s) && (al_fx_sub(oi, int64_t{1}) >= s)) {
+          const auto r2 = al_nth(int64_t{2}, al_at(imap, oi));
+          const auto s1 = xav_fx_guard_slot_scan(imap, s, al_fx_sub(oi, int64_t{1}), tr, killed);
+          const auto s2 = al_if((al_is_int(r2) && (!(r2 == int64_t{5})) && (!(r2 == tr))), [&]() { return xav_fx_guard_slot_scan(imap, s, al_fx_sub(oi, int64_t{1}), r2, killed); }, [&]() { return nullptr; });
           if ((!al_is_null(s1)) && (!al_is_null(s2)) && (!(s1 == s2))) {
             return al_list(s1, s2);
           } else if (!al_is_null(s1)) {
@@ -5143,29 +5140,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 // local
 [[nodiscard]] int64_t xav_fx_guard_mask(XaiInstVec imap, int64_t s, int64_t k, int64_t reg, int64_t kill_m, auto eq0) {
-  const auto km = ((int64_t{65535} ^ kill_m) & int64_t{65535});
-  if ((al_fx_sub(k, int64_t{1}) >= s) &&
-    al_truthy([&]() -> AlVal {
-      const auto p = al_at(imap, al_fx_sub(k, int64_t{1}));
-      return ((al_head(p) == int64_t{25}) && (al_nth(int64_t{1}, p) == reg));
-    }())) {
-    const auto p = al_at(imap, al_fx_sub(k, int64_t{1}));
-    const auto r2 = al_nth(int64_t{2}, p);
-    const auto vids = xav_vid_sim_loop(
-      imap,
-      s,
-      al_fx_sub(k, int64_t{1}),
-      xav_eq_to_vids(eq0, int64_t{0}, AlMap{}),
-      int64_t{16}
-    );
-    const auto v1 = al_map_get_or(vids, reg, reg);
-    const auto v2 = al_map_get_or(vids, r2, r2);
-    return (xav_vid_match_mask_loop(vids, v1, v2, int64_t{0}, int64_t{0}) & km);
-  } else {
-    const auto vids = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, int64_t{0}, AlMap{}), int64_t{16});
-    const auto v1 = al_map_get_or(vids, reg, reg);
-    return (xav_vid_match_mask_loop(vids, v1, v1, int64_t{0}, int64_t{0}) & km);
-  }
+  const auto vk = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, int64_t{0}, AlMap{}), int64_t{16});
+  const auto m0 = xav_vid_match_mask_loop(
+    vk,
+    al_narrow<int64_t>(al_map_get_or(vk, reg, reg)),
+    al_narrow<int64_t>(al_map_get_or(vk, reg, reg)),
+    int64_t{0},
+    int64_t{0}
+  );
+  const auto [oi, ekm, _killed] = xav_fx_guard_find_or(imap, s, al_fx_sub(k, int64_t{1}), reg, int64_t{0}, nullptr);
+  const auto m1 = [&]() -> AlVal {
+    if (oi < s) {
+      return int64_t{0};
+    } else {
+      const auto vids = xav_vid_sim_loop(imap, s, oi, xav_eq_to_vids(eq0, int64_t{0}, AlMap{}), int64_t{16});
+      const auto r2 = al_nth(int64_t{2}, al_at(imap, oi));
+      return (xav_vid_match_mask_loop(
+        vids,
+        al_narrow<int64_t>(al_map_get_or(vids, reg, reg)),
+        al_narrow<int64_t>(al_map_get_or(vids, r2, r2)),
+        int64_t{0},
+        int64_t{0}
+      ) & ((int64_t{65535} ^ ekm) & int64_t{65535}));
+    }
+  }();
+  return ((m0 | m1) & ((int64_t{65535} ^ kill_m) & int64_t{65535}));
 }
 
 /// Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every

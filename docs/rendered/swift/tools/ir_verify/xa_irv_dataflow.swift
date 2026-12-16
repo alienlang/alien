@@ -2967,7 +2967,7 @@ func xavAmirCopyEq(_ n: Int64, _ nb: Int64, _ bmap: XaiBlkVec, _ imap: XaiInstVe
 
 /// Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 /// scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-private func xavFxSlotSkipP(_ ins: [Any], _ tr: Int64) -> Bool {
+func xavFxSlotSkipP(_ ins: [Any], _ tr: Int64) -> Bool {
     switch ins.0 {
     case 1, 2, 4, 14, 15, 16, 38, 40, 42, 44, 56, 120, 135, 143, 148, 163, 187, 245, 246, 247, 261:
         let d = nth(1, ins)
@@ -3076,11 +3076,11 @@ func xavFxGuardSlot(_ imap: XaiInstVec, _ s: Int64, _ e: Int64) -> XaiIntList {
             if (tr < 0 || tr == 5 || !((killM & xavBitm(tr)) == 0)) {
                 return nil
             } else {
-                let prev = imap[Int(k - 1)]
-                if (prev.0 == 25 && nth(1, prev) == tr && (k - 2) >= s) {
-                    let r2 = nth(2, prev)
-                    let s1 = xavFxGuardSlotScan(imap, s, k - 2, tr, nil)
-                    let s2 = ((numberp(r2) && !(r2 == 5) && !(r2 == tr)) ? xavFxGuardSlotScan(imap, s, k - 2, r2, nil) : nil)
+                let (oi, _ekm, killed) = xavFxGuardFindOr(imap, s, k - 1, tr, 0, nil)
+                if (oi >= s && (oi - 1) >= s) {
+                    let r2 = nth(2, imap[Int(oi)])
+                    let s1 = xavFxGuardSlotScan(imap, s, oi - 1, tr, killed)
+                    let s2 = ((numberp(r2) && !(r2 == 5) && !(r2 == tr)) ? xavFxGuardSlotScan(imap, s, oi - 1, r2, killed) : nil)
                     if (s1 != nil && s2 != nil && !(s1 == s2)) {
                         return [s1, s2]
                     } else if s1 != nil {
@@ -3204,23 +3204,19 @@ func xavFxFlagSlotEdge(_ imap: XaiInstVec, _ s: Int64, _ e: Int64, _ l2b: XaiStr
 /// Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
 /// `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 private func xavFxGuardMask(_ imap: XaiInstVec, _ s: Int64, _ k: Int64, _ reg: Int64, _ killM: Int64, _ eq0: Any?) -> Int64 {
-    let km = (65535 ^ killM) & 65535
-    if ((k - 1) >= s &&
-        ({
-            let p = imap[Int(k - 1)]
-            return (p.0 == 25 && nth(1, p) == reg)
-        }())) {
-        let p = imap[Int(k - 1)]
-        let r2 = nth(2, p)
-        let vids = xavVidSimLoop(imap, s, k - 1, xavEqToVids(eq0, 0, [:]), 16)
-        let v1 = vids[reg, default: reg]
-        let v2 = vids[r2, default: r2]
-        return xavVidMatchMaskLoop(vids, v1, v2, 0, 0) & km
-    } else {
-        let vids = xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0, [:]), 16)
-        let v1 = vids[reg, default: reg]
-        return xavVidMatchMaskLoop(vids, v1, v1, 0, 0) & km
-    }
+    let vk = xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0, [:]), 16)
+    let m0 = xavVidMatchMaskLoop(vk, vk[reg, default: reg], vk[reg, default: reg], 0, 0)
+    let (oi, ekm, _killed) = xavFxGuardFindOr(imap, s, k - 1, reg, 0, nil)
+    let m1 = ({
+        if oi < s {
+            return 0
+        } else {
+            let vids = xavVidSimLoop(imap, s, oi, xavEqToVids(eq0, 0, [:]), 16)
+            let r2 = nth(2, imap[Int(oi)])
+            return xavVidMatchMaskLoop(vids, vids[reg, default: reg], vids[r2, default: r2], 0, 0) & ((65535 ^ ekm) & 65535)
+        }
+    }())
+    return (m0 | m1) & ((65535 ^ killM) & 65535)
 }
 
 /// Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every

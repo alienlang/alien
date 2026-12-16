@@ -3053,8 +3053,7 @@ pub fn xav_amir_copy_eq(n: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llis
 
 /// Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 /// scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-// local
-fn xav_fx_slot_skip_p(ins: Vec<Val>, tr: i64) -> bool {
+pub fn xav_fx_slot_skip_p(ins: Vec<Val>, tr: i64) -> bool {
     match head(ins) {
         1 | 2 | 4 | 14 | 15 | 16 | 38 | 40 | 42 | 44 | 56 | 120 | 135 | 143 | 148 | 163 | 187 | 245 | 246 | 247 | 261 => {
             let d = nth(1, ins);
@@ -3171,12 +3170,12 @@ pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> XaiIntList {
             if ((tr < 0) || (tr == 5) || (!((kill_m & xav_bitm(tr)) == 0))) {
                 None
             } else {
-                let prev = al_at(imap, al_wrap((k - 1)));
-                if ((head(prev) == 25) && (nth(1, prev) == tr) && (al_wrap((k - 2)) >= s)) {
-                    let r2 = nth(2, prev);
-                    let s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr, None);
+                let (oi, _ekm, killed) = xav_fx_guard_find_or(imap, s, al_wrap((k - 1)), tr, 0, None);
+                if ((oi >= s) && (al_wrap((oi - 1)) >= s)) {
+                    let r2 = nth(2, al_at(imap, oi));
+                    let s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((oi - 1)), tr, killed);
                     let s2 = if (numberp(r2) && (!(r2 == 5)) && (!(r2 == tr))) {
-                        xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2, None)
+                        xav_fx_guard_slot_scan(imap, s, al_wrap((oi - 1)), r2, killed)
                     } else {
                         None
                     };
@@ -3293,23 +3292,19 @@ pub fn xav_fx_flag_slot_edge(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap
 /// `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 // local
 fn xav_fx_guard_mask(imap: XaiInstVec, s: i64, k: i64, reg: i64, kill_m: i64, eq0: Val) -> i64 {
-    let km = ((65535 ^ kill_m) & 65535);
-    if ((al_wrap((k - 1)) >= s) &&
-        al_truthy(&({
-            let p = al_at(imap, al_wrap((k - 1)));
-            ((head(p) == 25) && (nth(1, p) == reg))
-        }))) {
-        let p = al_at(imap, al_wrap((k - 1)));
-        let r2 = nth(2, p);
-        let vids = xav_vid_sim_loop(imap, s, al_wrap((k - 1)), xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
-        let v1 = al_map_get_or(vids, reg, reg);
-        let v2 = al_map_get_or(vids, r2, r2);
-        (xav_vid_match_mask_loop(vids, v1, v2, 0, 0) & km)
+    let vk = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+    let m0 = xav_vid_match_mask_loop(vk, al_map_get_or(vk, reg, reg), al_map_get_or(vk, reg, reg), 0, 0);
+    let (oi, ekm, _killed) = xav_fx_guard_find_or(imap, s, al_wrap((k - 1)), reg, 0, None);
+    let m1 = if (oi < s) {
+        0
     } else {
-        let vids = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
-        let v1 = al_map_get_or(vids, reg, reg);
-        (xav_vid_match_mask_loop(vids, v1, v1, 0, 0) & km)
-    }
+        {
+            let vids = xav_vid_sim_loop(imap, s, oi, xav_eq_to_vids(eq0, 0, HashMap::new()), 16);
+            let r2 = nth(2, al_at(imap, oi));
+            (xav_vid_match_mask_loop(vids, al_map_get_or(vids, reg, reg), al_map_get_or(vids, r2, r2), 0, 0) & ((65535 ^ ekm) & 65535))
+        }
+    };
+    ((m0 | m1) & ((65535 ^ kill_m) & 65535))
 }
 
 /// Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every
