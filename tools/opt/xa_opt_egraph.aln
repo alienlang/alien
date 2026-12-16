@@ -1,45 +1,82 @@
-;;; xa_opt_egraph.aln -- alien-opt shard 4: the HAMT-backed e-graph equality saturation engine and Bellman-Ford extraction with
-;;; spanning-forest proof explanation.
+;;; xa_opt_egraph.aln -- alien-opt shard 4: the pvec/flat-array e-graph equality saturation engine and Bellman-Ford extraction
+;;; with spanning-forest proof explanation.
 ;;; Concatenated after xa_opt_laws_verify.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
 
 ;;; ============================================================================
-;;; Section 6: HAMT-Backed E-Graph Equality Saturation Engine
+;;; Section 6: Pvec & Flat-Array E-Graph Equality Saturation Engine
 ;;; ============================================================================
 ;;;
-;;; E-Graph state vector (vec 8):
-;;;   0: next-id (fixnum)
-;;;   1: uf      (HAMT nid -> parent-nid)
-;;;   2: raw     (HAMT nid -> ndata = (vec enode expr expr-size pure-p))
+;;; E-Graph state vector (vec 9):
+;;;   0: next-id (i64)
+;;;   1: uf-par  ((pvec i64) nid -> parent-nid, self for roots)
+;;;   2: raw-pv  ((pvec vec) nid -> ndata = (vec enode expr expr-size pure-p))
 ;;;   3: hcons   (HAMT canon-enode -> nid)
-;;;   4: classes (HAMT root-cid -> list of canonical nids)
+;;;   4: cls-pv  ((pvec xao-int-list) root-cid -> list of canonical nids, nil for non-roots)
 ;;;   5: pedges  (list of (vec u v kind rule-name dir))
-;;;   6: reduced (HAMT nid -> t)
+;;;   6: red-pv  ((pvec bool) nid -> t if reduced, else nil)
 ;;;   7: op-nids (HAMT op-sym -> list of canonical nids)
+;;;   8: uf-rank ((pvec i64) root-nid -> lowest-ID root height)
 ;;;
 ;;; E-node shape:
 ;;;   (leaf . val)
 ;;;   (app op-sym (c1 c2 ...))
 
-;; Construct an empty 8-slot HAMT-backed e-graph state vector.
+;; Construct an empty 9-slot e-graph state vector backed by dense 32-way persistent vectors.
 (def xao-eg-empty ()
-  (vec 0 (map) (map) (map) (map) nil (map) (map)))
+  (vec 0 (pvec-empty) (pvec-empty) (map) (pvec-empty) nil (pvec-empty) (map) (pvec-empty)))
 
 ;; Return the next fresh e-node ID counter from an e-graph.
 (def xao-eg-next ((eg vec)) -> i64 (at eg 0))
-;; Return the union-find parent HAMT from an e-graph.
-(def xao-eg-uf ((eg vec)) -> xao-int-map (at eg 1))
-;; Return the node-ID to node-data HAMT from an e-graph.
-(def xao-eg-raw ((eg vec)) -> xao-raw-table (at eg 2))
+;; Return the union-find parent persistent vector from an e-graph.
+(def xao-eg-uf ((eg vec)) -> (pvec i64) (at eg 1))
+;; Return the internal node-ID to node-data persistent vector from an e-graph.
+(def- xao-eg-raw-pv ((eg vec)) -> (pvec vec) (at eg 2))
 ;; Return the canonical e-node hash-consing HAMT from an e-graph.
 (def xao-eg-hcons ((eg vec)) -> xao-hcons-map (at eg 3))
-;; Return the root class-ID to member node-ID list HAMT from an e-graph.
-(def xao-eg-classes ((eg vec)) -> xao-class-map (at eg 4))
+;; Return the internal root class-ID to member node-ID list persistent vector from an e-graph.
+(def- xao-eg-cls-pv ((eg vec)) -> (pvec xao-int-list) (at eg 4))
 ;; Return the accumulated proof-edge list recording every union and congruence merge.
 (def xao-eg-pedges ((eg vec)) -> (list vec) (at eg 5))
-;; Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-(def xao-eg-reduced ((eg vec)) -> xao-int-set (at eg 6))
+;; Return the internal reduced-flag persistent vector from an e-graph.
+(def- xao-eg-red-pv ((eg vec)) -> (pvec bool) (at eg 6))
 ;; Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
 (def xao-eg-opnids ((eg vec)) -> xao-opnids-map (at eg 7))
+;; Return the internal union-find rank persistent vector from an e-graph.
+(def- xao-eg-rank-pv ((eg vec)) -> (pvec i64) (at eg 8))
+
+;; Materialize a HAMT raw node table from `raw-pv` on demand for external callers.
+(def- xao-pv-to-raw-map ((pv (pvec vec)) (i i64) (n i64) (acc (!map i64 vec))) -> xao-raw-table
+  (if (fx>= i n)
+    acc
+    (xao-pv-to-raw-map pv (fx+ i 1) n (put acc i (pvec-ref pv i)))))
+
+;; Materialize a HAMT class-membership table from `cls-pv` on demand for external callers.
+(def- xao-pv-to-cls-map ((pv (pvec xao-int-list)) (i i64) (n i64) (acc xao-uniq-class-map)) -> xao-class-map
+  (if (fx>= i n)
+    acc
+    (let ((xs (pvec-ref pv i)))
+      (xao-pv-to-cls-map pv (fx+ i 1) n (if (null xs) acc (put acc i xs))))))
+
+;; Materialize a HAMT reduced-node set from `red-pv` on demand for external callers.
+(def- xao-pv-to-red-map ((pv (pvec bool)) (i i64) (n i64) (acc xao-uniq-int-set)) -> xao-int-set
+  (if (fx>= i n)
+    acc
+    (xao-pv-to-red-map pv (fx+ i 1) n (if (pvec-ref pv i) (put acc i t) acc))))
+
+;; Return the node-ID to node-data HAMT from an e-graph (materialized on demand from dense `raw-pv`).
+(def xao-eg-raw ((eg vec)) -> xao-raw-table
+  (let ((pv (at eg 2)))
+    (xao-pv-to-raw-map pv 0 (pvec-len pv) (map))))
+
+;; Return the root class-ID to member node-ID list HAMT from an e-graph (materialized on demand from dense `cls-pv`).
+(def xao-eg-classes ((eg vec)) -> xao-class-map
+  (let ((pv (at eg 4)))
+    (xao-pv-to-cls-map pv 0 (pvec-len pv) (map))))
+
+;; Return the HAMT of node IDs marked reduced by directional rewrites (materialized on demand from dense `red-pv`).
+(def xao-eg-reduced ((eg vec)) -> xao-int-set
+  (let ((pv (at eg 6)))
+    (xao-pv-to-red-map pv 0 (pvec-len pv) (map))))
 
 ;; Return the (leaf ...) or (app op args) e-node shape from a node-data record.
 (def xao-nd-enode ((nd vec)) (at nd 0))
@@ -50,12 +87,55 @@
 ;; Return the cached purity flag stored in a node-data record.
 (def xao-nd-pure ((nd vec)) (at nd 3))
 
-;; Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-(def xao-find ((cid i64) (uf xao-int-map)) -> i64
+;; Follow union-find parent links in persistent vector `par` of length `n` to find the canonical root of `cid`.
+(def- xao-uf-find-pv ((cid i64) (par (pvec i64)) (n i64)) -> i64
+  (if (or (fx< cid 0) (fx>= cid n))
+    cid
+    (let ((p (pvec-ref par cid)))
+      (if (fx= p cid) cid (xao-uf-find-pv p par n)))))
+
+;; Follow union-find parent links in borrowed flat `&i64-vec` `par` of length `n` to find the canonical root of `cid`.
+(def- xao-uf-find-i64v ((cid i64) (par &i64-vec) (n i64)) -> i64
+  (if (or (fx< cid 0) (fx>= cid n))
+    cid
+    (let ((p (i64-vec-ref par cid)))
+      (if (fx= p cid) cid (xao-uf-find-i64v p par n)))))
+
+;; Follow union-find parent links in a legacy HAMT parent map (used by unit-test fallbacks).
+(def- xao-uf-find-map ((cid i64) (uf xao-int-map)) -> i64
   (let ((par (get uf cid)))
-    (if (null par)
-      cid
-      (xao-find par uf))))
+    (if (null par) cid (xao-uf-find-map par uf))))
+
+;; Follow union-find parent links in `uf` (`pvec`, `i64-vec`, or legacy HAMT) to find an e-class's canonical root ID.
+(def xao-find ((cid i64) uf) -> i64
+  (cond
+    ((pvecp uf) (xao-uf-find-pv cid uf (pvec-len uf)))
+    ((i64-vecp uf) (xao-uf-find-i64v cid uf (i64-vec-len uf)))
+    (t (xao-uf-find-map cid uf))))
+
+;; Extend persistent parent vector `par` with self-parent roots so index `need` is valid.
+(def- xao-uf-ensure-par ((par (pvec i64)) (need i64)) -> (pvec i64)
+  (let ((n (pvec-len par)))
+    (if (fx< need n) par (xao-uf-ensure-par (pvec-push par n) need))))
+
+;; Extend persistent rank vector `rk` with zero ranks so index `need` is valid.
+(def- xao-uf-ensure-rank ((rk (pvec i64)) (need i64)) -> (pvec i64)
+  (let ((n (pvec-len rk)))
+    (if (fx< need n) rk (xao-uf-ensure-rank (pvec-push rk 0) need))))
+
+;; Path-compress every node along `x -> ... -> root` directly to `root` in persistent vector `par`.
+(def- xao-uf-compress-pv ((x i64) (root i64) (par (pvec i64))) -> (pvec i64)
+  (if (fx= x root)
+    par
+    (let ((p (pvec-ref par x)))
+      (if (fx= p root) par (xao-uf-compress-pv p root (pvec-set par x root))))))
+
+;; Path-compress every node along `x -> ... -> root` directly to `root` in place on `!i64-vec` `par`.
+(def- xao-uf-compress-i64v ((x i64) (root i64) (par !i64-vec)) -> !i64-vec
+  (if (fx= x root)
+    par
+    (let ((p (i64-vec-ref par x)))
+      (if (fx= p root) par (xao-uf-compress-i64v p root (i64-vec-set par x root))))))
 
 ;; Inline fast-path exact list-length check for arities 0..3 (falling back to `xao-list-len-eq`) used heavily during e-matching.
 (def xao-list-len-eq-fast (xs (n i64)) -> bool
@@ -66,40 +146,74 @@
     ((fx= n 0) (null xs))
     (t (xao-list-len-eq xs n))))
 
-;; Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-(def xao-canon-args-same-p ((args xao-int-list) (uf xao-int-map)) -> bool
-  (cond
-    ((null args) t)
-    ((not (has uf (car args))) (xao-canon-args-same-p (cdr args) uf))
-    (t nil)))
+;; Return true when every e-class ID in `args` is already a union-find root in `par`.
+(def- xao-canon-args-same-pv-p ((args xao-int-list) (par (pvec i64)) (n i64)) -> bool
+  (if (null args)
+    t
+    (let ((a (car args)))
+      (if (or (fx>= a n) (fx= (pvec-ref par a) a))
+        (xao-canon-args-same-pv-p (cdr args) par n)
+        nil))))
 
-;; Canonicalize a list of child e-node IDs via union-find lookup.
-(def xao-canon-args-loop ((args xao-int-list) (uf xao-int-map) (acc xao-int-list)) -> xao-int-list
+;; Canonicalize a list of child e-node IDs via persistent union-find lookup.
+(def- xao-canon-args-pv-loop ((args xao-int-list) (par (pvec i64)) (n i64) (acc xao-int-list)) -> xao-int-list
   (if (null args)
     (reverse acc)
-    (xao-canon-args-loop (cdr args) uf (cons (xao-find (car args) uf) acc))))
+    (xao-canon-args-pv-loop (cdr args) par n (cons (xao-uf-find-pv (car args) par n) acc))))
 
-;; Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
-(def xao-canon-enode (enode (uf xao-int-map))
-  (if (or (eq (car enode) 'leaf) (fx= (len uf) 0))
+;; Canonicalize common unary and binary nodes in one root pass over persistent `uf`; retain original key if unchanged.
+(def xao-canon-enode (enode (uf (pvec i64)))
+  (let ((n (pvec-len uf)))
+    (if (or (eq (car enode) 'leaf) (fx= n 0))
+      enode
+      (let ((args (car (cddr enode))))
+        (cond
+          ((null args) enode)
+          ((null (cdr args))
+           (let* ((a (car args)) (r (xao-uf-find-pv a uf n)))
+             (if (fx= a r) enode (list 'app (cadr enode) (list r)))))
+          ((null (cddr args))
+           (let* ((a (car args)) (b (cadr args)) (ra (xao-uf-find-pv a uf n)) (rb (xao-uf-find-pv b uf n)))
+             (if (and (fx= a ra) (fx= b rb)) enode (list 'app (cadr enode) (list ra rb)))))
+          ((xao-canon-args-same-pv-p args uf n) enode)
+          (t (list 'app (cadr enode) (xao-canon-args-pv-loop args uf n nil))))))))
+
+;; Return true when every e-class ID in `args` is already a root in borrowed flat `&i64-vec` `par`.
+(def- xao-canon-args-same-i64v-p ((args xao-int-list) (par &i64-vec) (n i64)) -> bool
+  (if (null args)
+    t
+    (let ((a (car args)))
+      (if (or (fx>= a n) (fx= (i64-vec-ref par a) a))
+        (xao-canon-args-same-i64v-p (cdr args) par n)
+        nil))))
+
+;; Canonicalize a list of child e-node IDs via flat `&i64-vec` union-find lookup.
+(def- xao-canon-args-i64v-loop ((args xao-int-list) (par &i64-vec) (n i64) (acc xao-int-list)) -> xao-int-list
+  (if (null args)
+    (reverse acc)
+    (xao-canon-args-i64v-loop (cdr args) par n (cons (xao-uf-find-i64v (car args) par n) acc))))
+
+;; Canonicalize an e-node against flat `&i64-vec` union-find `par` during congruence-closure rebuild.
+(def- xao-canon-enode-i64v (enode (par &i64-vec) (n i64))
+  (if (or (eq (car enode) 'leaf) (fx= n 0))
     enode
     (let ((args (car (cddr enode))))
       (cond
         ((null args) enode)
         ((null (cdr args))
-         (let* ((a (car args)) (r (xao-find a uf)))
+         (let* ((a (car args)) (r (xao-uf-find-i64v a par n)))
            (if (fx= a r) enode (list 'app (cadr enode) (list r)))))
         ((null (cddr args))
-         (let* ((a (car args)) (b (cadr args)) (ra (xao-find a uf)) (rb (xao-find b uf)))
+         (let* ((a (car args)) (b (cadr args)) (ra (xao-uf-find-i64v a par n)) (rb (xao-uf-find-i64v b par n)))
            (if (and (fx= a ra) (fx= b rb)) enode (list 'app (cadr enode) (list ra rb)))))
-        ((xao-canon-args-same-p args uf) enode)
-        (t (list 'app (cadr enode) (xao-canon-args-loop args uf nil)))))))
+        ((xao-canon-args-same-i64v-p args par n) enode)
+        (t (list 'app (cadr enode) (xao-canon-args-i64v-loop args par n nil)))))))
 
-;; Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-(def xao-build-expr-args ((cids xao-int-list) (rawtbl xao-raw-table) (acc-exprs (list any)) (acc-sz i64) all-pure) -> (values (list any) i64 any)
+;; Reconstruct argument expressions, total AST size, and combined purity from child node IDs in `raw-pv`.
+(def xao-build-expr-args ((cids xao-int-list) (raw-pv (pvec vec)) (acc-exprs (list any)) (acc-sz i64) all-pure) -> (values (list any) i64 any)
   (if (null cids)
     (values (reverse acc-exprs) acc-sz all-pure)
-    (let* ((nd (get rawtbl (car cids)))
+    (let* ((nd (pvec-ref raw-pv (car cids)))
            (nsz (xao-nd-size nd))
            (np (xao-nd-pure nd))
            (next-sz (if (or (fx< acc-sz 0) (fx< nsz 0)) -1 (fx+ acc-sz nsz)))
@@ -107,12 +221,12 @@
                      ((or (null all-pure) (null np)) nil)
                      ((or (eq all-pure 'lazy) (eq np 'lazy)) 'lazy)
                      (t t))))
-      (xao-build-expr-args (cdr cids) rawtbl
+      (xao-build-expr-args (cdr cids) raw-pv
         (cons (xao-nd-expr nd) acc-exprs)
         next-sz next-p))))
 
 ;; Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-(def xao-enode-to-ndata (enode (rawtbl xao-raw-table) impure-fns (shadow xao-shadow-set)) -> vec
+(def xao-enode-to-ndata (enode (raw-pv (pvec vec)) impure-fns (shadow xao-shadow-set)) -> vec
   (if (eq (car enode) 'leaf)
     (let ((v (cdr enode)))
       (if (not (pairp v))
@@ -120,7 +234,7 @@
         (vec enode v -1 'lazy)))
     (let ((op (nth 1 enode))
           (cids (nth 2 enode)))
-      (bind (aexprs asz apure) (xao-build-expr-args cids rawtbl nil 1 t)
+      (bind (aexprs asz apure) (xao-build-expr-args cids raw-pv nil 1 t)
         (let* ((expr (cons op aexprs))
                (op-pure
                  (and (not (null apure))
@@ -145,45 +259,53 @@
 
 ;; Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
 (def xao-intern-fresh (enode cn (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
-  (let* ((nid (xao-eg-next eg))
-         (nd (xao-enode-to-ndata enode (xao-eg-raw eg) impure-fns shadow))
-         (nraw (put (xao-eg-raw eg) nid nd))
-         (nhc (put (xao-eg-hcons eg) cn nid))
-         (ncls (put (xao-eg-classes eg) nid (list nid)))
+  (let* ((nid (at eg 0))
+         (par0 (at eg 1))
+         (rk0 (at eg 8))
+         (npar (if (fx= (pvec-len par0) nid) (pvec-push par0 nid) par0))
+         (nrk (if (fx= (pvec-len rk0) nid) (pvec-push rk0 0) rk0))
+         (raw0 (at eg 2))
+         (nd (xao-enode-to-ndata enode raw0 impure-fns shadow))
+         (nraw (pvec-push raw0 nd))
+         (nhc (put (at eg 3) cn nid))
+         (ncls (pvec-push (at eg 4) (list nid)))
+         (nred (pvec-push (at eg 6) nil))
          (nop (if (eq (car enode) 'app)
-                (xao-add-opnid (nth 1 enode) nid (xao-eg-opnids eg))
-                (xao-eg-opnids eg)))
-         (neg (vec (fx+ nid 1) (xao-eg-uf eg) nraw nhc ncls
-                   (xao-eg-pedges eg) (xao-eg-reduced eg) nop)))
+                (xao-add-opnid (nth 1 enode) nid (at eg 7))
+                (at eg 7)))
+         (neg (vec (fx+ nid 1) npar nraw nhc ncls (at eg 5) nred nop nrk)))
     (values nid neg)))
 
 ;; Reuse an existing hash-consed node ID, or link a congruent concrete term with a 'cong proof edge.
 (def xao-intern-existing (enode (oldnid i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (if (eq (car enode) 'leaf)
     (values oldnid eg)
-    (let* ((rawtbl (xao-eg-raw eg))
-           (oldnd (get rawtbl oldnid)))
+    (let* ((raw-pv (at eg 2))
+           (oldnd (pvec-ref raw-pv oldnid)))
       (if (equal (xao-nd-enode oldnd) enode)
         (values oldnid eg)
-        (let ((nd (xao-enode-to-ndata enode rawtbl impure-fns shadow)))
+        (let ((nd (xao-enode-to-ndata enode raw-pv impure-fns shadow)))
           (if (equal (xao-nd-expr oldnd) (xao-nd-expr nd))
             (values oldnid eg)
-            (let* ((nid (xao-eg-next eg))
-                   (uf (xao-eg-uf eg))
-                   (root (xao-find oldnid uf))
-                   (nuf (put uf nid root))
-                   (nraw (put rawtbl nid nd))
+            (let* ((nid (at eg 0))
+                   (par0 (at eg 1))
+                   (rk0 (at eg 8))
+                   (root (xao-uf-find-pv oldnid par0 (pvec-len par0)))
+                   (npar (if (fx= (pvec-len par0) nid) (pvec-push par0 root) (pvec-set (xao-uf-ensure-par par0 nid) nid root)))
+                   (rk1 (if (fx= (pvec-len rk0) nid) (pvec-push rk0 0) (xao-uf-ensure-rank rk0 nid)))
+                   (nrk (if (fx= (pvec-ref rk1 root) 0) (pvec-set rk1 root 1) rk1))
+                   (nraw (pvec-push raw-pv nd))
+                   (ncls (pvec-push (at eg 4) nil))
+                   (nred (pvec-push (at eg 6) nil))
                    (edge (vec nid oldnid 'cong nil nil))
-                   (npf (cons edge (xao-eg-pedges eg)))
-                   (neg (vec (fx+ nid 1) nuf nraw (xao-eg-hcons eg)
-                             (xao-eg-classes eg) npf (xao-eg-reduced eg)
-                             (xao-eg-opnids eg))))
+                   (npf (cons edge (at eg 5)))
+                   (neg (vec (fx+ nid 1) npar nraw (at eg 3) ncls npf nred (at eg 7) nrk)))
               (values nid neg))))))))
 
 ;; Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
 (def xao-intern-raw (enode (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
-  (let* ((cn (xao-canon-enode enode (xao-eg-uf eg)))
-         (hit (get-or (xao-eg-hcons eg) cn -1)))
+  (let* ((cn (if (or (eq (car enode) 'leaf) (null (at eg 5))) enode (xao-canon-enode enode (at eg 1))))
+         (hit (get-or (at eg 3) cn -1)))
     (if (fx>= hit 0)
       (xao-intern-existing enode hit eg impure-fns shadow)
       (xao-intern-fresh enode cn eg impure-fns shadow))))
@@ -258,101 +380,159 @@
 (def xao-add-expr (expr eg impure-fns shadow)
   (xao-add-expr-work nil expr nil eg impure-fns shadow))
 
-;; Link distinct, already resolved roots without repeating union-find lookups. Keep the lowest root ID.
+;; Link distinct, already resolved roots using lowest-ID root (breaking rank ties by lowest root ID).
 (def xao-union-roots ((r1 i64) (r2 i64) edge (eg vec)) -> vec
-  (let* ((uf (xao-eg-uf eg))
-         (nuf (if (fx< r1 r2) (put uf r2 r1) (put uf r1 r2)))
-         (npf (cons edge (xao-eg-pedges eg))))
-    (vec (xao-eg-next eg) nuf (xao-eg-raw eg) (xao-eg-hcons eg)
-         (xao-eg-classes eg) npf (xao-eg-reduced eg) (xao-eg-opnids eg))))
+  (if (fx= r1 r2)
+    eg
+    (let* ((mx (if (fx> r1 r2) r1 r2))
+           (par (xao-uf-ensure-par (at eg 1) mx))
+           (rk (xao-uf-ensure-rank (at eg 8) mx))
+           (k1 (pvec-ref rk r1))
+           (k2 (pvec-ref rk r2))
+           (nr (if (fx< r1 r2) r1 r2))
+           (ch (if (fx= nr r1) r2 r1))
+           (npar (pvec-set par ch nr))
+           (nrk (if (fx= k1 k2) (pvec-set rk nr (fx+ k1 1)) rk)))
+      (vec (at eg 0) npar (at eg 2) (at eg 3) (at eg 4)
+           (cons edge (at eg 5)) (at eg 6) (at eg 7) nrk))))
 
-;; Merge congruent nodes unless an earlier merge in the same batch already linked their roots.
+;; Merge congruent nodes with path compression unless already in the same class.
 (def xao-union ((u i64) (v i64) edge (eg vec)) -> vec
-  (let* ((uf (xao-eg-uf eg))
-         (r1 (xao-find u uf))
-         (r2 (xao-find v uf)))
-    (if (fx= r1 r2) eg (xao-union-roots r1 r2 edge eg))))
+  (let* ((par0 (at eg 1))
+         (n (pvec-len par0))
+         (r1 (xao-uf-find-pv u par0 n))
+         (r2 (xao-uf-find-pv v par0 n)))
+    (if (fx= r1 r2)
+      eg
+      (let* ((m1 (if (fx> u v) u v))
+             (m2 (if (fx> r1 r2) r1 r2))
+             (mx (if (fx> m1 m2) m1 m2))
+             (par (xao-uf-ensure-par par0 mx))
+             (rk (xao-uf-ensure-rank (at eg 8) mx))
+             (k1 (pvec-ref rk r1))
+             (k2 (pvec-ref rk r2))
+             (nr (if (fx< r1 r2) r1 r2))
+             (ch (if (fx= nr r1) r2 r1))
+             (par1 (pvec-set par ch nr))
+             (par2 (xao-uf-compress-pv u nr par1))
+             (par3 (xao-uf-compress-pv v nr par2))
+             (nrk (if (fx= k1 k2) (pvec-set rk nr (fx+ k1 1)) rk)))
+        (vec (at eg 0) par3 (at eg 2) (at eg 3) (at eg 4)
+             (cons edge (at eg 5)) (at eg 6) (at eg 7) nrk)))))
 
-;; Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
-;; Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-(def xao-flatten-uf-loop ((keys xao-int-list) (uf xao-int-map) (acc xao-uniq-int-map)) -> xao-uniq-int-map
-  (if (null keys)
-    acc
-    (let* ((k (car keys))
-           (r (xao-find k uf)))
-      (if (fx= k r)
-        (xao-flatten-uf-loop (cdr keys) uf acc)
-        (xao-flatten-uf-loop (cdr keys) uf (put acc k r))))))
+;; Copy persistent `i64` vector `pv` into a mutable flat `!i64-vec` of length `n`.
+(def- xao-pv-to-i64v ((pv (pvec i64)) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+  (if (fx>= i n) dst (xao-pv-to-i64v pv (fx+ i 1) n (i64-vec-set dst i (pvec-ref pv i)))))
 
-;; Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-(def xao-maybe-queue-merge ((kept i64) (dup i64) (uf xao-int-map) (merges (list (pair i64 i64)))) -> (list (pair i64 i64))
-  (let ((r1 (xao-find kept uf))
-        (r2 (xao-find dup uf)))
+;; Copy borrowed flat `&i64-vec` `src` of length `n` into a persistent `(pvec i64)`.
+(def- xao-i64v-to-pv ((src &i64-vec) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+  (if (fx>= i n) acc (xao-i64v-to-pv src (fx+ i 1) n (pvec-push acc (i64-vec-ref src i)))))
+
+;; Copy persistent `vec` table `pv` into a flat `!vec` of length `n`.
+(def- xao-pv-to-vec ((pv (pvec any)) (i i64) (n i64) (dst !vec)) -> vec
+  (if (fx>= i n) dst (xao-pv-to-vec pv (fx+ i 1) n (vec-set dst i (pvec-ref pv i)))))
+
+;; Copy borrowed flat `&vec` `src` of length `n` into a persistent `pvec`.
+(def- xao-vec-to-pv ((src &vec) (i i64) (n i64) (acc (pvec any))) -> (pvec any)
+  (if (fx>= i n) acc (xao-vec-to-pv src (fx+ i 1) n (pvec-push acc (at src i)))))
+
+;; Copy persistent `bool` vector `pv` into a flat `u8-vec` bitmap (`1` for true, `0` for nil).
+(def- xao-pv-to-u8v ((pv (pvec bool)) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+  (if (fx>= i n) dst (xao-pv-to-u8v pv (fx+ i 1) n (if (pvec-ref pv i) (u8-vec-set dst i 1) dst))))
+
+;; Compress all union-find parent pointers directly to canonical roots in place on `!i64-vec`.
+(def- xao-flatten-uf-i64v ((i i64) (n i64) (par !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    par
+    (let ((r (xao-uf-find-i64v i par n)))
+      (xao-flatten-uf-i64v (fx+ i 1) n (if (fx= (i64-vec-ref par i) r) par (i64-vec-set par i r))))))
+
+;; Reset union-find ranks after full flattening (`1` for roots, `0` for non-roots) in place on `!i64-vec`.
+(def- xao-reset-rank-i64v ((i i64) (n i64) (par &i64-vec) (rk !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    rk
+    (xao-reset-rank-i64v (fx+ i 1) n par (i64-vec-set rk i (if (fx= (i64-vec-ref par i) i) 1 0)))))
+
+;; Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes in `par`.
+(def- xao-maybe-queue-merge-i64v ((kept i64) (dup i64) (par &i64-vec) (n i64) (merges (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (let ((r1 (xao-uf-find-i64v kept par n))
+        (r2 (xao-uf-find-i64v dup par n)))
     (if (fx= r1 r2) merges (cons (cons kept dup) merges))))
 
-;; Re-canonicalize old keys, propagating reduced flags and collecting collisions in the same order.
-;; Resolving a previously resolved child is equivalent because unions only link roots.
-(def xao-rebuild-scan-loop ((keys (list any)) (oldhc xao-hcons-map) (uf xao-int-map) (newhc xao-uniq-hcons-map) (merges (list (pair i64 i64))) (red xao-int-set)) -> (values xao-hcons-map (list (pair i64 i64)) xao-int-set)
+;; Re-canonicalize old hash-cons keys against flat `&i64-vec` `par`, propagating reduced flags and collecting collisions.
+(def- xao-rebuild-scan-flat ((keys (list any)) (oldhc xao-hcons-map) (par &i64-vec) (n i64) (newhc xao-uniq-hcons-map) (merges (list (pair i64 i64))) (red (pvec bool))) -> (values xao-hcons-map (list (pair i64 i64)) (pvec bool))
   (if (null keys)
     (values newhc merges red)
     (let* ((k (car keys))
            (nid (get oldhc k))
-           (cn (xao-canon-enode k uf))
+           (cn (xao-canon-enode-i64v k par n))
            (hit (get newhc cn)))
       (cond
         ((null hit)
-         (xao-rebuild-scan-loop (cdr keys) oldhc uf (put newhc cn nid) merges red))
+         (xao-rebuild-scan-flat (cdr keys) oldhc par n (put newhc cn nid) merges red))
         ((fx< nid hit)
          (let* (((newhc2 xao-uniq-hcons-map) (put newhc cn nid))
-                (nred (if (has red hit) (put red nid t) red))
-                (nmerges (xao-maybe-queue-merge nid hit uf merges)))
-           (xao-rebuild-scan-loop (cdr keys) oldhc uf newhc2 nmerges nred)))
+                (nred (if (pvec-get-or red hit nil) (pvec-set red nid t) red))
+                (nmerges (xao-maybe-queue-merge-i64v nid hit par n merges)))
+           (xao-rebuild-scan-flat (cdr keys) oldhc par n newhc2 nmerges nred)))
         (t
-         (let* ((nred (if (has red nid) (put red hit t) red))
-                (nmerges (xao-maybe-queue-merge hit nid uf merges)))
-           (xao-rebuild-scan-loop (cdr keys) oldhc uf newhc nmerges nred)))))))
+         (let* ((nred (if (pvec-get-or red nid nil) (pvec-set red hit t) red))
+                (nmerges (xao-maybe-queue-merge-i64v hit nid par n merges)))
+           (xao-rebuild-scan-flat (cdr keys) oldhc par n newhc nmerges nred)))))))
 
-;; Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-(def xao-apply-cong-merges ((merges (list (pair i64 i64))) (eg vec)) -> vec
-  (if (null merges)
-    eg
-    (let* ((mp (car merges))
-           (u (car mp))
-           (v (cdr mp))
-           (edge (vec u v 'cong nil nil))
-           (eg1 (xao-union u v edge eg)))
-      (xao-apply-cong-merges (cdr merges) eg1))))
-
-;; Rebuild class and operator buckets directly from canonical keys, keeping their member order.
-(def xao-build-classes-loop ((keys (list any)) (hc xao-hcons-map) (uf xao-int-map) (cls xao-uniq-class-map) (opnids xao-uniq-opnids-map)) -> (values xao-class-map xao-opnids-map)
+;; Rebuild dense class buckets in place on `!vec` and operator buckets in `!map` from canonical keys.
+(def- xao-build-classes-flat ((keys (list any)) (hc xao-hcons-map) (par &i64-vec) (cls-v !vec) (opnids xao-uniq-opnids-map) (n i64)) -> (values (pvec xao-int-list) xao-opnids-map)
   (if (null keys)
-    (values cls opnids)
+    (values (xao-vec-to-pv cls-v 0 n (pvec-empty)) opnids)
     (let* ((k (car keys))
            (nid (get hc k))
-           (cid (xao-find nid uf))
-           (old-c (get cls cid))
-           ((ncls xao-uniq-class-map) (put cls cid (cons nid old-c)))
+           (cid (i64-vec-ref par nid))
+           (old-c (at cls-v cid))
+           ((ncls !vec) (vec-set cls-v cid (cons nid old-c)))
            ((nop xao-uniq-opnids-map) (if (eq (car k) 'app)
                                         (xao-add-opnid-lin (cadr k) nid opnids)
                                         opnids)))
-      (xao-build-classes-loop (cdr keys) hc uf ncls nop))))
+      (xao-build-classes-flat (cdr keys) hc par ncls nop n))))
+
+;; Run the full congruence-closure rebuild fixed point in place on flat `!i64-vec` parent and rank arrays.
+(def- xao-rebuild-iter ((merges (list (pair i64 i64))) (hc xao-hcons-map) (pedges (list vec)) (red (pvec bool))
+                        (upar !i64-vec) (urk !i64-vec) (n i64) (raw (pvec vec)) (next i64)) -> vec
+  (if (not (null merges))
+    (let* ((mp (car merges))
+           (u (car mp))
+           (v (cdr mp))
+           (r1 (xao-uf-find-i64v u upar n))
+           (r2 (xao-uf-find-i64v v upar n)))
+      (if (fx= r1 r2)
+        (xao-rebuild-iter (cdr merges) hc pedges red upar urk n raw next)
+        (let* ((k1 (i64-vec-ref urk r1))
+               (k2 (i64-vec-ref urk r2))
+               (nr (if (fx< r1 r2) r1 r2))
+               (ch (if (fx= nr r1) r2 r1))
+               ((upar1 !i64-vec) (i64-vec-set upar ch nr))
+               ((upar2 !i64-vec) (xao-uf-compress-i64v u nr upar1))
+               ((upar3 !i64-vec) (xao-uf-compress-i64v v nr upar2))
+               ((urk1 !i64-vec) (if (fx= k1 k2) (i64-vec-set urk nr (fx+ k1 1)) urk)))
+          (xao-rebuild-iter (cdr merges) hc (cons (vec u v 'cong nil nil) pedges) red upar3 urk1 n raw next))))
+    (bind (newhc nmerges nred) (xao-rebuild-scan-flat (map-keys hc) hc upar n (map) nil red)
+      (if (not (null nmerges))
+        (xao-rebuild-iter nmerges newhc pedges nred upar urk n raw next)
+        (let* (((fpar !i64-vec) (xao-flatten-uf-i64v 0 n upar))
+               ((frk !i64-vec) (xao-reset-rank-i64v 0 n fpar urk))
+               (pv-par (xao-i64v-to-pv fpar 0 n (pvec-empty)))
+               (pv-rk (xao-i64v-to-pv frk 0 n (pvec-empty))))
+          (bind (ncls nop) (xao-build-classes-flat (map-keys newhc) newhc fpar (vec-make n nil) (map) n)
+            (vec next pv-par raw newhc ncls pedges nred nop pv-rk)))))))
 
 ;; Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
 (def xao-rebuild ((eg vec)) -> vec
-  (let* ((uf (xao-eg-uf eg))
-         (hc (xao-eg-hcons eg))
-         (rawtbl (xao-eg-raw eg)))
-    (bind (newhc merges nred)
-      (xao-rebuild-scan-loop (map-keys hc) hc uf (map) nil (xao-eg-reduced eg))
-      (let ((eg1 (vec (xao-eg-next eg) uf rawtbl newhc (xao-eg-classes eg)
-                      (xao-eg-pedges eg) nred (xao-eg-opnids eg))))
-        (if (not (null merges))
-          (xao-rebuild (xao-apply-cong-merges merges eg1))
-          (let ((flatuf (xao-flatten-uf-loop (map-keys uf) uf (map))))
-            (bind (ncls nop)
-              (xao-build-classes-loop (map-keys newhc) newhc flatuf (map) (map))
-              (vec (xao-eg-next eg1) flatuf rawtbl newhc ncls
-                   (xao-eg-pedges eg1) nred nop))))))))
+  (let* ((next (at eg 0))
+         (par-pv (at eg 1))
+         (rk-pv (at eg 8))
+         (n (pvec-len par-pv))
+         ((upar !i64-vec) (xao-pv-to-i64v par-pv 0 n (i64-vec-make n 0)))
+         ((urk !i64-vec) (xao-pv-to-i64v rk-pv 0 n (i64-vec-make n 0))))
+    (xao-rebuild-iter nil (at eg 3) (at eg 5) (at eg 6) upar urk n (at eg 2) next)))
 
 ;; E-matching (op-indexed via HAMT op-nids!)
 ;; Bind or unify a pattern variable against an e-class ID during e-matching.
@@ -417,7 +597,7 @@
   (if (null nids)
     acc
     (let* ((nid (car nids))
-           (enode (xao-nd-enode (get (xao-eg-raw eg) nid))))
+           (enode (xao-nd-enode (pvec-ref (xao-eg-raw-pv eg) nid))))
       (if (and (eq (car enode) 'app)
             (eq (nth 1 enode) op)
             (xao-list-len-eq-fast (nth 2 enode) parglen))
@@ -435,7 +615,7 @@
       ((eq tag 'papp)
        (let* ((op (cadr pat))
               (pargs (car (cddr pat)))
-              (nids (get-or (xao-eg-classes eg) cid nil)))
+              (nids (pvec-get-or (xao-eg-cls-pv eg) cid nil)))
          (if (null nids)
            nil
            (xao-ematch-app-nids op pargs (xao-proper-list-len pargs) nids env eg nil))))
@@ -484,7 +664,7 @@
   (if (null nids)
     acc
     (let* ((nid (car nids))
-           (enode (xao-nd-enode (get (xao-eg-raw eg) nid)))
+           (enode (xao-nd-enode (pvec-ref (xao-eg-raw-pv eg) nid)))
            (args (car (cddr enode))))
       (if (xao-list-len-eq-fast args parglen)
         (let* ((cid (xao-find nid (xao-eg-uf eg)))
@@ -701,26 +881,26 @@
     (if (fx>= sz 0) sz (xao-ast-size (xao-nd-expr nd)))))
 
 ;; Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-(def xao-scan-min-nid ((nids xao-int-list) (bnid i64) (bsz i64) (rawtbl xao-raw-table)) -> i64
+(def xao-scan-min-nid ((nids xao-int-list) (bnid i64) (bsz i64) (raw-pv (pvec vec))) -> i64
   (if (null nids)
     bnid
     (let* ((n (car nids))
-           (sz (xao-nd-size-eval (get rawtbl n))))
+           (sz (xao-nd-size-eval (pvec-ref raw-pv n))))
       (if (or (fx< sz bsz) (and (fx= sz bsz) (fx< n bnid)))
-        (xao-scan-min-nid (cdr nids) n sz rawtbl)
-        (xao-scan-min-nid (cdr nids) bnid bsz rawtbl)))))
+        (xao-scan-min-nid (cdr nids) n sz raw-pv)
+        (xao-scan-min-nid (cdr nids) bnid bsz raw-pv)))))
 
 ;; Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
 (def xao-pick-min-nid ((cid i64) (eg vec)) -> i64
   (let* ((rcid (xao-find cid (xao-eg-uf eg)))
-         (nids (get-or (xao-eg-classes eg) rcid nil)))
+         (nids (if (fx< rcid 0) nil (pvec-get-or (xao-eg-cls-pv eg) rcid nil))))
     (cond
       ((null nids) rcid)
       ((null (cdr nids)) (car nids))
       (t
-       (let* ((rawtbl (xao-eg-raw eg))
+       (let* ((raw-pv (xao-eg-raw-pv eg))
               (n0 (car nids)))
-         (xao-scan-min-nid (cdr nids) n0 (xao-nd-size-eval (get rawtbl n0)) rawtbl))))))
+         (xao-scan-min-nid (cdr nids) n0 (xao-nd-size-eval (pvec-ref raw-pv n0)) raw-pv))))))
 
 ;; Map every matched pattern variable from its e-class ID to a minimal concrete node ID.
 (def xao-concretize-env-loop ((keys xao-sym-list) (env xao-sym-int-map) (eg vec) (acc xao-uniq-sym-int-map)) -> xao-uniq-sym-int-map
@@ -732,24 +912,24 @@
       (xao-concretize-env-loop (cdr keys) env eg (put acc v nid)))))
 
 ;; Verify cached purity of all concretized pattern variables required pure by a rewrite rule under `tctx`.
-(def xao-check-cenv-pure-ctx ((pvars xao-sym-list) (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) impure-fns tctx) -> bool
+(def xao-check-cenv-pure-ctx ((pvars xao-sym-list) (cenv xao-sym-int-map) (raw-pv (pvec vec)) (shadow xao-shadow-set) impure-fns tctx) -> bool
   (if (null pvars)
     t
     (let* ((v (car pvars))
            (nid (get-or cenv v -1)))
       (if (fx< nid 0)
         nil
-        (let* ((nd (get rawtbl nid))
+        (let* ((nd (pvec-ref raw-pv nid))
                (p (xao-nd-pure nd)))
           (cond
-            ((eq p t) (xao-check-cenv-pure-ctx (cdr pvars) cenv rawtbl shadow impure-fns tctx))
+            ((eq p t) (xao-check-cenv-pure-ctx (cdr pvars) cenv raw-pv shadow impure-fns tctx))
             ((and (null p) (null tctx)) nil)
             ((xao-pure-expr-sh-ctx-p (xao-nd-expr nd) shadow impure-fns tctx)
-             (xao-check-cenv-pure-ctx (cdr pvars) cenv rawtbl shadow impure-fns tctx))
+             (xao-check-cenv-pure-ctx (cdr pvars) cenv raw-pv shadow impure-fns tctx))
             (t nil)))))))
 
 ;; Verify type and totality guards on the concrete expressions chosen for a matched rewrite under `tctx`.
-(def xao-check-cenv-reqs-ctx ((reqs xao-req-list) (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map) tctx) -> bool
+(def xao-check-cenv-reqs-ctx ((reqs xao-req-list) (cenv xao-sym-int-map) (raw-pv (pvec vec)) (shadow xao-shadow-set) (int-vars xao-sym-any-map) tctx) -> bool
   (if (null reqs)
     t
     (let* ((rq (car reqs))
@@ -758,49 +938,49 @@
            (nid (get-or cenv v -1)))
       (if (fx< nid 0)
         nil
-        (let ((nd (get rawtbl nid)))
+        (let ((nd (pvec-get-or raw-pv nid nil)))
           (cond
             ((null nd) nil)
             ((xao-expr-satisfies-req-ctx-p (xao-nd-expr nd) kind shadow int-vars tctx)
-             (xao-check-cenv-reqs-ctx (cdr reqs) cenv rawtbl shadow int-vars tctx))
+             (xao-check-cenv-reqs-ctx (cdr reqs) cenv raw-pv shadow int-vars tctx))
             (t nil)))))))
 
 ;; Concrete expression of every bound law variable of a concretized e-match.
-(def xao-cenv-exprs (ks (cenv xao-sym-int-map) (rawtbl xao-raw-table) acc)
+(def xao-cenv-exprs (ks (cenv xao-sym-int-map) (raw-pv (pvec vec)) acc)
   (if (null ks)
     acc
-    (let ((nd (get rawtbl (get cenv (car ks)))))
-      (xao-cenv-exprs (cdr ks) cenv rawtbl (if (null nd) acc (put acc (car ks) (xao-nd-expr nd)))))))
+    (let ((nd (pvec-get-or raw-pv (get cenv (car ks)) nil)))
+      (xao-cenv-exprs (cdr ks) cenv raw-pv (if (null nd) acc (put acc (car ks) (xao-nd-expr nd)))))))
 
 ;; Return true if any concretized e-match variable maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
-(def xao-cenv-has-non-int-ctx-p (ks (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map) tctx) -> bool
+(def xao-cenv-has-non-int-ctx-p (ks (cenv xao-sym-int-map) (raw-pv (pvec vec)) (shadow xao-shadow-set) (int-vars xao-sym-any-map) tctx) -> bool
   (if (null ks)
     nil
-    (let ((nd (get rawtbl (get cenv (car ks)))))
+    (let ((nd (pvec-get-or raw-pv (get cenv (car ks)) nil)))
       (if (and (not (null nd)) (xao-expr-may-be-non-int-ctx-p (xao-nd-expr nd) shadow int-vars tctx))
         t
-        (xao-cenv-has-non-int-ctx-p (cdr ks) cenv rawtbl shadow int-vars tctx)))))
+        (xao-cenv-has-non-int-ctx-p (cdr ks) cenv raw-pv shadow int-vars tctx)))))
 
 ;; Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-(def xao-cenv-has-nonfix-typed-ctx-p (ks (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map) tctx) -> bool
+(def xao-cenv-has-nonfix-typed-ctx-p (ks (cenv xao-sym-int-map) (raw-pv (pvec vec)) (shadow xao-shadow-set) (int-vars xao-sym-any-map) tctx) -> bool
   (if (null ks)
     nil
-    (let ((nd (get rawtbl (get cenv (car ks)))))
+    (let ((nd (pvec-get-or raw-pv (get cenv (car ks)) nil)))
       (if (and (not (null nd)) (xao-expr-has-nonfix-typed-ctx-p (xao-nd-expr nd) shadow int-vars tctx))
         t
-        (xao-cenv-has-nonfix-typed-ctx-p (cdr ks) cenv rawtbl shadow int-vars tctx)))))
+        (xao-cenv-has-nonfix-typed-ctx-p (cdr ks) cenv raw-pv shadow int-vars tctx)))))
 
 ;; E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
 ;; fail-closed T11 exact-int gate in front of the i64 guard.
-(def xao-match-type-ok-ctx-p (rname repl (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map) k tctx) -> bool
+(def xao-match-type-ok-ctx-p (rname repl (cenv xao-sym-int-map) (raw-pv (pvec vec)) (shadow xao-shadow-set) (int-vars xao-sym-any-map) k tctx) -> bool
   (cond
     ((and (not (xao-exact-int-safe-law-p rname))
-          (xao-cenv-has-nonfix-typed-ctx-p (map-keys cenv) cenv rawtbl shadow int-vars tctx))
+          (xao-cenv-has-nonfix-typed-ctx-p (map-keys cenv) cenv raw-pv shadow int-vars tctx))
      nil)
-    ((and (xao-i64-law-p rname) (xao-cenv-has-non-int-ctx-p (map-keys cenv) cenv rawtbl shadow int-vars tctx)) nil)
+    ((and (xao-i64-law-p rname) (xao-cenv-has-non-int-ctx-p (map-keys cenv) cenv raw-pv shadow int-vars tctx)) nil)
     ((and (xao-type-narrowing-law-p rname) (null k)) nil)
     ((or (xao-type-narrowing-law-p rname) (eq rname 'if-true) (eq rname 'if-false))
-     (let* ((xenv (xao-cenv-exprs (map-keys cenv) cenv rawtbl (map)))
+     (let* ((xenv (xao-cenv-exprs (map-keys cenv) cenv raw-pv (map)))
             (res (xao-subst-sexp repl xenv)))
        (and (car res) (xao-law-type-ok-k-ctx-p rname xenv (cdr res) shadow int-vars k tctx))))
     (t t)))
@@ -825,12 +1005,12 @@
 
 ;; Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
 (def xao-mark-reduced ((nid i64) (eg vec)) -> vec
-  (let* ((nd (get (xao-eg-raw eg) nid))
-         (cn (xao-canon-enode (xao-nd-enode nd) (xao-eg-uf eg)))
-         (target (get-or (xao-eg-hcons eg) cn nid)))
-    (vec (xao-eg-next eg) (xao-eg-uf eg) (xao-eg-raw eg) (xao-eg-hcons eg)
-         (xao-eg-classes eg) (xao-eg-pedges eg)
-         (put (xao-eg-reduced eg) target t) (xao-eg-opnids eg))))
+  (let* ((nd (pvec-ref (at eg 2) nid))
+         (cn (xao-canon-enode (xao-nd-enode nd) (at eg 1)))
+         (target (get-or (at eg 3) cn nid)))
+    (vec (at eg 0) (at eg 1) (at eg 2) (at eg 3)
+         (at eg 4) (at eg 5)
+         (pvec-set (at eg 6) target t) (at eg 7) (at eg 8))))
 
 ;; Guard-check, concretize, intern, and union one e-match under the node cap and effect/alias context `tctx`.
 (def xao-apply-one-match-ctx (m node-cap eg impure-fns shadow int-vars rctx tctx)
@@ -853,10 +1033,11 @@
           ((and (null rcid) (fx>= (len (xao-eg-hcons eg)) node-cap))
            (values nil eg))
           (t
-           (let ((cenv (xao-concretize-env-loop (map-keys env) env eg (map))))
-             (if (not (and (xao-check-cenv-pure-ctx pvars cenv (xao-eg-raw eg) shadow impure-fns tctx)
-                           (xao-check-cenv-reqs-ctx reqs cenv (xao-eg-raw eg) shadow int-vars tctx)
-                           (xao-match-type-ok-ctx-p rname repl cenv (xao-eg-raw eg) shadow int-vars
+           (let ((cenv (xao-concretize-env-loop (map-keys env) env eg (map)))
+                 (raw-pv (xao-eg-raw-pv eg)))
+             (if (not (and (xao-check-cenv-pure-ctx pvars cenv raw-pv shadow impure-fns tctx)
+                           (xao-check-cenv-reqs-ctx reqs cenv raw-pv shadow int-vars tctx)
+                           (xao-match-type-ok-ctx-p rname repl cenv raw-pv shadow int-vars
                              (if (and (not (null rctx)) (fx= cid (xao-find (car rctx) (xao-eg-uf eg)))) (cdr rctx) nil)
                              tctx)))
                (values nil eg)
@@ -879,14 +1060,14 @@
 
 ;; Safe constant folding pass inside e-graph saturation
 ;; Find an exact integer literal leaf node inside an e-class for constant folding.
-(def xao-find-num-nid ((nids xao-int-list) (rawtbl xao-raw-table))
+(def xao-find-num-nid ((nids xao-int-list) (raw-pv (pvec vec)))
   (if (null nids)
     nil
     (let* ((nid (car nids))
-           (enode (xao-nd-enode (get rawtbl nid))))
+           (enode (xao-nd-enode (pvec-ref raw-pv nid))))
       (if (and (eq (car enode) 'leaf) (xao-int-lit-p (cdr enode)))
         nid
-        (xao-find-num-nid (cdr nids) rawtbl)))))
+        (xao-find-num-nid (cdr nids) raw-pv)))))
 
 ;; Constant-fold a binary arithmetic e-node when both child classes contain exact integer literals.
 (def xao-try-fold-nid ((op sym) (nid i64) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values bool vec)
@@ -898,21 +1079,21 @@
           (has shadow op)
           (fx>= (xao-eg-next eg) (fx* node-cap 4)))
     (values nil eg)
-    (let* ((enode (xao-nd-enode (get (xao-eg-raw eg) nid)))
+    (let* ((raw-pv (xao-eg-raw-pv eg))
+           (enode (xao-nd-enode (pvec-ref raw-pv nid)))
            (args (nth 2 enode)))
       (if (not (xao-list-len-eq args 2))
         (values nil eg)
         (let* ((uf (xao-eg-uf eg))
-               (cls (xao-eg-classes eg))
-               (rawtbl (xao-eg-raw eg))
+               (cls (xao-eg-cls-pv eg))
                (c1 (xao-find (nth 0 args) uf))
                (c2 (xao-find (nth 1 args) uf))
-               (n1 (xao-find-num-nid (get-or cls c1 nil) rawtbl))
-               (n2 (xao-find-num-nid (get-or cls c2 nil) rawtbl)))
+               (n1 (xao-find-num-nid (pvec-get-or cls c1 nil) raw-pv))
+               (n2 (xao-find-num-nid (pvec-get-or cls c2 nil) raw-pv)))
           (if (or (null n1) (null n2))
             (values nil eg)
-            (let* ((v1 (xao-nd-expr (get rawtbl n1)))
-                   (v2 (xao-nd-expr (get rawtbl n2)))
+            (let* ((v1 (xao-nd-expr (pvec-ref raw-pv n1)))
+                   (v2 (xao-nd-expr (pvec-ref raw-pv n2)))
                    (ev (if gen (xao-eval-generic-fold op v1 v2) (xao-eval-const-fold op v1 v2))))
               (if (null (car ev))
                 (values nil eg)
@@ -981,20 +1162,20 @@
     (t (xao-root-fold-nids op (cdr nids) root-nid node-cap eg impure-fns shadow chg))))
 
 ;; Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-(def xao-root-const-opt-loop ((nids xao-int-list) (rawtbl xao-raw-table) (red xao-int-set)) -> bool
+(def xao-root-const-opt-loop ((nids xao-int-list) (raw-pv (pvec vec)) (red-pv (pvec bool))) -> bool
   (if (null nids)
     nil
     (let* ((nid (car nids))
-           (enode (xao-nd-enode (get rawtbl nid))))
-      (if (and (eq (car enode) 'leaf) (not (has red nid)))
+           (enode (xao-nd-enode (pvec-ref raw-pv nid))))
+      (if (and (eq (car enode) 'leaf) (not (pvec-get-or red-pv nid nil)))
         t
-        (xao-root-const-opt-loop (cdr nids) rawtbl red)))))
+        (xao-root-const-opt-loop (cdr nids) raw-pv red-pv)))))
 
 ;; Short-circuit saturation early once the root e-class contains an irreducible leaf.
 (def xao-root-optimal-p ((root-nid i64) (eg vec)) -> bool
   (let* ((rcid (xao-find root-nid (xao-eg-uf eg)))
-         (nids (get-or (xao-eg-classes eg) rcid nil)))
-    (xao-root-const-opt-loop nids (xao-eg-raw eg) (xao-eg-reduced eg))))
+         (nids (pvec-get-or (xao-eg-cls-pv eg) rcid nil)))
+    (xao-root-const-opt-loop nids (xao-eg-raw-pv eg) (xao-eg-red-pv eg))))
 
 ;; Drive equality saturation under effect/alias context `tctx` until fixed point, leaf optimality, or cap.
 (def xao-sat-loop-ctx (eg root-nid law-idx iter max-iters node-cap impure-fns shadow int-vars rctx tctx)
@@ -1081,19 +1262,76 @@
 ;; Sparse maps avoid a contiguous allocation for graphs with large node IDs.
 (xao-define-cost-relax xao-cost-relax-sparse xao-uniq-sparse-costs nil)
 
-;; Use two packed slots per node ID for ordinary graphs; keep a sparse fallback for large inputs.
+;; Collect all active root class IDs from dense class-member vector `cls-v[i..n)` in descending-push (ascending) order.
+(def- xao-collect-active-cids ((cls-v vec) (i i64) (acc xao-int-list)) -> xao-int-list
+  (if (fx< i 0)
+    acc
+    (xao-collect-active-cids cls-v (fx- i 1) (if (null (at cls-v i)) acc (cons i acc)))))
+
+;; Flat-array Bellman-Ford cost relaxation over dense `cls-v`, `uf-v`, `raw-v`, `red-v`, and `!i64-vec` `costs`.
+(def- xao-cost-relax-flat ((all-ckeys xao-int-list) (ckeys xao-int-list) (nids xao-int-list) (cid i64)
+                           (cur-nid i64) (cur-args xao-int-list) (cur-acc i64) (cls-v vec)
+                           (costs !i64-vec) (uf-v i64-vec) (n i64) (raw-v vec) (red-v u8-vec)
+                           (chg bool) (lim i64)) -> !i64-vec
+  (cond
+    ((not (null cur-args))
+     (let* ((rc (xao-uf-find-i64v (car cur-args) uf-v n))
+            (cost (at costs (fx* rc 2)))
+            (sum (fx+ cur-acc cost)))
+       (if (or (fx< cost 0) (fx< sum 0))
+         (xao-cost-relax-flat all-ckeys ckeys nids cid 0 nil -1 cls-v costs uf-v n raw-v red-v chg lim)
+         (xao-cost-relax-flat all-ckeys ckeys nids cid cur-nid (cdr cur-args) sum cls-v costs uf-v n raw-v red-v chg lim))))
+    ((fx>= cur-acc 0)
+     (let* ((slot (fx* cid 2))
+            (cur (at costs slot))
+            (best-slot (fx+ slot 1)))
+       (if (or (fx< cur 0) (fx< cur-acc cur)
+               (and (fx= cur-acc cur) (fx< cur-nid (at costs best-slot))))
+         (let (((c1 !i64-vec) (put costs slot cur-acc)))
+           (xao-cost-relax-flat all-ckeys ckeys nids cid 0 nil -1 cls-v (put c1 best-slot cur-nid) uf-v n raw-v red-v t lim))
+         (xao-cost-relax-flat all-ckeys ckeys nids cid 0 nil -1 cls-v costs uf-v n raw-v red-v chg lim))))
+    ((not (null nids))
+     (let* ((nid (car nids))
+            (enode (xao-nd-enode (at raw-v nid)))
+            (pen (if (fx= (u8-vec-ref red-v nid) 1) 1 0)))
+       (if (eq (car enode) 'leaf)
+         (xao-cost-relax-flat all-ckeys ckeys (cdr nids) cid nid nil (fx+ 10 pen) cls-v costs uf-v n raw-v red-v chg lim)
+         (let ((base (fx+ (xao-op-cost (cadr enode)) pen)))
+           (xao-cost-relax-flat all-ckeys ckeys (cdr nids) cid nid (car (cddr enode)) base cls-v costs uf-v n raw-v red-v chg lim)))))
+    ((not (null ckeys))
+     (let ((ncid (car ckeys)))
+       (xao-cost-relax-flat all-ckeys (cdr ckeys) (at cls-v ncid) ncid 0 nil -1 cls-v costs uf-v n raw-v red-v chg lim)))
+    ((or (null chg) (fx<= lim 1)) costs)
+    (t (xao-cost-relax-flat all-ckeys all-ckeys nil 0 0 nil -1 cls-v costs uf-v n raw-v red-v nil (fx- lim 1)))))
+
+;; Use flat packed arrays for ordinary graphs (`<= 65536` nodes); keep the sparse fallback for huge graphs.
 (def xao-compute-costs ((eg vec)) -> any
-  (let* ((cls (xao-eg-classes eg))
-         (ckeys (map-keys cls))
-         (lim (fx+ (len cls) 2))
-         (n (xao-eg-next eg))
-         (uf (xao-eg-uf eg))
-         (raw (xao-eg-raw eg))
-         (red (xao-eg-reduced eg)))
+  (let ((n (xao-eg-next eg)))
     (if (fx> n 65536)
-      (xao-cost-relax-sparse ckeys ckeys nil 0 0 nil -1 cls (map) uf raw red nil lim)
-      (let (((costs !i64-vec) (i64-vec-make (fx* n 2) -1)))
-        (xao-cost-relax-all ckeys ckeys nil 0 0 nil -1 cls costs uf raw red nil lim)))))
+      (let* ((cls (xao-eg-classes eg))
+             (ckeys (map-keys cls))
+             (lim (fx+ (len cls) 2))
+             (uf-m (xao-pv-to-uf-map (at eg 1) 0 (pvec-len (at eg 1)) (map)))
+             (raw (xao-eg-raw eg))
+             (red (xao-eg-reduced eg)))
+        (xao-cost-relax-sparse ckeys ckeys nil 0 0 nil -1 cls (map) uf-m raw red nil lim))
+      (let* ((par-pv (at eg 1))
+             (np (pvec-len par-pv))
+             (uf-v (xao-pv-to-i64v par-pv 0 np (i64-vec-make np 0)))
+             (raw-v (xao-pv-to-vec (at eg 2) 0 n (vec-make n nil)))
+             (cls-v (xao-pv-to-vec (at eg 4) 0 n (vec-make n nil)))
+             (red-v (xao-pv-to-u8v (at eg 6) 0 n (u8-vec-make n 0)))
+             (ckeys (xao-collect-active-cids cls-v (fx- n 1) nil))
+             (lim (fx+ (xao-proper-list-len ckeys) 2))
+             ((costs !i64-vec) (i64-vec-make (fx* n 2) -1)))
+        (xao-cost-relax-flat ckeys ckeys nil 0 0 nil -1 cls-v costs uf-v np raw-v red-v nil lim)))))
+
+;; Materialize a legacy HAMT parent map from `par-pv` solely for the `> 65536` sparse cost fallback.
+(def- xao-pv-to-uf-map ((pv (pvec i64)) (i i64) (n i64) (acc xao-uniq-int-map)) -> xao-int-map
+  (if (fx>= i n)
+    acc
+    (let ((p (pvec-ref pv i)))
+      (xao-pv-to-uf-map pv (fx+ i 1) n (if (fx= p i) acc (put acc i p))))))
 
 ;; Read the chosen node from either representation, or -1 when no candidate resolved.
 (def xao-cost-best-nid (costs (cid i64)) -> i64
@@ -1117,7 +1355,7 @@
          (bnid (xao-cost-best-nid costs rcid)))
     (if (or (fx< bnid 0) (has vis rcid))
       (values (xao-pick-min-nid rcid eg) eg)
-      (let ((nd (get (xao-eg-raw eg) bnid)))
+      (let ((nd (pvec-get-or (xao-eg-raw-pv eg) bnid nil)))
         (if (null nd)
           (values (xao-pick-min-nid rcid eg) eg)
           (let ((enode (xao-nd-enode nd)))
@@ -1128,68 +1366,64 @@
                   (xao-extract-args-loop (nth 2 enode) costs eg vis2 impure-fns shadow nil)
                   (xao-intern-raw (list 'app (nth 1 enode) bcids) eg1 impure-fns shadow))))))))))
 
-;; Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
+;; Spanning-forest proof explanation (flat vec adjacency + !u8-vec/!vec BFS + general N-ary congruence lifting)
 ;; Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
 (def xao-flip-dir ((dir sym)) -> sym
   (if (eq dir 'fwd) 'bwd 'fwd))
 
-;; Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-(def xao-add-adj-lin ((u i64) (v i64) (fwd-p bool) (edge vec) (adj xao-uniq-adj-map)) -> xao-uniq-adj-map
-  (let ((old (get-or adj u nil)))
-    (put adj u (cons (vec v fwd-p edge) old))))
-
-;; Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-(def xao-build-adj-loop ((pf (list vec)) (adj xao-uniq-adj-map)) -> xao-uniq-adj-map
+;; Build an undirected flat `vec` adjacency table from all recorded rule, const-fold, and congruence proof edges.
+(def- xao-build-adj-flat ((pf (list vec)) (adj !vec)) -> vec
   (if (null pf)
     adj
     (let* ((edge (car pf))
            (u (at edge 0))
            (v (at edge 1))
-           ((adj1 xao-uniq-adj-map) (xao-add-adj-lin u v t edge adj))
-           ((adj2 xao-uniq-adj-map) (xao-add-adj-lin v u nil edge adj1)))
-      (xao-build-adj-loop (cdr pf) adj2))))
+           ((adj1 !vec) (vec-set adj u (cons (vec v t edge) (at adj u))))
+           ((adj2 !vec) (vec-set adj1 v (cons (vec u nil edge) (at adj1 v)))))
+      (xao-build-adj-flat (cdr pf) adj2))))
 
-;; Reconstruct the shortest proof-edge path from BFS parent pointers.
-(def xao-trace-bfs ((node i64) (par xao-bfs-par-map) (acc (list (pair bool vec)))) -> (list (pair bool vec))
-  (let ((hit (get par node)))
+;; Reconstruct the shortest proof-edge path from flat BFS parent vector `par`.
+(def- xao-trace-bfs-flat ((node i64) (par &vec) (acc (list (pair bool vec)))) -> (list (pair bool vec))
+  (let ((hit (at par node)))
     (if (null hit)
       acc
-      (xao-trace-bfs (car hit) par (cons (cdr hit) acc)))))
+      (xao-trace-bfs-flat (car hit) par (cons (cdr hit) acc)))))
 
-;; Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-(def xao-bfs-step ((nbrs (list vec)) (cur i64) (qfront xao-int-list) (qback xao-int-list) (dst i64) (adj xao-adj-map) (vis xao-uniq-int-set) (par xao-uniq-bfs-par-map)) -> (list (pair bool vec))
+;; Two-stack BFS loop over flat adjacency `adj` using `!u8-vec` `vis` and `!vec` `par`.
+(def- xao-bfs-step-flat ((nbrs (list vec)) (cur i64) (qfront xao-int-list) (qback xao-int-list) (dst i64)
+                         (adj vec) (vis !u8-vec) (par !vec)) -> (list (pair bool vec))
   (cond
     ((not (null nbrs))
      (let* ((rec (car nbrs))
             (nb (at rec 0)))
-       (if (has vis nb)
-         (xao-bfs-step (cdr nbrs) cur qfront qback dst adj vis par)
-         (let* (((nvis xao-uniq-int-set) (put vis nb t))
+       (if (fx= (u8-vec-ref vis nb) 1)
+         (xao-bfs-step-flat (cdr nbrs) cur qfront qback dst adj vis par)
+         (let* (((nvis !u8-vec) (u8-vec-set vis nb 1))
                 (steprec (cons cur (cons (at rec 1) (at rec 2))))
-                ((npar xao-uniq-bfs-par-map) (put par nb steprec)))
+                ((npar !vec) (vec-set par nb steprec)))
            (if (fx= nb dst)
-             (xao-trace-bfs dst npar nil)
-             (xao-bfs-step (cdr nbrs) cur qfront (cons nb qback) dst adj nvis npar))))))
+             (xao-trace-bfs-flat dst npar nil)
+             (xao-bfs-step-flat (cdr nbrs) cur qfront (cons nb qback) dst adj nvis npar))))))
     ((not (null qfront))
      (let ((ncur (car qfront)))
-       (xao-bfs-step (get-or adj ncur nil) ncur (cdr qfront) qback dst adj vis par)))
+       (xao-bfs-step-flat (at adj ncur) ncur (cdr qfront) qback dst adj vis par)))
     ((not (null qback))
      (let ((nf (reverse qback)))
-       (xao-bfs-step (get-or adj (car nf) nil) (car nf) (cdr nf) nil dst adj vis par)))
+       (xao-bfs-step-flat (at adj (car nf)) (car nf) (cdr nf) nil dst adj vis par)))
     (t nil)))
 
-;; Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-(def xao-bfs-path ((src i64) (dst i64) (adj xao-adj-map)) -> (list (pair bool vec))
+;; Find a shortest sequence of proof edges connecting two node IDs in the flat proof forest.
+(def- xao-bfs-path-flat ((src i64) (dst i64) (adj vec) (n i64)) -> (list (pair bool vec))
   (if (fx= src dst)
     nil
-    (let (((v0 xao-uniq-int-set) (put (map) src t)))
-      (xao-bfs-step (get-or adj src nil) src nil nil dst adj v0 (map)))))
+    (let (((v0 !u8-vec) (u8-vec-set (u8-vec-make n 0) src 1)))
+      (xao-bfs-step-flat (at adj src) src nil nil dst adj v0 (vec-make n nil)))))
 
 ;; Resolve a list of e-node IDs to their concrete S-expressions for congruence step lifting.
-(def xao-exprs-of-nids (nids rawtbl acc)
+(def xao-exprs-of-nids (nids (raw-v vec) acc)
   (if (null nids)
     (reverse acc)
-    (xao-exprs-of-nids (cdr nids) rawtbl (cons (xao-nd-expr (get rawtbl (car nids))) acc))))
+    (xao-exprs-of-nids (cdr nids) raw-v (cons (xao-nd-expr (at raw-v (car nids))) acc))))
 
 ;; Lift sub-expression rewrite steps into an enclosing N-ary operator application context.
 (def xao-lift-arg-steps (op rev-prefix suffix steps acc)
@@ -1206,23 +1440,23 @@
                           (cons (list nfrom nto srule sdir) acc)))))
 
 ;; Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
-(def xao-expand-cong-args (op a-rem b-rem rev-prefix adj rawtbl depth rev-steps)
+(def xao-expand-cong-args (op a-rem b-rem rev-prefix (adj vec) (raw-v vec) (n i64) depth rev-steps)
   (if (or (null a-rem) (null b-rem))
     (reverse rev-steps)
     (let* ((ai (car a-rem))
            (bi (car b-rem))
            (tail-a (cdr a-rem))
            (tail-b (cdr b-rem))
-           (sub (xao-explain-nodes ai bi adj rawtbl (fx- depth 1)))
+           (sub (xao-explain-nodes ai bi adj raw-v n (fx- depth 1)))
            (next (if (null sub)
                    rev-steps
-                   (xao-rev-append (xao-lift-arg-steps op rev-prefix (xao-exprs-of-nids tail-a rawtbl nil) sub nil)
+                   (xao-rev-append (xao-lift-arg-steps op rev-prefix (xao-exprs-of-nids tail-a raw-v nil) sub nil)
                                    rev-steps)))
-           (bexpr (xao-nd-expr (get rawtbl bi))))
-      (xao-expand-cong-args op tail-a tail-b (cons bexpr rev-prefix) adj rawtbl depth next))))
+           (bexpr (xao-nd-expr (at raw-v bi))))
+      (xao-expand-cong-args op tail-a tail-b (cons bexpr rev-prefix) adj raw-v n depth next))))
 
 ;; Expand one proof-forest edge into concrete rewrite steps (direct rule/fold or congruence expansion).
-(def xao-expand-one-edge (fwd-p edge adj rawtbl depth)
+(def xao-expand-one-edge (fwd-p edge (adj vec) (raw-v vec) (n i64) depth)
   (let ((kind (at edge 2))
         (u (at edge 0))
         (v (at edge 1)))
@@ -1231,35 +1465,35 @@
              (dst (if fwd-p v u))
              (rname (at edge 3))
              (dir (if fwd-p (at edge 4) (xao-flip-dir (at edge 4))))
-             (tu (xao-nd-expr (get rawtbl src)))
-             (tv (xao-nd-expr (get rawtbl dst))))
+             (tu (xao-nd-expr (at raw-v src)))
+             (tv (xao-nd-expr (at raw-v dst))))
         (if (equal tu tv) nil (list (list tu tv rname dir))))
       (let* ((n1 (if fwd-p u v))
              (n2 (if fwd-p v u))
-             (e1 (xao-nd-enode (get rawtbl n1)))
-             (e2 (xao-nd-enode (get rawtbl n2))))
+             (e1 (xao-nd-enode (at raw-v n1)))
+             (e2 (xao-nd-enode (at raw-v n2))))
         (if (and (eq (car e1) 'app) (eq (car e2) 'app))
-          (xao-expand-cong-args (nth 1 e1) (nth 2 e1) (nth 2 e2) nil adj rawtbl depth nil)
+          (xao-expand-cong-args (nth 1 e1) (nth 2 e1) (nth 2 e2) nil adj raw-v n depth nil)
           nil)))))
 
 ;; Flatten proof edges in order without re-copying the accumulated prefix on each edge.
-(def xao-expand-path (path adj rawtbl depth rev-steps)
+(def xao-expand-path (path (adj vec) (raw-v vec) (n i64) depth rev-steps)
   (if (null path)
     (reverse rev-steps)
     (let* ((rec (car path))
-           (sub (xao-expand-one-edge (car rec) (cdr rec) adj rawtbl depth)))
-      (xao-expand-path (cdr path) adj rawtbl depth (xao-rev-append sub rev-steps)))))
+           (sub (xao-expand-one-edge (car rec) (cdr rec) adj raw-v n depth)))
+      (xao-expand-path (cdr path) adj raw-v n depth (xao-rev-append sub rev-steps)))))
 
 ;; Generate an equational rewrite step sequence between two e-node IDs up to a recursion depth cap.
-(def xao-explain-nodes (u v adj rawtbl depth)
+(def xao-explain-nodes (u v (adj vec) (raw-v vec) (n i64) depth)
   (if (or (fx= u v) (fx<= depth 0))
     nil
-    (let ((tu (xao-nd-expr (get rawtbl u)))
-          (tv (xao-nd-expr (get rawtbl v))))
+    (let ((tu (xao-nd-expr (at raw-v u)))
+          (tv (xao-nd-expr (at raw-v v))))
       (if (equal tu tv)
         nil
-        (let ((path (xao-bfs-path u v adj)))
-          (xao-expand-path path adj rawtbl depth nil))))))
+        (let ((path (xao-bfs-path-flat u v adj n)))
+          (xao-expand-path path adj raw-v n depth nil))))))
 
 ;; Record each step's destination expression mapped to its latest `(index . tail)` for O(K) cycle pruning.
 (def- xao-index-step-tails (steps (idx i64) acc)
@@ -1286,6 +1520,8 @@
 
 ;; Extract a pruned, shortest-path equational proof certificate between original and extracted e-nodes.
 (def xao-explain (src dst eg)
-  (let* ((adj (xao-build-adj-loop (xao-eg-pedges eg) (map)))
-         (rawsteps (xao-explain-nodes src dst adj (xao-eg-raw eg) 64)))
+  (let* ((n (xao-eg-next eg))
+         (adj (xao-build-adj-flat (xao-eg-pedges eg) (vec-make n nil)))
+         (raw-v (xao-pv-to-vec (at eg 2) 0 n (vec-make n nil)))
+         (rawsteps (xao-explain-nodes src dst adj raw-v n 64)))
     (xao-prune-steps rawsteps nil)))

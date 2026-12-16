@@ -303,15 +303,15 @@
                 ((not (fixnump r)) (res/Err "integer overflow in backend.aln"))
                 (t (eval-arith-fold op (cdr xs) r))))))))))
 
-  ;; Concatenate evaluated values into one string for (cat ...), capped at 64 KiB against OOM blowup.
-  (def- eval-cat-loop ((xs (list EVal)) (acc str)) -> (res/Result str str)
+  ;; Concatenate evaluated values into a linear !strbuf for (cat ...), capped at 64 KiB against OOM blowup.
+  (def- eval-cat-loop ((xs (list EVal)) (tot i64) (sb !strbuf)) -> (res/Result str str)
     (if (null xs)
-      (res/Ok acc)
+      (res/Ok (strbuf-to-str sb))
       (let* ((part (eval-val-str (car xs)))
-             (next-len (fx+ (len acc) (len part))))
+             (next-len (fx+ tot (len part))))
         (if (fx> next-len 65536)
           (res/Err "backend.aln string exceeds 64 KiB cap")
-          (eval-cat-loop (cdr xs) (cat acc part))))))
+          (eval-cat-loop (cdr xs) next-len (strbuf-push-str! sb part))))))
 
   ;; Structural equality over EVal lists.
   (def- eval-list-eq ((xs (list EVal)) (ys (list EVal))) -> bool
@@ -417,7 +417,7 @@
       ((equal op "not")
        (if (not (fx= (len vals) 1)) (res/Err "not expects 1 argument") (res/Ok (EBool (not (eval-truthy-p (car vals)))))))
       ((equal op "cat")
-       (match (eval-cat-loop vals "")
+       (match (eval-cat-loop vals 0 (strbuf-new 64))
          ((res/Err e) (res/Err e))
          ((res/Ok s) (res/Ok (EStr s)))))
       ((equal op "str") (res/Ok (EStr (if (null vals) "" (eval-val-str (car vals))))))
@@ -464,7 +464,7 @@
            ((res/Err e) (res/Err e))
            ((res/Ok w) (res/Ok (stat-to-eval (get-or (evalctx-stats ctx) (cat "world:" w) 0)))))))
       ((equal op "h-text")
-       (match (eval-cat-loop vals "")
+       (match (eval-cat-loop vals 0 (strbuf-new 64))
          ((res/Err e) (res/Err e))
          ((res/Ok s) (res/Ok (EHtml (wh/h-text s))))))
       ((equal op "h-el")
@@ -596,32 +596,40 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok v) (res/Ok (cons v (cdr apr)))))))))))))))))
 
+  ;; Append an EVal as strict RFC 8259 JSON into linear !strbuf with nesting cap <= 64 (Wasm32 stack-safe).
+  (def- eval-val-to-json-sb ((v EVal) (depth i64) (sb !strbuf)) -> !strbuf
+    (if (fx> depth 64)
+      (strbuf-push-str! sb "null")
+      (match v
+        ((EInt n) (strbuf-push-str! sb (str n)))
+        ((EStr s) (strbuf-push-str! sb (json/quote-str s)))
+        ((EBool b) (strbuf-push-str! sb (if b "true" "false")))
+        (ENil (strbuf-push-str! sb "null"))
+        ((EList xs) (strbuf-push-byte! (eval-list-json-sb xs t (fx+ depth 1) (strbuf-push-byte! sb 91)) 93))
+        ((EMap kvs) (strbuf-push-byte! (eval-map-json-sb kvs t (fx+ depth 1) (strbuf-push-byte! sb 123)) 125))
+        ((EHtml nd) (strbuf-push-str! sb (json/quote-str (wh/html-render nd)))))))
+
+  ;; Append comma-separated JSON-encoded list items into linear !strbuf in O(N) time.
+  (def- eval-list-json-sb ((xs (list EVal)) (first bool) (depth i64) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (eval-val-to-json-sb (car xs) depth s1)))
+        (eval-list-json-sb (cdr xs) nil depth s2))))
+
+  ;; Append comma-separated JSON-encoded key/value pairs into linear !strbuf in O(N) time.
+  (def- eval-map-json-sb ((kvs (list (pair str EVal))) (first bool) (depth i64) (sb !strbuf)) -> !strbuf
+    (if (null kvs)
+      sb
+      (let* ((kv (car kvs))
+             ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 (json/quote-str (car kv))) 58))
+             ((s3 !strbuf) (eval-val-to-json-sb (cdr kv) depth s2)))
+        (eval-map-json-sb (cdr kvs) nil depth s3))))
+
   ;; Serialize an EVal recursively into strict RFC 8259 JSON text with nesting cap <= 64 (Wasm32 stack-safe).
   (def- eval-val-to-json ((v EVal) (depth i64)) -> str
-    (if (fx> depth 64)
-      "null"
-      (match v
-        ((EInt n) (str n))
-        ((EStr s) (json/quote-str s))
-        ((EBool b) (if b "true" "false"))
-        (ENil "null")
-        ((EList xs) (cat "[" (eval-list-json xs t "" (fx+ depth 1)) "]"))
-        ((EMap kvs) (cat "{" (eval-map-json kvs t "" (fx+ depth 1)) "}"))
-        ((EHtml nd) (json/quote-str (wh/html-render nd))))))
-
-  ;; Join JSON-encoded list items with commas.
-  (def- eval-list-json ((xs (list EVal)) (first bool) (acc str) (depth i64)) -> str
-    (if (null xs)
-      acc
-      (eval-list-json (cdr xs) nil (cat acc (if first "" ",") (eval-val-to-json (car xs) depth)) depth)))
-
-  ;; Join JSON-encoded key/value pairs with commas.
-  (def- eval-map-json ((kvs (list (pair str EVal))) (first bool) (acc str) (depth i64)) -> str
-    (if (null kvs)
-      acc
-      (let ((kv (car kvs)))
-        (eval-map-json (cdr kvs) nil
-          (cat acc (if first "" ",") (json/quote-str (car kv)) ":" (eval-val-to-json (cdr kv) depth)) depth))))
+    (strbuf-to-str (eval-val-to-json-sb v depth (strbuf-new 64))))
 
   ;; Evaluate a custom route body with a 5,000-step fuel budget and depth <= 64.
   (def eval-route-expr ((prog BackendProg) (rt UserRoute) (ctx EvalCtx)) -> (res/Result EVal str)

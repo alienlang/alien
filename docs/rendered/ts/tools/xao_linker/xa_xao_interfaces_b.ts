@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -972,17 +972,15 @@ export function xalDbaseHash(s: string, i: bigint, n: bigint, acc: bigint): bigi
   }
 }
 
-/** First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted. */
-export function xalDbaseAlloc(h: bigint, cnt: bigint, taken: XalIdxset): bigint {
+/** First free 64-tag slot index at or after hash slot `h` (wrapping) in `!u8-vec` bitmap `taken`, or -1 if exhausted. */
+// local
+function xalDbaseAllocSlot(h: bigint, cnt: bigint, taken: Readonly<Uint8Array>): bigint {
   if ((cnt >= 100000n)) {
     return -1n;
+  } else if ((!(al_at(taken, h) === 0n))) {
+    return xalDbaseAllocSlot(al_mod(al_wrap((h + 1n)), 100000n), al_wrap((cnt + 1n)), taken);
   } else {
-    const base = al_wrap((1000n + al_wrap((h * 64n))));
-    if (taken.has(base)) {
-      return xalDbaseAlloc(al_mod(al_wrap((h + 1n)), 100000n), al_wrap((cnt + 1n)), taken);
-    } else {
-      return base;
-    }
+    return h;
   }
 }
 
@@ -1011,45 +1009,50 @@ export function xalDbaseMetaNb(m: string): unknown {
   }
 }
 
-/**
- * Allocate one unit's data metas (declaration order) against the bases already taken; returns
- * (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
- */
-export function xalDbaseUnit(metas: XalStrlist, taken: XalIdxset, items: XalStrlist, mismatch: boolean): readonly unknown[] {
+/** Allocate one unit's data metas (declaration order) into `!u8-vec` bitmap `taken` and advance to unit `i + 1`. */
+// local
+/** @unique taken: !u8-vec, pins: (!vec str) */
+function xalDbasePinsUnit(i: bigint, n: bigint, imap: XalIdxvecmap, metas: XalStrlist, taken: Uint8Array, items: XalStrlist, mismatch: boolean, pins: readonly string[], anyPin: boolean): readonly string[] {
   if ((metas === null)) {
-    return [taken, items, mismatch];
+    const pins2: readonly string[] = (al_truthy(mismatch) ? vecSet(pins, i, stringJoin(reverse(items), " ")) : pins); // !unique
+    return xalDbasePinsStep(al_wrap((i + 1n)), n, imap, taken, pins2, (al_truthy(anyPin) ? anyPin : mismatch));
   } else {
     const nb = xalDbaseMetaNb(head(metas));
     if ((nb === null)) {
-      return xalDbaseUnit(tail(metas), taken, items, mismatch);
+      return xalDbasePinsUnit(i, n, imap, tail(metas), taken, items, mismatch, pins, anyPin);
     } else {
       const nm = stringDowncase(head(nb));
-      const cb = xalDbaseAlloc(xalDbaseHash(nm, 0n, al_len(nm), 7n), 0n, taken);
-      return xalDbaseUnit(tail(metas), mapPut(taken, cb, true), cons(("(xif-meta (__xa_data_base " + formatSexp(nm) + " " + al_str(cb) + "))"), items), (al_truthy(mismatch) ? mismatch : al_bool((!(al_equal(cb, tail(nb)))))));
+      const slot = xalDbaseAllocSlot(xalDbaseHash(nm, 0n, al_len(nm), 7n), 0n, taken);
+      const cb = ((slot < 0n) ? -1n : al_wrap((1000n + al_wrap((slot * 64n)))));
+      const taken2: Uint8Array = ((slot >= 0n) ? u8VecSet(taken, slot, 1n) : taken); // !unique
+      return xalDbasePinsUnit(i, n, imap, tail(metas), taken2, cons(("(xif-meta (__xa_data_base " + formatSexp(nm) + " " + al_str(cb) + "))"), items), (al_truthy(mismatch) ? mismatch : al_bool((!(al_equal(cb, tail(nb)))))), pins, anyPin);
     }
   }
 }
 
-/**
- * Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
- * bases differ gets pins for ALL its data types.
- */
-export function xalDbasePinsLoop(i: bigint, n: bigint, imap: XalIdxvecmap, taken: XalIdxset, pins: XalIdxstrmap): XalIdxstrmap {
+/** Replay the whole-program tag-base allocation over units 0..n-1 in manifest order using flat `!u8-vec` and `!vec`. */
+// local
+/** @unique taken: !u8-vec, pins: (!vec str) */
+function xalDbasePinsStep(i: bigint, n: bigint, imap: XalIdxvecmap, taken: Uint8Array, pins: readonly string[], anyPin: boolean): readonly string[] {
   if ((i >= n)) {
-    return pins;
+    if (al_truthy(anyPin)) {
+      return pins;
+    } else {
+      return [];
+    }
   } else {
     const rec = (imap.get(i) ?? null);
-    const r = xalDbaseUnit(((rec === null) ? null : al_at(rec, 1n)), taken, null, null);
-    return xalDbasePinsLoop(al_wrap((i + 1n)), n, imap, al_at(r, 0n), (al_truthy(al_at(r, 2n)) ? mapPut(pins, i, stringJoin(reverse(al_at(r, 1n)), " ")) : pins));
+    return xalDbasePinsUnit(i, n, imap, ((rec === null) ? null : al_at(rec, 1n)), taken, null, null, pins, anyPin);
   }
 }
 
-/**
- * Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
- * are not the whole-program ones (empty map in the common no-collision case).
- */
-export function xalDbasePins(imap: XalIdxvecmap, n: bigint): XalIdxstrmap {
-  return xalDbasePinsLoop(0n, n, imap, new Map(), new Map());
+/** Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items vector (length 0 in the common no-collision case). */
+export function xalDbasePins(imap: XalIdxvecmap, n: bigint): readonly string[] {
+  if ((n <= 0n)) {
+    return [];
+  } else {
+    return xalDbasePinsStep(0n, n, imap, new Uint8Array(al_idx(100000n)).fill(Number(0n)), new Array(al_idx(n)).fill(""), null);
+  }
 }
 
 /** Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty). */
@@ -1063,8 +1066,8 @@ export function xalXifItemsWithPins(txt: string, pin: string): string {
   }
 }
 
-/** Interface context extended with the unit index -> pin items map (slot 5) for object compiles. */
-export function xalXifWithPins(ictx: readonly unknown[], pins: XalIdxstrmap): readonly unknown[] {
+/** Interface context extended with the unit index -> pin items vector (slot 5) for object compiles. */
+export function xalXifWithPins(ictx: readonly unknown[], pins: readonly string[]): readonly unknown[] {
   return [
     al_at(ictx, 0n),
     al_at(ictx, 1n),
@@ -1076,13 +1079,46 @@ export function xalXifWithPins(ictx: readonly unknown[], pins: XalIdxstrmap): re
   ];
 }
 
+/** Lookup string entry for unit `idx` in either a dense `(vec str)` or a legacy `xal-IdxStrMap`. */
+// local
+function xalXifStrAt(tbl: unknown, idx: bigint): string {
+  if ((tbl === null)) {
+    return "";
+  } else if (vecp(tbl)) {
+    if ((idx < 0n)) {
+      return "";
+    } else {
+      return al_vec_get_or(tbl, idx, "");
+    }
+  } else {
+    return al_map_get_or(tbl, idx, "");
+  }
+}
+
 /** Pin items of unit `idx` from an interface context ("" when the context carries none). */
 export function xalXifPinFor(ictx: readonly unknown[], idx: bigint): string {
-  const pm = al_vec_get_or(ictx, 5n, null);
-  if ((pm === null)) {
-    return "";
+  return xalXifStrAt(al_vec_get_or(ictx, 5n, null), idx);
+}
+
+/** Copy a `(vec str)` into a fresh unique `(!vec str)` for in-place updates across refinement rounds. */
+// local
+/** @unique dst: (!vec str), -> (!vec str) */
+function xalXifStrVecClone(src: readonly string[], i: bigint, n: bigint, dst: readonly string[]): readonly string[] {
+  if ((i >= n)) {
+    return dst;
   } else {
-    return al_map_get_or(pm, idx, "");
+    return xalXifStrVecClone(src, al_wrap((i + 1n)), n, vecSet(dst, i, al_vec_get_or(src, i, "")));
+  }
+}
+
+/** Convert `prev-items` (dense `(vec str)` or empty legacy map) into a mutable length-`n` `(!vec str)`. */
+// local
+/** @unique -> (!vec str) */
+function xalXifPrevUvec(prev: unknown, n: bigint): readonly string[] {
+  if (vecp(prev)) {
+    return xalXifStrVecClone(prev, 0n, n, new Array(al_idx(n)).fill(""));
+  } else {
+    return new Array(al_idx(n)).fill("");
   }
 }
 
@@ -1092,14 +1128,14 @@ export function xalXifPinFor(ictx: readonly unknown[], idx: bigint): string {
  * struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
  * units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
  */
-/** @caps (!fs-ro !try) */
-export function xalXifRefinePlan(idx: unknown, mode: unknown, pins: unknown, imap: unknown, ictx: unknown, sums: unknown, origPaths: unknown, paths: unknown, hashes: unknown, sizes: unknown, compKey: unknown, cacheDir: unknown, compilerBin: unknown, secret: unknown, srcMap: unknown, prevItems: unknown, jobs: unknown, plan: unknown): unknown {
+/** @caps (!fs-ro !try) @unique prevItems: (!vec str) */
+export function xalXifRefinePlan(idx: unknown, mode: unknown, pins: unknown, imap: unknown, ictx: unknown, sums: unknown, origPaths: unknown, paths: unknown, hashes: unknown, sizes: unknown, compKey: unknown, cacheDir: unknown, compilerBin: unknown, secret: unknown, srcMap: unknown, prevItems: readonly string[], jobs: unknown, plan: unknown): unknown {
   if ((paths === null)) {
     return [reverse(jobs), reverse(plan), prevItems];
   } else {
     const rec = (imap.get(idx) ?? null);
     const sum_2 = head(sums);
-    const pin = al_map_get_or(pins, idx, "");
+    const pin = xalXifStrAt(pins, idx);
     const hasIface = (
       al_truthy(rec)
         ? (al_bool((!(al_at(rec, 1n) === null))) || al_bool((!(al_at(rec, 2n) === null))))
@@ -1131,7 +1167,7 @@ export function xalXifRefinePlan(idx: unknown, mode: unknown, pins: unknown, ima
     const items = (al_eq(mode, sym("pin")) ? xalXifItemsWithPins("", pin) : ((al_len(sib) === 0n) ? "" : xalXifItemsWithPins(sib, pin)));
     const unchanged = (
       al_bool((!(al_eq(mode, sym("pin"))))) &&
-      (al_bool((al_len(items) > 0n)) && al_equal(al_map_get_or(prevItems, idx, ""), items))
+      (al_bool((al_len(items) > 0n)) && al_equal(al_vec_get_or(prevItems, idx, ""), items))
     );
     if (((al_len(items) === 0n) || al_truthy(unchanged))) {
       return xalXifRefinePlan(al_wrap((idx + 1n)), mode, pins, imap, ictx, tail(sums), tail(origPaths), tail(paths), tail(hashes), tail(sizes), compKey, cacheDir, compilerBin, secret, srcMap, prevItems, jobs, plan);
@@ -1140,7 +1176,7 @@ export function xalXifRefinePlan(idx: unknown, mode: unknown, pins: unknown, ima
       const h16 = head(hashes);
       const cachedSrc = (al_truthy(srcMap) ? (srcMap.get(idx) ?? null) : null);
       const src = (al_truthy(cachedSrc) ? cachedSrc : xalReadMatchingSource(p, h16));
-      const nprev = (al_eq(mode, sym("pin")) ? prevItems : mapPut(prevItems, idx, items));
+      const nprev: readonly string[] = (al_eq(mode, sym("pin")) ? prevItems : vecSet(prevItems, idx, items)); // !unique
       const [hkey, _may] = xalIfaceHeaderKey(src, h16);
       const xp = xalXifPath(cacheDir, compKey, xalHash16Multi(["xifr3", hkey, items]));
       const txt = xalReadAuthentic(secret, xp);
@@ -1208,7 +1244,8 @@ export function xalXifRefineLoad(plan: unknown, imap: unknown, secret: unknown, 
 /** Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalXifRefineRound(mode: unknown, pins: unknown, imap: unknown, ictx: unknown, sums: unknown, origPaths: unknown, paths: unknown, hashes: unknown, sizes: unknown, compKey: unknown, cacheDir: unknown, compilerBin: unknown, secret: unknown, srcMap: unknown, prevItems: unknown, nw: unknown): unknown {
-  const [jobs, plan, nprev] = xalXifRefinePlan(0n, mode, pins, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, prevItems, null, null);
+  const pv0: readonly string[] = xalXifPrevUvec(prevItems, xalListLen(paths)); // !unique
+  const [jobs, plan, nprev] = xalXifRefinePlan(0n, mode, pins, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, pv0, null, null);
   if ((plan === null)) {
     return [imap, null, null, nprev];
   } else {
@@ -1252,13 +1289,13 @@ export function xalXifRefine(imap: unknown, ictx: unknown, sums: unknown, origPa
   const maxRounds = ((n < 8n) ? 12n : al_wrap((n + 4n)));
   const pins = xalDbasePins(imap, n);
   if ((al_len(pins) === 0n)) {
-    return xalXifRefineFp(0n, maxRounds, pins, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, new Map(), nw);
+    return xalXifRefineFp(0n, maxRounds, pins, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, new Array(al_idx(n)).fill(""), nw);
   } else {
-    const [imap1, perr, _ch, _np] = xalXifRefineRound(sym("pin"), pins, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, new Map(), nw);
+    const [imap1, perr, _ch, _np] = xalXifRefineRound(sym("pin"), pins, imap, ictx, sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, new Array(al_idx(n)).fill(""), nw);
     if (al_truthy(perr)) {
       return [null, perr];
     } else {
-      return xalXifRefineFp(0n, maxRounds, pins, imap1, xalXifContext(imap1, n, new Map()), sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, new Map(), nw);
+      return xalXifRefineFp(0n, maxRounds, pins, imap1, xalXifContext(imap1, n, new Map()), sums, origPaths, paths, hashes, sizes, compKey, cacheDir, compilerBin, secret, srcMap, new Array(al_idx(n)).fill(""), nw);
     }
   }
 }
@@ -2053,9 +2090,61 @@ export function xalXifCars<A, B>(xs: readonly [A, B][], acc: readonly A[]): read
   }
 }
 
-/** Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys. */
+/** Scan `xs` for `(values min-v max-v count)` so `xal-xif-sort-fx` can select the bitmap fast path. */
+// local
+function xalXifFxBounds(xs: XalIntlist, mn: bigint, mx: bigint, cnt: bigint): unknown {
+  if ((xs === null)) {
+    return [mn, mx, cnt];
+  } else {
+    const x = head(xs);
+    return xalXifFxBounds(tail(xs), ((x < mn) ? x : mn), ((x > mx) ? x : mx), al_wrap((cnt + 1n)));
+  }
+}
+
+/** Mark each `x - base` in `!u8-vec` bitmap `bm`, returning an empty `u8-vec` if a duplicate forces merge-sort fallback. */
+// local
+/** @unique bm: !u8-vec */
+function xalXifBmMark(xs: XalIntlist, base: bigint, bm: Uint8Array): Uint8Array {
+  if ((xs === null)) {
+    return bm;
+  } else {
+    const k = al_wrap((head(xs) - base));
+    if ((!(al_at(bm, k) === 0n))) {
+      return new Uint8Array(al_idx(0n)).fill(Number(0n));
+    } else {
+      return xalXifBmMark(tail(xs), base, u8VecSet(bm, k, 1n));
+    }
+  }
+}
+
+/** Sweep bitmap `bm` downward from `i` to `0`, consing `base + i` for each set byte into an ascending list. */
+// local
+function xalXifBmSweep(bm: Uint8Array, base: bigint, i: bigint, acc: XalIntlist): XalIntlist {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return xalXifBmSweep(bm, base, al_wrap((i - 1n)), ((al_at(bm, i) === 0n) ? acc : cons(al_wrap((base + i)), acc)));
+  }
+}
+
+/** Sort a list of unit indices ascending via `!u8-vec` bitmap sweep for dense non-negative IDs, falling back to merge sort otherwise. */
 export function xalXifSortFx(xs: XalIntlist): XalIntlist {
-  return xalXifCars(xalSortByCarFx(xalXifPairs(xs, null)), null);
+  if (((xs === null) || (tail(xs) === null))) {
+    return xs;
+  } else {
+    const [mn, mx, cnt] = xalXifFxBounds(tail(xs), head(xs), head(xs), 1n);
+    const span = (((mn >= 0n) && (al_wrap((mx - mn)) <= 65535n)) ? al_wrap((al_wrap((mx - mn)) + 1n)) : -1n);
+    if (((span > 0n) && (span <= al_wrap((al_wrap((cnt * 16n)) + 256n))))) {
+      const bm = xalXifBmMark(xs, mn, new Uint8Array(al_idx(span)).fill(Number(0n)));
+      if ((al_len(bm) === 0n)) {
+        return xalXifCars(xalSortByCarFx(xalXifPairs(xs, null)), null);
+      } else {
+        return xalXifBmSweep(bm, mn, al_wrap((span - 1n)), null);
+      }
+    } else {
+      return xalXifCars(xalSortByCarFx(xalXifPairs(xs, null)), null);
+    }
+  }
 }
 
 /** Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression. */
@@ -2270,9 +2359,10 @@ export function xalXifModsFor(self: bigint, cbin: string, pbin: string, ibin: st
     xalTgenBinNames(pbin, 0n, al_len(pbin), new Map())
   );
   const mods = al_at(tg, 0n);
-  const mk = xalXifMarkSigNames(xalXifModsMetas(xalXifSortFx(mapKeys(mods)), al_at(ictx, 0n), null), al_at(ictx, 2n), new Map());
+  const modMetas = xalXifModsMetas(xalXifSortFx(mapKeys(mods)), al_at(ictx, 0n), null);
+  const mk = xalXifMarkSigNames(modMetas, al_at(ictx, 2n), new Map());
   const snames2 = xalSortStrList(mapKeys(xalXifUnionKeys(mapKeys(mk), al_at(tg, 1n))));
-  const impls = xalSortStrList(mapKeys(xalXifImplNames(xalXifModsMetas(xalXifSortFx(mapKeys(mods)), al_at(ictx, 0n), null), al_at(ictx, 2n), new Map())));
+  const impls = xalSortStrList(mapKeys(xalXifImplNames(modMetas, al_at(ictx, 2n), new Map())));
   const xnames = xalSortStrList(mapKeys(xalXifUnionKeys(impls, xalXifUnionKeys(mapKeys(mk), al_at(tg, 2n)))));
   return [
     mods,

@@ -325,9 +325,13 @@
   ;; 2. Read-only frame builders and inner SPI delegation
   ;; ---------------------------------------------------------------------------
 
-  ;; Build a string of n zero dummy bytes.
-  (def- zero-pad ((n i64) (acc str)) -> str
-    (if (fx<= n 0) acc (zero-pad (fx- n 1) (cat acc (bytes-byte 0)))))
+  ;; Fill n zero bytes into an affine strbuf.
+  (def- zero-pad-loop ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zero-pad-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Build a string of n zero dummy bytes in O(n) via one pre-sized affine strbuf.
+  (def- zero-pad ((n i64)) -> str
+    (if (fx<= n 0) "" (zero-pad-loop n (strbuf-new n))))
 
   ;; Build a 3-byte or 4-byte big-endian address read command frame followed by dlen dummy bytes.
   (def- read-cmd-frame ((use-4b bool) (off i64) (dlen i64)) -> str
@@ -341,7 +345,7 @@
                       (bytes-byte (fxand (fxshr off 16) 255))
                       (bytes-byte (fxand (fxshr off 8) 255))
                       (bytes-byte (fxand off 255))))))
-      (cat hdr (zero-pad dlen ""))))
+      (cat hdr (zero-pad dlen))))
 
   ;; Build an RDSFDP command frame at 24-bit addr with 1 dummy byte and dlen data bytes.
   (def- sfdp-at-frame ((addr i64) (dlen i64)) -> str
@@ -350,11 +354,11 @@
          (bytes-byte (fxand (fxshr addr 8) 255))
          (bytes-byte (fxand addr 255))
          (bytes-byte 0)
-         (zero-pad dlen "")))
+         (zero-pad dlen)))
 
   ;; Build a per-part unique-ID read frame (uid-op + uid-dummy + uid-len).
   (def- uid-cmd-frame ((uop i64) (udum i64) (ulen i64)) -> str
-    (cat (bytes-byte uop) (zero-pad (fx+ udum ulen) "")))
+    (cat (bytes-byte uop) (zero-pad (fx+ udum ulen))))
 
   ;; Build outer 30-word state vector: [0]=op [1..16]=spi-cfg [17]=sph [18]=sip [19]=stlen
   ;; [20]=set [21]=sec [22]=alen [23..27]=a..e (flash scratch) [28]=attach-id [29]=gen.
@@ -461,7 +465,7 @@
         (t
          (let* ((part (spinorbound-part bound))
                 (raw-u (spinorbound-uid bound))
-                (uid16 (cat raw-u (zero-pad (fx- 16 (len raw-u)) "")))
+                (uid16 (cat raw-u (zero-pad (fx- 16 (len raw-u)))))
                 (fc (ht/make-flashchip
                       1 (spinorpart-jedec-id part) (spinorpart-density part) (spinorpart-eblk part)
                       1 (spinorpart-ppage part) (spinorbound-addr-bytes bound)
@@ -633,7 +637,7 @@
       (if (fx= ph 0)
         (match ev
           ((ht/EvStart)
-           (start-spi 20 ws 0 0 0 0 0 "" (cat (bytes-byte (SPINOR-OP-RDID)) (zero-pad 3 ""))))
+           (start-spi 20 ws 0 0 0 0 0 "" (cat (bytes-byte (SPINOR-OP-RDID)) (zero-pad 3))))
           (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
         (let ((r (step-inner-spi st ws ev)))
           (if (not (ht/drvstep-done r))

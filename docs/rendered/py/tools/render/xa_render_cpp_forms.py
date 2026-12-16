@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 113 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2504,7 +2504,7 @@ def xar_cpp_render_module_p1(form, env, stbl, annotate, docmap, doc_pfx):
     mp1, mp2, msplit = xar_cpp_partition_scope(body, 0, raw_vals, None, None, {})
     need_fwd = xar_cpp_find_fwd_types(body, 0, last_ty, all_tys, {}, menv, stbl, {})
     type_fwds = xar_cpp_emit_fwd_types_loop(body, 0, last_ty, need_fwd, menv, stbl, None)
-    menv1, mp1_str, msplit_st = xar_cpp_render_pass1(mp1, last_ty, all_tys, need_fwd, {}, msplit, {}, stbl, annotate, menv, docmap, doc_pfx, None)
+    menv1, mp1_str, msplit_st = xar_cpp_render_pass1(mp1, last_ty, need_fwd, all_tys, msplit, {}, stbl, annotate, menv, docmap, doc_pfx, None)
     p1_inner = (type_fwds + mp1_str)
     p1_code = (
         ""
@@ -2514,8 +2514,8 @@ def xar_cpp_render_module_p1(form, env, stbl, annotate, docmap, doc_pfx):
     state = [ns, body, menv1, last_val, mp2, msplit, msplit_st, doc_pfx, al_bool((al_len(p1_code) > 0))]
     return (p1_code, state)
 
-# Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
-def xar_cpp_render_pass1(items, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc):
+# Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly.
+def xar_cpp_render_pass1(items, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc):
     if (items is None):
         return (env, bytes_concat(reverse(acc)), split_states)
     else:
@@ -2538,24 +2538,24 @@ def xar_cpp_render_pass1(items, last_ty, all_tys, fwd_types, defined, split_mods
             )
             code2 = ((code + "\n") if ((not al_truthy(next_is_imp)) and (al_len(code) > 0)) else code)
             ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
-            return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env2, docmap, doc_pfx, cons(code2, cons(ann, acc)))
+            return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env2, docmap, doc_pfx, cons(code2, cons(ann, acc)))
         elif al_equal(hn, "export"):
             code = ("// export: " + xar_cpp_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None) + "\n\n")
             ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
-            return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+            return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         elif al_equal(hn, "extern-c"):
             code = xar_render_extern_c(f, env, "cpp")
             ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
-            return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+            return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         elif al_equal(hn, "export-c"):
             code = xar_render_export_c(f, env, "cpp")
             ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
-            return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+            return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         elif al_truthy(xar_trait_form_p(f)):
             code = xar_cpp_render_trait_env(f, env, stbl)
             ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
             doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx)
-            return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
+            return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
         elif al_equal(hn, "module"):
             cpfx = (("m:" + str(idx) + ":") if al_equal(doc_pfx, "t:") else "")
             if (idx in split_mods):
@@ -2563,24 +2563,23 @@ def xar_cpp_render_pass1(items, last_ty, all_tys, fwd_types, defined, split_mods
                 ann = (xar_cpp_annotate_line(f) if (al_truthy(annotate) and (al_len(p1_code) > 0)) else "")
                 doc = (xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx) if (al_len(p1_code) > 0) else "")
                 acc2 = (cons(p1_code, cons(doc, cons(ann, acc))) if (al_len(p1_code) > 0) else acc)
-                return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, map_put(split_states, idx, mstate), stbl, annotate, env, docmap, doc_pfx, acc2)
+                return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, map_put(split_states, idx, mstate), stbl, annotate, env, docmap, doc_pfx, acc2)
             else:
                 code = xar_cpp_render_module_env(f, env, stbl, annotate, docmap, cpfx)
                 ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
                 doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx)
-                return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
+                return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
         else:
             _ts, traw, _tps = xar_split_type_hdr(head(tail(f)))
             cn = xar_cpp_decl_pascal(traw, cm, stbl, kw)
             tlow = string_downcase(traw)
             if (not al_equal(last_ty.get(cn), idx)):
-                return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc)
+                return xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc)
             else:
-                undef_set = xar_cpp_diff_sets(map_keys(all_tys), defined, {})
                 code = (xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set) if al_truthy(xar_str_eq2(hn, "struct", "defstruct")) else (xar_cpp_render_data_env(f, env, stbl, fwd_types, undef_set) if al_truthy(xar_str_eq2(hn, "data", "deftype")) else (xar_t21a_render_cpp_decl(f, env, stbl) if al_equal(hn, "newtype") else xar_cpp_render_type_alias_env(f, env, stbl))))
                 ann = (xar_cpp_annotate_line(f) if al_truthy(annotate) else "")
                 doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx)
-                return xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, map_put(defined, tlow, True), split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
+                return xar_cpp_render_pass1(rem, last_ty, fwd_types, map_del(undef_set, tlow), split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
 
 # Add both bare symbol and trailing `/member` suffix into `acc` so cross-module references match split-module forward decls.
 def xar_cpp_add_member_refs(ks, acc):
@@ -2596,6 +2595,64 @@ def xar_cpp_add_member_refs(ks, acc):
             else a1
         )
         return xar_cpp_add_member_refs(tail(ks), a2)
+
+# Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded.
+# local
+def xar_cpp_put_member_ref(s, acc):
+    if (s in acc):
+        return acc
+    else:
+        sl = xar_last_slash_loop(s, 0, al_len(s), -1)
+        a1 = map_put(acc, s, True)
+        if ((sl > 0) and (al_wrap((sl + 1)) < al_len(s))):
+            return map_put(a1, al_sub(s, al_wrap((sl + 1)), al_len(s)), True)
+        else:
+            return a1
+
+# Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`.
+# local
+def xar_cpp_collect_qq_member_refs(expr, depth, acc):
+    if (not pairp(expr)):
+        return acc
+    else:
+        a = head(expr)
+        if (symbolp(a) and
+            (al_eq(a, sym("unquote")) or al_eq(a, sym("unquote-splicing"))) and
+            pairp(tail(expr))):
+            if al_num_eq(depth, 1):
+                return xar_cpp_collect_member_refs(head(tail(expr)), acc)
+            else:
+                return xar_cpp_collect_qq_member_refs(head(tail(expr)), al_wrap((depth - 1)), acc)
+        elif (symbolp(a) and al_eq(a, sym("quasiquote")) and pairp(tail(expr))):
+            return xar_cpp_collect_qq_member_refs(head(tail(expr)), al_wrap((depth + 1)), acc)
+        elif pairp(a):
+            return xar_cpp_collect_qq_member_refs(tail(expr), depth, xar_cpp_collect_qq_member_refs(a, depth, acc))
+        else:
+            return xar_cpp_collect_qq_member_refs(tail(expr), depth, acc)
+
+# Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)).
+# local
+def xar_cpp_collect_member_refs(expr, acc):
+    if pairp(expr):
+        a = head(expr)
+        if symbolp(a):
+            if al_eq(a, sym("quote")):
+                return acc
+            elif al_eq(a, sym("quasiquote")):
+                if pairp(tail(expr)):
+                    return xar_cpp_collect_qq_member_refs(head(tail(expr)), 1, acc)
+                else:
+                    return acc
+            else:
+                return xar_cpp_collect_member_refs(tail(expr), xar_cpp_put_member_ref(str(a), acc))
+        elif pairp(a):
+            return xar_cpp_collect_member_refs(tail(expr), xar_cpp_collect_member_refs(a, acc))
+        else:
+            return xar_cpp_collect_member_refs(tail(expr), acc)
+    elif symbolp(expr):
+        return xar_cpp_put_member_ref(str(expr), acc)
+    else:
+        return acc
 
 # Collect prototypes for functions inside a split module referenced by any earlier form in the enclosing scope.
 def xar_cpp_collect_mod_needed_protos(body, idx, last_val, want_refs, menv, stbl, acc):
@@ -2619,7 +2676,7 @@ def xar_cpp_collect_mod_needed_protos(body, idx, last_val, want_refs, menv, stbl
         return xar_cpp_collect_mod_needed_protos(tail(body), al_wrap((idx + 1)), last_val, want_refs, menv, stbl, acc2)
 
 # Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
-def xar_cpp_emit_split_mod_fwds(forms, idx, split_mods, split_states, seen_refs, stbl, acc):
+def xar_cpp_emit_split_mod_fwds(forms, idx, split_mods, split_states, want_refs, stbl, acc):
     if (forms is None):
         return bytes_concat(reverse(acc))
     else:
@@ -2631,22 +2688,21 @@ def xar_cpp_emit_split_mod_fwds(forms, idx, split_mods, split_states, seen_refs,
             body = al_at(st, 1)
             menv1 = al_at(st, 2)
             mlast_val = al_at(st, 3)
-            want = xar_cpp_add_member_refs(map_keys(seen_refs), {})
-            protos = xar_cpp_collect_mod_needed_protos(body, 0, mlast_val, want, menv1, stbl, None)
+            protos = xar_cpp_collect_mod_needed_protos(body, 0, mlast_val, want_refs, menv1, stbl, None)
             blk = (
                 ""
                 if al_num_eq(al_len(protos), 0)
                 else ("namespace " + ns + " {\n" + protos + "}  // namespace " + ns + "\n\n")
             )
-            seen2 = xar_cpp_collect_form_refs(f, seen_refs)
-            return xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, seen2, stbl, (cons(blk, acc) if (al_len(blk) > 0) else acc))
+            want2 = xar_cpp_collect_member_refs(f, want_refs)
+            return xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, want2, stbl, (cons(blk, acc) if (al_len(blk) > 0) else acc))
         else:
             skip = (
                 pairp(f) and
                 (symbolp(head(f)) and (al_eq(head(f), sym("export")) or al_eq(head(f), sym("import"))))
             )
-            seen2 = (seen_refs if al_truthy(skip) else xar_cpp_collect_form_refs(f, seen_refs))
-            return xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, seen2, stbl, acc)
+            want2 = (want_refs if al_truthy(skip) else xar_cpp_collect_member_refs(f, want_refs))
+            return xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, want2, stbl, acc)
 
 # Render the Pass 2 (value definitions, internal forward decls, and init blocks) half of a split `(module ...)`.
 def xar_cpp_render_module_p2(mstate, stbl, annotate, docmap):
@@ -2755,7 +2811,7 @@ def xar_cpp_render_scope(forms, env, stbl, annotate, docmap, doc_pfx):
     p1, p2, split_mods = xar_cpp_partition_scope(forms, 0, raw_vals, None, None, {})
     need_fwd = xar_cpp_find_fwd_types(forms, 0, last_ty, all_tys, {}, env, stbl, {})
     type_fwds = xar_cpp_emit_fwd_types_loop(forms, 0, last_ty, need_fwd, env, stbl, None)
-    env1, p1_str, split_states = xar_cpp_render_pass1(p1, last_ty, all_tys, need_fwd, {}, split_mods, {}, stbl, annotate, env, docmap, doc_pfx, None)
+    env1, p1_str, split_states = xar_cpp_render_pass1(p1, last_ty, need_fwd, all_tys, split_mods, {}, stbl, annotate, env, docmap, doc_pfx, None)
     t15_specs = xar_t15_cpp_collect_impl_decls(forms, env1, stbl, None)
     fn_fwds0, fwd_set = xar_cpp_collect_fwd_decls_loop(forms, 0, last_val, raw_vals, {}, env1, stbl, None, {})
     fn_fwds = (

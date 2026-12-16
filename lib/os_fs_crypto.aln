@@ -1453,9 +1453,11 @@
                         (aosk/os-fs-crypto-release-admin-pair (if (not (os-fs-outcome-ok-p (car rw))) rw (let ((rc (compact-exec (fsoutcome-store (car rw)) (cdr rw)))) (if (os-fs-outcome-ok-p (car rc)) rc (let ((o (car rc))) (cons (make-fsoutcome (FS-OUTCOME-COMMITTED-REPAIR) (aosk/os-fs-crypto-quarantine-once (fsoutcome-store o) t) space-id (fsoutcome-err o)) (cdr rc)))))) space-id)))))))))))
   ;; Collect AccObjects for visibility filtering via os-acc-filter-object-entries.
   (def- collect-acc-objs ((ids (list i64)) (sp SpaceState) (acc (list acc/AccObject))) -> (list acc/AccObject) (if (null ids) (reverse acc) (collect-acc-objs (cdr ids) sp (cons (os-fs-meta-to-acc-obj (spacestate-space-id sp) (get (spacestate-entries sp) (car ids)) (os-fs-obj-erased-bit sp (car ids))) acc))))
+  ;; Prepend reversed prefix xs onto acc in O(1) stack.
+  (def- (rev-append a) ((xs (list a)) (acc (list a))) -> (list a) (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
   ;; Re-encrypt visible entries for fork with unified clamping, sealed exclusion, and new_owner_dom class>=2 check.
   (def- fork-reencrypt-entries ((ids (list i64)) (src SpaceState) (st FsStore) (cc CryptoContext) (dom acc/DomainState) (cap-sinks i64) (fork-min-cls i64) (new-owner-dom i64) (dst-sid i64) (dst-dek cs/GcmSiv256Key) (ep i64) (ctr i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (ops (list CommitOp)) (brecs (list LogRecord)) (nodes (list (pair str (pair i64 str))))) -> (res/Result (vec any) str)
-    (if (null ids) (res/Ok (vec ents flrs lbls (reverse ops) brecs nodes ctr))
+    (if (null ids) (res/Ok (vec ents flrs lbls (reverse ops) (reverse brecs) (reverse nodes) ctr))
       (let* ((oid (car ids)) (om (get (spacestate-entries src) oid)) (pf0 (if (has (spacestate-policy-floors src) oid) (get (spacestate-policy-floors src) oid) nil))
              (hwm (acc/domainstate-hwm-cls dom)) (fhwm (acc/domainstate-foreign-hwm dom)) (dsc (acc/domainstate-sinks-ceil dom))
              (c0 (if (fx> (objectmeta-conf-cls om) fork-min-cls) (objectmeta-conf-cls om) fork-min-cls))
@@ -1483,7 +1485,7 @@
                                 (fl1 (make-policyfloor oid eff-cls eff-sinks eff-fgn (objectmeta-sealed om) (objectmeta-policy-epoch om)))
                                 (lbls1 (if (fx> (len (objectmeta-label om1)) 0) (put lbls (os-fs-label-key own (objectmeta-label om1)) oid) lbls)))
                            (fork-reencrypt-entries (cdr ids) src st cc dom cap-sinks fork-min-cls new-owner-dom dst-sid dst-dek ep ctr1
-                             (put ents oid om1) (put flrs oid fl1) lbls1 (cons (make-commitop 1 om1 0 "" 0) ops) (append brecs nbrecs) (append nodes nnodes))))))))))))))
+                             (put ents oid om1) (put flrs oid fl1) lbls1 (cons (make-commitop 1 om1 0 "" 0) ops) (rev-append nbrecs brecs) (rev-append nnodes nodes))))))))))))))
   ;; Supervisor-only fork into a new encrypted Space with StoreCoordinator, cap-bounded ceilings, visibility filter & preserved next_obj_id.
   (def os-fs-crypto-fork-space-reencrypt ((st FsStore) (cc CryptoContext) (cap-slot i64) (caller-dom i64) (now-ms i64) (src-sid i64) (new-owner-dom i64) (new-name str) (req-max-ckpt i64) (dek-rnd str)) -> (pair FsOutcome CryptoContext)
     (let* ((kt (cryptocontext-key-table cc)) (tier (fsstore-tier st)) (aw (aosk/os-fs-crypto-count-active-wiped (keyslottable-slots kt) 0))

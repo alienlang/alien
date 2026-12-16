@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 52 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -253,6 +253,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -475,7 +481,6 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 }
 
 [[nodiscard]] std::vector<std::string> xal_as_live_vars(std::vector<std::pair<std::string, AlSym>> mslots, std::unordered_map<std::string, std::string> live, std::vector<std::string> acc);
-[[nodiscard]] std::string xal_as_indent_loop(std::string s, int64_t i, int64_t n, std::string pad, std::vector<std::string> acc);
 [[nodiscard]] std::vector<std::string> xal_as_emit_pure_list(std::vector<AlVal> xs, std::vector<AlVal> ectx, std::vector<AlVal> est, std::vector<std::string> acc);
 [[nodiscard]] std::vector<AlVal> xal_as_emit_expr(AlVal x, std::vector<AlVal> ectx, std::vector<AlVal> est, std::vector<std::vector<AlVal>> steps);
 
@@ -768,27 +773,214 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   }
 }
 
-/// Formats an indented block by prefixing `pad` to every line of `s`.
-[[nodiscard]] std::string xal_as_indent(std::string s, std::string pad) {
-  return xal_as_indent_loop(s, int64_t{0}, al_len(s), pad, std::vector<std::string>{pad});
+/// Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`.
+// local
+[[nodiscard]] int64_t xal_as_scan_ident_end(std::string src, int64_t slen, int64_t i) {
+  if ((i < slen) && xal_as_ident_byte_p(al_at(src, i))) {
+    return xal_as_scan_ident_end(src, slen, al_fx_add(i, int64_t{1}));
+  } else {
+    return i;
+  }
 }
 
-/// Tail-recursively inserts `pad` after each newline in `s`.
+/// Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`.
 // local
-[[nodiscard]] std::string xal_as_indent_loop(std::string s, int64_t i, int64_t n, std::string pad, std::vector<std::string> acc) {
-  const auto hit = al_bytes_find_byte(s, i, int64_t{10});
-  if (hit < int64_t{0}) {
-    return al_bytes_concat(al_reverse(al_cons(al_sub(s, i, n), acc)));
-  } else if (al_fx_add(hit, int64_t{1}) == n) {
-    return al_bytes_concat(al_reverse(al_cons(al_sub(s, i, n), acc)));
+[[nodiscard]] std::unordered_map<std::string, bool> xal_as_collect_idents_loop(std::string src, int64_t slen, int64_t i, bool in_str, std::unordered_map<std::string, bool> acc) {
+  if (i >= slen) {
+    return acc;
   } else {
-    return xal_as_indent_loop(
-      s,
-      al_fx_add(hit, int64_t{1}),
-      n,
-      pad,
-      al_cons(pad, al_cons(al_sub(s, i, al_fx_add(hit, int64_t{1})), acc))
-    );
+    const auto c = al_at(src, i);
+    if (in_str) {
+      if (c == int64_t{92}) {
+        return xal_as_collect_idents_loop(src, slen, al_fx_add(i, int64_t{2}), true, acc);
+      } else if (c == int64_t{34}) {
+        return xal_as_collect_idents_loop(src, slen, al_fx_add(i, int64_t{1}), false, acc);
+      } else {
+        return xal_as_collect_idents_loop(src, slen, al_fx_add(i, int64_t{1}), true, acc);
+      }
+    } else if (c == int64_t{34}) {
+      return xal_as_collect_idents_loop(src, slen, al_fx_add(i, int64_t{1}), true, acc);
+    } else if (xal_as_ident_byte_p(c)) {
+      const auto j = xal_as_scan_ident_end(src, slen, al_fx_add(i, int64_t{1}));
+      const auto tok = al_sub(src, i, j);
+      const auto acc2 = al_if(al_has(acc, tok), [&]() { return acc; }, [&]() { return al_put(acc, tok, true); });
+      return xal_as_collect_idents_loop(src, slen, j, false, acc2);
+    } else {
+      return xal_as_collect_idents_loop(src, slen, al_fx_add(i, int64_t{1}), false, acc);
+    }
+  }
+}
+
+/// Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings.
+// local
+[[nodiscard]] std::string xal_as_blank_from_set(std::string nm, std::unordered_map<std::string, bool> used) {
+  if ((al_len(nm) > int64_t{0}) && (!(al_equal(nm, "_"))) && al_has(used, nm)) {
+    return nm;
+  } else {
+    return "_";
+  }
+}
+
+/// Appends `n` closing parentheses onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+[[nodiscard]] Strbuf xal_as_push_rparens(Strbuf sb, int64_t n) {
+  if (n <= int64_t{0}) {
+    return sb;
+  } else {
+    return xal_as_push_rparens(strbuf_push_byte_bang(sb, int64_t{41}), al_fx_sub(n, int64_t{1}));
+  }
+}
+
+/// Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_as_tuple_pat_sb(std::vector<std::string> vs, std::unordered_map<std::string, bool> used, int64_t opens, Strbuf sb) {
+  if (al_list_empty(al_tail(vs))) {
+    const Strbuf sb1 = strbuf_push_str_bang(sb, xal_as_blank_from_set(al_head(vs), used)); // !unique
+    const Strbuf sb2 = xal_as_push_rparens(sb1, opens); // !unique
+    return strbuf_to_str(sb2);
+  } else {
+    const Strbuf sb1 = strbuf_push_byte_bang(sb, int64_t{40}); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, xal_as_blank_from_set(al_head(vs), used)); // !unique
+    const Strbuf sb3 = strbuf_push_str_bang(sb2, ", "); // !unique
+    return xal_as_tuple_pat_sb(al_tail(vs), used, al_fx_add(opens, int64_t{1}), sb3);
+  }
+}
+
+/// Formats a right-nested Lean pattern tuple blanking any variable absent from `used`.
+// local
+[[nodiscard]] std::string xal_as_tuple_pat_set(std::vector<std::string> vs, std::unordered_map<std::string, bool> used) {
+  if (al_list_empty(vs)) {
+    return "_";
+  } else if (al_list_empty(al_tail(vs))) {
+    return xal_as_blank_from_set(al_head(vs), used);
+  } else {
+    return xal_as_tuple_pat_sb(vs, used, int64_t{0}, strbuf_new(int64_t{64}));
+  }
+}
+
+/// Appends `n` ASCII space bytes onto `sb` in 64-byte chunks.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+[[nodiscard]] Strbuf xal_as_push_spaces(Strbuf sb, int64_t n) {
+  const auto sp64 = "                                                                ";
+  if (n <= int64_t{0}) {
+    return sb;
+  } else if (n >= int64_t{64}) {
+    return xal_as_push_spaces(strbuf_push_str_bang(sb, sp64), al_fx_sub(n, int64_t{64}));
+  } else {
+    return strbuf_push_slice_bang(sb, sp64, int64_t{0}, n);
+  }
+}
+
+/// Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+[[nodiscard]] Strbuf xal_as_push_indented_loop(Strbuf sb, std::string s, int64_t i, int64_t n, int64_t sp) {
+  const auto hit = al_bytes_find_byte(s, i, int64_t{10});
+  if ((hit < int64_t{0}) || (al_fx_add(hit, int64_t{1}) == n)) {
+    return strbuf_push_slice_bang(sb, s, i, n);
+  } else {
+    const Strbuf sb1 = strbuf_push_slice_bang(sb, s, i, al_fx_add(hit, int64_t{1})); // !unique
+    const Strbuf sb2 = xal_as_push_spaces(sb1, sp); // !unique
+    return xal_as_push_indented_loop(sb2, s, al_fx_add(hit, int64_t{1}), n, sp);
+  }
+}
+
+/// Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+[[nodiscard]] Strbuf xal_as_push_indented(Strbuf sb, std::string s, int64_t sp) {
+  if (sp <= int64_t{0}) {
+    return strbuf_push_str_bang(sb, s);
+  } else {
+    return xal_as_push_indented_loop(xal_as_push_spaces(sb, sp), s, int64_t{0}, al_len(s), sp);
+  }
+}
+
+/// Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_as_indent_sb(Strbuf sb, std::string s, int64_t i, int64_t n, std::string pad) {
+  const auto hit = al_bytes_find_byte(s, i, int64_t{10});
+  if ((hit < int64_t{0}) || (al_fx_add(hit, int64_t{1}) == n)) {
+    return strbuf_to_str(strbuf_push_slice_bang(sb, s, i, n));
+  } else {
+    const Strbuf sb1 = strbuf_push_slice_bang(sb, s, i, al_fx_add(hit, int64_t{1})); // !unique
+    const Strbuf sb2 = strbuf_push_str_bang(sb1, pad); // !unique
+    return xal_as_indent_sb(sb2, s, al_fx_add(hit, int64_t{1}), n, pad);
+  }
+}
+
+/// Formats an indented block by prefixing `pad` to every line of `s`.
+[[nodiscard]] std::string xal_as_indent(std::string s, std::string pad) {
+  const auto n = al_len(s);
+  return xal_as_indent_sb(
+    strbuf_push_str_bang(strbuf_new(al_fx_add(n, al_len(pad))), pad),
+    s,
+    int64_t{0},
+    n,
+    pad
+  );
+}
+
+/// Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags.
+// local
+[[nodiscard]] std::pair<std::string, bool> xal_as_step_header(std::vector<AlVal> st, std::unordered_map<std::string, bool> used) {
+  const auto tag = al_at_c<0>(st);
+  if (al_eq(tag, al_sym("let-val"))) {
+    return std::pair<std::string, bool>{al_cat("let ", xal_as_blank_from_set(al_at_c<1>(st), used), " : ", al_at_c<2>(st), " := ", al_at_c<3>(st), "\n"), nullptr};
+  } else if (al_eq(tag, al_sym("let-tuple"))) {
+    return std::pair<std::string, bool>{al_cat("let ", xal_as_tuple_pat_set(al_at_c<1>(st), used), " := ", al_at_c<2>(st), "\n"), nullptr};
+  } else if (al_eq(tag, al_sym("opt-val"))) {
+    return std::pair<std::string, bool>{al_cat("match ", al_at_c<2>(st), " with\n", "| none => SRes.trap ", al_at_c<3>(st), "\n", "| some ", xal_as_blank_from_set(al_at_c<1>(st), used), " =>\n"), true};
+  } else if (al_eq(tag, al_sym("opt-pair"))) {
+    return std::pair<std::string, bool>{al_cat("match ", al_at_c<3>(st), " with\n", "| none => SRes.trap ", al_at_c<4>(st), "\n", "| some (", xal_as_blank_from_set(al_at_c<1>(st), used), ", ", xal_as_blank_from_set(al_at_c<2>(st), used), ") =>\n"), true};
+  } else if (al_eq(tag, al_sym("sres-sub"))) {
+    return std::pair<std::string, bool>{al_cat("match ", al_at_c<3>(st), " with\n", "| SRes.trap ms_t => SRes.trap ms_t\n", "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n", "| SRes.ok ", xal_as_blank_from_set(al_at_c<1>(st), used), " ", xal_as_tuple_pat_set(al_at_c<2>(st), used), " =>\n"), true};
+  } else if (al_eq(tag, al_sym("sres-call"))) {
+    return std::pair<std::string, bool>{al_cat("match ", al_at_c<1>(st), " with\n", "| SRes.trap ", al_at_c<3>(st), " => SRes.trap ", al_at_c<4>(st), "\n", "| SRes.outOfFuel ", al_at_c<5>(st), " => SRes.outOfFuel ", al_at_c<6>(st), "\n", "| SRes.ok ", xal_as_blank_from_set(al_at_c<2>(st), used), " ", xal_as_tuple_pat_set(al_at_c<7>(st), used), " =>\n"), true};
+  } else {
+    return std::pair<std::string, bool>{"", nullptr};
+  }
+}
+
+/// Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
+// local
+[[nodiscard]] std::vector<std::pair<std::string, bool>> xal_as_resolve_steps(std::vector<std::vector<AlVal>> steps, std::unordered_map<std::string, bool> used, std::vector<std::pair<std::string, bool>> acc) {
+  if (al_list_empty(steps)) {
+    return acc;
+  } else {
+    const auto item = xal_as_step_header(al_head(steps), used);
+    const auto hdr = al_head(item);
+    if (al_len(hdr) == int64_t{0}) {
+      return xal_as_resolve_steps(al_tail(steps), used, acc);
+    } else {
+      return xal_as_resolve_steps(
+        al_tail(steps),
+        xal_as_collect_idents_loop(hdr, al_len(hdr), int64_t{0}, false, used),
+        al_cons(item, acc)
+      );
+    }
+  }
+}
+
+/// Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth.
+// local
+// !unique: sb: !strbuf
+[[nodiscard]] std::string xal_as_emit_steps_sb(std::vector<std::pair<std::string, bool>> items, int64_t depth, std::string body, Strbuf sb) {
+  if (al_list_empty(items)) {
+    if (al_len(body) == int64_t{0}) {
+      return strbuf_to_str(sb);
+    } else {
+      return strbuf_to_str(xal_as_push_indented(sb, body, al_fx_mul(depth, int64_t{2})));
+    }
+  } else {
+    const auto it = al_head(items);
+    const Strbuf sb1 = xal_as_push_indented(sb, al_head(it), al_fx_mul(depth, int64_t{2})); // !unique
+    const auto nd = al_if(al_truthy(al_tail(it)), [&]() { return al_fx_add(depth, int64_t{1}); }, [&]() { return depth; });
+    return xal_as_emit_steps_sb(al_tail(items), nd, body, sb1);
   }
 }
 
@@ -797,26 +989,18 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   if (al_list_empty(steps)) {
     return body;
   } else {
-    const auto st = al_head(steps);
-    const auto tag = al_at_c<0>(st);
-    const auto next = [&]() -> AlVal {
-      if (al_eq(tag, al_sym("let-val"))) {
-        return al_cat("let ", xal_as_blank_unused(al_at_c<1>(st), body), " : ", al_at_c<2>(st), " := ", al_at_c<3>(st), "\n", body);
-      } else if (al_eq(tag, al_sym("let-tuple"))) {
-        return al_cat("let ", xal_as_tuple_pat(al_at_c<1>(st), body), " := ", al_at_c<2>(st), "\n", body);
-      } else if (al_eq(tag, al_sym("opt-val"))) {
-        return al_cat("match ", al_at_c<2>(st), " with\n", "| none => SRes.trap ", al_at_c<3>(st), "\n", "| some ", xal_as_blank_unused(al_at_c<1>(st), body), " =>\n", xal_as_indent(body, "  "));
-      } else if (al_eq(tag, al_sym("opt-pair"))) {
-        return al_cat("match ", al_at_c<3>(st), " with\n", "| none => SRes.trap ", al_at_c<4>(st), "\n", "| some (", xal_as_blank_unused(al_at_c<1>(st), body), ", ", xal_as_blank_unused(al_at_c<2>(st), body), ") =>\n", xal_as_indent(body, "  "));
-      } else if (al_eq(tag, al_sym("sres-sub"))) {
-        return al_cat("match ", al_at_c<3>(st), " with\n", "| SRes.trap ms_t => SRes.trap ms_t\n", "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n", "| SRes.ok ", xal_as_blank_unused(al_at_c<1>(st), body), " ", xal_as_tuple_pat(al_at_c<2>(st), body), " =>\n", xal_as_indent(body, "  "));
-      } else if (al_eq(tag, al_sym("sres-call"))) {
-        return al_cat("match ", al_at_c<1>(st), " with\n", "| SRes.trap ", al_at_c<3>(st), " => SRes.trap ", al_at_c<4>(st), "\n", "| SRes.outOfFuel ", al_at_c<5>(st), " => SRes.outOfFuel ", al_at_c<6>(st), "\n", "| SRes.ok ", xal_as_blank_unused(al_at_c<2>(st), body), " ", xal_as_tuple_pat(al_at_c<7>(st), body), " =>\n", xal_as_indent(body, "  "));
-      } else {
-        return body;
-      }
-    }();
-    return xal_as_wrap_steps(al_tail(steps), next);
+    const auto used = xal_as_collect_idents_loop(body, al_len(body), int64_t{0}, false, {});
+    const auto items = xal_as_resolve_steps(steps, used, {});
+    if (al_list_empty(items)) {
+      return body;
+    } else {
+      return xal_as_emit_steps_sb(
+        items,
+        int64_t{0},
+        body,
+        strbuf_new(al_fx_add(al_len(body), int64_t{256}))
+      );
+    }
   }
 }
 

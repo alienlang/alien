@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 120 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xaf_disc_str_cmp_loop/5, xaf_disc_str_cmp/2, xaf_disc_all_digits_p/3, xaf_disc_parse_nonneg_int/1, xaf_disc_valid_prefix_chars_p/3, xaf_disc_valid_prefix_p/1, xaf_disc_node_count_loop/3, xaf_disc_node_count_capped/2, xaf_disc_strip_spans_items/2, xaf_disc_strip_spans/1, xaf_disc_canon_items/2, xaf_disc_canon_str/1, xaf_disc_del_if_has/2, xaf_disc_fresh_binder_p/2, xaf_disc_alpha_params/5, xaf_disc_del_pat_vars_items/2, xaf_disc_del_pat_vars/2, xaf_disc_alpha_let_bnds/7, xaf_disc_alpha_items/5, xaf_disc_alpha_case_cls/5, xaf_disc_alpha_match_cls/5, xaf_disc_alpha_node/4, xaf_disc_alpha_norm/2, xaf_disc_push_rev_frames/4, xaf_disc_push_items/4, xaf_disc_prep_let_bnds/5, xaf_disc_push_pairs_rev/3, xaf_disc_push_case_cls/4, xaf_disc_push_match_cls/4, xaf_disc_push_cond_cls/4, xaf_disc_push_thread_steps/4, xaf_disc_skip_form_p/2, xaf_disc_walk_loop/7, xaf_disc_finalize_sites/3, xaf_disc_collect_syms_loop/2, xaf_disc_collect_top_forms/10, xaf_disc_parse_all_files/4, xaf_disc_skel_atom/2, xaf_disc_skel_let_bnds/5, xaf_disc_skel_cond_cls/4, xaf_disc_skel_items/4, xaf_disc_skel/3, xaf_disc_skel_coarse/1, xaf_disc_skel_extra/1, xaf_disc_find_eq_arg/3, xaf_disc_rep_classes/5, xaf_disc_skel_rep/1, xaf_disc_add_bucket/4, xaf_disc_head_arity_key/1, xaf_disc_finalize_site_idx/2, xaf_disc_site_subkey/2, xaf_disc_index_sites/5, xaf_disc_exact_eq_list/2, xaf_disc_exact_eq/2, xaf_disc_is_hole_p/1, xaf_disc_non_tmpl_node_p/1, xaf_disc_sanitize_items/3, xaf_disc_sanitize_let_bnds/3, xaf_disc_sanitize_init/2, xaf_disc_lgg_items/4, xaf_disc_lgg_let_bnds/4, xaf_disc_lgg_cond_cls/4, xaf_disc_lgg_case_cls/4, xaf_disc_lgg_pair/3, xaf_disc_reindex_holes_items/3, xaf_disc_reindex_holes/2, xaf_disc_lgg_fold/3, xaf_disc_lgg_bucket/1, xaf_disc_extract_let_bnds/8, xaf_disc_extract_items/5, xaf_disc_param_gensyms/2, xaf_disc_note_captures/3, xaf_disc_extract_match_cls/5, xaf_disc_extract_holes/5, xaf_disc_update_purity/5, xaf_disc_init_pure_map/3, xaf_disc_init_pairs_inner/6, xaf_disc_init_pairs_outer/5, xaf_disc_filter_pairs/4, xaf_disc_check_bucket_loop/8, xaf_disc_find_merge_parent/2, xaf_disc_assign_params_loop/6, xaf_disc_binder_params/4, xaf_disc_unquote_param/1, xaf_disc_fill_holes_items/4, xaf_disc_fill_holes/3, xaf_disc_renum_let_bnds/6, xaf_disc_renum_items/4, xaf_disc_renum_params/4, xaf_disc_renum_gs/3, xaf_disc_make_pset/2, xaf_disc_validate_cand/2, xaf_disc_tmpl_free_let_bnds/5, xaf_disc_tmpl_free_items/3, xaf_disc_tmpl_free_syms/3, xaf_disc_captures_bound_p/2, xaf_disc_child_flt/1, xaf_disc_child_match_p/2, xaf_disc_node_flt_ok/3, xaf_disc_count_matches_loop/11, xaf_disc_tmpl_subkey/2, xaf_disc_count_matches/4, xaf_disc_score_template/7, xaf_disc_eval_family/6, xaf_disc_sample_seeds/5, xaf_disc_eval_seed_pairs/6, xaf_disc_eval_seeds/5, xaf_disc_eval_buckets/7, xaf_disc_cand_better_p/2, xaf_disc_split_loop/4, xaf_disc_merge_loop/4, xaf_disc_merge_sort/2, xaf_disc_sort_cands/1, xaf_disc_take_loop/3, xaf_disc_join_params/2, xaf_disc_next_free_name/3, xaf_disc_format_cands/6, xaf_discover_sources/2, xaf_disc_read_files/2, xaf_discover_files/2]).
+-export([xaf_disc_str_cmp_loop/5, xaf_disc_str_cmp/2, xaf_disc_all_digits_p/3, xaf_disc_parse_nonneg_int/1, xaf_disc_valid_prefix_chars_p/3, xaf_disc_valid_prefix_p/1, xaf_disc_node_count_loop/3, xaf_disc_node_count_capped/2, xaf_disc_strip_spans_items/2, xaf_disc_strip_spans/1, xaf_disc_canon_items/2, xaf_disc_canon_str/1, xaf_disc_del_if_has/2, xaf_disc_fresh_binder_p/2, xaf_disc_alpha_params/5, xaf_disc_del_pat_vars_items/2, xaf_disc_del_pat_vars/2, xaf_disc_alpha_let_bnds/7, xaf_disc_alpha_items/5, xaf_disc_alpha_case_cls/5, xaf_disc_alpha_match_cls/5, xaf_disc_alpha_node/4, xaf_disc_alpha_norm/2, xaf_disc_push_rev_frames/4, xaf_disc_push_items/4, xaf_disc_prep_let_bnds/5, xaf_disc_push_pairs_rev/3, xaf_disc_push_case_cls/4, xaf_disc_push_match_cls/4, xaf_disc_push_cond_cls/4, xaf_disc_push_thread_steps/4, xaf_disc_skip_form_p/2, xaf_disc_walk_loop/7, xaf_disc_finalize_sites/3, xaf_disc_collect_syms_loop/2, xaf_disc_collect_top_forms/10, xaf_disc_parse_all_files/4, xaf_disc_skel_atom/2, xaf_disc_skel_let_bnds/5, xaf_disc_skel_cond_cls/4, xaf_disc_skel_items/4, xaf_disc_skel/3, xaf_disc_skel_coarse/1, xaf_disc_skel_extra/1, xaf_disc_find_eq_arg/3, xaf_disc_rep_classes/5, xaf_disc_skel_rep/1, xaf_disc_add_bucket/4, xaf_disc_head_arity_key/1, xaf_disc_finalize_site_idx/2, xaf_disc_site_subkey/2, xaf_disc_index_sites/5, xaf_disc_exact_eq_list/2, xaf_disc_exact_eq/2, xaf_disc_is_hole_p/1, xaf_disc_non_tmpl_node_p/1, xaf_disc_sanitize_items/3, xaf_disc_sanitize_let_bnds/3, xaf_disc_sanitize_init/2, xaf_disc_lgg_items/4, xaf_disc_lgg_let_bnds/4, xaf_disc_lgg_cond_cls/4, xaf_disc_lgg_case_cls/4, xaf_disc_lgg_pair/3, xaf_disc_reindex_holes_items/3, xaf_disc_reindex_holes/2, xaf_disc_lgg_fold/3, xaf_disc_lgg_bucket/1, xaf_disc_extract_let_bnds/8, xaf_disc_extract_items/5, xaf_disc_param_gensyms/2, xaf_disc_note_captures/3, xaf_disc_extract_match_cls/5, xaf_disc_extract_holes/5, xaf_disc_update_purity/5, xaf_disc_init_pure_map/3, xaf_disc_init_pairs_inner/6, xaf_disc_init_pairs_outer/5, xaf_disc_filter_pairs/4, xaf_disc_check_bucket_loop/8, xaf_disc_find_merge_parent/2, xaf_disc_assign_params_loop/6, xaf_disc_binder_params/4, xaf_disc_unquote_param/1, xaf_disc_fill_holes_items/4, xaf_disc_fill_holes/3, xaf_disc_renum_let_bnds/6, xaf_disc_renum_items/4, xaf_disc_renum_params/4, xaf_disc_renum_gs/3, xaf_disc_make_pset/2, xaf_disc_validate_cand/2, xaf_disc_tmpl_free_let_bnds/5, xaf_disc_tmpl_free_items/3, xaf_disc_tmpl_free_syms/3, xaf_disc_captures_bound_p/2, xaf_disc_child_flt/1, xaf_disc_child_match_p/2, xaf_disc_node_flt_ok/3, xaf_disc_count_matches_loop/11, xaf_disc_tmpl_subkey/2, xaf_disc_count_matches/4, xaf_disc_score_template/7, xaf_disc_eval_family/6, xaf_disc_sample_seeds/5, xaf_disc_eval_seed_pairs/6, xaf_disc_eval_seeds/5, xaf_disc_eval_buckets/7, xaf_disc_cand_better_p/2, xaf_disc_split_loop/4, xaf_disc_merge_loop/4, xaf_disc_merge_sort/2, xaf_disc_sort_cands/1, xaf_disc_top_cands/2, xaf_disc_take_loop/3, xaf_disc_join_params/2, xaf_disc_next_free_name/3, xaf_disc_format_cands/6, xaf_discover_sources/2, xaf_disc_read_files/2, xaf_discover_files/2]).
 
 %% Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
 % -spec xaf_disc_str_cmp_loop(string(), string(), integer(), integer(), integer()) -> integer().
@@ -3037,6 +3037,140 @@ xaf_disc_merge_sort(Xs, Cmp) ->
 xaf_disc_sort_cands(Xs) ->
     xaf_disc_merge_sort(Xs, fun xaf_disc_cand_better_p/2).
 
+%% True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root).
+% local
+% -spec xaf_disc_cand_worse_p(list(), list()) -> boolean().
+xaf_disc_cand_worse_p(A, B) ->
+    xaf_disc_cand_better_p(B, A).
+
+%% Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners.
+% local
+% !unique: H: (!vec vec), -> (!vec vec)
+% -spec xaf_disc_heap_sift_down(list(list()), integer(), integer()) -> list(list()).
+xaf_disc_heap_sift_down(H, I, Sz) ->
+    L = al_wrap((al_wrap((I bsl 1)) + 1)),
+    case (L >= Sz) of
+        true -> H;
+        false ->
+            R = al_wrap((L + 1)),
+            W1 = case al_truthy(xaf_disc_cand_worse_p(al_at(H, L), al_at(H, I))) of
+                true -> L;
+                false -> I
+            end,
+            W = case ((R < Sz) andalso al_truthy(xaf_disc_cand_worse_p(al_at(H, R), al_at(H, W1)))) of
+                true -> R;
+                false -> W1
+            end,
+            case (W =:= I) of
+                true -> H;
+                false ->
+                    Vi = al_at(H, I),
+                    Vw = al_at(H, W),
+                    H1 = vec_set(H, I, Vw),
+                    H2 = vec_set(H1, W, Vi),
+                    xaf_disc_heap_sift_down(H2, W, Sz)
+            end
+    end.
+
+%% Build a min-heap over `h[0..sz)` bottom-up in O(sz) time.
+% local
+% !unique: H: (!vec vec), -> (!vec vec)
+% -spec xaf_disc_heapify(list(list()), integer(), integer()) -> list(list()).
+xaf_disc_heapify(H, I, Sz) ->
+    case (I < 0) of
+        true -> H;
+        false -> xaf_disc_heapify(xaf_disc_heap_sift_down(H, I, Sz), al_wrap((I - 1)), Sz)
+    end.
+
+%% Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`.
+% local
+% -spec xaf_disc_split_prefix(list(list()), integer(), list(list())) -> any().
+xaf_disc_split_prefix(Xs, K, Acc) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
+        true -> {values, Acc, Xs};
+        false -> xaf_disc_split_prefix(al_cdr(Xs), al_wrap((K - 1)), al_cons(al_car(Xs), Acc))
+    end.
+
+%% Populate `!vec` `h` from index `i` with every element of `xs`.
+% local
+% !unique: H: (!vec vec), -> (!vec vec)
+% -spec xaf_disc_fill_heap(list(list()), integer(), list(list())) -> list(list()).
+xaf_disc_fill_heap(Xs, I, H) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> H;
+        false -> xaf_disc_fill_heap(al_cdr(Xs), al_wrap((I + 1)), vec_set(H, I, al_car(Xs)))
+    end.
+
+%% Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten.
+% local
+% !unique: H: (!vec vec), -> (!vec vec)
+% -spec xaf_disc_heap_scan(list(list()), integer(), list(list())) -> list(list()).
+xaf_disc_heap_scan(Xs, K, H) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> H;
+        false ->
+            X = al_car(Xs),
+            case al_truthy(xaf_disc_cand_better_p(X, al_at(H, 0))) of
+                true -> xaf_disc_heap_scan(al_cdr(Xs), K, xaf_disc_heap_sift_down(vec_set(H, 0, X), 0, K));
+                false -> xaf_disc_heap_scan(al_cdr(Xs), K, H)
+            end
+    end.
+
+%% Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order.
+% local
+% !unique: H: (!vec vec)
+% -spec xaf_disc_heap_drain(list(list()), integer(), list(list())) -> list(list()).
+xaf_disc_heap_drain(H, Sz, Acc) ->
+    case (Sz =< 0) of
+        true -> Acc;
+        false ->
+            Top = al_at(H, 0),
+            Last = al_wrap((Sz - 1)),
+            case (Last =:= 0) of
+                true -> al_cons(Top, Acc);
+                false ->
+                    Lv = al_at(H, Last),
+                    H1 = vec_set(H, 0, Lv),
+                    xaf_disc_heap_drain(xaf_disc_heap_sift_down(H1, 0, Last), Last, al_cons(Top, Acc))
+            end
+    end.
+
+%% Single-pass O(N) best-candidate scan for the `k = 1` fast path.
+% local
+% -spec xaf_disc_best_one(list(list()), list()) -> list().
+xaf_disc_best_one(Xs, Best) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Best;
+        false ->
+            X = al_car(Xs),
+            xaf_disc_best_one(
+                al_cdr(Xs),
+                case al_truthy(xaf_disc_cand_better_p(X, Best)) of
+                    true -> X;
+                    false -> Best
+                end
+            )
+    end.
+
+%% Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs.
+% -spec xaf_disc_top_cands(list(list()), integer()) -> list(list()).
+xaf_disc_top_cands(Xs, K) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (K =< 0)) of
+        true -> nil;
+        false -> case (K =:= 1) of
+            true -> [xaf_disc_best_one(al_cdr(Xs), al_car(Xs))];
+            false -> {values, PfxRev, Rest} = xaf_disc_split_prefix(Xs, K, nil),
+            case (Rest =:= nil orelse Rest =:= []) of
+                true -> xaf_disc_sort_cands(lists:reverse(PfxRev));
+                false ->
+                    H0 = xaf_disc_fill_heap(PfxRev, 0, al_vec(lists:duplicate(K, al_car(PfxRev)))),
+                    H1 = xaf_disc_heapify(H0, al_wrap(((K bsr 1) - 1)), K),
+                    H2 = xaf_disc_heap_scan(Rest, K, H1),
+                    xaf_disc_heap_drain(H2, K, nil)
+            end
+        end
+    end.
+
 %% Take the top-N highest-ranked items from a list.
 % -spec xaf_disc_take_loop(list(A), integer(), list(A)) -> list(A).
 xaf_disc_take_loop(Xs, N, Acc) ->
@@ -3111,8 +3245,7 @@ xaf_discover_sources(SrcPairs, Dcfg) ->
                 false ->
                     {values, SiteIdx, Bmap, Bkeys} = xaf_disc_index_sites(Sites, ScopedP, #{}, #{}, nil),
                     RawCands = xaf_disc_eval_buckets(Bkeys, Bmap, SiteIdx, MinGain, ScopedP, #{}, nil),
-                    Sorted = xaf_disc_sort_cands(RawCands),
-                    Top = xaf_disc_take_loop(Sorted, MaxCnt, nil),
+                    Top = xaf_disc_top_cands(RawCands, MaxCnt),
                     Mode = case al_truthy(ScopedP) of
                         true -> "--discover-higher-order";
                         false -> "--discover-macros"

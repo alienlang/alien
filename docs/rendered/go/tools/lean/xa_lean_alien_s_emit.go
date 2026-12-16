@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 52 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -450,27 +450,208 @@ func xalAsFreshSlots(slots []struct{ Head string; Tail AlSym }, live map[string]
 	}
 }
 
-// Formats an indented block by prefixing `pad` to every line of `s`.
-func xalAsIndent(s string, pad string) string {
-	return xalAsIndentLoop(s, 0, alLen(s), pad, []any{pad})
+// Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`.
+// local
+func xalAsScanIdentEnd(src string, slen int64, i int64) int64 {
+	if ((i < slen) && alTruthy(xalAsIdentByteP(alAt(src, i)))) {
+		return xalAsScanIdentEnd(src, slen, alWrap((i + 1)))
+	} else {
+		return i
+	}
 }
 
-// Tail-recursively inserts `pad` after each newline in `s`.
+// Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`.
 // local
-func xalAsIndentLoop(s string, i int64, n int64, pad string, acc []string) string {
-	hit := bytesFindByte(s, i, 10)
-	if (hit < 0) {
-		return bytesConcat(reverse(alCons(alSub(s, i, n), acc)))
-	} else if (alWrap((hit + 1)) == n) {
-		return bytesConcat(reverse(alCons(alSub(s, i, n), acc)))
+func xalAsCollectIdentsLoop(src string, slen int64, i int64, inStr bool, acc map[string]bool) map[string]bool {
+	if (i >= slen) {
+		return acc
 	} else {
-		return xalAsIndentLoop(
-			s,
-			alWrap((hit + 1)),
-			n,
-			pad,
-			alCons(pad, alCons(alSub(s, i, alWrap((hit + 1))), acc)),
-		)
+		c := alAt(src, i)
+		if alTruthy(inStr) {
+			if (c == 92) {
+				return xalAsCollectIdentsLoop(src, slen, alWrap((i + 2)), true, acc)
+			} else if (c == 34) {
+				return xalAsCollectIdentsLoop(src, slen, alWrap((i + 1)), nil, acc)
+			} else {
+				return xalAsCollectIdentsLoop(src, slen, alWrap((i + 1)), true, acc)
+			}
+		} else if (c == 34) {
+			return xalAsCollectIdentsLoop(src, slen, alWrap((i + 1)), true, acc)
+		} else if alTruthy(xalAsIdentByteP(c)) {
+			j := xalAsScanIdentEnd(src, slen, alWrap((i + 1)))
+			tok := alSub(src, i, j)
+			acc2 := func() any { if alHas(acc, tok) { return acc }; return alPut(acc, tok, true) }()
+			return xalAsCollectIdentsLoop(src, slen, j, nil, acc2)
+		} else {
+			return xalAsCollectIdentsLoop(src, slen, alWrap((i + 1)), nil, acc)
+		}
+	}
+}
+
+// Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings.
+// local
+func xalAsBlankFromSet(nm string, used map[string]bool) string {
+	if ((alLen(nm) > 0) && (!(alEqual(nm, "_"))) && alHas(used, nm)) {
+		return nm
+	} else {
+		return "_"
+	}
+}
+
+// Appends `n` closing parentheses onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func xalAsPushRparens(sb Strbuf, n int64) Strbuf {
+	if (n <= 0) {
+		return sb
+	} else {
+		return xalAsPushRparens(strbufPushByteBang(sb, 41), alWrap((n - 1)))
+	}
+}
+
+// Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`.
+// local
+// !unique: sb: !strbuf
+func xalAsTuplePatSb(vs []string, used map[string]bool, opens int64, sb Strbuf) string {
+	if (alTail(vs) == nil) {
+		var sb1 Strbuf = strbufPushStrBang(sb, xalAsBlankFromSet(alHead(vs), used)) // !unique
+		var sb2 Strbuf = xalAsPushRparens(sb1, opens) // !unique
+		return strbufToStr(sb2)
+	} else {
+		var sb1 Strbuf = strbufPushByteBang(sb, 40) // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, xalAsBlankFromSet(alHead(vs), used)) // !unique
+		var sb3 Strbuf = strbufPushStrBang(sb2, ", ") // !unique
+		return xalAsTuplePatSb(alTail(vs), used, alWrap((opens + 1)), sb3)
+	}
+}
+
+// Formats a right-nested Lean pattern tuple blanking any variable absent from `used`.
+// local
+func xalAsTuplePatSet(vs []string, used map[string]bool) string {
+	if (vs == nil) {
+		return "_"
+	} else if (alTail(vs) == nil) {
+		return xalAsBlankFromSet(alHead(vs), used)
+	} else {
+		return xalAsTuplePatSb(vs, used, 0, strbufNew(64))
+	}
+}
+
+// Appends `n` ASCII space bytes onto `sb` in 64-byte chunks.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func xalAsPushSpaces(sb Strbuf, n int64) Strbuf {
+	sp64 := "                                                                "
+	if (n <= 0) {
+		return sb
+	} else if (n >= 64) {
+		return xalAsPushSpaces(strbufPushStrBang(sb, sp64), alWrap((n - 64)))
+	} else {
+		return strbufPushSliceBang(sb, sp64, 0, n)
+	}
+}
+
+// Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func xalAsPushIndentedLoop(sb Strbuf, s string, i int64, n int64, sp int64) Strbuf {
+	hit := bytesFindByte(s, i, 10)
+	if ((hit < 0) || (alWrap((hit + 1)) == n)) {
+		return strbufPushSliceBang(sb, s, i, n)
+	} else {
+		var sb1 Strbuf = strbufPushSliceBang(sb, s, i, alWrap((hit + 1))) // !unique
+		var sb2 Strbuf = xalAsPushSpaces(sb1, sp) // !unique
+		return xalAsPushIndentedLoop(sb2, s, alWrap((hit + 1)), n, sp)
+	}
+}
+
+// Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func xalAsPushIndented(sb Strbuf, s string, sp int64) Strbuf {
+	if (sp <= 0) {
+		return strbufPushStrBang(sb, s)
+	} else {
+		return xalAsPushIndentedLoop(xalAsPushSpaces(sb, sp), s, 0, alLen(s), sp)
+	}
+}
+
+// Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline.
+// local
+// !unique: sb: !strbuf
+func xalAsIndentSb(sb Strbuf, s string, i int64, n int64, pad string) string {
+	hit := bytesFindByte(s, i, 10)
+	if ((hit < 0) || (alWrap((hit + 1)) == n)) {
+		return strbufToStr(strbufPushSliceBang(sb, s, i, n))
+	} else {
+		var sb1 Strbuf = strbufPushSliceBang(sb, s, i, alWrap((hit + 1))) // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, pad) // !unique
+		return xalAsIndentSb(sb2, s, alWrap((hit + 1)), n, pad)
+	}
+}
+
+// Formats an indented block by prefixing `pad` to every line of `s`.
+func xalAsIndent(s string, pad string) string {
+	n := alLen(s)
+	return xalAsIndentSb(strbufPushStrBang(strbufNew(alWrap((n + alLen(pad)))), pad), s, 0, n, pad)
+}
+
+// Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags.
+// local
+func xalAsStepHeader(st []any, used map[string]bool) struct{ Head string; Tail bool } {
+	tag := alAt(st, 0)
+	if alEq(tag, alSym("let-val")) {
+		return struct{ Head string; Tail bool }{Head: alCat("let ", xalAsBlankFromSet(alAt(st, 1), used), " : ", alAt(st, 2), " := ", alAt(st, 3), "\n"), Tail: nil}
+	} else if alEq(tag, alSym("let-tuple")) {
+		return struct{ Head string; Tail bool }{Head: alCat("let ", xalAsTuplePatSet(alAt(st, 1), used), " := ", alAt(st, 2), "\n"), Tail: nil}
+	} else if alEq(tag, alSym("opt-val")) {
+		return struct{ Head string; Tail bool }{Head: alCat("match ", alAt(st, 2), " with\n", "| none => SRes.trap ", alAt(st, 3), "\n", "| some ", xalAsBlankFromSet(alAt(st, 1), used), " =>\n"), Tail: true}
+	} else if alEq(tag, alSym("opt-pair")) {
+		return struct{ Head string; Tail bool }{Head: alCat("match ", alAt(st, 3), " with\n", "| none => SRes.trap ", alAt(st, 4), "\n", "| some (", xalAsBlankFromSet(alAt(st, 1), used), ", ", xalAsBlankFromSet(alAt(st, 2), used), ") =>\n"), Tail: true}
+	} else if alEq(tag, alSym("sres-sub")) {
+		return struct{ Head string; Tail bool }{Head: alCat("match ", alAt(st, 3), " with\n", "| SRes.trap ms_t => SRes.trap ms_t\n", "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n", "| SRes.ok ", xalAsBlankFromSet(alAt(st, 1), used), " ", xalAsTuplePatSet(alAt(st, 2), used), " =>\n"), Tail: true}
+	} else if alEq(tag, alSym("sres-call")) {
+		return struct{ Head string; Tail bool }{Head: alCat("match ", alAt(st, 1), " with\n", "| SRes.trap ", alAt(st, 3), " => SRes.trap ", alAt(st, 4), "\n", "| SRes.outOfFuel ", alAt(st, 5), " => SRes.outOfFuel ", alAt(st, 6), "\n", "| SRes.ok ", xalAsBlankFromSet(alAt(st, 2), used), " ", xalAsTuplePatSet(alAt(st, 7), used), " =>\n"), Tail: true}
+	} else {
+		return struct{ Head string; Tail bool }{Head: "", Tail: nil}
+	}
+}
+
+// Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
+// local
+func xalAsResolveSteps(steps [][]any, used map[string]bool, acc []struct{ Head string; Tail bool }) []struct{ Head string; Tail bool } {
+	if (steps == nil) {
+		return acc
+	} else {
+		item := xalAsStepHeader(alHead(steps), used)
+		hdr := alHead(item)
+		if (alLen(hdr) == 0) {
+			return xalAsResolveSteps(alTail(steps), used, acc)
+		} else {
+			return xalAsResolveSteps(
+				alTail(steps),
+				xalAsCollectIdentsLoop(hdr, alLen(hdr), 0, nil, used),
+				alCons(item, acc),
+			)
+		}
+	}
+}
+
+// Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth.
+// local
+// !unique: sb: !strbuf
+func xalAsEmitStepsSb(items []struct{ Head string; Tail bool }, depth int64, body string, sb Strbuf) string {
+	if (items == nil) {
+		if (alLen(body) == 0) {
+			return strbufToStr(sb)
+		} else {
+			return strbufToStr(xalAsPushIndented(sb, body, alWrap((depth * 2))))
+		}
+	} else {
+		it := alHead(items)
+		var sb1 Strbuf = xalAsPushIndented(sb, alHead(it), alWrap((depth * 2))) // !unique
+		nd := func() any { if alTruthy(alTail(it)) { return alWrap((depth + 1)) }; return depth }()
+		return xalAsEmitStepsSb(alTail(items), nd, body, sb1)
 	}
 }
 
@@ -479,26 +660,13 @@ func xalAsWrapSteps(steps [][]any, body string) string {
 	if (steps == nil) {
 		return body
 	} else {
-		st := alHead(steps)
-		tag := alAt(st, 0)
-		next := func() any {
-			if alEq(tag, alSym("let-val")) {
-				return alCat("let ", xalAsBlankUnused(alAt(st, 1), body), " : ", alAt(st, 2), " := ", alAt(st, 3), "\n", body)
-			} else if alEq(tag, alSym("let-tuple")) {
-				return alCat("let ", xalAsTuplePat(alAt(st, 1), body), " := ", alAt(st, 2), "\n", body)
-			} else if alEq(tag, alSym("opt-val")) {
-				return alCat("match ", alAt(st, 2), " with\n", "| none => SRes.trap ", alAt(st, 3), "\n", "| some ", xalAsBlankUnused(alAt(st, 1), body), " =>\n", xalAsIndent(body, "  "))
-			} else if alEq(tag, alSym("opt-pair")) {
-				return alCat("match ", alAt(st, 3), " with\n", "| none => SRes.trap ", alAt(st, 4), "\n", "| some (", xalAsBlankUnused(alAt(st, 1), body), ", ", xalAsBlankUnused(alAt(st, 2), body), ") =>\n", xalAsIndent(body, "  "))
-			} else if alEq(tag, alSym("sres-sub")) {
-				return alCat("match ", alAt(st, 3), " with\n", "| SRes.trap ms_t => SRes.trap ms_t\n", "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n", "| SRes.ok ", xalAsBlankUnused(alAt(st, 1), body), " ", xalAsTuplePat(alAt(st, 2), body), " =>\n", xalAsIndent(body, "  "))
-			} else if alEq(tag, alSym("sres-call")) {
-				return alCat("match ", alAt(st, 1), " with\n", "| SRes.trap ", alAt(st, 3), " => SRes.trap ", alAt(st, 4), "\n", "| SRes.outOfFuel ", alAt(st, 5), " => SRes.outOfFuel ", alAt(st, 6), "\n", "| SRes.ok ", xalAsBlankUnused(alAt(st, 2), body), " ", xalAsTuplePat(alAt(st, 7), body), " =>\n", xalAsIndent(body, "  "))
-			} else {
-				return body
-			}
-		}()
-		return xalAsWrapSteps(alTail(steps), next)
+		used := xalAsCollectIdentsLoop(body, alLen(body), 0, nil, map[any]any{})
+		items := xalAsResolveSteps(steps, used, nil)
+		if (items == nil) {
+			return body
+		} else {
+			return xalAsEmitStepsSb(items, 0, body, strbufNew(alWrap((alLen(body) + 256))))
+		}
 	}
 }
 

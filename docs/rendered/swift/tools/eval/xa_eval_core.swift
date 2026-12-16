@@ -1782,16 +1782,21 @@ func xaeWirePack(_ val: Any?) -> Any? {
 }
 
 /// Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-func xaeDagResolve(_ sl: Any?, _ tbl: [AnyHashable: Any]) -> Any? {
+func xaeDagResolve(_ sl: Any?, _ tbl: [Any]) -> Any? {
     if sl.0 == 0 {
         return sl.1
     } else {
-        return tbl[sl.1]
+        let id = sl.1
+        if (fixnump(id) != nil && id >= 0 && id < Int64(tbl.count)) {
+            return tbl[Int(id)]
+        } else {
+            return nil
+        }
     }
 }
 
 /// Resolves a list of DAG wire slots into a proper list of unpacked element values.
-func xaeDagResolveList(_ sls: [Any], _ tbl: [AnyHashable: Any], _ acc: [Any]) -> [Any] {
+func xaeDagResolveList(_ sls: [Any], _ tbl: [Any], _ acc: [Any]) -> [Any] {
     if sls == nil {
         return reverse(acc)
     } else {
@@ -1800,7 +1805,7 @@ func xaeDagResolveList(_ sls: [Any], _ tbl: [AnyHashable: Any], _ acc: [Any]) ->
 }
 
 /// Resolves a list of (k-slot . v-slot) pairs into a native host map.
-func xaeDagResolveMap(_ kvs: [Any], _ tbl: [AnyHashable: Any], _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
+func xaeDagResolveMap(_ kvs: [Any], _ tbl: [Any], _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if kvs == nil {
         return acc
     } else {
@@ -1814,7 +1819,7 @@ func xaeDagResolveMap(_ kvs: [Any], _ tbl: [AnyHashable: Any], _ acc: [AnyHashab
 }
 
 /// Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-func xaeDagResolveEntries(_ kvs: [Any], _ tbl: [AnyHashable: Any], _ acc: [Any]) -> [Any] {
+func xaeDagResolveEntries(_ kvs: [Any], _ tbl: [Any], _ acc: [Any]) -> [Any] {
     if kvs == nil {
         return reverse(acc)
     } else {
@@ -1824,7 +1829,8 @@ func xaeDagResolveEntries(_ kvs: [Any], _ tbl: [AnyHashable: Any], _ acc: [Any])
 }
 
 /// Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-func xaeWireUnpackDagLoop(_ nodes: [Any], _ i: Int64, _ n: Int64, _ tbl: [AnyHashable: Any]) -> [AnyHashable: Any] {
+// !unique: tbl: !vec
+func xaeWireUnpackDagLoop(_ nodes: [Any], _ i: Int64, _ n: Int64, _ tbl: [Any]) -> [Any] {
     if i >= n {
         return tbl
     } else {
@@ -1843,7 +1849,7 @@ func xaeWireUnpackDagLoop(_ nodes: [Any], _ i: Int64, _ n: Int64, _ tbl: [AnyHas
                 return xaeMakeNanMap(xaeDagResolveMap(nd[1], tbl, [:]), xaeDagResolveEntries(nd[2], tbl, nil))
             }
         }())
-        return xaeWireUnpackDagLoop(nodes, i + 1, n, tbl.merging([i: v]) { _, new in new })
+        return xaeWireUnpackDagLoop(nodes, i + 1, n, vecSet(tbl, i, v))
     }
 }
 
@@ -1851,7 +1857,8 @@ func xaeWireUnpackDagLoop(_ nodes: [Any], _ i: Int64, _ n: Int64, _ tbl: [AnyHas
 func xaeWireUnpack(_ val: Any?) -> Any? {
     if (vecp(val) && Int64(val.count) == 3 && val[0] == "__xae_wire_dag" && vecp(val[2])) {
         let nodes = val[2]
-        let tbl = xaeWireUnpackDagLoop(nodes, 0, Int64(nodes.count), [:])
+        let n = Int64(nodes.count)
+        let tbl = xaeWireUnpackDagLoop(nodes, 0, n, Array(repeating: nil, count: Int(n)))
         return xaeDagResolve(val[1], tbl)
     } else {
         return val

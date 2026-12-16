@@ -250,16 +250,20 @@
   ;; Zero-Trap ml.bpe & Per-Kind Metadata Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; Seed initial 256 single-byte token lengths and strings for BPE merge validation.
-  (def- init-byte-lens ((b i64) (lens (map i64 i64)) (strs (map i64 str)) (seen (map str bool)))
-    -> (vec any)
+  ;; Seed initial 256 single-byte token strings into flat !vec for dense BPE merge validation.
+  (def- init-byte-strs ((b i64) (strs (!vec str))) -> (!vec str)
     (if (fx>= b 256)
-      (vec lens strs seen)
-      (let ((s (bytes-byte b)))
-        (init-byte-lens (fx+ b 1) (put lens b 1) (put strs b s) (put seen s t)))))
+      strs
+      (init-byte-strs (fx+ b 1) (vec-set strs b (bytes-byte b)))))
 
-  ;; Validate ordered bpe_merges checking defined operands, uniqueness, <=64B/token, and unique merged strings.
-  (def- check-merges-loop ((merges any) (i i64) (n i64) (lens (map i64 i64)) (strs (map i64 str))
+  ;; Seed initial 256 single-byte strings into seen-str map for collision detection.
+  (def- init-byte-seen ((b i64) (seen (map str bool))) -> (map str bool)
+    (if (fx>= b 256)
+      seen
+      (init-byte-seen (fx+ b 1) (put seen (bytes-byte b) t))))
+
+  ;; Validate ordered bpe_merges using flat !i64-vec/!vec tables for dense 0..255+N-1 token IDs.
+  (def- check-merges-loop ((merges any) (i i64) (n i64) (lens !i64-vec) (strs (!vec str))
                            (seen-str (map str bool)) (seen-pair (map i64 bool)) (tot-b i64))
     -> (res/Result (vec any) str)
     (if (fx>= i n)
@@ -277,16 +281,16 @@
               ((has seen-pair pkey)
                (res/Err "alnm: duplicate bpe merge pair"))
               (t
-               (let ((mlen (fx+ (get lens l) (get lens r))))
+               (let ((mlen (fx+ (i64-vec-ref lens l) (i64-vec-ref lens r))))
                  (if (fx> mlen 64)
                    (res/Err "alnm: bpe merged token exceeds 64 B cap")
-                   (let ((ms (cat (get strs l) (get strs r))))
+                   (let ((ms (cat (at strs l) (at strs r))))
                      (if (has seen-str ms)
                        (res/Err "alnm: colliding bpe merged byte string")
                        (let ((ntot (fx+ tot-b mlen)))
                          (if (fx> ntot 65536)
                            (res/Err "alnm: aggregate bpe table exceeds 65536 B cap")
-                           (check-merges-loop merges (fx+ i 1) n (put lens nid mlen) (put strs nid ms)
+                           (check-merges-loop merges (fx+ i 1) n (i64-vec-set lens nid mlen) (vec-set strs nid ms)
                              (put seen-str ms t) (put seen-pair pkey t) ntot))))))))))))))
 
   ;; Validate special_tokens (2..64 B, unique, disjoint from merges, total <=65536 B) and resolve expected EOS ID.
@@ -326,9 +330,12 @@
         ((fx< eos-id (fx+ 256 (len merges)))
          (res/Err "alnm: eos_id must refer to a special token"))
         (t
-         (let* ((init (init-byte-lens 0 (map) (map) (map)))
-                (nm (len merges)))
-           (match (check-merges-loop merges 0 nm (at init 0) (at init 1) (at init 2) (map) 256)
+         (let* ((nm (len merges))
+                (cap (fx+ 256 nm))
+                ((lens !i64-vec) (i64-vec-make cap 1))
+                ((strs (!vec str)) (init-byte-strs 0 (vec-make cap "")))
+                (seen (init-byte-seen 0 (map))))
+           (match (check-merges-loop merges 0 nm lens strs seen (map) 256)
              ((res/Err e) (res/Err e))
              ((res/Ok mres)
               (let ((first-sp (fx+ 256 nm)))

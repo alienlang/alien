@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -184,6 +184,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alValues(xs ...any) []any { return xs }
 
 // Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
@@ -3480,9 +3487,8 @@ func xarCppRenderModuleP1(form any, env any, stbl any, annotate any, docmap any,
 	menv1, mp1Str, msplitSt := xarCppRenderPass1(
 	mp1,
 	lastTy,
-	allTys,
 	needFwd,
-	map[any]any{},
+	allTys,
 	msplit,
 	map[any]any{},
 	stbl,
@@ -3498,8 +3504,8 @@ func xarCppRenderModuleP1(form any, env any, stbl any, annotate any, docmap any,
 	return p1Code, state
 }
 
-// Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
-func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined any, splitMods any, splitStates any, stbl any, annotate any, env any, docmap any, docPfx any, acc any) (any, any, any) {
+// Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly.
+func xarCppRenderPass1(items any, lastTy any, fwdTypes any, undefSet any, splitMods any, splitStates any, stbl any, annotate any, env any, docmap any, docPfx any, acc any) (any, any, any) {
 	if (items == nil) {
 		return env, bytesConcat(reverse(acc)), splitStates
 	} else {
@@ -3522,9 +3528,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 			return xarCppRenderPass1(
 				rem,
 				lastTy,
-				allTys,
 				fwdTypes,
-				defined,
+				undefSet,
 				splitMods,
 				splitStates,
 				stbl,
@@ -3540,9 +3545,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 			return xarCppRenderPass1(
 				rem,
 				lastTy,
-				allTys,
 				fwdTypes,
-				defined,
+				undefSet,
 				splitMods,
 				splitStates,
 				stbl,
@@ -3558,9 +3562,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 			return xarCppRenderPass1(
 				rem,
 				lastTy,
-				allTys,
 				fwdTypes,
-				defined,
+				undefSet,
 				splitMods,
 				splitStates,
 				stbl,
@@ -3576,9 +3579,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 			return xarCppRenderPass1(
 				rem,
 				lastTy,
-				allTys,
 				fwdTypes,
-				defined,
+				undefSet,
 				splitMods,
 				splitStates,
 				stbl,
@@ -3595,9 +3597,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 			return xarCppRenderPass1(
 				rem,
 				lastTy,
-				allTys,
 				fwdTypes,
-				defined,
+				undefSet,
 				splitMods,
 				splitStates,
 				stbl,
@@ -3617,9 +3618,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 				return xarCppRenderPass1(
 					rem,
 					lastTy,
-					allTys,
 					fwdTypes,
-					defined,
+					undefSet,
 					splitMods,
 					alPut(splitStates, idx, mstate),
 					stbl,
@@ -3636,9 +3636,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 				return xarCppRenderPass1(
 					rem,
 					lastTy,
-					allTys,
 					fwdTypes,
-					defined,
+					undefSet,
 					splitMods,
 					splitStates,
 					stbl,
@@ -3657,9 +3656,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 				return xarCppRenderPass1(
 					rem,
 					lastTy,
-					allTys,
 					fwdTypes,
-					defined,
+					undefSet,
 					splitMods,
 					splitStates,
 					stbl,
@@ -3670,7 +3668,6 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 					acc,
 				)
 			} else {
-				undefSet := xarCppDiffSets(mapKeys(allTys), defined, map[any]any{})
 				code := func() any {
 					if alTruthy(xarStrEq2(hn, "struct", "defstruct")) {
 						return xarCppRenderDefstructEnv(f, env, stbl, fwdTypes, undefSet)
@@ -3687,9 +3684,8 @@ func xarCppRenderPass1(items any, lastTy any, allTys any, fwdTypes any, defined 
 				return xarCppRenderPass1(
 					rem,
 					lastTy,
-					allTys,
 					fwdTypes,
-					alPut(defined, tlow, true),
+					alDel(undefSet, tlow),
 					splitMods,
 					splitStates,
 					stbl,
@@ -3714,6 +3710,76 @@ func xarCppAddMemberRefs(ks any, acc any) any {
 		a1 := alPut(acc, s, true)
 		a2 := func() any { if ((sl > 0) && (alWrap((sl + 1)) < alLen(s))) { return alPut(a1, alSub(s, alWrap((sl + 1)), alLen(s)), true) }; return a1 }()
 		return xarCppAddMemberRefs(alTail(ks), a2)
+	}
+}
+
+// Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded.
+// local
+func xarCppPutMemberRef(s any, acc any) any {
+	if alHas(acc, s) {
+		return acc
+	} else {
+		sl := xarLastSlashLoop(s, 0, alLen(s), -1)
+		a1 := alPut(acc, s, true)
+		if ((sl > 0) && (alWrap((sl + 1)) < alLen(s))) {
+			return alPut(a1, alSub(s, alWrap((sl + 1)), alLen(s)), true)
+		} else {
+			return a1
+		}
+	}
+}
+
+// Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`.
+// local
+func xarCppCollectQqMemberRefs(expr any, depth any, acc any) any {
+	if (!pairp(expr)) {
+		return acc
+	} else {
+		a := alHead(expr)
+		if (symbolp(a) &&
+			(alEq(a, alSym("unquote")) || alEq(a, alSym("unquote-splicing"))) &&
+			pairp(alTail(expr))) {
+			if (depth == 1) {
+				return xarCppCollectMemberRefs(alHead(alTail(expr)), acc)
+			} else {
+				return xarCppCollectQqMemberRefs(alHead(alTail(expr)), alWrap((depth - 1)), acc)
+			}
+		} else if (symbolp(a) && alEq(a, alSym("quasiquote")) && pairp(alTail(expr))) {
+			return xarCppCollectQqMemberRefs(alHead(alTail(expr)), alWrap((depth + 1)), acc)
+		} else if pairp(a) {
+			return xarCppCollectQqMemberRefs(alTail(expr), depth, xarCppCollectQqMemberRefs(a, depth, acc))
+		} else {
+			return xarCppCollectQqMemberRefs(alTail(expr), depth, acc)
+		}
+	}
+}
+
+// Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)).
+// local
+func xarCppCollectMemberRefs(expr any, acc any) any {
+	if pairp(expr) {
+		a := alHead(expr)
+		if symbolp(a) {
+			if alEq(a, alSym("quote")) {
+				return acc
+			} else if alEq(a, alSym("quasiquote")) {
+				if pairp(alTail(expr)) {
+					return xarCppCollectQqMemberRefs(alHead(alTail(expr)), 1, acc)
+				} else {
+					return acc
+				}
+			} else {
+				return xarCppCollectMemberRefs(alTail(expr), xarCppPutMemberRef(alStr(a), acc))
+			}
+		} else if pairp(a) {
+			return xarCppCollectMemberRefs(alTail(expr), xarCppCollectMemberRefs(a, acc))
+		} else {
+			return xarCppCollectMemberRefs(alTail(expr), acc)
+		}
+	} else if symbolp(expr) {
+		return xarCppPutMemberRef(alStr(expr), acc)
+	} else {
+		return acc
 	}
 }
 
@@ -3742,7 +3808,7 @@ func xarCppCollectModNeededProtos(body any, idx any, lastVal any, wantRefs any, 
 }
 
 // Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
-func xarCppEmitSplitModFwds(forms any, idx any, splitMods any, splitStates any, seenRefs any, stbl any, acc any) any {
+func xarCppEmitSplitModFwds(forms any, idx any, splitMods any, splitStates any, wantRefs any, stbl any, acc any) any {
 	if (forms == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -3754,16 +3820,15 @@ func xarCppEmitSplitModFwds(forms any, idx any, splitMods any, splitStates any, 
 			body := alAt(st, 1)
 			menv1 := alAt(st, 2)
 			mlastVal := alAt(st, 3)
-			want := xarCppAddMemberRefs(mapKeys(seenRefs), map[any]any{})
-			protos := xarCppCollectModNeededProtos(body, 0, mlastVal, want, menv1, stbl, nil)
+			protos := xarCppCollectModNeededProtos(body, 0, mlastVal, wantRefs, menv1, stbl, nil)
 			blk := func() any { if (alLen(protos) == 0) { return "" }; return alCat("namespace ", ns, " {\n", protos, "}  // namespace ", ns, "\n\n") }()
-			seen2 := xarCppCollectFormRefs(f, seenRefs)
+			want2 := xarCppCollectMemberRefs(f, wantRefs)
 			return xarCppEmitSplitModFwds(
 				rem,
 				alWrap((idx + 1)),
 				splitMods,
 				splitStates,
-				seen2,
+				want2,
 				stbl,
 				func() any { if (alLen(blk) > 0) { return alCons(blk, acc) }; return acc }(),
 			)
@@ -3771,8 +3836,8 @@ func xarCppEmitSplitModFwds(forms any, idx any, splitMods any, splitStates any, 
 			skip := (pairp(f) &&
 				symbolp(alHead(f)) &&
 				(alEq(alHead(f), alSym("export")) || alEq(alHead(f), alSym("import"))))
-			seen2 := func() any { if alTruthy(skip) { return seenRefs }; return xarCppCollectFormRefs(f, seenRefs) }()
-			return xarCppEmitSplitModFwds(rem, alWrap((idx + 1)), splitMods, splitStates, seen2, stbl, acc)
+			want2 := func() any { if alTruthy(skip) { return wantRefs }; return xarCppCollectMemberRefs(f, wantRefs) }()
+			return xarCppEmitSplitModFwds(rem, alWrap((idx + 1)), splitMods, splitStates, want2, stbl, acc)
 		}
 	}
 }
@@ -3958,9 +4023,8 @@ func xarCppRenderScope(forms any, env any, stbl any, annotate any, docmap any, d
 	env1, p1Str, splitStates := xarCppRenderPass1(
 	p1,
 	lastTy,
-	allTys,
 	needFwd,
-	map[any]any{},
+	allTys,
 	splitMods,
 	map[any]any{},
 	stbl,

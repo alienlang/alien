@@ -4663,8 +4663,8 @@ template <typename A = AlVal>
 /// Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
 /// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
 /// active-range spill density).
-[[nodiscard]] AlVal xa_air_ra_lx_loop_cx(auto cx, auto target, auto ord, auto blks, auto blk_spans, auto nv, auto ivs) {
-  if ((nv >= int64_t{16777216}) || (!(al_truthy(xa_air_ra_has_any_ecs_p(ord, blks))))) {
+[[nodiscard]] AlVal xa_air_ra_lx_loop_cx(auto cx, auto target, auto ord, auto blks, auto blk_spans, auto has_ecs, auto ivs, auto dv) {
+  if (!al_truthy(has_ecs)) {
     return cx;
   } else {
     const auto ch = xa_air_ra_chain_maps(ivs, AlMap{}, AlMap{});
@@ -4683,7 +4683,7 @@ template <typename A = AlVal>
       al_at_c<11>(cx),
       al_at_c<12>(cx),
       al_at_c<13>(cx),
-      xa_air_ra_ecw_blks(ord, blks, xa_air_ra_loop_depths(ord, blks), AlMap{}),
+      xa_air_ra_ecw_blks(ord, blks, dv, AlMap{}),
       (!(al_equal(xa_air_ra_tgt_name(al_narrow<std::vector<AlVal>>(target)), "x86-64"))),
       al_head(ch),
       al_tail(ch),

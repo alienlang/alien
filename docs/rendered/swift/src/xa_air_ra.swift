@@ -3369,8 +3369,8 @@ func xaAirRaEcwBlks(_ ord: Any?, _ blks: Any?, _ dv: Any?, _ m: Any?) -> Any? {
 /// Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
 /// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
 /// active-range spill density).
-func xaAirRaLxLoopCx(_ cx: Any?, _ target: Any?, _ ord: Any?, _ blks: Any?, _ blkSpans: Any?, _ nv: Any?, _ ivs: Any?) -> Any? {
-    if (nv >= 16777216 || !((xaAirRaHasAnyEcsP(ord, blks)) != nil)) {
+func xaAirRaLxLoopCx(_ cx: Any?, _ target: Any?, _ ord: Any?, _ blks: Any?, _ blkSpans: Any?, _ hasEcs: Any?, _ ivs: Any?, _ dv: Any?) -> Any? {
+    if !(hasEcs != nil) {
         return cx
     } else {
         let ch = xaAirRaChainMaps(ivs, [:], [:])
@@ -3389,7 +3389,7 @@ func xaAirRaLxLoopCx(_ cx: Any?, _ target: Any?, _ ord: Any?, _ blks: Any?, _ bl
             cx[11],
             cx[12],
             cx[13],
-            xaAirRaEcwBlks(ord, blks, xaAirRaLoopDepths(ord, blks), [:]),
+            xaAirRaEcwBlks(ord, blks, dv, [:]),
             !(xaAirRaTgtName(target) == "x86-64"),
             ch.0,
             ch.1,

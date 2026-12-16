@@ -589,14 +589,13 @@
     acc
     (xal-dbase-hash s (fx+ i 1) n (fxmod (fx+ (fx* acc 31) (at s i)) 100000))))
 
-;; First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
-(def xal-dbase-alloc ((h i64) (cnt i64) (taken xal-IdxSet)) -> i64
-  (if (fx>= cnt 100000)
-    -1
-    (let ((base (fx+ 1000 (fx* h 64))))
-      (if (has taken base)
-        (xal-dbase-alloc (fxmod (fx+ h 1) 100000) (fx+ cnt 1) taken)
-        base))))
+;; First free 64-tag slot index at or after hash slot `h` (wrapping) in `!u8-vec` bitmap `taken`, or -1 if exhausted.
+(def- xal-dbase-alloc-slot ((h i64) (cnt i64) (taken &u8-vec)) -> i64
+  (cond
+    ((fx>= cnt 100000) -1)
+    ((not (fx= (at taken h) 0))
+     (xal-dbase-alloc-slot (fxmod (fx+ h 1) 100000) (fx+ cnt 1) taken))
+    (t h)))
 
 ;; (name . base) of an XIF1 `__xa_data_meta` or private `__xa_data_base` metadata text, or nil for any other meta.
 (def xal-dbase-meta-nb ((m str))
@@ -612,34 +611,36 @@
             (cons (nth 1 f) (nth 2 f))
             nil))))))
 
-;; Allocate one unit's data metas (declaration order) against the bases already taken; returns
-;; (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
-(def xal-dbase-unit ((metas xal-StrList) (taken xal-IdxSet) (items xal-StrList) (mismatch bool)) -> vec
+;; Allocate one unit's data metas (declaration order) into `!u8-vec` bitmap `taken` and advance to unit `i + 1`.
+(def- xal-dbase-pins-unit ((i i64) (n i64) (imap xal-IdxVecMap) (metas xal-StrList)
+                           (taken !u8-vec) (items xal-StrList) (mismatch bool) (pins (!vec str)) (any-pin bool)) -> (vec str)
   (if (null metas)
-    (vec taken items mismatch)
+    (let (((pins2 (!vec str)) (if mismatch (vec-set pins i (string-join (reverse items) " ")) pins)))
+      (xal-dbase-pins-step (fx+ i 1) n imap taken pins2 (or any-pin mismatch)))
     (let ((nb (xal-dbase-meta-nb (car metas))))
       (if (null nb)
-        (xal-dbase-unit (cdr metas) taken items mismatch)
+        (xal-dbase-pins-unit i n imap (cdr metas) taken items mismatch pins any-pin)
         (let* ((nm (string-downcase (car nb)))
-               (cb (xal-dbase-alloc (xal-dbase-hash nm 0 (len nm) 7) 0 taken)))
-          (xal-dbase-unit (cdr metas) (put taken cb t)
+               (slot (xal-dbase-alloc-slot (xal-dbase-hash nm 0 (len nm) 7) 0 taken))
+               (cb (if (fx< slot 0) -1 (fx+ 1000 (fx* slot 64))))
+               ((taken2 !u8-vec) (if (fx>= slot 0) (u8-vec-set taken slot 1) taken)))
+          (xal-dbase-pins-unit i n imap (cdr metas) taken2
             (cons (cat "(xif-meta (__xa_data_base " (format-sexp nm) " " (str cb) "))") items)
-            (or mismatch (not (equal cb (cdr nb))))))))))
+            (or mismatch (not (equal cb (cdr nb))))
+            pins any-pin))))))
 
-;; Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
-;; bases differ gets pins for ALL its data types.
-(def xal-dbase-pins-loop ((i i64) (n i64) (imap xal-IdxVecMap) (taken xal-IdxSet) (pins xal-IdxStrMap)) -> xal-IdxStrMap
+;; Replay the whole-program tag-base allocation over units 0..n-1 in manifest order using flat `!u8-vec` and `!vec`.
+(def- xal-dbase-pins-step ((i i64) (n i64) (imap xal-IdxVecMap) (taken !u8-vec) (pins (!vec str)) (any-pin bool)) -> (vec str)
   (if (fx>= i n)
-    pins
-    (let* ((rec (get imap i))
-           (r (xal-dbase-unit (if (null rec) nil (at rec 1)) taken nil nil)))
-      (xal-dbase-pins-loop (fx+ i 1) n imap (at r 0)
-        (if (at r 2) (put pins i (string-join (reverse (at r 1)) " ")) pins)))))
+    (if any-pin pins (vec))
+    (let ((rec (get imap i)))
+      (xal-dbase-pins-unit i n imap (if (null rec) nil (at rec 1)) taken nil nil pins any-pin))))
 
-;; Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
-;; are not the whole-program ones (empty map in the common no-collision case).
-(def xal-dbase-pins ((imap xal-IdxVecMap) (n i64)) -> xal-IdxStrMap
-  (xal-dbase-pins-loop 0 n imap (map) (map)))
+;; Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items vector (length 0 in the common no-collision case).
+(def xal-dbase-pins ((imap xal-IdxVecMap) (n i64)) -> (vec str)
+  (if (fx<= n 0)
+    (vec)
+    (xal-dbase-pins-step 0 n imap (u8-vec-make 100000 0) (vec-make n "") nil)))
 
 ;; Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
 (def xal-xif-items-with-pins ((txt str) (pin str)) -> str
@@ -648,25 +649,43 @@
     ((fx= (len txt) 0) (cat "(" pin ")\n"))
     (t (cat (sub txt 0 (fx- (len txt) 2)) " " pin ")\n"))))
 
-;; Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
-(def xal-xif-with-pins ((ictx vec) (pins xal-IdxStrMap)) -> vec
+;; Interface context extended with the unit index -> pin items vector (slot 5) for object compiles.
+(def xal-xif-with-pins ((ictx vec) (pins (vec str))) -> vec
   (vec (at ictx 0) (at ictx 1) (at ictx 2) (at ictx 3) (at ictx 4) pins (vec-get-or ictx 6 nil)))
+
+;; Lookup string entry for unit `idx` in either a dense `(vec str)` or a legacy `xal-IdxStrMap`.
+(def- xal-xif-str-at (tbl (idx i64)) -> str
+  (cond
+    ((null tbl) "")
+    ((vecp tbl) (if (fx< idx 0) "" (vec-get-or tbl idx "")))
+    (t (map-get-or tbl idx ""))))
 
 ;; Pin items of unit `idx` from an interface context ("" when the context carries none).
 (def xal-xif-pin-for ((ictx vec) (idx i64)) -> str
-  (let ((pm (vec-get-or ictx 5 nil)))
-    (if (null pm) "" (map-get-or pm idx ""))))
+  (xal-xif-str-at (vec-get-or ictx 5 nil) idx))
+
+;; Copy a `(vec str)` into a fresh unique `(!vec str)` for in-place updates across refinement rounds.
+(def- xal-xif-str-vec-clone ((src (vec str)) (i i64) (n i64) (dst (!vec str))) -> (!vec str)
+  (if (fx>= i n)
+    dst
+    (xal-xif-str-vec-clone src (fx+ i 1) n (vec-set dst i (vec-get-or src i "")))))
+
+;; Convert `prev-items` (dense `(vec str)` or empty legacy map) into a mutable length-`n` `(!vec str)`.
+(def- xal-xif-prev-uvec (prev (n i64)) -> (!vec str)
+  (if (vecp prev)
+    (xal-xif-str-vec-clone prev 0 n (vec-make n ""))
+    (vec-make n "")))
 
 ;; Plan one interface re-derivation round. Mode 'pin re-derives every pinned unit from its pins alone (its isolated
 ;; phase-1 interface with whole-program ADT tag bases, never sibling metas); mode 'rest re-derives every unit whose
 ;; struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
 ;; units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
-(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items jobs plan) (!fs-ro !try)
+(def xal-xif-refine-plan (idx mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (prev-items (!vec str)) jobs plan) (!fs-ro !try)
   (if (null paths)
     (values (reverse jobs) (reverse plan) prev-items)
     (let* ((rec (get imap idx))
            (sum (car sums))
-           (pin (map-get-or pins idx ""))
+           (pin (xal-xif-str-at pins idx))
            (has-iface (and rec (or (not (null (at rec 1))) (not (null (at rec 2))))))
            (needs-sib (and (not (eq mode 'pin))
                            rec
@@ -683,7 +702,7 @@
                     (t (xal-xif-items-with-pins sib pin))))
            (unchanged (and (not (eq mode 'pin))
                            (fx> (len items) 0)
-                           (equal (map-get-or prev-items idx "") items))))
+                           (equal (vec-get-or prev-items idx "") items))))
       (if (or (fx= (len items) 0) unchanged)
         (xal-xif-refine-plan (fx+ idx 1) mode pins imap ictx (cdr sums) (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes)
           comp-key cache-dir compiler-bin secret src-map prev-items jobs plan)
@@ -691,7 +710,7 @@
                (h16 (car hashes))
                (cached-src (if src-map (get src-map idx) nil))
                (src (or cached-src (xal-read-matching-source p h16)))
-               (nprev (if (eq mode 'pin) prev-items (put prev-items idx items))))
+               ((nprev (!vec str)) (if (eq mode 'pin) prev-items (vec-set prev-items idx items))))
           (bind (hkey _may) (xal-iface-header-key src h16)
             (let* ((xp (xal-xif-path cache-dir comp-key (xal-hash16-multi (list "xifr3" hkey items))))
                    (txt (xal-read-authentic secret xp)))
@@ -729,14 +748,15 @@
 
 ;; Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 (def xal-xif-refine-round (mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
-  (bind (jobs plan nprev) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nil nil)
-    (if (null plan)
-      (values imap nil nil nprev)
-      (let ((jerr (xal-run-compile-jobs jobs nw)))
-        (if jerr
-          (values nil jerr nil nprev)
-          (bind (imap2 lerr changed) (xal-xif-refine-load plan imap secret nil)
-            (values imap2 lerr changed nprev)))))))
+  (let (((pv0 (!vec str)) (xal-xif-prev-uvec prev-items (xal-list-len paths))))
+    (bind (jobs plan nprev) (xal-xif-refine-plan 0 mode pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map pv0 nil nil)
+      (if (null plan)
+        (values imap nil nil nprev)
+        (let ((jerr (xal-run-compile-jobs jobs nw)))
+          (if jerr
+            (values nil jerr nil nprev)
+            (bind (imap2 lerr changed) (xal-xif-refine-load plan imap secret nil)
+              (values imap2 lerr changed nprev))))))))
 
 ;; Fixed-point sibling-interface refinement loop converging multi-hop cross-unit imports and alias chains; fails closed if max-rounds is reached while still changing.
 (def xal-xif-refine-fp (round max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map prev-items nw) (!io !fs !exec !actors !try)
@@ -761,12 +781,12 @@
          (max-rounds (if (fx< n 8) 12 (fx+ n 4)))
          (pins (xal-dbase-pins imap n)))
     (if (fx= (len pins) 0)
-      (xal-xif-refine-fp 0 max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (map) nw)
-      (bind (imap1 perr _ch _np) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (map) nw)
+      (xal-xif-refine-fp 0 max-rounds pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw)
+      (bind (imap1 perr _ch _np) (xal-xif-refine-round 'pin pins imap ictx sums orig-paths paths hashes sizes comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw)
         (if perr
           (values nil perr)
           (xal-xif-refine-fp 0 max-rounds pins imap1 (xal-xif-context imap1 n (map)) sums orig-paths paths hashes sizes
-            comp-key cache-dir compiler-bin secret src-map (map) nw))))))
+            comp-key cache-dir compiler-bin secret src-map (vec-make n "") nw))))))
 
 ;;; A struct/data type name may be defined by exactly one module: two modules
 ;;; defining the same name with different layouts would silently share the type
@@ -1275,9 +1295,41 @@
 (def (xal-xif-cars a b) ((xs (list (pair a b))) (acc (list a))) -> (list a)
   (if (null xs) (reverse acc) (xal-xif-cars (cdr xs) (cons (car (car xs)) acc))))
 
-;; Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
+;; Scan `xs` for `(values min-v max-v count)` so `xal-xif-sort-fx` can select the bitmap fast path.
+(def- xal-xif-fx-bounds ((xs xal-IntList) (mn i64) (mx i64) (cnt i64))
+  (if (null xs)
+    (values mn mx cnt)
+    (let ((x (car xs)))
+      (xal-xif-fx-bounds (cdr xs) (if (fx< x mn) x mn) (if (fx> x mx) x mx) (fx+ cnt 1)))))
+
+;; Mark each `x - base` in `!u8-vec` bitmap `bm`, returning an empty `u8-vec` if a duplicate forces merge-sort fallback.
+(def- xal-xif-bm-mark ((xs xal-IntList) (base i64) (bm !u8-vec)) -> u8-vec
+  (if (null xs)
+    bm
+    (let ((k (fx- (car xs) base)))
+      (if (not (fx= (at bm k) 0))
+        (u8-vec-make 0 0)
+        (xal-xif-bm-mark (cdr xs) base (u8-vec-set bm k 1))))))
+
+;; Sweep bitmap `bm` downward from `i` to `0`, consing `base + i` for each set byte into an ascending list.
+(def- xal-xif-bm-sweep ((bm u8-vec) (base i64) (i i64) (acc xal-IntList)) -> xal-IntList
+  (if (fx< i 0)
+    acc
+    (xal-xif-bm-sweep bm base (fx- i 1)
+      (if (fx= (at bm i) 0) acc (cons (fx+ base i) acc)))))
+
+;; Sort a list of unit indices ascending via `!u8-vec` bitmap sweep for dense non-negative IDs, falling back to merge sort otherwise.
 (def xal-xif-sort-fx ((xs xal-IntList)) -> xal-IntList
-  (xal-xif-cars (xal-sort-by-car-fx (xal-xif-pairs xs nil)) nil))
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (bind (mn mx cnt) (xal-xif-fx-bounds (cdr xs) (car xs) (car xs) 1)
+      (let ((span (if (and (fx>= mn 0) (fx<= (fx- mx mn) 65535)) (fx+ (fx- mx mn) 1) -1)))
+        (if (and (fx> span 0) (fx<= span (fx+ (fx* cnt 16) 256)))
+          (let ((bm (xal-xif-bm-mark xs mn (u8-vec-make span 0))))
+            (if (fx= (len bm) 0)
+              (xal-xif-cars (xal-sort-by-car-fx (xal-xif-pairs xs nil)) nil)
+              (xal-xif-bm-sweep bm mn (fx- span 1) nil)))
+          (xal-xif-cars (xal-sort-by-car-fx (xal-xif-pairs xs nil)) nil))))))
 
 ;; Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
 (def xal-xif-syms-loop (stk (acc xal-StrList)) -> xal-StrList
@@ -1417,12 +1469,10 @@
          (tg (xal-tgen-extend self ictx (xal-xif-meta-closure seed self ictx (at r2 0)) (at r2 1) (map) 0
                (xal-tgen-bin-names pbin 0 (len pbin) (map))))
          (mods (at tg 0))
-         (mk (xal-xif-mark-sig-names (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil) (at ictx 2) (map)))
+         (mod-metas (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil))
+         (mk (xal-xif-mark-sig-names mod-metas (at ictx 2) (map)))
          (snames2 (xal-sort-str-list (map-keys (xal-xif-union-keys (map-keys mk) (at tg 1)))))
-         (impls (xal-sort-str-list
-                  (map-keys (xal-xif-impl-names
-                              (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)
-                              (at ictx 2) (map)))))
+         (impls (xal-sort-str-list (map-keys (xal-xif-impl-names mod-metas (at ictx 2) (map)))))
          (xnames (xal-sort-str-list (map-keys (xal-xif-union-keys impls (xal-xif-union-keys (map-keys mk) (at tg 2)))))))
     (vec mods (if (null impls) snames2 (xal-sort-str-list (append impls snames2)))
       (if (null xnames) "" (xal-xif-names-bin xnames nil))

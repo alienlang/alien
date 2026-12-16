@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3900,12 +3900,69 @@ func xalEmitExprList(xs any, nf any, intVars any, tenv any, bvars any, acc any) 
 	}
 }
 
+// Appends `n` copies of string `s` onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func xalSbPushRepeat(sb Strbuf, s string, n int64) Strbuf {
+	if (n <= 0) {
+		return sb
+	} else {
+		return xalSbPushRepeat(strbufPushStrBang(sb, s), s, alWrap((n - 1)))
+	}
+}
+
+// Appends `n` copies of byte `b` onto `sb`.
+// local
+// !unique: sb: !strbuf, -> !strbuf
+func xalSbPushByteRep(sb Strbuf, b int64, n int64) Strbuf {
+	if (n <= 0) {
+		return sb
+	} else {
+		return xalSbPushByteRep(strbufPushByteBang(sb, b), b, alWrap((n - 1)))
+	}
+}
+
+// Tail-recursively appends ` <item>)` for each item in `items` onto `sb`.
+// local
+// !unique: sb: !strbuf
+func xalFoldLeftTail(items []string, sb Strbuf) string {
+	if (items == nil) {
+		return strbufToStr(sb)
+	} else {
+		var sb1 Strbuf = strbufPushByteBang(sb, 32) // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, alHead(items)) // !unique
+		var sb3 Strbuf = strbufPushByteBang(sb2, 41) // !unique
+		return xalFoldLeftTail(alTail(items), sb3)
+	}
+}
+
 // Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 func xalFoldLeft(op any, items any, acc any) any {
 	if (items == nil) {
 		return acc
 	} else {
-		return xalFoldLeft(op, alTail(items), alCat("(", op, " ", acc, " ", alHead(items), ")"))
+		k := alLen(items)
+		pfx := alCat("(", op, " ")
+		var sb0 Strbuf = strbufNew(alWrap((alLen(acc) + alWrap((k * alWrap((alLen(pfx) + 16))))))) // !unique
+		var sb1 Strbuf = xalSbPushRepeat(sb0, pfx, k) // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, acc) // !unique
+		return xalFoldLeftTail(items, sb2)
+	}
+}
+
+// Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens.
+// local
+// !unique: sb: !strbuf
+func xalFoldRightEmit(pfx string, items []string, acc string, k int64, sb Strbuf) string {
+	if (items == nil) {
+		var sb1 Strbuf = strbufPushStrBang(sb, acc) // !unique
+		var sb2 Strbuf = xalSbPushByteRep(sb1, 41, k) // !unique
+		return strbufToStr(sb2)
+	} else {
+		var sb1 Strbuf = strbufPushStrBang(sb, pfx) // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, alHead(items)) // !unique
+		var sb3 Strbuf = strbufPushByteBang(sb2, 32) // !unique
+		return xalFoldRightEmit(pfx, alTail(items), acc, alWrap((k + 1)), sb3)
 	}
 }
 
@@ -3914,7 +3971,24 @@ func xalFoldRightRev(op any, ritems any, acc any) any {
 	if (ritems == nil) {
 		return acc
 	} else {
-		return xalFoldRightRev(op, alTail(ritems), alCat("(", op, " ", alHead(ritems), " ", acc, ")"))
+		pfx := alCat("(", op, " ")
+		return xalFoldRightEmit(pfx, reverse(ritems), acc, 0, strbufNew(alWrap((alLen(acc) + 128))))
+	}
+}
+
+// Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens.
+// local
+// !unique: sb: !strbuf
+func xalEmitPrognSb(exprs any, nf any, intVars any, tenv any, bvars any, k int64, sb Strbuf) string {
+	if (alTail(exprs) == nil) {
+		var sb1 Strbuf = strbufPushStrBang(sb, xalEmitExpr(alHead(exprs), nf, intVars, tenv, bvars)) // !unique
+		var sb2 Strbuf = xalSbPushByteRep(sb1, 41, k) // !unique
+		return strbufToStr(sb2)
+	} else {
+		var sb1 Strbuf = strbufPushStrBang(sb, "(let _ := ") // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, xalEmitExpr(alHead(exprs), nf, intVars, tenv, bvars)) // !unique
+		var sb3 Strbuf = strbufPushStrBang(sb2, "; ") // !unique
+		return xalEmitPrognSb(alTail(exprs), nf, intVars, tenv, bvars, alWrap((k + 1)), sb3)
 	}
 }
 
@@ -3925,7 +3999,23 @@ func xalEmitProgn(exprs any, nf any, intVars any, tenv any, bvars any) any {
 	} else if (alTail(exprs) == nil) {
 		return xalEmitExpr(alHead(exprs), nf, intVars, tenv, bvars)
 	} else {
-		return alCat("(let _ := ", xalEmitExpr(alHead(exprs), nf, intVars, tenv, bvars), "; ", xalEmitProgn(alTail(exprs), nf, intVars, tenv, bvars), ")")
+		return xalEmitPrognSb(exprs, nf, intVars, tenv, bvars, 0, strbufNew(128))
+	}
+}
+
+// Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers.
+// local
+// !unique: sb: !strbuf
+func xalEmitAndSb(args any, nf any, intVars any, tenv any, bvars any, k int64, sb Strbuf) string {
+	if (alTail(args) == nil) {
+		var sb1 Strbuf = strbufPushStrBang(sb, xalEmitExpr(alHead(args), nf, intVars, tenv, bvars)) // !unique
+		var sb2 Strbuf = xalSbPushRepeat(sb1, " else AVal.nil)", k) // !unique
+		return strbufToStr(sb2)
+	} else {
+		var sb1 Strbuf = strbufPushStrBang(sb, "(if aTruth ") // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, xalEmitExpr(alHead(args), nf, intVars, tenv, bvars)) // !unique
+		var sb3 Strbuf = strbufPushStrBang(sb2, " then ") // !unique
+		return xalEmitAndSb(alTail(args), nf, intVars, tenv, bvars, alWrap((k + 1)), sb3)
 	}
 }
 
@@ -3936,7 +4026,23 @@ func xalEmitAnd(args any, nf any, intVars any, tenv any, bvars any) any {
 	} else if (alTail(args) == nil) {
 		return xalEmitExpr(alHead(args), nf, intVars, tenv, bvars)
 	} else {
-		return alCat("(if aTruth ", xalEmitExpr(alHead(args), nf, intVars, tenv, bvars), " then ", xalEmitAnd(alTail(args), nf, intVars, tenv, bvars), " else AVal.nil)")
+		return xalEmitAndSb(args, nf, intVars, tenv, bvars, 0, strbufNew(128))
+	}
+}
+
+// Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens.
+// local
+// !unique: sb: !strbuf
+func xalEmitOrSb(args any, nf any, intVars any, tenv any, bvars any, k int64, sb Strbuf) string {
+	if (alTail(args) == nil) {
+		var sb1 Strbuf = strbufPushStrBang(sb, xalEmitExpr(alHead(args), nf, intVars, tenv, bvars)) // !unique
+		var sb2 Strbuf = xalSbPushByteRep(sb1, 41, k) // !unique
+		return strbufToStr(sb2)
+	} else {
+		var sb1 Strbuf = strbufPushStrBang(sb, "(let __xal_or := ") // !unique
+		var sb2 Strbuf = strbufPushStrBang(sb1, xalEmitExpr(alHead(args), nf, intVars, tenv, bvars)) // !unique
+		var sb3 Strbuf = strbufPushStrBang(sb2, "; if aTruth __xal_or then __xal_or else ") // !unique
+		return xalEmitOrSb(alTail(args), nf, intVars, tenv, bvars, alWrap((k + 1)), sb3)
 	}
 }
 
@@ -3947,7 +4053,7 @@ func xalEmitOr(args any, nf any, intVars any, tenv any, bvars any) any {
 	} else if (alTail(args) == nil) {
 		return xalEmitExpr(alHead(args), nf, intVars, tenv, bvars)
 	} else {
-		return alCat("(let __xal_or := ", xalEmitExpr(alHead(args), nf, intVars, tenv, bvars), "; if aTruth __xal_or then __xal_or else ", xalEmitOr(alTail(args), nf, intVars, tenv, bvars), ")")
+		return xalEmitOrSb(args, nf, intVars, tenv, bvars, 0, strbufNew(128))
 	}
 }
 

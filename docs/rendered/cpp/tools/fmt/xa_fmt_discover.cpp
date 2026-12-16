@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 120 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 129 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -255,6 +255,18 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
 }
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -357,6 +369,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -401,6 +420,19 @@ template <typename C, typename I, typename D> inline auto al_vec_get_or(const C&
     const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
     return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
   } else { (void)c; (void)idx; return AlVal(d); }
+}
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -3964,6 +3996,143 @@ template <typename A = AlVal>
   return xaf_disc_merge_sort(xs, xaf_disc_cand_better_p);
 }
 
+/// True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root).
+// local
+[[nodiscard]] bool xaf_disc_cand_worse_p(std::vector<AlVal> a, std::vector<AlVal> b) {
+  return xaf_disc_cand_better_p(b, a);
+}
+
+/// Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_disc_heap_sift_down(std::vector<std::vector<AlVal>> h, int64_t i, int64_t sz) {
+  const auto l = al_fx_add(al_shl(i, int64_t{1}), int64_t{1});
+  if (l >= sz) {
+    return h;
+  } else {
+    const auto r = al_fx_add(l, int64_t{1});
+    const auto w1 = al_if(xaf_disc_cand_worse_p(al_at(h, l), al_at(h, i)), [&]() { return l; }, [&]() { return i; });
+    const auto w = al_if(((r < sz) && xaf_disc_cand_worse_p(al_at(h, r), al_at(h, w1))), [&]() { return r; }, [&]() { return w1; });
+    if (w == i) {
+      return h;
+    } else {
+      const auto vi = al_at(h, i);
+      const auto vw = al_at(h, w);
+      const std::vector<std::vector<AlVal>> h1 = al_vec_set(h, i, vw); // !unique
+      const std::vector<std::vector<AlVal>> h2 = al_vec_set(h1, w, vi); // !unique
+      return xaf_disc_heap_sift_down(h2, w, sz);
+    }
+  }
+}
+
+/// Build a min-heap over `h[0..sz)` bottom-up in O(sz) time.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_disc_heapify(std::vector<std::vector<AlVal>> h, int64_t i, int64_t sz) {
+  if (i < int64_t{0}) {
+    return h;
+  } else {
+    return xaf_disc_heapify(xaf_disc_heap_sift_down(h, i, sz), al_fx_sub(i, int64_t{1}), sz);
+  }
+}
+
+/// Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaf_disc_split_prefix(std::vector<std::vector<AlVal>> xs, int64_t k, std::vector<std::vector<AlVal>> acc) {
+  if (al_list_empty(xs) || (k <= int64_t{0})) {
+    return std::make_tuple(acc, xs);
+  } else {
+    return xaf_disc_split_prefix(al_tail(xs), al_fx_sub(k, int64_t{1}), al_cons(al_head(xs), acc));
+  }
+}
+
+/// Populate `!vec` `h` from index `i` with every element of `xs`.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_disc_fill_heap(std::vector<std::vector<AlVal>> xs, int64_t i, std::vector<std::vector<AlVal>> h) {
+  if (al_list_empty(xs)) {
+    return h;
+  } else {
+    return xaf_disc_fill_heap(al_tail(xs), al_fx_add(i, int64_t{1}), al_vec_set(h, i, al_head(xs)));
+  }
+}
+
+/// Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten.
+// local
+// !unique: h: (!vec vec), -> (!vec vec)
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_disc_heap_scan(std::vector<std::vector<AlVal>> xs, int64_t k, std::vector<std::vector<AlVal>> h) {
+  if (al_list_empty(xs)) {
+    return h;
+  } else {
+    const auto x = al_head(xs);
+    if (xaf_disc_cand_better_p(x, al_at_c<0>(h))) {
+      return xaf_disc_heap_scan(
+        al_tail(xs),
+        k,
+        xaf_disc_heap_sift_down(al_vec_set(h, int64_t{0}, x), int64_t{0}, k)
+      );
+    } else {
+      return xaf_disc_heap_scan(al_tail(xs), k, h);
+    }
+  }
+}
+
+/// Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order.
+// local
+// !unique: h: (!vec vec)
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_disc_heap_drain(std::vector<std::vector<AlVal>> h, int64_t sz, std::vector<std::vector<AlVal>> acc) {
+  if (sz <= int64_t{0}) {
+    return acc;
+  } else {
+    const auto top = al_at_c<0>(h);
+    const auto last = al_fx_sub(sz, int64_t{1});
+    if (last == int64_t{0}) {
+      return al_cons(top, acc);
+    } else {
+      const auto lv = al_at(h, last);
+      const std::vector<std::vector<AlVal>> h1 = al_vec_set(h, int64_t{0}, lv); // !unique
+      return xaf_disc_heap_drain(
+        xaf_disc_heap_sift_down(h1, int64_t{0}, last),
+        last,
+        al_cons(top, acc)
+      );
+    }
+  }
+}
+
+/// Single-pass O(N) best-candidate scan for the `k = 1` fast path.
+// local
+[[nodiscard]] std::vector<AlVal> xaf_disc_best_one(std::vector<std::vector<AlVal>> xs, std::vector<AlVal> best) {
+  if (al_list_empty(xs)) {
+    return best;
+  } else {
+    const auto x = al_head(xs);
+    return xaf_disc_best_one(
+      al_tail(xs),
+      al_if(xaf_disc_cand_better_p(x, best), [&]() { return x; }, [&]() { return best; })
+    );
+  }
+}
+
+/// Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs.
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_disc_top_cands(std::vector<std::vector<AlVal>> xs, int64_t k) {
+  if (al_list_empty(xs) || (k <= int64_t{0})) {
+    return {};
+  } else if (k == int64_t{1}) {
+    return std::vector<std::vector<AlVal>>{xaf_disc_best_one(al_tail(xs), al_head(xs))};
+  } else {
+    const auto [pfx_rev, rest] = xaf_disc_split_prefix(xs, k, {});
+    if (al_is_null(rest)) {
+      return xaf_disc_sort_cands(al_reverse(pfx_rev));
+    } else {
+      const std::vector<std::vector<AlVal>> h0 = xaf_disc_fill_heap(pfx_rev, int64_t{0}, al_vec_make(k, al_head(pfx_rev))); // !unique
+      const std::vector<std::vector<AlVal>> h1 = xaf_disc_heapify(h0, al_fx_sub(al_shr(k, int64_t{1}), int64_t{1}), k); // !unique
+      const std::vector<std::vector<AlVal>> h2 = xaf_disc_heap_scan(rest, k, h1); // !unique
+      return xaf_disc_heap_drain(h2, k, {});
+    }
+  }
+}
+
 /// Take the top-N highest-ranked items from a list.
 template <typename A = AlVal>
 [[nodiscard]] std::vector<A> xaf_disc_take_loop(std::vector<A> xs, int64_t n, std::vector<A> acc) {
@@ -4049,8 +4218,7 @@ template <typename A = AlVal>
     } else {
       const auto [site_idx, bmap, bkeys] = xaf_disc_index_sites(sites, scoped_p, AlMap{}, AlMap{}, nullptr);
       const auto raw_cands = xaf_disc_eval_buckets(bkeys, bmap, site_idx, min_gain, scoped_p, AlMap{}, nullptr);
-      const auto sorted = xaf_disc_sort_cands(raw_cands);
-      const auto top = xaf_disc_take_loop(sorted, max_cnt, {});
+      const auto top = xaf_disc_top_cands(raw_cands, max_cnt);
       const auto mode = (al_truthy(scoped_p) ? "--discover-higher-order" : "--discover-macros");
       const auto hdr = al_cat(";; alien-fmt ", mode, ": ", al_str(xaf_list_len(top)), " candidate(s) (files=", al_str(xaf_list_len(src_pairs)), " min_gain=", al_str(min_gain), " max=", al_str(max_cnt), ")");
       const auto out = al_cat(hdr, xaf_disc_format_cands(top, prefix, int64_t{1}, int64_t{1}, used, nullptr));
