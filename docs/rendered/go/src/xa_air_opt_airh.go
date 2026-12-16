@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2999,135 +2999,146 @@ func xaAirOptHMvNoHeavyP(blocks any, b int64, nb int64) bool {
 	}
 }
 
-// Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
-// (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
-// impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
+// Core body of `xa-air-opt-h-inline-callee-ok-p` shared by single-candidate and pre-packed batched callers.
+// local
+func xaAirOptHInlineCalleeOkCore(fn any, dkFn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	valtbl := xaAirFnValtbl(fn)
+	nrets := xaListLen(xaAirFnRets(fn))
+	pureP := alEqual(xaAirFnCaps(fn), 0)
+	compactP := xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
+	sizeP := alOr(compactP, func() any { return xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") })
+	mvFast := alAnd(
+		pureP,
+		func() any {
+			return alAnd((nrets > 1), func() any { return xaAirOptHMvNoHeavyP(blocks, 0, nb) })
+		},
+	)
+	maxInsts := func() any {
+		if alTruthy(compactP) {
+			return 10
+		} else if alTruthy(sizeP) {
+			return 12
+		} else if alTruthy(pureP) {
+			if (nrets > 1) {
+				if alTruthy(mvFast) {
+					return 96
+				} else {
+					return 64
+				}
+			} else {
+				return 720
+			}
+		} else if (nrets > 1) {
+			return 160
+		} else {
+			return 180
+		}
+	}()
+	if (nb == 1) {
+		blk0 := alVecRef(blocks, 0)
+		insts := xaAirBlkInsts(blk0)
+		term := xaAirBlkTerm(blk0)
+		return alAnd(
+			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")))),
+			func() any {
+				return alAnd(
+					(alLen(insts) <= func() any {
+						if alTruthy(compactP) {
+							return 10
+						} else if alTruthy(sizeP) {
+							return 12
+						} else if alTruthy(pureP) {
+							return 120
+						} else {
+							return 40
+						}
+					}()),
+					func() any {
+						return alAnd(
+							xaAirOptHInlineTermOkP(term, nrets, dkFn, nil, xaAirFnName(fn)),
+							func() any {
+								return alAnd(
+									(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
+									func() any {
+										return alAnd(
+											xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl),
+											func() any {
+												return xaAirOptHInlineInstsOkP(insts, 0, alLen(insts), valtbl, dkFn, nil, xaAirFnName(fn))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
+		(nb >= 2) &&
+		(nrets <= 4) &&
+		alTruthy(func() any {
+			if alTruthy(compactP) {
+				return (nb <= 3)
+			} else if alTruthy(pureP) {
+				return (nb <= func() any { if (nrets > 1) { return func() any { if alTruthy(mvFast) { return 28 }; return 12 }() }; return 360 }())
+			} else {
+				return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }())
+			}
+		}())) {
+		blk0 := alVecRef(blocks, 0)
+		blkidx := xaAirFnBlkidx(fn)
+		return alAnd(
+			(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
+			func() any {
+				return alAnd(
+					xaAirOptHInlineMultiBlksOkP(
+						blocks,
+						0,
+						nb,
+						nrets,
+						valtbl,
+						blkidx,
+						dkFn,
+						0,
+						0,
+						maxInsts,
+						xaAirFnName(fn),
+					),
+					func() any {
+						return xaAirOptHInlineAcyclicP(blocks, blkidx)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Classifies a single inline candidate directly without allocating a 6-slot `dk-pack` vector.
 func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 	if alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)) {
 		return nil
 	} else {
-		blocks := xaAirFnBlocks(fn)
-		nb := alLen(blocks)
-		valtbl := xaAirFnValtbl(fn)
 		nrets := xaListLen(xaAirFnRets(fn))
-		pureP := alEqual(xaAirFnCaps(fn), 0)
-		compactP := xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
-		sizeP := alOr(compactP, func() any { return xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") })
-		mvFast := alAnd(
-			pureP,
-			func() any {
-				return alAnd((nrets > 1), func() any { return xaAirOptHMvNoHeavyP(blocks, 0, nb) })
-			},
+		d0 := xaAirOptSroaInlKinds(fn, dataKinds)
+		dkFn := func() any { if (nrets > 1) { return alPut(d0, alSym("mv-rt"), true) }; return d0 }()
+		return xaAirOptHInlineCalleeOkCore(fn, dkFn)
+	}
+}
+
+// Packed-`dk-pack` twin of `xa-air-opt-h-inline-callee-ok-p` avoiding per-function `data-kinds` HAMT path copies.
+func xaAirOptHInlineCalleeOkPackP(fn any, dkPack any) any {
+	if alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)) {
+		return nil
+	} else {
+		return xaAirOptHInlineCalleeOkCore(
+			fn,
+			xaAirOptSroaInlKindsFast(fn, dkPack, (xaListLen(xaAirFnRets(fn)) > 1)),
 		)
-		maxInsts := func() any {
-			if alTruthy(compactP) {
-				return 10
-			} else if alTruthy(sizeP) {
-				return 12
-			} else if alTruthy(pureP) {
-				if (nrets > 1) {
-					if alTruthy(mvFast) {
-						return 96
-					} else {
-						return 64
-					}
-				} else {
-					return 720
-				}
-			} else if (nrets > 1) {
-				return 160
-			} else {
-				return 180
-			}
-		}()
-		dkFn := func() any {
-			d0 := xaAirOptSroaInlKinds(fn, dataKinds)
-			if (nrets > 1) {
-				return alPut(d0, alSym("mv-rt"), true)
-			} else {
-				return d0
-			}
-		}()
-		if (nb == 1) {
-			blk0 := alVecRef(blocks, 0)
-			insts := xaAirBlkInsts(blk0)
-			term := xaAirBlkTerm(blk0)
-			return alAnd(
-				(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")))),
-				func() any {
-					return alAnd(
-						(alLen(insts) <= func() any {
-							if alTruthy(compactP) {
-								return 10
-							} else if alTruthy(sizeP) {
-								return 12
-							} else if alTruthy(pureP) {
-								return 120
-							} else {
-								return 40
-							}
-						}()),
-						func() any {
-							return alAnd(
-								xaAirOptHInlineTermOkP(term, nrets, dkFn, nil, xaAirFnName(fn)),
-								func() any {
-									return alAnd(
-										(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
-										func() any {
-											return alAnd(
-												xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl),
-												func() any {
-													return xaAirOptHInlineInstsOkP(insts, 0, alLen(insts), valtbl, dkFn, nil, xaAirFnName(fn))
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		} else if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
-			(nb >= 2) &&
-			(nrets <= 4) &&
-			alTruthy(func() any {
-				if alTruthy(compactP) {
-					return (nb <= 3)
-				} else if alTruthy(pureP) {
-					return (nb <= func() any { if (nrets > 1) { return func() any { if alTruthy(mvFast) { return 28 }; return 12 }() }; return 360 }())
-				} else {
-					return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }())
-				}
-			}())) {
-			blk0 := alVecRef(blocks, 0)
-			blkidx := xaAirFnBlkidx(fn)
-			return alAnd(
-				(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
-				func() any {
-					return alAnd(
-						xaAirOptHInlineMultiBlksOkP(
-							blocks,
-							0,
-							nb,
-							nrets,
-							valtbl,
-							blkidx,
-							dkFn,
-							0,
-							0,
-							maxInsts,
-							xaAirFnName(fn),
-						),
-						func() any {
-							return xaAirOptHInlineAcyclicP(blocks, blkidx)
-						},
-					)
-				},
-			)
-		} else {
-			return nil
-		}
 	}
 }
 
@@ -3170,32 +3181,46 @@ func xaAirOptHInlineTcRetsMatchP(blocks any, b any, nb any, fnRets any, retsMap 
 	}
 }
 
-// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-func xaAirOptHInlineBuildCandsLoop(fns any, dataKinds any, retsMap any, acc any) any {
+// Internal loop accumulating inline-eligible callees using a pre-computed `dk-pack` vector.
+// local
+func xaAirOptHInlineBuildCandsPackLoop(fns any, dkPack any, retsMap any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
 		fn := alHead(fns)
 		blks := xaAirFnBlocks(fn)
 		ok := alAnd(
-			xaAirOptHInlineCalleeOkP(fn, dataKinds),
+			xaAirOptHInlineCalleeOkPackP(fn, dkPack),
 			func() any {
 				return xaAirOptHInlineTcRetsMatchP(blks, 0, alLen(blks), xaAirFnRets(fn), retsMap)
 			},
 		)
 		nacc := func() any { if alTruthy(ok) { return alPut(acc, xaAirFnName(fn), fn) }; return acc }()
-		return xaAirOptHInlineBuildCandsLoop(alTail(fns), dataKinds, retsMap, nacc)
+		return xaAirOptHInlineBuildCandsPackLoop(alTail(fns), dkPack, retsMap, nacc)
+	}
+}
+
+// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+func xaAirOptHInlineBuildCandsLoop(fns any, dataKinds any, retsMap any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		return xaAirOptHInlineBuildCandsPackLoop(fns, xaAirOptSroaInlKindsPack(dataKinds), retsMap, acc)
 	}
 }
 
 // Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
 func xaAirOptHInlineBuildCands(fns any, dataKinds any, acc any) any {
-	return xaAirOptHInlineBuildCandsLoop(
-		fns,
-		dataKinds,
-		xaAirOptHInlineBuildRetsMap(fns, map[any]any{}),
-		acc,
-	)
+	if (fns == nil) {
+		return acc
+	} else {
+		return xaAirOptHInlineBuildCandsPackLoop(
+			fns,
+			xaAirOptSroaInlKindsPack(dataKinds),
+			xaAirOptHInlineBuildRetsMap(fns, map[any]any{}),
+			acc,
+		)
+	}
 }
 
 // Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
@@ -5106,7 +5131,7 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 
 // Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round.
 // local
-func xaAirOptHInlineMvCands(fns any, dataKinds any, retsMap any, acc any) any {
+func xaAirOptHInlineMvCands(fns any, dkPack any, retsMap any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
@@ -5120,7 +5145,7 @@ func xaAirOptHInlineMvCands(fns any, dataKinds any, retsMap any, acc any) any {
 					(nr <= 4),
 					func() any {
 						return alAnd(
-							xaAirOptHInlineCalleeOkP(fn, dataKinds),
+							xaAirOptHInlineCalleeOkPackP(fn, dkPack),
 							func() any {
 								return xaAirOptHInlineTcRetsMatchP(blks, 0, alLen(blks), xaAirFnRets(fn), retsMap)
 							},
@@ -5131,7 +5156,7 @@ func xaAirOptHInlineMvCands(fns any, dataKinds any, retsMap any, acc any) any {
 		)
 		return xaAirOptHInlineMvCands(
 			alTail(fns),
-			dataKinds,
+			dkPack,
 			retsMap,
 			func() any { if alTruthy(ok) { return alPut(acc, xaAirFnName(fn), fn) }; return acc }(),
 		)
@@ -5147,7 +5172,7 @@ func xaAirOptHInlineMvPostFns(funcs any, dataKinds any) any {
 	} else {
 		dk := alPut(dataKinds, alSym("keep-frames"), true)
 		retsMap := xaAirOptHInlineBuildRetsMap(funcs, map[any]any{})
-		candMap := xaAirOptHInlineMvCands(funcs, dk, retsMap, map[any]any{})
+		candMap := xaAirOptHInlineMvCands(funcs, xaAirOptSroaInlKindsPack(dk), retsMap, map[any]any{})
 		if (alLen(candMap) == 0) {
 			return funcs
 		} else {

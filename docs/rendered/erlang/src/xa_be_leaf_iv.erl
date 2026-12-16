@@ -2297,7 +2297,7 @@ xa_be_leaf_iv_ro_load(St, Env, Cfg, Op, Dty, As) ->
             case (Off =:= nil orelse Off =:= []) of
                 true -> nil;
                 false -> case ((Dty =:= "i64") andalso
-                    (Off =:= case (K =:= str) of
+                    (Off == case (K =:= str) of
                         true -> 6;
                         false -> 3
                     end)) of
@@ -2305,9 +2305,9 @@ xa_be_leaf_iv_ro_load(St, Env, Cfg, Op, Dty, As) ->
                     false -> case ((K =:= vec) andalso
                         (Dty =:= "val") andalso
                         (Off >= 11) andalso
-                        ((al_wrap((Off - 11)) band 7) =:= 0) andalso
-                        ((al_wrap((Off - 11)) bsr 3) < al_nth(1, Re))) of
-                        true -> xa_be_leaf_iv_const((8 * al_nth((al_wrap((Off - 11)) bsr 3), al_nth(4, Re))));
+                        (Off < (11 + (8 * al_nth(1, Re)))) andalso
+                        (((Off - 11) band 7) =:= 0)) of
+                        true -> xa_be_leaf_iv_const((8 * al_nth(((Off - 11) bsr 3), al_nth(4, Re))));
                         false -> nil
                     end
                 end
@@ -2320,10 +2320,10 @@ xa_be_leaf_iv_ro_load(St, Env, Cfg, Op, Dty, As) ->
                 case (al_truthy(Sw) andalso
                     al_truthy(Dw) andalso
                     (is_tuple(Iv) andalso element(1, Iv) =:= al_vec) andalso
-                    (al_car(Dw) =:= 11) andalso
+                    (al_car(Dw) == 11) andalso
                     (xa_be_leaf_iv_lo(Iv) >= 0) andalso
-                    (((al_car(Sw) =:= 8) andalso (xa_be_leaf_iv_hi(Iv) < N)) orelse
-                        ((al_car(Sw) =:= 1) andalso
+                    (((al_car(Sw) == 8) andalso (xa_be_leaf_iv_hi(Iv) < N)) orelse
+                        ((al_car(Sw) == 1) andalso
                             al_truthy(xa_be_leaf_iv_z(Iv)) andalso
                             (xa_be_leaf_iv_hi(Iv) < (8 * N))))) of
                     true -> xa_be_leaf_iv_norm((8 * al_nth(2, Re)), (8 * al_nth(3, Re)), 0, xa_be_leaf_iv_umax(), true);

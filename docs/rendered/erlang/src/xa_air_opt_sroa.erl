@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 292 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 297 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_alias_nested/4, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_grp_edge_p/4, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_grp_prop/4, xa_air_sroa_any_in_p/2, xa_air_sroa_del_all/2, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_subst_blk_ref/2, xa_air_sroa_drop_args/6, xa_air_sroa_assq/2, xa_air_sroa_expand/4, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/6, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_round/2, xa_air_sroa_round_core/1, xa_air_sroa_apply/7, xa_air_sroa_plan_split/3, xa_air_sroa_spec_params/2, xa_air_sroa_cv_insts/4, xa_air_sroa_cv_scan/4, xa_air_sroa_op_const/2, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_edges/3, xa_air_sroa_inc_src/4, xa_air_sroa_src_lens_p/2, xa_air_sroa_gc_params/5, xa_air_sroa_gc_blocks/7, xa_air_sroa_arg_class/6, xa_air_sroa_gc_args_ok/6, xa_air_sroa_gc_sweep/7, xa_air_sroa_gc_fix/7, xa_air_sroa_gc_pairs_es/5, xa_air_sroa_gc_pairs/4, xa_air_sroa_lab_init/3, xa_air_sroa_lab_sweep/3, xa_air_sroa_lab_fix/3, xa_air_sroa_lab_groups/4, xa_air_sroa_gf_es/7, xa_air_sroa_gf/6, xa_air_sroa_slots_match/3, xa_air_sroa_shapes_ok/3, xa_air_sroa_slot_const/5, xa_air_sroa_slot_split/7, xa_air_sroa_on_cycle_p/3, xa_air_sroa_loop_grp_p/4, xa_air_sroa_mk_group/8, xa_air_sroa_mk_groups/10, xa_air_sroa_groups/8, xa_air_sroa_fnames/6, xa_air_sroa_spec_slots/2, xa_air_sroa_pseudo_root/3, xa_air_sroa_gx_params/6, xa_air_sroa_gx_feed/3, xa_air_sroa_gx_loop/5, xa_air_sroa_gx/5, xa_air_sroa_entry_split/1, xa_air_sroa_vp_map/3, xa_air_sroa_vp_params/4, xa_air_sroa_vplan/2, xa_air_sroa_vg_pure_p/3, xa_air_sroa_vg_tail/3, xa_air_sroa_vg_tails/5, xa_air_sroa_version_try/2, xa_air_sroa_insts_defs/4, xa_air_sroa_cl_names/4, xa_air_sroa_cl_maps/8, xa_air_sroa_cl_vars/3, xa_air_sroa_cl_ref/3, xa_air_sroa_cl_ops/4, xa_air_sroa_cl_dsts/3, xa_air_sroa_cl_insts/6, xa_air_sroa_cl_blocks/6, xa_air_sroa_vg_fresh/2, xa_air_sroa_vg_fresh_blk/1, xa_air_sroa_vg_emit/2, xa_air_sroa_vg_def/5, xa_air_sroa_vg_close/3, xa_air_sroa_vg_br/3, xa_air_sroa_vg_consts/5, xa_air_sroa_vg_loads/4, xa_air_sroa_vg_slot_op/4, xa_air_sroa_vg_stores/5, xa_air_sroa_vg_vec/6, xa_air_sroa_vg_build/3, xa_air_sroa_vg_ext/4, xa_air_sroa_ve_exts/5, xa_air_sroa_vg_exts/5, xa_air_sroa_ve_subargs/4, xa_air_sroa_ve_edge/4, xa_air_sroa_ve_ops/5, xa_air_sroa_ve_any_p/2, xa_air_sroa_chain_extend/2, xa_air_sroa_ce_blocks/6, xa_air_sroa_version/2, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_all_val_p/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_self_insts/4, xa_air_sroa_env_insts/8, xa_air_sroa_env_blocks/7, xa_air_sroa_keep_insts/6, xa_air_sroa_env_rebuild/6, xa_air_sroa_cap_params/5, xa_air_sroa_mk_like/4, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_kinds/1, xa_air_sroa_clo_name/4, xa_air_sroa_clo_insts/5, xa_air_sroa_clo_roots/5, xa_air_sroa_clo_alias_grps/7, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_clo_alias/4, xa_air_sroa_clo_site/5, xa_air_sroa_clo_cls_insts/6, xa_air_sroa_clo_cls_term/4, xa_air_sroa_clo_cls/5, xa_air_sroa_clo_analyze/3, xa_air_sroa_clo_pick/2, xa_air_sroa_clo_hof_site/1, xa_air_sroa_inst_at/2, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_call/4, xa_air_sroa_clo_reps/5, xa_air_sroa_clo_treps/8, xa_air_sroa_clo_drop/5, xa_air_sroa_clo_rw_insts/6, xa_air_sroa_clo_rw/7, xa_air_sroa_clo_apply/7, xa_air_sroa_no_tail_p/3, xa_air_sroa_has_tail_p/1, xa_air_sroa_hof_spec/7, xa_air_sroa_names_pend_p/2, xa_air_sroa_insts_pend_p/4, xa_air_sroa_refs_pend_p/4, xa_air_sroa_dead_clo_insts/6, xa_air_sroa_dead_clo_blks/6, xa_air_sroa_clo_hof/8, xa_air_sroa_clo_step/7, xa_air_sroa_clo_iter/7, xa_air_sroa_clo_fn/3, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_sroa_fn_loop/3, xa_air_sroa_has_vg_p/1, xa_air_sroa_vg_name_in_p/1, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/1, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3]).
+-export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_alias_nested/4, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_grp_edge_p/4, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_grp_prop/4, xa_air_sroa_any_in_p/2, xa_air_sroa_del_all/2, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_subst_blk_ref/2, xa_air_sroa_drop_args/6, xa_air_sroa_assq/2, xa_air_sroa_expand/4, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/6, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_round/2, xa_air_sroa_round_core/1, xa_air_sroa_apply/7, xa_air_sroa_plan_split/3, xa_air_sroa_spec_params/2, xa_air_sroa_cv_insts/4, xa_air_sroa_cv_scan/4, xa_air_sroa_op_const/2, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_edges/3, xa_air_sroa_inc_src/4, xa_air_sroa_src_lens_p/2, xa_air_sroa_gc_params/5, xa_air_sroa_gc_blocks/7, xa_air_sroa_arg_class/6, xa_air_sroa_gc_args_ok/6, xa_air_sroa_gc_sweep/7, xa_air_sroa_gc_fix/7, xa_air_sroa_gc_pairs_es/5, xa_air_sroa_gc_pairs/4, xa_air_sroa_lab_init/3, xa_air_sroa_lab_sweep/3, xa_air_sroa_lab_fix/3, xa_air_sroa_lab_groups/4, xa_air_sroa_gf_es/7, xa_air_sroa_gf/6, xa_air_sroa_slots_match/3, xa_air_sroa_shapes_ok/3, xa_air_sroa_slot_const/5, xa_air_sroa_slot_split/7, xa_air_sroa_on_cycle_p/3, xa_air_sroa_loop_grp_p/4, xa_air_sroa_mk_group/8, xa_air_sroa_mk_groups/10, xa_air_sroa_groups/8, xa_air_sroa_fnames/6, xa_air_sroa_spec_slots/2, xa_air_sroa_pseudo_root/3, xa_air_sroa_gx_params/6, xa_air_sroa_gx_feed/3, xa_air_sroa_gx_loop/5, xa_air_sroa_gx/5, xa_air_sroa_entry_split/1, xa_air_sroa_vp_map/3, xa_air_sroa_vp_params/4, xa_air_sroa_vplan/2, xa_air_sroa_vg_pure_p/3, xa_air_sroa_vg_tail/3, xa_air_sroa_vg_tails/5, xa_air_sroa_version_try/2, xa_air_sroa_insts_defs/4, xa_air_sroa_cl_names/4, xa_air_sroa_cl_maps/8, xa_air_sroa_cl_vars/3, xa_air_sroa_cl_ref/3, xa_air_sroa_cl_ops/4, xa_air_sroa_cl_dsts/3, xa_air_sroa_cl_insts/6, xa_air_sroa_cl_blocks/6, xa_air_sroa_vg_fresh/2, xa_air_sroa_vg_fresh_blk/1, xa_air_sroa_vg_emit/2, xa_air_sroa_vg_def/5, xa_air_sroa_vg_close/3, xa_air_sroa_vg_br/3, xa_air_sroa_vg_consts/5, xa_air_sroa_vg_loads/4, xa_air_sroa_vg_slot_op/4, xa_air_sroa_vg_stores/5, xa_air_sroa_vg_vec/6, xa_air_sroa_vg_build/3, xa_air_sroa_vg_ext/4, xa_air_sroa_ve_exts/5, xa_air_sroa_vg_exts/5, xa_air_sroa_ve_subargs/4, xa_air_sroa_ve_edge/4, xa_air_sroa_ve_ops/5, xa_air_sroa_ve_any_p/2, xa_air_sroa_chain_extend/2, xa_air_sroa_ce_blocks/6, xa_air_sroa_version/2, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_all_val_p/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_self_insts/4, xa_air_sroa_env_insts/8, xa_air_sroa_env_blocks/7, xa_air_sroa_keep_insts/6, xa_air_sroa_env_rebuild/6, xa_air_sroa_cap_params/5, xa_air_sroa_mk_like/4, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_kinds/1, xa_air_sroa_clo_name/4, xa_air_sroa_clo_insts/5, xa_air_sroa_clo_roots/5, xa_air_sroa_clo_alias_grps/7, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_clo_alias/4, xa_air_sroa_clo_site/5, xa_air_sroa_clo_cls_insts/6, xa_air_sroa_clo_cls_term/4, xa_air_sroa_clo_cls/5, xa_air_sroa_clo_analyze/3, xa_air_sroa_clo_pick/2, xa_air_sroa_clo_hof_site/1, xa_air_sroa_inst_at/2, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_call/4, xa_air_sroa_clo_reps/5, xa_air_sroa_clo_treps/8, xa_air_sroa_clo_drop/5, xa_air_sroa_clo_rw_insts/6, xa_air_sroa_clo_rw/7, xa_air_sroa_clo_apply/7, xa_air_sroa_no_tail_p/3, xa_air_sroa_has_tail_p/1, xa_air_sroa_hof_spec/7, xa_air_sroa_names_pend_p/2, xa_air_sroa_insts_pend_p/4, xa_air_sroa_refs_pend_p/4, xa_air_sroa_dead_clo_insts/6, xa_air_sroa_dead_clo_blks/6, xa_air_sroa_clo_hof/8, xa_air_sroa_clo_step/7, xa_air_sroa_clo_iter/7, xa_air_sroa_clo_fn/3, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_sroa_fn_loop/3, xa_air_sroa_has_vg_p/1, xa_air_sroa_vg_name_in_p/1, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds_pack/1, xa_air_opt_sroa_inl_kinds_fast/3, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/1, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3]).
 
 %% Integer key of instruction `i` of block `b` in the per-function action maps.
 xa_air_sroa_key(B, I) ->
@@ -4597,38 +4597,162 @@ xa_air_sroa_vg_name_in_p(Ns) ->
 xa_air_opt_sroa_fn(Fn) ->
     xa_air_opt_sroa_fn_dk(Fn, nil).
 
-%% Data-kind table for a multi-block inline candidate. An `-O2` (`loop-opt`) user callee is marked `rt-ok`, admitting
-%% the boxing and checked-read slow paths of its inlined struct reads (`xa-air-opt-sroa-inl-rt-p`). It is also marked
-%% `trap-ok`, so the AIR-H inliner clones its `trap` exits as the x86-64 M4b inliner does, when those exits are all
-%% `cold` (typed-parameter unboxing), the callee returns a record it allocates (a constructor or wrapper whose record
-%% SROA can then replace in the caller), or it is tiny (at most 40 instructions: a guarded struct consumer such as a
-%% point sum). Larger callees with error exits stay out of line, so hot callers keep their inline budget. Generated
-%% struct accessors and updaters (`__xa_sv` first parameter) keep their out-of-line cold error path, and runtime
-%% routines (no `loop-opt`) keep the stricter rule.
+%% True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
+% local
+xa_air_sroa_bytes_rt_name_p(Rn) ->
+    case xa_word_rt_f64_p(Rn) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Rn =:= "rt_b_bytes_u64_at") orelse (Rn =:= "rt_b_bytes_i64_at"))
+    end.
+
+%% True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+% local
+% -spec xa_air_sroa_insts_bytes_rt_p(list(), integer(), integer()) -> any().
+xa_air_sroa_insts_bytes_rt_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
+            case ((Op =:= "call.rt") andalso
+                al_truthy(xa_air_sroa_bytes_rt_name_p(xa_air_v_callee_name(xa_air_inst_args(Ins))))) of
+                true -> true;
+                false -> xa_air_sroa_insts_bytes_rt_p(Insts, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
+% local
+% -spec xa_air_sroa_has_bytes_rt_p(list(), integer(), integer()) -> any().
+xa_air_sroa_has_bytes_rt_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Iv = xa_air_blk_insts(al_at(Blocks, B)),
+            case al_truthy(xa_air_sroa_insts_bytes_rt_p(Iv, 0, al_len(Iv))) of
+                true -> true;
+                false -> xa_air_sroa_has_bytes_rt_p(Blocks, al_wrap((B + 1)), Nb)
+            end
+    end.
+
+%% Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
+xa_air_opt_sroa_inl_kinds_pack(DataKinds) ->
+    D1 = al_put(DataKinds, 'rt-ok', true),
+    D2 = al_put(D1, 'trap-ok', true),
+    D3 = al_put(DataKinds, 'mv-rt', true),
+    D4 = al_put(D1, 'mv-rt', true),
+    D5 = al_put(D2, 'mv-rt', true),
+    al_vec([DataKinds, D1, D2, D3, D4, D5]).
+
+%% Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
+%% O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
+xa_air_opt_sroa_inl_kinds_fast(Fn, DkPack, MvP) ->
+    Off = case al_truthy(MvP) of
+        true -> 3;
+        false -> 0
+    end,
+    P0 = al_car(xa_air_fn_params(Fn)),
+    Attrs = xa_air_fn_attrs(Fn),
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blocks),
+    case ((not al_truthy(xa_air_opt_licm_tag_p(Attrs, "loop-opt"))) orelse
+        ((is_list(P0) andalso P0 =/= []) andalso
+            (begin
+                Pn = xa_air_v_param_name(P0),
+                case is_list(Pn) of
+                    true -> Pn;
+                    false -> al_str(Pn)
+                end
+            end =:= "__xa_sv"))) of
+        true -> al_at(DkPack, Off);
+        false ->
+            SzOk = ((Nb =< 7) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Attrs, "opt-size"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Attrs, "wasm-compact")))),
+            Ni = case al_truthy(SzOk) of
+                true -> xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0);
+                false -> -1
+            end,
+            HasB = case al_truthy(SzOk) of
+                true ->
+                    case (Ni =< 75) of true -> xa_air_sroa_has_bytes_rt_p(Blocks, 0, Nb); false -> nil end;
+                false -> nil
+            end,
+            TrapP = case xa_air_sroa_traps_cold_p(Blocks, 0, Nb) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_sroa_returns_fresh_p(Blocks, 0, Nb) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            (case (Ni >= 0) of
+    true -> Ni;
+    false -> xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0)
+end =< 40)
+                    end
+            end,
+            Base = al_at(DkPack, al_wrap((Off + case al_truthy(TrapP) of
+    true -> 2;
+    false -> 1
+end))),
+            case al_truthy(HasB) of
+                true -> al_put(Base, 'bytes-rt-ok', true);
+                false -> Base
+            end
+    end.
+
+%% Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
 xa_air_opt_sroa_inl_kinds(Fn, DataKinds) ->
     P0 = al_car(xa_air_fn_params(Fn)),
     Attrs = xa_air_fn_attrs(Fn),
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
-    SzP = case xa_air_v_has_attr_p(Attrs, "opt-size") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xa_air_v_has_attr_p(Attrs, "wasm-compact")
-    end,
     case ((not al_truthy(xa_air_opt_licm_tag_p(Attrs, "loop-opt"))) orelse
-        ((is_list(P0) andalso P0 =/= []) andalso (al_str(xa_air_v_param_name(P0)) =:= "__xa_sv"))) of
+        ((is_list(P0) andalso P0 =/= []) andalso
+            (begin
+                Pn = xa_air_v_param_name(P0),
+                case is_list(Pn) of
+                    true -> Pn;
+                    false -> al_str(Pn)
+                end
+            end =:= "__xa_sv"))) of
         true -> DataKinds;
         false ->
-            Ni = xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0),
+            SzOk = ((Nb =< 7) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Attrs, "opt-size"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(Attrs, "wasm-compact")))),
+            Ni = case al_truthy(SzOk) of
+                true -> xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0);
+                false -> -1
+            end,
+            HasB = case al_truthy(SzOk) of
+                true ->
+                    case (Ni =< 75) of true -> xa_air_sroa_has_bytes_rt_p(Blocks, 0, Nb); false -> nil end;
+                false -> nil
+            end,
+            TrapP = case xa_air_sroa_traps_cold_p(Blocks, 0, Nb) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_sroa_returns_fresh_p(Blocks, 0, Nb) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            (case (Ni >= 0) of
+    true -> Ni;
+    false -> xa_air_opt_h_inline_count_insts_blks(Blocks, 0, Nb, 0)
+end =< 40)
+                    end
+            end,
             D1 = al_put(DataKinds, 'rt-ok', true),
-            D2 = case ((not al_truthy(SzP)) andalso (Nb =< 7) andalso (Ni =< 75)) of
-                true -> al_put(D1, 'bytes-rt-ok', true);
+            D2 = case al_truthy(TrapP) of
+                true -> al_put(D1, 'trap-ok', true);
                 false -> D1
             end,
-            case (al_truthy(xa_air_sroa_traps_cold_p(Blocks, 0, Nb)) orelse
-                al_truthy(xa_air_sroa_returns_fresh_p(Blocks, 0, Nb)) orelse
-                (Ni =< 40)) of
-                true -> al_put(D2, 'trap-ok', true);
+            case al_truthy(HasB) of
+                true -> al_put(D2, 'bytes-rt-ok', true);
                 false -> D2
             end
     end.
@@ -4686,25 +4810,21 @@ xa_air_opt_sroa_inl_rt_p(RtName, DataKinds) ->
         _ ->
             case case (not al_null(maps:get('bytes-rt-ok', DataKinds, nil))) of
                 true ->
-                    case xa_word_rt_f64_p(RtName) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            ((RtName =:= "rt_b_bytes_u64_at") orelse (RtName =:= "rt_b_bytes_i64_at"))
-                    end;
+                    xa_air_sroa_bytes_rt_name_p(RtName);
                 false -> nil
             end of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     case (not al_null(maps:get('rt-ok', DataKinds, nil))) of
                         true ->
                             case xa_word_rt_bitop_p(RtName) of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
                                     case xa_word_rt_fix_p(RtName) of
-                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                         _ ->
                                             case xa_word_u64_rt_p(RtName) of
-                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                 _ ->
                                                     ((RtName =:= "rt_val_to_raw_i64") orelse
                                                         (RtName =:= "rt_i64_to_val") orelse
@@ -7200,6 +7320,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

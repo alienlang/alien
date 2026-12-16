@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 140 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 142 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -502,6 +502,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_a64_build_elf_from_cmod(auto cmod, auto prof);
 [[nodiscard]] AlVal xa_be_a64_cmod_with_tgt(auto cmod);
 [[nodiscard]] AlVal xa_be_a64_build_elf_from_cmod_tgt(auto cmod0, auto prof);
+[[nodiscard]] AlVal xa_be_a64_leaf_check_i64(auto ps, auto i, auto slow, auto acc);
 
 /// Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 [[nodiscard]] AlVal xa_be_a64_trampoline_ir() {
@@ -6929,35 +6930,91 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, nargs, int64_t{0}, ret_ty);
 }
 
+/// Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+/// into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_chk_or_grp(auto ps, auto i, auto ptr56_p, auto first, auto slow, auto acc) {
+  if (al_is_null(ps)) {
+    if (al_is_null(first)) {
+      return acc;
+    } else if (al_is_int(first)) {
+      return al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), al_cons(al_list(
+        al_sym("ubfm"),
+        int64_t{9},
+        first,
+        (al_truthy(ptr56_p) ? int64_t{56} : int64_t{60}),
+        int64_t{63}
+      ), acc));
+    } else {
+      return al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), al_cons(al_list(
+        al_sym("ubfm"),
+        int64_t{9},
+        int64_t{9},
+        (al_truthy(ptr56_p) ? int64_t{56} : int64_t{60}),
+        int64_t{63}
+      ), acc));
+    }
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(ps));
+    if (al_equal(fty, "f64")) {
+      return xa_be_a64_leaf_chk_or_grp(al_tail(ps), i, ptr56_p, first, slow, acc);
+    } else {
+      const auto hit = (al_truthy(ptr56_p) ? (al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) : (al_equal(fty, "u64") || al_equal(fty, "c-ptr")));
+      if (!al_truthy(hit)) {
+        return xa_be_a64_leaf_chk_or_grp(
+          al_tail(ps),
+          al_fx_add(i, int64_t{1}),
+          ptr56_p,
+          first,
+          slow,
+          acc
+        );
+      } else {
+        if (al_is_null(first)) {
+          return xa_be_a64_leaf_chk_or_grp(al_tail(ps), al_fx_add(i, int64_t{1}), ptr56_p, i, slow, acc);
+        } else if (al_is_int(first)) {
+          return xa_be_a64_leaf_chk_or_grp(
+            al_tail(ps),
+            al_fx_add(i, int64_t{1}),
+            ptr56_p,
+            al_sym("many"),
+            slow,
+            al_cons(al_list(al_sym("orr-r"), int64_t{9}, first, i), acc)
+          );
+        } else {
+          return xa_be_a64_leaf_chk_or_grp(
+            al_tail(ps),
+            al_fx_add(i, int64_t{1}),
+            ptr56_p,
+            al_sym("many"),
+            slow,
+            al_cons(al_list(al_sym("orr-r"), int64_t{9}, int64_t{9}, i), acc)
+          );
+        }
+      }
+    }
+  }
+}
+
 /// Reject out-of-range integer/pointer args before touching any incoming C
 /// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 [[nodiscard]] AlVal xa_be_a64_leaf_check_args(auto ps, auto i, auto slow, auto acc) {
+  const auto a0 = xa_be_a64_leaf_chk_or_grp(ps, i, true, nullptr, slow, acc);
+  const auto a1 = xa_be_a64_leaf_chk_or_grp(ps, i, nullptr, nullptr, slow, a0);
+  return xa_be_a64_leaf_check_i64(ps, i, slow, a1);
+}
+
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_check_i64(auto ps, auto i, auto slow, auto acc) {
   if (al_is_null(ps)) {
     return acc;
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(ps));
     if (al_equal(fty, "f64")) {
-      return xa_be_a64_leaf_check_args(al_tail(ps), i, slow, acc);
+      return xa_be_a64_leaf_check_i64(al_tail(ps), i, slow, acc);
     } else {
-      const auto a = [&]() -> AlVal {
-        if (al_equal(fty, "i64") || al_equal(fty, "int")) {
-          return al_cons(al_list(al_sym("bcond"), "ne", slow), al_cons(al_list(al_sym("cmp-r"), i, int64_t{9}), al_cons(al_list(al_sym("sbfm"), int64_t{9}, i, int64_t{0}, int64_t{60}), acc)));
-        } else if (al_equal(fty, "u64") ||
-          al_equal(fty, "c-ptr") ||
-          al_equal(fty, "leaf-ptr56") ||
-          al_equal(fty, "leaf-rawptr56")) {
-          return al_cons(al_list(al_sym("cbnz"), int64_t{9}, slow), al_cons(al_list(
-            al_sym("ubfm"),
-            int64_t{9},
-            i,
-            ((al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) ? int64_t{56} : int64_t{60}),
-            int64_t{63}
-          ), acc));
-        } else {
-          return acc;
-        }
-      }();
-      return xa_be_a64_leaf_check_args(al_tail(ps), al_fx_add(i, int64_t{1}), slow, a);
+      const auto a = al_if((al_equal(fty, "i64") || al_equal(fty, "int")), [&]() { return al_cons(al_list(al_sym("bcond"), "ne", slow), al_cons(al_list(al_sym("cmp-r"), i, int64_t{9}), al_cons(al_list(al_sym("sbfm"), int64_t{9}, i, int64_t{0}, int64_t{60}), acc))); }, [&]() { return acc; });
+      return xa_be_a64_leaf_check_i64(al_tail(ps), al_fx_add(i, int64_t{1}), slow, a);
     }
   }
 }

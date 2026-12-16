@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 248 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -108,6 +108,8 @@ function xaBeLeafUbStep(ref, step) {
     return xaBeLeafRwR8nc(ref0, a);
   } else if (al_eq(rule, sym("r8e"))) {
     return xaBeLeafRwR8e(ref0, a);
+  } else if (al_eq(rule, sym("r8ncro"))) {
+    return xaBeLeafRwR8ncRo(ref0, a);
   } else if (al_eq(rule, sym("r9g"))) {
     return xaBeLeafRwR9g(ref0, a);
   } else if (al_eq(rule, sym("r9"))) {
@@ -1720,7 +1722,11 @@ function xaBeLeafUbPtrP(ref, o) {
   return al_bool((!(xaBeLeafRwDop(ref, xaBeLeafRwVname(o), "l.i64.to.ptr") === null)));
 }
 
-/** True when every site in `ss` is a proven in-bounds read-only load on immutable `.rodata` entry `re` via `(var nm)`. */
+/**
+ * True when every site in `ss` is a proven in-bounds read-only load on immutable `.rodata` entry `re` via `(var nm)`.
+ * Byte-buffer LUTs (`'str`, `'u8v`) admit `i8`/`i16`/`i32`/`i64` loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-i64-at`,
+ * `bytes-u64-at`), and all LUT kinds admit constant base offsets `disp >= base` (`C + idx`) proven strictly in `[0, n*eb)`.
+ */
 function xaBeLeafUbRoSitesOkP(an, nm, re, ss) {
   if ((ss === null)) {
     return true;
@@ -1744,56 +1750,94 @@ function xaBeLeafUbRoSitesOkP(an, nm, re, ss) {
     const eb = nth(1n, md);
     const loOff = nth(2n, md);
     const base = nth(3n, md);
+    const byteP = (al_eq(k, sym("str")) || al_eq(k, sym("u8v")));
+    const aw = (al_equal(ty, ety) ? eb : (al_truthy(byteP) ? (al_equal(ty, "i16") ? 2n : (al_equal(ty, "i32") ? 4n : (al_equal(ty, "i64") ? 8n : 0n))) : 0n));
     const ok = ((al_equal(op, "l.load") &&
       (na === 3n) &&
       al_truthy(xaBeLeafRwVarP(nth(1n, as), nm)) &&
       pairp(nth(2n, as)) &&
-      al_eq(head(nth(2n, as)), sym("imm-i"))) ? (() => {
+      al_eq(head(nth(2n, as)), sym("imm-i")) &&
+      numberp(nth(1n, nth(2n, as))) &&
+      (!(f64p(nth(1n, nth(2n, as)))))) ? (() => {
       const off = nth(1n, nth(2n, as));
       return (
-        (al_equal(ty, "i64") && al_bool((off === loOff))) ||
-        (
-          al_equal(ty, ety) &&
-          (
-            al_bool((off >= base)) &&
-            (
-              al_bool(((al_wrap((off - base)) & al_wrap((eb - 1n))) === 0n)) &&
-              al_bool((al_wrap((off - base)) < al_wrap((n * eb))))
-            )
+        (al_equal(ty, "i64") && (off === loOff))
+          ? true
+          : (
+            (aw > 0n)
+              ? (
+                (off >= base)
+                  ? (
+                    (((off - base) + aw) <= (n * eb))
+                      ? (al_truthy(byteP) ? byteP : al_bool((((off - base) & al_wrap((eb - 1n))) === 0n)))
+                      : null
+                  )
+                  : null
+              )
+              : null
           )
-        )
       );
     })() : ((al_equal(op, "l.loadx") &&
       (na === 5n) &&
       al_truthy(xaBeLeafRwVarP(nth(1n, as), nm)) &&
-      al_equal(ty, ety) &&
+      (aw > 0n) &&
       pairp(nth(3n, as)) &&
       al_eq(head(nth(3n, as)), sym("imm-i")) &&
+      numberp(nth(1n, nth(3n, as))) &&
+      (!(f64p(nth(1n, nth(3n, as))))) &&
       pairp(nth(4n, as)) &&
-      al_eq(head(nth(4n, as)), sym("imm-i"))) ? (() => {
+      al_eq(head(nth(4n, as)), sym("imm-i")) &&
+      numberp(nth(1n, nth(4n, as))) &&
+      (!(f64p(nth(1n, nth(4n, as)))))) ? (() => {
       const sc = nth(1n, nth(3n, as));
       const disp = nth(1n, nth(4n, as));
       const av = (al_eq(an, sym("fail")) ? null : xaBeLeafRwAv(an, bn, nth(2n, as)));
       return (
         vecp(av)
           ? (
-            (xaBeLeafIvLo(av) >= 0n)
+            (disp >= base)
               ? (
-                (disp === base)
+                al_truthy(byteP)
                   ? (
-                    ((sc === eb) && (xaBeLeafIvHi(av) < n))
-                      ? true
-                      : (
-                        (eb === 8n)
+                    (
+                      al_bool((sc === 1n)) ||
+                      (al_bool((sc === 2n)) || (al_bool((sc === 4n)) || al_bool((sc === 8n))))
+                    ) &&
+                    (
+                      al_bool((((sc * xaBeLeafIvLo(av)) + (disp - base)) >= 0n)) &&
+                      al_bool(((((sc * xaBeLeafIvHi(av)) + (disp - base)) + aw) <= n))
+                    )
+                  )
+                  : (
+                    ((disp - base) <= (n * eb))
+                      ? (
+                        (((disp - base) & al_wrap((eb - 1n))) === 0n)
                           ? (
-                            (sc === 1n)
-                              ? (al_truthy(xaBeLeafIvZ(av)) ? al_bool((xaBeLeafIvHi(av) <= (8n * (n - 1n)))) : null)
-                              : null
+                            ((sc === eb) &&
+                              (((sc * xaBeLeafIvLo(av)) + (disp - base)) >= 0n) &&
+                              ((((sc * xaBeLeafIvHi(av)) + (disp - base)) + eb) <= (n * eb)))
+                              ? true
+                              : (
+                                (eb === 8n)
+                                  ? (
+                                    (sc === 1n)
+                                      ? (
+                                        al_truthy(xaBeLeafIvZ(av))
+                                          ? (
+                                            al_bool(((xaBeLeafIvLo(av) + (disp - base)) >= 0n)) &&
+                                            al_bool((((xaBeLeafIvHi(av) + (disp - base)) + 8n) <= (n * 8n)))
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
                           )
                           : null
                       )
+                      : null
                   )
-                  : null
               )
               : null
           )
@@ -2683,9 +2727,14 @@ function xaBeLeafUbExitsBlks(bs, i, lm, mm, rm, r0s, r8m, memo) {
   }
 }
 
-/** Replay script steps from ref, returning the final ref or 'fail at the first step that fails to re-prove. */
+/**
+ * Replay script steps from ref, returning the final ref or 'fail at the first step that fails to re-prove or
+ * transitively prunes an `R8ncro`-excluded `div0`/scalar-FFI block tracked in `(get ref "r8ncro-excl")`.
+ */
 function xaBeLeafUbReplay(ref, steps) {
-  if ((steps === null)) {
+  if (al_truthy(xaBeLeafRwExclMissingP(ref, (ref.get("r8ncro-excl") ?? null)))) {
+    return sym("fail");
+  } else if ((steps === null)) {
     return ref;
   } else {
     const r = xaBeLeafUbStep(ref, head(steps));
@@ -2755,7 +2804,7 @@ function xaBeLeafModBigs(ds, m) {
 }
 
 /**
- * Collect read-only LUT entries (`string`/`bytes` <= 4096 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
+ * Collect read-only LUT entries (`string`/`bytes` <= 16384 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
  * Skips internal data (`rt_*`, `xbx_*`, `m4b_*`, `__leaf_*`) and checks `vec-len <= 1024` BEFORE list conversion (O(1)).
  */
 function xaBeLeafModRo(ds, m) {
@@ -2780,7 +2829,7 @@ function xaBeLeafModRo(ds, m) {
       const ent = ((al_truthy(xaBeLeafMdPrefixP(lbl, "rt_")) ||
         al_truthy(xaBeLeafMdPrefixP(lbl, "xbx_")) ||
         al_truthy(xaBeLeafMdPrefixP(lbl, "m4b_")) ||
-        al_truthy(xaBeLeafMdPrefixP(lbl, "__leaf_"))) ? null : ((al_truthy(sP) && stringp(pl) && (al_len(pl) >= 1n) && (al_len(pl) <= 4096n)) ? [sym("str"), al_len(pl), pl] : ((al_truthy(vP) && ((vecp(pl) && (al_len(pl) >= 1n) && (al_len(pl) <= 1024n)) || pairp(pl))) ? (() => {
+        al_truthy(xaBeLeafMdPrefixP(lbl, "__leaf_"))) ? null : ((al_truthy(sP) && stringp(pl) && (al_len(pl) >= 1n) && (al_len(pl) <= 16384n)) ? [sym("str"), al_len(pl), pl] : ((al_truthy(vP) && ((vecp(pl) && (al_len(pl) >= 1n) && (al_len(pl) <= 1024n)) || pairp(pl))) ? (() => {
         const xs = xaBeX64VecToList(pl);
         const n = xaListLen(xs);
         const k = (al_equal(kind, "vec") ? sym("vec") : (al_equal(kind, "u8-vec") ? sym("u8v") : (al_equal(kind, "i32-vec") ? sym("i32v") : sym("i64v"))));
@@ -3394,17 +3443,19 @@ function xaBeLeafUbHasR8eTrapP(ref, ns) {
 }
 
 /**
- * Late `R8nc`/`R8e` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible ops
- * or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
- * (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`, BEFORE `r8nc-dom`/`idom`),
- * (3) `R8nc` dominator/deferred fallback blocks (falling through cleanly if a higher-priority batch makes no progress).
+ * Late `R8nc`/`R8e`/`R8ncro` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
+ * ops or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
+ * (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`), (3) direct `wr-touched == false` non-deferred
+ * `R8ncro` (so cold arms after a hot load bail directly without bailing any hot dominating load block),
+ * (4) strict `touched == false` `R8nc` dominator/deferred fallback, (5) direct deferred `wr-touched == false` `R8ncro`
+ * (never runs `dom-scan`, so hot dominating load blocks are not selected solely for dominating an irreducible block).
  */
 function xaBeLeafUbR8ncPhase(s, r, cap, fuel, usedP) {
   const ref = nth(0n, s);
   const ord0 = (ref.get("order") ?? null);
   if (((fuel <= 0n) ||
     (nth(3n, s) <= 0n) ||
-    (xaListLen(ord0) > 320n) ||
+    (xaListLen(ord0) > xaBeLeafUbPreMaxBlks()) ||
     (al_truthy(xaBeLeafUbInstsOkP(ref, ord0)) && (!(al_truthy(xaBeLeafUbHasR8eTrapP(ref, ord0))))))) {
     return [s, r, usedP];
   } else {
@@ -3426,8 +3477,9 @@ function xaBeLeafUbR8ncPhase(s, r, cap, fuel, usedP) {
       const s0 = (al_truthy(t1) ? t1 : [ref0, nth(1n, s), null, nth(3n, s)]);
       const re = xaBeLeafRwTouchedCore(nth(0n, s0), true);
       const rref = head(re);
+      const wt = tail(re);
       const rord = (rref.get("order") ?? null);
-      const es = (pairp(rord) ? xaBeLeafUbR8eScan(rref, tail(rord), tail(re), null) : null);
+      const es = (pairp(rord) ? xaBeLeafUbR8eScan(rref, tail(rord), wt, null) : null);
       const t2 = (
         pairp(es)
           ? xaBeLeafUbTryEach([rref, nth(1n, s0), null, nth(3n, s0)], al_wrap((r0 + 1n)), sym("r8e"), es)
@@ -3438,21 +3490,64 @@ function xaBeLeafUbR8ncPhase(s, r, cap, fuel, usedP) {
       } else {
         const r1 = (al_truthy(t2) ? al_wrap((r0 + 1n)) : r0);
         const s1 = (al_truthy(t2) ? t2 : [rref, nth(1n, s0), null, nth(3n, s0)]);
-        const rc = xaBeLeafUbR8ncCands(nth(0n, s1));
-        const cs = tail(rc);
+        const re1 = xaBeLeafRwTouchedCore(nth(0n, s1), true);
+        const rref1 = head(re1);
+        const wt1 = tail(re1);
+        const ro1 = (rref1.get("order") ?? null);
+        const dr0 = (pairp(ro1) ? xaBeLeafUbR8ncScan(rref1, tail(ro1), wt1, null) : null);
+        const ndr = xaBeLeafUbR8ncNondef(rref1, dr0, null);
         const t3 = (
-          pairp(cs)
-            ? xaBeLeafUbTryEach([head(rc), nth(1n, s1), null, nth(3n, s1)], al_wrap((r1 + 1n)), sym("r8nc"), cs)
+          pairp(ndr)
+            ? xaBeLeafUbTryEach([rref1, nth(1n, s1), null, nth(3n, s1)], al_wrap((r1 + 1n)), sym("r8ncro"), ndr)
             : null
         );
         if ((al_truthy(t3) && al_truthy(nth(2n, t3)))) {
-          return xaBeLeafUbR8ncStep(t3, al_wrap((r1 + 1n)), cap, fuel);
+          const res3 = xaBeLeafUbR8ncStepRo(t3, al_wrap((r1 + 1n)), cap, fuel);
+          if (al_truthy(res3)) {
+            return res3;
+          } else {
+            return [s1, r1, usedP];
+          }
         } else {
-          return [
-            (al_truthy(t3) ? t3 : [head(rc), nth(1n, s1), null, nth(3n, s1)]),
-            (al_truthy(t3) ? al_wrap((r1 + 1n)) : r1),
-            usedP
-          ];
+          const r2 = (al_truthy(t3) ? al_wrap((r1 + 1n)) : r1);
+          const s2 = (al_truthy(t3) ? t3 : [rref1, nth(1n, s1), null, nth(3n, s1)]);
+          const rc = xaBeLeafUbR8ncCands(nth(0n, s2));
+          const cs = tail(rc);
+          const t4 = (
+            pairp(cs)
+              ? xaBeLeafUbTryEach([head(rc), nth(1n, s2), null, nth(3n, s2)], al_wrap((r2 + 1n)), sym("r8nc"), cs)
+              : null
+          );
+          if ((al_truthy(t4) && al_truthy(nth(2n, t4)))) {
+            return xaBeLeafUbR8ncStep(t4, al_wrap((r2 + 1n)), cap, fuel);
+          } else {
+            const r3 = (al_truthy(t4) ? al_wrap((r2 + 1n)) : r2);
+            const s3 = (al_truthy(t4) ? t4 : [head(rc), nth(1n, s2), null, nth(3n, s2)]);
+            const re2 = xaBeLeafRwTouchedCore(nth(0n, s3), true);
+            const rref2 = head(re2);
+            const wt2 = tail(re2);
+            const ro2 = (rref2.get("order") ?? null);
+            const cs2 = (pairp(ro2) ? xaBeLeafUbR8ncScan(rref2, tail(ro2), wt2, null) : null);
+            const t5 = (
+              pairp(cs2)
+                ? xaBeLeafUbTryEach([rref2, nth(1n, s3), null, nth(3n, s3)], al_wrap((r3 + 1n)), sym("r8ncro"), cs2)
+                : null
+            );
+            if ((al_truthy(t5) && al_truthy(nth(2n, t5)))) {
+              const res5 = xaBeLeafUbR8ncStepRo(t5, al_wrap((r3 + 1n)), cap, fuel);
+              if (al_truthy(res5)) {
+                return res5;
+              } else {
+                return [s3, r3, usedP];
+              }
+            } else {
+              return [
+                (al_truthy(t5) ? t5 : [rref2, nth(1n, s3), null, nth(3n, s3)]),
+                (al_truthy(t5) ? al_wrap((r3 + 1n)) : r3),
+                usedP
+              ];
+            }
+          }
         }
       }
     }
@@ -3466,12 +3561,31 @@ function xaBeLeafUbR8ncStep(s1, r1, cap, fuel) {
 }
 
 /**
+ * Same as `xa-be-leaf-ub-r8nc-step` for `R8ncro`, verifying across resumed rounds AND subsequent late steps that no
+ * excluded `div0`/`rt_div_zero`/scalar-FFI block recorded in `"r8ncro-excl"` was transitively pruned.
+ */
+function xaBeLeafUbR8ncStepRo(s1, r1, cap, fuel) {
+  const rr = xaBeLeafUbRounds(s1, al_wrap((r1 + 1n)), al_wrap((r1 + 16n)), xaBeLeafUbIrredCount(nth(0n, s1)));
+  const s2 = head(rr);
+  if (al_truthy(xaBeLeafRwExclMissingP(nth(0n, s2), ((nth(0n, s2)).get("r8ncro-excl") ?? null)))) {
+    return null;
+  } else {
+    const res = xaBeLeafUbR8ncPhase(s2, tail(rr), cap, al_wrap((fuel - 1n)), true);
+    if (al_truthy(xaBeLeafRwExclMissingP(nth(0n, nth(0n, res)), ((nth(0n, nth(0n, res))).get("r8ncro-excl") ?? null)))) {
+      return null;
+    } else {
+      return res;
+    }
+  }
+}
+
+/**
  * Search-only profitability gate for `R8nc`-assisted clones: rejects degenerate error-only stubs that ONLY return
- * negative error constants/phis with zero foreign memory ops and zero non-negative fast-path returns.
+ * negative error constants/phis with zero return-reaching foreign memory ops and zero non-negative fast-path returns.
  */
 function xaBeLeafUbR8ncProfitableP(ref) {
   return al_or(
-    xaBeLeafUbHasMemOpP(ref, (ref.get("order") ?? null)),
+    xaBeLeafUbHasRetMemOpP(ref, (ref.get("order") ?? null)),
     () => (() => {
       const ra = xaBeLeafRwAn(ref);
       const an = tail(ra);
@@ -3482,6 +3596,48 @@ function xaBeLeafUbR8ncProfitableP(ref) {
       );
     })()
   );
+}
+
+/** True when at least one `ret` block is reachable in the CFG from block `bn` (rejects dead-load-then-always-bail stubs). */
+function xaBeLeafUbCanRetP(ref, bn) {
+  return xaBeLeafUbCanRetWl(ref, [bn], mapPut(new Map(), bn, true));
+}
+
+function xaBeLeafUbCanRetWl(ref, wl, vis) {
+  if ((wl === null)) {
+    return null;
+  } else {
+    const bn = head(wl);
+    const b = xaBeLeafRwBlk(ref, bn);
+    if ((b === null)) {
+      return xaBeLeafUbCanRetWl(ref, tail(wl), vis);
+    } else if (al_equal(xaBeLeafRwTop(b), "ret")) {
+      return true;
+    } else {
+      const nx = xaBeLeafUbCanRetEnq(xaBeLeafIvTermRefs(xaBeLeafRbTerm(b)), tail(wl), vis);
+      return xaBeLeafUbCanRetWl(ref, head(nx), tail(nx));
+    }
+  }
+}
+
+function xaBeLeafUbCanRetEnq(rs, wl, vis) {
+  if ((rs === null)) {
+    return cons(wl, vis);
+  } else {
+    const t1 = nth(1n, head(rs));
+    return xaBeLeafUbCanRetEnq(tail(rs), (vis.has(t1) ? wl : cons(t1, wl)), mapPut(vis, t1, true));
+  }
+}
+
+function xaBeLeafUbHasRetMemOpP(ref, ns) {
+  if ((ns === null)) {
+    return null;
+  } else if ((al_truthy(xaBeLeafUbIsMemP(xaBeLeafRbInsts(xaBeLeafRwBlk(ref, head(ns))))) &&
+    al_truthy(xaBeLeafUbCanRetP(ref, head(ns))))) {
+    return true;
+  } else {
+    return xaBeLeafUbHasRetMemOpP(ref, tail(ns));
+  }
 }
 
 function xaBeLeafUbHasMemOpP(ref, ns) {
@@ -3697,9 +3853,11 @@ function xaBeLeafUbCommonLen(a, b, k) {
   }
 }
 
-/** Replay the first n steps of steps on ref: the resulting ref, or 'fail. */
+/** Replay the first n steps of steps on ref: the resulting ref, or 'fail (enforcing `"r8ncro-excl"` across prefixes). */
 function xaBeLeafUbReplayN(ref, steps, n) {
-  if (((n <= 0n) || (steps === null))) {
+  if (al_truthy(xaBeLeafRwExclMissingP(ref, (ref.get("r8ncro-excl") ?? null)))) {
+    return sym("fail");
+  } else if (((n <= 0n) || (steps === null))) {
     return ref;
   } else {
     const r = xaBeLeafUbStep(ref, head(steps));

@@ -1036,16 +1036,15 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     if ((!(xa_air_opt_lca_has_p(k, k2))) || al_has(seen, k)) {
       return xa_air_opt_pmap_inter_delta(al_tail(k1s), k2, seen, m1, m2, acc);
     } else {
-      const auto h1 = xa_sb_get(k, m1);
-      const auto h2 = xa_sb_get(k, m2);
-      if ((!al_is_null(h1)) && (!al_is_null(h2)) && al_equal(al_tail(h1), al_tail(h2))) {
+      const auto v1 = al_get(m1, k);
+      if (al_equal(v1, al_get(m2, k))) {
         return xa_air_opt_pmap_inter_delta(
           al_tail(k1s),
           k2,
           al_put(seen, k, true),
           m1,
           m2,
-          xa_air_opt_pmap_put(acc, k, al_tail(h1))
+          xa_air_opt_pmap_put(acc, k, v1)
         );
       } else {
         return xa_air_opt_pmap_inter_delta(al_tail(k1s), k2, al_put(seen, k, true), m1, m2, acc);

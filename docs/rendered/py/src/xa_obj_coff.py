@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1184,7 +1184,36 @@ def xa_be_x64_leaf_cnt_i64(params, n):
         return xa_be_x64_leaf_cnt_i64(tail(params), (al_wrap((n + 1)) if (al_equal(fty, "i64") or al_equal(fty, "int")) else n))
 
 # Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+# Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+# into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+# using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+# local
+def xa_be_x64_leaf_chk_or_grp(params, pos, gi, win64_p, ptr56_p, seen, acc):
+    if (params is None):
+        if al_truthy(seen):
+            return cons([25, 11, 0], cons([35, 0, (56 if al_truthy(ptr56_p) else 60)], acc))
+        else:
+            return acc
+    else:
+        fty = xa_be_x64_param_fty(head(params))
+        if al_equal(fty, "f64"):
+            return xa_be_x64_leaf_chk_or_grp(tail(params), al_wrap((pos + 1)), gi, win64_p, ptr56_p, seen, acc)
+        else:
+            reg = (nth(pos, [1, 2, 8, 9]) if al_truthy(win64_p) else nth(gi, [7, 6, 2, 1, 8, 9]))
+            hit = (
+                (al_equal(fty, "leaf-ptr56") or al_equal(fty, "leaf-rawptr56"))
+                if al_truthy(ptr56_p)
+                else (al_equal(fty, "u64") or al_equal(fty, "c-ptr"))
+            )
+            a1 = (
+                (cons([25, 0, reg], acc) if al_truthy(seen) else cons([1, 0, reg], acc))
+                if al_truthy(hit)
+                else acc
+            )
+            return xa_be_x64_leaf_chk_or_grp(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, ptr56_p, (seen if al_truthy(seen) else hit), a1)
+
 # On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+# Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
 def xa_be_x64_leaf_chk_loop_td(params, pos, gi, win64_p, use_bias, acc):
     if (params is None):
         return acc
@@ -1208,18 +1237,6 @@ def xa_be_x64_leaf_chk_loop_td(params, pos, gi, win64_p, use_bias, acc):
                 __th_5 = cons([27, 0, reg], __th_4)
                 __th_6 = cons([25, 11, 0], __th_5)
                 return xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, __th_6)
-            elif (al_equal(fty, "u64") or
-                al_equal(fty, "c-ptr") or
-                al_equal(fty, "leaf-ptr56") or
-                al_equal(fty, "leaf-rawptr56")):
-                __th_1 = acc
-                __th_2 = cons([1, 0, reg], __th_1)
-                __th_3 = cons(
-                    [35, 0, (56 if (al_equal(fty, "leaf-ptr56") or al_equal(fty, "leaf-rawptr56")) else 60)],
-                    __th_2
-                )
-                __th_4 = cons([25, 11, 0], __th_3)
-                return xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, __th_4)
             else:
                 return xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, acc)
 
@@ -1253,18 +1270,6 @@ def xa_be_x64_leaf_chk_i64_or_loop(params, gi, seen_i64, acc):
                     else cons([148, 0, reg, 10, 0, 0], acc)
                 )
                 return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), True, a1)
-            elif (al_equal(fty, "u64") or
-                al_equal(fty, "c-ptr") or
-                al_equal(fty, "leaf-ptr56") or
-                al_equal(fty, "leaf-rawptr56")):
-                a1 = cons(
-                    [25, 11, 9],
-                    cons(
-                        [35, 9, (56 if (al_equal(fty, "leaf-ptr56") or al_equal(fty, "leaf-rawptr56")) else 60)],
-                        cons([1, 9, reg], acc)
-                    )
-                )
-                return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, a1)
             else:
                 return xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, acc)
 
@@ -1305,11 +1310,14 @@ def xa_be_x64_leaf_nn_test_rax(params, gi, seen, acc):
             a1 = (cons([25, 0, reg], acc) if al_truthy(seen) else cons([1, 0, reg], acc))
             return xa_be_x64_leaf_nn_test_rax(tail(params), al_wrap((gi + 1)), True, a1)
 
-# Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+# Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+# coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
 def xa_be_x64_leaf_chk_args_td(params, win64_p, acc):
+    a_p = xa_be_x64_leaf_chk_or_grp(params, 0, 0, win64_p, True, None, acc)
+    a_u = xa_be_x64_leaf_chk_or_grp(params, 0, 0, win64_p, None, None, a_p)
     ni64 = xa_be_x64_leaf_cnt_i64(params, 0)
     use_bias = al_bool((ni64 >= 2))
-    a0 = (cons([4, 10, 1152921504606846976], acc) if al_truthy(use_bias) else acc)
+    a0 = (cons([4, 10, 1152921504606846976], a_u) if al_truthy(use_bias) else a_u)
     if (al_truthy(use_bias) and (not al_truthy(win64_p)) and (xa_be_x64_leaf_cnt_gpr(params, 0) <= 5)):
         return xa_be_x64_leaf_chk_i64_or_loop(params, 0, None, a0)
     else:

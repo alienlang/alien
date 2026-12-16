@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1630,6 +1630,36 @@ func xaAirIpaSpecHof(funcs any, dataKinds any) any {
 	}
 }
 
+// Internal loop re-screening only changed functions against a pre-packed `dk-pack` without per-fn HAMT or map allocs.
+// local
+func xaAirOptHInlineUpdateCandsPack(old any, new_2 any, dkPack any, retsMap any, cands any) any {
+	if ((old == nil) || (new_2 == nil)) {
+		return cands
+	} else if alEq(alHead(old), alHead(new_2)) {
+		return xaAirOptHInlineUpdateCandsPack(alTail(old), alTail(new_2), dkPack, retsMap, cands)
+	} else {
+		fn := alHead(new_2)
+		nm := xaAirFnName(fn)
+		blks := xaAirFnBlocks(fn)
+		ok := alAnd(
+			xaAirOptHInlineCalleeOkPackP(fn, dkPack),
+			func() any {
+				return xaAirOptHInlineTcRetsMatchP(blks, 0, alLen(blks), xaAirFnRets(fn), retsMap)
+			},
+		)
+		nc := func() any {
+			if alTruthy(ok) {
+				return alPut(cands, nm, fn)
+			} else if alHas(cands, nm) {
+				return alDel(cands, nm)
+			} else {
+				return cands
+			}
+		}()
+		return xaAirOptHInlineUpdateCandsPack(alTail(old), alTail(new_2), dkPack, retsMap, nc)
+	}
+}
+
 // The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 // same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
 // `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
@@ -1640,19 +1670,7 @@ func xaAirOptHInlineUpdateCands(old any, new_2 any, dataKinds any, retsMap any, 
 	} else if alEq(alHead(old), alHead(new_2)) {
 		return xaAirOptHInlineUpdateCands(alTail(old), alTail(new_2), dataKinds, retsMap, cands)
 	} else {
-		fn := alHead(new_2)
-		nm := xaAirFnName(fn)
-		r := xaAirOptHInlineBuildCandsLoop([]any{fn}, dataKinds, retsMap, map[any]any{})
-		nc := func() any {
-			if alHas(r, nm) {
-				return alPut(cands, nm, alGet(r, nm))
-			} else if alHas(cands, nm) {
-				return alDel(cands, nm)
-			} else {
-				return cands
-			}
-		}()
-		return xaAirOptHInlineUpdateCands(alTail(old), alTail(new_2), dataKinds, retsMap, nc)
+		return xaAirOptHInlineUpdateCandsPack(old, new_2, xaAirOptSroaInlKindsPack(dataKinds), retsMap, cands)
 	}
 }
 
@@ -4675,8 +4693,55 @@ func xaBeX64FwdImmOvfLoop(xs any, safeSlotMin any, defs any, regM any, slotM any
 }
 
 // Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+// Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+func xaBeX64XsPostMask(xs any, m int64) int64 {
+	if ((xs == nil) || (m == 3)) {
+		return m
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		m1 := func() any {
+			if (((m & 1) == 0) &&
+				(op == 5) &&
+				alEqual(nth(1, ins), "b") &&
+				pairp(r1) &&
+				(alHead(alHead(r1)) == 5) &&
+				alEqual(nth(1, alHead(r1)), "e")) {
+				return (m | 1)
+			} else {
+				return m
+			}
+		}()
+		m2 := func() any { if (((m1 & 2) == 0) && ((op == 92) || (op == 90) || (op == 116) || (op == 117))) { return (m1 | 2) }; return m1 }()
+		return xaBeX64XsPostMask(r1, m2)
+	}
+}
+
+// Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+// overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+// local
+func xaBeX64OvfHasCandP(xs any) bool {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		if ((alHead(ins) == 2) &&
+			(nth(1, ins) == 11) &&
+			(nth(2, ins) == 5) &&
+			alTruthy(func() any {
+				nx := alHead(alTail(xs))
+				return ((alHead(nx) == 71) && (nth(1, nx) >= 512) && (nth(2, nx) == 11))
+			}())) {
+			return true
+		} else {
+			return xaBeX64OvfHasCandP(alTail(xs))
+		}
+	}
+}
+
 func xaBeX64FwdImmOvfStores(ir any, safeSlotMin any) any {
-	if ((ir == nil) || (safeSlotMin >= 0)) {
+	if ((ir == nil) || (safeSlotMin >= 0) || (!alTruthy(xaBeX64OvfHasCandP(ir)))) {
 		return ir
 	} else {
 		defs := xaBeX64OvfCollectDefs(ir, map[any]any{})

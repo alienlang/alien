@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3595,11 +3595,34 @@ def xa_air_ra_lx_reloc_fixed(fi: int, rs, s: int, cx, active, pm, used: int):
                     return None
 
 # Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+# Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+# local
+def xa_air_ra_recoal_has_cand_p(ivs, loc_map) -> bool:
+    if (ivs is None):
+        return None
+    else:
+        iv = head(ivs)
+        if (((not (xa_air_ra_iv_ein(iv) is None)) or (not (xa_air_ra_iv_eout(iv) is None))) and
+            (iv[2] >= 0) and
+            (iv[6] is None) and
+            (xa_air_ra_iv_croot(iv) is None) and
+            stringp(loc_map.get(iv[0]))):
+            return True
+        else:
+            return xa_air_ra_recoal_has_cand_p(tail(ivs), loc_map)
+
 def xa_air_ra_lx_recoal_only(sorted_ivs, cx, st):
-    n = al_len(cx[4])
-    occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_w13b_n_nils(n, None)))
-    lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, st[0], occ, st[4])
-    return [lm1, st[1], st[2], st[3], st[4], st[5]]
+    ecw = (cx[14] if (al_len(cx) > 14) else None)
+    lm0 = st[0]
+    if ((ecw is None) or
+        al_num_eq(al_len(ecw), 0) or
+        (not al_truthy(xa_air_ra_recoal_has_cand_p(sorted_ivs, lm0)))):
+        return st
+    else:
+        n = al_len(cx[4])
+        occ = xa_air_ra_lx_refill_occ(sorted_ivs, lm0, cx[5], xa_air_list_to_vec(xa_air_w13b_n_nils(n, None)))
+        lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, lm0, occ, st[4])
+        return [lm1, st[1], st[2], st[3], st[4], st[5]]
 
 # Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
 def xa_air_ra_lx_refill_rest(pairs, rem):

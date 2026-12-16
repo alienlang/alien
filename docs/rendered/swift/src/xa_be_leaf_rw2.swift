@@ -4006,9 +4006,13 @@ func xaBeLeafRwR5u64aOneSl(_ ref: Any?, _ cm: Any?, _ kind: Any?, _ _hn: Any?, _
                 )
                 let okb = xaBeLeafRbMk(okn, nil, (ni, post), xaBeLeafRbTerm(hb), nil)
                 let blb = xaBeLeafRbMk(bln, nil, nil, xaBeLeafRwBailTerm(), ["cold"])
-                let r2 = xaBeLeafRwLog(
-                    xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
-                    ["r9g", hn, okn, bln, jp]
+                let r2 = xaBeLeafRwExclSplit(
+                    xaBeLeafRwLog(
+                        xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
+                        ["r9g", hn, okn, bln, jp]
+                    ),
+                    hn,
+                    okn
                 )
                 return xaBeLeafRwLog(
                     xaBeLeafRwLog(r2, ["r5u64a", okn, jp, "call.rt"]),

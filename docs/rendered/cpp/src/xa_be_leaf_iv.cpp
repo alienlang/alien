@@ -2925,9 +2925,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_eq(k, al_sym("vec")) &&
       al_equal(dty, "val") &&
       (off >= int64_t{11}) &&
-      ((al_fx_sub(off, int64_t{11}) & int64_t{7}) == int64_t{0}) &&
-      (al_shr(al_fx_sub(off, int64_t{11}), int64_t{3}) < al_nth(int64_t{1}, re))) {
-      return xa_be_leaf_iv_const((int64_t{8} * al_nth(al_shr(al_fx_sub(off, int64_t{11}), int64_t{3}), al_nth(int64_t{4}, re))));
+      (off < (int64_t{11} + (int64_t{8} * al_nth(int64_t{1}, re)))) &&
+      (((off - int64_t{11}) & int64_t{7}) == int64_t{0})) {
+      return xa_be_leaf_iv_const((int64_t{8} * al_nth(al_shr((off - int64_t{11}), int64_t{3}), al_nth(int64_t{4}, re))));
     } else {
       return nullptr;
     }

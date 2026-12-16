@@ -4398,9 +4398,13 @@ export function xaBeLeafRwR5u64aOneSl(ref: unknown, cm: unknown, kind: unknown, 
         );
         const okb = xaBeLeafRbMk(okn, null, cons(ni, post), xaBeLeafRbTerm(hb), null);
         const blb = xaBeLeafRbMk(bln, null, null, xaBeLeafRwBailTerm(), ["cold"]);
-        const r2 = xaBeLeafRwLog(
-          xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
-          [sym("r9g"), hn, okn, bln, jp]
+        const r2 = xaBeLeafRwExclSplit(
+          xaBeLeafRwLog(
+            xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
+            [sym("r9g"), hn, okn, bln, jp]
+          ),
+          hn,
+          okn
         );
         return xaBeLeafRwLog(
           xaBeLeafRwLog(r2, [sym("r5u64a"), okn, jp, "call.rt"]),

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 220 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1358,6 +1358,27 @@ function xaAirIpaSpecHof(funcs, dataKinds) {
   }
 }
 
+/** Internal loop re-screening only changed functions against a pre-packed `dk-pack` without per-fn HAMT or map allocs. */
+// local
+function xaAirOptHInlineUpdateCandsPack(old, new_, dkPack, retsMap, cands) {
+  if (((old === null) || (new_ === null))) {
+    return cands;
+  } else if (al_eq(head(old), head(new_))) {
+    return xaAirOptHInlineUpdateCandsPack(tail(old), tail(new_), dkPack, retsMap, cands);
+  } else {
+    const fn = head(new_);
+    const nm = xaAirFnName(fn);
+    const blks = xaAirFnBlocks(fn);
+    const ok = (
+      al_truthy(xaAirOptHInlineCalleeOkPackP(fn, dkPack))
+        ? xaAirOptHInlineTcRetsMatchP(blks, 0n, al_len(blks), xaAirFnRets(fn), retsMap)
+        : null
+    );
+    const nc = (al_truthy(ok) ? mapPut(cands, nm, fn) : (cands.has(nm) ? mapDel(cands, nm) : cands));
+    return xaAirOptHInlineUpdateCandsPack(tail(old), tail(new_), dkPack, retsMap, nc);
+  }
+}
+
 /**
  * The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
  * same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
@@ -1370,11 +1391,7 @@ function xaAirOptHInlineUpdateCands(old, new_, dataKinds, retsMap, cands) {
   } else if (al_eq(head(old), head(new_))) {
     return xaAirOptHInlineUpdateCands(tail(old), tail(new_), dataKinds, retsMap, cands);
   } else {
-    const fn = head(new_);
-    const nm = xaAirFnName(fn);
-    const r = xaAirOptHInlineBuildCandsLoop([fn], dataKinds, retsMap, new Map());
-    const nc = (r.has(nm) ? mapPut(cands, nm, (r.get(nm) ?? null)) : (cands.has(nm) ? mapDel(cands, nm) : cands));
-    return xaAirOptHInlineUpdateCands(tail(old), tail(new_), dataKinds, retsMap, nc);
+    return xaAirOptHInlineUpdateCandsPack(old, new_, xaAirOptSroaInlKindsPack(dataKinds), retsMap, cands);
   }
 }
 
@@ -4186,9 +4203,67 @@ function xaBeX64FwdImmOvfLoop(xs, safeSlotMin, defs, regM, slotM, acc, chg) {
   }
 }
 
-/** Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs. */
+/**
+ * Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+ * Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+ */
+/** @param {bigint} m @returns {bigint} */
+function xaBeX64XsPostMask(xs, m) {
+  if (((xs === null) || (m === 3n))) {
+    return m;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    const m1 = (
+      (((m & 1n) === 0n) &&
+        (op === 5n) &&
+        al_equal(nth(1n, ins), "b") &&
+        pairp(r1) &&
+        (head(head(r1)) === 5n) &&
+        al_equal(nth(1n, head(r1)), "e"))
+        ? (m | 1n)
+        : m
+    );
+    const m2 = (
+      (((m1 & 2n) === 0n) && ((op === 92n) || (op === 90n) || (op === 116n) || (op === 117n)))
+        ? (m1 | 2n)
+        : m1
+    );
+    return xaBeX64XsPostMask(r1, m2);
+  }
+}
+
+/**
+ * Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+ * overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+ */
+// local
+/** @returns {boolean} */
+function xaBeX64OvfHasCandP(xs) {
+  if (((xs === null) || (tail(xs) === null))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    if (((head(ins) === 2n) &&
+      (nth(1n, ins) === 11n) &&
+      (nth(2n, ins) === 5n) &&
+      al_truthy((() => {
+        const nx = head(tail(xs));
+        return (
+          al_bool((head(nx) === 71n)) &&
+          (al_bool((nth(1n, nx) >= 512n)) && al_bool((nth(2n, nx) === 11n)))
+        );
+      })()))) {
+      return true;
+    } else {
+      return xaBeX64OvfHasCandP(tail(xs));
+    }
+  }
+}
+
 function xaBeX64FwdImmOvfStores(ir, safeSlotMin) {
-  if (((ir === null) || (safeSlotMin >= 0n))) {
+  if (((ir === null) || (safeSlotMin >= 0n) || (!al_truthy(xaBeX64OvfHasCandP(ir))))) {
     return ir;
   } else {
     const defs = xaBeX64OvfCollectDefs(ir, new Map());

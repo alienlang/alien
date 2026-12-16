@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1456,7 +1456,8 @@ function xaAirOptLSrBitcast(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, not
   );
   const srcOp = (al_truthy(ok2) ? nth(1n, args) : null);
   const sVar = ((al_truthy(ok2) && al_eq(xaAirVOpTag(srcOp), sym("var"))) ? xaAirVOpArg1(srcOp) : null);
-  const sTy = ((sVar === null) ? "" : al_str(xaAirVOpType(srcOp, valtbl)));
+  const sTy0 = ((sVar === null) ? "" : xaAirVOpType(srcOp, valtbl));
+  const sTy = (stringp(sTy0) ? sTy0 : al_str(sTy0));
   const sd = ((sVar === null) ? null : (defM.get(sVar) ?? null));
   const ci = ((al_truthy(ok2) && al_equal(dty, "f64")) ? xaAirOptLOpConstI64(srcOp, ci64M) : null);
   if (((!(ci === null)) &&
@@ -2632,6 +2633,7 @@ function xaQsMarkerP(hd) {
  * Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
  * `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
  */
+/** @caps (!fs-ro !try) */
 function xaAirM4bWproofRoute(cmod, topFn, prof, chk) {
   const sr = xaAirLScanCmod(cmod, topFn, null);
   const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));

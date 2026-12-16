@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 235 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -358,6 +358,13 @@ template <typename T> inline bool al_is_vec(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_int(const T& x) {
@@ -7058,23 +7065,50 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+/// Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+// local
+[[nodiscard]] bool xa_air_ra_recoal_has_cand_p(auto ivs, auto loc_map) {
+  if (al_is_null(ivs)) {
+    return false;
+  } else {
+    const auto iv = al_head(ivs);
+    if (((!al_is_null(xa_air_ra_iv_ein(iv))) || (!al_is_null(xa_air_ra_iv_eout(iv)))) &&
+      (al_at_c<2>(iv) >= int64_t{0}) &&
+      al_is_null(al_at_c<6>(iv)) &&
+      al_is_null(xa_air_ra_iv_croot(iv)) &&
+      al_is_str(al_get(loc_map, al_at_c<0>(iv)))) {
+      return true;
+    } else {
+      return xa_air_ra_recoal_has_cand_p(al_tail(ivs), loc_map);
+    }
+  }
+}
+
 [[nodiscard]] AlVal xa_air_ra_lx_recoal_only(auto sorted_ivs, auto cx, auto st) {
-  const auto n = al_len(al_at_c<4>(cx));
-  const auto occ = xa_air_ra_lx_refill_occ(
-    sorted_ivs,
-    al_at_c<0>(st),
-    al_at_c<5>(cx),
-    xa_air_list_to_vec(xa_air_w13b_n_nils(n, nullptr))
-  );
-  const auto lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, al_at_c<0>(st), occ, al_at_c<4>(st));
-  return std::vector<AlVal>{
-    lm1,
-    al_at_c<1>(st),
-    al_at_c<2>(st),
-    al_at_c<3>(st),
-    al_at_c<4>(st),
-    al_at_c<5>(st),
-  };
+  const auto ecw = al_if((al_len(cx) > int64_t{14}), [&]() { return al_at_c<14>(cx); }, [&]() { return nullptr; });
+  const auto lm0 = al_at_c<0>(st);
+  if (al_is_null(ecw) ||
+    (al_len(ecw) == int64_t{0}) ||
+    (!(xa_air_ra_recoal_has_cand_p(sorted_ivs, lm0)))) {
+    return st;
+  } else {
+    const auto n = al_len(al_at_c<4>(cx));
+    const auto occ = xa_air_ra_lx_refill_occ(
+      sorted_ivs,
+      lm0,
+      al_at_c<5>(cx),
+      xa_air_list_to_vec(xa_air_w13b_n_nils(n, nullptr))
+    );
+    const auto lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, lm0, occ, al_at_c<4>(st));
+    return std::vector<AlVal>{
+      lm1,
+      al_at_c<1>(st),
+      al_at_c<2>(st),
+      al_at_c<3>(st),
+      al_at_c<4>(st),
+      al_at_c<5>(st),
+    };
+  }
 }
 
 /// Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.

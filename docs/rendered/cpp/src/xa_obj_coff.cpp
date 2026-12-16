@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 144 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 145 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2096,7 +2096,58 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+/// Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+/// into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+/// using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_chk_or_grp(auto params, auto pos, auto gi, auto win64_p, auto ptr56_p, auto seen, auto acc) {
+  if (al_is_null(params)) {
+    if (al_truthy(seen)) {
+      return al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{0}), al_cons(al_list(int64_t{35}, int64_t{0}, (al_truthy(ptr56_p) ? int64_t{56} : int64_t{60})), acc));
+    } else {
+      return acc;
+    }
+  } else {
+    const auto fty = xa_be_x64_param_fty(al_head(params));
+    if (al_equal(fty, "f64")) {
+      return xa_be_x64_leaf_chk_or_grp(
+        al_tail(params),
+        al_fx_add(pos, int64_t{1}),
+        gi,
+        win64_p,
+        ptr56_p,
+        seen,
+        acc
+      );
+    } else {
+      const auto reg = al_if(al_truthy(win64_p), [&]() { return al_nth(pos, sexp(int64_t{1}, int64_t{2}, int64_t{8}, int64_t{9})); }, [&]() { return al_nth(gi, sexp(int64_t{7}, int64_t{6}, int64_t{2}, int64_t{1}, int64_t{8}, int64_t{9})); });
+      const auto hit = (al_truthy(ptr56_p) ? (al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) : (al_equal(fty, "u64") || al_equal(fty, "c-ptr")));
+      const auto a1 = [&]() -> AlVal {
+        if (al_truthy(hit)) {
+          if (al_truthy(seen)) {
+            return al_cons(al_list(int64_t{25}, int64_t{0}, reg), acc);
+          } else {
+            return al_cons(al_list(int64_t{1}, int64_t{0}, reg), acc);
+          }
+        } else {
+          return acc;
+        }
+      }();
+      return xa_be_x64_leaf_chk_or_grp(
+        al_tail(params),
+        al_fx_add(pos, int64_t{1}),
+        al_fx_add(gi, int64_t{1}),
+        win64_p,
+        ptr56_p,
+        al_or(seen, [&]() -> AlVal { return hit; }),
+        a1
+      );
+    }
+  }
+}
+
 /// On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+/// Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
 [[nodiscard]] AlVal xa_be_x64_leaf_chk_loop_td(auto params, auto pos, auto gi, auto win64_p, auto use_bias, auto acc) {
   if (al_is_null(params)) {
     return acc;
@@ -2140,26 +2191,6 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           win64_p,
           use_bias,
           _x_th_6
-        );
-      } else if (al_equal(fty, "u64") ||
-        al_equal(fty, "c-ptr") ||
-        al_equal(fty, "leaf-ptr56") ||
-        al_equal(fty, "leaf-rawptr56")) {
-        [[maybe_unused]] const auto _x_th_1 = acc;
-        [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{1}, int64_t{0}, reg), _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(
-          int64_t{35},
-          int64_t{0},
-          ((al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) ? int64_t{56} : int64_t{60})
-        ), _x_th_2);
-        [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{0}), _x_th_3);
-        return xa_be_x64_leaf_chk_loop_td(
-          al_tail(params),
-          al_fx_add(pos, int64_t{1}),
-          al_fx_add(gi, int64_t{1}),
-          win64_p,
-          use_bias,
-          _x_th_4
         );
       } else {
         return xa_be_x64_leaf_chk_loop_td(
@@ -2207,16 +2238,6 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       if (al_equal(fty, "i64") || al_equal(fty, "int")) {
         const auto a1 = al_if(al_truthy(seen_i64), [&]() { return al_cons(al_list(int64_t{25}, int64_t{0}, int64_t{9}), al_cons(al_list(int64_t{148}, int64_t{9}, reg, int64_t{10}, int64_t{0}, int64_t{0}), acc)); }, [&]() { return al_cons(al_list(int64_t{148}, int64_t{0}, reg, int64_t{10}, int64_t{0}, int64_t{0}), acc); });
         return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), al_fx_add(gi, int64_t{1}), true, a1);
-      } else if (al_equal(fty, "u64") ||
-        al_equal(fty, "c-ptr") ||
-        al_equal(fty, "leaf-ptr56") ||
-        al_equal(fty, "leaf-rawptr56")) {
-        const auto a1 = al_cons(al_list(int64_t{25}, int64_t{11}, int64_t{9}), al_cons(al_list(
-          int64_t{35},
-          int64_t{9},
-          ((al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) ? int64_t{56} : int64_t{60})
-        ), al_cons(al_list(int64_t{1}, int64_t{9}, reg), acc)));
-        return xa_be_x64_leaf_chk_i64_or_loop(al_tail(params), al_fx_add(gi, int64_t{1}), seen_i64, a1);
       } else {
         return xa_be_x64_leaf_chk_i64_or_loop(
           al_tail(params),
@@ -2275,11 +2296,22 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+/// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+/// coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
 [[nodiscard]] AlVal xa_be_x64_leaf_chk_args_td(auto params, auto win64_p, auto acc) {
+  const auto a_p = xa_be_x64_leaf_chk_or_grp(params, int64_t{0}, int64_t{0}, win64_p, true, nullptr, acc);
+  const auto a_u = xa_be_x64_leaf_chk_or_grp(
+    params,
+    int64_t{0},
+    int64_t{0},
+    win64_p,
+    nullptr,
+    nullptr,
+    a_p
+  );
   const auto ni64 = xa_be_x64_leaf_cnt_i64(params, int64_t{0});
   const auto use_bias = (ni64 >= int64_t{2});
-  const auto a0 = al_if(al_truthy(use_bias), [&]() { return al_cons(al_list(int64_t{4}, int64_t{10}, int64_t{1152921504606846976LL}), acc); }, [&]() { return acc; });
+  const auto a0 = al_if(al_truthy(use_bias), [&]() { return al_cons(al_list(int64_t{4}, int64_t{10}, int64_t{1152921504606846976LL}), a_u); }, [&]() { return a_u; });
   if (al_truthy(use_bias) &&
     (!al_truthy(win64_p)) &&
     (xa_be_x64_leaf_cnt_gpr(params, int64_t{0}) <= int64_t{5})) {

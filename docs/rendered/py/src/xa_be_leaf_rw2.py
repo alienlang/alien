@@ -4001,9 +4001,13 @@ def xa_be_leaf_rw_r5u64a_one_sl(ref, cm, kind, _hn, call_i, jp, a, b, ex, _hb):
                 )
                 okb = xa_be_leaf_rb_mk(okn, None, cons(ni, post), xa_be_leaf_rb_term(hb), None)
                 blb = xa_be_leaf_rb_mk(bln, None, None, xa_be_leaf_rw_bail_term(), ["cold"])
-                r2 = xa_be_leaf_rw_log(
-                    xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(r1, hn, okb), okn, blb),
-                    [sym("r9g"), hn, okn, bln, jp]
+                r2 = xa_be_leaf_rw_excl_split(
+                    xa_be_leaf_rw_log(
+                        xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(r1, hn, okb), okn, blb),
+                        [sym("r9g"), hn, okn, bln, jp]
+                    ),
+                    hn,
+                    okn
                 )
                 return xa_be_leaf_rw_log(
                     xa_be_leaf_rw_log(r2, [sym("r5u64a"), okn, jp, "call.rt"]),

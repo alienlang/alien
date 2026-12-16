@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_dbp_mark_ops/2, xa_air_dbp_mark_facts/2, xa_air_dbp_filter/3, xa_air_opt_drop_dead_bp_fn/1, xa_air_uiv_in_edges/6, xa_air_uiv_set_nth/4, xa_air_uiv_fact_refs/5, xa_air_uiv_find_vbits/4, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_shake_mod_data/1]).
 
@@ -2357,9 +2357,13 @@ xa_air_opt_l_sr_bitcast(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M,
         true -> xa_air_v_op_arg1(SrcOp);
         false -> nil
     end,
-    STy = case (SVar =:= nil orelse SVar =:= []) of
+    STy0 = case (SVar =:= nil orelse SVar =:= []) of
         true -> "";
-        false -> al_str(xa_air_v_op_type(SrcOp, Valtbl))
+        false -> xa_air_v_op_type(SrcOp, Valtbl)
+    end,
+    STy = case is_list(STy0) of
+        true -> STy0;
+        false -> al_str(STy0)
     end,
     Sd = case (SVar =:= nil orelse SVar =:= []) of
         true -> nil;
@@ -4772,6 +4776,7 @@ xa_qs_marker_p(Hd) ->
 
 %% Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
 %% `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
+% !caps: (!fs-ro !try)
 xa_air_m4b_wproof_route(Cmod, TopFn, Prof, Chk) ->
     Sr = xa_air_l_scan_cmod(Cmod, TopFn, nil),
     Sigs = case al_truthy(xa_air_err_p(Sr)) of

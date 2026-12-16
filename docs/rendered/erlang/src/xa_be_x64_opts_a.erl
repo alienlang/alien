@@ -3921,7 +3921,15 @@ xa_be_x64_xs_peep(Ir, Fr, HasFpGetP, SafeSlotMin) ->
                     end,
                     xa_be_x64_xs_bwd(lists:reverse(F), 65535, nil, nil)
             end,
-            xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(S1, nil), nil, nil)
+            Pm = xa_be_x64_xs_post_mask(S1, 0),
+            S2 = case ((Pm band 1) =:= 0) of
+                true -> S1;
+                false -> xa_be_x64_fcmp_br_opt(S1, nil)
+            end,
+            case ((Pm band 2) =:= 0) of
+                true -> S2;
+                false -> xa_be_x64_xs_dep_break(S2, nil, nil)
+            end
     end.
 
 %% Scan template DAG `tdag` to compute node use-counts, `iv-uses`, `ones`/`zero`/`mul` flags, and `mul-inv`.

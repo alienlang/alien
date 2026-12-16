@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 144 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1278,7 +1278,42 @@ function xaBeX64LeafCntI64(params, n) {
 
 /**
  * Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+ * Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+ * into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+ * using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+ */
+// local
+function xaBeX64LeafChkOrGrp(params, pos, gi, win64P, ptr56P, seen, acc) {
+  if ((params === null)) {
+    if (al_truthy(seen)) {
+      return cons([25n, 11n, 0n], cons([35n, 0n, (al_truthy(ptr56P) ? 56n : 60n)], acc));
+    } else {
+      return acc;
+    }
+  } else {
+    const fty = xaBeX64ParamFty(head(params));
+    if (al_equal(fty, "f64")) {
+      return xaBeX64LeafChkOrGrp(tail(params), al_wrap((pos + 1n)), gi, win64P, ptr56P, seen, acc);
+    } else {
+      const reg = (al_truthy(win64P) ? nth(pos, [1n, 2n, 8n, 9n]) : nth(gi, [7n, 6n, 2n, 1n, 8n, 9n]));
+      const hit = (
+        al_truthy(ptr56P)
+          ? (al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56"))
+          : (al_equal(fty, "u64") || al_equal(fty, "c-ptr"))
+      );
+      const a1 = (
+        al_truthy(hit)
+          ? (al_truthy(seen) ? cons([25n, 0n, reg], acc) : cons([1n, 0n, reg], acc))
+          : acc
+      );
+      return xaBeX64LeafChkOrGrp(tail(params), al_wrap((pos + 1n)), al_wrap((gi + 1n)), win64P, ptr56P, (al_truthy(seen) ? seen : hit), a1);
+    }
+  }
+}
+
+/**
  * On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+ * Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
  */
 function xaBeX64LeafChkLoopTd(params, pos, gi, win64P, useBias, acc) {
   if ((params === null)) {
@@ -1303,18 +1338,6 @@ function xaBeX64LeafChkLoopTd(params, pos, gi, win64P, useBias, acc) {
         const __th_5 = cons([27n, 0n, reg], __th_4);
         const __th_6 = cons([25n, 11n, 0n], __th_5);
         return xaBeX64LeafChkLoopTd(tail(params), al_wrap((pos + 1n)), al_wrap((gi + 1n)), win64P, useBias, __th_6);
-      } else if ((al_equal(fty, "u64") ||
-        al_equal(fty, "c-ptr") ||
-        al_equal(fty, "leaf-ptr56") ||
-        al_equal(fty, "leaf-rawptr56"))) {
-        const __th_1 = acc;
-        const __th_2 = cons([1n, 0n, reg], __th_1);
-        const __th_3 = cons(
-          [35n, 0n, ((al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) ? 56n : 60n)],
-          __th_2
-        );
-        const __th_4 = cons([25n, 11n, 0n], __th_3);
-        return xaBeX64LeafChkLoopTd(tail(params), al_wrap((pos + 1n)), al_wrap((gi + 1n)), win64P, useBias, __th_4);
       } else {
         return xaBeX64LeafChkLoopTd(tail(params), al_wrap((pos + 1n)), al_wrap((gi + 1n)), win64P, useBias, acc);
       }
@@ -1357,18 +1380,6 @@ function xaBeX64LeafChkI64OrLoop(params, gi, seenI64, acc) {
             : cons([148n, 0n, reg, 10n, 0n, 0n], acc)
         );
         return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), true, a1);
-      } else if ((al_equal(fty, "u64") ||
-        al_equal(fty, "c-ptr") ||
-        al_equal(fty, "leaf-ptr56") ||
-        al_equal(fty, "leaf-rawptr56"))) {
-        const a1 = cons(
-          [25n, 11n, 9n],
-          cons(
-            [35n, 9n, ((al_equal(fty, "leaf-ptr56") || al_equal(fty, "leaf-rawptr56")) ? 56n : 60n)],
-            cons([1n, 9n, reg], acc)
-          )
-        );
-        return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), seenI64, a1);
       } else {
         return xaBeX64LeafChkI64OrLoop(tail(params), al_wrap((gi + 1n)), seenI64, acc);
       }
@@ -1422,11 +1433,16 @@ function xaBeX64LeafNnTestRax(params, gi, seen, acc) {
   }
 }
 
-/** Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`. */
+/**
+ * Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+ * coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
+ */
 function xaBeX64LeafChkArgsTd(params, win64P, acc) {
+  const aP = xaBeX64LeafChkOrGrp(params, 0n, 0n, win64P, true, null, acc);
+  const aU = xaBeX64LeafChkOrGrp(params, 0n, 0n, win64P, null, null, aP);
   const ni64 = xaBeX64LeafCntI64(params, 0n);
   const useBias = al_bool((ni64 >= 2n));
-  const a0 = (al_truthy(useBias) ? cons([4n, 10n, 1152921504606846976n], acc) : acc);
+  const a0 = (al_truthy(useBias) ? cons([4n, 10n, 1152921504606846976n], aU) : aU);
   if ((al_truthy(useBias) && (!al_truthy(win64P)) && (xaBeX64LeafCntGpr(params, 0n) <= 5n))) {
     return xaBeX64LeafChkI64OrLoop(params, 0n, null, a0);
   } else {

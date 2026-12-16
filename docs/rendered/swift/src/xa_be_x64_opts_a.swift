@@ -3516,7 +3516,13 @@ func xaBeX64XsPeep(_ ir: Any?, _ fr: Any?, _ hasFpGetP: Any?, _ safeSlotMin: Any
                 return xaBeX64XsBwd(reverse(f), 65535, nil, nil)
             }
         }())
-        return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, nil), nil, nil)
+        let pm = xaBeX64XsPostMask(s1, 0)
+        let s2 = ((pm & 1) == 0 ? s1 : xaBeX64FcmpBrOpt(s1, nil))
+        if (pm & 2) == 0 {
+            return s2
+        } else {
+            return xaBeX64XsDepBreak(s2, nil, nil)
+        }
     }
 }
 

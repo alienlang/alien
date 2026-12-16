@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2977,7 +2977,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
   const auto src_op = al_if(al_truthy(ok2), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return nullptr; });
   const auto s_var = al_if((al_truthy(ok2) && al_eq(xa_air_v_op_tag(src_op), al_sym("var"))), [&]() { return xa_air_v_op_arg1(src_op); }, [&]() { return nullptr; });
-  const auto s_ty = al_if(al_is_null(s_var), [&]() { return ""; }, [&]() { return al_str(xa_air_v_op_type(src_op, valtbl)); });
+  const auto s_ty0 = al_if(al_is_null(s_var), [&]() { return ""; }, [&]() { return xa_air_v_op_type(src_op, valtbl); });
+  const auto s_ty = al_if(al_is_str(s_ty0), [&]() { return s_ty0; }, [&]() { return al_str(s_ty0); });
   const auto sd = al_if(al_is_null(s_var), [&]() { return nullptr; }, [&]() { return al_get(def_m, s_var); });
   const auto ci = al_if((al_truthy(ok2) && al_equal(dty, "f64")), [&]() { return xa_air_opt_l_op_const_i64(src_op, ci64_m); }, [&]() { return nullptr; });
   if ((!al_is_null(ci)) &&
@@ -5474,6 +5475,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
 /// `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_air_m4b_wproof_route(auto cmod, auto top_fn, auto prof, auto chk) {
   const auto sr = xa_air_l_scan_cmod(cmod, top_fn, nullptr);
   const auto sigs = [&]() -> AlVal {

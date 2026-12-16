@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4166,11 +4166,38 @@ pub fn xa_air_ra_lx_reloc_fixed(fi: i64, rs: Val, s: i64, cx: Val, active: Val, 
 }
 
 /// Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+/// Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+// local
+fn xa_air_ra_recoal_has_cand_p(ivs: Val, loc_map: Val) -> bool {
+    if ivs.is_none() {
+        None
+    } else {
+        let iv = head(ivs);
+        if (((!xa_air_ra_iv_ein(iv).is_none()) || (!xa_air_ra_iv_eout(iv).is_none())) &&
+            (iv[2] >= 0) &&
+            iv[6].is_none() &&
+            xa_air_ra_iv_croot(iv).is_none() &&
+            stringp(loc_map.get(iv[0]))) {
+            true
+        } else {
+            xa_air_ra_recoal_has_cand_p(tail(ivs), loc_map)
+        }
+    }
+}
+
 pub fn xa_air_ra_lx_recoal_only(sorted_ivs: Val, cx: Val, st: Val) -> Val {
-    let n = cx[4].len();
-    let occ = xa_air_ra_lx_refill_occ(sorted_ivs, st[0], cx[5], xa_air_list_to_vec(xa_air_w13b_n_nils(n, None)));
-    let lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, st[0], occ, st[4]);
-    vec![lm1, st[1], st[2], st[3], st[4], st[5]]
+    let ecw = (if (cx.len() > 14) { cx[14] } else { None });
+    let lm0 = st[0];
+    if (ecw.is_none() ||
+        (ecw.len() == 0) ||
+        (!(al_truthy(&(xa_air_ra_recoal_has_cand_p(sorted_ivs, lm0)))))) {
+        st
+    } else {
+        let n = cx[4].len();
+        let occ = xa_air_ra_lx_refill_occ(sorted_ivs, lm0, cx[5], xa_air_list_to_vec(xa_air_w13b_n_nils(n, None)));
+        let lm1 = xa_air_ra_lx_recoal_loop(sorted_ivs, cx, lm0, occ, st[4]);
+        vec![lm1, st[1], st[2], st[3], st[4], st[5]]
+    }
 }
 
 /// Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
