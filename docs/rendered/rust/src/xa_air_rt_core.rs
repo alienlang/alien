@@ -1646,8 +1646,15 @@ fn xa_air_rt_core_gc_part_1() -> Val {
                             vec![sym("u<="), sym("np"), vec![sym("hl-get")]]
                         ]
                     ],
-                    vec![sym("call-void"), "rt_gc_entry"],
-                    vec![sym("$x10"), sym("p"), vec![sym("hp-get")], sym("np"), vec![sym("+"), sym("p"), sym("sz")]],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("tc-load"), sym("nursery-start")], 0],
+                        vec![
+                            sym("progn"),
+                            vec![sym("call-void"), "rt_gc_entry"],
+                            vec![sym("$x10"), sym("p"), vec![sym("hp-get")], sym("np"), vec![sym("+"), sym("p"), sym("sz")]]
+                        ]
+                    ],
                     vec![
                         sym("$x11"),
                         vec![
@@ -2380,6 +2387,11 @@ fn xa_air_rt_core_gc_part_2() -> Val {
                         vec![sym("tc-store"), sym("nursery-start"), sym("m")],
                         vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("m"), sym("new_sz")]],
                         vec![sym("tc-store"), sym("nursery-size"), sym("new_sz")],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("tc-load"), sym("semi-size")], 0],
+                            vec![sym("tc-store"), sym("semi-size"), sym("new_sz")]
+                        ],
                         vec![sym("hp-set"), sym("m")],
                         vec![sym("hl-set"), vec![sym("+"), sym("m"), sym("new_sz")]]
                     ],
