@@ -5341,6 +5341,8 @@
     (run-pure-a64 repo-dir alien tmp-dir "h2_ws_r68" "tests/h2_ws_r68_regress_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress Huffman limit allocation" "tests/h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") (list "huff-alloc") "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0) (all-modes))
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress per-encoder setup allocation (256 encoders)" "tests/h2_ws_regress_test.aln"
+      (list "--strict-types" "--caps" "none") (list "enc-alloc") "H2WS_ENC_ALLOC_OK" (mem-limits 1048576 8388608 0) (all-modes))
     (run-modes repo-dir alien "h2_ws_hostile crafted attacks + 100,000 mutants + Go/Node oracles" "tests/h2_ws_hostile_test.aln"
       (list "--strict-types" "--caps" "io,try,fs-ro,fs,exec") "H2WS_HOSTILE_OK ALL_TESTS_PASSED" (all-modes))
     (run-h2ws-hostile-a64 repo-dir alien tmp-dir)))
