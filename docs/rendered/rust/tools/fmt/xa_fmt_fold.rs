@@ -1036,7 +1036,7 @@ pub fn xaf_collect_scope_defs(items: Val, topdefs: Val, mcnts: Val) -> Val {
                     xaf_add_struct_form_defs(sn, hdr_nd, tail(tail(xs)), topdefs)
                 };
                 xaf_collect_scope_defs(tail(items), t2, mcnts)
-            } else if ((hn == "newtype") && pairp(tail(xs))) {
+            } else if (((hn == "newtype") || (hn == "macros/newtype")) && pairp(tail(xs))) {
                 let sn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
                 let t2 = (if sn.is_none() { topdefs } else { xaf_t21a_add_newtype_defs(sn, tail(tail(xs)), topdefs) });
                 xaf_collect_scope_defs(tail(items), t2, mcnts)

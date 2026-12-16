@@ -623,24 +623,46 @@ def xan_t18_eval_vec_make_brs(brs, exp_k, genv, acc):
                     )
                     if (not (exp_ref is None))
                     else (
-                        lambda ek:
+                        lambda has_exp:
                             (
-                                lambda rk:
+                                lambda ek:
                                     (
-                                        lambda s2:
+                                        lambda rk:
                                             (
-                                                lambda ar:
+                                                cons(None, ("vec-make element type mismatch: expected " + str(ek) + ", got " + str(vk)))
+                                                if (al_truthy(has_exp) and (not al_truthy(xan_kind_guard_compat_p(vk, ek, True))))
+                                                else xan_let_ok(
+                                                    (s1b(
+                                                        (
+                                                            xan_vc_prove_range(s1, vid, xan_fx_min(), xan_fx_max(), "vec-make i64 fix61")
+                                                            if ((al_eq(vk, sym("int")) and
+                                                                    ((not al_truthy(has_exp)) or
+                                                                        al_eq(ek, sym("int")) or
+                                                                        al_truthy(xan_kind_opt_or_union_has_int_p(ek)))) or
+                                                                (al_eq(vk, sym("exint")) and
+                                                                    al_truthy(has_exp) and
+                                                                    (al_eq(ek, sym("int")) or al_truthy(xan_kind_opt_or_union_has_int_p(ek)))))
+                                                            else cons(True, s1)
+                                                        )
+                                                    ))(),
                                                     (
-                                                        lambda lr:
+                                                        lambda s2:
                                                             (
-                                                                lambda s3:
-                                                                    xan_t18_eval_vec_make_brs(tail(brs), exp_k, genv, cons([head(ar), rk, s3], acc))
-                                                            )(xan_st_add_eq_int(tail(lr), xan_lin_sub(xan_lin_var(head(lr)), xan_lin_var(nid))))
-                                                    )(xan_st_vlen(tail(ar), head(ar)))
-                                            )(xan_st_app(s2, "vec-make", sym("vec-make"), [nid, vid], rk))
-                                    )(xan_t18_mark_utd_elem(s1, vid, vk))
-                            )(cons(sym("vec"), ek))
-                    )((tail(exp_k) if (pairp(exp_k) and al_eq(head(exp_k), sym("vec"))) else xan_strip_utd(vk)))
+                                                                lambda ar:
+                                                                    (
+                                                                        lambda lr:
+                                                                            (
+                                                                                lambda s3:
+                                                                                    xan_t18_eval_vec_make_brs(tail(brs), exp_k, genv, cons([head(ar), rk, s3], acc))
+                                                                            )(xan_st_add_eq_int(tail(lr), xan_lin_sub(xan_lin_var(head(lr)), xan_lin_var(nid))))
+                                                                    )(xan_st_vlen(tail(ar), head(ar)))
+                                                            )(xan_st_app(s2, "vec-make", sym("vec-make"), [nid, vid], rk))
+                                                    )(xan_t18_mark_utd_elem(s1b, vid, vk))
+                                                )
+                                            )
+                                    )(cons(sym("vec"), ek))
+                            )((tail(exp_k) if al_truthy(has_exp) else xan_strip_utd(vk)))
+                    )((pairp(exp_k) and al_eq(head(exp_k), sym("vec"))))
                 )
             )
 
@@ -1424,7 +1446,7 @@ def xan_t18_eval_op(hd, args, alen, env, st, genv, exp_k):
                 if (pairp(exp_k) and al_eq(head(exp_k), sym("vec")))
                 else None
             )
-            ek = (None if (ref_k is None) else xan_t12_ref_k_base(ref_k))
+            ek = (xan_t12_ref_k_base(ref_k) if (not (ref_k is None)) else (tail(exp_k) if (pairp(exp_k) and al_eq(head(exp_k), sym("vec"))) else None))
             return xan_let_ok(
                 (ar(xan_vc_eval_args_typed(args, [sym("int"), ek], env, st, genv)))(),
                 xan_t18_eval_vec_make_brs(ar, exp_k, genv, None)

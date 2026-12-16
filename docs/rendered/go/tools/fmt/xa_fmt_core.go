@@ -1483,7 +1483,8 @@ func xafCollectImportsPass2(items any, mmods any, bmap any) any {
 	return xafCollectImportsPass2In(items, mmods, bmap, nil)
 }
 
-// Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+// Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+// resolution), and nominal `struct`/`data` declarations in one scope.
 func xafCollectScopeTypes(items any, owner any, acc any) any {
 	if (items == nil) {
 		return acc
@@ -1492,7 +1493,10 @@ func xafCollectScopeTypes(items any, owner any, acc any) any {
 		if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1))) {
 			xs := alAt(nd, 1)
 			hn := xafSymLow(xafItemNode(alHead(xs)))
-			if (alEqual(hn, "type") && (xafListLen(xs) == 3)) {
+			if ((alEqual(hn, "type") && (xafListLen(xs) == 3)) ||
+				((alEqual(hn, "newtype") || alEqual(hn, "macros/newtype")) &&
+					(xafListLen(xs) >= 3) &&
+					(xafListLen(xs) <= 4))) {
 				hdrNd := xafItemNode(alHead(alTail(xs)))
 				tname := xafTypeHdrName(hdrNd)
 				return xafCollectScopeTypes(
@@ -1500,10 +1504,7 @@ func xafCollectScopeTypes(items any, owner any, acc any) any {
 					owner,
 					func() any { if (tname == nil) { return acc }; return alPut(acc, tname, []any{xafTypeHdrTparams(hdrNd), xafItemNode(nth(2, xs)), owner, tname}) }(),
 				)
-			} else if ((alEqual(hn, "struct") ||
-					alEqual(hn, "defstruct") ||
-					alEqual(hn, "data") ||
-					alEqual(hn, "newtype")) &&
+			} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) &&
 				pairp(alTail(xs))) {
 				hdrNd := xafItemNode(alHead(alTail(xs)))
 				sname := xafTypeHdrName(hdrNd)
@@ -1698,6 +1699,7 @@ func xafCollectEvarsItems(items any, acc any) any {
 					alEqual(hn, "defstruct") ||
 					alEqual(hn, "data") ||
 					alEqual(hn, "newtype") ||
+					alEqual(hn, "macros/newtype") ||
 					alEqual(hn, "def") ||
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun") ||

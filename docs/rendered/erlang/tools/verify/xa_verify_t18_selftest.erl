@@ -89,7 +89,11 @@ xan_st_t18_good_open_rec() ->
         (P ++ " (type Full (record (:host str) (:port Port) (:extra i64)))" ++ " (type Narrow (record (:host str) (:port Port) &open))" ++ " (def gp ((r Narrow)) -> i64 (ensures (>= result 1)) (get r ':port))" ++ " (def call-it ((c Full)) -> i64 (ensures (>= result 1)) (gp c))"),
         ("(type Wide (record (:a i64) (:b str) &open)) (type Slim (record (:a i64) &open))" ++ " (def proj ((w Wide)) -> Slim w)"),
         "(type In (record (:z i64))) (type Out (record (:i In) &open)) (def f ((o Out)) -> i64 (get (get o ':i) ':z))",
-        "(type EmptyOpen (record &open)) (def id-open ((r EmptyOpen)) -> EmptyOpen r) (def mk () -> EmptyOpen (map ':x 1))"
+        "(type EmptyOpen (record &open)) (def id-open ((r EmptyOpen)) -> EmptyOpen r) (def mk () -> EmptyOpen (map ':x 1))",
+        "(def mk-nested-vec () -> (vec (vec i64)) (vec-make 2 (vec 1 2)))",
+        "(def mk-nested-empty () -> (vec (vec i64)) (vec-make 2 (vec)))",
+        "(def mk-exint-let ((x int)) -> (vec int) (let ((w (vec-make 2 x))) w))",
+        "(def mk-exint-big () -> (vec int) (vec-make 2 (* 1000000000000 1000000000000)))"
     ].
 
 %% Wave-T18D container-element refinement negatives: `(source . expected-error-substring)`.
@@ -109,6 +113,12 @@ xan_st_t18_bad_containers() ->
         al_cons((P ++ " (def bad ((xs (list Port))) -> (list Port) (let ((ys (cons 0 xs))) ys))"), "could not prove"),
         al_cons((P ++ " (def bad ((xs (list i64))) -> (list Port) (cons 80 xs))"), "Cannot discharge element refinement"),
         al_cons((P ++ " (def bad ((x i64)) -> (vec Port) (vec-make 2 x))"), "could not prove"),
+        al_cons("(def bad () -> (vec i64) (vec-make 2 \"bad\"))", "vec-make element type mismatch"),
+        al_cons("(def bad ((x int)) -> (vec i64) (vec-make 2 x))", "vec-make element type mismatch"),
+        al_cons("(def bad ((x int)) -> (vec i64) (let ((w (vec-make 2 x))) w))", "Return type mismatch"),
+        al_cons("(def bad () -> (vec i64) (vec-make 2 (* 1000000000000 1000000000000)))", "vec-make i64 fix61"),
+        al_cons("(def bad () -> (vec i64) (let ((w (vec-make 2 (* 1000000000000 1000000000000)))) w))", "vec-make i64 fix61"),
+        al_cons("(def bad () -> (vec i64) (let* ((w (vec-make 2 (* 1000000000000 1000000000000)))) w))", "vec-make i64 fix61"),
         al_cons((P ++ " (def bad () -> (vec Port) #(80 0))"), "could not prove"),
         al_cons((P ++ " (def bad ((v (vec Port))) -> (vec Port) (requires (> (vec-len v) 0)) (vec-set v 0 0))"), "could not prove"),
         al_cons((P ++ " (def bad ((v (vec Port))) -> i64 (requires (> (vec-len v) 0)) (vec-ref (put v 0 0) 0))"), "could not prove"),

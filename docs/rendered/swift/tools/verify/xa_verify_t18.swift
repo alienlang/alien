@@ -537,13 +537,32 @@ private func xanT18EvalVecMakeBrs(_ brs: Any?, _ expK: Any?, _ genv: Any?, _ acc
                             }())
                         )
                     } else {
-                        let ek = ((pairp(expK) && expK.0 == "vec") ? expK.1 : xanStripUtd(vk))
+                        let hasExp = (pairp(expK) && expK.0 == "vec")
+                        let ek = (hasExp != nil ? expK.1 : xanStripUtd(vk))
                         let rk = ("vec", ek)
-                        let s2 = xanT18MarkUtdElem(s1, vid, vk)
-                        let ar = xanStApp(s2, "vec-make", "vec-make", [nid, vid], rk)
-                        let lr = xanStVlen(ar.1, ar.0)
-                        let s3 = xanStAddEqInt(lr.1, xanLinSub(xanLinVar(lr.0), xanLinVar(nid)))
-                        return xanT18EvalVecMakeBrs(brs.1, expK, genv, ([ar.0, rk, s3], acc))
+                        if (hasExp != nil && !((xanKindGuardCompatP(vk, ek, true)) != nil)) {
+                            return (nil, "vec-make element type mismatch: expected " + String(ek) + ", got " + String(vk))
+                        } else {
+                            return xanLetOk(
+                                (s1b(
+                                    ({
+                                        if ((vk == "int" && (!(hasExp != nil) || ek == "int" || xanKindOptOrUnionHasIntP(ek) != nil)) ||
+                                            (vk == "exint" && hasExp != nil && (ek == "int" || xanKindOptOrUnionHasIntP(ek) != nil))) {
+                                            return xanVcProveRange(s1, vid, xanFxMin(), xanFxMax(), "vec-make i64 fix61")
+                                        } else {
+                                            return (true, s1)
+                                        }
+                                    }())
+                                ))(),
+                                ({
+                                    let s2 = xanT18MarkUtdElem(s1b, vid, vk)
+                                    let ar = xanStApp(s2, "vec-make", "vec-make", [nid, vid], rk)
+                                    let lr = xanStVlen(ar.1, ar.0)
+                                    let s3 = xanStAddEqInt(lr.1, xanLinSub(xanLinVar(lr.0), xanLinVar(nid)))
+                                    return xanT18EvalVecMakeBrs(brs.1, expK, genv, ([ar.0, rk, s3], acc))
+                                }())
+                            )
+                        }
                     }
                 }())
             )
@@ -1326,7 +1345,15 @@ func xanT18EvalOp(_ hd: Any?, _ args: Any?, _ alen: Any?, _ env: Any?, _ st: Any
             return (nil, "vec-make requires 2 args")
         } else {
             let refK = ((pairp(expK) && expK.0 == "vec") ? xanT18RefContainerElemRef(expK) : nil)
-            let ek = (refK == nil ? nil : xanT12RefKBase(refK))
+            let ek = ({
+                if refK != nil {
+                    return xanT12RefKBase(refK)
+                } else if (pairp(expK) && expK.0 == "vec") {
+                    return expK.1
+                } else {
+                    return nil
+                }
+            }())
             return xanLetOk(
                 (ar(xanVcEvalArgsTyped(args, ["int", ek], env, st, genv)))(),
                 xanT18EvalVecMakeBrs(ar, expK, genv, nil)

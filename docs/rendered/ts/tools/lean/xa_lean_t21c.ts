@@ -1235,7 +1235,7 @@ export function xalT21cTypedExpr(hd: string, args: unknown, alen: bigint, vt: un
   }
 }
 
-/** Infer the vector kind of a simple expression during the standalone safety audit. */
+/** Infer the packed-vector kind of an expression during the standalone safety audit. */
 // local
 function xalT21cAuditVecKind(e: unknown, vt: unknown): unknown {
   if (symbolp(e)) {
@@ -1270,8 +1270,19 @@ function xalT21cAuditVecKind(e: unknown, vt: unknown): unknown {
       al_eq(h, sym("f64-vec-from-list")) ||
       al_eq(h, sym("f64-vec-set")))) {
       return sym("f64vec");
-    } else if ((al_truthy(xalT21cVecxOpP(h)) && pairp(tail(e)))) {
+    } else if (((al_eq(h, sym("put")) || al_truthy(xalT21cVecxOpP(h))) && pairp(tail(e)))) {
       return xalT21cAuditVecKind(head(tail(e)), vt);
+    } else if ((al_eq(h, sym("progn")) && pairp(tail(e)))) {
+      return xalT21cAuditVecKind(head(reverse(tail(e))), vt);
+    } else if ((al_eq(h, sym("if")) && pairp(tail(e)) && pairp(tail(tail(e))))) {
+      const kt = xalT21cAuditVecKind(nth(2n, e), vt);
+      if ((!(kt === null))) {
+        return kt;
+      } else if (pairp(tail(tail(tail(e))))) {
+        return xalT21cAuditVecKind(nth(3n, e), vt);
+      } else {
+        return null;
+      }
     } else {
       return null;
     }

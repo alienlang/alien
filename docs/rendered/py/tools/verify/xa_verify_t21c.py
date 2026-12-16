@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -691,29 +691,63 @@ def xan_t21c_vecx_op_p(op):
         )
     )
 
-# Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
-# Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+# Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+# Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+# the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
 # local
-def xan_t21c_vec_fam(k, exp_k, op):
+def xan_t21c_vec_fam(vid, k, st, exp_k, op, check_empty):
     if al_eq(k, sym("i64vec")):
-        return cons(True, [sym("i64vec"), xan_i64vec_cap(), sym("i64vec"), sym("int"), None])
+        return cons(True, [sym("i64vec"), xan_i64vec_cap(), sym("i64vec"), sym("int"), None, st])
     elif al_eq(k, sym("i32vec")):
-        return cons(True, [sym("i32vec"), xan_i32vec_cap(), sym("i32vec"), sym("int"), None])
+        return cons(True, [sym("i32vec"), xan_i32vec_cap(), sym("i32vec"), sym("int"), None, st])
     elif al_eq(k, sym("u8vec")):
-        return cons(True, [sym("u8vec"), xan_u8vec_cap(), sym("u8vec"), sym("int"), None])
+        return cons(True, [sym("u8vec"), xan_u8vec_cap(), sym("u8vec"), sym("int"), None, st])
     elif al_eq(k, sym("f32vec")):
-        return cons(True, [sym("f32vec"), xan_f32vec_cap(), sym("f32vec"), sym("float"), None])
+        return cons(True, [sym("f32vec"), xan_f32vec_cap(), sym("f32vec"), sym("float"), None, st])
     elif al_eq(k, sym("f64vec")):
         return xan_t21c_c10(str(op), "f64-vec is an unmodelled float lane")
     elif (pairp(k) and al_eq(head(k), sym("vec"))):
-        return cons(True, [sym("vec"), 33554432, k, tail(k), xan_t18_ref_container_elem_ref(k)])
-    elif (al_truthy(xan_tuple_kind_p(k)) and al_truthy(xan_all_kinds_equal_p(tail(k)))):
+        return cons(True, [sym("vec"), 33554432, k, tail(k), xan_t18_ref_container_elem_ref(k), st])
+    elif (al_truthy(xan_tuple_kind_p(k)) and
+        pairp(tail(k)) and
+        al_truthy(xan_all_kinds_equal_p(tail(k)))):
         ek = head(tail(k))
-        return cons(True, [sym("vec"), 33554432, cons(sym("vec"), ek), ek, None])
+        return cons(True, [sym("vec"), 33554432, cons(sym("vec"), ek), ek, None, st])
     elif (al_eq(k, sym("vec")) and pairp(exp_k) and al_eq(head(exp_k), sym("vec"))):
-        return cons(True, [sym("vec"), 33554432, exp_k, tail(exp_k), xan_t18_ref_container_elem_ref(exp_k)])
+        if al_truthy(check_empty):
+            lr = xan_st_vlen(st, vid)
+            pr = xan_vc_prove_le(
+                tail(lr),
+                xan_lin_var(head(lr)),
+                (str(op) + " requires empty vec to promote unparameterized vec")
+            )
+            if al_truthy(head(pr)):
+                return cons(
+                    True,
+                    [sym("vec"), 33554432, exp_k, tail(exp_k), xan_t18_ref_container_elem_ref(exp_k), tail(pr)]
+                )
+            else:
+                return cons(None, (str(op) + " cannot promote non-empty unparameterized vec to " + str(exp_k)))
+        else:
+            return cons(True, [sym("vec"), 33554432, exp_k, tail(exp_k), xan_t18_ref_container_elem_ref(exp_k), st])
     else:
         return cons(None, (str(op) + " requires a modelled vector family, got " + str(k)))
+
+# Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`.
+# local
+def xan_t21c_check_unparam_empty_res(op, vk, exp_k, st, res_len_lin):
+    if al_eq(vk, sym("vec")):
+        pr = xan_vc_prove_le(
+            st,
+            res_len_lin,
+            (str(op) + " requires empty result to promote unparameterized vec")
+        )
+        if al_truthy(head(pr)):
+            return pr
+        else:
+            return cons(None, (str(op) + " cannot promote non-empty unparameterized vec to " + str(exp_k)))
+    else:
+        return cons(True, st)
 
 # Intern the vector length of vid, pinning fixed tuple lengths when needed.
 # local
@@ -724,7 +758,7 @@ def xan_t21c_vlen_of(st, vid, k):
 # local
 def xan_t21c_append_one(a_id, b_id, ka, kb, st, exp_k):
     return xan_let_ok(
-        (fa(xan_t21c_vec_fam(ka, exp_k, sym("vec-append"))))(fb(xan_t21c_vec_fam(kb, exp_k, sym("vec-append")))),
+        (fa(xan_t21c_vec_fam(a_id, ka, st, exp_k, sym("vec-append"), True)))(fb(xan_t21c_vec_fam(b_id, kb, al_at(fa, 5), exp_k, sym("vec-append"), True))),
         (cons(None, ("vec-append family mismatch: " + str(al_at(fa, 0)) + " vs " + str(al_at(fb, 0)))) if (not al_eq(al_at(fa, 0), al_at(fb, 0))) else (cons(None, ("vec-append element type mismatch: " + str(al_at(fa, 3)) + " vs " + str(al_at(fb, 3)))) if (al_eq(al_at(fa, 0), sym("vec")) and (not al_equal(al_at(fa, 2), al_at(fb, 2)))) else (
             lambda cap:
                 (
@@ -756,7 +790,7 @@ def xan_t21c_append_one(a_id, b_id, ka, kb, st, exp_k):
                                                 )
                                         )(xan_lin_add(xan_lin_add(xan_lin_var(head(la)), xan_lin_var(head(lb))), xan_lin_const((0 - cap))))
                                 )(xan_t21c_vlen_of(tail(la), b_id, kb))
-                        )(xan_t21c_vlen_of(st, a_id, ka))
+                        )(xan_t21c_vlen_of(al_at(fb, 5), a_id, ka))
                 )(al_at(fa, 2))
         )(al_at(fa, 1))))
     )
@@ -803,7 +837,7 @@ def xan_t21c_push_elem_vc(st, fam, ek, ref_k, x_id, xk, genv):
 # local
 def xan_t21c_push_one(v_id, x_id, vk, xk, st, exp_k, genv):
     return xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, sym("vec-push"))))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, sym("vec-push"), True)))(),
         (
             lambda fam:
                 (
@@ -841,7 +875,7 @@ def xan_t21c_push_one(v_id, x_id, vk, xk, st, exp_k, genv):
                                                                     )((xan_t18_mark_utd_elem(r2, x_id, xk) if al_eq(fam, sym("vec")) else r2))
                                                                 )
                                                         )(xan_lin_add(xan_lin_var(head(lv)), xan_lin_const((1 - cap))))
-                                                )(xan_t21c_vlen_of(st, v_id, vk))
+                                                )(xan_t21c_vlen_of(al_at(fv, 5), v_id, vk))
                                         )(al_at(fv, 4))
                                 )(al_at(fv, 3))
                         )(al_at(fv, 2))
@@ -853,7 +887,7 @@ def xan_t21c_push_one(v_id, x_id, vk, xk, st, exp_k, genv):
 # local
 def xan_t21c_sub_one(v_id, lo_id, hi_id, vk, lok, hik, st, exp_k):
     return xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, sym("vec-sub"))))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, sym("vec-sub"), None)))(),
         (
             cons(None, ("vec-sub requires int bounds, got " + str(lok) + " and " + str(hik)))
             if (not (al_truthy(xan_t21c_int_k_p(lok)) and al_truthy(xan_t21c_int_k_p(hik))))
@@ -865,27 +899,31 @@ def xan_t21c_sub_one(v_id, lo_id, hi_id, vk, lok, hik, st, exp_k):
                                 lambda lv:
                                     (
                                         lambda lid:
-                                            xan_let_ok(
-                                                (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(lo_id, -1), "vec-sub lo >= 0")))(
-                                                    r2(xan_vc_prove_le(r1, xan_lin_diff(lo_id, hi_id), "vec-sub lo <= hi")),
-                                                    r3(xan_vc_prove_le(r2, xan_lin_diff(hi_id, lid), "vec-sub hi <= len"))
-                                                ),
-                                                (
-                                                    lambda ar:
+                                            (
+                                                lambda res_len:
+                                                    xan_let_ok(
+                                                        (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(lo_id, -1), "vec-sub lo >= 0")))(
+                                                            r2(xan_vc_prove_le(r1, xan_lin_diff(lo_id, hi_id), "vec-sub lo <= hi")),
+                                                            r3(xan_vc_prove_le(r2, xan_lin_diff(hi_id, lid), "vec-sub hi <= len")),
+                                                            r4(xan_t21c_check_unparam_empty_res(sym("vec-sub"), vk, exp_k, r3, res_len))
+                                                        ),
                                                         (
-                                                            lambda nid:
+                                                            lambda ar:
                                                                 (
-                                                                    lambda nlr:
+                                                                    lambda nid:
                                                                         (
-                                                                            lambda s4:
-                                                                                cons(True, [nid, rk, s4])
-                                                                        )(xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), xan_lin_diff(hi_id, lo_id))))
-                                                                )(xan_st_vlen(tail(ar), nid))
-                                                        )(head(ar))
-                                                )(xan_st_app(r3, ("vsub:" + str(fam)), cons(sym("vsub"), fam), [v_id, lo_id, hi_id], rk))
-                                            )
+                                                                            lambda nlr:
+                                                                                (
+                                                                                    lambda s4:
+                                                                                        cons(True, [nid, rk, s4])
+                                                                                )(xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), res_len)))
+                                                                        )(xan_st_vlen(tail(ar), nid))
+                                                                )(head(ar))
+                                                        )(xan_st_app(r4, ("vsub:" + str(fam)), cons(sym("vsub"), fam), [v_id, lo_id, hi_id], rk))
+                                                    )
+                                            )(xan_lin_diff(hi_id, lo_id))
                                     )(head(lv))
-                            )(xan_t21c_vlen_of(st, v_id, vk))
+                            )(xan_t21c_vlen_of(al_at(fv, 5), v_id, vk))
                     )(al_at(fv, 2))
             )(al_at(fv, 0))
         )
@@ -895,7 +933,7 @@ def xan_t21c_sub_one(v_id, lo_id, hi_id, vk, lok, hik, st, exp_k):
 # local
 def xan_t21c_takedrop_one(op, v_id, k_id, vk, kk, st, exp_k):
     return xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, op)))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, op, None)))(),
         (
             cons(None, (str(op) + " requires int count, got " + str(kk)))
             if (not al_truthy(xan_t21c_int_k_p(kk)))
@@ -907,27 +945,30 @@ def xan_t21c_takedrop_one(op, v_id, k_id, vk, kk, st, exp_k):
                                 lambda lv:
                                     (
                                         lambda lid:
-                                            xan_let_ok(
-                                                (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(k_id, -1), (str(op) + " k >= 0"))))(r2(xan_vc_prove_le(r1, xan_lin_diff(k_id, lid), (str(op) + " k <= len")))),
-                                                (
-                                                    lambda ar:
+                                            (
+                                                lambda len_rhs:
+                                                    xan_let_ok(
+                                                        (r1(xan_vc_prove_le(tail(lv), xan_lin_var_c(k_id, -1), (str(op) + " k >= 0"))))(
+                                                            r2(xan_vc_prove_le(r1, xan_lin_diff(k_id, lid), (str(op) + " k <= len"))),
+                                                            r3(xan_t21c_check_unparam_empty_res(op, vk, exp_k, r2, len_rhs))
+                                                        ),
                                                         (
-                                                            lambda nid:
+                                                            lambda ar:
                                                                 (
-                                                                    lambda nlr:
+                                                                    lambda nid:
                                                                         (
-                                                                            lambda len_rhs:
+                                                                            lambda nlr:
                                                                                 (
                                                                                     lambda s3:
                                                                                         cons(True, [nid, rk, s3])
                                                                                 )(xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), len_rhs)))
-                                                                        )((xan_lin_var(k_id) if al_eq(op, sym("vec-take")) else xan_lin_diff(lid, k_id)))
-                                                                )(xan_st_vlen(tail(ar), nid))
-                                                        )(head(ar))
-                                                )(xan_st_app(r2, (str(op) + ":" + str(fam)), cons(op, fam), [v_id, k_id], rk))
-                                            )
+                                                                        )(xan_st_vlen(tail(ar), nid))
+                                                                )(head(ar))
+                                                        )(xan_st_app(r3, (str(op) + ":" + str(fam)), cons(op, fam), [v_id, k_id], rk))
+                                                    )
+                                            )((xan_lin_var(k_id) if al_eq(op, sym("vec-take")) else xan_lin_diff(lid, k_id)))
                                     )(head(lv))
-                            )(xan_t21c_vlen_of(st, v_id, vk))
+                            )(xan_t21c_vlen_of(al_at(fv, 5), v_id, vk))
                     )(al_at(fv, 2))
             )(al_at(fv, 0))
         )
@@ -937,7 +978,7 @@ def xan_t21c_takedrop_one(op, v_id, k_id, vk, kk, st, exp_k):
 # local
 def xan_t21c_tail_one(v_id, vk, st, exp_k):
     return xan_let_ok(
-        (fv(xan_t21c_vec_fam(vk, exp_k, sym("vec-tail"))))(),
+        (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, sym("vec-tail"), None)))(),
         (
             lambda fam:
                 (
@@ -946,33 +987,33 @@ def xan_t21c_tail_one(v_id, vk, st, exp_k):
                             lambda lv:
                                 (
                                     lambda lid:
-                                        xan_let_ok(
-                                            (r1(
-                                                xan_vc_prove_le(
-                                                    tail(lv),
-                                                    xan_lin_add(xan_lin_var_c(lid, -1), xan_lin_const(1)),
-                                                    "vec-tail len >= 1"
-                                                )
-                                            ))(),
-                                            (
-                                                lambda ar:
+                                        (
+                                            lambda res_len:
+                                                xan_let_ok(
+                                                    (r1(
+                                                        xan_vc_prove_le(
+                                                            tail(lv),
+                                                            xan_lin_add(xan_lin_var_c(lid, -1), xan_lin_const(1)),
+                                                            "vec-tail len >= 1"
+                                                        )
+                                                    ))(r2(xan_t21c_check_unparam_empty_res(sym("vec-tail"), vk, exp_k, r1, res_len))),
                                                     (
-                                                        lambda nid:
+                                                        lambda ar:
                                                             (
-                                                                lambda nlr:
+                                                                lambda nid:
                                                                     (
-                                                                        lambda s2:
-                                                                            cons(True, [nid, rk, s2])
-                                                                    )(xan_st_add_eq_int(
-                                                                            tail(nlr),
-                                                                            xan_lin_sub(xan_lin_var(head(nlr)), xan_lin_add(xan_lin_var(lid), xan_lin_const(-1)))
-                                                                        ))
-                                                            )(xan_st_vlen(tail(ar), nid))
-                                                    )(head(ar))
-                                            )(xan_st_app(r1, ("vtail:" + str(fam)), cons(sym("vtail"), fam), [v_id], rk))
-                                        )
+                                                                        lambda nlr:
+                                                                            (
+                                                                                lambda s2:
+                                                                                    cons(True, [nid, rk, s2])
+                                                                            )(xan_st_add_eq_int(tail(nlr), xan_lin_sub(xan_lin_var(head(nlr)), res_len)))
+                                                                    )(xan_st_vlen(tail(ar), nid))
+                                                            )(head(ar))
+                                                    )(xan_st_app(r2, ("vtail:" + str(fam)), cons(sym("vtail"), fam), [v_id], rk))
+                                                )
+                                        )(xan_lin_add(xan_lin_var(lid), xan_lin_const(-1)))
                                 )(head(lv))
-                        )(xan_t21c_vlen_of(st, v_id, vk))
+                        )(xan_t21c_vlen_of(al_at(fv, 5), v_id, vk))
                 )(al_at(fv, 2))
         )(al_at(fv, 0))
     )

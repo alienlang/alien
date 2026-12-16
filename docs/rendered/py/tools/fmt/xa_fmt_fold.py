@@ -977,7 +977,7 @@ def xaf_collect_scope_defs(items, topdefs, mcnts):
                 sn = xaf_type_hdr_name(hdr_nd)
                 t2 = (topdefs if (sn is None) else xaf_add_struct_form_defs(sn, hdr_nd, tail(tail(xs)), topdefs))
                 return xaf_collect_scope_defs(tail(items), t2, mcnts)
-            elif (al_equal(hn, "newtype") and pairp(tail(xs))):
+            elif ((al_equal(hn, "newtype") or al_equal(hn, "macros/newtype")) and pairp(tail(xs))):
                 sn = xaf_type_hdr_name(xaf_item_node(head(tail(xs))))
                 t2 = (topdefs if (sn is None) else xaf_t21a_add_newtype_defs(sn, tail(tail(xs)), topdefs))
                 return xaf_collect_scope_defs(tail(items), t2, mcnts)

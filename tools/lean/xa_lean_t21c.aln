@@ -823,7 +823,7 @@
          nil)))
     (t nil)))
 
-;; Infer the vector kind of a simple expression during the standalone safety audit.
+;; Infer the packed-vector kind of an expression during the standalone safety audit.
 (def- xal-t21c-audit-vec-kind ((e any) (vt any)) -> any
   (cond
     ((symbolp e) (get vt e))
@@ -838,7 +838,16 @@
          ((or (eq h 'f32-vec-make) (eq h 'f32-vec-from-list) (eq h 'f32-vec-set)
               (eq h 'f32-vec-add) (eq h 'f32-vec-scale)) 'f32vec)
          ((or (eq h 'f64-vec-make) (eq h 'f64-vec-from-list) (eq h 'f64-vec-set)) 'f64vec)
-         ((and (xal-t21c-vecx-op-p h) (pairp (cdr e))) (xal-t21c-audit-vec-kind (cadr e) vt))
+         ((and (or (eq h 'put) (xal-t21c-vecx-op-p h)) (pairp (cdr e)))
+          (xal-t21c-audit-vec-kind (cadr e) vt))
+         ((and (eq h 'progn) (pairp (cdr e)))
+          (xal-t21c-audit-vec-kind (car (reverse (cdr e))) vt))
+         ((and (eq h 'if) (pairp (cdr e)) (pairp (cddr e)))
+          (let ((kt (xal-t21c-audit-vec-kind (nth 2 e) vt)))
+            (cond
+              ((not (null kt)) kt)
+              ((pairp (cdr (cddr e))) (xal-t21c-audit-vec-kind (nth 3 e) vt))
+              (t nil))))
          (t nil))))
     (t nil)))
 
