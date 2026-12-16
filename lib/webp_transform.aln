@@ -5,9 +5,9 @@
           RgbaReadyU8 rgbareadyu8-data rgbareadyu8-defer-green rgbareadyu8-defer-pal
           RgbaEither RgbaU8 RgbaI32
           decode-transforms decode-transforms-for-rgba decode-transforms-for-rgba-lim
-          decode-transforms-u8-lim decode-transforms-u8-budget decode-transforms-u8-hw
+          decode-transforms-u8-lim decode-transforms-u8-budget decode-transforms-u8-hw decode-alph-u8-hw
           decode-transforms-for-rgba-budget bundle-bits
-          vp8l-pack-rgba vp8l-pack-rgba-u8 alph-extract-u8 alph-extract-i32 alph-unfilter!)
+          vp8l-pack-rgba vp8l-pack-rgba-u8 alph-unfilter!)
   (import result :as res)
   (import webp_huffman :as h)
   (import webp_pixels :as p)
@@ -745,7 +745,7 @@
                (cnt (p/pixmeta-count pm)))
           (cond
             ((fx< pst 0) (res/Err (p/code-err-msg pst)))
-            ((or (fx> cnt 512) (fx> (fx* cnt 64) n))
+            ((or (fx> cnt 512) (fx> (fx* cnt 256) n))
              (if budgeted
                (finish-i32-trs (p/decode-pixels-from-meta-i32 in pm w height limit t) trs height (p/pixmeta-rw pm) t)
                (res/Err "")))
@@ -869,7 +869,7 @@
   ;; Applies the RFC 9649 Section 2.7.1.4 inverse alpha filter (1=horiz, 2=vert, 3=grad) in place, row by row,
   ;; using R4 AVX2/NEON u8-vec-byte-op for vertical filter and packed u32 prefix sum for horizontal (zero PNG R5!).
   (def alph-unfilter! ((buf !u8-vec) (w i64) (h i64) (filt i64) (y i64)) -> !u8-vec
-    (if (or (fx= filt 0) (fx>= y h))
+    (if (or (fx< filt 1) (fx> filt 3) (fx<= w 0) (fx<= h 0) (fx< y 0) (fx>= y h) (fx> w (fx/ (u8-vec-len buf) h)))
       buf
       (let* ((o (fx* y w))
              ((b1 !u8-vec)
@@ -884,8 +884,46 @@
                        (alph-grad-row! b0 w (fx+ o 1) (fx+ o w) v0 t0)))))))
         (alph-unfilter! b1 w h filt (fx+ y 1)))))
 
-  ;; Extracts green-only ALPH plane from an R5 RgbaReadyU8 (R4 SIMD macc for non-palette, fast LUT for shift=1) and unfilters.
-  (def alph-extract-u8 ((rdu RgbaReadyU8) (w i64) (h i64) (filt i64)) -> u8-vec
+  ;; Extracts green channel from i32-vec into !u8-vec.
+  (def- alph-g-i32! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n) out (alph-g-i32! src (fx+ i 1) n (u8-vec-set out i (fxand (fxshr (i32-vec-ref src i) 8) 255)))))
+
+  ;; Extracts palette-mapped green channel from i32-vec into !u8-vec.
+  (def- alph-pal-i32! ((src i32-vec) (gpal u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (alph-pal-i32! src gpal (fx+ i 1) n
+                     (u8-vec-set out i (u8-vec-ref gpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))))
+
+  ;; Internal dual-budget R5-first VP8L decoder; pack-mode < 0 is strictly private ALPH-only deferred mode.
+  (def- decode-transforms-u8-core ((in h/BitInput) (bit0 i64) (w i64) (height i64)
+                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)
+                                   (r5-ok i64) (pack-mode i64))
+                                   -> (res/Result (pair RgbaEither (pair i64 i64)) str)
+    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels))))
+      (cond
+        ((or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
+         (res/Err "webp: invalid image stream"))
+        ((fx< rem-work 0) (res/Err "webp: animation work limit exceeded"))
+        ((or (fx< (fx* w height) 1024) (fx> (fx* w height) 16777216) (fx> w 16384)
+             (fx< (fxshr (h/bitinput-end in) 3) 16) (fx> (fxshr (h/bitinput-end in) 3) 134217728)
+             (fx= r5-ok 0))
+         (match (transforms-budget in bit0 w height 0 nil limit cap rem-lut rem-work 1)
+           ((res/Err e) (res/Err e))
+           ((res/Ok rdb) (res/Ok (cons (RgbaI32 (car rdb)) (cdr rdb))))))
+        (t (transforms-u8 in bit0 w height 0 nil limit cap rem-lut rem-work t pack-mode)))))
+
+  ;; Dual-budget R5-first VP8L RGBA decoder taking pre-probed r5-ok (0/1) and pack-inplace (0=deferred ARGB, >0=in-place RGBA).
+  (def decode-transforms-u8-hw ((in h/BitInput) (bit0 i64) (w i64) (height i64)
+                                (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)
+                                (r5-ok i64) (pack-inplace i64))
+                                -> (res/Result (pair RgbaEither (pair i64 i64)) str)
+    (decode-transforms-u8-core in bit0 w height limit max-pixels rem-lut rem-work r5-ok
+                               (if (fx> pack-inplace 0) (fx* w height) 0)))
+
+  ;; Extracts green-only ALPH plane from an internal R5 RgbaReadyU8 via 4x-unrolled u8-vec-set-u32, 256-entry
+  ;; palette LUT, or shift=1 2-pixel LUT, then applies inverse ALPH filtering in place.
+  (def- alph-extract-u8 ((rdu RgbaReadyU8) (w i64) (h i64) (filt i64)) -> u8-vec
     (let* ((src (rgbareadyu8-data rdu))
            (pal (rgbareadyu8-defer-pal rdu))
            (plen (i32-vec-len pal))
@@ -898,19 +936,8 @@
                    (alph-s1-u8! src (alph-lut2 gp 0 0 (i32-vec-make 256 0)) w h (p/ceil-shift w 1) 0 (u8-vec-make n 0)))))))
       (freeze-u8v (alph-unfilter! buf w h filt 0))))
 
-  ;; Extracts green channel from i32-vec into !u8-vec.
-  (def- alph-g-i32! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n) out (alph-g-i32! src (fx+ i 1) n (u8-vec-set out i (fxand (fxshr (i32-vec-ref src i) 8) 255)))))
-
-  ;; Extracts palette-mapped green channel from i32-vec into !u8-vec.
-  (def- alph-pal-i32! ((src i32-vec) (gpal u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (alph-pal-i32! src gpal (fx+ i 1) n
-                     (u8-vec-set out i (u8-vec-ref gpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))))
-
-  ;; Extracts green-only ALPH plane from an i32 RgbaReady (handling deferred unbundled palette) and unfilters in place.
-  (def alph-extract-i32 ((rd RgbaReady) (w i64) (h i64) (filt i64)) -> u8-vec
+  ;; Extracts green-only ALPH plane from an internal i32 RgbaReady (handling deferred unbundled palette) and unfilters in place.
+  (def- alph-extract-i32 ((rd RgbaReady) (w i64) (h i64) (filt i64)) -> u8-vec
     (let* ((src (rgbaready-data rd))
            (pal (rgbaready-defer-pal rd))
            (n (fx* w h))
@@ -920,24 +947,18 @@
               (alph-g-i32! src 0 n (u8-vec-make n 0)))))
       (freeze-u8v (alph-unfilter! buf w h filt 0))))
 
-  ;; Dual-budget R5-first VP8L decoder taking pre-probed r5-ok (0/1) and pack-inplace (-1=ALPH, 0=ARGB, 1=RGBA) flags.
-  (def decode-transforms-u8-hw ((in h/BitInput) (bit0 i64) (w i64) (height i64)
-                                (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)
-                                (r5-ok i64) (pack-inplace i64))
-                                -> (res/Result (pair RgbaEither (pair i64 i64)) str)
-    (let ((cap (cond ((fx< max-pixels 0) 0) ((fx> max-pixels 33554432) 33554432) (t max-pixels))))
-      (cond
-        ((or (fx<= w 0) (fx<= height 0) (fx<= cap 0) (fx> w (fx/ cap height)))
-         (res/Err "webp: invalid image stream"))
-        ((fx< rem-work 0) (res/Err "webp: animation work limit exceeded"))
-        ((or (fx< (fx* w height) 1024) (fx> (fx* w height) 16777216) (fx> w 16384)
-             (fx< (fxshr (h/bitinput-end in) 3) 16) (fx> (fxshr (h/bitinput-end in) 3) 134217728)
-             (fx= r5-ok 0))
-         (match (transforms-budget in bit0 w height 0 nil limit cap rem-lut rem-work 1)
-           ((res/Err e) (res/Err e))
-           ((res/Ok rdb) (res/Ok (cons (RgbaI32 (car rdb)) (cdr rdb))))))
-        (t (transforms-u8 in bit0 w height 0 nil limit cap rem-lut rem-work t
-                          (cond ((fx< pack-inplace 0) -1) ((fx> pack-inplace 0) (fx* w height)) (t 0)))))))
+  ;; Dual-budget R5-first VP8L green-only ALPH decoder: privately handles deferred 16/256-entry palettes
+  ;; and green-invariant transforms, extracts the green channel, and applies inverse ALPH filter filt (0..3).
+  (def decode-alph-u8-hw ((in h/BitInput) (bit0 i64) (w i64) (height i64) (filt i64)
+                          (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64) (r5-ok i64))
+                          -> (res/Result (pair u8-vec (pair i64 i64)) str)
+    (match (decode-transforms-u8-core in bit0 w height limit max-pixels rem-lut rem-work r5-ok -1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rdub)
+       (let ((buds (cdr rdub)))
+         (match (car rdub)
+           ((RgbaU8 rdu) (res/Ok (cons (alph-extract-u8 rdu w height filt) buds)))
+           ((RgbaI32 rd) (res/Ok (cons (alph-extract-i32 rd w height filt) buds))))))))
 
   ;; Dual-budget R5-first VP8L decoder threading (rem-lut, rem-work) with single-pass in-place i32 fallback.
   (def decode-transforms-u8-budget ((in h/BitInput) (bit0 i64) (w i64) (height i64)
