@@ -33,6 +33,7 @@
         (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")
         (list "tests/media/r4_simd_test.aln" "MEDIA_R4_SIMD_OK")
         (list "tests/media/r5_simd_test.aln" "MEDIA_R5_SIMD_OK")
+        (list "tests/media/r5_m1i_jdec_test.aln" "MEDIA_R5_M1I_JDEC_OK")
         (list "tests/media/r5_pool_cap_test.aln" "MEDIA_R5_POOL_CAP_OK")
         (list "tests/media/exif_test.aln" "MEDIA_EXIF_OK")
         (list "tests/media/webp_vp8_enc_test.aln" "MEDIA_WEBP_VP8_ENC_OK")
@@ -337,6 +338,7 @@
     (let* ((caps (cond
                    ((equal file "tests/media/r4_simd_test.aln") "io,fs,try")
                    ((equal file "tests/media/r5_simd_test.aln") "io,try")
+                   ((equal file "tests/media/r5_m1i_jdec_test.aln") "io")
                    ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
                    (t "io,fs")))
            (r (sh/exec-cmd (append (list (timeout-path) secs alien)
