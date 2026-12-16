@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -575,6 +575,54 @@ function xaBeX64ScrubLhFill(lhs: unknown, ivs: unknown, locMap: unknown, vmap: u
   }
 }
 
+/**
+ * True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+ * that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+ */
+// local
+function xaBeX64AnyDeadGcWrP(ivs: unknown, lo: bigint, hi: bigint, locMap: unknown, liveM: unknown, kRoots: bigint, nGc: bigint): boolean {
+  if ((ivs === null)) {
+    return null;
+  } else {
+    const iv = head(ivs);
+    const s = al_vec_ref(iv, 2n);
+    if (((s > lo) && (s <= hi))) {
+      const loc = (locMap.get(al_vec_ref(iv, 0n)) ?? null);
+      if ((al_truthy(xaAirRaGcSlotP(loc)) &&
+        al_truthy((() => {
+          const k = nth(1n, loc);
+          return (al_bool((k >= kRoots)) && (al_bool((k < nGc)) && al_bool((!liveM.has(k)))));
+        })()))) {
+        return true;
+      } else {
+        return xaBeX64AnyDeadGcWrP(tail(ivs), lo, hi, locMap, liveM, kRoots, nGc);
+      }
+    } else {
+      return xaBeX64AnyDeadGcWrP(tail(ivs), lo, hi, locMap, liveM, kRoots, nGc);
+    }
+  }
+}
+
+/** True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering. */
+// local
+function xaBeX64ScrubLhsNeedImmP(lhs: unknown, ivs: unknown, locMap: unknown, vmap: unknown, kRoots: bigint, nGc: bigint): boolean {
+  if ((lhs === null)) {
+    return null;
+  } else {
+    const ent = head(lhs);
+    const tPos = nth(1n, ent);
+    const loopEnd = nth(2n, ent);
+    const dblk = nth(3n, ent);
+    const live0 = xaBeX64LiveGcAtIvs(ivs, tPos, locMap, new Map());
+    const live1 = xaBeX64LiveGcBparams(xaAirBlkParams(dblk), vmap, locMap, live0);
+    if (al_truthy(xaBeX64AnyDeadGcWrP(ivs, tPos, loopEnd, locMap, live1, kRoots, nGc))) {
+      return true;
+    } else {
+      return xaBeX64ScrubLhsNeedImmP(tail(lhs), ivs, locMap, vmap, kRoots, nGc);
+    }
+  }
+}
+
 /** Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge). */
 export function xaBeX64BackedgeScrubMap(airFn: unknown, ctx: unknown): unknown {
   const fr = al_at(ctx, 4n);
@@ -601,9 +649,13 @@ export function xaBeX64BackedgeScrubMap(airFn: unknown, ctx: unknown): unknown {
         const ivs = xaAirRaIvinfoIvs(ivinfo);
         const locMap = al_at(ctx, 2n);
         const vmap = al_at(ctx, 3n);
-        const immM = xaBeX64ImmVidMap(airFn, vmap);
-        const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
-        return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, new Map());
+        if ((!(al_truthy(xaBeX64ScrubLhsNeedImmP(lhs, ivs, locMap, vmap, kRoots, nGc))))) {
+          return new Map();
+        } else {
+          const immM = xaBeX64ImmVidMap(airFn, vmap);
+          const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
+          return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, new Map());
+        }
       }
     }
   }

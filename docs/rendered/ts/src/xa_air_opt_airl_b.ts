@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 192 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4438,6 +4438,97 @@ function xaAirOptGvnNegLKey(key: unknown): unknown {
     return ("l.ule:" + al_sub(key, 6n, n));
   } else {
     return null;
+  }
+}
+
+/**
+ * Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+ * 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+ */
+// local
+function xaAirBrsArmHop(bref: unknown, bnm: unknown, blocks: unknown, blkidx: unknown): unknown {
+  const tgt = nth(1n, bref);
+  const args = nth(2n, bref);
+  const bid = (((args === null) && (!(al_equal(tgt, bnm)))) ? (blkidx.get(tgt) ?? null) : null);
+  if ((bid === null)) {
+    return null;
+  } else {
+    const b = al_vec_ref(blocks, bid);
+    const tm = xaAirBlkTerm(b);
+    const tas = ((tm === null) ? null : xaAirTermArgs(tm));
+    if (((xaAirBlkParams(b) === null) &&
+      (!(al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(b), "handler")))) &&
+      (!(tm === null)) &&
+      al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "jump") &&
+      pairp(tas) &&
+      (tail(tas) === null) &&
+      pairp(head(tas)) &&
+      al_eq(head(head(tas)), sym("blk-ref")) &&
+      (!(al_equal(nth(1n, head(tas)), tgt))) &&
+      (!(al_equal(nth(1n, head(tas)), bnm))))) {
+      const ni = xaAirVNinsts(xaAirBlkInsts(b));
+      if (((ni === 0n) ||
+        ((ni === 1n) &&
+          al_equal(xaAirOptLicmOpstr(xaAirInstOp(xaAirVInstAt(xaAirBlkInsts(b), 0n))), "h.const")))) {
+        return nth(1n, head(tas));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+ * possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+ * `xa-air-brs-rewrite-blks`.
+ */
+export function xaAirBrsHasCandP(blocks: unknown, blkidx: unknown, i: bigint, nb: bigint): boolean {
+  if ((i >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blocks, i);
+    const tm = xaAirBlkTerm(blk);
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    const hit = (
+      ((!(tm === null)) &&
+        al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+        (xaListLen(targs) === 3n) &&
+        al_truthy(xaAirOptLicmVarP(nth(0n, targs))) &&
+        pairp(nth(1n, targs)) &&
+        al_eq(head(nth(1n, targs)), sym("blk-ref")) &&
+        pairp(nth(2n, targs)) &&
+        al_eq(head(nth(2n, targs)), sym("blk-ref")))
+        ? (() => {
+          const bnm = xaAirBlkName(blk);
+          const t1 = nth(1n, nth(1n, targs));
+          const t2 = nth(1n, nth(2n, targs));
+          if ((al_equal(t1, t2) && (!(al_equal(t1, bnm))))) {
+            return true;
+          } else {
+            const j1 = xaAirBrsArmHop(nth(1n, targs), bnm, blocks, blkidx);
+            const j2 = xaAirBrsArmHop(nth(2n, targs), bnm, blocks, blkidx);
+            return (
+              (al_bool((!(j1 === null))) && (al_equal(j1, t2) && al_bool((!(al_equal(j1, bnm)))))) ||
+              (
+                (al_bool((!(j2 === null))) && (al_equal(t1, j2) && al_bool((!(al_equal(j2, bnm)))))) ||
+                (
+                  al_bool((!(j1 === null))) &&
+                  (al_bool((!(j2 === null))) && (al_equal(j1, j2) && al_bool((!(al_equal(j1, bnm))))))
+                )
+              )
+            );
+          }
+        })()
+        : null
+    );
+    if (al_truthy(hit)) {
+      return true;
+    } else {
+      return xaAirBrsHasCandP(blocks, blkidx, al_wrap((i + 1n)), nb);
+    }
   }
 }
 

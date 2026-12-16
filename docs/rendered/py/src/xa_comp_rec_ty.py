@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 243 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1512,11 +1512,7 @@ def xa_air_ptw_local_xfer(insts, i, n, st):
             fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args))
             v = (xa_air_pwf_var(nth(1, args)) if (pairp(args) and pairp(tail(args))) else None)
             ve = (None if (v is None) else st.get(v))
-            st1 = (
-                map_put(({} if al_eq(fk, sym("strbuf")) else st), dst, ve)
-                if ((not (v is None)) and al_eq(xa_air_ptw_vk(ve), fk) and (not (dst is None)))
-                else ({} if al_eq(fk, sym("strbuf")) else xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st))
-            )
+            st1 = (map_put(({} if al_eq(fk, sym("strbuf")) else st), dst, ve) if ((not (v is None)) and al_eq(xa_air_ptw_vk(ve), fk) and (not (dst is None))) else ({} if al_eq(fk, sym("strbuf")) else xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)))
             return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
         else:
             return xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st))
@@ -2048,24 +2044,14 @@ def xa_air_brs_rewrite_blks(blocks, i: int, nb: int, bmap, uses_m, k: int, taken
             nblk = xa_air_mk_blk(xa_air_blk_id(blk), bnm, xa_air_blk_params(blk), ninsts, nterm, xa_air_blk_attrs(blk))
             return xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, uses_m, nth(2, m), nth(3, m), cons(nblk, acc), True)
 
-# Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-# local
-def xa_air_brs_has_br_p(blocks, i: int, nb: int) -> bool:
-    if (i >= nb):
-        return None
-    else:
-        tm = xa_air_blk_term(al_vec_ref(blocks, i))
-        if ((not (tm is None)) and al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br")):
-            return True
-        else:
-            return xa_air_brs_has_br_p(blocks, al_wrap((i + 1)), nb)
-
 # Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 # local
 def xa_air_opt_br_select_loop(fn, rem: int, any_chg):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
-    if ((rem <= 0) or (nb < 2) or (not al_truthy(xa_air_brs_has_br_p(blocks, 0, nb)))):
+    if ((rem <= 0) or
+        (nb < 2) or
+        (not al_truthy(xa_air_brs_has_cand_p(blocks, xa_air_fn_blkidx(fn), 0, nb)))):
         return cons(any_chg, fn)
     else:
         bmap = xa_air_brs_blk_map(blocks, 0, nb, {})

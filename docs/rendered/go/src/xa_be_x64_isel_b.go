@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -731,6 +731,52 @@ func xaBeX64ScrubLhFill(lhs any, ivs any, locMap any, vmap any, nonimmM any, kRo
 	}
 }
 
+// True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+// that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+// local
+func xaBeX64AnyDeadGcWrP(ivs any, lo int64, hi int64, locMap any, liveM any, kRoots int64, nGc int64) bool {
+	if (ivs == nil) {
+		return nil
+	} else {
+		iv := alHead(ivs)
+		s := alVecRef(iv, 2)
+		if ((s > lo) && (s <= hi)) {
+			loc := alGet(locMap, alVecRef(iv, 0))
+			if (alTruthy(xaAirRaGcSlotP(loc)) &&
+				alTruthy(func() any {
+					k := nth(1, loc)
+					return ((k >= kRoots) && (k < nGc) && (!(alHas(liveM, k))))
+				}())) {
+				return true
+			} else {
+				return xaBeX64AnyDeadGcWrP(alTail(ivs), lo, hi, locMap, liveM, kRoots, nGc)
+			}
+		} else {
+			return xaBeX64AnyDeadGcWrP(alTail(ivs), lo, hi, locMap, liveM, kRoots, nGc)
+		}
+	}
+}
+
+// True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+// local
+func xaBeX64ScrubLhsNeedImmP(lhs any, ivs any, locMap any, vmap any, kRoots int64, nGc int64) bool {
+	if (lhs == nil) {
+		return nil
+	} else {
+		ent := alHead(lhs)
+		tPos := nth(1, ent)
+		loopEnd := nth(2, ent)
+		dblk := nth(3, ent)
+		live0 := xaBeX64LiveGcAtIvs(ivs, tPos, locMap, map[any]any{})
+		live1 := xaBeX64LiveGcBparams(xaAirBlkParams(dblk), vmap, locMap, live0)
+		if alTruthy(xaBeX64AnyDeadGcWrP(ivs, tPos, loopEnd, locMap, live1, kRoots, nGc)) {
+			return true
+		} else {
+			return xaBeX64ScrubLhsNeedImmP(alTail(lhs), ivs, locMap, vmap, kRoots, nGc)
+		}
+	}
+}
+
 // Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 func xaBeX64BackedgeScrubMap(airFn any, ctx any) any {
 	fr := alAt(ctx, 4)
@@ -766,9 +812,13 @@ func xaBeX64BackedgeScrubMap(airFn any, ctx any) any {
 				ivs := xaAirRaIvinfoIvs(ivinfo)
 				locMap := alAt(ctx, 2)
 				vmap := alAt(ctx, 3)
-				immM := xaBeX64ImmVidMap(airFn, vmap)
-				nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
-				return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, map[any]any{})
+				if (!(alTruthy(xaBeX64ScrubLhsNeedImmP(lhs, ivs, locMap, vmap, kRoots, nGc)))) {
+					return map[any]any{}
+				} else {
+					immM := xaBeX64ImmVidMap(airFn, vmap)
+					nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
+					return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, map[any]any{})
+				}
 			}
 		}
 	}

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 101 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_imm_op_p/2, xa_be_x64_backedge_scrub_map/2, xa_be_x64_backedge_scrub_locs/3, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_const_bcast_rep64/2, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_f16/7, xa_be_x64_emit_hw_fma_ex/12, xa_be_x64_emit_v_fma/9, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_v_fast_i32_ext/8, xa_be_x64_v_i32_ext_loop/7, xa_be_x64_emit_v_i32_ext/9]).
 
@@ -577,6 +577,50 @@ xa_be_x64_scrub_lh_fill(Lhs, Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, Acc) ->
             xa_be_x64_scrub_lh_fill(al_cdr(Lhs), Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, Acc1)
     end.
 
+%% True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+%% that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+% local
+% -spec xa_be_x64_any_dead_gc_wr_p(any(), integer(), integer(), any(), any(), integer(), integer()) -> boolean().
+xa_be_x64_any_dead_gc_wr_p(Ivs, Lo, Hi, LocMap, LiveM, KRoots, NGc) ->
+    case (Ivs =:= nil orelse Ivs =:= []) of
+        true -> nil;
+        false ->
+            Iv = al_car(Ivs),
+            S = al_at(Iv, 2),
+            case ((S > Lo) andalso (S =< Hi)) of
+                true ->
+                    Loc = maps:get(al_at(Iv, 0), LocMap, nil),
+                    case (al_truthy(xa_air_ra_gc_slot_p(Loc)) andalso
+                        al_truthy(begin
+                            K = al_nth(1, Loc),
+                            ((K >= KRoots) andalso (K < NGc) andalso (not maps:is_key(K, LiveM)))
+                        end)) of
+                        true -> true;
+                        false -> xa_be_x64_any_dead_gc_wr_p(al_cdr(Ivs), Lo, Hi, LocMap, LiveM, KRoots, NGc)
+                    end;
+                false -> xa_be_x64_any_dead_gc_wr_p(al_cdr(Ivs), Lo, Hi, LocMap, LiveM, KRoots, NGc)
+            end
+    end.
+
+%% True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+% local
+% -spec xa_be_x64_scrub_lhs_need_imm_p(any(), any(), any(), any(), integer(), integer()) -> boolean().
+xa_be_x64_scrub_lhs_need_imm_p(Lhs, Ivs, LocMap, Vmap, KRoots, NGc) ->
+    case (Lhs =:= nil orelse Lhs =:= []) of
+        true -> nil;
+        false ->
+            Ent = al_car(Lhs),
+            TPos = al_nth(1, Ent),
+            LoopEnd = al_nth(2, Ent),
+            Dblk = al_nth(3, Ent),
+            Live0 = xa_be_x64_live_gc_at_ivs(Ivs, TPos, LocMap, #{}),
+            Live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(Dblk), Vmap, LocMap, Live0),
+            case al_truthy(xa_be_x64_any_dead_gc_wr_p(Ivs, TPos, LoopEnd, LocMap, Live1, KRoots, NGc)) of
+                true -> true;
+                false -> xa_be_x64_scrub_lhs_need_imm_p(al_cdr(Lhs), Ivs, LocMap, Vmap, KRoots, NGc)
+            end
+    end.
+
 %% Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 xa_be_x64_backedge_scrub_map(AirFn, Ctx) ->
     Fr = al_at(Ctx, 4),
@@ -618,9 +662,13 @@ xa_be_x64_backedge_scrub_map(AirFn, Ctx) ->
                             Ivs = xa_air_ra_ivinfo_ivs(Ivinfo),
                             LocMap = al_at(Ctx, 2),
                             Vmap = al_at(Ctx, 3),
-                            ImmM = xa_be_x64_imm_vid_map(AirFn, Vmap),
-                            NonimmM = xa_be_x64_nonimm_gc_slots(Ivs, LocMap, ImmM, #{}),
-                            xa_be_x64_scrub_lh_fill(Lhs, Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, #{})
+                            case (not al_truthy(xa_be_x64_scrub_lhs_need_imm_p(Lhs, Ivs, LocMap, Vmap, KRoots, NGc))) of
+                                true -> #{};
+                                false ->
+                                    ImmM = xa_be_x64_imm_vid_map(AirFn, Vmap),
+                                    NonimmM = xa_be_x64_nonimm_gc_slots(Ivs, LocMap, ImmM, #{}),
+                                    xa_be_x64_scrub_lh_fill(Lhs, Ivs, LocMap, Vmap, NonimmM, KRoots, NGc, #{})
+                            end
                     end
             end
     end.

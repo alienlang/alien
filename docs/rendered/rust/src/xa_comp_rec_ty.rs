@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 243 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1716,15 +1716,7 @@ fn xa_air_ptw_local_xfer(insts: Val, i: Val, n: Val, st: Val) -> Val {
             let fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
             let v = (if (pairp(args) && pairp(tail(args))) { xa_air_pwf_var(nth(1, args)) } else { None });
             let ve = (if v.is_none() { None } else { st.get(v) });
-            let st1 = if ((!v.is_none()) && al_eq(xa_air_ptw_vk(ve), fk) && (!dst.is_none())) {
-                map_put((if al_eq(fk, sym("strbuf")) { HashMap::new() } else { st }), dst, ve)
-            } else {
-                if al_eq(fk, sym("strbuf")) {
-                    HashMap::new()
-                } else {
-                    xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
-                }
-            };
+            let st1 = (if ((!v.is_none()) && al_eq(xa_air_ptw_vk(ve), fk) && (!dst.is_none())) { map_put((if al_eq(fk, sym("strbuf")) { HashMap::new() } else { st }), dst, ve) } else { (if al_eq(fk, sym("strbuf")) { HashMap::new() } else { xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st) }) });
             xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
         } else {
             xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st))
@@ -2408,27 +2400,14 @@ fn xa_air_brs_rewrite_blks(blocks: Val, i: i64, nb: i64, bmap: Val, uses_m: Val,
     }
 }
 
-/// Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-// local
-fn xa_air_brs_has_br_p(blocks: Val, i: i64, nb: i64) -> bool {
-    if (i >= nb) {
-        None
-    } else {
-        let tm = xa_air_blk_term(al_vec_ref(blocks, i));
-        if ((!tm.is_none()) && (xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "br")) {
-            true
-        } else {
-            xa_air_brs_has_br_p(blocks, al_wrap((i + 1)), nb)
-        }
-    }
-}
-
 /// Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 // local
 fn xa_air_opt_br_select_loop(fn_: Val, rem: i64, any_chg: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
-    if ((rem <= 0) || (nb < 2) || (!(al_truthy(&(xa_air_brs_has_br_p(blocks, 0, nb)))))) {
+    if ((rem <= 0) ||
+        (nb < 2) ||
+        (!(al_truthy(&(xa_air_brs_has_cand_p(blocks, xa_air_fn_blkidx(fn_), 0, nb)))))) {
         cons(any_chg, fn_)
     } else {
         let bmap = xa_air_brs_blk_map(blocks, 0, nb, HashMap::new());

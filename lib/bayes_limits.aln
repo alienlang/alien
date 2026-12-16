@@ -1,12 +1,13 @@
 ;;; Pure shared validation, budget policy, and native u64 SplitMix64 primitives for Bayesian inference.
 (module bayes_limits
-  (import ml.math_pure :as m)
   (import result :as r)
   (export BayesLimits bayes-limits bayes-default-limits limits? cell-cap work-cap
     in-range? as-fix fits? finite? finite-vector? positive? unit? clamp
     GaussianTarget BayesRng make-bayesrng bayesrng-hi bayesrng-lo
     rng-from-seed rng-next rng-fold rng-bits60 rng-unit-f64
-    rng-uniform rng-normal rng-normal-vec rng-normal-axpy axpy store! le? ge?)
+    rng-uniform rng-normal rng-normal-vec rng-normal-axpy axpy store! le? ge?
+    fast-log-unit fast-cos2pi fast-normal-u
+    normal-fill-into! normal-axpy-at! nuts-init-ws!)
 
   ;; Includes equality without treating NaN as being ordered.
   (def le? ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
@@ -95,6 +96,98 @@
   ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from top 60 output bits.
   (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
+  ;; Narrow an already-bounded u64 result (< 2^60) to i64 without boxing or helper calls.
+  (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
+
+  ;; Packs raw u64/f64 words into one compact little-endian byte literal at macro-expansion time.
+  (defmacro pack-words (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws)
+                      (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
+      (pack pack ws nil)))
+
+  ;; 616-byte 16-entry log table (c, 1/c, ln(c)_hi, ln(c)_lo) plus degree-12 minimax constants.
+  (defmacro log16-tab ()
+    `(pack-words
+       4604508406521266176 4609083938642684951 13823388698908846612 13572271386934903160
+       4604789881497976832 4608811380367364183 13822605340773134724 4355734176478695110
+       4605071356474687488 4608561071747171641 13821854632213210236 4350730378416342673
+       4605352831451398144 4608330395175621652 13820720663945895547 13575544900524732834
+       4605634306428108800 4608117128156641473 13819334770121876418 4350797390778460033
+       4605915781404819456 4607919371466314398 13818000217663180822 13571549174364193965
+       4606197256381530112 4607735492438466416 13816383019457726114 13570473752330973209
+       4606478731358240768 4607564079785387789 13813898028582469292 13571432499543294668
+       4606760206334951424 4607403907306281531 13810451715542987587 13563307062609355325
+       4607182418800017408 4607182418800017408 0 0
+       4607182418800017408 4607182418800017408 0 0
+       4607604631265083392 4606410373149611037 4591121657214888780 13571886483576764818
+       4607886106241794048 4605965229711538896 4594398753454028067 4351323276056755647
+       4608167581218504704 4605565742010704922 4596295443842094772 4354295071320714790
+       4608449056195215360 4605205228719708410 4598097259133812267 13577414642609822411
+       4608730531171926016 4604878251548804596 4598994229994265905 13580873840751197689
+       0.6931471805598903 5.497923018708371e-14 -0.5 0.3333333333333333 -0.25 0.2 -0.16666666666666666
+       0.14285714285714285 -0.125 0.1111111111111111 -0.1 0.09090909090909091 -0.08333333333333333))
+
+  ;; Reads constant i after the 512-byte 16-entry log table.
+  (defmacro log16-c (tab i) `(bytes-f64-at ,tab ,(fx+ 512 (fx* 8 i))))
+
+  ;; 88-byte degree-21 odd polynomial coefficients for sin(pi*w) on [-0.5, 0.5].
+  (defmacro cos2pi-tab ()
+    `(pack-words 3.141592653589793 -5.16771278004997 2.550164039877345 -0.5992645293207921
+                 0.08214588661112823 -0.00737043094571435 0.0004663028057676124 -2.1915353447830208e-05
+                 7.952054001475509e-07 -2.2948428997269858e-08 5.392664662608126e-10))
+
+  ;; Reads coefficient i from the 88-byte cos2pi table.
+  (defmacro cos2pi-c (tab i) `(bytes-f64-at ,tab ,(fx* 8 i)))
+
+  ;; Branchless FMA-free ln(u) for positive normal u in (0, 1] (<= 1.4 ULP, 100% ro-fn for __pwf callers).
+  (def- log-unit-k ((u f64)) -> f64
+    (let* ((tab (log16-tab))
+           (b (f64->bits u))
+           (t32 (fx+ (u64-fix (u64-shr b 32)) 1703936))
+           (k0 (fx- (fxshr t32 20) 1024))
+           (o (fxshl (fxand (fxshr t32 16) 15) 5))
+           (z (bits->f64 (u64- b (u64-shl k0 52))))
+           (r (f64* (f64- z (bytes-f64-at tab o)) (bytes-f64-at tab (fx+ o 8))))
+           (kd (f64 k0))
+           (t1 (f64+ (f64* kd (log16-c tab 0)) (bytes-f64-at tab (fx+ o 16))))
+           (hi (f64+ t1 r))
+           (lo (f64+ (f64+ (f64- t1 hi) r) (f64+ (f64* kd (log16-c tab 1)) (bytes-f64-at tab (fx+ o 24)))))
+           (r2 (f64* r r)) (r4 (f64* r2 r2))
+           (p (f64+ (f64* (log16-c tab 2) r2)
+                (f64* (f64* r2 r)
+                  (f64+ (f64+ (f64+ (log16-c tab 3) (f64* (log16-c tab 4) r))
+                              (f64* r2 (f64+ (log16-c tab 5) (f64* (log16-c tab 6) r))))
+                        (f64* r4 (f64+ (f64+ (log16-c tab 7) (f64* (log16-c tab 8) r))
+                                       (f64+ (f64* r2 (f64+ (log16-c tab 9) (f64* (log16-c tab 10) r)))
+                                             (f64* r4 (f64+ (log16-c tab 11) (f64* (log16-c tab 12) r)))))))))))
+      (f64+ hi (f64+ lo p))))
+
+  ;; Branchless cos(2*pi*u) = sin(pi*(|2*u - 1| - 0.5)) for u in [0, 1] (< 1e-15, 100% ro-fn for __pwf).
+  (def- cos2pi-k ((u f64)) -> f64
+    (let* ((tab (cos2pi-tab))
+           (w (f64- (bits->f64 (u64-and (f64->bits (f64- (f64+ u u) 1.0)) 9223372036854775807)) 0.5))
+           (s (f64* w w)) (s2 (f64* s s)) (s4 (f64* s2 s2))
+           (p0 (f64+ (f64+ (cos2pi-c tab 0) (f64* s (cos2pi-c tab 1)))
+                     (f64* s2 (f64+ (cos2pi-c tab 2) (f64* s (cos2pi-c tab 3))))))
+           (p1 (f64+ (f64+ (cos2pi-c tab 4) (f64* s (cos2pi-c tab 5)))
+                     (f64* s2 (f64+ (cos2pi-c tab 6) (f64* s (cos2pi-c tab 7))))))
+           (p2 (f64+ (f64+ (cos2pi-c tab 8) (f64* s (cos2pi-c tab 9)))
+                     (f64* s2 (cos2pi-c tab 10)))))
+      (f64* w (f64+ p0 (f64* s4 (f64+ p1 (f64* s4 p2)))))))
+
+  ;; Exported unboxed-inlinable wrapper for branchless FMA-free ln(u) on positive normal u in (0, 1].
+  (def fast-log-unit ((u f64)) -> f64 (let ((y (log-unit-k u))) y))
+
+  ;; Exported unboxed-inlinable wrapper for branchless cos(2*pi*u) on u in [0, 1].
+  (def fast-cos2pi ((u f64)) -> f64 (let ((y (cos2pi-k u))) y))
+
+  ;; Exported unboxed Box-Muller transform from two reflected uniforms in (0, 1].
+  (def fast-normal-u ((u1 f64) (u2 f64)) -> f64
+    (let ((y (f64* (f64sqrt (f64* -2.0 (log-unit-k u1))) (cos2pi-k u2)))) y))
+
   ;; Seeds a SplitMix64 state from seed mod 2^64, bit-exact with splitmix64.c.
   (def rng-from-seed ((seed i64)) -> BayesRng
     (let ((z (u64 seed)))
@@ -127,46 +220,48 @@
   (def rng-normal ((s BayesRng)) -> f64
     (let* ((z1 (u64+ (hl-u64 (bayesrng-hi s) (bayesrng-lo s)) 11400714819323198485))
            (z2 (u64+ z1 11400714819323198485))
-           (b1 (as-fix (u64-shr (sm-mix-u64 z1) 4)))
-           (b2 (as-fix (u64-shr (sm-mix-u64 z2) 4))))
-      (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1))))
-        (m/cos (f64* 6.283185307179586 (bits-unif-m b2))))))
+           (b1 (u64-fix (u64-shr (sm-mix-u64 z1) 4)))
+           (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4))))
+      (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2)))))
 
-  ;; Fills normals i..n-1 in one pass using native u64 ALU (out param-0 __pwf).
-  (def- normal-fill! ((out !f64-vec) (h i64) (l i64) (i i64) (n i64)) -> (pair f64-vec BayesRng)
-    (if (fx>= i n)
-      (cons out (make-bayesrng h l))
+  ;; Pure __pwf loop filling out[off+i .. off+n) with standard normals (shared by rng-normal-vec, ADVI, and NUTS).
+  (def- normal-fill-at! ((out !f64-vec) (off i64) (h i64) (l i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
       (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
              (z2 (u64+ z1 11400714819323198485))
-             (h2 (as-fix (u64-shr z2 32))) (l2 (as-fix (u64-and z2 4294967295)))
-             (b1 (as-fix (u64-shr (sm-mix-u64 z1) 4)))
-             (b2 (as-fix (u64-shr (sm-mix-u64 z2) 4)))
-             (v (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m b2))))))
-        (normal-fill! (f64-vec-set out i v) h2 l2 (fx+ i 1) n))))
+             (h2 (u64-fix (u64-shr z2 32))) (l2 (u64-fix (u64-and z2 4294967295)))
+             (b1 (u64-fix (u64-shr (sm-mix-u64 z1) 4)))
+             (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4)))
+             (v (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2)))))
+        (normal-fill-at! (f64-vec-set out (fx+ off i) v) off h2 l2 (fx+ i 1) n))))
 
   ;; Draws n standard normals with no per-draw allocation, advancing state by 2n words.
   (def rng-normal-vec ((s BayesRng) (n int)) -> (pair f64-vec BayesRng)
-    (let ((m0 (if (in-range? n 1 33554432) (as-fix n) 0)))
-      (normal-fill! (f64-vec-make m0 0.0) (bayesrng-hi s) (bayesrng-lo s) 0 m0)))
+    (let* ((m0 (if (in-range? n 1 33554432) (as-fix n) 0))
+           (h (bayesrng-hi s)) (l (bayesrng-lo s))
+           (out (normal-fill-at! (f64-vec-make m0 0.0) 0 h l 0 m0))
+           (end (u64+ (hl-u64 h l) (u64* (u64 (fxshl m0 1)) 11400714819323198485))))
+      (cons out (make-bayesrng (u64-fix (u64-shr end 32)) (u64-fix (u64-and end 4294967295))))))
 
-  ;; Fills x[i] + a * z_i for lanes i..n-1 using native u64 SplitMix64 ALU (out param-0 __pwf).
-  (def- normal-axpy! ((out !f64-vec) (x f64-vec) (a f64) (h i64) (l i64) (i i64) (n i64)) -> (pair f64-vec BayesRng)
-    (if (fx>= i n)
-      (cons out (make-bayesrng h l))
+  ;; Pure __pwf loop filling out[0..n) with src[off+j] + scale * z_j using internal unboxed log-unit-k + cos2pi-k.
+  (def- normal-axpy-at-loop! ((out !f64-vec) (src &f64-vec) (off i64) (scale f64)
+                              (h i64) (l i64) (j i64) (n i64)) -> f64-vec
+    (if (fx>= j n) out
       (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
              (z2 (u64+ z1 11400714819323198485))
-             (h2 (as-fix (u64-shr z2 32))) (l2 (as-fix (u64-and z2 4294967295)))
-             (b1 (as-fix (u64-shr (sm-mix-u64 z1) 4)))
-             (b2 (as-fix (u64-shr (sm-mix-u64 z2) 4)))
-             (v (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m b1))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m b2))))))
-        (normal-axpy! (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* a v))) x a h2 l2 (fx+ i 1) n))))
+             (h2 (u64-fix (u64-shr z2 32))) (l2 (u64-fix (u64-and z2 4294967295)))
+             (b1 (u64-fix (u64-shr (sm-mix-u64 z1) 4)))
+             (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4)))
+             (v (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2)))))
+        (normal-axpy-at-loop! (f64-vec-set out j (f64+ (f64-vec-ref src (fx+ off j)) (f64* scale v)))
+          src off scale h2 l2 (fx+ j 1) n))))
 
   ;; Gaussian random-walk proposal x + a * z with one standard normal per lane, consuming two words per lane.
   (def rng-normal-axpy ((x f64-vec) (a f64) (s BayesRng)) -> (pair f64-vec BayesRng)
-    (let ((n (len x)))
-      (normal-axpy! (f64-vec-make n 0.0) x a (bayesrng-hi s) (bayesrng-lo s) 0 n)))
+    (let* ((n (len x)) (h (bayesrng-hi s)) (l (bayesrng-lo s))
+           (out (normal-axpy-at-loop! (f64-vec-make n 0.0) x 0 a h l 0 n))
+           (end (u64+ (hl-u64 h l) (u64* (u64 (fxshl n 1)) 11400714819323198485))))
+      (cons out (make-bayesrng (u64-fix (u64-shr end 32)) (u64-fix (u64-and end 4294967295))))))
 
   ;; Fills a fresh vector without contracting scalar floating-point operations (out param-0 -> 256-bit AVX2).
   (def- axpy! ((out !f64-vec) (x f64-vec) (y f64-vec) (a f64) (i i64) (n i64)) -> f64-vec
@@ -182,6 +277,48 @@
   (def- store-loop! ((out !f64-vec) (x f64-vec) (base i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
       (store-loop! (f64-vec-set out (fx+ base i) (f64-vec-ref x i)) x base (fx+ i 1) n)))
+
+  ;; Exported zero-box __pwf standard normal filler writing n draws into pre-allocated out[0..n).
+  (def normal-fill-into! ((out !f64-vec) (h i64) (l i64) (n i64)) -> !f64-vec
+    (normal-fill-at! out 0 h l 0 n))
+
+  ;; Exported zero-box __pwf Gaussian proposal src[off..off+n) + scale * N(0, I) into fresh nursery out.
+  (def normal-axpy-at! ((out !f64-vec) (src &f64-vec) (off i64) (scale f64) (h i64) (l i64)) -> f64-vec
+    (let ((n (f64-vec-len out)))
+      (normal-axpy-at-loop! out src off scale h l 0 n)))
+
+  ;; Internal __pwf copy of 2n doubles pick_q/g (11n..13n) -> lo_q/g (4n..6n) and hi_q/g (6n..8n) for NUTS.
+  (def- nuts-copy-edges! ((ws !f64-vec) (i i64) (cnt i64) (n4 i64) (n6 i64) (n11 i64)) -> !f64-vec
+    (if (fx>= i cnt) ws
+      (let ((v (f64-vec-ref ws (fx+ n11 i))))
+        (nuts-copy-edges! (f64-vec-set (f64-vec-set ws (fx+ n4 i) v) (fx+ n6 i) v) (fx+ i 1) cnt n4 n6 n11))))
+
+  ;; Internal zero-box __pwf NUTS transition initializer using internal unboxed log-unit-k + cos2pi-k in one pass.
+  (def- nuts-init-loop! ((ws !f64-vec) (mb i64) (i i64) (n i64) (h i64) (l i64) (kin f64)) -> !f64-vec
+    (if (fx>= i n)
+      (let* ((gb (fx- (f64-vec-len ws) 6))
+             (cur-lp (f64-vec-ref ws (fx+ mb 3)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws gb cur-lp) (fx+ gb 1) (f64* 0.5 kin)))
+             ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ gb 4) (f64+ 4503599627370496.0 (f64 h)))
+                              (fx+ gb 5) (f64+ 4503599627370496.0 (f64 l))))
+             ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w2 mb 0.0) (fx+ mb 1) 1.0) (fx+ mb 2) 0.0))
+             ((w4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w3 (fx+ mb 3) cur-lp) (fx+ mb 4) 0.0)
+                              (fx+ mb 5) 4503599627370501.0)))
+        (nuts-copy-edges! w4 0 (fxshl n 1) (fxshl n 2) (fx* 6 n) (fx* 11 n)))
+      (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
+             (z2 (u64+ z1 11400714819323198485))
+             (h2 (u64-fix (u64-shr z2 32))) (l2 (u64-fix (u64-and z2 4294967295)))
+             (b1 (u64-fix (u64-shr (sm-mix-u64 z1) 4)))
+             (b2 (u64-fix (u64-shr (sm-mix-u64 z2) 4)))
+             (z (f64* (f64sqrt (f64* -2.0 (log-unit-k (bits-unif-m b1)))) (cos2pi-k (bits-unif-m b2))))
+             (pi (f64/ z (f64-vec-ref ws (fx+ n i))))
+             (vi (f64-vec-ref ws i)))
+        (nuts-init-loop! (f64-vec-set ws (fx+ (fxshl n 3) i) pi) mb (fx+ i 1) n h2 l2
+          (f64+ kin (f64* pi (f64* pi vi)))))))
+
+  ;; Exported zero-box __pwf NUTS transition initializer (draws p0, computes kin, copies edges, updates RNG & meta).
+  (def nuts-init-ws! ((ws !f64-vec) (mb i64) (n i64) (h i64) (l i64)) -> !f64-vec
+    (nuts-init-loop! ws mb 0 n h l 0.0))
 
   ;; Copies a packed row into a preflighted affine buffer, ignoring invalid offsets.
   (def store! ((x f64-vec) (base int) (out !f64-vec)) -> !f64-vec
