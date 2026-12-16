@@ -198,6 +198,7 @@ func xaAirParseType(form any) any {
 
 // Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
 // `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
+// local
 func xaAirParseFact(form any) any {
 	if symbolp(form) {
 		s := alStr(form)
@@ -265,6 +266,7 @@ func xaAirParseFact(form any) any {
 }
 
 // Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
+// local
 func xaAirParseFactsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -279,6 +281,7 @@ func xaAirParseFactsLoop(xs any, acc any) any {
 }
 
 // Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
+// local
 func xaAirParseParam(form any) any {
 	if symbolp(form) {
 		nm := xaAirValIdentStr(form)
@@ -334,6 +337,7 @@ func xaAirParseParam(form any) any {
 }
 
 // Tail-recursively parses a parameter list into canonical (name type facts) entries.
+// local
 func xaAirParseParamsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -348,6 +352,7 @@ func xaAirParseParamsLoop(xs any, acc any) any {
 }
 
 // Rejects duplicate SSA value names within a parameter list using a balanced string map.
+// local
 func xaAirCheckDupParamsLoop(ps any, seen any) any {
 	if (ps == nil) {
 		return xaAirOk(true)
@@ -362,6 +367,7 @@ func xaAirCheckDupParamsLoop(ps any, seen any) any {
 }
 
 // Tail-recursively parses a function's return type signature list.
+// local
 func xaAirParseRetsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -376,6 +382,7 @@ func xaAirParseRetsLoop(xs any, acc any) any {
 }
 
 // Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
+// local
 func xaAirParseEffsLoop(xs any, mask any) any {
 	if (xs == nil) {
 		return xaAirOk(mask)
@@ -404,6 +411,7 @@ func xaAirParseEffsLoop(xs any, mask any) any {
 }
 
 // Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
+// local
 func xaAirParseCapsLoop(xs any, mask any) any {
 	if (xs == nil) {
 		return xaAirOk(mask)
@@ -432,6 +440,7 @@ func xaAirParseCapsLoop(xs any, mask any) any {
 }
 
 // Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
+// local
 func xaAirSpecialFloatStr(s any) any {
 	low := stringDowncase(s)
 	if (alEqual(low, "inf") || alEqual(low, "+inf")) {
@@ -482,6 +491,7 @@ func xaAirParseOperandF(v any) any {
 }
 
 // Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
+// local
 func xaAirParseSimpleOperand(form any) any {
 	if (form == nil) {
 		return xaAirOk([]any{alSym("imm-nil")})
@@ -564,6 +574,7 @@ func xaAirParseSimpleOperand(form any) any {
 }
 
 // Tail-recursively parses the argument operands passed to a block target reference.
+// local
 func xaAirParseBlkRefArgs(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -578,6 +589,7 @@ func xaAirParseBlkRefArgs(xs any, acc any) any {
 }
 
 // Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
+// local
 func xaAirParseBlkRef(form any) any {
 	if (symbolp(form) || stringp(form)) {
 		bn := xaAirIdentStr(form)
@@ -604,6 +616,7 @@ func xaAirParseBlkRef(form any) any {
 }
 
 // Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
+// local
 func xaAirParseOperand(form any) any {
 	if (pairp(form) &&
 		alTruthy(xaAirProperListP(form)) &&
@@ -616,6 +629,7 @@ func xaAirParseOperand(form any) any {
 }
 
 // Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
+// local
 func xaAirClauseHeadP(x any) any {
 	if (pairp(x) && alTruthy(xaAirProperListP(x))) {
 		hd := xaAirIdentStr(alHead(x))
@@ -656,6 +670,7 @@ func xaAirClauseHeadP(x any) any {
 }
 
 // Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+// local
 func xaAirReservedClauseP(hd any) bool {
 	return (alEqual(hd, "wproof") ||
 		alEqual(hd, "wproof-body") ||
@@ -672,6 +687,7 @@ func xaAirReservedClauseP(hd any) bool {
 // Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 // `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
 // `xa-air-v-has-tag-p` matches both shapes.
+// local
 func xaAirReservedFnAttrP(x any) bool {
 	k := func() any {
 		if (pairp(x) && alTruthy(xaAirProperListP(x))) {
@@ -694,6 +710,7 @@ func xaAirReservedFnAttrP(x any) bool {
 }
 
 // Rejects (attr k v) keys that have dedicated first-class clause syntax.
+// local
 func xaAirReservedAttrKeyP(k any) any {
 	return alOr(
 		alEqual(k, "ord"),
@@ -735,6 +752,7 @@ func xaAirAttrHasKeyP(attrs any, k any) any {
 }
 
 // Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
+// local
 func xaAirSplitTailClausesLoop(revXs any, clauses any) any {
 	if (pairp(revXs) && alTruthy(xaAirClauseHeadP(alHead(revXs)))) {
 		return xaAirSplitTailClausesLoop(alTail(revXs), alCons(alHead(revXs), clauses))
@@ -830,6 +848,7 @@ func xaAirParseClausesLoop(xs any, facts any, src any, attrs any) any {
 }
 
 // Tail-recursively parses a homogeneous list of general AIR operands.
+// local
 func xaAirParseOpListLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -864,6 +883,7 @@ func xaAirOpTakesType0P(op any) any {
 }
 
 // Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
+// local
 func xaAirOpTakesSym0P(op any) any {
 	return (alEqual(op, "call") ||
 		alEqual(op, "call.u") ||
@@ -881,11 +901,13 @@ func xaAirOpTakesSym0P(op any) any {
 }
 
 // Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
+// local
 func xaAirOpTakesKind0P(op any) any {
 	return (alEqual(op, "h.is") || alEqual(op, "h.check"))
 }
 
 // Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
+// local
 func xaAirTypeFormP(x any) any {
 	return alOr(
 		alAnd(
@@ -901,6 +923,7 @@ func xaAirTypeFormP(x any) any {
 }
 
 // Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
+// local
 func xaAirParseTypeArg0(a0 any) any {
 	if (pairp(a0) && alTruthy(xaAirProperListP(a0)) && alEqual(xaAirIdentStr(alHead(a0)), "type")) {
 		return xaAirParseSimpleOperand(a0)
@@ -915,6 +938,7 @@ func xaAirParseTypeArg0(a0 any) any {
 }
 
 // Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
+// local
 func xaAirParseSymArg0(a0 any) any {
 	if (symbolp(a0) && (!(alEqual(a0, true)))) {
 		s := alStr(a0)
@@ -935,6 +959,7 @@ func xaAirParseSymArg0(a0 any) any {
 }
 
 // Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
+// local
 func xaAirGuardKindP(k any) any {
 	return (stringp(k) &&
 		(!(alEqual(k, "t"))) &&
@@ -946,6 +971,7 @@ func xaAirGuardKindP(k any) any {
 }
 
 // Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
+// local
 func xaAirParseKindArg0(a0 any) any {
 	if (pairp(a0) && alTruthy(xaAirProperListP(a0)) && alEqual(xaAirIdentStr(alHead(a0)), "kind")) {
 		return xaAirParseSimpleOperand(a0)
@@ -960,6 +986,7 @@ func xaAirParseKindArg0(a0 any) any {
 }
 
 // Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
+// local
 func xaAirParseFactArg(a1 any) any {
 	if (pairp(a1) && alTruthy(xaAirProperListP(a1)) && alEqual(xaAirIdentStr(alHead(a1)), "fact")) {
 		return xaAirParseSimpleOperand(a1)
@@ -974,6 +1001,7 @@ func xaAirParseFactArg(a1 any) any {
 }
 
 // Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
+// local
 func xaAirParseSwKey(k any) any {
 	if numberp(k) {
 		return xaAirOk(k)
@@ -1012,6 +1040,7 @@ func xaAirParseSwKey(k any) any {
 }
 
 // Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
+// local
 func xaAirParseSwArm(arm any) any {
 	if (!(pairp(arm) && alTruthy(xaAirProperListP(arm)) && alEqual(xaListLen(arm), 2))) {
 		return xaAirErr("air-parse: malformed switch arm")
@@ -1031,6 +1060,7 @@ func xaAirParseSwArm(arm any) any {
 }
 
 // Tail-recursively parses a list of switch arms into sw-arm records.
+// local
 func xaAirParseSwArmsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -1045,6 +1075,7 @@ func xaAirParseSwArmsLoop(xs any, acc any) any {
 }
 
 // Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
+// local
 func xaAirGroupedSwArmElemP(a any) any {
 	return alAnd(
 		pairp(a),
@@ -1055,6 +1086,7 @@ func xaAirGroupedSwArmElemP(a any) any {
 }
 
 // Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
+// local
 func xaAirAllSwArmsP(xs any) any {
 	if (xs == nil) {
 		return true
@@ -1066,6 +1098,7 @@ func xaAirAllSwArmsP(xs any) any {
 }
 
 // Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
+// local
 func xaAirGroupedSwArmsP(r1 any) any {
 	if (r1 == nil) {
 		return true
@@ -1079,6 +1112,7 @@ func xaAirGroupedSwArmsP(r1 any) any {
 }
 
 // Recognizes a (default target) clause in switch and h.case forms.
+// local
 func xaAirDefaultClauseP(x any) any {
 	return alAnd(
 		pairp(x),
@@ -1094,6 +1128,7 @@ func xaAirDefaultClauseP(x any) any {
 }
 
 // Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
+// local
 func xaAirOperandTagHdP(hd any) any {
 	return (alEqual(hd, "i") ||
 		alEqual(hd, "f") ||
@@ -1107,6 +1142,7 @@ func xaAirOperandTagHdP(hd any) any {
 }
 
 // Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
+// local
 func xaAirParseHcaseFlatLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -1149,6 +1185,7 @@ func xaAirParseHcaseFlatLoop(xs any, acc any) any {
 }
 
 // Parses h.case arms and optional default target in either grouped or flat textual syntax.
+// local
 func xaAirParseHcaseTail(rest any) any {
 	if (rest == nil) {
 		return xaAirOk(nil)
@@ -1180,6 +1217,7 @@ func xaAirParseHcaseTail(rest any) any {
 }
 
 // Parses a leading type argument followed by standard operands for typed memory and cast ops.
+// local
 func xaAirParseTyped0AndRest(a0 any, rest any) any {
 	r0 := xaAirParseTypeArg0(a0)
 	if alTruthy(xaAirErrP(r0)) {
@@ -1195,6 +1233,7 @@ func xaAirParseTyped0AndRest(a0 any, rest any) any {
 }
 
 // Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
+// local
 func xaAirParseSym0AndRest(a0 any, rest any) any {
 	r0 := xaAirParseSymArg0(a0)
 	if alTruthy(xaAirErrP(r0)) {
@@ -1210,6 +1249,7 @@ func xaAirParseSym0AndRest(a0 any, rest any) any {
 }
 
 // Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
+// local
 func xaAirParseTcArgs(op any, a0 any, rest any, n any) any {
 	if ((alEqual(op, "l.tc.load") && (alEqual(n, 2) || alEqual(n, 3))) ||
 		(alEqual(op, "l.tc.store") && (alEqual(n, 3) || alEqual(n, 4)))) {
@@ -1235,6 +1275,7 @@ func xaAirParseTcArgs(op any, a0 any, rest any, n any) any {
 }
 
 // Identifies conversion and broadcast ops that accept an optional leading target-type argument.
+// local
 func xaAirParseOptWidthOpP(op any) any {
 	return (alEqual(op, "l.zext") ||
 		alEqual(op, "l.sext") ||
@@ -1249,6 +1290,7 @@ func xaAirParseOptWidthOpP(op any) any {
 }
 
 // Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
+// local
 func xaAirParseOpArgs(op any, rawArgs any) any {
 	if (rawArgs == nil) {
 		return xaAirOk(nil)
@@ -1359,6 +1401,7 @@ func xaAirParseOpArgs(op any, rawArgs any) any {
 }
 
 // Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
+// local
 func xaAirParseDstSpec(spec any) any {
 	if symbolp(spec) {
 		nm := xaAirValIdentStr(spec)
@@ -1392,6 +1435,7 @@ func xaAirParseDstSpec(spec any) any {
 }
 
 // Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
+// local
 func xaAirParseDstsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -1406,6 +1450,7 @@ func xaAirParseDstsLoop(xs any, acc any) any {
 }
 
 // Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
+// local
 func xaAirSingleTypedDstP(dstForm any) any {
 	if (pairp(dstForm) && alTruthy(xaAirProperListP(dstForm)) && alEqual(xaListLen(dstForm), 2)) {
 		nm := alHead(dstForm)
@@ -1417,6 +1462,7 @@ func xaAirSingleTypedDstP(dstForm any) any {
 }
 
 // Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
+// local
 func xaAirParseDsts(dstForm any) any {
 	if (dstForm == nil) {
 		return xaAirOk(nil)
@@ -1438,6 +1484,7 @@ func xaAirParseDsts(dstForm any) any {
 }
 
 // Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
+// local
 func xaAirParseInst(form any) any {
 	if (!(pairp(form) && alTruthy(xaAirProperListP(form)))) {
 		return xaAirErr("air-parse: malformed instruction")
@@ -1497,6 +1544,7 @@ func xaAirParseInst(form any) any {
 }
 
 // Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
+// local
 func xaAirParseJumpTerm(rawArgs any) any {
 	if (rawArgs == nil) {
 		return xaAirErr("air-parse: jump requires target block")
@@ -1523,6 +1571,7 @@ func xaAirParseJumpTerm(rawArgs any) any {
 }
 
 // Parses a conditional br terminator's condition operand and true/false block references.
+// local
 func xaAirParseBrTerm(rawArgs any) any {
 	if (!(alEqual(xaListLen(rawArgs), 3))) {
 		return xaAirErr("air-parse: br requires cond and 2 branch targets")
@@ -1543,6 +1592,7 @@ func xaAirParseBrTerm(rawArgs any) any {
 }
 
 // Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
+// local
 func xaAirSplitSwitchFlat(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirErr("air-parse: switch missing (default ...) clause")
@@ -1554,6 +1604,7 @@ func xaAirSplitSwitchFlat(xs any, acc any) any {
 }
 
 // Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
+// local
 func xaAirParseSwitchTerm(rawArgs any) any {
 	if (xaListLen(rawArgs) < 2) {
 		return xaAirErr("air-parse: switch requires value, arms, and default")
@@ -1604,6 +1655,7 @@ func xaAirParseSwitchTerm(rawArgs any) any {
 }
 
 // Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
+// local
 func xaAirFinishTerm(op any, args any, ci any) any {
 	if (!(nth(0, ci) == nil)) {
 		return xaAirErr("air-parse: terminators cannot have (facts ...) clause")
@@ -1613,6 +1665,7 @@ func xaAirFinishTerm(op any, args any, ci any) any {
 }
 
 // Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
+// local
 func xaAirParseTerm(form any) any {
 	if (!(pairp(form) && alTruthy(xaAirProperListP(form)))) {
 		return xaAirErr("air-parse: malformed terminator")
@@ -1683,12 +1736,14 @@ func xaAirParseTerm(form any) any {
 }
 
 // Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
+// local
 func xaAirTermOpP(op any) any {
 	info := xaAirOpInfoTerm(op)
 	return (!(info == nil))
 }
 
 // Tail-recursively parses a list of non-empty symbol or string attribute tags.
+// local
 func xaAirParseStrAttrsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirOk(reverse(acc))
@@ -1703,6 +1758,7 @@ func xaAirParseStrAttrsLoop(xs any, acc any) any {
 }
 
 // Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
+// local
 func xaAirParseBlkInstsLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return xaAirErr("air-parse: block missing terminator")
@@ -1736,6 +1792,7 @@ func xaAirParseBlkInstsLoop(xs any, acc any) any {
 }
 
 // Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
+// local
 func xaAirParseBlock(form any, blkId any) any {
 	if (!(pairp(form) && alTruthy(xaAirProperListP(form)) && (xaListLen(form) >= 4))) {
 		return xaAirErr("air-parse: malformed block form")
@@ -1791,6 +1848,7 @@ func xaAirParseBlock(form any, blkId any) any {
 }
 
 // Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
+// local
 func xaAirRegParamsValtbl(params any, blkId any, valtbl any, valordRev any, vid any) any {
 	if (params == nil) {
 		return xaAirOk([]any{valtbl, valordRev, vid})
@@ -1814,6 +1872,7 @@ func xaAirRegParamsValtbl(params any, blkId any, valtbl any, valordRev any, vid 
 }
 
 // Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
+// local
 func xaAirRegDstsValtbl(dsts any, op any, facts any, blkId any, idx any, valtbl any, valordRev any, vid any) any {
 	if (dsts == nil) {
 		return xaAirOk([]any{valtbl, valordRev, vid})
@@ -1839,6 +1898,7 @@ func xaAirRegDstsValtbl(dsts any, op any, facts any, blkId any, idx any, valtbl 
 }
 
 // Walks all instructions in a block to populate the function's SSA value table and definition order.
+// local
 func xaAirRegInstsValtbl(insts any, i any, n any, blkId any, valtbl any, valordRev any, vid any) any {
 	if (i >= n) {
 		return xaAirOk([]any{valtbl, valordRev, vid})
@@ -1858,6 +1918,7 @@ func xaAirRegInstsValtbl(insts any, i any, n any, blkId any, valtbl any, valordR
 }
 
 // Parses all blocks in a function while building its value table, definition order, and block-name index.
+// local
 func xaAirParseBlocksLoop(bforms any, blkId any, blkAcc any, valtbl any, valordRev any, vid any, blkidx any) any {
 	if (bforms == nil) {
 		return xaAirOk([]any{reverse(blkAcc), valtbl, reverse(valordRev), blkidx})
@@ -1896,11 +1957,13 @@ func xaAirParseBlocksLoop(bforms any, blkId any, blkAcc any, valtbl any, valordR
 }
 
 // Validates that an (entry ...) function attribute lists at least one valid exported alias.
+// local
 func xaAirEntryAttrValidP(xs any) any {
 	return alAnd(pairp(xs), func() any { return xaAirEntryAliasesOkP(xs) })
 }
 
 // Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
+// local
 func xaAirEntryAliasesOkP(xs any) any {
 	if (xs == nil) {
 		return true
@@ -2047,11 +2110,13 @@ func xaAirParseFunc(form any) any {
 }
 
 // Tests whether a value is a non-float integer in the unsigned byte range 0..255.
+// local
 func xaAirVByteIntP(x any) any {
 	return (numberp(x) && (!f64p(x)) && (x >= 0) && (x <= 255))
 }
 
 // Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
+// local
 func xaAirVByteListOkP(xs any) any {
 	if (xs == nil) {
 		return true
@@ -2067,6 +2132,7 @@ func xaAirVByteListOkP(xs any) any {
 }
 
 // Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
+// local
 func xaAirVByteVecOkLoop(v any, i any, n any) any {
 	if (i >= n) {
 		return true
@@ -2078,6 +2144,7 @@ func xaAirVByteVecOkLoop(v any, i any, n any) any {
 }
 
 // Tests whether a value is a vector of valid unsigned bytes (0..255).
+// local
 func xaAirVByteVecOkP(v any) any {
 	return alAnd(vecp(v), func() any { return xaAirVByteVecOkLoop(v, 0, alLen(v)) })
 }
@@ -2134,6 +2201,7 @@ func xaAirParseData(form any) any {
 }
 
 // Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
+// local
 func xaAirParseModItems(items any, dataAcc any, fnAcc any, attrAcc any) any {
 	if (items == nil) {
 		return xaAirOk([]any{reverse(dataAcc), reverse(fnAcc), reverse(attrAcc)})
@@ -2224,6 +2292,7 @@ func xaAirFmtType(ty any) string {
 }
 
 // Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
+// local
 func xaAirFmtFact(f any) string {
 	if stringp(f) {
 		return xaAirSymRepr(f)
@@ -2252,11 +2321,13 @@ func xaAirFmtFact(f any) string {
 }
 
 // Tail-recursively formats a list of refinement facts into printable strings.
+// local
 func xaAirFmtFactsLoop(fs []any, acc XaAirStrList) XaAirStrList {
 	return xaAirMapListLoop(xaAirFmtFact, fs, acc)
 }
 
 // Formats a function or block parameter as (name type) or (name type (facts...)).
+// local
 func xaAirFmtParam(p []any) string {
 	nm := xaAirSymRepr(nth(0, p))
 	ty := xaAirFmtType(nth(1, p))
@@ -2269,6 +2340,7 @@ func xaAirFmtParam(p []any) string {
 }
 
 // Formats a parameter list as a parenthesized, space-separated sequence.
+// local
 func xaAirFmtParamsLoop(ps []any, acc XaAirStrList) string {
 	if (ps == nil) {
 		return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
@@ -2278,6 +2350,7 @@ func xaAirFmtParamsLoop(ps []any, acc XaAirStrList) string {
 }
 
 // Formats a function's return type list as a parenthesized, space-separated sequence.
+// local
 func xaAirFmtRetsLoop(rs []any, acc XaAirStrList) string {
 	if (rs == nil) {
 		return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
@@ -2287,6 +2360,7 @@ func xaAirFmtRetsLoop(rs []any, acc XaAirStrList) string {
 }
 
 // Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
+// local
 func xaAirFmtImmF(s string) string {
 	if (alTruthy(xaAirHexImmP(s)) || alTruthy(xaStdFlLitP(s))) {
 		return xaCat3("(f ", s, ")")
@@ -2296,6 +2370,7 @@ func xaAirFmtImmF(s string) string {
 }
 
 // Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
+// local
 func xaAirFmtSimpleOperand(opnd any) string {
 	if (!pairp(opnd)) {
 		return xaStdFormatSexp(opnd)
@@ -2332,11 +2407,13 @@ func xaAirFmtSimpleOperand(opnd any) string {
 }
 
 // Tail-recursively formats a list of simple operands into canonical text fragments.
+// local
 func xaAirFmtSimpleOpListLoop(xs []any, acc XaAirStrList) XaAirStrList {
 	return xaAirMapListLoop(xaAirFmtSimpleOperand, xs, acc)
 }
 
 // Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
+// local
 func xaAirFmtBlkRefList(br1 []any) string {
 	bn := xaAirSymRepr(nth(1, br1))
 	args := nth(2, br1)
@@ -2348,6 +2425,7 @@ func xaAirFmtBlkRefList(br1 []any) string {
 }
 
 // Renders a br target as bare label when nullary or (label args...) when passing block arguments.
+// local
 func xaAirFmtBlkRefBr(br1 []any) string {
 	bn := xaAirSymRepr(nth(1, br1))
 	args := nth(2, br1)
@@ -2359,6 +2437,7 @@ func xaAirFmtBlkRefBr(br1 []any) string {
 }
 
 // Renders a switch arm key as a decimal integer or canonical AIR symbol.
+// local
 func xaAirFmtSwKey(k any) string {
 	if numberp(k) {
 		return alStr(k)
@@ -2368,6 +2447,7 @@ func xaAirFmtSwKey(k any) string {
 }
 
 // Renders a (sw-arm key blk-ref) entry as (key (label args...)).
+// local
 func xaAirFmtSwArm(arm []any) string {
 	k := xaAirFmtSwKey(nth(1, arm))
 	br1 := xaAirFmtBlkRefList(nth(2, arm))
@@ -2375,6 +2455,7 @@ func xaAirFmtSwArm(arm []any) string {
 }
 
 // Renders any instruction operand, including (blk label args...) references and sw-arm entries.
+// local
 func xaAirFmtOperand(opnd any) string {
 	if (!pairp(opnd)) {
 		return xaStdFormatSexp(opnd)
@@ -2397,11 +2478,13 @@ func xaAirFmtOperand(opnd any) string {
 }
 
 // Tail-recursively formats a list of general AIR operands into canonical strings.
+// local
 func xaAirFmtOpListLoop(xs []any, acc XaAirStrList) XaAirStrList {
 	return xaAirMapListLoop(xaAirFmtOperand, xs, acc)
 }
 
 // Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
+// local
 func xaAirFmtAttr(kv any) any {
 	if (!(pairp(kv) && pairp(alTail(kv)))) {
 		return xaCat3("(attr unknown ", xaStdFormatSexp(kv), ")")
@@ -2456,6 +2539,7 @@ func xaAirFmtAttr(kv any) any {
 }
 
 // Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
+// local
 func xaAirFmtAttrsClauses(attrs any, acc any) any {
 	if (attrs == nil) {
 		return reverse(acc)
@@ -2465,6 +2549,7 @@ func xaAirFmtAttrsClauses(attrs any, acc any) any {
 }
 
 // Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+// local
 func xaAirFmtSrcPos(src any) any {
 	if numberp(src) {
 		return src
@@ -2476,6 +2561,7 @@ func xaAirFmtSrcPos(src any) any {
 }
 
 // Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
+// local
 func xaAirFmtTailClauses(facts any, src any, attrs any) any {
 	c1 := func() any { if (facts == nil) { return nil }; return []any{xaCat3("(facts ", xaAirJoinSp(xaAirFmtFactsLoop(facts, nil)), ")")} }()
 	spos := xaAirFmtSrcPos(src)
@@ -2485,11 +2571,13 @@ func xaAirFmtTailClauses(facts any, src any, attrs any) any {
 }
 
 // Formats a single SSA destination binding as (name type).
+// local
 func xaAirFmtDst(d any) any {
 	return xaCat5("(", xaAirSymRepr(nth(0, d)), " ", xaAirFmtType(nth(1, d)), ")")
 }
 
 // Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
+// local
 func xaAirFmtDstsLoop(ds any, acc any) any {
 	if (ds == nil) {
 		return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
@@ -2499,6 +2587,7 @@ func xaAirFmtDstsLoop(ds any, acc any) any {
 }
 
 // Formats an instruction's destination list, omitting outer parens for single-result bindings.
+// local
 func xaAirFmtDsts(ds any) any {
 	if (alTail(ds) == nil) {
 		return xaAirFmtDst(alHead(ds))
@@ -2508,6 +2597,7 @@ func xaAirFmtDsts(ds any) any {
 }
 
 // Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
+// local
 func xaAirSplitHcaseArgs(xs any, armsAcc any, defBlk any, extraAcc any) any {
 	if (xs == nil) {
 		return []any{reverse(armsAcc), defBlk, reverse(extraAcc)}
@@ -2524,6 +2614,7 @@ func xaAirSplitHcaseArgs(xs any, armsAcc any, defBlk any, extraAcc any) any {
 }
 
 // Formats h.case into its canonical grouped-arms and (default ...) token sequence.
+// local
 func xaAirFmtHcaseParts(args any) any {
 	if (args == nil) {
 		return []any{"h.case"}
@@ -2541,6 +2632,7 @@ func xaAirFmtHcaseParts(args any) any {
 }
 
 // Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
+// local
 func xaAirFmtCallStr(op any, args any) any {
 	if alEqual(op, "h.case") {
 		return xaCat3("(", xaAirJoinSp(xaAirFmtHcaseParts(args)), ")")
@@ -2555,6 +2647,7 @@ func xaAirFmtCallStr(op any, args any) any {
 }
 
 // Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
+// local
 func xaAirFmtInst(ins any) any {
 	dsts := xaAirInstDsts(ins)
 	op := xaAirInstOp(ins)
@@ -2579,6 +2672,7 @@ func xaAirFmtInst(ins any) any {
 }
 
 // Splits a switch terminator's argument tail into formatted arms and the final default block ref.
+// local
 func xaAirFmtSwitchArms(xs any, armsAcc any) any {
 	if (xs == nil) {
 		return alCons(reverse(armsAcc), nil)
@@ -2590,6 +2684,7 @@ func xaAirFmtSwitchArms(xs any, armsAcc any) any {
 }
 
 // Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
+// local
 func xaAirFmtTerm(tm any) any {
 	op := xaAirTermOp(tm)
 	args := xaAirTermArgs(tm)
@@ -2626,6 +2721,7 @@ func xaAirFmtTerm(tm any) any {
 }
 
 // Tail-recursively formats a list of attribute symbol names using canonical escaping.
+// local
 func xaAirFmtSymList(xs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -2635,6 +2731,7 @@ func xaAirFmtSymList(xs any, acc any) any {
 }
 
 // Appends all formatted instructions of a basic block onto a reversed string accumulator.
+// local
 func xaAirFmtBlkInsts(insts any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -2649,6 +2746,7 @@ func xaAirFmtBlkInsts(insts any, i any, n any, acc any) any {
 }
 
 // Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
+// local
 func xaAirFmtBlock(blk any, acc any) any {
 	bname := xaAirSymRepr(xaAirBlkName(blk))
 	pstr := xaAirFmtParamsLoop(xaAirBlkParams(blk), nil)
@@ -2663,6 +2761,7 @@ func xaAirFmtBlock(blk any, acc any) any {
 }
 
 // Appends all formatted basic blocks of a function onto a reversed string accumulator.
+// local
 func xaAirFmtFnBlocks(blocks any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -2677,6 +2776,7 @@ func xaAirFmtFnBlocks(blocks any, i any, n any, acc any) any {
 }
 
 // Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
+// local
 func xaAirFmtFnExtraAttrs(xs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -2702,6 +2802,7 @@ func xaAirFmtFnExtraAttrs(xs any, acc any) any {
 }
 
 // Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
+// local
 func xaAirFmtFnAttrs(fn any) any {
 	effs := xaAirFnEffects(fn)
 	caps := xaAirFnCaps(fn)
@@ -2713,6 +2814,7 @@ func xaAirFmtFnAttrs(fn any) any {
 }
 
 // Appends a complete formatted (func ...) definition onto a reversed string accumulator.
+// local
 func xaAirFmtFnInto(fn any, acc any) any {
 	fname := xaAirSymRepr(xaAirFnName(fn))
 	pstr := xaAirFmtParamsLoop(xaAirFnParams(fn), nil)
@@ -2732,6 +2834,7 @@ func xaAirPrintFn(fn any) any {
 }
 
 // Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
+// local
 func xaAirFmtModData(ds any, acc any) any {
 	if (ds == nil) {
 		return acc
@@ -2749,6 +2852,7 @@ func xaAirFmtModData(ds any, acc any) any {
 }
 
 // Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
+// local
 func xaAirFmtModFuncs(fns any, acc any) any {
 	if (fns == nil) {
 		return acc
@@ -2784,6 +2888,7 @@ func xaAirWproofFactErrs(fn any, fname any, acc any) any {
 }
 
 // True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+// local
 func xaAirWproofHOpsP(blocks any, b any) any {
 	if (b >= alLen(blocks)) {
 		return nil
@@ -2795,6 +2900,7 @@ func xaAirWproofHOpsP(blocks any, b any) any {
 }
 
 // Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+// local
 func xaAirWproofHInstsP(insts any, i any) any {
 	if (i >= alLen(insts)) {
 		return nil
@@ -2814,6 +2920,7 @@ func xaAirWproofHInstsP(insts any, i any) any {
 }
 
 // Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+// local
 func xaAirWproofBlkErrs(blocks any, b any, lP any, fname any, acc any) any {
 	if (b >= alLen(blocks)) {
 		return acc
@@ -2832,6 +2939,7 @@ func xaAirWproofBlkErrs(blocks any, b any, lP any, fname any, acc any) any {
 }
 
 // Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+// local
 func xaAirWproofPsErrs(ps any, all any, okPlace any, lP any, fname any, acc any) any {
 	if (ps == nil) {
 		return acc
@@ -2848,6 +2956,7 @@ func xaAirWproofPsErrs(ps any, all any, okPlace any, lP any, fname any, acc any)
 }
 
 // Errors of the fact list `fs` of one parameter.
+// local
 func xaAirWproofFsErrs(fs any, all any, okPlace any, lP any, fname any, acc any) any {
 	if (fs == nil) {
 		return acc
@@ -2885,6 +2994,7 @@ func xaAirWproofFsErrs(fs any, all any, okPlace any, lP any, fname any, acc any)
 }
 
 // True when every `(C P)` term of `ts` names a parameter of `ps`.
+// local
 func xaAirWproofPeersInP(ts any, ps any) any {
 	if (ts == nil) {
 		return true
@@ -2896,6 +3006,7 @@ func xaAirWproofPeersInP(ts any, ps any) any {
 }
 
 // True when a parameter of `ps` is named `n`.
+// local
 func xaAirWproofParamNamedP(ps any, n any) any {
 	if (ps == nil) {
 		return nil
@@ -2907,6 +3018,7 @@ func xaAirWproofParamNamedP(ps any, n any) any {
 }
 
 // Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+// local
 func xaAirWproofInstErrs(insts any, i any, fname any, acc any) any {
 	if (i >= alLen(insts)) {
 		return acc
@@ -2935,11 +3047,13 @@ func xaAirWproofInstErrs(insts any, i any, fname any, acc any) any {
 }
 
 // True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+// local
 func xaAirWproofNtP(x any, k any) any {
 	return xaAirWproofNtLoop([]any{x}, k)
 }
 
 // Worklist loop of xa-air-wproof-nt-p.
+// local
 func xaAirWproofNtLoop(stk any, k any) any {
 	if ((stk == nil) || (k <= 0)) {
 		return nil
@@ -2981,6 +3095,7 @@ func xaAirWproofPeerDrop(fn any) any {
 }
 
 // True for a parameter fact the peer drop removes.
+// local
 func xaAirWproofPdFactP(f any, vt any) any {
 	if (!pairp(f)) {
 		return nil
@@ -3020,6 +3135,7 @@ func xaAirWproofPdFactP(f any, vt any) any {
 }
 
 // True when a parameter of `ps` carries a fact the peer drop removes.
+// local
 func xaAirWproofPdPsP(ps any, vt any) any {
 	if (ps == nil) {
 		return nil
@@ -3031,6 +3147,7 @@ func xaAirWproofPdPsP(ps any, vt any) any {
 }
 
 // True when the fact list `fs` holds a fact the peer drop removes.
+// local
 func xaAirWproofPdFsP(fs any, vt any) any {
 	if (fs == nil) {
 		return nil
@@ -3042,6 +3159,7 @@ func xaAirWproofPdFsP(fs any, vt any) any {
 }
 
 // True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+// local
 func xaAirWproofPdBlksP(blocks any, b any, vt any) any {
 	if (b >= alLen(blocks)) {
 		return nil
@@ -3053,6 +3171,7 @@ func xaAirWproofPdBlksP(blocks any, b any, vt any) any {
 }
 
 // Parameters `ps` with the dropped facts removed.
+// local
 func xaAirWproofPdPs(ps any, vt any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -3068,6 +3187,7 @@ func xaAirWproofPdPs(ps any, vt any, acc any) any {
 }
 
 // Fact list `fs` without the dropped facts.
+// local
 func xaAirWproofPdFs(fs any, vt any, acc any) any {
 	if (fs == nil) {
 		return reverse(acc)
@@ -3079,6 +3199,7 @@ func xaAirWproofPdFs(fs any, vt any, acc any) any {
 }
 
 // Blocks `b..` with the dropped parameter facts removed.
+// local
 func xaAirWproofPdBlks(blocks any, b any, vt any, acc any) any {
 	if (b >= alLen(blocks)) {
 		return reverse(acc)
@@ -3108,6 +3229,7 @@ func xaAirWproofPdBlks(blocks any, b any, vt any, acc any) any {
 
 // Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
 // internal `(cert ...)` wrapper is never accepted from input.
+// local
 func xaAirWproofParseFact(hd any, form any) any {
 	if alEqual(hd, "cert") {
 		return xaAirErr("air-parse: reserved (cert ...) fact")
@@ -3130,6 +3252,7 @@ func xaAirWproofParseFact(hd any, form any) any {
 }
 
 // `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+// local
 func xaAirWproofParseTerms(xs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -3149,6 +3272,7 @@ func xaAirWproofParseTerms(xs any, acc any) any {
 }
 
 // Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+// local
 func xaAirWproofFmtFact(f any) any {
 	if alEqual(alHead(f), "cert") {
 		return alCat("(cert ", alCat(xaAirWproofFmtClaim(nth(1, f)), ")"))
@@ -3158,6 +3282,7 @@ func xaAirWproofFmtFact(f any) any {
 }
 
 // Canonical text of a `len-lin` or `shape` claim.
+// local
 func xaAirWproofFmtClaim(f any) any {
 	if (!pairp(f)) {
 		return xaStdFormatSexp(f)
@@ -3169,6 +3294,7 @@ func xaAirWproofFmtClaim(f any) any {
 }
 
 // ` (C P)` texts of named `len-lin` terms.
+// local
 func xaAirWproofFmtNamed(ts any, acc any) any {
 	if (ts == nil) {
 		return xaJoinRev(acc)
@@ -3182,6 +3308,7 @@ func xaAirWproofFmtNamed(ts any, acc any) any {
 
 // Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
 // `(shape S)` of a `shape` fact.
+// local
 func xaAirWproofFmtCanon(cn any) any {
 	if alTruthy(xaAirWproofShapeP(cn)) {
 		return alCat("(shape ", alCat(xaAirSymRepr(alStr(nth(1, cn))), ")"))
@@ -3191,6 +3318,7 @@ func xaAirWproofFmtCanon(cn any) any {
 }
 
 // ` (C J)` texts of canonical terms.
+// local
 func xaAirWproofFmtIdx(ts any, acc any) any {
 	if (ts == nil) {
 		return xaJoinRev(acc)
@@ -3205,6 +3333,7 @@ func xaAirWproofFmtIdx(ts any, acc any) any {
 // Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
 // FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
 // generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+// local
 func xaAirWproofFmtClause(v any) any {
 	if (!(pairp(v) && pairp(alTail(v)) && pairp(alTail(alTail(v))))) {
 		return "(attr wproof ?)"
@@ -3214,6 +3343,7 @@ func xaAirWproofFmtClause(v any) any {
 }
 
 // ` V` texts of clause operands (`_` for a non-variable operand).
+// local
 func xaAirWproofFmtOps(xs any, acc any) any {
 	if (xs == nil) {
 		return xaJoinRev(acc)
@@ -3226,6 +3356,7 @@ func xaAirWproofFmtOps(xs any, acc any) any {
 }
 
 // ` (I KIND FACT)` texts of clause witnesses.
+// local
 func xaAirWproofFmtWits(ws any, acc any) any {
 	if (ws == nil) {
 		return xaJoinRev(acc)
@@ -3239,6 +3370,7 @@ func xaAirWproofFmtWits(ws any, acc any) any {
 }
 
 // Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+// local
 func xaAirWproofFmtBody(x any) any {
 	b := func() any { if pairp(alTail(x)) { return nth(1, x) }; return nil }()
 	k := func() any { if pairp(b) { return alStr(alHead(b)) }; return "checked" }()
@@ -3251,6 +3383,7 @@ func xaAirWproofFmtBody(x any) any {
 }
 
 // ` (I FACT)` texts of a twin's entry facts.
+// local
 func xaAirWproofFmtEntry(es any, acc any) any {
 	if (es == nil) {
 		return xaJoinRev(acc)
@@ -3263,6 +3396,7 @@ func xaAirWproofFmtEntry(es any, acc any) any {
 }
 
 // True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+// local
 func xaAirVFcmpPredOkP(pred any) bool {
 	p := stringDowncase(alStr(pred))
 	return (alEqual(p, "eq") ||
@@ -3552,6 +3686,7 @@ func xaAirR2uCloneCopy(lbids any, hbid int64, blocks any, hname any, nxtH any, l
 	}
 }
 
+// local
 func xaAirR2uCloneAll(k int64, trip int64, lbids any, hbid int64, blocks any, hname any, lsetN any, defkeys any, pfx any, exitOnTrue any, ivbNm any, start int64, stp int64, pinP any, acc any) any {
 	if (k >= trip) {
 		return acc
@@ -4422,6 +4557,7 @@ func xaAirR2jApply(fn any, blocks []any, nb int64, hit any) any {
 	return xaAirOptRebuildFn(fn, blks2)
 }
 
+// local
 func xaAirR2jLoopEx(fn any, rem int64, maxBi int64) any {
 	if (rem <= 0) {
 		return fn

@@ -573,6 +573,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 /// its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_rel(auto cop, auto swapped) {
   if (al_equal(cop, "l.lt")) {
     if (al_truthy(swapped)) {
@@ -604,6 +605,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// IV side of a guard operand.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_xside(auto a, auto h, auto fx) {
   const auto op = xa_air_opt_loop_def_op(a, fx);
   const auto aa = al_if(al_equal(op, "l.add"), [&]() { return xa_air_opt_loop_def_args(a, fx); }, [&]() { return nullptr; });
@@ -664,6 +666,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Guard of a two-latch header `h`: #(t-ref e-ref pidx pname tagged c rel l-opnd x-opnd) where the main arm T runs
 /// while `X + c REL L` (REL 'lt or 'le) holds and E is the remainder arm, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_guard(auto h, auto fx) {
   const auto term = xa_air_blk_term(al_vec_ref(al_at_c<0>(fx), h));
   const auto args = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -730,6 +733,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when no block of `bids` other than `h` lies in the block-id map `other`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_disj_p(auto bids, int64_t h, auto other) {
   if (al_is_null(bids)) {
     return true;
@@ -741,6 +745,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Virtual canonical loop #(h body bids latch pre hname la pa) of the main arm of two-latch header `h` with guard.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_rec(auto h, auto g, auto fx) {
   const auto blocks = al_at_c<0>(fx);
   const auto preds_m = al_at_c<3>(fx);
@@ -847,6 +852,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// IV record #(pidx pname pval x l step t-ref e-ref 'add nil nil nil k span) of a two-latch main arm, whose latch.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_iv(auto lp, auto g, auto fx) {
   const auto pidx = al_at_c<2>(g);
   const auto pval = al_at_c<4>(g);
@@ -928,6 +934,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `(l.load (type T) V (i off))` reads an immutable packed-vector/string length word or constant float datum.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_lenld_p(auto args, auto pb, auto fx) {
   return al_or(
     xa_air_opt_lv_u_constld_p(args, pb, fx),
@@ -973,6 +980,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walk class of a main-arm instruction.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_class(auto ins, auto pb, auto fx) {
   const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -1010,6 +1018,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walk state #(env pb items lds sts chks taken n la lar) with field `i` replaced by `v`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_ws(auto ws, int64_t i, auto v) {
   return std::vector<AlVal>{
     al_if((i == int64_t{0}), [&]() { return v; }, [&]() { return al_at_c<0>(ws); }),
@@ -1026,6 +1035,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends main-arm instruction `ins` of class `cls` to the walk state.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_inst(auto ins, auto cls, auto ws, auto fx) {
   const auto ds = xa_air_inst_dsts(ins);
   if (al_eq(cls, al_sym("wr")) || al_eq(cls, al_sym("sb"))) {
@@ -1066,6 +1076,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends the instructions.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_insts(auto insts, int64_t i, int64_t n, auto ws, auto fx) {
   if (i >= n) {
     return ws;
@@ -1187,6 +1198,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check record of hot-path branch condition `c`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_chk(auto c, auto pb, auto fx) {
   const auto cop = xa_air_opt_loop_def_op(c, fx);
   const auto ca = xa_air_opt_loop_def_args(c, fx);
@@ -1251,6 +1263,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Hot-path successor of main-arm block `blk`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_next(auto blk, auto pb, auto pwfm, auto fx) {
   const auto term = xa_air_blk_term(blk);
   const auto op = al_if(al_is_null(term), [&]() { return ""; }, [&]() { return xa_air_opt_licm_opstr(xa_air_term_op(term)); });
@@ -1319,6 +1332,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Binds hot-path block parameters `ps` to edge arguments `as`, resolved through the bindings, in both the binding map
 /// and the rename environment: returns the state or nil on an arity mismatch.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_bind(auto ps, auto as, auto ws) {
   if (al_is_null(ps) && al_is_null(as)) {
     return ws;
@@ -1344,6 +1358,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolved (through the bindings) or renamed (through the environment) forms of the operands `as`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_args(auto as, auto ws, auto ren, auto acc) {
   if (al_is_null(as)) {
     return al_reverse(acc);
@@ -1360,6 +1375,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Walks the hot path of the main arm from block `b` up to the main latch's jump to the header (at most 160 blocks and
 /// 400 instructions): returns the final state carrying the resolved and renamed latch arguments, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_walk(int64_t b, auto ws, auto lp, auto pwfm, auto fx, int64_t steps) {
   if ((steps > int64_t{160}) ||
     (al_at_c<7>(ws) > int64_t{400}) ||
@@ -1414,6 +1430,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Runs the hot-path walk of the main arm (the header's instructions, then T onwards) with initial rename environment
 /// `env0` and name map `taken`: returns the final walk state or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_run(auto lp, auto iv, auto fx, auto env0, auto taken) {
   const auto hblk = al_vec_ref(al_at_c<0>(fx), al_at_c<0>(lp));
   const auto pwfm = xa_air_opt_lv_u_pwf_map(xa_air_blk_params(hblk), xa_air_blk_attrs(hblk), AlMap{});
@@ -1485,6 +1502,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Header-parameter map of the names the resolved main latch arguments `la` pass back unchanged (the IV excluded).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_hinv(auto hps, auto la, int64_t k, int64_t pidx, auto m) {
   if (al_is_null(hps) || al_is_null(la)) {
     return m;
@@ -1503,6 +1521,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Materializes main-arm operand `a` in the dispatch (context #(lp fx am pb ivname tagged hinv)) with the raw IV.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ev(auto a, auto cx, auto xv, auto ms, auto flags, int64_t d) {
   const auto r = xa_air_opt_lv_u_res(a, al_at_c<3>(cx), int64_t{0});
   const auto dkey = al_if((al_truthy(xa_air_opt_licm_var_p(r)) && (!al_is_null(xv))), [&]() { return al_cat(al_nth(int64_t{1}, r), al_cat("@", al_str(xv))); }, [&]() { return ""; });
@@ -1521,6 +1540,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Variable case of xa-air-opt-lv-ev: outside values stay, hot-invariant header parameters read the dispatch copies,
 /// an untagged IV reads `xv`, and main-arm instructions go to xa-air-opt-lv-ev-ins.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ev_var(auto vn, auto cx, auto xv, auto ms, auto flags, int64_t d) {
   const auto lp = al_at_c<0>(cx);
   const auto fx = al_at_c<1>(cx);
@@ -1547,6 +1567,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instruction case of xa-air-opt-lv-ev (one non-pointer, non-`b1` result).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ev_ins(auto ins, auto cx, auto xv, auto ms, auto flags, int64_t d) {
   const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -1600,6 +1621,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Materializes an operand list for xa-air-opt-lv-ev: (list ops ms flags ndep dpos), with ndep the number of
 /// IV-dependent operands and dpos the index of the last one, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ev_args(auto args, auto cx, auto xv, auto ms, auto flags, int64_t d, auto acc, int64_t k, int64_t ndep, int64_t dpos) {
   if (al_is_null(args)) {
     return al_list(al_reverse(acc), ms, flags, ndep, dpos);
@@ -1625,6 +1647,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Small constant factor (|c| in 1..64) of a `l.mul` with its other operand at `dpos`, or 2^s of `l.shl` by 0 <= s <= 6.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ev_factor(auto op, auto ops, int64_t dpos) {
   const auto c = xa_air_opt_loop_imm(al_nth(((dpos == int64_t{0}) ? int64_t{1} : int64_t{0}), ops));
   if (!al_is_int(c)) {
@@ -1647,6 +1670,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits one evaluated instruction for xa-air-opt-lv-ev.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ev_op(auto op, auto dn, auto dty, auto ops, auto ms, auto flags, int64_t ndep, int64_t dpos, auto dkey, auto fx) {
   const auto fac = al_if((ndep == int64_t{1}), [&]() { return xa_air_opt_lv_ev_factor(op, ops, dpos); }, [&]() { return nullptr; });
   const auto e = [&]() -> AlVal {
@@ -1715,6 +1739,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Structural key of main-arm operand `a`: immediates as is, outside values and parameters by name, pure ops and
 /// length words of the main arm as (op keys...), anything else by name.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sk(auto a, auto cx, int64_t d) {
   const auto r = xa_air_opt_lv_u_res(a, al_at_c<3>(cx), int64_t{0});
   const auto fx = al_at_c<1>(cx);
@@ -1735,6 +1760,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Structural keys of an operand list (xa-air-opt-lv-sk).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sks(auto as, auto cx, int64_t d, auto acc) {
   if (al_is_null(as)) {
     return al_reverse(acc);
@@ -1749,6 +1775,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constant `c` when |c| < 2^20, else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_small(auto c) {
   if (al_is_int(c) && (c < int64_t{1048576}) && (c > int64_t{-1048576})) {
     return c;
@@ -1758,6 +1785,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Group record (key base s c n) of bounds check ('b I N).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_bkey(auto ck, auto cx) {
   const auto r = xa_air_opt_lv_u_res(al_nth(int64_t{1}, ck), al_at_c<3>(cx), int64_t{0});
   const auto fx = al_at_c<1>(cx);
@@ -1798,6 +1826,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Groups the bounds checks of `chks` by key: returns (groups . keys) with groups mapping a key to (base s n cmin
 /// cmax) and keys in first-seen order.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_bgroups(auto chks, auto cx, auto gm, auto keys) {
   if (al_is_null(chks)) {
     return al_cons(gm, keys);
@@ -1834,6 +1863,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Index `base + c` (a plain wrapping add, as in the trace), untagged when `s`, at IV bits `xv`: returns (list opnd ms
 /// flags dep) or nil. The base itself is evaluated with flag-checked arithmetic.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_bidx(auto base, auto s, int64_t c, auto cx, auto xv, auto ms, auto flags) {
   const auto fx = al_at_c<1>(cx);
   const auto rb = xa_air_opt_lv_ev(base, cx, xv, ms, flags, int64_t{0});
@@ -1868,6 +1898,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dispatch conditions of the bounds-check groups `keys` of `gm`, each with N invariant and below 2^58.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_bconds(auto keys, auto gm, auto cx, auto x0, auto xl, auto ms, auto conds, auto flags) {
   if (al_is_null(keys)) {
     return al_list(conds, ms, flags);
@@ -2000,6 +2031,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Conditions `(l.ult i n)` for every index operand of `is` (duplicates skipped): returns (conds . ms).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_ults(auto is, auto n, auto ms, auto fx, auto conds) {
   if (al_is_null(is)) {
     return al_cons(conds, ms);
@@ -2013,6 +2045,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One `rt_w1d_vec_writable` probe per stored vector of the 'w checks in `chks` (keyed in `seen`), emitted before any
 /// raw pointer bits are taken; then one sandbox test when an 's check exists. Returns (conds . ms) or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_wchks(auto chks, auto cx, auto ms, auto conds, auto seen) {
   if (al_is_null(chks)) {
     if (al_has(seen, "s")) {
@@ -2347,6 +2380,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Hoists every recorded check of a trace into dispatch conditions.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_hoist(auto chks, auto cx, auto x0, auto xl, auto ms, auto lds, auto plan) {
   const auto hw = xa_air_opt_lv_u_wchks(chks, cx, ms, nullptr, AlMap{});
   const auto hr = al_if(al_is_null(hw), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_u_rchks(chks, cx, lds, plan, al_tail(hw), al_head(hw), AlMap{}); });
@@ -2380,6 +2414,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Canonical index form (root . c) of main-arm integer operand `a`, its value being root + c.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_cn(auto a, auto cx, int64_t d) {
   const auto r = xa_air_opt_lv_u_res(a, al_at_c<3>(cx), int64_t{0});
   if (al_is_int(xa_air_opt_loop_imm(r))) {
@@ -2394,6 +2429,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Variable case of xa-air-opt-lv-cn.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_cn_var(auto vn, auto cx, int64_t d) {
   const auto fx = al_at_c<1>(cx);
   const auto site = xa_air_opt_licm_site(vn, al_at_c<2>(fx), al_at_c<0>(fx));
@@ -2439,6 +2475,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Sum (sgn 1) or difference (sgn -1) of two canonical index forms, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_cn_comb(auto x, auto y, int64_t sgn) {
   if (al_is_null(x) || al_is_null(y)) {
     return nullptr;
@@ -2453,6 +2490,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Split of an untagging `(l.sar x 3)` of a canonical form: (('sar r) . c/8) when c is a multiple of 8, since floor((r
 /// + 8k) / 8) = floor(r / 8) + k for the overflow-free indices the dispatch proves; else an opaque root.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_cn_sar(auto x, [[maybe_unused]] auto cx) {
   if (al_is_null(x)) {
     return nullptr;
@@ -2464,6 +2502,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every root of the worklist `wl` is a multiple of 8: raw bits of a `fix` value, or sums and differences.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_m8_p(auto wl, auto cx) {
   if (al_is_null(wl)) {
     return true;
@@ -2495,6 +2534,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Byte position (root . c) of an `l.loadx`/`l.storex` address `base + idx * sc` relative to its base.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_bpos(auto idx, int64_t sc, auto cx) {
   const auto x = xa_air_opt_lv_cn(idx, cx, int64_t{0});
   if (al_is_null(x)) {
@@ -2520,6 +2560,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fields (ety vterm root cb sc off val idx) of a raw packed-vector `l.loadx`/`l.storex`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_mem(auto ins, auto cx) {
   const auto args = xa_air_inst_args(ins);
   const auto st = al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.storex");
@@ -2871,6 +2912,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Value tree of lane operand `a` for SLP matching over element type `ety`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_vt(auto a, auto cx, auto ety, auto lds, int64_t d) {
   if (al_equal(ety, "f32")) {
     if (d == int64_t{0}) {
@@ -2915,6 +2957,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_vt_op(auto r, auto cx, auto ety, auto lds, int64_t d) {
   const auto ins = xa_air_opt_loop_def(al_nth(int64_t{1}, r), al_at_c<1>(cx));
   const auto op = al_if(al_is_null(ins), [&]() { return ""; }, [&]() { return xa_air_opt_licm_opstr(xa_air_inst_op(ins)); });
@@ -3058,6 +3101,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Load leaves ('l ...) and invariant leaves of the value trees/DAGs in worklist `wl`: returns (loads . invs).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_vt_leaves(auto wl, auto lds, auto invs) {
   return xa_air_opt_lv_vt_leaves_go(wl, lds, invs, AlMap{});
 }
@@ -3111,6 +3155,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Store entries `(pos inst ety vterm root cb sc off val idx)` of the trace store records `sts`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_ents(auto sts, auto cx, auto acc) {
   if (al_is_null(sts)) {
     return al_reverse(acc);
@@ -3129,6 +3174,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Store entry of `es` with the least byte position (ties keep the earlier one).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_min(auto es, auto best) {
   if (al_is_null(es)) {
     return best;
@@ -3141,6 +3187,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Lane map ((cb - c0) / eb -> store entry) when every entry of `es` shares the element type, vector, root, scale and
 /// displacement of `first` and the byte positions are distinct multiples of `eb` above c0 within g lanes; else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_lanes(auto es, auto first, int64_t c0, int64_t g, int64_t eb, auto m) {
   if (al_is_null(es)) {
     return m;
@@ -3164,6 +3211,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Value trees of lanes l..g-1, each checked against lane 0's tree `t0` advanced by its lane: returns all trees or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_trees(auto lanes, int64_t l, int64_t g, int64_t eb, auto cx, auto ety, auto lds, auto t0, auto acc) {
   if (l >= g) {
     return acc;
@@ -3188,6 +3236,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when no store entry of `es` before trace position `pos` writes byte position `c`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_unwritten_p(auto es, int64_t pos, int64_t c) {
   if (al_is_null(es)) {
     return true;
@@ -3199,6 +3248,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ms_same_p(auto x, auto gr, auto mode, int64_t u, int64_t eb) {
   const auto e = al_head(al_at_c<5>(gr));
   const auto dc = al_fx_sub(al_at_c<6>(gr), al_nth(int64_t{3}, x));
@@ -3239,6 +3289,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Vector pair list `ps` with the unordered pair (a . b) added unless present.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_pair_plus_(auto a, auto b, auto ps) {
   if (al_truthy(xa_air_dual_str_mem_p(al_cons(a, b), ps)) ||
     al_truthy(xa_air_dual_str_mem_p(al_cons(b, a), ps))) {
@@ -3275,6 +3326,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p (or emit
 /// a `'noov` runtime offset guard on `'s`), every other group's vector is paired for a dispatch inequality test.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ms_x(auto x, auto gs, auto mode, int64_t u, int64_t eb, int64_t vf, auto ps) {
   if (al_is_null(gs)) {
     return ps;
@@ -3317,6 +3369,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ms_alias(auto ls, auto gs, auto mode, auto cx, int64_t c, int64_t u, int64_t eb, int64_t vf, auto chk, auto poss, auto ps) {
   if (al_is_null(ls)) {
     return al_cons(poss, ps);
@@ -3354,6 +3407,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Inequality pairs `ps` extended with every pair of lane-group vectors (`rest` the groups after the first of `gs`):
 /// 'no when two groups store the same vector, which a dispatch could not order.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ms_gpairs(auto gs, auto rest, auto ps) {
   if (al_is_null(gs)) {
     return ps;
@@ -3461,6 +3515,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_nn_scan(auto wl, auto acc) {
   if (al_is_null(wl)) {
     return acc;
@@ -3484,6 +3539,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Plan #(ety u groups pairs invs mode nn imeta) of the lane groups `gs` (nil on failure) whose load leaves pass alias.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ms_plan(auto gs, auto ety, int64_t u, auto mode, auto cx, int64_t c, auto chk, auto lds) {
   const auto eb = xa_air_opt_lv_eb(ety);
   const auto vf = xa_air_opt_lv_vf(ety);
@@ -3529,6 +3585,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_idx_key(auto op, auto pb, auto fx) {
   const auto da = al_if(al_equal(xa_air_opt_loop_def_op(op, fx), "l.val.bits"), [&]() { return xa_air_opt_loop_def_args(op, fx); }, [&]() { return nullptr; });
   const auto v = al_if((al_is_pair(da) && al_is_null(al_tail(da))), [&]() { return xa_air_opt_lv_u_res(al_head(da), pb, int64_t{0}); }, [&]() { return nullptr; });
@@ -3541,6 +3598,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_chk(auto chks, auto pb, auto fx, auto m) {
   if (al_is_null(chks)) {
     return m;
@@ -3561,6 +3619,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the index of every store entry of `es` is a checked index of `chk`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_st_chk_p(auto es, auto chk, auto pb, auto fx) {
   if (al_is_null(es)) {
     return true;
@@ -3573,6 +3632,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into
 /// lane-group candidates, in first-seen order (`keys` reversed), entries in trace order.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_part(auto es, auto keys, auto m) {
   if (al_is_null(es)) {
     return xa_air_opt_lv_slp_part_out(keys, m, nullptr);
@@ -3593,6 +3653,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_part_out(auto rk, auto m, auto acc) {
   if (al_is_null(rk)) {
     return acc;
@@ -3606,6 +3667,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_gbuild(auto ps, auto cx, auto ety, auto lds, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3664,6 +3726,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_plan(auto ws, auto cx) {
   const auto es = xa_air_opt_lv_slp_ents(al_reverse(al_at_c<4>(ws)), cx, nullptr);
   const auto chk = xa_air_opt_lv_slp_chk(al_at_c<5>(ws), al_at_c<1>(ws), al_at_c<1>(cx), AlMap{});
@@ -3791,6 +3854,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Vector value of lane operand `a` for the sub-group that starts at its lane.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sv(auto a, auto cx, auto env, auto bm, auto lds, auto vty, auto ms, int64_t d) {
   const auto r = xa_air_opt_lv_u_res(a, al_at_c<3>(cx), int64_t{0});
   const auto fx = al_at_c<1>(cx);
@@ -3847,6 +3911,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Unary-, binary-, and ternary-op case of xa-air-opt-lv-sv (evaluates `v.fma` arg 2 first so Horner chains need <= 4 YMMs).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sv_op(auto r, auto cx, auto env, auto bm, auto lds, auto vty, auto ms, int64_t d) {
   const auto ins = xa_air_opt_loop_def(al_nth(int64_t{1}, r), al_at_c<1>(cx));
   const auto args = al_if(al_is_null(ins), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(ins); });
@@ -4007,6 +4072,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sv_fmsub(auto args, auto cx, auto env, auto bm, auto lds, auto vty, auto ms, auto acc) {
   if (al_is_null(args)) {
     return al_cons(al_cons(al_sym("fmsub"), al_reverse(acc)), ms);
@@ -4030,6 +4096,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sv_comm_p(auto a, auto vop, auto cx, auto bm, auto vty) {
   const auto key = al_str(xa_air_opt_lv_u_res(a, al_at_c<3>(cx), int64_t{0}));
   return al_and(
@@ -4288,6 +4355,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_sv_rebc(auto a, auto cx, auto env, auto bm, auto vty, auto ms) {
   const auto fx = al_at_c<1>(cx);
   const auto r = xa_air_opt_lv_u_res(a, al_at_c<3>(cx), int64_t{0});
@@ -4312,6 +4380,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Trace items kept by an SLP body from the item list `items` in trace order.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_keep(auto items, auto dropped, auto acc) {
   if (al_is_null(items)) {
     return acc;
@@ -4676,6 +4745,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// SLP dispatch extras after the hoisted checks: vector disjointness / `'noov` offset guards for `pairs`, guarded
 /// materialization + optional `v.broadcast` (`vty` non-nil) per invariant leaf of `invs`, and NaN tests for `nn`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_pre(auto pairs, auto invs, auto nn, auto cx, auto vty, auto x0, auto ms, auto conds, auto bm) {
   const auto fx = al_at_c<1>(cx);
   if (al_is_pair(pairs) &&
@@ -4801,6 +4871,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Sub-group vector values (sub-group index k from 0, w = the lane count of `vty`) of every lane group of the plan.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_groups(auto plan, int64_t k, auto cx, auto env, auto bm, auto lds, auto vty, auto ms, auto acc) {
   const auto m0 = al_if((k == int64_t{0}), [&]() { return al_at_c<2>(ms); }, [&]() { return AlMap{}; });
   const auto r = xa_air_opt_lv_slp_gk(
@@ -4842,6 +4913,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Sub-group k of each lane group of `gs`: its vector value (xa-air-opt-lv-sv for 8-byte lanes, xa-air-opt-lv-sv-tree
 /// for sub-64-bit lanes), stored at once for an early group or queued in `acc`. Returns (list ms acc any) or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_gk(auto gs, int64_t k, auto cx, auto env, auto bm, auto lds, auto vty, auto ms, auto acc, auto any) {
   const auto w = al_nth(int64_t{2}, vty);
   const auto ety = al_nth(int64_t{1}, vty);
@@ -4913,6 +4985,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits the `v.store` of each (store-entry . vector) pair at its first lane's byte offset: returns ms.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_stores(auto evs, auto cx, auto env, auto vty, auto ms) {
   if (al_is_null(evs)) {
     return ms;
@@ -4963,6 +5036,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an
 /// `i64` result and |c| < 2^20, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_addk(auto ins) {
   const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -4998,6 +5072,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index operand `idx` and displacement `off` of an access with scale `sc` after folding the constant addends.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_fold_idx(auto idx, int64_t sc, int64_t off, auto adds, int64_t d) {
   const auto a = al_if((al_truthy(xa_air_opt_licm_var_p(idx)) && (d < int64_t{4})), [&]() { return al_get(adds, al_nth(int64_t{1}, idx)); }, [&]() { return nullptr; });
   if (al_is_pair(a) &&
@@ -5017,11 +5092,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Instructions of the reversed trace item list `items` in trace order, every `l.loadx`/`l.storex` index's constant
 /// addends folded into its displacement (xa-air-opt-lv-u-fold-idx).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_items(auto items, [[maybe_unused]] auto acc) {
   return xa_air_opt_lv_u_fold(al_reverse(items), AlMap{}, nullptr);
 }
 
 /// Forward fold loop of xa-air-opt-lv-u-items over trace items `its` in order: returns the instruction list.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_fold(auto its, auto adds, auto acc) {
   if (al_is_null(its)) {
     return al_reverse(acc);
@@ -5065,6 +5142,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Vector-loop body block (plus optional guarded store block `vb-st` when an `i32` DAG needs a per-chunk input bound).
 /// Returns `(list vb taken vb-st)` or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_body(auto vb_nm, auto vh, auto wc, auto plan, auto cx, auto bm, auto iv, int64_t w, auto vz_nm) {
   const auto fx = al_at_c<1>(cx);
   const auto imeta = al_if(al_is_null(plan), [&]() { return nullptr; }, [&]() { return al_at_c<7>(plan); });
@@ -5235,6 +5313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or
 /// a latch-only instruction reads, `nuse` the names any other instruction reads.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_sink_scan(auto rv, auto luse, auto nuse, auto lat) {
   if (al_is_null(rv)) {
     return lat;
@@ -5282,6 +5361,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for the pure, trap-free integer ops an SLP body may move toward its latch.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_sink_op_p(auto op) {
   return (al_equal(op, "l.add") ||
     al_equal(op, "l.sub") ||
@@ -5295,6 +5375,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instructions of `insts` in order whose first destination is (`moved` true) or is not (`moved` nil) in `lat`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_sink_pick(auto insts, auto lat, auto moved, auto acc) {
   if (al_is_null(insts)) {
     return al_reverse(acc);
@@ -5311,6 +5392,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First dispatch stage of a trace or SLP rewrite.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_d1(auto iv, auto dk, auto cx, auto fx, int64_t m) {
   const auto b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(al_at_c<3>(dk)), fx);
   const auto rl = xa_air_opt_lv_ev(al_at_c<4>(iv), cx, nullptr, al_tail(b0), nullptr, int64_t{0});
@@ -5378,6 +5460,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds (name . entry-operand) for the vector operand of trace access `ins` to `acc` (deduplicated) when it resolves.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_route(auto ins, auto cx, auto hps, auto dps, auto acc) {
   const auto fx = al_at_c<1>(cx);
   const auto v = xa_air_opt_lv_u_res(
@@ -5410,6 +5493,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Map name -> entry operand of the outside or hot-invariant `val` vectors the trace's loads (keys `ks` of `lds`) and
 /// stores (`sts`) address (for xa-air-opt-lv-u-rsel).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_routes(auto ks, auto lds, auto sts, auto cx, auto hps, auto dps, auto acc) {
   if (al_is_pair(ks)) {
     return xa_air_opt_lv_u_routes(
@@ -5437,6 +5521,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rebinds every routed vector (names `ns` of map `rm`) in the dispatch block as `(l.select c v v)`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_rsel(auto ns, auto rm, auto c, auto hps, auto ms, auto fx, auto env, auto args) {
   if (al_is_null(ns)) {
     return al_list(env, args, ms);
@@ -5465,6 +5550,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Shared dispatch prefix of a trace or SLP rewrite: stage D1 (xa-air-opt-lv-u-d1, at least `m` vector iterations) and
 /// the trace checks hoisted into D2 over IV bits [X0, XL + span]. Returns (list d1 hb), hb = (conds . ms), or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_pfx(auto fx, auto iv, auto dk, auto cx, auto wa, auto plan, int64_t m) {
   const auto d1 = xa_air_opt_lv_u_d1(iv, dk, cx, fx, m);
   const auto ms1 = al_if(al_is_null(d1), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{3}, d1); });
@@ -5507,6 +5593,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// D2 tail shared by the single- and dual-width builds over the D2 conditions `conds` and state `ms`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_d2(auto fx, auto lp, auto dk, auto cx, auto wa, auto conds, auto ms, auto c1) {
   const auto a2 = al_if(al_is_null(conds), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_all(conds, ms, fx); });
   const auto ms2a = al_if(al_is_null(a2), [&]() { return ms; }, [&]() { return al_tail(a2); });
@@ -5538,6 +5625,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Builds and assembles a trace or SLP rewrite.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_build(auto fn, auto fx, auto lp, auto iv, auto dk, auto cx, auto plan, auto wa, auto cm) {
   const auto w128 = al_if(al_is_null(plan), [&]() { return int64_t{2}; }, [&]() { return xa_air_opt_lv_vf(al_at_c<0>(plan)); });
   const auto pf = xa_air_opt_lv_u_pfx(
@@ -5692,6 +5780,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// NaN tests of a dual-width SLP dispatch: an ordered self-comparison per plain scalar of `nn` that is an invariant
 /// leaf of `invs`, marked "nn:" in `bm` for xa-air-opt-lv-sv-comm-p (skipping keys already marked).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_slp_nn(auto nn, auto invs, auto cx, auto ms, auto conds, auto bm) {
   if (al_is_null(nn)) {
     return al_list(conds, ms, bm);
@@ -5732,6 +5821,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One arm of a dual-width SLP rewrite at `w` lanes per vector.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_arm(auto fx, auto lp, auto iv, auto cx, auto plan, int64_t w, auto lim, auto pre_nm, auto vb_nm, auto vz_nm, auto bm0, auto scmap, auto rsel, auto memo, auto taken) {
   const auto hps = xa_air_blk_params(al_vec_ref(al_at_c<0>(fx), al_at_c<0>(lp)));
   const auto vh = xa_air_opt_lv_mk_vhdr(lp, iv, fx, lim, nullptr, vb_nm, nullptr, taken);
@@ -5828,6 +5918,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dual-width SLP rewrite of `plan` (128-bit, `w128` lanes) and `plan4` (256-bit, `2 * w128` lanes).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_dual(auto fn, auto fx, auto lp, auto iv, auto dk, auto cx, auto plan, auto plan4, auto wa, auto cm) {
   const auto w128 = xa_air_opt_lv_vf(al_at_c<0>(plan));
   const auto pf = xa_air_opt_lv_u_pfx(fx, iv, dk, cx, wa, plan, int64_t{2});
@@ -5926,6 +6017,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Blocks of a dual-width rewrite.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_dual_asm(auto fn, auto fx, auto lp, auto dk, auto wa, auto d1, auto d2, auto nm, auto arm2, auto arm4) {
   const auto a2 = al_nth(int64_t{0}, d2);
   const auto ms2 = al_nth(int64_t{2}, al_nth(int64_t{1}, d2));
@@ -6007,6 +6099,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Vector header block `b` with the `lv-wfh` mark added (the fast header ACR revocation must find unreachable).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_mark_wfh(auto b) {
   return xa_air_mk_blk(
     xa_air_blk_id(b),
@@ -6020,6 +6113,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the check records `chks` hold a writability probe ('w): the dispatch then proves ownership once for the
 /// whole vector loop, so ACR revocation (xa-air-opt-loop-unforce-fn) must be able to route it to the checked loop.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_has_w_p(auto chks) {
   if (al_is_null(chks)) {
     return nullptr;
@@ -6031,6 +6125,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// SLP rewrite of `plan`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_slp(auto fn, auto fx, auto lp, auto iv, auto dk, auto cx, auto plan, auto wa, auto plan4) {
   const auto d0 = al_if(al_is_null(plan4), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_u_dual(fn, fx, lp, iv, dk, cx, plan, plan4, wa, true); });
   const auto d = al_if(((!al_is_null(d0)) || al_is_null(plan4)), [&]() { return d0; }, [&]() { return xa_air_opt_lv_u_dual(fn, fx, lp, iv, dk, cx, plan, plan4, wa, nullptr); });
@@ -6048,6 +6143,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The plan of a two-latch trace when it also runs 256-bit vectors (every lane group a multiple of 2*vf lanes and
 /// every value-tree op supported at 256-bit width by xa-air-opt-lv-w4-ety-p), else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_w4_plan(auto plan) {
   if ((!al_is_null(plan)) &&
     al_truthy(xa_air_opt_lv_w4_ety_p(al_at_c<0>(plan), al_at_c<2>(plan))) &&
@@ -6095,6 +6191,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every op node of the value trees/DAGs in worklist `wl` is in `allow` (memoizing `'idg` in `seen`).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_w4_ops_p(auto wl, auto allow, auto seen) {
   if (al_is_null(wl)) {
     return true;
@@ -6152,6 +6249,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every lane group of `gs` holds a multiple of `w256` lanes.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_w4_gs_p(auto gs, int64_t w256) {
   if (al_is_null(gs)) {
     return true;
@@ -6170,6 +6268,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Peak register demand (xmm . gpr) of the vector body `vb` (plus optional dominating `chk-blk`) under `vh`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press(auto vb, auto vh, auto bm, auto fx, auto chk_blk) {
   const auto hi = xa_air_blk_insts(al_nth(int64_t{0}, vh));
   const auto hg = xa_air_opt_lv_press_gvn(hi, int64_t{0}, al_len(hi), AlMap{}, AlMap{}, nullptr);
@@ -6236,6 +6335,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_gvn(auto insts, int64_t i, int64_t n, auto cn, auto seen, auto acc) {
   if (i >= n) {
     return al_list(acc, cn, seen);
@@ -6278,6 +6378,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Backward pressure scan over insts[0..i) from state #(lx lg ox og px.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_scan(auto insts, int64_t i, auto bt, auto pt, auto bm, auto fx, auto s) {
   if (i <= int64_t{0}) {
     return s;
@@ -6315,6 +6416,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a destination operand of `ds` is live in the body sets of scan state `s`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_live_p(auto ds, auto s) {
   if (al_is_null(ds)) {
     return nullptr;
@@ -6328,6 +6430,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan state `s` after the operands `as` are read: body values (typed in `bt`) join the live sets lx (XMM) / lg
 /// (GPR), values from outside the body the whole-loop sets ox / og (classes from xa-air-opt-lv-press-of).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_use(auto as, auto bt, auto pt, auto bm, auto fx, auto s) {
   if (al_is_null(as)) {
     return s;
@@ -6361,6 +6464,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan state `s` with the destination operands `ds` removed from the live body sets.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_kill(auto ds, auto s) {
   if (al_is_null(ds)) {
     return s;
@@ -6381,6 +6485,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pressure scan state `s` with field j (0..5) replaced by `v`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_ps_set(auto s, int64_t j, auto v) {
   return std::vector<AlVal>{
     al_if((j == int64_t{0}), [&]() { return v; }, [&]() { return al_at_c<0>(s); }),
@@ -6393,6 +6498,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Type map (name -> type) of the destinations.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_defs(auto insts, int64_t i, int64_t n, auto m) {
   if (i >= n) {
     return m;
@@ -6407,6 +6513,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Type map `m` extended with the (name type ...) entries of a destination or parameter list.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_ds(auto ds, auto m) {
   if (al_is_null(ds)) {
     return m;
@@ -6420,6 +6527,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its vector-header
 /// parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_of(auto nm, auto bt, auto pt, auto bm, auto fx) {
   return xa_air_opt_lv_press_cls(
     [&]() -> AlVal {
@@ -6437,6 +6545,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Register class of a value type: 'x for vector and floating-point types, else 'g (`b1` results live in GPRs too).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_press_cls(auto ty) {
   if (al_is_pair(ty)) {
     return al_sym("x");
@@ -6448,6 +6557,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_dv(auto r, auto cx, int64_t c, int64_t d) {
   if (al_is_null(r)) {
     return int64_t{0};
@@ -6499,6 +6609,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Change of an untagging ('sar r) (exact when the inner change is a multiple of 8) or a scaling ('x8 / 'x4 r) for
 /// xa-air-opt-lv-dv.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_dv1(auto r, auto cx, int64_t c, int64_t d) {
   const auto x = xa_air_opt_lv_dv(al_nth(int64_t{1}, r), cx, c, al_fx_add(d, int64_t{1}));
   if (!al_is_int(x)) {
@@ -6515,6 +6626,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Change of a sum or difference root for xa-air-opt-lv-dv.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_dv2(auto r, auto cx, int64_t c, int64_t d) {
   const auto x = xa_air_opt_lv_dv(al_nth(int64_t{1}, r), cx, c, al_fx_add(d, int64_t{1}));
   const auto y = xa_air_opt_lv_dv(al_nth(int64_t{2}, r), cx, c, al_fx_add(d, int64_t{1}));
@@ -6531,6 +6643,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores
 /// element type `ety` at a root advancing `eb` bytes per iteration (IV raw step `c`) and has a value tree.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_s_gbuild(auto es, auto cx, int64_t c, int64_t u, int64_t eb, auto ety, auto lds, auto acc) {
   if (al_is_null(es)) {
     return al_reverse(acc);
@@ -6571,6 +6684,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_s_plan(auto ws, auto cx, int64_t c, int64_t u) {
   const auto es = xa_air_opt_lv_slp_ents(al_reverse(al_at_c<4>(ws)), cx, nullptr);
   const auto ety = al_if(al_is_pair(es), [&]() { return al_nth(int64_t{2}, al_head(es)); }, [&]() { return ""; });
@@ -6763,6 +6877,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_u_facc_p(auto hps, auto hinv, int64_t pidx, int64_t k) {
   if (al_is_null(hps)) {
     return nullptr;
@@ -6847,6 +6962,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when block id `bid` is a cold block containing a `call.rt rt_ffi_*`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ffi_cold_p(auto bid, auto blocks) {
   if (!al_is_int(bid)) {
     return nullptr;
@@ -6928,6 +7044,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 /// wp-spec extra)` or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ffi_check(auto b, auto lp, auto iv, auto fx) {
   const auto blocks = al_at_c<0>(fx);
   const auto blkidx = al_at_c<1>(fx);
@@ -7286,6 +7403,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when `args` forwards `ps` unchanged (`((var p0) ... (var pk))`) and (when `uses` is non-nil) every param has
 /// at most one operand use.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_id_fwd_p(auto ps, auto args, auto uses) {
   if (al_is_null(ps) && al_is_null(args)) {
     return true;
@@ -7340,6 +7458,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map of back-edge identity jump trampolines `B -> T`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_id_tramps(auto blocks, auto b, auto nb, auto idom, auto irr, auto uses, auto blkidx, auto m) {
   if (b >= nb) {
     return m;
@@ -7388,6 +7507,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Follows trampoline chains in `tm` from `nm` up to `left` steps; returns nil if a cycle or step cap is hit.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_tramp_tgt(auto nm, auto tm, auto seen, int64_t left) {
   const auto nx = al_get(tm, nm);
   if (al_is_null(nx)) {
@@ -7400,6 +7520,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolves every key `ks` of `tm` to its final target, dropping any cycle or self-mapping entry.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_tramp_res(auto ks, auto tm, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -7419,6 +7540,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Retargets terminators of `blocks[b..nb-1]` through trampoline map `tm`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_tramp_rw(auto blocks, auto b, auto nb, auto tm, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));

@@ -18,17 +18,20 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 
 /// Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
-pub fn xa_mod_alpha_p(c: Val) -> Val {
+// local
+fn xa_mod_alpha_p(c: Val) -> Val {
     (((c >= 65) && (c <= 90)) || (((c >= 97) && (c <= 122)) || (c == 95)))
 }
 
 /// Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
-pub fn xa_mod_rest_p(c: Val) -> Val {
+// local
+fn xa_mod_rest_p(c: Val) -> Val {
     al_or(xa_mod_alpha_p(c), || (((c >= 48) && (c <= 57)) || (c == 45)))
 }
 
 /// Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
-pub fn xa_mod_valid_seg_loop(s: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_mod_valid_seg_loop(s: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         true
     } else if al_truthy(&(xa_mod_rest_p(al_at(s, i)))) {
@@ -39,7 +42,8 @@ pub fn xa_mod_valid_seg_loop(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
-pub fn xa_mod_valid_seg_p(s: Val) -> Val {
+// local
+fn xa_mod_valid_seg_p(s: Val) -> Val {
     if stringp(s) {
         if (s.len() >= 1) {
             if (s.len() <= 64) {
@@ -60,7 +64,8 @@ pub fn xa_mod_valid_seg_p(s: Val) -> Val {
 }
 
 /// Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
-pub fn xa_mod_valid_name_loop(s: Val, i: Val, n: Val, dotstart: Val, seg_cnt: Val) -> Val {
+// local
+fn xa_mod_valid_name_loop(s: Val, i: Val, n: Val, dotstart: Val, seg_cnt: Val) -> Val {
     if (i >= n) {
         ((i > dotstart) && (seg_cnt <= 8))
     } else {
@@ -141,7 +146,8 @@ pub fn xa_mod_check_no_slash_sym(sym_2: Val, what: Val) -> Val {
 }
 
 /// Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
-pub fn xa_mod_trait_decl_name(f: Val, mname: Val) -> Val {
+// local
+fn xa_mod_trait_decl_name(f: Val, mname: Val) -> Val {
     let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
     if (pairp(hdr) && symbolp(head(hdr))) {
         xa_mod_check_no_slash_sym(head(hdr), concat("trait in module ", mname))
@@ -178,7 +184,8 @@ pub fn xa_mod_trait_def_entry_p(m: Val) -> Val {
 /// default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
 /// method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
 /// operand name no method and are skipped; a malformed method is left for the trait validator to report.
-pub fn xa_mod_trait_method_names(ms: Val, mname: Val, acc: Val) -> Val {
+// local
+fn xa_mod_trait_method_names(ms: Val, mname: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_tr_super_kw_p(head(ms)))) {
@@ -196,7 +203,8 @@ pub fn xa_mod_trait_method_names(ms: Val, mname: Val, acc: Val) -> Val {
 }
 
 /// Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
-pub fn xa_mod_trait_exp_map(body: Val, mname: Val, acc: Val) -> Val {
+// local
+fn xa_mod_trait_exp_map(body: Val, mname: Val, acc: Val) -> Val {
     if body.is_none() {
         acc
     } else {
@@ -218,7 +226,8 @@ pub fn xa_mod_trait_exp_map(body: Val, mname: Val, acc: Val) -> Val {
 
 /// Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
 /// declares, while an unexported trait and its methods stay private to the module.
-pub fn xa_mod_add_trait_exports(exps: Val, tmap: Val, acc: Val) -> Val {
+// local
+fn xa_mod_add_trait_exports(exps: Val, tmap: Val, acc: Val) -> Val {
     if exps.is_none() {
         reverse(acc)
     } else {
@@ -245,7 +254,8 @@ pub fn xa_mod_add_struct_defs(nstr: Val, fields: Val, defmap: Val) -> Val {
 
 /// Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
 /// tail so the post-expansion variant validator reports the malformed spec.
-pub fn xa_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
+// local
+fn xa_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
     if (!pairp(fspecs)) {
         defmap
     } else {
@@ -256,7 +266,8 @@ pub fn xa_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
 
 /// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
 /// rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
-pub fn xa_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mname: Val) -> Val {
+// local
+fn xa_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mname: Val) -> Val {
     if (!pairp(vars)) {
         cons(defmap, adtset)
     } else {
@@ -273,7 +284,8 @@ pub fn xa_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val, mna
 }
 
 /// Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
-pub fn xa_mod_add_exports_loop(syms: Val, mname: Val, exps: Val) -> Val {
+// local
+fn xa_mod_add_exports_loop(syms: Val, mname: Val, exps: Val) -> Val {
     if syms.is_none() {
         exps
     } else {
@@ -305,7 +317,8 @@ pub fn xa_mod_prescan_types(body: Val, acc: Val) -> Val {
 
 /// Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
 /// (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
-pub fn xa_mod_chk_type_name(tname: Val, mname: Val) -> Val {
+// local
+fn xa_mod_chk_type_name(tname: Val, mname: Val) -> Val {
     if ((tname.len() == 0) || (al_at(tname, 0) == 33) || al_truthy(&(xa_builtin_type_name_p(tname)))) {
         panic!("{}", concat("Module error: cannot define builtin type name ", concat(tname, concat(" in module ", mname))));
     } else {
@@ -314,7 +327,8 @@ pub fn xa_mod_chk_type_name(tname: Val, mname: Val) -> Val {
 }
 
 /// Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
-pub fn xa_mod_sym_list_len(xs: Val, acc: Val) -> Val {
+// local
+fn xa_mod_sym_list_len(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else if (pairp(xs) && symbolp(head(xs)) && (!head(xs).is_none()) && (!(al_eq(head(xs), true)))) {
@@ -325,7 +339,8 @@ pub fn xa_mod_sym_list_len(xs: Val, acc: Val) -> Val {
 }
 
 /// Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
-pub fn xa_mod_try_type_hdr(hdr: Val) -> Val {
+// local
+fn xa_mod_try_type_hdr(hdr: Val) -> Val {
     if (symbolp(hdr) && (!hdr.is_none()) && (!(al_eq(hdr, true)))) {
         cons(string_downcase(hdr.to_string()), 0)
     } else if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none()) && (!(al_eq(head(hdr), true)))) {
@@ -341,7 +356,8 @@ pub fn xa_mod_try_type_hdr(hdr: Val) -> Val {
 }
 
 /// Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
-pub fn xa_mod_prescan_types_safe(body: Val, acc: Val) -> Val {
+// local
+fn xa_mod_prescan_types_safe(body: Val, acc: Val) -> Val {
     if body.is_none() {
         acc
     } else {
@@ -365,7 +381,8 @@ pub fn xa_mod_prescan_types_safe(body: Val, acc: Val) -> Val {
 }
 
 /// Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
-pub fn xa_mod_prescan_exp_syms(syms: Val, acc: Val) -> Val {
+// local
+fn xa_mod_prescan_exp_syms(syms: Val, acc: Val) -> Val {
     if syms.is_none() {
         acc
     } else if (pairp(syms) && symbolp(head(syms))) {
@@ -378,7 +395,8 @@ pub fn xa_mod_prescan_exp_syms(syms: Val, acc: Val) -> Val {
 }
 
 /// Walks a module body collecting all declared export names into an AVL set.
-pub fn xa_mod_prescan_mod_exports(body: Val, acc: Val) -> Val {
+// local
+fn xa_mod_prescan_mod_exports(body: Val, acc: Val) -> Val {
     if body.is_none() {
         acc
     } else {
@@ -434,7 +452,8 @@ pub fn xa_mod_prescan_mod_exptyps(forms: Val, acc: Val) -> Val {
 }
 
 /// Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
-pub fn xa_mod_scan_imp_opts(opts: Val, hasas: Val, hasonly: Val, onlyset: Val) -> Val {
+// local
+fn xa_mod_scan_imp_opts(opts: Val, hasas: Val, hasonly: Val, onlyset: Val) -> Val {
     if pairp(opts).is_none() {
         vec![hasas, hasonly, onlyset]
     } else {
@@ -463,7 +482,8 @@ pub fn xa_mod_scan_imp_opts(opts: Val, hasas: Val, hasonly: Val, onlyset: Val) -
 }
 
 /// Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
-pub fn xa_mod_put_imp_tdecls(ks: Val, typmap: Val, hasonly: Val, onlyset: Val, stbl: Val) -> Val {
+// local
+fn xa_mod_put_imp_tdecls(ks: Val, typmap: Val, hasonly: Val, onlyset: Val, stbl: Val) -> Val {
     if ks.is_none() {
         stbl
     } else {
@@ -478,7 +498,8 @@ pub fn xa_mod_put_imp_tdecls(ks: Val, typmap: Val, hasonly: Val, onlyset: Val, s
 }
 
 /// Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
-pub fn xa_mod_scan_imp_decls(impform: Val, mod_exptyps: Val, decls: Val) -> Val {
+// local
+fn xa_mod_scan_imp_decls(impform: Val, mod_exptyps: Val, decls: Val) -> Val {
     if (al_truthy(&(xa_asm_proper_list_p(impform))) &&
         pairp(tail(impform)) &&
         symbolp(nth(1, impform))) {
@@ -625,7 +646,8 @@ pub fn xa_mod_verify_exports(exps: Val, defmap: Val, mname: Val, acc: Val) -> Va
 }
 
 /// Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
-pub fn xa_mod_macro_names(body: Val, acc: Val) -> Val {
+// local
+fn xa_mod_macro_names(body: Val, acc: Val) -> Val {
     if body.is_none() {
         acc
     } else {
@@ -729,7 +751,8 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
 }
 
 /// Validates an `:only (...)` import list against the target module's export table.
-pub fn xa_mod_parse_only_list(syms: Val, tname: Val, expmap: Val, onlyset: Val) -> Val {
+// local
+fn xa_mod_parse_only_list(syms: Val, tname: Val, expmap: Val, onlyset: Val) -> Val {
     if syms.is_none() {
         onlyset
     } else {
@@ -785,7 +808,8 @@ pub fn xa_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, onl
 /// Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
 /// isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 /// other imports.
-pub fn xa_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Val, unqual: Val, macset: Val, partial: Val) -> Val {
+// local
+fn xa_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Val, unqual: Val, macset: Val, partial: Val) -> Val {
     if keys.is_none() {
         unqual
     } else {
@@ -905,7 +929,8 @@ pub fn xa_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: 
 }
 
 /// Tests whether a module exports a declared `struct` or `data` type of the given name.
-pub fn xa_mod_is_exported_type_p(tmod: Val, nm: Val, modmap: Val) -> Val {
+// local
+fn xa_mod_is_exported_type_p(tmod: Val, nm: Val, modmap: Val) -> Val {
     let mhit = xa_avl_get(tmod, modmap);
     if mhit.is_none() {
         None
@@ -946,7 +971,8 @@ pub fn xa_mod_is_nullary_adt_p(nm: Val, adtset: Val) -> Val {
 
 /// Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 /// pattern variable).
-pub fn xa_mod_is_adt_ctor_p(nm: Val, unqual: Val, env: Val) -> Val {
+// local
+fn xa_mod_is_adt_ctor_p(nm: Val, unqual: Val, env: Val) -> Val {
     let curmod = nth(0, env);
     let adtset = nth(3, env);
     let modmap = nth(6, env);
@@ -1049,7 +1075,8 @@ pub fn xa_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
 }
 
 /// Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
-pub fn xa_mod_rw_type_list(xs: Val, tpset: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_type_list(xs: Val, tpset: Val, env: Val, kstk: Val) -> Val {
     if xs.is_none() {
         xa_mod_rw_type_cont(None, tpset, env, kstk)
     } else {
@@ -1059,7 +1086,8 @@ pub fn xa_mod_rw_type_list(xs: Val, tpset: Val, env: Val, kstk: Val) -> Val {
 
 /// Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
 /// type parameters.
-pub fn xa_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val {
     if symbolp(texpr) {
         let s = texpr.to_string();
         if ((s.len() > 1) && ((al_at(s, 0) == 33) || (al_at(s, 0) == 38))) {
@@ -1082,7 +1110,8 @@ pub fn xa_mod_rw_type_eval(texpr: Val, tpset: Val, env: Val, kstk: Val) -> Val {
 
 /// Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
 /// types (effect arguments stay as written) through the type scope.
-pub fn xa_mod_rw_dyn_spec(spec: Val, tpset: Val, env: Val) -> Val {
+// local
+fn xa_mod_rw_dyn_spec(spec: Val, tpset: Val, env: Val) -> Val {
     if symbolp(spec) {
         xa_mod_rw_sym(spec, None, None, env)
     } else if (pairp(spec) && al_truthy(&(xa_asm_proper_list_p(spec))) && symbolp(head(spec))) {
@@ -1093,7 +1122,8 @@ pub fn xa_mod_rw_dyn_spec(spec: Val, tpset: Val, env: Val) -> Val {
 }
 
 /// Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
-pub fn xa_mod_rw_type_cont(val: Val, tpset: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_type_cont(val: Val, tpset: Val, env: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -1162,7 +1192,8 @@ pub fn xa_mod_ctr_spec_p(texpr: Val, tpset: Val, env: Val) -> Val {
 }
 
 /// Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
-pub fn xa_mod_spec_leaf_p(stk: Val, tpset: Val, env: Val, n: Val) -> Val {
+// local
+fn xa_mod_spec_leaf_p(stk: Val, tpset: Val, env: Val, n: Val) -> Val {
     if (pairp(stk).is_none() || (n > 4096)) {
         None
     } else {
@@ -1182,7 +1213,8 @@ pub fn xa_mod_spec_leaf_p(stk: Val, tpset: Val, env: Val, n: Val) -> Val {
 /// Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 /// `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 /// plain type, as before; an improper tail stays verbatim for the record validator.
-pub fn xa_mod_rw_rec_items(items: Val, tpset: Val, env: Val, lex: Val, acc: Val) -> Val {
+// local
+fn xa_mod_rw_rec_items(items: Val, tpset: Val, env: Val, lex: Val, acc: Val) -> Val {
     if pairp(items).is_none() {
         xa_rev_prepend(acc, items)
     } else {
@@ -1201,7 +1233,8 @@ pub fn xa_mod_rw_rec_items(items: Val, tpset: Val, env: Val, lex: Val, acc: Val)
 
 /// Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
 /// call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
-pub fn xa_mod_rspec_shape_p(texpr: Val) -> Val {
+// local
+fn xa_mod_rspec_shape_p(texpr: Val) -> Val {
     if pairp(texpr) {
         if symbolp(head(texpr)) {
             if pairp(tail(texpr)) {
@@ -1270,7 +1303,8 @@ pub fn xa_mod_rspec_kind(texpr: Val, tpset: Val, env: Val) -> Val {
 }
 
 /// Adds each type arity of `src` that the module map `acc` does not already carry.
-pub fn xa_mod_merge_arities(ks: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_mod_merge_arities(ks: Val, src: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else if (!((xa_avl_get(head(ks), acc)).is_none())) {
@@ -1392,7 +1426,8 @@ pub fn xa_mtp_rec_items(items: Val, tpset: Val, mlex: Val, env: Val, sc: Val, ac
 
 /// True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 /// refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
-pub fn xa_mod_wrap_type_p(texpr: Val) -> Val {
+// local
+fn xa_mod_wrap_type_p(texpr: Val) -> Val {
     if pairp(texpr) {
         if al_truthy(&(xa_asm_proper_list_p(texpr))) {
             if pairp(tail(texpr)) {
@@ -1412,7 +1447,8 @@ pub fn xa_mod_wrap_type_p(texpr: Val) -> Val {
 }
 
 /// `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
-pub fn xa_mod_rw_wrap_types(ts: Val, tpset: Val, env: Val, lex: Val, acc: Val) -> Val {
+// local
+fn xa_mod_rw_wrap_types(ts: Val, tpset: Val, env: Val, lex: Val, acc: Val) -> Val {
     if pairp(ts).is_none() {
         reverse(acc)
     } else {
@@ -1421,7 +1457,8 @@ pub fn xa_mod_rw_wrap_types(ts: Val, tpset: Val, env: Val, lex: Val, acc: Val) -
 }
 
 /// `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
-pub fn xa_mtp_wrap_types(ts: Val, tpset: Val, mlex: Val, env: Val, sc: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_wrap_types(ts: Val, tpset: Val, mlex: Val, env: Val, sc: Val, acc: Val) -> Val {
     if pairp(ts).is_none() {
         reverse(acc)
     } else {
@@ -1431,7 +1468,8 @@ pub fn xa_mtp_wrap_types(ts: Val, tpset: Val, mlex: Val, env: Val, sc: Val, acc:
 
 /// True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 /// `xa-mtp-type` rewrites as one hole.
-pub fn xa_mtp_no_hole_tail_p(xs: Val) -> Val {
+// local
+fn xa_mtp_no_hole_tail_p(xs: Val) -> Val {
     if pairp(xs).is_none() {
         true
     } else if al_truthy(&(xa_mtp_hole_p(xs))) {
@@ -1443,7 +1481,8 @@ pub fn xa_mtp_no_hole_tail_p(xs: Val) -> Val {
 
 /// Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 /// pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
-pub fn xa_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val, kstk: Val) -> Val {
     if (headp.is_none() && pairp(pat) && al_truthy(&(xa_mpat_rich_p(pat)))) {
         xa_mod_pat_rich(pat, env, pvars, kstk)
     } else if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
@@ -1493,13 +1532,15 @@ pub fn xa_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val, kstk: Val) ->
 
 /// Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
 /// as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
-pub fn xa_mod_pat_rich(pat: Val, env: Val, pvars: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_pat_rich(pat: Val, env: Val, pvars: Val, kstk: Val) -> Val {
     let r = xa_mod_pat_rich_slots(xa_mpat_pslots_full(pat), env, pvars, pvars, None);
     xa_mod_pat_cont(xa_mpat_pfill_full(pat, head(r)), tail(r), env, kstk)
 }
 
 /// Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
-pub fn xa_mod_pat_rich_slots(slots: Val, env: Val, lex: Val, pvars: Val, acc: Val) -> Val {
+// local
+fn xa_mod_pat_rich_slots(slots: Val, env: Val, lex: Val, pvars: Val, acc: Val) -> Val {
     if slots.is_none() {
         cons(reverse(acc), pvars)
     } else {
@@ -1523,7 +1564,8 @@ pub fn xa_mod_pat_rich_slots(slots: Val, env: Val, lex: Val, pvars: Val, acc: Va
 
 /// Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 /// initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
-pub fn xa_mod_rw_bform(hd: Val, hn: Val, args: Val, lex: Val, env: Val) -> Val {
+// local
+fn xa_mod_rw_bform(hd: Val, hn: Val, args: Val, lex: Val, env: Val) -> Val {
     if al_truthy(&(xa_str_in(hn, "if-match", "when-match"))) {
         if (pairp(args) && pairp(tail(args))) {
             let pr = xa_mod_pat_eval(head(args), None, env, lex, None);
@@ -1545,7 +1587,8 @@ pub fn xa_mod_rw_bform(hd: Val, hn: Val, args: Val, lex: Val, env: Val) -> Val {
 }
 
 /// First `n` elements of a list.
-pub fn xa_list_head_n(xs: Val, n: Val) -> Val {
+// local
+fn xa_list_head_n(xs: Val, n: Val) -> Val {
     xa_list_head_n_acc(xs, n, None)
 }
 
@@ -1559,7 +1602,8 @@ pub fn xa_list_head_n_acc(xs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
-pub fn xa_mod_rw_some_spec(spec: Val, lex: Val, env: Val) -> Val {
+// local
+fn xa_mod_rw_some_spec(spec: Val, lex: Val, env: Val) -> Val {
     if (pairp(spec) && symbolp(head(spec)) && (!head(spec).is_none())) {
         cons(
             cons(head(spec), xa_mod_rw_exprs(tail(spec), lex, env)),
@@ -1571,7 +1615,8 @@ pub fn xa_mod_rw_some_spec(spec: Val, lex: Val, env: Val) -> Val {
 }
 
 /// Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
-pub fn xa_mod_rw_some_ents(bs: Val, lex: Val, env: Val, acc: Val) -> Val {
+// local
+fn xa_mod_rw_some_ents(bs: Val, lex: Val, env: Val, acc: Val) -> Val {
     if pairp(bs).is_none() {
         cons(reverse(acc), lex)
     } else {
@@ -1589,7 +1634,8 @@ pub fn xa_mod_rw_some_ents(bs: Val, lex: Val, env: Val, acc: Val) -> Val {
 }
 
 /// Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
-pub fn xa_mod_pat_list(xs: Val, env: Val, pvars: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_pat_list(xs: Val, env: Val, pvars: Val, kstk: Val) -> Val {
     if xs.is_none() {
         xa_mod_pat_cont(None, pvars, env, kstk)
     } else {
@@ -1598,7 +1644,8 @@ pub fn xa_mod_pat_list(xs: Val, env: Val, pvars: Val, kstk: Val) -> Val {
 }
 
 /// Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
-pub fn xa_mod_pat_cont(val: Val, pvars: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_pat_cont(val: Val, pvars: Val, env: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         cons(val, pvars)
     } else {
@@ -1642,7 +1689,8 @@ pub fn xa_mod_rw_bnd_pair(b: Val, lex: Val, tpset: Val, env: Val) -> Val {
 }
 
 /// Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
-pub fn xa_mod_rw_expr_list(xs: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_expr_list(xs: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if xs.is_none() {
         xa_mod_rw_expr_cont(None, lex, env, kstk)
     } else {
@@ -1651,7 +1699,8 @@ pub fn xa_mod_rw_expr_list(xs: Val, lex: Val, env: Val, kstk: Val) -> Val {
 }
 
 /// Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
-pub fn xa_mod_lex_add_bnds(bnds: Val, set_2: Val) -> Val {
+// local
+fn xa_mod_lex_add_bnds(bnds: Val, set_2: Val) -> Val {
     if bnds.is_none() {
         set_2
     } else {
@@ -1682,7 +1731,8 @@ pub fn xa_mod_bnds_pair_list_p(xs: Val) -> Val {
 }
 
 /// Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
-pub fn xa_mod_proper_list_p(xs: Val) -> Val {
+// local
+fn xa_mod_proper_list_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if pairp(xs).is_none() {
@@ -1693,7 +1743,8 @@ pub fn xa_mod_proper_list_p(xs: Val) -> Val {
 }
 
 /// Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
-pub fn xa_mod_all_proper_pairs_p(xs: Val) -> Val {
+// local
+fn xa_mod_all_proper_pairs_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if pairp(xs).is_none() {
@@ -1715,7 +1766,8 @@ pub fn xa_mod_all_proper_pairs_p(xs: Val) -> Val {
 /// set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 /// Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 /// macro-template flow.
-pub fn xa_mfl_consume_p(hn: Val) -> Val {
+// local
+fn xa_mfl_consume_p(hn: Val) -> Val {
     (
         (hn == "equal") ||
         (
@@ -1807,7 +1859,8 @@ pub fn xa_mfl_consume_p(hn: Val) -> Val {
 }
 
 /// results are (parts of) their arguments: the arguments flow when the call's value does
-pub fn xa_mfl_derive_p(hn: Val) -> Val {
+// local
+fn xa_mfl_derive_p(hn: Val) -> Val {
     (
         (hn == "car") ||
         (
@@ -1833,12 +1886,14 @@ pub fn xa_mfl_derive_p(hn: Val) -> Val {
 }
 
 /// Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
-pub fn xa_mfl_lookup_p(hn: Val) -> Val {
+// local
+fn xa_mfl_lookup_p(hn: Val) -> Val {
     ((hn == "assoc") || ((hn == "member") || ((hn == "map-get") || (hn == "get"))))
 }
 
 /// Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
-pub fn xa_mfl_memq(x: Val, xs: Val) -> Val {
+// local
+fn xa_mfl_memq(x: Val, xs: Val) -> Val {
     if xs.is_none() {
         None
     } else if al_eq(x, head(xs)) {
@@ -1849,7 +1904,8 @@ pub fn xa_mfl_memq(x: Val, xs: Val) -> Val {
 }
 
 /// Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
-pub fn xa_mfl_name_in_p(v: Val, fv: Val) -> Val {
+// local
+fn xa_mfl_name_in_p(v: Val, fv: Val) -> Val {
     (
         symbolp(v) &&
         ((!v.is_none()) && (!((xa_sb_has_p(string_downcase(v.to_string()), fv)).is_none())))
@@ -1857,7 +1913,8 @@ pub fn xa_mfl_name_in_p(v: Val, fv: Val) -> Val {
 }
 
 /// Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
-pub fn xa_mfl_names_in_p(vs: Val, fv: Val) -> Val {
+// local
+fn xa_mfl_names_in_p(vs: Val, fv: Val) -> Val {
     if pairp(vs).is_none() {
         None
     } else if al_truthy(&(xa_mfl_name_in_p(head(vs), fv))) {
@@ -1868,7 +1925,8 @@ pub fn xa_mfl_names_in_p(vs: Val, fv: Val) -> Val {
 }
 
 /// Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
-pub fn xa_mfl_quote_form_p(x: Val) -> Val {
+// local
+fn xa_mfl_quote_form_p(x: Val) -> Val {
     (
         pairp(x) &&
         (symbolp(head(x)) && ((string_downcase(head(x).to_string()) == "quote") && pairp(tail(x))))
@@ -1876,7 +1934,8 @@ pub fn xa_mfl_quote_form_p(x: Val) -> Val {
 }
 
 /// Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
-pub fn xa_mfl_definer_quote_p(x: Val) -> Val {
+// local
+fn xa_mfl_definer_quote_p(x: Val) -> Val {
     if al_truthy(&(xa_mfl_quote_form_p(x))) {
         if symbolp(nth(1, x)) {
             {
@@ -1895,12 +1954,14 @@ pub fn xa_mfl_definer_quote_p(x: Val) -> Val {
 }
 
 /// Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
-pub fn xa_mfl_sub(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_sub(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
     xa_mfl_expr(e, fl, fv, acc)
 }
 
 /// Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
-pub fn xa_mfl_list(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_list(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_mfl_list(tail(xs), fl, fv, xa_mfl_sub(head(xs), fl, fv, acc))
     } else {
@@ -1912,12 +1973,14 @@ pub fn xa_mfl_list(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
 /// a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 /// plain probe, so it is not a template and the helpers building it keep their run-time values
 /// Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
-pub fn xa_mfl_call_form_p(x: Val) -> Val {
+// local
+fn xa_mfl_call_form_p(x: Val) -> Val {
     (pairp(x) && (symbolp(head(x)) && (!al_truthy(&(xa_mfl_quote_form_p(x))))))
 }
 
 /// Checks whether any argument to a lookup call is a quoted probe literal.
-pub fn xa_mfl_any_quote_p(xs: Val) -> Val {
+// local
+fn xa_mfl_any_quote_p(xs: Val) -> Val {
     if (!pairp(xs)) {
         None
     } else if al_truthy(&(xa_mfl_quote_form_p(head(xs)))) {
@@ -1929,7 +1992,8 @@ pub fn xa_mfl_any_quote_p(xs: Val) -> Val {
 
 /// Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 /// probed by quotes.
-pub fn xa_mfl_lookup_args_in(xs: Val, fl: Val, qp: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_lookup_args_in(xs: Val, fl: Val, qp: Val, fv: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_mfl_lookup_args_in(tail(xs), fl, qp, fv, xa_mfl_sub(head(xs), if al_truthy(&(fl)) {
             (
@@ -1945,12 +2009,14 @@ pub fn xa_mfl_lookup_args_in(xs: Val, fl: Val, qp: Val, fv: Val, acc: Val) -> Va
 }
 
 /// Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
-pub fn xa_mfl_lookup_args(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_lookup_args(xs: Val, fl: Val, fv: Val, acc: Val) -> Val {
     xa_mfl_lookup_args_in(xs, fl, xa_mfl_any_quote_p(xs), fv, acc)
 }
 
 /// (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
-pub fn xa_mfl_list_args(xs: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_list_args(xs: Val, fv: Val, acc: Val) -> Val {
     if (pairp(xs) && al_truthy(&(xa_mfl_definer_quote_p(head(xs)))) && pairp(tail(xs))) {
         xa_mfl_list(tail(tail(xs)), true, fv, xa_mfl_sub(nth(1, xs), (!(al_truthy(&(xa_mfl_quote_form_p(nth(1, xs)))))), fv, acc))
     } else {
@@ -1960,7 +2026,8 @@ pub fn xa_mfl_list_args(xs: Val, fv: Val, acc: Val) -> Val {
 
 /// Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
 /// quoted `',x` data).
-pub fn xa_mfl_qq_loop(stk: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_qq_loop(stk: Val, fl: Val, fv: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -2005,7 +2072,8 @@ pub fn xa_mfl_qq_loop(stk: Val, fl: Val, fv: Val, acc: Val) -> Val {
 }
 
 /// Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
-pub fn xa_mfl_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
     if pairp(cls).is_none() {
         acc
     } else {
@@ -2015,7 +2083,8 @@ pub fn xa_mfl_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
 }
 
 /// Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
-pub fn xa_mfl_body_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_body_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
     if pairp(cls).is_none() {
         acc
     } else {
@@ -2025,7 +2094,8 @@ pub fn xa_mfl_body_clauses(cls: Val, fl: Val, fv: Val, acc: Val) -> Val {
 }
 
 /// Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
-pub fn xa_mfl_let_bnds(bnds: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_let_bnds(bnds: Val, fv: Val, acc: Val) -> Val {
     if pairp(bnds).is_none() {
         acc
     } else {
@@ -2040,7 +2110,8 @@ pub fn xa_mfl_let_bnds(bnds: Val, fv: Val, acc: Val) -> Val {
 
 /// Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
 /// `list`, and general calls.
-pub fn xa_mfl_call(e: Val, hd: Val, hn: Val, tl: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_call(e: Val, hd: Val, hn: Val, tl: Val, fl: Val, fv: Val, acc: Val) -> Val {
     let acc1 = (if (al_truthy(&(fl)) && (!hd.is_none())) { cons(e, cons(hn, acc)) } else { acc });
     if al_truthy(&(xa_mfl_consume_p(hn))) {
         xa_mfl_list(tl, None, fv, acc1)
@@ -2064,7 +2135,8 @@ pub fn xa_mfl_call(e: Val, hd: Val, hn: Val, tl: Val, fl: Val, fv: Val, acc: Val
 
 /// Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
 /// variable/helper names.
-pub fn xa_mfl_expr(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_expr(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
     if symbolp(e) {
         if (al_truthy(&(fl)) && (!e.is_none())) {
             cons(string_downcase(e.to_string()), acc)
@@ -2152,7 +2224,8 @@ pub fn xa_mfl_expr(e: Val, fl: Val, fv: Val, acc: Val) -> Val {
 }
 
 /// Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
-pub fn xa_mfl_body_loop(xs: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_body_loop(xs: Val, fv: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         acc
     } else if pairp(tail(xs)).is_none() {
@@ -2164,7 +2237,8 @@ pub fn xa_mfl_body_loop(xs: Val, fv: Val, acc: Val) -> Val {
 
 /// the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
 /// helper functions only when some flowing position names them (name in fv)
-pub fn xa_mfl_specs(forms: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_specs(forms: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
         reverse(acc)
     } else {
@@ -2195,7 +2269,8 @@ pub fn xa_mfl_specs(forms: Val, acc: Val) -> Val {
 }
 
 /// Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
-pub fn xa_mfl_has_macro_p(specs: Val) -> Val {
+// local
+fn xa_mfl_has_macro_p(specs: Val) -> Val {
     if specs.is_none() {
         None
     } else if al_truthy(&(head(head(specs)))) {
@@ -2206,7 +2281,8 @@ pub fn xa_mfl_has_macro_p(specs: Val) -> Val {
 }
 
 /// Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
-pub fn xa_mfl_pass(specs: Val, fv: Val, acc: Val) -> Val {
+// local
+fn xa_mfl_pass(specs: Val, fv: Val, acc: Val) -> Val {
     if specs.is_none() {
         acc
     } else {
@@ -2220,7 +2296,8 @@ pub fn xa_mfl_pass(specs: Val, fv: Val, acc: Val) -> Val {
 }
 
 /// Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
-pub fn xa_mfl_grow(acc: Val, fv: Val) -> Val {
+// local
+fn xa_mfl_grow(acc: Val, fv: Val) -> Val {
     if acc.is_none() {
         fv
     } else if (stringp(head(acc)) && (xa_sb_has_p(head(acc), fv)).is_none()) {
@@ -2231,7 +2308,8 @@ pub fn xa_mfl_grow(acc: Val, fv: Val) -> Val {
 }
 
 /// Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
-pub fn xa_mfl_nodes(acc: Val, out: Val) -> Val {
+// local
+fn xa_mfl_nodes(acc: Val, out: Val) -> Val {
     if acc.is_none() {
         out
     } else if pairp(head(acc)) {
@@ -2242,7 +2320,8 @@ pub fn xa_mfl_nodes(acc: Val, out: Val) -> Val {
 }
 
 /// Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
-pub fn xa_mfl_fix(specs: Val, fv: Val) -> Val {
+// local
+fn xa_mfl_fix(specs: Val, fv: Val) -> Val {
     let acc = xa_mfl_pass(specs, fv, None);
     let nf = xa_mfl_grow(acc, fv);
     if al_eq(nf, fv) {
@@ -2288,18 +2367,21 @@ pub fn xa_mtp_hole_p(x: Val) -> Val {
 }
 
 /// Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
-pub fn xa_mtp_hole(x: Val, mlex: Val, env: Val) -> Val {
+// local
+fn xa_mtp_hole(x: Val, mlex: Val, env: Val) -> Val {
     vec![head(x), xa_mod_rw_expr(nth(1, x), mlex, env)]
 }
 
 /// template data / unsupported shapes: nothing is renamed, only unquote holes are processed
-pub fn xa_mtp_opaque(f: Val, mlex: Val, env: Val) -> Val {
+// local
+fn xa_mtp_opaque(f: Val, mlex: Val, env: Val) -> Val {
     xa_mod_rw_qq_eval(f, 0, mlex, env, None)
 }
 
 /// Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 /// symbols untouched.
-pub fn xa_mtp_sym(s: Val, sc: Val, env: Val) -> Val {
+// local
+fn xa_mtp_sym(s: Val, sc: Val, env: Val) -> Val {
     let nm = string_downcase(s.to_string());
     let sl = xa_mod_last_slash(nm, 0, -1);
     if ((sl >= 0) &&
@@ -2315,7 +2397,8 @@ pub fn xa_mtp_sym(s: Val, sc: Val, env: Val) -> Val {
 }
 
 /// Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
-pub fn xa_mtp_bind(x: Val, sc: Val) -> Val {
+// local
+fn xa_mtp_bind(x: Val, sc: Val) -> Val {
     let s = (if (pairp(x) && xa_mtp_hole_p(x).is_none()) { head(x) } else { x });
     if (symbolp(s) && (!s.is_none()) && (!(string_downcase(s.to_string()) == "&rest"))) {
         xa_avl_put(string_downcase(s.to_string()), true, sc)
@@ -2325,12 +2408,14 @@ pub fn xa_mtp_bind(x: Val, sc: Val) -> Val {
 }
 
 /// Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
-pub fn xa_mtp_sub(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_sub(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     xa_mtp_expr_tp(f, sc, mlex, env, tpset)
 }
 
 /// Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
-pub fn xa_mtp_list_loop(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_list_loop(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else if pairp(xs).is_none() {
@@ -2343,13 +2428,15 @@ pub fn xa_mtp_list_loop(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: 
 }
 
 /// Entry point rewriting all elements of a code list inside a macro quasiquote template.
-pub fn xa_mtp_list(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_list(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     xa_mtp_list_loop(xs, sc, mlex, env, tpset, None)
 }
 
 /// names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 /// typed pairs (name type [default]) and unquote holes
-pub fn xa_mtp_params_ok(ps: Val) -> Val {
+// local
+fn xa_mtp_params_ok(ps: Val) -> Val {
     if ps.is_none() {
         true
     } else if pairp(ps).is_none() {
@@ -2374,7 +2461,8 @@ pub fn xa_mtp_params_ok(ps: Val) -> Val {
 
 /// Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
 /// parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
-pub fn xa_mtp_type_sym(s: Val, tpset: Val, env: Val) -> Val {
+// local
+fn xa_mtp_type_sym(s: Val, tpset: Val, env: Val) -> Val {
     let raw = s.to_string();
     if ((raw.len() > 0) && (al_at(raw, 0) == 33)) {
         s
@@ -2396,7 +2484,8 @@ pub fn xa_mtp_type_sym(s: Val, tpset: Val, env: Val) -> Val {
 
 /// Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
 /// through `xa-mtp-hole` in the macro's lexical environment.
-pub fn xa_mtp_type_eval(texpr: Val, tpset: Val, mlex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mtp_type_eval(texpr: Val, tpset: Val, mlex: Val, env: Val, kstk: Val) -> Val {
     if al_truthy(&(xa_mtp_hole_p(texpr))) {
         xa_mtp_type_cont(xa_mtp_hole(texpr, mlex, env), tpset, mlex, env, kstk)
     } else if (symbolp(texpr) && (!texpr.is_none())) {
@@ -2409,7 +2498,8 @@ pub fn xa_mtp_type_eval(texpr: Val, tpset: Val, mlex: Val, env: Val, kstk: Val) 
 }
 
 /// Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
-pub fn xa_mtp_type_cont(val: Val, tpset: Val, mlex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mtp_type_cont(val: Val, tpset: Val, mlex: Val, env: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -2431,12 +2521,14 @@ pub fn xa_mtp_type_cont(val: Val, tpset: Val, mlex: Val, env: Val, kstk: Val) ->
 
 /// Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 /// environment while non-hole type names are module-qualified with `tpset` left unprefixed.
-pub fn xa_mtp_type(texpr: Val, tpset: Val, mlex: Val, env: Val) -> Val {
+// local
+fn xa_mtp_type(texpr: Val, tpset: Val, mlex: Val, env: Val) -> Val {
     xa_mtp_type_eval(texpr, tpset, mlex, env, None)
 }
 
 /// Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
-pub fn xa_mtp_params_scope(ps: Val, sc: Val) -> Val {
+// local
+fn xa_mtp_params_scope(ps: Val, sc: Val) -> Val {
     if (pairp(ps).is_none() || al_truthy(&(xa_mtp_hole_p(ps)))) {
         sc
     } else {
@@ -2469,14 +2561,16 @@ pub fn xa_mtp_params_loop(ps: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc
 }
 
 /// Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
-pub fn xa_mtp_params(ps: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_params(ps: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     let psc = xa_mtp_params_scope(ps, sc);
     cons(xa_mtp_params_loop(ps, psc, mlex, env, tpset, None), psc)
 }
 
 /// Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 /// opaque on exotic shapes.
-pub fn xa_mtp_lambda(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_lambda(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     if (pairp(tail(f)) && al_truthy(&(xa_mtp_params_ok(nth(1, f))))) {
         let pr = xa_mtp_params(nth(1, f), sc, mlex, env, tpset);
         let rest = tail(tail(f));
@@ -2504,7 +2598,8 @@ pub fn xa_mtp_lambda(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
 
 /// Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
 /// and whose type parameters are plain symbols.
-pub fn xa_mtp_def_hdr_ok(hdr: Val) -> Val {
+// local
+fn xa_mtp_def_hdr_ok(hdr: Val) -> Val {
     if symbolp(hdr) {
         (!hdr.is_none())
     } else if al_truthy(&(xa_mtp_hole_p(hdr))) {
@@ -2532,7 +2627,8 @@ pub fn xa_mtp_syms_p(xs: Val) -> Val {
 
 /// Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 /// quoted data and unquote holes.
-pub fn xa_mtp_mentions_result_p(stk: Val) -> Val {
+// local
+fn xa_mtp_mentions_result_p(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -2680,7 +2776,8 @@ pub fn xa_mtp_ret(rawret: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val 
 
 /// Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 /// only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
-pub fn xa_mtp_contracts_body(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_contracts_body(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else if pairp(xs).is_none() {
@@ -2709,7 +2806,8 @@ pub fn xa_mtp_contracts_body(xs: Val, sc: Val, mlex: Val, env: Val, tpset: Val, 
 /// (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
 /// header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
 /// body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
-pub fn xa_mtp_def(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_def(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
     let shape_ok = if pairp(tail(f)) {
         if pairp(tail(tail(f))) {
@@ -2772,7 +2870,8 @@ pub fn xa_mtp_def(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
 
 /// Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
 /// scope-aware rewriting.
-pub fn xa_mtp_bnds_ok(bnds: Val) -> Val {
+// local
+fn xa_mtp_bnds_ok(bnds: Val) -> Val {
     if bnds.is_none() {
         true
     } else if pairp(bnds).is_none() {
@@ -2800,7 +2899,8 @@ pub fn xa_mtp_bnds_ok(bnds: Val) -> Val {
 
 /// rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
 /// sees the binder itself as well (`xa-mod-rw-bnd-pair`).
-pub fn xa_mtp_bnds_loop(bnds: Val, sc: Val, isstar: Val, nsc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_bnds_loop(bnds: Val, sc: Val, isstar: Val, nsc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if pairp(bnds).is_none() {
         cons(reverse(acc), nsc)
     } else {
@@ -2827,7 +2927,8 @@ pub fn xa_mtp_bnds_loop(bnds: Val, sc: Val, isstar: Val, nsc: Val, mlex: Val, en
 
 /// Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
 /// opaque on exotic shapes.
-pub fn xa_mtp_let(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_let(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     let bnds = nth(1, f);
     if pairp(tail(f)).is_none() {
         xa_mtp_opaque(f, mlex, env)
@@ -2843,7 +2944,8 @@ pub fn xa_mtp_let(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
 }
 
 /// Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
-pub fn xa_mtp_bind_form(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_bind_form(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     if (pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(&(xa_mtp_params_ok(nth(1, f))))) {
         let pr = xa_mtp_params(nth(1, f), sc, mlex, env, tpset);
         cons(
@@ -2862,7 +2964,8 @@ pub fn xa_mtp_bind_form(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val
 }
 
 /// Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
-pub fn xa_mtp_cond_cls(cls: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_cond_cls(cls: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if cls.is_none() {
         reverse(acc)
     } else if pairp(cls).is_none() {
@@ -2883,7 +2986,8 @@ pub fn xa_mtp_cond_cls(cls: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: 
 }
 
 /// Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
-pub fn xa_mtp_case_cls(cls: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_case_cls(cls: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if cls.is_none() {
         reverse(acc)
     } else if pairp(cls).is_none() {
@@ -2900,7 +3004,8 @@ pub fn xa_mtp_case_cls(cls: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: 
 }
 
 /// Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
-pub fn xa_mtp_pat_has_hole(stk: Val) -> Val {
+// local
+fn xa_mtp_pat_has_hole(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if al_truthy(&(xa_mtp_hole_p(head(stk)))) {
@@ -2914,7 +3019,8 @@ pub fn xa_mtp_pat_has_hole(stk: Val) -> Val {
 
 /// Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
 /// `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
-pub fn xa_mtp_pat_syms(stk: Val, sc: Val) -> Val {
+// local
+fn xa_mtp_pat_syms(stk: Val, sc: Val) -> Val {
     if stk.is_none() {
         sc
     } else if symbolp(head(stk)) {
@@ -2961,7 +3067,8 @@ pub fn xa_mtp_pat_syms(stk: Val, sc: Val) -> Val {
 }
 
 /// Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
-pub fn xa_mtp_match_cls(cls: Val, isrecv: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
+// local
+fn xa_mtp_match_cls(cls: Val, isrecv: Val, sc: Val, mlex: Val, env: Val, tpset: Val, acc: Val) -> Val {
     if cls.is_none() {
         reverse(acc)
     } else if pairp(cls).is_none() {
@@ -2991,7 +3098,8 @@ pub fn xa_mtp_match_cls(cls: Val, isrecv: Val, sc: Val, mlex: Val, env: Val, tps
 }
 
 /// Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
-pub fn xa_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
+// local
+fn xa_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
     let r = xa_mtp_sym(s, sc, env);
     if (symbolp(r) && al_eq(r, s) && (!s.is_none())) {
         let nm = string_downcase(s.to_string());
@@ -3006,7 +3114,8 @@ pub fn xa_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
 }
 
 /// Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
-pub fn xa_mtp_some_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_some_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     if pairp(tail(f)).is_none() {
         xa_mtp_opaque(f, mlex, env)
     } else {
@@ -3053,7 +3162,8 @@ pub fn xa_mtp_some_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset:
 }
 
 /// Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
-pub fn xa_mtp_ifmatch_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_ifmatch_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     if (pairp(tail(f)).is_none() || pairp(tail(tail(f))).is_none()) {
         xa_mtp_opaque(f, mlex, env)
     } else {
@@ -3086,7 +3196,8 @@ pub fn xa_mtp_ifmatch_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tps
 
 /// Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 /// type annotations and leaving binders, quotes, and decls intact.
-pub fn xa_mtp_expr_tp(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+// local
+fn xa_mtp_expr_tp(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
     if pairp(f).is_none() {
         if (symbolp(f) && (!f.is_none())) {
             xa_mtp_sym(f, sc, env)
@@ -3177,12 +3288,14 @@ pub fn xa_mtp_expr_tp(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
 }
 
 /// Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
-pub fn xa_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
+// local
+fn xa_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     xa_mtp_expr_tp(f, sc, mlex, env, None)
 }
 
 /// names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
-pub fn xa_mtp_def_names(stk: Val, sc: Val) -> Val {
+// local
+fn xa_mtp_def_names(stk: Val, sc: Val) -> Val {
     if stk.is_none() {
         sc
     } else if pairp(head(stk)).is_none() {
@@ -3208,13 +3321,15 @@ pub fn xa_mtp_def_names(stk: Val, sc: Val) -> Val {
 
 /// Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 /// stay use-site local.
-pub fn xa_mod_tpl_root(form: Val, mlex: Val, env: Val) -> Val {
+// local
+fn xa_mod_tpl_root(form: Val, mlex: Val, env: Val) -> Val {
     xa_mtp_expr(form, xa_mtp_def_names(vec![form], None), mlex, env)
 }
 
 /// Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 /// inside vectors never hijack the tail spine.
-pub fn xa_mod_rw_qq_vec(xs: Val, depth: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_qq_vec(xs: Val, depth: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if pairp(xs).is_none() {
         xa_mod_rw_qq_cont(xs, lex, env, kstk)
     } else {
@@ -3224,7 +3339,8 @@ pub fn xa_mod_rw_qq_vec(xs: Val, depth: Val, lex: Val, env: Val, kstk: Val) -> V
 
 /// Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 /// qualifies depth-0 unquotes.
-pub fn xa_mod_rw_qq_eval(form: Val, depth: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_qq_eval(form: Val, depth: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if pairp(form).is_none() {
         xa_mod_rw_qq_cont(form, lex, env, kstk)
     } else {
@@ -3254,7 +3370,8 @@ pub fn xa_mod_rw_qq_eval(form: Val, depth: Val, lex: Val, env: Val, kstk: Val) -
 }
 
 /// Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
-pub fn xa_mod_rw_qq_cont(val: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_qq_cont(val: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -3275,7 +3392,8 @@ pub fn xa_mod_rw_qq_cont(val: Val, lex: Val, env: Val, kstk: Val) -> Val {
 
 /// macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
 /// macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
-pub fn xa_mod_rw_csym(s: Val, lex: Val, env: Val, callp: Val) -> Val {
+// local
+fn xa_mod_rw_csym(s: Val, lex: Val, env: Val, callp: Val) -> Val {
     let r = xa_mod_rw_sym(s, lex, None, env);
     if (al_truthy(&(callp)) &&
         (!((nth(7, env)).is_none())) &&
@@ -3298,7 +3416,8 @@ pub fn xa_mod_rw_csym(s: Val, lex: Val, env: Val, callp: Val) -> Val {
 
 /// Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
 /// macro-time templates.
-pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if pairp(expr).is_none() {
         if symbolp(expr) {
             xa_mod_rw_expr_cont(xa_mod_rw_csym(expr, lex, env, true), lex, env, kstk)
@@ -3413,7 +3532,8 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
 }
 
 /// Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
-pub fn xa_mod_rw_expr_cond(cls: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_expr_cond(cls: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if cls.is_none() {
         xa_mod_rw_expr_cont(vec![sym("cond")], lex, env, kstk)
     } else {
@@ -3422,7 +3542,8 @@ pub fn xa_mod_rw_expr_cond(cls: Val, lex: Val, env: Val, kstk: Val) -> Val {
 }
 
 /// Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
-pub fn xa_mod_rw_expr_casecls(cls: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_expr_casecls(cls: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if cls.is_none() {
         xa_mod_rw_expr_cont(None, lex, env, kstk)
     } else {
@@ -3432,7 +3553,8 @@ pub fn xa_mod_rw_expr_casecls(cls: Val, lex: Val, env: Val, kstk: Val) -> Val {
 }
 
 /// Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
-pub fn xa_mod_rw_expr_matchcls(cls: Val, isrecv: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_expr_matchcls(cls: Val, isrecv: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if cls.is_none() {
         xa_mod_rw_expr_cont(None, lex, env, kstk)
     } else {
@@ -3454,7 +3576,8 @@ pub fn xa_mod_rw_expr_matchcls(cls: Val, isrecv: Val, lex: Val, env: Val, kstk: 
 
 /// Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
 /// and `match` forms.
-pub fn xa_mod_rw_expr_cont(val: Val, lex: Val, env: Val, kstk: Val) -> Val {
+// local
+fn xa_mod_rw_expr_cont(val: Val, lex: Val, env: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -3573,7 +3696,8 @@ pub fn xa_mod_rw_exprs_loop(xs: Val, lex: Val, env: Val, acc: Val) -> Val {
 
 /// Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
 /// (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
-pub fn xa_mod_param_lex_loop(ps: Val, lex: Val) -> Val {
+// local
+fn xa_mod_param_lex_loop(ps: Val, lex: Val) -> Val {
     if (!pairp(ps)) {
         lex
     } else {
@@ -3585,7 +3709,8 @@ pub fn xa_mod_param_lex_loop(ps: Val, lex: Val) -> Val {
 
 /// Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
 /// a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
-pub fn xa_mod_rw_params_loop(ps: Val, lex: Val, env: Val, acc: Val) -> Val {
+// local
+fn xa_mod_rw_params_loop(ps: Val, lex: Val, env: Val, acc: Val) -> Val {
     if ps.is_none() {
         vec![reverse(acc), lex]
     } else if (!pairp(ps)) {

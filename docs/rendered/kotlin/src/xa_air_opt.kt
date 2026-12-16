@@ -958,7 +958,7 @@ private fun xaAirOptRebuildU(blocks: List<Any?>, b: Long, nb: Long, fullP: Any?,
         }
         i < ni -> {
             val ins = insts[i.toInt()]
-            val ds = xaAirInstDsts(ins)
+            val ds = if (vecp(ins)) ins[1] else nth(1L, ins)
             if (ds == null) {
                 return xaAirOptRebuildU(
                     blocks,
@@ -980,8 +980,8 @@ private fun xaAirOptRebuildU(blocks: List<Any?>, b: Long, nb: Long, fullP: Any?,
                     blkidx
                 )
             } else {
-                val op = xaAirInstOp(ins)
-                val facts = xaAirInstFacts(ins)
+                val op = if (vecp(ins)) ins[2] else nth(2L, ins)
+                val facts = if (vecp(ins)) ins[4] else nth(4L, ins)
                 val d0 = ds.first
                 if (ds.second == null) {
                     return xaAirOptRebuildU(
@@ -1035,14 +1035,28 @@ private fun xaAirOptRebuildU(blocks: List<Any?>, b: Long, nb: Long, fullP: Any?,
         }
         else -> {
             val blk0 = blocks[b.toInt()]
-            val bid = xaAirBlkId(blk0)
+            val bv = vecp(blk0)
+            val bid = if (bv != null) blk0[1] else nth(1L, blk0)
             if (!(fullP != null) && !(bid == b)) {
                 return null
             } else {
-                val bname = xaAirBlkName(blk0)
-                val bps = xaAirBlkParams(blk0)
-                val `is` = xaAirBlkInsts(blk0)
-                val nblk = if (!(fullP != null) || bid == b) blk0 else xaAirMkBlk(b, bname, bps, `is`, xaAirBlkTerm(blk0), xaAirBlkAttrs(blk0))
+                val bname = if (bv != null) blk0[2] else nth(2L, blk0)
+                val bps = if (bv != null) blk0[3] else nth(3L, blk0)
+                val `is` = if (bv != null) blk0[4] else nth(4L, blk0)
+                val nblk = run {
+                    if (!(fullP != null) || bid == b) {
+                        blk0
+                    } else {
+                        xaAirMkBlk(
+                            b,
+                            bname,
+                            bps,
+                            `is`,
+                            if (bv != null) blk0[5] else nth(5L, blk0),
+                            if (bv != null) blk0[6] else nth(6L, blk0)
+                        )
+                    }
+                }
                 return xaAirOptRebuildU(
                     blocks,
                     b + 1L,

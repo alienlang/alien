@@ -748,12 +748,12 @@ def xa_air_opt_rebuild_u(blocks: list[Any], b: int, nb: int, full_p, blk_acc, bp
         return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, tail(bparams), cur_b, insts, i, ni, None, None, None, map_put(valtbl, head(p), [vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
     elif (i < ni):
         ins = al_vec_ref(insts, i)
-        ds = xa_air_inst_dsts(ins)
+        ds = (ins[1] if vecp(ins) else nth(1, ins))
         if (ds is None):
             return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, valtbl, valord_rev, vid, blkidx)
         else:
-            op = xa_air_inst_op(ins)
-            facts = xa_air_inst_facts(ins)
+            op = (ins[2] if vecp(ins) else nth(2, ins))
+            facts = (ins[4] if vecp(ins) else nth(4, ins))
             d0 = head(ds)
             if (tail(ds) is None):
                 return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, map_put(valtbl, head(d0), [vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
@@ -766,17 +766,25 @@ def xa_air_opt_rebuild_u(blocks: list[Any], b: int, nb: int, full_p, blk_acc, bp
             return [valtbl, reverse(valord_rev)]
     else:
         blk0 = al_vec_ref(blocks, b)
-        bid = xa_air_blk_id(blk0)
+        bv = vecp(blk0)
+        bid = (blk0[1] if al_truthy(bv) else nth(1, blk0))
         if ((not al_truthy(full_p)) and (not al_equal(bid, b))):
             return None
         else:
-            bname = xa_air_blk_name(blk0)
-            bps = xa_air_blk_params(blk0)
-            is_ = xa_air_blk_insts(blk0)
+            bname = (blk0[2] if al_truthy(bv) else nth(2, blk0))
+            bps = (blk0[3] if al_truthy(bv) else nth(3, blk0))
+            is_ = (blk0[4] if al_truthy(bv) else nth(4, blk0))
             nblk = (
                 blk0
                 if ((not al_truthy(full_p)) or al_num_eq(bid, b))
-                else xa_air_mk_blk(b, bname, bps, is_, xa_air_blk_term(blk0), xa_air_blk_attrs(blk0))
+                else xa_air_mk_blk(
+                    b,
+                    bname,
+                    bps,
+                    is_,
+                    (blk0[5] if al_truthy(bv) else nth(5, blk0)),
+                    (blk0[6] if al_truthy(bv) else nth(6, blk0))
+                )
             )
             return xa_air_opt_rebuild_u(blocks, al_wrap((b + 1)), nb, full_p, (cons(nblk, blk_acc) if al_truthy(full_p) else None), bps, b, is_, 0, al_len(is_), None, None, None, valtbl, valord_rev, vid, (map_put(blkidx, bname, b) if al_truthy(full_p) else blkidx))
 

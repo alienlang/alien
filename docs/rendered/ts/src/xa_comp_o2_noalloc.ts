@@ -58,7 +58,8 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Scans all module functions to detect whether any raw unboxed struct is constructed. */
-export function xaO2HasRawStructDefuns(names: unknown, funs: unknown): unknown {
+// local
+function xaO2HasRawStructDefuns(names: unknown, funs: unknown): unknown {
   if ((names === null)) {
     return null;
   } else {
@@ -87,7 +88,8 @@ export function xaO2ModHasRawStructP(mod: unknown): unknown {
 }
 
 /** Unary builtins guaranteed never to allocate heap memory or trigger GC. */
-export function xaO2NoallocBuiltin1P(hn: unknown): unknown {
+// local
+function xaO2NoallocBuiltin1P(hn: unknown): unknown {
   return xaSetHas(
     hn,
     " car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp slicep pidp f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep fx- string-length vec-len map-len slice-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len u8-vec-sum len length char-code "
@@ -98,7 +100,8 @@ export function xaO2NoallocBuiltin1P(hn: unknown): unknown {
  * Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
  * boxing cannot occur).
  */
-export function xaO2NoallocBuiltin2P(hn: unknown, args: unknown, hasraw: unknown): unknown {
+// local
+function xaO2NoallocBuiltin2P(hn: unknown, args: unknown, hasraw: unknown): unknown {
   if (al_equal(hn, "vec-ref")) {
     return al_equal(nth(1n, args), 0n);
   } else {
@@ -135,7 +138,8 @@ export function xaO2NoallocBuiltin2P(hn: unknown, args: unknown, hasraw: unknown
 }
 
 /** Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find). */
-export function xaO2NoallocBuiltinP(hn: unknown, args: unknown, hasraw: unknown): unknown {
+// local
+function xaO2NoallocBuiltinP(hn: unknown, args: unknown, hasraw: unknown): unknown {
   const argc = xaListLen(args);
   if (al_equal(argc, 1n)) {
     return xaO2NoallocBuiltin1P(hn);
@@ -153,7 +157,8 @@ export function xaO2NoallocBuiltinP(hn: unknown, args: unknown, hasraw: unknown)
 }
 
 /** Validates and pushes all `cond` test and body expressions onto the `-O2` non-allocating checker stack. */
-export function xaO2NoallocPushCond(cls: unknown, shad: unknown, stk: unknown): unknown {
+// local
+function xaO2NoallocPushCond(cls: unknown, shad: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return cons(true, stk);
   } else {
@@ -167,7 +172,8 @@ export function xaO2NoallocPushCond(cls: unknown, shad: unknown, stk: unknown): 
 }
 
 /** Validates and pushes all `case` clause bodies onto the `-O2` non-allocating checker stack. */
-export function xaO2NoallocPushCase(cls: unknown, shad: unknown, stk: unknown): unknown {
+// local
+function xaO2NoallocPushCase(cls: unknown, shad: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return cons(true, stk);
   } else {
@@ -181,7 +187,8 @@ export function xaO2NoallocPushCase(cls: unknown, shad: unknown, stk: unknown): 
 }
 
 /** Sequentially pushes `let*` RHSs and extends `shad` for `-O2` non-allocating body analysis. */
-export function xaO2NoallocLetstarStep(bnds: unknown, lbody: unknown, shad: unknown, rem: unknown): unknown {
+// local
+function xaO2NoallocLetstarStep(bnds: unknown, lbody: unknown, shad: unknown, rem: unknown): unknown {
   if ((bnds === null)) {
     return cons(true, xaPushExprsWith(shad, rem, lbody));
   } else {
@@ -196,7 +203,8 @@ export function xaO2NoallocLetstarStep(bnds: unknown, lbody: unknown, shad: unkn
 }
 
 /** Explicit-stack verifier checking that every call in a function body is a non-allocating builtin or in `curset`. */
-export function xaO2NoallocBodyLoop(stk: unknown, funs: unknown, curset: unknown, hasraw: unknown): unknown {
+// local
+function xaO2NoallocBodyLoop(stk: unknown, funs: unknown, curset: unknown, hasraw: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else {
@@ -318,7 +326,8 @@ export function xaO2NoallocBodyLoop(stk: unknown, funs: unknown, curset: unknown
 }
 
 /** Checks whether a function body performs zero heap allocations under the current candidate `noalloc` set. */
-export function xaO2NoallocBodyOkP(params: unknown, body: unknown, funs: unknown, curset: unknown, hasraw: unknown): unknown {
+// local
+function xaO2NoallocBodyOkP(params: unknown, body: unknown, funs: unknown, curset: unknown, hasraw: unknown): unknown {
   const shad0 = xaSymSetAddList(params, null);
   return xaO2NoallocBodyLoop(xaPushExprsWith(shad0, null, body), funs, curset, hasraw);
 }
@@ -343,7 +352,8 @@ export function xaO2MresBuild(names: unknown, funs: unknown, acc: unknown): unkn
  * Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
  * direct user calls, reusing precomputed `mres-tbl` entries when available.
  */
-export function xaO2NoallocSeedWith(names: unknown, funs: unknown, hasraw: unknown, mresTbl: unknown, cands: unknown, candlist: unknown): unknown {
+// local
+function xaO2NoallocSeedWith(names: unknown, funs: unknown, hasraw: unknown, mresTbl: unknown, cands: unknown, candlist: unknown): unknown {
   if ((names === null)) {
     return cons(cands, candlist);
   } else {
@@ -372,7 +382,8 @@ export function xaO2NoallocSeedWith(names: unknown, funs: unknown, hasraw: unkno
 }
 
 /** Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank. */
-export function xaO2NoallocFixptStep(todo: unknown, funs: unknown, curset: unknown, hasraw: unknown, nextset: unknown, nextlist: unknown, changed: unknown): unknown {
+// local
+function xaO2NoallocFixptStep(todo: unknown, funs: unknown, curset: unknown, hasraw: unknown, nextset: unknown, nextlist: unknown, changed: unknown): unknown {
   if ((todo === null)) {
     if (al_truthy(changed)) {
       return xaO2NoallocFixpt(nextlist, funs, nextset, hasraw);
@@ -391,7 +402,8 @@ export function xaO2NoallocFixptStep(todo: unknown, funs: unknown, curset: unkno
 }
 
 /** Greatest-fixpoint loop converging on the exact set of inter-procedurally non-allocating functions. */
-export function xaO2NoallocFixpt(candlist: unknown, funs: unknown, curset: unknown, hasraw: unknown): unknown {
+// local
+function xaO2NoallocFixpt(candlist: unknown, funs: unknown, curset: unknown, hasraw: unknown): unknown {
   if ((candlist === null)) {
     return null;
   } else {
@@ -400,7 +412,8 @@ export function xaO2NoallocFixpt(candlist: unknown, funs: unknown, curset: unkno
 }
 
 /** Top-level `-O2` non-allocating function analysis (`noalloc`) reusing precomputed `mres-tbl` entries. */
-export function xaO2ComputeNoallocWith(mod: unknown, hasraw: unknown, mresTbl: unknown): unknown {
+// local
+function xaO2ComputeNoallocWith(mod: unknown, hasraw: unknown, mresTbl: unknown): unknown {
   const sr = xaO2NoallocSeedWith(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), hasraw, mresTbl, null, null);
   return xaO2NoallocFixpt(tail(sr), xaCmodXcmfuns(mod), head(sr), hasraw);
 }
@@ -409,7 +422,8 @@ export function xaO2ComputeNoallocWith(mod: unknown, hasraw: unknown, mresTbl: u
  * Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist,
  * reusing precomputed `mres-tbl` entries when available.
  */
-export function xaO2TotalSeedCandsWith(names: unknown, funs: unknown, fncaps: unknown, globs: unknown, tfn: unknown, ftypes: unknown, stypes: unknown, mresTbl: unknown, acc: unknown): unknown {
+// local
+function xaO2TotalSeedCandsWith(names: unknown, funs: unknown, fncaps: unknown, globs: unknown, tfn: unknown, ftypes: unknown, stypes: unknown, mresTbl: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else {
@@ -461,7 +475,8 @@ export function xaO2TotalCandsetLoop(cands: unknown, acc: unknown): unknown {
 }
 
 /** Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`. */
-export function xaO2TotalCandOkP(it: unknown, tset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown): unknown {
+// local
+function xaO2TotalCandOkP(it: unknown, tset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown): unknown {
   const fn = nth(0n, it);
   const body = nth(1n, it);
   const lex0 = nth(2n, it);
@@ -493,7 +508,8 @@ export function xaO2TotalCandOkP(it: unknown, tset: unknown, funs: unknown, ftyp
  * Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
  * permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
  */
-export function xaO2TotalPrefilter(cands: unknown, candset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown, acc: unknown): unknown {
+// local
+function xaO2TotalPrefilter(cands: unknown, candset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown, acc: unknown): unknown {
   if ((cands === null)) {
     return reverse(acc);
   } else {
@@ -510,7 +526,8 @@ export function xaO2TotalPrefilter(cands: unknown, candset: unknown, funs: unkno
  * Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
  * into `totaltbl`.
  */
-export function xaO2TotalRoundStep(todo: unknown, curset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown, nextset: unknown, remcands: unknown, changed: unknown): unknown {
+// local
+function xaO2TotalRoundStep(todo: unknown, curset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown, nextset: unknown, remcands: unknown, changed: unknown): unknown {
   if ((todo === null)) {
     return [changed, nextset, reverse(remcands)];
   } else {
@@ -525,7 +542,8 @@ export function xaO2TotalRoundStep(todo: unknown, curset: unknown, funs: unknown
 }
 
 /** Least-fixpoint loop (up to 8 rounds) growing the set of inter-procedurally total, trap-free pure functions. */
-export function xaO2TotalRounds(todo: unknown, curset: unknown, round: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown): unknown {
+// local
+function xaO2TotalRounds(todo: unknown, curset: unknown, round: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown): unknown {
   if (((todo === null) || (round >= 8n))) {
     return curset;
   } else {
@@ -542,7 +560,8 @@ export function xaO2TotalRounds(todo: unknown, curset: unknown, round: unknown, 
  * Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
  * before least-fixpoint rounds.
  */
-export function xaO2ComputeTotaltblWith(mod: unknown, mresTbl: unknown): unknown {
+// local
+function xaO2ComputeTotaltblWith(mod: unknown, mresTbl: unknown): unknown {
   const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
   const globs = xaCmodXcmglobs(mod);
@@ -573,7 +592,8 @@ export function xaO2ComputeTotaltblWith(mod: unknown, mresTbl: unknown): unknown
  * True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
  * accepts every value, so the compiled entry checks nothing.
  */
-export function xaO2PtypesGuardFreeP(ptypes: unknown): unknown {
+// local
+function xaO2PtypesGuardFreeP(ptypes: unknown): unknown {
   if ((ptypes === null)) {
     return true;
   } else if (((head(ptypes) === null) || al_equal(head(ptypes), 0n) || al_equal(head(ptypes), "bool"))) {
@@ -588,7 +608,8 @@ export function xaO2PtypesGuardFreeP(ptypes: unknown): unknown {
  * runs without a type table, so it cannot match call arguments against parameter guards that every compiled
  * build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
  */
-export function xaO2TotalGuardFree(names: unknown, totaltbl: unknown, ftypes: unknown, acc: unknown): unknown {
+// local
+function xaO2TotalGuardFree(names: unknown, totaltbl: unknown, ftypes: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
@@ -607,7 +628,8 @@ export function xaO2TotalGuardFree(names: unknown, totaltbl: unknown, ftypes: un
  * Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
  * bounds-check elimination.
  */
-export function xaO2BceCtrTypP(tp: unknown): unknown {
+// local
+function xaO2BceCtrTypP(tp: unknown): unknown {
   return (
     al_equal(tp, "str") ||
     (
@@ -627,7 +649,8 @@ export function xaO2BceCtrTypP(tp: unknown): unknown {
 }
 
 /** Maps each length builtin to the container type whose length it returns (`"any"` for polymorphic `len`). */
-export function xaO2BceLenOpTyp(hn: unknown): unknown {
+// local
+function xaO2BceLenOpTyp(hn: unknown): unknown {
   if (al_equal(hn, "len")) {
     return "any";
   } else if (al_equal(hn, "string-length")) {
@@ -652,12 +675,14 @@ export function xaO2BceLenOpTyp(hn: unknown): unknown {
 }
 
 /** Identifies length builtins (`*-len`, `string-length`, `map-len`) whose result is guaranteed `>= 0`. */
-export function xaO2BceGe0LenOpP(hn: unknown): unknown {
+// local
+function xaO2BceGe0LenOpP(hn: unknown): unknown {
   return (al_bool((!(xaO2BceLenOpTyp(hn) === null))) || al_equal(hn, "map-len"));
 }
 
 /** Verifies a builtin name is shadowed by neither local binders nor user function definitions during BCE. */
-export function xaO2BceUnshadBiP(hn: unknown, shad: unknown, funs: unknown): unknown {
+// local
+function xaO2BceUnshadBiP(hn: unknown, shad: unknown, funs: unknown): unknown {
   return (al_bool((xaSbHasP(hn, shad) === null)) && al_bool((xaSbHasP(hn, funs) === null)));
 }
 
@@ -667,7 +692,8 @@ export function xaO2BceAvlTrue(nm: unknown, set_2: unknown): unknown {
 }
 
 /** Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical. */
-export function xaO2BceDelKey(m: unknown, nm: unknown): unknown {
+// local
+function xaO2BceDelKey(m: unknown, nm: unknown): unknown {
   if ((m === null)) {
     return null;
   } else if (m.has(nm)) {
@@ -683,37 +709,44 @@ export function xaO2BceDelKey(m: unknown, nm: unknown): unknown {
 }
 
 /** Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`). */
-export function xaO2BceEnvShad(benv: unknown): unknown {
+// local
+function xaO2BceEnvShad(benv: unknown): unknown {
   return nth(0n, benv);
 }
 
 /** Extracts the local gradual type environment from slot 1 of a BCE environment (`benv`). */
-export function xaO2BceEnvTenv(benv: unknown): unknown {
+// local
+function xaO2BceEnvTenv(benv: unknown): unknown {
   return nth(1n, benv);
 }
 
 /** Extracts the proven non-negative (`>= 0`) variable set from slot 2 of a BCE environment (`benv`). */
-export function xaO2BceEnvGe0(benv: unknown): unknown {
+// local
+function xaO2BceEnvGe0(benv: unknown): unknown {
   return nth(2n, benv);
 }
 
 /** Extracts the `var <= (len ctr)` relation map from slot 3 of a BCE environment (`benv`). */
-export function xaO2BceEnvLelen(benv: unknown): unknown {
+// local
+function xaO2BceEnvLelen(benv: unknown): unknown {
   return nth(3n, benv);
 }
 
 /** Extracts the strict upper-bound (`var < bnd`) map from slot 4 of a BCE environment (`benv`). */
-export function xaO2BceEnvLtbnd(benv: unknown): unknown {
+// local
+function xaO2BceEnvLtbnd(benv: unknown): unknown {
   return nth(4n, benv);
 }
 
 /** Extracts the proven constant upper-bound (`var <= k`) map from slot 5 of a BCE environment (`benv`). */
-export function xaO2BceEnvMaxk(benv: unknown): unknown {
+// local
+function xaO2BceEnvMaxk(benv: unknown): unknown {
   return nth(5n, benv);
 }
 
 /** Constructs a 6-slot BCE path-refinement environment `(shad tenv ge0 lelen ltbnd maxk)`. */
-export function xaO2BceEnvMk(shad: unknown, tenv: unknown, ge0: unknown, lelen: unknown, ltbnd: unknown, maxk: unknown): unknown {
+// local
+function xaO2BceEnvMk(shad: unknown, tenv: unknown, ge0: unknown, lelen: unknown, ltbnd: unknown, maxk: unknown): unknown {
   return [shad, tenv, ge0, lelen, ltbnd, maxk];
 }
 
@@ -721,7 +754,8 @@ export function xaO2BceEnvMk(shad: unknown, tenv: unknown, ge0: unknown, lelen: 
  * Maps container type predicates (`stringp`, `vecp`, `*-vecp`, `slicep`) to the container type they refine
  * on true paths.
  */
-export function xaO2BcePredTyp(hn: unknown): unknown {
+// local
+function xaO2BcePredTyp(hn: unknown): unknown {
   if (al_equal(hn, "stringp")) {
     return "str";
   } else if (al_equal(hn, "vecp")) {
@@ -746,13 +780,15 @@ export function xaO2BcePredTyp(hn: unknown): unknown {
 }
 
 /** Records a strict upper-bound relation `nm < bnd` (`('var . v)` or `('len . ctr)`) in `ltbnd`. */
-export function xaO2BceAddLtbnd(nm: unknown, bnd: unknown, ltbnd: unknown): unknown {
+// local
+function xaO2BceAddLtbnd(nm: unknown, bnd: unknown, ltbnd: unknown): unknown {
   const cur = xaSbGetVal(nm, ltbnd);
   return xaAvlPut(nm, cons(bnd, cur), ltbnd);
 }
 
 /** Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names. */
-export function xaO2BceAddLelen(nm: unknown, vk: unknown, lelen: unknown): unknown {
+// local
+function xaO2BceAddLelen(nm: unknown, vk: unknown, lelen: unknown): unknown {
   const cur = xaSbGetVal(nm, lelen);
   if (al_truthy(xaStrInListP(vk, cur))) {
     return lelen;
@@ -762,7 +798,8 @@ export function xaO2BceAddLelen(nm: unknown, vk: unknown, lelen: unknown): unkno
 }
 
 /** Tightens a variable's proven constant upper bound `nm <= k` in `maxk` when `k` is within safe fixnum limits. */
-export function xaO2BceAddMaxk(nm: unknown, k: unknown, maxk: unknown): unknown {
+// local
+function xaO2BceAddMaxk(nm: unknown, k: unknown, maxk: unknown): unknown {
   if (((numberp(k) === null) || (k < -1048576n) || (k > 1000000000n))) {
     return maxk;
   } else {
@@ -776,7 +813,8 @@ export function xaO2BceAddMaxk(nm: unknown, k: unknown, maxk: unknown): unknown 
 }
 
 /** Normalizes comparison ops (`<`, `<=`, `>`, `>=`, `=`, and `fx*` variants) under branch truth polarity `wt`. */
-export function xaO2BceCmpOp(hn: unknown, wt: unknown): unknown {
+// local
+function xaO2BceCmpOp(hn: unknown, wt: unknown): unknown {
   if ((al_equal(hn, "fx<") || al_equal(hn, "<"))) {
     if (al_truthy(wt)) {
       return sym("lt");
@@ -809,7 +847,8 @@ export function xaO2BceCmpOp(hn: unknown, wt: unknown): unknown {
 }
 
 /** Tests whether a comparison builtin is a fixnum-only `fx*` comparison (which also refines operands to `i64`). */
-export function xaO2BceFxCmpOpP(hn: unknown): unknown {
+// local
+function xaO2BceFxCmpOpP(hn: unknown): unknown {
   return (
     al_equal(hn, "fx<") ||
     (al_equal(hn, "fx<=") || (al_equal(hn, "fx>") || (al_equal(hn, "fx>=") || al_equal(hn, "fx="))))
@@ -817,7 +856,8 @@ export function xaO2BceFxCmpOpP(hn: unknown): unknown {
 }
 
 /** Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`). */
-export function xaO2BceKnownFixP(nm: unknown, benv: unknown): unknown {
+// local
+function xaO2BceKnownFixP(nm: unknown, benv: unknown): unknown {
   return (
     al_equal(xaTypEnvGet(nm, xaO2BceEnvTenv(benv)), 1n)
       ? true
@@ -826,7 +866,8 @@ export function xaO2BceKnownFixP(nm: unknown, benv: unknown): unknown {
 }
 
 /** Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`. */
-export function xaO2BceLenCallVar(expr: unknown, shad: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceLenCallVar(expr: unknown, shad: unknown, funs: unknown, mset: unknown): unknown {
   if ((pairp(expr) && symbolp(head(expr)) && pairp(tail(expr)) && (tail(tail(expr)) === null))) {
     const hn = al_str(head(expr));
     const a0 = nth(1n, expr);
@@ -850,7 +891,8 @@ export function xaO2BceLenCallVar(expr: unknown, shad: unknown, funs: unknown, m
  * Path-refines `benv` from an `e1 < e2` or `e1 <= e2` fact (deriving `ge0`, `maxk`, `lelen`, and `ltbnd`
  * including `len - k`).
  */
-export function xaO2BceNarrowCmpLt(cop: unknown, isfx: unknown, e1: unknown, e2: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceNarrowCmpLt(cop: unknown, isfx: unknown, e1: unknown, e2: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   const shad = xaO2BceEnvShad(benv);
   const tenv = xaO2BceEnvTenv(benv);
   const ge0 = xaO2BceEnvGe0(benv);
@@ -923,7 +965,8 @@ export function xaO2BceNarrowCmpLt(cop: unknown, isfx: unknown, e1: unknown, e2:
 }
 
 /** Path-refines `benv` from an `e1 = e2` equality against a non-negative constant or container `(len ctr)`. */
-export function xaO2BceNarrowCmpEq(isfx: unknown, e1: unknown, e2: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceNarrowCmpEq(isfx: unknown, e1: unknown, e2: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   const shad = xaO2BceEnvShad(benv);
   const tenv = xaO2BceEnvTenv(benv);
   const ge0 = xaO2BceEnvGe0(benv);
@@ -989,7 +1032,8 @@ export function xaO2BceNarrowCmpEq(isfx: unknown, e1: unknown, e2: unknown, benv
 }
 
 /** Explicit-stack path-refiner propagating `and`/`or`/`not`, container predicates, and integer comparisons into `benv`. */
-export function xaO2BceNarrowLoop(wl: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceNarrowLoop(wl: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   if ((wl === null)) {
     return benv;
   } else {
@@ -1037,12 +1081,14 @@ export function xaO2BceNarrowLoop(wl: unknown, benv: unknown, funs: unknown, mse
 }
 
 /** Refines `benv` along the true (`wt=t`) or false (`wt=nil`) branch of a condition expression `tst`. */
-export function xaO2BceNarrow(tst: unknown, wt: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceNarrow(tst: unknown, wt: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   return xaO2BceNarrowLoop([cons(tst, wt)], benv, funs, mset);
 }
 
 /** Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow. */
-export function xaO2BceVarBoundedP(nm: unknown, benv: unknown): unknown {
+// local
+function xaO2BceVarBoundedP(nm: unknown, benv: unknown): unknown {
   if ((al_truthy(xaO2BceAvlTrue(nm, xaO2BceEnvLelen(benv))) ||
     al_truthy(xaO2BceAvlTrue(nm, xaO2BceEnvMaxk(benv))))) {
     return true;
@@ -1057,7 +1103,8 @@ export function xaO2BceVarBoundedP(nm: unknown, benv: unknown): unknown {
 }
 
 /** Checks whether any `ltbnd` target of a variable is a container length or itself upper-bounded in `lelen`/`maxk`. */
-export function xaO2BceLtbndBoundedP(bnds: unknown, benv: unknown): unknown {
+// local
+function xaO2BceLtbndBoundedP(bnds: unknown, benv: unknown): unknown {
   if ((bnds === null)) {
     return null;
   } else {
@@ -1080,7 +1127,8 @@ export function xaO2BceLtbndBoundedP(bnds: unknown, benv: unknown): unknown {
  * Checks whether an operand is bounded above (safe fixnum constant, bounded variable, or length call) so `+
  * k` cannot overflow.
  */
-export function xaO2BceExprBoundedP(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceExprBoundedP(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   if (numberp(expr)) {
     return (al_truthy(xaFixnumFits(expr)) ? al_bool((expr <= 1000000000000n)) : null);
   } else if (symbolp(expr)) {
@@ -1094,7 +1142,8 @@ export function xaO2BceExprBoundedP(expr: unknown, benv: unknown, funs: unknown,
 }
 
 /** Proves `(+ a k) >= 0` without fixnum overflow when `a` is non-negative/bounded and `0 <= k <= 1024`. */
-export function xaO2BceAddGe0PairP(a: unknown, k: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceAddGe0PairP(a: unknown, k: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   if (((numberp(k) === null) || (k < 0n) || (xaFixnumFits(k) === null))) {
     return null;
   } else if (numberp(a)) {
@@ -1127,7 +1176,8 @@ export function xaO2BceAddGe0PairP(a: unknown, k: unknown, benv: unknown, funs: 
  * Proves an argument expression is statically `>= 0` (non-negative constant, `ge0` var, length call, or
  * bounded `a + k`).
  */
-export function xaO2BceArgGe0P(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceArgGe0P(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   if (numberp(expr)) {
     return ((expr >= 0n) ? xaFixnumFits(expr) : null);
   } else if (symbolp(expr)) {
@@ -1154,7 +1204,8 @@ export function xaO2BceArgGe0P(expr: unknown, benv: unknown, funs: unknown, mset
 }
 
 /** Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`). */
-export function xaO2BceExprLelenPairs(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceExprLelenPairs(expr: unknown, benv: unknown, funs: unknown, mset: unknown): unknown {
   const lc = xaO2BceLenCallVar(expr, xaO2BceEnvShad(benv), funs, mset);
   if ((!(lc === null))) {
     return [lc];
@@ -1197,7 +1248,8 @@ export function xaO2BceExprLelenPairs(expr: unknown, benv: unknown, funs: unknow
 }
 
 /** Wraps bare container variable names as `("any" . var)` pairs for uniform `lelen` matching. */
-export function xaO2BceWrapAnyVars(vs: unknown, acc: unknown): unknown {
+// local
+function xaO2BceWrapAnyVars(vs: unknown, acc: unknown): unknown {
   if ((vs === null)) {
     return acc;
   } else {
@@ -1209,7 +1261,8 @@ export function xaO2BceWrapAnyVars(vs: unknown, acc: unknown): unknown {
  * Verifies an argument's `lelen` proof matches container argument `vnm` and confirms `vnm` has a valid
  * indexed container type.
  */
-export function xaO2BceLelenMatchVkP(pairs: unknown, vnm: unknown, pt_k: unknown, tenv: unknown): unknown {
+// local
+function xaO2BceLelenMatchVkP(pairs: unknown, vnm: unknown, pt_k: unknown, tenv: unknown): unknown {
   if ((pairs === null)) {
     return null;
   } else {
@@ -1232,7 +1285,8 @@ export function xaO2BceLelenMatchVkP(pairs: unknown, vnm: unknown, pt_k: unknown
 }
 
 /** Builds an AVL set of shadowed variable names to purge stale relational BCE facts. */
-export function xaO2BceNamesToSet(names: unknown, acc: unknown): unknown {
+// local
+function xaO2BceNamesToSet(names: unknown, acc: unknown): unknown {
   if (((names === null) || (pairp(names) === null))) {
     return acc;
   } else {
@@ -1243,7 +1297,8 @@ export function xaO2BceNamesToSet(names: unknown, acc: unknown): unknown {
 }
 
 /** Removes shadowed container variable names from one variable's `lelen` target list. */
-export function xaO2BceFilterLelenVals(vs: unknown, badset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceFilterLelenVals(vs: unknown, badset: unknown, acc: unknown): unknown {
   if ((vs === null)) {
     return reverse(acc);
   } else {
@@ -1253,7 +1308,8 @@ export function xaO2BceFilterLelenVals(vs: unknown, badset: unknown, acc: unknow
 }
 
 /** Removes bounds referencing shadowed variables from one variable's `ltbnd` target list. */
-export function xaO2BceFilterLtbndVals(bs: unknown, badset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceFilterLtbndVals(bs: unknown, badset: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return reverse(acc);
   } else {
@@ -1263,7 +1319,8 @@ export function xaO2BceFilterLtbndVals(bs: unknown, badset: unknown, acc: unknow
 }
 
 /** Prunes invalidated variables from each key's `ltbnd` or `lelen` fact list in a BCE map, dropping keys whose entries empty out. */
-export function xaO2BcePurgeKeys(ks: unknown, tr: unknown, islt: unknown, badset: unknown, acc: unknown): unknown {
+// local
+function xaO2BcePurgeKeys(ks: unknown, tr: unknown, islt: unknown, badset: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -1284,7 +1341,8 @@ export function xaO2BcePurgeKeys(ks: unknown, tr: unknown, islt: unknown, badset
 }
 
 /** Purges all relational `lelen`/`ltbnd` facts targeting any variable in `names` when those names are rebound. */
-export function xaO2BcePurgeTargetsBenv(names: unknown, benv: unknown): unknown {
+// local
+function xaO2BcePurgeTargetsBenv(names: unknown, benv: unknown): unknown {
   const olel = xaO2BceEnvLelen(benv);
   const oltb = xaO2BceEnvLtbnd(benv);
   if (((olel === null) && (oltb === null))) {
@@ -1306,7 +1364,8 @@ export function xaO2BcePurgeTargetsBenv(names: unknown, benv: unknown): unknown 
 }
 
 /** Clears all direct `tenv`/`ge0`/`lelen`/`ltbnd`/`maxk` facts for newly bound/shadowed variable names in `benv`. */
-export function xaO2BceClearNamesBenv(names: unknown, benv: unknown): unknown {
+// local
+function xaO2BceClearNamesBenv(names: unknown, benv: unknown): unknown {
   if (((names === null) || (pairp(names) === null))) {
     return benv;
   } else {
@@ -1327,7 +1386,8 @@ export function xaO2BceClearNamesBenv(names: unknown, benv: unknown): unknown {
 }
 
 /** Soundly updates `benv` on lexical rebinding by clearing direct facts and purging relational bounds on shadowed names. */
-export function xaO2BceShadowNamesBenv(names: unknown, mset: unknown, benv: unknown): unknown {
+// local
+function xaO2BceShadowNamesBenv(names: unknown, mset: unknown, benv: unknown): unknown {
   return xaO2BcePurgeTargetsBenv(names, xaO2BceClearNamesBenv(names, benv));
 }
 
@@ -1335,7 +1395,8 @@ export function xaO2BceShadowNamesBenv(names: unknown, mset: unknown, benv: unkn
  * Propagates gradual type, `ge0`, `lelen`, `ltbnd`, and `maxk` facts from an unmutated `let`/`let*` RHS
  * into `cur-benv`.
  */
-export function xaO2BceBindOneFact(vn: unknown, rhs: unknown, outerBenv: unknown, curBenv: unknown, tstate: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceBindOneFact(vn: unknown, rhs: unknown, outerBenv: unknown, curBenv: unknown, tstate: unknown, funs: unknown, mset: unknown): unknown {
   if ((!(xaSbHasP(vn, mset) === null))) {
     return curBenv;
   } else {
@@ -1373,7 +1434,8 @@ export function xaO2BceBindOneFact(vn: unknown, rhs: unknown, outerBenv: unknown
 }
 
 /** Inserts every container variable from a list of `lelen` pairs into `vn`'s `lelen` entry. */
-export function xaO2BceAddLelenList(vn: unknown, ps: unknown, lelen: unknown): unknown {
+// local
+function xaO2BceAddLelenList(vn: unknown, ps: unknown, lelen: unknown): unknown {
   if ((ps === null)) {
     return lelen;
   } else {
@@ -1393,7 +1455,8 @@ export function xaO2BceCountBnd(bnds: unknown, nm: unknown, cnt: unknown): unkno
 }
 
 /** Propagates BCE facts across all non-duplicate parallel `let` bindings. */
-export function xaO2BceBindLetFacts(bnds: unknown, allb: unknown, outerBenv: unknown, curBenv: unknown, tstate: unknown, funs: unknown, mset: unknown): unknown {
+// local
+function xaO2BceBindLetFacts(bnds: unknown, allb: unknown, outerBenv: unknown, curBenv: unknown, tstate: unknown, funs: unknown, mset: unknown): unknown {
   if ((bnds === null)) {
     return curBenv;
   } else {
@@ -1416,7 +1479,8 @@ export function xaO2BceBindLetFacts(bnds: unknown, allb: unknown, outerBenv: unk
  * Checks that a self-recursive call passes both bound parameter `j` and container parameter `k` unchanged
  * and unshadowed.
  */
-export function xaO2BceSelfPairOkP(args: unknown, pnames: unknown, j: unknown, k: unknown, pshad: unknown): unknown {
+// local
+function xaO2BceSelfPairOkP(args: unknown, pnames: unknown, j: unknown, k: unknown, pshad: unknown): unknown {
   const pnj = nth(j, pnames);
   const pnk = nth(k, pnames);
   const aj = nth(j, args);
@@ -1434,7 +1498,8 @@ export function xaO2BceSelfPairOkP(args: unknown, pnames: unknown, j: unknown, k
 }
 
 /** Retains only `(j . k)` `lelen` candidate pairs that a self-recursive call preserves unchanged. */
-export function xaO2BceSelfFilterLelen(pairs: unknown, args: unknown, pnames: unknown, pshad: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSelfFilterLelen(pairs: unknown, args: unknown, pnames: unknown, pshad: unknown, acc: unknown): unknown {
   if ((pairs === null)) {
     return reverse(acc);
   } else {
@@ -1448,7 +1513,8 @@ export function xaO2BceSelfFilterLelen(pairs: unknown, args: unknown, pnames: un
 }
 
 /** Filters `(j . k)` `lelen` candidate pairs against an external call site's proven `arg_j <= (len arg_k)` facts. */
-export function xaO2BceFilterExtLelen(pairs: unknown, args: unknown, ptypes: unknown, benv: unknown, funs: unknown, mset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceFilterExtLelen(pairs: unknown, args: unknown, ptypes: unknown, benv: unknown, funs: unknown, mset: unknown, acc: unknown): unknown {
   if ((pairs === null)) {
     return reverse(acc);
   } else {
@@ -1489,7 +1555,8 @@ export function xaO2BceFilterExtLelen(pairs: unknown, args: unknown, ptypes: unk
 }
 
 /** Verifies an incremented loop index `i + k` is guarded by `i < (len ctr)` or `i < bound_j` for a proven `lelen` pair. */
-export function xaO2BceSelfLelenUbP(ltb: unknown, pshad: unknown, ge0: unknown, lepairs: unknown, pnames: unknown): unknown {
+// local
+function xaO2BceSelfLelenUbP(ltb: unknown, pshad: unknown, ge0: unknown, lepairs: unknown, pnames: unknown): unknown {
   if ((ltb === null)) {
     return null;
   } else {
@@ -1514,7 +1581,8 @@ export function xaO2BceSelfLelenUbP(ltb: unknown, pshad: unknown, ge0: unknown, 
 }
 
 /** Checks whether parameter name `pj` is the upper-bound variable of any active `(j . k)` `lelen` pair. */
-export function xaO2BceHasPjInPairsP(pj: unknown, pnames: unknown, lepairs: unknown): unknown {
+// local
+function xaO2BceHasPjInPairsP(pj: unknown, pnames: unknown, lepairs: unknown): unknown {
   if ((lepairs === null)) {
     return null;
   } else {
@@ -1531,7 +1599,8 @@ export function xaO2BceHasPjInPairsP(pj: unknown, pnames: unknown, lepairs: unkn
  * Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
  * `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
  */
-export function xaO2BceSelfStepGe0P(arg: unknown, pn: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, pnames: unknown): unknown {
+// local
+function xaO2BceSelfStepGe0P(arg: unknown, pn: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, pnames: unknown): unknown {
   if (((pairp(arg) === null) || (symbolp(head(arg)) === null))) {
     return null;
   } else {
@@ -1569,7 +1638,8 @@ export function xaO2BceSelfStepGe0P(arg: unknown, pn: unknown, pshad: unknown, b
  * or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
  * whole list, which the step bound check searches.
  */
-export function xaO2BceMergeSelfGe0(flags: unknown, args: unknown, ps: unknown, pnames: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, acc: unknown): unknown {
+// local
+function xaO2BceMergeSelfGe0(flags: unknown, args: unknown, ps: unknown, pnames: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, acc: unknown): unknown {
   if ((flags === null)) {
     return reverse(acc);
   } else {
@@ -1593,7 +1663,8 @@ export function xaO2BceMergeSelfGe0(flags: unknown, args: unknown, ps: unknown, 
 }
 
 /** Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`. */
-export function xaO2BceMergeExtGe0(flags: unknown, args: unknown, benv: unknown, funs: unknown, mset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceMergeExtGe0(flags: unknown, args: unknown, benv: unknown, funs: unknown, mset: unknown, acc: unknown): unknown {
   if ((flags === null)) {
     return reverse(acc);
   } else {
@@ -1611,7 +1682,8 @@ export function xaO2BceMergeExtGe0(flags: unknown, args: unknown, benv: unknown,
  * Marks a function as escaped (first-class value or arity mismatch) in the BCE table, clearing all its
  * range invariants.
  */
-export function xaO2BceMarkEsc(nm: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceMarkEsc(nm: unknown, tbl: unknown): unknown {
   const ent = xaSbGetVal(nm, tbl);
   if ((ent === null)) {
     return tbl;
@@ -1623,7 +1695,8 @@ export function xaO2BceMarkEsc(nm: unknown, tbl: unknown): unknown {
 }
 
 /** Return true if every flag in a BCE `ge0` flag list is already `0`. */
-export function xaO2BceFlagsAllZeroP(fs: unknown): unknown {
+// local
+function xaO2BceFlagsAllZeroP(fs: unknown): unknown {
   if ((fs === null)) {
     return true;
   } else if (al_equal(head(fs), 1n)) {
@@ -1634,7 +1707,8 @@ export function xaO2BceFlagsAllZeroP(fs: unknown): unknown {
 }
 
 /** Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence. */
-export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mode: unknown, benv: unknown, pshad: unknown, mset: unknown, funs: unknown, finfo: unknown, tstate: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mode: unknown, benv: unknown, pshad: unknown, mset: unknown, funs: unknown, finfo: unknown, tstate: unknown, tbl: unknown): unknown {
   const ent = xaSbGetVal(hn, tbl);
   if ((ent === null)) {
     return tbl;
@@ -1687,7 +1761,8 @@ export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mo
 }
 
 /** Pushes `and`/`or` operands onto the BCE stack, refining `benv` across short-circuiting left-to-right conditions. */
-export function xaO2BcePushAndor(args: unknown, isand: unknown, benv: unknown, pshad: unknown, funs: unknown, mset: unknown, stk: unknown): unknown {
+// local
+function xaO2BcePushAndor(args: unknown, isand: unknown, benv: unknown, pshad: unknown, funs: unknown, mset: unknown, stk: unknown): unknown {
   if ((args === null)) {
     return stk;
   } else if ((tail(args) === null)) {
@@ -1703,7 +1778,8 @@ export function xaO2BcePushAndor(args: unknown, isand: unknown, benv: unknown, p
  * Pushes `cond` clauses onto the BCE stack, refining each body with its test true and later clauses with
  * earlier tests false.
  */
-export function xaO2BcePushCond(cls: unknown, benv: unknown, pshad: unknown, funs: unknown, globs: unknown, mset: unknown, stk: unknown): unknown {
+// local
+function xaO2BcePushCond(cls: unknown, benv: unknown, pshad: unknown, funs: unknown, globs: unknown, mset: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return stk;
   } else {
@@ -1739,7 +1815,8 @@ export function xaO2BcePushCase(cls: unknown, benv: unknown, pshad: unknown, stk
 }
 
 /** Sequentially pushes `let*` RHSs, shadowing and propagating BCE facts into each subsequent binding and body. */
-export function xaO2BcePushLetstar(bnds: unknown, lbody: unknown, benv: unknown, pshad: unknown, tstate: unknown, funs: unknown, mset: unknown, stk: unknown): unknown {
+// local
+function xaO2BcePushLetstar(bnds: unknown, lbody: unknown, benv: unknown, pshad: unknown, tstate: unknown, funs: unknown, mset: unknown, stk: unknown): unknown {
   if ((bnds === null)) {
     return xaPurePushItems(lbody, benv, pshad, stk);
   } else {
@@ -1760,7 +1837,8 @@ export function xaO2BcePushLetstar(bnds: unknown, lbody: unknown, benv: unknown,
 }
 
 /** Pushes only compound expressions and symbols present in `tbl` onto the BCE call-site scanner stack. */
-export function xaO2BcePushListTbl(xs: unknown, benv: unknown, pshad: unknown, tbl: unknown, stk: unknown): unknown {
+// local
+function xaO2BcePushListTbl(xs: unknown, benv: unknown, pshad: unknown, tbl: unknown, stk: unknown): unknown {
   if ((xs === null)) {
     return stk;
   } else {
@@ -1777,7 +1855,8 @@ export function xaO2BcePushListTbl(xs: unknown, benv: unknown, pshad: unknown, t
  * Explicit-stack BCE call-site scanner tracking flow-sensitive `>= 0` and `< (len c)` facts across `if`, `cond`,
  * `and`/`or`, `let`/`let*`, and `while`.
  */
-export function xaO2BceScanLoop(stk: unknown, curfn: unknown, mode: unknown, tstate: unknown, funs: unknown, globs: unknown, mset: unknown, finfo: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceScanLoop(stk: unknown, curfn: unknown, mode: unknown, tstate: unknown, funs: unknown, globs: unknown, mset: unknown, finfo: unknown, tbl: unknown): unknown {
   if ((stk === null)) {
     return tbl;
   } else {
@@ -1955,7 +2034,8 @@ export function xaO2BceScanLoop(stk: unknown, curfn: unknown, mode: unknown, tst
  * Generates all candidate `(bound-param-idx . ctr-param-idx)` `lelen` pairs for unmutated parameters of a
  * `def-` function.
  */
-export function xaO2BceSeedLelen(pnames: unknown, ptypes: unknown, idx: unknown, allnames: unknown, alltypes: unknown, mset: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSeedLelen(pnames: unknown, ptypes: unknown, idx: unknown, allnames: unknown, alltypes: unknown, mset: unknown, seen: unknown, acc: unknown): unknown {
   if ((pnames === null)) {
     return reverse(acc);
   } else {
@@ -1978,7 +2058,8 @@ export function xaO2BceSeedLelen(pnames: unknown, ptypes: unknown, idx: unknown,
 }
 
 /** Pairs candidate bound parameter `j` with every distinct unmutated container-compatible parameter `k`. */
-export function xaO2BceSeedLelenK(j: unknown, pnj: unknown, klist: unknown, ktypes: unknown, k: unknown, mset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSeedLelenK(j: unknown, pnj: unknown, klist: unknown, ktypes: unknown, k: unknown, mset: unknown, acc: unknown): unknown {
   if ((klist === null)) {
     return acc;
   } else {
@@ -2003,7 +2084,8 @@ export function xaO2BceSeedLelenK(j: unknown, pnj: unknown, klist: unknown, ktyp
 }
 
 /** Initializes per-parameter `ge0` candidate flags (`1` for unique unmutated `any`/`i64` params, `0` otherwise). */
-export function xaO2BceSeedGe0(pnames: unknown, ptypes: unknown, mset: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSeedGe0(pnames: unknown, ptypes: unknown, mset: unknown, seen: unknown, acc: unknown): unknown {
   if ((pnames === null)) {
     return reverse(acc);
   } else {
@@ -2025,7 +2107,8 @@ export function xaO2BceSeedGe0(pnames: unknown, ptypes: unknown, mset: unknown, 
 }
 
 /** True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector). */
-export function xaO2BceVecTypP(pt: unknown): unknown {
+// local
+function xaO2BceVecTypP(pt: unknown): unknown {
   return (
     al_equal(pt, 0n)
       ? true
@@ -2034,7 +2117,8 @@ export function xaO2BceVecTypP(pt: unknown): unknown {
 }
 
 /** Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters). */
-export function xaO2BceSeedEql(pnames: unknown, ptypes: unknown, mset: unknown): unknown {
+// local
+function xaO2BceSeedEql(pnames: unknown, ptypes: unknown, mset: unknown): unknown {
   if ((xaListLen(pnames) > 8n)) {
     return null;
   } else {
@@ -2043,7 +2127,8 @@ export function xaO2BceSeedEql(pnames: unknown, ptypes: unknown, mset: unknown):
 }
 
 /** Pairs parameter `j` (and each later one) with every later vector-typed parameter. */
-export function xaO2BceSeedEqlJ(ps: unknown, pts: unknown, j: unknown, allnames: unknown, alltypes: unknown, mset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSeedEqlJ(ps: unknown, pts: unknown, j: unknown, allnames: unknown, alltypes: unknown, mset: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else {
@@ -2056,7 +2141,8 @@ export function xaO2BceSeedEqlJ(ps: unknown, pts: unknown, j: unknown, allnames:
 }
 
 /** Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`. */
-export function xaO2BceSeedEqlK(ps: unknown, pts: unknown, j: unknown, k: unknown, allnames: unknown, mset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSeedEqlK(ps: unknown, pts: unknown, j: unknown, k: unknown, allnames: unknown, mset: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -2069,7 +2155,8 @@ export function xaO2BceSeedEqlK(ps: unknown, pts: unknown, j: unknown, k: unknow
 }
 
 /** A parameter may carry a length relation: a vector-typed name occurring once and never mutated. */
-export function xaO2BceRelParamOkP(pn: unknown, pt: unknown, allnames: unknown, mset: unknown): unknown {
+// local
+function xaO2BceRelParamOkP(pn: unknown, pt: unknown, allnames: unknown, mset: unknown): unknown {
   return (
     (!(al_equal(pn, "nil")))
       ? (
@@ -2086,7 +2173,8 @@ export function xaO2BceRelParamOkP(pn: unknown, pt: unknown, allnames: unknown, 
 }
 
 /** Occurrences of name `nm` in a parameter name list. */
-export function xaO2BceNameCount(nm: unknown, names: unknown, n: unknown): unknown {
+// local
+function xaO2BceNameCount(nm: unknown, names: unknown, n: unknown): unknown {
   if ((names === null)) {
     return n;
   } else if (al_equal(head(names), nm)) {
@@ -2097,7 +2185,8 @@ export function xaO2BceNameCount(nm: unknown, names: unknown, n: unknown): unkno
 }
 
 /** Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters. */
-export function xaO2BceSeedLenk(ps: unknown, pts: unknown, j: unknown, allnames: unknown, mset: unknown, acc: unknown): unknown {
+// local
+function xaO2BceSeedLenk(ps: unknown, pts: unknown, j: unknown, allnames: unknown, mset: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else {
@@ -2110,7 +2199,8 @@ export function xaO2BceSeedLenk(ps: unknown, pts: unknown, j: unknown, allnames:
 }
 
 /** `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table). */
-export function xaO2BceCallerInfo(curfn: unknown, tstate: unknown, funs: unknown): unknown {
+// local
+function xaO2BceCallerInfo(curfn: unknown, tstate: unknown, funs: unknown): unknown {
   const frec = (al_equal(curfn, "") ? null : xaSbGetVal(curfn, funs));
   const fth = ((frec === null) ? null : xaSbGetVal(curfn, nth(1n, tstate)));
   if (((frec === null) || (fth === null))) {
@@ -2124,7 +2214,8 @@ export function xaO2BceCallerInfo(curfn: unknown, tstate: unknown, funs: unknown
  * Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
  * no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
  */
-export function xaO2BceArgPtype(arg: unknown, pshad: unknown, mset: unknown, cinfo: unknown): unknown {
+// local
+function xaO2BceArgPtype(arg: unknown, pshad: unknown, mset: unknown, cinfo: unknown): unknown {
   if (((cinfo === null) || (symbolp(arg) === null))) {
     return null;
   } else {
@@ -2140,7 +2231,8 @@ export function xaO2BceArgPtype(arg: unknown, pshad: unknown, mset: unknown, cin
 }
 
 /** Type paired with name `nm` in parallel name/type lists. */
-export function xaO2BcePtypeOf(nm: unknown, pnames: unknown, ptypes: unknown): unknown {
+// local
+function xaO2BcePtypeOf(nm: unknown, pnames: unknown, ptypes: unknown): unknown {
   if (((pnames === null) || (!pairp(ptypes)))) {
     return null;
   } else if (al_equal(head(pnames), nm)) {
@@ -2151,7 +2243,8 @@ export function xaO2BcePtypeOf(nm: unknown, pnames: unknown, ptypes: unknown): u
 }
 
 /** True when two call arguments are the same unmutated variable. */
-export function xaO2BceSameVarP(a1: unknown, a2: unknown, mset: unknown): unknown {
+// local
+function xaO2BceSameVarP(a1: unknown, a2: unknown, mset: unknown): unknown {
   return (
     symbolp(a1) &&
     (
@@ -2168,7 +2261,8 @@ export function xaO2BceSameVarP(a1: unknown, a2: unknown, mset: unknown): unknow
 }
 
 /** True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment). */
-export function xaO2BceExtEqlP(a1: unknown, a2: unknown, pshad: unknown, mset: unknown, cinfo: unknown): unknown {
+// local
+function xaO2BceExtEqlP(a1: unknown, a2: unknown, pshad: unknown, mset: unknown, cinfo: unknown): unknown {
   return al_or(
     xaO2BceSameVarP(a1, a2, mset),
     () => (() => {
@@ -2194,14 +2288,16 @@ export function xaO2BceExtEqlP(a1: unknown, a2: unknown, pshad: unknown, mset: u
 }
 
 /** True when a self call passes parameter `j` through unchanged (its own unrebound name). */
-export function xaO2BceSelfPassP(args: unknown, pnames: unknown, j: unknown, pshad: unknown): unknown {
+// local
+function xaO2BceSelfPassP(args: unknown, pnames: unknown, j: unknown, pshad: unknown): unknown {
   const a = nth(j, args);
   const pn = nth(j, pnames);
   return (symbolp(a) && (al_equal(al_str(a), pn) && al_bool((xaSbHasP(pn, pshad) === null))));
 }
 
 /** `eql` pairs one call keeps. */
-export function xaO2BceEqlFilter(prs: unknown, args: unknown, pnames: unknown, self: unknown, pshad: unknown, mset: unknown, cinfo: unknown, acc: unknown): unknown {
+// local
+function xaO2BceEqlFilter(prs: unknown, args: unknown, pnames: unknown, self: unknown, pshad: unknown, mset: unknown, cinfo: unknown, acc: unknown): unknown {
   if ((prs === null)) {
     return reverse(acc);
   } else {
@@ -2227,7 +2323,8 @@ export function xaO2BceEqlFilter(prs: unknown, args: unknown, pnames: unknown, s
  * `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
  * parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
  */
-export function xaO2BceLenkFilter(ens: unknown, args: unknown, pnames: unknown, self: unknown, pshad: unknown, mset: unknown, cinfo: unknown, acc: unknown): unknown {
+// local
+function xaO2BceLenkFilter(ens: unknown, args: unknown, pnames: unknown, self: unknown, pshad: unknown, mset: unknown, cinfo: unknown, acc: unknown): unknown {
   if ((ens === null)) {
     return reverse(acc);
   } else {
@@ -2268,7 +2365,8 @@ export function xaO2BceRelMerge(hn: unknown, args: unknown, curfn: unknown, ent:
 }
 
 /** Maps finalized `eql` index pairs to parameter-name pairs. */
-export function xaO2BceCollectEql(pnames: unknown, prs: unknown, acc: unknown): unknown {
+// local
+function xaO2BceCollectEql(pnames: unknown, prs: unknown, acc: unknown): unknown {
   if ((prs === null)) {
     return reverse(acc);
   } else {
@@ -2277,7 +2375,8 @@ export function xaO2BceCollectEql(pnames: unknown, prs: unknown, acc: unknown): 
 }
 
 /** Maps finalized `lenk` entries with a fixed length to `(param-name . K)`. */
-export function xaO2BceCollectLenk(pnames: unknown, ens: unknown, acc: unknown): unknown {
+// local
+function xaO2BceCollectLenk(pnames: unknown, ens: unknown, acc: unknown): unknown {
   if ((ens === null)) {
     return reverse(acc);
   } else if (numberp(tail(head(ens)))) {
@@ -2291,7 +2390,8 @@ export function xaO2BceCollectLenk(pnames: unknown, ens: unknown, acc: unknown):
  * Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
  * skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
  */
-export function xaO2BceInitCandsWith(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tfn: unknown, funs: unknown, ftypes: unknown, mresTbl: unknown, finfo: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceInitCandsWith(names: unknown, mod: unknown, hasexps: unknown, expset: unknown, tfn: unknown, funs: unknown, ftypes: unknown, mresTbl: unknown, finfo: unknown, tbl: unknown): unknown {
   if ((names === null)) {
     return cons(finfo, tbl);
   } else {
@@ -2343,7 +2443,8 @@ export function xaO2BceInitCandsWith(names: unknown, mod: unknown, hasexps: unkn
 }
 
 /** Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs. */
-export function xaO2BceSeedFnLelen(pairs: unknown, pnames: unknown, lelen: unknown): unknown {
+// local
+function xaO2BceSeedFnLelen(pairs: unknown, pnames: unknown, lelen: unknown): unknown {
   if ((pairs === null)) {
     return lelen;
   } else {
@@ -2353,7 +2454,8 @@ export function xaO2BceSeedFnLelen(pairs: unknown, pnames: unknown, lelen: unkno
 }
 
 /** Populates a function's entry `benv` `ge0` set from its currently proven `ge0` parameter flags. */
-export function xaO2BceSeedFnGe0(pnames: unknown, flags: unknown, ge0: unknown): unknown {
+// local
+function xaO2BceSeedFnGe0(pnames: unknown, flags: unknown, ge0: unknown): unknown {
   if (((pnames === null) || (flags === null))) {
     return ge0;
   } else if (al_equal(head(flags), 1n)) {
@@ -2367,7 +2469,8 @@ export function xaO2BceSeedFnGe0(pnames: unknown, flags: unknown, ge0: unknown):
  * Constructs a function's entry BCE environment (`benv`) combining parameter types with current
  * inter-procedural `ge0`/`lelen` proofs.
  */
-export function xaO2BceFnBenv0(fn: unknown, funs: unknown, ftypes: unknown, tbl: unknown, finfo: unknown): unknown {
+// local
+function xaO2BceFnBenv0(fn: unknown, funs: unknown, ftypes: unknown, tbl: unknown, finfo: unknown): unknown {
   const fi = xaSbGetVal(fn, finfo);
   if ((!(fi === null))) {
     const pnames = nth(0n, fi);
@@ -2393,7 +2496,8 @@ export function xaO2BceFnBenv0(fn: unknown, funs: unknown, ftypes: unknown, tbl:
 }
 
 /** Runs one BCE call-site/escape scan sweep across function bodies mentioning any BCE candidate, reusing `mres-tbl`. */
-export function xaO2BceScanDefunsWith(names: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceScanDefunsWith(names: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   if ((names === null)) {
     return tbl;
   } else {
@@ -2415,7 +2519,8 @@ export function xaO2BceScanDefunsWith(names: unknown, mode: unknown, funs: unkno
 }
 
 /** Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`. */
-export function xaO2BceRunPassWith(names: unknown, tops: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceRunPassWith(names: unknown, tops: unknown, mode: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   const t1 = xaO2BceScanDefunsWith(names, mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl);
   if (((tops === null) || (xaO2BodyMentionsTblLoop(tops, t1) === null))) {
     return t1;
@@ -2431,7 +2536,8 @@ export function xaO2BceRunPassWith(names: unknown, tops: unknown, mode: unknown,
  * Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
  * actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
  */
-export function xaO2BceChangedNames(names: unknown, t1: unknown, t2: unknown, acc: unknown): unknown {
+// local
+function xaO2BceChangedNames(names: unknown, t1: unknown, t2: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else {
@@ -2454,7 +2560,8 @@ export function xaO2BceChangedNames(names: unknown, t1: unknown, t2: unknown, ac
 }
 
 /** Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`. */
-export function xaO2BceFixptDirtyWith(allnames: unknown, dirty: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceFixptDirtyWith(allnames: unknown, dirty: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   if ((round >= 64n)) {
     return null;
   } else {
@@ -2469,7 +2576,8 @@ export function xaO2BceFixptDirtyWith(allnames: unknown, dirty: unknown, mode: u
 }
 
 /** Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize. */
-export function xaO2BceFixptWith(names: unknown, tops: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
+// local
+function xaO2BceFixptWith(names: unknown, tops: unknown, mode: unknown, round: unknown, funs: unknown, globs: unknown, ftypes: unknown, stypes: unknown, finfo: unknown, mresTbl: unknown, tbl: unknown): unknown {
   if ((round >= 64n)) {
     return null;
   } else {
@@ -2484,7 +2592,8 @@ export function xaO2BceFixptWith(names: unknown, tops: unknown, mode: unknown, r
 }
 
 /** Extracts parameter names whose finalized BCE `ge0` flag remained `1`. */
-export function xaO2BceCollectGe0(pnames: unknown, flags: unknown, acc: unknown): unknown {
+// local
+function xaO2BceCollectGe0(pnames: unknown, flags: unknown, acc: unknown): unknown {
   if (((pnames === null) || (flags === null))) {
     return reverse(acc);
   } else {
@@ -2493,7 +2602,8 @@ export function xaO2BceCollectGe0(pnames: unknown, flags: unknown, acc: unknown)
 }
 
 /** Maps finalized `(bound-idx . ctr-idx)` BCE `lelen` pairs into `(bound-name . ctr-name)` pairs. */
-export function xaO2BceCollectLelen(pnames: unknown, pairs: unknown, acc: unknown): unknown {
+// local
+function xaO2BceCollectLelen(pnames: unknown, pairs: unknown, acc: unknown): unknown {
   if ((pairs === null)) {
     return reverse(acc);
   } else {
@@ -2503,7 +2613,8 @@ export function xaO2BceCollectLelen(pnames: unknown, pairs: unknown, acc: unknow
 }
 
 /** Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`. */
-export function xaO2BceFinalize(names: unknown, tbl: unknown, finfo: unknown, out: unknown): unknown {
+// local
+function xaO2BceFinalize(names: unknown, tbl: unknown, finfo: unknown, out: unknown): unknown {
   if ((names === null)) {
     return out;
   } else {
@@ -2529,7 +2640,8 @@ export function xaO2BceFinalize(names: unknown, tbl: unknown, finfo: unknown, ou
 }
 
 /** Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`. */
-export function xaO2ComputeBcetblWith(mod: unknown, hasexps: unknown, expset: unknown, mresTbl: unknown): unknown {
+// local
+function xaO2ComputeBcetblWith(mod: unknown, hasexps: unknown, expset: unknown, mresTbl: unknown): unknown {
   const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
   const globs = xaCmodXcmglobs(mod);
@@ -2556,7 +2668,8 @@ export function xaO2ComputeBcetblWith(mod: unknown, hasexps: unknown, expset: un
  * Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
  * simultaneously while reusing `fseed` and cached `mres-tbl`.
  */
-export function xaO2FbipSeedAll(names: unknown, mod: unknown, funs: unknown, hasexps: unknown, expset: unknown, fseed: unknown, doC: unknown, doR: unknown, mresTbl: unknown, c0: unknown, v0: unknown, m0: unknown, r0: unknown): unknown {
+// local
+function xaO2FbipSeedAll(names: unknown, mod: unknown, funs: unknown, hasexps: unknown, expset: unknown, fseed: unknown, doC: unknown, doR: unknown, mresTbl: unknown, c0: unknown, v0: unknown, m0: unknown, r0: unknown): unknown {
   if ((names === null)) {
     return [c0, v0, m0, r0];
   } else {
@@ -2641,7 +2754,8 @@ export function xaO2FbipSeedAll(names: unknown, mod: unknown, funs: unknown, has
 }
 
 /** Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering. */
-export function xaO2FbipUnionCands(names: unknown, ccand: unknown, vcand: unknown, mcand: unknown, rcand: unknown, acc: unknown): unknown {
+// local
+function xaO2FbipUnionCands(names: unknown, ccand: unknown, vcand: unknown, mcand: unknown, rcand: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
@@ -2658,7 +2772,8 @@ export function xaO2FbipUnionCands(names: unknown, ccand: unknown, vcand: unknow
 }
 
 /** Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans. */
-export function xaO2FbipFilterCallers(names: unknown, funs: unknown, unionTbl: unknown, acc: unknown): unknown {
+// local
+function xaO2FbipFilterCallers(names: unknown, funs: unknown, unionTbl: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else {
@@ -2677,7 +2792,8 @@ export function xaO2FbipFilterCallers(names: unknown, funs: unknown, unionTbl: u
  * FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
  * precomputed `fseed`/`mres-tbl`.
  */
-export function xaO2LintblFbip(mod: unknown, names: unknown, funs: unknown, tops: unknown, hasexps: unknown, expset: unknown, fseed: unknown, mresTbl: unknown): unknown {
+// local
+function xaO2LintblFbip(mod: unknown, names: unknown, funs: unknown, tops: unknown, hasexps: unknown, expset: unknown, fseed: unknown, mresTbl: unknown): unknown {
   const doC = al_bool((xaO2LinOpsShadowedP(funs) === null));
   const doR = al_bool((xaO2RlinOpsShadowedP(funs) === null));
   const seeds = xaO2FbipSeedAll(names, mod, funs, hasexps, expset, fseed, doC, doR, mresTbl, null, null, null, null);
@@ -2750,7 +2866,8 @@ export function xaO2LintblFbip(mod: unknown, names: unknown, funs: unknown, tops
  * `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
  * bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
  */
-export function xaO2LintblTask(task: unknown): unknown {
+// local
+function xaO2LintblTask(task: unknown): unknown {
   const tag = head(task);
   const a = tail(task);
   if (al_eq(tag, sym("fbip"))) {
@@ -2772,7 +2889,8 @@ export function xaO2LintblTask(task: unknown): unknown {
  * `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
  * modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
  */
-export function xaO2ComputeLintblMres(mod: unknown, reuse: unknown, noalloc0: unknown, totaltbl0: unknown, fseed: unknown, hasraw: unknown, mresTbl: unknown): unknown {
+// local
+function xaO2ComputeLintblMres(mod: unknown, reuse: unknown, noalloc0: unknown, totaltbl0: unknown, fseed: unknown, hasraw: unknown, mresTbl: unknown): unknown {
   const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
   const tops = xaCmodXcmtops(mod);
@@ -2819,7 +2937,8 @@ export function xaO2ComputeLintblMres(mod: unknown, reuse: unknown, noalloc0: un
 }
 
 /** Push all elements of a vector onto the depth-check worklist at depth `d`. */
-export function xaAstDepthPushVec(v: unknown, i: unknown, d: unknown, stk: unknown): unknown {
+// local
+function xaAstDepthPushVec(v: unknown, i: unknown, d: unknown, stk: unknown): unknown {
   if ((i < 0n)) {
     return stk;
   } else {
@@ -2831,7 +2950,8 @@ export function xaAstDepthPushVec(v: unknown, i: unknown, d: unknown, stk: unkno
  * Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
  * pushing nested pair/vector elements at depth `d + 1` onto `stk`.
  */
-export function xaAstDepthScanList(xs: unknown, d: unknown, lim: unknown, stk: unknown): unknown {
+// local
+function xaAstDepthScanList(xs: unknown, d: unknown, lim: unknown, stk: unknown): unknown {
   if (pairp(xs)) {
     const hd = head(xs);
     if ((pairp(hd) || vecp(hd))) {
@@ -2855,7 +2975,8 @@ export function xaAstDepthScanList(xs: unknown, d: unknown, lim: unknown, stk: u
 }
 
 /** Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth. */
-export function xaAstDepthLoop(stk: unknown, lim: unknown): unknown {
+// local
+function xaAstDepthLoop(stk: unknown, lim: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -2889,7 +3010,8 @@ export function xaAstExceedsDepthP(x: unknown, lim: unknown): unknown {
 }
 
 /** Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap. */
-export function xaAstEqualStep(a: unknown, b: unknown, stk: unknown): unknown {
+// local
+function xaAstEqualStep(a: unknown, b: unknown, stk: unknown): unknown {
   if (al_eq(a, b)) {
     if (f64p(a)) {
       if (al_equal(a, b)) {
@@ -2968,7 +3090,8 @@ export function xaAstEqualP(a: unknown, b: unknown): unknown {
  * Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
  * so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
  */
-export function xaO2RwKeepFrecP(frec: unknown): unknown {
+// local
+function xaO2RwKeepFrecP(frec: unknown): unknown {
   const body = nth(3n, frec);
   if (((body === null) || (!(tail(body) === null)))) {
     return null;
@@ -3004,7 +3127,8 @@ export function xaO2RwKeepFrecP(frec: unknown): unknown {
  * Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
  * stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
  */
-export function xaO2RwBuildStubs(names: unknown, funs: unknown, acc: unknown): unknown {
+// local
+function xaO2RwBuildStubs(names: unknown, funs: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
@@ -3024,7 +3148,8 @@ export function xaO2RwBuildStubs(names: unknown, funs: unknown, acc: unknown): u
 }
 
 /** Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies. */
-export function xaO2PrecomputeNoallocRetcnts(names: unknown, noalloc0: unknown, funs: unknown, globs: unknown, retcnts: unknown): unknown {
+// local
+function xaO2PrecomputeNoallocRetcnts(names: unknown, noalloc0: unknown, funs: unknown, globs: unknown, retcnts: unknown): unknown {
   if ((names === null)) {
     return retcnts;
   } else {
@@ -3039,7 +3164,8 @@ export function xaO2PrecomputeNoallocRetcnts(names: unknown, noalloc0: unknown, 
 }
 
 /** Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback. */
-export function xaO2RwCollectItems(names: unknown, funs: unknown, mresTbl: unknown, safe: unknown, deep: unknown): unknown {
+// local
+function xaO2RwCollectItems(names: unknown, funs: unknown, mresTbl: unknown, safe: unknown, deep: unknown): unknown {
   if ((names === null)) {
     return cons(reverse(safe), reverse(deep));
   } else {
@@ -3060,7 +3186,8 @@ export function xaO2RwCollectItems(names: unknown, funs: unknown, mresTbl: unkno
  * Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
  * updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
  */
-export function xaO2RwChunkLoop(items: unknown, stubs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, utbl: unknown, acc: unknown): unknown {
+// local
+function xaO2RwChunkLoop(items: unknown, stubs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, utbl: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return reverse(acc);
   } else {
@@ -3112,7 +3239,8 @@ export function xaO2RwChunkLoop(items: unknown, stubs: unknown, globs: unknown, 
 }
 
 /** `pmap-vec` worker entry rewriting one slice of functions under `-O2`. */
-export function xaO2RwChunkWorker(task: unknown): unknown {
+// local
+function xaO2RwChunkWorker(task: unknown): unknown {
   return xaO2RwChunkLoop(nth(0n, task), nth(1n, task), nth(2n, task), nth(3n, task), nth(4n, task), nth(5n, task), nth(6n, task), nth(7n, task), nth(8n, task), nth(9n, task), nth(10n, task), nth(11n, task), null);
 }
 
@@ -3128,7 +3256,8 @@ export function xaO2SplitNamesLoop(names: unknown, remk: unknown, q: unknown, r:
 }
 
 /** Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`. */
-export function xaO2MkRwTasksLoop(chunks: unknown, stubs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, utbl: unknown, acc: unknown): unknown {
+// local
+function xaO2MkRwTasksLoop(chunks: unknown, stubs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, utbl: unknown, acc: unknown): unknown {
   if ((chunks === null)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -3140,7 +3269,8 @@ export function xaO2MkRwTasksLoop(chunks: unknown, stubs: unknown, globs: unknow
 }
 
 /** Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback. */
-export function xaO2ApplyRwUpdatesMres(upds: unknown, funs: unknown, mres: unknown, chg: unknown, deep: unknown): unknown {
+// local
+function xaO2ApplyRwUpdatesMres(upds: unknown, funs: unknown, mres: unknown, chg: unknown, deep: unknown): unknown {
   if ((upds === null)) {
     return [funs, chg, deep, mres];
   } else {
@@ -3158,7 +3288,8 @@ export function xaO2ApplyRwUpdatesMres(upds: unknown, funs: unknown, mres: unkno
 }
 
 /** Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order. */
-export function xaO2MergeRwVecMres(resVec: unknown, idx: unknown, n: unknown, funs: unknown, mres: unknown, chg: unknown, deep: unknown): unknown {
+// local
+function xaO2MergeRwVecMres(resVec: unknown, idx: unknown, n: unknown, funs: unknown, mres: unknown, chg: unknown, deep: unknown): unknown {
   if ((idx >= n)) {
     return [funs, chg, reverse(deep), mres];
   } else {
@@ -3173,7 +3304,8 @@ export function xaO2MergeRwVecMres(resVec: unknown, idx: unknown, n: unknown, fu
  * The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
  * generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
  */
-export function xaO2RwDefunsParMres(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, mresTbl: unknown, sb: unknown, utbl: unknown): unknown {
+// local
+function xaO2RwDefunsParMres(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, mresTbl: unknown, sb: unknown, utbl: unknown): unknown {
   const n = xaListLen(names);
   if (((sb === null) && (n >= 160n))) {
     const pr = xaO2RwCollectItems(names, funs, mresTbl, null, null);
@@ -3384,7 +3516,8 @@ export function xaO2ParamRlinP(fname: unknown, pname: unknown, mod: unknown): un
  * True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
  * container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
  */
-export function xaO2BorrowRawtP(rawt: unknown): unknown {
+// local
+function xaO2BorrowRawtP(rawt: unknown): unknown {
   const h = (pairp(rawt) ? head(rawt) : rawt);
   return (
     symbolp(h)
@@ -3409,7 +3542,8 @@ export function xaO2BorrowRawtP(rawt: unknown): unknown {
 }
 
 /** Element `i` of a list, or nil past its end (or for a non-list). */
-export function xaO2NthOrNil(xs: unknown, i: unknown): unknown {
+// local
+function xaO2NthOrNil(xs: unknown, i: unknown): unknown {
   if ((pairp(xs) === null)) {
     return null;
   } else if ((i <= 0n)) {
@@ -3420,7 +3554,8 @@ export function xaO2NthOrNil(xs: unknown, i: unknown): unknown {
 }
 
 /** Index of the parameter named `pname` in `params` from `i`, or -1. */
-export function xaO2ParamIndex(params: unknown, pname: unknown, i: unknown): unknown {
+// local
+function xaO2ParamIndex(params: unknown, pname: unknown, i: unknown): unknown {
   if ((pairp(params) === null)) {
     return -1n;
   } else if (al_equal(al_str(head(params)), pname)) {
@@ -3434,7 +3569,8 @@ export function xaO2ParamIndex(params: unknown, pname: unknown, i: unknown): unk
  * True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
  * its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
  */
-export function xaO2ParamBorrowP(fname: unknown, pname: unknown, mod: unknown): unknown {
+// local
+function xaO2ParamBorrowP(fname: unknown, pname: unknown, mod: unknown): unknown {
   const frec = xaSbGetVal(fname, xaCmodXcmfuns(mod));
   const idx = (pairp(frec) ? xaO2ParamIndex(nth(2n, frec), pname, 0n) : -1n);
   const uh = xaUqUtblGet(fname, xaCmodUtbl(mod));
@@ -3457,7 +3593,8 @@ export function xaO2ParamBorrowP(fname: unknown, pname: unknown, mod: unknown): 
  * `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
  * linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
  */
-export function xaO2BorrowMset(fname: unknown, params: unknown, mod: unknown, mset: unknown): unknown {
+// local
+function xaO2BorrowMset(fname: unknown, params: unknown, mod: unknown, mset: unknown): unknown {
   if ((pairp(params) === null)) {
     return mset;
   } else if (al_truthy(xaO2ParamBorrowP(fname, al_str(head(params)), mod))) {
@@ -3468,7 +3605,8 @@ export function xaO2BorrowMset(fname: unknown, params: unknown, mod: unknown, ms
 }
 
 /** Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections. */
-export function xaO2PreCapGuard(hname: unknown, cspec: unknown): unknown {
+// local
+function xaO2PreCapGuard(hname: unknown, cspec: unknown): unknown {
   if ((cspec === null)) {
     return true;
   } else {
@@ -3482,7 +3620,8 @@ export function xaO2PreCapGuard(hname: unknown, cspec: unknown): unknown {
 }
 
 /** `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`). */
-export function xaO2PreCallCapGuard(hname: unknown, args: unknown, cspec: unknown): unknown {
+// local
+function xaO2PreCallCapGuard(hname: unknown, args: unknown, cspec: unknown): unknown {
   if ((cspec === null)) {
     return true;
   } else {
@@ -3496,7 +3635,8 @@ export function xaO2PreCallCapGuard(hname: unknown, args: unknown, cspec: unknow
 }
 
 /** Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck. */
-export function xaO2PreLetBndsOkP(bnds: unknown): unknown {
+// local
+function xaO2PreLetBndsOkP(bnds: unknown): unknown {
   if ((bnds === null)) {
     return true;
   } else if ((pairp(bnds) === null)) {
@@ -3516,7 +3656,8 @@ export function xaO2PreLetBndsOkP(bnds: unknown): unknown {
 }
 
 /** Queues `let*` RHSs and body with sequentially extended lexical scope for `-O2` precheck. */
-export function xaO2PrePushLetstar(bnds: unknown, body: unknown, lex: unknown, stk: unknown): unknown {
+// local
+function xaO2PrePushLetstar(bnds: unknown, body: unknown, lex: unknown, stk: unknown): unknown {
   if ((bnds === null)) {
     return xaPushExprsWith(lex, stk, body);
   } else {
@@ -3527,7 +3668,8 @@ export function xaO2PrePushLetstar(bnds: unknown, body: unknown, lex: unknown, s
 }
 
 /** Validates `cond` clauses and queues expressions up to the first unconditional catch-all (`t`/`else`/`otherwise`). */
-export function xaO2PrePushCond(cls: unknown, lex: unknown, funs: unknown, globs: unknown, stk: unknown): unknown {
+// local
+function xaO2PrePushCond(cls: unknown, lex: unknown, funs: unknown, globs: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return stk;
   } else {
@@ -3555,7 +3697,8 @@ export function xaO2PrePushCond(cls: unknown, lex: unknown, funs: unknown, globs
 }
 
 /** Validates `case` clauses and queues bodies up to the first default arm (`else`/`t`) during `-O2` precheck. */
-export function xaO2PrePushCase(cls: unknown, lex: unknown, stk: unknown): unknown {
+// local
+function xaO2PrePushCase(cls: unknown, lex: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return stk;
   } else {
@@ -3574,7 +3717,8 @@ export function xaO2PrePushCase(cls: unknown, lex: unknown, stk: unknown): unkno
 }
 
 /** Whitelist of compiler-synthesized internal range/paren/subtag helpers accepted by `-O2` precheck at fixed arities. */
-export function xaO2PreSpecialCallP(hn: unknown, argc: unknown): unknown {
+// local
+function xaO2PreSpecialCallP(hn: unknown, argc: unknown): unknown {
   return (
     (al_equal(hn, "xa-std-lparen") && al_equal(argc, 0n)) ||
     (

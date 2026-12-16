@@ -209,6 +209,7 @@ func xaRefBinderSymP(x any) any {
 // inside the predicate. That is capture-avoiding in both directions: a binding inside the predicate that
 // shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
 // always meant, so no rename can turn a predicate into a tautology.
+// local
 func xaRefBindPred(pred any, bsym any, to any) any {
 	if (pred == nil) {
 		return nil
@@ -230,6 +231,7 @@ func xaRefConj(a any, b any) any {
 
 // True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
 // refinement of `map` and `(> p 0)` always is.
+// local
 func xaRefTypeHeadP(hd any, tnames any) any {
 	return alAnd(
 		symbolp(hd),
@@ -302,6 +304,7 @@ func xaRefParamHeadP(s any) any {
 
 // True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 // or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
+// local
 func xaRefBaseOkP(hd any, tnames any) any {
 	return alAnd(
 		symbolp(hd),
@@ -341,6 +344,7 @@ func xaRefBaseOkP(hd any, tnames any) any {
 // type, or a type this unit declares with arity 0. Such a base can never head a type application, so a
 // binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
 // binder, or a binder named after a sibling struct) is still a binder, not a type argument.
+// local
 func xaRefBaseAtomicP(hd any, tnames any) any {
 	return alAnd(
 		symbolp(hd),
@@ -390,6 +394,7 @@ func xaRefSpecKind(texpr any, tnames any, tpset any) any {
 
 // Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
 // from silently compiling as an unconstrained type.
+// local
 func xaRefChkSpec(kind any, texpr any, ctx any) any {
 	if alEqual(kind, 1) {
 		panic(alCat("Type error: refinement binder must be a variable symbol in ", alCat(ctx, alCat(": ", formatSexp(texpr)))))
@@ -419,6 +424,7 @@ func xaRefCollectTnames(forms any, acc any) any {
 
 // Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
 // parameter as a refinement binder.
+// local
 func xaRefHdrTpset(hdr any) any {
 	return xaStrListToAvl(nth(2, xaParseTypeHdr(hdr, "Type error")), nil)
 }
@@ -456,6 +462,7 @@ func xaRefFvBinderHeadP(s any) any {
 // a binding form the scan does not model included, has all of its arguments scanned as expressions, so an unmodelled
 // binder fails closed as a free name instead of hiding a real free variable (a skipped `case` or `match` arm let
 // `(case p ((0) t) (t (= p y)))` read the use site's `y`).
+// local
 func xaRefFvOpaqueHeadP(s any) any {
 	return xaStrIn(s, "quote", "__xa_vec_lit")
 }
@@ -469,6 +476,7 @@ func xaRefQqFormP(x any) any {
 }
 
 // True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template.
+// local
 func xaRefQqHoleP(x any) any {
 	return alAnd(
 		pairp(x),
@@ -495,6 +503,7 @@ func xaRefQqCode(x any) any {
 }
 
 // Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
+// local
 func xaRefFvLiteralSymP(x any) any {
 	return alOr(
 		(x == nil),
@@ -516,6 +525,7 @@ func xaRefFvLiteralSymP(x any) any {
 }
 
 // Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+// local
 func xaRefFvBndName(b any) any {
 	if symbolp(b) {
 		return b
@@ -544,6 +554,7 @@ func xaRefFvAddNames(bs any, sc any) any {
 }
 
 // Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+// local
 func xaRefFvPushInits(bs any, sc any, stk any) any {
 	if (pairp(bs) == nil) {
 		return stk
@@ -561,6 +572,7 @@ func xaRefFvPushInits(bs any, sc any, stk any) any {
 // earlier bindings introduce and no later one. Extending the scope with all of them upfront would let a
 // later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
 // the use site's `y` while the scan called it bound.
+// local
 func xaRefFvPushInitsSeq(bs any, sc any, stk any) any {
 	if (pairp(bs) == nil) {
 		return stk
@@ -578,6 +590,7 @@ func xaRefFvPushInitsSeq(bs any, sc any, stk any) any {
 
 // Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
 // tokens are types rather than expressions.
+// local
 func xaRefFvLamBody(e any) any {
 	rest := alTail(alTail(e))
 	if (pairp(rest) && symbolp(alHead(rest)) && alEqual(xaRefLow(alHead(rest)), "->")) {
@@ -640,6 +653,7 @@ func xaRefFvScan(stk any, bsym any, ctx any, hs any, tn any, n any) any {
 
 // Records call head `h` in the head set unless it names the binder, a name bound inside the predicate or a core
 // special form, which no local binding can shadow (`(let ((or f)) (or a b))` still means the special form).
+// local
 func xaRefFvAddHead(h any, bsym any, sc any, hs any) any {
 	s := xaRefLow(h)
 	if (alEqual(s, xaRefLow(bsym)) || (!(xaSbHasP(s, sc) == nil)) || alTruthy(xaChkShapeSpecialP(s))) {
@@ -653,6 +667,7 @@ func xaRefFvAddHead(h any, bsym any, sc any, hs any) any {
 // inline refinement spec of a typed `let` / `let*` / `par-let` binder or `bind` / `mv-let` variable included: the
 // lambda pass checks each where its binder is bound, so a free `y` in `(let (((a (i64 q (= q y))) p)) a)` read the use
 // site's `y` (`xa-ref-fv-push-bnd-specs`).
+// local
 func xaRefFvPushBinder(e any, sc any, tn any, rem any) any {
 	hs := xaRefLow(alHead(e))
 	bs := xaNthSafe(1, e)
@@ -792,6 +807,7 @@ func xaRefCtrElems(u any, tn any) any {
 }
 
 // `xa-ref-fv-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+// local
 func xaRefFvPushLeaves(ts any, sc any, tn any, stk any) any {
 	if (ts == nil) {
 		return stk
@@ -849,6 +865,7 @@ func xaRefFvPushVarSpecs(vs any, sc any, tn any, stk any) any {
 
 // Pushes the inline refinements of every `lambda` parameter: the third slot of `(x T pred)` and the predicates of an
 // inline spec in the type slot.
+// local
 func xaRefFvPushParamRefs(ps any, sc any, tn any, stk any) any {
 	if (pairp(ps) == nil) {
 		return stk
@@ -867,6 +884,7 @@ func xaRefFvPushParamRefs(ps any, sc any, tn any, stk any) any {
 }
 
 // Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+// local
 func xaRefFvPushPatSlots(slots any, sc any, tn any, stk any) any {
 	if (slots == nil) {
 		return stk
@@ -890,6 +908,7 @@ func xaRefFvPushPatSlots(slots any, sc any, tn any, stk any) any {
 }
 
 // Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+// local
 func xaRefFvPushPatCode(pat any, sc any, tn any, stk any) any {
 	if (xaMpatPslotsP(pat) == nil) {
 		return stk
@@ -926,6 +945,7 @@ func xaRefFvPushRecItems(its any, stk any) any {
 // Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
 // `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
 // the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
+// local
 func xaRefFvPushClauses(cls any, sc any, mode any, tn any, stk any) any {
 	if (pairp(cls) == nil) {
 		return stk
@@ -970,12 +990,14 @@ func xaRefFvPushClauses(cls any, sc any, mode any, tn any, stk any) any {
 }
 
 // True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
+// local
 func xaRefRecvAfterP(c0 any) any {
 	return (pairp(c0) && symbolp(alHead(c0)) && alEqual(xaRefLow2(alHead(c0)), ":after"))
 }
 
 // Scope a `match` / `recv-match` clause guard and body see: `sc` plus the variables the clause pattern binds, and
 // nothing more for the bare catch-all `else` (`xa-mac-norm-top-else`).
+// local
 func xaRefClauseBinds(pat any, tn any, sc any) any {
 	if (symbolp(pat) && alEqual(xaRefLow2(pat), "else")) {
 		return sc
@@ -988,6 +1010,7 @@ func xaRefClauseBinds(pat any, tn any, sc any) any {
 // vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
 // `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
 // unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
+// local
 func xaRefFvPatNames(stk any, tn any, sc any) any {
 	if (stk == nil) {
 		return sc
@@ -1075,6 +1098,7 @@ func xaRefCollectVars(forms any, acc any) any {
 }
 
 // Records each variant name of one `data` declaration, bare (`Non`) or with fields (`(Som v)`).
+// local
 func xaRefPutVars(vs any, acc any) any {
 	if (pairp(vs) == nil) {
 		return acc
@@ -1148,6 +1172,7 @@ func xaRefCollectRefs(forms any, tnames any, tab any, plains any, order any) any
 // Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
 // outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
 // `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
+// local
 func xaRefChainLoop(nm any, tab any, plains any, seen any, acc any) any {
 	if (!(xaSbHasP(nm, seen) == nil)) {
 		panic(alCat("Type error: cyclic refined type alias ", nm))
@@ -1172,6 +1197,7 @@ func xaRefChainLoop(nm any, tab any, plains any, seen any, acc any) any {
 
 // Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
 // `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
+// local
 func xaRefResolveOne(nm any, tab any, plains any) any {
 	return xaRefChainLoop(nm, tab, plains, nil, nil)
 }
@@ -1192,11 +1218,13 @@ func xaRefResolveAll(names any, tab any, plains any, acc any) any {
 }
 
 // Conjoins the predicates of one chain level under a `let` binding its own binder to `to`.
+// local
 func xaRefLevelPred(lv any, to any) any {
 	return xaRefBindPred(xaVecnConjList(alTail(lv)), alHead(lv), to)
 }
 
 // Folds every chain level of a resolved alias into one predicate over `to`.
+// local
 func xaRefLevelsPred(lvs any, to any, acc any) any {
 	if (lvs == nil) {
 		return acc
@@ -1206,6 +1234,7 @@ func xaRefLevelsPred(lvs any, to any, acc any) any {
 }
 
 // Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement.
+// local
 func xaRefAliasPred(nm any, to any, rtab any) any {
 	lvs := xaSbGetVal(nm, rtab)
 	if (lvs == nil) {
@@ -1218,6 +1247,7 @@ func xaRefAliasPred(nm any, to any, rtab any) any {
 // `xa-ref-alias-pred` for a type name read where the generic type parameters `tpset` are in scope: a parameter that
 // shares a refined alias's spelling (`(def (id E) ((x E)) -> E x)` beside `(type E (i64 p (even-p p)))`) names the
 // parameter, never the alias, so it contributes no predicate.
+// local
 func xaRefAliasPredTp(nm any, to any, rtab any, tpset any) any {
 	if (!(xaSbHasP(nm, tpset) == nil)) {
 		return nil
@@ -1284,6 +1314,7 @@ func xaRefAliasPart(rawt any, to any, rtab any, tn any, tpset any, ret any) any 
 // Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
 // declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
 // records and container key and element types (bounded worklist).
+// local
 func xaRefAliasPartsDecl(ts any, to any, rtab any, tn any, acc any, n any) any {
 	if ((ts == nil) || (n > 512)) {
 		return acc
@@ -1357,6 +1388,7 @@ func xaRefCtrAliasPart(rawt any, to any, rtab any, tn any, tpset any) any {
 
 // Conjoined `xa-ref-alias-part` of the field types of an inline record (`xa-ref-rec-leaves`) or of a container's key and
 // element types (a nil key type contributes nothing).
+// local
 func xaRefAliasParts(ts any, to any, rtab any, tn any, tpset any, acc any) any {
 	if (ts == nil) {
 		return acc
@@ -1375,6 +1407,7 @@ func xaRefAliasParts(ts any, to any, rtab any, tn any, tpset any, acc any) any {
 // Rejects an expansion site where a local binding shares the name of a function the alias predicate calls: the
 // synthesized contract or always-on `lambda` guard would call that local instead (a `len` parameter or enclosing
 // `let` turned `(> (len s) 0)` into a call of an integer, and a local `even-p` lambda waived the check outright).
+// local
 func xaRefHyChk(pred any, locals any, ctx any, tn any) any {
 	if ((pred == nil) || (locals == nil)) {
 		return true
@@ -1389,6 +1422,7 @@ func xaRefHyChk(pred any, locals any, ctx any, tn any) any {
 }
 
 // Hygiene of every refined-alias binder of a parameter or field list against the local set.
+// local
 func xaRefHyChkBinders(ps any, locals any, rtab any, tn any, tpset any, ctx any) any {
 	if (pairp(ps) == nil) {
 		return true
@@ -1415,6 +1449,7 @@ func xaRefHyChkBinders(ps any, locals any, rtab any, tn any, tpset any, ctx any)
 // Hygiene of a definition's refinements: parameter predicates against the parameter names its synthesized
 // `requires` sees, the return predicate against those plus `result`, which its `ensures` binds (a helper named
 // `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
+// local
 func xaRefHyChkDef(ps any, sig any, rtab any, tn any, tpset any, ctx any) any {
 	locals := xaRefFvAddNames(ps, nil)
 	return alAnd(
@@ -1432,6 +1467,7 @@ func xaRefHyChkDef(ps any, sig any, rtab any, tn any, tpset any, ctx any) any {
 
 // Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
 // multi-value `(values T0 T1 ...)` return (`xa-ref-rw-values-slots` checks slot `k` over `result` / `__xa_cr<k>`).
+// local
 func xaRefHyChkRet(rawret any, locals any, rtab any, tn any, tpset any, ctx any) any {
 	if alTruthy(xaRefValuesRetP(rawret)) {
 		return xaRefHyChkBinders(xaRefSlotSpecs(alTail(rawret), 0, nil), locals, rtab, tn, tpset, ctx)
@@ -1441,6 +1477,7 @@ func xaRefHyChkRet(rawret any, locals any, rtab any, tn any, tpset any, ctx any)
 }
 
 // The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds.
+// local
 func xaRefSlotSpecs(slots any, idx any, acc any) any {
 	if (pairp(slots) == nil) {
 		return reverse(acc)
@@ -1458,12 +1495,14 @@ func xaRefSlotSpecs(slots any, idx any, acc any) any {
 
 // Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every
 // field name, and the generated accessor's `ensures` binds `result`.
+// local
 func xaRefHyChkFields(fs any, rtab any, tn any, tpset any, ctx any) any {
 	return xaRefHyChkBinders(fs, xaAvlPut("result", true, xaRefFvAddNames(fs, nil)), rtab, tn, tpset, ctx)
 }
 
 // Hygiene of every refined `lambda` of one top-level form, each checked against the binders that actually enclose
 // it plus its own parameters: the locals its always-on guards run under. The form is in declaration position.
+// local
 func xaRefHyChkForm(f any, rtab any, tn any) any {
 	return xaRefHyWalk(xaRefHyPushDecl(f, alCons(nil, nil), tn, nil), rtab, tn)
 }
@@ -1499,6 +1538,7 @@ func xaRefHyWalk(stk any, rtab any, tn any) any {
 // contract assertion of each refined typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder under the binders in
 // scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
 // Under generic type parameters each such binder's and `lambda`'s types take `xa-ref-tp-chk-node` first.
+// local
 func xaRefHyChkNode(x any, hs any, env any, rtab any, tn any) any {
 	_tp := func() any { if (alTail(env) == nil) { return true }; return xaRefTpChkNode(x, hs, alTail(env), rtab, tn) }()
 	if (alEqual(hs, "lambda") && alTruthy(xaRefLamFormP(x))) {
@@ -1533,6 +1573,7 @@ func xaRefHyChkNode(x any, hs any, env any, rtab any, tn any) any {
 // parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
 // / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
 // (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
+// local
 func xaRefTpChkNode(x any, hs any, tps any, rtab any, tn any) any {
 	if (alEqual(hs, "lambda") && alTruthy(xaRefLamFormP(x))) {
 		sig := xaSplitDefunSig(alTail(alTail(x)))
@@ -1565,6 +1606,7 @@ func xaRefTpChkNode(x any, hs any, tps any, rtab any, tn any) any {
 
 // The type a `lambda` return refines: the head of a two-element `(T pred)` return with a predicate-shaped `pred`, else
 // the return itself.
+// local
 func xaRefTpRetHead(rawret any, tn any, tps any) any {
 	if (pairp(rawret) &&
 		alTruthy(xaAsmProperListP(rawret)) &&
@@ -1577,6 +1619,7 @@ func xaRefTpRetHead(rawret any, tn any, tps any) any {
 }
 
 // `xa-ref-tp-chk-type` over the type of every `(name T ...)` entry of a parameter or variable list.
+// local
 func xaRefTpChkSpecs(ps any, tps any, rtab any, tn any) any {
 	if (pairp(ps) == nil) {
 		return true
@@ -1593,6 +1636,7 @@ func xaRefTpChkSpecs(ps any, tps any, rtab any, tn any) any {
 }
 
 // `xa-ref-tp-chk-type` over the type of every typed binding `((name T) init)` of a `let` binding list.
+// local
 func xaRefTpChkBnds(bs any, tps any, rtab any, tn any) any {
 	if (pairp(bs) == nil) {
 		return true
@@ -1611,6 +1655,7 @@ func xaRefTpChkBnds(bs any, tps any, rtab any, tn any) any {
 // Rejects a type annotation, read through `(? ...)` and the field types of an inline record, that spells a refinement
 // spec `(Base b pred ...)` over a non-parameter base whose binder `b` is in `tps`: "Type error: Type [alias] <base>
 // expects 0 type arguments, got <n>", as the type checks reject it in a generic definition.
+// local
 func xaRefTpChkType(texpr any, tps any, rtab any, tn any) any {
 	u := alHead(xaRefUnwrapOpt(texpr, 0))
 	if alTruthy(xaRecTypeP(u)) {
@@ -1635,6 +1680,7 @@ func xaRefTpChkType(texpr any, tps any, rtab any, tn any) any {
 }
 
 // `xa-ref-tp-chk-type` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+// local
 func xaRefTpChkLeaves(ts any, tps any, rtab any, tn any) any {
 	if (ts == nil) {
 		return true
@@ -1649,6 +1695,7 @@ func xaRefTpChkLeaves(ts any, tps any, rtab any, tn any) any {
 }
 
 // True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks.
+// local
 func xaRefTypedBndP(b any) any {
 	return alAnd(
 		pairp(b),
@@ -1664,6 +1711,7 @@ func xaRefTypedBndP(b any) any {
 }
 
 // True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list.
+// local
 func xaRefTypedVarP(v any) any {
 	return alAnd(
 		pairp(v),
@@ -1679,6 +1727,7 @@ func xaRefTypedVarP(v any) any {
 }
 
 // Hygiene of one typed binder `(name T)` of form `hs`: its alias-contributed predicate against `locals`.
+// local
 func xaRefHyChkBnd(v any, hs any, locals any, rtab any, tn any, tps any) any {
 	return xaRefHyChk(
 		xaRefAliasPart(nth(1, v), alHead(v), rtab, tn, tps, nil),
@@ -1690,6 +1739,7 @@ func xaRefHyChkBnd(v any, hs any, locals any, rtab any, tn any, tps any) any {
 
 // Hygiene of a parallel `let` / `par-let`: each refined binding is checked inside its own initializer
 // (`xa-ref-rw-let-bnds`), where the outer scope `locals` and the binder itself are bound and no sibling is.
+// local
 func xaRefHyChkLetBnds(bs any, hs any, locals any, rtab any, tn any, tps any) any {
 	if (pairp(bs) == nil) {
 		return true
@@ -1714,6 +1764,7 @@ func xaRefHyChkLetBnds(bs any, hs any, locals any, rtab any, tn any, tps any) an
 
 // Hygiene of a `let*`: each refined binding is checked right after it binds (`xa-ref-fold-letstar`), under the outer
 // scope, every earlier binder and itself.
+// local
 func xaRefHyChkSeqBnds(bs any, locals any, rtab any, tn any, tps any) any {
 	if (pairp(bs) == nil) {
 		return true
@@ -1735,6 +1786,7 @@ func xaRefHyChkSeqBnds(bs any, locals any, rtab any, tn any, tps any) any {
 
 // Hygiene of a `bind` / `mv-let` variable list: every refined variable is checked at the head of the body
 // (`xa-ref-rw-bind-vars`), where all of the variables are bound.
+// local
 func xaRefHyChkVars(vs any, hs any, locals any, rtab any, tn any, tps any) any {
 	if (pairp(vs) == nil) {
 		return true
@@ -1751,6 +1803,7 @@ func xaRefHyChkVars(vs any, hs any, locals any, rtab any, tn any, tps any) any {
 }
 
 // Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
+// local
 func xaRefHyChkLam(x any, locs any, rtab any, tn any, tps any) any {
 	sig := xaSplitDefunSig(alTail(alTail(x)))
 	return alAnd(
@@ -1806,11 +1859,13 @@ func xaRefTpNames(ps any, tps any) any {
 }
 
 // The walker scope `env` with the names a binder or parameter list introduces added to its value binders.
+// local
 func xaRefHyEnvAdd(bs any, env any) any {
 	return alCons(xaRefFvAddNames(bs, alHead(env)), alTail(env))
 }
 
 // The walker scope `env` with the one lowercase name `s` added to its value binders.
+// local
 func xaRefHyEnvPut(s any, env any) any {
 	return alCons(xaAvlPut(s, true, alHead(env)), alTail(env))
 }
@@ -1923,6 +1978,7 @@ func xaRefHyPushDecl(f any, env any, tn any, stk any) any {
 }
 
 // `xa-ref-hy-push-decl` over every element of an `impl` body after its head; an atom tail holds no form.
+// local
 func xaRefHyPushDecls(ms any, env any, tn any, stk any) any {
 	if pairp(ms) {
 		return xaRefHyPushDecls(alTail(ms), env, tn, xaRefHyPushDecl(alHead(ms), env, tn, stk))
@@ -1936,6 +1992,7 @@ func xaRefHyPushDecls(ms any, env any, tn any, stk any) any {
 // `xa-ref-fold-letstar`): the outer scope and the binder itself, plus every earlier binder of a `let*`. Left out, a
 // nested `(let (((w Even) q)) w)` in such a spec escaped the hygiene check, and its `even-p` call reached a local
 // `even-p`.
+// local
 func xaRefHyPushBndSpecs(bs any, env any, seq any, tn any, stk any) any {
 	if (pairp(bs) == nil) {
 		return stk
@@ -1953,6 +2010,7 @@ func xaRefHyPushBndSpecs(bs any, env any, seq any, tn any, stk any) any {
 
 // Pushes the inline spec predicates of each typed `(name T)` variable of a `bind` / `mv-let` under `env`, which binds
 // every variable, as the checks at the head of the body see them (`xa-ref-rw-bind-vars`).
+// local
 func xaRefHyPushVarSpecs(vs any, env any, tn any, stk any) any {
 	if (pairp(vs) == nil) {
 		return stk
@@ -1978,6 +2036,7 @@ func xaRefHyPushLam(x any, env any, tn any, stk any) any {
 // Pushes a definition's code under the scopes its contract lowering gives it: inline parameter refinements, `requires`
 // and `decreases` clauses and the body under the parameters, its `->` return refinement and every leading `ensures`
 // clause under the parameters plus `result`, the return value both are checked against.
+// local
 func xaRefHyPushDef(x any, env any, tn any, stk any) any {
 	penv := xaRefHyEnvAdd(xaNthSafe(2, x), env)
 	sig := xaSplitDefunSig(xaRefTail(3, x))
@@ -1988,6 +2047,7 @@ func xaRefHyPushDef(x any, env any, tn any, stk any) any {
 
 // Pushes a definition body: each leading contract clause (never the last form, as `xa-split-defun-contracts` peels
 // them) under `env`, an `ensures` one under `env` plus `result`, then the remaining forms under `env`.
+// local
 func xaRefHyPushBody(body any, env any, stk any) any {
 	if (pairp(body) &&
 		pairp(alTail(body)) &&
@@ -2039,6 +2099,7 @@ func xaRefSigParts(m any) any {
 // (`xa-ref-hy-push-sig`). Walking a required method as plain code left its parameters and `result` out of scope, so a
 // `(requires ...)` whose refined lambda's guard calls `len` passed a trait parameter `len` by, which the impl's carried
 // copy then called.
+// local
 func xaRefHyPushTrait(ms any, env any, tn any, stk any) any {
 	if (pairp(ms) == nil) {
 		return stk
@@ -2064,6 +2125,7 @@ func xaRefHyPushSig(m any, env any, tn any, stk any) any {
 
 // Pushes the contract clauses of a required trait method: an `ensures` clause's predicates under `env` plus `result`, a
 // `requires` or `decreases` clause's under `env`, and any other form as one node under `env`.
+// local
 func xaRefHyPushCtrs(cs any, env any, stk any) any {
 	if (pairp(cs) == nil) {
 		return stk
@@ -2229,6 +2291,7 @@ func xaRefHyPushRecal(todo any, seen any, env any, tn any, stk any, n any) any {
 }
 
 // `xa-ref-hy-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+// local
 func xaRefHyPushLeaves(ts any, env any, tn any, stk any) any {
 	if (ts == nil) {
 		return stk
@@ -2260,11 +2323,13 @@ func xaRefHyPushSpecs(ps any, env any, tn any, stk any) any {
 
 // Pushes a `struct` or ADT variant's field specs under the scope its generated helpers check them in: every field
 // name (the constructor's parameters) and `result` (the accessor's `ensures`), on top of `env`.
+// local
 func xaRefHyPushFields(fs any, env any, tn any, stk any) any {
 	return xaRefHyPushSpecs(fs, xaRefHyEnvPut("result", xaRefHyEnvAdd(fs, env)), tn, stk)
 }
 
 // Pushes the field specs of every `data` variant, each variant under its own field names (`xa-ref-hy-push-fields`).
+// local
 func xaRefHyPushVars(vs any, env any, tn any, stk any) any {
 	if (pairp(vs) == nil) {
 		return stk
@@ -2276,6 +2341,7 @@ func xaRefHyPushVars(vs any, env any, tn any, stk any) any {
 }
 
 // The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point.
+// local
 func xaRefTail(k any, x any) any {
 	if alEqual(k, 0) {
 		return x
@@ -2287,6 +2353,7 @@ func xaRefTail(k any, x any) any {
 }
 
 // Pushes the initializers of a `let` / `par-let` binding list under the outer scope.
+// local
 func xaRefHyPushInits(bs any, env any, stk any) any {
 	if (pairp(bs) == nil) {
 		return stk
@@ -2298,6 +2365,7 @@ func xaRefHyPushInits(bs any, env any, stk any) any {
 }
 
 // Pushes each `let*` initializer under the binders before it, then the body under all of them.
+// local
 func xaRefHyPushSeq(bs any, env any, body any, stk any) any {
 	if (pairp(bs) == nil) {
 		return xaAirLCwTselfSeqAll(body, env, stk)
@@ -2312,6 +2380,7 @@ func xaRefHyPushSeq(bs any, env any, body any, stk any) any {
 }
 
 // Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+// local
 func xaRefHyPushPatSlots(slots any, env any, tn any, stk any) any {
 	if (slots == nil) {
 		return stk
@@ -2335,6 +2404,7 @@ func xaRefHyPushPatSlots(slots any, env any, tn any, stk any) any {
 }
 
 // Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+// local
 func xaRefHyPushPatCode(pat any, env any, tn any, stk any) any {
 	if (xaMpatPslotsP(pat) == nil) {
 		return stk
@@ -2345,6 +2415,7 @@ func xaRefHyPushPatCode(pat any, env any, tn any, stk any) any {
 
 // Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
 // the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
+// local
 func xaRefHyPushCls(cls any, env any, tn any, stk any) any {
 	if (pairp(cls) == nil) {
 		return stk
@@ -2398,6 +2469,7 @@ func xaRefRewrapOpt(base any, depth any) any {
 // container alias whose element types are refined (`xa-ref-ctr-type-pred`, `xa-ref-ctr-alias-pred`); nil when
 // unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 // alias of the same spelling.
+// local
 func xaRefTypePredBase(rawt any, to any, rtab any, tnames any, tpset any, ctx any) any {
 	if (!(xaRefRecalTgt(rawt, xaSbGetVal(" ?recalias", rtab), tpset) == nil)) {
 		return xaRecRefinePred(rawt, to, rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))
@@ -2442,6 +2514,7 @@ func xaRefTypePred(rawt any, to any, rtab any, tnames any, tpset any, ctx any) a
 
 // Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
 // refinement slot; every other shape is kept verbatim for the existing parameter validation.
+// local
 func xaRefRwBinder(p any, rtab any, tnames any, tpset any, ctx any) any {
 	if ((pairp(p) == nil) ||
 		(xaAsmProperListP(p) == nil) ||
@@ -2474,6 +2547,7 @@ func xaRefRwBinder(p any, rtab any, tnames any, tpset any, ctx any) any {
 }
 
 // Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
+// local
 func xaRefRwBinders(ps any, rtab any, tnames any, tpset any, ctx any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -2555,6 +2629,7 @@ func xaRefRetPredFormP(p0 any, tnames any, tpset any) any {
 }
 
 // Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
+// local
 func xaRefRwRetSpec(rawret any, rtab any, tnames any, tpset any, ctx any) any {
 	r := xaRefTypePred(rawret, alSym("result"), rtab, tnames, tpset, ctx)
 	if (r == nil) {
@@ -2599,6 +2674,7 @@ func xaRefRwValuesSlots(slots any, idx any, rtab any, tnames any, tpset any, ctx
 }
 
 // True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+// local
 func xaRefValuesRetP(rawret any) any {
 	return alAnd(
 		pairp(rawret),
@@ -2619,6 +2695,7 @@ func xaRefValuesRetP(rawret any) any {
 // (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities intact, and wraps the body's
 // writes into refined containers with their element checks (`xa-ref-wr-body`). Its generic type parameters are never
 // aliases.
+// local
 func xaRefRwDef(f any, rtab any, tnames any) any {
 	hdr := nth(1, f)
 	tps := func() any { if pairp(hdr) { return nth(2, xaParseFnHdr(hdr, "Function error")) }; return nil }()
@@ -2649,6 +2726,7 @@ func xaRefRwDef(f any, rtab any, tnames any) any {
 
 // Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
 // nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+// local
 func xaRefPromoteFields(fs any, tnames any, tpset any, acc any) any {
 	if (fs == nil) {
 		return reverse(acc)
@@ -2685,6 +2763,7 @@ func xaRefPromoteFields(fs any, tnames any, tpset any, acc any) any {
 // predicate the generated constructor, updater and accessor read. The old grouped field list
 // `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
 // its refined fields are neither skipped nor left unchecked for hygiene.
+// local
 func xaRefRwStruct(f any, rtab any, tnames any) any {
 	hdr := nth(1, f)
 	tpset := xaRefHdrTpset(hdr)
@@ -2697,6 +2776,7 @@ func xaRefRwStruct(f any, rtab any, tnames any) any {
 
 // True for the grouped field-list syntax, decided exactly as `xa-mac-struct-fields-in-with` unwraps it, with the
 // unit's declared type names standing in for the struct table: one field element that is not itself a field spec.
+// local
 func xaRefStructGroupedP(f any, tnames any, tpset any) any {
 	r2 := alTail(alTail(f))
 	return alAnd(
@@ -2737,6 +2817,7 @@ func xaRefStructGroupedP(f any, tnames any, tpset any) any {
 
 // `xa-mac-field-texpr-p-in` over the unit's declared type names: a type expression, a symbol-headed list, a
 // qualified name or a declared type name.
+// local
 func xaRefFieldTexprP(texpr any, tnames any, tpset any) any {
 	if alTruthy(xaIsTypeExprLoop([]any{alCons(texpr, nil)}, nil, nil, tpset, nil, true)) {
 		return true
@@ -2751,6 +2832,7 @@ func xaRefFieldTexprP(texpr any, tnames any, tpset any) any {
 }
 
 // Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
+// local
 func xaRefRwVariant(v any, rtab any, tnames any, tpset any, ctx any) any {
 	if (pairp(v) == nil) {
 		return v
@@ -2762,6 +2844,7 @@ func xaRefRwVariant(v any, rtab any, tnames any, tpset any, ctx any) any {
 }
 
 // Rewrites every variant of a `data` declaration.
+// local
 func xaRefRwVars(vs any, rtab any, tnames any, tpset any, ctx any, acc any) any {
 	if (vs == nil) {
 		return reverse(acc)
@@ -2780,6 +2863,7 @@ func xaRefRwVars(vs any, rtab any, tnames any, tpset any, ctx any, acc any) any 
 }
 
 // Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants.
+// local
 func xaRefRwData(f any, rtab any, tnames any) any {
 	hdr := nth(1, f)
 	tpset := xaRefHdrTpset(hdr)
@@ -2790,6 +2874,7 @@ func xaRefRwData(f any, rtab any, tnames any) any {
 // Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
 // existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
 // keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
+// local
 func xaRefRwTypeForm(f any, tnames any) any {
 	if ((xaAsmProperListP(f) == nil) || (!(alEqual(xaListLen(f), 3)))) {
 		return f
@@ -2810,6 +2895,7 @@ func xaRefRwTypeForm(f any, tnames any) any {
 
 // Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
 // declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
+// local
 func xaRefLamGuard(nm any, pred any) any {
 	return []any{
 		alSym("if"),
@@ -2825,6 +2911,7 @@ func xaRefLamGuard(nm any, pred any) any {
 // Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
 // returning `(params . guards)`. `tps` are the generic type parameters enclosing the lambda. The reserved element
 // binder of a generated element-check lambda is kept as is: its predicate is the lambda's whole body already.
+// local
 func xaRefLamParams(ps any, rtab any, tnames any, tps any, pacc any, gacc any) any {
 	if (ps == nil) {
 		return alCons(reverse(pacc), reverse(gacc))
@@ -2852,6 +2939,7 @@ func xaRefLamParams(ps any, rtab any, tnames any, tps any, pacc any, gacc any) a
 
 // True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
 // keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
+// local
 func xaRefLamPlistP(ps any) any {
 	if (ps == nil) {
 		return true
@@ -2905,6 +2993,7 @@ func xaRefLamFormP(x any) any {
 
 // Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
 // declared return type at run time.
+// local
 func xaRefLamRetGuard(body any, pred any) any {
 	return []any{
 		alSym("let"),
@@ -2980,6 +3069,7 @@ func xaRefRwLam(x any, rtab any, tnames any, tps any) any {
 
 // Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
 // check under `--check-contracts` and erased to `nil` otherwise.
+// local
 func xaRefMkAssert(pred any, who any, nm any) any {
 	return []any{
 		alSym("__xa_contract_assert"),
@@ -3065,6 +3155,7 @@ func xaRefFoldLetstar(rbnds any, body any, rtab any, tnames any, tps any) any {
 }
 
 // Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+// local
 func xaRefRwLetForm(node any, hn any, rtab any, tnames any, tps any) any {
 	if ((xaAsmProperListP(node) == nil) ||
 		(xaListLen(node) < 3) ||
@@ -3084,6 +3175,7 @@ func xaRefRwLetForm(node any, hn any, rtab any, tnames any, tps any) any {
 }
 
 // Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+// local
 func xaRefRwBindVars(vars any, who any, rtab any, tnames any, tps any, vacc any, gacc any) any {
 	if (pairp(vars) == nil) {
 		return alCons(reverse(vacc), reverse(gacc))
@@ -3116,6 +3208,7 @@ func xaRefRwBindVars(vars any, who any, rtab any, tnames any, tps any, vacc any,
 }
 
 // Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+// local
 func xaRefRwBindForm(node any, hn any, rtab any, tnames any, tps any) any {
 	if ((xaAsmProperListP(node) == nil) ||
 		(xaListLen(node) < 4) ||
@@ -3134,6 +3227,7 @@ func xaRefRwBindForm(node any, hn any, rtab any, tnames any, tps any) any {
 
 // Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
 // still short-circuits to `else` and later initializers never see an unvalidated value.
+// local
 func xaRefRwSomeBnds(bnds any, who any, rtab any, tnames any, tps any, bacc any, chg any) any {
 	if (pairp(bnds) == nil) {
 		return alCons(reverse(bacc), chg)
@@ -3184,6 +3278,7 @@ func xaRefRwSomeBnds(bnds any, who any, rtab any, tnames any, tps any, bacc any,
 }
 
 // Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+// local
 func xaRefRwSomeForm(node any, hn any, rtab any, tnames any, tps any) any {
 	if ((xaAsmProperListP(node) == nil) ||
 		(xaListLen(node) < 3) ||
@@ -3204,6 +3299,7 @@ func xaRefRwSomeForm(node any, hn any, rtab any, tnames any, tps any) any {
 // Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
 // after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 // parameters in scope, which a binder's type names as the parameter, never as a refined alias.
+// local
 func xaRefLamFix(node any, rtab any, tnames any, tps any) any {
 	if alTruthy(xaRefLamFormP(node)) {
 		return xaRefRwLam(node, rtab, tnames, tps)
@@ -3231,6 +3327,7 @@ func xaRefLamFix(node any, rtab any, tnames any, tps any) any {
 // had its tail rewritten as a lambda. `tps` are the generic type parameters in scope, opened by the declarations around
 // the tree (`xa-ref-lam-decl`), so `(lambda ((y E)) ...)` in `(def (id E) ...)` reads `E` as the parameter: reading it
 // as a refined alias `E` guarded a type variable with `even-p` in every build. No node of the tree opens any.
+// local
 func xaRefLamEval(x any, rtab any, tnames any, tps any, elem any, kstk any) any {
 	if (pairp(x) == nil) {
 		return xaRefLamCont(x, rtab, tnames, kstk)
@@ -3248,6 +3345,7 @@ func xaRefLamEval(x any, rtab any, tnames any, tps any, elem any, kstk any) any 
 // Rewrites one form in declaration position, a top-level form or a member of a top-level `impl` / `trait` body: a
 // generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type parameters for
 // everything inside it (`xa-ref-scope-tps`), and the members of an `impl` / `trait` body are declarations in turn.
+// local
 func xaRefLamDecl(f any, rtab any, tnames any, tps any) any {
 	if (pairp(f) == nil) {
 		return f
@@ -3262,6 +3360,7 @@ func xaRefLamDecl(f any, rtab any, tnames any, tps any) any {
 }
 
 // `xa-ref-lam-decl` over every member of an `impl` / `trait` body, an improper tail kept verbatim.
+// local
 func xaRefLamDecls(ms any, rtab any, tnames any, tps any, acc any) any {
 	if pairp(ms) {
 		return xaRefLamDecls(
@@ -3281,6 +3380,7 @@ func xaRefLamDecls(ms any, rtab any, tnames any, tps any, acc any) any {
 // `,` / `,@` hole. The depth follows `xa-qq-eval`: a nested backquote deepens the template and a hole at a positive
 // depth only shallows it. `vl` marks the rest of a vector literal's element list, whose elements are each a template
 // but whose tail is never itself a hole or a nested form.
+// local
 func xaRefQqEval(x any, qd any, vl any, rtab any, tnames any, tps any, kstk any) any {
 	if (pairp(x) == nil) {
 		return xaRefLamCont(x, rtab, tnames, kstk)
@@ -3311,6 +3411,7 @@ func xaRefQqEval(x any, qd any, vl any, rtab any, tnames any, tps any, kstk any)
 // cell's tail and frame 1 joins it and, for an element cell, rewrites a completed lambda or typed `let` / `bind`, each
 // carrying the type parameters in scope at its cell and whether it is an element; frame 2 walks a template cell's tail
 // and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a nested backquote around its rebuilt operand.
+// local
 func xaRefLamCont(val any, rtab any, tnames any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -3353,6 +3454,7 @@ func xaRefLamCont(val any, rtab any, tnames any, kstk any) any {
 }
 
 // Rewrites refined `lambda` binders across every top-level form of the unit, each in declaration position.
+// local
 func xaRefRwLams(forms any, rtab any, tnames any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
@@ -3368,6 +3470,7 @@ func xaRefRwLams(forms any, rtab any, tnames any, acc any) any {
 }
 
 // True for the definition heads whose signature carries refinable parameters and return types.
+// local
 func xaRefDefHeadP(hn any) any {
 	return xaStrIn(hn, "def", "def-", "defun", "defun-local")
 }
@@ -3414,6 +3517,7 @@ func xaRefSpecMaybeP(ty any) any {
 // Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
 // `?`, `or`, a record field or a container element, or as the compound type heading a two-element `(T pred)` return,
 // `-> ((i64 q (> q 0)) (> result 0))`). Conservatively returns `t` if the node budget is exceeded.
+// local
 func xaRefTyRefinedLoop(stk any, n any) any {
 	if (stk == nil) {
 		return nil
@@ -3439,12 +3543,14 @@ func xaRefTyRefinedLoop(stk any, n any) any {
 }
 
 // True when raw type `ty` may hold an inline refinement spec at any depth.
+// local
 func xaRefTyRefinedP(ty any) any {
 	return alAnd(pairp(ty), func() any { return xaRefTyRefinedLoop([]any{ty}, 0) })
 }
 
 // True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 // without refined aliases still need the pass.
+// local
 func xaRefBindersRefinedP(ps any) any {
 	if (pairp(ps) == nil) {
 		return nil
@@ -3482,6 +3588,7 @@ func xaRefLamStripPreds(ps any) any {
 }
 
 // Worker of `xa-ref-lam-strip-preds`.
+// local
 func xaRefLamStripLoop(ps any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -3498,6 +3605,7 @@ func xaRefLamStripLoop(ps any, acc any) any {
 }
 
 // True when any variant of a `data` form nests an inline refined field spec.
+// local
 func xaRefVarsRefinedP(vs any) any {
 	if (pairp(vs) == nil) {
 		return nil
@@ -3509,6 +3617,7 @@ func xaRefVarsRefinedP(vs any) any {
 }
 
 // True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
+// local
 func xaRefRetRefinedP(rest any) any {
 	sig := xaSplitDefunSig(rest)
 	return alAnd(nth(0, sig), func() any { return xaRefTyRefinedP(nth(1, sig)) })
@@ -3548,6 +3657,7 @@ func xaRefNeedsTopP(forms any) any {
 }
 
 // True when a definition form carries an inline refinement on a parameter or on its `->` return.
+// local
 func xaRefDefRefinedP(f any) any {
 	return alAnd(
 		pairp(alTail(f)),
@@ -3571,6 +3681,7 @@ func xaRefDefRefinedP(f any) any {
 // refinement. Only the desugaring turns it into the contract and base type the trait lowering compares, so an `impl`
 // whose unit had no other refinement syntax failed "must return i64" on `-> (i64 r (> r 0))` in every compiled build
 // while alien-eval ran it.
+// local
 func xaRefMembersRefinedP(ms any) any {
 	if (pairp(ms) == nil) {
 		return nil
@@ -3589,6 +3700,7 @@ func xaRefMembersRefinedP(ms any) any {
 }
 
 // True when string `s` contains an ASCII uppercase letter from index `i` onward.
+// local
 func xaRefHasUpperP(s any, i any, n any) any {
 	if (i >= n) {
 		return nil
@@ -3604,6 +3716,7 @@ func xaRefHasUpperP(s any, i any, n any) any {
 
 // Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
 // 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
+// local
 func xaRefLamHeadKind(c any) any {
 	if ((c == nil) || (!symbolp(c))) {
 		return 0
@@ -3643,6 +3756,7 @@ func xaRefLamHeadKind(c any) any {
 
 // Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
 // as form heads.
+// local
 func xaRefLamPushSpine(xs any, rem any) any {
 	if (xs == nil) {
 		return rem
@@ -3662,6 +3776,7 @@ func xaRefLamPushSpine(xs any, rem any) any {
 // element of a node is pushed on its own, never a list tail, which `(list quasiquote (lambda ...))` made read as a
 // quasiquote. Quoted data and vector literals are skipped and a `quasiquote` contributes only its holes' code
 // (`xa-ref-qq-code`); heads are classified without allocating (`xa-ref-lam-head-kind`).
+// local
 func xaRefLamRefinedP(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -3687,6 +3802,7 @@ func xaRefLamRefinedP(stk any) any {
 // True when one code node, its head classified by `xa-ref-lam-head-kind` as `hk`, carries an inline refinement the
 // desugaring reads: a `lambda` parameter or `->` return (over a parameter list `xa-ref-lam-form-p` accepts), or a
 // typed binder of a `let` / `let*` / `par-let` binding list or of a `bind` / `mv-let` variable list.
+// local
 func xaRefNodeRefinedP(x any, hk any) any {
 	if (pairp(alTail(x)) == nil) {
 		return nil
@@ -3729,6 +3845,7 @@ func xaRefNodeRefinedP(x any, hk any) any {
 }
 
 // True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
+// local
 func xaRefBndsRefinedP(bs any) any {
 	if (pairp(bs) == nil) {
 		return nil
@@ -3750,6 +3867,7 @@ func xaRefNeedsP(forms any) any {
 }
 
 // Rewrites all top-level declarations of the unit under the resolved refinement table.
+// local
 func xaRefRwTop(forms any, rtab any, tnames any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
@@ -3817,6 +3935,7 @@ func xaRefNamesAliasLoop(stk any, rtab any, skip any) any {
 
 // Scans one resolved alias level by level, so each level's predicates are checked with that level's own
 // binder exempted; returns the offending alias name or nil.
+// local
 func xaRefSelfHitLvs(lvs any, fset any) any {
 	if (lvs == nil) {
 		return nil
@@ -3851,6 +3970,7 @@ func xaRefChkNoSelf(names any, rtab any, fset any) any {
 }
 
 // True for a record alias declaration `(type Name (record ...))`, generic `(type (Name a) ...)` included.
+// local
 func xaRefRecAliasFormP(f any) any {
 	return alAnd(
 		pairp(f),
@@ -3876,6 +3996,7 @@ func xaRefRecAliasFormP(f any) any {
 }
 
 // Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
+// local
 func xaRefTypeFormName(hdr any) any {
 	if (symbolp(hdr) && (!(hdr == nil))) {
 		return xaRefLow(hdr)
@@ -3899,6 +4020,7 @@ func xaRefRecAliasSet(forms any, extra any) any {
 }
 
 // The names of the record alias declarations among `forms` added to `acc`.
+// local
 func xaRefRecAliasSeed(forms any, acc any) any {
 	if (forms == nil) {
 		return acc
@@ -3910,6 +4032,7 @@ func xaRefRecAliasSeed(forms any, acc any) any {
 }
 
 // Adds every alias whose symbol target is in `set` until a pass adds none (at most 64 passes, one per chain link).
+// local
 func xaRefRecAliasFix(forms any, set any, n any) any {
 	r := xaRefRecAliasStep(forms, set, 0)
 	if (alEqual(alTail(r), 0) || (n > 64)) {
@@ -3920,6 +4043,7 @@ func xaRefRecAliasFix(forms any, set any, n any) any {
 }
 
 // One pass of `xa-ref-rec-alias-fix` as `(set . added-count)`.
+// local
 func xaRefRecAliasStep(forms any, set any, added any) any {
 	if (forms == nil) {
 		return alCons(set, added)
@@ -3974,6 +4098,7 @@ func xaRefChkRecCycles(forms any, ratab any, ctab any, tnames any) any {
 // record (`xa-ref-rec-leaves`), the key and element types of a container (`xa-ref-ctr-elems`), the target of a record,
 // container or parameterized record alias, each alias followed once (`seen`, at most 4096 steps). Predicates are code,
 // never followed (`xa-ref-chk-rec-self` bans a record alias there).
+// local
 func xaRefRecCycWalk(todo any, start any, seen any, ratab any, ctab any, tnames any, n any) any {
 	if ((todo == nil) || (n > 4096)) {
 		return nil
@@ -4043,6 +4168,7 @@ func xaRefRecCycWalk(todo any, start any, seen any, ratab any, ctab any, tnames 
 }
 
 // True when the plain alias chain from `nm` (`(type L2 L)`, at most 16 hops) passes through the alias `start`.
+// local
 func xaRefRecChainHitP(nm any, start any, ratab any, n any) any {
 	e := xaSbGetVal(nm, ratab)
 	if ((n > 16) || (e == nil) || (symbolp(e) == nil)) {
@@ -4102,6 +4228,7 @@ func xaRefRecSelfHit(ts any, rset any, tn any, tps any) any {
 // exactly as the same definition does at top level. `ctps` holds the type parameters of the enclosing
 // parameterized impl, which a member's `(x a)` names as surely as its own generic header. Writes into refined
 // containers in the body get their element checks (`xa-ref-wr-body`).
+// local
 func xaRefRwMemberDef(f any, rtab any, tnames any, ctps any) any {
 	hdr := nth(1, f)
 	tps := func() any { if pairp(hdr) { return nth(2, xaParseFnHdr(hdr, "Function error")) }; return nil }()
@@ -4199,6 +4326,7 @@ func xaRefRwTrait(f any, rtab any, tnames any, ctps any) any {
 }
 
 // Rewrites each member of a trait body (`xa-ref-rw-trait`); a `:super <spec>` clause and any other entry stay verbatim.
+// local
 func xaRefRwTraitMs(ms any, rtab any, tnames any, ctps any, acc any) any {
 	if (pairp(ms) == nil) {
 		return xaRevPrepend(acc, ms)
@@ -4237,6 +4365,7 @@ func xaRefRwTraitMs(ms any, rtab any, tnames any, ctps any, acc any) any {
 
 // One default `(def m ((x T) ...) -> R [!cap] body ...)` of a trait with its refinements lowered into leading contract
 // clauses, which the trait parser reads as the method's own contracts (`xa-ref-rw-trait`).
+// local
 func xaRefRwTraitDef(f any, rtab any, tnames any, ctps any) any {
 	hdr := nth(1, f)
 	tps := func() any { if pairp(hdr) { return nth(2, xaParseFnHdr(hdr, "Function error")) }; return nil }()
@@ -4268,6 +4397,7 @@ func xaRefRwTraitSig(m any, rtab any, tnames any, ctps any) any {
 
 // The parameters of a trait method with every refined two-element `(x T)` entry at its base type, consed onto one
 // `(requires pred)` clause per refined entry in order; any other entry stays verbatim for the trait parser.
+// local
 func xaRefTraitParams(ps any, rtab any, tnames any, tpset any, ctx any, pacc any, racc any) any {
 	if (pairp(ps) == nil) {
 		return alCons(xaRevPrepend(pacc, ps), reverse(racc))
@@ -4334,6 +4464,7 @@ func xaRefRefinedNames(forms any) any {
 }
 
 // Worker of `xa-ref-refined-names` with the unit's declared type names resolved once.
+// local
 func xaRefRefinedNamesLoop(forms any, tnames any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
@@ -4380,6 +4511,7 @@ func xaRefLowerLams(names any, src any, tnames any, acc any) any {
 }
 
 // `xa-ref-lower-lams` over the `(binder . predicates)` levels of one resolved alias.
+// local
 func xaRefLowerLvs(lvs any, tnames any, acc any) any {
 	if (lvs == nil) {
 		return reverse(acc)
@@ -4442,6 +4574,7 @@ func xaRefLowerRec(typ any, rtab any, tnames any, tps any) any {
 // `xa-ref-lower-rec` of a type with its `(? ...)` wrappers already peeled: a record's field types and a container's
 // type arguments are lowered in turn, so a spec inside `(:v (vec (i64 p (let (((z Even) p)) t))))` is lowered too
 // (left as written, a `let` or `lambda` binder typed with such a record alias waived `Even`).
+// local
 func xaRefLowerRecCore(typ any, rtab any, tnames any, tps any) any {
 	if alTruthy(xaRecTypeP(typ)) {
 		return alCons(alHead(typ), xaRefLowerRecItems(alTail(typ), rtab, tnames, tps, nil))
@@ -4455,6 +4588,7 @@ func xaRefLowerRecCore(typ any, rtab any, tnames any, tps any) any {
 }
 
 // `xa-ref-lower-rec` over each type argument of a container annotation (a length index is kept as it is).
+// local
 func xaRefLowerRecList(xs any, rtab any, tnames any, tps any, acc any) any {
 	if (pairp(xs) == nil) {
 		return xaRevPrepend(acc, xs)
@@ -4470,6 +4604,7 @@ func xaRefLowerRecList(xs any, rtab any, tnames any, tps any, acc any) any {
 }
 
 // Lowers the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+// local
 func xaRefLowerRecItems(items any, rtab any, tnames any, tps any, acc any) any {
 	if (pairp(items) == nil) {
 		return xaRevPrepend(acc, items)
@@ -4548,6 +4683,7 @@ func xaRefChkExported(forms any, names any, rtab any, tn any) any {
 }
 
 // Worker of `xa-ref-chk-exported` over the unit's alias names; a top-level or private alias is exempt.
+// local
 func xaRefChkExportedLoop(names any, rtab any, pm any) any {
 	if (names == nil) {
 		return true
@@ -4564,6 +4700,7 @@ func xaRefChkExportedLoop(names any, rtab any, pm any) any {
 }
 
 // Raises the diagnostic for exported alias `nm` reaching the private `(name . module)` symbol `hit`.
+// local
 func xaRefExportedErr(nm any, hit any) any {
 	pn := alHead(hit)
 	psl := xaModLastSlash(pn, 0, -1)
@@ -4576,6 +4713,7 @@ func xaRefExportedErr(nm any, hit any) any {
 // them, so `(type Cfg (record (:port (i64 p (pos-p p)))))` over a `def-` helper `pos-p` failed "symbol pos-p is not
 // exported" in every single-unit build while `--xao-cache` and alien-eval called the private helper from outside the
 // module, and an exported `(type Evens (vec PrivEven))` or `(:v (vec PrivEven))` field went unaudited.
+// local
 func xaRefChkExportedRecs(forms any, rtab any, tn any, pm any) any {
 	if (forms == nil) {
 		return true
@@ -4604,6 +4742,7 @@ func xaRefChkExportedRecs(forms any, rtab any, tn any, pm any) any {
 }
 
 // True for a `(type Name T)` declaration of a container alias the table of `rtab` keeps (`xa-ref-collect-ctr-aliases`).
+// local
 func xaRefCtrAliasFormP(f any, rtab any) any {
 	return alAnd(
 		pairp(f),
@@ -4686,6 +4825,7 @@ func xaRefRecReach(todo any, seen any, rtab any, tn any, tps any, acc any, n any
 }
 
 // First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil.
+// local
 func xaRefPrivHit(stk any, pm any) any {
 	if (stk == nil) {
 		return nil
@@ -4774,6 +4914,7 @@ func xaRefVecsetSeal(hn any, name any) any {
 }
 
 // Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
+// local
 func xaRefUnionMemNm(m any, st0 any) any {
 	nm := func() any {
 		if (stringp(m) && alTruthy(xaRefPrefixP(m, "struct:"))) {
@@ -4792,6 +4933,7 @@ func xaRefUnionMemNm(m any, st0 any) any {
 }
 
 // Node budget of the write-seal type walk, so a pathological type code can never make the seal loop.
+// local
 func xaRefSealLim() any {
 	return 4096
 }
@@ -4799,6 +4941,7 @@ func xaRefSealLim() any {
 // Direct children of a union-shaped type code: the member list of a closed union `("or" (m ...))`, both
 // sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
 // nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
+// local
 func xaRefUnionParts(t0 any) any {
 	if (pairp(t0) == nil) {
 		return nil
@@ -4816,6 +4959,7 @@ func xaRefUnionParts(t0 any) any {
 // Seals the first declared struct or ADT reachable through the union wrappers of a written type, opening
 // `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
 // nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
+// local
 func xaRefVecsetSealStk(stk any, hn any, st0 any, n any) any {
 	if (stk == nil) {
 		return true
@@ -4839,6 +4983,7 @@ func xaRefVecsetOrSeal(hn any, t0 any, st0 any) any {
 
 // Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
 // instantiation bound to it, or the token unchanged when the alias does not parameterize it.
+// local
 func xaTaSubEffTok(x any, submap any) any {
 	if (symbolp(x) == nil) {
 		return x
@@ -4854,6 +4999,7 @@ func xaTaSubEffTok(x any, submap any) any {
 
 // Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
 // argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
+// local
 func xaTaSubEffList(xs any, submap any, acc any) any {
 	if (pairp(xs) == nil) {
 		return reverse(acc)
@@ -4904,6 +5050,7 @@ func xaTaSubEff(eff any, submap any) any {
 // Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` or `__xa_contract_check`
 // marker. The worklist holds element forms only, so a list tail such as the `(quasiquote ...)` of
 // `(list quasiquote (let ...))` is never read as a form and skipped with the marker inside it.
+// local
 func xaRefHasAssertP(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -4930,6 +5077,7 @@ func xaRefHasAssertP(stk any) any {
 // `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and
 // every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks an element form: only one
 // is a quoted datum or a marker, never a list tail.
+// local
 func xaRefLowerAssertEv(x any, checkP any, elem any, kstk any) any {
 	if (pairp(x) == nil) {
 		return xaRefLowerAssertCont(x, checkP, kstk)
@@ -4944,6 +5092,7 @@ func xaRefLowerAssertEv(x any, checkP any, elem any, kstk any) any {
 
 // Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` and
 // `__xa_contract_check` element nodes.
+// local
 func xaRefLowerAssertCont(val any, checkP any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -4982,6 +5131,7 @@ func xaRefLowerAssertCont(val any, checkP any, kstk any) any {
 
 // Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
 // bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
+// local
 func xaRefLowerCheck(node any, checkP any) any {
 	if alTruthy(checkP) {
 		return []any{

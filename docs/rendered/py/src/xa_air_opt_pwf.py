@@ -159,6 +159,7 @@ def xa_air_pwf_safe_inst_p(ins):
 
 # Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
 # and any other list form included, so a count is never low).
+# local
 def xa_air_pwf_use_stk(stk, m):
     if (stk is None):
         return m
@@ -172,6 +173,7 @@ def xa_air_pwf_use_stk(stk, m):
             return xa_air_pwf_use_stk(xa_append_fast(o, tail(stk)), m)
 
 # Use counts of the instructions `i..n-1` of one block into map `m`.
+# local
 def xa_air_pwf_use_insts(insts, i, n, m):
     if (i >= n):
         return m
@@ -201,6 +203,7 @@ def xa_air_pwf_defs(blocks, b, nb, insts, i, m):
         return xa_air_pwf_defs(blocks, al_wrap((b + 1)), nb, xa_air_blk_insts(al_vec_ref(blocks, b)), 0, m)
 
 # Defining instruction of the SSA name in operand `op` when its opcode is `want`, else nil.
+# local
 def xa_air_pwf_def_of(op, want, defs):
     n = xa_air_pwf_var(op)
     d = (None if (n is None) else defs.get(n))
@@ -225,6 +228,7 @@ def xa_air_pwf_irr_stk(stk, blkidx, m):
             return xa_air_pwf_irr_stk(xa_append_fast(o, tail(stk)), blkidx, m)
 
 # Regular `jump`/`br` edges of block `b` as `(target-index arm args)` (arm 0 = jump, 1/2 = br true/false), or nil.
+# local
 def xa_air_pwf_edges(term, b, blkidx):
     top = ("" if (term is None) else str(xa_air_term_op(term)))
     targs = (None if (term is None) else xa_air_term_args(term))
@@ -245,6 +249,7 @@ def xa_air_pwf_edges(term, b, blkidx):
         return None
 
 # Add the regular in-edges of block `b` (`edges`) to predecessor map `pm` (target -> list of `(pred arm args)`).
+# local
 def xa_air_pwf_add_preds(edges, b, pm):
     if (edges is None):
         return pm
@@ -261,6 +266,7 @@ def xa_air_pwf_add_preds(edges, b, pm):
 # Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
 # operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
 # scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+# local
 def xa_air_pwf_sw_edges(term, blkidx):
     if ((not (term is None)) and
         al_equal(str(xa_air_term_op(term)), "switch") and
@@ -270,6 +276,7 @@ def xa_air_pwf_sw_edges(term, blkidx):
         return None
 
 # Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+# local
 def xa_air_pwf_sw_ops(ops, k, blkidx, acc):
     if (ops is None):
         return reverse(acc)
@@ -287,6 +294,7 @@ def xa_air_pwf_sw_ops(ops, k, blkidx, acc):
             return xa_air_pwf_sw_ops(tail(ops), al_wrap((k + 1)), blkidx, cons([tg, k, xa_air_v_op_arg2(r)], acc))
 
 # True when some in-edge of `es` is a switch edge (arm 3 or more).
+# local
 def xa_air_pwf_sw_in_p(es):
     if (es is None):
         return None
@@ -296,6 +304,7 @@ def xa_air_pwf_sw_in_p(es):
         return xa_air_pwf_sw_in_p(tail(es))
 
 # True when every in-edge of `es` is a switch edge from block `s`.
+# local
 def xa_air_pwf_one_sw_p(es, s):
     if (es is None):
         return True
@@ -307,6 +316,7 @@ def xa_air_pwf_one_sw_p(es, s):
 # Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
 # in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
 # every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+# local
 def xa_air_pwf_sw_irr(ks, pm, blocks, irr):
     if (ks is None):
         return irr
@@ -341,6 +351,7 @@ def xa_air_pwf_cfg(blocks, b, nb, blkidx, pm, irr):
         return xa_air_pwf_cfg(blocks, al_wrap((b + 1)), nb, blkidx, xa_air_pwf_add_preds((edges if pairp(edges) else sw), b, pm), irr2)
 
 # Irregular targets named by the instruction operands `i..n-1` of one block.
+# local
 def xa_air_pwf_irr_insts(insts, i, n, blkidx, irr):
     if (i >= n):
         return irr
@@ -357,6 +368,7 @@ def xa_air_pwf_sole_pred(preds, b):
 
 # Condition SSA name of block `blk`'s `br` when its true arm and its false arm (to block `fname`) carry no
 # arguments, else nil.
+# local
 def xa_air_pwf_br_cond(blk, fname):
     term = xa_air_blk_term(blk)
     targs = (None if (term is None) else xa_air_term_args(term))
@@ -373,6 +385,7 @@ def xa_air_pwf_br_cond(blk, fname):
         return None
 
 # True when block `blk` ends in the update's `sandbox != 2` check: `br (l.ne (l.tc.load sandbox) 2) _ FAIL`.
+# local
 def xa_air_pwf_sb_check_p(blk, fname, defs):
     c = xa_air_pwf_br_cond(blk, fname)
     ne = (None if (c is None) else xa_air_pwf_def_of([sym("var"), c], "l.ne", defs))
@@ -400,6 +413,7 @@ def xa_air_pwf_sb_check_p(blk, fname, defs):
 
 # True when block `blk` is one of the two subtag guards on `v` of `xa-air-h2l-emit-subtag-guard`, branching to FAIL
 # otherwise: `which` 'tag is `((l.val.bits v) & 7) == 5`, 'sub is `((l.load i64 v -5) & 248) == want`.
+# local
 def xa_air_pwf_guard_p(blk, fname, v, which, want, defs):
     c = xa_air_pwf_br_cond(blk, fname)
     eq_ins = (None if (c is None) else xa_air_pwf_def_of([sym("var"), c], "l.eq", defs))
@@ -434,6 +448,7 @@ def xa_air_pwf_guard_p(blk, fname, v, which, want, defs):
         )
 
 # Container kind of the update whose cold block `blk` calls an inline FBIP routine on `v`, else nil.
+# local
 def xa_air_pwf_fail_kind(insts, i, n, v):
     if (i >= n):
         return None
@@ -451,6 +466,7 @@ def xa_air_pwf_fail_kind(insts, i, n, v):
             return xa_air_pwf_fail_kind(insts, al_wrap((i + 1)), n, v)
 
 # Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
+# local
 def xa_air_pwf_skip_op_p(ins):
     op = xa_air_pwf_op(ins)
     return (
@@ -481,6 +497,7 @@ def xa_air_pwf_skip_op_p(ins):
 
 # True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only
 # inside the skipped blocks (`uses` counts the whole function, `lu` the skipped blocks).
+# local
 def xa_air_pwf_skip_insts_ok_p(insts, i, n, uses, lu):
     if (i >= n):
         return True
@@ -512,6 +529,7 @@ def xa_air_pwf_local_uses(blocks, bs, m):
         return xa_air_pwf_local_uses(blocks, tail(bs), xa_air_pwf_use_stk(xa_air_term_args(xa_air_blk_term(blk)), m1))
 
 # True when every block of `bs` passes `xa-air-pwf-skip-insts-ok-p`.
+# local
 def xa_air_pwf_skip_ok_p(blocks, bs, uses, lu):
     if (bs is None):
         return True
@@ -526,6 +544,7 @@ def xa_air_pwf_skip_ok_p(blocks, bs, uses, lu):
 # Walk back from the probe block W through its subtag guards on `v` (when present) to the block H whose `br` checks
 # `sandbox != 2`: every hop is a sole in-edge on a guard's true arm and every false arm reaches FAIL. Returns the
 # site `(h w p f v kind guards)` when the skipped blocks are clean, else nil.
+# local
 def xa_air_pwf_site_h(blocks, w, p, f, v, kind, preds, defs, uses):
     fname = xa_air_blk_name(al_vec_ref(blocks, f))
     e1 = xa_air_pwf_sole_pred(preds, w)
@@ -667,6 +686,7 @@ def xa_air_pwf_any_probe_p(blocks, b, nb):
 # True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
 # call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
 # arena depth, GC state, or any object header/address).
+# local
 def xa_air_pwf_safe_inst_ro_p(ins, ro_fns):
     op = xa_air_pwf_op(ins)
     if (al_equal(op, "call") and (not (ro_fns is None))):
@@ -688,6 +708,7 @@ def xa_air_pwf_ro_fns(fns, acc):
 
 # Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 # ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
+# local
 def xa_air_pwf_xfer(insts, i, n, st, ro_fns):
     if (i >= n):
         return st
@@ -705,6 +726,7 @@ def xa_air_pwf_kill(st, k):
 
 # Proofs on the in-edge `(pred arm args)`: the predecessor's exit proofs, plus the site container proven of its kind
 # on the in-place (true) arm of a site's probe block.
+# local
 def xa_air_pwf_edge_st(e, exits, wsite):
     p = nth(0, e)
     st = exits.get(p)
@@ -717,6 +739,7 @@ def xa_air_pwf_edge_st(e, exits, wsite):
         return st
 
 # Edge states of the in-edges `es`, in order.
+# local
 def xa_air_pwf_edge_sts(es, exits, wsite, acc):
     if (es is None):
         return reverse(acc)
@@ -724,6 +747,7 @@ def xa_air_pwf_edge_sts(es, exits, wsite, acc):
         return xa_air_pwf_edge_sts(tail(es), exits, wsite, cons(xa_air_pwf_edge_st(head(es), exits, wsite), acc))
 
 # True when every edge state of `sts` maps key `k` to proof `pv`.
+# local
 def xa_air_pwf_all_same_p(sts, k, pv):
     if (sts is None):
         return True
@@ -733,6 +757,7 @@ def xa_air_pwf_all_same_p(sts, k, pv):
         return None
 
 # Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
+# local
 def xa_air_pwf_meet_keys(ks, st0, sts, acc):
     if (ks is None):
         return acc
@@ -742,6 +767,7 @@ def xa_air_pwf_meet_keys(ks, st0, sts, acc):
 
 # Proof on in-edge `e` (edge state `st`) of the join value `j`: argument `j` of the edge for a parameter index (only
 # `var` arguments carry one), the value itself for an SSA name that flows into the join unchanged.
+# local
 def xa_air_pwf_arg_proof(e, j, st):
     if stringp(j):
         return st.get(j)
@@ -754,6 +780,7 @@ def xa_air_pwf_arg_proof(e, j, st):
 
 # Mode of a join value (`xa-air-pwf-arg-proof`) from its per-edge proofs: `(yes kind)` when proven of one kind on every edge,
 # `(flag kind)` when proven or flagged of one kind on some edges, else nil.
+# local
 def xa_air_pwf_param_mode(es, sts, j, kind, all_yes, any):
     if (es is None):
         if (al_truthy(any) and al_truthy(all_yes)):
@@ -773,6 +800,7 @@ def xa_air_pwf_param_mode(es, sts, j, kind, all_yes, any):
 
 # Edge arguments `((edge-key . operand) ...)` of a new flag for join value `j` of kind `kind`: 1 when the edge proves
 # the container, the incoming flag when it flags it, else 0.
+# local
 def xa_air_pwf_flag_args(es, sts, j, kind, acc):
     if (es is None):
         return acc
@@ -783,6 +811,7 @@ def xa_air_pwf_flag_args(es, sts, j, kind, acc):
         return xa_air_pwf_flag_args(tail(es), tail(sts), j, kind, cons(cons(xa_air_pwf_ekey(nth(0, e), nth(1, e)), op), acc))
 
 # Edge key of arm `arm` (0 jump, 1/2 br true/false) of block `p`.
+# local
 def xa_air_pwf_ekey(p, arm):
     return (str(p) + (":" + str(arm)))
 
@@ -798,6 +827,7 @@ def xa_air_pwf_fresh(pfx, fl):
 
 # Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
 # `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
+# local
 def xa_air_pwf_hdr_mode(mode, hdr):
     if (al_truthy(hdr) and pairp(mode) and al_eq(head(mode), sym("yes"))):
         return [sym("flag"), nth(1, mode)]
@@ -806,6 +836,7 @@ def xa_air_pwf_hdr_mode(mode, hdr):
 
 # Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
 # A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+# local
 def xa_air_pwf_join_params(b, params, j, es, sts, st, fl, hdr):
     if (params is None):
         return cons(st, fl)
@@ -826,6 +857,7 @@ def xa_air_pwf_join_params(b, params, j, es, sts, st, fl, hdr):
 
 # New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
 # memoized by block and join value, so both walks name the flag of one join alike.
+# local
 def xa_air_pwf_new_flag(b, j, mode, es, sts, fl):
     key = (str(b) + ((" v" + j) if stringp(j) else (" p" + str(j))))
     old = (nth(4, fl)).get(key)
@@ -840,6 +872,7 @@ def xa_air_pwf_new_flag(b, j, mode, es, sts, fl):
 # Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges (any proof at a
 # cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
 # Returns `(st . fl)`.
+# local
 def xa_air_pwf_join_vals(b, ks, es, sts, st, fl, hdr):
     if (ks is None):
         return cons(st, fl)
@@ -852,6 +885,7 @@ def xa_air_pwf_join_vals(b, ks, es, sts, st, fl, hdr):
             return xa_air_pwf_join_vals(b, tail(ks), es, sts, st, fl, hdr)
 
 # Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+# local
 def xa_air_pwf_cand_keys(sts, base, acc):
     if (sts is None):
         return acc
@@ -864,6 +898,7 @@ def xa_air_pwf_cand_keys(sts, base, acc):
 # data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
 # a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
 # a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
+# local
 def xa_air_pwf_join(b, params, es, exits, wsite, fl, hdr):
     sts = xa_air_pwf_edge_sts(es, exits, wsite, None)
     st0 = head(sts)
@@ -874,6 +909,7 @@ def xa_air_pwf_join(b, params, es, exits, wsite, fl, hdr):
 
 # The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
 # `acc`.
+# local
 def xa_air_pwf_outer_keys(ks, b, dom, acc):
     if (ks is None):
         return acc
@@ -890,6 +926,7 @@ def xa_air_pwf_outer_keys(ks, b, dom, acc):
         return xa_air_pwf_outer_keys(tail(ks), b, dom, acc)
 
 # Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block.
+# local
 def xa_air_pwf_def_blks(blocks, b, nb, m):
     if (b >= nb):
         return m
@@ -898,6 +935,7 @@ def xa_air_pwf_def_blks(blocks, b, nb, m):
         return xa_air_pwf_def_blks(blocks, al_wrap((b + 1)), nb, xa_air_pwf_def_insts(xa_air_blk_insts(blk), 0, b, xa_air_opt_jt_params_put(xa_air_blk_params(blk), b, m)))
 
 # Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`.
+# local
 def xa_air_pwf_def_insts(insts, i, b, m):
     if (i >= xa_air_v_ninsts(insts)):
         return m
@@ -906,6 +944,7 @@ def xa_air_pwf_def_insts(insts, i, b, m):
         return xa_air_pwf_def_insts(insts, al_wrap((i + 1)), b, (m if (d is None) else map_put(m, d, b)))
 
 # Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`.
+# local
 def xa_air_pwf_pred_blks(ks, preds, m):
     if (ks is None):
         return m
@@ -913,6 +952,7 @@ def xa_air_pwf_pred_blks(ks, preds, m):
         return xa_air_pwf_pred_blks(tail(ks), preds, map_put(m, head(ks), xa_ffi_cstr_uc_lbls(preds.get(head(ks)), None)))
 
 # Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`).
+# local
 def xa_air_pwf_dom_info(rr, blocks, nb, preds):
     return cons(
         xa_air_pwf_def_blks(blocks, 0, nb, {}),
@@ -926,6 +966,7 @@ def xa_air_pwf_dom_info(rr, blocks, nb, preds):
 
 # True when some in-edge of `es` comes from a block that is unreachable or not strictly earlier in reverse
 # post-order than the block of rank `rb` (a retreating edge into a cycle header).
+# local
 def xa_air_pwf_retreat_p(es, rb, rn):
     if (es is None):
         return None
@@ -938,6 +979,7 @@ def xa_air_pwf_retreat_p(es, rb, rn):
         return xa_air_pwf_retreat_p(tail(es), rb, rn)
 
 # True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry).
+# local
 def xa_air_pwf_unreach_p(es, rn):
     if (es is None):
         return None
@@ -948,6 +990,7 @@ def xa_air_pwf_unreach_p(es, rn):
 
 # Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
 # with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
+# local
 def xa_air_pwf_barrier_p(b, blk, es, irr, rn):
     return (
         True
@@ -989,6 +1032,7 @@ def xa_air_pwf_has_pvec_p(ps):
 # outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
 # `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
 # while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+# local
 def xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev):
     ps = xa_air_blk_params(blk)
     np = xa_list_len(ps)
@@ -1003,6 +1047,7 @@ def xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev):
         return (True if (ngp <= 9) else (xa_air_pwf_has_pvec_p(ps) if (ngp <= 12) else None))
 
 # Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+# local
 def xa_air_pwf_latches(es, rb, rn, acc):
     if (es is None):
         return acc
@@ -1011,6 +1056,7 @@ def xa_air_pwf_latches(es, rb, rn, acc):
         return xa_air_pwf_latches(tail(es), rb, rn, (cons(nth(0, head(es)), acc) if ((rp is None) or (rb is None) or (rp >= rb)) else acc))
 
 # Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+# local
 def xa_air_pwf_succ_map(ks, preds, m):
     if (ks is None):
         return m
@@ -1018,6 +1064,7 @@ def xa_air_pwf_succ_map(ks, preds, m):
         return xa_air_pwf_succ_map(tail(ks), preds, xa_air_pwf_succ_add(preds.get(head(ks)), head(ks), m))
 
 # Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+# local
 def xa_air_pwf_succ_add(es, tg, m):
     if (es is None):
         return m
@@ -1027,6 +1074,7 @@ def xa_air_pwf_succ_add(es, tg, m):
 
 # True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
 # block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+# local
 def xa_air_pwf_avoid_p(wl, b, hs, ls, succ, seen):
     if (wl is None):
         return None
@@ -1042,6 +1090,7 @@ def xa_air_pwf_avoid_p(wl, b, hs, ls, succ, seen):
             return xa_air_pwf_avoid_p(xa_rev_prepend(succ.get(x), tail(wl)), b, hs, ls, succ, map_put(seen, x, True))
 
 # True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+# local
 def xa_air_pwf_disp_in_p(es, blocks):
     if (es is None):
         return None
@@ -1053,6 +1102,7 @@ def xa_air_pwf_disp_in_p(es, blocks):
 # True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
 # the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
 # checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+# local
 def xa_air_pwf_versioned_p(blk, es, blocks):
     return al_or(
         xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-wfh"),
@@ -1062,6 +1112,7 @@ def xa_air_pwf_versioned_p(blk, es, blocks):
 # Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
 # runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
 # added to `acc`.
+# local
 def xa_air_pwf_every_hdrs(rpo, blocks, preds, rn, hs, succ, acc):
     if (rpo is None):
         return acc
@@ -1087,6 +1138,7 @@ def xa_air_pwf_every_hdrs(rpo, blocks, preds, rn, hs, succ, acc):
 # xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 # exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 # a seeded state).
+# local
 def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev, ro_fns):
     if (rpo is None):
         return [exits, fl, hdrs]
@@ -1108,6 +1160,7 @@ def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, 
 
 # Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 # check block H: proof t (H's checks are redundant) or the flag that proves it.
+# local
 def xa_air_pwf_decide(sites, exits, acc):
     if (sites is None):
         return acc
@@ -1118,6 +1171,7 @@ def xa_air_pwf_decide(sites, exits, acc):
         return xa_air_pwf_decide(tail(sites), exits, (cons(cons(s, tail(pf)), acc) if (pairp(pf) and al_eq(head(pf), nth(5, s))) else acc))
 
 # Map from probe block index to its site.
+# local
 def xa_air_pwf_wsite(sites, m):
     if (sites is None):
         return m
@@ -1125,6 +1179,7 @@ def xa_air_pwf_wsite(sites, m):
         return xa_air_pwf_wsite(tail(sites), map_put(m, nth(1, head(sites)), head(sites)))
 
 # Flag names the decisions test, consed onto `acc`.
+# local
 def xa_air_pwf_dec_flags(decs, acc):
     if (decs is None):
         return acc
@@ -1134,6 +1189,7 @@ def xa_air_pwf_dec_flags(decs, acc):
         return xa_air_pwf_dec_flags(tail(decs), acc)
 
 # Incoming flags forwarded by the edge arguments `args`, consed onto `acc`.
+# local
 def xa_air_pwf_arg_flags(args, acc):
     if (args is None):
         return acc
@@ -1142,6 +1198,7 @@ def xa_air_pwf_arg_flags(args, acc):
         return xa_air_pwf_arg_flags(tail(args), (cons(xa_air_v_op_arg1(o), acc) if al_eq(xa_air_v_op_tag(o), sym("var")) else acc))
 
 # Close the flags of `work` over the incoming flags their edge arguments forward: map name -> t.
+# local
 def xa_air_pwf_need(work, fm, need):
     if (work is None):
         return need
@@ -1151,6 +1208,7 @@ def xa_air_pwf_need(work, fm, need):
         return xa_air_pwf_need(xa_air_pwf_arg_flags(nth(3, fm.get(head(work))), tail(work)), fm, map_put(need, head(work), True))
 
 # Needed flag records grouped by their join block: map block -> records (one fixed order for params and arguments).
+# local
 def xa_air_pwf_bflags(recs, need, m):
     if (recs is None):
         return m
@@ -1162,6 +1220,7 @@ def xa_air_pwf_bflags(recs, need, m):
         return xa_air_pwf_bflags(tail(recs), need, m)
 
 # Flag arguments of the records `recs` on the edge `key` (0 when the edge was not recorded).
+# local
 def xa_air_pwf_rec_args(recs, key, acc):
     if (recs is None):
         return reverse(acc)
@@ -1170,6 +1229,7 @@ def xa_air_pwf_rec_args(recs, key, acc):
         return xa_air_pwf_rec_args(tail(recs), key, cons(([sym("imm-i"), 0] if (a is None) else tail(a)), acc))
 
 # Block reference `ref` (arm `arm` of block `p`) with the flag arguments of its target appended.
+# local
 def xa_air_pwf_ref_args(ref, p, arm, blkidx, bflags):
     tg = blkidx.get(xa_air_v_op_arg1(ref))
     recs = (None if (tg is None) else bflags.get(tg))
@@ -1185,6 +1245,7 @@ def xa_air_pwf_ref_args(ref, p, arm, blkidx, bflags):
 # Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
 # header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
 # xa-air-pwf-uncarry-fn.
+# local
 def xa_air_pwf_rw_block(blk, p, blkidx, bflags, hdrs):
     term = xa_air_blk_term(blk)
     targs = (None if (term is None) else xa_air_term_args(term))
@@ -1218,6 +1279,7 @@ def xa_air_pwf_rw_block(blk, p, blkidx, bflags, hdrs):
         )
 
 # Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`.
+# local
 def xa_air_pwf_carry_attrs(recs, attrs):
     if (recs is None):
         return attrs
@@ -1225,6 +1287,7 @@ def xa_air_pwf_carry_attrs(recs, attrs):
         return xa_air_pwf_carry_attrs(tail(recs), cons(("pwfc-" + nth(0, head(recs))), attrs))
 
 # i64 flag parameters of the records `recs`.
+# local
 def xa_air_pwf_flag_params(recs, acc):
     if (recs is None):
         return reverse(acc)
@@ -1232,6 +1295,7 @@ def xa_air_pwf_flag_params(recs, acc):
         return xa_air_pwf_flag_params(tail(recs), cons([nth(0, head(recs)), "i64", None], acc))
 
 # Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list.
+# local
 def xa_air_pwf_rw_blocks(blocks, b, nb, blkidx, bflags, hdrs, acc):
     if (b >= nb):
         return reverse(acc)
@@ -1268,6 +1332,7 @@ def xa_air_pwf_sb_tail(insts, c, uses):
 
 # Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
 # AIR-L `"cold"` queries in `loop_slp` untouched).
+# local
 def xa_air_pwf_mark_cold(blk):
     at = xa_air_blk_attrs(blk)
     if al_truthy(xa_air_v_has_attr_p(at, "pwf-cold")):
@@ -1295,6 +1360,7 @@ def xa_air_pwf_cold_ids(bs, bv, hmap):
 # `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
 # index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
 # check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
+# local
 def xa_air_pwf_rw_site(dec, bv, uses, fl, nid):
     s = head(dec)
     h = nth(0, s)
@@ -1378,6 +1444,7 @@ def xa_air_pwf_assemble(bv, i, nb, hmap, extra, acc):
 # walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 # paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 # instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
+# local
 def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites, ro_fns):
     ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_sroa_defs_dsts(sites, {}), xa_air_pwf_succ_map(map_keys(preds), preds, {}), {})
     w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev, ro_fns)
@@ -1395,6 +1462,7 @@ def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites, ro_fns):
 
 # Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 # first-walk flag that the second walk did not recreate; a 0 always runs the checks).
+# local
 def xa_air_pwf_sanitize(recs, names, acc):
     if (recs is None):
         return reverse(acc)
@@ -1403,6 +1471,7 @@ def xa_air_pwf_sanitize(recs, names, acc):
         return xa_air_pwf_sanitize(tail(recs), names, cons([nth(0, r), nth(1, r), nth(2, r), xa_air_pwf_sanitize_args(nth(3, r), names, None)], acc))
 
 # Edge arguments `args` of one flag record with undefined incoming flags replaced by 0.
+# local
 def xa_air_pwf_sanitize_args(args, names, acc):
     if (args is None):
         return reverse(acc)
@@ -1470,6 +1539,7 @@ def xa_air_pwf_run(fn, blocks, nb, ro_fns):
             return fn1
 
 # True when some decision is a proof t (a site whose checks the rewrite bypasses entirely).
+# local
 def xa_air_pwf_any_elim_p(decs):
     if (decs is None):
         return None
@@ -1511,6 +1581,7 @@ def xa_air_opt_pwf_fn(fn):
     return xa_air_opt_pwf_fn_ro(fn, None)
 
 # True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
+# local
 def xa_air_pwf_entry_loop_p(blocks, b, nb, ename):
     if (b >= nb):
         return None
@@ -1543,6 +1614,7 @@ def xa_air_pwf_names_blk_p(ops, bname):
 
 # `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
 # indices, `dead` is the set of those flag names.
+# local
 def xa_air_pwf_carry_map(blocks, b, nb, cm, dead):
     if (b >= nb):
         return cons(cm, dead)
@@ -1555,6 +1627,7 @@ def xa_air_pwf_carry_map(blocks, b, nb, cm, dead):
             return xa_air_pwf_carry_map(blocks, al_wrap((b + 1)), nb, map_put(cm, xa_air_blk_name(blk), xa_air_pwf_carry_idx(xa_air_blk_params(blk), 0, names, {})), xa_obj_x64_str_set(map_keys(names), dead))
 
 # Set of the flag names that the `pwfc-` attributes of `attrs` name.
+# local
 def xa_air_pwf_carry_names(attrs, acc):
     if (attrs is None):
         return acc
@@ -1564,6 +1637,7 @@ def xa_air_pwf_carry_names(attrs, acc):
         return xa_air_pwf_carry_names(tail(attrs), acc)
 
 # Set of the indices (from `j`) of the parameters of `params` named in `names`.
+# local
 def xa_air_pwf_carry_idx(params, j, names, acc):
     if (params is None):
         return acc
@@ -1571,6 +1645,7 @@ def xa_air_pwf_carry_idx(params, j, names, acc):
         return xa_air_pwf_carry_idx(tail(params), al_wrap((j + 1)), names, (map_put(acc, j, True) if (xa_air_v_param_name(head(params)) in names) else acc))
 
 # The elements of `xs` (from index `j`) whose indices are not in the set `ix`.
+# local
 def xa_air_pwf_drop_idx(xs, j, ix, acc):
     if (xs is None):
         return reverse(acc)
@@ -1578,6 +1653,7 @@ def xa_air_pwf_drop_idx(xs, j, ix, acc):
         return xa_air_pwf_drop_idx(tail(xs), al_wrap((j + 1)), ix, (acc if (j in ix) else cons(head(xs), acc)))
 
 # Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped.
+# local
 def xa_air_pwf_uncarry_targs(targs, cm, acc):
     if (targs is None):
         return reverse(acc)
@@ -1599,6 +1675,7 @@ def xa_air_pwf_uncarry_targs(targs, cm, acc):
 
 # Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
 # test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
+# local
 def xa_air_pwf_uncarry_test(insts, term, uses):
     n = xa_air_v_ninsts(insts)
     last = (xa_air_v_inst_at(insts, al_wrap((n - 1))) if (n > 0) else None)
@@ -1625,6 +1702,7 @@ def xa_air_pwf_uncarry_test(insts, term, uses):
 # The blocks `b..nb-1` of `bv` (flag substitution already applied) without the flag parameters of the headers in
 # `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
 # check block, as a list.
+# local
 def xa_air_pwf_uncarry_blocks(bv, b, nb, cm, uses, acc):
     if (b >= nb):
         return reverse(acc)
@@ -1656,6 +1734,7 @@ def xa_air_pwf_uncarry_blocks(bv, b, nb, cm, uses, acc):
         ))
 
 # Substitution map that replaces each flag name of `ns` by the immediate 0.
+# local
 def xa_air_pwf_zero_subst(ns, m):
     if (ns is None):
         return m
@@ -1681,6 +1760,7 @@ def xa_air_pwf_uncarry_fn(fn):
         )
 
 # True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable).
+# local
 def xa_air_sbf_site_p(ins):
     args = xa_air_inst_args(ins)
     return (
@@ -1695,6 +1775,7 @@ def xa_air_sbf_site_p(ins):
     )
 
 # True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
+# local
 def xa_air_sbf_any_p(blocks, b, nb, i):
     if (b >= nb):
         return None
@@ -1708,6 +1789,7 @@ def xa_air_sbf_any_p(blocks, b, nb, i):
 # Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
 # select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
 # `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
+# local
 def xa_air_sbf_alias_ops(ins):
     op = xa_air_pwf_op(ins)
     args = xa_air_inst_args(ins)
@@ -1724,19 +1806,23 @@ def xa_air_sbf_alias_ops(ins):
         return None
 
 # True when the SSA name `m` is a variable operand of `ops` (at any depth).
+# local
 def xa_air_sbf_names_p(m, ops):
     return xa_air_h2l_bce_mem_p(m, xa_air_sbf_vars(ops, None))
 
 # Key of parameter `j` of block `b` in the incoming-argument map.
+# local
 def xa_air_sbf_pkey(b, j):
     return (str(b) + (" " + str(j)))
 
 # Map `m` with use record `u` added to the list of SSA name `n`.
+# local
 def xa_air_sbf_add(m, n, u):
     old = m.get(n)
     return map_put(m, n, cons(u, (None if (old is None) else old)))
 
 # True when operand worklist `stk` contains a block reference at any depth.
+# local
 def xa_air_sbf_blkref_p(stk):
     if (stk is None):
         return None
@@ -1748,6 +1834,7 @@ def xa_air_sbf_blkref_p(stk):
         return xa_air_sbf_blkref_p(xa_append_fast(head(stk), tail(stk)))
 
 # Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`.
+# local
 def xa_air_sbf_use_stk(stk, b, pos, kind, x, m):
     if (stk is None):
         return m
@@ -1761,6 +1848,7 @@ def xa_air_sbf_use_stk(stk, b, pos, kind, x, m):
             return xa_air_sbf_use_stk(xa_append_fast(o, tail(stk)), b, pos, kind, x, m)
 
 # Variable names (at any depth) of operand worklist `stk`, consed onto `acc`.
+# local
 def xa_air_sbf_vars(stk, acc):
     if (stk is None):
         return acc
@@ -1775,6 +1863,7 @@ def xa_air_sbf_vars(stk, acc):
 
 # Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
 # variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
+# local
 def xa_air_sbf_arg_uses(args, j, tg, b, pos, sc):
     if (args is None):
         return sc
@@ -1792,6 +1881,7 @@ def xa_air_sbf_arg_uses(args, j, tg, b, pos, sc):
 
 # Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
 # operand is an opaque use.
+# local
 def xa_air_sbf_term_uses(targs, b, pos, blkidx, sc):
     if (targs is None):
         return sc
@@ -1809,6 +1899,7 @@ def xa_air_sbf_term_uses(targs, b, pos, blkidx, sc):
         ))
 
 # Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`.
+# local
 def xa_air_sbf_param_defs(ps, j, b, m):
     if (ps is None):
         return m
@@ -1817,6 +1908,7 @@ def xa_air_sbf_param_defs(ps, j, b, m):
 
 # Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
 # or 'opaque for an instruction that names a block).
+# local
 def xa_air_sbf_scan_insts(insts, i, n, b, sc):
     if (i >= n):
         return sc
@@ -1831,6 +1923,7 @@ def xa_air_sbf_scan_insts(insts, i, n, b, sc):
         ])
 
 # Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`.
+# local
 def xa_air_sbf_scan(blocks, b, nb, blkidx, sc):
     if (b >= nb):
         return sc
@@ -1844,6 +1937,7 @@ def xa_air_sbf_scan(blocks, b, nb, blkidx, sc):
 
 # Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
 # argument passed to a block parameter.
+# local
 def xa_air_sbf_def_links(d, pin):
     if (d is None):
         return None
@@ -1854,6 +1948,7 @@ def xa_air_sbf_def_links(d, pin):
 
 # Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
 # parameter a block argument binds), consed onto `acc`.
+# local
 def xa_air_sbf_use_links(m, us, blocks, acc):
     if (us is None):
         return acc
@@ -1869,6 +1964,7 @@ def xa_air_sbf_use_links(m, us, blocks, acc):
         return xa_air_sbf_use_links(m, tail(us), blocks, (acc if (nm is None) else cons(nm, acc)))
 
 # Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links).
+# local
 def xa_air_sbf_class(wl, cls, defs, uses, pin, blocks):
     if (wl is None):
         return cls
@@ -1883,6 +1979,7 @@ def xa_air_sbf_class(wl, cls, defs, uses, pin, blocks):
 
 # True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
 # direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+# local
 def xa_air_sbf_borrow_args_ok_p(m, xs, j, bm):
     if (xs is None):
         return True
@@ -1908,6 +2005,7 @@ def xa_air_sbf_borrow_args_ok_p(m, xs, j, bm):
 
 # True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
 # operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+# local
 def xa_air_sbf_borrow_call_p(m, ins):
     if (not al_equal(xa_air_pwf_op(ins), "call")):
         return None
@@ -1939,6 +2037,7 @@ def xa_air_sbf_borrow_call_p(m, ins):
 # True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
 # operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
 # verified `&` borrow slot of a direct `call`).
+# local
 def xa_air_sbf_escape_p(m, u):
     k = nth(2, u)
     if al_eq(k, sym("arg")):
@@ -1960,6 +2059,7 @@ def xa_air_sbf_escape_p(m, u):
             al_truthy(xa_air_sbf_borrow_call_p(m, ins)))))
 
 # True when some use record of `us` (the uses of class member `m`) escapes.
+# local
 def xa_air_sbf_any_escape_p(m, us):
     if (us is None):
         return None
@@ -1969,6 +2069,7 @@ def xa_air_sbf_any_escape_p(m, us):
         return xa_air_sbf_any_escape_p(m, tail(us))
 
 # True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block).
+# local
 def xa_air_sbf_use_in_p(us, x, pos):
     if (us is None):
         return None
@@ -1978,6 +2079,7 @@ def xa_air_sbf_use_in_p(us, x, pos):
         return xa_air_sbf_use_in_p(tail(us), x, pos)
 
 # Block indices of `xs` not in the set `seen`, consed onto `acc`.
+# local
 def xa_air_sbf_unseen(xs, seen, acc):
     if (xs is None):
         return acc
@@ -1988,6 +2090,7 @@ def xa_air_sbf_unseen(xs, seen, acc):
 
 # True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
 # value's definition block, nil when unknown); `seen` holds the blocks already queued.
+# local
 def xa_air_sbf_reach_p(wl, db, us, succ, seen):
     if (wl is None):
         return None
@@ -2003,6 +2106,7 @@ def xa_air_sbf_reach_p(wl, db, us, succ, seen):
 
 # True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
 # that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
+# local
 def xa_air_sbf_live_after_p(m, sb, si, defs, uses, succ):
     d = defs.get(m)
     db = (None if (d is None) else nth(0, d))
@@ -2016,6 +2120,7 @@ def xa_air_sbf_live_after_p(m, sb, si, defs, uses, succ):
         return xa_air_sbf_reach_p(s0, db, us, succ, xa_obj_x64_str_set(s0, {}))
 
 # True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`.
+# local
 def xa_air_sbf_members_ok_p(ms, b, i, defs, uses, succ):
     if (ms is None):
         return True
@@ -2028,6 +2133,7 @@ def xa_air_sbf_members_ok_p(ms, b, i, defs, uses, succ):
 
 # Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
 # plus each handler block of `hl` (an exception may reach a handler from anywhere).
+# local
 def xa_air_sbf_succ(blocks, b, nb, blkidx, hl, m):
     if (b >= nb):
         return m
@@ -2040,6 +2146,7 @@ def xa_air_sbf_succ(blocks, b, nb, blkidx, hl, m):
         return xa_air_sbf_succ(blocks, al_wrap((b + 1)), nb, blkidx, hl, map_put(m, b, xa_append_fast(hl, map_keys(r1))))
 
 # Indices of the handler blocks of `b..nb-1`, consed onto `acc`.
+# local
 def xa_air_sbf_handlers(blocks, b, nb, acc):
     if (b >= nb):
         return acc
@@ -2050,6 +2157,7 @@ def xa_air_sbf_handlers(blocks, b, nb, acc):
 
 # Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
 # instruction `i`) that fail xa-air-sbf-members-ok-p.
+# local
 def xa_air_sbf_demote(blocks, b, nb, i, sc, succ, dem):
     if (b >= nb):
         return dem
@@ -2066,6 +2174,7 @@ def xa_air_sbf_demote(blocks, b, nb, i, sc, succ, dem):
 
 # The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
 # `rt_b_strbuf_to_str`, as a vector.
+# local
 def xa_air_sbf_rw_insts(insts, i, n, b, dem, acc):
     if (i >= n):
         return xa_air_list_to_vec(reverse(acc))
@@ -2088,6 +2197,7 @@ def xa_air_sbf_rw_insts(insts, i, n, b, dem, acc):
         ))
 
 # The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list.
+# local
 def xa_air_sbf_rw_blocks(blocks, b, nb, dem, acc):
     if (b >= nb):
         return reverse(acc)
@@ -2125,6 +2235,7 @@ def xa_air_sbf_fn(fn):
 
 # Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
 # prepended to acc as `(name b (tgt . position))`.
+# local
 def xa_air_pwf_memo_occ_args(args, b: int, tgt, k: int, want, acc):
     if (args is None):
         return acc
@@ -2136,6 +2247,7 @@ def xa_air_pwf_memo_occ_args(args, b: int, tgt, k: int, want, acc):
 # Occurrences of the names of want among operands ops of block b, prepended to acc as `(name b where)`: where is
 # the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
 # parameter fact.
+# local
 def xa_air_pwf_memo_occ_ops(ops, b: int, where, want, acc):
     if (ops is None):
         return acc
@@ -2153,6 +2265,7 @@ def xa_air_pwf_memo_occ_ops(ops, b: int, where, want, acc):
             return xa_air_pwf_memo_occ_ops(tail(ops), b, where, want, acc)
 
 # xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b.
+# local
 def xa_air_pwf_memo_occ_insts(insts: list[Any], i: int, n: int, b: int, want, acc):
     if (i >= n):
         return acc
@@ -2161,6 +2274,7 @@ def xa_air_pwf_memo_occ_insts(insts: list[Any], i: int, n: int, b: int, want, ac
         return xa_air_pwf_memo_occ_insts(insts, al_wrap((i + 1)), n, b, want, xa_air_pwf_memo_occ_ops(xa_air_opt_licm_sink_fact_ops(xa_air_inst_facts(ins), xa_air_inst_args(ins)), b, i, want, acc))
 
 # Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map.
+# local
 def xa_air_pwf_memo_occ(blocks: list[Any], b: int, nb: int, want, acc):
     if (b >= nb):
         return xa_air_pwf_memo_group(acc, {})
@@ -2173,6 +2287,7 @@ def xa_air_pwf_memo_occ(blocks: list[Any], b: int, nb: int, want, acc):
         return xa_air_pwf_memo_occ(blocks, al_wrap((b + 1)), nb, want, (a2 if (term is None) else xa_air_pwf_memo_occ_ops(xa_air_term_args(term), b, -1, want, a2)))
 
 # Groups occurrence records by name.
+# local
 def xa_air_pwf_memo_group(os, acc):
     if (os is None):
         return acc
@@ -2180,6 +2295,7 @@ def xa_air_pwf_memo_group(os, acc):
         return xa_air_pwf_memo_group(tail(os), map_put(acc, head(head(os)), cons(head(os), acc.get(head(head(os))))))
 
 # Position of the parameter named v in the parameter list ps (from k), or -1.
+# local
 def xa_air_pwf_memo_ppos(ps, v, k: int) -> int:
     if (ps is None):
         return -1
@@ -2189,6 +2305,7 @@ def xa_air_pwf_memo_ppos(ps, v, k: int) -> int:
         return xa_air_pwf_memo_ppos(tail(ps), v, al_wrap((k + 1)))
 
 # True when instruction ins is `(l.val.bits m)`, with m its only operand.
+# local
 def xa_air_pwf_memo_bits_of_p(ins, m):
     args = xa_air_inst_args(ins)
     return (
@@ -2204,6 +2321,7 @@ def xa_air_pwf_memo_bits_of_p(ins, m):
 # Classifies the occurrences os of memo parameter m (position k of the block named hn): `(x w keeps)` with x the block
 # of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
 # the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
+# local
 def xa_air_pwf_memo_classify(os, m, hn, k: int, blocks: list[Any], st):
     if (os is None):
         return st
@@ -2226,6 +2344,7 @@ def xa_air_pwf_memo_classify(os, m, hn, k: int, blocks: list[Any], st):
 # The memo m is pure when it has no parameter fact (nil must fit it), it is read only by one nil test (see
 # xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
 # parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
+# local
 def xa_air_pwf_memo_raw_pos(h: int, k: int, blocks: list[Any], blkidx, unsafe) -> int:
     hb = al_vec_ref(blocks, h)
     ps = xa_air_blk_params(hb)
@@ -2253,6 +2372,7 @@ def xa_air_pwf_memo_raw_pos(h: int, k: int, blocks: list[Any], blkidx, unsafe) -
 # True when every edge into the block named hn that passes the memo m at position k also passes the raw parameter
 # rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
 # or is nil.
+# local
 def xa_air_pwf_memo_pairs_ok_p(blocks: list[Any], b: int, nb: int, hn, k: int, pr: int, m, rn):
     if (b >= nb):
         return True
@@ -2268,6 +2388,7 @@ def xa_air_pwf_memo_pairs_ok_p(blocks: list[Any], b: int, nb: int, hn, k: int, p
         return xa_air_pwf_memo_pairs_ok_p(blocks, al_wrap((b + 1)), nb, hn, k, pr, m, rn)
 
 # xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`).
+# local
 def xa_air_pwf_memo_pairs_ops_p(ops, hn, k: int, pr: int, m, rn):
     if (ops is None):
         return True
@@ -2294,6 +2415,7 @@ def xa_air_pwf_memo_pairs_ops_p(ops, hn, k: int, pr: int, m, rn):
 # is `(= (W i64) (l.val.bits m))`, `(= (C b1) (l.eq W (i 7)))` and the terminator `br C T F` of x (W and C read
 # nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
 # (xa-air-pwf-memo-arms); else -1.
+# local
 def xa_air_pwf_memo_test_pos(x: int, w: int, kp, m, ps, blocks: list[Any], blkidx, unsafe) -> int:
     xb = al_vec_ref(blocks, x)
     insts = xa_air_blk_insts(xb)
@@ -2324,6 +2446,7 @@ def xa_air_pwf_memo_test_pos(x: int, w: int, kp, m, ps, blocks: list[Any], blkid
         return xa_air_pwf_memo_arms(nth(1, targs), nth(2, targs), kp, m, ps, x, blocks, blkidx, unsafe)
 
 # True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn.
+# local
 def xa_air_pwf_memo_eq7_p(os, wn, cn, insts: list[Any], x: int):
     o = (head(os) if al_num_eq(xa_list_len(os), 1) else None)
     i = (nth(2, o) if ((not (o is None)) and al_num_eq(nth(1, o), x) and numberp(nth(2, o))) else -1)
@@ -2356,6 +2479,7 @@ def xa_air_pwf_memo_eq7_p(os, wn, cn, insts: list[Any], x: int):
 # holds exactly the box triple of a raw `f64` parameter of the header (ps; its position is the result), runs its
 # allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
 # other read kp does (xa-air-pwf-memo-join-p); else -1.
+# local
 def xa_air_pwf_memo_arms(tr, fr, kp, m, ps, x: int, blocks: list[Any], blkidx, unsafe) -> int:
     t0 = (
         blkidx.get(nth(1, tr))
@@ -2384,6 +2508,7 @@ def xa_air_pwf_memo_arms(tr, fr, kp, m, ps, x: int, blocks: list[Any], blkidx, u
 # True when the nil arm's terminator tterm joins the not-nil arm fr (block fi) as m's other read kp does: either kp
 # is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
 # kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
+# local
 def xa_air_pwf_memo_join_p(tterm, r, fr, fi: int, kp, m, x: int, blocks: list[Any]):
     where = nth(2, kp)
     top = ("" if (tterm is None) else str(xa_air_term_op(tterm)))
@@ -2419,6 +2544,7 @@ def xa_air_pwf_memo_join_p(tterm, r, fr, fi: int, kp, m, x: int, blocks: list[An
 
 # True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
 # q (counting from k), where xs passes m and ys passes r.
+# local
 def xa_air_pwf_memo_same_args(xs, ys, q: int, k: int, m, r):
     if ((xs is None) and (ys is None)):
         return True
@@ -2442,6 +2568,7 @@ def xa_air_pwf_memo_same_args(xs, ys, q: int, k: int, m, r):
         )
 
 # True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k.
+# local
 def xa_air_pwf_memo_only_p(os, b: int, s: int, hn, k: int):
     if (os is None):
         return True
@@ -2456,6 +2583,7 @@ def xa_air_pwf_memo_only_p(os, b: int, s: int, hn, k: int):
         return None
 
 # Set of the blocks of the occurrence records os.
+# local
 def xa_air_pwf_memo_blks(os, acc):
     if (os is None):
         return acc
@@ -2465,6 +2593,7 @@ def xa_air_pwf_memo_blks(os, acc):
 # True when a walk over successors from the blocks wl reaches a block of the set us without entering block b: the box
 # defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
 # one value two boxes. A path through b meets a fresh definition of the box instead.
+# local
 def xa_air_pwf_memo_live_p(wl, b: int, us, seen, blocks: list[Any], blkidx):
     if (wl is None):
         return None
@@ -2476,6 +2605,7 @@ def xa_air_pwf_memo_live_p(wl, b: int, us, seen, blocks: list[Any], blkidx):
         return xa_air_pwf_memo_live_p(xa_rev_prepend(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, head(wl)), blkidx, None), tail(wl)), b, us, map_put(seen, head(wl), True), blocks, blkidx)
 
 # True when block b is the only predecessor in the list ps.
+# local
 def xa_air_pwf_memo_sole_pred_p(ps, b: int):
     if (ps is None):
         return True
@@ -2488,6 +2618,7 @@ def xa_air_pwf_memo_sole_pred_p(ps, b: int):
 # argument r of block s at position k into block hn whose parameter there is a pure memo pairing the raw position pr
 # (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
 # at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
+# local
 def xa_air_pwf_memo_cand(c, os, oc, blocks: list[Any], blkidx, preds, mc, unsafe, acc):
     if (os is None):
         return cons(acc, mc)
@@ -2526,6 +2657,7 @@ def xa_air_pwf_memo_cand(c, os, oc, blocks: list[Any], blkidx, preds, mc, unsafe
         return xa_air_pwf_memo_cand(c, tail(os), oc, blocks, blkidx, preds, (mc if (h is None) else map_put(mc, key, pr)), unsafe, (cons([s, head(where), tail(where), nth(0, c), xr, pr], acc) if al_truthy(ok) else acc))
 
 # Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand).
+# local
 def xa_air_pwf_memo_plan(cands, oc, blocks: list[Any], blkidx, preds, mc, unsafe, acc):
     if (cands is None):
         return acc
@@ -2544,6 +2676,7 @@ def xa_air_pwf_memo_set_nth(args, k: int, v, i: int, acc):
 
 # Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
 # passing the nil constant nv at k.
+# local
 def xa_air_pwf_memo_rw_args(hn, args, es, nv):
     if (es is None):
         return args
@@ -2565,6 +2698,7 @@ def xa_air_pwf_memo_rw_args(hn, args, es, nv):
 
 # Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
 # arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
+# local
 def xa_air_pwf_memo_rw_op(op, es, nv):
     if al_eq(xa_air_v_op_tag(op), sym("blk-ref")):
         return [sym("blk-ref"), nth(1, op), xa_air_pwf_memo_rw_args(nth(1, op), nth(2, op), es, nv)]
@@ -2580,6 +2714,7 @@ def xa_air_pwf_memo_rw_op(op, es, nv):
         return op
 
 # Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op).
+# local
 def xa_air_pwf_memo_rw_ops(ops, es, nv, acc):
     if (ops is None):
         return reverse(acc)
@@ -2588,6 +2723,7 @@ def xa_air_pwf_memo_rw_ops(ops, es, nv, acc):
 
 # Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
 # (names from id, kept clear of valtbl). Returns the new block vector.
+# local
 def xa_air_pwf_memo_apply(blocks: list[Any], b: int, nb: int, plan, valtbl, id: int, acc):
     if (b >= nb):
         return xa_air_list_to_vec(reverse(acc))
@@ -2632,11 +2768,13 @@ def xa_air_pwf_memo_run(blocks: list[Any], nb: int, cands, blkidx, valtbl, unsaf
 
 # True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
 # `ptr` (which never crosses a block, rule P1).
+# local
 def xa_air_pwf_gc_raw_ty_p(ty):
     s = str(ty)
     return al_bool((not (al_equal(s, "val") or al_equal(s, "b1") or al_equal(s, "ptr"))))
 
 # True when an operand is an immediate within the low 3 tag bits (0..7).
+# local
 def xa_air_pwf_gc_low_imm_p(op):
     return (
         al_eq(xa_air_v_op_tag(op), sym("imm-i")) and
@@ -2650,6 +2788,7 @@ def xa_air_pwf_gc_low_imm_p(op):
 # its facts in valtbl or a definition in the set np), `l.ptr.to.i64`, the heap pointer or limit, or any other non-load
 # instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
 # 8-aligned address, so its tag bits stay.
+# local
 def xa_air_pwf_gc_taints_p(ins, opstr, tm, np, valtbl):
     args = xa_air_inst_args(ins)
     if al_equal(opstr, "l.val.bits"):
@@ -2675,6 +2814,7 @@ def xa_air_pwf_gc_taints_p(ins, opstr, tm, np, valtbl):
         return xa_air_l_r1w_any_tainted_p(args, tm)
 
 # tm with every raw-typed destination of ds added.
+# local
 def xa_air_pwf_gc_taint_dsts(ds, tm):
     if (ds is None):
         return tm
@@ -2684,6 +2824,7 @@ def xa_air_pwf_gc_taint_dsts(ds, tm):
         return xa_air_pwf_gc_taint_dsts(tail(ds), tm)
 
 # Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm.
+# local
 def xa_air_pwf_gc_taint_insts(insts: list[Any], i: int, n: int, tm, np, valtbl):
     if (i >= n):
         return tm
@@ -2698,6 +2839,7 @@ def xa_air_pwf_gc_taint_insts(insts: list[Any], i: int, n: int, tm, np, valtbl):
         ), np, valtbl)
 
 # tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted.
+# local
 def xa_air_pwf_gc_taint_params(ps, args, tm):
     if ((ps is None) or (args is None)):
         return tm
@@ -2708,6 +2850,7 @@ def xa_air_pwf_gc_taint_params(ps, args, tm):
         return xa_air_pwf_gc_taint_params(tail(ps), tail(args), tm)
 
 # Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets).
+# local
 def xa_air_pwf_gc_taint_edges(ops, tm, blocks: list[Any], blkidx):
     if (ops is None):
         return tm
@@ -2726,6 +2869,7 @@ def xa_air_pwf_gc_taint_edges(ops, tm, blocks: list[Any], blkidx):
             return xa_air_pwf_gc_taint_edges(tail(ops), tm, blocks, blkidx)
 
 # Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc.
+# local
 def xa_air_pwf_gc_np_insts(insts: list[Any], i: int, n: int, acc):
     if (i >= n):
         return acc
@@ -2748,6 +2892,7 @@ def xa_air_pwf_gc_np_blks(blocks: list[Any], b: int, nb: int, acc):
         return xa_air_pwf_gc_np_blks(blocks, al_wrap((b + 1)), nb, xa_air_pwf_gc_np_insts(insts, 0, al_len(insts), acc))
 
 # One taint round over blocks[b..nb): instructions in order, then the edges into block parameters.
+# local
 def xa_air_pwf_gc_taint_blks(blocks: list[Any], b: int, nb: int, tm, np, valtbl, blkidx):
     if (b >= nb):
         return tm
@@ -2772,6 +2917,7 @@ def xa_air_pwf_gc_taint(blocks: list[Any], nb: int, np, valtbl, blkidx, tm):
         return xa_air_pwf_gc_taint(blocks, nb, np, valtbl, blkidx, tm1)
 
 # Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc.
+# local
 def xa_air_pwf_gc_exposed_ops(ops, tm, def_, acc):
     if (ops is None):
         return acc
@@ -2797,6 +2943,7 @@ def xa_air_pwf_gc_def_dsts(ds, acc):
 
 # `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
 # definition in the block (its parameters count as read), db the names its instructions define.
+# local
 def xa_air_pwf_gc_ubdb(insts: list[Any], i: int, n: int, term, tm, ub, db):
     if (i >= n):
         return cons((ub if (term is None) else xa_air_pwf_gc_exposed_ops(xa_air_term_args(term), tm, db, ub)), db)
@@ -2818,6 +2965,7 @@ def xa_air_pwf_gc_out(ss, lin, acc):
 
 # Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
 # not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
+# local
 def xa_air_pwf_gc_top(b: int, blocks: list[Any], blkidx, ubdm, lin):
     ud = ubdm.get(b)
     out = xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), lin, {})
@@ -2838,6 +2986,7 @@ def xa_air_pwf_gc_del_params(ps, m):
 
 # One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
 # set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
+# local
 def xa_air_pwf_gc_live_round(ord, blocks: list[Any], blkidx, ubdm, lin, changed):
     if (ord is None):
         return cons(lin, changed)
@@ -2852,6 +3001,7 @@ def xa_air_pwf_gc_live_round(ord, blocks: list[Any], blkidx, ubdm, lin, changed)
             return xa_air_pwf_gc_live_round(tail(ord), blocks, blkidx, ubdm, lin, changed)
 
 # Fixpoint of xa-air-pwf-gc-live-round.
+# local
 def xa_air_pwf_gc_live_fix(ord, blocks: list[Any], blkidx, ubdm, lin):
     r = xa_air_pwf_gc_live_round(ord, blocks, blkidx, ubdm, lin, None)
     if al_truthy(tail(r)):
@@ -2860,6 +3010,7 @@ def xa_air_pwf_gc_live_fix(ord, blocks: list[Any], blkidx, ubdm, lin):
         return head(r)
 
 # Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord.
+# local
 def xa_air_pwf_gc_ubdm(ord, blocks: list[Any], tm, acc):
     if (ord is None):
         return acc
@@ -2869,6 +3020,7 @@ def xa_air_pwf_gc_ubdm(ord, blocks: list[Any], tm, acc):
         return xa_air_pwf_gc_ubdm(tail(ord), blocks, tm, map_put(acc, head(ord), xa_air_pwf_gc_ubdb(insts, 0, al_len(insts), xa_air_blk_term(blk), tm, {}, {})))
 
 # Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc.
+# local
 def xa_air_pwf_gc_unsafe_set(ord, blocks: list[Any], blkidx, ubdm, lin, acc):
     if (ord is None):
         return acc
@@ -3667,6 +3819,7 @@ def xa_air_opt_kd_eval_cargs(args, cm, acc):
         return xa_air_opt_kd_eval_cargs(tail(args), cm, cons(r, acc))
 
 # Join two equal-length interval lists elementwise.
+# local
 def xa_air_opt_kd_join_tuples(a, b, acc):
     if ((a is None) or (b is None)):
         return reverse(acc)
@@ -3681,6 +3834,7 @@ def xa_air_opt_kd_join_tuples(a, b, acc):
         return xa_air_opt_kd_join_tuples(tail(a), tail(b), cons(j, acc))
 
 # Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
+# local
 def xa_air_opt_kd_add_one(tgt, tup, seed_m):
     if (not (tgt in seed_m)):
         return map_put(seed_m, tgt, tup)
@@ -3719,6 +3873,7 @@ def xa_air_opt_kd_scan_call_insts(insts: list[Any], i: int, n: int, self, cm, es
             return xa_air_opt_kd_scan_call_insts(insts, al_wrap((i + 1)), n, self, cm, xa_air_opt_kd_mark_esc_ops(args, esc_m), seed_m)
 
 # Scan blocks `b..nb-1` of caller `self` for escapes and direct calls/tailcalls into `mod-local` callees.
+# local
 def xa_air_opt_kd_scan_call_blks(blocks: list[Any], b: int, nb: int, self, cm, esc_m, seed_m):
     if (b >= nb):
         return cons(esc_m, seed_m)
@@ -4185,6 +4340,7 @@ def xa_air_kd_hop2_any_p(fns, esc_m, seed0):
             return xa_air_kd_hop2_any_p(tail(fns), esc_m, seed0)
 
 # Re-scan module functions with invariant round-1 caller seeds to capture 2-hop constants (e.g. `cap`).
+# local
 def xa_air_kd_scan_fns_hop2(fns, esc_m, seed0):
     if al_truthy(xa_air_kd_hop2_any_p(fns, esc_m, seed0)):
         return xa_air_kd_hop2_loop(fns, esc_m, seed0, {})
@@ -4192,6 +4348,7 @@ def xa_air_kd_scan_fns_hop2(fns, esc_m, seed0):
         return cons(esc_m, seed0)
 
 # True when `tup` carries at least one tight interval (upper bound below max tagged fixnum or lower bound > 0).
+# local
 def xa_air_kd_has_tight_seed_p(tup):
     if (tup is None):
         return None

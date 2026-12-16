@@ -32,7 +32,7 @@ func xaDwUleb(_ v: Any?) -> Any? {
 }
 
 /// Push the SLEB128 encoding of an integer onto a reversed byte list.
-func xaDwSlebRev(_ v: Any?, _ acc: Any?) -> Any? {
+private func xaDwSlebRev(_ v: Any?, _ acc: Any?) -> Any? {
     let lo = v & 127
     let hi = v >> 7
     let done = ((hi == 0 && (lo & 64) == 0) || (hi == -1 && !((lo & 64) == 0)))
@@ -77,7 +77,7 @@ func xaDwZeros(_ n: Any?) -> Any? {
 }
 
 /// Grow a zero string geometrically until it covers `n` bytes.
-func xaDwZerosLoop(_ n: Any?, _ z: Any?) -> Any? {
+private func xaDwZerosLoop(_ n: Any?, _ z: Any?) -> Any? {
     if Int64(z.count) >= n {
         return substring(z, 0, n)
     } else {
@@ -101,7 +101,7 @@ func xaDwDigits(_ s: Any?, _ i: Any?) -> Any? {
 }
 
 /// Accumulate decimal digits of `s[i..n)` into `acc`.
-func xaDwDigitsLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaDwDigitsLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -125,7 +125,7 @@ func xaDwSkipWs(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 }
 
 /// Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
-func xaDwSkipDelim(_ s: Any?, _ i: Any?, _ n: Any?, _ term: Any?) -> Any? {
+private func xaDwSkipDelim(_ s: Any?, _ i: Any?, _ n: Any?, _ term: Any?) -> Any? {
     if i >= n {
         return n
     } else if charCodeAt(s, i) == 92 {
@@ -177,7 +177,7 @@ func xaDwSkipDatum(_ s: Any?, _ i: Any?, _ n: Any?, _ depth: Any?) -> Any? {
 }
 
 /// Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
-func xaDwUnbar(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaDwUnbar(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaDwJoin(reverse(acc))
     } else if (charCodeAt(s, i) == 92 && (i + 1) < n) {
@@ -188,7 +188,7 @@ func xaDwUnbar(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
-func xaDwReadSym(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaDwReadSym(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if j >= n {
         return nil
@@ -204,7 +204,7 @@ func xaDwReadSym(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 }
 
 /// The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
-func xaDwReadDefName(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaDwReadDefName(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j < n && charCodeAt(s, j) == 40) {
         let r = xaDwReadSym(s, j + 1, n)
@@ -229,7 +229,7 @@ func xaDwDefHeadP(_ hd: Any?) -> Any? {
 }
 
 /// True for a head that declares rather than runs code (it does not start the top-level init code).
-func xaDwDeclHeadP(_ hd: Any?) -> Any? {
+private func xaDwDeclHeadP(_ hd: Any?) -> Any? {
     return (xaDwDefHeadP(hd) != nil ||
         hd == "defmacro" ||
         hd == "struct" ||
@@ -248,7 +248,7 @@ func xaDwDeclHeadP(_ hd: Any?) -> Any? {
 }
 
 /// Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
-func xaDwStructNames(_ nm: Any?, _ fields: Any?, _ acc: Any?) -> Any? {
+private func xaDwStructNames(_ nm: Any?, _ fields: Any?, _ acc: Any?) -> Any? {
     if fields == nil {
         return ("make-" + nm, (nm + "-p", acc))
     } else {
@@ -258,7 +258,7 @@ func xaDwStructNames(_ nm: Any?, _ fields: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Field names of the struct field specs from `i` up to the form's closing parenthesis (unwrapping grouped `((f T) ...)`).
-func xaDwStructFields(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaDwStructFields(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return reverse(acc)
@@ -282,7 +282,7 @@ func xaDwStructFields(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Record `(name . off)` for every name in `names`, each qualified by `pfx`.
-func xaDwAddNames(_ names: Any?, _ pfx: Any?, _ off: Any?, _ acc: Any?) -> Any? {
+private func xaDwAddNames(_ names: Any?, _ pfx: Any?, _ off: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
     } else {
@@ -292,7 +292,7 @@ func xaDwAddNames(_ names: Any?, _ pfx: Any?, _ off: Any?, _ acc: Any?) -> Any? 
 
 /// Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
 /// generated names, or nothing.
-func xaDwFormEntries(_ s: Any?, _ n: Any?, _ j: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
+private func xaDwFormEntries(_ s: Any?, _ n: Any?, _ j: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
     if xaDwDefHeadP(hd) != nil {
         let nm = xaDwReadDefName(s, he, n)
         if nm == nil {
@@ -326,7 +326,7 @@ func xaDwFormEntries(_ s: Any?, _ n: Any?, _ j: Any?, _ hd: Any?, _ he: Any?, _ 
 
 /// Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
 /// constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
-func xaDwDataNames(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaDwDataNames(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return acc
@@ -345,7 +345,7 @@ func xaDwDataNames(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Accessor names `<variant>-<field>` of a variant's fields.
-func xaDwVariantNames(_ v: Any?, _ fields: Any?, _ acc: Any?) -> Any? {
+private func xaDwVariantNames(_ v: Any?, _ fields: Any?, _ acc: Any?) -> Any? {
     if fields == nil {
         return acc
     } else {
@@ -356,7 +356,7 @@ func xaDwVariantNames(_ v: Any?, _ fields: Any?, _ acc: Any?) -> Any? {
 /// Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
 /// `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
 /// structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
-func xaDwImplEntries(_ s: Any?, _ n: Any?, _ he: Any?, _ acc: Any?) -> Any? {
+private func xaDwImplEntries(_ s: Any?, _ n: Any?, _ he: Any?, _ acc: Any?) -> Any? {
     let k = xaDwSkipWs(s, he, n)
     if !(k < n && charCodeAt(s, k) == 40) {
         return acc
@@ -372,7 +372,7 @@ func xaDwImplEntries(_ s: Any?, _ n: Any?, _ he: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Method entries of an impl body from `i` to its closing parenthesis.
-func xaDwImplMethods(_ s: Any?, _ i: Any?, _ n: Any?, _ tr: Any?, _ ty: Any?, _ acc: Any?) -> Any? {
+private func xaDwImplMethods(_ s: Any?, _ i: Any?, _ n: Any?, _ tr: Any?, _ ty: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return acc
@@ -393,7 +393,7 @@ func xaDwImplMethods(_ s: Any?, _ i: Any?, _ n: Any?, _ tr: Any?, _ ty: Any?, _ 
 }
 
 /// Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
-func xaDwScanModule(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
+private func xaDwScanModule(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return acc
@@ -414,7 +414,7 @@ func xaDwScanModule(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ acc: Any?) -
 /// Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
 /// `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
 /// forms every top-level datum as reversed `(offset . declaration-p)` pairs.
-func xaDwScanTop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?, _ `init`: Any?, _ forms: Any?) -> Any? {
+private func xaDwScanTop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?, _ `init`: Any?, _ forms: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if j >= n {
         return [acc, `init`, forms]
@@ -444,7 +444,7 @@ func xaDwScanTop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?, _ `init`: Any?, _
 }
 
 /// One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
-func xaDwOffsLines(_ s: Any?, _ offs: Any?, _ pos: Any?, _ line: Any?, _ acc: Any?) -> Any? {
+private func xaDwOffsLines(_ s: Any?, _ offs: Any?, _ pos: Any?, _ line: Any?, _ acc: Any?) -> Any? {
     if offs == nil {
         return reverse(acc)
     } else {
@@ -459,7 +459,7 @@ func xaDwOffsLines(_ s: Any?, _ offs: Any?, _ pos: Any?, _ line: Any?, _ acc: An
 
 /// Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
 /// definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
-func xaDwLinesMap(_ names: Any?, _ lines: Any?, _ file: Any?, _ m: Any?) -> Any? {
+private func xaDwLinesMap(_ names: Any?, _ lines: Any?, _ file: Any?, _ m: Any?) -> Any? {
     if names == nil {
         return m
     } else {
@@ -470,7 +470,7 @@ func xaDwLinesMap(_ names: Any?, _ lines: Any?, _ file: Any?, _ m: Any?) -> Any?
 /// Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
 /// `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
 /// top-level form as ascending `(line . declaration-p)` pairs.
-func xaDwScanSource(_ s: Any?, _ file: Any?, _ m: Any?) -> Any? {
+private func xaDwScanSource(_ s: Any?, _ file: Any?, _ m: Any?) -> Any? {
     let n = Int64(s.count)
     let start = ((n >= 2 && (stringEqAt(s, 0, "#!")) != nil) ? xaStdTokComment(s, 2, n) : 0)
     let r = xaDwScanTop(s, start, n, nil, -1, nil)
@@ -487,7 +487,7 @@ func xaDwScanSource(_ s: Any?, _ file: Any?, _ m: Any?) -> Any? {
 }
 
 /// `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
-func xaDwFormsLines(_ fofs: Any?, _ lm: Any?, _ acc: Any?) -> Any? {
+private func xaDwFormsLines(_ fofs: Any?, _ lm: Any?, _ acc: Any?) -> Any? {
     if fofs == nil {
         return reverse(acc)
     } else {
@@ -496,7 +496,7 @@ func xaDwFormsLines(_ fofs: Any?, _ lm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Lines of scanner entries, in order, through an offset -> line map.
-func xaDwEntsLines(_ ents: Any?, _ lm: Any?, _ acc: Any?) -> Any? {
+private func xaDwEntsLines(_ ents: Any?, _ lm: Any?, _ acc: Any?) -> Any? {
     if ents == nil {
         return reverse(acc)
     } else {
@@ -505,7 +505,7 @@ func xaDwEntsLines(_ ents: Any?, _ lm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Map each offset to its line.
-func xaDwOffLineMap(_ offs: Any?, _ lines: Any?, _ m: Any?) -> Any? {
+private func xaDwOffLineMap(_ offs: Any?, _ lines: Any?, _ m: Any?) -> Any? {
     if offs == nil {
         return m
     } else {
@@ -534,7 +534,7 @@ func xaDwLblAddr(_ v: Any?) -> Any? {
 }
 
 /// Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
-func xaDwCodeLabels(_ lbls: Any?, _ tbl: Any?, _ lo: Any?, _ hi: Any?, _ m: Any?) -> Any? {
+private func xaDwCodeLabels(_ lbls: Any?, _ tbl: Any?, _ lo: Any?, _ hi: Any?, _ m: Any?) -> Any? {
     if lbls == nil {
         return m
     } else {
@@ -549,7 +549,7 @@ func xaDwCodeLabels(_ lbls: Any?, _ tbl: Any?, _ lo: Any?, _ hi: Any?, _ m: Any?
 }
 
 /// fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
-func xaDwFidNames(_ names: Any?, _ funs: Any?, _ m: Any?) -> Any? {
+private func xaDwFidNames(_ names: Any?, _ funs: Any?, _ m: Any?) -> Any? {
     if names == nil {
         return m
     } else {
@@ -564,7 +564,7 @@ func xaDwFidNames(_ names: Any?, _ funs: Any?, _ m: Any?) -> Any? {
 
 /// `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 /// definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
-func xaDwChunkSplit(_ l: Any?) -> Any? {
+private func xaDwChunkSplit(_ l: Any?) -> Any? {
     if ((xaDwPrefixP(l, "_c")) != nil && Int64(l.count) > 3) {
         let us = stringFind(l, "_", 2)
         if (us > 2 && (xaDwDigits(substring(l, 0, us), 2)) != nil) {
@@ -607,13 +607,13 @@ func xaDwLamOwners(_ lbls: Any?, _ m: Any?) -> Any? {
 }
 
 /// Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
-func xaDwLamKey(_ pfx: Any?, _ idx: Any?) -> Any? {
+private func xaDwLamKey(_ pfx: Any?, _ idx: Any?) -> Any? {
     return pfx + String(idx)
 }
 
 /// Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 /// for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
-func xaDwUserName(_ lbl: Any?, _ fidn: Any?, _ lamo: Any?) -> Any? {
+private func xaDwUserName(_ lbl: Any?, _ fidn: Any?, _ lamo: Any?) -> Any? {
     if lbl == "xfn___air_top_init" {
         return "__air_top_init"
     } else if (xaDwPrefixP(xaDwChunkSplit(lbl).1, "xfn_lam_")) != nil {
@@ -650,7 +650,7 @@ func xaDwUserName(_ lbl: Any?, _ fidn: Any?, _ lamo: Any?) -> Any? {
 
 /// `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
 /// `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
-func xaDwStripLam(_ name: Any?, _ i: Any?, _ best: Any?) -> Any? {
+private func xaDwStripLam(_ name: Any?, _ i: Any?, _ best: Any?) -> Any? {
     let d = stringFind(name, ".lambda", i)
     if d < 0 {
         if (best > 0 && (xaDwDigits(name, best + 7)) != nil) {
@@ -693,7 +693,7 @@ func xaDwLineKey(_ name: Any?) -> Any? {
 /// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 /// entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
 /// frame, else 0.
-func xaDwSeedKind(_ lbls: Any?) -> Any? {
+private func xaDwSeedKind(_ lbls: Any?) -> Any? {
     if lbls == nil {
         return 0
     } else if (lbls.0 == "_start" ||
@@ -708,7 +708,7 @@ func xaDwSeedKind(_ lbls: Any?) -> Any? {
 }
 
 /// Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
-func xaDwPrimaryLabel(_ lbls: Any?, _ best: Any?) -> Any? {
+private func xaDwPrimaryLabel(_ lbls: Any?, _ best: Any?) -> Any? {
     if lbls == nil {
         return best
     } else if best == nil {
@@ -727,7 +727,7 @@ func xaDwPrimaryLabel(_ lbls: Any?, _ best: Any?) -> Any? {
 }
 
 /// Byte-wise lexicographic order of two strings of equal length from index `i`.
-func xaDwStrLessP(_ a: Any?, _ b: Any?, _ i: Any?) -> Any? {
+private func xaDwStrLessP(_ a: Any?, _ b: Any?, _ i: Any?) -> Any? {
     if i >= Int64(a.count) {
         return nil
     } else if charCodeAt(a, i) < charCodeAt(b, i) {
@@ -740,7 +740,7 @@ func xaDwStrLessP(_ a: Any?, _ b: Any?, _ i: Any?) -> Any? {
 }
 
 /// First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
-func xaDwRtLine(_ lbls: Any?, _ m: Any?, _ pseudo: Any?) -> Any? {
+private func xaDwRtLine(_ lbls: Any?, _ m: Any?, _ pseudo: Any?) -> Any? {
     if lbls == nil {
         return (pseudo, 1)
     } else if (m.index(forKey: lbls.0) != nil) {
@@ -795,7 +795,7 @@ func xaDwFnRecords(_ starts: Any?, _ hi: Any?, _ ctx: Any?, _ acc: Any?) -> Any?
 /// its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 /// `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
 /// The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
-func xaDwUserFl(_ uname: Any?, _ ctx: Any?) -> Any? {
+private func xaDwUserFl(_ uname: Any?, _ ctx: Any?) -> Any? {
     let key = xaDwLineKey(uname)
     let ufl = xaDwGet2(ctx[3], uname, key)
     let sfl = (ufl == nil ? xaDwGet2(ctx[5], uname, key) : nil)
@@ -817,7 +817,7 @@ func xaDwGet2(_ m: Any?, _ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// Function id of a record's `xfn_<fid>` label, or -1.
-func xaDwRecFid(_ lbls: Any?) -> Any? {
+private func xaDwRecFid(_ lbls: Any?) -> Any? {
     if lbls == nil {
         return -1
     } else if ((xaDwPrefixP(lbls.0, "xfn_")) != nil && (xaDwDigits(lbls.0, 4)) != nil) {
@@ -828,7 +828,7 @@ func xaDwRecFid(_ lbls: Any?) -> Any? {
 }
 
 /// fid -> `(file . line)` of the user records with a line.
-func xaDwKnownFids(_ fs: Any?, _ m: Any?) -> Any? {
+private func xaDwKnownFids(_ fs: Any?, _ m: Any?) -> Any? {
     if fs == nil {
         return m
     } else {
@@ -842,7 +842,7 @@ func xaDwKnownFids(_ fs: Any?, _ m: Any?) -> Any? {
 }
 
 /// Largest key of ascending `ks` below `u` (-1 when none).
-func xaDwBelow(_ ks: Any?, _ u: Any?, _ best: Any?) -> Any? {
+private func xaDwBelow(_ ks: Any?, _ u: Any?, _ best: Any?) -> Any? {
     if (ks == nil || ks.0 >= u) {
         return best
     } else {
@@ -851,7 +851,7 @@ func xaDwBelow(_ ks: Any?, _ u: Any?, _ best: Any?) -> Any? {
 }
 
 /// Smallest key of ascending `ks` above `u` (-1 when none).
-func xaDwAbove(_ ks: Any?, _ u: Any?) -> Any? {
+private func xaDwAbove(_ ks: Any?, _ u: Any?) -> Any? {
     if ks == nil {
         return -1
     } else if ks.0 > u {
@@ -862,7 +862,7 @@ func xaDwAbove(_ ks: Any?, _ u: Any?) -> Any? {
 }
 
 /// Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
-func xaDwFormBetween(_ forms: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
+private func xaDwFormBetween(_ forms: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
     if forms == nil {
         return 0
     } else if (forms.0.0 > lo && forms.0.0 < hi && !(forms.0.1 != nil)) {
@@ -874,7 +874,7 @@ func xaDwFormBetween(_ forms: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
 
 /// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
 /// and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
-func xaDwFallbackLine(_ u: Any?, _ km: Any?, _ ks: Any?, _ fm: Any?) -> Any? {
+private func xaDwFallbackLine(_ u: Any?, _ km: Any?, _ ks: Any?, _ fm: Any?) -> Any? {
     let lo = xaDwBelow(ks, u, -1)
     let hi = xaDwAbove(ks, u)
     let lof = (lo < 0 ? nil : km[lo])
@@ -910,13 +910,13 @@ func xaDwFallbackLine(_ u: Any?, _ km: Any?, _ ks: Any?, _ fm: Any?) -> Any? {
 }
 
 /// Copy of record `f` with file and line.
-func xaDwWithLine(_ f: Any?, _ fl: Any?) -> Any? {
+private func xaDwWithLine(_ f: Any?, _ fl: Any?) -> Any? {
     return [f[0], f[1], f[2], f[3], fl.0, fl.1, f[6], f[7]]
 }
 
 /// Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
 /// names to `(file . line)`).
-func xaDwFillPass(_ fs: Any?, _ km: Any?, _ ks: Any?, _ fm: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
+private func xaDwFillPass(_ fs: Any?, _ km: Any?, _ ks: Any?, _ fm: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else {
@@ -957,7 +957,7 @@ func xaDwFillPass(_ fs: Any?, _ km: Any?, _ ks: Any?, _ fm: Any?, _ nm: Any?, _ 
 }
 
 /// name -> `(file . line)` of the lined user records.
-func xaDwNameLines(_ fs: Any?, _ m: Any?) -> Any? {
+private func xaDwNameLines(_ fs: Any?, _ m: Any?) -> Any? {
     if fs == nil {
         return m
     } else {
@@ -989,7 +989,7 @@ func xaDwScanSources(_ paths: Any?) -> Any? {
 /// Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
 /// line found for file 1. Returns `#(map init-line forms)`.
 // !caps: (!fs-ro !try)
-func xaDwScanFiles(_ paths: Any?, _ file: Any?, _ m: Any?, _ `init`: Any?, _ fm: Any?) -> Any? {
+private func xaDwScanFiles(_ paths: Any?, _ file: Any?, _ m: Any?, _ `init`: Any?, _ fm: Any?) -> Any? {
     if paths == nil {
         return [m, `init`, fm]
     } else {
@@ -1007,7 +1007,7 @@ func xaDwScanFiles(_ paths: Any?, _ file: Any?, _ m: Any?, _ `init`: Any?, _ fm:
 }
 
 /// Earliest of two `string-find` results (-1 = absent).
-func xaDwMinPos(_ a: Any?, _ b: Any?) -> Any? {
+private func xaDwMinPos(_ a: Any?, _ b: Any?) -> Any? {
     if a < 0 {
         return b
     } else if b < 0 {
@@ -1023,7 +1023,7 @@ func xaDwMinPos(_ a: Any?, _ b: Any?) -> Any? {
 /// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
 /// (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
 /// definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
-func xaDwRtEntries(_ s: Any?, _ i: Any?, _ n: Any?, _ a64: Any?, _ acc: Any?) -> Any? {
+private func xaDwRtEntries(_ s: Any?, _ i: Any?, _ n: Any?, _ a64: Any?, _ acc: Any?) -> Any? {
     let r = stringFind(s, "routine \"", i)
     let l = (a64 != nil ? -1 : stringFind(s, "(label \"", i))
     let a = (a64 != nil ? stringFind(s, "\n    (list 'lbl \"", i) : -1)
@@ -1066,7 +1066,7 @@ func xaDwRtEntries(_ s: Any?, _ i: Any?, _ n: Any?, _ a64: Any?, _ acc: Any?) ->
 
 /// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 /// (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
-func xaDwScanRtSource(_ s: Any?, _ file: Any?, _ m: Any?, _ a64: Any?) -> Any? {
+private func xaDwScanRtSource(_ s: Any?, _ file: Any?, _ m: Any?, _ a64: Any?) -> Any? {
     let ents = xaDwRtEntries(s, 0, Int64(s.count), a64, nil)
     let offs = xaAirOptParStripIdx(ents, nil)
     let lm = xaDwOffLineMap(offs, xaDwOffsLines(s, offs, 0, 1, nil), [:])
@@ -1092,7 +1092,7 @@ func xaDwScanRtSources(_ paths: Any?, _ file: Any?, _ m: Any?, _ a64: Any?) -> A
 
 /// Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 /// removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
-func xaDwNormPath(_ p: Any?) -> Any? {
+private func xaDwNormPath(_ p: Any?) -> Any? {
     if !(stringp(p) && Int64(p.count) > 0 && charCodeAt(p, 0) == 47) {
         return p
     } else {
@@ -1106,7 +1106,7 @@ func xaDwNormPath(_ p: Any?) -> Any? {
 }
 
 /// Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
-func xaDwNormSegs(_ p: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaDwNormSegs(_ p: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -1135,7 +1135,7 @@ func xaDwNormSegs(_ p: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `("/" a "/" b ...)` from the segments `(a b ...)`.
-func xaDwNormJoin(_ segs: Any?, _ acc: Any?) -> Any? {
+private func xaDwNormJoin(_ segs: Any?, _ acc: Any?) -> Any? {
     if segs == nil {
         return reverse(acc)
     } else {
@@ -1144,7 +1144,7 @@ func xaDwNormJoin(_ segs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `xa-dw-norm-path` over a list of paths.
-func xaDwNormAll(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaDwNormAll(_ ps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -1153,7 +1153,7 @@ func xaDwNormAll(_ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
-func xaDwResolveMaps(_ maps: Any?, _ cdir: Any?, _ acc: Any?) -> Any? {
+private func xaDwResolveMaps(_ maps: Any?, _ cdir: Any?, _ acc: Any?) -> Any? {
     if maps == nil {
         return reverse(acc)
     } else {
@@ -1164,7 +1164,7 @@ func xaDwResolveMaps(_ maps: Any?, _ cdir: Any?, _ acc: Any?) -> Any? {
 }
 
 /// The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
-func xaDwMapFind(_ maps: Any?, _ p: Any?) -> Any? {
+private func xaDwMapFind(_ maps: Any?, _ p: Any?) -> Any? {
     if maps == nil {
         return nil
     } else if (xaDwDirPrefixP(p, maps.0.0)) != nil {
@@ -1175,7 +1175,7 @@ func xaDwMapFind(_ maps: Any?, _ p: Any?) -> Any? {
 }
 
 /// True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
-func xaDwDirPrefixP(_ p: Any?, _ old: Any?) -> Any? {
+private func xaDwDirPrefixP(_ p: Any?, _ old: Any?) -> Any? {
     let n = Int64(old.count)
     return (n > 0 &&
         (xaDwPrefixP(p, old)) != nil &&
@@ -1184,7 +1184,7 @@ func xaDwDirPrefixP(_ p: Any?, _ old: Any?) -> Any? {
 
 /// `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
 /// the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
-func xaDwMapPath(_ maps: Any?, _ p: Any?) -> Any? {
+private func xaDwMapPath(_ maps: Any?, _ p: Any?) -> Any? {
     let m = xaDwMapFind(maps, p)
     if m == nil {
         return p
@@ -1199,7 +1199,7 @@ func xaDwMapPath(_ maps: Any?, _ p: Any?) -> Any? {
 }
 
 /// `xa-dw-map-path` over a list of paths.
-func xaDwMapAll(_ maps: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
+private func xaDwMapAll(_ maps: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -1208,7 +1208,7 @@ func xaDwMapAll(_ maps: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
-func xaDwRelAll(_ root: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
+private func xaDwRelAll(_ root: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -1272,7 +1272,7 @@ func xaDwStrtabBytes(_ st: Any?) -> Any? {
 }
 
 /// Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
-func xaDwModPfx(_ s: Any?, _ i: Any?, _ last: Any?) -> Any? {
+private func xaDwModPfx(_ s: Any?, _ i: Any?, _ last: Any?) -> Any? {
     if i >= Int64(s.count) {
         if last < 0 {
             return ""
@@ -1285,7 +1285,7 @@ func xaDwModPfx(_ s: Any?, _ i: Any?, _ last: Any?) -> Any? {
 }
 
 /// Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
-func xaDwResolveAlias(_ nm: Any?, _ aliases: Any?, _ pfx: Any?, _ depth: Any?) -> Any? {
+private func xaDwResolveAlias(_ nm: Any?, _ aliases: Any?, _ pfx: Any?, _ depth: Any?) -> Any? {
     if (depth <= 0 || aliases == nil) {
         return nm
     } else {
@@ -1302,7 +1302,7 @@ func xaDwResolveAlias(_ nm: Any?, _ aliases: Any?, _ pfx: Any?, _ depth: Any?) -
 }
 
 /// Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
-func xaDwFieldTy(_ tname: Any?, _ aliases: Any?, _ pfx: Any?) -> Any? {
+private func xaDwFieldTy(_ tname: Any?, _ aliases: Any?, _ pfx: Any?) -> Any? {
     let s = xaDwResolveAlias(stringDowncase(tname), aliases, pfx, 16)
     if (s == "i64" || s == "fixnum") {
         return "i64"
@@ -1314,7 +1314,7 @@ func xaDwFieldTy(_ tname: Any?, _ aliases: Any?, _ pfx: Any?) -> Any? {
 }
 
 /// True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
-func xaDwBuiltinTyP(_ s: Any?) -> Any? {
+private func xaDwBuiltinTyP(_ s: Any?) -> Any? {
     if (Int64(s.count) > 1 && charCodeAt(s, 0) == 33) {
         return xaTypeFbipBaseP(substring(s, 1, Int64(s.count)))
     } else if xaNumPrimNameP(s) != nil {
@@ -1339,7 +1339,7 @@ func xaDwBuiltinTyP(_ s: Any?) -> Any? {
 
 /// True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
 /// Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
-func xaDwTexprSymP(_ s: Any?, _ tnames: Any?, _ tpset: Any?, _ pfx: Any?) -> Any? {
+private func xaDwTexprSymP(_ s: Any?, _ tnames: Any?, _ tpset: Any?, _ pfx: Any?) -> Any? {
     return (xaDwBuiltinTyP(s) != nil ||
         stringFind(s, "/", 0) >= 0 ||
         (tpset.index(forKey: s) != nil) ||
@@ -1348,7 +1348,7 @@ func xaDwTexprSymP(_ s: Any?, _ tnames: Any?, _ tpset: Any?, _ pfx: Any?) -> Any
 }
 
 /// True when every `(fname . fty)` pair in `fs` has field type `want`.
-func xaDwAllFieldTyP(_ fs: Any?, _ want: Any?) -> Any? {
+private func xaDwAllFieldTyP(_ fs: Any?, _ want: Any?) -> Any? {
     if fs == nil {
         return true
     } else if fs.0.1 == want {
@@ -1359,7 +1359,7 @@ func xaDwAllFieldTyP(_ fs: Any?, _ want: Any?) -> Any? {
 }
 
 /// Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
-func xaDwListItems(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaDwListItems(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return reverse(acc)
@@ -1377,7 +1377,7 @@ func xaDwListItems(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 /// field only when `a` is a symbol, its tail is empty or a refinement list, and `b` is a list or recognized type name;
 /// otherwise it is a grouped field list (`((x f64) (y f64))`, `(x y)`, `((x i64) y)`) unwrapped once into `'group` mode.
 /// ADT variants (`'data` mode) never unwrap grouped lists and keep every field boxed (`"val"`).
-func xaDwStructFieldSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ mode: Any?, _ tnames: Any?, _ aliases: Any?, _ tpset: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
+private func xaDwStructFieldSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ mode: Any?, _ tnames: Any?, _ aliases: Any?, _ tpset: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return reverse(acc)
@@ -1446,7 +1446,7 @@ func xaDwStructFieldSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ mode: Any?, _ tname
 
 /// Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
 /// When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
-func xaDwMakeFieldRecs(_ fs: Any?, _ off: Any?, _ forceVal: Any?, _ acc: Any?) -> Any? {
+private func xaDwMakeFieldRecs(_ fs: Any?, _ off: Any?, _ forceVal: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else {
@@ -1456,7 +1456,7 @@ func xaDwMakeFieldRecs(_ fs: Any?, _ off: Any?, _ forceVal: Any?, _ acc: Any?) -
 }
 
 /// Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
-func xaDwDataStructSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
+private func xaDwDataStructSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return acc
@@ -1488,7 +1488,7 @@ func xaDwDataStructSpecs(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ tnames:
 /// Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
 /// Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)`/`(newtype ...)` aliases)
 /// use unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
-func xaDwFormStructs(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
+private func xaDwFormStructs(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
     if (hd == "struct" || hd == "defstruct") {
         let k = xaDwSkipWs(s, he, n)
         let isGen = (k < n && charCodeAt(s, k) == 40)
@@ -1527,7 +1527,7 @@ func xaDwFormStructs(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, 
 
 /// Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)` /
 /// `(newtype Name Base)` aliases from one list form into `(tnames . aliases)`.
-func xaDwTdeclForm(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ st: Any?) -> Any? {
+private func xaDwTdeclForm(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ st: Any?) -> Any? {
     if (hd == "struct" || hd == "defstruct" || hd == "data") {
         let nm = xaDwReadDefName(s, he, n)
         if nm == nil {
@@ -1554,7 +1554,7 @@ func xaDwTdeclForm(_ s: Any?, _ n: Any?, _ hd: Any?, _ he: Any?, _ pfx: Any?, _ 
 }
 
 /// Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
-func xaDwTdeclMod(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ st: Any?) -> Any? {
+private func xaDwTdeclMod(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ st: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return st
@@ -1573,7 +1573,7 @@ func xaDwTdeclMod(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ st: Any?) -> A
 }
 
 /// Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
-func xaDwTdeclTop(_ s: Any?, _ i: Any?, _ n: Any?, _ st: Any?) -> Any? {
+private func xaDwTdeclTop(_ s: Any?, _ i: Any?, _ n: Any?, _ st: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if j >= n {
         return st
@@ -1593,7 +1593,7 @@ func xaDwTdeclTop(_ s: Any?, _ i: Any?, _ n: Any?, _ st: Any?) -> Any? {
 }
 
 /// Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
-func xaDwScanStructsMod(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
+private func xaDwScanStructsMod(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if (j >= n || charCodeAt(s, j) == 41) {
         return acc
@@ -1614,7 +1614,7 @@ func xaDwScanStructsMod(_ s: Any?, _ i: Any?, _ n: Any?, _ pfx: Any?, _ tnames: 
 }
 
 /// Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
-func xaDwScanStructsTop(_ s: Any?, _ i: Any?, _ n: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
+private func xaDwScanStructsTop(_ s: Any?, _ i: Any?, _ n: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
     let j = xaDwSkipWs(s, i, n)
     if j >= n {
         return acc
@@ -1649,7 +1649,7 @@ func xaDwScanStructsTop(_ s: Any?, _ i: Any?, _ n: Any?, _ tnames: Any?, _ alias
 
 /// Read readable source files from `paths` into a forward list of texts.
 // !caps: (!fs-ro !try)
-func xaDwReadTexts(_ paths: Any?, _ acc: Any?) -> Any? {
+private func xaDwReadTexts(_ paths: Any?, _ acc: Any?) -> Any? {
     if paths == nil {
         return reverse(acc)
     } else {
@@ -1660,7 +1660,7 @@ func xaDwReadTexts(_ paths: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
-func xaDwTdeclTexts(_ txts: Any?, _ st: Any?) -> Any? {
+private func xaDwTdeclTexts(_ txts: Any?, _ st: Any?) -> Any? {
     if txts == nil {
         return st
     } else {
@@ -1672,7 +1672,7 @@ func xaDwTdeclTexts(_ txts: Any?, _ st: Any?) -> Any? {
 }
 
 /// Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
-func xaDwScanStructsTexts(_ txts: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
+private func xaDwScanStructsTexts(_ txts: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: Any?) -> Any? {
     if txts == nil {
         return acc
     } else {
@@ -1689,7 +1689,7 @@ func xaDwScanStructsTexts(_ txts: Any?, _ tnames: Any?, _ aliases: Any?, _ acc: 
 }
 
 /// Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
-func xaDwDedupStructs(_ rev: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaDwDedupStructs(_ rev: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if rev == nil {
         return acc
     } else {
@@ -1938,7 +1938,7 @@ func xaDwAbbrev() -> Any? {
 }
 
 /// Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
-func xaDwOneBaseType(_ name: Any?, _ enc: Any?, _ sz: Any?, _ pos: Any?, _ st: Any?, _ elfRel: Any?, _ rels: Any?) -> Any? {
+private func xaDwOneBaseType(_ name: Any?, _ enc: Any?, _ sz: Any?, _ pos: Any?, _ st: Any?, _ elfRel: Any?, _ rels: Any?) -> Any? {
     let sr = xaDwStrtabAdd(name, st)
     let b = xaDwJoin([xaDwU8(7), xaDwU32(sr.0), xaDwU8(enc), xaDwU8(sz)])
     let r1 = (elfRel != nil ? ([pos + 1, 10, "str", sr.0], rels) : rels)
@@ -1963,7 +1963,7 @@ func xaDwBaseTypesSt(_ off: Any?, _ pos: Any?, _ st: Any?, _ elfRel: Any?, _ rel
 }
 
 /// Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
-func xaDwStructMembers(_ fs: Any?, _ tyMap: Any?, _ pos: Any?, _ st: Any?, _ elfRel: Any?, _ rels: Any?, _ parts: Any?) -> Any? {
+private func xaDwStructMembers(_ fs: Any?, _ tyMap: Any?, _ pos: Any?, _ st: Any?, _ elfRel: Any?, _ rels: Any?, _ parts: Any?) -> Any? {
     if fs == nil {
         return [xaDwJoin(reverse(parts)), st, rels]
     } else {
@@ -2010,7 +2010,7 @@ func xaDwStructTypesSt(_ specs: Any?, _ tyMap: Any?, _ off: Any?, _ pos: Any?, _
 }
 
 /// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
-func xaDwCollectInlCalleesKids(_ kids: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaDwCollectInlCalleesKids(_ kids: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if kids == nil {
         return (seen, acc)
     } else {
@@ -2019,7 +2019,7 @@ func xaDwCollectInlCalleesKids(_ kids: Any?, _ seen: Any?, _ acc: Any?) -> Any? 
 }
 
 /// Collect all distinct callee names referenced by inline span nodes `nodes`.
-func xaDwCollectInlCallees(_ nodes: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaDwCollectInlCallees(_ nodes: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if nodes == nil {
         return (seen, acc)
     } else {
@@ -2091,7 +2091,7 @@ func xaDwParamLoc(_ p: Any?) -> Any? {
 }
 
 /// DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
-func xaDwParamDies(_ ps: Any?, _ tyMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaDwParamDies(_ ps: Any?, _ tyMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return (xaDwJoin(reverse(acc)), st)
     } else {
@@ -2110,7 +2110,7 @@ func xaDwParamDies(_ ps: Any?, _ tyMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
 
 /// DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 /// threading `.debug_str` builder `st`; returns `(bytes . st1)`.
-func xaDwVarDies(_ vs: Any?, _ tyMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaDwVarDies(_ vs: Any?, _ tyMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if vs == nil {
         return (xaDwJoin(reverse(acc)), st)
     } else {
@@ -2144,12 +2144,12 @@ func xaDwVarDies(_ vs: Any?, _ tyMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Mutual helper for nested `DW_TAG_inlined_subroutine` children.
-func xaDwInlDiesKids(_ kids: Any?, _ absMap: Any?) -> Any? {
+private func xaDwInlDiesKids(_ kids: Any?, _ absMap: Any?) -> Any? {
     return xaDwInlDies(kids, absMap, nil)
 }
 
 /// DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
-func xaDwInlDies(_ nodes: Any?, _ absMap: Any?, _ acc: Any?) -> Any? {
+private func xaDwInlDies(_ nodes: Any?, _ absMap: Any?, _ acc: Any?) -> Any? {
     if nodes == nil {
         return xaDwJoin(reverse(acc))
     } else {
@@ -2206,7 +2206,7 @@ func xaDwInlRanges(_ inls: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
-func xaDwRangeOverlapsP(_ s: Any?, _ e: Any?, _ rs: Any?) -> Any? {
+private func xaDwRangeOverlapsP(_ s: Any?, _ e: Any?, _ rs: Any?) -> Any? {
     if rs == nil {
         return nil
     } else if (s < rs.0.1 && e > rs.0.0) {
@@ -2238,7 +2238,7 @@ func xaDwFilterVarBlocks(_ vs: Any?, _ used: Any?, _ acc: Any?) -> Any? {
 }
 
 /// DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
-func xaDwSubprogramDieKids(_ f: Any?, _ ps: Any?, _ vs: Any?, _ inls: Any?, _ tyMap: Any?, _ absMap: Any?, _ st: Any?) -> Any? {
+private func xaDwSubprogramDieKids(_ f: Any?, _ ps: Any?, _ vs: Any?, _ inls: Any?, _ tyMap: Any?, _ absMap: Any?, _ st: Any?) -> Any? {
     let vs1 = (vs == nil ? nil : xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, nil), nil))
     let sr = xaDwStrtabAdd(f[2], st)
     let pr = (ps == nil ? ("", sr.1) : xaDwParamDies(ps, tyMap, sr.1, nil))
@@ -2262,7 +2262,7 @@ func xaDwSubprogramDieKids(_ f: Any?, _ ps: Any?, _ vs: Any?, _ inls: Any?, _ ty
 }
 
 /// DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
-func xaDwSubprogramDies(_ fs: Any?, _ pm: Any?, _ vm: Any?, _ inlm: Any?, _ tyMap: Any?, _ absMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaDwSubprogramDies(_ fs: Any?, _ pm: Any?, _ vm: Any?, _ inlm: Any?, _ tyMap: Any?, _ absMap: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return (reverse(acc), st)
     } else {
@@ -2278,7 +2278,7 @@ func xaDwSubprogramDies(_ fs: Any?, _ pm: Any?, _ vm: Any?, _ inlm: Any?, _ tyMa
 
 /// One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
 /// `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
-func xaDwCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ extra: Any?, _ st: Any?) -> Any? {
+private func xaDwCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ lineOff: Any?, _ extra: Any?, _ st: Any?) -> Any? {
     let sp0 = xaDwStrtabAdd(xaDwProducer(), st)
     let sp1 = xaDwStrtabAdd(name, sp0.1)
     let sp2 = xaDwStrtabAdd(compDir, sp1.1)
@@ -2345,7 +2345,7 @@ func xaDwAranges(_ runs: Any?, _ cuOff: Any?) -> Any? {
 }
 
 /// `(address, length)` tuple bytes of the runs.
-func xaDwArangesTuples(_ runs: Any?, _ acc: Any?) -> Any? {
+private func xaDwArangesTuples(_ runs: Any?, _ acc: Any?) -> Any? {
     if runs == nil {
         return xaDwJoin(reverse(acc))
     } else {
@@ -2359,7 +2359,7 @@ func xaDwLineClose(_ st: Any?) -> Any? {
 }
 
 /// Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
-func xaDwLineRowAt(_ addr: Any?, _ file: Any?, _ line: Any?, _ st: Any?) -> Any? {
+private func xaDwLineRowAt(_ addr: Any?, _ file: Any?, _ line: Any?, _ st: Any?) -> Any? {
     let file0 = (st == nil ? 1 : nth(1, st))
     let line0 = (st == nil ? 1 : nth(2, st))
     return xaDwJoin(
@@ -2448,7 +2448,7 @@ func xaDwLine(_ fs: Any?, _ paths: Any?, _ ss: Any?) -> Any? {
 /// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 /// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
 /// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
-func xaDwDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, _ rfs: Any?, _ rsrcs: Any?, _ compDir: Any?, _ rtCompDir: Any?) -> Any? {
+private func xaDwDebugSections(_ ufs: Any?, _ uss: Any?, _ uext: Any?, _ usrcs: Any?, _ rfs: Any?, _ rsrcs: Any?, _ compDir: Any?, _ rtCompDir: Any?) -> Any? {
     let l1 = xaDwLine(ufs, usrcs, uss)
     let l2 = xaDwLine(rfs, rsrcs, nil)
     let uRuns = xaDwRuns(ufs, 0, nil, nil)
@@ -2484,7 +2484,7 @@ func xaDwShstrtab(_ secs: Any?, _ pos: Any?, _ parts: Any?, _ offs: Any?) -> Any
 }
 
 /// One 64-byte section header.
-func xaDwShdr(_ sec: Any?, _ nameOff: Any?) -> Any? {
+private func xaDwShdr(_ sec: Any?, _ nameOff: Any?) -> Any? {
     return xaDwJoin(
         [
             xaDwU32(nameOff),
@@ -2534,7 +2534,7 @@ func xaDwShdrs(_ secs: Any?, _ offs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
-func xaDwSymtab(_ syms: Any?, _ shndx: Any?, _ pos: Any?, _ sparts: Any?, _ nparts: Any?) -> Any? {
+private func xaDwSymtab(_ syms: Any?, _ shndx: Any?, _ pos: Any?, _ sparts: Any?, _ nparts: Any?) -> Any? {
     if syms == nil {
         return (xaDwJoin(reverse(sparts)), xaDwJoin(reverse(nparts)))
     } else {
@@ -2546,7 +2546,7 @@ func xaDwSymtab(_ syms: Any?, _ shndx: Any?, _ pos: Any?, _ sparts: Any?, _ npar
 }
 
 /// Function symbols of the records: one per label (aliases share an address), user functions named by source name.
-func xaDwFnSyms(_ fs: Any?, _ acc: Any?) -> Any? {
+private func xaDwFnSyms(_ fs: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else {
@@ -2559,7 +2559,7 @@ func xaDwFnSyms(_ fs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
-func xaDwPatchEhdr(_ img: Any?, _ shoff: Any?, _ shnum: Any?, _ shstrndx: Any?) -> Any? {
+private func xaDwPatchEhdr(_ img: Any?, _ shoff: Any?, _ shnum: Any?, _ shstrndx: Any?) -> Any? {
     return xaDwJoin(
         [
             substring(img, 0, 40),
@@ -2575,7 +2575,7 @@ func xaDwPatchEhdr(_ img: Any?, _ shoff: Any?, _ shnum: Any?, _ shstrndx: Any?) 
 
 /// Append the sections to the image: lay out the appended data after the last image byte, the section header table
 /// after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
-func xaDwAssemble(_ img: Any?, _ secs0: Any?) -> Any? {
+private func xaDwAssemble(_ img: Any?, _ secs0: Any?) -> Any? {
     let names = xaDwShstrtab(secs0, 0, nil, nil)
     let secs1 = append(xaDwButlast(secs0, nil), [xaDwSetData(xaWordZivLast(secs0), names.0)])
     let pl = xaDwPlace(secs1, Int64(img.count), nil, nil)
@@ -2587,7 +2587,7 @@ func xaDwAssemble(_ img: Any?, _ secs0: Any?) -> Any? {
 }
 
 /// All but the last element of a list.
-func xaDwButlast(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaDwButlast(_ xs: Any?, _ acc: Any?) -> Any? {
     if (xs == nil || xs.1 == nil) {
         return reverse(acc)
     } else {
@@ -2601,7 +2601,7 @@ func xaDwSetData(_ s: Any?, _ d: Any?) -> Any? {
 }
 
 /// Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
-func xaDwWordStr(_ ch: Any?) -> Any? {
+private func xaDwWordStr(_ ch: Any?) -> Any? {
     if stringp(ch) {
         return ch
     } else if ch < 0 {
@@ -2613,7 +2613,7 @@ func xaDwWordStr(_ ch: Any?) -> Any? {
 }
 
 /// Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
-func xaDwPvecStr(_ pv: Any?, _ plen: Any?, _ rv: Any?, _ rlen: Any?, _ pi: Any?, _ ri: Any?, _ acc: Any?) -> Any? {
+private func xaDwPvecStr(_ pv: Any?, _ plen: Any?, _ rv: Any?, _ rlen: Any?, _ pi: Any?, _ ri: Any?, _ acc: Any?) -> Any? {
     if pi >= plen {
         return xaDwJoin(reverse(acc))
     } else {
@@ -2624,7 +2624,7 @@ func xaDwPvecStr(_ pv: Any?, _ plen: Any?, _ rv: Any?, _ rlen: Any?, _ pi: Any?,
 }
 
 /// Bytes of any chunk form of the packed ELF writer.
-func xaDwChunkStr(_ ch: Any?) -> Any? {
+private func xaDwChunkStr(_ ch: Any?) -> Any? {
     if vecp(ch) {
         return xaDwPvecStr(ch[0], Int64(ch[0].count), ch[1], Int64(ch[1].count), 0, 0, nil)
     } else {
@@ -2633,7 +2633,7 @@ func xaDwChunkStr(_ ch: Any?) -> Any? {
 }
 
 /// Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
-func xaDwFlatten(_ chunks: Any?, _ blk: Any?, _ nblk: Any?, _ done: Any?) -> Any? {
+private func xaDwFlatten(_ chunks: Any?, _ blk: Any?, _ nblk: Any?, _ done: Any?) -> Any? {
     if chunks == nil {
         return xaDwJoin(reverse((blk == nil ? done : (xaDwJoin(reverse(blk)), done))))
     } else if nblk >= 1024 {
@@ -2687,7 +2687,7 @@ func xaDwCfiFuncs(_ fs: Any?, _ lo: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
-func xaDwX64FfiProP(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ p: Any?) -> Any? {
+private func xaDwX64FfiProP(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ p: Any?) -> Any? {
     return ((p + 10) <= fnlen &&
         charCodeAt(s, off + p) == 83 &&
         charCodeAt(s, off + (p + 1)) == 85 &&
@@ -2702,7 +2702,7 @@ func xaDwX64FfiProP(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ p: Any?) -> Any? {
 }
 
 /// Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
-func xaDwX64FfiFindPro(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ evs: Any?) -> Any? {
+private func xaDwX64FfiFindPro(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ evs: Any?) -> Any? {
     if evs == nil {
         return -1
     } else if ({
@@ -2716,7 +2716,7 @@ func xaDwX64FfiFindPro(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ evs: Any?) -> An
 }
 
 /// Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
-func xaDwX64FfiBit(_ r: Any?) -> Any? {
+private func xaDwX64FfiBit(_ r: Any?) -> Any? {
     if r == 3 {
         return 1
     } else if r == 12 {
@@ -2733,7 +2733,7 @@ func xaDwX64FfiBit(_ r: Any?) -> Any? {
 }
 
 /// Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
-func xaDwX64FfiMerge(_ old: Any?, _ new: Any?) -> Any? {
+private func xaDwX64FfiMerge(_ old: Any?, _ new: Any?) -> Any? {
     if old == nil {
         return new
     } else if new == nil {
@@ -2752,7 +2752,7 @@ func xaDwX64FfiMerge(_ old: Any?, _ new: Any?) -> Any? {
 }
 
 /// Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
-func xaDwX64FfiBody(_ `in`: Any?, _ body: Any?) -> Any? {
+private func xaDwX64FfiBody(_ `in`: Any?, _ body: Any?) -> Any? {
     let c = `in`.0
     if xaDwcStFp(c) < 0 {
         return body
@@ -2768,7 +2768,7 @@ func xaDwX64FfiBody(_ `in`: Any?, _ body: Any?) -> Any? {
 }
 
 /// Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
-func xaDwX64FfiEmitCm(_ prevCm: Any?, _ curCm: Any?, _ specs: Any?, _ ops: Any?) -> Any? {
+private func xaDwX64FfiEmitCm(_ prevCm: Any?, _ curCm: Any?, _ specs: Any?, _ ops: Any?) -> Any? {
     if specs == nil {
         return ops
     } else {
@@ -2790,7 +2790,7 @@ func xaDwX64FfiEmitCm(_ prevCm: Any?, _ curCm: Any?, _ specs: Any?, _ ops: Any?)
 }
 
 /// Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
-func xaDwX64FfiEmitRule(_ prevR: Any?, _ prevCm: Any?, _ curR: Any?, _ curCm: Any?, _ ops: Any?) -> Any? {
+private func xaDwX64FfiEmitRule(_ prevR: Any?, _ prevCm: Any?, _ curR: Any?, _ curCm: Any?, _ ops: Any?) -> Any? {
     let specs = [[1, 3, 2], [2, 12, 4], [4, 13, 5], [8, 14, 6], [16, 15, 7]]
     let cm2 = (curR == 0 ? 0 : curCm)
     let o1 = (prevR == curR ? ops : xaDwcEmitRule(prevR, curR, ops, nil, nil))
@@ -2798,7 +2798,7 @@ func xaDwX64FfiEmitRule(_ prevR: Any?, _ prevCm: Any?, _ curR: Any?, _ curCm: An
 }
 
 /// Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
-func xaDwX64FfiEdge(_ pending: Any?, _ ev: Any?, _ fnlen: Any?, _ p: Any?, _ out: Any?) -> Any? {
+private func xaDwX64FfiEdge(_ pending: Any?, _ ev: Any?, _ fnlen: Any?, _ p: Any?, _ out: Any?) -> Any? {
     let tg = xaDwcEvTarget(ev, fnlen, nil)
     if tg < 0 {
         return (pending, nil)
@@ -2814,7 +2814,7 @@ func xaDwX64FfiEdge(_ pending: Any?, _ ev: Any?, _ fnlen: Any?, _ p: Any?, _ out
 }
 
 /// One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
-func xaDwX64FfiSweep(_ pts: Any?, _ evs: Any?, _ all: Any?, _ pending: Any?, _ fnlen: Any?, _ pro: Any?, _ cur: Any?, _ prevR: Any?, _ prevCm: Any?, _ loc: Any?, _ body: Any?, _ changed: Any?, _ ops: Any?) -> Any? {
+private func xaDwX64FfiSweep(_ pts: Any?, _ evs: Any?, _ all: Any?, _ pending: Any?, _ fnlen: Any?, _ pro: Any?, _ cur: Any?, _ prevR: Any?, _ prevCm: Any?, _ loc: Any?, _ body: Any?, _ changed: Any?, _ ops: Any?) -> Any? {
     if pts == nil {
         return [ops, pending, changed]
     } else {
@@ -2903,7 +2903,7 @@ func xaDwX64FfiSweep(_ pts: Any?, _ evs: Any?, _ all: Any?, _ pending: Any?, _ f
 }
 
 /// Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
-func xaDwX64FfiFix(_ pts: Any?, _ evs: Any?, _ pending: Any?, _ fnlen: Any?, _ pro: Any?, _ seed: Any?, _ left: Any?) -> Any? {
+private func xaDwX64FfiFix(_ pts: Any?, _ evs: Any?, _ pending: Any?, _ fnlen: Any?, _ pro: Any?, _ seed: Any?, _ left: Any?) -> Any? {
     let r = xaDwX64FfiSweep(
         pts,
         evs,
@@ -2933,7 +2933,7 @@ func xaDwX64FfiFix(_ pts: Any?, _ evs: Any?, _ pending: Any?, _ fnlen: Any?, _ p
 }
 
 /// Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
-func xaDwX64FfiFnOps(_ s: Any?, _ off: Any?, _ fnlen: Any?) -> Any? {
+private func xaDwX64FfiFnOps(_ s: Any?, _ off: Any?, _ fnlen: Any?) -> Any? {
     let dec = xaDwcFnDecode(s, off, off + fnlen, off, nil, nil)
     let evs = (dec.0 != nil ? reverse(dec.1) : nil)
     let pro = (evs == nil ? -1 : xaDwX64FfiFindPro(s, off, fnlen, evs))
@@ -3003,7 +3003,7 @@ func xaDwDebugFrame(_ s: Any?, _ base: Any?, _ funcs: Any?, _ a64: Any?) -> Any?
 }
 
 /// Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
-func xaDwEhCie(_ a64: Any?) -> Any? {
+private func xaDwEhCie(_ a64: Any?) -> Any? {
     let body = reverse((a64 != nil ? [0, 0, 0, 0, 1, 122, 82, 0, 4, 120, 30, 1, 27, 12, 31, 0, 8, 30] : [0, 0, 0, 0, 1, 122, 82, 0, 1, 120, 16, 1, 27, 12, 7, 8, 144, 1]))
     let n = 4 + Int64(body.count)
     let padded = xaDwcPad8(n, body)
@@ -3012,7 +3012,7 @@ func xaDwEhCie(_ a64: Any?) -> Any? {
 }
 
 /// One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
-func xaDwEhFde(_ ciePtr: Any?, _ flen: Any?, _ ops: Any?) -> Any? {
+private func xaDwEhFde(_ ciePtr: Any?, _ flen: Any?, _ ops: Any?) -> Any? {
     let n = 17 + Int64(ops.count)
     let pad = (8 - (n & 7)) & 7
     let hdr = xaObjUnpackPk(
@@ -3064,7 +3064,7 @@ func xaDwEhFrame(_ s: Any?, _ funcs: Any?, _ a64: Any?) -> Any? {
 /// Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 /// (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 /// `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
-func xaDwElfSections(_ lay: Any?, _ dw: Any?, _ fs: Any?, _ frames: Any?) -> Any? {
+private func xaDwElfSections(_ lay: Any?, _ dw: Any?, _ fs: Any?, _ frames: Any?) -> Any? {
     let codeoff = lay[0]
     let dataoff = lay[2]
     let datasz = lay[3]

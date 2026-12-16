@@ -36,7 +36,8 @@ pub fn xa_trdyn_name_p(nm: Val) -> Val {
 
 /// Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
 /// alias expansion writes for `(type A (dyn T))`), or nil.
-pub fn xa_trdyn_ty_name(ty: Val) -> Val {
+// local
+fn xa_trdyn_ty_name(ty: Val) -> Val {
     let u = xa_trdyn_unref(ty);
     let h = (if symbolp(u) { u } else { (if (pairp(u) && symbolp(head(u))) { head(u) } else { None }) });
     if (al_truthy(&(h)) && al_truthy(&(xa_trdyn_name_p(string_downcase(h.to_string()))))) {
@@ -48,7 +49,8 @@ pub fn xa_trdyn_ty_name(ty: Val) -> Val {
 
 /// Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 /// dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
-pub fn xa_trdyn_unref(ty: Val) -> Val {
+// local
+fn xa_trdyn_unref(ty: Val) -> Val {
     if (al_truthy(&(xa_tr_struct_ref_p(ty))) &&
         al_truthy(&(xa_trdyn_name_p(string_downcase((nth(1, ty)).to_string()))))) {
         nth(1, ty)
@@ -60,7 +62,8 @@ pub fn xa_trdyn_unref(ty: Val) -> Val {
 /// Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
 /// byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
 /// and a binding list always starts with `(`).
-pub fn xa_trdyn_name_trait(nm: Val) -> Val {
+// local
+fn xa_trdyn_name_trait(nm: Val) -> Val {
     if ((nm.len() > 6) && (al_at(nm, 5) == 124)) {
         let c = string_find(nm, ":", 6);
         let n = (if (c > 6) { xa_tr_k_num(nm, 6, c, 0) } else { -1 });
@@ -96,7 +99,8 @@ pub fn xa_trdyn_spec_parse(spec: Val) -> Val {
 
 /// `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
 /// one nominal however the alias is spelled.
-pub fn xa_trdyn_spec_parse_x(spec: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_spec_parse_x(spec: Val, ctx: Val) -> Val {
     let p = xa_trdyn_spec_parse(spec);
     let _b = xa_trdyn_chk_no_borrow(vec![nth(2, p)]);
     vec![nth(0, p), nth(1, p), xa_trdyn_exp_binds(nth(2, p), ctx, None)]
@@ -104,7 +108,8 @@ pub fn xa_trdyn_spec_parse_x(spec: Val, ctx: Val) -> Val {
 
 /// Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
 /// level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
-pub fn xa_trdyn_chk_no_borrow(stk: Val) -> Val {
+// local
+fn xa_trdyn_chk_no_borrow(stk: Val) -> Val {
     if stk.is_none() {
         true
     } else if al_truthy(&(xa_bor_type_p(head(stk)))) {
@@ -117,7 +122,8 @@ pub fn xa_trdyn_chk_no_borrow(stk: Val) -> Val {
 }
 
 /// Alias-expanded `(name . type)` bindings.
-pub fn xa_trdyn_exp_binds(bs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_exp_binds(bs: Val, ctx: Val, acc: Val) -> Val {
     if bs.is_none() {
         reverse(acc)
     } else {
@@ -126,7 +132,8 @@ pub fn xa_trdyn_exp_binds(bs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument.
-pub fn xa_trdyn_spec_args(xs: Val, tlow: Val, effs: Val, binds: Val) -> Val {
+// local
+fn xa_trdyn_spec_args(xs: Val, tlow: Val, effs: Val, binds: Val) -> Val {
     if xs.is_none() {
         vec![tlow, reverse(effs), reverse(binds)]
     } else if al_truthy(&(xa_trmp_eq_con_p(head(xs)))) {
@@ -154,12 +161,14 @@ pub fn xa_trdyn_spec_args(xs: Val, tlow: Val, effs: Val, binds: Val) -> Val {
 }
 
 /// Tests whether a raw effect argument names `!dyn`.
-pub fn xa_trdyn_has_dyn_p(x: Val) -> Val {
+// local
+fn xa_trdyn_has_dyn_p(x: Val) -> Val {
     xa_str_in_list_p("!dyn", xa_tref_norm(x, None))
 }
 
 /// Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity.
-pub fn xa_trdyn_spec_sets(effs: Val, n: Val, tdisp: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_spec_sets(effs: Val, n: Val, tdisp: Val, acc: Val) -> Val {
     if effs.is_none() {
         xa_tref_pad(reverse(acc), n, None)
     } else if al_truthy(&(xa_trdyn_has_dyn_p(head(effs)))) {
@@ -170,7 +179,8 @@ pub fn xa_trdyn_spec_sets(effs: Val, n: Val, tdisp: Val, acc: Val) -> Val {
 }
 
 /// Canonical text of a binding list, sorted by associated type name (the struct-name suffix).
-pub fn xa_trdyn_binds_key(binds: Val) -> Val {
+// local
+fn xa_trdyn_binds_key(binds: Val) -> Val {
     if binds.is_none() {
         ""
     } else {
@@ -179,7 +189,8 @@ pub fn xa_trdyn_binds_key(binds: Val) -> Val {
 }
 
 /// Sorts `(name . type)` bindings by name.
-pub fn xa_trdyn_sort_binds(bs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_sort_binds(bs: Val, acc: Val) -> Val {
     if bs.is_none() {
         acc
     } else {
@@ -188,7 +199,8 @@ pub fn xa_trdyn_sort_binds(bs: Val, acc: Val) -> Val {
 }
 
 /// Inserts one binding into a name-sorted list.
-pub fn xa_trdyn_ins_bind(b: Val, xs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_ins_bind(b: Val, xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_obj_wasm_bs(acc, vec![b])
     } else if al_truthy(&(xa_tref_str_lt(head(b), head(head(xs))))) {
@@ -212,12 +224,14 @@ pub fn xa_trdyn_nom_name(tlow: Val, binds: Val) -> Val {
 
 /// Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
 /// `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
-pub fn xa_trdyn_plain_trait_p(tlow: Val) -> Val {
+// local
+fn xa_trdyn_plain_trait_p(tlow: Val) -> Val {
     ((tlow.len() > 0) && ((!(al_at(tlow, 0) == 124)) && (string_find(tlow, "|(", 0) < 0)))
 }
 
 /// The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
-pub fn xa_trdyn_nom_type(nm: Val, args: Val) -> Val {
+// local
+fn xa_trdyn_nom_type(nm: Val, args: Val) -> Val {
     if args.is_none() {
         string_to_symbol(nm)
     } else {
@@ -226,7 +240,8 @@ pub fn xa_trdyn_nom_type(nm: Val, args: Val) -> Val {
 }
 
 /// Rendered clauses of a list of normal-form sets.
-pub fn xa_trdyn_render_all(sets: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_render_all(sets: Val, acc: Val) -> Val {
     if sets.is_none() {
         reverse(acc)
     } else {
@@ -241,7 +256,8 @@ pub fn xa_trdyn_slot_order(tlow: Val, ctx: Val) -> Val {
 }
 
 /// Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
-pub fn xa_trdyn_order_loop(stk: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val {
+// local
+fn xa_trdyn_order_loop(stk: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> Val {
     if (stk.is_none() || (n > xa_tr_super_cap())) {
         reverse(acc)
     } else if al_truthy(&(xa_sb_has_p(head(stk), seen))) {
@@ -262,12 +278,14 @@ pub fn xa_trdyn_push_ms(tlow: Val, recs: Val, acc: Val) -> Val {
 }
 
 /// Fails with the object-safety diagnostic of Section 4.2.
-pub fn xa_trdyn_unsafe(tdisp: Val, why: Val) -> Val {
+// local
+fn xa_trdyn_unsafe(tdisp: Val, why: Val) -> Val {
     panic!("{}", concat("Trait error: trait ", concat(tdisp, concat(" is not object safe: ", why))));
 }
 
 /// Tests whether a type mentions the symbol named `tp` at any depth.
-pub fn xa_trdyn_mentions_p(stk: Val, tp: Val) -> Val {
+// local
+fn xa_trdyn_mentions_p(stk: Val, tp: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)) {
@@ -280,7 +298,8 @@ pub fn xa_trdyn_mentions_p(stk: Val, tp: Val) -> Val {
 }
 
 /// Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
-pub fn xa_trdyn_has_nom_p(stk: Val) -> Val {
+// local
+fn xa_trdyn_has_nom_p(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)) {
@@ -331,7 +350,8 @@ pub fn xa_trdyn_chk_supers(ss: Val, tdisp: Val, binds: Val, ctx: Val, d: Val) ->
 }
 
 /// Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3.
-pub fn xa_trdyn_safe_try(tlow: Val, binds: Val, ctx: Val, d: Val) -> Val {
+// local
+fn xa_trdyn_safe_try(tlow: Val, binds: Val, ctx: Val, d: Val) -> Val {
     let trec = xa_trmp_trec(tlow, ctx);
     let tps = xa_trmp_trec_tps(trec);
     if al_truthy(&(trec)) {
@@ -346,7 +366,8 @@ pub fn xa_trdyn_safe_try(tlow: Val, binds: Val, ctx: Val, d: Val) -> Val {
 }
 
 /// Boolean form of the O2 / O3 method checks.
-pub fn xa_trdyn_methods_ok_p(recs: Val, tp: Val, binds: Val, tlow: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_methods_ok_p(recs: Val, tp: Val, binds: Val, tlow: Val, ctx: Val) -> Val {
     if recs.is_none() {
         true
     } else if (xa_trdyn_method_why(head(recs), tp, binds, tlow, ctx)).is_none() {
@@ -357,7 +378,8 @@ pub fn xa_trdyn_methods_ok_p(recs: Val, tp: Val, binds: Val, tlow: Val, ctx: Val
 }
 
 /// O2 / O3 with the Section 4.2 reason for each method of a trait.
-pub fn xa_trdyn_chk_methods(recs: Val, tp: Val, binds: Val, tlow: Val, tdisp: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_chk_methods(recs: Val, tp: Val, binds: Val, tlow: Val, tdisp: Val, ctx: Val) -> Val {
     if recs.is_none() {
         true
     } else {
@@ -371,7 +393,8 @@ pub fn xa_trdyn_chk_methods(recs: Val, tp: Val, binds: Val, tlow: Val, tdisp: Va
 }
 
 /// Reason one method breaks O2 or O3, or nil.
-pub fn xa_trdyn_method_why(r: Val, tp: Val, binds: Val, tlow: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_method_why(r: Val, tp: Val, binds: Val, tlow: Val, ctx: Val) -> Val {
     let ps = nth(2, r);
     let p0 = (if pairp(ps) { tail(head(ps)) } else { None });
     if (pairp(ps) && (symbolp(p0) && ((!p0.is_none()) && (string_downcase(p0.to_string()) == tp)))).is_none() {
@@ -387,7 +410,8 @@ pub fn xa_trdyn_method_why(r: Val, tp: Val, binds: Val, tlow: Val, ctx: Val) -> 
 }
 
 /// Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check).
-pub fn xa_trdyn_bind_ty(ty: Val, binds: Val, tp: Val) -> Val {
+// local
+fn xa_trdyn_bind_ty(ty: Val, binds: Val, tp: Val) -> Val {
     if binds.is_none() {
         ty
     } else if (pairp(ty) &&
@@ -407,12 +431,14 @@ pub fn xa_trdyn_bind_ty(ty: Val, binds: Val, tp: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion.
-pub fn xa_trdyn_bind_ty1(ty: Val, binds: Val, tp: Val) -> Val {
+// local
+fn xa_trdyn_bind_ty1(ty: Val, binds: Val, tp: Val) -> Val {
     xa_trdyn_bind_ty(ty, binds, tp)
 }
 
 /// Substitutes bindings in each type of a list.
-pub fn xa_trdyn_bind_tys(tys: Val, binds: Val, tp: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_bind_tys(tys: Val, binds: Val, tp: Val, acc: Val) -> Val {
     if tys.is_none() {
         reverse(acc)
     } else {
@@ -421,7 +447,8 @@ pub fn xa_trdyn_bind_tys(tys: Val, binds: Val, tp: Val, acc: Val) -> Val {
 }
 
 /// The binding of one associated type name, or nil.
-pub fn xa_trdyn_bind_of(nm: Val, binds: Val) -> Val {
+// local
+fn xa_trdyn_bind_of(nm: Val, binds: Val) -> Val {
     if binds.is_none() {
         None
     } else if (xa_tr_base_name(head(head(binds))) == nm) {
@@ -433,7 +460,8 @@ pub fn xa_trdyn_bind_of(nm: Val, binds: Val) -> Val {
 
 /// First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
 /// `(assoc . method)`, or nil.
-pub fn xa_trdyn_unbound_assoc(order: Val, binds: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_unbound_assoc(order: Val, binds: Val, ctx: Val) -> Val {
     if order.is_none() {
         None
     } else {
@@ -450,7 +478,8 @@ pub fn xa_trdyn_unbound_assoc(order: Val, binds: Val, ctx: Val) -> Val {
 }
 
 /// First projection `(A self)` in a type list naming a declared associated type with no binding, or nil.
-pub fn xa_trdyn_proj_in(stk: Val, tp: Val, assocs: Val, binds: Val) -> Val {
+// local
+fn xa_trdyn_proj_in(stk: Val, tp: Val, assocs: Val, binds: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)).is_none() {
@@ -494,7 +523,8 @@ pub fn xa_trdyn_proj_in(stk: Val, tp: Val, assocs: Val, binds: Val) -> Val {
 }
 
 /// Tests whether an associated type name is declared by a trait record's assoc list.
-pub fn xa_trdyn_assoc_declared_p(nm: Val, assocs: Val) -> Val {
+// local
+fn xa_trdyn_assoc_declared_p(nm: Val, assocs: Val) -> Val {
     if assocs.is_none() {
         None
     } else if (xa_tr_base_name(head(head(assocs))) == nm) {
@@ -505,7 +535,8 @@ pub fn xa_trdyn_assoc_declared_p(nm: Val, assocs: Val) -> Val {
 }
 
 /// Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
-pub fn xa_trdyn_tag_mode(xs: Val, mode: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_tag_mode(xs: Val, mode: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_trdyn_tag_mode(tail(xs), mode, cons(cons(head(xs), mode), acc))
     } else if xs.is_none() {
@@ -516,7 +547,8 @@ pub fn xa_trdyn_tag_mode(xs: Val, mode: Val, acc: Val) -> Val {
 }
 
 /// Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
-pub fn xa_trdyn_push_mode(xs: Val, mode: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_push_mode(xs: Val, mode: Val, rem: Val) -> Val {
     if al_truthy(&(xa_asm_proper_list_p(xs))) {
         xa_append_fast(xa_trdyn_tag_mode(xs, mode, None), rem)
     } else {
@@ -525,7 +557,8 @@ pub fn xa_trdyn_push_mode(xs: Val, mode: Val, rem: Val) -> Val {
 }
 
 /// Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
-pub fn xa_trdyn_col_params(ps: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_params(ps: Val, rem: Val) -> Val {
     if (!pairp(ps)) {
         rem
     } else {
@@ -541,7 +574,8 @@ pub fn xa_trdyn_col_params(ps: Val, rem: Val) -> Val {
 
 /// Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
 /// typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
-pub fn xa_trdyn_col_bnds(bs: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_bnds(bs: Val, rem: Val) -> Val {
     if (!pairp(bs)) {
         rem
     } else {
@@ -559,7 +593,8 @@ pub fn xa_trdyn_col_bnds(bs: Val, rem: Val) -> Val {
 }
 
 /// Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
-pub fn xa_trdyn_col_some(spec: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_some(spec: Val, rem: Val) -> Val {
     if (!pairp(spec)) {
         rem
     } else if symbolp(head(spec)) {
@@ -578,7 +613,8 @@ pub fn xa_trdyn_col_some(spec: Val, rem: Val) -> Val {
 }
 
 /// Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
-pub fn xa_trdyn_col_sig_tail(xs: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_sig_tail(xs: Val, rem: Val) -> Val {
     if (pairp(xs) &&
         symbolp(head(xs)) &&
         (!head(xs).is_none()) &&
@@ -591,12 +627,14 @@ pub fn xa_trdyn_col_sig_tail(xs: Val, rem: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
-pub fn xa_trdyn_col_sfields1(fs: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_sfields1(fs: Val, rem: Val) -> Val {
     xa_trdyn_col_sfields(fs, rem)
 }
 
 /// Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
-pub fn xa_trdyn_col_sfields(fs: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_sfields(fs: Val, rem: Val) -> Val {
     if (!pairp(fs)) {
         rem
     } else {
@@ -607,7 +645,8 @@ pub fn xa_trdyn_col_sfields(fs: Val, rem: Val) -> Val {
 }
 
 /// Pushes `data` variant specs `(V field...)` onto `rem`.
-pub fn xa_trdyn_col_dvars(vs: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_dvars(vs: Val, rem: Val) -> Val {
     if (!pairp(vs)) {
         rem
     } else {
@@ -617,7 +656,8 @@ pub fn xa_trdyn_col_dvars(vs: Val, rem: Val) -> Val {
 }
 
 /// Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
-pub fn xa_trdyn_col_case_cls(cls: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_case_cls(cls: Val, rem: Val) -> Val {
     if (!pairp(cls)) {
         rem
     } else {
@@ -627,7 +667,8 @@ pub fn xa_trdyn_col_case_cls(cls: Val, rem: Val) -> Val {
 }
 
 /// Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
-pub fn xa_trdyn_col_mcls(cls: Val, recv_p: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_mcls(cls: Val, recv_p: Val, rem: Val) -> Val {
     if (!pairp(cls)) {
         rem
     } else {
@@ -650,7 +691,8 @@ pub fn xa_trdyn_col_mcls(cls: Val, recv_p: Val, rem: Val) -> Val {
 }
 
 /// Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
-pub fn xa_trdyn_col_rec_items(its: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_rec_items(its: Val, rem: Val) -> Val {
     if (!pairp(its)) {
         rem
     } else {
@@ -676,7 +718,8 @@ pub fn xa_trdyn_col_rec_items(its: Val, rem: Val) -> Val {
 }
 
 /// Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
-pub fn xa_trdyn_col_impl(es: Val, rem: Val) -> Val {
+// local
+fn xa_trdyn_col_impl(es: Val, rem: Val) -> Val {
     if (!pairp(es)) {
         rem
     } else {
@@ -691,7 +734,8 @@ pub fn xa_trdyn_col_impl(es: Val, rem: Val) -> Val {
 }
 
 /// Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
-pub fn xa_trdyn_col_expr_step(x: Val, rem: Val, acc: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_col_expr_step(x: Val, rem: Val, acc: Val, ctx: Val) -> Val {
     if (!(symbolp(head(x)) && (!head(x).is_none()))) {
         xa_trdyn_collect_m(xa_trdyn_push_mode(x, sym("expr"), rem), acc, ctx)
     } else {
@@ -766,7 +810,8 @@ pub fn xa_trdyn_col_expr_step(x: Val, rem: Val, acc: Val, ctx: Val) -> Val {
 /// Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
 /// and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
 /// datum lists as dyn types.
-pub fn xa_trdyn_collect_m(stk: Val, acc: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_collect_m(stk: Val, acc: Val, ctx: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -813,13 +858,15 @@ pub fn xa_trdyn_collect(stk: Val, acc: Val, ctx: Val) -> Val {
 }
 
 /// Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
-pub fn xa_trdyn_collect_ty(stk: Val, acc: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_collect_ty(stk: Val, acc: Val, ctx: Val) -> Val {
     xa_trdyn_collect_m(xa_trdyn_tag_mode(stk, sym("ty"), None), acc, ctx)
 }
 
 /// Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 /// `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
-pub fn xa_trdyn_dyn_ty_p(x: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_dyn_ty_p(x: Val, ctx: Val) -> Val {
     if al_truthy(&(xa_trdyn_head_p(x, "dyn"))) {
         if pairp(tail(x)) {
             if tail(tail(x)).is_none() {
@@ -860,7 +907,8 @@ pub fn xa_trdyn_pack_form_p(x: Val) -> Val {
 
 /// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 /// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
-pub fn xa_trdyn_qq_form_p(x: Val) -> Val {
+// local
+fn xa_trdyn_qq_form_p(x: Val) -> Val {
     if al_truthy(&(xa_trdyn_head_p(x, "quasiquote"))) {
         (pairp(tail(x)) && tail(tail(x)).is_none())
     } else {
@@ -869,13 +917,15 @@ pub fn xa_trdyn_qq_form_p(x: Val) -> Val {
 }
 
 /// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
-pub fn xa_trdyn_qq_holes(x: Val, rest: Val) -> Val {
+// local
+fn xa_trdyn_qq_holes(x: Val, rest: Val) -> Val {
     xa_append_fast(xa_chk_push_qq_unq_raw(vec![cons(nth(1, x), 0)], None), rest)
 }
 
 /// Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 /// `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
-pub fn xa_trdyn_push_elems(x: Val, rest: Val) -> Val {
+// local
+fn xa_trdyn_push_elems(x: Val, rest: Val) -> Val {
     if al_truthy(&(xa_asm_proper_list_p(x))) {
         xa_append_fast(x, rest)
     } else {
@@ -905,7 +955,8 @@ pub fn xa_trdyn_chk_forge(stk: Val) -> Val {
 }
 
 /// Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`).
-pub fn xa_trdyn_gen_name_p(nm: Val) -> Val {
+// local
+fn xa_trdyn_gen_name_p(nm: Val) -> Val {
     (
         (
             (nm.len() > 10) &&
@@ -946,7 +997,8 @@ pub fn xa_trdyn_forms_use_p(forms: Val) -> Val {
 }
 
 /// Nominal type of one dyn spec, validating its trait, effect arguments and bindings.
-pub fn xa_trdyn_spec_type(spec: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_spec_type(spec: Val, ctx: Val) -> Val {
     let p = xa_trdyn_spec_parse_x(spec, ctx);
     let trec = xa_trmp_trec(nth(0, p), ctx);
     let tdisp = xa_tr_trait_disp(nth(0, p), ctx);
@@ -967,7 +1019,8 @@ pub fn xa_trdyn_spec_type(spec: Val, ctx: Val) -> Val {
 
 /// One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
 /// checks; returns `(names-avl . metas)`.
-pub fn xa_trdyn_metas(specs: Val, ctx: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_metas(specs: Val, ctx: Val, seen: Val, acc: Val) -> Val {
     if specs.is_none() {
         cons(seen, reverse(acc))
     } else {
@@ -985,7 +1038,8 @@ pub fn xa_trdyn_metas(specs: Val, ctx: Val, seen: Val, acc: Val) -> Val {
 /// The `(__xa_struct_meta " dyn:<t>" ...)` record of one nominal: slot 1 the receiver (`any`), then one field per
 /// slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
 /// parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
-pub fn xa_trdyn_struct_meta(tlow: Val, binds: Val, nm: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_struct_meta(tlow: Val, binds: Val, nm: Val, ctx: Val) -> Val {
     let trec = xa_trmp_trec(tlow, ctx);
     let tdisp = xa_tr_trait_disp(tlow, ctx);
     let order = xa_trdyn_slot_order(tlow, ctx);
@@ -1010,7 +1064,8 @@ pub fn xa_trdyn_struct_meta(tlow: Val, binds: Val, nm: Val, ctx: Val) -> Val {
 }
 
 /// `"fn"` kind strings, one per thunk field.
-pub fn xa_trdyn_fn_kinds(xs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_fn_kinds(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
@@ -1019,7 +1074,8 @@ pub fn xa_trdyn_fn_kinds(xs: Val, acc: Val) -> Val {
 }
 
 /// Thunk field types of the slot-order methods.
-pub fn xa_trdyn_field_types(order: Val, selft: Val, binds: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_field_types(order: Val, selft: Val, binds: Val, ctx: Val, acc: Val) -> Val {
     if order.is_none() {
         reverse(acc)
     } else {
@@ -1029,7 +1085,8 @@ pub fn xa_trdyn_field_types(order: Val, selft: Val, binds: Val, ctx: Val, acc: V
 
 /// Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
 /// all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
-pub fn xa_trdyn_method_fty(ent: Val, selft: Val, binds: Val, ctx: Val, sigma: Val) -> Val {
+// local
+fn xa_trdyn_method_fty(ent: Val, selft: Val, binds: Val, ctx: Val, sigma: Val) -> Val {
     let r = tail(ent);
     let tp = head(xa_trmp_trec_tps(xa_trmp_trec(head(ent), ctx)));
     let ps = xa_tref_subst(xa_trdyn_bind_tys(xa_trmp_pair_tys(tail(nth(2, r)), None), binds, tp, None), sigma);
@@ -1038,7 +1095,8 @@ pub fn xa_trdyn_method_fty(ent: Val, selft: Val, binds: Val, ctx: Val, sigma: Va
 }
 
 /// Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
-pub fn xa_trdyn_rw_ty(x: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_ty(x: Val, ctx: Val) -> Val {
     if pairp(x).is_none() {
         x
     } else if (al_truthy(&(xa_trdyn_head_p(x, "quote"))) || al_truthy(&(xa_trdyn_head_p(x, "__xa_vec_lit")))) {
@@ -1055,7 +1113,8 @@ pub fn xa_trdyn_rw_ty(x: Val, ctx: Val) -> Val {
 }
 
 /// Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
-pub fn xa_trdyn_rw_ty_elems(xs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_ty_elems(xs: Val, ctx: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_trdyn_rw_ty_elems(tail(xs), ctx, cons(xa_trdyn_rw_ty1(head(xs), ctx), acc))
     } else {
@@ -1064,12 +1123,14 @@ pub fn xa_trdyn_rw_ty_elems(xs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
-pub fn xa_trdyn_rw_ty1(x: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_ty1(x: Val, ctx: Val) -> Val {
     xa_trdyn_rw_ty(x, ctx)
 }
 
 /// Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
-pub fn xa_trdyn_rw_params(ps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_params(ps: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(ps)) {
         xa_rev_prepend(acc, ps)
     } else {
@@ -1084,7 +1145,8 @@ pub fn xa_trdyn_rw_params(ps: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
-pub fn xa_trdyn_rw_bnds(bs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_bnds(bs: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(bs)) {
         xa_rev_prepend(acc, bs)
     } else {
@@ -1105,7 +1167,8 @@ pub fn xa_trdyn_rw_bnds(bs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `if-some`/`when-some` binding spec.
-pub fn xa_trdyn_rw_some(spec: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_some(spec: Val, ctx: Val) -> Val {
     if (!pairp(spec)) {
         spec
     } else if symbolp(head(spec)) {
@@ -1124,7 +1187,8 @@ pub fn xa_trdyn_rw_some(spec: Val, ctx: Val) -> Val {
 }
 
 /// Rewrites `[-> ret] body...` tail of `def`/`lambda`.
-pub fn xa_trdyn_rw_sig_tail(xs: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_sig_tail(xs: Val, ctx: Val) -> Val {
     if (pairp(xs) &&
         symbolp(head(xs)) &&
         (!head(xs).is_none()) &&
@@ -1137,12 +1201,14 @@ pub fn xa_trdyn_rw_sig_tail(xs: Val, ctx: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
-pub fn xa_trdyn_rw_sfields1(fs: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_sfields1(fs: Val, ctx: Val) -> Val {
     xa_trdyn_rw_sfields(fs, ctx, None)
 }
 
 /// Rewrites `struct`/`defstruct` or `data`-variant field specs.
-pub fn xa_trdyn_rw_sfields(fs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_sfields(fs: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(fs)) {
         xa_rev_prepend(acc, fs)
     } else {
@@ -1153,7 +1219,8 @@ pub fn xa_trdyn_rw_sfields(fs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `data` variant specs `(V field...)`.
-pub fn xa_trdyn_rw_dvars(vs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_dvars(vs: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(vs)) {
         xa_rev_prepend(acc, vs)
     } else {
@@ -1164,7 +1231,8 @@ pub fn xa_trdyn_rw_dvars(vs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
-pub fn xa_trdyn_rw_case_cls(cls: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_case_cls(cls: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(cls)) {
         xa_rev_prepend(acc, cls)
     } else {
@@ -1175,7 +1243,8 @@ pub fn xa_trdyn_rw_case_cls(cls: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
-pub fn xa_trdyn_rw_pat(p: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_pat(p: Val, ctx: Val) -> Val {
     if (!pairp(p)) {
         p
     } else if (al_truthy(&(xa_trdyn_head_p(p, "quote"))) || al_truthy(&(xa_trdyn_head_p(p, "__xa_vec_lit")))) {
@@ -1192,12 +1261,14 @@ pub fn xa_trdyn_rw_pat(p: Val, ctx: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
-pub fn xa_trdyn_rw_pat1(p: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_pat1(p: Val, ctx: Val) -> Val {
     xa_trdyn_rw_pat(p, ctx)
 }
 
 /// Rewrites sub-pattern list elements in `'pat` mode.
-pub fn xa_trdyn_rw_pat_elems(xs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_pat_elems(xs: Val, ctx: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_trdyn_rw_pat_elems(tail(xs), ctx, cons(xa_trdyn_rw_pat1(head(xs), ctx), acc))
     } else {
@@ -1206,7 +1277,8 @@ pub fn xa_trdyn_rw_pat_elems(xs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `(record ...)` pattern field items.
-pub fn xa_trdyn_rw_rec_items(its: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_rec_items(its: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(its)) {
         xa_rev_prepend(acc, its)
     } else {
@@ -1232,7 +1304,8 @@ pub fn xa_trdyn_rw_rec_items(its: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `match` / `recv-match` clauses.
-pub fn xa_trdyn_rw_mcls(cls: Val, recv_p: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_mcls(cls: Val, recv_p: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(cls)) {
         xa_rev_prepend(acc, cls)
     } else {
@@ -1257,7 +1330,8 @@ pub fn xa_trdyn_rw_mcls(cls: Val, recv_p: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
-pub fn xa_trdyn_rw_impl(es: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_impl(es: Val, ctx: Val, acc: Val) -> Val {
     if (!pairp(es)) {
         xa_rev_prepend(acc, es)
     } else {
@@ -1369,7 +1443,8 @@ pub fn xa_trdyn_rw(x: Val, ctx: Val) -> Val {
 }
 
 /// Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written.
-pub fn xa_trdyn_rw_elems(xs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_elems(xs: Val, ctx: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_trdyn_rw_elems(tail(xs), ctx, cons(xa_trdyn_rw1(head(xs), ctx), acc))
     } else {
@@ -1378,13 +1453,15 @@ pub fn xa_trdyn_rw_elems(xs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
-pub fn xa_trdyn_rw1(x: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw1(x: Val, ctx: Val) -> Val {
     xa_trdyn_rw(x, ctx)
 }
 
 /// Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
 /// templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
-pub fn xa_trdyn_rw_qq(x: Val, depth: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_qq(x: Val, depth: Val, ctx: Val) -> Val {
     if pairp(x).is_none() {
         x
     } else if ((al_truthy(&(xa_trdyn_head_p(x, "unquote"))) ||
@@ -1409,7 +1486,8 @@ pub fn xa_trdyn_rw_qq(x: Val, depth: Val, ctx: Val) -> Val {
 }
 
 /// Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
-pub fn xa_trdyn_rw_qq_elems(xs: Val, depth: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_qq_elems(xs: Val, depth: Val, ctx: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_trdyn_rw_qq_elems(tail(xs), depth, ctx, cons(xa_trdyn_rw_qq1(head(xs), depth, ctx), acc))
     } else {
@@ -1418,7 +1496,8 @@ pub fn xa_trdyn_rw_qq_elems(xs: Val, depth: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
-pub fn xa_trdyn_rw_qq1(x: Val, depth: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_qq1(x: Val, depth: Val, ctx: Val) -> Val {
     xa_trdyn_rw_qq(x, depth, ctx)
 }
 
@@ -1449,7 +1528,8 @@ pub fn xa_trdyn_pass_a(forms0: Val, r: Val) -> Val {
 }
 
 /// Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records).
-pub fn xa_trdyn_trait_names(forms: Val, ifm: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_trait_names(forms: Val, ifm: Val, acc: Val) -> Val {
     if pairp(forms) {
         let f = head(forms);
         let h = (if (al_truthy(&(xa_trdyn_head_p(f, "trait"))) && pairp(tail(f))) { nth(1, f) } else { None });
@@ -1472,7 +1552,8 @@ pub fn xa_trdyn_trait_names(forms: Val, ifm: Val, acc: Val) -> Val {
 
 /// Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
 /// the dyn rewrite, so their dyn types need the nominal structs too).
-pub fn xa_trdyn_trec_specs(tns: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_trec_specs(tns: Val, ctx: Val, acc: Val) -> Val {
     if tns.is_none() {
         acc
     } else {
@@ -1482,12 +1563,14 @@ pub fn xa_trdyn_trec_specs(tns: Val, ctx: Val, acc: Val) -> Val {
 
 /// Every method parameter and result type of a trait record (slot 2 holds the method records
 /// `(_ name ((param . type) ...) ret ...)`).
-pub fn xa_trdyn_trec_types(trec: Val) -> Val {
+// local
+fn xa_trdyn_trec_types(trec: Val) -> Val {
     xa_trdyn_mrec_types((if pairp(trec) { xa_nth_safe(2, trec) } else { None }), None)
 }
 
 /// Parameter and result types of a list of method records.
-pub fn xa_trdyn_mrec_types(recs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_mrec_types(recs: Val, acc: Val) -> Val {
     if pairp(recs).is_none() {
         acc
     } else {
@@ -1501,7 +1584,8 @@ pub fn xa_trdyn_mrec_types(recs: Val, acc: Val) -> Val {
 }
 
 /// Types of `(param . type)` pairs.
-pub fn xa_trdyn_ptypes(ps: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_ptypes(ps: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         acc
     } else {
@@ -1510,12 +1594,14 @@ pub fn xa_trdyn_ptypes(ps: Val, acc: Val) -> Val {
 }
 
 /// A trait record with the dyn types of its method parameters and results rewritten to nominals.
-pub fn xa_trdyn_rw_trec(trec: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_trec(trec: Val, ctx: Val) -> Val {
     xa_tref_put_nth(trec, 2, xa_trdyn_rw_mrecs(nth(2, trec), ctx, None), None)
 }
 
 /// Method records with their parameter types and result rewritten.
-pub fn xa_trdyn_rw_mrecs(recs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_mrecs(recs: Val, ctx: Val, acc: Val) -> Val {
     if pairp(recs).is_none() {
         reverse(acc)
     } else {
@@ -1537,7 +1623,8 @@ pub fn xa_trdyn_rw_mrecs(recs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// `(param . type)` pairs with each type rewritten.
-pub fn xa_trdyn_rw_ps(ps: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_ps(ps: Val, ctx: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else {
@@ -1554,7 +1641,8 @@ pub fn xa_trdyn_rw_ps(ps: Val, ctx: Val, acc: Val) -> Val {
 
 /// Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
 /// against the nominal types callers use.
-pub fn xa_trdyn_rw_trecs(tns: Val, ctx0: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_trecs(tns: Val, ctx0: Val, ctx: Val) -> Val {
     if tns.is_none() {
         ctx
     } else {
@@ -1569,7 +1657,8 @@ pub fn xa_trdyn_rw_trecs(tns: Val, ctx0: Val, ctx: Val) -> Val {
 
 /// Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
 /// into `ctx` before `xa-trdyn-pass-a` ran.
-pub fn xa_trdyn_ab_specs(notes: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_ab_specs(notes: Val, ctx: Val, acc: Val) -> Val {
     if notes.is_none() {
         acc
     } else {
@@ -1578,7 +1667,8 @@ pub fn xa_trdyn_ab_specs(notes: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Collects dyn specs from one `(name . type)` associated-type binding list.
-pub fn xa_trdyn_ab_bind_specs(bs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_ab_bind_specs(bs: Val, ctx: Val, acc: Val) -> Val {
     if bs.is_none() {
         acc
     } else {
@@ -1587,7 +1677,8 @@ pub fn xa_trdyn_ab_bind_specs(bs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list.
-pub fn xa_trdyn_rw_ab_binds(bs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_ab_binds(bs: Val, ctx: Val, acc: Val) -> Val {
     if bs.is_none() {
         reverse(acc)
     } else {
@@ -1596,7 +1687,8 @@ pub fn xa_trdyn_rw_ab_binds(bs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records.
-pub fn xa_trdyn_rw_pp_recs(recs: Val, ctx: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_rw_pp_recs(recs: Val, ctx: Val, acc: Val) -> Val {
     if recs.is_none() {
         reverse(acc)
     } else {
@@ -1613,7 +1705,8 @@ pub fn xa_trdyn_rw_pp_recs(recs: Val, ctx: Val, acc: Val) -> Val {
 }
 
 /// Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`.
-pub fn xa_trdyn_rw_ab_all(notes: Val, ctx0: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_rw_ab_all(notes: Val, ctx0: Val, ctx: Val) -> Val {
     if notes.is_none() {
         ctx
     } else {
@@ -1622,7 +1715,8 @@ pub fn xa_trdyn_rw_ab_all(notes: Val, ctx0: Val, ctx: Val) -> Val {
 }
 
 /// Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes.
-pub fn xa_trdyn_rw_ab_loop(notes: Val, ctx0: Val, ctx: Val, ppseen: Val, nacc: Val) -> Val {
+// local
+fn xa_trdyn_rw_ab_loop(notes: Val, ctx0: Val, ctx: Val, ppseen: Val, nacc: Val) -> Val {
     if notes.is_none() {
         xa_avl_put(" ?mpimpls", reverse(nacc), ctx)
     } else {
@@ -1672,7 +1766,8 @@ pub fn xa_trdyn_rw_ab_loop(notes: Val, ctx0: Val, ctx: Val, ppseen: Val, nacc: V
 }
 
 /// Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`.
-pub fn xa_trdyn_nom_info(nm: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_nom_info(nm: Val, ctx: Val) -> Val {
     let h = xa_avl_get(concat("dyn:", nm), ctx);
     if h.is_none() {
         vec![xa_trdyn_name_trait(nm), None]
@@ -1692,7 +1787,8 @@ pub fn xa_trdyn_note_noms(specs: Val, ctx: Val) -> Val {
 }
 
 /// Effect sets a dyn nominal type carries (its effect arguments in normal form).
-pub fn xa_trdyn_ty_sets(ty: Val) -> Val {
+// local
+fn xa_trdyn_ty_sets(ty: Val) -> Val {
     if pairp(ty) {
         xa_tref_norm_sets(tail(ty), None, None)
     } else {
@@ -1701,13 +1797,15 @@ pub fn xa_trdyn_ty_sets(ty: Val) -> Val {
 }
 
 /// Display of a dyn nominal type as its source spec, `(source !fs)`.
-pub fn xa_trdyn_show(ty: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_show(ty: Val, ctx: Val) -> Val {
     let nm = xa_trdyn_ty_name(ty);
     concat("(", concat(xa_tr_trait_disp(xa_trdyn_name_trait(nm), ctx), concat(xa_trdyn_show_sets(xa_trdyn_ty_sets(ty), ""), concat(xa_trdyn_show_binds(nth(1, xa_trdyn_nom_info(nm, ctx)), ""), ")"))))
 }
 
 /// Space-led display of `(= (A) T)` bindings.
-pub fn xa_trdyn_show_binds(bs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_show_binds(bs: Val, acc: Val) -> Val {
     if bs.is_none() {
         acc
     } else {
@@ -1716,7 +1814,8 @@ pub fn xa_trdyn_show_binds(bs: Val, acc: Val) -> Val {
 }
 
 /// Space-led display of a list of sets.
-pub fn xa_trdyn_show_sets(sets: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_show_sets(sets: Val, acc: Val) -> Val {
     if sets.is_none() {
         acc
     } else {
@@ -1771,7 +1870,8 @@ pub fn xa_trdyn_chk_pack_effs(teps: Val, vars: Val, eff: Val, req: Val, tdisp: V
 }
 
 /// Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own.
-pub fn xa_trdyn_chk_pack_binds(binds: Val, tlow: Val, c: Val, tdisp: Val, cshow: Val, spec: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_chk_pack_binds(binds: Val, tlow: Val, c: Val, tdisp: Val, cshow: Val, spec: Val, ctx: Val) -> Val {
     if binds.is_none() {
         true
     } else {
@@ -1807,7 +1907,8 @@ pub fn xa_trdyn_chk_pack_binds(binds: Val, tlow: Val, c: Val, tdisp: Val, cshow:
 /// Binding of an associated type at receiver `c` that no concrete `ab:` record holds directly (a parameterized
 /// impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
 /// every impl, as `(name . type)`, or nil when no impl selects it.
-pub fn xa_trdyn_proj_bind(aname: Val, c: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_proj_bind(aname: Val, c: Val, ctx: Val) -> Val {
     let proj = vec![string_to_symbol(aname), c];
     let nt = if al_truthy(&(xa_trat_proj_p(proj, ctx))) {
         xa_trat_normalize(proj, ctx, None)
@@ -1825,7 +1926,8 @@ pub fn xa_trdyn_proj_bind(aname: Val, c: Val, ctx: Val) -> Val {
 /// The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
 /// `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
 /// `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
-pub fn xa_trdyn_thunk_name(nm: Val, tlow: Val, comp: Val, m: Val) -> Val {
+// local
+fn xa_trdyn_thunk_name(nm: Val, tlow: Val, comp: Val, m: Val) -> Val {
     let tail_2 = concat(xa_tr_zenc(tlow), concat("_", concat(xa_tr_zenc(comp), concat("_", xa_tr_zenc(xa_tr_base_name(m))))));
     if (nm == xa_trdyn_nom_name(tlow, None)) {
         concat("__xat_dyn_", tail_2)
@@ -1835,7 +1937,8 @@ pub fn xa_trdyn_thunk_name(nm: Val, tlow: Val, comp: Val, m: Val) -> Val {
 }
 
 /// Typed thunk parameters `((p1 A1) ...)`.
-pub fn xa_trdyn_thunk_ps(tys: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_thunk_ps(tys: Val, i: Val, acc: Val) -> Val {
     if tys.is_none() {
         reverse(acc)
     } else {
@@ -1992,7 +2095,8 @@ pub fn xa_trdyn_erasable_p(c: Val, binds: Val, tlow: Val, tps: Val, ctx: Val) ->
 }
 
 /// True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
-pub fn xa_trdyn_free_impls_p(tls: Val, head_2: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_free_impls_p(tls: Val, head_2: Val, ctx: Val) -> Val {
     if tls.is_none() {
         true
     } else {
@@ -2010,7 +2114,8 @@ pub fn xa_trdyn_free_impls_p(tls: Val, head_2: Val, ctx: Val) -> Val {
 }
 
 /// True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
-pub fn xa_trdyn_cps_free_p(cps: Val) -> Val {
+// local
+fn xa_trdyn_cps_free_p(cps: Val) -> Val {
     if cps.is_none() {
         true
     } else if (pairp(head(cps)) && tail(head(cps)).is_none()) {
@@ -2023,12 +2128,14 @@ pub fn xa_trdyn_cps_free_p(cps: Val) -> Val {
 /// The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
 /// replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
 /// own header parameters instead of fixing them, and its name differs from every concrete instance.
-pub fn xa_trdyn_mark(c: Val) -> Val {
+// local
+fn xa_trdyn_mark(c: Val) -> Val {
     cons(head(c), xa_trdyn_marks(tail(c), None))
 }
 
 /// One `__xat_any` marker per element of a list.
-pub fn xa_trdyn_marks(xs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_marks(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         acc
     } else {
@@ -2037,12 +2144,14 @@ pub fn xa_trdyn_marks(xs: Val, acc: Val) -> Val {
 }
 
 /// Tests whether a type is the `__xat_any` marker.
-pub fn xa_trdyn_mark_p(x: Val) -> Val {
+// local
+fn xa_trdyn_mark_p(x: Val) -> Val {
     (symbolp(x) && ((!x.is_none()) && (string_downcase(x.to_string()) == "__xat_any")))
 }
 
 /// The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
-pub fn xa_trdyn_unmark(c: Val) -> Val {
+// local
+fn xa_trdyn_unmark(c: Val) -> Val {
     if (pairp(c) &&
         al_truthy(&(xa_asm_proper_list_p(c))) &&
         al_truthy(&(xa_trdyn_some_mark_p(tail(c))))) {
@@ -2053,7 +2162,8 @@ pub fn xa_trdyn_unmark(c: Val) -> Val {
 }
 
 /// Tests whether a list holds a `__xat_any` marker.
-pub fn xa_trdyn_some_mark_p(xs: Val) -> Val {
+// local
+fn xa_trdyn_some_mark_p(xs: Val) -> Val {
     if pairp(xs).is_none() {
         None
     } else if al_truthy(&(xa_trdyn_mark_p(head(xs)))) {
@@ -2064,7 +2174,8 @@ pub fn xa_trdyn_some_mark_p(xs: Val) -> Val {
 }
 
 /// Each marker of a list replaced by `any`.
-pub fn xa_trdyn_unmarks(xs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_unmarks(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         reverse(acc)
     } else {
@@ -2123,7 +2234,8 @@ pub fn xa_trdyn_unmark_env(tvs: Val, benv: Val) -> Val {
 }
 
 /// The concrete-receiver half of `xa-trdyn-rw-pack`.
-pub fn xa_trdyn_rw_pack_c(nt: Val, nm: Val, info: Val, tlow: Val, tdisp: Val, e: Val, c: Val, ctx: Val, st: Val) -> Val {
+// local
+fn xa_trdyn_rw_pack_c(nt: Val, nm: Val, info: Val, tlow: Val, tdisp: Val, e: Val, c: Val, ctx: Val, st: Val) -> Val {
     let cshow = xa_tr_ty_show(xa_trdyn_unmark(c));
     let spec = (&(xa_trdyn_show(nt, ctx))[1..((xa_trdyn_show(nt, ctx)).len() - 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let _im = if al_truthy(&(xa_trmp_has_impl_p(tlow, vec![c], ctx, 0))) {
@@ -2163,7 +2275,8 @@ pub fn xa_trdyn_rw_pack_c(nt: Val, nm: Val, info: Val, tlow: Val, tdisp: Val, e:
 }
 
 /// Index of a method in a slot order, or -1.
-pub fn xa_trdyn_slot_of(m: Val, order: Val, i: Val) -> Val {
+// local
+fn xa_trdyn_slot_of(m: Val, order: Val, i: Val) -> Val {
     if order.is_none() {
         -1
     } else if (nth(0, tail(head(order))) == m) {
@@ -2188,7 +2301,8 @@ pub fn xa_trdyn_recv_p(tys: Val) -> Val {
 
 /// The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
 /// sibling's transported template still spells in source form.
-pub fn xa_trdyn_nominal(x: Val, ctx: Val) -> Val {
+// local
+fn xa_trdyn_nominal(x: Val, ctx: Val) -> Val {
     if (!xa_trdyn_ty_name(x).is_none()) {
         xa_trdyn_unref(x)
     } else if (al_truthy(&(xa_trdyn_head_p(x, "dyn"))) && pairp(tail(x))) {
@@ -2311,7 +2425,8 @@ pub fn xa_trdyn_mspec(args: Val) -> Val {
 }
 
 /// Lowercase kind of a marker spec (`"__xa_dynm"`, ...).
-pub fn xa_trdyn_mkind(spec: Val) -> Val {
+// local
+fn xa_trdyn_mkind(spec: Val) -> Val {
     string_downcase(head(spec).to_string())
 }
 
@@ -2329,7 +2444,8 @@ pub fn xa_trdyn_rw_marker(hd: Val, args: Val, st: Val) -> Val {
 }
 
 /// Checker raw-type evaluation of a quoted type.
-pub fn xa_trdyn_raw(rawt: Val, state: Val) -> Val {
+// local
+fn xa_trdyn_raw(rawt: Val, state: Val) -> Val {
     xa_gtyp_raw_eval(rawt, state[7], state[3], None)
 }
 
@@ -2392,7 +2508,8 @@ pub fn xa_trdyn_eval_pack(spec: Val, rhs: Val, env: Val, kstk: Val, state: Val, 
 /// A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
 /// variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
 /// so a marker on anything else keeps the call's own type and the ordinary checks apply.
-pub fn xa_trdyn_eval_null(spec: Val, rhs: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
+// local
+fn xa_trdyn_eval_null(spec: Val, rhs: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
     let r = xa_gtyp_eval(rhs, env, None, state, dyn_);
     let dt = xa_trdyn_raw(nth(1, spec), state);
     let ct = xa_gtyp_deref(head(r), head(tail(r)));
@@ -2456,7 +2573,8 @@ pub fn xa_trdyn_null_ok_p(rhs: Val, ct: Val, dt: Val, env: Val, state: Val) -> V
 }
 
 /// Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
-pub fn xa_trdyn_null_xctor_p(nm: Val, tname: Val, st0: Val) -> Val {
+// local
+fn xa_trdyn_null_xctor_p(nm: Val, tname: Val, st0: Val) -> Val {
     let k = xa_sb_get_val(concat(" ?xnull:", string_downcase(nm)), st0);
     (
         numberp(k) &&
@@ -2465,7 +2583,8 @@ pub fn xa_trdyn_null_xctor_p(nm: Val, tname: Val, st0: Val) -> Val {
 }
 
 /// Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
-pub fn xa_trdyn_null_ctor_p(frec: Val, tname: Val, st0: Val) -> Val {
+// local
+fn xa_trdyn_null_ctor_p(frec: Val, tname: Val, st0: Val) -> Val {
     let b = if (pairp(frec) &&
             (xa_list_len(frec) == 4) &&
             (nth(2, frec)).is_none() &&
@@ -2501,7 +2620,8 @@ pub fn xa_trdyn_null_ctor_p(frec: Val, tname: Val, st0: Val) -> Val {
 
 /// Checks a marker's receiver expression against the type the marker records, like an argument against a
 /// parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
-pub fn xa_trdyn_chk_recv(e: Val, exp: Val, env: Val, state: Val, dyn_: Val) -> Val {
+// local
+fn xa_trdyn_chk_recv(e: Val, exp: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let r = xa_gtyp_eval(e, env, None, state, dyn_);
     let ur = xa_gtyp_unify_one(head(r), exp, tail(r));
     if al_truthy(&(head(ur))) {
@@ -2527,7 +2647,8 @@ pub fn xa_trdyn_cty_name(t0: Val) -> Val {
 
 /// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
 /// `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
-pub fn xa_trdyn_cty_find(stk: Val, n: Val) -> Val {
+// local
+fn xa_trdyn_cty_find(stk: Val, n: Val) -> Val {
     if (stk.is_none() || (n > 256)) {
         None
     } else if (!xa_trdyn_cty_name(head(stk)).is_none()) {
@@ -2598,7 +2719,8 @@ pub fn xa_trdyn_bi_opaque(hn: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val 
 }
 
 /// Opacity check of argument positions `i` up to (not including) `lim`.
-pub fn xa_trdyn_opaque_args(hn: Val, vals: Val, state: Val, dyn_: Val, i: Val, lim: Val) -> Val {
+// local
+fn xa_trdyn_opaque_args(hn: Val, vals: Val, state: Val, dyn_: Val, i: Val, lim: Val) -> Val {
     if (pairp(vals).is_none() || (i >= lim)) {
         true
     } else {
@@ -2608,7 +2730,8 @@ pub fn xa_trdyn_opaque_args(hn: Val, vals: Val, state: Val, dyn_: Val, i: Val, l
 }
 
 /// Opacity check of the key positions (even indices) of a `map` literal.
-pub fn xa_trdyn_opaque_keys(hn: Val, vals: Val, state: Val, dyn_: Val) -> Val {
+// local
+fn xa_trdyn_opaque_keys(hn: Val, vals: Val, state: Val, dyn_: Val) -> Val {
     if pairp(vals).is_none() {
         true
     } else {
@@ -2680,7 +2803,8 @@ pub fn xa_trdyn_stub_fix(stub: Val, ifm: Val, mod_: Val) -> Val {
 }
 
 /// Registers the metadata-only struct of each spec's nominal unless the module's type table already has it.
-pub fn xa_trdyn_reg_structs(specs: Val, ctx: Val, mod_: Val) -> Val {
+// local
+fn xa_trdyn_reg_structs(specs: Val, ctx: Val, mod_: Val) -> Val {
     if specs.is_none() {
         mod_
     } else {
@@ -2710,7 +2834,8 @@ pub fn xa_trdyn_post_alias(forms: Val, ctx: Val) -> Val {
 }
 
 /// Names of the dyn metadata structs a form list already declares, as an AVL set.
-pub fn xa_trdyn_declared(forms: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_declared(forms: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
         acc
     } else if (al_truthy(&(xa_trdyn_head_p(head(forms), "__xa_struct_meta"))) &&
@@ -2740,7 +2865,8 @@ pub fn xa_trdyn_canon(x: Val) -> Val {
 }
 
 /// `xa-trdyn-canon` over each element of a list.
-pub fn xa_trdyn_canon_elems(xs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_canon_elems(xs: Val, acc: Val) -> Val {
     if pairp(xs) {
         xa_trdyn_canon_elems(tail(xs), cons(xa_trdyn_canon1(head(xs)), acc))
     } else {
@@ -2749,12 +2875,14 @@ pub fn xa_trdyn_canon_elems(xs: Val, acc: Val) -> Val {
 }
 
 /// Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion.
-pub fn xa_trdyn_canon1(x: Val) -> Val {
+// local
+fn xa_trdyn_canon1(x: Val) -> Val {
     xa_trdyn_canon(x)
 }
 
 /// Normal-form effect arguments of a dyn spec (bindings kept as written).
-pub fn xa_trdyn_canon_args(xs: Val, acc: Val) -> Val {
+// local
+fn xa_trdyn_canon_args(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_tref_effarg_p(head(xs)))) {

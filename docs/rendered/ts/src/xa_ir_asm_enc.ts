@@ -68,7 +68,8 @@ function xaChkI32Lbl(n: bigint, lbl: unknown): unknown {
 }
 
 /** Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail. */
-export function xaMemTailLen(base: bigint, disp: bigint): bigint {
+// local
+function xaMemTailLen(base: bigint, disp: bigint): bigint {
   const bl = (base & 7n);
   const sib = ((bl === 4n) ? 1n : 0n);
   if (((disp === 0n) && (!(bl === 5n)))) {
@@ -91,7 +92,8 @@ export function xaIdxDisp(ins: readonly unknown[]): bigint {
 }
 
 /** Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0). */
-export function xaIdxDispTailLen(base: bigint, disp: bigint): bigint {
+// local
+function xaIdxDispTailLen(base: bigint, disp: bigint): bigint {
   const bl = (base & 7n);
   if (((disp === 0n) && (!(bl === 5n)))) {
     return 2n;
@@ -123,7 +125,8 @@ export function xaAlign64Pad(n: bigint): bigint {
 }
 
 /** Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos. */
-export function xaAlignOpPad(ins: unknown, pos: bigint, mask: bigint): bigint {
+// local
+function xaAlignOpPad(ins: unknown, pos: bigint, mask: bigint): bigint {
   if (pairp(tail(ins))) {
     return nth(1n, ins);
   } else {
@@ -724,7 +727,8 @@ export function xaMovriSize(dst: unknown, imm: unknown): unknown {
 }
 
 /** Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32. */
-export function xaTestriSize(dst: unknown, imm: unknown): unknown {
+// local
+function xaTestriSize(dst: unknown, imm: unknown): unknown {
   if (((imm >= 0n) && (imm <= 127n))) {
     return xaTestri8Size(dst);
   } else {
@@ -733,7 +737,8 @@ export function xaTestriSize(dst: unknown, imm: unknown): unknown {
 }
 
 /** Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX). */
-export function xaTestri8Size(dst: unknown): unknown {
+// local
+function xaTestri8Size(dst: unknown): unknown {
   if ((dst === 0n)) {
     return 2n;
   } else if ((dst <= 3n)) {
@@ -744,7 +749,8 @@ export function xaTestri8Size(dst: unknown): unknown {
 }
 
 /** Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32. */
-export function xaImm8Or32Size(imm: unknown): unknown {
+// local
+function xaImm8Or32Size(imm: unknown): unknown {
   if (al_truthy(xaI8Fits(imm))) {
     return 4n;
   } else {
@@ -764,7 +770,8 @@ export function xaAluriSize(dst: unknown, imm: unknown): unknown {
 }
 
 /** x86 has an implicit-one immediate shift encoding that omits the count byte. */
-export function xaShiftriSize(cnt: unknown): unknown {
+// local
+function xaShiftriSize(cnt: unknown): unknown {
   if ((cnt === 1n)) {
     return 3n;
   } else {
@@ -773,7 +780,8 @@ export function xaShiftriSize(cnt: unknown): unknown {
 }
 
 /** Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte. */
-export function xaAluRrOpcode(op: unknown): unknown {
+// local
+function xaAluRrOpcode(op: unknown): unknown {
   switch (op) {
     case 23n:
     {
@@ -819,7 +827,8 @@ export function xaAluRrOpcode(op: unknown): unknown {
 }
 
 /** Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7). */
-export function xaAluRiExt(op: unknown): unknown {
+// local
+function xaAluRiExt(op: unknown): unknown {
   switch (op) {
     case 11n:
     {
@@ -849,7 +858,8 @@ export function xaAluRiExt(op: unknown): unknown {
 }
 
 /** Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7). */
-export function xaUnaryExt(op: unknown): unknown {
+// local
+function xaUnaryExt(op: unknown): unknown {
   switch (op) {
     case 62n:
     {
@@ -879,7 +889,8 @@ export function xaUnaryExt(op: unknown): unknown {
 }
 
 /** Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7). */
-export function xaShiftExt(op: unknown): unknown {
+// local
+function xaShiftExt(op: unknown): unknown {
   switch (op) {
     case 34n:
     {
@@ -897,7 +908,8 @@ export function xaShiftExt(op: unknown): unknown {
 }
 
 /** Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation. */
-export function xaAlistGetVal(k: unknown, xs: unknown): unknown {
+// local
+function xaAlistGetVal(k: unknown, xs: unknown): unknown {
   if ((xs === null)) {
     return null;
   } else {
@@ -950,12 +962,14 @@ export function xaPushAsciiRaw(s: unknown, acc: unknown): unknown {
 }
 
 /** Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately. */
-export function xaEncRrWord(opc: bigint, dst: bigint, src: bigint): bigint {
+// local
+function xaEncRrWord(opc: bigint, dst: bigint, src: bigint): bigint {
   return (216172782126366792n | (((src >= 8n) ? 4n : 0n) | (((dst >= 8n) ? 1n : 0n) | (al_wrap((opc << 8n)) | (al_wrap(((src & 7n) << 19n)) | al_wrap(((dst & 7n) << 16n)))))));
 }
 
 /** Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk. */
-export function xaEncMovrrRaw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncMovrrRaw(dst: unknown, src: unknown, acc: unknown): unknown {
   return cons(xaEncRrWord(137n, dst, src), acc);
 }
 
@@ -2053,7 +2067,8 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
  * Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
  * Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
  */
-export function xaEncFenceRaw(k: unknown, acc: unknown): unknown {
+// local
+function xaEncFenceRaw(k: unknown, acc: unknown): unknown {
   if ((k === 0n)) {
     return cons(xaPk3(15n, 174n, 232n), acc);
   } else if ((k === 1n)) {
@@ -2507,12 +2522,14 @@ export function xaGasAvx2Int(op: unknown, ins: unknown): unknown {
 }
 
 /** Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r. */
-export function xaEncGsbaseRaw(ext: unknown, r: unknown, acc: unknown): unknown {
+// local
+function xaEncGsbaseRaw(ext: unknown, r: unknown, acc: unknown): unknown {
   return cons(xaPk5(243n, xaRexB(xaRegHi(r)), 15n, 174n, xaModrm(3n, ext, xaRegLo(r))), acc);
 }
 
 /** Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8. */
-export function xaEncJmpsRawTo(lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+// local
+function xaEncJmpsRawTo(lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const dst = xaLookupLabel(lbl, lbls);
   const nxt = al_wrap((vaddr + 2n));
   const rel = al_wrap((dst - nxt));
@@ -2524,7 +2541,8 @@ export function xaEncJmpsRawTo(lbl: unknown, vaddr: unknown, lbls: unknown, acc:
 }
 
 /** Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8. */
-export function xaEncJccsRaw(cc: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+// local
+function xaEncJccsRaw(cc: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const ccnum = xaCcCode(cc);
   const dst = xaLookupLabel(lbl, lbls);
   const nxt = al_wrap((vaddr + 2n));
@@ -2538,7 +2556,8 @@ export function xaEncJccsRaw(cc: unknown, lbl: unknown, vaddr: unknown, lbls: un
 }
 
 /** Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address. */
-export function xaEncRel5Dst(opc: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaEncRel5Dst(opc: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
   const nxt = al_wrap((vaddr + 5n));
   const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
   return cons((360287970189639680n | (opc | al_wrap(((rel & 4294967295n) << 8n)))), acc);
@@ -2550,7 +2569,8 @@ export function xaEncRel5Raw(opc: unknown, lbl: unknown, vaddr: unknown, lbls: u
 }
 
 /** Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address. */
-export function xaEncJccDst(cc: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaEncJccDst(cc: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
   const ccnum = xaCcCode(cc);
   const nxt = al_wrap((vaddr + 6n));
   const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
@@ -2566,7 +2586,8 @@ export function xaEncJccRaw(cc: unknown, lbl: unknown, vaddr: unknown, lbls: unk
 }
 
 /** Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8). */
-export function xaEncMovrr32Raw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncMovrr32Raw(dst: unknown, src: unknown, acc: unknown): unknown {
   const r = xaRegHi(src);
   const b = xaRegHi(dst);
   const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
@@ -2578,7 +2599,8 @@ export function xaEncMovrr32Raw(dst: unknown, src: unknown, acc: unknown): unkno
 }
 
 /** Emit a 32-bit XOR with only the REX bits needed to address extended registers. */
-export function xaEncXorrr32Raw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncXorrr32Raw(dst: unknown, src: unknown, acc: unknown): unknown {
   const r = xaRegHi(src);
   const b = xaRegHi(dst);
   const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
@@ -2602,7 +2624,8 @@ export function xaChkReg16(r: unknown, what: unknown): unknown {
  * 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
  * Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
  */
-export function xaEncRor32Raw(dst: unknown, cnt: unknown, acc: unknown): unknown {
+// local
+function xaEncRor32Raw(dst: unknown, cnt: unknown, acc: unknown): unknown {
   const d = xaChkReg16(dst, "ror-ri32");
   const mrm = xaModrm(3n, 1n, xaRegLo(d));
   const c = xaChkShift(cnt);
@@ -2625,7 +2648,8 @@ export function xaEncRor64Raw(dst: unknown, cnt: unknown, acc: unknown): unknown
 }
 
 /** Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions. */
-export function xaEncBswap32Raw(dst: unknown, acc: unknown): unknown {
+// local
+function xaEncBswap32Raw(dst: unknown, acc: unknown): unknown {
   const d = xaChkReg16(dst, "bswap32");
   if ((xaRegHi(d) === 1n)) {
     return cons(xaPk3(65n, 15n, al_wrap((200n + xaRegLo(d)))), acc);
@@ -2635,13 +2659,15 @@ export function xaEncBswap32Raw(dst: unknown, acc: unknown): unknown {
 }
 
 /** Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions. */
-export function xaEncBswap64Raw(dst: unknown, acc: unknown): unknown {
+// local
+function xaEncBswap64Raw(dst: unknown, acc: unknown): unknown {
   const d = xaChkReg16(dst, "bswap64");
   return cons(xaPk3(al_wrap((72n + xaRegHi(d))), 15n, al_wrap((200n + xaRegLo(d)))), acc);
 }
 
 /** mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15 */
-export function xaEncMemop32Raw(opc: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMemop32Raw(opc: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const rr = xaChkReg16(r, "mov r32,[m]");
   const bb = xaChkReg16(base, "mov r32,[m]");
   if (((xaRegHi(rr) === 0n) && (xaRegHi(bb) === 0n))) {
@@ -2652,7 +2678,8 @@ export function xaEncMemop32Raw(opc: unknown, r: unknown, base: unknown, disp: u
 }
 
 /** Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi. */
-export function xaEncMemop32Nr(opc: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMemop32Nr(opc: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const rl = xaRegLo(r);
   const bl = xaRegLo(base);
   const hassib = al_equal(bl, 4n);
@@ -2679,7 +2706,8 @@ export function xaEncMemop32Nr(opc: unknown, r: unknown, base: unknown, disp: un
 }
 
 /** Validate that a 32-bit rotate immediate lies in 0..31 before encoding. */
-export function xaChkShift(n: unknown): unknown {
+// local
+function xaChkShift(n: unknown): unknown {
   if (((n >= 0n) && (n <= 31n))) {
     return n;
   } else {
@@ -2688,14 +2716,16 @@ export function xaChkShift(n: unknown): unknown {
 }
 
 /** Encode 64-bit variable shift by cl (REX.W 0xD3 /ext). */
-export function xaEncShiftclRaw(ext: unknown, dst: unknown, acc: unknown): unknown {
+// local
+function xaEncShiftclRaw(ext: unknown, dst: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, ext, xaRegLo(dst));
   return cons(xaPk3(rex, 211n, mrm), acc);
 }
 
 /** Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15. */
-export function xaEncPushpopRaw(baseop: unknown, r: unknown, acc: unknown): unknown {
+// local
+function xaEncPushpopRaw(baseop: unknown, r: unknown, acc: unknown): unknown {
   const opb = al_wrap((baseop + xaRegLo(r)));
   if ((xaRegHi(r) === 1n)) {
     return cons(xaPk2(65n, opb), acc);
@@ -2714,7 +2744,8 @@ export function xaEncPushiRaw(imm: unknown, acc: unknown): unknown {
 }
 
 /** Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15. */
-export function xaEncRegffRaw(ext: unknown, r: unknown, acc: unknown): unknown {
+// local
+function xaEncRegffRaw(ext: unknown, r: unknown, acc: unknown): unknown {
   const mrm = xaModrm(3n, ext, xaRegLo(r));
   if ((xaRegHi(r) === 1n)) {
     return cons(xaPk3(65n, 255n, mrm), acc);
@@ -2724,7 +2755,8 @@ export function xaEncRegffRaw(ext: unknown, r: unknown, acc: unknown): unknown {
 }
 
 /** Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM). */
-export function xaEncCmovccRaw(cc: unknown, dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncCmovccRaw(cc: unknown, dst: unknown, src: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const opc2 = (64n + xaCcCode(cc));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -2743,7 +2775,8 @@ export function xaEncImulrriRaw(dst: unknown, src: unknown, imm: unknown, acc: u
 }
 
 /** Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts. */
-export function xaEncBsfRaw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncBsfRaw(dst: unknown, src: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk4(rex, 15n, 188n, mrm), acc);
@@ -2753,21 +2786,24 @@ export function xaEncBsfRaw(dst: unknown, src: unknown, acc: unknown): unknown {
  * Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
  * so the backend only selects it for an `l.ctz` operand proven nonzero.
  */
-export function xaEncTzcntRaw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncTzcntRaw(dst: unknown, src: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk5(243n, rex, 15n, 188n, mrm), acc);
 }
 
 /** Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ. */
-export function xaEncBsrRaw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncBsrRaw(dst: unknown, src: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk4(rex, 15n, 189n, mrm), acc);
 }
 
 /** Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd). */
-export function xaEncPfxRexwXrRaw(pfx: unknown, opc2: unknown, xmm: unknown, gpr: unknown, acc: unknown): unknown {
+// local
+function xaEncPfxRexwXrRaw(pfx: unknown, opc2: unknown, xmm: unknown, gpr: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(xmm), 0n, xaRegHi(gpr));
   const mrm = xaModrm(3n, xaRegLo(xmm), xaRegLo(gpr));
   return cons(xaPk5(pfx, rex, 15n, opc2, mrm), acc);
@@ -2790,12 +2826,14 @@ export function xaEncPfxXmemRaw(pfx: unknown, opc2: unknown, xmm: unknown, base:
 }
 
 /** Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]). */
-export function xaEncMovdquxmRaw(xmm: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMovdquxmRaw(xmm: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   return xaEncPfxXmemRaw(243n, 111n, xmm, base, disp, acc);
 }
 
 /** Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX. */
-export function xaEncXxRaw(pfx: unknown, opc2: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
+// local
+function xaEncXxRaw(pfx: unknown, opc2: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "xx");
   const s = xaChkReg16(xsrc, "xx");
   const dhi = xaRegHi(d);
@@ -2809,7 +2847,8 @@ export function xaEncXxRaw(pfx: unknown, opc2: unknown, xdst: unknown, xsrc: unk
 }
 
 /** Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions. */
-export function xaChkU8(n: unknown, what: unknown): unknown {
+// local
+function xaChkU8(n: unknown, what: unknown): unknown {
   if ((numberp(n) && (!f64p(n)) && (n >= 0n) && (n <= 255n))) {
     return n;
   } else {
@@ -2818,7 +2857,8 @@ export function xaChkU8(n: unknown, what: unknown): unknown {
 }
 
 /** Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8). */
-export function xaEncXxiRaw(pfx: unknown, opc2: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
+// local
+function xaEncXxiRaw(pfx: unknown, opc2: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "xxi");
   const s = xaChkReg16(xsrc, "xxi");
   const ib = xaChkU8(imm8, "xxi");
@@ -2833,7 +2873,8 @@ export function xaEncXxiRaw(pfx: unknown, opc2: unknown, xdst: unknown, xsrc: un
 }
 
 /** Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM). */
-export function xaEncPfx0f38XxRaw(pfx: unknown, opc3: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
+// local
+function xaEncPfx0f38XxRaw(pfx: unknown, opc3: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "pfx-0f38");
   const s = xaChkReg16(xsrc, "pfx-0f38");
   const dhi = xaRegHi(d);
@@ -2847,7 +2888,8 @@ export function xaEncPfx0f38XxRaw(pfx: unknown, opc3: unknown, xdst: unknown, xs
 }
 
 /** Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8). */
-export function xaEncPfx0f3aXxiRaw(pfx: unknown, opc3: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
+// local
+function xaEncPfx0f3aXxiRaw(pfx: unknown, opc3: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "pfx-0f3a");
   const s = xaChkReg16(xsrc, "pfx-0f3a");
   const ib = xaChkU8(imm8, "pfx-0f3a");
@@ -2862,7 +2904,8 @@ export function xaEncPfx0f3aXxiRaw(pfx: unknown, opc3: unknown, xdst: unknown, x
 }
 
 /** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2). */
-export function xaEnc0f38XxRaw(opc3: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
+// local
+function xaEnc0f38XxRaw(opc3: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "0f38-xx");
   const s = xaChkReg16(xsrc, "0f38-xx");
   const dhi = xaRegHi(d);
@@ -2876,7 +2919,8 @@ export function xaEnc0f38XxRaw(opc3: unknown, xdst: unknown, xsrc: unknown, acc:
 }
 
 /** Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4). */
-export function xaEnc0f3aXxiRaw(opc3: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
+// local
+function xaEnc0f3aXxiRaw(opc3: unknown, xdst: unknown, xsrc: unknown, imm8: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "0f3a-xxi");
   const s = xaChkReg16(xsrc, "0f3a-xxi");
   const ib = xaChkU8(imm8, "0f3a-xxi");
@@ -2891,7 +2935,8 @@ export function xaEnc0f3aXxiRaw(opc3: unknown, xdst: unknown, xsrc: unknown, imm
 }
 
 /** Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps). */
-export function xaEnc0fXxRaw(opc2: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
+// local
+function xaEnc0fXxRaw(opc2: unknown, xdst: unknown, xsrc: unknown, acc: unknown): unknown {
   const d = xaChkReg16(xdst, "0f-xx");
   const s = xaChkReg16(xsrc, "0f-xx");
   const dhi = xaRegHi(d);
@@ -2905,7 +2950,8 @@ export function xaEnc0fXxRaw(opc2: unknown, xdst: unknown, xsrc: unknown, acc: u
 }
 
 /** Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits. */
-export function xaEncPmovmskbRaw(gpr: unknown, xsrc: unknown, acc: unknown): unknown {
+// local
+function xaEncPmovmskbRaw(gpr: unknown, xsrc: unknown, acc: unknown): unknown {
   const ghi = xaRegHi(gpr);
   const xhi = xaRegHi(xsrc);
   const mrm = xaModrm(3n, xaRegLo(gpr), xaRegLo(xsrc));
@@ -2917,29 +2963,34 @@ export function xaEncPmovmskbRaw(gpr: unknown, xsrc: unknown, acc: unknown): unk
 }
 
 /** Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM). */
-export function xaEncCvttsd2siRaw(gpr: unknown, xmm: unknown, acc: unknown): unknown {
+// local
+function xaEncCvttsd2siRaw(gpr: unknown, xmm: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(gpr), 0n, xaRegHi(xmm));
   const mrm = xaModrm(3n, xaRegLo(gpr), xaRegLo(xmm));
   return cons(xaPk5(242n, rex, 15n, 44n, mrm), acc);
 }
 
 /** Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension. */
-export function xaVexB1(r: unknown, b: unknown, m5: unknown): unknown {
+// local
+function xaVexB1(r: unknown, b: unknown, m5: unknown): unknown {
   return ((al_wrap((al_wrap((1n - r)) << 7n)) | 64n) | (al_wrap((al_wrap((1n - b)) << 5n)) | m5));
 }
 
 /** Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA. */
-export function xaVexB2Pp(w: unknown, vreg: unknown, l: unknown, pp: unknown): unknown {
+// local
+function xaVexB2Pp(w: unknown, vreg: unknown, l: unknown, pp: unknown): unknown {
   return (al_wrap((w << 7n)) | (al_wrap((al_wrap((15n - (vreg & 15n))) << 3n)) | (al_wrap((l << 2n)) | pp)));
 }
 
 /** Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops. */
-export function xaVexB2(w: unknown, vreg: unknown): unknown {
+// local
+function xaVexB2(w: unknown, vreg: unknown): unknown {
   return xaVexB2Pp(w, vreg, 1n, 1n);
 }
 
 /** Encode a 3-operand VEX register instruction with the selected vector length. */
-export function xaEncVexRrrPpRaw(m5: unknown, pp: unknown, w: unknown, l: unknown, opc: unknown, dst: unknown, src1: unknown, src2: unknown, acc: unknown): unknown {
+// local
+function xaEncVexRrrPpRaw(m5: unknown, pp: unknown, w: unknown, l: unknown, opc: unknown, dst: unknown, src1: unknown, src2: unknown, acc: unknown): unknown {
   const b1 = xaVexB1(xaRegHi(dst), xaRegHi(src2), m5);
   const b2 = xaVexB2Pp(w, src1, l, pp);
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src2));
@@ -2947,17 +2998,20 @@ export function xaEncVexRrrPpRaw(m5: unknown, pp: unknown, w: unknown, l: unknow
 }
 
 /** Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM). */
-export function xaEncVexYyyPpRaw(m5: unknown, pp: unknown, w: unknown, opc: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unknown, acc: unknown): unknown {
+// local
+function xaEncVexYyyPpRaw(m5: unknown, pp: unknown, w: unknown, opc: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unknown, acc: unknown): unknown {
   return xaEncVexRrrPpRaw(m5, pp, w, 1n, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /** Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1). */
-export function xaEncVexYyyRaw(m5: unknown, w: unknown, opc: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unknown, acc: unknown): unknown {
+// local
+function xaEncVexYyyRaw(m5: unknown, w: unknown, opc: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unknown, acc: unknown): unknown {
   return xaEncVexYyyPpRaw(m5, 1n, w, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /** Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail. */
-export function xaEncVexYmemPpRaw(m5: unknown, pp: unknown, opc: unknown, yreg: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncVexYmemPpRaw(m5: unknown, pp: unknown, opc: unknown, yreg: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const b1 = xaVexB1(xaRegHi(yreg), xaRegHi(base), m5);
   const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
   const a1 = cons(xaPk4(196n, b1, b2, opc), acc);
@@ -2965,12 +3019,14 @@ export function xaEncVexYmemPpRaw(m5: unknown, pp: unknown, opc: unknown, yreg: 
 }
 
 /** Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1). */
-export function xaEncVexYmemRaw(m5: unknown, opc: unknown, yreg: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncVexYmemRaw(m5: unknown, opc: unknown, yreg: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   return xaEncVexYmemPpRaw(m5, 1n, opc, yreg, base, disp, acc);
 }
 
 /** Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0. */
-export function xaEncVexYyPpRaw(m5: unknown, pp: unknown, opc: unknown, dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncVexYyPpRaw(m5: unknown, pp: unknown, opc: unknown, dst: unknown, src: unknown, acc: unknown): unknown {
   const b1 = xaVexB1(xaRegHi(dst), xaRegHi(src), m5);
   const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -2978,7 +3034,8 @@ export function xaEncVexYyPpRaw(m5: unknown, pp: unknown, opc: unknown, dst: unk
 }
 
 /** Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands. */
-export function xaEncFpxRaw(op: unknown, ins: unknown, acc: unknown): unknown {
+// local
+function xaEncFpxRaw(op: unknown, ins: unknown, acc: unknown): unknown {
   const d = xaChkReg16(nth(1n, ins), "fpx");
   const s = nth(2n, ins);
   const u = nth(3n, ins);
@@ -3061,7 +3118,8 @@ export function xaEncFpxRaw(op: unknown, ins: unknown, acc: unknown): unknown {
 }
 
 /** Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19). */
-export function xaEncVextractf128Raw(xdst: unknown, ysrc: unknown, imm8: unknown, acc: unknown): unknown {
+// local
+function xaEncVextractf128Raw(xdst: unknown, ysrc: unknown, imm8: unknown, acc: unknown): unknown {
   const b1 = xaVexB1(xaRegHi(ysrc), xaRegHi(xdst), 3n);
   const b2 = xaVexB2(0n, 0n);
   const mrm = xaModrm(3n, xaRegLo(ysrc), xaRegLo(xdst));
@@ -3069,13 +3127,15 @@ export function xaEncVextractf128Raw(xdst: unknown, ysrc: unknown, imm8: unknown
 }
 
 /** Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields. */
-export function xaEncAlurrRaw(ins: unknown, op: unknown, acc: unknown): unknown {
+// local
+function xaEncAlurrRaw(ins: unknown, op: unknown, acc: unknown): unknown {
   const operands = tail(ins);
   return cons(xaEncRrWord(xaAluRrOpcode(op), head(operands), head(tail(operands))), acc);
 }
 
 /** Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address. */
-export function xaEncRipopDst(opc: unknown, r: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaEncRipopDst(opc: unknown, r: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
   const rex = xaRexW1(xaRegHi(r), 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 5n);
   const nxt = al_wrap((vaddr + 7n));
@@ -3092,7 +3152,8 @@ export function xaEncRipopRaw(opc: unknown, r: unknown, lbl: unknown, vaddr: unk
 }
 
 /** Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target. */
-export function xaEncMovdquXripDst(xmm: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaEncMovdquXripDst(xmm: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
   const x = xaChkReg16(xmm, "movdqu-xrip");
   const hi = xaRegHi(x);
   const mrm = xaModrm(0n, xaRegLo(x), 5n);
@@ -3135,7 +3196,8 @@ export function xaEncMovriRaw(dst: unknown, imm: unknown, acc: unknown): unknown
 }
 
 /** Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR. */
-export function xaEncMovriU32(hi: unknown, dlo: unknown, imm: unknown, acc: unknown): unknown {
+// local
+function xaEncMovriU32(hi: unknown, dlo: unknown, imm: unknown, acc: unknown): unknown {
   const opb = (184n + dlo);
   if (al_equal(hi, 1n)) {
     return cons(xaPk2U32(65n, opb, imm), acc);
@@ -3145,7 +3207,8 @@ export function xaEncMovriU32(hi: unknown, dlo: unknown, imm: unknown, acc: unkn
 }
 
 /** Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling. */
-export function xaEncMemopRaw(w: unknown, opc: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMemopRaw(w: unknown, opc: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const rex = xaRex(w, xaRegHi(r), 0n, xaRegHi(base));
   const rl = xaRegLo(r);
   const bl = xaRegLo(base);
@@ -3160,7 +3223,8 @@ export function xaEncMemopRaw(w: unknown, opc: unknown, r: unknown, base: unknow
 }
 
 /** Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12. */
-export function xaEncMem0Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: unknown, acc: unknown): unknown {
+// local
+function xaEncMem0Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: unknown, acc: unknown): unknown {
   if (al_truthy(hassib)) {
     return cons(xaPk4(rex, opc, mrm, 36n), acc);
   } else {
@@ -3169,7 +3233,8 @@ export function xaEncMem0Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: u
 }
 
 /** Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte. */
-export function xaEncMem8Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMem8Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
   if (al_truthy(hassib)) {
     return cons(xaPk5(rex, opc, mrm, 36n, disp), acc);
   } else {
@@ -3178,7 +3243,8 @@ export function xaEncMem8Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: u
 }
 
 /** Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte. */
-export function xaEncMem32Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMem32Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
   const d32 = xaChkI32(disp, "mem32");
   if (al_truthy(hassib)) {
     return cons(xaPk1U32(36n, d32), cons(xaPk3(rex, opc, mrm), acc));
@@ -3188,14 +3254,16 @@ export function xaEncMem32Raw(rex: unknown, opc: unknown, mrm: unknown, hassib: 
 }
 
 /** Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM). */
-export function xaEncPopcntRaw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncPopcntRaw(dst: unknown, src: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk5(243n, rex, 15n, 184n, mrm), acc);
 }
 
 /** Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32). */
-export function xaEncGsopRaw(opc: unknown, r: unknown, off: unknown, acc: unknown): unknown {
+// local
+function xaEncGsopRaw(opc: unknown, r: unknown, off: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(r), 0n, 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 4n);
   const a1 = cons(xaPk5(101n, rex, opc, mrm, 37n), acc);
@@ -3203,7 +3271,8 @@ export function xaEncGsopRaw(opc: unknown, r: unknown, off: unknown, acc: unknow
 }
 
 /** Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode. */
-export function xaEncMemTail0Raw(rl: unknown, bl: unknown, hassib: unknown, acc: unknown): unknown {
+// local
+function xaEncMemTail0Raw(rl: unknown, bl: unknown, hassib: unknown, acc: unknown): unknown {
   const mrm = xaModrm(0n, rl, bl);
   if (al_truthy(hassib)) {
     return cons(xaPk2(mrm, 36n), acc);
@@ -3213,7 +3282,8 @@ export function xaEncMemTail0Raw(rl: unknown, bl: unknown, hassib: unknown, acc:
 }
 
 /** Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode. */
-export function xaEncMemTail8Raw(rl: unknown, bl: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMemTail8Raw(rl: unknown, bl: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
   const mrm = xaModrm(1n, rl, bl);
   if (al_truthy(hassib)) {
     return cons(xaPk3(mrm, 36n, disp), acc);
@@ -3223,7 +3293,8 @@ export function xaEncMemTail8Raw(rl: unknown, bl: unknown, hassib: unknown, disp
 }
 
 /** Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode. */
-export function xaEncMemTail32Raw(rl: unknown, bl: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMemTail32Raw(rl: unknown, bl: unknown, hassib: unknown, disp: unknown, acc: unknown): unknown {
   const d32 = xaChkI32(disp, "mem-tail32");
   const mrm = xaModrm(2n, rl, bl);
   if (al_truthy(hassib)) {
@@ -3234,7 +3305,8 @@ export function xaEncMemTail32Raw(rl: unknown, bl: unknown, hassib: unknown, dis
 }
 
 /** Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops. */
-export function xaEncMemTailRaw(rl: unknown, bl: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMemTailRaw(rl: unknown, bl: unknown, disp: unknown, acc: unknown): unknown {
   const hassib = al_equal(bl, 4n);
   if ((al_equal(disp, 0n) && (!(al_equal(bl, 5n))))) {
     return xaEncMemTail0Raw(rl, bl, hassib, acc);
@@ -3246,7 +3318,8 @@ export function xaEncMemTailRaw(rl: unknown, bl: unknown, disp: unknown, acc: un
 }
 
 /** Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1). */
-export function xaEncLock0fRaw(opc2: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncLock0fRaw(opc2: unknown, r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(base));
   const rl = xaRegLo(r);
   const bl = xaRegLo(base);
@@ -3255,7 +3328,8 @@ export function xaEncLock0fRaw(opc2: unknown, r: unknown, base: unknown, disp: u
 }
 
 /** Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail). */
-export function xaEncLockxchgRaw(r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncLockxchgRaw(r: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(base));
   const rl = xaRegLo(r);
   const bl = xaRegLo(base);
@@ -3264,7 +3338,8 @@ export function xaEncLockxchgRaw(r: unknown, base: unknown, disp: unknown, acc: 
 }
 
 /** Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq. */
-export function xaEncMovxRmRaw(opc2: unknown, rd: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMovxRmRaw(opc2: unknown, rd: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const r = xaChkReg16(rd, "movx-rm");
   const b = xaChkReg16(base, "movx-rm");
   const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(b));
@@ -3273,7 +3348,8 @@ export function xaEncMovxRmRaw(opc2: unknown, rd: unknown, base: unknown, disp: 
 }
 
 /** Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index. */
-export function xaEncMovzxIdxDispRaw(opc2: unknown, r: unknown, base: unknown, idx: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncMovzxIdxDispRaw(opc2: unknown, r: unknown, base: unknown, idx: unknown, disp: unknown, acc: unknown): unknown {
   if (al_equal(idx, 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
   } else {
@@ -3294,7 +3370,8 @@ export function xaEncMovzxIdxDispRaw(opc2: unknown, r: unknown, base: unknown, i
 }
 
 /** Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3. */
-export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
   if (al_equal(idx, 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
   } else {
@@ -3324,7 +3401,8 @@ export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: un
  * store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
  * a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
  */
-export function xaXidxSize(ins: unknown): unknown {
+// local
+function xaXidxSize(ins: unknown): unknown {
   return al_wrap(((
     (((head(ins) >= 210n) && (nth(6n, ins) >= 2n)) ||
       (nth(1n, ins) >= 8n) ||
@@ -3340,7 +3418,8 @@ export function xaXidxSize(ins: unknown): unknown {
  * 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
  * rsp index is rejected and r12 is a legal index.
  */
-export function xaEncPfxXidxRaw(pfx: unknown, opc2: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncPfxXidxRaw(pfx: unknown, opc2: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
   const x = xaChkReg16(xmm, "pfx-xidx");
   const b = xaChkReg16(base, "pfx-xidx");
   const i = xaChkSibIdx(idx, sc);
@@ -3349,7 +3428,8 @@ export function xaEncPfxXidxRaw(pfx: unknown, opc2: unknown, xmm: unknown, base:
 }
 
 /** Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3. */
-export function xaChkSibIdx(idx: unknown, sc: unknown): unknown {
+// local
+function xaChkSibIdx(idx: unknown, sc: unknown): unknown {
   const i = xaChkReg16(idx, "sib-index");
   if ((i === 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
@@ -3364,7 +3444,8 @@ export function xaChkSibIdx(idx: unknown, sc: unknown): unknown {
  * Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
  * rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
  */
-export function xaEncSibTailRaw(rl: unknown, b: unknown, i: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
+// local
+function xaEncSibTailRaw(rl: unknown, b: unknown, i: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
   const bl = xaRegLo(b);
   const sib = al_wrap((al_wrap((al_wrap((sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + xaRegLo(b)));
   if (((disp === 0n) && (!(bl === 5n)))) {
@@ -3409,7 +3490,8 @@ export function xaEncVsibRaw(ins: unknown, acc: unknown): unknown {
 }
 
 /** Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b. */
-export function xaEncSetccRaw(cc: unknown, dst: unknown, acc: unknown): unknown {
+// local
+function xaEncSetccRaw(cc: unknown, dst: unknown, acc: unknown): unknown {
   const d = xaChkReg16(dst, "setcc");
   const opc2 = al_wrap((144n + xaCcCode(cc)));
   const mrm = xaModrm(3n, 0n, xaRegLo(d));
@@ -3423,7 +3505,8 @@ export function xaEncSetccRaw(cc: unknown, dst: unknown, acc: unknown): unknown 
 }
 
 /** Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15. */
-export function xaEncMovzxRbRaw(dst: unknown, acc: unknown): unknown {
+// local
+function xaEncMovzxRbRaw(dst: unknown, acc: unknown): unknown {
   const d = xaChkReg16(dst, "movzx-rb");
   const dl = xaRegLo(d);
   const mrm = xaModrm(3n, dl, dl);
@@ -3437,7 +3520,8 @@ export function xaEncMovzxRbRaw(dst: unknown, acc: unknown): unknown {
 }
 
 /** Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32). */
-export function xaEncMovMi64Raw(base: unknown, disp: unknown, imm: unknown, acc: unknown): unknown {
+// local
+function xaEncMovMi64Raw(base: unknown, disp: unknown, imm: unknown, acc: unknown): unknown {
   const b = xaChkReg16(base, "mov-mi64");
   const i32 = xaChkI32(imm, "mov-mi64");
   const rex = xaRex(1n, 0n, 0n, xaRegHi(b));
@@ -3448,7 +3532,8 @@ export function xaEncMovMi64Raw(base: unknown, disp: unknown, imm: unknown, acc:
 }
 
 /** Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16). */
-export function xaEncMovMr16Raw(base: unknown, disp: unknown, rs: unknown, acc: unknown): unknown {
+// local
+function xaEncMovMr16Raw(base: unknown, disp: unknown, rs: unknown, acc: unknown): unknown {
   const b = xaChkReg16(base, "mov-mr16");
   const r = xaChkReg16(rs, "mov-mr16");
   const rhi = xaRegHi(r);
@@ -3462,7 +3547,8 @@ export function xaEncMovMr16Raw(base: unknown, disp: unknown, rs: unknown, acc: 
 }
 
 /** Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63). */
-export function xaEncMovsxRrRaw(wty: unknown, rd: unknown, rs: unknown, acc: unknown): unknown {
+// local
+function xaEncMovsxRrRaw(wty: unknown, rd: unknown, rs: unknown, acc: unknown): unknown {
   const r = xaChkReg16(rd, "movsx-rr");
   const s = xaChkReg16(rs, "movsx-rr");
   const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(s));
@@ -3488,7 +3574,8 @@ export function xaEncMovsxRrRaw(wty: unknown, rd: unknown, rs: unknown, acc: unk
 }
 
 /** Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32). */
-export function xaEncMovGsi64Raw(off: unknown, imm: unknown, acc: unknown): unknown {
+// local
+function xaEncMovGsi64Raw(off: unknown, imm: unknown, acc: unknown): unknown {
   const o32 = xaChkI32(off, "mov-gsi64-off");
   const i32 = xaChkI32(imm, "mov-gsi64-imm");
   const __th_1 = acc;
@@ -3498,14 +3585,16 @@ export function xaEncMovGsi64Raw(off: unknown, imm: unknown, acc: unknown): unkn
 }
 
 /** Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM). */
-export function xaEncImulrrRaw(dst: unknown, src: unknown, acc: unknown): unknown {
+// local
+function xaEncImulrrRaw(dst: unknown, src: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk4(rex, 15n, 175n, mrm), acc);
 }
 
 /** Encode 64-bit immediate shift, using 0xD1 with an implicit count of one. */
-export function xaEncShiftrRaw(op: unknown, dst: unknown, cnt: unknown, acc: unknown): unknown {
+// local
+function xaEncShiftrRaw(op: unknown, dst: unknown, cnt: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaShiftExt(op), xaRegLo(dst));
   if ((cnt === 1n)) {
@@ -3516,14 +3605,16 @@ export function xaEncShiftrRaw(op: unknown, dst: unknown, cnt: unknown, acc: unk
 }
 
 /** Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv). */
-export function xaEncUnaryRaw(op: unknown, dst: unknown, acc: unknown): unknown {
+// local
+function xaEncUnaryRaw(op: unknown, dst: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaUnaryExt(op), xaRegLo(dst));
   return cons(xaPk3(rex, 247n, mrm), acc);
 }
 
 /** Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX. */
-export function xaEncDiv32Raw(dst: unknown, acc: unknown): unknown {
+// local
+function xaEncDiv32Raw(dst: unknown, acc: unknown): unknown {
   const mrm = xaModrm(3n, 6n, xaRegLo(dst));
   if ((dst >= 8n)) {
     return cons(xaPk3(65n, 247n, mrm), acc);
@@ -3533,7 +3624,8 @@ export function xaEncDiv32Raw(dst: unknown, acc: unknown): unknown {
 }
 
 /** Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise. */
-export function xaEncTestriRaw(dst: unknown, imm: unknown, acc: unknown): unknown {
+// local
+function xaEncTestriRaw(dst: unknown, imm: unknown, acc: unknown): unknown {
   if (((imm >= 0n) && (imm <= 127n))) {
     return xaEncTestri8Raw(dst, imm, acc);
   } else {
@@ -3557,7 +3649,8 @@ export function xaEncTestri8Raw(dst: unknown, imm: unknown, acc: unknown): unkno
 }
 
 /** Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available. */
-export function xaEncAluriRaw(op: unknown, dst: unknown, imm: unknown, acc: unknown): unknown {
+// local
+function xaEncAluriRaw(op: unknown, dst: unknown, imm: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const ext = xaAluRiExt(op);
   const mrm = xaModrm(3n, ext, xaRegLo(dst));
@@ -3631,7 +3724,8 @@ export function xaPass1Data(insts: unknown, pos: unknown, vbase: unknown, tbl: u
 }
 
 /** Use one chunk for common data words. The generic encoder handles arbitrary-precision integers. */
-export function xaPushDataU64Raw(n: unknown, acc: unknown): unknown {
+// local
+function xaPushDataU64Raw(n: unknown, acc: unknown): unknown {
   if (al_eq(n, 0n)) {
     return cons(-8n, acc);
   } else if (((n >= -1152921504606846976n) && (n <= 1152921504606846975n))) {
@@ -3690,7 +3784,8 @@ export function xaPass2RawLoop(insts: unknown, pos: unknown, vbase: unknown, lbl
 }
 
 /** Round a byte offset up to the next 4096-byte Linux ELF page boundary. */
-export function xaPageAlign(n: unknown): unknown {
+// local
+function xaPageAlign(n: unknown): unknown {
   const rem = al_mod(n, 4096n);
   if (al_equal(rem, 0n)) {
     return n;
@@ -3701,7 +3796,8 @@ export function xaPageAlign(n: unknown): unknown {
 }
 
 /** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64. */
-export function xaPushElfEhdrPhnumRaw(entry: unknown, phnum: unknown, acc: unknown): unknown {
+// local
+function xaPushElfEhdrPhnumRaw(entry: unknown, phnum: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = cons(xaPk4(127n, 69n, 76n, 70n), __th_1);
   const __th_3 = cons(xaPk4(2n, 1n, 1n, 0n), __th_2);
@@ -3717,7 +3813,8 @@ export function xaPushElfEhdrPhnumRaw(entry: unknown, phnum: unknown, acc: unkno
 }
 
 /** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs). */
-export function xaPushElfEhdrRaw(entry: unknown, acc: unknown): unknown {
+// local
+function xaPushElfEhdrRaw(entry: unknown, acc: unknown): unknown {
   return xaPushElfEhdrPhnumRaw(entry, 2n, acc);
 }
 
@@ -3787,7 +3884,8 @@ export function xaPushElfPhdrRaw(flags: unknown, off: unknown, vaddr: unknown, f
 }
 
 /** Return the non-negative magnitude of an integer for branch-relaxation distance bounds. */
-export function xaAbsVal(n: unknown): unknown {
+// local
+function xaAbsVal(n: unknown): unknown {
   if ((n < 0n)) {
     return (0n - n);
   } else {
@@ -3796,7 +3894,8 @@ export function xaAbsVal(n: unknown): unknown {
 }
 
 /** Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count. */
-export function xaPass1AlignLoop(insts: unknown, pos: unknown, vbase: unknown, acnt: unknown, tbl: unknown): unknown {
+// local
+function xaPass1AlignLoop(insts: unknown, pos: unknown, vbase: unknown, acnt: unknown, tbl: unknown): unknown {
   if ((insts === null)) {
     return cons(pos, tbl);
   } else {
@@ -3843,7 +3942,8 @@ export function xaCanShortBrP(lbl: unknown, va: unknown, acnt: unknown, tbl: unk
 }
 
 /** Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs. */
-export function xaRelaxPass1Loop(insts: unknown, oldp: unknown, newp: unknown, vbase: unknown, acnt: unknown, tbla: unknown, tbl1: unknown, acc: unknown): unknown {
+// local
+function xaRelaxPass1Loop(insts: unknown, oldp: unknown, newp: unknown, vbase: unknown, acnt: unknown, tbla: unknown, tbl1: unknown, acc: unknown): unknown {
   if ((insts === null)) {
     return [newp, tbl1, reverse(acc)];
   } else {
@@ -3875,14 +3975,16 @@ export function xaRelaxPass1Loop(insts: unknown, oldp: unknown, newp: unknown, v
 }
 
 /** Track old vs relaxed 16-byte alignment padding deltas during branch relaxation. */
-export function xaRelaxP1Align16(ins: unknown, rem: unknown, oldp: unknown, newp: unknown, vbase: unknown, acnt: unknown, tbla: unknown, tbl1: unknown, acc: unknown): unknown {
+// local
+function xaRelaxP1Align16(ins: unknown, rem: unknown, oldp: unknown, newp: unknown, vbase: unknown, acnt: unknown, tbla: unknown, tbl1: unknown, acc: unknown): unknown {
   const osz = xaAlign16Pad(oldp);
   const nsz = xaAlign16Pad(newp);
   return xaRelaxPass1Loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1n)), tbla, tbl1, cons(ins, acc));
 }
 
 /** Track old vs relaxed 8-byte alignment padding deltas during branch relaxation. */
-export function xaRelaxP1Align8(ins: unknown, rem: unknown, oldp: unknown, newp: unknown, vbase: unknown, acnt: unknown, tbla: unknown, tbl1: unknown, acc: unknown): unknown {
+// local
+function xaRelaxP1Align8(ins: unknown, rem: unknown, oldp: unknown, newp: unknown, vbase: unknown, acnt: unknown, tbla: unknown, tbl1: unknown, acc: unknown): unknown {
   const osz = xaAlign8Pad(oldp);
   const nsz = xaAlign8Pad(newp);
   return xaRelaxPass1Loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1n)), tbla, tbl1, cons(ins, acc));
@@ -3990,7 +4092,8 @@ export function xaStreamNew(startpos: unknown, seedtbl: unknown): unknown {
 }
 
 /** Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder. */
-export function xaStreamPushRel5(opc: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaStreamPushRel5(opc: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
   const pfx = xaPk1(opc);
   const a1 = cons(pfx, acc);
   const nxt = al_wrap((vaddr + 5n));
@@ -3999,7 +4102,8 @@ export function xaStreamPushRel5(opc: unknown, lbl: unknown, vaddr: unknown, acc
 }
 
 /** Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref. */
-export function xaStreamEncRel5(opc: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+// local
+function xaStreamEncRel5(opc: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
     return xaStreamPushRel5(opc, lbl, vaddr, acc);
@@ -4009,7 +4113,8 @@ export function xaStreamEncRel5(opc: unknown, lbl: unknown, vaddr: unknown, lbls
 }
 
 /** Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder. */
-export function xaStreamPushJcc(cc: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaStreamPushJcc(cc: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
   const ccnum = xaCcCode(cc);
   const opc2 = al_wrap((128n + ccnum));
   const pfx = xaPk2(15n, opc2);
@@ -4020,7 +4125,8 @@ export function xaStreamPushJcc(cc: unknown, lbl: unknown, vaddr: unknown, acc: 
 }
 
 /** Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref. */
-export function xaStreamEncJcc(cc: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+// local
+function xaStreamEncJcc(cc: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
     return xaStreamPushJcc(cc, lbl, vaddr, acc);
@@ -4030,7 +4136,8 @@ export function xaStreamEncJcc(cc: unknown, lbl: unknown, vaddr: unknown, lbls: 
 }
 
 /** Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder. */
-export function xaStreamPushRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
+// local
+function xaStreamPushRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
   const rex = xaRexW1(xaRegHi(r), 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 5n);
   const pfx = (216172782113783808n | (rex | (al_wrap((opc << 8n)) | al_wrap((mrm << 16n)))));
@@ -4041,7 +4148,8 @@ export function xaStreamPushRipop(opc: unknown, r: unknown, lbl: unknown, vaddr:
 }
 
 /** Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref. */
-export function xaStreamEncRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+// local
+function xaStreamEncRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
     return xaStreamPushRipop(opc, r, lbl, vaddr, acc);
@@ -4051,7 +4159,8 @@ export function xaStreamEncRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: 
 }
 
 /** Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref. */
-export function xaStreamEncMovdquXrip(xmm: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
+// local
+function xaStreamEncMovdquXrip(xmm: unknown, lbl: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
     const x = xaChkReg16(xmm, "movdqu-xrip");
@@ -4069,7 +4178,8 @@ export function xaStreamEncMovdquXrip(xmm: unknown, lbl: unknown, vaddr: unknown
  * Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
  * cons pair) for allocation-free short-branch checks.
  */
-export function xaPackPosAcnt(pos: unknown, acnt: unknown): unknown {
+// local
+function xaPackPosAcnt(pos: unknown, acnt: unknown): unknown {
   if (((pos >= 0n) && (pos < 1099511627776n) && (acnt >= 0n) && (acnt < 1048576n))) {
     return (al_wrap((pos << 20n)) | acnt);
   } else {
@@ -4078,7 +4188,8 @@ export function xaPackPosAcnt(pos: unknown, acnt: unknown): unknown {
 }
 
 /** Apply the same rel8 bound to the compact streaming label table. */
-export function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl: unknown, nearSize: unknown): unknown {
+// local
+function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl: unknown, nearSize: unknown): unknown {
   const info = xaLblGetVal(lbl, tbl);
   if ((info === null)) {
     return null;
@@ -4372,7 +4483,8 @@ export function xaRelaxFnEvents(evts: unknown, newp: unknown, vbase: unknown, tb
 }
 
 /** Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl. */
-export function xaStreamFnEncInst(ins: unknown, vaddr: unknown, gtbl: unknown, ltbl: unknown, acc: unknown): unknown {
+// local
+function xaStreamFnEncInst(ins: unknown, vaddr: unknown, gtbl: unknown, ltbl: unknown, acc: unknown): unknown {
   const op = head(ins);
   switch (op) {
     case 7n:
@@ -4790,7 +4902,8 @@ export function xaAlignReqMask(insts: unknown, m: bigint): bigint {
 }
 
 /** Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback. */
-export function xaStreamFnPass2(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
+// local
+function xaStreamFnPass2(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
   if ((((vbase & 63n) === 0n) || ((vbase & xaAlignReqMask(insts, 15n)) === 0n))) {
     return xaStreamFnPass2Loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc);
   } else {
@@ -4846,7 +4959,8 @@ export function xaStreamAddFnIr(insts: unknown, vbase: unknown, sst: unknown): u
  * Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
  * `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
  */
-export function xaStreamResolveRelsRev(rrels: unknown, last: unknown, cvbase: unknown, tbl: unknown, acc: unknown): unknown {
+// local
+function xaStreamResolveRelsRev(rrels: unknown, last: unknown, cvbase: unknown, tbl: unknown, acc: unknown): unknown {
   if ((rrels === null)) {
     return [...acc];
   } else {
@@ -4871,7 +4985,8 @@ export function xaStreamResolveRelsRev(rrels: unknown, last: unknown, cvbase: un
 }
 
 /** Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches. */
-export function xaStreamResolveRels(rels: unknown, last: unknown, cvbase: unknown, tbl: unknown, acc: unknown): unknown {
+// local
+function xaStreamResolveRels(rels: unknown, last: unknown, cvbase: unknown, tbl: unknown, acc: unknown): unknown {
   if ((rels === null)) {
     return [...null];
   } else if ((tbl === null)) {
@@ -4882,7 +4997,8 @@ export function xaStreamResolveRels(rels: unknown, last: unknown, cvbase: unknow
 }
 
 /** Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map. */
-export function xaStreamResolveChunk(el: unknown, tbl: unknown): unknown {
+// local
+function xaStreamResolveChunk(el: unknown, tbl: unknown): unknown {
   const pvec = al_at(el, 0n);
   const plen = al_at(el, 1n);
   const rels = al_at(el, 2n);
@@ -4892,7 +5008,8 @@ export function xaStreamResolveChunk(el: unknown, tbl: unknown): unknown {
 }
 
 /** Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk. */
-export function xaStreamResolveRef(el: unknown, rem: unknown, tbl: unknown, out: unknown): unknown {
+// local
+function xaStreamResolveRef(el: unknown, rem: unknown, tbl: unknown, out: unknown): unknown {
   const lbl = head(el);
   const dst = xaLookupLabel(lbl, tbl);
   const nxt = tail(el);
@@ -4905,13 +5022,15 @@ export function xaStreamResolveRef(el: unknown, rem: unknown, tbl: unknown, out:
  * Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
  * `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
  */
-export function xaStreamResolveChunkTask(task: unknown): unknown {
+// local
+function xaStreamResolveChunkTask(task: unknown): unknown {
   const el = head(task);
   return xaStreamResolveRels(al_at(el, 2n), al_wrap((al_at(el, 1n) - 1n)), al_at(el, 3n), tail(task), null);
 }
 
 /** Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution. */
-export function xaStreamCollectVecTasks(revacc: unknown, tbl: unknown, cnt: unknown, acc: unknown): unknown {
+// local
+function xaStreamCollectVecTasks(revacc: unknown, tbl: unknown, cnt: unknown, acc: unknown): unknown {
   if ((revacc === null)) {
     return cons(cnt, acc);
   } else {
@@ -4925,7 +5044,8 @@ export function xaStreamCollectVecTasks(revacc: unknown, tbl: unknown, cnt: unkn
 }
 
 /** Convert a list of tasks into a vector for `pmap-vec`. */
-export function xaStreamTasksToVec(xs: unknown): unknown {
+// local
+function xaStreamTasksToVec(xs: unknown): unknown {
   if ((xs === null)) {
     return [];
   } else {
@@ -4937,7 +5057,8 @@ export function xaStreamTasksToVec(xs: unknown): unknown {
  * Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
  * patching scalar rel32 refs.
  */
-export function xaStreamResolveParLoop(revacc: unknown, tbl: unknown, resVec: unknown, vidx: unknown, out: unknown): unknown {
+// local
+function xaStreamResolveParLoop(revacc: unknown, tbl: unknown, resVec: unknown, vidx: unknown, out: unknown): unknown {
   if ((revacc === null)) {
     return out;
   } else {
@@ -4958,7 +5079,8 @@ export function xaStreamResolveParLoop(revacc: unknown, tbl: unknown, resVec: un
 }
 
 /** Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist. */
-export function xaStreamResolveAll(revacc: unknown, tbl: unknown, out: unknown): unknown {
+// local
+function xaStreamResolveAll(revacc: unknown, tbl: unknown, out: unknown): unknown {
   const vc = xaStreamCollectVecTasks(revacc, tbl, 0n, null);
   const cnt = head(vc);
   if ((cnt >= 4n)) {
@@ -5177,7 +5299,8 @@ export function xaStreamFinishJit(sst: unknown, udata: unknown, jitvbase: unknow
 }
 
 /** Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text. */
-export function xaPkHexLoop(val: bigint, cnt: bigint, acc: XaIrStrList): string {
+// local
+function xaPkHexLoop(val: bigint, cnt: bigint, acc: XaIrStrList): string {
   if ((cnt <= 0n)) {
     return xaJoinRev(acc);
   } else {
@@ -5188,7 +5311,8 @@ export function xaPkHexLoop(val: bigint, cnt: bigint, acc: XaIrStrList): string 
 }
 
 /** Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order. */
-export function xaPvecChunkHexLoop(pvec: bigint[], plen: bigint, rvec: bigint[], rlen: bigint, pi: bigint, ri: bigint, acc: XaIrStrList): string {
+// local
+function xaPvecChunkHexLoop(pvec: bigint[], plen: bigint, rvec: bigint[], rlen: bigint, pi: bigint, ri: bigint, acc: XaIrStrList): string {
   if ((pi >= plen)) {
     return xaJoinRev(acc);
   } else {
@@ -5201,7 +5325,8 @@ export function xaPvecChunkHexLoop(pvec: bigint[], plen: bigint, rvec: bigint[],
 }
 
 /** Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex. */
-export function xaChunkToHex(ch: unknown): string {
+// local
+function xaChunkToHex(ch: unknown): string {
   if (stringp(ch)) {
     return xaHexAscii(ch);
   } else if (vecp(ch)) {
@@ -5229,7 +5354,8 @@ export function xaChunksToHexLoop(xs: readonly unknown[], acc: XaIrStrList): str
  * Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
  * within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
  */
-export function xaChunksToHexSafeLoop(xs: readonly unknown[], tot: bigint, acc: XaIrStrList): unknown {
+// local
+function xaChunksToHexSafeLoop(xs: readonly unknown[], tot: bigint, acc: XaIrStrList): unknown {
   if ((xs === null)) {
     if ((tot <= 67108864n)) {
       return xaJoinRev(acc);
@@ -5371,7 +5497,8 @@ export function xaObjX64Pass1(insts: unknown, pos: unknown, lmap: unknown, revOr
 }
 
 /** Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none. */
-export function xaObjX64NextNondotOff(ord: unknown, secEnd: unknown): unknown {
+// local
+function xaObjX64NextNondotOff(ord: unknown, secEnd: unknown): unknown {
   if ((ord === null)) {
     return secEnd;
   } else if (((!stringp(head(head(ord)))) || al_truthy(xaObjDotLblP(head(head(ord)))))) {
@@ -5654,7 +5781,8 @@ export function xaObjX64OptGet(opts: unknown, key: unknown, defval: unknown): un
 }
 
 /** Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling. */
-export function xaObjX64ApplySymNames(syms: unknown, nameM: unknown, acc: unknown): unknown {
+// local
+function xaObjX64ApplySymNames(syms: unknown, nameM: unknown, acc: unknown): unknown {
   if ((syms === null)) {
     return reverse(acc);
   } else {
@@ -5756,7 +5884,8 @@ export function xaEmitX64ObjBundle(codeInsts: unknown, dataInsts: unknown, bssSi
 }
 
 /** Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32). */
-export function xaEncR15opRaw(opc: unknown, r: unknown, off: unknown, acc: unknown): unknown {
+// local
+function xaEncR15opRaw(opc: unknown, r: unknown, off: unknown, acc: unknown): unknown {
   const rex = xaRex(1n, xaRegHi(r), 0n, 1n);
   const mrm = xaModrm(2n, xaRegLo(r), 7n);
   const d32 = xaChkI32(off, "tc-r15-offset");
@@ -5764,7 +5893,8 @@ export function xaEncR15opRaw(opc: unknown, r: unknown, off: unknown, acc: unkno
 }
 
 /** Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32). */
-export function xaEncMovR15i64Raw(off: unknown, imm: unknown, acc: unknown): unknown {
+// local
+function xaEncMovR15i64Raw(off: unknown, imm: unknown, acc: unknown): unknown {
   const o32 = xaChkI32(off, "tc-r15-imm-off");
   const i32 = xaChkI32(imm, "tc-r15-imm-val");
   const __th_1 = acc;
@@ -5833,7 +5963,8 @@ export function xaObjX64Pass1Opts(insts: unknown, pos: unknown, lmap: unknown, r
  * Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
  * are resolved in place).
  */
-export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unknown, dataM: unknown, bssM: unknown, extM: unknown, bytesAcc: unknown, relsAcc: unknown, tcR15P: unknown, win64P: unknown): unknown {
+// local
+function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unknown, dataM: unknown, bssM: unknown, extM: unknown, bytesAcc: unknown, relsAcc: unknown, tcR15P: unknown, win64P: unknown): unknown {
   if ((insts === null)) {
     return cons(bytesAcc, reverse(relsAcc));
   } else {
@@ -5936,7 +6067,8 @@ export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unkno
 }
 
 /** Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15). */
-export function xaObjX64Win64NonvolP(r: unknown): unknown {
+// local
+function xaObjX64Win64NonvolP(r: unknown): unknown {
   return (
     al_bool((r === 3n)) ||
     (
@@ -5959,7 +6091,8 @@ export function xaObjX64Win64NonvolP(r: unknown): unknown {
  * Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
  * ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
  */
-export function xaObjX64UnwPreOkP(ins: unknown): unknown {
+// local
+function xaObjX64UnwPreOkP(ins: unknown): unknown {
   const op = head(ins);
   switch (op) {
     case 19n:
@@ -6074,7 +6207,8 @@ export function xaObjX64UnwFpClose(fn: unknown, ops: unknown, pro: unknown, nk: 
  * Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
  * (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
  */
-export function xaObjX64UnwDropAllocs(fn: unknown, ops: unknown, k: unknown): unknown {
+// local
+function xaObjX64UnwDropAllocs(fn: unknown, ops: unknown, k: unknown): unknown {
   if ((k <= 0n)) {
     return ops;
   } else if (al_eq(head(head(ops)), sym("alloc"))) {
@@ -6089,7 +6223,8 @@ export function xaObjX64UnwDropAllocs(fn: unknown, ops: unknown, k: unknown): un
  * left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
  * prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
  */
-export function xaObjX64UnwChkCutoff(fn: unknown, mode: unknown, insts: unknown): unknown {
+// local
+function xaObjX64UnwChkCutoff(fn: unknown, mode: unknown, insts: unknown): unknown {
   if (al_eq(mode, sym("fppush"))) {
     return xaObjX64UnwChkTailPushes(fn, insts);
   } else if ((al_eq(mode, sym("nofp")) && pairp(insts) && al_truthy(xaObjX64UnwPrologOpP(head(insts))))) {
@@ -6100,7 +6235,8 @@ export function xaObjX64UnwChkCutoff(fn: unknown, mode: unknown, insts: unknown)
 }
 
 /** Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register. */
-export function xaObjX64UnwChkTailPushes(fn: unknown, insts: unknown): unknown {
+// local
+function xaObjX64UnwChkTailPushes(fn: unknown, insts: unknown): unknown {
   if ((insts === null)) {
     return true;
   } else if ((head(head(insts)) === 20n)) {
@@ -6115,7 +6251,8 @@ export function xaObjX64UnwChkTailPushes(fn: unknown, insts: unknown): unknown {
 }
 
 /** True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save). */
-export function xaObjX64UnwPrologOpP(ins: unknown): unknown {
+// local
+function xaObjX64UnwPrologOpP(ins: unknown): unknown {
   const op = head(ins);
   return (
     al_bool((op === 18n)) ||
@@ -6148,7 +6285,8 @@ export function xaObjX64UnwPrologOpP(ins: unknown): unknown {
 }
 
 /** Finish the reversed op list of the current collection mode (only an open rbp frame needs closing). */
-export function xaObjX64UnwFinal(fn: unknown, mode: unknown, ops: unknown, pro: unknown, nk: unknown): unknown {
+// local
+function xaObjX64UnwFinal(fn: unknown, mode: unknown, ops: unknown, pro: unknown, nk: unknown): unknown {
   if (al_eq(mode, sym("fppush"))) {
     return xaObjX64UnwFpClose(fn, ops, pro, nk);
   } else {
@@ -6166,7 +6304,8 @@ export function xaObjX64UnwEmit(fn: unknown, start: unknown, pos: unknown, pro: 
 }
 
 /** Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch). */
-export function xaObjX64UnwZeroOffs(ops: unknown, acc: unknown): unknown {
+// local
+function xaObjX64UnwZeroOffs(ops: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return reverse(acc);
   } else {
@@ -6275,7 +6414,8 @@ export function xaObjX64CollectUnwind(insts: unknown, pos: unknown, tcR15P: unkn
 }
 
 /** Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
-export function xaObjX64Win64Probes(k: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaObjX64Win64Probes(k: unknown, n: unknown, acc: unknown): unknown {
   if ((k > n)) {
     if (((n & 4095n) === 0n)) {
       return acc;

@@ -1017,10 +1017,11 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
         orig = al_vec_ref(insts, i)
         ins = (orig if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_inst(orig, subst))
         sub_chg = al_bool((not al_eq(ins, orig)))
-        dsts = xa_air_inst_dsts(ins)
-        iop = xa_air_inst_op(ins)
-        iargs = xa_air_inst_args(ins)
-        d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
+        iv = vecp(ins)
+        dsts = (ins[1] if al_truthy(iv) else nth(1, ins))
+        iop = (ins[2] if al_truthy(iv) else nth(2, ins))
+        iargs = (ins[3] if al_truthy(iv) else nth(3, ins))
+        d0 = (head(head(dsts)) if pairp(dsts) else None)
         fit61_m = nth(0, ext)
         alloc_m = nth(1, ext)
         fstore_m = nth(2, ext)
@@ -1043,9 +1044,9 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 chg,
                 iop,
                 iargs,
-                xa_air_inst_facts(ins),
-                xa_air_inst_src(ins),
-                xa_air_inst_attrs(ins),
+                (ins[4] if al_truthy(iv) else nth(4, ins)),
+                (ins[5] if al_truthy(iv) else nth(5, ins)),
+                (ins[6] if al_truthy(iv) else nth(6, ins)),
                 ins,
                 sub_chg,
                 fit61_m,

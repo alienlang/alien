@@ -52,7 +52,8 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
 }
 
 /** Returns the recorded gradual type of a local binding, or nil when it is unknown. */
-export function xaTrEnvTy(nm: unknown, env: unknown): unknown {
+// local
+function xaTrEnvTy(nm: unknown, env: unknown): unknown {
   const hit = xaAvlGet(nm, env);
   if ((hit === null)) {
     return null;
@@ -73,7 +74,8 @@ export function xaTrEnvHasP(nm: unknown, env: unknown): unknown {
  * Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
  * binder would capture the impl helper or specialization calls Pass B writes inside its scope.
  */
-export function xaTrChkLocal(nm: unknown): unknown {
+// local
+function xaTrChkLocal(nm: unknown): unknown {
   if (al_truthy(xaTrReservedNameP(nm))) {
     throw new Error(("Trait error: forbidden internal compiler name " + (nm + ": the __xat_ prefix is reserved for trait lowering")));
   } else {
@@ -82,7 +84,8 @@ export function xaTrChkLocal(nm: unknown): unknown {
 }
 
 /** Binds every parameter of a definition or lambda to its declared type for call-site inference. */
-export function xaTrParamsEnv(ps: unknown, env: unknown): unknown {
+// local
+function xaTrParamsEnv(ps: unknown, env: unknown): unknown {
   if ((pairp(ps) === null)) {
     return env;
   } else {
@@ -116,7 +119,8 @@ export function xaTrPatEnv(stk: unknown, env: unknown): unknown {
  * Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
  * yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
  */
-export function xaTrTyArgs(ty: unknown, owner: unknown): unknown {
+// local
+function xaTrTyArgs(ty: unknown, owner: unknown): unknown {
   if ((pairp(ty) &&
     al_truthy(xaAsmProperListP(ty)) &&
     symbolp(head(ty)) &&
@@ -137,12 +141,14 @@ export function xaTrBindTyArgs(tps: unknown, tys: unknown, acc: unknown): unknow
 }
 
 /** Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field. */
-export function xaTrVecrefHeadP(hn: unknown): unknown {
+// local
+function xaTrVecrefHeadP(hn: unknown): unknown {
   return xaStrIn(hn, "vec-ref", "__xa_b_vec-ref");
 }
 
 /** Lowercase name of the variable a constant-index vector read targets, or nil for any other expression. */
-export function xaTrVecrefVar(e: unknown): unknown {
+// local
+function xaTrVecrefVar(e: unknown): unknown {
   if ((pairp(e) &&
     symbolp(head(e)) &&
     al_truthy(xaAsmProperListP(e)) &&
@@ -163,7 +169,8 @@ export function xaTrVecrefVar(e: unknown): unknown {
  * Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
  * (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
  */
-export function xaTrCaseTagVar(e: unknown): unknown {
+// local
+function xaTrCaseTagVar(e: unknown): unknown {
   if ((pairp(e) &&
     symbolp(head(e)) &&
     al_equal(stringDowncase(al_str(head(e))), "if") &&
@@ -181,7 +188,8 @@ export function xaTrCaseTagVar(e: unknown): unknown {
 }
 
 /** Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take. */
-export function xaTrCaseArmEnv(sv: unknown, keys: unknown, env: unknown): unknown {
+// local
+function xaTrCaseArmEnv(sv: unknown, keys: unknown, env: unknown): unknown {
   if ((al_truthy(sv) &&
     pairp(keys) &&
     al_truthy(xaAsmProperListP(keys)) &&
@@ -195,7 +203,8 @@ export function xaTrCaseArmEnv(sv: unknown, keys: unknown, env: unknown): unknow
 }
 
 /** Lowercase name of a metadata entry's variant, which arrives as a string or a symbol. */
-export function xaTrNameLow(x: unknown): unknown {
+// local
+function xaTrNameLow(x: unknown): unknown {
   if ((x === null)) {
     return null;
   } else if (stringp(x)) {
@@ -208,7 +217,8 @@ export function xaTrNameLow(x: unknown): unknown {
 }
 
 /** Declared field types of one variant of an expanded `__xa_data_meta`, by variant name. */
-export function xaTrRawvarTys(vname: unknown, rvs: unknown): unknown {
+// local
+function xaTrRawvarTys(vname: unknown, rvs: unknown): unknown {
   if ((pairp(rvs) === null)) {
     return null;
   } else if ((pairp(head(rvs)) && al_equal(xaTrNameLow(head(head(rvs))), vname))) {
@@ -228,7 +238,8 @@ export function xaTrMetaTps(xs: unknown, acc: unknown): unknown {
 }
 
 /** Records `(owner tparams field-types)` under each variant's runtime tag. */
-export function xaTrAddVtags(vm: unknown, rvs: unknown, owner: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrAddVtags(vm: unknown, rvs: unknown, owner: unknown, tps: unknown, ctx: unknown): unknown {
   if ((pairp(vm) === null)) {
     return ctx;
   } else {
@@ -264,7 +275,8 @@ export function xaTrCollectDmeta(f: unknown, ctx: unknown): unknown {
 }
 
 /** Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order. */
-export function xaTrRawvarList(rvs: unknown, acc: unknown): unknown {
+// local
+function xaTrRawvarList(rvs: unknown, acc: unknown): unknown {
   if ((pairp(rvs) === null)) {
     return reverse(acc);
   } else {
@@ -273,7 +285,8 @@ export function xaTrRawvarList(rvs: unknown, acc: unknown): unknown {
 }
 
 /** Collects every expanded ADT's variant tags before Pass B rewrites the program. */
-export function xaTrCollectDmetas(forms: unknown, ctx: unknown): unknown {
+// local
+function xaTrCollectDmetas(forms: unknown, ctx: unknown): unknown {
   if ((forms === null)) {
     return ctx;
   } else {
@@ -305,7 +318,8 @@ export function xaTrTyHead(ty: unknown): unknown {
 }
 
 /** Field type every variant declares at index `i`, or nil when one lacks that field or they disagree. */
-export function xaTrCommonFieldTy(vs: unknown, i: unknown, cur: unknown, first: unknown): unknown {
+// local
+function xaTrCommonFieldTy(vs: unknown, i: unknown, cur: unknown, first: unknown): unknown {
   if ((pairp(vs) === null)) {
     if (al_truthy(first)) {
       return null;
@@ -325,7 +339,8 @@ export function xaTrCommonFieldTy(vs: unknown, i: unknown, cur: unknown, first: 
 }
 
 /** `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected. */
-export function xaTrVtagField(vt: unknown, i: unknown): unknown {
+// local
+function xaTrVtagField(vt: unknown, i: unknown): unknown {
   const fty = xaNthSafe(i, nth(2n, vt));
   if ((fty === null)) {
     return null;
@@ -335,7 +350,8 @@ export function xaTrVtagField(vt: unknown, i: unknown): unknown {
 }
 
 /** The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`. */
-export function xaTrDvField(owner: unknown, i: unknown, ctx: unknown): unknown {
+// local
+function xaTrDvField(owner: unknown, i: unknown, ctx: unknown): unknown {
   const h = ((owner === null) ? null : xaAvlGet(("dv:" + owner), ctx));
   if ((h === null)) {
     return null;
@@ -355,7 +371,8 @@ export function xaTrDvField(owner: unknown, i: unknown, ctx: unknown): unknown {
  * the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
  * (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
  */
-export function xaTrAdtFieldTy(e0: unknown, env: unknown, ctx: unknown): unknown {
+// local
+function xaTrAdtFieldTy(e0: unknown, env: unknown, ctx: unknown): unknown {
   const e = (
     (pairp(e0) && al_equal(head(e0), sym("__xa_uniq")) && al_truthy(xaGtypMfldSpec(tail(e0))))
       ? nth(2n, e0)
@@ -380,7 +397,8 @@ export function xaTrAdtFieldTy(e0: unknown, env: unknown, ctx: unknown): unknown
 }
 
 /** Keeps the type parameters of `tpset` that `tyenv` leaves unbound. */
-export function xaTrUnboundLoop(ks: unknown, tyenv: unknown, acc: unknown): unknown {
+// local
+function xaTrUnboundLoop(ks: unknown, tyenv: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else if ((xaAvlGet(head(ks), tyenv) === null)) {
@@ -405,7 +423,8 @@ export function xaTrInstTy(raw: unknown, tyenv: unknown, tpset: unknown): unknow
 }
 
 /** Joins the result types of two branches: identical types survive, anything else widens to unknown. */
-export function xaTrJoinTy(a: unknown, b: unknown): unknown {
+// local
+function xaTrJoinTy(a: unknown, b: unknown): unknown {
   if ((a === null)) {
     return null;
   } else if ((b === null)) {
@@ -469,7 +488,8 @@ export function xaTrElemTy(ty: unknown): unknown {
  * Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
  * `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
  */
-export function xaTrSlotTys(ty: unknown): unknown {
+// local
+function xaTrSlotTys(ty: unknown): unknown {
   if ((pairp(ty) &&
     al_truthy(xaAsmProperListP(ty)) &&
     symbolp(head(ty)) &&
@@ -483,7 +503,8 @@ export function xaTrSlotTys(ty: unknown): unknown {
 }
 
 /** The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart. */
-export function xaTrPairTys(ty: unknown): unknown {
+// local
+function xaTrPairTys(ty: unknown): unknown {
   if ((pairp(ty) &&
     al_truthy(xaAsmProperListP(ty)) &&
     symbolp(head(ty)) &&
@@ -500,7 +521,8 @@ export function xaTrPairTys(ty: unknown): unknown {
  * Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
  * non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
  */
-export function xaTrLitIdx(args: unknown): unknown {
+// local
+function xaTrLitIdx(args: unknown): unknown {
   const i = xaNthSafe(1n, args);
   if ((numberp(i) && (f64p(i) === null) && (i >= 0n))) {
     return i;
@@ -514,7 +536,8 @@ export function xaTrLitIdx(args: unknown): unknown {
  * receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
  * vector's own reader, which `at` is statically rejected on.
  */
-export function xaTrElemReadHeadP(hn: unknown): unknown {
+// local
+function xaTrElemReadHeadP(hn: unknown): unknown {
   return xaStrIn(hn, "vec-ref", "at", "vec-get-or", "pvec-ref", "pvec-get", "pvec-get-or", "list-head-or");
 }
 
@@ -523,7 +546,8 @@ export function xaTrElemReadHeadP(hn: unknown): unknown {
  * component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
  * the index into a positional one, is unknown, which leaves the call untyped exactly as before.
  */
-export function xaTrElemReadTy(cty: unknown, args: unknown): unknown {
+// local
+function xaTrElemReadTy(cty: unknown, args: unknown): unknown {
   const e = xaTrElemTy(cty);
   if ((!(e === null))) {
     return e;
@@ -539,7 +563,8 @@ export function xaTrElemReadTy(cty: unknown, args: unknown): unknown {
 }
 
 /** Type `car` reads: the element type of a container, or the left side of a `(pair A B)`. */
-export function xaTrCarTy(cty: unknown): unknown {
+// local
+function xaTrCarTy(cty: unknown): unknown {
   const e = xaTrElemTy(cty);
   if ((!(e === null))) {
     return e;
@@ -557,7 +582,8 @@ export function xaTrCarTy(cty: unknown): unknown {
  * Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
  * has no type expression of its own, so it stays unknown.
  */
-export function xaTrCdrTy(cty: unknown): unknown {
+// local
+function xaTrCdrTy(cty: unknown): unknown {
   if (al_truthy(xaTrListTyP(cty))) {
     return cty;
   } else {
@@ -571,7 +597,8 @@ export function xaTrCdrTy(cty: unknown): unknown {
 }
 
 /** Tests whether a type expression is a `(list T)` spine that `cdr` preserves. */
-export function xaTrListTyP(ty: unknown): unknown {
+// local
+function xaTrListTyP(ty: unknown): unknown {
   return (pairp(ty) && (symbolp(head(ty)) && al_equal(stringDowncase(al_str(head(ty))), "list")));
 }
 
@@ -663,7 +690,8 @@ export function xaTrBuiltinTy(hn: unknown, tys: unknown): unknown {
 }
 
 /** Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`. */
-export function xaTrRecTy(ty: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrRecTy(ty: unknown, tps: unknown, ctx: unknown): unknown {
   if ((ty === null)) {
     return null;
   } else if (al_truthy(xaRecTypeP(ty))) {
@@ -682,7 +710,8 @@ export function xaTrRecTy(ty: unknown, tps: unknown, ctx: unknown): unknown {
 }
 
 /** Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil. */
-export function xaTrRecKey(arg: unknown, kt: unknown): unknown {
+// local
+function xaTrRecKey(arg: unknown, kt: unknown): unknown {
   if ((pairp(arg) &&
     symbolp(head(arg)) &&
     al_equal(stringDowncase(al_str(head(arg))), "quote") &&
@@ -699,7 +728,8 @@ export function xaTrRecKey(arg: unknown, kt: unknown): unknown {
 }
 
 /** Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil. */
-export function xaTrMapValTy(ty: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrMapValTy(ty: unknown, tps: unknown, ctx: unknown): unknown {
   const et = ((ty === null) ? null : ((pairp(ty) &&
     al_truthy(xaAsmProperListP(ty)) &&
     symbolp(head(ty)) &&
@@ -723,7 +753,8 @@ export function xaTrMapValTy(ty: unknown, tps: unknown, ctx: unknown): unknown {
  * Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
  * `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
  */
-export function xaTrMapReadTy(isOr: unknown, tys: unknown, args: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrMapReadTy(isOr: unknown, tys: unknown, args: unknown, tps: unknown, ctx: unknown): unknown {
   const vt = (pairp(tys) ? xaTrMapValTy(head(tys), tps, ctx) : null);
   if ((vt === null)) {
     return null;
@@ -749,7 +780,8 @@ export function xaTrMapReadTy(isOr: unknown, tys: unknown, args: unknown, tps: u
  * Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
  * `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
  */
-export function xaTrRecReadTy(isOr: unknown, tys: unknown, args: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrRecReadTy(isOr: unknown, tys: unknown, args: unknown, tps: unknown, ctx: unknown): unknown {
   const rty = (pairp(tys) ? xaTrRecTy(head(tys), tps, ctx) : null);
   const k = ((rty === null) ? null : xaTrRecKey(xaNthSafe(1n, args), xaNthSafe(1n, tys)));
   const f = ((k === null) ? null : xaAirOptBwHeadGroup(xaRecPFields(xaRecParse(rty)), k));
@@ -851,7 +883,8 @@ export function xaTrUnify(pat: unknown, ty: unknown, tpset: unknown, tyenv: unkn
 }
 
 /** Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive). */
-export function xaTrUnifyPairs(prs: unknown, tpset: unknown, tyenv: unknown): unknown {
+// local
+function xaTrUnifyPairs(prs: unknown, tpset: unknown, tyenv: unknown): unknown {
   if ((prs === null)) {
     return tyenv;
   } else {
@@ -860,12 +893,14 @@ export function xaTrUnifyPairs(prs: unknown, tpset: unknown, tyenv: unknown): un
 }
 
 /** Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion. */
-export function xaTrUnify1(pat: unknown, ty: unknown, tpset: unknown, tyenv: unknown): unknown {
+// local
+function xaTrUnify1(pat: unknown, ty: unknown, tpset: unknown, tyenv: unknown): unknown {
   return xaTrUnify(pat, ty, tpset, tyenv);
 }
 
 /** Unifies the tails of two type expressions position by position. */
-export function xaTrUnifyL(ps: unknown, ts: unknown, tpset: unknown, tyenv: unknown): unknown {
+// local
+function xaTrUnifyL(ps: unknown, ts: unknown, tpset: unknown, tyenv: unknown): unknown {
   if ((pairp(ps) && pairp(ts))) {
     return xaTrUnifyL(tail(ps), tail(ts), tpset, xaTrUnify1(head(ps), head(ts), tpset, tyenv));
   } else {
@@ -931,7 +966,8 @@ export function xaTrCpComps(tys: unknown, cps: unknown, fname: unknown, acc: unk
 }
 
 /** Binds the type parameters of a parameterized impl to the type arguments of one concrete target. */
-export function xaTrZipEnv(ns: unknown, tys: unknown, acc: unknown): unknown {
+// local
+function xaTrZipEnv(ns: unknown, tys: unknown, acc: unknown): unknown {
   if (((ns === null) || (pairp(tys) === null))) {
     return acc;
   } else {
@@ -1024,7 +1060,8 @@ export function xaTrTyDispOf(ty: unknown, ctx: unknown): unknown {
  * Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
  * type argument through the parameterized impl of its constructor.
  */
-export function xaTrChkOneImpl(traits: unknown, ty: unknown, ctx: unknown): unknown {
+// local
+function xaTrChkOneImpl(traits: unknown, ty: unknown, ctx: unknown): unknown {
   if ((traits === null)) {
     return true;
   } else if (al_truthy(xaTrHasImplP(stringDowncase(head(traits)), ty, ctx, 0n))) {
@@ -1054,7 +1091,8 @@ export function xaTrBindCps(cps: unknown, tys: unknown, tyenv: unknown): unknown
 }
 
 /** Keeps the unconstrained type parameters of a generic, which survive into the specialized header. */
-export function xaTrFreeTps(alltp: unknown, cps: unknown, acc: unknown): unknown {
+// local
+function xaTrFreeTps(alltp: unknown, cps: unknown, acc: unknown): unknown {
   if ((alltp === null)) {
     return reverse(acc);
   } else if (al_truthy(xaAirH2lFpPairNameP(head(alltp), cps))) {
@@ -1077,7 +1115,8 @@ export function xaTrEffSyms(xs: unknown, acc: unknown): unknown {
 }
 
 /** Substitutes the concrete type arguments into the declared parameter list of a specialization. */
-export function xaTrSubstParams(ps: unknown, tyenv: unknown, acc: unknown): unknown {
+// local
+function xaTrSubstParams(ps: unknown, tyenv: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return reverse(acc);
   } else {
@@ -1097,7 +1136,8 @@ export function xaTrSubstParams(ps: unknown, tyenv: unknown, acc: unknown): unkn
  * Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
  * so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
  */
-export function xaTrSpecOwnerLoop(names: unknown, acc: unknown): unknown {
+// local
+function xaTrSpecOwnerLoop(names: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return acc;
   } else {
@@ -1137,7 +1177,8 @@ export function xaTrEnqueue(fnlow: unknown, spec: unknown, names: unknown, tyarg
 }
 
 /** Concrete type-parameter substitution of the specialization being rewritten, or nil outside one. */
-export function xaTrSubOf(tps: unknown): unknown {
+// local
+function xaTrSubOf(tps: unknown): unknown {
   const h = xaAvlGet(" ?sub", tps);
   if ((h === null)) {
     return null;
@@ -1152,13 +1193,15 @@ export function xaTrAbsP(tps: unknown): unknown {
 }
 
 /** Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only). */
-export function xaTrTvBoundP(nm: unknown, tlow: unknown, tps: unknown): unknown {
+// local
+function xaTrTvBoundP(nm: unknown, tlow: unknown, tps: unknown): unknown {
   const h = xaAvlGet(nm, tps);
   return ((!(h === null)) ? (pairp(tail(h)) ? xaAirDualStrMemP(tlow, tail(h)) : null) : null);
 }
 
 /** Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution. */
-export function xaTrSubstBinder(v: unknown, sub: unknown): unknown {
+// local
+function xaTrSubstBinder(v: unknown, sub: unknown): unknown {
   if (((sub === null) || (pairp(v) === null))) {
     return v;
   } else if (pairp(tail(v))) {
@@ -1171,7 +1214,8 @@ export function xaTrSubstBinder(v: unknown, sub: unknown): unknown {
 }
 
 /** Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution. */
-export function xaTrSubstPlist(ps: unknown, sub: unknown): unknown {
+// local
+function xaTrSubstPlist(ps: unknown, sub: unknown): unknown {
   if ((al_truthy(sub) && pairp(ps) && al_truthy(xaAsmProperListP(ps)))) {
     return xaTrSubstParams(ps, sub, null);
   } else {
@@ -1190,7 +1234,8 @@ export function xaTrRwArgs(xs: unknown, env: unknown, tps: unknown, ctx: unknown
 }
 
 /** Rewrites a body form list, returning `(forms type-of-last state)`. */
-export function xaTrRwBody(xs: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
+// local
+function xaTrRwBody(xs: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return [reverse(acc), null, st];
   } else {
@@ -1226,7 +1271,8 @@ export function xaTrRwBnds(bnds: unknown, ienv: unknown, benv: unknown, seq: unk
 }
 
 /** Rewrites `cond` clauses, joining the result types of every arm. */
-export function xaTrRwCls(cls: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown, ty: unknown, first: unknown): unknown {
+// local
+function xaTrRwCls(cls: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown, ty: unknown, first: unknown): unknown {
   if ((pairp(cls) === null)) {
     return [reverse(acc), ty, st];
   } else {
@@ -1240,7 +1286,8 @@ export function xaTrRwCls(cls: unknown, env: unknown, tps: unknown, ctx: unknown
  * Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
  * variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
  */
-export function xaTrRwCaseCls(cls: unknown, sv: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
+// local
+function xaTrRwCaseCls(cls: unknown, sv: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
   if ((pairp(cls) === null)) {
     return [reverse(acc), st];
   } else {
@@ -1252,7 +1299,8 @@ export function xaTrRwCaseCls(cls: unknown, sv: unknown, env: unknown, tps: unkn
 }
 
 /** Rewrites `match` clause bodies with every pattern binder bound as an unknown local. */
-export function xaTrRwMatchCls(cls: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
+// local
+function xaTrRwMatchCls(cls: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
   if ((pairp(cls) === null)) {
     return [reverse(acc), st];
   } else {
@@ -1264,7 +1312,8 @@ export function xaTrRwMatchCls(cls: unknown, env: unknown, tps: unknown, ctx: un
 }
 
 /** Checks every argument of a resolved trait method call against the instantiated signature. */
-export function xaTrChkArgs(ps: unknown, tys: unknown, tp: unknown, dty: unknown, mdisp: unknown, i: unknown): unknown {
+// local
+function xaTrChkArgs(ps: unknown, tys: unknown, tp: unknown, dty: unknown, mdisp: unknown, i: unknown): unknown {
   if ((ps === null)) {
     return true;
   } else {
@@ -1281,7 +1330,8 @@ export function xaTrChkArgs(ps: unknown, tys: unknown, tp: unknown, dty: unknown
 }
 
 /** Declared parameter types of a trait method instantiated at the receiver type. */
-export function xaTrStubPtys(ps: unknown, tp: unknown, dty: unknown, acc: unknown): unknown {
+// local
+function xaTrStubPtys(ps: unknown, tp: unknown, dty: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return reverse(acc);
   } else {
@@ -1365,7 +1415,8 @@ export function xaTrBinderSyms(bnds: unknown, acc: unknown): unknown {
 }
 
 /** Looks up the generated helper of one trait method at a concrete receiver type, named or structured. */
-export function xaTrImplHit(tlow: unknown, dty: unknown, hn: unknown, ctx: unknown): unknown {
+// local
+function xaTrImplHit(tlow: unknown, dty: unknown, hn: unknown, ctx: unknown): unknown {
   const ident = xaTrTyIdent(dty);
   if ((ident === null)) {
     return null;
@@ -1391,7 +1442,8 @@ export function xaTrRwMethod(hn: unknown, args: unknown, tys: unknown, tps: unkn
 }
 
 /** The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`. */
-export function xaTrRwMethod1(hn: unknown, args: unknown, tys: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrRwMethod1(hn: unknown, args: unknown, tys: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
   const tlow = tail(xaAvlGet(("m:" + hn), ctx));
   const trec = tail(xaAvlGet(("t:" + tlow), ctx));
   const tdisp = nth(0n, trec);
@@ -1490,7 +1542,8 @@ export function xaTrChkConcSupers(ss: unknown, dty: unknown, tdisp: unknown, ctx
 }
 
 /** Requires every trait of a callee constraint among the bounds of the template type variable bound to it. */
-export function xaTrChkTvTraits(traits: unknown, nm: unknown, tps: unknown): unknown {
+// local
+function xaTrChkTvTraits(traits: unknown, nm: unknown, tps: unknown): unknown {
   if ((traits === null)) {
     return true;
   } else if (al_truthy(xaTrTvBoundP(nm, stringDowncase(head(traits)), tps))) {
@@ -1505,7 +1558,8 @@ export function xaTrChkTvTraits(traits: unknown, nm: unknown, tps: unknown): unk
  * constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
  * when an instance is built, at the concrete types the caller supplies there.
  */
-export function xaTrChkAbsTraits(traits: unknown, ty: unknown, ctx: unknown): unknown {
+// local
+function xaTrChkAbsTraits(traits: unknown, ty: unknown, ctx: unknown): unknown {
   const h = ((pairp(ty) && al_truthy(xaAsmProperListP(ty))) ? xaTrTyHead(ty) : null);
   if ((h === null)) {
     throw new Error(("Type error: type " + (xaTrTyShow(ty) + " cannot instantiate a trait-constrained type parameter")));
@@ -1515,7 +1569,8 @@ export function xaTrChkAbsTraits(traits: unknown, ty: unknown, ctx: unknown): un
 }
 
 /** Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor. */
-export function xaTrChkAbsLoop(traits: unknown, ty: unknown, h: unknown, ctx: unknown): unknown {
+// local
+function xaTrChkAbsLoop(traits: unknown, ty: unknown, h: unknown, ctx: unknown): unknown {
   if ((traits === null)) {
     return true;
   } else if (al_truthy(xaSbHasP(("p:" + xaTrK2(stringDowncase(head(traits)), h)), ctx))) {
@@ -1557,7 +1612,8 @@ export function xaTrTyOpenP(ty: unknown, tpset: unknown): unknown {
 }
 
 /** Explicit-stack scan for leftover type parameters inside a substituted type expression. */
-export function xaTrTyOpenLoop(stk: unknown, tpset: unknown): unknown {
+// local
+function xaTrTyOpenLoop(stk: unknown, tpset: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -1616,7 +1672,8 @@ export function xaTrRwLambda(hd: unknown, args: unknown, env: unknown, tps: unkn
  * Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
  * any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
  */
-export function xaTrValuesTys(pty: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrValuesTys(pty: unknown, tps: unknown, ctx: unknown): unknown {
   if ((pty === null)) {
     return null;
   } else {
@@ -1636,7 +1693,8 @@ export function xaTrValuesTys(pty: unknown, tps: unknown, ctx: unknown): unknown
  * Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
  * from the producer's positional `(values T1 T2 ...)` types `ptys`.
  */
-export function xaTrBindParamsEnv(ps: unknown, ptys: unknown, env: unknown): unknown {
+// local
+function xaTrBindParamsEnv(ps: unknown, ptys: unknown, env: unknown): unknown {
   if ((pairp(ps) === null)) {
     return env;
   } else {
@@ -1685,7 +1743,8 @@ export function xaTrRwUniq(hd: unknown, args: unknown, env: unknown, tps: unknow
  * Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
  * patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
  */
-export function xaTrRwMtyMarker(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrRwMtyMarker(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
   const spec = xaMtyMarkerSpec(args);
   const sub = xaTrSubOf(tps);
   const nspec = (al_truthy(sub) ? xaTratSubstSub(spec, sub) : spec);
@@ -1697,7 +1756,8 @@ export function xaTrRwMtyMarker(hd: unknown, args: unknown, env: unknown, tps: u
  * Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
  * non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
  */
-export function xaTrMtyTy(spec: unknown, ity: unknown, env: unknown): unknown {
+// local
+function xaTrMtyTy(spec: unknown, ity: unknown, env: unknown): unknown {
   const hd = al_str(head(spec));
   if (al_equal(hd, "__xa_mty")) {
     return xaTrMtyClip(spec, ity);
@@ -1724,12 +1784,14 @@ export function xaTrMtyTy(spec: unknown, ity: unknown, env: unknown): unknown {
  * Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
  * marker path down to the root variable is collected, then applied innermost first.
  */
-export function xaTrSdxTy(sdx: unknown, env: unknown): unknown {
+// local
+function xaTrSdxTy(sdx: unknown, env: unknown): unknown {
   return xaTrSdxPath(sdx, null, env);
 }
 
 /** Collects the marker path of a descriptor (innermost step first) and types its root. */
-export function xaTrSdxPath(sdx: unknown, ops: unknown, env: unknown): unknown {
+// local
+function xaTrSdxPath(sdx: unknown, ops: unknown, env: unknown): unknown {
   const spec = ((pairp(sdx) && al_equal(head(sdx), sym("__xa_uniq"))) ? xaMtyMarkerSpec(tail(sdx)) : null);
   if ((symbolp(sdx) && (!(sdx === null)))) {
     return xaTrSdxApply(ops, xaTrEnvTy(al_str(sdx), env));
@@ -1745,7 +1807,8 @@ export function xaTrSdxPath(sdx: unknown, ops: unknown, env: unknown): unknown {
 }
 
 /** Applies collected descriptor steps to a root type. */
-export function xaTrSdxApply(ops: unknown, ty: unknown): unknown {
+// local
+function xaTrSdxApply(ops: unknown, ty: unknown): unknown {
   if ((ops === null)) {
     return ty;
   } else if (al_equal(al_str(head(head(ops))), "__xa_mty")) {
@@ -1759,7 +1822,8 @@ export function xaTrSdxApply(ops: unknown, ty: unknown): unknown {
  * Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
  * `ity` without its `?` once an earlier unguarded arm matched `nil`.
  */
-export function xaTrMtyClip(spec: unknown, ity: unknown): unknown {
+// local
+function xaTrMtyClip(spec: unknown, ity: unknown): unknown {
   if (((symbolp(nth(1n, spec)) && al_equal(stringDowncase(al_str(nth(1n, spec))), "any")) === null)) {
     return nth(1n, spec);
   } else if ((al_equal(xaMpatHn(ity), "?") && al_truthy(xaAirDualStrMemP(["nil"], nth(2n, spec))))) {
@@ -1770,7 +1834,8 @@ export function xaTrMtyClip(spec: unknown, ity: unknown): unknown {
 }
 
 /** Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil. */
-export function xaTrFieldTy(ty: unknown, k: unknown, mode: unknown): unknown {
+// local
+function xaTrFieldTy(ty: unknown, k: unknown, mode: unknown): unknown {
   if (al_truthy(xaRecTypeP(ty))) {
     const f = assoc(k, xaRecPFields(xaRecParse(ty)));
     if ((f === null)) {
@@ -1792,7 +1857,8 @@ export function xaTrFieldTy(ty: unknown, k: unknown, mode: unknown): unknown {
 }
 
 /** Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`). */
-export function xaTrRwUniqAnn(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrRwUniqAnn(hd: unknown, args: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
   const q0 = xaNthSafe(2n, args);
   const qq = (pairp(q0) && (symbolp(head(q0)) && (al_equal(al_str(head(q0)), "quote") && pairp(tail(q0)))));
   const sub = xaTrSubOf(tps);
@@ -1826,7 +1892,8 @@ export function xaTrRwUniqAnn(hd: unknown, args: unknown, env: unknown, tps: unk
 }
 
 /** Rewrites one compound form, dispatching the binding forms before ordinary calls. */
-export function xaTrRwForm(hd: unknown, hn: unknown, args: unknown, e: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrRwForm(hd: unknown, hn: unknown, args: unknown, e: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown): unknown {
   if (al_truthy(xaStrIn(hn, "quote", "__xa_vec_lit"))) {
     return [e, (al_equal(hn, "quote") ? xaTrQuoteTy(args) : sym("vec")), st];
   } else if (al_truthy(xaStrIn(hn, "let", "let*", "par-let"))) {
@@ -1880,7 +1947,8 @@ export function xaTrRwForm(hd: unknown, hn: unknown, args: unknown, e: unknown, 
  * `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
  * a receiver at all.
  */
-export function xaTrLitTy(e: unknown): unknown {
+// local
+function xaTrLitTy(e: unknown): unknown {
   if (al_truthy(xaFixnumFits(e))) {
     return sym("i64");
   } else if (((e >= -9223372036854775808n) && (e <= 9223372036854775807n))) {
@@ -1957,7 +2025,8 @@ export function xaTrChkTraits(traits: unknown, nm: unknown, fname: unknown, ctx:
 }
 
 /** Validates every constraint of one constrained generic header. */
-export function xaTrChkCparams(cps: unknown, fname: unknown, ctx: unknown): unknown {
+// local
+function xaTrChkCparams(cps: unknown, fname: unknown, ctx: unknown): unknown {
   if ((cps === null)) {
     return true;
   } else {
@@ -1976,7 +2045,8 @@ export function xaTrCloseBounds(traits: unknown, ctx: unknown): unknown {
 }
 
 /** Appends the supertrait closure of each declared bound onto the reversed bound list. */
-export function xaTrCloseBoundsLoop(todo: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrCloseBoundsLoop(todo: unknown, ctx: unknown, acc: unknown): unknown {
   if ((todo === null)) {
     return reverse(acc);
   } else {
@@ -1985,7 +2055,8 @@ export function xaTrCloseBoundsLoop(todo: unknown, ctx: unknown, acc: unknown): 
 }
 
 /** Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names. */
-export function xaTrPushSupers(ss: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrPushSupers(ss: unknown, ctx: unknown, acc: unknown): unknown {
   if ((ss === null)) {
     return acc;
   } else {
@@ -1998,7 +2069,8 @@ export function xaTrPushSupers(ss: unknown, ctx: unknown, acc: unknown): unknown
 }
 
 /** Closes the bounds of every constrained type parameter of one generic header under supertraits. */
-export function xaTrCpsWithSupers(cps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrCpsWithSupers(cps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((cps === null)) {
     return reverse(acc);
   } else {
@@ -2137,7 +2209,8 @@ export function xaTrMacroHit(forms: unknown, mset: unknown): unknown {
 }
 
 /** First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro. */
-export function xaTrMacroHitMs(ms: unknown, tlow: unknown, mset: unknown, meta: unknown): unknown {
+// local
+function xaTrMacroHitMs(ms: unknown, tlow: unknown, mset: unknown, meta: unknown): unknown {
   if ((pairp(ms) === null)) {
     return null;
   } else {
@@ -2255,7 +2328,8 @@ export function xaTrSplitRet(rawret: unknown): unknown {
  * Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
  * call inside an inline refinement resolves like one in the body.
  */
-export function xaTrRwPrefs(ps: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
+// local
+function xaTrRwPrefs(ps: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return [reverse(acc), st];
   } else {
@@ -2273,7 +2347,8 @@ export function xaTrRwPrefs(ps: unknown, env: unknown, tps: unknown, ctx: unknow
  * Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
  * `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
  */
-export function xaTrRwCtrs(body: unknown, env: unknown, renv: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
+// local
+function xaTrRwCtrs(body: unknown, env: unknown, renv: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
   if ((pairp(body) &&
     pairp(head(body)) &&
     symbolp(head(head(body))) &&
@@ -2359,7 +2434,8 @@ export function xaTrMakeSpec(it: unknown, ctx: unknown, st: unknown): unknown {
 }
 
 /** Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained. */
-export function xaTrBoundsOf(nm: unknown, cps: unknown): unknown {
+// local
+function xaTrBoundsOf(nm: unknown, cps: unknown): unknown {
   if ((cps === null)) {
     return true;
   } else if (al_equal(nm, head(head(cps)))) {
@@ -2413,7 +2489,8 @@ export function xaTrMakeChk(fnlow: unknown, ctx: unknown, st: unknown): unknown 
 }
 
 /** Drains the specialization worklist, emitting each instance and queueing the ones it reaches. */
-export function xaTrDrain(st: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrDrain(st: unknown, ctx: unknown, acc: unknown): unknown {
   if ((nth(1n, st) === null)) {
     return cons(reverse(acc), st);
   } else {
@@ -2428,7 +2505,8 @@ export function xaTrDrain(st: unknown, ctx: unknown, acc: unknown): unknown {
  * every other definition and expression; a form left wrapped by module flattening is rewritten inside its
  * `__xa_mod_top` wrapper the same way.
  */
-export function xaTrRwTop(forms: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
+// local
+function xaTrRwTop(forms: unknown, ctx: unknown, st: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return [reverse(acc), st];
   } else {
@@ -2469,7 +2547,8 @@ export function xaTrRwTop(forms: unknown, ctx: unknown, st: unknown, acc: unknow
 }
 
 /** Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion. */
-export function xaTrRwTop1(forms: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrRwTop1(forms: unknown, ctx: unknown, st: unknown): unknown {
   return xaTrRwTop(forms, ctx, st, null);
 }
 
@@ -2488,7 +2567,8 @@ export function xaTrLastXat(s: unknown, i: unknown, best: unknown): unknown {
  * copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
  * no `__xat_` name and an impl helper name never contains `/`.
  */
-export function xaTrGenQualNames(forms: unknown, acc: unknown): unknown {
+// local
+function xaTrGenQualNames(forms: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return acc;
   } else {
@@ -2510,7 +2590,8 @@ export function xaTrGenQualNames(forms: unknown, acc: unknown): unknown {
 }
 
 /** Grants one module authorization slot per generated module-qualified name. */
-export function xaTrAuthCounts(names: unknown, ac: unknown): unknown {
+// local
+function xaTrAuthCounts(names: unknown, ac: unknown): unknown {
   if ((names === null)) {
     return ac;
   } else {
@@ -2522,7 +2603,8 @@ export function xaTrAuthCounts(names: unknown, ac: unknown): unknown {
  * Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
  * module-private generic stays private to that module.
  */
-export function xaTrAuthPriv(names: unknown, pm: unknown): unknown {
+// local
+function xaTrAuthPriv(names: unknown, pm: unknown): unknown {
   if ((names === null)) {
     return pm;
   } else {
@@ -2549,7 +2631,8 @@ export function xaTrOwnPrivs(owners: unknown, pm: unknown): unknown {
  * Rewrites the first module privacy record with the generated names authorized and every module impl helper's
  * owning module recorded.
  */
-export function xaTrAuthModLoop(forms: unknown, names: unknown, owners: unknown, done: unknown, acc: unknown): unknown {
+// local
+function xaTrAuthModLoop(forms: unknown, names: unknown, owners: unknown, done: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -2576,7 +2659,8 @@ export function xaTrAuthModLoop(forms: unknown, names: unknown, owners: unknown,
  * helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
  * carries the same record for the helpers a module's parameterized impl was monomorphized into.
  */
-export function xaTrAuthMod(forms: unknown, ctx: unknown, extra: unknown): unknown {
+// local
+function xaTrAuthMod(forms: unknown, ctx: unknown, extra: unknown): unknown {
   const names = xaTrGenQualNames(forms, null);
   const owners = xaAppendFast(xaTrOwnKs(xaAvlKeysStk([ctx], null), ctx, null), extra);
   if (((names === null) && (owners === null))) {
@@ -2591,7 +2675,8 @@ export function xaTrAuthMod(forms: unknown, ctx: unknown, extra: unknown): unkno
  * the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
  * is carried through the worklist rather than through the trait table.
  */
-export function xaTrSpecOwnerKs(ks: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaTrSpecOwnerKs(ks: unknown, seen: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return reverse(acc);
   } else {
@@ -2608,7 +2693,8 @@ export function xaTrSpecOwnerKs(ks: unknown, seen: unknown, acc: unknown): unkno
  * Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
  * templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
  */
-export function xaTrOwnKsCons(nm: unknown, own: unknown, acc: unknown): unknown {
+// local
+function xaTrOwnKsCons(nm: unknown, own: unknown, acc: unknown): unknown {
   const acc1 = cons(cons(nm, own), acc);
   if (al_truthy(xaTrBimplNameP(nm))) {
     return cons(cons(xaTrChkName(nm), own), acc1);
@@ -2621,7 +2707,8 @@ export function xaTrOwnKsCons(nm: unknown, own: unknown, acc: unknown): unknown 
  * The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
  * `io:` keys of the trait table.
  */
-export function xaTrOwnKs(ks: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrOwnKs(ks: unknown, ctx: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return reverse(acc);
   } else {
@@ -2660,7 +2747,8 @@ export function xaTrPassBX(forms00: unknown, extra: unknown, ctx0: unknown): unk
 }
 
 /** Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation. */
-export function xaMacSeedStructMeta(f: unknown, stbl: unknown): unknown {
+// local
+function xaMacSeedStructMeta(f: unknown, stbl: unknown): unknown {
   const nstr = nth(1n, f);
   const nf = nth(2n, f);
   const ftypes = (pairp(tail(tail(tail(f)))) ? nth(3n, f) : null);
@@ -2675,7 +2763,8 @@ export function xaMacSeedStructMeta(f: unknown, stbl: unknown): unknown {
 }
 
 /** Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`. */
-export function xaMacMetaTparams(f: unknown): unknown {
+// local
+function xaMacMetaTparams(f: unknown): unknown {
   if (al_equal(head(f), sym("__xa_struct_meta"))) {
     if (pairp(tail(tail(tail(tail(tail(tail(f)))))))) {
       return nth(6n, f);
@@ -2690,7 +2779,8 @@ export function xaMacMetaTparams(f: unknown): unknown {
 }
 
 /** Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`. */
-export function xaMacSeedIsPrivP(nm: unknown, seedMods: unknown): unknown {
+// local
+function xaMacSeedIsPrivP(nm: unknown, seedMods: unknown): unknown {
   if ((seedMods === null)) {
     return null;
   } else {
@@ -2709,7 +2799,8 @@ export function xaMacSeedIsPrivP(nm: unknown, seedMods: unknown): unknown {
 }
 
 /** Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads. */
-export function xaMacSeedPubVmeta(vmeta: unknown, seedMods: unknown, acc: unknown): unknown {
+// local
+function xaMacSeedPubVmeta(vmeta: unknown, seedMods: unknown, acc: unknown): unknown {
   if ((vmeta === null)) {
     return reverse(acc);
   } else {
@@ -2723,7 +2814,8 @@ export function xaMacSeedPubVmeta(vmeta: unknown, seedMods: unknown, acc: unknow
  * Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
  * failing closed when a different type already owns the same tag base.
  */
-export function xaMacSeedDataMetaVis(f: unknown, seedMods: unknown, stbl: unknown): unknown {
+// local
+function xaMacSeedDataMetaVis(f: unknown, seedMods: unknown, stbl: unknown): unknown {
   const tname = stringDowncase(nth(1n, f));
   const base = nth(2n, f);
   const owner = xaAvlGet(("__data_base:" + al_str(base)), stbl);
@@ -2750,7 +2842,8 @@ export function xaMacSeedDataMetaVis(f: unknown, seedMods: unknown, stbl: unknow
 }
 
 /** Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`. */
-export function xaMacSeedMetasLoop(ms: unknown, seedMods: unknown, stbl: unknown, alltp: unknown): unknown {
+// local
+function xaMacSeedMetasLoop(ms: unknown, seedMods: unknown, stbl: unknown, alltp: unknown): unknown {
   if ((ms === null)) {
     return xaAvlPut("__all_tparams", alltp, stbl);
   } else {
@@ -2998,7 +3091,8 @@ export function xaPrepStdMissing(std: unknown, defs: unknown): unknown {
 }
 
 /** Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics. */
-export function xaPrepFirstStdDef(forms: unknown): unknown {
+// local
+function xaPrepFirstStdDef(forms: unknown): unknown {
   if ((forms === null)) {
     return "xa-std-";
   } else {
@@ -3047,7 +3141,8 @@ export function xaPrepShadowNames(forms: unknown, acc: unknown): unknown {
 }
 
 /** Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter. */
-export function xaPrepDelimP(txt: unknown, e: unknown): unknown {
+// local
+function xaPrepDelimP(txt: unknown, e: unknown): unknown {
   if ((e >= al_len(txt))) {
     return true;
   } else {
@@ -3057,7 +3152,8 @@ export function xaPrepDelimP(txt: unknown, e: unknown): unknown {
 }
 
 /** Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`. */
-export function xaPrepRenameLoop(txt: unknown, pat: unknown, pos: unknown, acc: unknown): unknown {
+// local
+function xaPrepRenameLoop(txt: unknown, pat: unknown, pos: unknown, acc: unknown): unknown {
   const p = stringFind(txt, pat, pos);
   if ((p < 0n)) {
     return xaJoinRev(cons(al_sub(txt, pos, al_len(txt)), acc));
@@ -3072,7 +3168,8 @@ export function xaPrepRenameLoop(txt: unknown, pat: unknown, pos: unknown, acc: 
 }
 
 /** Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin. */
-export function xaPrepRenameAll(txt: unknown, names: unknown): unknown {
+// local
+function xaPrepRenameAll(txt: unknown, names: unknown): unknown {
   if ((names === null)) {
     return txt;
   } else {
@@ -3118,7 +3215,8 @@ export function xaExternCP(nm: unknown, st: unknown): unknown {
 }
 
 /** Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text. */
-export function xaPrepRenameSubLoop(txt: unknown, pat: unknown, rep: unknown, pos: unknown, acc: unknown): unknown {
+// local
+function xaPrepRenameSubLoop(txt: unknown, pat: unknown, rep: unknown, pos: unknown, acc: unknown): unknown {
   const p = stringFind(txt, pat, pos);
   if ((p < 0n)) {
     return xaJoinRev(cons(al_sub(txt, pos, al_len(txt)), acc));
@@ -3152,7 +3250,8 @@ export function xaPrepStdFormsSn(names: unknown): unknown {
 }
 
 /** Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`? */
-export function xaPrepHasXaDefP(forms: unknown): unknown {
+// local
+function xaPrepHasXaDefP(forms: unknown): unknown {
   if ((forms === null)) {
     return null;
   } else {
@@ -3183,7 +3282,8 @@ export function xaPrepHasXaDefP(forms: unknown): unknown {
  * Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
  * `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
  */
-export function xaPrepCheckReservedStd(expanded: unknown): unknown {
+// local
+function xaPrepCheckReservedStd(expanded: unknown): unknown {
   if ((xaPrepHasXaDefP(expanded) === null)) {
     return expanded;
   } else {
@@ -3241,7 +3341,8 @@ export function xaPrepEmbedStd(expanded: unknown): unknown {
  * semantics that do not exist for floats; use if with f64= instead).
  * Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
  */
-export function xaNvlHasVecList(xs: unknown, rem: unknown): unknown {
+// local
+function xaNvlHasVecList(xs: unknown, rem: unknown): unknown {
   if (pairp(xs)) {
     const hd = head(xs);
     const tl = tail(xs);
@@ -3260,7 +3361,8 @@ export function xaNvlHasVecList(xs: unknown, rem: unknown): unknown {
 }
 
 /** Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization. */
-export function xaNvlHasVec(stk: unknown): unknown {
+// local
+function xaNvlHasVec(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((!pairp(stk))) {
@@ -3279,7 +3381,8 @@ export function xaNvlHasVec(stk: unknown): unknown {
 }
 
 /** Pushes raw vector literal elements onto the normalization worklist in index order. */
-export function xaNvlPushVecElems(v: unknown, i: unknown, mode: unknown, acc: unknown): unknown {
+// local
+function xaNvlPushVecElems(v: unknown, i: unknown, mode: unknown, acc: unknown): unknown {
   if ((i < 0n)) {
     return acc;
   } else {
@@ -3288,7 +3391,8 @@ export function xaNvlPushVecElems(v: unknown, i: unknown, mode: unknown, acc: un
 }
 
 /** push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc */
-export function xaNvlPk3(rev: unknown, i: unknown, ma: unknown, mb: unknown, mc: unknown, stk: unknown): unknown {
+// local
+function xaNvlPk3(rev: unknown, i: unknown, ma: unknown, mb: unknown, mc: unknown, stk: unknown): unknown {
   if ((rev === null)) {
     return stk;
   } else {
@@ -3298,7 +3402,8 @@ export function xaNvlPk3(rev: unknown, i: unknown, ma: unknown, mb: unknown, mc:
 }
 
 /** Counts the proper prefix length of a possibly dotted list during literal normalization. */
-export function xaNvlListLen(x: unknown, n: unknown): unknown {
+// local
+function xaNvlListLen(x: unknown, n: unknown): unknown {
   if (pairp(x)) {
     return xaNvlListLen(tail(x), (n + 1n));
   } else {
@@ -3307,7 +3412,8 @@ export function xaNvlListLen(x: unknown, n: unknown): unknown {
 }
 
 /** Returns the terminal cdr (nil or dotted atom) of a list during literal normalization. */
-export function xaNvlListTail(x: unknown): unknown {
+// local
+function xaNvlListTail(x: unknown): unknown {
   if (pairp(x)) {
     return xaNvlListTail(tail(x));
   } else {
@@ -3339,7 +3445,8 @@ export function xaNvlSameP(a: unknown, b: unknown): unknown {
  * Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
  * and wraps in `(quote <f64>)` in code.
  */
-export function xaNvlF64Atom(kind: unknown, x: unknown): unknown {
+// local
+function xaNvlF64Atom(kind: unknown, x: unknown): unknown {
   if ((al_equal(kind, 4n) || (kind >= 10n))) {
     return x;
   } else if (al_equal(kind, 6n)) {
@@ -3350,7 +3457,8 @@ export function xaNvlF64Atom(kind: unknown, x: unknown): unknown {
 }
 
 /** Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise). */
-export function xaNvlVecMode(kind: unknown): unknown {
+// local
+function xaNvlVecMode(kind: unknown): unknown {
   if (al_equal(kind, 6n)) {
     return kind;
   } else if ((kind >= 10n)) {
@@ -3412,7 +3520,8 @@ export function xaNvlVisitQqPair(kind: unknown, x: unknown, stk: unknown, vals: 
 }
 
 /** Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails. */
-export function xaNvlVisitPair(kind: unknown, x: unknown, stk: unknown, vals: unknown): unknown {
+// local
+function xaNvlVisitPair(kind: unknown, x: unknown, stk: unknown, vals: unknown): unknown {
   if ((kind >= 10n)) {
     return xaNvlVisitQqPair(kind, x, stk, vals);
   } else {
@@ -3430,7 +3539,8 @@ export function xaNvlVisitPair(kind: unknown, x: unknown, stk: unknown, vals: un
 }
 
 /** Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms. */
-export function xaNvlVisit(kind: unknown, x: unknown, stk: unknown, vals: unknown): unknown {
+// local
+function xaNvlVisit(kind: unknown, x: unknown, stk: unknown, vals: unknown): unknown {
   if (pairp(x)) {
     return xaNvlVisitPair(kind, x, stk, vals);
   } else if (vecp(x)) {
@@ -3447,7 +3557,8 @@ export function xaNvlVisit(kind: unknown, x: unknown, stk: unknown, vals: unknow
  * Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
  * data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
  */
-export function xaNvlLoop(stk: unknown, vals: unknown): unknown {
+// local
+function xaNvlLoop(stk: unknown, vals: unknown): unknown {
   if ((stk === null)) {
     return head(vals);
   } else {
@@ -3552,7 +3663,8 @@ export function xaFormsUseStdP(stk: unknown): unknown {
  * Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
  * Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
  */
-export function xaFeFlagSet(flags: unknown, bit: unknown, condp: unknown): unknown {
+// local
+function xaFeFlagSet(flags: unknown, bit: unknown, condp: unknown): unknown {
   if ((al_truthy(condp) && al_equal((flags & bit), 0n))) {
     return (flags | bit);
   } else {
@@ -3561,7 +3673,8 @@ export function xaFeFlagSet(flags: unknown, bit: unknown, condp: unknown): unkno
 }
 
 /** Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1. */
-export function xaFeCaseKeysHasVec(cls: unknown, flags: unknown): unknown {
+// local
+function xaFeCaseKeysHasVec(cls: unknown, flags: unknown): unknown {
   if ((!(al_equal((flags & 1n), 0n)))) {
     return flags;
   } else if ((pairp(cls) === null)) {
@@ -3580,7 +3693,8 @@ export function xaFeCaseKeysHasVec(cls: unknown, flags: unknown): unknown {
  * Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
  * binding RHS expressions onto the frontend scan stack.
  */
-export function xaChkLetBndsRaw(bnds: unknown, acc: unknown): unknown {
+// local
+function xaChkLetBndsRaw(bnds: unknown, acc: unknown): unknown {
   if ((bnds === null)) {
     return acc;
   } else if ((pairp(bnds) === null)) {
@@ -3619,7 +3733,8 @@ export function xaChkLetBndsRaw(bnds: unknown, acc: unknown): unknown {
 }
 
 /** Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform. */
-export function xaChkCondClsRaw(cls: unknown, acc: unknown): unknown {
+// local
+function xaChkCondClsRaw(cls: unknown, acc: unknown): unknown {
   if ((cls === null)) {
     return acc;
   } else if ((pairp(cls) === null)) {
@@ -3635,7 +3750,8 @@ export function xaChkCondClsRaw(cls: unknown, acc: unknown): unknown {
 }
 
 /** Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`. */
-export function xaChkCaseClsRaw(cls: unknown, acc: unknown): unknown {
+// local
+function xaChkCaseClsRaw(cls: unknown, acc: unknown): unknown {
   if ((cls === null)) {
     return acc;
   } else if ((pairp(cls) === null)) {
@@ -3654,7 +3770,8 @@ export function xaChkCaseClsRaw(cls: unknown, acc: unknown): unknown {
  * Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
  * shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
  */
-export function xaFeScanExpr(stk: unknown, flags: unknown): unknown {
+// local
+function xaFeScanExpr(stk: unknown, flags: unknown): unknown {
   if ((stk === null)) {
     return flags;
   } else {
@@ -3880,7 +3997,8 @@ export function xaFeScanExpr(stk: unknown, flags: unknown): unknown {
 }
 
 /** Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags. */
-export function xaFeScanDefun(hn: unknown, args: unknown, rem: unknown, flags: unknown): unknown {
+// local
+function xaFeScanDefun(hn: unknown, args: unknown, rem: unknown, flags: unknown): unknown {
   const isgen = (pairp(args) && pairp(head(args)));
   const fn = (pairp(args) ? xaDefHdrName(head(args)) : null);
   const f0 = xaFeFlagSet(flags, 4n, (al_truthy(isgen) ? isgen : (al_equal(hn, "def") || al_equal(hn, "def-"))));
@@ -4094,7 +4212,8 @@ export function xaFeScanFormB(hd: unknown, hn: unknown, args: unknown, istop: un
 }
 
 /** Runs shape, duplicate-binder, and fused frontend checks on one compound form. */
-export function xaFeScanForm(hd: unknown, hn: unknown, args: unknown, istop: unknown, rem: unknown, flags: unknown): unknown {
+// local
+function xaFeScanForm(hd: unknown, hn: unknown, args: unknown, istop: unknown, rem: unknown, flags: unknown): unknown {
   const _shape = xaChkShapeForm(hn, args);
   if (al_equal(hn, "quote")) {
     const f1 = xaFeFlagSet(flags, 1n, (al_equal((flags & 1n), 0n) ? xaNvlHasVec(args) : null));
@@ -4116,7 +4235,8 @@ export function xaFeScanForm(hd: unknown, hn: unknown, args: unknown, istop: unk
  * Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
  * contain none and falling back on improper lists.
  */
-export function xaNvlFormsLoop(xs: unknown, orig: unknown, acc: unknown): unknown {
+// local
+function xaNvlFormsLoop(xs: unknown, orig: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else if (pairp(xs)) {
@@ -4141,7 +4261,8 @@ export function xaNvlForms(forms0: unknown): unknown {
 }
 
 /** Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags. */
-export function xaFeScanLoop(stk: unknown, flags: unknown): unknown {
+// local
+function xaFeScanLoop(stk: unknown, flags: unknown): unknown {
   if ((stk === null)) {
     return flags;
   } else {
@@ -4255,7 +4376,8 @@ export function xaFeScanFormsOpts(forms: unknown, allowStash: unknown): unknown 
  * Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
  * individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
  */
-export function xaFeScanRevForms(rforms: unknown, baseFlags: unknown, allFlags: unknown, tagged: unknown): unknown {
+// local
+function xaFeScanRevForms(rforms: unknown, baseFlags: unknown, allFlags: unknown, tagged: unknown): unknown {
   if ((rforms === null)) {
     return cons(allFlags, tagged);
   } else {
@@ -4266,7 +4388,8 @@ export function xaFeScanRevForms(rforms: unknown, baseFlags: unknown, allFlags: 
 }
 
 /** Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1. */
-export function xaNvlApplyTagged(tagged: unknown, acc: unknown): unknown {
+// local
+function xaNvlApplyTagged(tagged: unknown, acc: unknown): unknown {
   if ((tagged === null)) {
     return reverse(acc);
   } else {

@@ -547,6 +547,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Records upward-exposed uses directly from MIR use operands without allocating an intermediate vid list.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_scan_use_opnds(auto opnds, auto def_m, auto use_m, auto use_acc) {
   if (al_is_null(opnds)) {
     return al_cons(use_m, use_acc);
@@ -566,6 +567,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Records block definitions directly from MIR def operands without allocating an intermediate vid list.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_scan_def_opnds(auto opnds, auto def_m, auto def_acc) {
   if (al_is_null(opnds)) {
     return al_cons(def_m, def_acc);
@@ -584,6 +586,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Computes a block's sorted `(use-set . def-set)` summary by scanning its MIR instructions forward.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_blk_ud_insts(auto minsts, auto i, auto n, auto use_m, auto def_m, auto use_acc, auto def_acc) {
   if (i >= n) {
     return al_cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc));
@@ -604,6 +607,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Prepends the use operands of `opnds` not defined earlier in the block (`defs`, a plain list) to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_small_uses(auto opnds, auto defs, auto acc) {
   if (al_is_null(opnds)) {
     return acc;
@@ -619,6 +623,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Small-block form of xa-air-ra-liv-blk-ud-insts with plain lists for the def set (a short block's linear membership
 /// test beats map updates); the final sorted sets are identical.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_small_ud_insts(auto minsts, auto i, auto n, auto use_acc, auto def_acc) {
   if (i >= n) {
     return al_cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc));
@@ -636,6 +641,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Bitset form of xa-air-ra-liv-scan-use-opnds over vreg ids `0..lim-1` (`use-s` / `def-s`: block sets, see
 /// xa-air-ra-bset-has); returns `(use-s . use-acc)`, or nil at an operand id that is not a fixnum in range.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bs_scan_uses(auto opnds, auto lim, auto def_s, auto use_s, auto use_acc) {
   if (al_is_null(opnds)) {
     return al_cons(use_s, use_acc);
@@ -658,6 +664,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Bitset form of xa-air-ra-liv-scan-def-opnds; returns `(def-s . def-acc)`, or nil at an out-of-range operand id.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bs_scan_defs(auto opnds, auto lim, auto def_s, auto def_acc) {
   if (al_is_null(opnds)) {
     return al_cons(def_s, def_acc);
@@ -680,6 +687,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Bitset form of xa-air-ra-liv-blk-ud-insts (a set update copies lim/32 words instead of a map path); nil when an
 /// operand id falls outside `0..lim-1`.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bs_ud_insts(auto minsts, auto i, auto n, auto lim, auto use_s, auto def_s, auto use_acc, auto def_acc) {
   if (i >= n) {
     return al_cons(xa_air_ra_iset_from_list(use_acc), xa_air_ra_iset_from_list(def_acc));
@@ -710,6 +718,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// A block's sorted `(use-set . def-set)`: lists for blocks of at most 12 instructions, beyond them block sets over the
 /// vreg ids `0..lim-1` when `lim` is positive and every operand id is in range, else maps.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_blk_ud(auto minsts, auto lim) {
   const auto n = al_len(minsts);
   if (n <= int64_t{12}) {
@@ -760,6 +769,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Association list `al` with integer key `k` bound to `v` (an existing binding is replaced where it stands).
+// local
 [[nodiscard]] AlVal xa_air_ra_alist_put_int(auto k, auto v, auto al, auto acc) {
   if (al_is_null(al)) {
     return al_cons(al_cons(k, v), al_reverse(acc));
@@ -772,6 +782,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Builds a per-successor association list of sorted edge-copy source vreg sets for a block (a block has few
 /// successors, so a list beats a map).
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_ec_map_loop(auto ecs, auto ec_map) {
   if (al_is_null(ecs)) {
     return ec_map;
@@ -789,6 +800,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Total length of the successor lists of blocks `i..n-1`: an upper bound on the predecessor entries.
+// local
 [[nodiscard]] AlVal xa_air_ra_lp_nsucc(auto blks, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -906,6 +918,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Prepends `(s . b)` for each in-range successor `s` of `succs` (block `b`) not already listed earlier in `succs`
 /// (`seen`: the successors emitted for `b` so far).
+// local
 [[nodiscard]] AlVal xa_air_ra_lp_edges_succs(auto succs, auto b, auto n, auto seen, auto acc) {
   if (al_is_null(succs)) {
     return acc;
@@ -926,6 +939,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// The `(succ . pred)` CFG edges of blocks `i..n-1` in ascending predecessor order (reversed in `acc` until done).
+// local
 [[nodiscard]] AlVal xa_air_ra_lp_edges(auto blks, auto i, auto n, auto acc) {
   if (i >= n) {
     return al_reverse(acc);
@@ -940,6 +954,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Predecessors of the edges `es` (sorted by successor), in order, consed onto `tail`.
+// local
 [[nodiscard]] AlVal xa_air_ra_lp_dat(auto es, auto acc, auto tail) {
   if (al_is_null(es)) {
     return xa_rev_prepend(acc, tail);
@@ -950,6 +965,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Entry end offsets of blocks `s..n-1` from the edges `es` sorted by successor (`k`: the running end, `acc`: the reversed
 /// ends so far), consed onto `tail`.
+// local
 [[nodiscard]] AlVal xa_air_ra_lp_ends(auto es, auto s, auto n, auto k, auto acc, auto tail) {
   if (s >= n) {
     return xa_rev_prepend(acc, tail);
@@ -1020,6 +1036,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Persistent block-indexed arrays of the general liveness solver: a vector of 32-slot chunk vectors, so an update
 /// copies one chunk and the chunk vector instead of a map path. `n` nil entries, all chunks sharing one empty chunk.
+// local
 [[nodiscard]] AlVal xa_air_ra_pa_new(auto n) {
   return xa_air_list_to_vec(
     xa_air_ra_pa_rep(
@@ -1031,6 +1048,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// `k` copies of `x` consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_ra_pa_rep(auto x, auto k, auto acc) {
   if (k <= int64_t{0}) {
     return acc;
@@ -1040,17 +1058,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Entry `i` of persistent array `pa`.
+// local
 [[nodiscard]] AlVal xa_air_ra_pa_ref(auto pa, auto i) {
   return al_vec_ref(al_vec_ref(pa, al_shr(i, int64_t{5})), (i & int64_t{31}));
 }
 
 /// Persistent array `pa` with entry `i` set to `v`.
+// local
 [[nodiscard]] AlVal xa_air_ra_pa_set(auto pa, auto i, auto v) {
   const auto c = al_shr(i, int64_t{5});
   return al_vec_set(pa, c, al_vec_set(al_vec_ref(pa, c), (i & int64_t{31}), v));
 }
 
 /// Block-indexed vector of the entries `[i, n)` of persistent array `pa`.
+// local
 [[nodiscard]] AlVal xa_air_ra_pa_to_vec(auto pa, auto i, auto n, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -1066,6 +1087,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Precomputes per-block use, def, param and edge-copy tables before the general liveness worklist (`lim`: the vreg id
 /// bound of the block-set use/def scan, 0 for maps).
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_precompute_loop(auto blks, auto i, auto nblks, auto lim, auto use_acc, auto def_acc, auto param_acc, auto ec_acc) {
   if (i >= nblks) {
     return al_list(
@@ -1108,6 +1130,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Enqueues the predecessor entries `pv[base + k]` (`k` in [k, e)) not already in the queued-block set `in-wl`; returns
 /// `(cons q in-wl)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_q_push_pv(auto pv, auto base, auto k, auto e, auto q, auto in_wl) {
   if (k >= e) {
     return al_cons(q, in_wl);
@@ -1130,6 +1153,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Evaluates `live-out(B) = U_{S in succs(B)} ((live-in(S) \ params(S)) U ec-srcs(B->S))` on sorted integer sets
 /// (`live-in`: a persistent array, xa-air-ra-pa-ref).
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_compute_out(auto succs, auto nblks, auto live_in, auto param_vec, auto ec_map, auto acc) {
   if (al_is_null(succs)) {
     return acc;
@@ -1155,6 +1179,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Backward chaotic worklist computing sorted-set `live-in`/`live-out` fixpoints (persistent arrays) with an iteration
 /// cap against DoS; predecessors come from the table `pv`, queued blocks are the block set `in-wl`.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_wl_loop(auto q, auto in_wl, auto blks, auto nblks, auto use_vec, auto def_vec, auto param_vec, auto ec_vec, auto pv, auto live_in, auto live_out, auto iters, auto max_iters) {
   if (al_truthy(xa_air_ra_q_empty_p(q))) {
     return al_list(live_in, live_out, iters, nullptr);
@@ -1225,6 +1250,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
+// local
 [[nodiscard]] int64_t xa_air_ra_liv_bm_scan_uses(auto opnds, int64_t def_bm, int64_t use_bm) {
   if (al_is_null(opnds)) {
     return use_bm;
@@ -1246,6 +1272,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
+// local
 [[nodiscard]] int64_t xa_air_ra_liv_bm_scan_defs(auto opnds, int64_t def_bm) {
   if (al_is_null(opnds)) {
     return def_bm;
@@ -1260,6 +1287,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Scans one block's instructions into `(use-bm def-bm has-arena)` bitmasks, returning `nil` if any vreg ID >= 60.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm_blk_ud_insts(std::vector<AlVal> minsts, int64_t i, int64_t n, int64_t use_bm, int64_t def_bm, auto has_a) {
   if (i >= n) {
     return al_list(use_bm, def_bm, has_a);
@@ -1281,6 +1309,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path.
+// local
 [[nodiscard]] int64_t xa_air_ra_liv_bm_ec_srcs(auto pairs, int64_t acc) {
   if (al_is_null(pairs)) {
     return acc;
@@ -1296,6 +1325,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Builds a per-successor association list of edge-copy source bitmasks (`(vec)` when the block has no edge copies),
 /// returning `nil` if fallback to general sets is needed.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm_ec_map_loop(auto ecs, auto ec_map) {
   if (al_is_null(ecs)) {
     if (al_is_null(ec_map)) {
@@ -1327,6 +1357,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Precomputes bitmask use/def/param/edge-copy tables and arena presence for small-vreg functions; returns
 /// `(use-vec def-vec param-vec ec-vec has-arena)` or nil when an id needs the general solver.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm_precompute_loop(auto blks, auto i, auto nblks, auto use_acc, auto def_acc, auto param_acc, auto ec_acc, auto has_a) {
   if (i >= nblks) {
     return al_list(
@@ -1402,6 +1433,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Initial queued set `wl` of a bitmask solver: the fixnum mask of `bs` for at most 60 blocks, else -1 (flags in `st`).
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_st_wl(auto bs, auto nblks) {
   if (nblks <= int64_t{60}) {
     const auto b0 = xa_air_ra_bm_from_list_loop(bs, int64_t{0});
@@ -1573,6 +1605,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Decodes the live-in and live-out masks of blocks [i, n) of a 60-bit solver state `st` in one pass.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm_decode(auto i, auto n, auto st, auto ins, auto outs) {
   if (i >= n) {
     return al_cons(xa_air_list_to_vec(al_reverse(ins)), xa_air_list_to_vec(al_reverse(outs)));
@@ -1638,6 +1671,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Checks whether all vregs carry valid IDs in `0..lim-1` so a fixed-width bitmask liveness solver applies.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_vregs_lim_ok_p(auto vregs, auto i, auto n, auto lim) {
   if (i >= n) {
     return true;
@@ -1653,6 +1687,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// 2-word (120-bit) bitmask liveness helpers for functions with 61..120 vregs.
 /// Scans instruction use operands into a 2-word `(lo . hi)` use bitmask, skipping vregs already defined in the block.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_scan_uses(auto opnds, int64_t d0, int64_t d1, int64_t u0, int64_t u1) {
   if (al_is_null(opnds)) {
     return al_cons(u0, u1);
@@ -1683,6 +1718,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Scans instruction def operands into a 2-word `(lo . hi)` def bitmask.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_scan_defs(auto opnds, int64_t d0, int64_t d1) {
   if (al_is_null(opnds)) {
     return al_cons(d0, d1);
@@ -1703,6 +1739,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Computes 2-word `(use-pair def-pair has-arena)` for one block's instructions.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_blk_ud(std::vector<AlVal> minsts, int64_t i, int64_t n, int64_t u0, int64_t u1, int64_t d0, int64_t d1, auto has_a) {
   if (i >= n) {
     return al_list(al_cons(u0, u1), al_cons(d0, d1), has_a);
@@ -1733,6 +1770,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Encodes a list of vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
+// local
 [[nodiscard]] AlVal xa_air_ra_bm2_from_list(auto xs, int64_t w0, int64_t w1) {
   if (al_is_null(xs)) {
     return al_cons(w0, w1);
@@ -1753,6 +1791,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Encodes edge-copy source vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_ec_srcs(auto pairs, int64_t w0, int64_t w1) {
   if (al_is_null(pairs)) {
     return al_cons(w0, w1);
@@ -1773,6 +1812,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Builds a per-successor assoc list of 2-word edge-copy source bitmasks, or nil if out-of-range.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_ec_map(auto ecs, auto ec_map) {
   if (al_is_null(ecs)) {
     if (al_is_null(ec_map)) {
@@ -1804,6 +1844,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Precomputes 2-word bitmask tables and arena presence across all blocks; returns
 /// `(use-vec def-vec param-vec ec-vec has-arena)` or nil.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_precompute(auto blks, auto i, auto nblks, auto use_acc, auto def_acc, auto param_acc, auto ec_acc, auto has_a) {
   if (i >= nblks) {
     return al_list(
@@ -2026,6 +2067,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Decodes the 2-word sets of blocks [i, n) at word base `base` of a 120-bit solver state `st` into canonical
 /// ascending integer-set lists (a block vector).
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm2_decode(auto st, auto base, auto i, auto n, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -2047,6 +2089,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// 4-word (240-bit) bitmask liveness helpers for functions with 121..240 vregs (zero inner loops).
 /// Scans use operands into a 4-word `(vec u0 u1 u2 u3)` bitmask, skipping vregs already defined in the block.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_scan_uses(auto opnds, int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t u0, int64_t u1, int64_t u2, int64_t u3) {
   if (al_is_null(opnds)) {
     return std::vector<AlVal>{u0, u1, u2, u3};
@@ -2113,6 +2156,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Scans def operands into a 4-word `(vec d0 d1 d2 d3)` bitmask.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_scan_defs(auto opnds, int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
   if (al_is_null(opnds)) {
     return std::vector<AlVal>{d0, d1, d2, d3};
@@ -2153,6 +2197,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Computes 4-word `(use-vec def-vec has-arena)` for one block's instructions.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_blk_ud(std::vector<AlVal> minsts, int64_t i, int64_t n, int64_t u0, int64_t u1, int64_t u2, int64_t u3, int64_t d0, int64_t d1, int64_t d2, int64_t d3, auto has_a) {
   if (i >= n) {
     return al_list(std::vector<AlVal>{u0, u1, u2, u3}, std::vector<AlVal>{d0, d1, d2, d3}, has_a);
@@ -2187,6 +2232,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Encodes integer IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
+// local
 [[nodiscard]] AlVal xa_air_ra_bm4_from_list(auto xs, int64_t w0, int64_t w1, int64_t w2, int64_t w3) {
   if (al_is_null(xs)) {
     return std::vector<AlVal>{w0, w1, w2, w3};
@@ -2227,6 +2273,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Encodes edge-copy source vreg IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_ec_srcs(auto pairs, int64_t w0, int64_t w1, int64_t w2, int64_t w3) {
   if (al_is_null(pairs)) {
     return std::vector<AlVal>{w0, w1, w2, w3};
@@ -2267,6 +2314,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Builds a per-successor assoc list of 4-word edge-copy source bitmasks, or nil if out-of-range.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_ec_map(auto ecs, auto ec_map) {
   if (al_is_null(ecs)) {
     if (al_is_null(ec_map)) {
@@ -2315,6 +2363,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Precomputes 4-word bitmask tables and arena presence across all blocks; returns
 /// `(use-vec def-vec param-vec ec-vec has-arena)` or nil.
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_precompute(auto blks, auto i, auto nblks, auto use_acc, auto def_acc, auto param_acc, auto ec_acc, auto has_a) {
   if (i >= nblks) {
     return al_list(
@@ -2565,6 +2614,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Decodes the 4-word sets of blocks [i, n) at word base `base` of a 240-bit solver state `st` into canonical
 /// ascending integer-set lists (a block vector).
+// local
 [[nodiscard]] AlVal xa_air_ra_liv_bm4_decode(auto st, auto base, auto i, auto n, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -2594,6 +2644,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// General-solver liveness of `mfn` reporting the arena presence `has-a` found by a bitmask precompute (the fallback of
 /// the bitmask solvers for functions whose state vector would exceed the in-place size cap).
+// local
 [[nodiscard]] AlVal xa_air_ra_liveness_general_ha(auto mfn, auto order, auto max_iters, auto has_a) {
   const auto g = xa_air_ra_liveness_general(mfn, order, max_iters);
   return al_list(
@@ -3499,6 +3550,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Scans one block's instructions and assigns sequential positive region IDs to each `h.arena.enter` site.
+// local
 [[nodiscard]] AlVal xa_air_ra_assign_arena_ids_insts(auto minsts, auto i, auto n, auto bid, auto next_rid, auto id_map) {
   if (i >= n) {
     return al_cons(next_rid, id_map);
@@ -3527,6 +3579,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Assigns deterministic integer arena region IDs across all blocks of a MIR function.
+// local
 [[nodiscard]] AlVal xa_air_ra_assign_arena_ids_blks(auto blks, auto i, auto n, auto next_rid, auto id_map) {
   if (i >= n) {
     return id_map;
@@ -3605,6 +3658,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Propagates handler entry arena and catch stacks captured at `h.catch.enter` sites to unvisited handlers.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_prop_handlers(auto h_edges, auto nblks, auto arena_in, auto cstk_in, auto q, auto vis) {
   if (al_is_null(h_edges)) {
     return std::vector<AlVal>{arena_in, cstk_in, q, vis};
@@ -3630,6 +3684,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Propagates a block's exit arena and catch stacks to unvisited normal CFG successors on the BFS queue. Its
 /// abnormal catch edges are not among them: their handlers enter with the snapshot of their own `h.catch.enter`.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_prop_succs(auto succs, auto out_astk, auto out_cstk, auto nblks, auto arena_in, auto cstk_in, auto q, auto vis) {
   if (al_is_null(succs)) {
     return std::vector<AlVal>{arena_in, cstk_in, q, vis};
@@ -3662,6 +3717,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Forward CFG BFS computing each reachable block's entry arena region stack and active catch stack.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_wl_loop(auto q, auto vis, auto blks, auto nblks, auto id_map, auto arena_in, auto cstk_in) {
   if (al_truthy(xa_air_ra_q_empty_p(q))) {
     return al_cons(arena_in, cstk_in);
@@ -3708,6 +3764,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when two arena region stacks are the same list of region ids.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_stk_eq_p(auto a, auto b) {
   if (al_is_null(a)) {
     return al_is_null(b);
@@ -3722,6 +3779,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when target block `s` is in range and was either never reached by the forward pass or reached with a
 /// different region stack than `stk`, leaving its entry region undetermined.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_snap_conflict_p(auto s, auto stk, auto nblks, auto arena_in) {
   return ((s >= int64_t{0}) &&
     (s < nblks) &&
@@ -3730,6 +3788,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Returns the first handler block id whose `h.catch.enter` snapshot disagrees with its recorded entry stack, or nil.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_hsnap_conflict_blk(auto hsnaps, auto nblks, auto arena_in) {
   if (al_is_null(hsnaps)) {
     return nullptr;
@@ -3747,6 +3806,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Returns the first normal successor block id whose recorded entry stack is missing or disagrees with `stk`, or nil.
 /// A jump, branch or back edge into a handler is checked like any other edge; an abnormal catch edge is not in the
 /// list, since its unwind leaves from inside the block and xa-air-ra-arena-hsnap-conflict-blk settles its snapshot.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_succ_conflict_blk(auto succs, auto stk, auto nblks, auto arena_in) {
   if (al_is_null(succs)) {
     return nullptr;
@@ -3766,6 +3826,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Returns the target block id of the first merge reached with two different arena region stacks, else nil.
 /// Checks `h.catch.enter` snapshots and normal edges (xa-air-ra-mblk-norm-succs) strictly over reached blocks, so an
 /// unreachable `h.catch.enter` exempts nothing and no normal edge into a handler is skipped.
+// local
 [[nodiscard]] AlVal xa_air_ra_arena_conflict_blk(auto blks, auto i, auto nblks, auto id_map, auto arena_in, auto cstk_in) {
   if (i >= nblks) {
     return nullptr;
@@ -3866,6 +3927,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Marks non-parameter vregs live-in to any catch handler block as must-spill so unwinding restores them safely.
+// local
 [[nodiscard]] AlVal xa_air_ra_compute_must_spill_loop(auto blks, auto ord, auto live_in, auto m) {
   if (al_is_null(ord)) {
     return m;
@@ -3906,6 +3968,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
 /// order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
+// local
 [[nodiscard]] XaAirRaIntMap xa_air_ra_iv_note_start(int64_t vid, int64_t pos, XaAirRaIntMap starts) {
   if (al_has(starts, vid)) {
     return starts;
@@ -3916,6 +3979,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Start update for an early-clobber def at `ipos`: the only event that can sit below an already-recorded start,
 /// namely a normal def (`ipos+1`) of the same vreg listed earlier in the same instruction; keeps the minimum.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_note_start_min(auto vid, auto pos, auto starts) {
   const auto cur = al_get(starts, vid);
   if (al_is_null(cur) || (pos < cur)) {
@@ -3926,6 +3990,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`.
+// local
 [[nodiscard]] XaAirRaIntMap xa_air_ra_iv_note_start_vids(XaAirRaIset vids, int64_t pos, XaAirRaIntMap starts) {
   if (al_is_null(vids)) {
     return starts;
@@ -3940,6 +4005,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Records span starts (when `st-p`) for an instruction's use operands at `ipos` and prepends a `(vid . reg)` event
 /// to `fixed-ev` per fixed-register use (the first one per vreg in program order becomes its preference).
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_extend_uses(auto uses, auto ipos, auto st_p, auto spans, auto fixed_ev) {
   if (al_is_null(uses)) {
     return al_cons(spans, fixed_ev);
@@ -3955,6 +4021,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Records span starts (when `st-p`) for def operands (at `ipos` for early-clobber, `ipos+1` otherwise), fixed and
 /// tied hint events (`(vid . reg)`, `(vid . src)`), and arena metadata.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_extend_defs(auto defs, auto uses, auto ipos, auto cur_rid, auto st_p, auto spans, auto fixed_ev, auto tied_ev, auto arena_m) {
   if (al_is_null(defs)) {
     return std::vector<AlVal>{spans, fixed_ev, tied_ev, arena_m};
@@ -3991,6 +4058,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Tags a block's formal parameter vregs with the innermost enclosing arena region ID active on block entry.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_mark_vids_arena(auto vids, auto rid, auto arena_m) {
   if (al_is_null(vids) || al_is_null(rid)) {
     return arena_m;
@@ -4001,6 +4069,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when no operand of `opnds` carries a pair constraint (`(fixed r)` / `(tied k)`), so the interval walk has no
 /// hint to record for them.
+// local
 [[nodiscard]] AlVal xa_air_ra_opnds_plain_p(auto opnds) {
   if (al_is_null(opnds)) {
     return true;
@@ -4013,6 +4082,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Prepends `(reg pos . vid)` for every fixed-register use among `uses` at `ipos` (soft fixed-operand clobbers of a
 /// non-call instruction, see xa-air-ra-clob-map-with-soft).
+// local
 [[nodiscard]] AlVal xa_air_ra_walk_soft_uses(auto uses, auto ipos, auto acc) {
   if (al_is_null(uses)) {
     return acc;
@@ -4420,6 +4490,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
 /// register, which linear scan can reuse when the source's interval ends at this instruction (no move). Prepends a
 /// `(dv uv)` event, which applies only while the def has no tied hint yet (see xa-air-ra-ev-tied).
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_copy_hint(auto uses, auto defs, auto tied_ev) {
   const auto dv = al_at_c<1>(al_head(defs));
   const auto uv = al_at_c<1>(al_head(uses));
@@ -4434,6 +4505,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// metadata, the candidate pure copies `cand` (`d -> u`, see xa-air-ra-cc-roots; `cand-l` lists their defs), cold
 /// safepoints, soft fixed-operand uses, the defined vregs (parameters included) for copy-class def counting and, for
 /// x86-64 (`x64-p`), two-address hints (secondary ties in `tied2-ev`).
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_walk_blks(auto ord, auto blks, auto live_in, auto live_out, auto id_map, auto arena_in, auto cur_pos, auto st_p, auto spans, auto fixed_ev, auto tied_ev, auto arena_m, auto cand, auto fr_acc, auto sp_acc, auto call_acc, auto clob_acc, auto ae_acc, auto fclob_acc, auto blk_spans, auto csp_acc, auto soft_acc, auto dlist, auto cand_l, auto x64_p, auto tied2_ev) {
   if (al_is_null(ord)) {
     return std::vector<AlVal>{
@@ -4544,6 +4616,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_note_end(auto vid, auto pos, auto starts, auto spans) {
   if (al_has(spans, vid)) {
     return spans;
@@ -4553,6 +4626,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Reverse-walk span ends for every vreg ID in a list at `pos`.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_note_end_vids(auto vids, auto pos, auto starts, auto spans) {
   if (al_is_null(vids)) {
     return spans;
@@ -4567,6 +4641,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Reverse-walk span ends for MIR operands sitting at `pos` (instruction uses).
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_note_end_uses(auto uses, auto pos, auto starts, auto spans) {
   if (al_is_null(uses)) {
     return spans;
@@ -4582,6 +4657,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Reverse-walk end update for a normal def at `ipos+1`: the only event that can sit above an already-recorded end,
 /// namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_note_end_max(auto vid, auto pos, auto starts, auto spans) {
   const auto cur = al_get(spans, vid);
   if (al_is_null(cur)) {
@@ -4594,6 +4670,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Reverse-walk span ends for def operands (`ipos` for early-clobber, `ipos+1` otherwise).
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_note_end_defs(auto defs, auto ipos, auto starts, auto spans) {
   if (al_is_null(defs)) {
     return spans;
@@ -4609,6 +4686,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Visits one block's instructions last-to-first (defs before uses) recording span ends.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_rev_insts(auto minsts, auto i, auto blk_start, auto starts, auto spans) {
   if (i < int64_t{0}) {
     return spans;
@@ -4628,6 +4706,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Reverse of the forward interval walk over `rord` (reversed block order): live-out, instructions, params
 /// (`blk-start+1`), live-in; yields each vreg's `(min . max)` position span with one map insert per vreg.
+// local
 [[nodiscard]] AlVal xa_air_ra_iv_rev_blks(auto rord, auto blks, auto live_in, auto live_out, auto blk_spans, auto starts, auto spans) {
   if (al_is_null(rord)) {
     return spans;
@@ -4664,6 +4743,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Sorted, deduplicated positions of every instruction that is a call, a safepoint or declares register clobbers.
+// local
 [[nodiscard]] AlVal xa_air_ra_xp_positions(auto sp_list, auto call_list, auto clob_list) {
   return xa_air_ra_iset_union(
     xa_air_ra_iset_union(xa_air_ra_ensure_iset(sp_list), xa_air_ra_ensure_iset(call_list)),
@@ -4673,6 +4753,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Merges position kinds: bit 0 is a safepoint, bit 1 a call, bit 2 a cold safepoint, and bit 3 any crossing.
 /// The last bit preserves explicit-clobber-only positions in the compact interval record.
+// local
 [[nodiscard]] AlVal xa_air_ra_xp_kinds(auto ips, auto sps, auto calls, auto csps, auto acc) {
   if (al_is_null(ips)) {
     return al_reverse(acc);
@@ -4692,6 +4773,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Collects the positions ipv[k..] below `hi`, OR-ing their kind bits; returns `(bits . positions-reversed)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_xp_range_scan(auto hi, auto ipv, auto kv, auto k, auto n, auto bits, auto acc) {
   if ((k >= n) || (al_vec_ref(ipv, k) >= hi)) {
     return al_cons(bits, acc);
@@ -4710,6 +4792,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Crossing scan of one vreg over its ascending live ranges `rs`: the interesting positions strictly inside a range.
 /// Returns `(kind-bits . positions)`, positions ascending.
+// local
 [[nodiscard]] AlVal xa_air_ra_xp_ranges(auto rs, auto ipv, auto kv, auto n, auto bits, auto acc) {
   if (al_is_null(rs)) {
     return al_cons(bits, al_reverse(acc));
@@ -4764,6 +4847,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Prepends the positions of one block's cold-safepoint instructions (reversed accumulation).
+// local
 [[nodiscard]] AlVal xa_air_ra_csp_insts(auto minsts, auto i, auto n, auto blk_start, auto acc) {
   if (i >= n) {
     return acc;
@@ -4798,6 +4882,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Prepends the partner events of one edge-copy list (`(dst . src)` to `ein`, `(src . dst)` to `eout`; self-copies
 /// skipped).
+// local
 [[nodiscard]] AlVal xa_air_ra_ec_partner_pairs(auto pairs, auto ein, auto eout) {
   if (al_is_null(pairs)) {
     return al_cons(ein, eout);
@@ -4817,6 +4902,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Prepends the partner events of every pair of one block's outgoing edge-copy lists.
+// local
 [[nodiscard]] AlVal xa_air_ra_ec_partner_ecs(auto ecs, auto ein, auto eout) {
   if (al_is_null(ecs)) {
     return al_cons(ein, eout);
@@ -4829,6 +4915,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Edge-copy partner events over the block order, each list sorted by vid (program order kept per vid): `(ein . eout)`
 /// with `(param . vreg copied into it)` and `(vreg . param it is copied into)` events (copy-coalescing hints for linear
 /// scan, folded per vreg by xa-air-ra-ev-uniq).
+// local
 [[nodiscard]] AlVal xa_air_ra_ec_partner_maps(auto ord, auto blks, auto ein, auto eout) {
   if (al_is_null(ord)) {
     return al_cons(xa_air_ra_sort_car(al_reverse(ein)), xa_air_ra_sort_car(al_reverse(eout)));
@@ -4839,6 +4926,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Prepends range [lo, hi] to the ascending ranges `rest` (all after it), merging when the first one starts at hi+1.
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_add(auto lo, auto hi, auto rest) {
   if (al_is_pair(rest) && (al_fx_add(hi, int64_t{1}) >= al_head(al_head(rest)))) {
     return al_cons(al_cons(lo, xa_air_ra_max2(hi, al_tail(al_head(rest)))), al_tail(rest));
@@ -4848,6 +4936,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Opens a run of `vid` ending at `hi` (its last position in the current block).
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_open(auto vid, auto hi, auto rng) {
   const auto ent = al_get(rng, vid);
   if (al_is_null(ent)) {
@@ -4860,6 +4949,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Closes `vid`'s open run at `lo`; with no open run, adds [lo, hi0] (a dead def or parameter) unless already covered.
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_close(auto vid, auto lo, auto hi0, auto rng) {
   const auto ent = al_get(rng, vid);
   if (al_is_null(ent)) {
@@ -4886,6 +4976,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Removes key `k` from a small association list `al` (preserving order of remaining entries).
+// local
 [[nodiscard]] AlVal xa_air_ra_alist_del_int(auto k, auto al, auto acc) {
   if (al_is_null(al)) {
     return al_reverse(acc);
@@ -4897,6 +4988,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Looks up `vid` in hybrid block-local map `lm` (nil, small assoc list, or map).
+// local
 [[nodiscard]] AlVal xa_air_ra_lm_get(auto lm, auto vid) {
   if (al_is_null(lm)) {
     return nullptr;
@@ -4908,6 +5000,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Inserts absent `vid -> pos` into hybrid block-local map `lm` (promoting to map past 16 entries).
+// local
 [[nodiscard]] AlVal xa_air_ra_lm_put(auto lm, auto nlm, auto vid, auto pos) {
   if (al_is_null(lm) || al_is_pair(lm)) {
     if (nlm < int64_t{16}) {
@@ -4921,6 +5014,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Deletes `vid` from hybrid block-local map `lm`.
+// local
 [[nodiscard]] AlVal xa_air_ra_lm_del(auto lm, auto vid) {
   if (al_is_null(lm)) {
     return nullptr;
@@ -4932,6 +5026,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Returns all keys currently held in hybrid block-local map `lm`.
+// local
 [[nodiscard]] AlVal xa_air_ra_lm_keys(auto lm) {
   if (al_is_null(lm)) {
     return nullptr;
@@ -5019,6 +5114,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Closes the runs of the block parameters `ps` at block start `bs` (a never-sighted one covers [bs, bs+1]); returns
 /// `(vec rng lm nlm lout)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_params(auto ps, auto bs, auto rng, auto lm, auto nlm, auto lout) {
   if (al_is_null(ps)) {
     return std::vector<AlVal>{rng, lm, nlm, lout};
@@ -5048,6 +5144,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Moves the local run of `vid` opened at `h` into `rng` (it continues into the previous block).
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_transfer(auto vid, auto h, auto rng) {
   const auto ent = al_get(rng, vid);
   if (al_is_null(ent)) {
@@ -5059,6 +5156,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Closes at `bs` the runs of the live-in vregs `a` that are not live out of the previous block (local runs emit a
 /// segment; parameters are already closed); returns `(vec rng lout nloc)`, `nloc` counting the local runs closed.
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_close_ins(auto a, auto bs, auto params, auto rng, auto lm, auto lout, auto nloc) {
   if (al_is_null(a)) {
     return std::vector<AlVal>{rng, lout, nloc};
@@ -5092,6 +5190,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Opens runs for every vreg of `vids` at `hi`.
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_open_vids(auto vids, auto hi, auto rng) {
   if (al_is_null(vids)) {
     return rng;
@@ -5101,6 +5200,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Fast-path block boundary when `lm` is empty and the block has no parameters (zero `lm` or `params` checks).
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_boundary_fast(auto a, auto b, auto bs, auto hi, auto rng) {
   if (al_is_null(a)) {
     return xa_air_ra_rng_open_vids(b, hi, rng);
@@ -5128,6 +5228,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Fast-path close of live-in vregs `a` at `bs` when `lm` and `params` are both empty.
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_close_ins_fast(auto a, auto bs, auto rng) {
   if (al_is_null(a)) {
     return rng;
@@ -5143,6 +5244,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Block boundary at `bs`: merges the sorted live-in set `a` of the block starting there (local runs `lm`) with the
 /// sorted live-out set `b` of the block before it (ending at `hi` + 1). A run in both stays open (a local one moves into
 /// `rng`), one only live-in closes at `bs`, a vreg only live-out opens a run at `hi`. Returns `(vec rng lout nloc)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_boundary(auto a, auto b, auto bs, auto hi, auto params, auto rng, auto lm, auto lout, auto nloc) {
   if (al_is_null(a)) {
     return std::vector<AlVal>{xa_air_ra_rng_open_vids(b, hi, rng), lout, nloc};
@@ -5225,6 +5327,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Local runs of `ks` (keys of `lm`) not in the sorted live-in set `ins` (only with inconsistent liveness): they stay
 /// open into the previous block (moved into `rng`), or close at position 0 after the entry block (`entry-p`, segments).
+// local
 [[nodiscard]] AlVal xa_air_ra_rngl_leftovers(auto ks, auto ins, auto lm, auto entry_p, auto rng, auto lout) {
   if (al_is_null(ks)) {
     return al_cons(rng, lout);
@@ -5253,6 +5356,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Walks `rord`, the reversed linear block order (instructions, parameters, then the boundary with the block before),
 /// threading the range map `rng` and the local segments `lout`; returns `(rng . lout)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_blks(auto rord, auto blks, auto live_in, auto live_out, auto blk_spans, auto rng, auto lout) {
   if (al_is_null(rord)) {
     return al_cons(rng, lout);
@@ -5354,6 +5458,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Live ranges of a multi-block function (see the section comment): `(rng . segs)`, the range map of the runs crossing
 /// a block boundary and the block-local segments `(vid lo . hi)` sorted by vid (ascending positions per vid).
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_build(auto rord, auto blks, auto live_in, auto live_out, auto blk_spans) {
   const auto b0 = al_head(rord);
   const auto r = xa_air_ra_rng_blks(
@@ -5723,6 +5828,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Dense live-range builder for functions with `nv <= 4000` dense vreg IDs: returns `((vec 'dense nv rh rr) . nil)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_rngd_build(auto rord, auto blks, auto live_in, auto live_out, auto blk_spans, auto nv) {
   const auto b0 = al_head(rord);
   const auto ctx = std::vector<AlVal>{blks, live_in, live_out, blk_spans};
@@ -5742,6 +5848,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Dense equivalent of `xa-air-ra-rng-join` reading directly from `(vec 'dense nv rh rr)` in O(1).
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_join_dense(auto dr, auto vid) {
   const auto nv = al_at_c<1>(dr);
   const auto rh = al_at_c<2>(dr);
@@ -5756,6 +5863,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges.
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_union(auto a, auto b, auto acc) {
   if (al_is_null(a) && al_is_null(b)) {
     return al_reverse(acc);
@@ -5771,6 +5879,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// The leading local segments of `vid` in `segs` as an ascending range list (in reverse in `acc` until done).
+// local
 [[nodiscard]] AlVal xa_air_ra_lseg_take(auto segs, auto vid, auto acc) {
   if (al_is_pair(segs) && (al_head(al_head(segs)) == vid)) {
     return xa_air_ra_lseg_take(al_tail(segs), vid, al_cons(al_tail(al_head(segs)), acc));
@@ -5780,6 +5889,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Largest end of the ranges `rs`, at least `m`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ranges_max_hi(auto rs, auto m) {
   if (al_is_null(rs)) {
     return m;
@@ -5790,6 +5900,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Ranges and last position `(rs . emax)` of a vreg from its range map entry `rent` (or nil) and its block-local
 /// segments `locs` (an ascending range list, or nil).
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_join(auto rent, auto locs) {
   if (al_is_null(locs)) {
     if (al_is_null(rent)) {
@@ -5810,6 +5921,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Final ascending ranges of a range map entry (a still-open run closes at position 0).
+// local
 [[nodiscard]] AlVal xa_air_ra_rng_final(auto ent) {
   if (al_truthy(al_at_c<0>(ent))) {
     return xa_air_ra_rng_add(int64_t{0}, al_at_c<1>(ent), al_at_c<2>(ent));
@@ -5859,6 +5971,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Definition count of tracked vreg `v` in `cnt`, a map or a dense i64-vec (-1 for an untracked id); nil if untracked.
+// local
 [[nodiscard]] AlVal xa_air_ra_cc_cnt(auto cnt, auto v) {
   if (al_is_vec(cnt)) {
     const auto c = al_vec_ref(cnt, v);
@@ -5873,6 +5986,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when candidate `d` is a qualifying pure copy: it and its source are each defined exactly once.
+// local
 [[nodiscard]] AlVal xa_air_ra_cc_valid_p(auto d, auto cand, auto cnt) {
   const auto u = al_get(cand, d);
   return ((!al_is_null(u)) &&
@@ -5882,6 +5996,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Class root of qualifying copy `v`: follows copy sources while they qualify, at most `k` hops (the checker's
 /// xa-air-ra-chk-cc-follow bound); nil when the chain is longer, which leaves the copy a class of its own.
+// local
 [[nodiscard]] AlVal xa_air_ra_cc_follow(auto v, auto cand, auto cnt, auto k) {
   if (!(al_truthy(xa_air_ra_cc_valid_p(v, cand, cnt)))) {
     return v;
@@ -5912,6 +6027,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when every candidate copy def of `ds` and its source (`cand`) is a fixnum vreg id in `0..n-1`, so the
 /// definition counts fit a dense vector.
+// local
 [[nodiscard]] AlVal xa_air_ra_ccd_ok_p(auto ds, auto cand, auto n) {
   if (al_is_null(ds)) {
     return true;
@@ -6032,6 +6148,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
 /// def and one use, collected by the interval walk with their defs in `cand-l`). Use dense tables only for in-range IDs
 /// and sufficiently many candidates to amortize initialization; preserve the sparse walk for all other cases.
+// local
 [[nodiscard]] AlVal xa_air_ra_cc_roots(auto cand, auto cand_l, auto dlist, auto n) {
   if (al_is_null(cand_l)) {
     return nullptr;
@@ -6067,6 +6184,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half).
+// local
 [[nodiscard]] AlVal xa_air_ra_st_level(std::vector<AlVal> v, int64_t half, int64_t i, int64_t n, auto acc) {
   if (al_fx_add(i, half) >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -6082,6 +6200,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty.
+// local
 [[nodiscard]] AlVal xa_air_ra_st_build_loop(std::vector<AlVal> prev, int64_t half, auto acc) {
   if (half >= al_len(prev)) {
     return al_reverse(acc);
@@ -6092,11 +6211,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Range-OR sparse table of fixnum vector `v`: a vector of levels, level j holding the OR of each window of 2^j elements.
+// local
 [[nodiscard]] AlVal xa_air_ra_st_build(auto v) {
   return xa_air_list_to_vec(xa_air_ra_st_build_loop(al_narrow<std::vector<AlVal>>(v), int64_t{1}, al_list(v)));
 }
 
 /// floor(log2 n) for n >= 1.
+// local
 [[nodiscard]] int64_t xa_air_ra_ilog2(int64_t n, int64_t acc) {
   if (n <= int64_t{1}) {
     return acc;
@@ -6107,6 +6228,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows,
 /// fast-pathing lengths 1 and 2 without computing ilog2.
+// local
 [[nodiscard]] int64_t xa_air_ra_st_query(std::vector<AlVal> st, int64_t lo, int64_t hi) {
   const auto d = al_fx_sub(hi, lo);
   if (d == int64_t{1}) {
@@ -6122,6 +6244,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Packs kind bits (low 4 bits) and clobber register mask (bits 4..) per interesting position into one 61-bit fixnum.
+// local
 [[nodiscard]] AlVal xa_air_ra_xq_packed_vals(auto ipv, auto kv, auto k, auto n, auto csp_v, auto pos_mask, auto caller, auto acc) {
   if (k >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -6145,6 +6268,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Clobber masks of the interesting positions `ipv[k..n)`: every caller-saved register at a call or default safepoint
 /// (`csp-v`), plus the registers explicitly clobbered there (`pos-mask`, nil when none).
+// local
 [[nodiscard]] AlVal xa_air_ra_xq_pos_masks(auto ipv, auto k, auto n, auto csp_v, auto pos_mask, auto caller, auto acc) {
   if (k >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -6249,6 +6373,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Queries the packed `(mask << 4) | kind` sparse table over ascending live ranges, accumulating OR in `acc`.
+// local
 [[nodiscard]] AlVal xa_air_ra_xq_ranges_packed(auto rs, std::vector<int64_t> nv, std::vector<AlVal> pt, int64_t acc) {
   if (al_is_null(rs)) {
     if (acc == int64_t{0}) {
@@ -6351,6 +6476,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Prepends the positions `cv[k..]` below `hi`.
+// local
 [[nodiscard]] AlVal xa_air_ra_xq_csps_scan(std::vector<AlVal> cv, int64_t k, int64_t hi, auto acc) {
   if ((k >= al_len(cv)) || (al_vec_ref(cv, k) >= hi)) {
     return acc;
@@ -6371,6 +6497,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Folds vid-sorted hint events into a map `vid -> hint` (`kind`: 'first, 'tied, 'uniq or 'segs; the fallback for vregs
 /// whose ids are not their indices).
+// local
 [[nodiscard]] AlVal xa_air_ra_ev_to_map(auto evs, auto kind, auto m) {
   if (al_is_null(evs)) {
     return m;
@@ -6407,163 +6534,164 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto vr = al_vec_ref(vregs, i);
     const auto vid = al_at_c<0>(vr);
-    const auto rep = al_at_c<2>(vr);
-    const auto l_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(le) && (al_head(al_head(le)) == vid)); });
-    const auto locs = [&]() -> AlVal {
-      if (al_truthy(l_p)) {
-        return xa_air_ra_lseg_take(le, vid, nullptr);
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(le, vid);
-      }
-    }();
-    const auto rj = [&]() -> AlVal {
-      if (al_is_null(rng)) {
-        return nullptr;
-      } else if (al_is_vec(rng)) {
-        return xa_air_ra_rng_join_dense(rng, vid);
-      } else {
-        return xa_air_ra_rng_join(al_get(rng, vid), locs);
-      }
-    }();
-    const auto rr = al_if(al_is_null(rj), [&]() { return nullptr; }, [&]() { return al_head(rj); });
-    const auto sph = al_if(al_is_null(rng), [&]() { return al_get(spans, vid); }, [&]() { return nullptr; });
-    const auto s = [&]() -> AlVal {
-      if (al_is_pair(rr)) {
-        return al_head(al_head(rr));
-      } else if (al_is_null(sph)) {
-        return int64_t{-1};
-      } else {
-        return al_head(sph);
-      }
-    }();
-    const auto e = [&]() -> AlVal {
-      if (al_is_pair(rr)) {
-        return al_tail(rj);
-      } else if (al_is_null(sph)) {
-        return int64_t{-1};
-      } else {
-        return al_tail(sph);
-      }
-    }();
-    const auto rs = [&]() -> AlVal {
-      if (al_is_pair(rr)) {
-        return rr;
-      } else if (s < int64_t{0}) {
-        return nullptr;
-      } else {
-        return al_list(al_cons(s, e));
-      }
-    }();
-    const auto xr = [&]() -> AlVal {
-      if (al_truthy(xq_mode)) {
-        if (al_is_null(xq) || (s < int64_t{0})) {
-          return nullptr;
-        } else {
-          return xa_air_ra_xq_ranges(
-            rs,
-            al_at_c<5>(xq),
-            al_at_c<2>(xq),
-            al_at_c<3>(xq),
-            int64_t{0},
-            int64_t{0}
-          );
-        }
-      } else if (al_is_null(xpc) || (s < int64_t{0})) {
-        return al_cons(int64_t{0}, nullptr);
-      } else {
-        const auto ipv = al_at_c<0>(xpc);
-        return xa_air_ra_xp_ranges(rs, ipv, al_at_c<1>(xpc), al_len(ipv), int64_t{0}, nullptr);
-      }
-    }();
-    const auto kbits = al_if(al_is_null(xr), [&]() { return int64_t{0}; }, [&]() { return al_head(xr); });
-    const auto cross_sp = (!((kbits & int64_t{1}) == int64_t{0}));
-    const auto cross_call = ((!((kbits & int64_t{2}) == int64_t{0})) ||
-      ((!((kbits & int64_t{4}) == int64_t{0})) && al_eq(xa_air_ra_rep_kind(rep), al_sym("simd"))));
-    const auto xp = [&]() -> AlVal {
-      if (al_truthy(xq_mode)) {
-        if (al_is_null(xr)) {
-          return nullptr;
-        } else if ((kbits & int64_t{4}) == int64_t{0}) {
-          return al_sym("crossed");
-        } else {
-          return al_sym("csp");
-        }
-      } else {
-        return al_tail(xr);
-      }
-    }();
-    const auto f_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(fe) && (al_head(al_head(fe)) == vid)); });
-    const auto t_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(te) && (al_head(al_head(te)) == vid)); });
-    const auto i_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(ie) && (al_head(al_head(ie)) == vid)); });
-    const auto o_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(oe) && (al_head(al_head(oe)) == vid)); });
-    const auto c_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(ce) && (al_head(al_head(ce)) == vid)); });
-    const auto fh = [&]() -> AlVal {
-      if (al_truthy(f_p)) {
-        return al_tail(al_head(fe));
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(fe, vid);
-      }
-    }();
-    const auto th = [&]() -> AlVal {
-      if (al_truthy(t_p)) {
-        return xa_air_ra_ev_tied(te, vid, nullptr);
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(te, vid);
-      }
-    }();
-    const auto ah = al_if(al_truthy(has_arena), [&]() { return al_get(arena_m, vid); }, [&]() { return nullptr; });
-    const auto msh = al_if(al_truthy(has_ms), [&]() { return al_has(must_spill_m, vid); }, [&]() { return nullptr; });
-    const auto ein = [&]() -> AlVal {
-      if (al_truthy(i_p)) {
-        return xa_air_ra_ev_uniq(ie, vid, nullptr);
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(ie, vid);
-      }
-    }();
-    const auto eout = [&]() -> AlVal {
-      if (al_truthy(o_p)) {
-        return xa_air_ra_ev_uniq(oe, vid, nullptr);
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(oe, vid);
-      }
-    }();
-    const auto cr = [&]() -> AlVal {
-      if (al_truthy(c_p)) {
-        return al_tail(al_head(ce));
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(ce, vid);
-      }
-    }();
-    const auto t2_p = al_and(
-      zip_p,
-      [&]() -> AlVal {
-        return (al_is_pair(t2e) && (al_head(al_head(t2e)) == vid));
-      }
-    );
-    const auto t2 = [&]() -> AlVal {
-      if (al_truthy(t2_p)) {
-        return al_tail(al_head(t2e));
-      } else if (al_truthy(zip_p)) {
-        return nullptr;
-      } else {
-        return al_get(t2e, vid);
-      }
-    }();
     if (al_truthy(zip_p) && (!(vid == i))) {
       return al_sym("restart");
     } else {
+      const auto rep = al_at_c<2>(vr);
+      const auto l_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(le) && (al_head(al_head(le)) == vid)); });
+      const auto locs = [&]() -> AlVal {
+        if (al_truthy(l_p)) {
+          return xa_air_ra_lseg_take(le, vid, nullptr);
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(le, vid);
+        }
+      }();
+      const auto rj = [&]() -> AlVal {
+        if (al_is_null(rng)) {
+          return nullptr;
+        } else if (al_is_vec(rng)) {
+          return xa_air_ra_rng_join_dense(rng, vid);
+        } else {
+          return xa_air_ra_rng_join(al_get(rng, vid), locs);
+        }
+      }();
+      const auto rr = al_if(al_is_null(rj), [&]() { return nullptr; }, [&]() { return al_head(rj); });
+      const auto sph = al_if(al_is_null(rng), [&]() { return al_get(spans, vid); }, [&]() { return nullptr; });
+      const auto s = [&]() -> AlVal {
+        if (al_is_pair(rr)) {
+          return al_head(al_head(rr));
+        } else if (al_is_null(sph)) {
+          return int64_t{-1};
+        } else {
+          return al_head(sph);
+        }
+      }();
+      const auto e = [&]() -> AlVal {
+        if (al_is_pair(rr)) {
+          return al_tail(rj);
+        } else if (al_is_null(sph)) {
+          return int64_t{-1};
+        } else {
+          return al_tail(sph);
+        }
+      }();
+      const auto rs = [&]() -> AlVal {
+        if (al_is_pair(rr)) {
+          return rr;
+        } else if (s < int64_t{0}) {
+          return nullptr;
+        } else {
+          return al_list(al_cons(s, e));
+        }
+      }();
+      const auto xr = [&]() -> AlVal {
+        if (al_truthy(xq_mode)) {
+          if (al_is_null(xq) || (s < int64_t{0})) {
+            return nullptr;
+          } else {
+            return xa_air_ra_xq_ranges(
+              rs,
+              al_at_c<5>(xq),
+              al_at_c<2>(xq),
+              al_at_c<3>(xq),
+              int64_t{0},
+              int64_t{0}
+            );
+          }
+        } else if (al_is_null(xpc) || (s < int64_t{0})) {
+          return al_cons(int64_t{0}, nullptr);
+        } else {
+          const auto ipv = al_at_c<0>(xpc);
+          return xa_air_ra_xp_ranges(rs, ipv, al_at_c<1>(xpc), al_len(ipv), int64_t{0}, nullptr);
+        }
+      }();
+      const auto kbits = al_if(al_is_null(xr), [&]() { return int64_t{0}; }, [&]() { return al_head(xr); });
+      const auto cross_sp = ((!(kbits == int64_t{0})) && (!((kbits & int64_t{1}) == int64_t{0})));
+      const auto cross_call = ((!(kbits == int64_t{0})) &&
+        ((!((kbits & int64_t{2}) == int64_t{0})) ||
+          ((!((kbits & int64_t{4}) == int64_t{0})) && al_eq(xa_air_ra_rep_kind(rep), al_sym("simd")))));
+      const auto xp = [&]() -> AlVal {
+        if (al_truthy(xq_mode)) {
+          if (al_is_null(xr)) {
+            return nullptr;
+          } else if ((kbits & int64_t{4}) == int64_t{0}) {
+            return al_sym("crossed");
+          } else {
+            return al_sym("csp");
+          }
+        } else {
+          return al_tail(xr);
+        }
+      }();
+      const auto f_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(fe) && (al_head(al_head(fe)) == vid)); });
+      const auto t_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(te) && (al_head(al_head(te)) == vid)); });
+      const auto i_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(ie) && (al_head(al_head(ie)) == vid)); });
+      const auto o_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(oe) && (al_head(al_head(oe)) == vid)); });
+      const auto c_p = al_and(zip_p, [&]() -> AlVal { return (al_is_pair(ce) && (al_head(al_head(ce)) == vid)); });
+      const auto fh = [&]() -> AlVal {
+        if (al_truthy(f_p)) {
+          return al_tail(al_head(fe));
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(fe, vid);
+        }
+      }();
+      const auto th = [&]() -> AlVal {
+        if (al_truthy(t_p)) {
+          return xa_air_ra_ev_tied(te, vid, nullptr);
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(te, vid);
+        }
+      }();
+      const auto ah = al_if(al_truthy(has_arena), [&]() { return al_get(arena_m, vid); }, [&]() { return nullptr; });
+      const auto msh = al_if(al_truthy(has_ms), [&]() { return al_has(must_spill_m, vid); }, [&]() { return nullptr; });
+      const auto ein = [&]() -> AlVal {
+        if (al_truthy(i_p)) {
+          return xa_air_ra_ev_uniq(ie, vid, nullptr);
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(ie, vid);
+        }
+      }();
+      const auto eout = [&]() -> AlVal {
+        if (al_truthy(o_p)) {
+          return xa_air_ra_ev_uniq(oe, vid, nullptr);
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(oe, vid);
+        }
+      }();
+      const auto cr = [&]() -> AlVal {
+        if (al_truthy(c_p)) {
+          return al_tail(al_head(ce));
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(ce, vid);
+        }
+      }();
+      const auto t2_p = al_and(
+        zip_p,
+        [&]() -> AlVal {
+          return (al_is_pair(t2e) && (al_head(al_head(t2e)) == vid));
+        }
+      );
+      const auto t2 = [&]() -> AlVal {
+        if (al_truthy(t2_p)) {
+          return al_tail(al_head(t2e));
+        } else if (al_truthy(zip_p)) {
+          return nullptr;
+        } else {
+          return al_get(t2e, vid);
+        }
+      }();
       return xa_air_ra_iv_build_list_loop(
         vregs,
         al_fx_add(i, int64_t{1}),

@@ -1075,10 +1075,11 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
     const orig = al_vec_ref(insts, i);
     const ins = ((al_len(subst) === 0n) ? orig : xaAirOptSubstInst(orig, subst));
     const subChg = al_bool((!(al_eq(ins, orig))));
-    const dsts = xaAirInstDsts(ins);
-    const iop = xaAirInstOp(ins);
-    const iargs = xaAirInstArgs(ins);
-    const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
+    const iv = vecp(ins);
+    const dsts = (al_truthy(iv) ? al_vec_ref(ins, 1n) : nth(1n, ins));
+    const iop = (al_truthy(iv) ? al_vec_ref(ins, 2n) : nth(2n, ins));
+    const iargs = (al_truthy(iv) ? al_vec_ref(ins, 3n) : nth(3n, ins));
+    const d0 = (pairp(dsts) ? head(head(dsts)) : null);
     const fit61M = nth(0n, ext);
     const allocM = nth(1n, ext);
     const fstoreM = nth(2n, ext);
@@ -1101,9 +1102,9 @@ export function xaAirOptLSrInsts(insts: readonly unknown[], i: bigint, n: bigint
         chg,
         iop,
         iargs,
-        xaAirInstFacts(ins),
-        xaAirInstSrc(ins),
-        xaAirInstAttrs(ins),
+        (al_truthy(iv) ? al_vec_ref(ins, 4n) : nth(4n, ins)),
+        (al_truthy(iv) ? al_vec_ref(ins, 5n) : nth(5n, ins)),
+        (al_truthy(iv) ? al_vec_ref(ins, 6n) : nth(6n, ins)),
         ins,
         subChg,
         fit61M,

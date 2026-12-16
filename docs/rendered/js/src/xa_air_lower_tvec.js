@@ -84,6 +84,7 @@ function xaAirH2lTvecKindStr(ek) {
 }
 
 /** Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8). */
+// local
 function xaAirH2lTvecSubtag(ek) {
   if (al_eq(ek, sym("f64"))) {
     return 56n;
@@ -101,6 +102,7 @@ function xaAirH2lTvecSubtag(ek) {
 }
 
 /** Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8). */
+// local
 function xaAirH2lTvecScale(ek) {
   if ((al_eq(ek, sym("f64")) || al_eq(ek, sym("i64")))) {
     return 8n;
@@ -112,6 +114,7 @@ function xaAirH2lTvecScale(ek) {
 }
 
 /** Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8). */
+// local
 function xaAirH2lTvecEty(ek) {
   if (al_eq(ek, sym("f64"))) {
     return "f64";
@@ -217,6 +220,7 @@ function xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl) {
  * True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
  * lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
  */
+// local
 function xaAirH2lTvecBitsIdxP(ek) {
   return al_bool((xaAirH2lTvecScale(ek) === 8n));
 }
@@ -337,6 +341,7 @@ function xaAirH2lTvecRefFinish(ek, rtn, xOp, iOp, er, sblk, jblk, src, dst, fact
  * Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
  * `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
  */
+// local
 function xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
   if (al_truthy(xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st))) {
     return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
@@ -369,6 +374,7 @@ function xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st) {
  * An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
  * comparison: the receiver and fixnum index checks stay.
  */
+// local
 function xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
   const src = xaAirH2lStSrc(st);
   const brg = xaAirH2lFreshBlk(st);
@@ -553,6 +559,7 @@ function xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, st) {
  * Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
  * failing check calls `rtn` in one cold block that rejoins the fast path's result.
  */
+// local
 function xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
   const src = xaAirH2lStSrc(st);
   const brs = xaAirH2lFreshBlk(st);
@@ -803,11 +810,13 @@ function xaAirWproofPartner(s) {
 }
 
 /** True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept. */
+// local
 function xaAirWproofKOkP(n) {
   return xaAirLinOkP(n);
 }
 
 /** True when `c` is a peer coefficient `1 <= C <= 2^16`. */
+// local
 function xaAirWproofCOkP(c) {
   return (al_truthy(xaAirLinOkP(c)) ? (al_bool((c >= 1n)) && al_bool((c <= 65536n))) : null);
 }
@@ -816,6 +825,7 @@ function xaAirWproofCOkP(c) {
  * Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
  * the passed smaller terms in reverse.
  */
+// local
 function xaAirWproofInsTerm(k, c, ts, acc) {
   if ((ts === null)) {
     return xaRevPrepend(acc, [cons(k, c)]);
@@ -837,6 +847,7 @@ function xaAirWproofInsTerm(k, c, ts, acc) {
  * Terms `ts` renamed through `ren` (root -> index; nil keeps indices) and sorted, or 'bad for an unmapped root or a
  * coefficient outside the Pillar C bound.
  */
+// local
 function xaAirWproofCanonLoop(ts, ren, acc) {
   if ((ts === null)) {
     return acc;
@@ -871,6 +882,7 @@ function xaAirWproofLinCanon(e, ren) {
 }
 
 /** Coefficient of `root` in the Pillar C term list `ts`, 0 when absent. */
+// local
 function xaAirWproofCoef(root, ts) {
   if ((ts === null)) {
     return 0n;
@@ -885,6 +897,7 @@ function xaAirWproofCoef(root, ts) {
  * Peer terms of `len(r) = sign*(rest)` for the solved position `i`: each other root of `ts` mapped to its argument
  * position through `pos` with coefficient `sign*c` (which must be a valid peer coefficient), sorted; 'bad otherwise.
  */
+// local
 function xaAirWproofSolveTerms(ts, r, sign, pos, i, acc) {
   if ((ts === null)) {
     return acc;
@@ -906,6 +919,7 @@ function xaAirWproofSolveTerms(ts, r, sign, pos, i, acc) {
  * position `i` whose argument root is `r`, peers mapped through `pos` (root -> first position): solvable only when
  * `r` has coefficient +-1, every peer coefficient is in `1 .. 2^16`, at most 4 peers, and `K >= 0` without peers.
  */
+// local
 function xaAirWproofSolveAt(d, r, i, pos) {
   const a = xaAirWproofCoef(r, tail(d));
   if ((!((a === 1n) || (a === -1n)))) {
@@ -929,6 +943,7 @@ function xaAirWproofSolveAt(d, r, i, pos) {
 }
 
 /** Facts of `a` that `b` also holds, in `a`'s order. */
+// local
 function xaAirWproofFactsAnd(a, b, acc) {
   if ((a === null)) {
     return reverse(acc);
@@ -951,6 +966,7 @@ function xaAirWproofFactsSubP(need, have) {
 }
 
 /** `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept). */
+// local
 function xaAirWproofFactsUnion(fs, xs) {
   if (((xs === null) || (xaListLen(fs) >= 16n))) {
     return fs;
@@ -962,6 +978,7 @@ function xaAirWproofFactsUnion(fs, xs) {
 }
 
 /** Map from each argument root of `roots` (a list, position order) to its first position. */
+// local
 function xaAirWproofPosMap(roots, i, acc) {
   if ((roots === null)) {
     return acc;
@@ -973,6 +990,7 @@ function xaAirWproofPosMap(roots, i, acc) {
 }
 
 /** Facts the relation `d = 0` gives every argument position `i..` of `rs` (remaining roots), consed onto `acc`. */
+// local
 function xaAirWproofSolveRel(d, rs, i, pos, acc) {
   if ((rs === null)) {
     return acc;
@@ -983,6 +1001,7 @@ function xaAirWproofSolveRel(d, rs, i, pos, acc) {
 }
 
 /** Facts every relation of `rels` gives the argument roots `roots` of one site. */
+// local
 function xaAirWproofSolveRels(rels, roots, pos, acc) {
   if ((rels === null)) {
     return reverse(acc);
@@ -992,6 +1011,7 @@ function xaAirWproofSolveRels(rels, roots, pos, acc) {
 }
 
 /** True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly). */
+// local
 function xaAirWproofRelEqP(d1, d2) {
   if (((d1 === null) || (d2 === null))) {
     return null;
@@ -1006,6 +1026,7 @@ function xaAirWproofRelEqP(d1, d2) {
 }
 
 /** Member test of relation `d` in `ds` (as the same equation). */
+// local
 function xaAirWproofRelMemP(d, ds) {
   if ((ds === null)) {
     return null;
@@ -1017,6 +1038,7 @@ function xaAirWproofRelMemP(d, ds) {
 }
 
 /** Relations of `a` that `b` also holds. */
+// local
 function xaAirWproofRelsAnd(a, b, acc) {
   if ((a === null)) {
     return reverse(acc);
@@ -1028,6 +1050,7 @@ function xaAirWproofRelsAnd(a, b, acc) {
 }
 
 /** `a` with each relation of `xs` it lacks appended, keeping at most 16 relations. */
+// local
 function xaAirWproofRelsUnion(a, xs) {
   if (((xs === null) || (xaListLen(a) >= 16n))) {
     return a;
@@ -1042,6 +1065,7 @@ function xaAirWproofRelsUnion(a, xs) {
  * Named fact of canonical form `cn`: `("len-lin" K (C peer) ...)`, peers named through parameter list `ps`, or
  * `("shape" S)` for a `shape` fact.
  */
+// local
 function xaAirWproofNamedFact(cn, ps) {
   if (al_truthy(xaAirWproofShapeP(cn))) {
     return ["shape", nth(1n, cn)];
@@ -1051,6 +1075,7 @@ function xaAirWproofNamedFact(cn, ps) {
 }
 
 /** `(C name)` peer terms of canonical terms `ts`, named through parameter list `ps`. */
+// local
 function xaAirWproofNamedTerms(ts, ps, acc) {
   if ((ts === null)) {
     return reverse(acc);
@@ -1060,6 +1085,7 @@ function xaAirWproofNamedTerms(ts, ps, acc) {
 }
 
 /** Refine/check substitution of the instructions `i..n-1` (`h.refine` and `h.check` results map to their source). */
+// local
 function xaAirWproofSubstInsts(insts, i, n, acc) {
   if ((i >= n)) {
     return acc;
@@ -1081,6 +1107,7 @@ function xaAirWproofSubstInsts(insts, i, n, acc) {
 }
 
 /** Length-read map of the instructions `i..n-1`: result name -> `(root . kind)` by H2L's own read classification. */
+// local
 function xaAirWproofLenofInsts(insts, i, n, subst, valtbl, blocks, acc) {
   if ((i >= n)) {
     return acc;
@@ -1137,6 +1164,7 @@ function xaAirWproofHEval(fi, op) {
 }
 
 /** True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields). */
+// local
 function xaAirWproofSafeRtP(cn) {
   return (
     al_equal(cn, "rt_b_len")
@@ -1226,6 +1254,7 @@ function xaAirWproofMakeRtP(cn) {
  * True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
  * runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
  */
+// local
 function xaAirWproofSafeInstP(ins) {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
@@ -1256,6 +1285,7 @@ function xaAirWproofSafeInstP(ins) {
 }
 
 /** True when instructions `i..n-1` are all kill-free. */
+// local
 function xaAirWproofSafeInstsP(insts, i, n) {
   if ((i >= n)) {
     return true;
@@ -1271,6 +1301,7 @@ function xaAirWproofSafeInstsP(insts, i, n) {
  * exact `eval(A) - eval(B) = 0` when both sides normalize (exact promoting arithmetic only; `h.fx.*`, `h.eq` and
  * ordered comparisons give none).
  */
+// local
 function xaAirWproofHCondRels(fi, cOp, truth) {
   const ins = (
     (al_truthy(truth) && al_eq(xaAirVOpTag(cOp), sym("var")))
@@ -1320,6 +1351,7 @@ function xaAirWproofEdgeTruth(targs, bname) {
  * `lvl` is set and by the AIR-H `h.num.eq` reader otherwise; none unless every witness origin of the condition (its
  * length reads and their operands) reaches the branch kill-free, so a length read before a kill is never current.
  */
+// local
 function xaAirWproofEdgeRels(fi, p, x, lvl) {
   const blocks = al_vec_ref(fi, 1n);
   const term = xaAirBlkTerm(al_vec_ref(blocks, p));
@@ -1343,6 +1375,7 @@ function xaAirWproofEdgeRels(fi, p, x, lvl) {
  * predecessor edge of `in(p)` plus the relation its branch establishes, both dropped when `p` holds a kill (the
  * compared lengths may change before the branch).
  */
+// local
 function xaAirWproofPredsRels(fi, ps, x, ins, lvl, acc, first) {
   if ((ps === null)) {
     return acc;
@@ -1368,6 +1401,7 @@ function xaAirWproofPredsRels(fi, ps, x, ins, lvl, acc, first) {
  * Forward dataflow over the reverse postorder `rpo`: entry relations of every reached block (`in`, block -> list);
  * the entry block and a block entered by an unwalked back edge start with none.
  */
+// local
 function xaAirWproofRelsWalk(fi, rpo, lvl, ins) {
   if ((rpo === null)) {
     return ins;
@@ -1383,6 +1417,7 @@ function xaAirWproofRelsWalk(fi, rpo, lvl, ins) {
  * W1 relation of the value `r` an AIR-H constructor defines: `len(r) = eval(N)` for `*-vec-make N fill`, `len(r) = k`
  * for a `k`-element `h.vec.new`; nil otherwise.
  */
+// local
 function xaAirWproofHCtorRel(fi, r) {
   const ins = xaAirH2lVsDefInst(r, al_vec_ref(fi, 2n), al_vec_ref(fi, 1n));
   const op = ((ins === null) ? "" : al_str(xaAirInstOp(ins)));
@@ -1408,6 +1443,7 @@ function xaAirWproofHCtorRel(fi, r) {
  * W1 relations of every argument root of `roots` whose constructor and length operands reach the site before
  * instruction `i` of block `b` kill-free.
  */
+// local
 function xaAirWproofCtorRels(fi, roots, lvl, b, i, acc) {
   if ((roots === null)) {
     return acc;
@@ -1423,6 +1459,7 @@ function xaAirWproofCtorRels(fi, roots, lvl, b, i, acc) {
 }
 
 /** Argument roots of call operands `args` (position order): the substituted SSA name of a `var`, else nil. */
+// local
 function xaAirWproofArgRoots(args, subst, acc) {
   if ((args === null)) {
     return reverse(acc);
@@ -1456,6 +1493,7 @@ function xaAirWproofSiteFactsOpt(fi, b, i, args, ins, lvl, needShapeP) {
  * -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
  * `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
  */
+// local
 function xaAirWproofSiteFacts(fi, b, i, args, ins, lvl) {
   return xaAirWproofSiteFactsOpt(fi, b, i, args, ins, lvl, true);
 }
@@ -1595,6 +1633,7 @@ function xaAirWproofSitesFactsFl(fi, ss, ins, nm, hasLen, acc) {
  * Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
  * the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
  */
+// local
 function xaAirWproofEntryFacts(sl, em) {
   if ((sl === null)) {
     return em;
@@ -1604,6 +1643,7 @@ function xaAirWproofEntryFacts(sl, em) {
 }
 
 /** Fold the sites `ss` of one caller into the candidate entry-fact map `em`. */
+// local
 function xaAirWproofEntrySites(ss, em) {
   if ((ss === null)) {
     return em;
@@ -1620,6 +1660,7 @@ function xaAirWproofEntrySites(ss, em) {
  * True when argument `j` of every edge into block 0 (the loop back edges of a self-tail-recursive body) is the
  * block-0 parameter `pn` itself, so an entry fact on it holds on every iteration.
  */
+// local
 function xaAirWproofBackIdP(blocks, b, nb, bname, j, pn) {
   if ((b >= nb)) {
     return true;
@@ -1635,6 +1676,7 @@ function xaAirWproofBackIdP(blocks, b, nb, bname, j, pn) {
 }
 
 /** Argument lists of the `blk-ref` operands of `ops` (switch arms included) that target the block named `bname`. */
+// local
 function xaAirWproofEdgesTo(ops, bname, acc) {
   if ((ops === null)) {
     return acc;
@@ -1651,6 +1693,7 @@ function xaAirWproofEdgesTo(ops, bname, acc) {
 }
 
 /** True when argument `j` of every argument list of `eds` is the variable `pn`. */
+// local
 function xaAirWproofArgsIdP(eds, j, pn) {
   if ((eds === null)) {
     return true;
@@ -1667,6 +1710,7 @@ function xaAirWproofArgsIdP(eds, j, pn) {
  * True when fact `(I . (K . terms))` (or a `shape` fact on `I`) fits callee `fn`: every named position is a `val`
  * entry parameter that each back edge into block 0 passes unchanged.
  */
+// local
 function xaAirWproofFactFitsP(f, fn) {
   return xaAirWproofIdxsFitP((
     al_truthy(xaAirWproofShapeP(tail(f)))
@@ -1685,6 +1729,7 @@ function xaAirWproofTermIdxs(ts, acc) {
 }
 
 /** True when every index of `js` names a `val` block-0 parameter of `fn` that block 0's back edges keep. */
+// local
 function xaAirWproofIdxsFitP(js, fn) {
   if ((js === null)) {
     return true;
@@ -1719,6 +1764,7 @@ function xaAirWproofIdxsFitP(js, fn) {
 }
 
 /** Facts of `fs` that fit callee `fn`. */
+// local
 function xaAirWproofFitFacts(fs, fn, acc) {
   if ((fs === null)) {
     return reverse(acc);
@@ -1733,6 +1779,7 @@ function xaAirWproofFitFacts(fs, fn, acc) {
  * Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
  * entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
  */
+// local
 function xaAirWproofMkTwin(fn, efs) {
   const attrs = xaAirIpaTwinAttrs(xaAirFnAttrs(fn));
   return xaAirMkFn(
@@ -1763,11 +1810,13 @@ function xaAirWproofTwinFacts(fn) {
 }
 
 /** Total instruction count of a lowered function (the twin trial metric). */
+// local
 function xaAirWproofNinsts(fn) {
   return xaAirWproofNinstsLoop(xaAirFnBlocks(fn), 0n, 0n);
 }
 
 /** Instruction count of blocks `b..`. */
+// local
 function xaAirWproofNinstsLoop(blocks, b, acc) {
   if ((b >= al_len(blocks))) {
     return acc;
@@ -1781,6 +1830,7 @@ function xaAirWproofNinstsLoop(blocks, b, acc) {
  * nothing relies on the body), `facts` a twin's entry facts, `sites` (`"b:i"` -> `(target wits)`), `owner` the twin
  * of a base or the base of a twin.
  */
+// local
 function xaAirWproofEntry(role, fn, facts, sites, owner) {
   return [
     role,
@@ -1795,6 +1845,7 @@ function xaAirWproofEntry(role, fn, facts, sites, owner) {
  * True when the guard-free twin of callee `fn` (entry facts `efs`) lowers to fewer AIR-L instructions than `fn` (after
  * the AIR-L cleanup core when a `shape` fact folds guard branches, whose dead blocks only that cleanup removes).
  */
+// local
 function xaAirWproofTrialP(fn, efs, dk) {
   const tw = xaAirWproofMkTwin(fn, efs);
   const tbl = xaSbPut(
@@ -1818,6 +1869,7 @@ function xaAirWproofTrialP(fn, efs, dk) {
  * the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
  * single checked body).
  */
+// local
 function xaAirWproofLoopKernelP(fn) {
   return (
     al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt"))
@@ -1827,6 +1879,7 @@ function xaAirWproofLoopKernelP(fn) {
 }
 
 /** True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`. */
+// local
 function xaAirWproofHasLoopP(blocks, b) {
   if ((b >= al_len(blocks))) {
     return null;
@@ -1840,6 +1893,7 @@ function xaAirWproofHasLoopP(blocks, b) {
 }
 
 /** True when an instruction of `insts` from index `i` is a direct `call`. */
+// local
 function xaAirWproofHasCallP(insts, i) {
   if ((i >= al_len(insts))) {
     return null;
@@ -1854,6 +1908,7 @@ function xaAirWproofHasCallP(insts, i) {
  * Twins worth building: callee -> entry facts, for each loop-kernel candidate of `ks` whose fitting facts are
  * non-empty, whose twin name is free, and whose trial removes code.
  */
+// local
 function xaAirWproofPickTwins(ks, em, fm, dk, acc) {
   if ((ks === null)) {
     return acc;
@@ -1876,6 +1931,7 @@ function xaAirWproofPickTwins(ks, em, fm, dk, acc) {
  * unchanged at callee position `I`, the same relation with every caller peer mapped to the callee position that
  * receives it (`pos`), and a `shape` fact as it is; a fact whose peer reaches no position is not forwarded.
  */
+// local
 function xaAirWproofW3Facts(gefs, cps, roots, pos, acc) {
   if ((gefs === null)) {
     return acc;
@@ -1896,6 +1952,7 @@ function xaAirWproofW3Facts(gefs, cps, roots, pos, acc) {
 }
 
 /** Peer renaming (caller parameter index -> callee position) of canonical terms `ts`, nil when a peer is not passed. */
+// local
 function xaAirWproofPeerRen(ts, cps, pos, acc) {
   if ((ts === null)) {
     return acc;
@@ -1911,6 +1968,7 @@ function xaAirWproofPeerRen(ts, cps, pos, acc) {
 }
 
 /** True when no term of `ts` names position `i`. */
+// local
 function xaAirWproofTermIdxFreeP(ts, i) {
   if ((ts === null)) {
     return true;
@@ -1956,6 +2014,7 @@ function xaAirWproofSitesHitTwP(ss, tw) {
  * `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
  * twin, a `shape` entry fact by containment of its atoms.
  */
+// local
 function xaAirWproofRetarget(ss, tw, gefs, cps, subst, fi, acc) {
   return xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, null, acc);
 }
@@ -2011,6 +2070,7 @@ function xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, fn, acc) {
 }
 
 /** Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`). */
+// local
 function xaAirWproofWits(efs, w12, acc) {
   if ((efs === null)) {
     return reverse(acc);
@@ -2026,6 +2086,7 @@ function xaAirWproofWits(efs, w12, acc) {
  * Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
  * no call targeting `tw`.
  */
+// local
 function xaAirWproofAllSites(sl, fm, tw, acc) {
   if ((sl === null)) {
     return acc;
@@ -2083,6 +2144,7 @@ function xaAirWproofParamAlias(blocks, b, nb, eds, subst) {
 }
 
 /** Alias the parameters `ps` (position `j` on) whose incoming arguments over edges `es` resolve to one root. */
+// local
 function xaAirWproofAliasPs(ps, j, es, subst) {
   if ((ps === null)) {
     return subst;
@@ -2094,6 +2156,7 @@ function xaAirWproofAliasPs(ps, j, es, subst) {
 }
 
 /** The one root argument `j` of every edge of `es` resolves to (ignoring edges that pass `pn` itself), else nil. */
+// local
 function xaAirWproofAliasRoot(es, j, pn, subst, acc) {
   if ((es === null)) {
     return acc;
@@ -2114,6 +2177,7 @@ function xaAirWproofAliasRoot(es, j, pn, subst, acc) {
 }
 
 /** Twins (callee names) that retargeted sites of the bodies `ks` (`sm`: body -> retarget map) enter, added to `acc`. */
+// local
 function xaAirWproofTargets(ks, sm, acc) {
   if ((ks === null)) {
     return acc;
@@ -2124,6 +2188,7 @@ function xaAirWproofTargets(ks, sm, acc) {
 }
 
 /** Twin targets of the retarget map `m` (keys `ks`), added to `acc`. */
+// local
 function xaAirWproofMapTargets(ks, m, acc) {
   if ((ks === null)) {
     return acc;
@@ -2133,6 +2198,7 @@ function xaAirWproofMapTargets(ks, m, acc) {
 }
 
 /** Least set of live twins: those a checked body enters, then those a live twin's body enters, until stable. */
+// local
 function xaAirWproofLive(baseKs, sm, live) {
   const nl = xaAirWproofTargets(xaObjWasmBs(mapKeys(live), null), sm, xaAirWproofTargets(baseKs, sm, new Map()));
   if ((al_len(nl) === al_len(live))) {
@@ -2143,6 +2209,7 @@ function xaAirWproofLive(baseKs, sm, live) {
 }
 
 /** Output function list (the live twins after every original function) and certificate table over `fns`. */
+// local
 function xaAirWproofAssemble(fns, tw, sm, live, accf, tbl) {
   if ((fns === null)) {
     return cons(xaAppendFast(reverse(accf), xaAirWproofTwinsOf(reverse(accf), tw, live, null)), tbl);
@@ -2176,6 +2243,7 @@ function xaAirWproofAssemble(fns, tw, sm, live, accf, tbl) {
  * Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
  * in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
  */
+// local
 function xaAirWproofW3Cands(sl, fm, tw, em, nm) {
   if ((sl === null)) {
     return em;
@@ -2196,6 +2264,7 @@ function xaAirWproofW3Cands(sl, fm, tw, em, nm) {
  * candidate map `em`; W3 counts only at a site the entry reaches kill-free, and `shape` facts are matched against the
  * callee's needs (`nm`).
  */
+// local
 function xaAirWproofW3CandSites(ss, tw, gefs, cps, fi, em, nm) {
   if ((ss === null)) {
     return em;
@@ -2223,6 +2292,7 @@ function xaAirWproofW3CandSites(ss, tw, gefs, cps, fi, em, nm) {
  * Live twins of the bases among `fns`, in module order (appended after every original function, so lifted-lambda
  * numbering and `-g` names of the original functions do not move).
  */
+// local
 function xaAirWproofTwinsOf(fns, tw, live, acc) {
   if ((fns === null)) {
     return reverse(acc);
@@ -2237,6 +2307,7 @@ function xaAirWproofTwinsOf(fns, tw, live, acc) {
  * Site lists `(caller . sites-with-facts)` of every function of `fns` (module function names `names`, callee `shape`
  * needs `nm`).
  */
+// local
 function xaAirWproofSiteLists(fns, names, nm, acc) {
   if ((fns === null)) {
     return reverse(acc);
@@ -2246,6 +2317,7 @@ function xaAirWproofSiteLists(fns, names, nm, acc) {
 }
 
 /** Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text. */
+// local
 function xaAirWproofMarkFinal(fn) {
   if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final"))) {
     return fn;
@@ -2371,6 +2443,7 @@ function xaAirWproofCertifyFnsOpt(fns, dataKinds) {
 }
 
 /** True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper). */
+// local
 function xaAirWproofClaimP(f) {
   return (
     pairp(f)
@@ -2383,6 +2456,7 @@ function xaAirWproofClaimP(f) {
 }
 
 /** True when some parameter of `ps` carries a claim fact. */
+// local
 function xaAirWproofParamsClaimP(ps) {
   if ((ps === null)) {
     return null;
@@ -2405,6 +2479,7 @@ function xaAirWproofFactsClaimP(fs) {
 }
 
 /** Fact list `fs` without claim facts. */
+// local
 function xaAirWproofStripFacts(fs, acc) {
   if ((fs === null)) {
     return reverse(acc);
@@ -2419,6 +2494,7 @@ function xaAirWproofStripFacts(fs, acc) {
  * Parameters `ps` (index `i` on) without claim facts, each `(I . canon)` of `efs` at its index added as a
  * `("cert" FACT)` wrapper named through the parameter list `all`.
  */
+// local
 function xaAirWproofReparam(ps, i, efs, all, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -2431,6 +2507,7 @@ function xaAirWproofReparam(ps, i, efs, all, acc) {
 }
 
 /** Fact list `fs` plus the `cert` wrapper of every entry fact of `efs` on parameter index `i`. */
+// local
 function xaAirWproofCertFacts(efs, i, all, fs) {
   if ((efs === null)) {
     return fs;
@@ -2442,6 +2519,7 @@ function xaAirWproofCertFacts(efs, i, all, fs) {
 }
 
 /** Attribute list `attrs` without the internal `h-final` marker. */
+// local
 function xaAirWproofDropFinal(attrs, acc) {
   if ((attrs === null)) {
     return reverse(acc);
@@ -2456,6 +2534,7 @@ function xaAirWproofDropFinal(attrs, acc) {
  * `fn` with parameter claims removed (and `efs` seeded as `cert` facts on the function and block-0 parameters) and
  * without `h-final`; `fn` itself when nothing changes.
  */
+// local
 function xaAirWproofReshape(fn, efs) {
   const attrs = xaAirFnAttrs(fn);
   const hf = xaAirVHasAttrP(attrs, "h-final");
@@ -2527,6 +2606,7 @@ function xaAirWproofStripRaw(blks) {
 }
 
 /** True when a raw block of `blks` has a parameter or an instruction with a claim fact. */
+// local
 function xaAirWproofRawClaimP(blks) {
   if ((blks === null)) {
     return null;
@@ -2539,6 +2619,7 @@ function xaAirWproofRawClaimP(blks) {
 }
 
 /** True when an instruction of the list `xs` carries a claim fact. */
+// local
 function xaAirWproofInstsClaimP(xs) {
   if ((!pairp(xs))) {
     return null;
@@ -2550,6 +2631,7 @@ function xaAirWproofInstsClaimP(xs) {
 }
 
 /** Instruction list `xs` with claim facts removed from every instruction. */
+// local
 function xaAirWproofStripInsts(xs, acc) {
   if ((!pairp(xs))) {
     return reverse(acc);
@@ -2574,6 +2656,7 @@ function xaAirWproofStripInsts(xs, acc) {
 }
 
 /** Strip loop of xa-air-wproof-strip-raw. */
+// local
 function xaAirWproofStripRawLoop(blks, acc) {
   if ((blks === null)) {
     return reverse(acc);
@@ -2597,11 +2680,13 @@ function xaAirWproofStripRawLoop(blks, acc) {
 }
 
 /** Copy of vector `v` with slot `i` replaced by `x`. */
+// local
 function xaAirWproofVecWith(v, i, x) {
   return xaAirListToVec(xaAirWproofVecWithLoop(v, al_wrap((al_len(v) - 1n)), i, x, null));
 }
 
 /** Slots `0..k` of `v` as a list, slot `i` replaced by `x`. */
+// local
 function xaAirWproofVecWithLoop(v, k, i, x, acc) {
   if ((k < 0n)) {
     return acc;
@@ -2611,12 +2696,14 @@ function xaAirWproofVecWithLoop(v, k, i, x, acc) {
 }
 
 /** True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin. */
+// local
 function xaAirWproofRefsCertP(fn, tbl, bases) {
   const blocks = xaAirFnBlocks(fn);
   return xaAirWproofRefsBlks(blocks, 0n, al_len(blocks), tbl, bases);
 }
 
 /** Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`. */
+// local
 function xaAirWproofRefsBlks(blocks, b, nb, tbl, bases) {
   if ((b >= nb)) {
     return null;
@@ -2639,6 +2726,7 @@ function xaAirWproofRefsBlks(blocks, b, nb, tbl, bases) {
 }
 
 /** Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`. */
+// local
 function xaAirWproofRefsInsts(insts, i, n, tbl, bases) {
   if ((i >= n)) {
     return null;
@@ -2660,6 +2748,7 @@ function xaAirWproofRefsInsts(insts, i, n, tbl, bases) {
  * True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
  * function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
  */
+// local
 function xaAirWproofCertCalleeP(cn, tbl, bases) {
   if (((!stringp(cn)) ||
     ((bases === null) &&
@@ -2745,6 +2834,7 @@ function xaAirWproofRetargetFn(fn, sm) {
 }
 
 /** Retargeted copies of blocks `b..nb-1`. */
+// local
 function xaAirWproofRtBlks(blocks, b, nb, fname, sm, acc) {
   if ((b >= nb)) {
     return reverse(acc);
@@ -2781,6 +2871,7 @@ function xaAirWproofRtBlks(blocks, b, nb, fname, sm, acc) {
 }
 
 /** Retargeted copies of instructions `i..n-1` of block `b`. */
+// local
 function xaAirWproofRtInsts(insts, i, n, b, fname, sm, acc) {
   if ((i >= n)) {
     return reverse(acc);
@@ -2807,11 +2898,13 @@ function xaAirWproofRtInsts(insts, i, n, b, fname, sm, acc) {
 }
 
 /** Call operands `args` with the callee replaced by the twin of site entry `se`. */
+// local
 function xaAirWproofRtArgs(args, se) {
   return cons([xaAirVOpTag(head(args)), head(se)], tail(args));
 }
 
 /** The `("wproof" (ID ("ops" V ...) ("wit" (I KIND FACT) ...)))` attribute of a retargeted site. */
+// local
 function xaAirWproofClause(fname, key, args, se) {
   return [
     "wproof",
@@ -2820,6 +2913,7 @@ function xaAirWproofClause(fname, key, args, se) {
 }
 
 /** SSA names of the `var` operands of `args` (nil for any other operand). */
+// local
 function xaAirWproofOpNames(args, acc) {
   if ((args === null)) {
     return reverse(acc);
@@ -2829,6 +2923,7 @@ function xaAirWproofOpNames(args, acc) {
 }
 
 /** `(C name)` peer terms of a named `len-lin` fact as a Pillar C term list over parameter names, starting from `ts`. */
+// local
 function xaAirWproofSeedTerms(xs, ts) {
   if (al_eq(ts, sym("bad"))) {
     return sym("bad");
@@ -2914,6 +3009,7 @@ function xaAirWproofLinAddOff(op, ins, subst, valtbl, blocks, ml) {
 }
 
 /** Record `d < len(p)` for each `len(p) >= len(s) + c` (`c >= k`) of every `s` of `bs`. */
+// local
 function xaAirWproofOffUb(d, k, bs, ml) {
   if ((bs === null)) {
     return ml;
@@ -2923,6 +3019,7 @@ function xaAirWproofOffUb(d, k, bs, ml) {
 }
 
 /** Record `d < len(p)` for each `(p . c)` of `ents` with `c >= k`. */
+// local
 function xaAirWproofOffUbOne(d, k, ents, ml) {
   if ((ents === null)) {
     return ml;
@@ -2934,6 +3031,7 @@ function xaAirWproofOffUbOne(d, k, ents, ml) {
 }
 
 /** Vector-family header subtags (plain vector and the packed families), whose count word sits at +3. */
+// local
 function xaAirWproofVecSubtagP(k) {
   return (
     numberp(k) &&
@@ -2951,6 +3049,7 @@ function xaAirWproofVecSubtagP(k) {
 }
 
 /** Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`. */
+// local
 /** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLPdefs(blocks, b, nb, acc) {
   if ((b >= nb)) {
@@ -2961,6 +3060,7 @@ function xaAirWproofLPdefs(blocks, b, nb, acc) {
 }
 
 /** Definitions of the parameters `ps` (position `j` on) of block `b`. */
+// local
 /** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLPdefPs(ps, b, j, acc) {
   if ((ps === null)) {
@@ -2982,6 +3082,7 @@ function xaAirWproofLEdges(blocks, b, nb, acc) {
 }
 
 /** Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`. */
+// local
 /** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLEdgeOps(ops, b, acc) {
   if ((ops === null)) {
@@ -3000,6 +3101,7 @@ function xaAirWproofLEdgeOps(ops, b, acc) {
 }
 
 /** AIR-L analysis record: as xa-air-wproof-h-info, with slot 4 holding `(pdefs . edges)` instead of a length map. */
+// local
 function xaAirWproofLInfo(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -3036,6 +3138,7 @@ function xaAirWproofLInfo(fn) {
 }
 
 /** Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`. */
+// local
 function xaAirWproofFiAt(fi, b) {
   return [
     al_vec_ref(fi, 0n),
@@ -3054,6 +3157,7 @@ function xaAirWproofFiAt(fi, b) {
 }
 
 /** Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`. */
+// local
 function xaAirWproofFiWs(fi, ws) {
   return [
     al_vec_ref(fi, 0n),
@@ -3075,6 +3179,7 @@ function xaAirWproofFiWs(fi, ws) {
  * True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
  * through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
  */
+// local
 function xaAirWproofLTag0P(fi, v, b, steps) {
   if (((!numberp(b)) || (b < 0n) || (steps <= 0n))) {
     return null;
@@ -3096,6 +3201,7 @@ function xaAirWproofLTag0P(fi, v, b, steps) {
 }
 
 /** True when the edge `p -> b` is the true edge of a fixnum tag test of `v`'s value word. */
+// local
 function xaAirWproofLTag0EdgeP(fi, p, b, v) {
   const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fi, 1n), p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -3134,6 +3240,7 @@ function xaAirWproofLTag0EdgeP(fi, p, b, v) {
 }
 
 /** True when one of the operands `ops` is the value word of root `vr`. */
+// local
 function xaAirWproofLBitsOfP(fi, ops, vr) {
   if ((ops === null)) {
     return null;
@@ -3154,6 +3261,7 @@ function xaAirWproofLBitsOfP(fi, ops, vr) {
 }
 
 /** Defining instruction of the root of AIR-L operand `op`, or nil (parameters, immediates). */
+// local
 function xaAirWproofLDef(fi, op) {
   const r = xaAirH2lVsRoot(op, al_vec_ref(fi, 3n));
   if ((r === null)) {
@@ -3164,6 +3272,7 @@ function xaAirWproofLDef(fi, op) {
 }
 
 /** Call target of `call.rt` instruction `ins`, else nil. */
+// local
 function xaAirWproofRtName(ins) {
   const args = ((ins === null) ? null : xaAirInstArgs(ins));
   if (((!(ins === null)) &&
@@ -3177,6 +3286,7 @@ function xaAirWproofRtName(ins) {
 }
 
 /** True for an immediate operand `(i k)` with value `k`. */
+// local
 function xaAirWproofImmP(op, k) {
   return (
     al_eq(xaAirVOpTag(op), sym("imm-i")) &&
@@ -3185,6 +3295,7 @@ function xaAirWproofImmP(op, k) {
 }
 
 /** Index of the block that defines root `r` of an AIR-L value, else -1. */
+// local
 function xaAirWproofLDefBlk(fi, r) {
   const ve = xaAirVValEntry(r, al_vec_ref(fi, 2n));
   const vb = (pairp(ve) ? nth(3n, ve) : null);
@@ -3199,6 +3310,7 @@ function xaAirWproofLDefBlk(fi, r) {
  * True when the value `x` is proven a vector-family object on entry to block `b`: some block on its dominator chain
  * is entered only through the true edge of `l.eq (l.and (l.load X -5) 248) SUB` with a vector subtag `SUB`.
  */
+// local
 function xaAirWproofLVecP(fi, x, b, steps) {
   if (((b < 0n) || (steps <= 0n))) {
     return null;
@@ -3224,6 +3336,7 @@ function xaAirWproofLVecP(fi, x, b, steps) {
  * True when root `x` carries a compiler-proven vector-family kind fact (a parameter or value fact H2L and the
  * closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
  */
+// local
 function xaAirWproofLVecKindP(fi, x) {
   const fs = xaAirVValFacts(x, al_vec_ref(fi, 2n));
   return al_or(
@@ -3242,6 +3355,7 @@ function xaAirWproofLVecKindP(fi, x) {
 }
 
 /** True when the edge `p -> b` is the true edge of a vector subtag test of `x`. */
+// local
 function xaAirWproofLSubtagEdgeP(fi, p, b, x) {
   const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fi, 1n), p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -3291,6 +3405,7 @@ function xaAirWproofLSubtagEdgeP(fi, p, b, x) {
  * True when AIR-L value operand `op` is a fixnum by construction: a length routine result, an integer constant, an
  * `l.fix.word`, a value H2L tagged `fix`, or a join parameter every incoming argument of which is one of those.
  */
+// local
 function xaAirWproofLFixP(fi, op) {
   const ins = xaAirWproofLDef(fi, op);
   const r = xaAirH2lVsRoot(op, al_vec_ref(fi, 3n));
@@ -3308,6 +3423,7 @@ function xaAirWproofLFixP(fi, op) {
 }
 
 /** True when argument `j` of every incoming edge of `eds` has a fixnum-producing definition. */
+// local
 function xaAirWproofLFixEdsP(fi, eds, j) {
   if ((eds === null)) {
     return true;
@@ -3329,6 +3445,7 @@ function xaAirWproofLFixEdsP(fi, eds, j) {
 }
 
 /** True when AIR-L instruction `ins` always defines a fixnum (see xa-air-wproof-l-fix-p). */
+// local
 function xaAirWproofLFixDefP(ins) {
   const o = al_str(xaAirInstOp(ins));
   const cn = xaAirWproofRtName(ins);
@@ -3350,12 +3467,14 @@ function xaAirWproofLFixDefP(ins) {
  * True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
  * by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
  */
+// local
 function xaAirWproofLNoovfP(fi, ovf, b) {
   const fl = nth(1n, xaAirInstDsts(ovf));
   return (pairp(fl) ? xaAirWproofLNoovfAt(fi, head(fl), b, 64n) : null);
 }
 
 /** Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`. */
+// local
 function xaAirWproofLNoovfAt(fi, flag, b, steps) {
   if (((!numberp(b)) || (b < 0n) || (steps <= 0n))) {
     return null;
@@ -3377,6 +3496,7 @@ function xaAirWproofLNoovfAt(fi, flag, b, steps) {
 }
 
 /** True when the edge `p -> b` is the false edge of a `br` on the variable `flag`. */
+// local
 function xaAirWproofLFalseEdgeP(fi, p, b, flag) {
   const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fi, 1n), p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -3393,6 +3513,7 @@ function xaAirWproofLFalseEdgeP(fi, p, b, flag) {
 }
 
 /** Linear sum `ea + s*eb` of two normal forms (`s` = 1 or -1), nil past the Pillar C bound. */
+// local
 function xaAirWproofNfAdd(ea, eb, s) {
   if (((ea === null) || (eb === null))) {
     return null;
@@ -3404,6 +3525,7 @@ function xaAirWproofNfAdd(ea, eb, s) {
 }
 
 /** Normal form `k * e`, nil past the bound. */
+// local
 function xaAirWproofNfScale(e, k, acc) {
   if ((e === null)) {
     return null;
@@ -3413,6 +3535,7 @@ function xaAirWproofNfScale(e, k, acc) {
 }
 
 /** Scale loop of xa-air-wproof-nf-scale over terms `ts`. */
+// local
 function xaAirWproofNfScaleTs(ts, k, c0, acc) {
   if ((!al_truthy(xaAirLinOkP(c0)))) {
     return null;
@@ -3429,6 +3552,7 @@ function xaAirWproofNfScaleTs(ts, k, c0, acc) {
  * Exact normal form of the AIR-L `val` operand `op` (a fixnum value over length roots), or nil; `fuel` bounds the
  * definition chain (joins evaluate every incoming argument and must agree).
  */
+// local
 function xaAirWproofLEval(fi, op, fuel) {
   const r = xaAirH2lVsRoot(op, al_vec_ref(fi, 3n));
   const ins = (
@@ -3483,16 +3607,19 @@ function xaAirWproofLEval(fi, op, fuel) {
 }
 
 /** Sub-evaluation step of xa-air-wproof-l-eval with one unit of fuel spent (keeps the walk tail-call shaped). */
+// local
 function xaAirWproofLEv(fi, op, fuel) {
   return xaAirWproofLEval(fi, op, al_wrap((fuel - 1n)));
 }
 
 /** Sub-evaluation step of xa-air-wproof-l-ieval with one unit of fuel spent. */
+// local
 function xaAirWproofLIev(fi, op, fuel) {
   return xaAirWproofLIeval(fi, op, al_wrap((fuel - 1n)));
 }
 
 /** Normal form of a multiplication by an integer constant (either operand order), or nil. */
+// local
 function xaAirWproofLEvalMul(fi, a, b, fuel) {
   const ea = xaAirWproofLEval(fi, a, al_wrap((fuel - 1n)));
   const eb = xaAirWproofLEval(fi, b, al_wrap((fuel - 1n)));
@@ -3508,6 +3635,7 @@ function xaAirWproofLEvalMul(fi, a, b, fuel) {
 }
 
 /** Normal form of block parameter `r`: every incoming edge's argument at its position evaluates to one equal form. */
+// local
 function xaAirWproofLEvalParam(fi, r, fuel) {
   const pd = xaSbGetVal(r, head(al_vec_ref(fi, 4n)));
   const eds = (
@@ -3523,6 +3651,7 @@ function xaAirWproofLEvalParam(fi, r, fuel) {
 }
 
 /** Common normal form of argument `j` over incoming edges `eds`, or nil when one differs or does not evaluate. */
+// local
 function xaAirWproofLEvalEds(fi, eds, j, fuel, acc, first) {
   if ((eds === null)) {
     return acc;
@@ -3549,6 +3678,7 @@ function xaAirWproofLEvalEds(fi, eds, j, fuel, acc, first) {
  * 1 for raw counts), or nil. A checked `*.ovf` result counts only where its no-overflow edge dominates the context
  * block (slot 8), and `l.shl 3` only over a small form that cannot wrap.
  */
+// local
 function xaAirWproofLIeval(fi, op, fuel) {
   const ins = ((fuel <= 0n) ? null : xaAirWproofLDef(fi, op));
   const o = ((ins === null) ? "" : al_str(xaAirInstOp(ins)));
@@ -3608,6 +3738,7 @@ function xaAirWproofLIeval(fi, op, fuel) {
  * `(scale . form)` of an AIR-L integer add or subtract: both operands at one scale, or an immediate (either order for
  * an add) divisible by the scale; a wrapping `l.add` only over small length forms (no `i64` wrap is possible).
  */
+// local
 function xaAirWproofLIevalAdd(fi, o, args0, fuel) {
   const args = (
     ((!(al_equal(o, "l.sub.ovf"))) && al_eq(xaAirVOpTag(nth(0n, args0)), sym("imm-i")))
@@ -3641,6 +3772,7 @@ function xaAirWproofLIevalAdd(fi, o, args0, fuel) {
  * `(scale . form)` of a checked AIR-L multiply by an immediate (either order): `m * scale * form`, at scale 8 when that
  * factor is a multiple of 8, else at scale 1.
  */
+// local
 function xaAirWproofLIevalMul(fi, args, fuel) {
   const a = nth(0n, args);
   const b = nth(1n, args);
@@ -3671,6 +3803,7 @@ function xaAirWproofLIevalMul(fi, args, fuel) {
  * True for a normal form whose raw `i64` sum of two or `l.shl 3` scaling cannot wrap: at most 4 terms, coefficient
  * magnitudes summing to at most 1024, and a Pillar C bounded constant (lengths stay below 2^48, value below 2^59).
  */
+// local
 function xaAirWproofSmallNfP(e) {
   return (
     (xaListLen(tail(e)) <= 4n)
@@ -3680,6 +3813,7 @@ function xaAirWproofSmallNfP(e) {
 }
 
 /** Sum of the coefficient magnitudes of `ts` (from `acc`). */
+// local
 function xaAirWproofSmallTsP(ts, acc) {
   if ((ts === null)) {
     return acc;
@@ -3689,6 +3823,7 @@ function xaAirWproofSmallTsP(ts, acc) {
 }
 
 /** Relations the AIR-L condition `c-op` having value `truth` establishes (the H2L lowering patterns of `h.num.eq`). */
+// local
 function xaAirWproofLCondRels(fi, cOp, truth) {
   const ins = xaAirWproofLDef(fi, cOp);
   const r = ((ins === null) ? xaAirH2lVsRoot(cOp, al_vec_ref(fi, 3n)) : null);
@@ -3700,6 +3835,7 @@ function xaAirWproofLCondRels(fi, cOp, truth) {
 }
 
 /** Relations of a `b1` join parameter `r`: those every incoming argument establishes with value `truth`. */
+// local
 function xaAirWproofLJoinRels(fi, r, truth) {
   const pd = xaSbGetVal(r, head(al_vec_ref(fi, 4n)));
   const eds = (
@@ -3715,6 +3851,7 @@ function xaAirWproofLJoinRels(fi, r, truth) {
 }
 
 /** Intersection over incoming edges `eds` of the relations their argument `j` establishes. */
+// local
 function xaAirWproofLJoinEds(fi, eds, j, truth, acc, first) {
   if ((eds === null)) {
     return acc;
@@ -3734,6 +3871,7 @@ function xaAirWproofLJoinEds(fi, eds, j, truth, acc, first) {
 }
 
 /** Relations of one AIR-L comparison instruction `ins` with value `truth`. */
+// local
 function xaAirWproofLCmpRels(fi0, ins, truth) {
   const fi = (
     (ins === null)
@@ -3778,6 +3916,7 @@ function xaAirWproofLCmpRels(fi0, ins, truth) {
 }
 
 /** `(list ea - eb)` when both forms exist and the difference has a length term, else nil. */
+// local
 function xaAirWproofLDiffRel(ea, eb) {
   const d = (((ea === null) || (eb === null)) ? null : xaAirLinSub(ea, eb, 0n));
   if ((pairp(d) && pairp(tail(d)))) {
@@ -3791,6 +3930,7 @@ function xaAirWproofLDiffRel(ea, eb) {
  * W1 relation of the AIR-L value `r` defined by a surviving `*-vec-make N fill` (`len(r) = eval(N)`), or by the
  * lowered `h.vec.new` (a plain vector `l.alloc` with subtag 104 whose count word holds `k`: `len(r) = k`), else nil.
  */
+// local
 function xaAirWproofLCtorRel(fi, r) {
   const ins = xaAirH2lVsDefInst(r, al_vec_ref(fi, 2n), al_vec_ref(fi, 1n));
   const cn = xaAirWproofRtName(ins);
@@ -3831,6 +3971,7 @@ function xaAirWproofDropClause(attrs, acc) {
 }
 
 /** Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims. */
+// local
 function xaAirWproofWitFacts(wits, acc) {
   if ((wits === null)) {
     return reverse(acc);
@@ -3850,6 +3991,7 @@ function xaAirWproofWitFacts(wits, acc) {
  * through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
  * `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
  */
+// local
 function xaAirWproofLSiteOkP(fi, b, i, args, cl, ins) {
   const wits = ((pairp(cl) && pairp(tail(cl)) && pairp(nth(2n, cl))) ? tail(nth(2n, cl)) : null);
   const need = xaAirWproofWitFacts(wits, null);
@@ -3875,6 +4017,7 @@ function xaAirWproofLSiteOkP(fi, b, i, args, cl, ins) {
  * re-derives (operand names refreshed in `ops`), else demoted to the checked same-rep partner without a clause;
  * `strict` collects an error instead of demoting. Returns `(vec args attrs err)`.
  */
+// local
 function xaAirWproofLSite(fi, b, i, args, attrs, ins, strict) {
   const cn = xaAirVCalleeName(args);
   const cl = xaAirWproofClauseOf(attrs);
@@ -3907,6 +4050,7 @@ function xaAirWproofLSite(fi, b, i, args, attrs, ins, strict) {
  * True when operands `args` of opcode `op` are a direct call of a worker in `ws` (the twins the gate retargeted this
  * function to, plus every module twin for the backstop); a merely worker-named user function is never a worker.
  */
+// local
 function xaAirWproofWorkerCallP(op, args, ws) {
   return (
     (al_equal(op, "call") ||
@@ -3923,6 +4067,7 @@ function xaAirWproofWorkerCallP(op, args, ws) {
 }
 
 /** Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`. */
+// local
 function xaAirWproofFnWorkers(fn, acc) {
   return xaAirWproofNamesSet(xaAirWproofCallsOf(fn), acc);
 }
@@ -3933,6 +4078,7 @@ function xaAirWproofCallsOf(fn) {
 }
 
 /** Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil. */
+// local
 function xaAirWproofAttrTail(attrs, k) {
   if ((attrs === null)) {
     return null;
@@ -3944,6 +4090,7 @@ function xaAirWproofAttrTail(attrs, k) {
 }
 
 /** Set `acc` with every string of `xs` added. */
+// local
 function xaAirWproofNamesSet(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -3953,12 +4100,14 @@ function xaAirWproofNamesSet(xs, acc) {
 }
 
 /** True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause. */
+// local
 function xaAirWproofLHasSitesP(fn, ws) {
   const blocks = xaAirFnBlocks(fn);
   return xaAirWproofLHasBlks(blocks, 0n, al_len(blocks), ws);
 }
 
 /** Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p. */
+// local
 function xaAirWproofLHasBlks(blocks, b, nb, ws) {
   if ((b >= nb)) {
     return null;
@@ -3984,6 +4133,7 @@ function xaAirWproofLHasBlks(blocks, b, nb, ws) {
 }
 
 /** Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p. */
+// local
 function xaAirWproofLHasInsts(insts, i, n, ws) {
   if ((i >= n)) {
     return null;
@@ -4001,6 +4151,7 @@ function xaAirWproofLHasInsts(insts, i, n, ws) {
 }
 
 /** Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`. */
+// local
 function xaAirWproofLInsts(fi, insts, i, n, b, ins, strict, acc, errs) {
   if ((i >= n)) {
     return cons(reverse(acc), errs);
@@ -4032,6 +4183,7 @@ function xaAirWproofLInsts(fi, insts, i, n, b, ins, strict, acc, errs) {
 }
 
 /** Checked copies of blocks `b..nb-1`: `(blocks . errs)`. */
+// local
 function xaAirWproofLBlks(fi, b, nb, ins, strict, acc, errs) {
   if ((b >= nb)) {
     return cons(reverse(acc), errs);
@@ -4081,6 +4233,7 @@ function xaAirWproofLBlks(fi, b, nb, ins, strict, acc, errs) {
  * `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
  * or that carries a clause (demoting, or with `strict` reporting).
  */
+// local
 function xaAirWproofLRun(fn, strict, ws) {
   if ((!(al_truthy(xaAirWproofLHasSitesP(fn, ws))))) {
     return cons(fn, null);
@@ -4115,6 +4268,7 @@ function xaAirWproofLCheck(lfn) {
 }
 
 /** Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`. */
+// local
 function xaAirWproofU2Ops(ops, fname, ws, acc) {
   if ((ops === null)) {
     return acc;
@@ -4134,6 +4288,7 @@ function xaAirWproofU2Ops(ops, fname, ws, acc) {
 }
 
 /** C-U2 errors of blocks `b..nb-1`: a worker of `ws` named by any operand other than a direct call's callee. */
+// local
 function xaAirWproofU2Blks(blocks, b, nb, fname, ws, acc) {
   if ((b >= nb)) {
     return acc;
@@ -4154,6 +4309,7 @@ function xaAirWproofU2Blks(blocks, b, nb, fname, ws, acc) {
 }
 
 /** C-U2 errors of instructions `i..`. */
+// local
 function xaAirWproofU2Insts(insts, i, fname, ws, acc) {
   if ((i >= al_len(insts))) {
     return acc;
@@ -4170,6 +4326,7 @@ function xaAirWproofU2Insts(insts, i, fname, ws, acc) {
  * clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
  * xa-air-wproof-fact-errs; errors are consed onto `errs`.
  */
+// local
 function xaAirWproofVerifyFns(fns, tm, errs) {
   if ((fns === null)) {
     return errs;
@@ -4195,6 +4352,7 @@ function xaAirWproofVerifyFns(fns, tm, errs) {
 }
 
 /** Map of every twin of `fns` (name -> its `wproof-body` entry facts). */
+// local
 function xaAirWproofTwinMap(fns, acc) {
   if ((fns === null)) {
     return acc;
@@ -4208,6 +4366,7 @@ function xaAirWproofTwinMap(fns, acc) {
  * Errors for the sites among `ops`-carrying instructions `xs` (instructions or terminators as `(op args attrs)`)
  * whose clause facts differ from the entry list of the twin they enter (`tm`).
  */
+// local
 function xaAirWproofXchk(xs, tm, fname, acc) {
   if ((xs === null)) {
     return acc;
@@ -4235,6 +4394,7 @@ function xaAirWproofXchk(xs, tm, fname, acc) {
 }
 
 /** `(op args attrs)` triples of every instruction and terminator of blocks `b..nb-1`. */
+// local
 function xaAirWproofTriples(blocks, b, nb, acc) {
   if ((b >= nb)) {
     return acc;
@@ -4270,6 +4430,7 @@ function xaAirWproofVerifyMod(fns, errs) {
 }
 
 /** Cross-check loop of xa-air-wproof-verify-mod. */
+// local
 function xaAirWproofVerifyXmod(fns, tm, errs) {
   if (((fns === null) || (al_len(tm) === 0n))) {
     return errs;
@@ -4284,6 +4445,7 @@ function xaAirWproofVerifyXmod(fns, tm, errs) {
 }
 
 /** True when a parameter of `ps` carries an internal `cert` wrapper. */
+// local
 function xaAirWproofCertLeftP(ps) {
   if ((ps === null)) {
     return null;
@@ -4295,6 +4457,7 @@ function xaAirWproofCertLeftP(ps) {
 }
 
 /** True when the fact list `fs` holds a `cert` wrapper. */
+// local
 function xaAirWproofCertInP(fs) {
   if ((fs === null)) {
     return null;
@@ -4309,6 +4472,7 @@ function xaAirWproofCertInP(fs) {
  * True when instruction `i` of `insts` cannot kill a witness whose operand chain holds the roots of `own`: a safe
  * instruction (xa-air-wproof-safe-inst-p), or a store into a still-unescaped fresh allocation outside that chain.
  */
+// local
 function xaAirWproofKfInstP(fi, own, insts, i) {
   const ins = al_vec_ref(insts, i);
   const args = xaAirInstArgs(ins);
@@ -4342,6 +4506,7 @@ function xaAirWproofKfInstP(fi, own, insts, i) {
  * True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
  * value, address arithmetic or other alias of it exists yet, so a store into it cannot reach a witnessed value.
  */
+// local
 function xaAirWproofNoescP(fi, b, insts, k, i) {
   const x = ((k > i) ? null : al_vec_ref(insts, k));
   const as = ((x === null) ? null : xaAirInstArgs(x));
@@ -4359,6 +4524,7 @@ function xaAirWproofNoescP(fi, b, insts, k, i) {
 }
 
 /** True when an operand of `ops` (nested lists included) is a variable whose root is `b`. */
+// local
 function xaAirWproofEscP(ops, b, subst) {
   if ((!pairp(ops))) {
     return null;
@@ -4372,6 +4538,7 @@ function xaAirWproofEscP(ops, b, subst) {
 }
 
 /** True when instructions `i..n-1` of `insts` are kill-free for the chain `own`. */
+// local
 function xaAirWproofKfInstsP(fi, own, insts, i, n) {
   if ((i >= n)) {
     return true;
@@ -4525,6 +4692,7 @@ function xaAirWproofKfP(fi, own, q, j, p, upto) {
  * non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
  * seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
  */
+// local
 function xaAirWproofAnchors(fi, lvl, ops, fuel, own, acc) {
   if ((ops === null)) {
     return cons(acc, own);
@@ -4554,6 +4722,7 @@ function xaAirWproofAnchors(fi, lvl, ops, fuel, own, acc) {
 }
 
 /** Incoming arguments of AIR-L join parameter `r` over every edge (none for an entry or unknown parameter). */
+// local
 function xaAirWproofJoinArgs(fi, r) {
   const pd = xaSbGetVal(r, head(al_vec_ref(fi, 4n)));
   const eds = (
@@ -4565,6 +4734,7 @@ function xaAirWproofJoinArgs(fi, r) {
 }
 
 /** Argument `j` of each edge `(pred . args)` of `eds`. */
+// local
 function xaAirWproofNthArgs(eds, j, acc) {
   if ((eds === null)) {
     return acc;
@@ -4576,6 +4746,7 @@ function xaAirWproofNthArgs(eds, j, acc) {
 }
 
 /** `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback). */
+// local
 function xaAirWproofDefPos(fi, r) {
   const ve = xaAirVValEntry(r, al_vec_ref(fi, 2n));
   const blocks = al_vec_ref(fi, 1n);
@@ -4613,6 +4784,7 @@ function xaAirWproofDstIdx(insts, i, r) {
 }
 
 /** True when the destination list `ds` names `r`. */
+// local
 function xaAirWproofDstsHaveP(ds, r) {
   if ((ds === null)) {
     return null;
@@ -4633,6 +4805,7 @@ function xaAirWproofOpsKfP(fi, lvl, ops, b, i) {
 }
 
 /** True when each origin `(q . j)` of `as` reaches the target kill-free. */
+// local
 function xaAirWproofPossKfP(fi, own, as, b, i) {
   if ((as === null)) {
     return true;
@@ -4660,6 +4833,7 @@ function xaAirWproofAnyShapeP(fs) {
 }
 
 /** Facts of `fs` without the raw `("shape" "*" ...)` site atom sets. */
+// local
 function xaAirWproofCooked(fs, acc) {
   if ((fs === null)) {
     return reverse(acc);
@@ -4671,11 +4845,13 @@ function xaAirWproofCooked(fs, acc) {
 }
 
 /** Atom `"w:O:K:V"` of the word at tagged offset `o`. */
+// local
 function xaAirWproofWAtom(o, k, v) {
   return ("w:" + (al_str(o) + (":" + (k + (":" + v)))));
 }
 
 /** Struct symbol a constant operand names (`h.const (sym S)`, through `l.val.bits` on AIR-L), else nil. */
+// local
 function xaAirWproofSymOf(fi, op) {
   const d = (al_eq(xaAirVOpTag(op), sym("var")) ? xaAirWproofLDef(fi, op) : null);
   const o = ((d === null) ? "" : al_str(xaAirInstOp(d)));
@@ -4690,6 +4866,7 @@ function xaAirWproofSymOf(fi, op) {
 }
 
 /** Integer a constant operand names (an immediate or `h.const (i K)`), else nil. */
+// local
 function xaAirWproofIntOf(fi, op) {
   const d = (al_eq(xaAirVOpTag(op), sym("var")) ? xaAirWproofLDef(fi, op) : null);
   const a = (((!(d === null)) && al_equal(al_str(xaAirInstOp(d)), "h.const")) ? head(xaAirInstArgs(d)) : op);
@@ -4734,6 +4911,7 @@ function xaAirWproofObjAtoms(fi, r) {
  * Atoms of the tagged allocation `xop` that `l.tag` defines as `r`: the `l.alloc (i SIZE) (i HDR)` in the same block
  * and every store into it between the allocation and the tag; nil when the pointer escapes before the tag.
  */
+// local
 function xaAirWproofAllocAtoms(fi, r, xop) {
   const x = (al_eq(xaAirVOpTag(xop), sym("var")) ? xaAirVOpArg1(xop) : null);
   const ap = ((x === null) ? null : xaAirWproofDefPos(fi, x));
@@ -4758,6 +4936,7 @@ function xaAirWproofAllocAtoms(fi, r, xop) {
  * Atoms `acc` updated by the instructions `i..n-1` before the tag of allocation `x`: a constant store at a fixed
  * offset sets that word's atom, any other store there clears it, and any other use of `x` (an escape) gives nil.
  */
+// local
 function xaAirWproofStoreAtoms(fi, insts, i, n, x, acc) {
   if ((i >= n)) {
     return acc;
@@ -4787,6 +4966,7 @@ function xaAirWproofStoreAtoms(fi, insts, i, n, x, acc) {
 }
 
 /** Atoms of `as` that do not start with `pfx`. */
+// local
 function xaAirWproofDropPfx(as, pfx, acc) {
   if ((as === null)) {
     return reverse(acc);
@@ -4897,6 +5077,7 @@ function xaAirWproofCondAtoms(fi, cOp, r, wit) {
 }
 
 /** Atom of the equality `probe = konst` on root `r` (see xa-air-wproof-cond-atoms), else nil. */
+// local
 function xaAirWproofEqAtom(fi, probe, konst, r) {
   const pr = xaAirWproofProbe(fi, probe, r);
   const k = ((pr === null) ? null : xaAirWproofIntOf(fi, konst));
@@ -4921,6 +5102,7 @@ function xaAirWproofEqAtom(fi, probe, konst, r) {
 }
 
 /** Probe shape of operand `op` on root `r`: `("tag")`, `("sub")`, `("hsz")`, `("cnt8")`, `("cnt")` or `("w" O)`. */
+// local
 function xaAirWproofProbe(fi, op, r) {
   const d = xaAirWproofLDef(fi, op);
   const o = ((d === null) ? "" : al_str(xaAirInstOp(d)));
@@ -5302,6 +5484,7 @@ function xaAirLR1wFxPass(blocks, b, nb, blkidx, rt0P, inM, chg) {
 }
 
 /** Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions). */
+// local
 function xaAirLR1wFxFix(blocks, nb, blkidx, rt0P, inM, rem) {
   if (((rem <= 0n) || (nb > 384n))) {
     return new Map();

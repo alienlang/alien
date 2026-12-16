@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_ty_name/1, xa_trdyn_unref/1, xa_trdyn_name_trait/1, xa_trdyn_spec_parse/1, xa_trdyn_spec_parse_x/2, xa_trdyn_chk_no_borrow/1, xa_trdyn_exp_binds/3, xa_trdyn_spec_args/4, xa_trdyn_has_dyn_p/1, xa_trdyn_spec_sets/4, xa_trdyn_binds_key/1, xa_trdyn_sort_binds/2, xa_trdyn_ins_bind/3, xa_trdyn_nom_name/2, xa_trdyn_plain_trait_p/1, xa_trdyn_nom_type/2, xa_trdyn_render_all/2, xa_trdyn_slot_order/2, xa_trdyn_order_loop/5, xa_trdyn_push_ms/3, xa_trdyn_unsafe/2, xa_trdyn_mentions_p/2, xa_trdyn_has_nom_p/1, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_safe_try/4, xa_trdyn_methods_ok_p/5, xa_trdyn_chk_methods/6, xa_trdyn_method_why/5, xa_trdyn_bind_ty/3, xa_trdyn_bind_ty1/3, xa_trdyn_bind_tys/4, xa_trdyn_bind_of/2, xa_trdyn_unbound_assoc/3, xa_trdyn_proj_in/4, xa_trdyn_assoc_declared_p/2, xa_trdyn_tag_mode/3, xa_trdyn_push_mode/3, xa_trdyn_col_params/2, xa_trdyn_col_bnds/2, xa_trdyn_col_some/2, xa_trdyn_col_sig_tail/2, xa_trdyn_col_sfields1/2, xa_trdyn_col_sfields/2, xa_trdyn_col_dvars/2, xa_trdyn_col_case_cls/2, xa_trdyn_col_mcls/3, xa_trdyn_col_rec_items/2, xa_trdyn_col_impl/2, xa_trdyn_col_expr_step/4, xa_trdyn_collect_m/3, xa_trdyn_collect/3, xa_trdyn_collect_ty/3, xa_trdyn_dyn_ty_p/2, xa_trdyn_pack_form_p/1, xa_trdyn_qq_form_p/1, xa_trdyn_qq_holes/2, xa_trdyn_push_elems/2, xa_trdyn_chk_forge/1, xa_trdyn_gen_name_p/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_spec_type/2, xa_trdyn_metas/4, xa_trdyn_struct_meta/4, xa_trdyn_fn_kinds/2, xa_trdyn_field_types/5, xa_trdyn_method_fty/5, xa_trdyn_rw_ty/2, xa_trdyn_rw_ty_elems/3, xa_trdyn_rw_ty1/2, xa_trdyn_rw_params/3, xa_trdyn_rw_bnds/3, xa_trdyn_rw_some/2, xa_trdyn_rw_sig_tail/2, xa_trdyn_rw_sfields1/2, xa_trdyn_rw_sfields/3, xa_trdyn_rw_dvars/3, xa_trdyn_rw_case_cls/3, xa_trdyn_rw_pat/2, xa_trdyn_rw_pat1/2, xa_trdyn_rw_pat_elems/3, xa_trdyn_rw_rec_items/3, xa_trdyn_rw_mcls/4, xa_trdyn_rw_impl/3, xa_trdyn_rw/2, xa_trdyn_rw_elems/3, xa_trdyn_rw1/2, xa_trdyn_rw_qq/3, xa_trdyn_rw_qq_elems/4, xa_trdyn_rw_qq1/3, xa_trdyn_pass_a/2, xa_trdyn_trait_names/3, xa_trdyn_trec_specs/3, xa_trdyn_trec_types/1, xa_trdyn_mrec_types/2, xa_trdyn_ptypes/2, xa_trdyn_rw_trec/2, xa_trdyn_rw_mrecs/3, xa_trdyn_rw_ps/3, xa_trdyn_rw_trecs/3, xa_trdyn_ab_specs/3, xa_trdyn_ab_bind_specs/3, xa_trdyn_rw_ab_binds/3, xa_trdyn_rw_pp_recs/3, xa_trdyn_rw_ab_all/3, xa_trdyn_rw_ab_loop/5, xa_trdyn_nom_info/2, xa_trdyn_note_noms/2, xa_trdyn_ty_sets/1, xa_trdyn_show/2, xa_trdyn_show_binds/2, xa_trdyn_show_sets/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_chk_pack_binds/7, xa_trdyn_proj_bind/3, xa_trdyn_thunk_name/4, xa_trdyn_thunk_ps/3, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_free_impls_p/3, xa_trdyn_cps_free_p/1, xa_trdyn_mark/1, xa_trdyn_marks/2, xa_trdyn_mark_p/1, xa_trdyn_unmark/1, xa_trdyn_some_mark_p/1, xa_trdyn_unmarks/2, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_rw_pack_c/9, xa_trdyn_slot_of/3, xa_trdyn_recv_p/1, xa_trdyn_nominal/2, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_mkind/1, xa_trdyn_rw_marker/3, xa_trdyn_raw/2, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_eval_null/6, xa_trdyn_null_ok_p/5, xa_trdyn_null_xctor_p/3, xa_trdyn_null_ctor_p/3, xa_trdyn_chk_recv/5, xa_trdyn_cty_name/1, xa_trdyn_cty_find/2, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_opaque_args/6, xa_trdyn_opaque_keys/4, xa_trdyn_eq_chk/3, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_reg_structs/3, xa_trdyn_post_alias/2, xa_trdyn_declared/2, xa_trdyn_canon/1, xa_trdyn_canon_elems/2, xa_trdyn_canon1/1, xa_trdyn_canon_args/2, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
+-export([xa_trdyn_head_p/2, xa_trdyn_name_p/1, xa_trdyn_spec_parse/1, xa_trdyn_nom_name/2, xa_trdyn_slot_order/2, xa_trdyn_push_ms/3, xa_trdyn_chk_safe/4, xa_trdyn_chk_supers/5, xa_trdyn_collect/3, xa_trdyn_pack_form_p/1, xa_trdyn_chk_forge/1, xa_trdyn_needs_p/2, xa_trdyn_forms_use_p/1, xa_trdyn_rw/2, xa_trdyn_pass_a/2, xa_trdyn_note_noms/2, xa_trdyn_bad_recv_p/2, xa_trdyn_chk_pack_effs/7, xa_trdyn_thunk/7, xa_trdyn_thunks/8, xa_trdyn_thunk_forms/1, xa_trdyn_rw_pack/5, xa_trdyn_erasable_p/5, xa_trdyn_disp_ty/4, xa_trdyn_marked_vars/3, xa_trdyn_unmark_env/2, xa_trdyn_recv_p/1, xa_trdyn_rw_call/5, xa_trdyn_null_wrap/6, xa_trdyn_mspec/1, xa_trdyn_rw_marker/3, xa_trdyn_eval_marker/5, xa_trdyn_eval_pack/6, xa_trdyn_null_ok_p/5, xa_trdyn_cty_name/1, xa_trdyn_opaque_chk/3, xa_trdyn_bi_opaque/4, xa_trdyn_eq_chk/3, xa_trdyn_drop_thunks/2, xa_trdyn_keep_thunks/2, xa_trdyn_dynm_callee_p/1, xa_trdyn_stub_fix/3, xa_trdyn_post_alias/2, xa_trdyn_canon/1, xa_trdyn_pat_untestable/1, xa_trdyn_mty_opaque_p/2, xa_trdyn_mty_trait/1]).
 
 %% Tests whether a datum is a list headed by the symbol named `nm` (case-insensitive).
 xa_trdyn_head_p(X, Nm) ->
@@ -15,6 +15,7 @@ xa_trdyn_name_p(Nm) ->
 
 %% Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
 %% alias expansion writes for `(type A (dyn T))`), or nil.
+% local
 xa_trdyn_ty_name(Ty) ->
     U = xa_trdyn_unref(Ty),
     H = case is_atom(U) of
@@ -31,6 +32,7 @@ xa_trdyn_ty_name(Ty) ->
 
 %% Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 %% dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+% local
 xa_trdyn_unref(Ty) ->
     case (al_truthy(xa_tr_struct_ref_p(Ty)) andalso
         al_truthy(xa_trdyn_name_p(string:lowercase(al_str(al_nth(1, Ty)))))) of
@@ -41,6 +43,7 @@ xa_trdyn_unref(Ty) ->
 %% Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
 %% byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
 %% and a binding list always starts with `(`).
+% local
 xa_trdyn_name_trait(Nm) ->
     case ((al_len(Nm) > 6) andalso (al_at(Nm, 5) =:= 124)) of
         true ->
@@ -77,6 +80,7 @@ xa_trdyn_spec_parse(Spec) ->
 
 %% `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
 %% one nominal however the alias is spelled.
+% local
 xa_trdyn_spec_parse_x(Spec, Ctx) ->
     P = xa_trdyn_spec_parse(Spec),
     _B = xa_trdyn_chk_no_borrow([al_nth(2, P)]),
@@ -84,6 +88,7 @@ xa_trdyn_spec_parse_x(Spec, Ctx) ->
 
 %% Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
 %% level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
+% local
 xa_trdyn_chk_no_borrow(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -97,6 +102,7 @@ xa_trdyn_chk_no_borrow(Stk) ->
     end.
 
 %% Alias-expanded `(name . type)` bindings.
+% local
 xa_trdyn_exp_binds(Bs, Ctx, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> lists:reverse(Acc);
@@ -109,6 +115,7 @@ xa_trdyn_exp_binds(Bs, Ctx, Acc) ->
     end.
 
 %% Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument.
+% local
 xa_trdyn_spec_args(Xs, Tlow, Effs, Binds) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [Tlow, lists:reverse(Effs), lists:reverse(Binds)];
@@ -136,10 +143,12 @@ xa_trdyn_spec_args(Xs, Tlow, Effs, Binds) ->
     end.
 
 %% Tests whether a raw effect argument names `!dyn`.
+% local
 xa_trdyn_has_dyn_p(X) ->
     xa_str_in_list_p("!dyn", xa_tref_norm(X, nil)).
 
 %% Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity.
+% local
 xa_trdyn_spec_sets(Effs, N, Tdisp, Acc) ->
     case (Effs =:= nil orelse Effs =:= []) of
         true -> xa_tref_pad(lists:reverse(Acc), N, nil);
@@ -150,6 +159,7 @@ xa_trdyn_spec_sets(Effs, N, Tdisp, Acc) ->
     end.
 
 %% Canonical text of a binding list, sorted by associated type name (the struct-name suffix).
+% local
 xa_trdyn_binds_key(Binds) ->
     case (Binds =:= nil orelse Binds =:= []) of
         true -> "";
@@ -157,6 +167,7 @@ xa_trdyn_binds_key(Binds) ->
     end.
 
 %% Sorts `(name . type)` bindings by name.
+% local
 xa_trdyn_sort_binds(Bs, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> Acc;
@@ -164,6 +175,7 @@ xa_trdyn_sort_binds(Bs, Acc) ->
     end.
 
 %% Inserts one binding into a name-sorted list.
+% local
 xa_trdyn_ins_bind(B, Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_obj_wasm_bs(Acc, [B]);
@@ -185,12 +197,14 @@ xa_trdyn_nom_name(Tlow, Binds) ->
 
 %% Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
 %% `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+% local
 xa_trdyn_plain_trait_p(Tlow) ->
     ((al_len(Tlow) > 0) andalso
         (not (al_at(Tlow, 0) =:= 124)) andalso
         (string_find(Tlow, "|(", 0) < 0)).
 
 %% The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
+% local
 xa_trdyn_nom_type(Nm, Args) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_sym(Nm);
@@ -198,6 +212,7 @@ xa_trdyn_nom_type(Nm, Args) ->
     end.
 
 %% Rendered clauses of a list of normal-form sets.
+% local
 xa_trdyn_render_all(Sets, Acc) ->
     case (Sets =:= nil orelse Sets =:= []) of
         true -> lists:reverse(Acc);
@@ -210,6 +225,7 @@ xa_trdyn_slot_order(Tlow, Ctx) ->
     xa_trdyn_order_loop([Tlow], Ctx, nil, nil, 0).
 
 %% Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
+% local
 xa_trdyn_order_loop(Stk, Ctx, Seen, Acc, N) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (N > xa_tr_super_cap())) of
         true -> lists:reverse(Acc);
@@ -241,10 +257,12 @@ xa_trdyn_push_ms(Tlow, Recs, Acc) ->
     end.
 
 %% Fails with the object-safety diagnostic of Section 4.2.
+% local
 xa_trdyn_unsafe(Tdisp, Why) ->
     error(("Trait error: trait " ++ (Tdisp ++ (" is not object safe: " ++ Why)))).
 
 %% Tests whether a type mentions the symbol named `tp` at any depth.
+% local
 xa_trdyn_mentions_p(Stk, Tp) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -260,6 +278,7 @@ xa_trdyn_mentions_p(Stk, Tp) ->
     end.
 
 %% Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+% local
 xa_trdyn_has_nom_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -317,6 +336,7 @@ xa_trdyn_chk_supers(Ss, Tdisp, Binds, Ctx, D) ->
     end.
 
 %% Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3.
+% local
 xa_trdyn_safe_try(Tlow, Binds, Ctx, D) ->
     Trec = xa_trmp_trec(Tlow, Ctx),
     Tps = xa_trmp_trec_tps(Trec),
@@ -331,6 +351,7 @@ xa_trdyn_safe_try(Tlow, Binds, Ctx, D) ->
     end.
 
 %% Boolean form of the O2 / O3 method checks.
+% local
 xa_trdyn_methods_ok_p(Recs, Tp, Binds, Tlow, Ctx) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> true;
@@ -341,6 +362,7 @@ xa_trdyn_methods_ok_p(Recs, Tp, Binds, Tlow, Ctx) ->
     end.
 
 %% O2 / O3 with the Section 4.2 reason for each method of a trait.
+% local
 xa_trdyn_chk_methods(Recs, Tp, Binds, Tlow, Tdisp, Ctx) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> true;
@@ -353,6 +375,7 @@ xa_trdyn_chk_methods(Recs, Tp, Binds, Tlow, Tdisp, Ctx) ->
     end.
 
 %% Reason one method breaks O2 or O3, or nil.
+% local
 xa_trdyn_method_why(R, Tp, Binds, Tlow, Ctx) ->
     Ps = al_nth(2, R),
     P0 = case (is_list(Ps) andalso Ps =/= []) of
@@ -377,6 +400,7 @@ xa_trdyn_method_why(R, Tp, Binds, Tlow, Ctx) ->
     end.
 
 %% Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check).
+% local
 xa_trdyn_bind_ty(Ty, Binds, Tp) ->
     case (Binds =:= nil orelse Binds =:= []) of
         true -> Ty;
@@ -397,10 +421,12 @@ xa_trdyn_bind_ty(Ty, Binds, Tp) ->
     end.
 
 %% Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion.
+% local
 xa_trdyn_bind_ty1(Ty, Binds, Tp) ->
     xa_trdyn_bind_ty(Ty, Binds, Tp).
 
 %% Substitutes bindings in each type of a list.
+% local
 xa_trdyn_bind_tys(Tys, Binds, Tp, Acc) ->
     case (Tys =:= nil orelse Tys =:= []) of
         true -> lists:reverse(Acc);
@@ -408,6 +434,7 @@ xa_trdyn_bind_tys(Tys, Binds, Tp, Acc) ->
     end.
 
 %% The binding of one associated type name, or nil.
+% local
 xa_trdyn_bind_of(Nm, Binds) ->
     case (Binds =:= nil orelse Binds =:= []) of
         true -> nil;
@@ -419,6 +446,7 @@ xa_trdyn_bind_of(Nm, Binds) ->
 
 %% First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
 %% `(assoc . method)`, or nil.
+% local
 xa_trdyn_unbound_assoc(Order, Binds, Ctx) ->
     case (Order =:= nil orelse Order =:= []) of
         true -> nil;
@@ -438,6 +466,7 @@ xa_trdyn_unbound_assoc(Order, Binds, Ctx) ->
     end.
 
 %% First projection `(A self)` in a type list naming a declared associated type with no binding, or nil.
+% local
 xa_trdyn_proj_in(Stk, Tp, Assocs, Binds) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -482,6 +511,7 @@ xa_trdyn_proj_in(Stk, Tp, Assocs, Binds) ->
     end.
 
 %% Tests whether an associated type name is declared by a trait record's assoc list.
+% local
 xa_trdyn_assoc_declared_p(Nm, Assocs) ->
     case (Assocs =:= nil orelse Assocs =:= []) of
         true -> nil;
@@ -492,6 +522,7 @@ xa_trdyn_assoc_declared_p(Nm, Assocs) ->
     end.
 
 %% Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
+% local
 xa_trdyn_tag_mode(Xs, Mode, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_trdyn_tag_mode(al_cdr(Xs), Mode, al_cons(al_cons(al_car(Xs), Mode), Acc));
@@ -502,6 +533,7 @@ xa_trdyn_tag_mode(Xs, Mode, Acc) ->
     end.
 
 %% Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
+% local
 xa_trdyn_push_mode(Xs, Mode, Rem) ->
     case al_truthy(xa_asm_proper_list_p(Xs)) of
         true -> xa_append_fast(xa_trdyn_tag_mode(Xs, Mode, nil), Rem);
@@ -509,6 +541,7 @@ xa_trdyn_push_mode(Xs, Mode, Rem) ->
     end.
 
 %% Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
+% local
 xa_trdyn_col_params(Ps, Rem) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> Rem;
@@ -523,6 +556,7 @@ xa_trdyn_col_params(Ps, Rem) ->
 
 %% Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
 %% typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
+% local
 xa_trdyn_col_bnds(Bs, Rem) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> Rem;
@@ -540,6 +574,7 @@ xa_trdyn_col_bnds(Bs, Rem) ->
     end.
 
 %% Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
+% local
 xa_trdyn_col_some(Spec, Rem) ->
     case (not (is_list(Spec) andalso Spec =/= [])) of
         true -> Rem;
@@ -561,6 +596,7 @@ xa_trdyn_col_some(Spec, Rem) ->
     end.
 
 %% Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+% local
 xa_trdyn_col_sig_tail(Xs, Rem) ->
     case ((is_list(Xs) andalso Xs =/= []) andalso
         is_atom(al_car(Xs)) andalso
@@ -572,10 +608,12 @@ xa_trdyn_col_sig_tail(Xs, Rem) ->
     end.
 
 %% Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
+% local
 xa_trdyn_col_sfields1(Fs, Rem) ->
     xa_trdyn_col_sfields(Fs, Rem).
 
 %% Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
+% local
 xa_trdyn_col_sfields(Fs, Rem) ->
     case (not (is_list(Fs) andalso Fs =/= [])) of
         true -> Rem;
@@ -595,6 +633,7 @@ xa_trdyn_col_sfields(Fs, Rem) ->
     end.
 
 %% Pushes `data` variant specs `(V field...)` onto `rem`.
+% local
 xa_trdyn_col_dvars(Vs, Rem) ->
     case (not (is_list(Vs) andalso Vs =/= [])) of
         true -> Rem;
@@ -610,6 +649,7 @@ xa_trdyn_col_dvars(Vs, Rem) ->
     end.
 
 %% Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
+% local
 xa_trdyn_col_case_cls(Cls, Rem) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Rem;
@@ -625,6 +665,7 @@ xa_trdyn_col_case_cls(Cls, Rem) ->
     end.
 
 %% Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
+% local
 xa_trdyn_col_mcls(Cls, RecvP, Rem) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Rem;
@@ -644,6 +685,7 @@ xa_trdyn_col_mcls(Cls, RecvP, Rem) ->
     end.
 
 %% Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
+% local
 xa_trdyn_col_rec_items(Its, Rem) ->
     case (not (is_list(Its) andalso Its =/= [])) of
         true -> Rem;
@@ -668,6 +710,7 @@ xa_trdyn_col_rec_items(Its, Rem) ->
     end.
 
 %% Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
+% local
 xa_trdyn_col_impl(Es, Rem) ->
     case (not (is_list(Es) andalso Es =/= [])) of
         true -> Rem;
@@ -683,6 +726,7 @@ xa_trdyn_col_impl(Es, Rem) ->
     end.
 
 %% Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
+% local
 xa_trdyn_col_expr_step(X, Rem, Acc, Ctx) ->
     case (not (is_atom(al_car(X)) andalso (not al_null(al_car(X))))) of
         true -> xa_trdyn_collect_m(xa_trdyn_push_mode(X, expr, Rem), Acc, Ctx);
@@ -822,6 +866,7 @@ xa_trdyn_col_expr_step(X, Rem, Acc, Ctx) ->
 %% Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
 %% and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
 %% datum lists as dyn types.
+% local
 xa_trdyn_collect_m(Stk, Acc, Ctx) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -878,11 +923,13 @@ xa_trdyn_collect(Stk, Acc, Ctx) ->
     xa_trdyn_collect_m(xa_trdyn_tag_mode(Stk, expr, nil), Acc, Ctx).
 
 %% Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
+% local
 xa_trdyn_collect_ty(Stk, Acc, Ctx) ->
     xa_trdyn_collect_m(xa_trdyn_tag_mode(Stk, ty, nil), Acc, Ctx).
 
 %% Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 %% `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
+% local
 xa_trdyn_dyn_ty_p(X, Ctx) ->
     case al_truthy(xa_trdyn_head_p(X, "dyn")) of
         true ->
@@ -924,6 +971,7 @@ xa_trdyn_pack_form_p(X) ->
 
 %% Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 %% holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+% local
 xa_trdyn_qq_form_p(X) ->
     case al_truthy(xa_trdyn_head_p(X, "quasiquote")) of
         true ->
@@ -932,11 +980,13 @@ xa_trdyn_qq_form_p(X) ->
     end.
 
 %% Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+% local
 xa_trdyn_qq_holes(X, Rest) ->
     xa_append_fast(xa_chk_push_qq_unq_raw([al_cons(al_nth(1, X), 0)], nil), Rest).
 
 %% Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 %% `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
+% local
 xa_trdyn_push_elems(X, Rest) ->
     case al_truthy(xa_asm_proper_list_p(X)) of
         true -> xa_append_fast(X, Rest);
@@ -966,6 +1016,7 @@ xa_trdyn_chk_forge(Stk) ->
     end.
 
 %% Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`).
+% local
 xa_trdyn_gen_name_p(Nm) ->
     (((al_len(Nm) > 10) andalso (al_sub(Nm, 0, 10) =:= "__xat_dyn_")) orelse
         ((al_len(Nm) > 11) andalso (al_sub(Nm, 0, 11) =:= "__xat_stub_"))).
@@ -996,6 +1047,7 @@ xa_trdyn_forms_use_p(Forms) ->
     al_pairp(xa_trdyn_collect([Forms], nil, all)).
 
 %% Nominal type of one dyn spec, validating its trait, effect arguments and bindings.
+% local
 xa_trdyn_spec_type(Spec, Ctx) ->
     P = xa_trdyn_spec_parse_x(Spec, Ctx),
     Trec = xa_trmp_trec(al_nth(0, P), Ctx),
@@ -1014,6 +1066,7 @@ xa_trdyn_spec_type(Spec, Ctx) ->
 
 %% One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
 %% checks; returns `(names-avl . metas)`.
+% local
 xa_trdyn_metas(Specs, Ctx, Seen, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> al_cons(Seen, lists:reverse(Acc));
@@ -1036,6 +1089,7 @@ xa_trdyn_metas(Specs, Ctx, Seen, Acc) ->
 %% The `(__xa_struct_meta " dyn:<t>" ...)` record of one nominal: slot 1 the receiver (`any`), then one field per
 %% slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
 %% parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
+% local
 xa_trdyn_struct_meta(Tlow, Binds, Nm, Ctx) ->
     Trec = xa_trmp_trec(Tlow, Ctx),
     Tdisp = xa_tr_trait_disp(Tlow, Ctx),
@@ -1059,6 +1113,7 @@ xa_trdyn_struct_meta(Tlow, Binds, Nm, Ctx) ->
     ].
 
 %% `"fn"` kind strings, one per thunk field.
+% local
 xa_trdyn_fn_kinds(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1066,6 +1121,7 @@ xa_trdyn_fn_kinds(Xs, Acc) ->
     end.
 
 %% Thunk field types of the slot-order methods.
+% local
 xa_trdyn_field_types(Order, Selft, Binds, Ctx, Acc) ->
     case (Order =:= nil orelse Order =:= []) of
         true -> lists:reverse(Acc);
@@ -1081,6 +1137,7 @@ xa_trdyn_field_types(Order, Selft, Binds, Ctx, Acc) ->
 
 %% Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
 %% all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
+% local
 xa_trdyn_method_fty(Ent, Selft, Binds, Ctx, Sigma) ->
     R = al_cdr(Ent),
     Tp = al_car(xa_trmp_trec_tps(xa_trmp_trec(al_car(Ent), Ctx))),
@@ -1089,6 +1146,7 @@ xa_trdyn_method_fty(Ent, Selft, Binds, Ctx, Sigma) ->
     [fn, al_cons(Selft, Ps), Ret, xa_tr_stub_caps(xa_tref_norm(al_nth(4, R), Sigma))].
 
 %% Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
+% local
 xa_trdyn_rw_ty(X, Ctx) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> X;
@@ -1108,6 +1166,7 @@ xa_trdyn_rw_ty(X, Ctx) ->
     end.
 
 %% Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
+% local
 xa_trdyn_rw_ty_elems(Xs, Ctx, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_trdyn_rw_ty_elems(al_cdr(Xs), Ctx, al_cons(xa_trdyn_rw_ty1(al_car(Xs), Ctx), Acc));
@@ -1115,10 +1174,12 @@ xa_trdyn_rw_ty_elems(Xs, Ctx, Acc) ->
     end.
 
 %% Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
+% local
 xa_trdyn_rw_ty1(X, Ctx) ->
     xa_trdyn_rw_ty(X, Ctx).
 
 %% Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
+% local
 xa_trdyn_rw_params(Ps, Ctx, Acc) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> xa_rev_prepend(Acc, Ps);
@@ -1132,6 +1193,7 @@ xa_trdyn_rw_params(Ps, Ctx, Acc) ->
     end.
 
 %% Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
+% local
 xa_trdyn_rw_bnds(Bs, Ctx, Acc) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> xa_rev_prepend(Acc, Bs);
@@ -1149,6 +1211,7 @@ xa_trdyn_rw_bnds(Bs, Ctx, Acc) ->
     end.
 
 %% Rewrites `if-some`/`when-some` binding spec.
+% local
 xa_trdyn_rw_some(Spec, Ctx) ->
     case (not (is_list(Spec) andalso Spec =/= [])) of
         true -> Spec;
@@ -1170,6 +1233,7 @@ xa_trdyn_rw_some(Spec, Ctx) ->
     end.
 
 %% Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+% local
 xa_trdyn_rw_sig_tail(Xs, Ctx) ->
     case ((is_list(Xs) andalso Xs =/= []) andalso
         is_atom(al_car(Xs)) andalso
@@ -1181,10 +1245,12 @@ xa_trdyn_rw_sig_tail(Xs, Ctx) ->
     end.
 
 %% Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
+% local
 xa_trdyn_rw_sfields1(Fs, Ctx) ->
     xa_trdyn_rw_sfields(Fs, Ctx, nil).
 
 %% Rewrites `struct`/`defstruct` or `data`-variant field specs.
+% local
 xa_trdyn_rw_sfields(Fs, Ctx, Acc) ->
     case (not (is_list(Fs) andalso Fs =/= [])) of
         true -> xa_rev_prepend(Acc, Fs);
@@ -1204,6 +1270,7 @@ xa_trdyn_rw_sfields(Fs, Ctx, Acc) ->
     end.
 
 %% Rewrites `data` variant specs `(V field...)`.
+% local
 xa_trdyn_rw_dvars(Vs, Ctx, Acc) ->
     case (not (is_list(Vs) andalso Vs =/= [])) of
         true -> xa_rev_prepend(Acc, Vs);
@@ -1217,6 +1284,7 @@ xa_trdyn_rw_dvars(Vs, Ctx, Acc) ->
     end.
 
 %% Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
+% local
 xa_trdyn_rw_case_cls(Cls, Ctx, Acc) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> xa_rev_prepend(Acc, Cls);
@@ -1230,6 +1298,7 @@ xa_trdyn_rw_case_cls(Cls, Ctx, Acc) ->
     end.
 
 %% Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
+% local
 xa_trdyn_rw_pat(P, Ctx) ->
     case (not (is_list(P) andalso P =/= [])) of
         true -> P;
@@ -1248,10 +1317,12 @@ xa_trdyn_rw_pat(P, Ctx) ->
     end.
 
 %% Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
+% local
 xa_trdyn_rw_pat1(P, Ctx) ->
     xa_trdyn_rw_pat(P, Ctx).
 
 %% Rewrites sub-pattern list elements in `'pat` mode.
+% local
 xa_trdyn_rw_pat_elems(Xs, Ctx, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_trdyn_rw_pat_elems(al_cdr(Xs), Ctx, al_cons(xa_trdyn_rw_pat1(al_car(Xs), Ctx), Acc));
@@ -1259,6 +1330,7 @@ xa_trdyn_rw_pat_elems(Xs, Ctx, Acc) ->
     end.
 
 %% Rewrites `(record ...)` pattern field items.
+% local
 xa_trdyn_rw_rec_items(Its, Ctx, Acc) ->
     case (not (is_list(Its) andalso Its =/= [])) of
         true -> xa_rev_prepend(Acc, Its);
@@ -1283,6 +1355,7 @@ xa_trdyn_rw_rec_items(Its, Ctx, Acc) ->
     end.
 
 %% Rewrites `match` / `recv-match` clauses.
+% local
 xa_trdyn_rw_mcls(Cls, RecvP, Ctx, Acc) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> xa_rev_prepend(Acc, Cls);
@@ -1301,6 +1374,7 @@ end, xa_trdyn_rw_elems(al_cdr(Cl), Ctx, nil));
     end.
 
 %% Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
+% local
 xa_trdyn_rw_impl(Es, Ctx, Acc) ->
     case (not (is_list(Es) andalso Es =/= [])) of
         true -> xa_rev_prepend(Acc, Es);
@@ -1421,6 +1495,7 @@ xa_trdyn_rw(X, Ctx) ->
     end.
 
 %% Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written.
+% local
 xa_trdyn_rw_elems(Xs, Ctx, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_trdyn_rw_elems(al_cdr(Xs), Ctx, al_cons(xa_trdyn_rw1(al_car(Xs), Ctx), Acc));
@@ -1428,11 +1503,13 @@ xa_trdyn_rw_elems(Xs, Ctx, Acc) ->
     end.
 
 %% Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
+% local
 xa_trdyn_rw1(X, Ctx) ->
     xa_trdyn_rw(X, Ctx).
 
 %% Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
 %% templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+% local
 xa_trdyn_rw_qq(X, Depth, Ctx) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> X;
@@ -1458,6 +1535,7 @@ xa_trdyn_rw_qq(X, Depth, Ctx) ->
     end.
 
 %% Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+% local
 xa_trdyn_rw_qq_elems(Xs, Depth, Ctx, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_trdyn_rw_qq_elems(al_cdr(Xs), Depth, Ctx, al_cons(xa_trdyn_rw_qq1(al_car(Xs), Depth, Ctx), Acc));
@@ -1465,6 +1543,7 @@ xa_trdyn_rw_qq_elems(Xs, Depth, Ctx, Acc) ->
     end.
 
 %% Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+% local
 xa_trdyn_rw_qq1(X, Depth, Ctx) ->
     xa_trdyn_rw_qq(X, Depth, Ctx).
 
@@ -1497,6 +1576,7 @@ xa_trdyn_pass_a(Forms0, R) ->
     end.
 
 %% Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records).
+% local
 xa_trdyn_trait_names(Forms, Ifm, Acc) ->
     case (is_list(Forms) andalso Forms =/= []) of
         true -> F = al_car(Forms),
@@ -1538,6 +1618,7 @@ xa_trdyn_trait_names(Forms, Ifm, Acc) ->
 
 %% Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
 %% the dyn rewrite, so their dyn types need the nominal structs too).
+% local
 xa_trdyn_trec_specs(Tns, Ctx, Acc) ->
     case (Tns =:= nil orelse Tns =:= []) of
         true -> Acc;
@@ -1551,6 +1632,7 @@ xa_trdyn_trec_specs(Tns, Ctx, Acc) ->
 
 %% Every method parameter and result type of a trait record (slot 2 holds the method records
 %% `(_ name ((param . type) ...) ret ...)`).
+% local
 xa_trdyn_trec_types(Trec) ->
     xa_trdyn_mrec_types(
         case (is_list(Trec) andalso Trec =/= []) of
@@ -1561,6 +1643,7 @@ xa_trdyn_trec_types(Trec) ->
     ).
 
 %% Parameter and result types of a list of method records.
+% local
 xa_trdyn_mrec_types(Recs, Acc) ->
     case al_null((is_list(Recs) andalso Recs =/= [])) of
         true -> Acc;
@@ -1576,6 +1659,7 @@ xa_trdyn_mrec_types(Recs, Acc) ->
     end.
 
 %% Types of `(param . type)` pairs.
+% local
 xa_trdyn_ptypes(Ps, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> Acc;
@@ -1590,10 +1674,12 @@ xa_trdyn_ptypes(Ps, Acc) ->
     end.
 
 %% A trait record with the dyn types of its method parameters and results rewritten to nominals.
+% local
 xa_trdyn_rw_trec(Trec, Ctx) ->
     xa_tref_put_nth(Trec, 2, xa_trdyn_rw_mrecs(al_nth(2, Trec), Ctx, nil), nil).
 
 %% Method records with their parameter types and result rewritten.
+% local
 xa_trdyn_rw_mrecs(Recs, Ctx, Acc) ->
     case al_null((is_list(Recs) andalso Recs =/= [])) of
         true -> lists:reverse(Acc);
@@ -1619,6 +1705,7 @@ xa_trdyn_rw_mrecs(Recs, Ctx, Acc) ->
     end.
 
 %% `(param . type)` pairs with each type rewritten.
+% local
 xa_trdyn_rw_ps(Ps, Ctx, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
@@ -1635,6 +1722,7 @@ xa_trdyn_rw_ps(Ps, Ctx, Acc) ->
 
 %% Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
 %% against the nominal types callers use.
+% local
 xa_trdyn_rw_trecs(Tns, Ctx0, Ctx) ->
     case (Tns =:= nil orelse Tns =:= []) of
         true -> Ctx;
@@ -1653,6 +1741,7 @@ xa_trdyn_rw_trecs(Tns, Ctx0, Ctx) ->
 
 %% Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
 %% into `ctx` before `xa-trdyn-pass-a` ran.
+% local
 xa_trdyn_ab_specs(Notes, Ctx, Acc) ->
     case (Notes =:= nil orelse Notes =:= []) of
         true -> Acc;
@@ -1660,6 +1749,7 @@ xa_trdyn_ab_specs(Notes, Ctx, Acc) ->
     end.
 
 %% Collects dyn specs from one `(name . type)` associated-type binding list.
+% local
 xa_trdyn_ab_bind_specs(Bs, Ctx, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> Acc;
@@ -1667,6 +1757,7 @@ xa_trdyn_ab_bind_specs(Bs, Ctx, Acc) ->
     end.
 
 %% Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list.
+% local
 xa_trdyn_rw_ab_binds(Bs, Ctx, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> lists:reverse(Acc);
@@ -1679,6 +1770,7 @@ xa_trdyn_rw_ab_binds(Bs, Ctx, Acc) ->
     end.
 
 %% Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records.
+% local
 xa_trdyn_rw_pp_recs(Recs, Ctx, Acc) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> lists:reverse(Acc);
@@ -1695,6 +1787,7 @@ xa_trdyn_rw_pp_recs(Recs, Ctx, Acc) ->
     end.
 
 %% Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`.
+% local
 xa_trdyn_rw_ab_all(Notes, Ctx0, Ctx) ->
     case (Notes =:= nil orelse Notes =:= []) of
         true -> Ctx;
@@ -1702,6 +1795,7 @@ xa_trdyn_rw_ab_all(Notes, Ctx0, Ctx) ->
     end.
 
 %% Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes.
+% local
 xa_trdyn_rw_ab_loop(Notes, Ctx0, Ctx, Ppseen, Nacc) ->
     case (Notes =:= nil orelse Notes =:= []) of
         true -> xa_avl_put(" ?mpimpls", lists:reverse(Nacc), Ctx);
@@ -1752,6 +1846,7 @@ xa_trdyn_rw_ab_loop(Notes, Ctx0, Ctx, Ppseen, Nacc) ->
     end.
 
 %% Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`.
+% local
 xa_trdyn_nom_info(Nm, Ctx) ->
     H = xa_avl_get(("dyn:" ++ Nm), Ctx),
     case (H =:= nil orelse H =:= []) of
@@ -1776,6 +1871,7 @@ xa_trdyn_note_noms(Specs, Ctx) ->
     end.
 
 %% Effect sets a dyn nominal type carries (its effect arguments in normal form).
+% local
 xa_trdyn_ty_sets(Ty) ->
     case (is_list(Ty) andalso Ty =/= []) of
         true -> xa_tref_norm_sets(al_cdr(Ty), nil, nil);
@@ -1783,11 +1879,13 @@ xa_trdyn_ty_sets(Ty) ->
     end.
 
 %% Display of a dyn nominal type as its source spec, `(source !fs)`.
+% local
 xa_trdyn_show(Ty, Ctx) ->
     Nm = xa_trdyn_ty_name(Ty),
     ("(" ++ (xa_tr_trait_disp(xa_trdyn_name_trait(Nm), Ctx) ++ (xa_trdyn_show_sets(xa_trdyn_ty_sets(Ty), "") ++ (xa_trdyn_show_binds(al_nth(1, xa_trdyn_nom_info(Nm, Ctx)), "") ++ ")")))).
 
 %% Space-led display of `(= (A) T)` bindings.
+% local
 xa_trdyn_show_binds(Bs, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> Acc;
@@ -1799,6 +1897,7 @@ xa_trdyn_show_binds(Bs, Acc) ->
     end.
 
 %% Space-led display of a list of sets.
+% local
 xa_trdyn_show_sets(Sets, Acc) ->
     case (Sets =:= nil orelse Sets =:= []) of
         true -> Acc;
@@ -1882,6 +1981,7 @@ xa_trdyn_chk_pack_effs(Teps, Vars, Eff, Req, Tdisp, Cshow, Spec) ->
     end.
 
 %% Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own.
+% local
 xa_trdyn_chk_pack_binds(Binds, Tlow, C, Tdisp, Cshow, Spec, Ctx) ->
     case (Binds =:= nil orelse Binds =:= []) of
         true -> true;
@@ -1929,6 +2029,7 @@ xa_trdyn_chk_pack_binds(Binds, Tlow, C, Tdisp, Cshow, Spec, Ctx) ->
 %% Binding of an associated type at receiver `c` that no concrete `ab:` record holds directly (a parameterized
 %% impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
 %% every impl, as `(name . type)`, or nil when no impl selects it.
+% local
 xa_trdyn_proj_bind(Aname, C, Ctx) ->
     Proj = [al_sym(Aname), C],
     Nt = case al_truthy(xa_trat_proj_p(Proj, Ctx)) of
@@ -1944,6 +2045,7 @@ xa_trdyn_proj_bind(Aname, C, Ctx) ->
 %% The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
 %% `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
 %% `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+% local
 xa_trdyn_thunk_name(Nm, Tlow, Comp, M) ->
     Tail = (xa_tr_zenc(Tlow) ++ ("_" ++ (xa_tr_zenc(Comp) ++ ("_" ++ xa_tr_zenc(xa_tr_base_name(M)))))),
     case (Nm =:= xa_trdyn_nom_name(Tlow, nil)) of
@@ -1952,6 +2054,7 @@ xa_trdyn_thunk_name(Nm, Tlow, Comp, M) ->
     end.
 
 %% Typed thunk parameters `((p1 A1) ...)`.
+% local
 xa_trdyn_thunk_ps(Tys, I, Acc) ->
     case (Tys =:= nil orelse Tys =:= []) of
         true -> lists:reverse(Acc);
@@ -2099,6 +2202,7 @@ xa_trdyn_erasable_p(C, Binds, Tlow, Tps, Ctx) ->
     end.
 
 %% True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+% local
 xa_trdyn_free_impls_p(Tls, Head, Ctx) ->
     case (Tls =:= nil orelse Tls =:= []) of
         true -> true;
@@ -2116,6 +2220,7 @@ xa_trdyn_free_impls_p(Tls, Head, Ctx) ->
     end.
 
 %% True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+% local
 xa_trdyn_cps_free_p(Cps) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> true;
@@ -2128,10 +2233,12 @@ xa_trdyn_cps_free_p(Cps) ->
 %% The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
 %% replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
 %% own header parameters instead of fixing them, and its name differs from every concrete instance.
+% local
 xa_trdyn_mark(C) ->
     al_cons(al_car(C), xa_trdyn_marks(al_cdr(C), nil)).
 
 %% One `__xat_any` marker per element of a list.
+% local
 xa_trdyn_marks(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> Acc;
@@ -2139,12 +2246,14 @@ xa_trdyn_marks(Xs, Acc) ->
     end.
 
 %% Tests whether a type is the `__xat_any` marker.
+% local
 xa_trdyn_mark_p(X) ->
     (is_atom(X) andalso
         (not (X =:= nil orelse X =:= [])) andalso
         (string:lowercase(al_str(X)) =:= "__xat_any")).
 
 %% The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+% local
 xa_trdyn_unmark(C) ->
     case ((is_list(C) andalso C =/= []) andalso
         al_truthy(xa_asm_proper_list_p(C)) andalso
@@ -2154,6 +2263,7 @@ xa_trdyn_unmark(C) ->
     end.
 
 %% Tests whether a list holds a `__xat_any` marker.
+% local
 xa_trdyn_some_mark_p(Xs) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
@@ -2164,6 +2274,7 @@ xa_trdyn_some_mark_p(Xs) ->
     end.
 
 %% Each marker of a list replaced by `any`.
+% local
 xa_trdyn_unmarks(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
@@ -2223,6 +2334,7 @@ xa_trdyn_unmark_env(Tvs, Benv) ->
     end.
 
 %% The concrete-receiver half of `xa-trdyn-rw-pack`.
+% local
 xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, E, C, Ctx, St) ->
     Cshow = xa_tr_ty_show(xa_trdyn_unmark(C)),
     Spec = al_sub(xa_trdyn_show(Nt, Ctx), 1, (al_len(xa_trdyn_show(Nt, Ctx)) - 1)),
@@ -2269,6 +2381,7 @@ xa_trdyn_rw_pack_c(Nt, Nm, Info, Tlow, Tdisp, E, C, Ctx, St) ->
     ].
 
 %% Index of a method in a slot order, or -1.
+% local
 xa_trdyn_slot_of(M, Order, I) ->
     case (Order =:= nil orelse Order =:= []) of
         true -> -1;
@@ -2292,6 +2405,7 @@ xa_trdyn_recv_p(Tys) ->
 
 %% The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
 %% sibling's transported template still spells in source form.
+% local
 xa_trdyn_nominal(X, Ctx) ->
     case (not al_null(xa_trdyn_ty_name(X))) of
         true -> xa_trdyn_unref(X);
@@ -2398,6 +2512,7 @@ xa_trdyn_mspec(Args) ->
     end.
 
 %% Lowercase kind of a marker spec (`"__xa_dynm"`, ...).
+% local
 xa_trdyn_mkind(Spec) ->
     string:lowercase(al_str(al_car(Spec))).
 
@@ -2423,6 +2538,7 @@ xa_trdyn_rw_marker(Hd, Args, St) ->
     ].
 
 %% Checker raw-type evaluation of a quoted type.
+% local
 xa_trdyn_raw(Rawt, State) ->
     xa_gtyp_raw_eval(Rawt, al_at(State, 7), al_at(State, 3), nil).
 
@@ -2487,6 +2603,7 @@ xa_trdyn_eval_pack(Spec, Rhs, Env, Kstk, State, Dyn) ->
 %% A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
 %% variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
 %% so a marker on anything else keeps the call's own type and the ordinary checks apply.
+% local
 xa_trdyn_eval_null(Spec, Rhs, Env, Kstk, State, Dyn) ->
     R = xa_gtyp_eval(Rhs, Env, nil, State, Dyn),
     Dt = xa_trdyn_raw(al_nth(1, Spec), State),
@@ -2560,11 +2677,13 @@ xa_trdyn_null_ok_p(Rhs, Ct, Dt, Env, State) ->
     end.
 
 %% Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+% local
 xa_trdyn_null_xctor_p(Nm, Tname, St0) ->
     K = xa_sb_get_val((" ?xnull:" ++ string:lowercase(Nm)), St0),
     (is_number(K) andalso (xa_sb_get_val(("datatag:" ++ al_str(K)), St0) =:= ("struct:" ++ Tname))).
 
 %% Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+% local
 xa_trdyn_null_ctor_p(Frec, Tname, St0) ->
     B = case ((is_list(Frec) andalso Frec =/= []) andalso
         (xa_list_len(Frec) =:= 4) andalso
@@ -2585,6 +2704,7 @@ xa_trdyn_null_ctor_p(Frec, Tname, St0) ->
 
 %% Checks a marker's receiver expression against the type the marker records, like an argument against a
 %% parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
+% local
 xa_trdyn_chk_recv(E, Exp, Env, State, Dyn) ->
     R = xa_gtyp_eval(E, Env, nil, State, Dyn),
     Ur = xa_gtyp_unify_one(al_car(R), Exp, al_cdr(R)),
@@ -2611,6 +2731,7 @@ xa_trdyn_cty_name(T0) ->
 
 %% Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
 %% `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+% local
 xa_trdyn_cty_find(Stk, N) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (N > 256)) of
         true -> nil;
@@ -2664,6 +2785,7 @@ xa_trdyn_bi_opaque(Hn, ArgVals, State, Dyn) ->
     end.
 
 %% Opacity check of argument positions `i` up to (not including) `lim`.
+% local
 xa_trdyn_opaque_args(Hn, Vals, State, Dyn, I, Lim) ->
     case (al_null((is_list(Vals) andalso Vals =/= [])) orelse (I >= Lim)) of
         true -> true;
@@ -2672,6 +2794,7 @@ xa_trdyn_opaque_args(Hn, Vals, State, Dyn, I, Lim) ->
     end.
 
 %% Opacity check of the key positions (even indices) of a `map` literal.
+% local
 xa_trdyn_opaque_keys(Hn, Vals, State, Dyn) ->
     case al_null((is_list(Vals) andalso Vals =/= [])) of
         true -> true;
@@ -2737,6 +2860,7 @@ xa_trdyn_stub_fix(Stub, Ifm, Mod) ->
     end.
 
 %% Registers the metadata-only struct of each spec's nominal unless the module's type table already has it.
+% local
 xa_trdyn_reg_structs(Specs, Ctx, Mod) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> Mod;
@@ -2774,6 +2898,7 @@ xa_trdyn_post_alias(Forms, Ctx) ->
     end.
 
 %% Names of the dyn metadata structs a form list already declares, as an AVL set.
+% local
 xa_trdyn_declared(Forms, Acc) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
         true -> Acc;
@@ -2803,6 +2928,7 @@ xa_trdyn_canon(X) ->
     end.
 
 %% `xa-trdyn-canon` over each element of a list.
+% local
 xa_trdyn_canon_elems(Xs, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_trdyn_canon_elems(al_cdr(Xs), al_cons(xa_trdyn_canon1(al_car(Xs)), Acc));
@@ -2810,10 +2936,12 @@ xa_trdyn_canon_elems(Xs, Acc) ->
     end.
 
 %% Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion.
+% local
 xa_trdyn_canon1(X) ->
     xa_trdyn_canon(X).
 
 %% Normal-form effect arguments of a dyn spec (bindings kept as written).
+% local
 xa_trdyn_canon_args(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);

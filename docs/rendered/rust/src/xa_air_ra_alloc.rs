@@ -41,12 +41,14 @@ pub fn xa_air_ra_parcopy_starts_with_p(s: Val, pfx: Val) -> Val {
 }
 
 /// Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
-pub fn xa_air_ra_parcopy_digit_p(cc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_digit_p(cc: Val) -> Val {
     ((cc >= 48) && (cc <= 57))
 }
 
 /// Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
-pub fn xa_air_ra_parcopy_simd_loc_p(loc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_simd_loc_p(loc: Val) -> Val {
     if pairp(loc) {
         (
             al_eq(head(loc), sym("simd-slot")) ||
@@ -77,7 +79,8 @@ pub fn xa_air_ra_parcopy_simd_loc_p(loc: Val) -> Val {
 }
 
 /// True when the list `xs` has at most `k` elements; walks at most k+1 cells.
-pub fn xa_air_ra_len_le_p(xs: Val, k: Val) -> Val {
+// local
+fn xa_air_ra_len_le_p(xs: Val, k: Val) -> Val {
     if xs.is_none() {
         true
     } else if (k <= 0) {
@@ -89,7 +92,8 @@ pub fn xa_air_ra_len_le_p(xs: Val, k: Val) -> Val {
 
 /// xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
 /// as the map keys compare, so the verdict and its order are unchanged without hashing every location.
-pub fn xa_air_ra_parcopy_validate_l(copies: Val, tmp_reg: Val, seen: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_validate_l(copies: Val, tmp_reg: Val, seen: Val) -> Val {
     if copies.is_none() {
         None
     } else {
@@ -107,7 +111,8 @@ pub fn xa_air_ra_parcopy_validate_l(copies: Val, tmp_reg: Val, seen: Val) -> Val
 }
 
 /// Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
-pub fn xa_air_ra_parcopy_validate(copies: Val, tmp_reg: Val, dsts: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_validate(copies: Val, tmp_reg: Val, dsts: Val) -> Val {
     if copies.is_none() {
         None
     } else {
@@ -125,7 +130,8 @@ pub fn xa_air_ra_parcopy_validate(copies: Val, tmp_reg: Val, dsts: Val) -> Val {
 }
 
 /// Drops trivial `dst == src` identity moves before parallel-copy scheduling.
-pub fn xa_air_ra_parcopy_filter_self(copies: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_filter_self(copies: Val, acc: Val) -> Val {
     if copies.is_none() {
         reverse(acc)
     } else {
@@ -137,7 +143,8 @@ pub fn xa_air_ra_parcopy_filter_self(copies: Val, acc: Val) -> Val {
 /// Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 /// names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 /// first character so general-purpose register names cost one test).
-pub fn xa_air_ra_parcopy_fp_simd_p(loc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_fp_simd_p(loc: Val) -> Val {
     if pairp(loc) {
         xa_air_ra_parcopy_simd_loc_p(loc)
     } else if stringp(loc) {
@@ -164,7 +171,8 @@ pub fn xa_air_ra_parcopy_fp_simd_p(loc: Val) -> Val {
 }
 
 /// Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
-pub fn xa_air_ra_parcopy_has_simd_p(copies: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_has_simd_p(copies: Val) -> Val {
     if copies.is_none() {
         None
     } else if (al_truthy(&(xa_air_ra_parcopy_simd_loc_p(head(head(copies))))) ||
@@ -177,7 +185,8 @@ pub fn xa_air_ra_parcopy_has_simd_p(copies: Val) -> Val {
 
 /// Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
 /// must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
-pub fn xa_air_ra_parcopy_has_ymm_p(copies: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_has_ymm_p(copies: Val) -> Val {
     if copies.is_none() {
         None
     } else if ((stringp(head(head(copies))) &&
@@ -191,7 +200,8 @@ pub fn xa_air_ra_parcopy_has_ymm_p(copies: Val) -> Val {
 }
 
 /// Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
-pub fn xa_air_ra_parcopy_seed(copies: Val, fp_locs: Val, fp_simd_acc: Val, gpr_acc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_seed(copies: Val, fp_locs: Val, fp_simd_acc: Val, gpr_acc: Val) -> Val {
     if copies.is_none() {
         vec![fp_locs, fp_simd_acc, reverse(gpr_acc)]
     } else {
@@ -207,7 +217,8 @@ pub fn xa_air_ra_parcopy_seed(copies: Val, fp_locs: Val, fp_simd_acc: Val, gpr_a
 }
 
 /// Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
-pub fn xa_air_ra_parcopy_expand(rem: Val, fp_locs: Val, fp_simd_acc: Val, gpr_acc: Val, changed: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_expand(rem: Val, fp_locs: Val, fp_simd_acc: Val, gpr_acc: Val, changed: Val) -> Val {
     if rem.is_none() {
         if al_truthy(&(changed)) {
             xa_air_ra_parcopy_expand(reverse(gpr_acc), fp_locs, fp_simd_acc, None, None)
@@ -228,7 +239,8 @@ pub fn xa_air_ra_parcopy_expand(rem: Val, fp_locs: Val, fp_simd_acc: Val, gpr_ac
 
 /// Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
 /// FP/SIMD move no location can join that partition, so the closure is skipped.
-pub fn xa_air_ra_parcopy_partition(copies: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_partition(copies: Val) -> Val {
     let seeded = xa_air_ra_parcopy_seed(copies, HashMap::new(), None, None);
     if (nth(1, seeded)).is_none() {
         vec![nth(2, seeded), None]
@@ -238,7 +250,8 @@ pub fn xa_air_ra_parcopy_partition(copies: Val) -> Val {
 }
 
 /// Counts how many pending parallel copies still read each source location to find safe overwrite targets.
-pub fn xa_air_ra_parcopy_src_counts(rem: Val, counts: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_src_counts(rem: Val, counts: Val) -> Val {
     if rem.is_none() {
         counts
     } else {
@@ -249,7 +262,8 @@ pub fn xa_air_ra_parcopy_src_counts(rem: Val, counts: Val) -> Val {
 }
 
 /// Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
-pub fn xa_air_ra_parcopy_find_ready(rem: Val, counts: Val, prev_rev: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_find_ready(rem: Val, counts: Val, prev_rev: Val) -> Val {
     if rem.is_none() {
         None
     } else {
@@ -265,7 +279,8 @@ pub fn xa_air_ra_parcopy_find_ready(rem: Val, counts: Val, prev_rev: Val) -> Val
 
 /// xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
 /// destination (a zero source count), found by scanning instead of building the count map; same pick and order.
-pub fn xa_air_ra_parcopy_find_ready_l(rem: Val, all: Val, prev_rev: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_find_ready_l(rem: Val, all: Val, prev_rev: Val) -> Val {
     if rem.is_none() {
         None
     } else {
@@ -279,7 +294,8 @@ pub fn xa_air_ra_parcopy_find_ready_l(rem: Val, all: Val, prev_rev: Val) -> Val 
 }
 
 /// Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
-pub fn xa_air_ra_parcopy_find_slot_pair(rem: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_find_slot_pair(rem: Val) -> Val {
     if rem.is_none() {
         None
     } else if al_truthy(&(xa_air_ra_parcopy_slot_p(head(head(rem))))) {
@@ -290,7 +306,8 @@ pub fn xa_air_ra_parcopy_find_slot_pair(rem: Val) -> Val {
 }
 
 /// Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
-pub fn xa_air_ra_parcopy_rewrite_src(rem: Val, old_src: Val, new_src: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_rewrite_src(rem: Val, old_src: Val, new_src: Val, acc: Val) -> Val {
     if rem.is_none() {
         reverse(acc)
     } else {
@@ -300,7 +317,8 @@ pub fn xa_air_ra_parcopy_rewrite_src(rem: Val, old_src: Val, new_src: Val, acc: 
 }
 
 /// Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
-pub fn xa_air_ra_parcopy_emit_mov(dst: Val, src: Val, mem_tmp: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_emit_mov(dst: Val, src: Val, mem_tmp: Val, acc: Val) -> Val {
     if (al_truthy(&(xa_air_ra_parcopy_slot_p(dst))) && al_truthy(&(xa_air_ra_parcopy_slot_p(src)))) {
         cons(vec![sym("mov"), dst, mem_tmp], cons(vec![sym("mov"), mem_tmp, src], acc))
     } else {
@@ -309,7 +327,8 @@ pub fn xa_air_ra_parcopy_emit_mov(dst: Val, src: Val, mem_tmp: Val, acc: Val) ->
 }
 
 /// The pending copy of `rem` reading location `loc`, or nil.
-pub fn xa_air_ra_parcopy_reader(rem: Val, loc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_reader(rem: Val, loc: Val) -> Val {
     if rem.is_none() {
         None
     } else if (tail(head(rem)) == loc) {
@@ -321,7 +340,8 @@ pub fn xa_air_ra_parcopy_reader(rem: Val, loc: Val) -> Val {
 
 /// True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
 /// holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
-pub fn xa_air_ra_parcopy_cycle_m2m_p(rem: Val, p0: Val, p: Val, k: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_cycle_m2m_p(rem: Val, p0: Val, p: Val, k: Val) -> Val {
     let nx = xa_air_ra_parcopy_reader(rem, head(p));
     if (nx.is_none() || (k <= 0)) {
         true
@@ -339,7 +359,8 @@ pub fn xa_air_ra_parcopy_cycle_m2m_p(rem: Val, p0: Val, p: Val, k: Val) -> Val {
 /// copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
 /// only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
 /// `m2m` is 'unknown until the cycle is walked; nil when no register may.
-pub fn xa_air_ra_parcopy_pick_rtmp(rem: Val, p0: Val, rtmps: Val, m2m: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_pick_rtmp(rem: Val, p0: Val, rtmps: Val, m2m: Val) -> Val {
     if rtmps.is_none() {
         None
     } else if al_truthy(&(tail(head(rtmps)))) {
@@ -354,7 +375,8 @@ pub fn xa_air_ra_parcopy_pick_rtmp(rem: Val, p0: Val, rtmps: Val, m2m: Val) -> V
 }
 
 /// True when a copy of `copies` reads or writes location `loc`.
-pub fn xa_air_ra_parcopy_touches_p(copies: Val, loc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_touches_p(copies: Val, loc: Val) -> Val {
     if copies.is_none() {
         None
     } else if ((head(head(copies)) == loc) || (tail(head(copies)) == loc)) {
@@ -368,7 +390,8 @@ pub fn xa_air_ra_parcopy_touches_p(copies: Val, loc: Val) -> Val {
 /// steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
 /// and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
 /// one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
-pub fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, rtmps: Val, steps: Val, max_steps: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, rtmps: Val, steps: Val, max_steps: Val, acc: Val) -> Val {
     if rem.is_none() {
         reverse(acc)
     } else if (steps >= max_steps) {
@@ -397,7 +420,8 @@ pub fn xa_air_ra_parcopy_loop(rem: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle
 }
 
 /// Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-pub fn xa_air_ra_parcopy_run_part(part: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, rtmps: Val) -> Val {
+// local
+fn xa_air_ra_parcopy_run_part(part: Val, cycle_tmp: Val, mem_tmp: Val, slot_cycle_tmp: Val, rtmps: Val) -> Val {
     if part.is_none() {
         None
     } else {
@@ -602,7 +626,8 @@ pub fn xa_air_ra_in_flag_post_p(pos: Val, flag_ranges: Val) -> Val {
 }
 
 /// Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
-pub fn xa_air_ra_advance_fr(pos: Val, frs: Val) -> Val {
+// local
+fn xa_air_ra_advance_fr(pos: Val, frs: Val) -> Val {
     if (pairp(frs) && (tail(head(frs)) < pos)) {
         xa_air_ra_advance_fr(pos, tail(frs))
     } else {
@@ -611,7 +636,8 @@ pub fn xa_air_ra_advance_fr(pos: Val, frs: Val) -> Val {
 }
 
 /// Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
-pub fn xa_air_ra_in_flag_pre_sorted_p(pos: Val, frs: Val) -> Val {
+// local
+fn xa_air_ra_in_flag_pre_sorted_p(pos: Val, frs: Val) -> Val {
     if frs.is_none() {
         None
     } else {
@@ -627,7 +653,8 @@ pub fn xa_air_ra_in_flag_pre_sorted_p(pos: Val, frs: Val) -> Val {
 }
 
 /// Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
-pub fn xa_air_ra_in_flag_post_sorted_p(pos: Val, frs: Val) -> Val {
+// local
+fn xa_air_ra_in_flag_post_sorted_p(pos: Val, frs: Val) -> Val {
     if frs.is_none() {
         None
     } else {
@@ -645,7 +672,8 @@ pub fn xa_air_ra_in_flag_post_sorted_p(pos: Val, frs: Val) -> Val {
 /// Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
 /// Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
 /// for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
-pub fn xa_air_ra_clob_add_regs(regs: Val, pos: Val, cmap: Val) -> Val {
+// local
+fn xa_air_ra_clob_add_regs(regs: Val, pos: Val, cmap: Val) -> Val {
     if regs.is_none() {
         cmap
     } else {
@@ -656,7 +684,8 @@ pub fn xa_air_ra_clob_add_regs(regs: Val, pos: Val, cmap: Val) -> Val {
 }
 
 /// Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
-pub fn xa_air_ra_clob_add_explicit(clob_list: Val, tgt_all: Val, all_ptr: Val, all_pos: Val, cmap: Val, pos_m: Val) -> Val {
+// local
+fn xa_air_ra_clob_add_explicit(clob_list: Val, tgt_all: Val, all_ptr: Val, all_pos: Val, cmap: Val, pos_m: Val) -> Val {
     if clob_list.is_none() {
         vec![cmap, pos_m, reverse(all_pos)]
     } else {
@@ -674,7 +703,8 @@ pub fn xa_air_ra_clob_add_explicit(clob_list: Val, tgt_all: Val, all_ptr: Val, a
 }
 
 /// Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
-pub fn xa_air_ra_clob_filter_sps(sps: Val, explicit_pos_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_clob_filter_sps(sps: Val, explicit_pos_m: Val, acc: Val) -> Val {
     if sps.is_none() {
         reverse(acc)
     } else {
@@ -688,7 +718,8 @@ pub fn xa_air_ra_clob_filter_sps(sps: Val, explicit_pos_m: Val, acc: Val) -> Val
 }
 
 /// Checks whether an integer list is already strictly ascending after `prev`.
-pub fn xa_air_ra_strict_asc_loop(xs: Val, prev: Val) -> Val {
+// local
+fn xa_air_ra_strict_asc_loop(xs: Val, prev: Val) -> Val {
     if xs.is_none() {
         true
     } else if (head(xs) <= prev) {
@@ -712,7 +743,8 @@ pub fn xa_air_ra_ensure_iset(xs: Val) -> Val {
 }
 
 /// Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
-pub fn xa_air_ra_clob_finalize_regs(regs: Val, cmap: Val, out: Val) -> Val {
+// local
+fn xa_air_ra_clob_finalize_regs(regs: Val, cmap: Val, out: Val) -> Val {
     if regs.is_none() {
         out
     } else {
@@ -761,7 +793,8 @@ pub fn xa_air_ra_build_clob_map(target: Val, safepoints: Val, calls: Val, clob_l
 
 /// Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
 /// position order.
-pub fn xa_air_ra_soft_group(evs: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_soft_group(evs: Val, m: Val) -> Val {
     if evs.is_none() {
         m
     } else {
@@ -809,7 +842,8 @@ pub fn xa_air_ra_reg_clobbered_p(preg: Val, s: Val, e: Val, clob_map: Val) -> Va
 
 /// Walks crossed positions `ps`: a call or default safepoint (in `csp-v`) clobbers every scratch/FP register (`all-p`),
 /// an explicit clobber list only the registers indexed in `ev`.
-pub fn xa_air_ra_reg_clobbered_at_loop(ps: Val, all_p: Val, csp_v: Val, ev: Val) -> Val {
+// local
+fn xa_air_ra_reg_clobbered_at_loop(ps: Val, all_p: Val, csp_v: Val, ev: Val) -> Val {
     if ps.is_none() {
         None
     } else if (al_truthy(&(all_p)) && al_truthy(&(xa_air_ra_vec_has_p(csp_v, head(ps))))) {
@@ -822,7 +856,8 @@ pub fn xa_air_ra_reg_clobbered_at_loop(ps: Val, all_p: Val, csp_v: Val, ev: Val)
 }
 
 /// True when physical register `preg` is clobbered at any of the positions in `ps`.
-pub fn xa_air_ra_reg_clobbered_at_p(preg: Val, ps: Val, clob_map: Val) -> Val {
+// local
+fn xa_air_ra_reg_clobbered_at_p(preg: Val, ps: Val, clob_map: Val) -> Val {
     if ps.is_none() {
         None
     } else {
@@ -863,7 +898,8 @@ pub fn xa_air_ra_ranges_meet_p(a: Val, b: Val) -> Val {
 }
 
 /// True when ascending range list `a` intersects single closed range `[lo, hi]`.
-pub fn xa_air_ra_ranges_meet1_p(a: Val, lo: Val, hi: Val) -> Val {
+// local
+fn xa_air_ra_ranges_meet1_p(a: Val, lo: Val, hi: Val) -> Val {
     if a.is_none() {
         None
     } else if (tail(head(a)) < lo) {
@@ -876,7 +912,8 @@ pub fn xa_air_ra_ranges_meet1_p(a: Val, lo: Val, hi: Val) -> Val {
 }
 
 /// Fast-path occupancy fit check for a single closed range `[lo, hi]`.
-pub fn xa_air_ra_lx_fits1_p(occ: Val, lo: Val, hi: Val) -> Val {
+// local
+fn xa_air_ra_lx_fits1_p(occ: Val, lo: Val, hi: Val) -> Val {
     if occ.is_none() {
         true
     } else {
@@ -915,7 +952,8 @@ pub fn xa_air_ra_lx_fits_p(occ: Val, rs: Val, s: Val) -> Val {
 }
 
 /// True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
-pub fn xa_air_ra_lx_fits_class_p(occ: Val, rs: Val, s: Val, cls: Val) -> Val {
+// local
+fn xa_air_ra_lx_fits_class_p(occ: Val, rs: Val, s: Val, cls: Val) -> Val {
     if occ.is_none() {
         true
     } else if ((head(head(occ)) >= s) &&
@@ -929,7 +967,8 @@ pub fn xa_air_ra_lx_fits_class_p(occ: Val, rs: Val, s: Val, cls: Val) -> Val {
 
 /// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
 /// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
-pub fn xa_air_ra_lx_copy_fits_p(occ: Val, iv: Val, rs: Val, s: Val) -> Val {
+// local
+fn xa_air_ra_lx_copy_fits_p(occ: Val, iv: Val, rs: Val, s: Val) -> Val {
     let r = xa_air_ra_iv_croot(iv);
     if (!r.is_none()) {
         if iv[4].is_none() {
@@ -947,7 +986,8 @@ pub fn xa_air_ra_lx_copy_fits_p(occ: Val, iv: Val, rs: Val, s: Val) -> Val {
 }
 
 /// Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
-pub fn xa_air_ra_occ_live(occ: Val, s: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_occ_live(occ: Val, s: Val, acc: Val) -> Val {
     if occ.is_none() {
         acc
     } else if (head(head(occ)) < s) {
@@ -1266,13 +1306,15 @@ pub fn xa_air_ra_lx_spill_homes_opt(st: Val, allow_gc_p: Val, hole_ok: Val) -> V
 }
 
 /// Adds `delta` to `vid`'s accumulated spill weight in `wm`.
-pub fn xa_air_ra_w_add(vid: Val, delta: Val, wm: Val) -> Val {
+// local
+fn xa_air_ra_w_add(vid: Val, delta: Val, wm: Val) -> Val {
     let cur = wm.get(vid);
     map_put(wm, vid, (if cur.is_none() { delta } else { al_wrap((cur + delta)) }))
 }
 
 /// Adds `delta` spill weight for every operand vreg in `opnds`.
-pub fn xa_air_ra_w_opnds(opnds: Val, delta: Val, wm: Val) -> Val {
+// local
+fn xa_air_ra_w_opnds(opnds: Val, delta: Val, wm: Val) -> Val {
     if opnds.is_none() {
         wm
     } else {
@@ -1281,7 +1323,8 @@ pub fn xa_air_ra_w_opnds(opnds: Val, delta: Val, wm: Val) -> Val {
 }
 
 /// Adds `delta` spill weight for every vreg ID in `vids`.
-pub fn xa_air_ra_w_vids(vids: Val, delta: Val, wm: Val) -> Val {
+// local
+fn xa_air_ra_w_vids(vids: Val, delta: Val, wm: Val) -> Val {
     if vids.is_none() {
         wm
     } else {
@@ -1291,7 +1334,8 @@ pub fn xa_air_ra_w_vids(vids: Val, delta: Val, wm: Val) -> Val {
 
 /// Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
 /// passed back unchanged) emits no move and adds nothing.
-pub fn xa_air_ra_w_ec_pairs(pairs: Val, delta: Val, wm: Val) -> Val {
+// local
+fn xa_air_ra_w_ec_pairs(pairs: Val, delta: Val, wm: Val) -> Val {
     if pairs.is_none() {
         wm
     } else {
@@ -1305,7 +1349,8 @@ pub fn xa_air_ra_w_ec_pairs(pairs: Val, delta: Val, wm: Val) -> Val {
 }
 
 /// Adds `delta` spill weight across all outgoing edge copies of a block.
-pub fn xa_air_ra_w_ecs(ecs: Val, delta: Val, wm: Val) -> Val {
+// local
+fn xa_air_ra_w_ecs(ecs: Val, delta: Val, wm: Val) -> Val {
     if ecs.is_none() {
         wm
     } else {
@@ -1314,7 +1359,8 @@ pub fn xa_air_ra_w_ecs(ecs: Val, delta: Val, wm: Val) -> Val {
 }
 
 /// Accumulates per-vreg spill weights across one block's MIR instructions.
-pub fn xa_air_ra_w_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Val) -> Val {
+// local
+fn xa_air_ra_w_insts(minsts: Val, i: Val, n: Val, bw: Val, wm: Val) -> Val {
     if (i >= n) {
         wm
     } else {
@@ -1531,7 +1577,8 @@ pub fn xa_air_ra_iv_weight(vid: Val, weight_m: Val) -> Val {
 }
 
 /// Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
-pub fn xa_air_ra_occ_dropped_max(occ: Val, s: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_occ_dropped_max(occ: Val, s: Val, m: Val) -> Val {
     if occ.is_none() {
         m
     } else if (head(head(occ)) < s) {
@@ -1709,7 +1756,8 @@ pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, lay: Val, gid
 
 /// Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 /// up to the last annotated interval (left counts the preferences still to place).
-pub fn xa_air_ra_add_prefs(ivs: Val, pref_m: Val, left: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_add_prefs(ivs: Val, pref_m: Val, left: Val, acc: Val) -> Val {
     if (ivs.is_none() || (left <= 0)) {
         xa_rev_prepend(acc, ivs)
     } else {
@@ -1724,7 +1772,8 @@ pub fn xa_air_ra_add_prefs(ivs: Val, pref_m: Val, left: Val, acc: Val) -> Val {
 }
 
 /// Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
-pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
+// local
+fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
     let blks = mfn[3];
     let params = (if (blks.len() > 0) { blks[0][3] } else { None });
     let pref_m = if params.is_none() {
@@ -1745,7 +1794,8 @@ pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
 /// clobber mask), its soft fixed-operand uses by register index (nil when none), the scratch-pressure prefix counts
 /// `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
 /// `ivs` with a raw member (xa-air-ra-lx-raw-copied).
-pub fn xa_air_ra_lx_context(target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, masks_p: Val, rp: Val, ivs: Val) -> Val {
+// local
+fn xa_air_ra_lx_context(target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, masks_p: Val, rp: Val, ivs: Val) -> Val {
     let names = xa_air_ra_tgt_reg_names(target);
     let idx_m = xa_air_ra_tgt_reg_idx_map(target);
     let exp_m = clob_map[2];
@@ -1782,7 +1832,8 @@ pub fn xa_air_ra_lx_context(target: Val, clob_map: Val, allow_gc_p: Val, allow_r
 
 /// Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 /// a member shares its class's register only while the class stays out of the root registers, which raws never use.
-pub fn xa_air_ra_lx_raw_copied(ivs: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_lx_raw_copied(ivs: Val, m: Val) -> Val {
     if ivs.is_none() {
         m
     } else {
@@ -1812,7 +1863,8 @@ pub fn xa_air_ra_lx_pos_masks(regs: Val, exp_m: Val, idx_m: Val, m: Val) -> Val 
 }
 
 /// Adds register bit `bit` at every position of vector `v` from index `k`.
-pub fn xa_air_ra_lx_pos_masks_v(v: Val, k: Val, bit: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_lx_pos_masks_v(v: Val, k: Val, bit: Val, m: Val) -> Val {
     if (k >= v.len()) {
         m
     } else {
@@ -1823,7 +1875,8 @@ pub fn xa_air_ra_lx_pos_masks_v(v: Val, k: Val, bit: Val, m: Val) -> Val {
 }
 
 /// Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`).
-pub fn xa_air_ra_lx_soft_vec(i: Val, n: Val, names: Val, soft_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lx_soft_vec(i: Val, n: Val, names: Val, soft_m: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -1849,7 +1902,8 @@ pub fn xa_air_ra_lx_clob_mask(iv: Val, cx: Val) -> Val {
 
 /// Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
 /// mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
-pub fn xa_air_ra_lx_xp_mask(xp: Val, csp_v: Val, pos_mask: Val, caller: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lx_xp_mask(xp: Val, csp_v: Val, pos_mask: Val, caller: Val, acc: Val) -> Val {
     if xp.is_none() {
         acc
     } else {
@@ -1861,7 +1915,8 @@ pub fn xa_air_ra_lx_xp_mask(xp: Val, csp_v: Val, pos_mask: Val, caller: Val, acc
 }
 
 /// Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span.
-pub fn xa_air_ra_lx_span_mask(iv: Val, clob_map: Val, names: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lx_span_mask(iv: Val, clob_map: Val, names: Val, i: Val, acc: Val) -> Val {
     if (i >= names.len()) {
         acc
     } else {
@@ -1945,7 +2000,8 @@ fn xa_air_ra_copy_ui64v(src: Val, i: i64, n: i64, dst: Vec<i64>) -> Vec<i64> {
     }
 }
 
-pub fn xa_air_ra_ls_step(iv: Val, cx: Val, st: Val) -> Val {
+// local
+fn xa_air_ra_ls_step(iv: Val, cx: Val, st: Val) -> Val {
     let p0 = st[5];
     let pn = (if i64_vecp(p0) { p0.len() } else { p0.len() });
     xa_air_ra_ls_loop_u(vec![iv], cx, st[0], st[1], st[2], st[3], st[4], (if i64_vecp(p0) { p0 } else { xa_air_ra_copy_ui64v(p0, 0, pn, vec![-1; (pn) as usize]) }))
@@ -1977,7 +2033,8 @@ fn xa_air_ra_rp_diff_rs(rs: Val, dv: Vec<i64>) -> Vec<i64> {
 /// True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
 /// (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
 /// safepoint.
-pub fn xa_air_ra_rp_scratch_iv_p(iv: Val) -> Val {
+// local
+fn xa_air_ra_rp_scratch_iv_p(iv: Val) -> Val {
     if (iv[2] >= 0) {
         if iv[9].is_none() {
             if xa_air_ra_iv_croot(iv).is_none() {
@@ -2377,7 +2434,8 @@ fn xa_air_ra_ls_run(sorted_ivs: Val, cx: Val, target: Val, wst: Val) -> Val {
 }
 
 /// Collects the set of all physical registers actually assigned to at least one vreg.
-pub fn xa_air_ra_collect_used_regs_map(vregs: Vec<Val>, i: i64, n: i64, loc_map: HashMap<Val, Val>, used_m: XaAirRaStrSet) -> XaAirRaStrSet {
+// local
+fn xa_air_ra_collect_used_regs_map(vregs: Vec<Val>, i: i64, n: i64, loc_map: HashMap<Val, Val>, used_m: XaAirRaStrSet) -> XaAirRaStrSet {
     if (i >= n) {
         used_m
     } else {
@@ -2392,7 +2450,8 @@ pub fn xa_air_ra_collect_used_regs_map(vregs: Vec<Val>, i: i64, n: i64, loc_map:
 }
 
 /// Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-pub fn xa_air_ra_filter_ordered_used(regs: XaAirRaRegList, used_m: XaAirRaStrSet, acc: XaAirRaRegList) -> XaAirRaRegList {
+// local
+fn xa_air_ra_filter_ordered_used(regs: XaAirRaRegList, used_m: XaAirRaStrSet, acc: XaAirRaRegList) -> XaAirRaRegList {
     if regs.is_none() {
         reverse(acc)
     } else {
@@ -2406,8 +2465,9 @@ pub fn xa_air_ra_filter_ordered_used(regs: XaAirRaRegList, used_m: XaAirRaStrSet
 }
 
 /// Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
+// local
 // !unique: acc_m: !map
-pub fn xa_air_ra_offset_gc_loc_map(vregs: Val, i: Val, n: Val, k: Val, loc_map: Val, acc_m: HashMap<Val, Val>, acc_list: Val) -> Val {
+fn xa_air_ra_offset_gc_loc_map(vregs: Val, i: Val, n: Val, k: Val, loc_map: Val, acc_m: HashMap<Val, Val>, acc_list: Val) -> Val {
     if (i >= n) {
         cons(acc_m, xa_air_list_to_vec(reverse(acc_list)))
     } else {
@@ -2428,7 +2488,8 @@ pub fn xa_air_ra_offset_gc_loc_map(vregs: Val, i: Val, n: Val, k: Val, loc_map: 
 /// - Pre-inst: (def dvid (tied use-idx)) where loc(dvid) != loc(uvid) -> (ipos, dvid, 'tied-copy, loc(dvid), loc(uvid), in-fl-pre, 'mov-noflags)
 /// - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
 /// - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
-pub fn xa_air_ra_lower_uses(uses: Val, ipos: Val, loc_map: Val, in_fl_pre: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lower_uses(uses: Val, ipos: Val, loc_map: Val, in_fl_pre: Val, acc: Val) -> Val {
     if uses.is_none() {
         acc
     } else {
@@ -2452,7 +2513,8 @@ pub fn xa_air_ra_lower_uses(uses: Val, ipos: Val, loc_map: Val, in_fl_pre: Val, 
 }
 
 /// Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
-pub fn xa_air_ra_lower_defs(defs: Val, uses: Val, ipos: Val, loc_map: Val, fr_cur: Val, in_fl_pre: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lower_defs(defs: Val, uses: Val, ipos: Val, loc_map: Val, fr_cur: Val, in_fl_pre: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -2493,7 +2555,8 @@ pub fn xa_air_ra_lower_defs(defs: Val, uses: Val, ipos: Val, loc_map: Val, fr_cu
 }
 
 /// Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
-pub fn xa_air_ra_lower_insts(minsts: Val, i: Val, n: Val, bstart: Val, loc_map: Val, fr_cur: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lower_insts(minsts: Val, i: Val, n: Val, bstart: Val, loc_map: Val, fr_cur: Val, acc: Val) -> Val {
     if (i >= n) {
         cons(acc, fr_cur)
     } else {
@@ -2511,7 +2574,8 @@ pub fn xa_air_ra_lower_insts(minsts: Val, i: Val, n: Val, bstart: Val, loc_map: 
 }
 
 /// Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
-pub fn xa_air_ra_lower_constraints_blks(blks: Val, ord: Val, blk_spans: Val, loc_map: Val, fr_cur: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_lower_constraints_blks(blks: Val, ord: Val, blk_spans: Val, loc_map: Val, fr_cur: Val, acc: Val) -> Val {
     if ord.is_none() {
         reverse(acc)
     } else {
@@ -2525,7 +2589,8 @@ pub fn xa_air_ra_lower_constraints_blks(blks: Val, ord: Val, blk_spans: Val, loc
 }
 
 /// Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
-pub fn xa_air_ra_raw_layout_stats(i: Val, raw_next: Val, raw_sizes: Val, n16: Val, n8: Val) -> Val {
+// local
+fn xa_air_ra_raw_layout_stats(i: Val, raw_next: Val, raw_sizes: Val, n16: Val, n8: Val) -> Val {
     if (i >= raw_next) {
         cons(n16, n8)
     } else {
@@ -2540,7 +2605,8 @@ pub fn xa_air_ra_raw_layout_stats(i: Val, raw_next: Val, raw_sizes: Val, n16: Va
 }
 
 /// Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
-pub fn xa_air_ra_mk_saved_root_slots(roots: Val, idx: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_mk_saved_root_slots(roots: Val, idx: Val, acc: Val) -> Val {
     if roots.is_none() {
         reverse(acc)
     } else {
@@ -2552,7 +2618,8 @@ pub fn xa_air_ra_mk_saved_root_slots(roots: Val, idx: Val, acc: Val) -> Val {
 /// - live-locs: ONLY locations of vregs truly live ACROSS ae-pos (inside one of their live ranges) (NEVER res-vids!)
 /// - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
 ///               not live across ae-pos.
-pub fn xa_air_ra_live_across_ae_locs(ivs: Val, ae_pos: Val, loc_map: Val, acc_m: Val) -> Val {
+// local
+fn xa_air_ra_live_across_ae_locs(ivs: Val, ae_pos: Val, loc_map: Val, acc_m: Val) -> Val {
     if ivs.is_none() {
         acc_m
     } else {
@@ -2628,7 +2695,8 @@ pub fn xa_air_ra_build_scrub_plan(ae_list: Val, ivs: Val, loc_map: Val, target: 
 
 /// Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
 /// Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
-pub fn xa_air_ra_find_pos_blk_rest(ord: Val, blk_spans: Val, pos: Val) -> Val {
+// local
+fn xa_air_ra_find_pos_blk_rest(ord: Val, blk_spans: Val, pos: Val) -> Val {
     if ord.is_none() {
         None
     } else {
@@ -2642,7 +2710,8 @@ pub fn xa_air_ra_find_pos_blk_rest(ord: Val, blk_spans: Val, pos: Val) -> Val {
 }
 
 /// Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
-pub fn xa_air_ra_ae_mark_uses(opnds: Val, pend: Val, live: Val) -> Val {
+// local
+fn xa_air_ra_ae_mark_uses(opnds: Val, pend: Val, live: Val) -> Val {
     if opnds.is_none() {
         vec![pend, live]
     } else {
@@ -2656,7 +2725,8 @@ pub fn xa_air_ra_ae_mark_uses(opnds: Val, pend: Val, live: Val) -> Val {
 }
 
 /// Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
-pub fn xa_air_ra_ae_kill_vids(vids: Val, pend: Val) -> Val {
+// local
+fn xa_air_ra_ae_kill_vids(vids: Val, pend: Val) -> Val {
     if vids.is_none() {
         pend
     } else if pend.contains_key(head(vids)) {
@@ -2668,7 +2738,8 @@ pub fn xa_air_ra_ae_kill_vids(vids: Val, pend: Val) -> Val {
 
 /// Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
 /// when nothing is pending; returns `(vec pend live steps)`.
-pub fn xa_air_ra_ae_mscan(minsts: Val, i: Val, n: Val, pend: Val, live: Val, steps: Val) -> Val {
+// local
+fn xa_air_ra_ae_mscan(minsts: Val, i: Val, n: Val, pend: Val, live: Val, steps: Val) -> Val {
     if ((i >= n) || (pend.len() == 0)) {
         vec![pend, live, steps]
     } else {
@@ -2680,7 +2751,8 @@ pub fn xa_air_ra_ae_mscan(minsts: Val, i: Val, n: Val, pend: Val, live: Val, ste
 }
 
 /// Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
-pub fn xa_air_ra_ae_mark_ec_pairs(pairs: Val, pend: Val, live: Val) -> Val {
+// local
+fn xa_air_ra_ae_mark_ec_pairs(pairs: Val, pend: Val, live: Val) -> Val {
     if pairs.is_none() {
         vec![pend, live]
     } else {
@@ -2694,7 +2766,8 @@ pub fn xa_air_ra_ae_mark_ec_pairs(pairs: Val, pend: Val, live: Val) -> Val {
 }
 
 /// Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
-pub fn xa_air_ra_ae_mark_ecs(ecs: Val, pend: Val, live: Val) -> Val {
+// local
+fn xa_air_ra_ae_mark_ecs(ecs: Val, pend: Val, live: Val) -> Val {
     if ecs.is_none() {
         vec![pend, live]
     } else {
@@ -2704,7 +2777,8 @@ pub fn xa_air_ra_ae_mark_ecs(ecs: Val, pend: Val, live: Val) -> Val {
 }
 
 /// Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
-pub fn xa_air_ra_ae_unseen(ks: Val, seen_b: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_ae_unseen(ks: Val, seen_b: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else if ((!seen_b.is_none()) && seen_b.contains_key(head(ks))) {
@@ -2715,7 +2789,8 @@ pub fn xa_air_ra_ae_unseen(ks: Val, seen_b: Val, acc: Val) -> Val {
 }
 
 /// Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
-pub fn xa_air_ra_ae_seen_add(ks: Val, seen_b: Val) -> Val {
+// local
+fn xa_air_ra_ae_seen_add(ks: Val, seen_b: Val) -> Val {
     if ks.is_none() {
         seen_b
     } else {
@@ -2726,7 +2801,8 @@ pub fn xa_air_ra_ae_seen_add(ks: Val, seen_b: Val) -> Val {
 /// Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
 /// at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
 /// `steps` exceeds `budget` (the caller then falls back to the linear-span check).
-pub fn xa_air_ra_ae_pass_loop(blks: Val, wl: Val, seen: Val, live: Val, ncand: Val, steps: Val, budget: Val) -> Val {
+// local
+fn xa_air_ra_ae_pass_loop(blks: Val, wl: Val, seen: Val, live: Val, ncand: Val, steps: Val, budget: Val) -> Val {
     if (wl.is_none() || (live.len() >= ncand)) {
         vec![live, steps]
     } else if (steps > budget) {
@@ -2756,7 +2832,8 @@ pub fn xa_air_ra_ae_pass_loop(blks: Val, wl: Val, seen: Val, live: Val, ncand: V
 }
 
 /// Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`.
-pub fn xa_air_ra_ae_post_cstk_pre(minsts: Val, i: Val, lim: Val, cstk: Val, ce_rem: Val) -> Val {
+// local
+fn xa_air_ra_ae_post_cstk_pre(minsts: Val, i: Val, lim: Val, cstk: Val, ce_rem: Val) -> Val {
     if (i >= lim) {
         cons(cstk, ce_rem)
     } else {
@@ -2792,7 +2869,8 @@ pub fn xa_air_ra_ae_post_abn_suf(minsts: Val, i: Val, n: Val, cstk: Val, ce_rem:
 
 /// Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
 /// abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
-pub fn xa_air_ra_ae_post_succs(blk: Val, in_cstk: Val, i0: Val) -> Val {
+// local
+fn xa_air_ra_ae_post_succs(blk: Val, in_cstk: Val, i0: Val) -> Val {
     let minsts = xa_air_ra_mblk_minsts(blk);
     let n = minsts.len();
     let i_lim = (if (i0 < 0) { 0 } else { (if (i0 > n) { n } else { i0 }) });
@@ -2807,7 +2885,8 @@ pub fn xa_air_ra_ae_post_succs(blk: Val, in_cstk: Val, i0: Val) -> Val {
 }
 
 /// Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`.
-pub fn xa_air_ra_ae_add_ecs(ecs: Val, ps_m: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_ae_add_ecs(ecs: Val, ps_m: Val, m: Val) -> Val {
     if ecs.is_none() {
         m
     } else {
@@ -2817,7 +2896,8 @@ pub fn xa_air_ra_ae_add_ecs(ecs: Val, ps_m: Val, m: Val) -> Val {
 }
 
 /// Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters).
-pub fn xa_air_ra_ae_succs_live_out(succs: Val, blks: Val, nblks: Val, live_in: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_ae_succs_live_out(succs: Val, blks: Val, nblks: Val, live_in: Val, m: Val) -> Val {
     if succs.is_none() {
         m
     } else {
@@ -2833,7 +2913,8 @@ pub fn xa_air_ra_ae_succs_live_out(succs: Val, blks: Val, nblks: Val, live_in: V
 }
 
 /// Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`).
-pub fn xa_air_ra_ae_bwd_scan(minsts: Val, i: Val, stop: Val, live: Val) -> Val {
+// local
+fn xa_air_ra_ae_bwd_scan(minsts: Val, i: Val, stop: Val, live: Val) -> Val {
     if (i < stop) {
         live
     } else {
@@ -2866,7 +2947,8 @@ pub fn xa_air_ra_ae_exact_live_locs(blks: Val, bid: Val, i_ae: Val, live_in: Val
 }
 
 /// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
-pub fn xa_air_ra_ae_any_abn_p(ae_list: Val, blks: Val, ord_rem: Val, blk_spans: Val) -> Val {
+// local
+fn xa_air_ra_ae_any_abn_p(ae_list: Val, blks: Val, ord_rem: Val, blk_spans: Val) -> Val {
     if ae_list.is_none() {
         None
     } else {
@@ -2883,7 +2965,8 @@ pub fn xa_air_ra_ae_any_abn_p(ae_list: Val, blks: Val, ord_rem: Val, blk_spans: 
 
 /// Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
 /// using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
-pub fn xa_air_ra_build_scrub_plan_abn(ae_list: Val, blks: Val, ord_rem: Val, blk_spans: Val, ivs: Val, loc_map: Val, target: Val, live_in: Val, cstk_in: Val, vrep_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_build_scrub_plan_abn(ae_list: Val, blks: Val, ord_rem: Val, blk_spans: Val, ivs: Val, loc_map: Val, target: Val, live_in: Val, cstk_in: Val, vrep_m: Val, acc: Val) -> Val {
     if ae_list.is_none() {
         reverse(acc)
     } else {
@@ -2906,7 +2989,8 @@ pub fn xa_air_ra_build_scrub_plan_abn(ae_list: Val, blks: Val, ord_rem: Val, blk
 /// One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
 /// scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
 /// catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
-pub fn xa_air_ra_ae_live_pass(blks: Val, ae_bid: Val, ae_bs: Val, ae_pos: Val, cands: Val, cstk_in: Val, steps: Val, budget: Val) -> Val {
+// local
+fn xa_air_ra_ae_live_pass(blks: Val, ae_bid: Val, ae_bs: Val, ae_pos: Val, cands: Val, cstk_in: Val, steps: Val, budget: Val) -> Val {
     let blk = al_vec_ref(blks, ae_bid);
     let minsts = blk[4];
     let n = minsts.len();
@@ -2931,7 +3015,8 @@ pub fn xa_air_ra_ae_live_pass(blks: Val, ae_bid: Val, ae_bs: Val, ae_pos: Val, c
 }
 
 /// Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
-pub fn xa_air_ra_ae_span_cands(ivs: Val, ae_pos: Val, loc_map: Val, cands: Val, locs: Val) -> Val {
+// local
+fn xa_air_ra_ae_span_cands(ivs: Val, ae_pos: Val, loc_map: Val, cands: Val, locs: Val) -> Val {
     if ivs.is_none() {
         vec![cands, locs]
     } else {
@@ -2952,7 +3037,8 @@ pub fn xa_air_ra_ae_span_cands(ivs: Val, ae_pos: Val, loc_map: Val, cands: Val, 
 }
 
 /// Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
-pub fn xa_air_ra_ae_count_insts(blks: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_ae_count_insts(blks: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -3002,7 +3088,8 @@ pub fn xa_air_ra_parcopy_tag_loc(vid: Val, loc: Val, vrep_m: Val) -> Val {
 }
 
 /// Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
-pub fn xa_air_ra_map_ec_pairs(pairs: Val, loc_map: Val, vrep_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_map_ec_pairs(pairs: Val, loc_map: Val, vrep_m: Val, acc: Val) -> Val {
     if pairs.is_none() {
         reverse(acc)
     } else {
@@ -3023,7 +3110,8 @@ pub fn xa_air_ra_map_ec_pairs(pairs: Val, loc_map: Val, vrep_m: Val, acc: Val) -
 }
 
 /// Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
-pub fn xa_air_ra_resolve_blk_ecs(ecs: Val, bid: Val, loc_map: Val, vrep_m: Val, tmp_reg: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_resolve_blk_ecs(ecs: Val, bid: Val, loc_map: Val, vrep_m: Val, tmp_reg: Val, acc: Val) -> Val {
     if ecs.is_none() {
         acc
     } else {
@@ -3036,7 +3124,8 @@ pub fn xa_air_ra_resolve_blk_ecs(ecs: Val, bid: Val, loc_map: Val, vrep_m: Val, 
 }
 
 /// Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
-pub fn xa_air_ra_resolve_all_parcopies(ord: Val, blks: Val, loc_map: Val, vrep_m: Val, tmp_reg: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_resolve_all_parcopies(ord: Val, blks: Val, loc_map: Val, vrep_m: Val, tmp_reg: Val, acc: Val) -> Val {
     if ord.is_none() {
         reverse(acc)
     } else {
@@ -3048,7 +3137,8 @@ pub fn xa_air_ra_resolve_all_parcopies(ord: Val, blks: Val, loc_map: Val, vrep_m
 }
 
 /// Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
-pub fn xa_air_ra_offset_gc_loc_only(vregs: Val, i: Val, n: Val, k: Val, loc_map: Val) -> Val {
+// local
+fn xa_air_ra_offset_gc_loc_only(vregs: Val, i: Val, n: Val, k: Val, loc_map: Val) -> Val {
     if (i >= n) {
         loc_map
     } else {
@@ -3063,7 +3153,8 @@ pub fn xa_air_ra_offset_gc_loc_only(vregs: Val, i: Val, n: Val, k: Val, loc_map:
 }
 
 /// Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
-pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val {
     if (i >= n) {
         m
     } else {
@@ -3078,7 +3169,8 @@ pub fn xa_air_ra_build_simd_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val 
 }
 
 /// Returns true if any block in `ord` carries parallel edge copies requiring resolution.
-pub fn xa_air_ra_has_any_ecs_p(ord: Val, blks: Val) -> Val {
+// local
+fn xa_air_ra_has_any_ecs_p(ord: Val, blks: Val) -> Val {
     if ord.is_none() {
         None
     } else if (!(((al_vec_ref(blks, head(ord)))[6]).is_none())) {
@@ -3099,7 +3191,8 @@ pub fn xa_air_ra_build_vrep_map(vregs: Val, i: Val, n: Val, m: Val) -> Val {
 }
 
 /// Cold-safepoint positions strictly inside the linear span (s, e), for span-only (fast allocator) intervals.
-pub fn xa_air_ra_span_csps_loop(v: Val, k: Val, e: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_span_csps_loop(v: Val, k: Val, e: Val, acc: Val) -> Val {
     if ((k >= v.len()) || (al_vec_ref(v, k) >= e)) {
         reverse(acc)
     } else {
@@ -3108,7 +3201,8 @@ pub fn xa_air_ra_span_csps_loop(v: Val, k: Val, e: Val, acc: Val) -> Val {
 }
 
 /// Cold-safepoint positions an interval with only a linear span (s, e) may be live across.
-pub fn xa_air_ra_span_csps(csp_v: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_air_ra_span_csps(csp_v: Val, s: Val, e: Val) -> Val {
     if (s < 0) {
         None
     } else {
@@ -3118,7 +3212,8 @@ pub fn xa_air_ra_span_csps(csp_v: Val, s: Val, e: Val) -> Val {
 
 /// Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
 /// when every position of `ps` is known to be one).
-pub fn xa_air_ra_save_add(ps: Val, csp_m: Val, ent: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_save_add(ps: Val, csp_m: Val, ent: Val, m: Val) -> Val {
     if ps.is_none() {
         m
     } else if (csp_m.is_none() || csp_m.contains_key(head(ps))) {
@@ -3133,7 +3228,8 @@ pub fn xa_air_ra_save_add(ps: Val, csp_m: Val, ent: Val, m: Val) -> Val {
 /// through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
 /// (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
 /// set `csp-m` of `csps`, built on first use (nil until then).
-pub fn xa_air_ra_save_group(ivs: Val, csps: Val, csp_m: Val, csp_v: Val, loc_map: Val, target: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_save_group(ivs: Val, csps: Val, csp_m: Val, csp_v: Val, loc_map: Val, target: Val, m: Val) -> Val {
     if ivs.is_none() {
         m
     } else {
@@ -3174,7 +3270,8 @@ pub fn xa_air_ra_ranges_keep_across(ps: Val, rs: Val, acc: Val) -> Val {
 /// Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 /// raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 /// never stay in registers across a cold safepoint).
-pub fn xa_air_ra_save_assign(ents: Val, counted_p: Val, gc_base: Val, raw_base: Val, kv: Val, kr: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_save_assign(ents: Val, counted_p: Val, gc_base: Val, raw_base: Val, kv: Val, kr: Val, acc: Val) -> Val {
     if ents.is_none() {
         vec![reverse(acc), kv, kr]
     } else {
@@ -3193,7 +3290,8 @@ pub fn xa_air_ra_save_assign(ents: Val, counted_p: Val, gc_base: Val, raw_base: 
 
 /// Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 /// `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-pub fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, counted_p: Val, gc_base: Val, raw_base: Val, kg: Val, kr: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, counted_p: Val, gc_base: Val, raw_base: Val, kg: Val, kr: Val, acc: Val) -> Val {
     if poss.is_none() {
         vec![reverse(acc), kg, kr]
     } else {
@@ -3209,7 +3307,8 @@ pub fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, counted_p: Val, gc_base: Va
 
 /// Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 /// first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val, counted_p: Val, gc_base: Val, raw_base: Val) -> Val {
+// local
+fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val, counted_p: Val, gc_base: Val, raw_base: Val) -> Val {
     if csps.is_none() {
         vec![None, 0, 0]
     } else {
@@ -3223,7 +3322,8 @@ pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val,
 }
 
 /// Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
-pub fn xa_air_ra_filter_mask_used(regs: Val, idx_m: Val, mask: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_filter_mask_used(regs: Val, idx_m: Val, mask: Val, acc: Val) -> Val {
     if regs.is_none() {
         reverse(acc)
     } else {
@@ -3243,12 +3343,14 @@ pub fn xa_air_ra_finalize_frame_and_res_opts(mode: Val, mfn: Val, target: Val, o
 
 /// xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 /// registers from `loc-map`).
-pub fn xa_air_ra_finalize_frame_and_res_used(mode: Val, mfn: Val, target: Val, order: Val, ivinfo: Val, ivs: Val, loc_map: Val, gc_next: Val, raw_next: Val, raw_sizes: Val, skip_parcopy_p: Val, need_moves_p: Val, used_mask: Val) -> Val {
+// local
+fn xa_air_ra_finalize_frame_and_res_used(mode: Val, mfn: Val, target: Val, order: Val, ivinfo: Val, ivs: Val, loc_map: Val, gc_next: Val, raw_next: Val, raw_sizes: Val, skip_parcopy_p: Val, need_moves_p: Val, used_mask: Val) -> Val {
     xa_air_ra_finalize_frame_and_res_live(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p, need_moves_p, used_mask, None)
 }
 
 /// Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
-pub fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, order: Val, ivinfo: Val, ivs: Val, loc_map: Val, gc_next: Val, raw_next: Val, raw_sizes: Val, skip_parcopy_p: Val, need_moves_p: Val, used_mask: Val, live_in: Val) -> Val {
+// local
+fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, order: Val, ivinfo: Val, ivs: Val, loc_map: Val, gc_next: Val, raw_next: Val, raw_sizes: Val, skip_parcopy_p: Val, need_moves_p: Val, used_mask: Val, live_in: Val) -> Val {
     let vregs = mfn[2];
     let nv = vregs.len();
     let blks = mfn[3];
@@ -3366,7 +3468,8 @@ pub fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, o
 }
 
 /// Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
-pub fn xa_air_ra_scan_allocas_insts(insts: Val, i: Val, n: Val, tot: Val, offs_m: Val) -> Val {
+// local
+fn xa_air_ra_scan_allocas_insts(insts: Val, i: Val, n: Val, tot: Val, offs_m: Val) -> Val {
     if (i >= n) {
         cons(tot, offs_m)
     } else {
@@ -3395,7 +3498,8 @@ pub fn xa_air_ra_scan_allocas_insts(insts: Val, i: Val, n: Val, tot: Val, offs_m
 }
 
 /// Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
-pub fn xa_air_ra_scan_allocas_blks(blocks: Val, b: Val, nb: Val, tot: Val, offs_m: Val) -> Val {
+// local
+fn xa_air_ra_scan_allocas_blks(blocks: Val, b: Val, nb: Val, tot: Val, offs_m: Val) -> Val {
     if (b >= nb) {
         cons(tot, offs_m)
     } else {
@@ -3413,7 +3517,8 @@ pub fn xa_air_ra_scan_allocas(fn_: Val) -> Val {
 }
 
 /// Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
-pub fn xa_air_ra_single_blk_p(mfn: Val) -> Val {
+// local
+fn xa_air_ra_single_blk_p(mfn: Val) -> Val {
     let blks = mfn[3];
     if (!(blks.len() == 1)) {
         None
@@ -3424,7 +3529,8 @@ pub fn xa_air_ra_single_blk_p(mfn: Val) -> Val {
 }
 
 /// Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
-pub fn xa_air_ra_uses_has_unfixed_p(uses: Val) -> Val {
+// local
+fn xa_air_ra_uses_has_unfixed_p(uses: Val) -> Val {
     if uses.is_none() {
         None
     } else {
@@ -3438,7 +3544,8 @@ pub fn xa_air_ra_uses_has_unfixed_p(uses: Val) -> Val {
 }
 
 /// Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
-pub fn xa_air_ra_insts_may_stage_p(minsts: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_air_ra_insts_may_stage_p(minsts: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
     } else {
@@ -3464,7 +3571,8 @@ pub fn xa_air_ra_insts_may_stage_p(minsts: Val, i: Val, n: Val) -> Val {
 }
 
 /// Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
-pub fn xa_air_ra_blks_may_stage_p(blks: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_air_ra_blks_may_stage_p(blks: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
     } else {
@@ -3478,13 +3586,15 @@ pub fn xa_air_ra_blks_may_stage_p(blks: Val, i: Val, n: Val) -> Val {
 }
 
 /// Returns true if the MIR function contains ops that may stage through root-reserved areas.
-pub fn xa_air_ra_mfn_may_stage_p(mfn: Val) -> Val {
+// local
+fn xa_air_ra_mfn_may_stage_p(mfn: Val) -> Val {
     let blks = mfn[3];
     xa_air_ra_blks_may_stage_p(blks, 0, blks.len())
 }
 
 /// True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
-pub fn xa_air_ra_minsts_no_live_in_p(minsts: Val, i: Val, n: Val, defs: Val) -> Val {
+// local
+fn xa_air_ra_minsts_no_live_in_p(minsts: Val, i: Val, n: Val, defs: Val) -> Val {
     if (i >= n) {
         true
     } else {
@@ -3498,7 +3608,8 @@ pub fn xa_air_ra_minsts_no_live_in_p(minsts: Val, i: Val, n: Val, defs: Val) -> 
 }
 
 /// True when every operand's vreg is in the `defs` set.
-pub fn xa_air_ra_opnds_defined_p(opnds: Val, defs: Val) -> Val {
+// local
+fn xa_air_ra_opnds_defined_p(opnds: Val, defs: Val) -> Val {
     if opnds.is_none() {
         true
     } else if defs.contains_key(head(opnds)[1]) {
@@ -3519,7 +3630,8 @@ pub fn xa_air_ra_opnds_add_defs(opnds: Val, defs: Val) -> Val {
 
 /// A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
 /// never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
-pub fn xa_air_ra_sinkable_exit_p(blk: Val, bid: Val, cold_v: Val) -> Val {
+// local
+fn xa_air_ra_sinkable_exit_p(blk: Val, bid: Val, cold_v: Val) -> Val {
     if (!(bid == 0)) {
         if blk[5].is_none() {
             if blk[3].is_none() {
@@ -3547,7 +3659,8 @@ pub fn xa_air_ra_sinkable_exit_p(blk: Val, bid: Val, cold_v: Val) -> Val {
 }
 
 /// Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
-pub fn xa_air_ra_sink_exits_loop(ord: Val, blks: Val, cold_v: Val, keep: Val, sink: Val) -> Val {
+// local
+fn xa_air_ra_sink_exits_loop(ord: Val, blks: Val, cold_v: Val, keep: Val, sink: Val) -> Val {
     if ord.is_none() {
         if sink.is_none() {
             reverse(keep)
@@ -3589,7 +3702,8 @@ pub fn xa_air_ra_lin_order(mfn: Val) -> Val {
 
 /// Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
 /// (from every block's successor list).
-pub fn xa_air_ra_unique_preds_loop(blks: Val, i: Val, n: Val, want: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_unique_preds_loop(blks: Val, i: Val, n: Val, want: Val, m: Val) -> Val {
     if (i >= n) {
         m
     } else {
@@ -3599,7 +3713,8 @@ pub fn xa_air_ra_unique_preds_loop(blks: Val, i: Val, n: Val, want: Val, m: Val)
 
 /// Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
 /// distinct predecessor turns the entry into -1).
-pub fn xa_air_ra_unique_preds_succs(succs: Val, p: Val, n: Val, want: Val, m: Val) -> Val {
+// local
+fn xa_air_ra_unique_preds_succs(succs: Val, p: Val, n: Val, want: Val, m: Val) -> Val {
     if succs.is_none() {
         m
     } else {
@@ -3615,7 +3730,8 @@ pub fn xa_air_ra_unique_preds_succs(succs: Val, p: Val, n: Val, want: Val, m: Va
 
 /// The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
 /// without successors, parameters or handler role), consed onto `acc`.
-pub fn xa_air_ra_trap_cands(ord: Val, blks: Val, cold_v: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_trap_cands(ord: Val, blks: Val, cold_v: Val, acc: Val) -> Val {
     if ord.is_none() {
         acc
     } else {
@@ -3639,7 +3755,8 @@ pub fn xa_air_ra_trap_cands(ord: Val, blks: Val, cold_v: Val, acc: Val) -> Val {
 
 /// A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 /// no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
-pub fn xa_air_ra_hoistable_trap_p(blk: Val, bid: Val, preds: Val, cold_v: Val) -> Val {
+// local
+fn xa_air_ra_hoistable_trap_p(blk: Val, bid: Val, preds: Val, cold_v: Val) -> Val {
     let minsts = blk[4];
     let nm = minsts.len();
     let tm = (if (nm > 0) { al_vec_ref(minsts, al_wrap((nm - 1))) } else { None });
@@ -3685,7 +3802,8 @@ pub fn xa_air_ra_hoistable_trap_p(blk: Val, bid: Val, preds: Val, cold_v: Val) -
 }
 
 /// True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
-pub fn xa_air_ra_minsts_flag_p(minsts: Val, i: Val, n: Val, mask: Val) -> Val {
+// local
+fn xa_air_ra_minsts_flag_p(minsts: Val, i: Val, n: Val, mask: Val) -> Val {
     if (i >= n) {
         None
     } else if (!(((al_vec_ref(minsts, i))[4] & mask) == 0)) {
@@ -3698,7 +3816,8 @@ pub fn xa_air_ra_minsts_flag_p(minsts: Val, i: Val, n: Val, mask: Val) -> Val {
 /// Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
 /// predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
 /// block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
-pub fn xa_air_ra_trap_hoist_map(ord: Val, blks: Val, want: Val, preds: Val, cold_v: Val, hs: Val, ps: Val, pm: Val, k: Val) -> Val {
+// local
+fn xa_air_ra_trap_hoist_map(ord: Val, blks: Val, want: Val, preds: Val, cold_v: Val, hs: Val, ps: Val, pm: Val, k: Val) -> Val {
     if ord.is_none() {
         vec![k, hs, ps, pm]
     } else {
@@ -3715,7 +3834,8 @@ pub fn xa_air_ra_trap_hoist_map(ord: Val, blks: Val, want: Val, preds: Val, cold
 
 /// Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
 /// by the block set `ps`) right after it.
-pub fn xa_air_ra_hoist_traps_loop(ord: Val, hs: Val, ps: Val, pm: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_hoist_traps_loop(ord: Val, hs: Val, ps: Val, pm: Val, acc: Val) -> Val {
     if ord.is_none() {
         reverse(acc)
     } else {
@@ -3851,7 +3971,8 @@ fn xa_air_ra_remat_mul_pair_p(op: Val, args: Val, ins2: Val) -> Val {
 
 /// Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
 /// unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
-pub fn xa_air_ra_remat_scan_insts(insts: Val, i: i64, n: i64, tname: Val, defs: Val, bad: Val) -> Val {
+// local
+fn xa_air_ra_remat_scan_insts(insts: Val, i: i64, n: i64, tname: Val, defs: Val, bad: Val) -> Val {
     if (i >= n) {
         vec![defs, bad]
     } else {
@@ -3906,7 +4027,8 @@ pub fn xa_air_ra_remat_scan_insts(insts: Val, i: i64, n: i64, tname: Val, defs: 
 }
 
 /// Variable names mentioned by `len-of` facts.
-pub fn xa_air_ra_remat_fact_vars(facts: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_remat_fact_vars(facts: Val, acc: Val) -> Val {
     if facts.is_none() {
         acc
     } else if (pairp(head(facts)) && pairp(tail(head(facts))) && stringp(nth(1, head(facts)))) {
@@ -3917,7 +4039,8 @@ pub fn xa_air_ra_remat_fact_vars(facts: Val, acc: Val) -> Val {
 }
 
 /// Variable names referenced directly by an operand list.
-pub fn xa_air_ra_remat_arg_vars(args: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_remat_arg_vars(args: Val, acc: Val) -> Val {
     if args.is_none() {
         acc
     } else if (pairp(head(args)) && al_eq(head(head(args)), sym("var"))) {
@@ -3928,7 +4051,8 @@ pub fn xa_air_ra_remat_arg_vars(args: Val, acc: Val) -> Val {
 }
 
 /// Adds two name lists to the must-not-split set.
-pub fn xa_air_ra_remat_mark_bad(xs: Val, ys: Val, bad: Val) -> Val {
+// local
+fn xa_air_ra_remat_mark_bad(xs: Val, ys: Val, bad: Val) -> Val {
     if (!xs.is_none()) {
         xa_air_ra_remat_mark_bad(tail(xs), ys, map_put(bad, head(xs), true))
     } else if (!ys.is_none()) {
@@ -3966,7 +4090,8 @@ pub fn xa_air_ra_remat_spilled(vregs: Val, i: i64, n: i64, loc_map: Val, defs: V
 }
 
 /// Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
-pub fn xa_air_ra_remat_subst_vars(args: Val, cm: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_remat_subst_vars(args: Val, cm: Val, acc: Val) -> Val {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -3983,7 +4108,8 @@ pub fn xa_air_ra_remat_subst_vars(args: Val, cm: Val, acc: Val) -> Val {
 }
 
 /// Rewrites a `blk-ref` operand's edge arguments through the clone map.
-pub fn xa_air_ra_remat_subst_blkref(r: Val, cm: Val) -> Val {
+// local
+fn xa_air_ra_remat_subst_blkref(r: Val, cm: Val) -> Val {
     if (pairp(r) && al_eq(head(r), sym("blk-ref"))) {
         vec![sym("blk-ref"), nth(1, r), xa_air_ra_remat_subst_vars(nth(2, r), cm, None)]
     } else {
@@ -3992,7 +4118,8 @@ pub fn xa_air_ra_remat_subst_blkref(r: Val, cm: Val) -> Val {
 }
 
 /// Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
-pub fn xa_air_ra_remat_subst_args(args: Val, cm: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_remat_subst_args(args: Val, cm: Val, acc: Val) -> Val {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -4004,7 +4131,8 @@ pub fn xa_air_ra_remat_subst_args(args: Val, cm: Val, acc: Val) -> Val {
 
 /// For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
 /// list) and returns `(acc clone-map taken)`.
-pub fn xa_air_ra_remat_clones(vns: Val, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val, cm: Val) -> Val {
+// local
+fn xa_air_ra_remat_clones(vns: Val, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val, cm: Val) -> Val {
     if vns.is_none() {
         vec![acc, cm, taken]
     } else if ((!split.contains_key(head(vns))) || cm.contains_key(head(vns))) {
@@ -4026,7 +4154,8 @@ pub fn xa_air_ra_remat_clones(vns: Val, split: Val, defs: Val, valtbl: Val, take
 }
 
 /// Fresh clone name `vn_rmK` absent from the value table and from names already taken.
-pub fn xa_air_ra_remat_fresh(vn: Val, k: i64, valtbl: Val, taken: Val) -> Val {
+// local
+fn xa_air_ra_remat_fresh(vn: Val, k: i64, valtbl: Val, taken: Val) -> Val {
     let cand = concat(vn, concat("_rm", number_to_string(k)));
     if (valtbl.contains_key(cand) || taken.contains_key(cand)) {
         xa_air_ra_remat_fresh(vn, al_wrap((k + 1)), valtbl, taken)
@@ -4057,7 +4186,8 @@ pub fn xa_air_ra_remat_all_vars(args: Val, acc: Val) -> Val {
 
 /// Splits one block: drops the split constants' original definitions and clones them before every use.
 /// Returns `(new-insts-vec new-term taken)`.
-pub fn xa_air_ra_remat_blk_insts(insts: Val, i: i64, n: i64, term: Val, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_remat_blk_insts(insts: Val, i: i64, n: i64, term: Val, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
     if (i >= n) {
         let r = xa_air_ra_remat_clones(xa_air_ra_remat_all_vars(xa_air_term_args(term), None), split, defs, valtbl, taken, acc, HashMap::new());
         vec![
@@ -4101,7 +4231,8 @@ pub fn xa_air_ra_remat_blk_insts(insts: Val, i: i64, n: i64, term: Val, split: V
 }
 
 /// Splits every block of a function.
-pub fn xa_air_ra_remat_blks(blocks: Val, b: i64, nb: i64, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
+// local
+fn xa_air_ra_remat_blks(blocks: Val, b: i64, nb: i64, split: Val, defs: Val, valtbl: Val, taken: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -4191,12 +4322,14 @@ pub fn xa_air_ra_remat_fn(air_fn: Val, mfn: Val, ra_res: Val, target: Val) -> Va
 }
 
 /// Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
-pub fn xa_air_ra_remat_vregs_per_slot() -> i64 {
+// local
+fn xa_air_ra_remat_vregs_per_slot() -> i64 {
     48
 }
 
 /// True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
-pub fn xa_air_ra_remat_any_val_slot_p(vregs: Val, i: i64, n: i64, loc_map: Val) -> Val {
+// local
+fn xa_air_ra_remat_any_val_slot_p(vregs: Val, i: i64, n: i64, loc_map: Val) -> Val {
     if (i >= n) {
         None
     } else if al_truthy(&({
@@ -4221,7 +4354,8 @@ pub fn xa_air_ra_remat_better_p(ra0: Val, ra1: Val) -> Val {
 /// True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
 /// root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
 /// `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
-pub fn xa_air_ra_remat_sp_op_p(op: Val) -> Val {
+// local
+fn xa_air_ra_remat_sp_op_p(op: Val) -> Val {
     if (op.len() < 4) {
         None
     } else if (al_at(op, 0) == 99) {

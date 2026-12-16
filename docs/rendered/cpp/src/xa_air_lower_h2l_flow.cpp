@@ -639,6 +639,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 /// arguments to target block parameters.
+// local
 [[nodiscard]] AlVal xa_air_h2l_prop_param_kinds(auto params, auto args, auto kind_map) {
   if (al_is_null(params) || al_is_null(args)) {
     return kind_map;
@@ -737,6 +738,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_edges_vecs(auto edges, auto acc) {
   if (al_is_null(edges)) {
     return al_reverse(acc);
@@ -750,6 +752,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
 /// non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_cands(auto blocks, auto b, auto nb, auto emap, auto irefs, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -791,6 +794,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_cset_params(auto ps, auto kind_map, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -812,6 +816,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of all not-yet-kinded params of the candidate blocks.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_cset(auto cands, auto kind_map, auto acc) {
   if (al_is_null(cands)) {
     return acc;
@@ -828,6 +833,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// vector family, strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize),
 /// else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
 /// `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_kind(auto k) {
   if (al_equal(k, "str")) {
     return "string";
@@ -861,6 +867,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_num_fam_p(auto k) {
   return al_or(
     xa_air_l_int_kind_p(k),
@@ -871,11 +878,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for the members of the list family (`pair`, `nil`, `list`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_list_fam_p(auto k) {
   return (al_equal(k, "pair") || al_equal(k, "nil") || al_equal(k, "list"));
 }
 
 /// True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152).
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_vec_fam_p(auto k) {
   return (al_equal(k, "vec") ||
     al_equal(k, "struct") ||
@@ -885,6 +894,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
 /// count as "fix"), 'top (undecided candidate param) or 'none.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_arg_kind(auto a, auto kind_map, auto cset, auto pk) {
   const auto tg = xa_air_v_op_tag(a);
   if (al_eq(tg, al_sym("imm-i"))) {
@@ -922,6 +932,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
 /// family widen to `list` or `vec`, and any other pair is 'none.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_meet(auto acc, auto k) {
   if (al_eq(k, al_sym("top"))) {
     return acc;
@@ -945,6 +956,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Meet of argument j over every edge argument vector.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_edges_meet(auto edges, auto j, auto kind_map, auto cset, auto pk, auto acc) {
   if (al_is_null(edges) || al_eq(acc, al_sym("none"))) {
     return acc;
@@ -965,6 +977,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
 /// kind -> none), so params already at `'none` are skipped immediately.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_update_params(auto ps, auto j, auto edges, auto kind_map, auto cset, auto pk, auto changed) {
   if (al_is_null(ps)) {
     return al_cons(pk, changed);
@@ -1022,6 +1035,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One pass over all candidate blocks; returns (pk . changed).
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_pass(auto cands, auto kind_map, auto cset, auto pk, auto changed) {
   if (al_is_null(cands)) {
     return al_cons(pk, changed);
@@ -1041,6 +1055,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_fix(auto cands, auto kind_map, auto cset, auto pk, auto iters) {
   const auto r = xa_air_h2l_mp_pass(cands, kind_map, cset, pk, nullptr);
   if (al_is_null(al_tail(r))) {
@@ -1053,6 +1068,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy the params that settled on a concrete kind into the kind map.
+// local
 [[nodiscard]] AlVal xa_air_h2l_mp_merge(auto ks, auto pk, auto kind_map) {
   if (al_is_null(ks)) {
     return kind_map;
@@ -1070,6 +1086,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
 /// edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
 /// accumulators and lists (a `list` param tested non-nil is a pair).
+// local
 [[nodiscard]] AlVal xa_air_h2l_prop_multi_pred(auto blocks, auto nb, auto sc, auto kind_map) {
   const auto cands = xa_air_h2l_mp_cands(blocks, int64_t{1}, nb, al_head(sc), al_tail(sc), nullptr);
   const auto cset = xa_air_h2l_mp_cset(cands, kind_map, AlMap{});
@@ -1090,6 +1107,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
 /// `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
 /// `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
+// local
 [[nodiscard]] AlVal xa_air_h2l_is_f64_consumer_op_p(auto op, auto args, auto dsts, auto attrs, auto valtbl) {
   if (al_equal(op, "h.f64.unbox") &&
     (xa_list_len(args) == int64_t{1}) &&
@@ -1159,6 +1177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
 /// typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
+// local
 [[nodiscard]] AlVal xa_air_h2l_is_f64_box_cand_p(auto op, auto args, auto orig_args, auto dsts, auto attrs, auto valtbl, [[maybe_unused]] auto blocks, auto kmap) {
   if (!(al_is_pair(dsts) && al_is_null(al_tail(dsts)))) {
     return nullptr;
@@ -1354,6 +1373,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
 /// as `must-box`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_scan_f64_uses_insts(auto insts, auto i, auto n, auto b, auto valtbl, auto subst, auto def_blk, auto kmap, auto pbox, auto must_box) {
   if (i >= n) {
     return must_box;
@@ -1524,6 +1544,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
 /// an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_mark_edge_args(auto args, auto qs, auto b, auto subst, auto def_blk, auto conv, auto must_box) {
   if (al_is_null(args)) {
     return must_box;
@@ -1610,6 +1631,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
 /// box-elision analysis.
+// local
 [[nodiscard]] AlVal xa_air_h2l_scan_f64_uses_blks(auto blocks, auto b, auto nb, auto valtbl, auto subst, auto def_blk, auto kmap, auto conv, auto bpm, auto pbox, auto must_box) {
   if (b >= nb) {
     return must_box;
@@ -1739,6 +1761,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Drop candidates used by an instruction or terminator of another block.
+// local
 [[nodiscard]] AlVal xa_air_h2l_localf_prune(auto blocks, auto b, auto nb, auto cands) {
   if (b >= nb) {
     return cands;
@@ -1756,6 +1779,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Prune over one block's instruction operands.
+// local
 [[nodiscard]] AlVal xa_air_h2l_localf_prune_insts(auto insts, auto i, auto b, auto cands) {
   if (i >= al_len(insts)) {
     return cands;
@@ -1770,6 +1794,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included).
+// local
 [[nodiscard]] AlVal xa_air_h2l_localf_prune_ops(auto ops, auto b, auto cands) {
   if (al_is_null(ops)) {
     return cands;
@@ -1874,6 +1899,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_args_known_p(auto args, auto ps, auto kmap) {
   if (al_is_null(args) || al_is_null(ps)) {
     return true;
@@ -1886,6 +1912,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Add a block's `val` parameters whose kind is `f64` to the candidate set.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_cand_params(auto ps, auto kmap, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -1963,6 +1990,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_bad_ops(auto stk, auto cands, auto bad) {
   if (al_is_null(stk)) {
     return bad;
@@ -1989,6 +2017,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
 /// runtime fallback would need the box).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_bin_opnd(auto opnd, auto other, auto other_orig, auto cands, auto kmap, auto bad) {
   if (al_eq(xa_air_v_op_tag(opnd), al_sym("var")) &&
     al_truthy(xa_sb_has_p(xa_air_v_op_arg1(opnd), cands)) &&
@@ -2002,6 +2031,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
 /// the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_scan_insts(auto insts, auto i, auto n, auto subst, auto valtbl, auto cands, auto kmap, auto bad) {
   if (i >= n) {
     return bad;
@@ -2081,6 +2111,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
 /// else it is bad. Returns `(bad . deps)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_edge_uses(auto args, auto qs, auto cands, auto bad, auto deps) {
   if (al_is_null(args)) {
     return al_cons(bad, deps);
@@ -2118,6 +2149,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
 /// bad. Returns `(bad . deps)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_scan_term(auto ops, auto cands, auto bpm, auto bad, auto deps) {
   if (al_is_null(ops)) {
     return al_cons(bad, deps);
@@ -2153,11 +2185,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a terminator that leaves the function (`ret`, `tailcall`, `trap`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_exit_op_p(auto top) {
   return (al_equal(top, "ret") || al_equal(top, "tailcall") || al_equal(top, "trap"));
 }
 
 /// Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_term_succs(auto ops, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -2171,6 +2205,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Successor names of a block (its terminator's branch targets).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_blk_succs(auto blk) {
   const auto term = xa_air_blk_term(blk);
   if (al_is_null(term)) {
@@ -2182,6 +2217,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
 /// only branches into `er`. Returns `(er . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_er_pass(auto blocks, auto b, auto exits_only, auto er, auto changed) {
   if (b < int64_t{0}) {
     return al_cons(er, changed);
@@ -2245,6 +2281,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The final-region blocks reachable from the names of `stk`, as a set.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_er_reach(auto stk, auto blocks, auto bidx, auto er, auto seen) {
   if (al_is_null(stk)) {
     return seen;
@@ -2268,6 +2305,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
 /// (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_evs(auto b, auto mat, auto r1) {
   const auto ms = xa_sb_get_val(b, mat);
   const auto rv = xa_sb_get_val(b, r1);
@@ -2335,6 +2373,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
 /// (`later`, where the same candidate counts too).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_pair_bad(auto ps, auto evs, auto later, auto anc, auto al, auto cands, auto ercs, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -2361,6 +2400,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolve the events of `p` and of each name of `qs`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_clash_all(auto p, auto qs, auto anc, auto al, auto cands, auto ercs, auto acc) {
   if (al_is_null(qs)) {
     return acc;
@@ -2380,6 +2420,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
 /// shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
 /// (`xa-air-h2l-fp-resolve`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_clash(auto p, auto q, auto anc, auto al, auto cands, auto ercs, auto acc) {
   const auto pm = xa_sb_get_val(p, anc);
   const auto ap = al_if(al_is_null(pm), [&]() { return al_list(p); }, [&]() { return al_map_keys(pm); });
@@ -2399,6 +2440,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_clash(auto us, auto vs, auto al, auto cands, auto ercs, auto acc) {
   if (al_is_null(us)) {
     return acc;
@@ -2415,6 +2457,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolve the origins of each loop-region alias between `u` and a name of `vs`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_clash1(auto u, auto vs, auto al, auto cands, auto ercs, auto acc) {
   if (al_is_null(vs)) {
     return acc;
@@ -2434,6 +2477,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
 /// a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
 /// its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_resolve(auto xs, auto cands, auto ercs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -2457,6 +2501,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The names of `xs` that set `m` holds, prepended to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_inter(auto xs, auto m, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -2468,6 +2513,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The names of `xs` other than `p`, prepended to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_drop_name(auto p, auto xs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -2494,6 +2540,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The names reachable from the names of `stk` along `rdeps`, as a set.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_anc(auto stk, auto rdeps, auto seen) {
   if (al_is_null(stk)) {
     return seen;
@@ -2537,6 +2584,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_edges_ops(auto ops, auto sn, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -2559,6 +2607,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
 /// prepended to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_edge_pairs(auto ps, auto args, auto cands, auto acc) {
   if (al_is_null(ps) || al_is_null(args)) {
     return acc;
@@ -2616,6 +2665,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_rdeps_pairs(auto prs, auto ncap, auto rb, auto acc) {
   if (al_is_null(prs)) {
     return acc;
@@ -2637,11 +2687,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_get(auto al, auto x, auto y) {
   return xa_sb_get_val(y, xa_sb_get_val(x, al));
 }
 
 /// Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_add(auto al, auto x, auto y, auto os) {
   const auto old = xa_air_h2l_fp_al_get(al, x, y);
   const auto nw = xa_air_l_rcc_name_set(
@@ -2662,6 +2714,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `dmap`) when its argument is or aliases that value. A fresh box producer of the loop body aliases nothing older,
 /// so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
 /// the origins of the shared box. Returns `(al . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_pass(auto es, auto bpm, auto er, auto cands, auto ncap, auto dmap, auto blkidx, auto idom, auto al, auto changed) {
   if (al_is_null(es)) {
     return al_cons(al, changed);
@@ -2696,6 +2749,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_edge(auto ps, auto prs, auto ncap, auto dmap, auto ti, auto idom, auto al, auto changed) {
   if (al_is_null(ps)) {
     return al_cons(al, changed);
@@ -2719,6 +2773,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_r1(auto y, auto a, auto qs, auto ncap, auto al, auto changed) {
   if (al_is_null(qs)) {
     return al_cons(al, changed);
@@ -2751,6 +2806,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
 /// live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_al_r2(auto y, auto a, auto zs, auto prs, auto dmap, auto ti, auto idom, auto al, auto changed) {
   if (al_is_null(zs)) {
     return al_cons(al, changed);
@@ -2834,6 +2890,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_cand_blk_ps(auto ps, auto b, auto in_er, auto cands, auto dmap, auto ercs) {
   if (al_is_null(ps)) {
     return al_cons(dmap, ercs);
@@ -2988,6 +3045,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_prune(auto names, auto deps, auto keep, auto changed) {
   if (al_is_null(names)) {
     return al_cons(keep, changed);
@@ -3004,6 +3062,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every name of a list is in set `m`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_all_in_p(auto xs, auto m) {
   if (al_is_null(xs)) {
     return true;
@@ -3035,6 +3094,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_memo_pass(auto names, auto deps, auto keep, auto memo, auto changed) {
   if (al_is_null(names)) {
     return al_cons(memo, changed);
@@ -3158,6 +3218,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Assign fresh raw `f64` names (and memo `val` names where `memo` asks) to each selected parameter: returns
 /// `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
 /// block starts with).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_names(auto names, auto memo, auto conv, auto seed, auto st) {
   if (al_is_null(names)) {
     return al_cons(al_cons(conv, seed), st);
@@ -3198,6 +3259,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Raw f64 operand and (when `want-memo`) memo operand for edge argument `a` into a selected parameter: a selected
 /// parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
 /// else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_edge_arg(auto a, auto conv, auto want_memo, auto st) {
   const auto v = xa_air_v_op_arg1(a);
   const auto c = xa_sb_get_val(v, conv);
@@ -3226,6 +3288,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
 /// Returns `(args . st)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_edge_args(auto args, auto qs, auto conv, auto racc, auto macc, auto st) {
   if (al_is_null(args)) {
     return al_cons(xa_append_fast(al_reverse(racc), al_reverse(macc)), st);
@@ -3257,6 +3320,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_term_ops(auto ops, auto conv, auto bpm, auto acc, auto st) {
   if (al_is_null(ops)) {
     return al_cons(al_reverse(acc), st);
@@ -3388,6 +3452,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Re-box unboxed parameter `p` (`c` = `(raw . memo-or-nil)`) once: its non-nil memo (the original box, keeping its
 /// identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
 /// consumers keep the raw register through `f64-unbox-map`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fp_mat_one(auto p, auto c, auto st) {
   const auto src = xa_air_h2l_st_src(st);
   const auto r = [&]() -> AlVal {
@@ -3452,6 +3517,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L.
+// local
 [[nodiscard]] AlVal xa_air_h2l_insts_loop(auto insts, auto i, auto n, auto valtbl, auto blocks, auto st) {
   if (i >= n) {
     return st;
@@ -3560,6 +3626,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
 /// `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
+// local
 [[nodiscard]] AlVal xa_air_h2l_blks_loop_term(auto blocks, auto b, auto nb, auto valtbl, auto bvt, auto fp, auto up, auto seed, auto insts, auto term, auto st1, auto st) {
   const auto st2 = xa_air_h2l_vs_leave(
     b,
@@ -3603,6 +3670,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Append all deferred per-function shared cold trap blocks at the end of the lowered function.
+// local
 [[nodiscard]] AlVal xa_air_h2l_emit_shared_trap_blks(auto ents, auto st) {
   if (al_is_null(ents)) {
     return st;
@@ -3638,6 +3706,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_const_idx(auto io, auto valtbl, auto blocks) {
   const auto is_i64 = al_equal(xa_air_v_op_type(io, valtbl), "i64");
   return xa_air_h2l_const_nonneg_idx(
@@ -3663,6 +3732,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// polymorphic `len` (which accepts strings, lists and maps and verifies no vector kind at all) and one tag per
 /// vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
 /// dominating read produced under one kind never stands in for a read that must still verify a different one.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_len_kt(auto cn) {
   if (al_equal(cn, "rt_b_len")) {
     return "gen";
@@ -3713,6 +3783,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
 /// each one was established by a routine that proved its container kind before returning the element/byte count.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_kind_tags() {
   return al_list("vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str");
 }
@@ -3729,6 +3800,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
 /// and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_neg_idx(auto io, auto valtbl, auto blocks) {
   const auto is_i64 = al_equal(xa_air_v_op_type(io, valtbl), "i64");
   const auto k = [&]() -> AlVal {
@@ -3862,6 +3934,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_key(auto tag, auto root, auto k) {
   if (al_is_null(k)) {
     return xa_cat3(tag, "|", root);
@@ -3897,6 +3970,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_rel(auto op) {
   if (al_equal(op, "h.fx.ge") || al_equal(op, "h.ge")) {
     return al_sym("ge");
@@ -3914,6 +3988,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Relation with its operands swapped.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_flip(auto rel) {
   if (al_eq(rel, al_sym("ge"))) {
     return al_sym("le");
@@ -3942,6 +4017,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
 /// verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
 /// from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_exact_key(auto root, auto kt) {
   return xa_cat4("E|", kt, "|", root);
 }
@@ -3958,6 +4034,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Exact length proven for `root` under verified kind `kt`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_exact_get(auto root, auto kt, auto ml) {
   if (al_is_null(root) || al_is_null(kt)) {
     return nullptr;
@@ -3970,6 +4047,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// by the fact's kind may use this: a fact of any vector family proves both the kind and the element count a
 /// polymorphic `len` would return, and every negative constant index resolves against that same count once the
 /// read's own kind check has passed.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_exact_any(auto root, auto kts, auto ml) {
   if (al_is_null(root) || al_is_null(kts)) {
     return nullptr;
@@ -3987,6 +4065,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// whose own verification the fact's kind implies may use it: every family's fact proves both the kind and the
 /// element count `len` returns, and a negative constant index resolves against that count once the read's own kind
 /// check has passed.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_exact_any_kind(auto root, auto ml) {
   const auto g = xa_air_h2l_vs_exact_get(root, "gen", ml);
   if (al_is_null(g)) {
@@ -3997,6 +4076,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_bound(auto rel, auto truth, auto k) {
   if (al_truthy(truth) && (al_eq(rel, al_sym("ge")) || al_eq(rel, al_sym("eq")))) {
     return k;
@@ -4015,6 +4095,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// length-read results to `(root . kind)`, the value read and the kind that read verified) with a fixnum constant
 /// raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
 /// later length reads verifying the same kind, and proves constant indices in bounds).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_cond_fact(auto c_op, auto truth, auto valtbl, auto blocks, auto lenof, auto ml) {
   const auto ins = al_if(al_eq(xa_air_v_op_tag(c_op), al_sym("var")), [&]() { return xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), valtbl, blocks); }, [&]() { return nullptr; });
   if (al_is_null(ins)) {
@@ -4050,6 +4131,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
 /// `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_edge_fact(auto p, auto b, auto blocks, auto subst, auto valtbl, auto lenof, auto ml) {
   const auto term = xa_air_blk_term(al_vec_ref(blocks, p));
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -4092,6 +4174,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Truth of comparison `ins` (a length read against a fixnum constant, either operand order) implied by the proven
 /// minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
 /// `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_cmp_truth(auto op, auto ins, auto valtbl, auto blocks, auto lenof, auto ml) {
   const auto rel = xa_air_h2l_vs_rel(op);
   const auto args = xa_air_inst_args(ins);
@@ -4145,6 +4228,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Extract the `var` operand when `c-op` is `l.eq (l.and (l.load i64 v -5) 248) 104`, proving `v` is a plain
 /// tag-5 boxed vector (subtag 104); returns its resolved root name or nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_plain_cond_root(auto c_op, auto subst, auto valtbl, auto blocks) {
   const auto cins = al_if(al_eq(xa_air_v_op_tag(c_op), al_sym("var")), [&]() { return xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), valtbl, blocks); }, [&]() { return nullptr; });
   if (al_is_null(cins) ||
@@ -4202,6 +4286,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_edge_plain(auto p, auto b, auto blocks, auto subst, auto valtbl, auto plain) {
   const auto term = xa_air_blk_term(al_vec_ref(blocks, p));
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -4229,6 +4314,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Extract vector root for dynamic-index `h.vec.ref` / `rt_b_at` (for recording plain-vec reads).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_dyn_vec_root(auto ins, auto subst) {
   const auto op0 = xa_air_inst_op(ins);
   const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
@@ -4251,6 +4337,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect resolved SSA variable names of `h.vec.new` arguments (<= 12 elements, all `'var`), or nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_vn_args(auto args, auto subst, auto cse, auto acc) {
   if (al_is_null(args)) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4265,6 +4352,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Recognize `(l.load (imm-type "val") v (imm-i off))` at a plain-vector element slot (`off = 11 + 8*k`, `k >= 0`),
 /// returning `(root . k)` or nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_vload_slot(auto ins, auto subst) {
   const auto op0 = xa_air_inst_op(ins);
   const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
@@ -4293,6 +4381,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_call_clobbers_p(auto ins) {
   const auto op0 = xa_air_inst_op(ins);
   const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
@@ -4324,6 +4413,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Look up an intra-block forwarded element variable from `vne` (`root -> elem-vec`) for slot `k`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_vne_get(auto root, auto k, auto vne) {
   if ((al_len(vne) == int64_t{0}) || al_is_null(root) || al_is_null(k) || (k < int64_t{0})) {
     return nullptr;
@@ -4343,6 +4433,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when element read `tag` on `root` may stand in for a dominated identical read: never for `at` ("A": each read
 /// of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
 /// with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_reuse_p(auto tag, auto root, auto ml) {
   return (al_equal(tag, "R") && (!(al_is_null(xa_sb_get_val(al_cat("P|", root), ml)))));
 }
@@ -4350,6 +4441,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Result of a dominating length read of `root` that a polymorphic `len` read may stand down for: any typed
 /// family's read, which verified its kind and returned the same element count `len` would. The reverse never
 /// holds, so a typed read only ever reuses its own kind's key.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_gen_prev(auto root, auto kts, auto avail) {
   if (al_is_null(kts)) {
     return nullptr;
@@ -4364,6 +4456,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walk block instructions in order, recording verified vector shapes and redundant reads.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_insts(auto insts, auto i, auto n, auto subst, auto valtbl, auto blocks, auto data_map, auto cse_ok, auto avail, auto ml, auto plain, auto vne, auto acc) {
   if (i >= n) {
     return al_cons(al_list(avail, ml, plain), acc);
@@ -4740,6 +4833,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some name of `xs` is a member of `ys`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_any_mem_p(auto xs, auto ys) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -4762,6 +4856,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Equal-length class of `r`, which always contains `r` itself.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_class(auto r, auto ml) {
   const auto q = xa_sb_get_val(al_cat("Q|", r), ml);
   if (al_is_null(q)) {
@@ -4772,6 +4867,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_put_class(auto ms, auto cls, auto ml) {
   if (al_is_null(ms)) {
     return ml;
@@ -4799,6 +4895,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_minlen_loop(auto ms, auto ml, auto best) {
   if (al_is_null(ms)) {
     return best;
@@ -4813,6 +4910,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Proven minimum length of `r` through its equal-length class, or nil when none is positive.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_minlen(auto r, auto ml) {
   const auto m = xa_air_h2l_bce_minlen_loop(xa_air_h2l_bce_class(r, ml), ml, int64_t{0});
   if (m > int64_t{0}) {
@@ -4830,6 +4928,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_add_kb(auto i, auto k, auto ml) {
   const auto cur = xa_sb_get_val(al_cat("K|", i), ml);
   if ((k < int64_t{1}) || (k > int64_t{268435454}) || (al_is_int(cur) && (cur <= k))) {
@@ -4840,6 +4939,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record `i >= 0`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_add_ge0(auto i, auto ml) {
   if (al_is_null(i)) {
     return ml;
@@ -4859,6 +4959,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_ge0_p(auto op, auto subst, auto valtbl, auto blocks, auto ml) {
   const auto k = xa_air_h2l_bce_const(op, valtbl, blocks);
   if (!al_is_null(k)) {
@@ -4870,6 +4971,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when value `r` is bounded above by a length or a constant.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_bounded_p(auto r, auto ml) {
   return ((!(al_is_null(xa_sb_get_val(al_cat("B|", r), ml)))) ||
     (!(al_is_null(xa_sb_get_val(al_cat("K|", r), ml)))));
@@ -4877,6 +4979,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
 /// `truth` implies for `i`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_cint(auto rel, auto truth, auto k) {
   if (al_truthy(truth) && al_eq(rel, al_sym("lt"))) {
     return al_cons(nullptr, k);
@@ -4905,6 +5008,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
 /// bound gives `K|i`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_idx_const(auto i, auto rel, auto truth, auto k, auto ml) {
   const auto iv = xa_air_h2l_bce_cint(rel, truth, k);
   if (al_is_null(i) || al_is_null(iv)) {
@@ -4920,6 +5024,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_idx_len(auto i, auto rel, auto truth, auto r, auto ml) {
   if ((!al_is_null(i)) &&
     (!al_is_null(r)) &&
@@ -5009,6 +5114,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
 /// above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_add_fact(auto op, auto ins, auto subst, auto valtbl, auto blocks, auto ml) {
   const auto args = xa_air_inst_args(ins);
   const auto dsts = xa_air_inst_dsts(ins);
@@ -5068,6 +5174,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_var_read_ops(auto v_op, auto i_op, auto subst, auto valtbl, auto blocks) {
   const auto r = xa_air_h2l_vs_root(v_op, subst);
   const auto ir = xa_air_h2l_vs_root(i_op, subst);
@@ -5083,6 +5190,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
 /// class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_inb_p(auto r, auto i, auto ml) {
   return al_and(
     (!(al_is_null(xa_sb_get_val(al_cat("Z|", i), ml)))),
@@ -5122,6 +5230,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
 /// relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_induct(auto b, auto blocks, auto preds_m, auto subst, auto valtbl, auto ends, auto deny, auto ml, auto obl) {
   const auto blk = al_vec_ref(blocks, b);
   const auto ps = xa_air_blk_params(blk);
@@ -5174,6 +5283,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_induct_edges(auto preds, auto j, auto pn, auto bname, auto blocks, auto subst, auto valtbl, auto ends, auto acc) {
   if (al_is_null(preds)) {
     return al_cons(true, acc);
@@ -5217,6 +5327,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
 /// that block is not walked yet): `(ok . obligations)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_induct_args(auto eds, auto j, auto pn, auto pend, auto subst, auto valtbl, auto blocks, auto acc) {
   if (al_is_null(eds)) {
     return al_cons(true, acc);
@@ -5857,6 +5968,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
 /// length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
 /// one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_param_facts(auto ps, auto cls, auto ml) {
   if (al_is_null(ps)) {
     return ml;
@@ -5921,6 +6033,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
 /// to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
 /// fail. Nil when nothing applies.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_len_exact(auto kt, auto root, auto ins, auto valtbl, auto blocks, auto ml) {
   if (al_equal(kt, "gen")) {
     return xa_air_h2l_vs_exact_any_kind(root, ml);
@@ -5934,6 +6047,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_kt_kind(auto kt) {
   if (al_equal(kt, "f64v")) {
     return "f64-vec";
@@ -5952,6 +6066,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
 /// that kind defining it.
+// local
 [[nodiscard]] AlVal xa_air_h2l_bce_kind_proven_p(auto k, auto ins, auto valtbl, auto blocks) {
   const auto args = xa_air_inst_args(ins);
   const auto op = al_if((al_is_str(k) && (xa_list_len(args) == int64_t{2})), [&]() { return al_nth(int64_t{1}, args); }, [&]() { return nullptr; });
@@ -5984,6 +6099,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
 /// `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_dom_below_p(auto x, auto b, auto d, auto idom, auto n) {
   if (x == b) {
     return true;
@@ -6003,6 +6119,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// blocks `b` dominates. Every path into `b` then crosses that edge first, and back edges change no value defined
 /// before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
 /// dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_fwd_edge_p(auto ps, auto d, auto b, auto idom, auto seen_d) {
   if (al_is_null(ps)) {
     return seen_d;
@@ -6056,6 +6173,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
 /// plus its single-predecessor edge facts and its loop-header induction facts (entry seeds any certified twin shape).
 /// Returns `(acc obligations ends)`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_walk(auto rpo, auto blocks, auto idom, auto preds_m, auto subst, auto valtbl, auto data_map, auto cse_ok, auto ends, auto acc, auto deny, auto obl, auto tw_seed) {
   if (al_is_null(rpo)) {
     return al_list(acc, obl, ends);
@@ -6129,6 +6247,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
 /// failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_fix_walk(auto rpo, auto blocks, auto idom, auto preds_m, auto subst, auto valtbl, auto data_map, auto cse_ok, auto deny, auto round, auto tw_seed) {
   const auto w = xa_air_h2l_vs_walk(
     rpo,
@@ -6367,6 +6486,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
 /// true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
 /// dominates that target (`xa-air-h2l-emit-is-br`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_blocks(auto blocks, auto nb, auto blkidx, auto emap, auto irefs) {
   const auto cands = xa_air_h2l_fuse_cands(blocks, int64_t{0}, nb, blkidx, emap, irefs, AlMap{});
   if (al_len(cands) == int64_t{0}) {
@@ -6385,6 +6505,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_cands(auto blocks, auto b, auto nb, auto blkidx, auto emap, auto irefs, auto acc) {
   if (b >= nb) {
     return acc;
@@ -6403,6 +6524,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_cand(auto blk, auto blkidx, auto emap, auto irefs) {
   const auto term = xa_air_blk_term(blk);
   const auto insts = xa_air_blk_insts(blk);
@@ -6463,6 +6585,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the candidates' test result names.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_cvars(auto ks, auto cands, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -6476,6 +6599,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_uses(auto blocks, auto b, auto nb, auto cset, auto acc) {
   if (b >= nb) {
     return acc;
@@ -6495,6 +6619,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Count candidate uses in the operands of instructions `i..n-1`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_uses_insts(auto insts, auto i, auto n, auto cset, auto acc) {
   if (i >= n) {
     return acc;
@@ -6510,6 +6635,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_count_ops(auto ops, auto cset, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -6549,6 +6675,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Keep the candidates whose test result is used exactly once (by their own `br`).
+// local
 [[nodiscard]] AlVal xa_air_h2l_fuse_keep(auto ks, auto cands, auto uses, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -6566,6 +6693,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Lower a fused vector-family test and `br` (`xa-air-h2l-fuse-blocks` entry `fz`) into tag-5 and header-subtag
 /// branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
 /// test is: its first vector read reuses the subtag instead of reloading the header.
+// local
 [[nodiscard]] AlVal xa_air_h2l_emit_is_br(auto fz, auto st) {
   const auto x_op = xa_air_h2l_subst_op(al_nth(int64_t{1}, fz), xa_air_h2l_st_subst(st));
   const auto subtags = al_nth(int64_t{2}, fz);
@@ -6629,6 +6757,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_emit_subtag_br(auto subv, auto subtags, auto tblk, auto fblk, auto src, auto st) {
   const auto cr = xa_air_h2l_emit_fresh(
     "b1",
@@ -6654,6 +6783,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy of the 9-slot vector shape state `vs` with slot `i` replaced by `v`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_with(auto vs, auto i, auto v) {
   return std::vector<AlVal>{
     al_if((i == int64_t{0}), [&]() { return v; }, [&]() { return al_at_c<0>(vs); }),
@@ -6671,6 +6801,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Finish lowering block `b`: remember its published headers for the blocks it dominates.
+// local
 [[nodiscard]] AlVal xa_air_h2l_vs_leave(auto b, auto st) {
   const auto vs = xa_air_h2l_st_vs(st);
   if (al_is_null(vs)) {
@@ -6933,6 +7064,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Legalize every function in a module from AIR-H to AIR-L in order.
+// local
 [[nodiscard]] AlVal xa_air_h2l_fns_loop(auto fns, auto data_map, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);

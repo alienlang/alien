@@ -30,7 +30,8 @@ fn xa_chk_i32_lbl(n: i64, lbl: Val) -> Val {
 }
 
 /// Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-pub fn xa_mem_tail_len(base: i64, disp: i64) -> i64 {
+// local
+fn xa_mem_tail_len(base: i64, disp: i64) -> i64 {
     let bl = (base & 7);
     let sib = (if (bl == 4) { 1 } else { 0 });
     if ((disp == 0) && (!(bl == 5))) {
@@ -53,7 +54,8 @@ pub fn xa_idx_disp(ins: Vec<Val>) -> i64 {
 }
 
 /// Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-pub fn xa_idx_disp_tail_len(base: i64, disp: i64) -> i64 {
+// local
+fn xa_idx_disp_tail_len(base: i64, disp: i64) -> i64 {
     let bl = (base & 7);
     if ((disp == 0) && (!(bl == 5))) {
         2
@@ -85,7 +87,8 @@ pub fn xa_align64_pad(n: i64) -> i64 {
 }
 
 /// Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos.
-pub fn xa_align_op_pad(ins: Val, pos: i64, mask: i64) -> i64 {
+// local
+fn xa_align_op_pad(ins: Val, pos: i64, mask: i64) -> i64 {
     if pairp(tail(ins)) {
         nth(1, ins)
     } else {
@@ -409,7 +412,8 @@ pub fn xa_movri_size(dst: Val, imm: Val) -> Val {
 }
 
 /// Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
-pub fn xa_testri_size(dst: Val, imm: Val) -> Val {
+// local
+fn xa_testri_size(dst: Val, imm: Val) -> Val {
     if ((imm >= 0) && (imm <= 127)) {
         xa_testri8_size(dst)
     } else {
@@ -418,7 +422,8 @@ pub fn xa_testri_size(dst: Val, imm: Val) -> Val {
 }
 
 /// Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
-pub fn xa_testri8_size(dst: Val) -> Val {
+// local
+fn xa_testri8_size(dst: Val) -> Val {
     if (dst == 0) {
         2
     } else if (dst <= 3) {
@@ -429,7 +434,8 @@ pub fn xa_testri8_size(dst: Val) -> Val {
 }
 
 /// Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
-pub fn xa_imm8_or32_size(imm: Val) -> Val {
+// local
+fn xa_imm8_or32_size(imm: Val) -> Val {
     if al_truthy(&(xa_i8_fits(imm))) {
         4
     } else {
@@ -449,7 +455,8 @@ pub fn xa_aluri_size(dst: Val, imm: Val) -> Val {
 }
 
 /// x86 has an implicit-one immediate shift encoding that omits the count byte.
-pub fn xa_shiftri_size(cnt: Val) -> Val {
+// local
+fn xa_shiftri_size(cnt: Val) -> Val {
     if (cnt == 1) {
         3
     } else {
@@ -458,7 +465,8 @@ pub fn xa_shiftri_size(cnt: Val) -> Val {
 }
 
 /// Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
-pub fn xa_alu_rr_opcode(op: Val) -> Val {
+// local
+fn xa_alu_rr_opcode(op: Val) -> Val {
     match op {
         23 => {
             1
@@ -494,7 +502,8 @@ pub fn xa_alu_rr_opcode(op: Val) -> Val {
 }
 
 /// Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
-pub fn xa_alu_ri_ext(op: Val) -> Val {
+// local
+fn xa_alu_ri_ext(op: Val) -> Val {
     match op {
         11 => {
             0
@@ -518,7 +527,8 @@ pub fn xa_alu_ri_ext(op: Val) -> Val {
 }
 
 /// Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
-pub fn xa_unary_ext(op: Val) -> Val {
+// local
+fn xa_unary_ext(op: Val) -> Val {
     match op {
         62 => {
             2
@@ -542,7 +552,8 @@ pub fn xa_unary_ext(op: Val) -> Val {
 }
 
 /// Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
-pub fn xa_shift_ext(op: Val) -> Val {
+// local
+fn xa_shift_ext(op: Val) -> Val {
     match op {
         34 => {
             4
@@ -557,7 +568,8 @@ pub fn xa_shift_ext(op: Val) -> Val {
 }
 
 /// Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
-pub fn xa_alist_get_val(k: Val, xs: Val) -> Val {
+// local
+fn xa_alist_get_val(k: Val, xs: Val) -> Val {
     if xs.is_none() {
         None
     } else {
@@ -610,12 +622,14 @@ pub fn xa_push_ascii_raw(s: Val, acc: Val) -> Val {
 }
 
 /// Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
-pub fn xa_enc_rr_word(opc: i64, dst: i64, src: i64) -> i64 {
+// local
+fn xa_enc_rr_word(opc: i64, dst: i64, src: i64) -> i64 {
     (216172782126366792 | ((if (src >= 8) { 4 } else { 0 }) | ((if (dst >= 8) { 1 } else { 0 }) | (al_wrap((opc << 8)) | (al_wrap(((src & 7) << 19)) | al_wrap(((dst & 7) << 16)))))))
 }
 
 /// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-pub fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
     cons(xa_enc_rr_word(137, dst, src), acc)
 }
 
@@ -1392,7 +1406,8 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
 
 /// Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 /// Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
-pub fn xa_enc_fence_raw(k: Val, acc: Val) -> Val {
+// local
+fn xa_enc_fence_raw(k: Val, acc: Val) -> Val {
     if (k == 0) {
         cons(xa_pk3(15, 174, 232), acc)
     } else if (k == 1) {
@@ -1775,12 +1790,14 @@ pub fn xa_gas_avx2_int(op: Val, ins: Val) -> Val {
 }
 
 /// Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
-pub fn xa_enc_gsbase_raw(ext: Val, r: Val, acc: Val) -> Val {
+// local
+fn xa_enc_gsbase_raw(ext: Val, r: Val, acc: Val) -> Val {
     cons(xa_pk5(243, xa_rex_b(xa_reg_hi(r)), 15, 174, xa_modrm(3, ext, xa_reg_lo(r))), acc)
 }
 
 /// Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
-pub fn xa_enc_jmps_raw_to(lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+// local
+fn xa_enc_jmps_raw_to(lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let dst = xa_lookup_label(lbl, lbls);
     let nxt = al_wrap((vaddr + 2));
     let rel = al_wrap((dst - nxt));
@@ -1792,7 +1809,8 @@ pub fn xa_enc_jmps_raw_to(lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
 }
 
 /// Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
-pub fn xa_enc_jccs_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+// local
+fn xa_enc_jccs_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let ccnum = xa_cc_code(cc);
     let dst = xa_lookup_label(lbl, lbls);
     let nxt = al_wrap((vaddr + 2));
@@ -1806,7 +1824,8 @@ pub fn xa_enc_jccs_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Va
 }
 
 /// Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
-pub fn xa_enc_rel5_dst(opc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_enc_rel5_dst(opc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
     let nxt = al_wrap((vaddr + 5));
     let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
     cons((360287970189639680 | (opc | al_wrap(((rel & 4294967295) << 8)))), acc)
@@ -1818,7 +1837,8 @@ pub fn xa_enc_rel5_raw(opc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> V
 }
 
 /// Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
-pub fn xa_enc_jcc_dst(cc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_enc_jcc_dst(cc: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
     let ccnum = xa_cc_code(cc);
     let nxt = al_wrap((vaddr + 6));
     let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
@@ -1834,7 +1854,8 @@ pub fn xa_enc_jcc_raw(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val
 }
 
 /// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
-pub fn xa_enc_movrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
     let r = xa_reg_hi(src);
     let b = xa_reg_hi(dst);
     let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
@@ -1846,7 +1867,8 @@ pub fn xa_enc_movrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
 }
 
 /// Emit a 32-bit XOR with only the REX bits needed to address extended registers.
-pub fn xa_enc_xorrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_xorrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
     let r = xa_reg_hi(src);
     let b = xa_reg_hi(dst);
     let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
@@ -1868,7 +1890,8 @@ pub fn xa_chk_reg16(r: Val, what: Val) -> Val {
 
 /// 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
 /// Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
-pub fn xa_enc_ror32_raw(dst: Val, cnt: Val, acc: Val) -> Val {
+// local
+fn xa_enc_ror32_raw(dst: Val, cnt: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(dst, "ror-ri32");
     let mrm = xa_modrm(3, 1, xa_reg_lo(d));
     let c = xa_chk_shift(cnt);
@@ -1891,7 +1914,8 @@ pub fn xa_enc_ror64_raw(dst: Val, cnt: Val, acc: Val) -> Val {
 }
 
 /// Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
-pub fn xa_enc_bswap32_raw(dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_bswap32_raw(dst: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(dst, "bswap32");
     if (xa_reg_hi(d) == 1) {
         cons(xa_pk3(65, 15, al_wrap((200 + xa_reg_lo(d)))), acc)
@@ -1901,13 +1925,15 @@ pub fn xa_enc_bswap32_raw(dst: Val, acc: Val) -> Val {
 }
 
 /// Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
-pub fn xa_enc_bswap64_raw(dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_bswap64_raw(dst: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(dst, "bswap64");
     cons(xa_pk3(al_wrap((72 + xa_reg_hi(d))), 15, al_wrap((200 + xa_reg_lo(d)))), acc)
 }
 
 /// mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
-pub fn xa_enc_memop32_raw(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_memop32_raw(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
     let rr = xa_chk_reg16(r, "mov r32,[m]");
     let bb = xa_chk_reg16(base, "mov r32,[m]");
     if ((xa_reg_hi(rr) == 0) && (xa_reg_hi(bb) == 0)) {
@@ -1918,7 +1944,8 @@ pub fn xa_enc_memop32_raw(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> V
 }
 
 /// Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
-pub fn xa_enc_memop32_nr(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_memop32_nr(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
     let rl = xa_reg_lo(r);
     let bl = xa_reg_lo(base);
     let hassib = (bl == 4);
@@ -1945,7 +1972,8 @@ pub fn xa_enc_memop32_nr(opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Va
 }
 
 /// Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
-pub fn xa_chk_shift(n: Val) -> Val {
+// local
+fn xa_chk_shift(n: Val) -> Val {
     if ((n >= 0) && (n <= 31)) {
         n
     } else {
@@ -1954,14 +1982,16 @@ pub fn xa_chk_shift(n: Val) -> Val {
 }
 
 /// Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
-pub fn xa_enc_shiftcl_raw(ext: Val, dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_shiftcl_raw(ext: Val, dst: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
     let mrm = xa_modrm(3, ext, xa_reg_lo(dst));
     cons(xa_pk3(rex, 211, mrm), acc)
 }
 
 /// Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
-pub fn xa_enc_pushpop_raw(baseop: Val, r: Val, acc: Val) -> Val {
+// local
+fn xa_enc_pushpop_raw(baseop: Val, r: Val, acc: Val) -> Val {
     let opb = al_wrap((baseop + xa_reg_lo(r)));
     if (xa_reg_hi(r) == 1) {
         cons(xa_pk2(65, opb), acc)
@@ -1980,7 +2010,8 @@ pub fn xa_enc_pushi_raw(imm: Val, acc: Val) -> Val {
 }
 
 /// Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
-pub fn xa_enc_regff_raw(ext: Val, r: Val, acc: Val) -> Val {
+// local
+fn xa_enc_regff_raw(ext: Val, r: Val, acc: Val) -> Val {
     let mrm = xa_modrm(3, ext, xa_reg_lo(r));
     if (xa_reg_hi(r) == 1) {
         cons(xa_pk3(65, 255, mrm), acc)
@@ -1990,7 +2021,8 @@ pub fn xa_enc_regff_raw(ext: Val, r: Val, acc: Val) -> Val {
 }
 
 /// Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
-pub fn xa_enc_cmovcc_raw(cc: Val, dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_cmovcc_raw(cc: Val, dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
     let opc2 = (64 + xa_cc_code(cc));
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
@@ -2009,7 +2041,8 @@ pub fn xa_enc_imulrri_raw(dst: Val, src: Val, imm: Val, acc: Val) -> Val {
 }
 
 /// Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
-pub fn xa_enc_bsf_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_bsf_raw(dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk4(rex, 15, 188, mrm), acc)
@@ -2017,21 +2050,24 @@ pub fn xa_enc_bsf_raw(dst: Val, src: Val, acc: Val) -> Val {
 
 /// Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
 /// so the backend only selects it for an `l.ctz` operand proven nonzero.
-pub fn xa_enc_tzcnt_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_tzcnt_raw(dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk5(243, rex, 15, 188, mrm), acc)
 }
 
 /// Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
-pub fn xa_enc_bsr_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_bsr_raw(dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk4(rex, 15, 189, mrm), acc)
 }
 
 /// Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
-pub fn xa_enc_pfx_rexw_xr_raw(pfx: Val, opc2: Val, xmm: Val, gpr: Val, acc: Val) -> Val {
+// local
+fn xa_enc_pfx_rexw_xr_raw(pfx: Val, opc2: Val, xmm: Val, gpr: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(xmm), 0, xa_reg_hi(gpr));
     let mrm = xa_modrm(3, xa_reg_lo(xmm), xa_reg_lo(gpr));
     cons(xa_pk5(pfx, rex, 15, opc2, mrm), acc)
@@ -2054,12 +2090,14 @@ pub fn xa_enc_pfx_xmem_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, disp: Val, 
 }
 
 /// Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
-pub fn xa_enc_movdquxm_raw(xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movdquxm_raw(xmm: Val, base: Val, disp: Val, acc: Val) -> Val {
     xa_enc_pfx_xmem_raw(243, 111, xmm, base, disp, acc)
 }
 
 /// Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
-pub fn xa_enc_xx_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+// local
+fn xa_enc_xx_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "xx");
     let s = xa_chk_reg16(xsrc, "xx");
     let dhi = xa_reg_hi(d);
@@ -2073,7 +2111,8 @@ pub fn xa_enc_xx_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val
 }
 
 /// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
-pub fn xa_chk_u8(n: Val, what: Val) -> Val {
+// local
+fn xa_chk_u8(n: Val, what: Val) -> Val {
     if (numberp(n) && (!f64p(n)) && (n >= 0) && (n <= 255)) {
         n
     } else {
@@ -2082,7 +2121,8 @@ pub fn xa_chk_u8(n: Val, what: Val) -> Val {
 }
 
 /// Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
-pub fn xa_enc_xxi_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+// local
+fn xa_enc_xxi_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "xxi");
     let s = xa_chk_reg16(xsrc, "xxi");
     let ib = xa_chk_u8(imm8, "xxi");
@@ -2097,7 +2137,8 @@ pub fn xa_enc_xxi_raw(pfx: Val, opc2: Val, xdst: Val, xsrc: Val, imm8: Val, acc:
 }
 
 /// Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
-pub fn xa_enc_pfx_0f38_xx_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+// local
+fn xa_enc_pfx_0f38_xx_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "pfx-0f38");
     let s = xa_chk_reg16(xsrc, "pfx-0f38");
     let dhi = xa_reg_hi(d);
@@ -2111,7 +2152,8 @@ pub fn xa_enc_pfx_0f38_xx_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, acc: Va
 }
 
 /// Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
-pub fn xa_enc_pfx_0f3a_xxi_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+// local
+fn xa_enc_pfx_0f3a_xxi_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "pfx-0f3a");
     let s = xa_chk_reg16(xsrc, "pfx-0f3a");
     let ib = xa_chk_u8(imm8, "pfx-0f3a");
@@ -2126,7 +2168,8 @@ pub fn xa_enc_pfx_0f3a_xxi_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, imm8: 
 }
 
 /// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
-pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+// local
+fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "0f38-xx");
     let s = xa_chk_reg16(xsrc, "0f38-xx");
     let dhi = xa_reg_hi(d);
@@ -2140,7 +2183,8 @@ pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
 }
 
 /// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
-pub fn xa_enc_0f3a_xxi_raw(opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+// local
+fn xa_enc_0f3a_xxi_raw(opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "0f3a-xxi");
     let s = xa_chk_reg16(xsrc, "0f3a-xxi");
     let ib = xa_chk_u8(imm8, "0f3a-xxi");
@@ -2155,7 +2199,8 @@ pub fn xa_enc_0f3a_xxi_raw(opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val)
 }
 
 /// Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
-pub fn xa_enc_0f_xx_raw(opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+// local
+fn xa_enc_0f_xx_raw(opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "0f-xx");
     let s = xa_chk_reg16(xsrc, "0f-xx");
     let dhi = xa_reg_hi(d);
@@ -2169,7 +2214,8 @@ pub fn xa_enc_0f_xx_raw(opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
 }
 
 /// Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
-pub fn xa_enc_pmovmskb_raw(gpr: Val, xsrc: Val, acc: Val) -> Val {
+// local
+fn xa_enc_pmovmskb_raw(gpr: Val, xsrc: Val, acc: Val) -> Val {
     let ghi = xa_reg_hi(gpr);
     let xhi = xa_reg_hi(xsrc);
     let mrm = xa_modrm(3, xa_reg_lo(gpr), xa_reg_lo(xsrc));
@@ -2181,29 +2227,34 @@ pub fn xa_enc_pmovmskb_raw(gpr: Val, xsrc: Val, acc: Val) -> Val {
 }
 
 /// Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
-pub fn xa_enc_cvttsd2si_raw(gpr: Val, xmm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_cvttsd2si_raw(gpr: Val, xmm: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(gpr), 0, xa_reg_hi(xmm));
     let mrm = xa_modrm(3, xa_reg_lo(gpr), xa_reg_lo(xmm));
     cons(xa_pk5(242, rex, 15, 44, mrm), acc)
 }
 
 /// Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
-pub fn xa_vex_b1(r: Val, b: Val, m5: Val) -> Val {
+// local
+fn xa_vex_b1(r: Val, b: Val, m5: Val) -> Val {
     ((al_wrap((al_wrap((1 - r)) << 7)) | 64) | (al_wrap((al_wrap((1 - b)) << 5)) | m5))
 }
 
 /// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
-pub fn xa_vex_b2_pp(w: Val, vreg: Val, l: Val, pp: Val) -> Val {
+// local
+fn xa_vex_b2_pp(w: Val, vreg: Val, l: Val, pp: Val) -> Val {
     (al_wrap((w << 7)) | (al_wrap((al_wrap((15 - (vreg & 15))) << 3)) | (al_wrap((l << 2)) | pp)))
 }
 
 /// Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
-pub fn xa_vex_b2(w: Val, vreg: Val) -> Val {
+// local
+fn xa_vex_b2(w: Val, vreg: Val) -> Val {
     xa_vex_b2_pp(w, vreg, 1, 1)
 }
 
 /// Encode a 3-operand VEX register instruction with the selected vector length.
-pub fn xa_enc_vex_rrr_pp_raw(m5: Val, pp: Val, w: Val, l: Val, opc: Val, dst: Val, src1: Val, src2: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vex_rrr_pp_raw(m5: Val, pp: Val, w: Val, l: Val, opc: Val, dst: Val, src1: Val, src2: Val, acc: Val) -> Val {
     let b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src2), m5);
     let b2 = xa_vex_b2_pp(w, src1, l, pp);
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src2));
@@ -2211,17 +2262,20 @@ pub fn xa_enc_vex_rrr_pp_raw(m5: Val, pp: Val, w: Val, l: Val, opc: Val, dst: Va
 }
 
 /// Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
-pub fn xa_enc_vex_yyy_pp_raw(m5: Val, pp: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vex_yyy_pp_raw(m5: Val, pp: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
     xa_enc_vex_rrr_pp_raw(m5, pp, w, 1, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 /// Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
-pub fn xa_enc_vex_yyy_raw(m5: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vex_yyy_raw(m5: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
     xa_enc_vex_yyy_pp_raw(m5, 1, w, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 /// Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
-pub fn xa_enc_vex_ymem_pp_raw(m5: Val, pp: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vex_ymem_pp_raw(m5: Val, pp: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
     let b1 = xa_vex_b1(xa_reg_hi(yreg), xa_reg_hi(base), m5);
     let b2 = xa_vex_b2_pp(0, 0, 1, pp);
     let a1 = cons(xa_pk4(196, b1, b2, opc), acc);
@@ -2229,12 +2283,14 @@ pub fn xa_enc_vex_ymem_pp_raw(m5: Val, pp: Val, opc: Val, yreg: Val, base: Val, 
 }
 
 /// Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
-pub fn xa_enc_vex_ymem_raw(m5: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vex_ymem_raw(m5: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
     xa_enc_vex_ymem_pp_raw(m5, 1, opc, yreg, base, disp, acc)
 }
 
 /// Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
-pub fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc: Val) -> Val {
     let b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src), m5);
     let b2 = xa_vex_b2_pp(0, 0, 1, pp);
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
@@ -2242,7 +2298,8 @@ pub fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc:
 }
 
 /// Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
-pub fn xa_enc_fpx_raw(op: Val, ins: Val, acc: Val) -> Val {
+// local
+fn xa_enc_fpx_raw(op: Val, ins: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(nth(1, ins), "fpx");
     let s = nth(2, ins);
     let u = nth(3, ins);
@@ -2308,7 +2365,8 @@ pub fn xa_enc_fpx_raw(op: Val, ins: Val, acc: Val) -> Val {
 }
 
 /// Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
-pub fn xa_enc_vextractf128_raw(xdst: Val, ysrc: Val, imm8: Val, acc: Val) -> Val {
+// local
+fn xa_enc_vextractf128_raw(xdst: Val, ysrc: Val, imm8: Val, acc: Val) -> Val {
     let b1 = xa_vex_b1(xa_reg_hi(ysrc), xa_reg_hi(xdst), 3);
     let b2 = xa_vex_b2(0, 0);
     let mrm = xa_modrm(3, xa_reg_lo(ysrc), xa_reg_lo(xdst));
@@ -2316,13 +2374,15 @@ pub fn xa_enc_vextractf128_raw(xdst: Val, ysrc: Val, imm8: Val, acc: Val) -> Val
 }
 
 /// Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
-pub fn xa_enc_alurr_raw(ins: Val, op: Val, acc: Val) -> Val {
+// local
+fn xa_enc_alurr_raw(ins: Val, op: Val, acc: Val) -> Val {
     let operands = tail(ins);
     cons(xa_enc_rr_word(xa_alu_rr_opcode(op), head(operands), head(tail(operands))), acc)
 }
 
 /// Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
-pub fn xa_enc_ripop_dst(opc: Val, r: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_enc_ripop_dst(opc: Val, r: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
     let rex = xa_rex_w1(xa_reg_hi(r), 0);
     let mrm = xa_modrm(0, xa_reg_lo(r), 5);
     let nxt = al_wrap((vaddr + 7));
@@ -2339,7 +2399,8 @@ pub fn xa_enc_ripop_raw(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, acc: 
 }
 
 /// Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
-pub fn xa_enc_movdqu_xrip_dst(xmm: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movdqu_xrip_dst(xmm: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
     let x = xa_chk_reg16(xmm, "movdqu-xrip");
     let hi = xa_reg_hi(x);
     let mrm = xa_modrm(0, xa_reg_lo(x), 5);
@@ -2382,7 +2443,8 @@ pub fn xa_enc_movri_raw(dst: Val, imm: Val, acc: Val) -> Val {
 }
 
 /// Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
-pub fn xa_enc_movri_u32(hi: Val, dlo: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movri_u32(hi: Val, dlo: Val, imm: Val, acc: Val) -> Val {
     let opb = (184 + dlo);
     if (hi == 1) {
         cons(xa_pk2_u32(65, opb, imm), acc)
@@ -2392,7 +2454,8 @@ pub fn xa_enc_movri_u32(hi: Val, dlo: Val, imm: Val, acc: Val) -> Val {
 }
 
 /// Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
-pub fn xa_enc_memop_raw(w: Val, opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_memop_raw(w: Val, opc: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
     let rex = xa_rex(w, xa_reg_hi(r), 0, xa_reg_hi(base));
     let rl = xa_reg_lo(r);
     let bl = xa_reg_lo(base);
@@ -2407,7 +2470,8 @@ pub fn xa_enc_memop_raw(w: Val, opc: Val, r: Val, base: Val, disp: Val, acc: Val
 }
 
 /// Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
-pub fn xa_enc_mem0_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem0_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, acc: Val) -> Val {
     if al_truthy(&(hassib)) {
         cons(xa_pk4(rex, opc, mrm, 36), acc)
     } else {
@@ -2416,7 +2480,8 @@ pub fn xa_enc_mem0_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, acc: Val) -> V
 }
 
 /// Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
-pub fn xa_enc_mem8_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem8_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
     if al_truthy(&(hassib)) {
         cons(xa_pk5(rex, opc, mrm, 36, disp), acc)
     } else {
@@ -2425,7 +2490,8 @@ pub fn xa_enc_mem8_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc
 }
 
 /// Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
-pub fn xa_enc_mem32_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem32_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, acc: Val) -> Val {
     let d32 = xa_chk_i32(disp, "mem32");
     if al_truthy(&(hassib)) {
         cons(xa_pk1_u32(36, d32), cons(xa_pk3(rex, opc, mrm), acc))
@@ -2435,14 +2501,16 @@ pub fn xa_enc_mem32_raw(rex: Val, opc: Val, mrm: Val, hassib: Val, disp: Val, ac
 }
 
 /// Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
-pub fn xa_enc_popcnt_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_popcnt_raw(dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk5(243, rex, 15, 184, mrm), acc)
 }
 
 /// Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
-pub fn xa_enc_gsop_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
+// local
+fn xa_enc_gsop_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(r), 0, 0);
     let mrm = xa_modrm(0, xa_reg_lo(r), 4);
     let a1 = cons(xa_pk5(101, rex, opc, mrm, 37), acc);
@@ -2450,7 +2518,8 @@ pub fn xa_enc_gsop_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
 }
 
 /// Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
-pub fn xa_enc_mem_tail0_raw(rl: Val, bl: Val, hassib: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem_tail0_raw(rl: Val, bl: Val, hassib: Val, acc: Val) -> Val {
     let mrm = xa_modrm(0, rl, bl);
     if al_truthy(&(hassib)) {
         cons(xa_pk2(mrm, 36), acc)
@@ -2460,7 +2529,8 @@ pub fn xa_enc_mem_tail0_raw(rl: Val, bl: Val, hassib: Val, acc: Val) -> Val {
 }
 
 /// Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
-pub fn xa_enc_mem_tail8_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem_tail8_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) -> Val {
     let mrm = xa_modrm(1, rl, bl);
     if al_truthy(&(hassib)) {
         cons(xa_pk3(mrm, 36, disp), acc)
@@ -2470,7 +2540,8 @@ pub fn xa_enc_mem_tail8_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) 
 }
 
 /// Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
-pub fn xa_enc_mem_tail32_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem_tail32_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val) -> Val {
     let d32 = xa_chk_i32(disp, "mem-tail32");
     let mrm = xa_modrm(2, rl, bl);
     if al_truthy(&(hassib)) {
@@ -2481,7 +2552,8 @@ pub fn xa_enc_mem_tail32_raw(rl: Val, bl: Val, hassib: Val, disp: Val, acc: Val)
 }
 
 /// Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
-pub fn xa_enc_mem_tail_raw(rl: Val, bl: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mem_tail_raw(rl: Val, bl: Val, disp: Val, acc: Val) -> Val {
     let hassib = (bl == 4);
     if ((disp == 0) && (!(bl == 5))) {
         xa_enc_mem_tail0_raw(rl, bl, hassib, acc)
@@ -2493,7 +2565,8 @@ pub fn xa_enc_mem_tail_raw(rl: Val, bl: Val, disp: Val, acc: Val) -> Val {
 }
 
 /// Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
-pub fn xa_enc_lock0f_raw(opc2: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_lock0f_raw(opc2: Val, r: Val, base: Val, disp: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base));
     let rl = xa_reg_lo(r);
     let bl = xa_reg_lo(base);
@@ -2502,7 +2575,8 @@ pub fn xa_enc_lock0f_raw(opc2: Val, r: Val, base: Val, disp: Val, acc: Val) -> V
 }
 
 /// Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
-pub fn xa_enc_lockxchg_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_lockxchg_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base));
     let rl = xa_reg_lo(r);
     let bl = xa_reg_lo(base);
@@ -2511,7 +2585,8 @@ pub fn xa_enc_lockxchg_raw(r: Val, base: Val, disp: Val, acc: Val) -> Val {
 }
 
 /// Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
-pub fn xa_enc_movx_rm_raw(opc2: Val, rd: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movx_rm_raw(opc2: Val, rd: Val, base: Val, disp: Val, acc: Val) -> Val {
     let r = xa_chk_reg16(rd, "movx-rm");
     let b = xa_chk_reg16(base, "movx-rm");
     let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(b));
@@ -2520,7 +2595,8 @@ pub fn xa_enc_movx_rm_raw(opc2: Val, rd: Val, base: Val, disp: Val, acc: Val) ->
 }
 
 /// Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
-pub fn xa_enc_movzx_idx_disp_raw(opc2: Val, r: Val, base: Val, idx: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movzx_idx_disp_raw(opc2: Val, r: Val, base: Val, idx: Val, disp: Val, acc: Val) -> Val {
     if (idx == 4) {
         panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
     } else {
@@ -2541,7 +2617,8 @@ pub fn xa_enc_movzx_idx_disp_raw(opc2: Val, r: Val, base: Val, idx: Val, disp: V
 }
 
 /// Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
-pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
     if (idx == 4) {
         panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
     } else {
@@ -2569,7 +2646,8 @@ pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: 
 /// Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
 /// store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
 /// a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
-pub fn xa_xidx_size(ins: Val) -> Val {
+// local
+fn xa_xidx_size(ins: Val) -> Val {
     al_wrap((if (((head(ins) >= 210) && (nth(6, ins) >= 2)) ||
             (nth(1, ins) >= 8) ||
             (nth(2, ins) >= 8) ||
@@ -2583,7 +2661,8 @@ pub fn xa_xidx_size(ins: Val) -> Val {
 /// Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
 /// 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
 /// rsp index is rejected and r12 is a legal index.
-pub fn xa_enc_pfx_xidx_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_pfx_xidx_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, idx: Val, sc: Val, disp: Val, acc: Val) -> Val {
     let x = xa_chk_reg16(xmm, "pfx-xidx");
     let b = xa_chk_reg16(base, "pfx-xidx");
     let i = xa_chk_sib_idx(idx, sc);
@@ -2596,7 +2675,8 @@ pub fn xa_enc_pfx_xidx_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, idx: Val, s
 }
 
 /// Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
-pub fn xa_chk_sib_idx(idx: Val, sc: Val) -> Val {
+// local
+fn xa_chk_sib_idx(idx: Val, sc: Val) -> Val {
     let i = xa_chk_reg16(idx, "sib-index");
     if (i == 4) {
         panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
@@ -2609,7 +2689,8 @@ pub fn xa_chk_sib_idx(idx: Val, sc: Val) -> Val {
 
 /// Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 /// rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
-pub fn xa_enc_sib_tail_raw(rl: Val, b: Val, i: Val, sc: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_enc_sib_tail_raw(rl: Val, b: Val, i: Val, sc: Val, disp: Val, acc: Val) -> Val {
     let bl = xa_reg_lo(b);
     let sib = al_wrap((al_wrap((al_wrap((sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + xa_reg_lo(b)));
     if ((disp == 0) && (!(bl == 5))) {
@@ -2652,7 +2733,8 @@ pub fn xa_enc_vsib_raw(ins: Val, acc: Val) -> Val {
 }
 
 /// Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
-pub fn xa_enc_setcc_raw(cc: Val, dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_setcc_raw(cc: Val, dst: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(dst, "setcc");
     let opc2 = al_wrap((144 + xa_cc_code(cc)));
     let mrm = xa_modrm(3, 0, xa_reg_lo(d));
@@ -2666,7 +2748,8 @@ pub fn xa_enc_setcc_raw(cc: Val, dst: Val, acc: Val) -> Val {
 }
 
 /// Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
-pub fn xa_enc_movzx_rb_raw(dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movzx_rb_raw(dst: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(dst, "movzx-rb");
     let dl = xa_reg_lo(d);
     let mrm = xa_modrm(3, dl, dl);
@@ -2680,7 +2763,8 @@ pub fn xa_enc_movzx_rb_raw(dst: Val, acc: Val) -> Val {
 }
 
 /// Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32).
-pub fn xa_enc_mov_mi64_raw(base: Val, disp: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mov_mi64_raw(base: Val, disp: Val, imm: Val, acc: Val) -> Val {
     let b = xa_chk_reg16(base, "mov-mi64");
     let i32 = xa_chk_i32(imm, "mov-mi64");
     let rex = xa_rex(1, 0, 0, xa_reg_hi(b));
@@ -2691,7 +2775,8 @@ pub fn xa_enc_mov_mi64_raw(base: Val, disp: Val, imm: Val, acc: Val) -> Val {
 }
 
 /// Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
-pub fn xa_enc_mov_mr16_raw(base: Val, disp: Val, rs: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mov_mr16_raw(base: Val, disp: Val, rs: Val, acc: Val) -> Val {
     let b = xa_chk_reg16(base, "mov-mr16");
     let r = xa_chk_reg16(rs, "mov-mr16");
     let rhi = xa_reg_hi(r);
@@ -2705,7 +2790,8 @@ pub fn xa_enc_mov_mr16_raw(base: Val, disp: Val, rs: Val, acc: Val) -> Val {
 }
 
 /// Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
-pub fn xa_enc_movsx_rr_raw(wty: Val, rd: Val, rs: Val, acc: Val) -> Val {
+// local
+fn xa_enc_movsx_rr_raw(wty: Val, rd: Val, rs: Val, acc: Val) -> Val {
     let r = xa_chk_reg16(rd, "movsx-rr");
     let s = xa_chk_reg16(rs, "movsx-rr");
     let rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(s));
@@ -2727,7 +2813,8 @@ pub fn xa_enc_movsx_rr_raw(wty: Val, rd: Val, rs: Val, acc: Val) -> Val {
 }
 
 /// Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
-pub fn xa_enc_mov_gsi64_raw(off: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mov_gsi64_raw(off: Val, imm: Val, acc: Val) -> Val {
     let o32 = xa_chk_i32(off, "mov-gsi64-off");
     let i32 = xa_chk_i32(imm, "mov-gsi64-imm");
     let __th_1 = acc;
@@ -2737,14 +2824,16 @@ pub fn xa_enc_mov_gsi64_raw(off: Val, imm: Val, acc: Val) -> Val {
 }
 
 /// Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
-pub fn xa_enc_imulrr_raw(dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_enc_imulrr_raw(dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(dst), 0, xa_reg_hi(src));
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk4(rex, 15, 175, mrm), acc)
 }
 
 /// Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
-pub fn xa_enc_shiftr_raw(op: Val, dst: Val, cnt: Val, acc: Val) -> Val {
+// local
+fn xa_enc_shiftr_raw(op: Val, dst: Val, cnt: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
     let mrm = xa_modrm(3, xa_shift_ext(op), xa_reg_lo(dst));
     if (cnt == 1) {
@@ -2755,14 +2844,16 @@ pub fn xa_enc_shiftr_raw(op: Val, dst: Val, cnt: Val, acc: Val) -> Val {
 }
 
 /// Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
-pub fn xa_enc_unary_raw(op: Val, dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_unary_raw(op: Val, dst: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
     let mrm = xa_modrm(3, xa_unary_ext(op), xa_reg_lo(dst));
     cons(xa_pk3(rex, 247, mrm), acc)
 }
 
 /// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
-pub fn xa_enc_div32_raw(dst: Val, acc: Val) -> Val {
+// local
+fn xa_enc_div32_raw(dst: Val, acc: Val) -> Val {
     let mrm = xa_modrm(3, 6, xa_reg_lo(dst));
     if (dst >= 8) {
         cons(xa_pk3(65, 247, mrm), acc)
@@ -2772,7 +2863,8 @@ pub fn xa_enc_div32_raw(dst: Val, acc: Val) -> Val {
 }
 
 /// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
-pub fn xa_enc_testri_raw(dst: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_testri_raw(dst: Val, imm: Val, acc: Val) -> Val {
     if ((imm >= 0) && (imm <= 127)) {
         xa_enc_testri8_raw(dst, imm, acc)
     } else {
@@ -2796,7 +2888,8 @@ pub fn xa_enc_testri8_raw(dst: Val, imm: Val, acc: Val) -> Val {
 }
 
 /// Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
-pub fn xa_enc_aluri_raw(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_aluri_raw(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
     let rex = xa_rex(1, 0, 0, xa_reg_hi(dst));
     let ext = xa_alu_ri_ext(op);
     let mrm = xa_modrm(3, ext, xa_reg_lo(dst));
@@ -2859,7 +2952,8 @@ pub fn xa_pass1_data(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
 }
 
 /// Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
-pub fn xa_push_data_u64_raw(n: Val, acc: Val) -> Val {
+// local
+fn xa_push_data_u64_raw(n: Val, acc: Val) -> Val {
     if al_eq(n, 0) {
         cons(-8, acc)
     } else if ((n >= -1152921504606846976) && (n <= 1152921504606846975)) {
@@ -2911,7 +3005,8 @@ pub fn xa_pass2_raw_loop(insts: Val, pos: Val, vbase: Val, lbls: Val, acc: Val) 
 }
 
 /// Round a byte offset up to the next 4096-byte Linux ELF page boundary.
-pub fn xa_page_align(n: Val) -> Val {
+// local
+fn xa_page_align(n: Val) -> Val {
     let rem = al_mod(n, 4096);
     if (rem == 0) {
         n
@@ -2922,7 +3017,8 @@ pub fn xa_page_align(n: Val) -> Val {
 }
 
 /// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
-pub fn xa_push_elf_ehdr_phnum_raw(entry: Val, phnum: Val, acc: Val) -> Val {
+// local
+fn xa_push_elf_ehdr_phnum_raw(entry: Val, phnum: Val, acc: Val) -> Val {
     let __th_1 = acc;
     let __th_2 = cons(xa_pk4(127, 69, 76, 70), __th_1);
     let __th_3 = cons(xa_pk4(2, 1, 1, 0), __th_2);
@@ -2938,7 +3034,8 @@ pub fn xa_push_elf_ehdr_phnum_raw(entry: Val, phnum: Val, acc: Val) -> Val {
 }
 
 /// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-pub fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
+// local
+fn xa_push_elf_ehdr_raw(entry: Val, acc: Val) -> Val {
     xa_push_elf_ehdr_phnum_raw(entry, 2, acc)
 }
 
@@ -3004,7 +3101,8 @@ pub fn xa_push_elf_phdr_raw(flags: Val, off: Val, vaddr: Val, filesz: Val, memsz
 }
 
 /// Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
-pub fn xa_abs_val(n: Val) -> Val {
+// local
+fn xa_abs_val(n: Val) -> Val {
     if (n < 0) {
         (0 - n)
     } else {
@@ -3013,7 +3111,8 @@ pub fn xa_abs_val(n: Val) -> Val {
 }
 
 /// Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
-pub fn xa_pass1_align_loop(insts: Val, pos: Val, vbase: Val, acnt: Val, tbl: Val) -> Val {
+// local
+fn xa_pass1_align_loop(insts: Val, pos: Val, vbase: Val, acnt: Val, tbl: Val) -> Val {
     if insts.is_none() {
         cons(pos, tbl)
     } else {
@@ -3058,7 +3157,8 @@ pub fn xa_can_short_br_p(lbl: Val, va: Val, acnt: Val, tbl: Val, near_size: Val)
 }
 
 /// Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
-pub fn xa_relax_pass1_loop(insts: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
+// local
+fn xa_relax_pass1_loop(insts: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
     if insts.is_none() {
         vec![newp, tbl1, reverse(acc)]
     } else {
@@ -3090,14 +3190,16 @@ pub fn xa_relax_pass1_loop(insts: Val, oldp: Val, newp: Val, vbase: Val, acnt: V
 }
 
 /// Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
-pub fn xa_relax_p1_align16(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
+// local
+fn xa_relax_p1_align16(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
     let osz = xa_align16_pad(oldp);
     let nsz = xa_align16_pad(newp);
     xa_relax_pass1_loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1)), tbla, tbl1, cons(ins, acc))
 }
 
 /// Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
-pub fn xa_relax_p1_align8(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
+// local
+fn xa_relax_p1_align8(ins: Val, rem: Val, oldp: Val, newp: Val, vbase: Val, acnt: Val, tbla: Val, tbl1: Val, acc: Val) -> Val {
     let osz = xa_align8_pad(oldp);
     let nsz = xa_align8_pad(newp);
     xa_relax_pass1_loop(rem, al_wrap((oldp + osz)), al_wrap((newp + nsz)), vbase, al_wrap((acnt + 1)), tbla, tbl1, cons(ins, acc))
@@ -3201,7 +3303,8 @@ pub fn xa_stream_new(startpos: Val, seedtbl: Val) -> Val {
 }
 
 /// Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
-pub fn xa_stream_push_rel5(opc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_stream_push_rel5(opc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
     let pfx = xa_pk1(opc);
     let a1 = cons(pfx, acc);
     let nxt = al_wrap((vaddr + 5));
@@ -3210,7 +3313,8 @@ pub fn xa_stream_push_rel5(opc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
 }
 
 /// Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
-pub fn xa_stream_enc_rel5(opc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+// local
+fn xa_stream_enc_rel5(opc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let dst = xa_lbl_get_val(lbl, lbls);
     if dst.is_none() {
         xa_stream_push_rel5(opc, lbl, vaddr, acc)
@@ -3220,7 +3324,8 @@ pub fn xa_stream_enc_rel5(opc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -
 }
 
 /// Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
-pub fn xa_stream_push_jcc(cc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_stream_push_jcc(cc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
     let ccnum = xa_cc_code(cc);
     let opc2 = al_wrap((128 + ccnum));
     let pfx = xa_pk2(15, opc2);
@@ -3231,7 +3336,8 @@ pub fn xa_stream_push_jcc(cc: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
 }
 
 /// Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
-pub fn xa_stream_enc_jcc(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+// local
+fn xa_stream_enc_jcc(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let dst = xa_lbl_get_val(lbl, lbls);
     if dst.is_none() {
         xa_stream_push_jcc(cc, lbl, vaddr, acc)
@@ -3241,7 +3347,8 @@ pub fn xa_stream_enc_jcc(cc: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> 
 }
 
 /// Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
-pub fn xa_stream_push_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
+// local
+fn xa_stream_push_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, acc: Val) -> Val {
     let rex = xa_rex_w1(xa_reg_hi(r), 0);
     let mrm = xa_modrm(0, xa_reg_lo(r), 5);
     let pfx = (216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16)))));
@@ -3252,7 +3359,8 @@ pub fn xa_stream_push_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, acc: Val) ->
 }
 
 /// Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
-pub fn xa_stream_enc_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+// local
+fn xa_stream_enc_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let dst = xa_lbl_get_val(lbl, lbls);
     if dst.is_none() {
         xa_stream_push_ripop(opc, r, lbl, vaddr, acc)
@@ -3262,7 +3370,8 @@ pub fn xa_stream_enc_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, ac
 }
 
 /// Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
-pub fn xa_stream_enc_movdqu_xrip(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+// local
+fn xa_stream_enc_movdqu_xrip(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let dst = xa_lbl_get_val(lbl, lbls);
     if dst.is_none() {
         let x = xa_chk_reg16(xmm, "movdqu-xrip");
@@ -3278,7 +3387,8 @@ pub fn xa_stream_enc_movdqu_xrip(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc:
 
 /// Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 /// cons pair) for allocation-free short-branch checks.
-pub fn xa_pack_pos_acnt(pos: Val, acnt: Val) -> Val {
+// local
+fn xa_pack_pos_acnt(pos: Val, acnt: Val) -> Val {
     if ((pos >= 0) && (pos < 1099511627776) && (acnt >= 0) && (acnt < 1048576)) {
         (al_wrap((pos << 20)) | acnt)
     } else {
@@ -3287,7 +3397,8 @@ pub fn xa_pack_pos_acnt(pos: Val, acnt: Val) -> Val {
 }
 
 /// Apply the same rel8 bound to the compact streaming label table.
-pub fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val, near_size: Val) -> Val {
+// local
+fn xa_can_short_br_pos_p(lbl: Val, pos: Val, acnt: Val, tbl: Val, near_size: Val) -> Val {
     let info = xa_lbl_get_val(lbl, tbl);
     if info.is_none() {
         None
@@ -3530,7 +3641,8 @@ pub fn xa_relax_fn_events(evts: Val, newp: Val, vbase: Val, tbla: Val, usemap: V
 }
 
 /// Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
-pub fn xa_stream_fn_enc_inst(ins: Val, vaddr: Val, gtbl: Val, ltbl: Val, acc: Val) -> Val {
+// local
+fn xa_stream_fn_enc_inst(ins: Val, vaddr: Val, gtbl: Val, ltbl: Val, acc: Val) -> Val {
     let op = head(ins);
     match op {
         7 => {
@@ -3896,7 +4008,8 @@ pub fn xa_align_req_mask(insts: Val, m: i64) -> i64 {
 }
 
 /// Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
-pub fn xa_stream_fn_pass2(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
+// local
+fn xa_stream_fn_pass2(insts: Val, pos: Val, vbase: Val, gtbl: Val, ltbl: Val, brflags: Val, acc: Val) -> Val {
     if (((vbase & 63) == 0) || ((vbase & xa_align_req_mask(insts, 15)) == 0)) {
         xa_stream_fn_pass2_loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc)
     } else {
@@ -3952,7 +4065,8 @@ pub fn xa_stream_add_fn_ir(insts: Val, vbase: Val, sst: Val) -> Val {
 
 /// Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 /// `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
-pub fn xa_stream_resolve_rels_rev(rrels: Val, last: Val, cvbase: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_stream_resolve_rels_rev(rrels: Val, last: Val, cvbase: Val, tbl: Val, acc: Val) -> Val {
     if rrels.is_none() {
         acc.clone()
     } else {
@@ -3977,7 +4091,8 @@ pub fn xa_stream_resolve_rels_rev(rrels: Val, last: Val, cvbase: Val, tbl: Val, 
 }
 
 /// Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
-pub fn xa_stream_resolve_rels(rels: Val, last: Val, cvbase: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_stream_resolve_rels(rels: Val, last: Val, cvbase: Val, tbl: Val, acc: Val) -> Val {
     if rels.is_none() {
         None.clone()
     } else if tbl.is_none() {
@@ -3988,7 +4103,8 @@ pub fn xa_stream_resolve_rels(rels: Val, last: Val, cvbase: Val, tbl: Val, acc: 
 }
 
 /// Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
-pub fn xa_stream_resolve_chunk(el: Val, tbl: Val) -> Val {
+// local
+fn xa_stream_resolve_chunk(el: Val, tbl: Val) -> Val {
     let pvec = al_at(el, 0);
     let plen = al_at(el, 1);
     let rels = al_at(el, 2);
@@ -3998,7 +4114,8 @@ pub fn xa_stream_resolve_chunk(el: Val, tbl: Val) -> Val {
 }
 
 /// Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
-pub fn xa_stream_resolve_ref(el: Val, rem: Val, tbl: Val, out: Val) -> Val {
+// local
+fn xa_stream_resolve_ref(el: Val, rem: Val, tbl: Val, out: Val) -> Val {
     let lbl = head(el);
     let dst = xa_lookup_label(lbl, tbl);
     let nxt = tail(el);
@@ -4009,13 +4126,15 @@ pub fn xa_stream_resolve_ref(el: Val, rem: Val, tbl: Val, out: Val) -> Val {
 
 /// Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 /// `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
-pub fn xa_stream_resolve_chunk_task(task: Val) -> Val {
+// local
+fn xa_stream_resolve_chunk_task(task: Val) -> Val {
     let el = head(task);
     xa_stream_resolve_rels(al_at(el, 2), al_wrap((al_at(el, 1) - 1)), al_at(el, 3), tail(task), None)
 }
 
 /// Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
-pub fn xa_stream_collect_vec_tasks(revacc: Val, tbl: Val, cnt: Val, acc: Val) -> Val {
+// local
+fn xa_stream_collect_vec_tasks(revacc: Val, tbl: Val, cnt: Val, acc: Val) -> Val {
     if revacc.is_none() {
         cons(cnt, acc)
     } else {
@@ -4029,7 +4148,8 @@ pub fn xa_stream_collect_vec_tasks(revacc: Val, tbl: Val, cnt: Val, acc: Val) ->
 }
 
 /// Convert a list of tasks into a vector for `pmap-vec`.
-pub fn xa_stream_tasks_to_vec(xs: Val) -> Val {
+// local
+fn xa_stream_tasks_to_vec(xs: Val) -> Val {
     if xs.is_none() {
         vec![]
     } else {
@@ -4039,7 +4159,8 @@ pub fn xa_stream_tasks_to_vec(xs: Val) -> Val {
 
 /// Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
 /// patching scalar rel32 refs.
-pub fn xa_stream_resolve_par_loop(revacc: Val, tbl: Val, res_vec: Val, vidx: Val, out: Val) -> Val {
+// local
+fn xa_stream_resolve_par_loop(revacc: Val, tbl: Val, res_vec: Val, vidx: Val, out: Val) -> Val {
     if revacc.is_none() {
         out
     } else {
@@ -4060,7 +4181,8 @@ pub fn xa_stream_resolve_par_loop(revacc: Val, tbl: Val, res_vec: Val, vidx: Val
 }
 
 /// Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
-pub fn xa_stream_resolve_all(revacc: Val, tbl: Val, out: Val) -> Val {
+// local
+fn xa_stream_resolve_all(revacc: Val, tbl: Val, out: Val) -> Val {
     let vc = xa_stream_collect_vec_tasks(revacc, tbl, 0, None);
     let cnt = head(vc);
     if (cnt >= 4) {
@@ -4268,7 +4390,8 @@ pub fn xa_stream_finish_jit(sst: Val, udata: Val, jitvbase: Val) -> Val {
 }
 
 /// Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-pub fn xa_pk_hex_loop(val: i64, cnt: i64, acc: XaIrStrList) -> String {
+// local
+fn xa_pk_hex_loop(val: i64, cnt: i64, acc: XaIrStrList) -> String {
     if (cnt <= 0) {
         xa_join_rev(acc)
     } else {
@@ -4279,7 +4402,8 @@ pub fn xa_pk_hex_loop(val: i64, cnt: i64, acc: XaIrStrList) -> String {
 }
 
 /// Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-pub fn xa_pvec_chunk_hex_loop(pvec: Vec<i64>, plen: i64, rvec: Vec<i64>, rlen: i64, pi: i64, ri: i64, acc: XaIrStrList) -> String {
+// local
+fn xa_pvec_chunk_hex_loop(pvec: Vec<i64>, plen: i64, rvec: Vec<i64>, rlen: i64, pi: i64, ri: i64, acc: XaIrStrList) -> String {
     if (pi >= plen) {
         xa_join_rev(acc)
     } else {
@@ -4292,7 +4416,8 @@ pub fn xa_pvec_chunk_hex_loop(pvec: Vec<i64>, plen: i64, rvec: Vec<i64>, rlen: i
 }
 
 /// Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-pub fn xa_chunk_to_hex(ch: Val) -> String {
+// local
+fn xa_chunk_to_hex(ch: Val) -> String {
     if stringp(ch) {
         xa_hex_ascii(ch)
     } else if vecp(ch) {
@@ -4318,7 +4443,8 @@ pub fn xa_chunks_to_hex_loop(xs: Vec<Val>, acc: XaIrStrList) -> String {
 
 /// Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
 /// within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
-pub fn xa_chunks_to_hex_safe_loop(xs: Vec<Val>, tot: i64, acc: XaIrStrList) -> Val {
+// local
+fn xa_chunks_to_hex_safe_loop(xs: Vec<Val>, tot: i64, acc: XaIrStrList) -> Val {
     if xs.is_none() {
         if (tot <= 67108864) {
             xa_join_rev(acc)
@@ -4459,7 +4585,8 @@ pub fn xa_obj_x64_pass1(insts: Val, pos: Val, lmap: Val, rev_ord: Val) -> Val {
 }
 
 /// Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
-pub fn xa_obj_x64_next_nondot_off(ord: Val, sec_end: Val) -> Val {
+// local
+fn xa_obj_x64_next_nondot_off(ord: Val, sec_end: Val) -> Val {
     if ord.is_none() {
         sec_end
     } else if ((!stringp(head(head(ord)))) || al_truthy(&(xa_obj_dot_lbl_p(head(head(ord)))))) {
@@ -4721,7 +4848,8 @@ pub fn xa_obj_x64_opt_get(opts: Val, key: Val, defval: Val) -> Val {
 }
 
 /// Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
-pub fn xa_obj_x64_apply_sym_names(syms: Val, name_m: Val, acc: Val) -> Val {
+// local
+fn xa_obj_x64_apply_sym_names(syms: Val, name_m: Val, acc: Val) -> Val {
     if syms.is_none() {
         reverse(acc)
     } else {
@@ -4835,7 +4963,8 @@ pub fn xa_emit_x64_obj_bundle(code_insts: Val, data_insts: Val, bss_size: Val, g
 }
 
 /// Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
-pub fn xa_enc_r15op_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
+// local
+fn xa_enc_r15op_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
     let rex = xa_rex(1, xa_reg_hi(r), 0, 1);
     let mrm = xa_modrm(2, xa_reg_lo(r), 7);
     let d32 = xa_chk_i32(off, "tc-r15-offset");
@@ -4843,7 +4972,8 @@ pub fn xa_enc_r15op_raw(opc: Val, r: Val, off: Val, acc: Val) -> Val {
 }
 
 /// Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
-pub fn xa_enc_mov_r15i64_raw(off: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_enc_mov_r15i64_raw(off: Val, imm: Val, acc: Val) -> Val {
     let o32 = xa_chk_i32(off, "tc-r15-imm-off");
     let i32 = xa_chk_i32(imm, "tc-r15-imm-val");
     let __th_1 = acc;
@@ -4908,7 +5038,8 @@ pub fn xa_obj_x64_pass1_opts(insts: Val, pos: Val, lmap: Val, rev_ord: Val, tc_r
 
 /// Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
 /// are resolved in place).
-pub fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val, tc_r15_p: Val, win64_p: Val) -> Val {
+// local
+fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val, tc_r15_p: Val, win64_p: Val) -> Val {
     if insts.is_none() {
         cons(bytes_acc, reverse(rels_acc))
     } else {
@@ -4993,7 +5124,8 @@ pub fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val
 }
 
 /// Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
-pub fn xa_obj_x64_win64_nonvol_p(r: Val) -> Val {
+// local
+fn xa_obj_x64_win64_nonvol_p(r: Val) -> Val {
     (
         (r == 3) ||
         ((r == 5) || ((r == 6) || ((r == 7) || ((r == 12) || ((r == 13) || ((r == 14) || (r == 15)))))))
@@ -5002,7 +5134,8 @@ pub fn xa_obj_x64_win64_nonvol_p(r: Val) -> Val {
 
 /// Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
 /// ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
-pub fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
+// local
+fn xa_obj_x64_unw_pre_ok_p(ins: Val) -> Val {
     let op = head(ins);
     match op {
         19 => {
@@ -5042,7 +5175,8 @@ pub fn xa_obj_x64_unw_fp_close(fn_: Val, ops: Val, pro: Val, nk: Val) -> Val {
 
 /// Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
 /// (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
-pub fn xa_obj_x64_unw_drop_allocs(fn_: Val, ops: Val, k: Val) -> Val {
+// local
+fn xa_obj_x64_unw_drop_allocs(fn_: Val, ops: Val, k: Val) -> Val {
     if (k <= 0) {
         ops
     } else if al_eq(head(head(ops)), sym("alloc")) {
@@ -5055,7 +5189,8 @@ pub fn xa_obj_x64_unw_drop_allocs(fn_: Val, ops: Val, k: Val) -> Val {
 /// Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
 /// left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
 /// prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
-pub fn xa_obj_x64_unw_chk_cutoff(fn_: Val, mode: Val, insts: Val) -> Val {
+// local
+fn xa_obj_x64_unw_chk_cutoff(fn_: Val, mode: Val, insts: Val) -> Val {
     if al_eq(mode, sym("fppush")) {
         xa_obj_x64_unw_chk_tail_pushes(fn_, insts)
     } else if (al_eq(mode, sym("nofp")) &&
@@ -5068,7 +5203,8 @@ pub fn xa_obj_x64_unw_chk_cutoff(fn_: Val, mode: Val, insts: Val) -> Val {
 }
 
 /// Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
-pub fn xa_obj_x64_unw_chk_tail_pushes(fn_: Val, insts: Val) -> Val {
+// local
+fn xa_obj_x64_unw_chk_tail_pushes(fn_: Val, insts: Val) -> Val {
     if insts.is_none() {
         true
     } else if (head(head(insts)) == 20) {
@@ -5083,7 +5219,8 @@ pub fn xa_obj_x64_unw_chk_tail_pushes(fn_: Val, insts: Val) -> Val {
 }
 
 /// True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save).
-pub fn xa_obj_x64_unw_prolog_op_p(ins: Val) -> Val {
+// local
+fn xa_obj_x64_unw_prolog_op_p(ins: Val) -> Val {
     let op = head(ins);
     (
         (op == 18) ||
@@ -5107,7 +5244,8 @@ pub fn xa_obj_x64_unw_prolog_op_p(ins: Val) -> Val {
 }
 
 /// Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
-pub fn xa_obj_x64_unw_final(fn_: Val, mode: Val, ops: Val, pro: Val, nk: Val) -> Val {
+// local
+fn xa_obj_x64_unw_final(fn_: Val, mode: Val, ops: Val, pro: Val, nk: Val) -> Val {
     if al_eq(mode, sym("fppush")) {
         xa_obj_x64_unw_fp_close(fn_, ops, pro, nk)
     } else {
@@ -5134,7 +5272,8 @@ pub fn xa_obj_x64_unw_emit(fn_: Val, start: Val, pos: Val, pro: Val, ops: Val, a
 }
 
 /// Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch).
-pub fn xa_obj_x64_unw_zero_offs(ops: Val, acc: Val) -> Val {
+// local
+fn xa_obj_x64_unw_zero_offs(ops: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
     } else {
@@ -5241,7 +5380,8 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
 }
 
 /// Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
-pub fn xa_obj_x64_win64_probes(k: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_obj_x64_win64_probes(k: Val, n: Val, acc: Val) -> Val {
     if (k > n) {
         if ((n & 4095) == 0) {
             acc

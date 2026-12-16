@@ -93,6 +93,7 @@ def xa_be_a64_find_f64_pool_lbl(xs, bits, lim):
 
 # Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 # data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
+# local
 def xa_be_a64_emit_f64_bits_fpr(bits, freg, tmp, st):
     imm8 = xa_be_a64_fmov_imm8(bits)
     if al_equal(bits, 0):
@@ -272,6 +273,7 @@ def xa_be_a64_nhr_call_deps(op, args, attrs, deps):
         return None
 
 # Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
+# local
 def xa_be_a64_nhr_inst_deps(insts, i, n, deps):
     if ((deps is None) or (i >= n)):
         return deps
@@ -282,6 +284,7 @@ def xa_be_a64_nhr_inst_deps(insts, i, n, deps):
         return xa_be_a64_nhr_inst_deps(insts, al_wrap((i + 1)), n, d1)
 
 # Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
+# local
 def xa_be_a64_nhr_blk_deps(blocks, i, n, deps):
     if ((deps is None) or (i >= n)):
         return deps
@@ -300,11 +303,13 @@ def xa_be_a64_nhr_blk_deps(blocks, i, n, deps):
         return xa_be_a64_nhr_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_a64_nhr_inst_deps(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk)), d1))
 
 # Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
+# local
 def xa_be_a64_nhr_fn_deps(fn):
     blocks = xa_air_fn_blocks(fn)
     return xa_be_a64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), True)
 
 # Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
+# local
 def xa_be_a64_nhr_init(funcs, candidates, edges):
     if (funcs is None):
         return cons(candidates, edges)
@@ -380,6 +385,7 @@ def xa_be_a64_nhr_demote_call(mi, ins, op, c0, nhr_m):
             return mi
 
 # True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
+# local
 def xa_be_a64_peep_cset_neutral_p(ins, r):
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movn")) or al_equal(__xar_case_k, sym("movk")) or al_equal(__xar_case_k, sym("adr-ldr-x")) or al_equal(__xar_case_k, sym("adr-lbl")) or al_equal(__xar_case_k, sym("adr-lbl-add")):
@@ -390,6 +396,7 @@ def xa_be_a64_peep_cset_neutral_p(ins, r):
         return None
 
 # Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
+# local
 def xa_be_a64_peep_cset_sink_scan(xs, r, fuel, mids_rev):
     if (xs is None):
         return None
@@ -409,6 +416,7 @@ def xa_be_a64_peep_cset_sink_scan(xs, r, fuel, mids_rev):
         return None
 
 # Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
+# local
 def xa_be_a64_peep_pre_loop(xs, acc):
     if (xs is None):
         return reverse(acc)
@@ -441,10 +449,12 @@ def xa_be_a64_peep_pre(ir):
         return ir
 
 # True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
+# local
 def xa_be_a64_peep_frame_base_p(b):
     return (al_equal(b, 29) or al_equal(b, 31))
 
 # Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
+# local
 def xa_be_a64_peep_st_ld_rep(ins, ins1):
     op = head(ins)
     op1 = head(ins1)
@@ -465,6 +475,7 @@ def xa_be_a64_peep_st_ld_rep(ins, ins1):
         return None
 
 # True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
+# local
 def xa_be_a64_peep_dead_mov_p(ins, ins1):
     d = nth(1, ins)
     s = nth(2, ins)
@@ -479,6 +490,7 @@ def xa_be_a64_peep_dead_mov_p(ins, ins1):
     )
 
 # Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
+# local
 def xa_be_a64_peep_cmp0_br(ins, ins1, rest, flag_m):
     if (al_eq(head(ins), sym("cmp-i")) and
         al_equal(nth(2, ins), 0) and
@@ -873,6 +885,7 @@ def xa_be_a64_peep_post_loop_ex(xs, ref_m, flag_m, back_m, x16_ok_p, copy_m, acc
             return xa_be_a64_peep_post_loop_ex(rest, ref_m, flag_m, back_m, x16_ok_p, xa_be_a64_peep_post_cp_step(ins, copy_m), cons(ins, acc), chg)
 
 # True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
+# local
 def xa_be_a64_peep_has_cmp0_br_p(xs):
     if ((xs is None) or (tail(xs) is None)):
         return None
@@ -930,6 +943,7 @@ def xa_be_a64_peep_has_cmp0_br_p(xs):
         return xa_be_a64_peep_has_cmp0_br_p(tail(xs))
 
 # True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
+# local
 def xa_be_a64_peep_has_mov_st_p(xs):
     if ((xs is None) or (tail(xs) is None)):
         return None
@@ -1654,6 +1668,7 @@ def xa_be_a64_own_step(in_, oin, out):
 # Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 # object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 # cursor (code a pass moved up; the cursor stays), else -1 (a new object).
+# local
 def xa_be_a64_own_match(xv, j, n, iv, p, ni, acc):
     if (j >= n):
         return reverse(acc)
@@ -1666,6 +1681,7 @@ def xa_be_a64_own_match(xv, j, n, iv, p, ni, acc):
         return xa_be_a64_own_match(xv, al_wrap((j + 1)), n, iv, (al_wrap((q1 + 1)) if (q1 >= 0) else p), ni, cons(q, acc))
 
 # Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
+# local
 def xa_be_a64_own_used(m, j, n, acc):
     if (j >= n):
         return acc
@@ -1678,6 +1694,7 @@ def xa_be_a64_own_used(m, j, n, acc):
 # `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 # reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 # that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
+# local
 def xa_be_a64_own_runs(m, j, n, xv, iv, ov, pa, used, acc):
     if (j >= n):
         return reverse(acc)
@@ -1703,6 +1720,7 @@ def xa_be_a64_own_runs(m, j, n, xv, iv, ov, pa, used, acc):
 # takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 # instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 # an owner).
+# local
 def xa_be_a64_own_new_run(xv, j0, j, e, iv, ov, dv, i, one, acc, long_p):
     if (j >= e):
         return acc
@@ -1741,6 +1759,7 @@ def xa_be_a64_own_new_run(xv, j0, j, e, iv, ov, dv, i, one, acc, long_p):
         ), long_p)
 
 # True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+# local
 def xa_be_a64_own_all_lbls_p(iv, dv, i):
     if (i >= al_len(dv)):
         return True
@@ -1751,6 +1770,7 @@ def xa_be_a64_own_all_lbls_p(iv, dv, i):
 
 # Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 # sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+# local
 def xa_be_a64_own_br_owner(iv, ov, dv, po):
     pblk = (al_at(po, 0) if (vecp(po) and (not al_truthy(al_at(po, 2))) and (al_at(po, 0) >= 0)) else -1)
     same = (xa_be_a64_own_last_br_blk(iv, ov, dv, al_len(dv), pblk) if (pblk >= 0) else None)
@@ -1760,6 +1780,7 @@ def xa_be_a64_own_br_owner(iv, ov, dv, po):
         return xa_be_a64_own_uniq_br(iv, ov, dv, 0, al_len(dv), None)
 
 # Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+# local
 def xa_be_a64_own_last_br_blk(iv, ov, dv, e, blk):
     if (e <= 0):
         return None
@@ -1775,6 +1796,7 @@ def xa_be_a64_own_last_br_blk(iv, ov, dv, e, blk):
             return xa_be_a64_own_last_br_blk(iv, ov, dv, al_wrap((e - 1)), blk)
 
 # Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+# local
 def xa_be_a64_own_uniq_br(iv, ov, dv, i, n, best):
     if (i >= n):
         return best
@@ -1793,6 +1815,7 @@ def xa_be_a64_own_uniq_br(iv, ov, dv, i, n, best):
             return xa_be_a64_own_uniq_br(iv, ov, dv, al_wrap((i + 1)), n, best)
 
 # True when every register name of `rs` is the scratch `x16` or `x17`.
+# local
 def xa_be_a64_ev_scratch_only_p(rs):
     if (rs is None):
         return True
@@ -1802,6 +1825,7 @@ def xa_be_a64_ev_scratch_only_p(rs):
         return None
 
 # Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
+# local
 def xa_be_a64_own_op_count(xv, j, e, op, k):
     if (j >= e):
         return k
@@ -1811,6 +1835,7 @@ def xa_be_a64_own_op_count(xv, j, e, op, k):
         return xa_be_a64_own_op_count(xv, al_wrap((j + 1)), e, op, k)
 
 # Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+# local
 def xa_be_a64_own_tail_count(xv, j, e, ins, k):
     if (j >= e):
         return k
@@ -1822,6 +1847,7 @@ def xa_be_a64_own_tail_count(xv, j, e, ins, k):
         return xa_be_a64_own_tail_count(xv, al_wrap((j + 1)), e, ins, k)
 
 # Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+# local
 def xa_be_a64_own_imm_count(xv, j, e, ins, k):
     if (j >= e):
         return k
@@ -1833,6 +1859,7 @@ def xa_be_a64_own_imm_count(xv, j, e, ins, k):
         return xa_be_a64_own_imm_count(xv, al_wrap((j + 1)), e, ins, k)
 
 # Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
+# local
 def xa_be_a64_own_unused(i, lo, used, acc):
     if (i <= lo):
         return acc
@@ -1845,6 +1872,7 @@ def xa_be_a64_own_unused(i, lo, used, acc):
 # move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 # tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 # tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+# local
 def xa_be_a64_own_source(ins, iv, dv, nth, nt, ni):
     ds = xa_be_a64_ev_dst_regs(ins)
     kw = (-1 if (ds is None) else xa_be_a64_own_last_writes(head(ds), iv, dv, al_len(dv)))
@@ -1904,6 +1932,7 @@ def xa_be_a64_own_source(ins, iv, dv, nth, nt, ni):
         return al_at(dv, 0)
 
 # Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+# local
 def xa_be_a64_own_nth_same_tail(ins, iv, dv, i, k):
     if ((k < 0) or (i >= al_len(dv))):
         return -1
@@ -1917,6 +1946,7 @@ def xa_be_a64_own_nth_same_tail(ins, iv, dv, i, k):
             return xa_be_a64_own_nth_same_tail(ins, iv, dv, al_wrap((i + 1)), al_wrap((k - 1)))
 
 # Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+# local
 def xa_be_a64_own_same_tail(ins, iv, dv, e):
     if (e <= 0):
         return -1
@@ -1928,6 +1958,7 @@ def xa_be_a64_own_same_tail(ins, iv, dv, e):
             return xa_be_a64_own_same_tail(ins, iv, dv, al_wrap((e - 1)))
 
 # Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+# local
 def xa_be_a64_own_nth_same_imm(ins, iv, dv, i, k):
     if ((k < 0) or (i >= al_len(dv))):
         return -1
@@ -1943,6 +1974,7 @@ def xa_be_a64_own_nth_same_imm(ins, iv, dv, i, k):
             return xa_be_a64_own_nth_same_imm(ins, iv, dv, al_wrap((i + 1)), al_wrap((k - 1)))
 
 # Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+# local
 def xa_be_a64_own_same_imm(ins, iv, dv, e):
     if (e <= 0):
         return -1
@@ -1956,6 +1988,7 @@ def xa_be_a64_own_same_imm(ins, iv, dv, e):
             return xa_be_a64_own_same_imm(ins, iv, dv, al_wrap((e - 1)))
 
 # Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
+# local
 def xa_be_a64_own_nth_op(op, iv, dv, i, k):
     if (i >= al_len(dv)):
         return -1
@@ -1967,6 +2000,7 @@ def xa_be_a64_own_nth_op(op, iv, dv, i, k):
         return xa_be_a64_own_nth_op(op, iv, dv, al_wrap((i + 1)), al_wrap((k - 1)))
 
 # Input index of the last of dv[0, e) with opcode `op`, or -1.
+# local
 def xa_be_a64_own_last_op(op, iv, dv, e):
     if (e <= 0):
         return -1
@@ -1976,6 +2010,7 @@ def xa_be_a64_own_last_op(op, iv, dv, e):
         return xa_be_a64_own_last_op(op, iv, dv, al_wrap((e - 1)))
 
 # Input index of the last of dv[0, e) writing register `r`, or -1.
+# local
 def xa_be_a64_own_last_writes(r, iv, dv, e):
     if (e <= 0):
         return -1
@@ -1986,6 +2021,7 @@ def xa_be_a64_own_last_writes(r, iv, dv, e):
 
 # Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 # later deleted `mov-rr`/`fmov-dd` that reused `r`).
+# local
 def xa_be_a64_own_last_nonmov_writes(r, iv, dv, e):
     if (e <= 0):
         return -1
@@ -1998,6 +2034,7 @@ def xa_be_a64_own_last_nonmov_writes(r, iv, dv, e):
             return xa_be_a64_own_last_nonmov_writes(r, iv, dv, al_wrap((e - 1)))
 
 # End of the run of -1 entries of m starting at j (below n).
+# local
 def xa_be_a64_own_run_end(m, j, n):
     if ((j >= n) or (al_at(m, j) >= 0)):
         return j
@@ -2005,6 +2042,7 @@ def xa_be_a64_own_run_end(m, j, n):
         return xa_be_a64_own_run_end(m, al_wrap((j + 1)), n)
 
 # Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
+# local
 def xa_be_a64_own_next_fwd(m, j, n, pa, ni):
     if (j >= n):
         return ni
@@ -2014,6 +2052,7 @@ def xa_be_a64_own_next_fwd(m, j, n, pa, ni):
         return xa_be_a64_own_next_fwd(m, al_wrap((j + 1)), n, pa, ni)
 
 # `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
+# local
 def xa_be_a64_own_uniq(ov, dv, i, o):
     if (i >= al_len(dv)):
         return [o]
@@ -2054,6 +2093,7 @@ def xa_be_a64_ev_payload(ev_p, ir_list, cmod, meta, bind):
         return [ir_list, cmod, meta]
 
 # Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
+# local
 def xa_be_a64_ev_find(ins, ev, lo, hi):
     if (lo >= hi):
         return -1
@@ -2063,6 +2103,7 @@ def xa_be_a64_ev_find(ins, ev, lo, hi):
         return xa_be_a64_ev_find(ins, ev, al_wrap((lo + 1)), hi)
 
 # True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
+# local
 def xa_be_a64_ev_reg_op_p(op):
     return member(
         op,
@@ -2097,6 +2138,7 @@ def xa_be_a64_ev_reg_op_p(op):
 # of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 # (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 # labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
+# local
 def xa_be_a64_ev_sw_prefix(v, os, ev, evo):
     pp = xa_be_a64_csp_ev_push(v, 0, al_len(v))
     b0 = xa_be_a64_ev_first_owned(evo, 0, al_len(evo))
@@ -2107,6 +2149,7 @@ def xa_be_a64_ev_sw_prefix(v, os, ev, evo):
 
 # True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 # bridge after a frameless body).
+# local
 def xa_be_a64_ev_exit_in_p(v, i, e):
     if (i >= e):
         return None
@@ -2116,6 +2159,7 @@ def xa_be_a64_ev_exit_in_p(v, i, e):
         return xa_be_a64_ev_exit_in_p(v, al_wrap((i + 1)), e)
 
 # Index of the first AIR-owned entry of evo[i, n), or -1.
+# local
 def xa_be_a64_ev_first_owned(evo, i, n):
     if (i >= n):
         return -1
@@ -2125,6 +2169,7 @@ def xa_be_a64_ev_first_owned(evo, i, n):
         return xa_be_a64_ev_first_owned(evo, al_wrap((i + 1)), n)
 
 # Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
+# local
 def xa_be_a64_ev_sw_loop(v, os, ev, evo, j, pp, c, acc):
     if (os is None):
         return reverse(acc)
@@ -2266,6 +2311,7 @@ def xa_be_a64_ev_same_op(ins, ev, evo, lo, hi):
 
 # Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 # position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
+# local
 def xa_be_a64_ev_key(o, pos):
     if (not vecp(o)):
         return 0
@@ -2279,6 +2325,7 @@ def xa_be_a64_ev_key(o, pos):
         return al_wrap(((1099511627776 if al_truthy(al_at(o, 2)) else 0) + al_wrap((al_wrap((al_wrap((xa_air_ipa_get_cnt(pos, al_at(o, 0)) + 1)) * 65536)) + al_wrap((al_at(o, 1) + 1))))))
 
 # Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
+# local
 def xa_be_a64_ev_hot_key(o, pos):
     return al_wrap((al_wrap((al_wrap((xa_air_ipa_get_cnt(pos, al_at(o, 0)) + 1)) * 65536)) + al_wrap((al_at(o, 1) + 1))))
 
@@ -2286,6 +2333,7 @@ def xa_be_a64_ev_hot_key(o, pos):
 # the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 # instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 # which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
+# local
 def xa_be_a64_ev_fill(rv, ri, nx, nl, acc):
     if (rv is None):
         return acc
@@ -2325,6 +2373,7 @@ def xa_be_a64_ev_br_p(ins):
 
 # Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 # owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
+# local
 def xa_be_a64_ev_cold_lbl(ir, os, pv, acc):
     if ((ir is None) or (os is None)):
         return reverse(acc)
@@ -2487,6 +2536,7 @@ def xa_be_a64_ev_br_owners(ir, os, m):
 # Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 # of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 # matching AIR call at or after the immediately preceding run's owner, from index `j`.
+# local
 def xa_be_a64_ev_call_own(v, ov, afn, fn_lbl_map, j, n):
     if (j >= n):
         return ov
@@ -2541,6 +2591,7 @@ def xa_be_a64_ev_call_own(v, ov, afn, fn_lbl_map, j, n):
 # If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 # `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 # `[rs2 .. j]` keeps the block contiguous; else nil.
+# local
 def xa_be_a64_ev_prev_blk_call(ov, j, o, afn, m, fn_lbl_map):
     if (al_eq(head(m), sym("bl")) and
         stringp(nth(1, m)) and
@@ -2551,6 +2602,7 @@ def xa_be_a64_ev_prev_blk_call(ov, j, o, afn, m, fn_lbl_map):
         return None
 
 # Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
+# local
 def xa_be_a64_ev_prev_blk_call_k(ov, rs, afn, m, fn_lbl_map, k):
     if ((rs <= 0) or (k <= 0)):
         return None
@@ -2569,6 +2621,7 @@ def xa_be_a64_ev_prev_blk_call_k(ov, rs, afn, m, fn_lbl_map, k):
             return None
 
 # `ov` with owner `nw` on every index in `[lo, hi]`.
+# local
 def xa_be_a64_ev_reown_range(ov, lo, hi, nw):
     if (lo > hi):
         return ov
@@ -2577,6 +2630,7 @@ def xa_be_a64_ev_reown_range(ov, lo, hi, nw):
 
 # After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 # v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
+# local
 def xa_be_a64_ev_reown_stubs(v, ov, lo, hi, nw, n):
     if (lo > hi):
         return ov
@@ -2589,6 +2643,7 @@ def xa_be_a64_ev_reown_stubs(v, ov, lo, hi, nw, n):
         ), al_wrap((lo + 1)), hi, nw, n)
 
 # If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
+# local
 def xa_be_a64_ev_reown_stub_lbl(v, ov, tg, cnw, i, n):
     if (i >= n):
         return ov
@@ -2602,6 +2657,7 @@ def xa_be_a64_ev_reown_stub_lbl(v, ov, tg, cnw, i, n):
         return xa_be_a64_ev_reown_stub_lbl(v, ov, tg, cnw, al_wrap((i + 1)), n)
 
 # First index of the contiguous run of owner `o` ending at or after `j`.
+# local
 def xa_be_a64_ev_run_start(ov, j, o):
     if ((j <= 0) or (not al_equal(al_at(ov, al_wrap((j - 1))), o))):
         return j
@@ -2609,6 +2665,7 @@ def xa_be_a64_ev_run_start(ov, j, o):
         return xa_be_a64_ev_run_start(ov, al_wrap((j - 1)), o)
 
 # Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
+# local
 def xa_be_a64_ev_next_call(afn, bid, i, m, fn_lbl_map):
     ni = xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), bid)))
     if (i >= ni):
@@ -2619,6 +2676,7 @@ def xa_be_a64_ev_next_call(afn, bid, i, m, fn_lbl_map):
         return xa_be_a64_ev_next_call(afn, bid, al_wrap((i + 1)), m, fn_lbl_map)
 
 # Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
+# local
 def xa_be_a64_ev_prev_call(afn, bid, i, m, fn_lbl_map):
     if (i < 0):
         return -1
@@ -2628,6 +2686,7 @@ def xa_be_a64_ev_prev_call(afn, bid, i, m, fn_lbl_map):
         return xa_be_a64_ev_prev_call(afn, bid, al_wrap((i - 1)), m, fn_lbl_map)
 
 # `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
+# local
 def xa_be_a64_ev_reown(ov, j, o, nw):
     if ((j < 0) or (not al_equal(al_at(ov, j), o))):
         return ov
@@ -2635,6 +2694,7 @@ def xa_be_a64_ev_reown(ov, j, o, nw):
         return xa_be_a64_ev_reown(map_put(ov, j, nw), al_wrap((j - 1)), o, nw)
 
 # Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
+# local
 def xa_be_a64_ev_blk_lbls(lm, ord, m):
     if (ord is None):
         return m
@@ -2643,6 +2703,7 @@ def xa_be_a64_ev_blk_lbls(lm, ord, m):
 
 # Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 # (a pass may rebuild a label object, but its name keeps the block), on `acc`.
+# local
 def xa_be_a64_ev_force_lbls(ir, os, bl_m, acc):
     if ((ir is None) or (os is None)):
         return reverse(acc)
@@ -2653,6 +2714,7 @@ def xa_be_a64_ev_force_lbls(ir, os, bl_m, acc):
 
 # Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 # as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
+# local
 def xa_be_a64_ev_late_pro(os, seen, acc):
     if (os is None):
         return reverse(acc)
@@ -2661,6 +2723,7 @@ def xa_be_a64_ev_late_pro(os, seen, acc):
         return xa_be_a64_ev_late_pro(tail(os), (seen if al_truthy(seen) else vecp(o)), cons((None if (al_truthy(seen) and al_eq(o, sym("pro"))) else o), acc))
 
 # Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
+# local
 def xa_be_a64_ev_fill_fwd(os, pv, acc):
     if (os is None):
         return reverse(acc)
@@ -2709,6 +2772,7 @@ def xa_be_a64_ev_mono(os, pos, cur, hc, closed, acc):
         return xa_be_a64_ev_mono(tail(os), pos, o1, (o if (al_truthy(ok) and vecp(o) and (not al_truthy(al_at(o, 2)))) else hc), c2, cons(o1, acc))
 
 # True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
+# local
 def xa_be_a64_ev_dup_p(o):
     return (vecp(o) and al_bool(al_num_eq(al_len(o), 4)))
 
@@ -2717,6 +2781,7 @@ def xa_be_a64_ev_dup_p(o):
 # (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 # neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 # idx nil K)`, K counting from 1 in machine order).
+# local
 def xa_be_a64_ev_mark_dups(ir, os):
     ov = xa_air_list_to_vec(os)
     iv = xa_air_list_to_vec(ir)
@@ -2727,6 +2792,7 @@ def xa_be_a64_ev_mark_dups(ir, os):
 
 # Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 # that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
+# local
 def xa_be_a64_ev_sw_push(iv):
     p = xa_be_a64_csp_ev_push(iv, 0, al_len(iv))
     if al_truthy(xa_be_a64_ev_sw_join_p(iv, p, al_len(iv))):
@@ -2747,6 +2813,7 @@ def xa_be_a64_ev_stub_after_p(iv, j, n):
         return xa_be_a64_ev_stub_after_p(iv, al_wrap((j + 1)), n)
 
 # The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
+# local
 def xa_be_a64_ev_after_runs(runs, pp, dflt):
     a = xa_be_a64_ev_runs_after(runs, pp, None)
     if ((pp < 0) or (a is None)):
@@ -2755,6 +2822,7 @@ def xa_be_a64_ev_after_runs(runs, pp, dflt):
         return a
 
 # The runs of `runs` starting after `pp`, on `acc` (in order).
+# local
 def xa_be_a64_ev_runs_after(runs, pp, acc):
     if (runs is None):
         return reverse(acc)
@@ -2772,6 +2840,7 @@ def xa_be_a64_ev_pos_key(o):
 
 # Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 # run's key, `s` its start).
+# local
 def xa_be_a64_ev_pos_runs(iv, ov, j, n, cur, s, m):
     if (j >= n):
         return xa_be_a64_ev_run_close(m, cur, s, n)
@@ -2785,6 +2854,7 @@ def xa_be_a64_ev_pos_runs(iv, ov, j, n, cur, s, m):
             return xa_be_a64_ev_pos_runs(iv, ov, al_wrap((j + 1)), n, k, j, xa_be_a64_ev_run_close(m, cur, s, j))
 
 # `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
+# local
 def xa_be_a64_ev_run_close(m, k, s, e):
     if ((k is None) or (s < 0)):
         return m
@@ -2793,6 +2863,7 @@ def xa_be_a64_ev_run_close(m, k, s, e):
 
 # Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 # xa-be-a64-ev-run-score.
+# local
 def xa_be_a64_ev_main_run(iv, ov, runs):
     c = xa_be_a64_ev_call_run(iv, runs)
     if pairp(c):
@@ -2801,6 +2872,7 @@ def xa_be_a64_ev_main_run(iv, ov, runs):
         return xa_be_a64_ev_best_run(iv, ov, runs, None, -1)
 
 # First run of `runs` holding a call, or nil.
+# local
 def xa_be_a64_ev_call_run(iv, runs):
     if (runs is None):
         return None
@@ -2810,6 +2882,7 @@ def xa_be_a64_ev_call_run(iv, runs):
         return xa_be_a64_ev_call_run(iv, tail(runs))
 
 # First run of the highest score in `runs` (best `b` of score `bs` so far).
+# local
 def xa_be_a64_ev_best_run(iv, ov, runs, b, bs):
     if (runs is None):
         return b
@@ -2823,6 +2896,7 @@ def xa_be_a64_ev_best_run(iv, ov, runs, b, bs):
 # Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 # aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 # before it.
+# local
 def xa_be_a64_ev_run_score(iv, ov, r):
     o = al_at(ov, head(r))
     p = xa_be_a64_ev_prev_owned(iv, ov, al_wrap((head(r) - 1)))
@@ -2830,6 +2904,7 @@ def xa_be_a64_ev_run_score(iv, ov, r):
     return al_wrap(((1 if (vecp(p) and al_num_eq(al_at(p, 0), al_at(o, 0)) and (al_at(p, 1) <= al_at(o, 1))) else 0) + (1 if (vecp(x) and al_num_eq(al_at(x, 0), al_at(o, 0)) and (al_at(x, 1) >= al_at(o, 1))) else 0)))
 
 # Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
+# local
 def xa_be_a64_ev_prev_owned(iv, ov, j):
     if (j < 0):
         return None
@@ -2839,6 +2914,7 @@ def xa_be_a64_ev_prev_owned(iv, ov, j):
         return xa_be_a64_ev_prev_owned(iv, ov, al_wrap((j - 1)))
 
 # Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
+# local
 def xa_be_a64_ev_next_owned(iv, ov, j, n):
     if (j >= n):
         return None
@@ -2850,6 +2926,7 @@ def xa_be_a64_ev_next_owned(iv, ov, j, n):
 # Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 # marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 # shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
+# local
 def xa_be_a64_ev_dup_apply(iv, ov, j, n, rs, mains, kd, acc, pp):
     if (j >= n):
         return reverse(acc)
@@ -2926,6 +3003,7 @@ def xa_be_a64_ev_dup_apply(iv, ov, j, n, rs, mains, kd, acc, pp):
 # True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 # `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 # duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
+# local
 def xa_be_a64_ev_copy_like_p(iv, s, e, m):
     d = xa_be_a64_ev_ops_of(iv, s, e, None)
     return (
@@ -2939,6 +3017,7 @@ def xa_be_a64_ev_copy_like_p(iv, s, e, m):
     )
 
 # Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
+# local
 def xa_be_a64_ev_ops_of(iv, s, e, acc):
     if (s >= e):
         return acc
@@ -2949,6 +3028,7 @@ def xa_be_a64_ev_ops_of(iv, s, e, acc):
         return xa_be_a64_ev_ops_of(iv, al_wrap((s + 1)), e, cons(head(al_at(iv, s)), acc))
 
 # True when list `a` is a prefix of list `b`.
+# local
 def xa_be_a64_ev_ops_prefix_p(a, b):
     if (a is None):
         return True
@@ -2960,6 +3040,7 @@ def xa_be_a64_ev_ops_prefix_p(a, b):
         return None
 
 # True when v[s, e) holds a branch.
+# local
 def xa_be_a64_ev_br_in_p(iv, s, e):
     if (s >= e):
         return None
@@ -2971,6 +3052,7 @@ def xa_be_a64_ev_br_in_p(iv, s, e):
 # Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 # it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 # duplicate the open copy continues).
+# local
 def xa_be_a64_ev_dup_ext(ir, ds, ms, pd, acc):
     if ((ir is None) or (ds is None)):
         return reverse(acc)
@@ -2988,6 +3070,7 @@ def xa_be_a64_ev_dup_ext(ir, ds, ms, pd, acc):
 # duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 # before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 # one), from index `j`.
+# local
 def xa_be_a64_ev_dup_overlay(iv, bv, dv, j, n, acc, pp):
     if (j >= n):
         return xa_air_list_to_vec(reverse(acc))
@@ -3013,6 +3096,7 @@ def xa_be_a64_ev_dup_overlay(iv, bv, dv, j, n, acc, pp):
 # Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 # range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 # duplicate), as a vector.
+# local
 def xa_be_a64_ev_dup_check(iv, ov, j, n, acc):
     if (j >= n):
         return xa_air_list_to_vec(reverse(acc))
@@ -3037,6 +3121,7 @@ def xa_be_a64_ev_dup_check(iv, ov, j, n, acc):
         ))
 
 # First index of ov[j, n) owned by `o` (`equal`), or -1.
+# local
 def xa_be_a64_ev_owner_at(ov, o, j, n):
     if (j >= n):
         return -1
@@ -3082,6 +3167,7 @@ def xa_be_a64_ev_final_owners(v, ir, os, pos):
     return xa_be_a64_ev_fix_cold_owners(v, ov0, 0, n, xa_be_a64_ev_cold_set(ov0, 0, n, {}), xa_be_a64_ev_hot_br_map(v, ov0, 0, n, {}), None)
 
 # Set of `(bid . idx)` keys that currently own a cold range in `ov`.
+# local
 def xa_be_a64_ev_cold_set(ov, j, n, m):
     if (j >= n):
         return m
@@ -3094,6 +3180,7 @@ def xa_be_a64_ev_cold_set(ov, j, n, m):
         ))
 
 # Branch target label of instruction `ins`, or nil.
+# local
 def xa_be_a64_ev_br_tgt(ins):
     op = head(ins)
     if (al_eq(op, sym("b")) or al_eq(op, sym("b-far"))):
@@ -3114,6 +3201,7 @@ def xa_be_a64_ev_br_tgt(ins):
         return None
 
 # Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
+# local
 def xa_be_a64_ev_hot_br_map(v, ov, j, n, m):
     if (j >= n):
         return m
@@ -3122,6 +3210,7 @@ def xa_be_a64_ev_hot_br_map(v, ov, j, n, m):
         return xa_be_a64_ev_hot_br_map(v, ov, al_wrap((j + 1)), n, (m if (tg is None) else map_put(m, tg, cons(al_at(ov, j), m.get(tg)))))
 
 # True when owner list `os` contains hot AIR owner `(bid, idx)`.
+# local
 def xa_be_a64_ev_owners_has_p(os, bid, idx):
     if (os is None):
         return None
@@ -3230,6 +3319,7 @@ def xa_be_a64_ev_cold_run_end(v, ov, k, lim, o):
 # Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 # its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 # to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
+# local
 def xa_be_a64_ev_fix_cold_owners(v, ov, j, n, cset, bmap, acc):
     if (j >= n):
         return xa_air_list_to_vec(reverse(acc))
@@ -3309,10 +3399,12 @@ def xa_be_a64_ev_fix_cold_owners(v, ov, j, n, cset, bmap, acc):
 # labels, register moves and branches owned like its structural twin in the body v[re, n)
 # (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 # code a pass hoisted before the frame push.
+# local
 def xa_be_a64_ev_prefix_twins(v, mv, j, pp, re, n, acc):
     return xa_be_a64_ev_twins_loop(v, mv, j, pp, re, n, re, acc)
 
 # Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
+# local
 def xa_be_a64_ev_twins_loop(v, mv, j, pp, re, n, c, acc):
     if (j >= al_len(mv)):
         return reverse(acc)
@@ -3330,6 +3422,7 @@ def xa_be_a64_ev_twins_loop(v, mv, j, pp, re, n, c, acc):
             return xa_be_a64_ev_twins_loop(v, mv, al_wrap((j + 1)), pp, re, n, al_wrap((q + 1)), cons(al_at(mv, q), acc))
 
 # Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
+# local
 def xa_be_a64_ev_twin_at(v, mv, ins, c, e):
     if (c >= e):
         return -1
@@ -3341,6 +3434,7 @@ def xa_be_a64_ev_twin_at(v, mv, ins, c, e):
 # True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 # numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 # copy's labels).
+# local
 def xa_be_a64_ev_twin_p(a, b):
     return (
         (
@@ -3357,6 +3451,7 @@ def xa_be_a64_ev_twin_p(a, b):
     )
 
 # Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
+# local
 def xa_be_a64_ev_twin_ops_p(a, b, eq_p):
     if ((a is None) or (b is None)):
         return ((eq_p if (b is None) else None) if (a is None) else None)
@@ -3374,6 +3469,7 @@ def xa_be_a64_ev_twin_ops_p(a, b, eq_p):
 
 # Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 # the glue a pass attaches to a position is no copy of its code).
+# local
 def xa_be_a64_ev_hot_keys(iv, ov, j, n, m):
     if (j >= n):
         return m
@@ -3390,6 +3486,7 @@ def xa_be_a64_ev_hot_keys(iv, ov, j, n, m):
 # of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 # continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 # runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
+# local
 def xa_be_a64_ev_prefix_dups(iv, ov, tv, j, e, ks, bks, kd, acc):
     if (j >= e):
         return reverse(acc)
@@ -3416,6 +3513,7 @@ def xa_be_a64_ev_prefix_dups(iv, ov, tv, j, e, ks, bks, kd, acc):
 # End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 # and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 # `mv` ends it).
+# local
 def xa_be_a64_ev_region_end(iv, mv, j, n):
     ins = (al_at(iv, j) if (j < n) else None)
     if ((ins is None) or
@@ -3431,6 +3529,7 @@ def xa_be_a64_ev_region_end(iv, mv, j, n):
         return xa_be_a64_ev_region_end(iv, mv, al_wrap((j + 1)), n)
 
 # End of the run of owners equal to `o` in dv[j, n).
+# local
 def xa_be_a64_ev_same_run(dv, j, n, o):
     if ((j >= n) or (not al_equal(al_at(dv, j), o))):
         return j
@@ -3439,6 +3538,7 @@ def xa_be_a64_ev_same_run(dv, j, n, o):
 
 # True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 # nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
+# local
 def xa_be_a64_ev_pro_before_p(iv, ov, j):
     if (j < 0):
         return True
@@ -3451,6 +3551,7 @@ def xa_be_a64_ev_pro_before_p(iv, ov, j):
         return (al_bool((not vecp(o))) or al_bool((al_at(o, 0) < 0)))
 
 # The run `(s . e)` of `runs` holding index `j`, or nil.
+# local
 def xa_be_a64_ev_run_of_idx(runs, j):
     if (runs is None):
         return None
@@ -3460,6 +3561,7 @@ def xa_be_a64_ev_run_of_idx(runs, j):
         return xa_be_a64_ev_run_of_idx(tail(runs), j)
 
 # First non-label index from `s` (the first instruction a run's copy number is counted at).
+# local
 def xa_be_a64_ev_run_first(iv, s):
     if ((s >= al_len(iv)) or (not al_eq(head(al_at(iv, s)), sym("lbl")))):
         return s
@@ -3467,6 +3569,7 @@ def xa_be_a64_ev_run_first(iv, s):
         return xa_be_a64_ev_run_first(iv, al_wrap((s + 1)))
 
 # Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
+# local
 def xa_be_a64_ev_runs(ov, kv, j, n, s, acc):
     if (j >= n):
         return reverse((cons([al_at(ov, s), s, n], acc) if (s < n) else acc))
@@ -3476,6 +3579,7 @@ def xa_be_a64_ev_runs(ov, kv, j, n, s, acc):
         return xa_be_a64_ev_runs(ov, kv, al_wrap((j + 1)), n, j, cons([al_at(ov, s), s, j], acc))
 
 # AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
+# local
 def xa_be_a64_ev_air_ins(air_fn, bid, idx):
     blks = xa_air_fn_blocks(air_fn)
     if ((bid < 0) or (bid >= xa_air_v_nblks(blks))):
@@ -3496,6 +3600,7 @@ def xa_be_a64_ev_air_ins(air_fn, bid, idx):
 # True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 # label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 # any `bl` / `blr` for `call.ext*`.
+# local
 def xa_be_a64_ev_call_match_p(ins, m, cold_p, fn_lbl_map):
     op = ("" if (ins is None) else xa_be_a64_op_str(xa_air_inst_op(ins)))
     if (al_equal(op, "call") or al_equal(op, "call.u")):
@@ -3525,6 +3630,7 @@ def xa_be_a64_ev_call_match_p(ins, m, cold_p, fn_lbl_map):
         return None
 
 # MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
+# local
 def xa_be_a64_ev_mflags(mfn, bid, idx):
     blks = xa_air_ra_mfn_blks(mfn)
     if ((bid < 0) or (bid >= al_len(blks))):
@@ -3537,6 +3643,7 @@ def xa_be_a64_ev_mflags(mfn, bid, idx):
             return xa_air_ra_minst_flags(al_vec_ref(mis, idx))
 
 # Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
+# local
 def xa_be_a64_ev_path(o, two_p):
     if (al_truthy(xa_be_a64_ev_dup_p(o)) and al_num_eq(al_at(o, 3), 0)):
         return "(pro)"
@@ -3553,6 +3660,7 @@ def xa_be_a64_ev_path(o, two_p):
         return "main"
 
 # Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
+# local
 def xa_be_a64_ev_keys(ov, pos, j, n, acc):
     if (j >= n):
         return xa_air_list_to_vec(reverse(acc))
@@ -3560,6 +3668,7 @@ def xa_be_a64_ev_keys(ov, pos, j, n, acc):
         return xa_be_a64_ev_keys(ov, pos, al_wrap((j + 1)), n, cons(xa_be_a64_ev_key(al_at(ov, j), pos), acc))
 
 # True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
+# local
 def xa_be_a64_ev_has_cold_p(runs, bid, idx):
     if (runs is None):
         return None
@@ -3580,6 +3689,7 @@ def xa_be_a64_ev_has_cold_p(runs, bid, idx):
         return xa_be_a64_ev_has_cold_p(tail(runs), bid, idx)
 
 # True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
+# local
 def xa_be_a64_ev_two_p(afn, runs, bid, idx):
     ins = xa_be_a64_ev_air_ins(afn, bid, idx)
     return (
@@ -3593,12 +3703,14 @@ def xa_be_a64_ev_two_p(afn, runs, bid, idx):
     )
 
 # `(blk idx path start end)` text of one range of owner `o`.
+# local
 def xa_be_a64_ev_rng_text(bid, idx, path, s, e):
     return xa_cat5(xa_cat4(" (", str(bid), " ", str(idx)), " ", path, " ", xa_cat4(str(s), " ", str(e), ")"))
 
 # The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 # its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 # position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
+# local
 def xa_be_a64_ev_seq(runs, afn, n, cb, ni, seen, acc):
     if (runs is None):
         return xa_be_a64_ev_seq_rest(afn, 0, n, seen, xa_be_a64_ev_close(afn, cb, ni, n, acc))
@@ -3616,6 +3728,7 @@ def xa_be_a64_ev_seq(runs, afn, n, cb, ni, seen, acc):
             return xa_be_a64_ev_seq(tail(runs), afn, n, al_at(o, 0), al_wrap((al_at(o, 1) + 1)), map_put(seen, al_at(o, 0), True), cons(r, xa_be_a64_ev_empties(al_at(o, 0), 0, al_at(o, 1), nth(1, r), a1)))
 
 # Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
+# local
 def xa_be_a64_ev_empties(bid, i, k, pos, acc):
     if (i >= k):
         return acc
@@ -3623,6 +3736,7 @@ def xa_be_a64_ev_empties(bid, i, k, pos, acc):
         return xa_be_a64_ev_empties(bid, al_wrap((i + 1)), k, pos, cons([[bid, i, None], pos, pos], acc))
 
 # `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
+# local
 def xa_be_a64_ev_close(afn, cb, ni, pos, acc):
     if ((cb is None) or (cb < 0)):
         return acc
@@ -3630,6 +3744,7 @@ def xa_be_a64_ev_close(afn, cb, ni, pos, acc):
         return xa_be_a64_ev_empties(cb, ni, al_wrap((xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), cb))) + 1)), pos, acc)
 
 # `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
+# local
 def xa_be_a64_ev_seq_rest(afn, b, n, seen, acc):
     if (b >= xa_air_v_nblks(xa_air_fn_blocks(afn))):
         return reverse(acc)
@@ -3637,6 +3752,7 @@ def xa_be_a64_ev_seq_rest(afn, b, n, seen, acc):
         return xa_be_a64_ev_seq_rest(afn, al_wrap((b + 1)), n, seen, (acc if (b in seen) else xa_be_a64_ev_close(afn, b, 0, n, acc)))
 
 # imap range texts of the sequence entries `es`, on `acc`.
+# local
 def xa_be_a64_ev_seq_text(es, afn, runs, acc):
     if (es is None):
         return acc
@@ -3648,6 +3764,7 @@ def xa_be_a64_ev_seq_text(es, afn, runs, acc):
         ))
 
 # Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
+# local
 def xa_be_a64_ev_sel_runs(runs, cold_p, acc):
     if (runs is None):
         return reverse(acc)
@@ -3665,6 +3782,7 @@ def xa_be_a64_ev_sel_runs(runs, cold_p, acc):
 # `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 # a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 # and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
+# local
 def xa_be_a64_ev_calls(v, j, n, own, kv, afn, mfn, runs, fn_lbl_map, used, acc, bound):
     if (j >= n):
         return cons(reverse(acc), reverse(bound))
@@ -3710,6 +3828,7 @@ def xa_be_a64_ev_calls(v, j, n, own, kv, afn, mfn, runs, fn_lbl_map, used, acc, 
 # `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 # paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 # safepoint (MIR flag 256, `bound`) whose call saves nothing.
+# local
 def xa_be_a64_ev_sites(v, sp, n, nn, bound, acc):
     if (bound is None):
         return acc
@@ -3734,6 +3853,7 @@ def xa_be_a64_ev_sites(v, sp, n, nn, bound, acc):
 
 # Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 # (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
+# local
 def xa_be_a64_ev_ordinary(bound, m):
     if (bound is None):
         return m
@@ -3741,6 +3861,7 @@ def xa_be_a64_ev_ordinary(bound, m):
         return xa_be_a64_ev_ordinary(tail(bound), (map_put(m, nth(0, head(bound)), True) if al_num_eq((nth(4, head(bound)) & 256), 0) else m))
 
 # Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
+# local
 def xa_be_a64_ev_first_def(v, s, e, loc):
     if (s >= e):
         return -1
@@ -3751,6 +3872,7 @@ def xa_be_a64_ev_first_def(v, s, e, loc):
 
 # Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 # or sp, or any FP register), or -1.
+# local
 def xa_be_a64_ev_last_def(v, s, e, loc):
     if (e <= s):
         return -1
@@ -3761,6 +3883,7 @@ def xa_be_a64_ev_last_def(v, s, e, loc):
 
 # xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 # instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
+# local
 def xa_be_a64_ev_last_def_bl(v, s, e, loc):
     if (e <= s):
         return -1
@@ -3773,6 +3896,7 @@ def xa_be_a64_ev_last_def_bl(v, s, e, loc):
         return xa_be_a64_ev_last_def_bl(v, s, al_wrap((e - 1)), loc)
 
 # Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
+# local
 def xa_be_a64_ev_ra_reg(bind, nm):
     vid = xa_air_ra_vmap_get(al_at(bind, 7), nm)
     loc = (None if (vid is None) else xa_be_a64_ra_loc(al_at(bind, 8), vid))
@@ -3786,6 +3910,7 @@ def xa_be_a64_ev_ra_reg(bind, nm):
 
 # True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 # user, such as a compare feeding a branch, has none and gets no def anchor).
+# local
 def xa_be_a64_ev_loc_p(bind, nm):
     vid = xa_air_ra_vmap_get(al_at(bind, 7), nm)
     return (
@@ -3893,6 +4018,7 @@ def xa_be_a64_ev_anchor(v, h, hs, loc, afn, bind):
         return jp
 
 # True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
+# local
 def xa_be_a64_ev_lbls_only_p(v, s, e):
     if (s >= e):
         return True
@@ -3904,6 +4030,7 @@ def xa_be_a64_ev_lbls_only_p(v, s, e):
 # Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 # register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 # write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
+# local
 def xa_be_a64_ev_spill_def(v, s, e):
     k = xa_be_a64_ev_last_store(v, s, e)
     r = ("" if (k < 0) else (("d" + str(nth(1, al_at(v, k)))) if al_truthy(member(head(al_at(v, k)), [sym("stur-d"), sym("str-d")])) else xa_be_a64_ev_anchor_reg([sym("ldur-x"), nth(1, al_at(v, k))], "")))
@@ -3934,6 +4061,7 @@ def xa_be_a64_ev_slot_spill_def(v, s, e, soff, fr):
         return xa_be_a64_ev_last_def_bl(v, s, k, r)
 
 # Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
+# local
 def xa_be_a64_ev_last_store(v, s, e):
     if (e <= s):
         return -1
@@ -3971,6 +4099,7 @@ def xa_be_a64_ev_last_nonaddr(v, s, e):
         return j
 
 # RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
+# local
 def xa_be_a64_ev_owner_reg(afn, bind, o):
     ins = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1))
     ds = (
@@ -3984,6 +4113,7 @@ def xa_be_a64_ev_owner_reg(afn, bind, o):
         return ""
 
 # The non-empty run of `hs` holding index `j`, or nil.
+# local
 def xa_be_a64_ev_run_of(hs, j):
     if (hs is None):
         return None
@@ -3994,10 +4124,12 @@ def xa_be_a64_ev_run_of(hs, j):
 
 # Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 # pair load anchors two values, one per register).
+# local
 def xa_be_a64_ev_claim_key(v, j, rloc):
     return (str(j) + (":" + xa_be_a64_ev_anchor_reg(al_at(v, j), rloc)))
 
 # Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
+# local
 def xa_be_a64_ev_last_free(v, s, e, claimed):
     j = xa_be_a64_ev_last_def(v, s, e, "")
     if (j < 0):
@@ -4008,6 +4140,7 @@ def xa_be_a64_ev_last_free(v, s, e, claimed):
         return j
 
 # Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
+# local
 def xa_be_a64_ev_prev_run(hs, bid, s, acc):
     if (hs is None):
         return acc
@@ -4019,6 +4152,7 @@ def xa_be_a64_ev_prev_run(hs, bid, s, acc):
         return xa_be_a64_ev_prev_run(tail(hs), bid, s, acc)
 
 # First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
+# local
 def xa_be_a64_ev_next_run(hs, bid, s):
     if (hs is None):
         return None
@@ -4030,12 +4164,14 @@ def xa_be_a64_ev_next_run(hs, bid, s):
         return xa_be_a64_ev_next_run(tail(hs), bid, s)
 
 # True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
+# local
 def xa_be_a64_ev_writes_p(ins, loc):
     ds = xa_be_a64_ev_dst_regs(ins)
     return (pairp(ds) and (al_equal(loc, "") or al_bool((not (member(loc, ds) is None)))))
 
 # Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 # destination (xa-be-a64-ev-dst-reg), else nil.
+# local
 def xa_be_a64_ev_dst_regs(ins):
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("ldp-pre")) or al_equal(__xar_case_k, sym("ldp-post")):
@@ -4050,6 +4186,7 @@ def xa_be_a64_ev_dst_regs(ins):
             return [d]
 
 # Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
+# local
 def xa_be_a64_ev_gprs_below_29(rs, acc):
     if (rs is None):
         return reverse(acc)
@@ -4060,6 +4197,7 @@ def xa_be_a64_ev_gprs_below_29(rs, acc):
 
 # Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 # first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
+# local
 def xa_be_a64_ev_anchor_reg(ins, rloc):
     ds = (
         ["x0"]
@@ -4074,6 +4212,7 @@ def xa_be_a64_ev_anchor_reg(ins, rloc):
         return head(ds)
 
 # Destination register name ("xN" / "dN") of a single-destination instruction, or "".
+# local
 def xa_be_a64_ev_dst_reg(ins):
     op = head(ins)
     if (al_truthy(xa_be_a64_peep_single_gpr_def_p(op)) and numberp(nth(1, ins)) and (nth(1, ins) < 29)):
@@ -4182,6 +4321,7 @@ def xa_be_a64_ev_call_op_p(op):
     )
 
 # `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
+# local
 def xa_be_a64_ev_call_anchors(bound, bid, idx, acc):
     if (bound is None):
         return acc
@@ -4193,6 +4333,7 @@ def xa_be_a64_ev_call_anchors(bound, bid, idx, acc):
 # `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 # for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 # write of its hot range.
+# local
 def xa_be_a64_ev_defs(hs, v, afn, bound, acc, bind):
     r0 = xa_be_a64_ev_defs_loop(hs, hs, v, afn, bound, acc, bind, {}, 0)
     return head(xa_be_a64_ev_defs_loop(hs, hs, v, afn, bound, head(r0), bind, tail(r0), 1))
@@ -4200,6 +4341,7 @@ def xa_be_a64_ev_defs(hs, v, afn, bound, acc, bind):
 # Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 # own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 # neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
+# local
 def xa_be_a64_ev_defs_loop(hr, hs, v, afn, bound, acc, bind, claimed, pass_):
     if (hr is None):
         return cons(acc, claimed)
@@ -4268,6 +4410,7 @@ def xa_be_a64_ev_defs_loop(hr, hs, v, afn, bound, acc, bind, claimed, pass_):
         return xa_be_a64_ev_defs_loop(tail(hr), hs, v, afn, bound, head(mv), bind, tail(mv), pass_)
 
 # Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
+# local
 def xa_be_a64_ev_dup_texts(ds, acc):
     if (ds is None):
         return acc
@@ -4326,6 +4469,7 @@ def xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, j, n, m):
 
 # `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 # `(-1 . "main")`.
+# local
 def xa_be_a64_ev_hot_call(bound, bid, idx):
     if (bound is None):
         return cons(-1, "main")
@@ -4341,6 +4485,7 @@ def xa_be_a64_ev_hot_call(bound, bid, idx):
         return xa_be_a64_ev_hot_call(tail(bound), bid, idx)
 
 # Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
+# local
 def xa_be_a64_ev_recv_csel(v, s, e, k):
     if (s >= e):
         return -1
@@ -4365,6 +4510,7 @@ def xa_be_a64_ev_other_mv_csel_p(ins, k):
 
 # Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 # receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
+# local
 def xa_be_a64_ev_mv_defs(h, v, dsts, hc, bind, i, g, f, acc, claimed):
     if ((dsts is None) or (head(hc) < 0)):
         return cons(acc, claimed)
@@ -4411,6 +4557,7 @@ def xa_be_a64_ev_mv_defs(h, v, dsts, hc, bind, i, g, f, acc, claimed):
 
 # `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 # records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
+# local
 def xa_be_a64_ev_param_defs(afn, b, bind, acc):
     blks = xa_air_fn_blocks(afn)
     if (b >= xa_air_v_nblks(blks)):
@@ -4419,6 +4566,7 @@ def xa_be_a64_ev_param_defs(afn, b, bind, acc):
         return xa_be_a64_ev_param_defs(afn, al_wrap((b + 1)), bind, xa_be_a64_ev_param_defs_loop(xa_air_blk_params(xa_air_v_blk_at(blks, b)), bind, acc))
 
 # Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
+# local
 def xa_be_a64_ev_ra_slot_off(bind, nm):
     vid = xa_air_ra_vmap_get(al_at(bind, 7), nm)
     loc = (None if (vid is None) else xa_be_a64_ra_loc(al_at(bind, 8), vid))
@@ -4440,6 +4588,7 @@ def xa_be_a64_ev_ra_slot_off(bind, nm):
         return 0
 
 # xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
+# local
 def xa_be_a64_ev_param_defs_loop(ps, bind, acc):
     if (ps is None):
         return acc
@@ -4458,6 +4607,7 @@ def xa_be_a64_ev_param_defs_loop(ps, bind, acc):
         ))
 
 # True when any operand in AIR argument list `args` is variable `nm`.
+# local
 def xa_be_a64_ev_args_var_p(args, nm):
     if (args is None):
         return None
@@ -4467,6 +4617,7 @@ def xa_be_a64_ev_args_var_p(args, nm):
         return xa_be_a64_ev_args_var_p(tail(args), nm)
 
 # True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
+# local
 def xa_be_a64_ev_store_to_slot_p(v, s, k, soff, fr):
     if ((k < s) or (soff > -16)):
         return None
@@ -4555,6 +4706,7 @@ def xa_be_a64_ev_store_to_slot_p(v, s, k, soff, fr):
         )
 
 # True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
+# local
 def xa_be_a64_ev_ovf_op_p(op):
     return (
         al_equal(op, "l.add.ovf") or
@@ -4565,6 +4717,7 @@ def xa_be_a64_ev_ovf_op_p(op):
     )
 
 # True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+# local
 def xa_be_a64_ev_ovf_br_fused_p(afn, hs, v, bid, idx):
     ins = xa_be_a64_ev_air_ins(afn, bid, idx)
     r = (None if (ins is None) else xa_be_a64_ev_run_at(hs, bid, idx))
@@ -4710,6 +4863,7 @@ def xa_be_a64_ev_fused_next_p(afn, hs, bind, o, rloc, v, h):
     )
 
 # True when v[s, e) holds a call.
+# local
 def xa_be_a64_ev_has_call_p(v, s, e):
     if (s >= e):
         return None
@@ -4721,6 +4875,7 @@ def xa_be_a64_ev_has_call_p(v, s, e):
 # Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 # instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 # the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
+# local
 def xa_be_a64_ev_fused_prev(afn, hs, bind, o, v):
     po = ([al_at(o, 0), al_wrap((al_at(o, 1) - 1)), al_at(o, 2)] if (al_at(o, 1) > 0) else None)
     ph = (None if (po is None) else xa_be_a64_ev_run_at(hs, al_at(po, 0), al_at(po, 1)))
@@ -4747,6 +4902,7 @@ def xa_be_a64_ev_fused_prev(afn, hs, bind, o, v):
         return -1
 
 # The hot run of AIR position `(bid, idx)` in `hs`, or nil.
+# local
 def xa_be_a64_ev_run_at(hs, bid, idx):
     if (hs is None):
         return None
@@ -4760,6 +4916,7 @@ def xa_be_a64_ev_run_at(hs, bid, idx):
 
 # Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 # a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
+# local
 def xa_be_a64_ev_copy_src(ins):
     op = xa_be_a64_op_str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
@@ -4779,6 +4936,7 @@ def xa_be_a64_ev_copy_src(ins):
         return None
 
 # True when `(bid, idx)` names the terminator of its block.
+# local
 def xa_be_a64_ev_term_p(afn, bid, idx):
     return al_bool(al_num_eq(idx, xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), bid)))))
 

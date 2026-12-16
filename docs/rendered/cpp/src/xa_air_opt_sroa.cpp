@@ -652,6 +652,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 /// rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
+// local
 [[nodiscard]] AlVal xa_air_sroa_op_ok_p(auto op, auto ty) {
   const auto tag = al_if(al_is_pair(op), [&]() { return al_head(op); }, [&]() { return nullptr; });
   if (al_eq(tag, al_sym("var"))) {
@@ -671,36 +672,43 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 /// `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 /// keys the defining instruction and `del-keys` the allocation and its initializing stores.
+// local
 [[nodiscard]] AlVal xa_air_sroa_mk_root(auto kind, auto tag, auto hdr, auto slots, auto elems, auto ptr, auto def_key, auto del_keys) {
   return al_list(kind, tag, hdr, slots, elems, ptr, def_key, del_keys);
 }
 
 /// Kind name of a root record.
+// local
 [[nodiscard]] AlVal xa_air_sroa_r_kind(auto r) {
   return al_nth(int64_t{0}, r);
 }
 
 /// Pointer tag of a root record.
+// local
 [[nodiscard]] AlVal xa_air_sroa_r_tag(auto r) {
   return al_nth(int64_t{1}, r);
 }
 
 /// Header word of a root record (nil for a pair).
+// local
 [[nodiscard]] AlVal xa_air_sroa_r_hdr(auto r) {
   return al_nth(int64_t{2}, r);
 }
 
 /// Tagged-offset slot map of a root record.
+// local
 [[nodiscard]] AlVal xa_air_sroa_r_slots(auto r) {
   return al_nth(int64_t{3}, r);
 }
 
 /// Pair fields `(car cdr)` of a root record.
+// local
 [[nodiscard]] AlVal xa_air_sroa_r_elems(auto r) {
   return al_nth(int64_t{4}, r);
 }
 
 /// Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_hdr_kind(auto hdr) {
   const auto k = (hdr & int64_t{255});
   if (k == int64_t{152}) {
@@ -717,6 +725,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 /// H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 /// header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
+// local
 [[nodiscard]] AlVal xa_air_sroa_kind_test(auto r, auto k) {
   const auto spec = xa_air_h2l_kind_spec(k);
   const auto tag = xa_air_sroa_r_tag(r);
@@ -754,6 +763,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
+// local
 [[nodiscard]] AlVal xa_air_sroa_fact_test(auto r, auto f) {
   if (al_is_pair(f) && al_equal(al_head(f), "kind")) {
     return xa_air_sroa_kind_test(r, al_nth(int64_t{1}, f));
@@ -769,6 +779,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds.
+// local
 [[nodiscard]] AlVal xa_air_sroa_count_refs(auto ops, auto keys, auto cnt) {
   if (al_is_null(ops)) {
     return cnt;
@@ -794,6 +805,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_scan_allocs(auto insts, auto i, auto n, auto b, auto allocs) {
   if (i >= n) {
     return allocs;
@@ -829,6 +841,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 /// `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_scan_ptr_uses(auto insts, auto i, auto n, auto b, auto allocs, auto st) {
   if (i >= n) {
     return st;
@@ -881,6 +894,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 /// 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 /// slot twice, or stores a value no read can rematerialize.
+// local
 [[nodiscard]] AlVal xa_air_sroa_store_slots(auto sts, auto ab, auto ai, auto ti, auto size, auto tag, auto slots, auto dels) {
   if (al_is_null(sts)) {
     return al_cons(slots, dels);
@@ -916,6 +930,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 /// (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alloc_root(auto p, auto ainfo, auto stores, auto tags, auto refs) {
   const auto tg = al_get(tags, p);
   const auto sts = al_get(stores, p);
@@ -963,6 +978,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vec_slots(auto args, auto k, auto slots) {
   if (al_is_null(args)) {
     return slots;
@@ -978,6 +994,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_value_root(auto op, auto args, auto key) {
   if (al_equal(op, "h.cons") &&
     (xa_list_len(args) == int64_t{2}) &&
@@ -1012,6 +1029,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 /// `h.const` integer and symbol constants. Returns `(roots names fwds)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_scan_values(auto insts, auto i, auto n, auto b, auto acc) {
   if (i >= n) {
     return acc;
@@ -1047,6 +1065,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_add_alloc_roots(auto ps, auto allocs, auto st, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -1078,6 +1097,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_values_loop(auto blocks, auto b, auto nb, auto acc) {
   if (b >= nb) {
     return acc;
@@ -1093,6 +1113,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_ptr_loop(auto blocks, auto b, auto nb, auto allocs, auto st) {
   if (b >= nb) {
     return st;
@@ -1116,6 +1137,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_allocs_loop(auto blocks, auto b, auto nb, auto allocs) {
   if (b >= nb) {
     return allocs;
@@ -1131,6 +1153,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_discover(auto blocks, auto nb) {
   const auto acc = xa_air_sroa_values_loop(blocks, int64_t{0}, nb, al_list(AlMap{}, nullptr, nullptr));
   const auto allocs = xa_air_sroa_allocs_loop(blocks, int64_t{0}, nb, AlMap{});
@@ -1143,6 +1166,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
+// local
 [[nodiscard]] AlVal xa_air_sroa_edges(auto ops, auto inc) {
   if (al_is_null(ops)) {
     return inc;
@@ -1163,6 +1187,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
+// local
 [[nodiscard]] AlVal xa_air_sroa_inst_targets(auto insts, auto i, auto n, auto badt) {
   if (i >= n) {
     return badt;
@@ -1177,6 +1202,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds every block-reference target name of `ops` to the set `badt`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_mark_edge_targets(auto ops, auto badt) {
   if (al_is_null(ops)) {
     return badt;
@@ -1213,6 +1239,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alias_fwds(auto fwds, auto alias, auto chg) {
   if (al_is_null(fwds)) {
     return al_cons(alias, chg);
@@ -1228,6 +1255,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
+// local
 [[nodiscard]] AlVal xa_air_sroa_common_root(auto arglists, auto j, auto alias, auto root) {
   if (al_is_null(arglists)) {
     return root;
@@ -1244,6 +1272,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 /// (name -> (block . index)). Returns `(alias pmap changed)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alias_bparams(auto ps, auto j, auto bname, auto arglists, auto nps, auto alias, auto pmap, auto chg) {
   if (al_is_null(ps)) {
     return al_list(alias, pmap, chg);
@@ -1278,6 +1307,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every incoming argument list has exactly `n` entries.
+// local
 [[nodiscard]] AlVal xa_air_sroa_arg_lens_p(auto arglists, auto n) {
   if (al_is_null(arglists)) {
     return true;
@@ -1289,6 +1319,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alias_blocks(auto blocks, auto b, auto nb, auto inc, auto badt, auto alias, auto pmap, auto chg) {
   if (b >= nb) {
     return al_list(alias, pmap, chg);
@@ -1334,6 +1365,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 /// Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alias_fix(auto blocks, auto inc, auto badt, auto fwds, auto alias, auto pmap, int64_t fuel) {
   const auto fr = xa_air_sroa_alias_fwds(fwds, alias, nullptr);
   const auto br = xa_air_sroa_alias_blocks(
@@ -1371,6 +1403,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Active root record of an operand (an alias of a root in `good`), or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_op_root(auto op, auto ctx, auto good) {
   const auto nm = xa_ffi_cstr_op_var(op);
   const auto rn = al_if(al_is_null(nm), [&]() { return nullptr; }, [&]() { return al_get(al_nth(int64_t{1}, ctx), nm); });
@@ -1382,6 +1415,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_ci_of(auto op, auto ci) {
   const auto k = xa_air_sroa_imm_int(op);
   if (!al_is_null(k)) {
@@ -1397,6 +1431,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_cv_of(auto op, auto cv) {
   const auto tag = al_if(al_is_pair(op), [&]() { return al_head(op); }, [&]() { return nullptr; });
   if (al_eq(tag, al_sym("imm-i"))) {
@@ -1434,6 +1469,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_fold_cmp(auto op, auto args, auto ci) {
   const auto a = xa_air_sroa_ci_of(al_nth(int64_t{0}, args), ci);
   const auto b = xa_air_sroa_ci_of(al_nth(int64_t{1}, args), ci);
@@ -1468,6 +1504,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_fold_vcmp(auto op, auto args, auto cv) {
   const auto a = xa_air_sroa_cv_of(al_nth(int64_t{0}, args), cv);
   const auto b = xa_air_sroa_cv_of(al_nth(int64_t{1}, args), cv);
@@ -1518,6 +1555,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 /// `h.vec.ref` with a known non-negative index. A header read is resolved separately.
+// local
 [[nodiscard]] AlVal xa_air_sroa_field_op(auto r, auto op, auto args, [[maybe_unused]] auto ci, auto cv) {
   if (al_equal(op, "l.load")) {
     const auto ty = xa_air_sroa_imm_type(al_nth(int64_t{0}, args));
@@ -1549,6 +1587,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when an `l.load` of root `r` reads its header word.
+// local
 [[nodiscard]] AlVal xa_air_sroa_hdr_load_p(auto r, auto args) {
   return ((!al_is_null(xa_air_sroa_r_hdr(r))) &&
     (xa_list_len(args) == int64_t{3}) &&
@@ -1557,6 +1596,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Vector length of an active vector root, from its length slot, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vec_len(auto r) {
   const auto s = al_get(xa_air_sroa_r_slots(r), int64_t{3});
   if (al_equal(xa_air_sroa_r_kind(r), "vec") && al_is_pair(s) && al_equal(al_head(s), "i64")) {
@@ -1568,6 +1608,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 /// vector lengths and the comparisons over them. Returns `(ci cv cb)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_const_inst(auto ins, auto ctx, auto good, auto cs) {
   const auto op = al_str(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -1672,6 +1713,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constant sweep over one block's instructions.
+// local
 [[nodiscard]] AlVal xa_air_sroa_const_insts(auto insts, auto i, auto n, auto ctx, auto good, auto cs) {
   if (i >= n) {
     return cs;
@@ -1688,6 +1730,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_consts(auto blocks, auto b, auto nb, auto ctx, auto good, auto cs, int64_t fuel, int64_t n0) {
   if (b >= nb) {
     const auto n1 = al_fx_add(al_len(al_nth(int64_t{0}, cs)), al_fx_add(al_len(al_nth(int64_t{1}, cs)), al_len(al_nth(int64_t{2}, cs))));
@@ -1733,6 +1776,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends the instruction-level block-reference targets of `insts` to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_inst_succs(auto insts, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -1747,6 +1791,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Prepends the block-reference target names of `ops` to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_edge_names(auto ops, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -1764,6 +1809,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
+// local
 [[nodiscard]] AlVal xa_air_sroa_reach(auto work, auto blocks, auto blkidx, auto cb, auto seen) {
   if (al_is_null(work)) {
     return seen;
@@ -1790,6 +1836,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
 /// a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alias_args(auto args, auto j, auto ctx, auto good, auto acc) {
   if (al_is_null(args)) {
     return acc;
@@ -1817,6 +1864,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+// local
 [[nodiscard]] AlVal xa_air_sroa_alias_nested(auto ops, auto ctx, auto good, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -1859,6 +1907,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 /// 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 /// `(val dst type operand)` for a field read.
+// local
 [[nodiscard]] AlVal xa_air_sroa_use_action(auto r, auto rn, auto pos, auto ins, auto cs, auto alias) {
   const auto op = al_str(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -1943,6 +1992,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 /// `(key . action)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_classify_insts(auto insts, auto i, auto n, auto b, auto ctx, auto good, auto cs, auto bad, auto acts) {
   if (i >= n) {
     return al_list(bad, acts);
@@ -2014,6 +2064,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 /// aliases the same root. Returns the updated bad set.
+// local
 [[nodiscard]] AlVal xa_air_sroa_classify_edge(auto bname, auto args, auto j, auto ctx, auto good, auto bad) {
   if (al_is_null(args)) {
     return bad;
@@ -2051,6 +2102,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
+// local
 [[nodiscard]] AlVal xa_air_sroa_grp_edge_p(auto ctx, auto good, auto pn, auto rn) {
   const auto gid = al_if(al_is_null(pn), [&]() { return nullptr; }, [&]() { return al_get(al_nth(int64_t{6}, ctx), pn); });
   return al_and(
@@ -2072,6 +2124,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Name of parameter `j` of block `bname`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_param_name_at(auto ctx, auto bname, auto j) {
   const auto bi = al_get(al_nth(int64_t{3}, ctx), bname);
   if (al_is_null(bi)) {
@@ -2087,6 +2140,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
+// local
 [[nodiscard]] AlVal xa_air_sroa_classify_term(auto ops, auto ctx, auto good, auto bad) {
   if (al_is_null(ops)) {
     return bad;
@@ -2124,6 +2178,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Classifies every reachable block. Returns `(bad acts)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_classify(auto blocks, auto b, auto nb, auto ctx, auto good, auto cs, auto reach, auto bad, auto acts) {
   if (b >= nb) {
     return al_list(bad, acts);
@@ -2172,6 +2227,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_drop_bad(auto names, auto bad, auto good, auto chg) {
   if (al_is_null(names)) {
     return al_cons(good, chg);
@@ -2184,6 +2240,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 /// root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_solve(auto ctx, auto good, int64_t fuel) {
   const auto blocks = al_nth(int64_t{2}, ctx);
   const auto nb = al_len(blocks);
@@ -2227,6 +2284,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 /// `(good . removed-any)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_grp_prop(auto gids, auto gmem, auto good, auto chg) {
   if (al_is_null(gids)) {
     return al_cons(good, chg);
@@ -2255,6 +2313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Removes every name of `xs` from the set `s`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_del_all(auto xs, auto s) {
   if (al_is_null(xs)) {
     return s;
@@ -2268,6 +2327,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
 /// (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
+// local
 [[nodiscard]] AlVal xa_air_sroa_plan(auto names, auto ctx, auto good, auto acts, auto tbl) {
   if (al_is_null(names)) {
     return tbl;
@@ -2294,6 +2354,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Marks the defining, allocation and store instruction keys of a surviving root for deletion.
+// local
 [[nodiscard]] AlVal xa_air_sroa_plan_dels(auto keys, auto act) {
   if (al_is_null(keys)) {
     return act;
@@ -2305,6 +2366,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_plan_acts(auto as, auto act, auto subst) {
   if (al_is_null(as)) {
     return al_cons(act, subst);
@@ -2326,6 +2388,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
+// local
 [[nodiscard]] AlVal xa_air_sroa_plan_aliases(auto anames, auto ctx, auto good, auto dead, auto drop) {
   if (al_is_null(anames)) {
     return al_cons(dead, drop);
@@ -2389,6 +2452,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
+// local
 [[nodiscard]] AlVal xa_air_sroa_subst_blk_ref(auto op, auto tbl) {
   return al_list(
     al_sym("blk-ref"),
@@ -2405,6 +2469,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
+// local
 [[nodiscard]] AlVal xa_air_sroa_drop_args(auto args, auto j, auto dj, auto sp, auto tbl, auto acc) {
   const auto se = al_if(al_is_null(args), [&]() { return nullptr; }, [&]() { return xa_air_sroa_assq(j, sp); });
   if (al_is_null(args)) {
@@ -2433,6 +2498,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Entry `(j . specs)` of a split list, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_assq(auto j, auto sp) {
   if (al_is_null(sp)) {
     return nullptr;
@@ -2444,6 +2510,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_expand(auto op, auto specs, auto tbl, auto acc) {
   if (al_is_null(specs)) {
     return acc;
@@ -2470,6 +2537,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
+// local
 [[nodiscard]] AlVal xa_air_sroa_facts(auto facts, auto subst, auto dead, auto acc) {
   if (al_is_null(facts)) {
     return al_reverse(acc);
@@ -2490,6 +2558,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
+// local
 [[nodiscard]] AlVal xa_air_sroa_remat(auto dst, auto ty, auto op, auto src) {
   if (al_equal(ty, "i64")) {
     return xa_air_mk_inst(
@@ -2513,6 +2582,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
+// local
 [[nodiscard]] AlVal xa_air_sroa_rw_insts(auto insts, auto i, auto n, auto b, auto tbl, auto acc) {
   if (i >= n) {
     return al_reverse(acc);
@@ -2567,6 +2637,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 /// the rest renamed like instruction facts.
+// local
 [[nodiscard]] AlVal xa_air_sroa_rw_params(auto ps, auto j, auto dj, auto sp, auto tbl, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -2671,6 +2742,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 /// this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
+// local
 [[nodiscard]] AlVal xa_air_sroa_round(auto fn, auto tails_ok) {
   const auto r = xa_air_sroa_round_core(fn);
   if (al_eq(r, fn)) {
@@ -2682,6 +2754,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 /// the rewrite. Returns `fn` itself when no root survives.
+// local
 [[nodiscard]] AlVal xa_air_sroa_round_core(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -2742,6 +2815,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
+// local
 [[nodiscard]] AlVal xa_air_sroa_apply(auto fn, auto blocks, auto nb, auto ctx, auto af, auto gx, auto sv) {
   const auto good = al_nth(int64_t{0}, sv);
   const auto t0 = xa_air_sroa_plan(
@@ -2775,6 +2849,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_plan_split(auto ps, auto good, auto spl) {
   if (al_is_null(ps)) {
     return spl;
@@ -2789,6 +2864,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_spec_params(auto specs, auto acc) {
   if (al_is_null(specs)) {
     return acc;
@@ -2801,6 +2877,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_cv_insts(auto insts, auto i, auto n, auto cvm) {
   if (i >= n) {
     return cvm;
@@ -2838,6 +2915,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_op_const(auto op, auto cvm) {
   const auto tag = al_if(al_is_pair(op), [&]() { return al_head(op); }, [&]() { return nullptr; });
   if (al_eq(tag, al_sym("var"))) {
@@ -2896,6 +2974,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_inc_edges(auto ops, auto b, auto inc) {
   if (al_is_null(ops)) {
     return inc;
@@ -2932,6 +3011,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
+// local
 [[nodiscard]] AlVal xa_air_sroa_src_lens_p(auto es, auto n) {
   if (al_is_null(es)) {
     return true;
@@ -2943,6 +3023,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_params(auto ps, auto j, auto bname, auto alias, auto cand) {
   if (al_is_null(ps)) {
     return cand;
@@ -2959,6 +3040,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_blocks(auto blocks, auto b, auto nb, auto inc, auto badt, auto alias, auto cand) {
   if (b >= nb) {
     return cand;
@@ -2990,6 +3072,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 /// variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_arg_class(auto op, auto src, auto alias, auto roots, auto cand, auto ext_ok) {
   const auto nm = xa_ffi_cstr_op_var(op);
   if (al_is_null(nm)) {
@@ -3006,6 +3089,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when argument `j` of every incoming edge of `es` classifies.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_args_ok(auto es, auto j, auto alias, auto roots, auto cand, auto ext_ok) {
   if (al_is_null(es)) {
     return true;
@@ -3024,6 +3108,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_sweep(auto names, auto inc, auto alias, auto roots, auto cand, auto ext_ok, auto chg) {
   if (al_is_null(names)) {
     return al_cons(cand, chg);
@@ -3054,6 +3139,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_fix(auto names, auto inc, auto alias, auto roots, auto cand, auto ext_ok, int64_t fuel) {
   const auto r = xa_air_sroa_gc_sweep(names, inc, alias, roots, cand, ext_ok, nullptr);
   if (!al_truthy(al_tail(r))) {
@@ -3074,6 +3160,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_pairs_es(auto es, auto j, auto p, auto cand, auto acc) {
   if (al_is_null(es)) {
     return acc;
@@ -3090,6 +3177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gc_pairs(auto names, auto inc, auto cand, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -3130,6 +3218,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
+// local
 [[nodiscard]] AlVal xa_air_sroa_lab_sweep(auto pairs, auto lab, auto chg) {
   if (al_is_null(pairs)) {
     return al_cons(lab, chg);
@@ -3149,6 +3238,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
+// local
 [[nodiscard]] AlVal xa_air_sroa_lab_fix(auto pairs, auto lab, int64_t fuel) {
   const auto r = xa_air_sroa_lab_sweep(pairs, lab, nullptr);
   if (al_truthy(al_tail(r)) && (fuel > int64_t{0})) {
@@ -3159,6 +3249,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Surviving candidates grouped by label: label -> list of names.
+// local
 [[nodiscard]] AlVal xa_air_sroa_lab_groups(auto names, auto lab, auto cand, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -3176,6 +3267,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
+// local
 [[nodiscard]] AlVal xa_air_sroa_gf_es(auto es, auto j, auto alias, auto roots, auto cand, auto fs, auto ext) {
   if (al_is_null(es)) {
     return al_cons(fs, ext);
@@ -3195,6 +3287,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
+// local
 [[nodiscard]] AlVal xa_air_sroa_gf(auto ps, auto inc, auto alias, auto roots, auto cand, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -3220,6 +3313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every slot of `keys` has the same type in slot maps `a` and `b`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_slots_match(auto keys, auto a, auto b) {
   if (al_is_null(keys)) {
     return true;
@@ -3232,6 +3326,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_shapes_ok(auto fs, auto roots, auto r0) {
   if (al_is_null(fs)) {
     return true;
@@ -3271,6 +3366,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_slot_const(auto fs, auto roots, auto k, auto cvm, auto c) {
   if (al_is_null(fs)) {
     return c;
@@ -3289,6 +3385,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 /// the varying `(slot . type)` in slot order.
+// local
 [[nodiscard]] AlVal xa_air_sroa_slot_split(auto keys, auto r0, auto fs, auto roots, auto cvm, auto consts, auto fields) {
   if (al_is_null(keys)) {
     return al_cons(consts, al_reverse(fields));
@@ -3321,6 +3418,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
+// local
 [[nodiscard]] AlVal xa_air_sroa_on_cycle_p(auto bname, auto blocks, auto blkidx) {
   const auto bi = al_get(blkidx, bname);
   return ((!al_is_null(bi)) &&
@@ -3334,6 +3432,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
+// local
 [[nodiscard]] AlVal xa_air_sroa_loop_grp_p(auto ps, auto cand, auto blocks, auto blkidx) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -3347,6 +3446,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 /// or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 /// shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
+// local
 [[nodiscard]] AlVal xa_air_sroa_mk_group(auto ps, auto bx, auto inc, auto alias, auto roots, auto cand, auto cvm, auto ext_ok) {
   const auto fe = xa_air_sroa_gf(ps, inc, alias, roots, cand, al_cons(AlMap{}, nullptr));
   const auto fs = al_map_keys(al_head(fe));
@@ -3382,6 +3482,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Builds the groups of every component label of `labs`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_mk_groups(auto labs, auto gm, auto bx, auto inc, auto alias, auto roots, auto cand, auto cvm, auto ext_ok, auto acc) {
   if (al_is_null(labs)) {
     return acc;
@@ -3413,6 +3514,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 /// (greatest fixed point), split into connected components. Returns `(cand . groups)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_groups(auto blocks, auto nb, auto inc, auto badt, auto alias, auto roots, auto cvm, auto ext_ok) {
   const auto cand0 = xa_air_sroa_gc_blocks(blocks, int64_t{0}, nb, inc, badt, alias, AlMap{});
   const auto names = al_map_keys(cand0);
@@ -3440,6 +3542,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
+// local
 [[nodiscard]] AlVal xa_air_sroa_fnames(auto fields, auto p, auto vt, auto taken, int64_t k, auto acc) {
   if (al_is_null(fields)) {
     return al_cons(al_reverse(acc), taken);
@@ -3457,6 +3560,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Slot map of a group parameter's root record: the constants plus one field variable per spec.
+// local
 [[nodiscard]] AlVal xa_air_sroa_spec_slots(auto specs, auto slots) {
   if (al_is_null(specs)) {
     return slots;
@@ -3469,6 +3573,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Root record of a group parameter: the group shape read through its field variables (no defining instruction).
+// local
 [[nodiscard]] AlVal xa_air_sroa_pseudo_root(auto r0, auto consts, auto specs) {
   if (al_equal(xa_air_sroa_r_kind(r0), "pair")) {
     return xa_air_sroa_mk_root(
@@ -3499,6 +3604,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gx_params(auto ps, auto g, auto gid, auto cand, auto vt, auto gx) {
   if (al_is_null(ps)) {
     return gx;
@@ -3546,6 +3652,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds every group of `gs` to the extension.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gx_loop(auto gs, int64_t gid, auto cand, auto vt, auto gx) {
   if (al_is_null(gs)) {
     return gx;
@@ -3572,6 +3679,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 /// become roots of their own read through fresh field variables.
+// local
 [[nodiscard]] AlVal xa_air_sroa_gx(auto blocks, auto nb, auto cfg, auto alias, auto disc) {
   const auto gr = xa_air_sroa_groups(
     blocks,
@@ -3606,6 +3714,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
+// local
 [[nodiscard]] AlVal xa_air_sroa_entry_split(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -3628,6 +3737,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vp_map(auto gs, auto cand, auto vp) {
   if (al_is_null(gs)) {
     return vp;
@@ -3641,6 +3751,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds each parameter of group `g` to the versioning map.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vp_params(auto ps, auto g, auto cand, auto vp) {
   if (al_is_null(ps)) {
     return vp;
@@ -3659,6 +3770,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 /// handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 /// tail of an earlier version guard (`tails`: block index -> failure edge).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vplan(auto fn, auto tails_ok) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -3698,6 +3810,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_pure_p(auto insts, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
@@ -3727,6 +3840,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 /// guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_tail(auto blocks, auto b, auto inc) {
   const auto blk = al_vec_ref(blocks, b);
   const auto bn = xa_air_blk_name(blk);
@@ -3752,6 +3866,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Version guard tails of blocks `b`..: block index -> failure edge.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_tails(auto blocks, auto b, auto nb, auto inc, auto acc) {
   if (b >= nb) {
     return acc;
@@ -3769,6 +3884,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 /// value also feeds, kept only when SROA then replaces every guard-built copy.
+// local
 [[nodiscard]] AlVal xa_air_sroa_version_try(auto fn, auto tails_ok) {
   const auto d = xa_air_sroa_discover(xa_air_fn_blocks(fn), al_len(xa_air_fn_blocks(fn)));
   if (al_is_null(al_nth(int64_t{1}, d))) {
@@ -3807,6 +3923,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Names an instruction list defines, pushed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_insts_defs(auto insts, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -3821,6 +3938,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_names(auto ns, auto vt, auto vm, auto taken) {
   if (al_is_null(ns)) {
     return al_cons(vm, taken);
@@ -3836,6 +3954,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_maps(auto blocks, auto b, auto nb, auto vt, auto bi, auto vm, auto bm, auto taken) {
   if (b >= nb) {
     return al_list(vm, bm, bi, taken);
@@ -3868,6 +3987,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Variable operands renamed through `vm`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_vars(auto ops, auto vm, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -3882,6 +4002,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block reference retargeted through `bm` with renamed arguments.
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_ref(auto op, auto vm, auto bm) {
   const auto n = al_get(bm, al_nth(int64_t{1}, op));
   return al_list(
@@ -3892,6 +4013,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Operands renamed through the clone maps (block references and switch arms included).
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_ops(auto ops, auto vm, auto bm, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -3923,6 +4045,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_dsts(auto ds, auto vm, auto acc) {
   if (al_is_null(ds)) {
     return al_reverse(acc);
@@ -3944,6 +4067,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renamed copy of an instruction vector.
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_insts(auto insts, auto i, auto n, auto vm, auto bm, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -3968,6 +4092,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
+// local
 [[nodiscard]] AlVal xa_air_sroa_cl_blocks(auto blocks, auto b, auto nb, auto vm, auto bm, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -3999,6 +4124,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_fresh(auto base, auto st) {
   const auto nm = xa_air_opt_licm_fresh(
     base,
@@ -4020,6 +4146,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fresh guard block name; returns (name . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_fresh_blk(auto st) {
   const auto nm = xa_air_opt_licm_fresh_blk("sroa_vg", al_nth(int64_t{3}, st), al_nth(int64_t{2}, st));
   return al_cons(nm, al_list(
@@ -4035,6 +4162,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Appends an instruction to the current guard block.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_emit(auto ins, auto st) {
   return al_list(
     al_nth(int64_t{0}, st),
@@ -4049,6 +4177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_def(auto base, auto ty, auto op, auto args, auto st) {
   const auto nr = xa_air_sroa_vg_fresh(base, st);
   return al_cons(al_list(al_sym("var"), al_head(nr)), xa_air_sroa_vg_emit(
@@ -4058,6 +4187,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Ends the current guard block with `term` and opens block `next` (nil for none).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_close(auto term, auto next, auto st) {
   const auto blk = xa_air_mk_blk(
     int64_t{-1},
@@ -4080,6 +4210,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_br(auto cnd, auto fail, auto st) {
   const auto nr = xa_air_sroa_vg_fresh_blk(st);
   return xa_air_sroa_vg_close(
@@ -4095,6 +4226,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_consts(auto keys, auto consts, auto ur, auto fail, auto st) {
   if (al_is_null(keys)) {
     return st;
@@ -4127,6 +4259,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_loads(auto fields, auto ur, auto st, auto vals) {
   if (al_is_null(fields)) {
     return al_cons(vals, st);
@@ -4150,6 +4283,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_slot_op(auto k, auto vals, auto consts, auto st) {
   const auto v = al_get(vals, k);
   const auto c = al_get(consts, k);
@@ -4164,6 +4298,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits the initializing stores of a raw copy `p` for the slots `keys`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_stores(auto keys, auto p, auto vals, auto consts, auto st) {
   if (al_is_null(keys)) {
     return st;
@@ -4195,6 +4330,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_vec(auto n, auto k, auto vals, auto consts, auto st, auto acc) {
   if (k >= n) {
     return xa_air_sroa_vg_def("sroa_vr", "val", "h.vec.new", al_reverse(acc), st);
@@ -4217,6 +4353,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_build(auto ur, auto g, auto st) {
   const auto r0 = al_nth(int64_t{4}, g);
   const auto ld = xa_air_sroa_vg_loads(al_nth(int64_t{2}, g), ur, st, AlMap{});
@@ -4260,6 +4397,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 /// loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_ext(auto u, auto g, auto fail, auto st) {
   const auto r0 = al_nth(int64_t{4}, g);
   const auto k = xa_air_sroa_r_kind(r0);
@@ -4318,6 +4456,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
+// local
 [[nodiscard]] AlVal xa_air_sroa_ve_exts(auto args, int64_t j, auto gm, auto vx, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -4339,6 +4478,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_exts(auto ex, auto args, auto fail, auto st, auto subs) {
   if (al_is_null(ex)) {
     return al_cons(subs, st);
@@ -4383,6 +4523,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 /// value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 /// Returns (edge . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_ve_edge(auto ref, auto vx, auto bm, auto st) {
   const auto ex = xa_air_sroa_ve_exts(
     al_nth(int64_t{2}, ref),
@@ -4430,6 +4571,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites the entry terminator operands edge by edge. Returns (ops . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_ve_ops(auto ops, auto vx, auto bm, auto st, auto acc) {
   if (al_is_null(ops)) {
     return al_cons(al_reverse(acc), st);
@@ -4456,6 +4598,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some edge of `ops` feeds an unknown value to a versioned parameter.
+// local
 [[nodiscard]] AlVal xa_air_sroa_ve_any_p(auto ops, auto vx) {
   if (al_is_null(ops)) {
     return nullptr;
@@ -4478,6 +4621,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 /// copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 /// (fn . copy-names).
+// local
 [[nodiscard]] AlVal xa_air_sroa_chain_extend(auto fn, auto vx) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -4499,6 +4643,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
+// local
 [[nodiscard]] AlVal xa_air_sroa_ce_blocks(auto blocks, auto b, auto nb, auto vx, auto st, auto acc) {
   if (b >= nb) {
     return al_cons(al_reverse(acc), st);
@@ -4538,6 +4683,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 /// original copy behind every failed guard. Returns (fn . copy-names).
+// local
 [[nodiscard]] AlVal xa_air_sroa_version(auto fn, auto vx) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -4625,6 +4771,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every parameter spec of `ps` has type `val`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_all_val_p(auto ps) {
   if (al_is_null(ps)) {
     return true;
@@ -4662,6 +4809,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collects `l.clo.self` results of one block's instructions into the set `s`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_self_insts(auto insts, auto i, auto n, auto s) {
   if (i >= n) {
     return s;
@@ -4685,6 +4833,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 /// loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
+// local
 [[nodiscard]] AlVal xa_air_sroa_env_insts(auto insts, auto i, auto n, auto b, auto selfs, auto ncaps, auto cps, auto st) {
   if (i >= n) {
     return st;
@@ -4745,6 +4894,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_env_blocks(auto blocks, auto b, auto nb, auto selfs, auto ncaps, auto cps, auto st) {
   if (al_is_null(st) || (b >= nb)) {
     return st;
@@ -4769,6 +4919,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instructions of one block without the keys of `dels`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_keep_insts(auto insts, auto i, auto n, auto b, auto dels, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4785,6 +4936,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
+// local
 [[nodiscard]] AlVal xa_air_sroa_env_rebuild(auto blocks, auto b, auto nb, auto dels, auto pre, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4826,6 +4978,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_mk_like(auto fn, auto name, auto pre, auto blocks) {
   return xa_air_opt_rebuild_fn(
     xa_air_mk_fn(
@@ -4891,11 +5044,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_kinds(auto dk) {
   return al_put(al_put(dk, al_sym("rt-ok"), true), al_sym("trap-ok"), true);
 }
 
 /// Fresh module-unique name `<base>__sroa_env<k>`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_name(auto base, auto fm, auto pend, int64_t k) {
   const auto nm = al_cat(base, al_cat("__sroa_env", al_str(k)));
   if (al_has(fm, nm) || al_has(pend, nm)) {
@@ -4906,6 +5061,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_insts(auto insts, auto i, auto n, auto fm, auto roots) {
   if (i >= n) {
     return roots;
@@ -4946,6 +5102,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Local closure roots of a function.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_roots(auto blocks, auto b, auto nb, auto fm, auto roots) {
   if (b >= nb) {
     return roots;
@@ -4962,6 +5119,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_alias_grps(auto labs, auto gm, auto inc, auto alias, auto roots, auto cand, auto pmap) {
   if (al_is_null(labs)) {
     return al_cons(alias, pmap);
@@ -4996,6 +5154,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 /// closure carried unchanged around a loop stays known). Returns (alias . pmap).
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_alias(auto blocks, auto nb, auto badt, auto roots) {
   const auto alias = xa_air_sroa_seed_alias(al_map_keys(roots), AlMap{});
   const auto inc = xa_air_sroa_inc_src(blocks, int64_t{0}, nb, AlMap{});
@@ -5019,6 +5178,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 /// (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_site(auto ins, auto pos, auto info, auto fm, auto fname) {
   const auto op = al_str(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -5052,6 +5212,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_cls_insts(auto insts, auto i, auto n, auto b, auto cctx, auto st) {
   if (i >= n) {
     return st;
@@ -5103,6 +5264,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 /// operands escape unless they are edges into a parameter aliasing the same closure.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_cls_term(auto term, auto b, auto cctx, auto st) {
   const auto args = xa_air_term_args(term);
   const auto good = al_nth(int64_t{0}, cctx);
@@ -5125,6 +5287,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Classifies the closure uses of every block. Returns `(bad sites)`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_cls(auto blocks, auto b, auto nb, auto cctx, auto st) {
   if (b >= nb) {
     return st;
@@ -5143,6 +5306,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_analyze(auto fn, auto roots, auto fm) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -5170,6 +5334,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First closure root of `rns` free of escapes with at least one site, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_pick(auto rns, auto an) {
   if (al_is_null(rns)) {
     return nullptr;
@@ -5182,6 +5347,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First higher-order site `(key . (hof . name))` among `sites`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_hof_site(auto sites) {
   if (al_is_null(sites)) {
     return nullptr;
@@ -5193,6 +5359,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instruction at key `key` of a block vector.
+// local
 [[nodiscard]] AlVal xa_air_sroa_inst_at(auto blocks, auto key) {
   return al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, al_fx_div(key, int64_t{1048576}))), al_mod(key, int64_t{1048576}));
 }
@@ -5221,6 +5388,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_call(auto ins, auto tgt, auto caps, auto rest) {
   return xa_air_mk_inst(
     xa_air_inst_dsts(ins),
@@ -5233,6 +5401,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_reps(auto sites, auto blocks, auto tgt, auto caps, auto reps) {
   if (al_is_null(sites)) {
     return reps;
@@ -5261,6 +5430,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 /// direct call returning its result. Returns (treps . taken).
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_treps(auto sites, auto blocks, auto tgt, auto caps, auto spec, auto vt, auto taken, auto treps) {
   if (al_is_null(sites)) {
     return al_cons(treps, taken);
@@ -5305,6 +5475,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dropped alias parameters of closure root `rn`: block name -> indices.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_drop(auto ps, auto alias, auto pmap, auto rn, auto drop) {
   if (al_is_null(ps)) {
     return drop;
@@ -5321,6 +5492,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instructions of one block under the replacements `reps`, reversed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_rw_insts(auto insts, auto i, auto n, auto b, auto reps, auto acc) {
   if (i >= n) {
     return acc;
@@ -5339,6 +5511,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 /// their edge arguments dropped.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_rw(auto blocks, auto b, auto nb, auto reps, auto treps, auto drop, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5390,6 +5563,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 /// as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_apply(auto blocks, auto an, auto rn, auto tgt, auto caps, auto spec, auto drop0) {
   const auto sites = al_get(al_nth(int64_t{4}, an), rn);
   const auto nb = al_len(blocks);
@@ -5421,6 +5595,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when no block of `blocks` ends in a direct or unknown tail call.
+// local
 [[nodiscard]] AlVal xa_air_sroa_no_tail_p(auto blocks, int64_t b, int64_t nb) {
   if (b >= nb) {
     return true;
@@ -5435,6 +5610,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a site list holds a tail site.
+// local
 [[nodiscard]] AlVal xa_air_sroa_has_tail_p(auto sites) {
   if (al_is_null(sites)) {
     return nullptr;
@@ -5447,6 +5623,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 /// leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
+// local
 [[nodiscard]] AlVal xa_air_sroa_hof_spec(auto h, auto idx, auto tgt, auto nparams, auto ncaps, auto name, auto fm) {
   const auto blocks = xa_air_fn_blocks(h);
   const auto nb = al_len(blocks);
@@ -5501,6 +5678,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when an operand list names one of the functions of `pend` by symbol.
+// local
 [[nodiscard]] AlVal xa_air_sroa_names_pend_p(auto ops, auto pend) {
   if (al_is_null(ops)) {
     return nullptr;
@@ -5513,6 +5691,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some instruction of `insts` names a function of `pend`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_insts_pend_p(auto insts, int64_t i, int64_t n, auto pend) {
   if (i >= n) {
     return nullptr;
@@ -5524,6 +5703,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
+// local
 [[nodiscard]] AlVal xa_air_sroa_refs_pend_p(auto blocks, int64_t b, int64_t nb, auto pend) {
   if (b >= nb) {
     return nullptr;
@@ -5549,6 +5729,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_dead_clo_insts(auto insts, int64_t i, int64_t n, auto names, auto uses, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5571,6 +5752,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Blocks without the unused allocations of the devirtualized closures.
+// local
 [[nodiscard]] AlVal xa_air_sroa_dead_clo_blks(auto blocks, int64_t b, int64_t nb, auto names, auto uses, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5603,6 +5785,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 /// the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_hof(auto fn, auto an, auto rn, auto site, auto ename, auto fm, auto dk, auto pend) {
   const auto info = al_get(al_nth(int64_t{0}, an), rn);
   const auto hname = al_nth(int64_t{1}, al_tail(site));
@@ -5658,6 +5841,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 /// (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_step(auto fn, auto an, auto rn, auto ef, auto fm, auto dk, auto pend) {
   const auto sites = al_get(al_nth(int64_t{4}, an), rn);
   const auto hs = xa_air_sroa_clo_hof_site(sites);
@@ -5688,6 +5872,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 /// `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_iter(auto fn, auto fm, auto dk, auto pend, auto names, auto skip, int64_t fuel) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto roots = xa_air_sroa_del_all(
@@ -5733,6 +5918,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 /// the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
+// local
 [[nodiscard]] AlVal xa_air_sroa_clo_fn(auto fn, auto fm, auto dk) {
   if (!(al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt")))) {
     return fn;
@@ -5799,6 +5985,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 /// `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 /// function that had none, so no other pass can have retargeted their failure edges.
+// local
 [[nodiscard]] AlVal xa_air_sroa_fn_loop(auto fn, int64_t fuel, auto tails_ok) {
   if (fuel <= int64_t{0}) {
     return fn;
@@ -5827,6 +6014,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
+// local
 [[nodiscard]] AlVal xa_air_sroa_has_vg_p(auto fn) {
   const auto bi = xa_air_sroa_blkidx(
     xa_air_fn_blocks(fn),
@@ -5838,6 +6026,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some name of `ns` starts with `sroa_vg`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_vg_name_in_p(auto ns) {
   if (al_is_null(ns)) {
     return nullptr;
@@ -6019,6 +6208,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every block ending in `trap` is marked `cold`.
+// local
 [[nodiscard]] AlVal xa_air_sroa_traps_cold_p(auto blocks, auto b, auto nb) {
   if (b >= nb) {
     return true;
@@ -6036,6 +6226,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
+// local
 [[nodiscard]] AlVal xa_air_sroa_returns_fresh_p(auto blocks, auto b, auto nb) {
   if (b >= nb) {
     return nullptr;
@@ -6054,6 +6245,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `insts` define `v` by a fresh-record instruction.
+// local
 [[nodiscard]] AlVal xa_air_sroa_defined_fresh_p(auto insts, auto i, auto n, auto v) {
   if (i >= n) {
     return nullptr;

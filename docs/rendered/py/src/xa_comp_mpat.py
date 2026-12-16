@@ -48,19 +48,23 @@ def xa_mpat_rec_p(p):
     return al_equal(xa_mpat_hn(p), "record")
 
 # True for a `(: p T)` type pattern.
+# local
 def xa_mpat_ty_p(p):
     return al_equal(xa_mpat_hn(p), ":")
 
 # Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
 # probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
+# local
 def xa_mpat_many(e):
     return [sym("__xa_uniq"), None, e, None, [sym("quote"), [sym("__xa_many")]]]
 
 # Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`.
+# local
 def xa_mpat_mark(e, spec):
     return [sym("__xa_uniq"), None, e, None, [sym("quote"), spec]]
 
 # Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item.
+# local
 def xa_mpat_rec_items(args, acc):
     if (args is None):
         return cons(reverse(acc), None)
@@ -75,10 +79,12 @@ def xa_mpat_rec_items(args, acc):
         return xa_mpat_rec_items(tail(args), cons(head(args), acc))
 
 # Raises the malformed record field diagnostic for field item `it`.
+# local
 def xa_mpat_bad_field(it):
     raise RuntimeError(("Match error: malformed record field pattern " + (format_sexp(it) + ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")))
 
 # True for `t` and `nil`, the literal patterns that may never bind.
+# local
 def xa_mpat_tnil_p(x):
     return (
         True
@@ -91,10 +97,12 @@ def xa_mpat_tnil_p(x):
     )
 
 # Rejects a pun or a defaulted binder that would bind `t` or `nil`.
+# local
 def xa_mpat_tnil_err(it, kstr, nm):
     raise RuntimeError(("Match error: record pattern pun " + (format_sexp(it) + (" cannot bind " + (nm + ("; write (" + (kstr + " name)")))))))
 
 # Parses the defaulted field `(:k :opt x dflt)`, whose binder slot must be a variable symbol or `_`.
+# local
 def xa_mpat_parse_dflt(it, kstr):
     x = nth(2, it)
     if al_truthy(xa_mpat_tnil_p(x)):
@@ -106,6 +114,7 @@ def xa_mpat_parse_dflt(it, kstr):
 
 # Parses one record pattern field into `(key mode sub dflt [pun])` with mode "req", "opt" or "dflt"; a pun's
 # sub-pattern is the binder named after the key, flagged so validation can reject a pun naming a variant.
+# local
 def xa_mpat_parse_field(it):
     if ((pairp(it) is None) or (xa_asm_proper_list_p(it) is None)):
         return xa_mpat_bad_field(it)
@@ -131,6 +140,7 @@ def xa_mpat_parse_field(it):
             return xa_mpat_bad_field(it)
 
 # Parses field items in written order, rejecting a repeated key.
+# local
 def xa_mpat_parse_fields(items, seen, acc):
     if (items is None):
         return reverse(acc)
@@ -148,6 +158,7 @@ def xa_mpat_parse_rec(p):
     return [xa_mpat_parse_fields(head(ir), None, None), tail(ir)]
 
 # Validates a type pattern `(: p T)` and returns `(p . T)`.
+# local
 def xa_mpat_parse_ty(p):
     if (al_truthy(xa_asm_proper_list_p(p)) and al_equal(xa_list_len(p), 3)):
         return cons(nth(1, p), nth(2, p))
@@ -162,6 +173,7 @@ def xa_mpat_field_subs(fs, acc):
         return xa_mpat_field_subs(tail(fs), cons(nth(2, head(fs)), acc))
 
 # True when a parsed field list holds a defaulted field.
+# local
 def xa_mpat_has_dflt_p(fs):
     if (fs is None):
         return None
@@ -172,6 +184,7 @@ def xa_mpat_has_dflt_p(fs):
 
 # Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
 # (never its type), every argument of another compound pattern, and none for literals.
+# local
 def xa_mpat_kids(p):
     hn = xa_mpat_hn(p)
     if (al_equal(hn, "") or al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
@@ -187,6 +200,7 @@ def xa_mpat_kids(p):
 
 # Validates every record and type pattern inside a pattern: shapes, keys, defaults only on binders and never
 # under an `or`, and no pun or defaulted binder naming a variant. Frames are `(pattern . under-or-p)`.
+# local
 def xa_mpat_validate_loop(stk, stbl):
     if (stk is None):
         return True
@@ -209,6 +223,7 @@ def xa_mpat_validate_loop(stk, stbl):
 
 # Rejects a pun or a defaulted binder whose name is a variant: as a pattern symbol it would test the variant
 # instead of binding the field.
+# local
 def xa_mpat_chk_var_binders(fs, stbl):
     if (fs is None):
         return True
@@ -236,6 +251,7 @@ def xa_mpat_chk_var_binders(fs, stbl):
 
 # Explicit-stack scan for a record pattern (`want-rec`) or for any record or type pattern; never parses, so it
 # is safe on malformed input.
+# local
 def xa_mpat_has_loop(stk, want_rec):
     if (stk is None):
         return None
@@ -262,12 +278,14 @@ def xa_mpat_rich_p(p):
     return xa_mpat_has_loop([p], None)
 
 # True when a pattern contains a record pattern at any depth.
+# local
 def xa_mpat_has_rec_p(p):
     return xa_mpat_has_loop([p], True)
 
 # Explicit-stack rewrite of a pattern for the existing scanners. Mode "dup" keeps binders (a record becomes a
 # `vec` pattern over its field sub-patterns, a type pattern its inner pattern); mode "mat" replaces every record
 # and type pattern with a refutable literal, so the ADT matrix never counts them as covering.
+# local
 def xa_mpat_view_eval(p, mode, kstk):
     hn = xa_mpat_hn(p)
     if (al_equal(hn, "") or
@@ -285,6 +303,7 @@ def xa_mpat_view_eval(p, mode, kstk):
         return xa_mpat_view_list(head(p), tail(p), mode, kstk)
 
 # Starts the rewrite of the items of a compound pattern headed by `hd`.
+# local
 def xa_mpat_view_list(hd, items, mode, kstk):
     if (items is None):
         return xa_mpat_view_cont([hd], mode, kstk)
@@ -292,6 +311,7 @@ def xa_mpat_view_list(hd, items, mode, kstk):
         return xa_mpat_view_eval(head(items), mode, cons([[hd], tail(items)], kstk))
 
 # Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten.
+# local
 def xa_mpat_view_cont(val, mode, kstk):
     if (kstk is None):
         return val
@@ -305,6 +325,7 @@ def xa_mpat_view_cont(val, mode, kstk):
             return xa_mpat_view_cont(reverse(ndone), mode, tail(kstk))
 
 # Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view.
+# local
 def xa_mpat_view_scls(scls, mode, acc):
     if (scls is None):
         return reverse(acc)
@@ -313,6 +334,7 @@ def xa_mpat_view_scls(scls, mode, acc):
         return xa_mpat_view_scls(tail(scls), mode, cons(cons(xa_mpat_view_eval(head(cl), mode, None), tail(cl)), acc))
 
 # Binder symbols of a pattern in a stable order (first `or` alternative), read from its binder-preserving view.
+# local
 def xa_mpat_binders(p, allow_adt, stbl):
     vw = xa_mpat_view_eval(p, "dup", None)
     return xa_mac_strs_to_syms(
@@ -321,6 +343,7 @@ def xa_mpat_binders(p, allow_adt, stbl):
     )
 
 # Rebuilds a record field item around a rewritten sub-pattern `s`.
+# local
 def xa_mpat_field_item(f, s):
     k = string_to_symbol(head(f))
     mode = nth(1, f)
@@ -332,6 +355,7 @@ def xa_mpat_field_item(f, s):
         return [k, sym(":opt"), s, nth(3, f)]
 
 # Rebuilds record field items from parsed fields and rewritten sub-patterns (same order).
+# local
 def xa_mpat_field_items(fs, subs, acc):
     if (fs is None):
         return reverse(acc)
@@ -339,6 +363,7 @@ def xa_mpat_field_items(fs, subs, acc):
         return xa_mpat_field_items(tail(fs), tail(subs), cons(xa_mpat_field_item(head(fs), head(subs)), acc))
 
 # Splits a compound pattern into `(data . kids)`: data is `("gen" hd)`, `(":" hd T)` or `("rec" hd fields open)`.
+# local
 def xa_mpat_decompose(p):
     hn = xa_mpat_hn(p)
     if al_equal(hn, ":"):
@@ -351,6 +376,7 @@ def xa_mpat_decompose(p):
         return cons(["gen", head(p)], tail(p))
 
 # Inverse of `xa-mpat-decompose` over rewritten kids.
+# local
 def xa_mpat_recompose(data, kids):
     kind = head(data)
     if al_equal(kind, ":"):
@@ -362,6 +388,7 @@ def xa_mpat_recompose(data, kids):
         return cons(nth(1, data), kids)
 
 # Prepends every alternative of one child to one partial reversed kid list.
+# local
 def xa_mpat_cross_one(part, alts, acc):
     if (alts is None):
         return acc
@@ -369,6 +396,7 @@ def xa_mpat_cross_one(part, alts, acc):
         return xa_mpat_cross_one(part, tail(alts), cons(cons(head(alts), part), acc))
 
 # Cartesian step: extends every partial kid list with every alternative of the next child (capped at 128).
+# local
 def xa_mpat_cross(parts, alts, acc):
     if (xa_list_len(acc) > 128):
         raise RuntimeError("Match error: or-pattern expansion exceeds 128 branches")
@@ -378,6 +406,7 @@ def xa_mpat_cross(parts, alts, acc):
         return xa_mpat_cross(tail(parts), alts, xa_mpat_cross_one(head(parts), alts, acc))
 
 # Recomposes every partial kid list into a full pattern.
+# local
 def xa_mpat_recompose_all(data, parts, acc):
     if (parts is None):
         return reverse(acc)
@@ -386,6 +415,7 @@ def xa_mpat_recompose_all(data, parts, acc):
 
 # Explicit-stack expansion of a pattern into its `or`-free alternatives, descending only into sub-pattern
 # positions (never types, keys or defaults).
+# local
 def xa_mpat_alts_eval(p, kstk):
     hn = xa_mpat_hn(p)
     if (al_equal(hn, "") or
@@ -406,6 +436,7 @@ def xa_mpat_alts_eval(p, kstk):
             return xa_mpat_alts_eval(head(tail(dk)), cons(["cmp", head(dk), [None], tail(tail(dk))], kstk))
 
 # Continuation of `xa-mpat-alts-eval` combining child alternatives.
+# local
 def xa_mpat_alts_cont(val, kstk):
     if (kstk is None):
         return val
@@ -430,10 +461,12 @@ def xa_mpat_alts_cont(val, kstk):
                 return xa_mpat_alts_eval(head(todo), cons(["cmp", nth(1, fr), parts, tail(todo)], rem))
 
 # Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...).
+# local
 def xa_mpat_untestable(rt):
     raise RuntimeError(("Match error: type pattern cannot test " + format_sexp(rt)))
 
 # Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`.
+# local
 def xa_mpat_fix_test(v):
     return [
         sym("and"),
@@ -445,6 +478,7 @@ def xa_mpat_fix_test(v):
 
 # Test for a builtin type name (bare containers test their kind only); nil when `nm` is not a builtin. `bool` is
 # strict everywhere: exactly `t` or `nil`.
+# local
 def xa_mpat_tt_prim(nm, v):
     if al_equal(nm, "any"):
         return True
@@ -494,6 +528,7 @@ def xa_mpat_tt_prim(nm, v):
         return None
 
 # Disjunction of the header tests of every variant of a data type record `drec` over symbol `v`.
+# local
 def xa_mpat_tt_variants(vmeta, v, stbl, gid, acc):
     if (vmeta is None):
         return cons(xa_mac_mk_or(reverse(acc)), gid)
@@ -513,6 +548,7 @@ def xa_mpat_tt_variants(vmeta, v, stbl, gid, acc):
 
 # Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 # structs), or nil when `nm` names neither.
+# local
 def xa_mpat_tt_nominal(nm, v, stbl, gid):
     drec = xa_sb_get_val(("__data_type:" + nm), stbl)
     shit = xa_avl_get(nm, stbl)
@@ -534,6 +570,7 @@ def xa_mpat_tt_nominal(nm, v, stbl, gid):
         return None
 
 # Test of a type name: a declared nominal shadows only `num` / `number`; otherwise builtins first.
+# local
 def xa_mpat_tt_name(rt, v, stbl, gid):
     nm = string_downcase(str(rt))
     nom = (
@@ -586,12 +623,14 @@ def xa_mpat_refine_form_p(rt):
     )
 
 # Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
+# local
 def xa_mpat_tt_rec_start(rt, v, stbl, gid, kstk):
     pr = xa_rec_parse(rt)
     fr = ["rec", v, nth(0, pr), None, None, 0, None, al_bool((not al_truthy(nth(1, pr)))), None]
     return xa_mpat_tt_rec_next(fr, stbl, gid, kstk)
 
 # Emits the probes of the next record field and evaluates its type test, or finishes the record test.
+# local
 def xa_mpat_tt_rec_next(fr, stbl, gid, kstk):
     v = nth(1, fr)
     fields = nth(2, fr)
@@ -612,6 +651,7 @@ def xa_mpat_tt_rec_next(fr, stbl, gid, kstk):
         return xa_mpat_tt_eval(nth(2, f), r, stbl, tail(g2), cons(nfr, kstk))
 
 # Closes a record test frame into its final expression.
+# local
 def xa_mpat_tt_rec_done(fr):
     v = nth(1, fr)
     conj = nth(3, fr)
@@ -628,6 +668,7 @@ def xa_mpat_tt_rec_done(fr):
         return [sym("and"), [sym("__xa_b_mapp"), v], [sym("let*"), reverse(nth(4, fr)), body]]
 
 # Expected `map-len` of a closed record: `nreq` plus one for each presence flag in `hs` that holds.
+# local
 def xa_mpat_count_expr(nreq, hs):
     if (hs is None):
         return nreq
@@ -635,6 +676,7 @@ def xa_mpat_count_expr(nreq, hs):
         return xa_mpat_count_expr([sym("__xa_b_fx+"), nreq, [sym("if"), head(hs), 1, 0]], tail(hs))
 
 # Explicit-stack builder of the runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
+# local
 def xa_mpat_tt_eval(rt, v, stbl, gid, kstk):
     if (rt is None):
         return xa_mpat_tt_cont([sym("__xa_b_null"), v], stbl, gid, kstk)
@@ -702,6 +744,7 @@ def xa_mpat_tt_eval(rt, v, stbl, gid, kstk):
         return xa_mpat_untestable(rt)
 
 # Continuation of `xa-mpat-tt-eval`: `or` disjunctions, `?` wrappers and record field conjuncts.
+# local
 def xa_mpat_tt_cont(val, stbl, gid, kstk):
     if (kstk is None):
         return cons(val, gid)
@@ -733,15 +776,18 @@ def xa_mpat_type_test(rt, v, stbl, gid):
     return xa_mpat_tt_eval(rt, v, stbl, gid, None)
 
 # True for the wildcard symbol `_`.
+# local
 def xa_mpat_wild_p(p):
     return (symbolp(p) and (al_bool((not (p is None))) and al_equal(str(p), "_")))
 
 # Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+# local
 def xa_mpat_fsdx(msdx, kstr, mode, pri, rsum):
     return xa_mpat_mark(None, [sym("__xa_mfld"), msdx, string_to_symbol(kstr), mode, pri, rsum])
 
 # Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 # `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
+# local
 def xa_mpat_pc_slots(kids, i, v, sdx, rds, sds, stk, steps, gid):
     if (kids is None):
         return [stk, steps, gid]
@@ -755,6 +801,7 @@ def xa_mpat_pc_slots(kids, i, v, sdx, rds, sds, stk, steps, gid):
             return xa_mpat_pc_slots(tail(kids), (i + 1), v, sdx, tail(rds), tail(sds), cons([0, k, tmp, head(sds), None], stk), cons([sym("b"), tmp, xa_mpat_many(head(rds))], steps), tail(gp))
 
 # Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
+# local
 def xa_mpat_vref_reads(n, i, v, acc):
     if (n <= 0):
         return reverse(acc)
@@ -762,6 +809,7 @@ def xa_mpat_vref_reads(n, i, v, acc):
         return xa_mpat_vref_reads((n - 1), (i + 1), v, cons([sym("__xa_b_vec-ref"), v, i], acc))
 
 # Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
+# local
 def xa_mpat_var_sds(n, i, vs, nsdx, vname, stbl, acc):
     if (n <= 0):
         return reverse(acc)
@@ -772,6 +820,7 @@ def xa_mpat_var_sds(n, i, vs, nsdx, vname, stbl, acc):
 # value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
 # checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
 # newtype over the nominal); a struct's fields then read that narrowed value.
+# local
 def xa_mpat_pc_nominal(p, v, sdx, apri, rem, steps, gid, ctx):
     stbl = nth(3, ctx)
     hn = xa_mpat_hn(p)
@@ -796,6 +845,7 @@ def xa_mpat_pc_nominal(p, v, sdx, apri, rem, steps, gid, ctx):
         return [xa_obj_wasm_bs(nth(0, r), rem), nth(1, r), nth(2, r)]
 
 # True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+# local
 def xa_mpat_nom_in_stbl_p(nm, stbl):
     shit = xa_avl_get(nm, stbl)
     return (
@@ -808,6 +858,7 @@ def xa_mpat_nom_in_stbl_p(nm, stbl):
 
 # Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
 # (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+# local
 def xa_mpat_rawt_nonnil_loop(stk, stbl, tps):
     if (stk is None):
         return True
@@ -922,11 +973,13 @@ def xa_mpat_rawt_nonnil_loop(stk, stbl, tps):
             return None
 
 # True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+# local
 def xa_mpat_rawt_nonnil_p(rt, stbl):
     return xa_mpat_rawt_nonnil_loop([rt], stbl, xa_sb_get_val("__fn_tparams", stbl))
 
 # True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
 # `map-has` presence test without changing absent vs present-`nil` behavior.
+# local
 def xa_mpat_rejects_nil_p(p, allow_adt, stbl):
     if (p is None):
         return None
@@ -969,6 +1022,7 @@ def xa_mpat_rejects_nil_p(p, allow_adt, stbl):
 
 # Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
 # non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+# local
 def xa_mpat_srt_fields_loop(items, acc):
     if (items is None):
         return reverse(acc)
@@ -996,6 +1050,7 @@ def xa_mpat_srt_fields_loop(items, acc):
             return None
 
 # Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+# local
 def xa_mpat_srt_rec(srt):
     if (al_truthy(xa_rec_type_p(srt)) and al_truthy(xa_asm_proper_list_p(srt))):
         fs = xa_mpat_srt_fields_loop(tail(srt), None)
@@ -1010,6 +1065,7 @@ def xa_mpat_srt_rec(srt):
 
 # Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
 # `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+# local
 def xa_mpat_field_hkind(f, closed, top, ctx):
     kstr = head(f)
     mode = nth(1, f)
@@ -1046,6 +1102,7 @@ def xa_mpat_field_hkind(f, closed, top, ctx):
             return sym("has")
 
 # Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
+# local
 def xa_mpat_pc_fields(fs, m, msdx, top, closed, rsum, ctx, items, hks, nreq, gid):
     if (fs is None):
         return [reverse(items), hks, nreq, gid]
@@ -1075,6 +1132,7 @@ def xa_mpat_pc_fields(fs, m, msdx, top, closed, rsum, ctx, items, hks, nreq, gid
 
 # Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
 # per-field probe items and the closed count test.
+# local
 def xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid, ctx):
     pr = xa_mpat_parse_rec(p)
     closed = al_bool((not al_truthy(nth(1, pr))))
@@ -1087,6 +1145,7 @@ def xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid, ctx):
 
 # Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
 # defaulted field probes to Phase 2 so failing arms never touch them.
+# local
 def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
     f = nth(1, it)
     m = nth(2, it)
@@ -1175,6 +1234,7 @@ def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
             ]
 
 # Compiles one pattern item; returns `(stk steps outs gid)`.
+# local
 def xa_mpat_pc_pat(it, rem, steps, outs, gid, ctx):
     p = nth(1, it)
     v = nth(2, it)
@@ -1229,6 +1289,7 @@ def xa_mpat_pc_pat(it, rem, steps, outs, gid, ctx):
         return [nth(0, r), nth(1, r), outs, nth(2, r)]
 
 # Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).
+# local
 def xa_mpat_pc_loop(stk, steps, dflts, outs, gid, ctx):
     if (stk is None):
         return [steps, dflts, outs, gid]
@@ -1252,6 +1313,7 @@ def xa_mpat_pc_loop(stk, steps, dflts, outs, gid, ctx):
 
 # Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
 # `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
+# local
 def xa_mpat_pc_dflts(ds, binds, outs, gid, stbl):
     if (ds is None):
         return [reverse(binds), outs, gid]
@@ -1277,6 +1339,7 @@ def xa_mpat_pc_dflts(ds, binds, outs, gid, stbl):
         return xa_mpat_pc_dflts(tail(ds), cons([tmp, [sym("if"), ptest, rk, wrapped]], b2), (outs if al_truthy(xa_mpat_wild_p(x)) else cons([x, tmp, nth(4, d)], outs)), tail(gp), stbl)
 
 # Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
+# local
 def xa_mpat_probe(pat, g, ctx, gid):
     r = xa_mpat_pc_loop([[0, pat, g, g, True]], None, None, None, gid, ctx)
     d = xa_mpat_pc_dflts(reverse(nth(1, r)), None, nth(2, r), nth(3, r), nth(3, ctx))
@@ -1284,6 +1347,7 @@ def xa_mpat_probe(pat, g, ctx, gid):
 
 # Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
 # (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
+# local
 def xa_mpat_fold(steps, acc, fail):
     if (steps is None):
         return acc
@@ -1294,6 +1358,7 @@ def xa_mpat_fold(steps, acc, fail):
         return xa_mpat_fold(tail(steps), (acc if al_eq(e, True) else (e if ((fail is None) and al_eq(acc, True)) else ([sym("and"), e, acc] if (fail is None) else [sym("if"), e, acc, fail]))), fail)
 
 # `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively.
+# local
 def xa_mpat_out_of(x, outs):
     if (outs is None):
         raise RuntimeError(("Match error: or-pattern alternatives must bind identical variables, missing " + str(x)))
@@ -1303,6 +1368,7 @@ def xa_mpat_out_of(x, outs):
         return xa_mpat_out_of(x, tail(outs))
 
 # Temporaries (and descriptors) of every binder in `vnames` order: returns `(tmps . sdxs)`.
+# local
 def xa_mpat_outs_for(vnames, outs, tmps, sdxs):
     if (vnames is None):
         return cons(reverse(tmps), reverse(sdxs))
@@ -1311,6 +1377,7 @@ def xa_mpat_outs_for(vnames, outs, tmps, sdxs):
         return xa_mpat_outs_for(tail(vnames), outs, cons(head(o), tmps), cons(nth(1, o), sdxs))
 
 # Success and failure results of an alternative's probe for `nv` binders.
+# local
 def xa_mpat_succ(nv, tmps):
     if al_equal(nv, 0):
         return True
@@ -1320,6 +1387,7 @@ def xa_mpat_succ(nv, tmps):
         return cons(sym("__xa_b_vec"), cons([sym("quote"), True], tmps))
 
 # Failure result matching `xa-mpat-succ`.
+# local
 def xa_mpat_fail(nv):
     if ((nv > 0) and (nv <= 7)):
         return cons(sym("values"), xa_mac_mk_nils((nv + 1), None))
@@ -1327,6 +1395,7 @@ def xa_mpat_fail(nv):
         return None
 
 # Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order.
+# local
 def xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, codes, sdxl):
     if (alts is None):
         return [reverse(codes), reverse(sdxl), gid]
@@ -1339,6 +1408,7 @@ def xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, codes, sdxl):
         return xa_mpat_alt_codes(tail(alts), vnames, nv, ctx, nth(3, pr), cons(code, codes), cons(tail(ts), sdxl))
 
 # Fresh gensyms, `n` of them; returns `(syms . gid)`.
+# local
 def xa_mpat_gensyms(n, gid, acc):
     if (n <= 0):
         return cons(reverse(acc), gid)
@@ -1347,6 +1417,7 @@ def xa_mpat_gensyms(n, gid, acc):
         return xa_mpat_gensyms((n - 1), tail(gp), cons(head(gp), acc))
 
 # Chains alternative probes (reversed list) so the first that matches supplies the binder values.
+# local
 def xa_mpat_chain_alts(rcodes, nv, acc, gid):
     if (rcodes is None):
         return cons(acc, gid)
@@ -1369,6 +1440,7 @@ def xa_mpat_chain_alts(rcodes, nv, acc, gid):
             return xa_mpat_chain_alts(tail(rcodes), nv, [sym("let"), [[head(gp), c]], [sym("if"), head(gp), head(gp), acc]], tail(gp))
 
 # The i-th descriptor of every alternative, de-duplicated, as an `__xa_msrc` spec.
+# local
 def xa_mpat_msrc(sdxl, i, acc):
     if (sdxl is None):
         return cons(sym("__xa_msrc"), reverse(acc))
@@ -1377,6 +1449,7 @@ def xa_mpat_msrc(sdxl, i, acc):
         return xa_mpat_msrc(tail(sdxl), i, (acc if al_truthy(xa_air_dual_str_mem_p(d, acc)) else cons(d, acc)))
 
 # Binder bindings at the arm site: each binder reads its slot through an `__xa_msrc` typing marker.
+# local
 def xa_mpat_site_binds(vnames, slots, sdxl, i, acc):
     if (vnames is None):
         return reverse(acc)
@@ -1384,6 +1457,7 @@ def xa_mpat_site_binds(vnames, slots, sdxl, i, acc):
         return xa_mpat_site_binds(tail(vnames), tail(slots), sdxl, (i + 1), cons([head(vnames), xa_mpat_mark(head(slots), xa_mpat_msrc(sdxl, i, None))], acc))
 
 # Slot reads of a packed binder vector `pk` (slot 0 is the success flag).
+# local
 def xa_mpat_pk_slots(n, pk, i, acc):
     if (i > n):
         return reverse(acc)
@@ -1391,6 +1465,7 @@ def xa_mpat_pk_slots(n, pk, i, acc):
         return xa_mpat_pk_slots(n, pk, (i + 1), cons([sym("__xa_b_vec-ref"), pk, i], acc))
 
 # Symbols occurring in an expression (explicit stack), added to an AVL set.
+# local
 def xa_mpat_syms_in(stk, acc):
     if (stk is None):
         return acc
@@ -1402,6 +1477,7 @@ def xa_mpat_syms_in(stk, acc):
         return xa_mpat_syms_in(tail(stk), acc)
 
 # Keeps the temporaries (newest-first steps) that binders need, transitively; returns binds in order.
+# local
 def xa_mpat_needed_binds(steps, need, acc):
     if (steps is None):
         return acc
@@ -1411,6 +1487,7 @@ def xa_mpat_needed_binds(steps, need, acc):
         return xa_mpat_needed_binds(tail(steps), need, acc)
 
 # Wraps `e` in `let*` over `bnds` when there are any.
+# local
 def xa_mpat_let_star_(bnds, e):
     if (bnds is None):
         return e
@@ -1419,6 +1496,7 @@ def xa_mpat_let_star_(bnds, e):
 
 # Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
 # inside the accepted branch, exactly like an ordinary pattern arm.
+# local
 def xa_mpat_simple_arm(alt, vnames, hasg, guard, body, next, ctx, gid):
     pr = xa_mpat_probe(alt, nth(0, ctx), ctx, gid)
     ts = xa_mpat_outs_for(vnames, nth(2, pr), None, None)
@@ -1435,10 +1513,12 @@ def xa_mpat_simple_arm(alt, vnames, hasg, guard, body, next, ctx, gid):
     )
 
 # True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+# local
 def xa_mpat_trivial_fail_p(e):
     return (al_bool((not pairp(e))) or al_equal(e, [sym("__xa_b_error"), "Match failure"]))
 
 # Number of non-trivial `'t` test steps in `steps`.
+# local
 def xa_mpat_count_tests(steps, acc):
     if (steps is None):
         return acc
@@ -1448,6 +1528,7 @@ def xa_mpat_count_tests(steps, acc):
         return xa_mpat_count_tests(tail(steps), acc)
 
 # True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+# local
 def xa_mpat_small_expr_loop(stk, n, lim):
     if (n > lim):
         return None
@@ -1459,11 +1540,13 @@ def xa_mpat_small_expr_loop(stk, n, lim):
         return xa_mpat_small_expr_loop(tail(stk), (n + 1), lim)
 
 # True when `e` fits within `lim` AST nodes.
+# local
 def xa_mpat_small_expr_p(e, lim):
     return xa_mpat_small_expr_loop([e], 0, lim)
 
 # Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
 # defaults and binder bindings without `mv-let` / `values` scaffolding.
+# local
 def xa_mpat_direct_rec_arm(alt, vnames, body, next, ctx, gid):
     pr = xa_mpat_probe(alt, nth(0, ctx), ctx, gid)
     ts = xa_mpat_outs_for(vnames, nth(2, pr), None, None)
@@ -1480,6 +1563,7 @@ def xa_mpat_direct_rec_arm(alt, vnames, body, next, ctx, gid):
         return xa_mpat_mv_wrap(code, sdxl, vnames, nv, None, None, body, next, nth(3, pr))
 
 # Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+# local
 def xa_mpat_mv_wrap(code, sdxl, vnames, nv, hasg, guard, body, next, gid):
     if al_equal(nv, 0):
         return cons([sym("if"), ([sym("if"), code, guard, None] if al_truthy(hasg) else code), body, next], gid)
@@ -1501,6 +1585,7 @@ def xa_mpat_mv_wrap(code, sdxl, vnames, nv, hasg, guard, body, next, gid):
         )
 
 # Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
+# local
 def xa_mpat_rich_arm(pat, hasg, guard, body, next, ctx, gid):
     allow_adt = nth(2, ctx)
     stbl = nth(3, ctx)
@@ -1522,6 +1607,7 @@ def xa_mpat_rich_arm(pat, hasg, guard, body, next, ctx, gid):
 
 # Arm with records or several alternatives: one probe expression yields the success flag and binder values
 # (`mv-let` up to 7 binders, a packed vector beyond), so nothing is re-probed and no default runs twice.
+# local
 def xa_mpat_mv_arm(alts, vnames, nv, hasg, guard, body, next, ctx, gid):
     ac = xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, None, None)
     rc = reverse(nth(0, ac))
@@ -1529,10 +1615,12 @@ def xa_mpat_mv_arm(alts, vnames, nv, hasg, guard, body, next, ctx, gid):
     return xa_mpat_mv_wrap(head(ch), nth(1, ac), vnames, nv, hasg, guard, body, next, tail(ch))
 
 # True for an irrefutable sub-pattern: a binder or `_`.
+# local
 def xa_mpat_irref_p(p, allow_adt, stbl):
     return al_or(xa_mpat_wild_p(p), lambda: xa_mac_pat_var_sym_p(p, allow_adt, stbl))
 
 # True when every pattern of `ps` is irrefutable.
+# local
 def xa_mpat_all_irref_p(ps, allow_adt, stbl):
     if (ps is None):
         return True
@@ -1542,6 +1630,7 @@ def xa_mpat_all_irref_p(ps, allow_adt, stbl):
         return None
 
 # Summary of a literal or quoted atom pattern.
+# local
 def xa_mpat_sum_atom(p):
     if (p is None):
         return ["nil"]
@@ -1577,6 +1666,7 @@ def xa_mpat_sum_atom(p):
         return ["lit", "other"]
 
 # Summary of a struct or variant pattern (`args` nil for a nullary variant symbol).
+# local
 def xa_mpat_sum_nominal(hn, args, allow_adt, stbl):
     shit = xa_avl_get(hn, stbl)
     vrec = xa_sb_get_val(("__data_var:" + hn), stbl)
@@ -1588,6 +1678,7 @@ def xa_mpat_sum_nominal(hn, args, allow_adt, stbl):
         return ["other"]
 
 # Explicit-stack summary builder (records and `or` recurse through frames).
+# local
 def xa_mpat_sum_eval(p, allow_adt, stbl, kstk):
     hn = xa_mpat_hn(p)
     if al_truthy(xa_mpat_irref_p(p, allow_adt, stbl)):
@@ -1628,6 +1719,7 @@ def xa_mpat_sum_eval(p, allow_adt, stbl, kstk):
         return xa_mpat_sum_cont(xa_mpat_sum_nominal(hn, tail(p), allow_adt, stbl), allow_adt, stbl, kstk)
 
 # Continuation of `xa-mpat-sum-eval`.
+# local
 def xa_mpat_sum_cont(val, allow_adt, stbl, kstk):
     if (kstk is None):
         return val
@@ -1651,14 +1743,17 @@ def xa_mpat_sum_cont(val, allow_adt, stbl, kstk):
                 return xa_mpat_sum_eval(nth(2, head(todo)), allow_adt, stbl, cons(["rec", nth(1, fr), done, todo], rem))
 
 # Summary of a top-level arm pattern.
+# local
 def xa_mpat_summary(p, allow_adt, stbl):
     return xa_mpat_sum_eval(p, allow_adt, stbl, None)
 
 # Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil.
+# local
 def xa_mpat_sum_data(s):
     return xa_mpat_sum_data_loop([s], None)
 
 # Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type.
+# local
 def xa_mpat_sum_data_loop(stk, d):
     if (stk is None):
         return d
@@ -1673,6 +1768,7 @@ def xa_mpat_sum_data_loop(stk, d):
         return None
 
 # Distinct data types of top-level variant summaries.
+# local
 def xa_mpat_sum_datas(sums, acc):
     if (sums is None):
         return reverse(acc)
@@ -1681,6 +1777,7 @@ def xa_mpat_sum_datas(sums, acc):
         return xa_mpat_sum_datas(tail(sums), (acc if ((d is None) or al_truthy(xa_air_dual_str_mem_p(d, acc))) else cons(d, acc)))
 
 # Matrix-view clauses whose top-level summary is a variant arm of data type `d`.
+# local
 def xa_mpat_data_scls(mscls, sums, d, acc):
     if (mscls is None):
         return reverse(acc)
@@ -1688,6 +1785,7 @@ def xa_mpat_data_scls(mscls, sums, d, acc):
         return xa_mpat_data_scls(tail(mscls), tail(sums), d, (cons(head(mscls), acc) if al_equal(xa_mpat_sum_data(head(sums)), d) else acc))
 
 # Variants of `vmeta` that the unguarded variant arms `dscls` do not cover (Maranget matrix per variant).
+# local
 def xa_mpat_missing_vars(vmeta, drec, dscls, stbl, acc):
     if (vmeta is None):
         return reverse(acc)
@@ -1701,6 +1799,7 @@ def xa_mpat_missing_vars(vmeta, drec, dscls, stbl, acc):
         return xa_mpat_missing_vars(tail(vmeta), drec, dscls, stbl, (acc if al_truthy(ok) else cons(vn, acc)))
 
 # Per data type of the arms: `(data (variants ...) (uncovered-by-variant-arms ...))`.
+# local
 def xa_mpat_adt_info(datas, mscls, sums, stbl, acc):
     if (datas is None):
         return reverse(acc)
@@ -1715,10 +1814,12 @@ def xa_mpat_adt_info(datas, mscls, sums, stbl, acc):
         ))
 
 # True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm.
+# local
 def xa_mpat_syn_p(p):
     return (symbolp(p) and (al_bool((not (p is None))) and al_equal(str(p), "__xa_msyn")))
 
 # Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil.
+# local
 def xa_mpat_top_data(p, stbl):
     hn = (string_downcase(str(p)) if (symbolp(p) and (not (p is None)) and (not al_eq(p, True))) else ("" if al_truthy(xa_mpat_rec_p(p)) else xa_mpat_hn(p)))
     if al_equal(hn, "or"):
@@ -1736,6 +1837,7 @@ def xa_mpat_top_data(p, stbl):
             return None
 
 # Top-level alternatives of a clause pattern: the leaves of nested top-level `or` patterns, else the pattern.
+# local
 def xa_mpat_top_alts(stk, acc, n):
     if ((stk is None) or (n > 4096)):
         return reverse(acc)
@@ -1745,6 +1847,7 @@ def xa_mpat_top_alts(stk, acc, n):
         return xa_mpat_top_alts(tail(stk), cons(head(stk), acc), (n + 1))
 
 # Scans split clauses for the typed-match triggers; returns `(rich-any rich-top nil-arm datas)`.
+# local
 def xa_mpat_scan_scls(scls, stbl, rich, top, nilp, datas):
     if (scls is None):
         return [rich, top, nilp, datas]
@@ -1753,6 +1856,7 @@ def xa_mpat_scan_scls(scls, stbl, rich, top, nilp, datas):
         return xa_mpat_scan_alts(tail(scls), stbl, (rich if al_truthy(rich) else xa_mpat_rich_p(p)), top, nilp, datas, xa_mpat_top_alts([p], None, 0))
 
 # Folds the top-level alternatives of one clause into the scan state, then continues with the next clause.
+# local
 def xa_mpat_scan_alts(scls, stbl, rich, top, nilp, datas, alts):
     if (alts is None):
         return xa_mpat_scan_scls(scls, stbl, rich, top, nilp, datas)
@@ -1796,6 +1900,7 @@ def xa_mpat_desyn_clauses(clauses, acc):
         return xa_mpat_desyn_clauses(tail(clauses), cons(head(clauses), acc))
 
 # Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
+# local
 def xa_mpat_rich_loop(rscls, g, allow_adt, stbl, rinfo, fcache, sm, gid, acc):
     if (rscls is None):
         return cons(acc, gid)
@@ -1812,6 +1917,7 @@ def xa_mpat_rich_loop(rscls, g, allow_adt, stbl, rinfo, fcache, sm, gid, acc):
         return xa_mpat_rich_loop(tail(rscls), g, allow_adt, stbl, rinfo, fcache, sm, tail(mr), head(mr))
 
 # Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
+# local
 def xa_mpat_priors(scls, sums, acc, out):
     if (scls is None):
         return reverse(out)
@@ -1820,6 +1926,7 @@ def xa_mpat_priors(scls, sums, acc, out):
 
 # One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 # binder arm binds the residual; record and type arms go through the probe compiler.
+# local
 def xa_mpat_typed_arm(scl, sum_2, pri, g, allow_adt, stbl, rinfo, fcache, sm, gid, next):
     pat = nth(0, scl)
     hasg = nth(1, scl)
@@ -1854,6 +1961,7 @@ def xa_mpat_typed_arm(scl, sum_2, pri, g, allow_adt, stbl, rinfo, fcache, sm, gi
         return xa_mac_match_clause_one(pat, hasg, guard, body, g, allow_adt, stbl, gid, next)
 
 # Typed chain over reversed clauses with their summaries and priors (all reversed).
+# local
 def xa_mpat_typed_loop(rscls, rsums, rpris, g, allow_adt, stbl, rinfo, fcache, sm, gid, acc):
     if (rscls is None):
         return cons(acc, gid)
@@ -1863,6 +1971,7 @@ def xa_mpat_typed_loop(rscls, rsums, rpris, g, allow_adt, stbl, rinfo, fcache, s
         return xa_mpat_typed_loop(tail(rscls), tail(rsums), tail(rpris), g, allow_adt, stbl, rinfo, fcache, sm, tail(mr), head(mr))
 
 # Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+# local
 def xa_mpat_count_rec_fields(fs, first_p, fset, cnts, order):
     if (fs is None):
         return [fset, cnts, order]
@@ -1875,6 +1984,7 @@ def xa_mpat_count_rec_fields(fs, first_p, fset, cnts, order):
         return xa_mpat_count_rec_fields(tail(fs), first_p, nfset, xa_avl_put(k, nc, cnts), norder)
 
 # Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+# local
 def xa_mpat_run_key_stats(scls, first_p, fset, cnts, order):
     if (scls is None):
         return [fset, cnts, reverse(order)]
@@ -1884,6 +1994,7 @@ def xa_mpat_run_key_stats(scls, first_p, fset, cnts, order):
         return xa_mpat_run_key_stats(tail(scls), None, nth(0, st), nth(1, st), nth(2, st))
 
 # Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+# local
 def xa_mpat_select_hoist(order, fset, cnts, lim, acc):
     if ((order is None) or (lim <= 0)):
         return reverse(acc)
@@ -1896,6 +2007,7 @@ def xa_mpat_select_hoist(order, fset, cnts, lim, acc):
             return xa_mpat_select_hoist(tail(order), fset, cnts, lim, acc)
 
 # Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+# local
 def xa_mpat_alloc_fcache(keys, g, mok, gid, fcache, binds):
     if (keys is None):
         return [fcache, reverse(binds), gid]
@@ -1909,6 +2021,7 @@ def xa_mpat_alloc_fcache(keys, g, mok, gid, fcache, binds):
 
 # Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
 # top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+# local
 def xa_mpat_chunk_arms(scls, sums, pris, r_scls, r_sums, r_pris, acc):
     if (scls is None):
         return xa_mpat_flush_run(r_scls, r_sums, r_pris, acc)
@@ -1927,6 +2040,7 @@ def xa_mpat_chunk_arms(scls, sums, pris, r_scls, r_sums, r_pris, acc):
         ))
 
 # Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+# local
 def xa_mpat_flush_run(r_scls, r_sums, r_pris, acc):
     if (r_scls is None):
         return acc
@@ -1944,6 +2058,7 @@ def xa_mpat_flush_run(r_scls, r_sums, r_pris, acc):
         return cons([sym("rec-run"), r_scls, r_sums, r_pris, reverse(r_scls)], acc)
 
 # Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+# local
 def xa_mpat_compile_rec_run(ch, g, allow_adt, stbl, rinfo, typed_p, gid, acc):
     rscls = nth(1, ch)
     rsums = nth(2, ch)
@@ -1966,6 +2081,7 @@ def xa_mpat_compile_rec_run(ch, g, allow_adt, stbl, rinfo, typed_p, gid, acc):
     return cons(wrapped, tail(inner))
 
 # Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+# local
 def xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, typed_p, gid, acc):
     if (rchunks is None):
         return cons(acc, gid)
@@ -2000,6 +2116,7 @@ def xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, typed_p, gid, acc
         return xa_mpat_compile_chunks(tail(rchunks), g, allow_adt, stbl, rinfo, typed_p, tail(mr), head(mr))
 
 # Summaries of every clause.
+# local
 def xa_mpat_summaries(scls, allow_adt, stbl, acc):
     if (scls is None):
         return reverse(acc)
@@ -2007,6 +2124,7 @@ def xa_mpat_summaries(scls, allow_adt, stbl, acc):
         return xa_mpat_summaries(tail(scls), allow_adt, stbl, cons(xa_mpat_summary(head(head(scls)), allow_adt, stbl), acc))
 
 # `(pat summary guarded-p synthetic-p)` per arm for the `__xa_mexh` marker.
+# local
 def xa_mpat_mexh_arms(scls, sums, synidx, i, acc):
     if (scls is None):
         return reverse(acc)
@@ -2014,6 +2132,7 @@ def xa_mpat_mexh_arms(scls, sums, synidx, i, acc):
         return xa_mpat_mexh_arms(tail(scls), tail(sums), synidx, (i + 1), cons([head(head(scls)), head(sums), nth(1, head(scls)), al_equal(i, synidx)], acc))
 
 # Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
+# local
 def xa_mpat_syn_split(scls):
     n = xa_list_len(scls)
     if ((n > 0) and al_truthy(xa_mpat_syn_p(head(nth((n - 1), scls))))):
@@ -2050,6 +2169,7 @@ def xa_mpat_expand_match(scrut, scls0, stbl0, gid0, kind):
         return cons([sym("let"), [[g, scrut]], xa_mpat_mark(head(cr), spec)], tail(cr))
 
 # Validates the record and type patterns of every clause.
+# local
 def xa_mpat_validate_all(scls, stbl):
     if (scls is None):
         return True
@@ -2062,6 +2182,7 @@ def xa_mpat_bform_name_p(s):
     return xa_str_in(s, "if-some", "when-some", "if-match", "when-match")
 
 # True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty.
+# local
 def xa_mpat_var_ok_p(x):
     return (
         (
@@ -2090,6 +2211,7 @@ def xa_mpat_var_ok_p(x):
     )
 
 # True for a binding entry `(x e)` or `((x T) e)`.
+# local
 def xa_mpat_bnd_ok_p(b):
     return (
         (
@@ -2117,6 +2239,7 @@ def xa_mpat_bnd_ok_p(b):
     )
 
 # True when every entry of a binding list is well formed.
+# local
 def xa_mpat_bnds_ok_p(bs):
     if (bs is None):
         return True
@@ -2128,6 +2251,7 @@ def xa_mpat_bnds_ok_p(bs):
         return None
 
 # Normalizes the binding spec of `if-some` / `when-some` into a binding list, or raises the shape diagnostic.
+# local
 def xa_mpat_some_bnds(nm, spec):
     if (pairp(spec) and symbolp(head(spec)) and al_truthy(xa_mpat_bnd_ok_p(spec))):
         return [spec]
@@ -2137,11 +2261,13 @@ def xa_mpat_some_bnds(nm, spec):
         raise RuntimeError((nm + ": expected (var expr) or ((var expr) ...) with valid variable symbols"))
 
 # Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding.
+# local
 def xa_mpat_bnd_as(b, e):
     return [head(b), e]
 
 # `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
 # marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
+# local
 def xa_mpat_some_binds(bs, gs, acc):
     if (bs is None):
         return reverse(acc)
@@ -2149,6 +2275,7 @@ def xa_mpat_some_binds(bs, gs, acc):
         return xa_mpat_some_binds(tail(bs), tail(gs), cons(xa_mpat_bnd_as(head(bs), xa_mpat_mark(head(gs), [sym("__xa_nn")])), acc))
 
 # The `let*` chain of gensyms: g1 = e1, gi = (if (null g{i-1}) nil (let (<b1..b{i-1}>) ei)).
+# local
 def xa_mpat_some_chain(bs, gs, done, dgs, acc):
     if (bs is None):
         return reverse(acc)
@@ -2235,6 +2362,7 @@ def xa_mpat_pslots_p(p):
     return xa_mpat_rich_p(p)
 
 # Pushes record field items as `(item . "f")` frames, first item on top.
+# local
 def xa_mpat_push_items(ritems, rem):
     if (ritems is None):
         return rem
@@ -2243,6 +2371,7 @@ def xa_mpat_push_items(ritems, rem):
 
 # Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
 # `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
+# local
 def xa_mpat_pslot_item(it, rem, full):
     if (xa_asm_proper_list_p(it) is None):
         return cons(None, rem)
@@ -2262,6 +2391,7 @@ def xa_mpat_pslot_item(it, rem, full):
 
 # Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
 # record-and-type-free sub-pattern is a `("P" p)` slot (not descended) and every pun a `("B" sym)` slot.
+# local
 def xa_mpat_pslots_loop(stk, acc, full):
     if (stk is None):
         return reverse(acc)
@@ -2306,6 +2436,7 @@ def xa_mpat_pslots_full(p):
 
 # Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
 # mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
+# local
 def xa_mpat_pfill_item(it, vals, full):
     if (xa_asm_proper_list_p(it) is None):
         return cons(it, vals)
@@ -2327,6 +2458,7 @@ def xa_mpat_pfill_item(it, vals, full):
         return cons(it, vals)
 
 # Rebuilds record items in order; returns `(items . vals)`.
+# local
 def xa_mpat_pfill_items(items, vals, acc, full):
     if (items is None):
         return cons(reverse(acc), vals)
@@ -2335,6 +2467,7 @@ def xa_mpat_pfill_items(items, vals, acc, full):
         return xa_mpat_pfill_items(tail(items), tail(r), cons(head(r), acc), full)
 
 # Explicit-stack pattern rebuild consuming new slot values in pre-order; returns `(pattern . vals)`.
+# local
 def xa_mpat_pfill_eval(p, vals, kstk, full):
     hn = xa_mpat_hn(p)
     if (al_truthy(full) and (xa_mpat_rich_p(p) is None)):
@@ -2363,6 +2496,7 @@ def xa_mpat_pfill_eval(p, vals, kstk, full):
         return xa_mpat_pfill_eval(nth(1, p), (tail(vals) if al_truthy(need_h) else vals), cons(["l", [(head(vals) if al_truthy(need_h) else head(p))], tail(tail(p))], kstk), full)
 
 # Continuation of `xa-mpat-pfill-eval`.
+# local
 def xa_mpat_pfill_cont(val, vals, kstk, full):
     if (kstk is None):
         return cons(val, vals)
@@ -2395,6 +2529,7 @@ def xa_mpat_dflt_exprs(p):
         return xa_mpat_dflt_exprs_loop(xa_mpat_pslots(p), None)
 
 # Keeps the values of `("D" e)` slots.
+# local
 def xa_mpat_dflt_exprs_loop(slots, acc):
     if (slots is None):
         return reverse(acc)
@@ -2405,6 +2540,7 @@ def xa_mpat_dflt_exprs_loop(slots, acc):
 
 # Refined-alias marking for `xa-ref-desugar`: wraps the type of every type pattern that names a refined alias in
 # `(__xa_refined T)`, since refined aliases are erased to their base type before the checker sees the pattern.
+# local
 def xa_mpat_ref_mark_slots(slots, rtab, acc):
     if (slots is None):
         return reverse(acc)
@@ -2421,6 +2557,7 @@ def xa_mpat_ref_mark_slots(slots, rtab, acc):
         ))
 
 # True when a raw type mentions a refined alias name of `rtab` (outside quotes).
+# local
 def xa_mpat_names_refined_p(stk, rtab):
     if (stk is None):
         return None
@@ -2436,6 +2573,7 @@ def xa_mpat_names_refined_p(stk, rtab):
         return xa_mpat_names_refined_p(tail(stk), rtab)
 
 # Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild).
+# local
 def xa_mpat_ref_mark_eval(e, rtab, kstk):
     if (pairp(e) is None):
         return xa_mpat_ref_mark_cont(e, rtab, kstk)
@@ -2466,6 +2604,7 @@ def xa_mpat_ref_mark_eval(e, rtab, kstk):
         return xa_mpat_ref_mark_eval(head(e), rtab, cons([None, tail(e)], kstk))
 
 # Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
+# local
 def xa_mpat_ref_mark_cont(val, rtab, kstk):
     if (kstk is None):
         return val
@@ -2480,6 +2619,7 @@ def xa_mpat_ref_mark_cont(val, rtab, kstk):
             return xa_mpat_ref_mark_cont(xa_mpat_ref_unsentinel(r), rtab, tail(kstk))
 
 # Restores the head a marking sentinel stands for.
+# local
 def xa_mpat_ref_unsentinel(r):
     if al_eq(head(r), sym("__xa_mrm_match")):
         return cons(sym("match"), tail(r))
@@ -2491,6 +2631,7 @@ def xa_mpat_ref_unsentinel(r):
         return r
 
 # Marks the patterns of match clauses.
+# local
 def xa_mpat_ref_mark_cls(cls, rtab, acc):
     if (pairp(cls) is None):
         return xa_rev_prepend(acc, cls)
@@ -2513,6 +2654,7 @@ def xa_mpat_ref_mark(forms, rtab):
 
 # `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 # or in a module body.
+# local
 def xa_mpat_alias_defs(stk, acc, n):
     if ((stk is None) or (n > 1000000)):
         return acc
@@ -2538,6 +2680,7 @@ def xa_mpat_ref_closure(defs, rtab, n):
         return xa_mpat_ref_closure(defs, head(r), (n + 1))
 
 # One closure pass; returns `(rtab . changed-p)`.
+# local
 def xa_mpat_ref_closure_step(defs, rtab, changed):
     if (defs is None):
         return cons(rtab, changed)

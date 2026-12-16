@@ -1139,6 +1139,75 @@
       (ck "S10b: loopback-ring init seals quar-state=4; admit seals short-vec & negative qb; commit!/step! seal 61-bit wrap"
           (and q4-rej short-rej negq-rej wrap-com-rej bad-pr-rej wrap-step-rej)))))
 
+;; Helper checking that loopback-ring-step-fast! rejects a given (qb, prev, plen, sample-ms, key56) tuple.
+(def- lb-fast-rejects-p ((p0 i64) (qb i64) (prev i64) (idk i64) (genk i64) (k56 i64)
+                         (plen i64) (ms i64) (call-k56 i64)) -> bool (!try)
+  (not (eq (at (xa-try (lambda () -> i64
+                         (let (((v !i64-vec) (put (put (put (put (put (put (i64-vec-make 8 0) 0 p0) 1 qb) 2 idk) 3 genk) 6 prev) 7 k56)))
+                           (at (lb/loopback-ring-step-fast! v call-k56 plen ms) 6)))) 0) 'ok)))
+
+;; Helper checking that loopback-ring-step-packed! rejects a given (qb, prev, plen, sample-ms) tuple.
+(def- lb-packed-rejects-p ((p0 i64) (qb i64) (prev i64) (idk i64) (genk i64) (plen i64) (ms i64)) -> bool (!try)
+  (not (eq (at (xa-try (lambda () -> i64
+                         (let (((v !i64-vec) (put (put (put (put (put (i64-vec-make 8 0) 0 p0) 1 qb) 2 idk) 3 genk) 6 prev)))
+                           (at (lb/loopback-ring-step-packed! v 3 idk genk plen ms) 6)))) 0) 'ok)))
+
+;; S10c: Verify 61-bit signed fixnum wraparound boundaries and cold provenance transitions on fused loopback steps.
+(def- test-s10c-loopback-fused-bounds () -> (list (pair str bool)) (!io !try)
+  (let* ((p0 (fxor 48 (fxor (fxshl 8 16) (fxshl 8 32))))
+         (idk (fxor 1 (fxor (fxshl 2 12) (fxor (fxshl 1 24) (fxshl 2 40)))))
+         (genk (fxor 1 (fxshl 1 24)))
+         (k56 (fxor 1 (fxor (fxshl 2 12) (fxor (fxshl 1 24) (fxor (fxshl 2 32) (fxor (fxshl 1 40) (fxshl 1 48)))))))
+         (min61 -1152921504606846976)
+         (max61 1152921504606846975)
+         ;; Exact boundary accepts: plen=1, plen=65536 (qb=0), qb=65536-plen, prev=max61-plen, sample-ms=2^52-1
+         ((v-hi !i64-vec) (put (put (put (put (put (put (i64-vec-make 8 0) 0 p0) 1 65535) 2 idk) 3 genk) 6 (fx- max61 1)) 7 k56))
+         ((v-hi1 !i64-vec) (lb/loopback-ring-step-fast! v-hi k56 1 4503599627370495))
+         ((v-64k !i64-vec) (put (put (put (put (put (put (i64-vec-make 8 0) 0 p0) 1 0) 2 idk) 3 genk) 6 0) 7 k56))
+         ((v-64k1 !i64-vec) (lb/loopback-ring-step-fast! v-64k k56 65536 0))
+         ;; Cold provenance transition: df=0, ef=1 must promote bit 28 (df -> 1) via cold path
+         (p0-ef1 (fxor p0 4096))
+         ((v-ef !i64-vec) (put (put (put (put (put (i64-vec-make 8 0) 0 p0-ef1) 2 idk) 3 genk) 6 10) 7 k56))
+         ((v-ef1 !i64-vec) (lb/loopback-ring-step-fast! v-ef k56 64 1000))
+         (ok-accept (and (fx= (at v-hi1 6) max61) (fx= (at v-64k1 6) 65536)
+                         (fx= (at v-ef1 6) 74) (not (fx= (fxand (at v-ef1 0) 268435456) 0))))
+         ;; Rejects across all 61-bit wraparound edges for both fast! and packed!
+         (ok-fast-rej
+           (and (lb-fast-rejects-p p0 0 0 idk genk k56 0 1000 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 -1 1000 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 min61 1000 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 65537 1000 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 max61 1000 k56)
+                (lb-fast-rejects-p p0 -1 0 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 min61 0 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 65536 0 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 max61 0 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 0 -1 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 0 min61 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 0 max61 idk genk k56 1 1000 k56)
+                (lb-fast-rejects-p p0 0 (fx- max61 63) idk genk k56 64 1000 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 64 -1 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 64 4503599627370496 k56)
+                (lb-fast-rejects-p p0 0 0 idk genk k56 64 1000 (fx+ k56 1))
+                (not (eq (at (xa-try (lambda () -> i64
+                                       (let (((v !i64-vec) (put (put (put (put (put (i64-vec-make 8 0) 0 p0) 2 idk) 3 genk) 6 (+ max61 1)) 7 k56)))
+                                         (at (lb/loopback-ring-step-fast! v k56 64 1000) 6)))) 0) 'ok))))
+         (ok-packed-rej
+           (and (lb-packed-rejects-p p0 0 0 idk genk 0 1000)
+                (lb-packed-rejects-p p0 0 0 idk genk min61 1000)
+                (lb-packed-rejects-p p0 0 0 idk genk 65537 1000)
+                (lb-packed-rejects-p p0 65536 0 idk genk 1 1000)
+                (lb-packed-rejects-p p0 min61 0 idk genk 1 1000)
+                (lb-packed-rejects-p p0 0 max61 idk genk 1 1000)
+                (lb-packed-rejects-p p0 0 min61 idk genk 1 1000)
+                (lb-packed-rejects-p p0 0 0 idk genk 64 4503599627370496)
+                (not (eq (at (xa-try (lambda () -> i64
+                                       (let (((v !i64-vec) (put (put (put (put (i64-vec-make 8 0) 0 p0) 1 (+ max61 1)) 2 idk) 3 genk)))
+                                         (at (lb/loopback-ring-step-packed! v 3 idk genk 64 1000) 6)))) 0) 'ok)))))
+    (list
+      (ck "S10c: fused loopback step accepts exact max bounds & promotes df=0,ef=1 via cold path" ok-accept)
+      (ck "S10c: fused loopback step-fast! & step-packed! reject all 61-bit wraparound & OOB edges" (and ok-fast-rej ok-packed-rej)))))
+
 ;; CLI entrypoint: run all 10 TCP server sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((rs (list (section "S1: live net-mint-listen-cap -> net-listen -> net-accept" (test-s1-live-listen-accept))
@@ -1151,7 +1220,8 @@
                    (section "S8: R314 adversarial TCP server security regressions" (test-s8-adversarial-regressions))
                    (section "S9: cookie-secret saturation & rejected-SYN rotation regressions" (test-s9-cookie-rotation-regressions))
                    (section "S10: Wire-ring IPv4/IPv6 & loopback ring regressions" (test-s10-wire-ring-and-loopback-ring-regressions))
-                   (section "S10b: Wire-ring & loopback ring hardening regressions" (test-s10-ring-hardening-regressions))))
+                   (section "S10b: Wire-ring & loopback ring hardening regressions" (test-s10-ring-hardening-regressions))
+                   (section "S10c: Fused loopback 61-bit wraparound & cold-path regressions" (test-s10c-loopback-fused-bounds))))
          (tot (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "=== os_net_tcp_srv test: " (str tot) " checks, " (str fails) " failed ==="))

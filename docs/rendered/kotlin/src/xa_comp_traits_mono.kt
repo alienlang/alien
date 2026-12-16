@@ -2,7 +2,7 @@
 // [Alien pure view (kotlin) | 224 fns, 0 structs | 0 effectful]
 
 // Returns the recorded gradual type of a local binding, or nil when it is unknown.
-fun xaTrEnvTy(nm: Any?, env: Any?): Any? {
+private fun xaTrEnvTy(nm: Any?, env: Any?): Any? {
     val hit = xaAvlGet(nm, env)
     if (hit == null) {
         return null
@@ -19,7 +19,7 @@ fun xaTrEnvHasP(nm: Any?, env: Any?): Any? {
 
 // Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
 // binder would capture the impl helper or specialization calls Pass B writes inside its scope.
-fun xaTrChkLocal(nm: Any?): Any? {
+private fun xaTrChkLocal(nm: Any?): Any? {
     if (xaTrReservedNameP(nm) != null) {
         error("Trait error: forbidden internal compiler name " + nm + ": the __xat_ prefix is reserved for trait lowering")
     } else {
@@ -28,7 +28,7 @@ fun xaTrChkLocal(nm: Any?): Any? {
 }
 
 // Binds every parameter of a definition or lambda to its declared type for call-site inference.
-fun xaTrParamsEnv(ps: Any?, env: Any?): Any? {
+private fun xaTrParamsEnv(ps: Any?, env: Any?): Any? {
     if (pairp(ps) == null) {
         return env
     } else {
@@ -77,7 +77,7 @@ fun xaTrPatEnv(stk: Any?, env: Any?): Any? {
 
 // Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
 // yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
-fun xaTrTyArgs(ty: Any?, owner: Any?): Any? {
+private fun xaTrTyArgs(ty: Any?, owner: Any?): Any? {
     if (pairp(ty) &&
         xaAsmProperListP(ty) != null &&
         symbolp(ty.first) &&
@@ -98,12 +98,12 @@ fun xaTrBindTyArgs(tps: Any?, tys: Any?, acc: Any?): Any? {
 }
 
 // Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
-fun xaTrVecrefHeadP(hn: Any?): Any? {
+private fun xaTrVecrefHeadP(hn: Any?): Any? {
     return xaStrIn(hn, "vec-ref", "__xa_b_vec-ref")
 }
 
 // Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
-fun xaTrVecrefVar(e: Any?): Any? {
+private fun xaTrVecrefVar(e: Any?): Any? {
     if (pairp(e) &&
         symbolp(e.first) &&
         xaAsmProperListP(e) != null &&
@@ -122,7 +122,7 @@ fun xaTrVecrefVar(e: Any?): Any? {
 
 // Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
 // (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
-fun xaTrCaseTagVar(e: Any?): Any? {
+private fun xaTrCaseTagVar(e: Any?): Any? {
     if (pairp(e) &&
         symbolp(e.first) &&
         stringDowncase(e.first.toString()) == "if" &&
@@ -140,7 +140,7 @@ fun xaTrCaseTagVar(e: Any?): Any? {
 }
 
 // Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
-fun xaTrCaseArmEnv(sv: Any?, keys: Any?, env: Any?): Any? {
+private fun xaTrCaseArmEnv(sv: Any?, keys: Any?, env: Any?): Any? {
     if (sv != null &&
         pairp(keys) &&
         xaAsmProperListP(keys) != null &&
@@ -154,7 +154,7 @@ fun xaTrCaseArmEnv(sv: Any?, keys: Any?, env: Any?): Any? {
 }
 
 // Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
-fun xaTrNameLow(x: Any?): Any? {
+private fun xaTrNameLow(x: Any?): Any? {
     when {
         x == null -> {
             return null
@@ -172,7 +172,7 @@ fun xaTrNameLow(x: Any?): Any? {
 }
 
 // Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
-fun xaTrRawvarTys(vname: Any?, rvs: Any?): Any? {
+private fun xaTrRawvarTys(vname: Any?, rvs: Any?): Any? {
     when {
         pairp(rvs) == null -> {
             return null
@@ -196,7 +196,7 @@ fun xaTrMetaTps(xs: Any?, acc: Any?): Any? {
 }
 
 // Records `(owner tparams field-types)` under each variant's runtime tag.
-fun xaTrAddVtags(vm: Any?, rvs: Any?, owner: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrAddVtags(vm: Any?, rvs: Any?, owner: Any?, tps: Any?, ctx: Any?): Any? {
     if (pairp(vm) == null) {
         return ctx
     } else {
@@ -234,7 +234,7 @@ fun xaTrCollectDmeta(f: Any?, ctx: Any?): Any? {
 }
 
 // Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
-fun xaTrRawvarList(rvs: Any?, acc: Any?): Any? {
+private fun xaTrRawvarList(rvs: Any?, acc: Any?): Any? {
     if (pairp(rvs) == null) {
         return reverse(acc)
     } else {
@@ -243,7 +243,7 @@ fun xaTrRawvarList(rvs: Any?, acc: Any?): Any? {
 }
 
 // Collects every expanded ADT's variant tags before Pass B rewrites the program.
-fun xaTrCollectDmetas(forms: Any?, ctx: Any?): Any? {
+private fun xaTrCollectDmetas(forms: Any?, ctx: Any?): Any? {
     if (forms == null) {
         return ctx
     } else {
@@ -280,7 +280,7 @@ fun xaTrTyHead(ty: Any?): Any? {
 }
 
 // Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
-fun xaTrCommonFieldTy(vs: Any?, i: Any?, cur: Any?, first: Any?): Any? {
+private fun xaTrCommonFieldTy(vs: Any?, i: Any?, cur: Any?, first: Any?): Any? {
     when {
         pairp(vs) == null -> {
             if (first != null) {
@@ -307,7 +307,7 @@ fun xaTrCommonFieldTy(vs: Any?, i: Any?, cur: Any?, first: Any?): Any? {
 }
 
 // `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
-fun xaTrVtagField(vt: Any?, i: Any?): Any? {
+private fun xaTrVtagField(vt: Any?, i: Any?): Any? {
     val fty = xaNthSafe(i, nth(2L, vt))
     if (fty == null) {
         return null
@@ -317,7 +317,7 @@ fun xaTrVtagField(vt: Any?, i: Any?): Any? {
 }
 
 // The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
-fun xaTrDvField(owner: Any?, i: Any?, ctx: Any?): Any? {
+private fun xaTrDvField(owner: Any?, i: Any?, ctx: Any?): Any? {
     val h = if (owner == null) null else xaAvlGet("dv:" + owner, ctx)
     if (h == null) {
         return null
@@ -335,7 +335,7 @@ fun xaTrDvField(owner: Any?, i: Any?, ctx: Any?): Any? {
 // variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 // the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
 // (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
-fun xaTrAdtFieldTy(e0: Any?, env: Any?, ctx: Any?): Any? {
+private fun xaTrAdtFieldTy(e0: Any?, env: Any?, ctx: Any?): Any? {
     val e = if (pairp(e0) && e0.first == "__xa_uniq" && xaGtypMfldSpec(e0.second) != null) nth(2L, e0) else e0
     val v = xaTrVecrefVar(e)
     val i = if (v == null) -1L else nth(2L, e) - 1L
@@ -360,7 +360,7 @@ fun xaTrAdtFieldTy(e0: Any?, env: Any?, ctx: Any?): Any? {
 }
 
 // Keeps the type parameters of `tpset` that `tyenv` leaves unbound.
-fun xaTrUnboundLoop(ks: Any?, tyenv: Any?, acc: Any?): Any? {
+private fun xaTrUnboundLoop(ks: Any?, tyenv: Any?, acc: Any?): Any? {
     when {
         ks == null -> {
             return acc
@@ -387,7 +387,7 @@ fun xaTrInstTy(raw: Any?, tyenv: Any?, tpset: Any?): Any? {
 }
 
 // Joins the result types of two branches: identical types survive, anything else widens to unknown.
-fun xaTrJoinTy(a: Any?, b: Any?): Any? {
+private fun xaTrJoinTy(a: Any?, b: Any?): Any? {
     when {
         a == null -> {
             return null
@@ -457,7 +457,7 @@ fun xaTrElemTy(ty: Any?): Any? {
 
 // Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
 // `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
-fun xaTrSlotTys(ty: Any?): Any? {
+private fun xaTrSlotTys(ty: Any?): Any? {
     if (pairp(ty) &&
         xaAsmProperListP(ty) != null &&
         symbolp(ty.first) &&
@@ -471,7 +471,7 @@ fun xaTrSlotTys(ty: Any?): Any? {
 }
 
 // The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
-fun xaTrPairTys(ty: Any?): Any? {
+private fun xaTrPairTys(ty: Any?): Any? {
     if (pairp(ty) &&
         xaAsmProperListP(ty) != null &&
         symbolp(ty.first) &&
@@ -486,7 +486,7 @@ fun xaTrPairTys(ty: Any?): Any? {
 
 // Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
 // non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
-fun xaTrLitIdx(args: Any?): Any? {
+private fun xaTrLitIdx(args: Any?): Any? {
     val i = xaNthSafe(1L, args)
     if (numberp(i) && f64p(i) == null && i >= 0L) {
         return i
@@ -498,7 +498,7 @@ fun xaTrLitIdx(args: Any?): Any? {
 // Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
 // receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
 // vector's own reader, which `at` is statically rejected on.
-fun xaTrElemReadHeadP(hn: Any?): Any? {
+private fun xaTrElemReadHeadP(hn: Any?): Any? {
     return xaStrIn(
         hn, "vec-ref", "at", "vec-get-or", "pvec-ref", "pvec-get", "pvec-get-or",
         "list-head-or"
@@ -508,7 +508,7 @@ fun xaTrElemReadHeadP(hn: Any?): Any? {
 // Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
 // component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
 // the index into a positional one, is unknown, which leaves the call untyped exactly as before.
-fun xaTrElemReadTy(cty: Any?, args: Any?): Any? {
+private fun xaTrElemReadTy(cty: Any?, args: Any?): Any? {
     val e = xaTrElemTy(cty)
     if (e != null) {
         return e
@@ -524,7 +524,7 @@ fun xaTrElemReadTy(cty: Any?, args: Any?): Any? {
 }
 
 // Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
-fun xaTrCarTy(cty: Any?): Any? {
+private fun xaTrCarTy(cty: Any?): Any? {
     val e = xaTrElemTy(cty)
     if (e != null) {
         return e
@@ -540,7 +540,7 @@ fun xaTrCarTy(cty: Any?): Any? {
 
 // Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
 // has no type expression of its own, so it stays unknown.
-fun xaTrCdrTy(cty: Any?): Any? {
+private fun xaTrCdrTy(cty: Any?): Any? {
     if (xaTrListTyP(cty) != null) {
         return cty
     } else {
@@ -554,7 +554,7 @@ fun xaTrCdrTy(cty: Any?): Any? {
 }
 
 // Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
-fun xaTrListTyP(ty: Any?): Any? {
+private fun xaTrListTyP(ty: Any?): Any? {
     return (pairp(ty) && symbolp(ty.first) && stringDowncase(ty.first.toString()) == "list")
 }
 
@@ -651,7 +651,7 @@ fun xaTrBuiltinTy(hn: Any?, tys: Any?): Any? {
 }
 
 // Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
-fun xaTrRecTy(ty: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrRecTy(ty: Any?, tps: Any?, ctx: Any?): Any? {
     when {
         ty == null -> {
             return null
@@ -675,7 +675,7 @@ fun xaTrRecTy(ty: Any?, tps: Any?, ctx: Any?): Any? {
 }
 
 // Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
-fun xaTrRecKey(arg: Any?, kt: Any?): Any? {
+private fun xaTrRecKey(arg: Any?, kt: Any?): Any? {
     when {
         (pairp(arg) &&
             symbolp(arg.first) &&
@@ -696,7 +696,7 @@ fun xaTrRecKey(arg: Any?, kt: Any?): Any? {
 }
 
 // Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil.
-fun xaTrMapValTy(ty: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrMapValTy(ty: Any?, tps: Any?, ctx: Any?): Any? {
     val et = run {
         when {
             ty == null -> {
@@ -731,7 +731,7 @@ fun xaTrMapValTy(ty: Any?, tps: Any?, ctx: Any?): Any? {
 
 // Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
 // `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
-fun xaTrMapReadTy(isOr: Any?, tys: Any?, args: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrMapReadTy(isOr: Any?, tys: Any?, args: Any?, tps: Any?, ctx: Any?): Any? {
     val vt = if (pairp(tys)) xaTrMapValTy(tys.first, tps, ctx) else null
     if (vt == null) {
         return null
@@ -759,7 +759,7 @@ fun xaTrMapReadTy(isOr: Any?, tys: Any?, args: Any?, tps: Any?, ctx: Any?): Any?
 
 // Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
 // `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
-fun xaTrRecReadTy(isOr: Any?, tys: Any?, args: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrRecReadTy(isOr: Any?, tys: Any?, args: Any?, tps: Any?, ctx: Any?): Any? {
     val rty = if (pairp(tys)) xaTrRecTy(tys.first, tps, ctx) else null
     val k = if (rty == null) null else xaTrRecKey(xaNthSafe(1L, args), xaNthSafe(1L, tys))
     val f = if (k == null) null else xaAirOptBwHeadGroup(xaRecPFields(xaRecParse(rty)), k)
@@ -872,7 +872,7 @@ fun xaTrUnify(pat: Any?, ty: Any?, tpset: Any?, tyenv: Any?): Any? {
 }
 
 // Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
-fun xaTrUnifyPairs(prs: Any?, tpset: Any?, tyenv: Any?): Any? {
+private fun xaTrUnifyPairs(prs: Any?, tpset: Any?, tyenv: Any?): Any? {
     if (prs == null) {
         return tyenv
     } else {
@@ -881,12 +881,12 @@ fun xaTrUnifyPairs(prs: Any?, tpset: Any?, tyenv: Any?): Any? {
 }
 
 // Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
-fun xaTrUnify1(pat: Any?, ty: Any?, tpset: Any?, tyenv: Any?): Any? {
+private fun xaTrUnify1(pat: Any?, ty: Any?, tpset: Any?, tyenv: Any?): Any? {
     return xaTrUnify(pat, ty, tpset, tyenv)
 }
 
 // Unifies the tails of two type expressions position by position.
-fun xaTrUnifyL(ps: Any?, ts: Any?, tpset: Any?, tyenv: Any?): Any? {
+private fun xaTrUnifyL(ps: Any?, ts: Any?, tpset: Any?, tyenv: Any?): Any? {
     if (pairp(ps) && pairp(ts)) {
         return xaTrUnifyL(ps.second, ts.second, tpset, xaTrUnify1(ps.first, ts.first, tpset, tyenv))
     } else {
@@ -955,7 +955,7 @@ fun xaTrCpComps(tys: Any?, cps: Any?, fname: Any?, acc: Any?): Any? {
 }
 
 // Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
-fun xaTrZipEnv(ns: Any?, tys: Any?, acc: Any?): Any? {
+private fun xaTrZipEnv(ns: Any?, tys: Any?, acc: Any?): Any? {
     if (ns == null || pairp(tys) == null) {
         return acc
     } else {
@@ -1060,7 +1060,7 @@ fun xaTrTyDispOf(ty: Any?, ctx: Any?): Any? {
 
 // Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
 // type argument through the parameterized impl of its constructor.
-fun xaTrChkOneImpl(traits: Any?, ty: Any?, ctx: Any?): Any? {
+private fun xaTrChkOneImpl(traits: Any?, ty: Any?, ctx: Any?): Any? {
     when {
         traits == null -> {
             return true
@@ -1094,7 +1094,7 @@ fun xaTrBindCps(cps: Any?, tys: Any?, tyenv: Any?): Any? {
 }
 
 // Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
-fun xaTrFreeTps(alltp: Any?, cps: Any?, acc: Any?): Any? {
+private fun xaTrFreeTps(alltp: Any?, cps: Any?, acc: Any?): Any? {
     when {
         alltp == null -> {
             return reverse(acc)
@@ -1119,7 +1119,7 @@ fun xaTrEffSyms(xs: Any?, acc: Any?): Any? {
 }
 
 // Substitutes the concrete type arguments into the declared parameter list of a specialization.
-fun xaTrSubstParams(ps: Any?, tyenv: Any?, acc: Any?): Any? {
+private fun xaTrSubstParams(ps: Any?, tyenv: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return reverse(acc)
     } else {
@@ -1134,7 +1134,7 @@ fun xaTrSubstParams(ps: Any?, tyenv: Any?, acc: Any?): Any? {
 
 // Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
 // so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
-fun xaTrSpecOwnerLoop(names: Any?, acc: Any?): Any? {
+private fun xaTrSpecOwnerLoop(names: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -1176,7 +1176,7 @@ fun xaTrEnqueue(fnlow: Any?, spec: Any?, names: Any?, tyargs: Any?, benv: Any?, 
 }
 
 // Concrete type-parameter substitution of the specialization being rewritten, or nil outside one.
-fun xaTrSubOf(tps: Any?): Any? {
+private fun xaTrSubOf(tps: Any?): Any? {
     val h = xaAvlGet(" ?sub", tps)
     if (h == null) {
         return null
@@ -1191,13 +1191,13 @@ fun xaTrAbsP(tps: Any?): Any? {
 }
 
 // Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
-fun xaTrTvBoundP(nm: Any?, tlow: Any?, tps: Any?): Any? {
+private fun xaTrTvBoundP(nm: Any?, tlow: Any?, tps: Any?): Any? {
     val h = xaAvlGet(nm, tps)
     return (h != null && pairp(h.second) && (xaAirDualStrMemP(tlow, h.second)) != null)
 }
 
 // Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
-fun xaTrSubstBinder(v: Any?, sub: Any?): Any? {
+private fun xaTrSubstBinder(v: Any?, sub: Any?): Any? {
     when {
         (sub == null || pairp(v) == null) -> {
             return v
@@ -1215,7 +1215,7 @@ fun xaTrSubstBinder(v: Any?, sub: Any?): Any? {
 }
 
 // Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
-fun xaTrSubstPlist(ps: Any?, sub: Any?): Any? {
+private fun xaTrSubstPlist(ps: Any?, sub: Any?): Any? {
     if (sub != null && pairp(ps) && xaAsmProperListP(ps) != null) {
         return xaTrSubstParams(ps, sub, null)
     } else {
@@ -1234,7 +1234,7 @@ fun xaTrRwArgs(xs: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?, t
 }
 
 // Rewrites a body form list, returning `(forms type-of-last state)`.
-fun xaTrRwBody(xs: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaTrRwBody(xs: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
     if (pairp(xs) == null) {
         return listOf(reverse(acc), null, st)
     } else {
@@ -1304,7 +1304,7 @@ fun xaTrRwBnds(bnds: Any?, ienv: Any?, benv: Any?, seq: Any?, tps: Any?, ctx: An
 }
 
 // Rewrites `cond` clauses, joining the result types of every arm.
-fun xaTrRwCls(cls: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?, ty: Any?, first: Any?): Any? {
+private fun xaTrRwCls(cls: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?, ty: Any?, first: Any?): Any? {
     if (pairp(cls) == null) {
         return listOf(reverse(acc), ty, st)
     } else {
@@ -1325,7 +1325,7 @@ fun xaTrRwCls(cls: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?, t
 
 // Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
 // variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
-fun xaTrRwCaseCls(cls: Any?, sv: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaTrRwCaseCls(cls: Any?, sv: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
     if (pairp(cls) == null) {
         return listOf(reverse(acc), st)
     } else {
@@ -1345,7 +1345,7 @@ fun xaTrRwCaseCls(cls: Any?, sv: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?
 }
 
 // Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
-fun xaTrRwMatchCls(cls: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaTrRwMatchCls(cls: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
     if (pairp(cls) == null) {
         return listOf(reverse(acc), st)
     } else {
@@ -1364,7 +1364,7 @@ fun xaTrRwMatchCls(cls: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: An
 }
 
 // Checks every argument of a resolved trait method call against the instantiated signature.
-fun xaTrChkArgs(ps: Any?, tys: Any?, tp: Any?, dty: Any?, mdisp: Any?, i: Any?): Any? {
+private fun xaTrChkArgs(ps: Any?, tys: Any?, tp: Any?, dty: Any?, mdisp: Any?, i: Any?): Any? {
     if (ps == null) {
         return true
     } else {
@@ -1379,7 +1379,7 @@ fun xaTrChkArgs(ps: Any?, tys: Any?, tp: Any?, dty: Any?, mdisp: Any?, i: Any?):
 }
 
 // Declared parameter types of a trait method instantiated at the receiver type.
-fun xaTrStubPtys(ps: Any?, tp: Any?, dty: Any?, acc: Any?): Any? {
+private fun xaTrStubPtys(ps: Any?, tp: Any?, dty: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return reverse(acc)
     } else {
@@ -1463,7 +1463,7 @@ fun xaTrBinderSyms(bnds: Any?, acc: Any?): Any? {
 }
 
 // Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
-fun xaTrImplHit(tlow: Any?, dty: Any?, hn: Any?, ctx: Any?): Any? {
+private fun xaTrImplHit(tlow: Any?, dty: Any?, hn: Any?, ctx: Any?): Any? {
     val ident = xaTrTyIdent(dty)
     if (ident == null) {
         return null
@@ -1491,7 +1491,7 @@ fun xaTrRwMethod(hn: Any?, args: Any?, tys: Any?, tps: Any?, ctx: Any?, st: Any?
 }
 
 // The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
-fun xaTrRwMethod1(hn: Any?, args: Any?, tys: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrRwMethod1(hn: Any?, args: Any?, tys: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
     val tlow = (xaAvlGet("m:" + hn, ctx)).second
     val trec = (xaAvlGet("t:" + tlow, ctx)).second
     val tdisp = nth(0L, trec)
@@ -1606,7 +1606,7 @@ fun xaTrChkConcSupers(ss: Any?, dty: Any?, tdisp: Any?, ctx: Any?): Any? {
 }
 
 // Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
-fun xaTrChkTvTraits(traits: Any?, nm: Any?, tps: Any?): Any? {
+private fun xaTrChkTvTraits(traits: Any?, nm: Any?, tps: Any?): Any? {
     when {
         traits == null -> {
             return true
@@ -1623,7 +1623,7 @@ fun xaTrChkTvTraits(traits: Any?, nm: Any?, tps: Any?): Any? {
 // Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
 // constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
 // when an instance is built, at the concrete types the caller supplies there.
-fun xaTrChkAbsTraits(traits: Any?, ty: Any?, ctx: Any?): Any? {
+private fun xaTrChkAbsTraits(traits: Any?, ty: Any?, ctx: Any?): Any? {
     val h = if (pairp(ty) && xaAsmProperListP(ty) != null) xaTrTyHead(ty) else null
     if (h == null) {
         error("Type error: type " + xaTrTyShow(ty) + " cannot instantiate a trait-constrained type parameter")
@@ -1633,7 +1633,7 @@ fun xaTrChkAbsTraits(traits: Any?, ty: Any?, ctx: Any?): Any? {
 }
 
 // Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
-fun xaTrChkAbsLoop(traits: Any?, ty: Any?, h: Any?, ctx: Any?): Any? {
+private fun xaTrChkAbsLoop(traits: Any?, ty: Any?, h: Any?, ctx: Any?): Any? {
     when {
         traits == null -> {
             return true
@@ -1690,7 +1690,7 @@ fun xaTrTyOpenP(ty: Any?, tpset: Any?): Any? {
 }
 
 // Explicit-stack scan for leftover type parameters inside a substituted type expression.
-fun xaTrTyOpenLoop(stk: Any?, tpset: Any?): Any? {
+private fun xaTrTyOpenLoop(stk: Any?, tpset: Any?): Any? {
     if (stk == null) {
         return null
     } else {
@@ -1764,7 +1764,7 @@ fun xaTrRwLambda(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?
 
 // Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
 // any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
-fun xaTrValuesTys(pty: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrValuesTys(pty: Any?, tps: Any?, ctx: Any?): Any? {
     if (pty == null) {
         return null
     } else {
@@ -1794,7 +1794,7 @@ fun xaTrValuesTys(pty: Any?, tps: Any?, ctx: Any?): Any? {
 
 // Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
 // from the producer's positional `(values T1 T2 ...)` types `ptys`.
-fun xaTrBindParamsEnv(ps: Any?, ptys: Any?, env: Any?): Any? {
+private fun xaTrBindParamsEnv(ps: Any?, ptys: Any?, env: Any?): Any? {
     if (pairp(ps) == null) {
         return env
     } else {
@@ -1849,7 +1849,7 @@ fun xaTrRwUniq(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?):
 
 // Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
 // patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
-fun xaTrRwMtyMarker(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrRwMtyMarker(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
     val spec = xaMtyMarkerSpec(args)
     val sub = xaTrSubOf(tps)
     val nspec = if (sub != null) xaTratSubstSub(spec, sub) else spec
@@ -1863,7 +1863,7 @@ fun xaTrRwMtyMarker(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: A
 
 // Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
 // non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
-fun xaTrMtyTy(spec: Any?, ity: Any?, env: Any?): Any? {
+private fun xaTrMtyTy(spec: Any?, ity: Any?, env: Any?): Any? {
     val hd = spec.first.toString()
     when {
         hd == "__xa_mty" -> {
@@ -1894,12 +1894,12 @@ fun xaTrMtyTy(spec: Any?, ity: Any?, env: Any?): Any? {
 
 // Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
 // marker path down to the root variable is collected, then applied innermost first.
-fun xaTrSdxTy(sdx: Any?, env: Any?): Any? {
+private fun xaTrSdxTy(sdx: Any?, env: Any?): Any? {
     return xaTrSdxPath(sdx, null, env)
 }
 
 // Collects the marker path of a descriptor (innermost step first) and types its root.
-fun xaTrSdxPath(sdx: Any?, ops: Any?, env: Any?): Any? {
+private fun xaTrSdxPath(sdx: Any?, ops: Any?, env: Any?): Any? {
     val spec = if (pairp(sdx) && sdx.first == "__xa_uniq") xaMtyMarkerSpec(sdx.second) else null
     when {
         (symbolp(sdx) && sdx != null) -> {
@@ -1921,7 +1921,7 @@ fun xaTrSdxPath(sdx: Any?, ops: Any?, env: Any?): Any? {
 }
 
 // Applies collected descriptor steps to a root type.
-fun xaTrSdxApply(ops: Any?, ty: Any?): Any? {
+private fun xaTrSdxApply(ops: Any?, ty: Any?): Any? {
     when {
         ops == null -> {
             return ty
@@ -1940,7 +1940,7 @@ fun xaTrSdxApply(ops: Any?, ty: Any?): Any? {
 
 // Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
 // `ity` without its `?` once an earlier unguarded arm matched `nil`.
-fun xaTrMtyClip(spec: Any?, ity: Any?): Any? {
+private fun xaTrMtyClip(spec: Any?, ity: Any?): Any? {
     when {
         (symbolp(nth(1L, spec)) && stringDowncase((nth(1L, spec)).toString()) == "any") == null -> {
             return nth(1L, spec)
@@ -1955,7 +1955,7 @@ fun xaTrMtyClip(spec: Any?, ity: Any?): Any? {
 }
 
 // Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
-fun xaTrFieldTy(ty: Any?, k: Any?, mode: Any?): Any? {
+private fun xaTrFieldTy(ty: Any?, k: Any?, mode: Any?): Any? {
     when {
         xaRecTypeP(ty) != null -> {
             val f = assoc(k, xaRecPFields(xaRecParse(ty)))
@@ -1985,7 +1985,7 @@ fun xaTrFieldTy(ty: Any?, k: Any?, mode: Any?): Any? {
 }
 
 // Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
-fun xaTrRwUniqAnn(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrRwUniqAnn(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
     val q0 = xaNthSafe(2L, args)
     val qq = (pairp(q0) && symbolp(q0.first) && q0.first.toString() == "quote" && pairp(q0.second))
     val sub = xaTrSubOf(tps)
@@ -2011,7 +2011,7 @@ fun xaTrRwUniqAnn(hd: Any?, args: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any
 }
 
 // Rewrites one compound form, dispatching the binding forms before ordinary calls.
-fun xaTrRwForm(hd: Any?, hn: Any?, args: Any?, e: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrRwForm(hd: Any?, hn: Any?, args: Any?, e: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?): Any? {
     when {
         (xaStrIn(hn, "quote", "__xa_vec_lit")) != null -> {
             return listOf(e, if (hn == "quote") xaTrQuoteTy(args) else "vec", st)
@@ -2078,7 +2078,7 @@ fun xaTrRwForm(hd: Any?, hn: Any?, args: Any?, e: Any?, env: Any?, tps: Any?, ct
 // `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
 // `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
 // a receiver at all.
-fun xaTrLitTy(e: Any?): Any? {
+private fun xaTrLitTy(e: Any?): Any? {
     when {
         xaFixnumFits(e) != null -> {
             return "i64"
@@ -2178,7 +2178,7 @@ fun xaTrChkTraits(traits: Any?, nm: Any?, fname: Any?, ctx: Any?): Any? {
 }
 
 // Validates every constraint of one constrained generic header.
-fun xaTrChkCparams(cps: Any?, fname: Any?, ctx: Any?): Any? {
+private fun xaTrChkCparams(cps: Any?, fname: Any?, ctx: Any?): Any? {
     if (cps == null) {
         return true
     } else {
@@ -2195,7 +2195,7 @@ fun xaTrCloseBounds(traits: Any?, ctx: Any?): Any? {
 }
 
 // Appends the supertrait closure of each declared bound onto the reversed bound list.
-fun xaTrCloseBoundsLoop(todo: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrCloseBoundsLoop(todo: Any?, ctx: Any?, acc: Any?): Any? {
     if (todo == null) {
         return reverse(acc)
     } else {
@@ -2208,7 +2208,7 @@ fun xaTrCloseBoundsLoop(todo: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
-fun xaTrPushSupers(ss: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrPushSupers(ss: Any?, ctx: Any?, acc: Any?): Any? {
     if (ss == null) {
         return acc
     } else {
@@ -2221,7 +2221,7 @@ fun xaTrPushSupers(ss: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Closes the bounds of every constrained type parameter of one generic header under supertraits.
-fun xaTrCpsWithSupers(cps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrCpsWithSupers(cps: Any?, ctx: Any?, acc: Any?): Any? {
     if (cps == null) {
         return reverse(acc)
     } else {
@@ -2376,7 +2376,7 @@ fun xaTrMacroHit(forms: Any?, mset: Any?): Any? {
 }
 
 // First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro.
-fun xaTrMacroHitMs(ms: Any?, tlow: Any?, mset: Any?, meta: Any?): Any? {
+private fun xaTrMacroHitMs(ms: Any?, tlow: Any?, mset: Any?, meta: Any?): Any? {
     if (pairp(ms) == null) {
         return null
     } else {
@@ -2507,7 +2507,7 @@ fun xaTrSplitRet(rawret: Any?): Any? {
 
 // Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
 // call inside an inline refinement resolves like one in the body.
-fun xaTrRwPrefs(ps: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaTrRwPrefs(ps: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return listOf(reverse(acc), st)
     } else {
@@ -2530,7 +2530,7 @@ fun xaTrRwPrefs(ps: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?):
 
 // Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
 // `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
-fun xaTrRwCtrs(body: Any?, env: Any?, renv: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaTrRwCtrs(body: Any?, env: Any?, renv: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
     if (pairp(body) &&
         pairp(body.first) &&
         symbolp(body.first.first) &&
@@ -2637,7 +2637,7 @@ fun xaTrMakeSpec(it: Any?, ctx: Any?, st: Any?): Any? {
 }
 
 // Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained.
-fun xaTrBoundsOf(nm: Any?, cps: Any?): Any? {
+private fun xaTrBoundsOf(nm: Any?, cps: Any?): Any? {
     when {
         cps == null -> {
             return true
@@ -2696,7 +2696,7 @@ fun xaTrMakeChk(fnlow: Any?, ctx: Any?, st: Any?): Any? {
 }
 
 // Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
-fun xaTrDrain(st: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrDrain(st: Any?, ctx: Any?, acc: Any?): Any? {
     if ((nth(1L, st)) == null) {
         return Pair(reverse(acc), st)
     } else {
@@ -2709,7 +2709,7 @@ fun xaTrDrain(st: Any?, ctx: Any?, acc: Any?): Any? {
 // Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
 // every other definition and expression; a form left wrapped by module flattening is rewritten inside its
 // `__xa_mod_top` wrapper the same way.
-fun xaTrRwTop(forms: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaTrRwTop(forms: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
     if (forms == null) {
         return listOf(reverse(acc), st)
     } else {
@@ -2749,7 +2749,7 @@ fun xaTrRwTop(forms: Any?, ctx: Any?, st: Any?, acc: Any?): Any? {
 }
 
 // Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion.
-fun xaTrRwTop1(forms: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrRwTop1(forms: Any?, ctx: Any?, st: Any?): Any? {
     return xaTrRwTop(forms, ctx, st, null)
 }
 
@@ -2766,7 +2766,7 @@ fun xaTrLastXat(s: Any?, i: Any?, best: Any?): Any? {
 // Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
 // copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
 // no `__xat_` name and an impl helper name never contains `/`.
-fun xaTrGenQualNames(forms: Any?, acc: Any?): Any? {
+private fun xaTrGenQualNames(forms: Any?, acc: Any?): Any? {
     if (forms == null) {
         return acc
     } else {
@@ -2789,7 +2789,7 @@ fun xaTrGenQualNames(forms: Any?, acc: Any?): Any? {
 }
 
 // Grants one module authorization slot per generated module-qualified name.
-fun xaTrAuthCounts(names: Any?, ac: Any?): Any? {
+private fun xaTrAuthCounts(names: Any?, ac: Any?): Any? {
     if (names == null) {
         return ac
     } else {
@@ -2799,7 +2799,7 @@ fun xaTrAuthCounts(names: Any?, ac: Any?): Any? {
 
 // Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
 // module-private generic stays private to that module.
-fun xaTrAuthPriv(names: Any?, pm: Any?): Any? {
+private fun xaTrAuthPriv(names: Any?, pm: Any?): Any? {
     if (names == null) {
         return pm
     } else {
@@ -2825,7 +2825,7 @@ fun xaTrOwnPrivs(owners: Any?, pm: Any?): Any? {
 
 // Rewrites the first module privacy record with the generated names authorized and every module impl helper's
 // owning module recorded.
-fun xaTrAuthModLoop(forms: Any?, names: Any?, owners: Any?, done: Any?, acc: Any?): Any? {
+private fun xaTrAuthModLoop(forms: Any?, names: Any?, owners: Any?, done: Any?, acc: Any?): Any? {
     if (forms == null) {
         return reverse(acc)
     } else {
@@ -2853,7 +2853,7 @@ fun xaTrAuthModLoop(forms: Any?, names: Any?, owners: Any?, done: Any?, acc: Any
 // name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 // helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 // carries the same record for the helpers a module's parameterized impl was monomorphized into.
-fun xaTrAuthMod(forms: Any?, ctx: Any?, extra: Any?): Any? {
+private fun xaTrAuthMod(forms: Any?, ctx: Any?, extra: Any?): Any? {
     val names = xaTrGenQualNames(forms, null)
     val owners = xaAppendFast(xaTrOwnKs(xaAvlKeysStk(listOf(ctx), null), ctx, null), extra)
     if (names == null && owners == null) {
@@ -2866,7 +2866,7 @@ fun xaTrAuthMod(forms: Any?, ctx: Any?, extra: Any?): Any? {
 // The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 // the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
 // is carried through the worklist rather than through the trait table.
-fun xaTrSpecOwnerKs(ks: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaTrSpecOwnerKs(ks: Any?, seen: Any?, acc: Any?): Any? {
     if (ks == null) {
         return reverse(acc)
     } else {
@@ -2881,7 +2881,7 @@ fun xaTrSpecOwnerKs(ks: Any?, seen: Any?, acc: Any?): Any? {
 
 // Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
 // templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
-fun xaTrOwnKsCons(nm: Any?, own: Any?, acc: Any?): Any? {
+private fun xaTrOwnKsCons(nm: Any?, own: Any?, acc: Any?): Any? {
     val acc1 = Pair(Pair(nm, own), acc)
     if (xaTrBimplNameP(nm) != null) {
         return Pair(Pair(xaTrChkName(nm), own), acc1)
@@ -2892,7 +2892,7 @@ fun xaTrOwnKsCons(nm: Any?, own: Any?, acc: Any?): Any? {
 
 // The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 // `io:` keys of the trait table.
-fun xaTrOwnKs(ks: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrOwnKs(ks: Any?, ctx: Any?, acc: Any?): Any? {
     if (ks == null) {
         return reverse(acc)
     } else {
@@ -2934,7 +2934,7 @@ fun xaTrPassBX(forms00: Any?, extra: Any?, ctx0: Any?): Any? {
 }
 
 // Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
-fun xaMacSeedStructMeta(f: Any?, stbl: Any?): Any? {
+private fun xaMacSeedStructMeta(f: Any?, stbl: Any?): Any? {
     val nstr = nth(1L, f)
     val nf = nth(2L, f)
     val ftypes = if (pairp(f.second.second.second)) nth(3L, f) else null
@@ -2961,7 +2961,7 @@ fun xaMacSeedStructMeta(f: Any?, stbl: Any?): Any? {
 }
 
 // Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
-fun xaMacMetaTparams(f: Any?): Any? {
+private fun xaMacMetaTparams(f: Any?): Any? {
     when {
         f.first == "__xa_struct_meta" -> {
             if (pairp(f.second.second.second.second.second.second)) {
@@ -2980,7 +2980,7 @@ fun xaMacMetaTparams(f: Any?): Any? {
 }
 
 // Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
-fun xaMacSeedIsPrivP(nm: Any?, seedMods: Any?): Any? {
+private fun xaMacSeedIsPrivP(nm: Any?, seedMods: Any?): Any? {
     if (seedMods == null) {
         return null
     } else {
@@ -2999,7 +2999,7 @@ fun xaMacSeedIsPrivP(nm: Any?, seedMods: Any?): Any? {
 }
 
 // Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
-fun xaMacSeedPubVmeta(vmeta: Any?, seedMods: Any?, acc: Any?): Any? {
+private fun xaMacSeedPubVmeta(vmeta: Any?, seedMods: Any?, acc: Any?): Any? {
     if (vmeta == null) {
         return reverse(acc)
     } else {
@@ -3015,7 +3015,7 @@ fun xaMacSeedPubVmeta(vmeta: Any?, seedMods: Any?, acc: Any?): Any? {
 
 // Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
 // failing closed when a different type already owns the same tag base.
-fun xaMacSeedDataMetaVis(f: Any?, seedMods: Any?, stbl: Any?): Any? {
+private fun xaMacSeedDataMetaVis(f: Any?, seedMods: Any?, stbl: Any?): Any? {
     val tname = stringDowncase(nth(1L, f))
     val base = nth(2L, f)
     val owner = xaAvlGet("__data_base:" + base.toString(), stbl)
@@ -3038,7 +3038,7 @@ fun xaMacSeedDataMetaVis(f: Any?, seedMods: Any?, stbl: Any?): Any? {
 }
 
 // Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
-fun xaMacSeedMetasLoop(ms: Any?, seedMods: Any?, stbl: Any?, alltp: Any?): Any? {
+private fun xaMacSeedMetasLoop(ms: Any?, seedMods: Any?, stbl: Any?, alltp: Any?): Any? {
     if (ms == null) {
         return xaAvlPut("__all_tparams", alltp, stbl)
     } else {
@@ -3268,7 +3268,7 @@ fun xaPrepStdMissing(std: Any?, defs: Any?): Any? {
 }
 
 // Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics.
-fun xaPrepFirstStdDef(forms: Any?): Any? {
+private fun xaPrepFirstStdDef(forms: Any?): Any? {
     if (forms == null) {
         return "xa-std-"
     } else {
@@ -3307,7 +3307,7 @@ fun xaPrepShadowNames(forms: Any?, acc: Any?): Any? {
 }
 
 // Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
-fun xaPrepDelimP(txt: Any?, e: Any?): Any? {
+private fun xaPrepDelimP(txt: Any?, e: Any?): Any? {
     if (e >= txt.size) {
         return true
     } else {
@@ -3317,7 +3317,7 @@ fun xaPrepDelimP(txt: Any?, e: Any?): Any? {
 }
 
 // Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
-fun xaPrepRenameLoop(txt: Any?, pat: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaPrepRenameLoop(txt: Any?, pat: Any?, pos: Any?, acc: Any?): Any? {
     val p = stringFind(txt, pat, pos)
     if (p < 0L) {
         return xaJoinRev(Pair(sub(txt, pos, txt.size), acc))
@@ -3337,7 +3337,7 @@ fun xaPrepRenameLoop(txt: Any?, pat: Any?, pos: Any?, acc: Any?): Any? {
 }
 
 // Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin.
-fun xaPrepRenameAll(txt: Any?, names: Any?): Any? {
+private fun xaPrepRenameAll(txt: Any?, names: Any?): Any? {
     if (names == null) {
         return txt
     } else {
@@ -3371,7 +3371,7 @@ fun xaExternCP(nm: Any?, st: Any?): Any? {
 }
 
 // Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
-fun xaPrepRenameSubLoop(txt: Any?, pat: Any?, rep: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaPrepRenameSubLoop(txt: Any?, pat: Any?, rep: Any?, pos: Any?, acc: Any?): Any? {
     val p = stringFind(txt, pat, pos)
     if (p < 0L) {
         return xaJoinRev(Pair(sub(txt, pos, txt.size), acc))
@@ -3401,7 +3401,7 @@ fun xaPrepStdFormsSn(names: Any?): Any? {
 }
 
 // Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
-fun xaPrepHasXaDefP(forms: Any?): Any? {
+private fun xaPrepHasXaDefP(forms: Any?): Any? {
     if (forms == null) {
         return null
     } else {
@@ -3428,7 +3428,7 @@ fun xaPrepHasXaDefP(forms: Any?): Any? {
 
 // Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 // `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
-fun xaPrepCheckReservedStd(expanded: Any?): Any? {
+private fun xaPrepCheckReservedStd(expanded: Any?): Any? {
     if (xaPrepHasXaDefP(expanded) == null) {
         return expanded
     } else {
@@ -3482,7 +3482,7 @@ fun xaPrepEmbedStd(expanded: Any?): Any? {
 // f64 atom inside quoted data stays as is, and an f64 case key is a compile error (case keys compare with eq/equal
 // semantics that do not exist for floats; use if with f64= instead).
 // Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
-fun xaNvlHasVecList(xs: Any?, rem: Any?): Any? {
+private fun xaNvlHasVecList(xs: Any?, rem: Any?): Any? {
     when {
         pairp(xs) -> {
             val hd = xs.first
@@ -3509,7 +3509,7 @@ fun xaNvlHasVecList(xs: Any?, rem: Any?): Any? {
 }
 
 // Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
-fun xaNvlHasVec(stk: Any?): Any? {
+private fun xaNvlHasVec(stk: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -3536,7 +3536,7 @@ fun xaNvlHasVec(stk: Any?): Any? {
 }
 
 // Pushes raw vector literal elements onto the normalization worklist in index order.
-fun xaNvlPushVecElems(v: Any?, i: Any?, mode: Any?, acc: Any?): Any? {
+private fun xaNvlPushVecElems(v: Any?, i: Any?, mode: Any?, acc: Any?): Any? {
     if (i < 0L) {
         return acc
     } else {
@@ -3545,7 +3545,7 @@ fun xaNvlPushVecElems(v: Any?, i: Any?, mode: Any?, acc: Any?): Any? {
 }
 
 // push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc
-fun xaNvlPk3(rev: Any?, i: Any?, ma: Any?, mb: Any?, mc: Any?, stk: Any?): Any? {
+private fun xaNvlPk3(rev: Any?, i: Any?, ma: Any?, mb: Any?, mc: Any?, stk: Any?): Any? {
     if (rev == null) {
         return stk
     } else {
@@ -3567,7 +3567,7 @@ fun xaNvlPk3(rev: Any?, i: Any?, ma: Any?, mb: Any?, mc: Any?, stk: Any?): Any? 
 }
 
 // Counts the proper prefix length of a possibly dotted list during literal normalization.
-fun xaNvlListLen(x: Any?, n: Any?): Any? {
+private fun xaNvlListLen(x: Any?, n: Any?): Any? {
     if (pairp(x)) {
         return xaNvlListLen(x.second, n + 1L)
     } else {
@@ -3576,7 +3576,7 @@ fun xaNvlListLen(x: Any?, n: Any?): Any? {
 }
 
 // Returns the terminal cdr (nil or dotted atom) of a list during literal normalization.
-fun xaNvlListTail(x: Any?): Any? {
+private fun xaNvlListTail(x: Any?): Any? {
     if (pairp(x)) {
         return xaNvlListTail(x.second)
     } else {
@@ -3610,7 +3610,7 @@ fun xaNvlSameP(a: Any?, b: Any?): Any? {
 
 // Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 // and wraps in `(quote <f64>)` in code.
-fun xaNvlF64Atom(kind: Any?, x: Any?): Any? {
+private fun xaNvlF64Atom(kind: Any?, x: Any?): Any? {
     when {
         (kind == 4L || kind >= 10L) -> {
             return x
@@ -3625,7 +3625,7 @@ fun xaNvlF64Atom(kind: Any?, x: Any?): Any? {
 }
 
 // Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
-fun xaNvlVecMode(kind: Any?): Any? {
+private fun xaNvlVecMode(kind: Any?): Any? {
     when {
         kind == 6L -> {
             return kind
@@ -3703,7 +3703,7 @@ fun xaNvlVisitQqPair(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
 }
 
 // Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
-fun xaNvlVisitPair(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
+private fun xaNvlVisitPair(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
     if (kind >= 10L) {
         return xaNvlVisitQqPair(kind, x, stk, vals)
     } else {
@@ -3720,7 +3720,7 @@ fun xaNvlVisitPair(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
 }
 
 // Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
-fun xaNvlVisit(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
+private fun xaNvlVisit(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
     when {
         pairp(x) -> {
             return xaNvlVisitPair(kind, x, stk, vals)
@@ -3740,7 +3740,7 @@ fun xaNvlVisit(kind: Any?, x: Any?, stk: Any?, vals: Any?): Any? {
 
 // Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
 // data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
-fun xaNvlLoop(stk: Any?, vals: Any?): Any? {
+private fun xaNvlLoop(stk: Any?, vals: Any?): Any? {
     if (stk == null) {
         return vals.first
     } else {
@@ -3842,7 +3842,7 @@ fun xaFormsUseStdP(stk: Any?): Any? {
 
 // Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
 // Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
-fun xaFeFlagSet(flags: Any?, bit: Any?, condp: Any?): Any? {
+private fun xaFeFlagSet(flags: Any?, bit: Any?, condp: Any?): Any? {
     if (condp != null && (flags and bit) == 0L) {
         return flags or bit
     } else {
@@ -3851,7 +3851,7 @@ fun xaFeFlagSet(flags: Any?, bit: Any?, condp: Any?): Any? {
 }
 
 // Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1.
-fun xaFeCaseKeysHasVec(cls: Any?, flags: Any?): Any? {
+private fun xaFeCaseKeysHasVec(cls: Any?, flags: Any?): Any? {
     when {
         !((flags and 1L) == 0L) -> {
             return flags
@@ -3872,7 +3872,7 @@ fun xaFeCaseKeysHasVec(cls: Any?, flags: Any?): Any? {
 
 // Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
 // binding RHS expressions onto the frontend scan stack.
-fun xaChkLetBndsRaw(bnds: Any?, acc: Any?): Any? {
+private fun xaChkLetBndsRaw(bnds: Any?, acc: Any?): Any? {
     when {
         bnds == null -> {
             return acc
@@ -3917,7 +3917,7 @@ fun xaChkLetBndsRaw(bnds: Any?, acc: Any?): Any? {
 }
 
 // Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform.
-fun xaChkCondClsRaw(cls: Any?, acc: Any?): Any? {
+private fun xaChkCondClsRaw(cls: Any?, acc: Any?): Any? {
     when {
         cls == null -> {
             return acc
@@ -3937,7 +3937,7 @@ fun xaChkCondClsRaw(cls: Any?, acc: Any?): Any? {
 }
 
 // Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`.
-fun xaChkCaseClsRaw(cls: Any?, acc: Any?): Any? {
+private fun xaChkCaseClsRaw(cls: Any?, acc: Any?): Any? {
     when {
         cls == null -> {
             return acc
@@ -3958,7 +3958,7 @@ fun xaChkCaseClsRaw(cls: Any?, acc: Any?): Any? {
 
 // Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 // shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
-fun xaFeScanExpr(stk: Any?, flags: Any?): Any? {
+private fun xaFeScanExpr(stk: Any?, flags: Any?): Any? {
     if (stk == null) {
         return flags
     } else {
@@ -4137,7 +4137,7 @@ fun xaFeScanExpr(stk: Any?, flags: Any?): Any? {
 }
 
 // Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
-fun xaFeScanDefun(hn: Any?, args: Any?, rem: Any?, flags: Any?): Any? {
+private fun xaFeScanDefun(hn: Any?, args: Any?, rem: Any?, flags: Any?): Any? {
     val isgen = (pairp(args) && pairp(args.first))
     val fn = if (pairp(args)) xaDefHdrName(args.first) else null
     val f0 = xaFeFlagSet(flags, 4L, (isgen != null || hn == "def" || hn == "def-"))
@@ -4363,7 +4363,7 @@ fun xaFeScanFormB(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, flags:
 }
 
 // Runs shape, duplicate-binder, and fused frontend checks on one compound form.
-fun xaFeScanForm(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, flags: Any?): Any? {
+private fun xaFeScanForm(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, flags: Any?): Any? {
     val _shape = xaChkShapeForm(hn, args)
     when {
         hn == "quote" -> {
@@ -4387,7 +4387,7 @@ fun xaFeScanForm(hd: Any?, hn: Any?, args: Any?, istop: Any?, rem: Any?, flags: 
 
 // Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
 // contain none and falling back on improper lists.
-fun xaNvlFormsLoop(xs: Any?, orig: Any?, acc: Any?): Any? {
+private fun xaNvlFormsLoop(xs: Any?, orig: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return reverse(acc)
@@ -4414,7 +4414,7 @@ fun xaNvlForms(forms0: Any?): Any? {
 }
 
 // Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags.
-fun xaFeScanLoop(stk: Any?, flags: Any?): Any? {
+private fun xaFeScanLoop(stk: Any?, flags: Any?): Any? {
     if (stk == null) {
         return flags
     } else {
@@ -4490,7 +4490,7 @@ fun xaFeScanFormsOpts(forms: Any?, allowStash: Any?): Any? {
 
 // Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
 // individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
-fun xaFeScanRevForms(rforms: Any?, baseFlags: Any?, allFlags: Any?, tagged: Any?): Any? {
+private fun xaFeScanRevForms(rforms: Any?, baseFlags: Any?, allFlags: Any?, tagged: Any?): Any? {
     if (rforms == null) {
         return Pair(allFlags, tagged)
     } else {
@@ -4506,7 +4506,7 @@ fun xaFeScanRevForms(rforms: Any?, baseFlags: Any?, allFlags: Any?, tagged: Any?
 }
 
 // Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1.
-fun xaNvlApplyTagged(tagged: Any?, acc: Any?): Any? {
+private fun xaNvlApplyTagged(tagged: Any?, acc: Any?): Any? {
     if (tagged == null) {
         return reverse(acc)
     } else {

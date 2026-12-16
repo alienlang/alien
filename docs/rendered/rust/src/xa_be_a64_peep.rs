@@ -80,7 +80,8 @@ fn xa_be_a64_find_f64_pool_lbl(xs: Val, bits: Val, lim: Val) -> Val {
 
 /// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 /// data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
-pub fn xa_be_a64_emit_f64_bits_fpr(bits: Val, freg: Val, tmp: Val, st: Val) -> Val {
+// local
+fn xa_be_a64_emit_f64_bits_fpr(bits: Val, freg: Val, tmp: Val, st: Val) -> Val {
     let imm8 = xa_be_a64_fmov_imm8(bits);
     if (bits == 0) {
         xa_be_a64_emit(vec![sym("v-movi0"), freg], st)
@@ -260,7 +261,8 @@ pub fn xa_be_a64_nhr_call_deps(op: Val, args: Val, attrs: Val, deps: Val) -> Val
 }
 
 /// Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
-pub fn xa_be_a64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
+// local
+fn xa_be_a64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
     if (deps.is_none() || (i >= n)) {
         deps
     } else {
@@ -272,7 +274,8 @@ pub fn xa_be_a64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
 }
 
 /// Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
-pub fn xa_be_a64_nhr_blk_deps(blocks: Val, i: Val, n: Val, deps: Val) -> Val {
+// local
+fn xa_be_a64_nhr_blk_deps(blocks: Val, i: Val, n: Val, deps: Val) -> Val {
     if (deps.is_none() || (i >= n)) {
         deps
     } else {
@@ -286,13 +289,15 @@ pub fn xa_be_a64_nhr_blk_deps(blocks: Val, i: Val, n: Val, deps: Val) -> Val {
 }
 
 /// Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
-pub fn xa_be_a64_nhr_fn_deps(fn_: Val) -> Val {
+// local
+fn xa_be_a64_nhr_fn_deps(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     xa_be_a64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), true)
 }
 
 /// Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
-pub fn xa_be_a64_nhr_init(funcs: Val, candidates: Val, edges: Val) -> Val {
+// local
+fn xa_be_a64_nhr_init(funcs: Val, candidates: Val, edges: Val) -> Val {
     if funcs.is_none() {
         cons(candidates, edges)
     } else {
@@ -383,7 +388,8 @@ pub fn xa_be_a64_nhr_demote_call(mi: Val, ins: Val, op: Val, c0: Val, nhr_m: Val
 }
 
 /// True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
-pub fn xa_be_a64_peep_cset_neutral_p(ins: Val, r: Val) -> Val {
+// local
+fn xa_be_a64_peep_cset_neutral_p(ins: Val, r: Val) -> Val {
     let __xar_case_k = head(ins);
     if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") {
         (!(nth(1, ins) == r))
@@ -395,7 +401,8 @@ pub fn xa_be_a64_peep_cset_neutral_p(ins: Val, r: Val) -> Val {
 }
 
 /// Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
-pub fn xa_be_a64_peep_cset_sink_scan(xs: Val, r: Val, fuel: Val, mids_rev: Val) -> Val {
+// local
+fn xa_be_a64_peep_cset_sink_scan(xs: Val, r: Val, fuel: Val, mids_rev: Val) -> Val {
     if xs.is_none() {
         None
     } else if al_truthy(&({
@@ -417,7 +424,8 @@ pub fn xa_be_a64_peep_cset_sink_scan(xs: Val, r: Val, fuel: Val, mids_rev: Val) 
 }
 
 /// Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
-pub fn xa_be_a64_peep_pre_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_peep_pre_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -457,12 +465,14 @@ pub fn xa_be_a64_peep_pre(ir: Val) -> Val {
 }
 
 /// True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
-pub fn xa_be_a64_peep_frame_base_p(b: Val) -> Val {
+// local
+fn xa_be_a64_peep_frame_base_p(b: Val) -> Val {
     ((b == 29) || (b == 31))
 }
 
 /// Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
-pub fn xa_be_a64_peep_st_ld_rep(ins: Val, ins1: Val) -> Val {
+// local
+fn xa_be_a64_peep_st_ld_rep(ins: Val, ins1: Val) -> Val {
     let op = head(ins);
     let op1 = head(ins1);
     if ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
@@ -485,7 +495,8 @@ pub fn xa_be_a64_peep_st_ld_rep(ins: Val, ins1: Val) -> Val {
 }
 
 /// True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
-pub fn xa_be_a64_peep_dead_mov_p(ins: Val, ins1: Val) -> Val {
+// local
+fn xa_be_a64_peep_dead_mov_p(ins: Val, ins1: Val) -> Val {
     let d = nth(1, ins);
     let s = nth(2, ins);
     if numberp(d) {
@@ -504,7 +515,8 @@ pub fn xa_be_a64_peep_dead_mov_p(ins: Val, ins1: Val) -> Val {
 }
 
 /// Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
-pub fn xa_be_a64_peep_cmp0_br(ins: Val, ins1: Val, rest: Val, flag_m: Val) -> Val {
+// local
+fn xa_be_a64_peep_cmp0_br(ins: Val, ins1: Val, rest: Val, flag_m: Val) -> Val {
     if (al_eq(head(ins), sym("cmp-i")) &&
         (nth(2, ins) == 0) &&
         numberp(nth(1, ins)) &&
@@ -948,7 +960,8 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
 }
 
 /// True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
-pub fn xa_be_a64_peep_has_cmp0_br_p(xs: Val) -> Val {
+// local
+fn xa_be_a64_peep_has_cmp0_br_p(xs: Val) -> Val {
     if (xs.is_none() || tail(xs).is_none()) {
         None
     } else if al_truthy(&({
@@ -995,7 +1008,8 @@ pub fn xa_be_a64_peep_has_cmp0_br_p(xs: Val) -> Val {
 }
 
 /// True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
-pub fn xa_be_a64_peep_has_mov_st_p(xs: Val) -> Val {
+// local
+fn xa_be_a64_peep_has_mov_st_p(xs: Val) -> Val {
     if (xs.is_none() || tail(xs).is_none()) {
         None
     } else if al_truthy(&({
@@ -1897,7 +1911,8 @@ pub fn xa_be_a64_own_step(in_: Val, oin: Val, out: Val) -> Val {
 /// Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 /// object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 /// cursor (code a pass moved up; the cursor stays), else -1 (a new object).
-pub fn xa_be_a64_own_match(xv: Val, j: Val, n: Val, iv: Val, p: Val, ni: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_own_match(xv: Val, j: Val, n: Val, iv: Val, p: Val, ni: Val, acc: Val) -> Val {
     if (j >= n) {
         reverse(acc)
     } else {
@@ -1911,7 +1926,8 @@ pub fn xa_be_a64_own_match(xv: Val, j: Val, n: Val, iv: Val, p: Val, ni: Val, ac
 }
 
 /// Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
-pub fn xa_be_a64_own_used(m: Val, j: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_own_used(m: Val, j: Val, n: Val, acc: Val) -> Val {
     if (j >= n) {
         acc
     } else if (al_at(m, j) >= 0) {
@@ -1925,7 +1941,8 @@ pub fn xa_be_a64_own_used(m: Val, j: Val, n: Val, acc: Val) -> Val {
 /// `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 /// reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 /// that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
-pub fn xa_be_a64_own_runs(m: Val, j: Val, n: Val, xv: Val, iv: Val, ov: Val, pa: Val, used: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_own_runs(m: Val, j: Val, n: Val, xv: Val, iv: Val, ov: Val, pa: Val, used: Val, acc: Val) -> Val {
     if (j >= n) {
         reverse(acc)
     } else if (al_at(m, j) >= 0) {
@@ -1952,7 +1969,8 @@ pub fn xa_be_a64_own_runs(m: Val, j: Val, n: Val, xv: Val, iv: Val, ov: Val, pa:
 /// takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 /// instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 /// an owner).
-pub fn xa_be_a64_own_new_run(xv: Val, j0: Val, j: Val, e: Val, iv: Val, ov: Val, dv: Val, i: Val, one: Val, acc: Val, long_p: Val) -> Val {
+// local
+fn xa_be_a64_own_new_run(xv: Val, j0: Val, j: Val, e: Val, iv: Val, ov: Val, dv: Val, i: Val, one: Val, acc: Val, long_p: Val) -> Val {
     if (j >= e) {
         acc
     } else {
@@ -1993,7 +2011,8 @@ pub fn xa_be_a64_own_new_run(xv: Val, j0: Val, j: Val, e: Val, iv: Val, ov: Val,
 }
 
 /// True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
-pub fn xa_be_a64_own_all_lbls_p(iv: Val, dv: Val, i: Val) -> Val {
+// local
+fn xa_be_a64_own_all_lbls_p(iv: Val, dv: Val, i: Val) -> Val {
     if (i >= dv.len()) {
         true
     } else if (!(al_eq(head(al_at(iv, al_at(dv, i))), sym("lbl")))) {
@@ -2005,7 +2024,8 @@ pub fn xa_be_a64_own_all_lbls_p(iv: Val, dv: Val, i: Val) -> Val {
 
 /// Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 /// sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
-pub fn xa_be_a64_own_br_owner(iv: Val, ov: Val, dv: Val, po: Val) -> Val {
+// local
+fn xa_be_a64_own_br_owner(iv: Val, ov: Val, dv: Val, po: Val) -> Val {
     let pblk = if (vecp(po) && (!(al_truthy(&(al_at(po, 2))))) && (al_at(po, 0) >= 0)) {
         al_at(po, 0)
     } else {
@@ -2020,7 +2040,8 @@ pub fn xa_be_a64_own_br_owner(iv: Val, ov: Val, dv: Val, po: Val) -> Val {
 }
 
 /// Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
-pub fn xa_be_a64_own_last_br_blk(iv: Val, ov: Val, dv: Val, e: Val, blk: Val) -> Val {
+// local
+fn xa_be_a64_own_last_br_blk(iv: Val, ov: Val, dv: Val, e: Val, blk: Val) -> Val {
     if (e <= 0) {
         None
     } else {
@@ -2038,7 +2059,8 @@ pub fn xa_be_a64_own_last_br_blk(iv: Val, ov: Val, dv: Val, e: Val, blk: Val) ->
 }
 
 /// Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
-pub fn xa_be_a64_own_uniq_br(iv: Val, ov: Val, dv: Val, i: Val, n: Val, best: Val) -> Val {
+// local
+fn xa_be_a64_own_uniq_br(iv: Val, ov: Val, dv: Val, i: Val, n: Val, best: Val) -> Val {
     if (i >= n) {
         best
     } else {
@@ -2060,7 +2082,8 @@ pub fn xa_be_a64_own_uniq_br(iv: Val, ov: Val, dv: Val, i: Val, n: Val, best: Va
 }
 
 /// True when every register name of `rs` is the scratch `x16` or `x17`.
-pub fn xa_be_a64_ev_scratch_only_p(rs: Val) -> Val {
+// local
+fn xa_be_a64_ev_scratch_only_p(rs: Val) -> Val {
     if rs.is_none() {
         true
     } else if al_truthy(&(member(head(rs), vec!["x16", "x17"]))) {
@@ -2071,7 +2094,8 @@ pub fn xa_be_a64_ev_scratch_only_p(rs: Val) -> Val {
 }
 
 /// Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
-pub fn xa_be_a64_own_op_count(xv: Val, j: Val, e: Val, op: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_own_op_count(xv: Val, j: Val, e: Val, op: Val, k: Val) -> Val {
     if (j >= e) {
         k
     } else if al_eq(head(al_at(xv, j)), op) {
@@ -2082,7 +2106,8 @@ pub fn xa_be_a64_own_op_count(xv: Val, j: Val, e: Val, op: Val, k: Val) -> Val {
 }
 
 /// Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
-pub fn xa_be_a64_own_tail_count(xv: Val, j: Val, e: Val, ins: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_own_tail_count(xv: Val, j: Val, e: Val, ins: Val, k: Val) -> Val {
     if (j >= e) {
         k
     } else if (al_eq(head(al_at(xv, j)), head(ins)) &&
@@ -2095,7 +2120,8 @@ pub fn xa_be_a64_own_tail_count(xv: Val, j: Val, e: Val, ins: Val, k: Val) -> Va
 }
 
 /// Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
-pub fn xa_be_a64_own_imm_count(xv: Val, j: Val, e: Val, ins: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_own_imm_count(xv: Val, j: Val, e: Val, ins: Val, k: Val) -> Val {
     if (j >= e) {
         k
     } else if (al_eq(head(al_at(xv, j)), head(ins)) &&
@@ -2108,7 +2134,8 @@ pub fn xa_be_a64_own_imm_count(xv: Val, j: Val, e: Val, ins: Val, k: Val) -> Val
 }
 
 /// Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
-pub fn xa_be_a64_own_unused(i: Val, lo: Val, used: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_own_unused(i: Val, lo: Val, used: Val, acc: Val) -> Val {
     if (i <= lo) {
         acc
     } else if used.contains_key(i) {
@@ -2122,7 +2149,8 @@ pub fn xa_be_a64_own_unused(i: Val, lo: Val, used: Val, acc: Val) -> Val {
 /// move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 /// tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 /// tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
-pub fn xa_be_a64_own_source(ins: Val, iv: Val, dv: Val, nth: Val, nt: Val, ni: Val) -> Val {
+// local
+fn xa_be_a64_own_source(ins: Val, iv: Val, dv: Val, nth: Val, nt: Val, ni: Val) -> Val {
     let ds = xa_be_a64_ev_dst_regs(ins);
     let kw = (if ds.is_none() { -1 } else { xa_be_a64_own_last_writes(head(ds), iv, dv, dv.len()) });
     let kwn = if (ds.is_none() || al_truthy(&(member(head(ins), vec![sym("mov-rr"), sym("fmov-dd")])))) {
@@ -2187,7 +2215,8 @@ pub fn xa_be_a64_own_source(ins: Val, iv: Val, dv: Val, nth: Val, nt: Val, ni: V
 }
 
 /// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
-pub fn xa_be_a64_own_nth_same_tail(ins: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_own_nth_same_tail(ins: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
     if ((k < 0) || (i >= dv.len())) {
         -1
     } else {
@@ -2203,7 +2232,8 @@ pub fn xa_be_a64_own_nth_same_tail(ins: Val, iv: Val, dv: Val, i: Val, k: Val) -
 }
 
 /// Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
-pub fn xa_be_a64_own_same_tail(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_own_same_tail(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
     if (e <= 0) {
         -1
     } else {
@@ -2217,7 +2247,8 @@ pub fn xa_be_a64_own_same_tail(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
 }
 
 /// Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
-pub fn xa_be_a64_own_nth_same_imm(ins: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_own_nth_same_imm(ins: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
     if ((k < 0) || (i >= dv.len())) {
         -1
     } else {
@@ -2235,7 +2266,8 @@ pub fn xa_be_a64_own_nth_same_imm(ins: Val, iv: Val, dv: Val, i: Val, k: Val) ->
 }
 
 /// Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
-pub fn xa_be_a64_own_same_imm(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_own_same_imm(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
     if (e <= 0) {
         -1
     } else {
@@ -2251,7 +2283,8 @@ pub fn xa_be_a64_own_same_imm(ins: Val, iv: Val, dv: Val, e: Val) -> Val {
 }
 
 /// Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
-pub fn xa_be_a64_own_nth_op(op: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_own_nth_op(op: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
     if (i >= dv.len()) {
         -1
     } else if (!(al_eq(head(al_at(iv, al_at(dv, i))), op))) {
@@ -2264,7 +2297,8 @@ pub fn xa_be_a64_own_nth_op(op: Val, iv: Val, dv: Val, i: Val, k: Val) -> Val {
 }
 
 /// Input index of the last of dv[0, e) with opcode `op`, or -1.
-pub fn xa_be_a64_own_last_op(op: Val, iv: Val, dv: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_own_last_op(op: Val, iv: Val, dv: Val, e: Val) -> Val {
     if (e <= 0) {
         -1
     } else if al_eq(head(al_at(iv, al_at(dv, al_wrap((e - 1))))), op) {
@@ -2275,7 +2309,8 @@ pub fn xa_be_a64_own_last_op(op: Val, iv: Val, dv: Val, e: Val) -> Val {
 }
 
 /// Input index of the last of dv[0, e) writing register `r`, or -1.
-pub fn xa_be_a64_own_last_writes(r: Val, iv: Val, dv: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_own_last_writes(r: Val, iv: Val, dv: Val, e: Val) -> Val {
     if (e <= 0) {
         -1
     } else if al_truthy(&(xa_be_a64_ev_writes_p(al_at(iv, al_at(dv, al_wrap((e - 1)))), r))) {
@@ -2287,7 +2322,8 @@ pub fn xa_be_a64_own_last_writes(r: Val, iv: Val, dv: Val, e: Val) -> Val {
 
 /// Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 /// later deleted `mov-rr`/`fmov-dd` that reused `r`).
-pub fn xa_be_a64_own_last_nonmov_writes(r: Val, iv: Val, dv: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_own_last_nonmov_writes(r: Val, iv: Val, dv: Val, e: Val) -> Val {
     if (e <= 0) {
         -1
     } else {
@@ -2302,7 +2338,8 @@ pub fn xa_be_a64_own_last_nonmov_writes(r: Val, iv: Val, dv: Val, e: Val) -> Val
 }
 
 /// End of the run of -1 entries of m starting at j (below n).
-pub fn xa_be_a64_own_run_end(m: Val, j: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_own_run_end(m: Val, j: Val, n: Val) -> Val {
     if ((j >= n) || (al_at(m, j) >= 0)) {
         j
     } else {
@@ -2311,7 +2348,8 @@ pub fn xa_be_a64_own_run_end(m: Val, j: Val, n: Val) -> Val {
 }
 
 /// Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
-pub fn xa_be_a64_own_next_fwd(m: Val, j: Val, n: Val, pa: Val, ni: Val) -> Val {
+// local
+fn xa_be_a64_own_next_fwd(m: Val, j: Val, n: Val, pa: Val, ni: Val) -> Val {
     if (j >= n) {
         ni
     } else if (al_at(m, j) > pa) {
@@ -2322,7 +2360,8 @@ pub fn xa_be_a64_own_next_fwd(m: Val, j: Val, n: Val, pa: Val, ni: Val) -> Val {
 }
 
 /// `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
-pub fn xa_be_a64_own_uniq(ov: Val, dv: Val, i: Val, o: Val) -> Val {
+// local
+fn xa_be_a64_own_uniq(ov: Val, dv: Val, i: Val, o: Val) -> Val {
     if (i >= dv.len()) {
         vec![o]
     } else if (al_at(ov, al_at(dv, i)) == o) {
@@ -2377,7 +2416,8 @@ pub fn xa_be_a64_ev_payload(ev_p: Val, ir_list: Val, cmod: Val, meta: Val, bind:
 }
 
 /// Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
-pub fn xa_be_a64_ev_find(ins: Val, ev: Val, lo: Val, hi: Val) -> Val {
+// local
+fn xa_be_a64_ev_find(ins: Val, ev: Val, lo: Val, hi: Val) -> Val {
     if (lo >= hi) {
         -1
     } else if al_eq(al_at(ev, lo), ins) {
@@ -2388,7 +2428,8 @@ pub fn xa_be_a64_ev_find(ins: Val, ev: Val, lo: Val, hi: Val) -> Val {
 }
 
 /// True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
-pub fn xa_be_a64_ev_reg_op_p(op: Val) -> Val {
+// local
+fn xa_be_a64_ev_reg_op_p(op: Val) -> Val {
     member(
         op,
         vec![
@@ -2423,7 +2464,8 @@ pub fn xa_be_a64_ev_reg_op_p(op: Val) -> Val {
 /// of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 /// (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 /// labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
-pub fn xa_be_a64_ev_sw_prefix(v: Val, os: Val, ev: Val, evo: Val) -> Val {
+// local
+fn xa_be_a64_ev_sw_prefix(v: Val, os: Val, ev: Val, evo: Val) -> Val {
     let pp = xa_be_a64_csp_ev_push(v, 0, v.len());
     let b0 = xa_be_a64_ev_first_owned(evo, 0, evo.len());
     if ((pp <= 4) || (b0 < 0) || al_truthy(&(xa_be_a64_ev_exit_in_p(v, 4, pp)))) {
@@ -2435,7 +2477,8 @@ pub fn xa_be_a64_ev_sw_prefix(v: Val, os: Val, ev: Val, evo: Val) -> Val {
 
 /// True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 /// bridge after a frameless body).
-pub fn xa_be_a64_ev_exit_in_p(v: Val, i: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_exit_in_p(v: Val, i: Val, e: Val) -> Val {
     if (i >= e) {
         None
     } else if al_truthy(&(member(head(al_at(v, i)), vec![sym("ret"), sym("brk"), sym("bl"), sym("blr")]))) {
@@ -2446,7 +2489,8 @@ pub fn xa_be_a64_ev_exit_in_p(v: Val, i: Val, e: Val) -> Val {
 }
 
 /// Index of the first AIR-owned entry of evo[i, n), or -1.
-pub fn xa_be_a64_ev_first_owned(evo: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_first_owned(evo: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         -1
     } else if vecp(al_at(evo, i)) {
@@ -2457,7 +2501,8 @@ pub fn xa_be_a64_ev_first_owned(evo: Val, i: Val, n: Val) -> Val {
 }
 
 /// Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
-pub fn xa_be_a64_ev_sw_loop(v: Val, os: Val, ev: Val, evo: Val, j: Val, pp: Val, c: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_sw_loop(v: Val, os: Val, ev: Val, evo: Val, j: Val, pp: Val, c: Val, acc: Val) -> Val {
     if os.is_none() {
         reverse(acc)
     } else if ((j < 4) ||
@@ -2606,7 +2651,8 @@ pub fn xa_be_a64_ev_same_op(ins: Val, ev: Val, evo: Val, lo: Val, hi: Val) -> Va
 
 /// Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 /// position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
-pub fn xa_be_a64_ev_key(o: Val, pos: Val) -> Val {
+// local
+fn xa_be_a64_ev_key(o: Val, pos: Val) -> Val {
     if (!vecp(o)) {
         0
     } else if (al_truthy(&(xa_be_a64_ev_dup_p(o))) && (al_at(o, 3) == 0)) {
@@ -2621,7 +2667,8 @@ pub fn xa_be_a64_ev_key(o: Val, pos: Val) -> Val {
 }
 
 /// Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
-pub fn xa_be_a64_ev_hot_key(o: Val, pos: Val) -> Val {
+// local
+fn xa_be_a64_ev_hot_key(o: Val, pos: Val) -> Val {
     al_wrap((al_wrap((al_wrap((xa_air_ipa_get_cnt(pos, al_at(o, 0)) + 1)) * 65536)) + al_wrap((al_at(o, 1) + 1))))
 }
 
@@ -2629,7 +2676,8 @@ pub fn xa_be_a64_ev_hot_key(o: Val, pos: Val) -> Val {
 /// the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 /// instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 /// which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
-pub fn xa_be_a64_ev_fill(rv: Val, ri: Val, nx: Val, nl: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_fill(rv: Val, ri: Val, nx: Val, nl: Val, acc: Val) -> Val {
     if rv.is_none() {
         acc
     } else {
@@ -2671,7 +2719,8 @@ pub fn xa_be_a64_ev_br_p(ins: Val) -> Val {
 
 /// Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 /// owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
-pub fn xa_be_a64_ev_cold_lbl(ir: Val, os: Val, pv: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_cold_lbl(ir: Val, os: Val, pv: Val, acc: Val) -> Val {
     if (ir.is_none() || os.is_none()) {
         reverse(acc)
     } else {
@@ -2845,7 +2894,8 @@ pub fn xa_be_a64_ev_br_owners(ir: Val, os: Val, m: Val) -> Val {
 /// Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 /// of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 /// matching AIR call at or after the immediately preceding run's owner, from index `j`.
-pub fn xa_be_a64_ev_call_own(v: Val, ov: Val, afn: Val, fn_lbl_map: Val, j: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_call_own(v: Val, ov: Val, afn: Val, fn_lbl_map: Val, j: Val, n: Val) -> Val {
     if (j >= n) {
         ov
     } else {
@@ -2901,7 +2951,8 @@ pub fn xa_be_a64_ev_call_own(v: Val, ov: Val, afn: Val, fn_lbl_map: Val, j: Val,
 /// If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 /// `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 /// `[rs2 .. j]` keeps the block contiguous; else nil.
-pub fn xa_be_a64_ev_prev_blk_call(ov: Val, j: Val, o: Val, afn: Val, m: Val, fn_lbl_map: Val) -> Val {
+// local
+fn xa_be_a64_ev_prev_blk_call(ov: Val, j: Val, o: Val, afn: Val, m: Val, fn_lbl_map: Val) -> Val {
     if (al_eq(head(m), sym("bl")) &&
         stringp(nth(1, m)) &&
         ((!(al_truthy(&(string_eq_at(nth(1, m), 0, "rt_"))))) ||
@@ -2913,7 +2964,8 @@ pub fn xa_be_a64_ev_prev_blk_call(ov: Val, j: Val, o: Val, afn: Val, m: Val, fn_
 }
 
 /// Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
-pub fn xa_be_a64_ev_prev_blk_call_k(ov: Val, rs: Val, afn: Val, m: Val, fn_lbl_map: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_ev_prev_blk_call_k(ov: Val, rs: Val, afn: Val, m: Val, fn_lbl_map: Val, k: Val) -> Val {
     if ((rs <= 0) || (k <= 0)) {
         None
     } else {
@@ -2935,7 +2987,8 @@ pub fn xa_be_a64_ev_prev_blk_call_k(ov: Val, rs: Val, afn: Val, m: Val, fn_lbl_m
 }
 
 /// `ov` with owner `nw` on every index in `[lo, hi]`.
-pub fn xa_be_a64_ev_reown_range(ov: Val, lo: Val, hi: Val, nw: Val) -> Val {
+// local
+fn xa_be_a64_ev_reown_range(ov: Val, lo: Val, hi: Val, nw: Val) -> Val {
     if (lo > hi) {
         ov
     } else {
@@ -2945,7 +2998,8 @@ pub fn xa_be_a64_ev_reown_range(ov: Val, lo: Val, hi: Val, nw: Val) -> Val {
 
 /// After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 /// v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
-pub fn xa_be_a64_ev_reown_stubs(v: Val, ov: Val, lo: Val, hi: Val, nw: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_reown_stubs(v: Val, ov: Val, lo: Val, hi: Val, nw: Val, n: Val) -> Val {
     if (lo > hi) {
         ov
     } else {
@@ -2959,7 +3013,8 @@ pub fn xa_be_a64_ev_reown_stubs(v: Val, ov: Val, lo: Val, hi: Val, nw: Val, n: V
 }
 
 /// If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
-pub fn xa_be_a64_ev_reown_stub_lbl(v: Val, ov: Val, tg: Val, cnw: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_reown_stub_lbl(v: Val, ov: Val, tg: Val, cnw: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         ov
     } else if (al_eq(head(al_at(v, i)), sym("lbl")) && (nth(1, al_at(v, i)) == tg)) {
@@ -2975,7 +3030,8 @@ pub fn xa_be_a64_ev_reown_stub_lbl(v: Val, ov: Val, tg: Val, cnw: Val, i: Val, n
 }
 
 /// First index of the contiguous run of owner `o` ending at or after `j`.
-pub fn xa_be_a64_ev_run_start(ov: Val, j: Val, o: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_start(ov: Val, j: Val, o: Val) -> Val {
     if ((j <= 0) || (!(al_at(ov, al_wrap((j - 1))) == o))) {
         j
     } else {
@@ -2984,7 +3040,8 @@ pub fn xa_be_a64_ev_run_start(ov: Val, j: Val, o: Val) -> Val {
 }
 
 /// Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
-pub fn xa_be_a64_ev_next_call(afn: Val, bid: Val, i: Val, m: Val, fn_lbl_map: Val) -> Val {
+// local
+fn xa_be_a64_ev_next_call(afn: Val, bid: Val, i: Val, m: Val, fn_lbl_map: Val) -> Val {
     let ni = xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), bid)));
     if (i >= ni) {
         -1
@@ -2996,7 +3053,8 @@ pub fn xa_be_a64_ev_next_call(afn: Val, bid: Val, i: Val, m: Val, fn_lbl_map: Va
 }
 
 /// Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
-pub fn xa_be_a64_ev_prev_call(afn: Val, bid: Val, i: Val, m: Val, fn_lbl_map: Val) -> Val {
+// local
+fn xa_be_a64_ev_prev_call(afn: Val, bid: Val, i: Val, m: Val, fn_lbl_map: Val) -> Val {
     if (i < 0) {
         -1
     } else if al_truthy(&(xa_be_a64_ev_call_match_p(xa_be_a64_ev_air_ins(afn, bid, i), m, None, fn_lbl_map))) {
@@ -3007,7 +3065,8 @@ pub fn xa_be_a64_ev_prev_call(afn: Val, bid: Val, i: Val, m: Val, fn_lbl_map: Va
 }
 
 /// `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
-pub fn xa_be_a64_ev_reown(ov: Val, j: Val, o: Val, nw: Val) -> Val {
+// local
+fn xa_be_a64_ev_reown(ov: Val, j: Val, o: Val, nw: Val) -> Val {
     if ((j < 0) || (!(al_at(ov, j) == o))) {
         ov
     } else {
@@ -3016,7 +3075,8 @@ pub fn xa_be_a64_ev_reown(ov: Val, j: Val, o: Val, nw: Val) -> Val {
 }
 
 /// Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
-pub fn xa_be_a64_ev_blk_lbls(lm: Val, ord: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_blk_lbls(lm: Val, ord: Val, m: Val) -> Val {
     if ord.is_none() {
         m
     } else {
@@ -3026,7 +3086,8 @@ pub fn xa_be_a64_ev_blk_lbls(lm: Val, ord: Val, m: Val) -> Val {
 
 /// Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 /// (a pass may rebuild a label object, but its name keeps the block), on `acc`.
-pub fn xa_be_a64_ev_force_lbls(ir: Val, os: Val, bl_m: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_force_lbls(ir: Val, os: Val, bl_m: Val, acc: Val) -> Val {
     if (ir.is_none() || os.is_none()) {
         reverse(acc)
     } else {
@@ -3038,7 +3099,8 @@ pub fn xa_be_a64_ev_force_lbls(ir: Val, os: Val, bl_m: Val, acc: Val) -> Val {
 
 /// Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 /// as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
-pub fn xa_be_a64_ev_late_pro(os: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_late_pro(os: Val, seen: Val, acc: Val) -> Val {
     if os.is_none() {
         reverse(acc)
     } else {
@@ -3048,7 +3110,8 @@ pub fn xa_be_a64_ev_late_pro(os: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
-pub fn xa_be_a64_ev_fill_fwd(os: Val, pv: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_fill_fwd(os: Val, pv: Val, acc: Val) -> Val {
     if os.is_none() {
         reverse(acc)
     } else {
@@ -3093,7 +3156,8 @@ pub fn xa_be_a64_ev_mono(os: Val, pos: Val, cur: Val, hc: Val, closed: Val, acc:
 }
 
 /// True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
-pub fn xa_be_a64_ev_dup_p(o: Val) -> Val {
+// local
+fn xa_be_a64_ev_dup_p(o: Val) -> Val {
     (vecp(o) && (o.len() == 4))
 }
 
@@ -3102,7 +3166,8 @@ pub fn xa_be_a64_ev_dup_p(o: Val) -> Val {
 /// (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 /// neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 /// idx nil K)`, K counting from 1 in machine order).
-pub fn xa_be_a64_ev_mark_dups(ir: Val, os: Val) -> Val {
+// local
+fn xa_be_a64_ev_mark_dups(ir: Val, os: Val) -> Val {
     let ov = xa_air_list_to_vec(os);
     let iv = xa_air_list_to_vec(ir);
     let pp = xa_be_a64_ev_sw_push(iv);
@@ -3115,7 +3180,8 @@ pub fn xa_be_a64_ev_mark_dups(ir: Val, os: Val) -> Val {
 
 /// Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 /// that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
-pub fn xa_be_a64_ev_sw_push(iv: Val) -> Val {
+// local
+fn xa_be_a64_ev_sw_push(iv: Val) -> Val {
     let p = xa_be_a64_csp_ev_push(iv, 0, iv.len());
     if al_truthy(&(xa_be_a64_ev_sw_join_p(iv, p, iv.len()))) {
         p
@@ -3139,7 +3205,8 @@ pub fn xa_be_a64_ev_stub_after_p(iv: Val, j: Val, n: Val) -> Val {
 }
 
 /// The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
-pub fn xa_be_a64_ev_after_runs(runs: Val, pp: Val, dflt: Val) -> Val {
+// local
+fn xa_be_a64_ev_after_runs(runs: Val, pp: Val, dflt: Val) -> Val {
     let a = xa_be_a64_ev_runs_after(runs, pp, None);
     if ((pp < 0) || a.is_none()) {
         dflt
@@ -3149,7 +3216,8 @@ pub fn xa_be_a64_ev_after_runs(runs: Val, pp: Val, dflt: Val) -> Val {
 }
 
 /// The runs of `runs` starting after `pp`, on `acc` (in order).
-pub fn xa_be_a64_ev_runs_after(runs: Val, pp: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_runs_after(runs: Val, pp: Val, acc: Val) -> Val {
     if runs.is_none() {
         reverse(acc)
     } else if (head(head(runs)) > pp) {
@@ -3170,7 +3238,8 @@ pub fn xa_be_a64_ev_pos_key(o: Val) -> Val {
 
 /// Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 /// run's key, `s` its start).
-pub fn xa_be_a64_ev_pos_runs(iv: Val, ov: Val, j: Val, n: Val, cur: Val, s: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_pos_runs(iv: Val, ov: Val, j: Val, n: Val, cur: Val, s: Val, m: Val) -> Val {
     if (j >= n) {
         xa_be_a64_ev_run_close(m, cur, s, n)
     } else {
@@ -3190,7 +3259,8 @@ pub fn xa_be_a64_ev_pos_runs(iv: Val, ov: Val, j: Val, n: Val, cur: Val, s: Val,
 }
 
 /// `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
-pub fn xa_be_a64_ev_run_close(m: Val, k: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_close(m: Val, k: Val, s: Val, e: Val) -> Val {
     if (k.is_none() || (s < 0)) {
         m
     } else {
@@ -3200,7 +3270,8 @@ pub fn xa_be_a64_ev_run_close(m: Val, k: Val, s: Val, e: Val) -> Val {
 
 /// Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 /// xa-be-a64-ev-run-score.
-pub fn xa_be_a64_ev_main_run(iv: Val, ov: Val, runs: Val) -> Val {
+// local
+fn xa_be_a64_ev_main_run(iv: Val, ov: Val, runs: Val) -> Val {
     let c = xa_be_a64_ev_call_run(iv, runs);
     if pairp(c) {
         c
@@ -3210,7 +3281,8 @@ pub fn xa_be_a64_ev_main_run(iv: Val, ov: Val, runs: Val) -> Val {
 }
 
 /// First run of `runs` holding a call, or nil.
-pub fn xa_be_a64_ev_call_run(iv: Val, runs: Val) -> Val {
+// local
+fn xa_be_a64_ev_call_run(iv: Val, runs: Val) -> Val {
     if runs.is_none() {
         None
     } else if al_truthy(&(xa_be_a64_ev_has_call_p(iv, head(head(runs)), tail(head(runs))))) {
@@ -3221,7 +3293,8 @@ pub fn xa_be_a64_ev_call_run(iv: Val, runs: Val) -> Val {
 }
 
 /// First run of the highest score in `runs` (best `b` of score `bs` so far).
-pub fn xa_be_a64_ev_best_run(iv: Val, ov: Val, runs: Val, b: Val, bs: Val) -> Val {
+// local
+fn xa_be_a64_ev_best_run(iv: Val, ov: Val, runs: Val, b: Val, bs: Val) -> Val {
     if runs.is_none() {
         b
     } else {
@@ -3237,7 +3310,8 @@ pub fn xa_be_a64_ev_best_run(iv: Val, ov: Val, runs: Val, b: Val, bs: Val) -> Va
 /// Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 /// aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 /// before it.
-pub fn xa_be_a64_ev_run_score(iv: Val, ov: Val, r: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_score(iv: Val, ov: Val, r: Val) -> Val {
     let o = al_at(ov, head(r));
     let p = xa_be_a64_ev_prev_owned(iv, ov, al_wrap((head(r) - 1)));
     let x = xa_be_a64_ev_next_owned(iv, ov, tail(r), ov.len());
@@ -3245,7 +3319,8 @@ pub fn xa_be_a64_ev_run_score(iv: Val, ov: Val, r: Val) -> Val {
 }
 
 /// Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
-pub fn xa_be_a64_ev_prev_owned(iv: Val, ov: Val, j: Val) -> Val {
+// local
+fn xa_be_a64_ev_prev_owned(iv: Val, ov: Val, j: Val) -> Val {
     if (j < 0) {
         None
     } else if ((!(al_eq(head(al_at(iv, j)), sym("lbl")))) && pairp(xa_be_a64_ev_pos_key(al_at(ov, j)))) {
@@ -3256,7 +3331,8 @@ pub fn xa_be_a64_ev_prev_owned(iv: Val, ov: Val, j: Val) -> Val {
 }
 
 /// Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
-pub fn xa_be_a64_ev_next_owned(iv: Val, ov: Val, j: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_next_owned(iv: Val, ov: Val, j: Val, n: Val) -> Val {
     if (j >= n) {
         None
     } else if ((!(al_eq(head(al_at(iv, j)), sym("lbl")))) && pairp(xa_be_a64_ev_pos_key(al_at(ov, j)))) {
@@ -3269,7 +3345,8 @@ pub fn xa_be_a64_ev_next_owned(iv: Val, ov: Val, j: Val, n: Val) -> Val {
 /// Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 /// marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 /// shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
-pub fn xa_be_a64_ev_dup_apply(iv: Val, ov: Val, j: Val, n: Val, rs: Val, mains: Val, kd: Val, acc: Val, pp: Val) -> Val {
+// local
+fn xa_be_a64_ev_dup_apply(iv: Val, ov: Val, j: Val, n: Val, rs: Val, mains: Val, kd: Val, acc: Val, pp: Val) -> Val {
     if (j >= n) {
         reverse(acc)
     } else {
@@ -3353,7 +3430,8 @@ pub fn xa_be_a64_ev_dup_apply(iv: Val, ov: Val, j: Val, n: Val, rs: Val, mains: 
 /// True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 /// `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 /// duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
-pub fn xa_be_a64_ev_copy_like_p(iv: Val, s: Val, e: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_copy_like_p(iv: Val, s: Val, e: Val, m: Val) -> Val {
     let d = xa_be_a64_ev_ops_of(iv, s, e, None);
     if pairp(m) {
         if al_truthy(&(xa_be_a64_ev_ops_prefix_p(reverse(d), reverse(xa_be_a64_ev_ops_of(iv, head(m), tail(m), None))))) {
@@ -3367,7 +3445,8 @@ pub fn xa_be_a64_ev_copy_like_p(iv: Val, s: Val, e: Val, m: Val) -> Val {
 }
 
 /// Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
-pub fn xa_be_a64_ev_ops_of(iv: Val, s: Val, e: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_ops_of(iv: Val, s: Val, e: Val, acc: Val) -> Val {
     if (s >= e) {
         acc
     } else if (al_truthy(&(member(head(al_at(iv, s)), vec![sym("lbl"), sym("mov-rr"), sym("fmov-dd")]))) ||
@@ -3379,7 +3458,8 @@ pub fn xa_be_a64_ev_ops_of(iv: Val, s: Val, e: Val, acc: Val) -> Val {
 }
 
 /// True when list `a` is a prefix of list `b`.
-pub fn xa_be_a64_ev_ops_prefix_p(a: Val, b: Val) -> Val {
+// local
+fn xa_be_a64_ev_ops_prefix_p(a: Val, b: Val) -> Val {
     if a.is_none() {
         true
     } else if b.is_none() {
@@ -3392,7 +3472,8 @@ pub fn xa_be_a64_ev_ops_prefix_p(a: Val, b: Val) -> Val {
 }
 
 /// True when v[s, e) holds a branch.
-pub fn xa_be_a64_ev_br_in_p(iv: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_br_in_p(iv: Val, s: Val, e: Val) -> Val {
     if (s >= e) {
         None
     } else if al_truthy(&(xa_be_a64_ev_br_p(al_at(iv, s)))) {
@@ -3405,7 +3486,8 @@ pub fn xa_be_a64_ev_br_in_p(iv: Val, s: Val, e: Val) -> Val {
 /// Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 /// it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 /// duplicate the open copy continues).
-pub fn xa_be_a64_ev_dup_ext(ir: Val, ds: Val, ms: Val, pd: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_dup_ext(ir: Val, ds: Val, ms: Val, pd: Val, acc: Val) -> Val {
     if (ir.is_none() || ds.is_none()) {
         reverse(acc)
     } else {
@@ -3428,7 +3510,8 @@ pub fn xa_be_a64_ev_dup_ext(ir: Val, ds: Val, ms: Val, pd: Val, acc: Val) -> Val
 /// duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 /// before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 /// one), from index `j`.
-pub fn xa_be_a64_ev_dup_overlay(iv: Val, bv: Val, dv: Val, j: Val, n: Val, acc: Val, pp: Val) -> Val {
+// local
+fn xa_be_a64_ev_dup_overlay(iv: Val, bv: Val, dv: Val, j: Val, n: Val, acc: Val, pp: Val) -> Val {
     if (j >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else if (!(al_truthy(&(xa_be_a64_ev_dup_p(al_at(dv, j)))))) {
@@ -3455,7 +3538,8 @@ pub fn xa_be_a64_ev_dup_overlay(iv: Val, bv: Val, dv: Val, j: Val, n: Val, acc: 
 /// Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 /// range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 /// duplicate), as a vector.
-pub fn xa_be_a64_ev_dup_check(iv: Val, ov: Val, j: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_dup_check(iv: Val, ov: Val, j: Val, n: Val, acc: Val) -> Val {
     if (j >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else if (!(al_truthy(&(xa_be_a64_ev_dup_p(al_at(ov, j)))))) {
@@ -3481,7 +3565,8 @@ pub fn xa_be_a64_ev_dup_check(iv: Val, ov: Val, j: Val, n: Val, acc: Val) -> Val
 }
 
 /// First index of ov[j, n) owned by `o` (`equal`), or -1.
-pub fn xa_be_a64_ev_owner_at(ov: Val, o: Val, j: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_owner_at(ov: Val, o: Val, j: Val, n: Val) -> Val {
     if (j >= n) {
         -1
     } else if (al_at(ov, j) == o) {
@@ -3529,7 +3614,8 @@ pub fn xa_be_a64_ev_final_owners(v: Val, ir: Val, os: Val, pos: Val) -> Val {
 }
 
 /// Set of `(bid . idx)` keys that currently own a cold range in `ov`.
-pub fn xa_be_a64_ev_cold_set(ov: Val, j: Val, n: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_cold_set(ov: Val, j: Val, n: Val, m: Val) -> Val {
     if (j >= n) {
         m
     } else {
@@ -3543,7 +3629,8 @@ pub fn xa_be_a64_ev_cold_set(ov: Val, j: Val, n: Val, m: Val) -> Val {
 }
 
 /// Branch target label of instruction `ins`, or nil.
-pub fn xa_be_a64_ev_br_tgt(ins: Val) -> Val {
+// local
+fn xa_be_a64_ev_br_tgt(ins: Val) -> Val {
     let op = head(ins);
     if (al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) {
         nth(1, ins)
@@ -3565,7 +3652,8 @@ pub fn xa_be_a64_ev_br_tgt(ins: Val) -> Val {
 }
 
 /// Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
-pub fn xa_be_a64_ev_hot_br_map(v: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_hot_br_map(v: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
     if (j >= n) {
         m
     } else {
@@ -3575,7 +3663,8 @@ pub fn xa_be_a64_ev_hot_br_map(v: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
 }
 
 /// True when owner list `os` contains hot AIR owner `(bid, idx)`.
-pub fn xa_be_a64_ev_owners_has_p(os: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_owners_has_p(os: Val, bid: Val, idx: Val) -> Val {
     if os.is_none() {
         None
     } else if al_truthy(&({
@@ -3689,7 +3778,8 @@ fn xa_be_a64_ev_cold_run_end(v: Val, ov: Val, k: Val, lim: Val, o: Val) -> Val {
 /// Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 /// its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 /// to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
-pub fn xa_be_a64_ev_fix_cold_owners(v: Val, ov: Val, j: Val, n: Val, cset: Val, bmap: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_fix_cold_owners(v: Val, ov: Val, j: Val, n: Val, cset: Val, bmap: Val, acc: Val) -> Val {
     if (j >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -3771,12 +3861,14 @@ pub fn xa_be_a64_ev_fix_cold_owners(v: Val, ov: Val, j: Val, n: Val, cset: Val, 
 /// labels, register moves and branches owned like its structural twin in the body v[re, n)
 /// (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 /// code a pass hoisted before the frame push.
-pub fn xa_be_a64_ev_prefix_twins(v: Val, mv: Val, j: Val, pp: Val, re: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_prefix_twins(v: Val, mv: Val, j: Val, pp: Val, re: Val, n: Val, acc: Val) -> Val {
     xa_be_a64_ev_twins_loop(v, mv, j, pp, re, n, re, acc)
 }
 
 /// Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
-pub fn xa_be_a64_ev_twins_loop(v: Val, mv: Val, j: Val, pp: Val, re: Val, n: Val, c: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_twins_loop(v: Val, mv: Val, j: Val, pp: Val, re: Val, n: Val, c: Val, acc: Val) -> Val {
     if (j >= mv.len()) {
         reverse(acc)
     } else if ((j >= pp) ||
@@ -3796,7 +3888,8 @@ pub fn xa_be_a64_ev_twins_loop(v: Val, mv: Val, j: Val, pp: Val, re: Val, n: Val
 }
 
 /// Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
-pub fn xa_be_a64_ev_twin_at(v: Val, mv: Val, ins: Val, c: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_twin_at(v: Val, mv: Val, ins: Val, c: Val, e: Val) -> Val {
     if (c >= e) {
         -1
     } else if (pairp(xa_be_a64_ev_pos_key(al_at(mv, c))) &&
@@ -3810,7 +3903,8 @@ pub fn xa_be_a64_ev_twin_at(v: Val, mv: Val, ins: Val, c: Val, e: Val) -> Val {
 /// True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 /// numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 /// copy's labels).
-pub fn xa_be_a64_ev_twin_p(a: Val, b: Val) -> Val {
+// local
+fn xa_be_a64_ev_twin_p(a: Val, b: Val) -> Val {
     if al_eq(head(a), head(b)) {
         if (xa_list_len(a) == xa_list_len(b)) {
             if al_truthy(&(xa_be_a64_ev_br_p(a))) {
@@ -3827,7 +3921,8 @@ pub fn xa_be_a64_ev_twin_p(a: Val, b: Val) -> Val {
 }
 
 /// Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
-pub fn xa_be_a64_ev_twin_ops_p(a: Val, b: Val, eq_p: Val) -> Val {
+// local
+fn xa_be_a64_ev_twin_ops_p(a: Val, b: Val, eq_p: Val) -> Val {
     if (a.is_none() || b.is_none()) {
         (if a.is_none() { (if b.is_none() { eq_p } else { None }) } else { None })
     } else if (head(a) == head(b)) {
@@ -3846,7 +3941,8 @@ pub fn xa_be_a64_ev_twin_ops_p(a: Val, b: Val, eq_p: Val) -> Val {
 
 /// Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 /// the glue a pass attaches to a position is no copy of its code).
-pub fn xa_be_a64_ev_hot_keys(iv: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_hot_keys(iv: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
     if (j >= n) {
         m
     } else {
@@ -3864,7 +3960,8 @@ pub fn xa_be_a64_ev_hot_keys(iv: Val, ov: Val, j: Val, n: Val, m: Val) -> Val {
 /// of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 /// continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 /// runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
-pub fn xa_be_a64_ev_prefix_dups(iv: Val, ov: Val, tv: Val, j: Val, e: Val, ks: Val, bks: Val, kd: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_prefix_dups(iv: Val, ov: Val, tv: Val, j: Val, e: Val, ks: Val, bks: Val, kd: Val, acc: Val) -> Val {
     if (j >= e) {
         reverse(acc)
     } else {
@@ -3892,7 +3989,8 @@ pub fn xa_be_a64_ev_prefix_dups(iv: Val, ov: Val, tv: Val, j: Val, e: Val, ks: V
 /// End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 /// and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 /// `mv` ends it).
-pub fn xa_be_a64_ev_region_end(iv: Val, mv: Val, j: Val, n: Val) -> Val {
+// local
+fn xa_be_a64_ev_region_end(iv: Val, mv: Val, j: Val, n: Val) -> Val {
     let ins = (if (j < n) { al_at(iv, j) } else { None });
     if (ins.is_none() ||
         ((!(ins == vec![sym("stp-pre"), 29, 30, 31, -2])) &&
@@ -3909,7 +4007,8 @@ pub fn xa_be_a64_ev_region_end(iv: Val, mv: Val, j: Val, n: Val) -> Val {
 }
 
 /// End of the run of owners equal to `o` in dv[j, n).
-pub fn xa_be_a64_ev_same_run(dv: Val, j: Val, n: Val, o: Val) -> Val {
+// local
+fn xa_be_a64_ev_same_run(dv: Val, j: Val, n: Val, o: Val) -> Val {
     if ((j >= n) || (!(al_at(dv, j) == o))) {
         j
     } else {
@@ -3919,7 +4018,8 @@ pub fn xa_be_a64_ev_same_run(dv: Val, j: Val, n: Val, o: Val) -> Val {
 
 /// True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 /// nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
-pub fn xa_be_a64_ev_pro_before_p(iv: Val, ov: Val, j: Val) -> Val {
+// local
+fn xa_be_a64_ev_pro_before_p(iv: Val, ov: Val, j: Val) -> Val {
     if (j < 0) {
         true
     } else if (al_eq(head(al_at(iv, j)), sym("lbl")) &&
@@ -3933,7 +4033,8 @@ pub fn xa_be_a64_ev_pro_before_p(iv: Val, ov: Val, j: Val) -> Val {
 }
 
 /// The run `(s . e)` of `runs` holding index `j`, or nil.
-pub fn xa_be_a64_ev_run_of_idx(runs: Val, j: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_of_idx(runs: Val, j: Val) -> Val {
     if runs.is_none() {
         None
     } else if ((j >= head(head(runs))) && (j < tail(head(runs)))) {
@@ -3944,7 +4045,8 @@ pub fn xa_be_a64_ev_run_of_idx(runs: Val, j: Val) -> Val {
 }
 
 /// First non-label index from `s` (the first instruction a run's copy number is counted at).
-pub fn xa_be_a64_ev_run_first(iv: Val, s: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_first(iv: Val, s: Val) -> Val {
     if ((s >= iv.len()) || (!(al_eq(head(al_at(iv, s)), sym("lbl"))))) {
         s
     } else {
@@ -3953,7 +4055,8 @@ pub fn xa_be_a64_ev_run_first(iv: Val, s: Val) -> Val {
 }
 
 /// Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
-pub fn xa_be_a64_ev_runs(ov: Val, kv: Val, j: Val, n: Val, s: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_runs(ov: Val, kv: Val, j: Val, n: Val, s: Val, acc: Val) -> Val {
     if (j >= n) {
         reverse((if (s < n) { cons(vec![al_at(ov, s), s, n], acc) } else { acc }))
     } else if (al_at(kv, j) == al_at(kv, s)) {
@@ -3964,7 +4067,8 @@ pub fn xa_be_a64_ev_runs(ov: Val, kv: Val, j: Val, n: Val, s: Val, acc: Val) -> 
 }
 
 /// AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
-pub fn xa_be_a64_ev_air_ins(air_fn: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_air_ins(air_fn: Val, bid: Val, idx: Val) -> Val {
     let blks = xa_air_fn_blocks(air_fn);
     if ((bid < 0) || (bid >= xa_air_v_nblks(blks))) {
         None
@@ -3987,7 +4091,8 @@ pub fn xa_be_a64_ev_air_ins(air_fn: Val, bid: Val, idx: Val) -> Val {
 /// True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 /// label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 /// any `bl` / `blr` for `call.ext*`.
-pub fn xa_be_a64_ev_call_match_p(ins: Val, m: Val, cold_p: Val, fn_lbl_map: Val) -> Val {
+// local
+fn xa_be_a64_ev_call_match_p(ins: Val, m: Val, cold_p: Val, fn_lbl_map: Val) -> Val {
     let op = (if ins.is_none() { "" } else { xa_be_a64_op_str(xa_air_inst_op(ins)) });
     if ((op == "call") || (op == "call.u")) {
         (
@@ -4016,7 +4121,8 @@ pub fn xa_be_a64_ev_call_match_p(ins: Val, m: Val, cold_p: Val, fn_lbl_map: Val)
 }
 
 /// MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
-pub fn xa_be_a64_ev_mflags(mfn: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_mflags(mfn: Val, bid: Val, idx: Val) -> Val {
     let blks = xa_air_ra_mfn_blks(mfn);
     if ((bid < 0) || (bid >= blks.len())) {
         0
@@ -4031,7 +4137,8 @@ pub fn xa_be_a64_ev_mflags(mfn: Val, bid: Val, idx: Val) -> Val {
 }
 
 /// Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
-pub fn xa_be_a64_ev_path(o: Val, two_p: Val) -> Val {
+// local
+fn xa_be_a64_ev_path(o: Val, two_p: Val) -> Val {
     if (al_truthy(&(xa_be_a64_ev_dup_p(o))) && (al_at(o, 3) == 0)) {
         "(pro)"
     } else if al_truthy(&(xa_be_a64_ev_dup_p(o))) {
@@ -4050,7 +4157,8 @@ pub fn xa_be_a64_ev_path(o: Val, two_p: Val) -> Val {
 }
 
 /// Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
-pub fn xa_be_a64_ev_keys(ov: Val, pos: Val, j: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_keys(ov: Val, pos: Val, j: Val, n: Val, acc: Val) -> Val {
     if (j >= n) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -4059,7 +4167,8 @@ pub fn xa_be_a64_ev_keys(ov: Val, pos: Val, j: Val, n: Val, acc: Val) -> Val {
 }
 
 /// True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
-pub fn xa_be_a64_ev_has_cold_p(runs: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_has_cold_p(runs: Val, bid: Val, idx: Val) -> Val {
     if runs.is_none() {
         None
     } else if al_truthy(&({
@@ -4077,7 +4186,8 @@ pub fn xa_be_a64_ev_has_cold_p(runs: Val, bid: Val, idx: Val) -> Val {
 }
 
 /// True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
-pub fn xa_be_a64_ev_two_p(afn: Val, runs: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_two_p(afn: Val, runs: Val, bid: Val, idx: Val) -> Val {
     let ins = xa_be_a64_ev_air_ins(afn, bid, idx);
     if (!ins.is_none()) {
         if (xa_be_a64_op_str(xa_air_inst_op(ins)) == "call.clo") {
@@ -4091,7 +4201,8 @@ pub fn xa_be_a64_ev_two_p(afn: Val, runs: Val, bid: Val, idx: Val) -> Val {
 }
 
 /// `(blk idx path start end)` text of one range of owner `o`.
-pub fn xa_be_a64_ev_rng_text(bid: Val, idx: Val, path: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_rng_text(bid: Val, idx: Val, path: Val, s: Val, e: Val) -> Val {
     xa_cat5(
         xa_cat4(" (", bid.to_string(), " ", idx.to_string()),
         " ",
@@ -4104,7 +4215,8 @@ pub fn xa_be_a64_ev_rng_text(bid: Val, idx: Val, path: Val, s: Val, e: Val) -> V
 /// The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 /// its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 /// position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
-pub fn xa_be_a64_ev_seq(runs: Val, afn: Val, n: Val, cb: Val, ni: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_seq(runs: Val, afn: Val, n: Val, cb: Val, ni: Val, seen: Val, acc: Val) -> Val {
     if runs.is_none() {
         xa_be_a64_ev_seq_rest(afn, 0, n, seen, xa_be_a64_ev_close(afn, cb, ni, n, acc))
     } else {
@@ -4124,7 +4236,8 @@ pub fn xa_be_a64_ev_seq(runs: Val, afn: Val, n: Val, cb: Val, ni: Val, seen: Val
 }
 
 /// Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
-pub fn xa_be_a64_ev_empties(bid: Val, i: Val, k: Val, pos: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_empties(bid: Val, i: Val, k: Val, pos: Val, acc: Val) -> Val {
     if (i >= k) {
         acc
     } else {
@@ -4133,7 +4246,8 @@ pub fn xa_be_a64_ev_empties(bid: Val, i: Val, k: Val, pos: Val, acc: Val) -> Val
 }
 
 /// `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
-pub fn xa_be_a64_ev_close(afn: Val, cb: Val, ni: Val, pos: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_close(afn: Val, cb: Val, ni: Val, pos: Val, acc: Val) -> Val {
     if (cb.is_none() || (cb < 0)) {
         acc
     } else {
@@ -4142,7 +4256,8 @@ pub fn xa_be_a64_ev_close(afn: Val, cb: Val, ni: Val, pos: Val, acc: Val) -> Val
 }
 
 /// `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
-pub fn xa_be_a64_ev_seq_rest(afn: Val, b: Val, n: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_seq_rest(afn: Val, b: Val, n: Val, seen: Val, acc: Val) -> Val {
     if (b >= xa_air_v_nblks(xa_air_fn_blocks(afn))) {
         reverse(acc)
     } else {
@@ -4151,7 +4266,8 @@ pub fn xa_be_a64_ev_seq_rest(afn: Val, b: Val, n: Val, seen: Val, acc: Val) -> V
 }
 
 /// imap range texts of the sequence entries `es`, on `acc`.
-pub fn xa_be_a64_ev_seq_text(es: Val, afn: Val, runs: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_seq_text(es: Val, afn: Val, runs: Val, acc: Val) -> Val {
     if es.is_none() {
         acc
     } else {
@@ -4164,7 +4280,8 @@ pub fn xa_be_a64_ev_seq_text(es: Val, afn: Val, runs: Val, acc: Val) -> Val {
 }
 
 /// Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
-pub fn xa_be_a64_ev_sel_runs(runs: Val, cold_p: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_sel_runs(runs: Val, cold_p: Val, acc: Val) -> Val {
     if runs.is_none() {
         reverse(acc)
     } else {
@@ -4183,7 +4300,8 @@ pub fn xa_be_a64_ev_sel_runs(runs: Val, cold_p: Val, acc: Val) -> Val {
 /// `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 /// a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 /// and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
-pub fn xa_be_a64_ev_calls(v: Val, j: Val, n: Val, own: Val, kv: Val, afn: Val, mfn: Val, runs: Val, fn_lbl_map: Val, used: Val, acc: Val, bound: Val) -> Val {
+// local
+fn xa_be_a64_ev_calls(v: Val, j: Val, n: Val, own: Val, kv: Val, afn: Val, mfn: Val, runs: Val, fn_lbl_map: Val, used: Val, acc: Val, bound: Val) -> Val {
     if (j >= n) {
         cons(reverse(acc), reverse(bound))
     } else {
@@ -4232,7 +4350,8 @@ pub fn xa_be_a64_ev_calls(v: Val, j: Val, n: Val, own: Val, kv: Val, afn: Val, m
 /// `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 /// paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 /// safepoint (MIR flag 256, `bound`) whose call saves nothing.
-pub fn xa_be_a64_ev_sites(v: Val, sp: Val, n: Val, nn: Val, bound: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_sites(v: Val, sp: Val, n: Val, nn: Val, bound: Val, acc: Val) -> Val {
     if bound.is_none() {
         acc
     } else {
@@ -4258,7 +4377,8 @@ pub fn xa_be_a64_ev_sites(v: Val, sp: Val, n: Val, nn: Val, bound: Val, acc: Val
 
 /// Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 /// (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
-pub fn xa_be_a64_ev_ordinary(bound: Val, m: Val) -> Val {
+// local
+fn xa_be_a64_ev_ordinary(bound: Val, m: Val) -> Val {
     if bound.is_none() {
         m
     } else {
@@ -4267,7 +4387,8 @@ pub fn xa_be_a64_ev_ordinary(bound: Val, m: Val) -> Val {
 }
 
 /// Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
-pub fn xa_be_a64_ev_first_def(v: Val, s: Val, e: Val, loc: Val) -> Val {
+// local
+fn xa_be_a64_ev_first_def(v: Val, s: Val, e: Val, loc: Val) -> Val {
     if (s >= e) {
         -1
     } else if al_truthy(&(xa_be_a64_ev_writes_p(al_at(v, s), loc))) {
@@ -4279,7 +4400,8 @@ pub fn xa_be_a64_ev_first_def(v: Val, s: Val, e: Val, loc: Val) -> Val {
 
 /// Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 /// or sp, or any FP register), or -1.
-pub fn xa_be_a64_ev_last_def(v: Val, s: Val, e: Val, loc: Val) -> Val {
+// local
+fn xa_be_a64_ev_last_def(v: Val, s: Val, e: Val, loc: Val) -> Val {
     if (e <= s) {
         -1
     } else if al_truthy(&(xa_be_a64_ev_writes_p(al_at(v, al_wrap((e - 1))), loc))) {
@@ -4291,7 +4413,8 @@ pub fn xa_be_a64_ev_last_def(v: Val, s: Val, e: Val, loc: Val) -> Val {
 
 /// xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 /// instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
-pub fn xa_be_a64_ev_last_def_bl(v: Val, s: Val, e: Val, loc: Val) -> Val {
+// local
+fn xa_be_a64_ev_last_def_bl(v: Val, s: Val, e: Val, loc: Val) -> Val {
     if (e <= s) {
         -1
     } else if al_truthy(&(xa_be_a64_ev_writes_p(al_at(v, al_wrap((e - 1))), loc))) {
@@ -4305,7 +4428,8 @@ pub fn xa_be_a64_ev_last_def_bl(v: Val, s: Val, e: Val, loc: Val) -> Val {
 }
 
 /// Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
-pub fn xa_be_a64_ev_ra_reg(bind: Val, nm: Val) -> Val {
+// local
+fn xa_be_a64_ev_ra_reg(bind: Val, nm: Val) -> Val {
     let vid = xa_air_ra_vmap_get(al_at(bind, 7), nm);
     let loc = (if vid.is_none() { None } else { xa_be_a64_ra_loc(al_at(bind, 8), vid) });
     if (stringp(loc) &&
@@ -4320,7 +4444,8 @@ pub fn xa_be_a64_ev_ra_reg(bind: Val, nm: Val) -> Val {
 
 /// True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 /// user, such as a compare feeding a branch, has none and gets no def anchor).
-pub fn xa_be_a64_ev_loc_p(bind: Val, nm: Val) -> Val {
+// local
+fn xa_be_a64_ev_loc_p(bind: Val, nm: Val) -> Val {
     let vid = xa_air_ra_vmap_get(al_at(bind, 7), nm);
     ((!vid.is_none()) && (!((xa_be_a64_ra_loc(al_at(bind, 8), vid)).is_none())))
 }
@@ -4428,7 +4553,8 @@ pub fn xa_be_a64_ev_anchor(v: Val, h: Val, hs: Val, loc: Val, afn: Val, bind: Va
 }
 
 /// True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
-pub fn xa_be_a64_ev_lbls_only_p(v: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_lbls_only_p(v: Val, s: Val, e: Val) -> Val {
     if (s >= e) {
         true
     } else if (!(al_eq(head(al_at(v, s)), sym("lbl")))) {
@@ -4441,7 +4567,8 @@ pub fn xa_be_a64_ev_lbls_only_p(v: Val, s: Val, e: Val) -> Val {
 /// Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 /// register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 /// write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
-pub fn xa_be_a64_ev_spill_def(v: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_spill_def(v: Val, s: Val, e: Val) -> Val {
     let k = xa_be_a64_ev_last_store(v, s, e);
     let r = (if (k < 0) { "" } else { (if al_truthy(&(member(head(al_at(v, k)), vec![sym("stur-d"), sym("str-d")]))) { concat("d", (nth(1, al_at(v, k))).to_string()) } else { xa_be_a64_ev_anchor_reg(vec![sym("ldur-x"), nth(1, al_at(v, k))], "") }) });
     let j = (if (r == "") { -1 } else { xa_be_a64_ev_last_def_bl(v, s, k, r) });
@@ -4481,7 +4608,8 @@ pub fn xa_be_a64_ev_slot_spill_def(v: Val, s: Val, e: Val, soff: Val, fr: Val) -
 }
 
 /// Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
-pub fn xa_be_a64_ev_last_store(v: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_last_store(v: Val, s: Val, e: Val) -> Val {
     if (e <= s) {
         -1
     } else if (al_truthy(&(member(
@@ -4525,7 +4653,8 @@ pub fn xa_be_a64_ev_last_nonaddr(v: Val, s: Val, e: Val) -> Val {
 }
 
 /// RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
-pub fn xa_be_a64_ev_owner_reg(afn: Val, bind: Val, o: Val) -> Val {
+// local
+fn xa_be_a64_ev_owner_reg(afn: Val, bind: Val, o: Val) -> Val {
     let ins = xa_be_a64_ev_air_ins(afn, al_at(o, 0), al_at(o, 1));
     let ds = if (ins.is_none() || al_truthy(&(xa_be_a64_ev_term_p(afn, al_at(o, 0), al_at(o, 1))))) {
         None
@@ -4540,7 +4669,8 @@ pub fn xa_be_a64_ev_owner_reg(afn: Val, bind: Val, o: Val) -> Val {
 }
 
 /// The non-empty run of `hs` holding index `j`, or nil.
-pub fn xa_be_a64_ev_run_of(hs: Val, j: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_of(hs: Val, j: Val) -> Val {
     if hs.is_none() {
         None
     } else if ((j >= nth(1, head(hs))) && (j < nth(2, head(hs)))) {
@@ -4552,12 +4682,14 @@ pub fn xa_be_a64_ev_run_of(hs: Val, j: Val) -> Val {
 
 /// Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 /// pair load anchors two values, one per register).
-pub fn xa_be_a64_ev_claim_key(v: Val, j: Val, rloc: Val) -> Val {
+// local
+fn xa_be_a64_ev_claim_key(v: Val, j: Val, rloc: Val) -> Val {
     concat(j.to_string(), concat(":", xa_be_a64_ev_anchor_reg(al_at(v, j), rloc)))
 }
 
 /// Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
-pub fn xa_be_a64_ev_last_free(v: Val, s: Val, e: Val, claimed: Val) -> Val {
+// local
+fn xa_be_a64_ev_last_free(v: Val, s: Val, e: Val, claimed: Val) -> Val {
     let j = xa_be_a64_ev_last_def(v, s, e, "");
     if (j < 0) {
         -1
@@ -4569,7 +4701,8 @@ pub fn xa_be_a64_ev_last_free(v: Val, s: Val, e: Val, claimed: Val) -> Val {
 }
 
 /// Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
-pub fn xa_be_a64_ev_prev_run(hs: Val, bid: Val, s: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_prev_run(hs: Val, bid: Val, s: Val, acc: Val) -> Val {
     if hs.is_none() {
         acc
     } else if ((al_at(nth(0, head(hs)), 0) == bid) &&
@@ -4582,7 +4715,8 @@ pub fn xa_be_a64_ev_prev_run(hs: Val, bid: Val, s: Val, acc: Val) -> Val {
 }
 
 /// First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
-pub fn xa_be_a64_ev_next_run(hs: Val, bid: Val, s: Val) -> Val {
+// local
+fn xa_be_a64_ev_next_run(hs: Val, bid: Val, s: Val) -> Val {
     if hs.is_none() {
         None
     } else if ((al_at(nth(0, head(hs)), 0) == bid) &&
@@ -4595,14 +4729,16 @@ pub fn xa_be_a64_ev_next_run(hs: Val, bid: Val, s: Val) -> Val {
 }
 
 /// True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
-pub fn xa_be_a64_ev_writes_p(ins: Val, loc: Val) -> Val {
+// local
+fn xa_be_a64_ev_writes_p(ins: Val, loc: Val) -> Val {
     let ds = xa_be_a64_ev_dst_regs(ins);
     (pairp(ds) && ((loc == "") || (!((member(loc, ds)).is_none()))))
 }
 
 /// Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 /// destination (xa-be-a64-ev-dst-reg), else nil.
-pub fn xa_be_a64_ev_dst_regs(ins: Val) -> Val {
+// local
+fn xa_be_a64_ev_dst_regs(ins: Val) -> Val {
     let __xar_case_k = head(ins);
     if __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-pre") || __xar_case_k == sym("ldp-post") {
         xa_be_a64_ev_gprs_below_29(vec![nth(1, ins), nth(2, ins)], None)
@@ -4619,7 +4755,8 @@ pub fn xa_be_a64_ev_dst_regs(ins: Val) -> Val {
 }
 
 /// Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
-pub fn xa_be_a64_ev_gprs_below_29(rs: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_gprs_below_29(rs: Val, acc: Val) -> Val {
     if rs.is_none() {
         reverse(acc)
     } else if (numberp(head(rs)) && (head(rs) < 29)) {
@@ -4631,7 +4768,8 @@ pub fn xa_be_a64_ev_gprs_below_29(rs: Val, acc: Val) -> Val {
 
 /// Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 /// first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
-pub fn xa_be_a64_ev_anchor_reg(ins: Val, rloc: Val) -> Val {
+// local
+fn xa_be_a64_ev_anchor_reg(ins: Val, rloc: Val) -> Val {
     let ds = if al_truthy(&(member(head(ins), vec![sym("bl"), sym("blr")]))) {
         vec!["x0"]
     } else {
@@ -4647,7 +4785,8 @@ pub fn xa_be_a64_ev_anchor_reg(ins: Val, rloc: Val) -> Val {
 }
 
 /// Destination register name ("xN" / "dN") of a single-destination instruction, or "".
-pub fn xa_be_a64_ev_dst_reg(ins: Val) -> Val {
+// local
+fn xa_be_a64_ev_dst_reg(ins: Val) -> Val {
     let op = head(ins);
     if (al_truthy(&(xa_be_a64_peep_single_gpr_def_p(op))) &&
         numberp(nth(1, ins)) &&
@@ -4757,7 +4896,8 @@ pub fn xa_be_a64_ev_call_op_p(op: Val) -> Val {
 }
 
 /// `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
-pub fn xa_be_a64_ev_call_anchors(bound: Val, bid: Val, idx: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_call_anchors(bound: Val, bid: Val, idx: Val, acc: Val) -> Val {
     if bound.is_none() {
         acc
     } else if ((nth(1, head(bound)) == bid) && (nth(2, head(bound)) == idx)) {
@@ -4773,7 +4913,8 @@ pub fn xa_be_a64_ev_call_anchors(bound: Val, bid: Val, idx: Val, acc: Val) -> Va
 /// `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 /// for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 /// write of its hot range.
-pub fn xa_be_a64_ev_defs(hs: Val, v: Val, afn: Val, bound: Val, acc: Val, bind: Val) -> Val {
+// local
+fn xa_be_a64_ev_defs(hs: Val, v: Val, afn: Val, bound: Val, acc: Val, bind: Val) -> Val {
     let r0 = xa_be_a64_ev_defs_loop(hs, hs, v, afn, bound, acc, bind, HashMap::new(), 0);
     head(xa_be_a64_ev_defs_loop(hs, hs, v, afn, bound, head(r0), bind, tail(r0), 1))
 }
@@ -4781,7 +4922,8 @@ pub fn xa_be_a64_ev_defs(hs: Val, v: Val, afn: Val, bound: Val, acc: Val, bind: 
 /// Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 /// own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 /// neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
-pub fn xa_be_a64_ev_defs_loop(hr: Val, hs: Val, v: Val, afn: Val, bound: Val, acc: Val, bind: Val, claimed: Val, pass: Val) -> Val {
+// local
+fn xa_be_a64_ev_defs_loop(hr: Val, hs: Val, v: Val, afn: Val, bound: Val, acc: Val, bind: Val, claimed: Val, pass: Val) -> Val {
     if hr.is_none() {
         cons(acc, claimed)
     } else if (!(al_eq((nth(1, head(hr)) < nth(2, head(hr))), (pass == 0)))) {
@@ -4868,7 +5010,8 @@ pub fn xa_be_a64_ev_defs_loop(hr: Val, hs: Val, v: Val, afn: Val, bound: Val, ac
 }
 
 /// Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
-pub fn xa_be_a64_ev_dup_texts(ds: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_dup_texts(ds: Val, acc: Val) -> Val {
     if ds.is_none() {
         acc
     } else {
@@ -4938,7 +5081,8 @@ pub fn xa_be_a64_ev_dup_anchors(v: Val, own: Val, afn: Val, hs: Val, bind: Val, 
 
 /// `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 /// `(-1 . "main")`.
-pub fn xa_be_a64_ev_hot_call(bound: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_hot_call(bound: Val, bid: Val, idx: Val) -> Val {
     if bound.is_none() {
         cons(-1, "main")
     } else if al_truthy(&({
@@ -4952,7 +5096,8 @@ pub fn xa_be_a64_ev_hot_call(bound: Val, bid: Val, idx: Val) -> Val {
 }
 
 /// Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
-pub fn xa_be_a64_ev_recv_csel(v: Val, s: Val, e: Val, k: Val) -> Val {
+// local
+fn xa_be_a64_ev_recv_csel(v: Val, s: Val, e: Val, k: Val) -> Val {
     if (s >= e) {
         -1
     } else if (al_eq(head(al_at(v, s)), sym("csel")) && (nth(2, al_at(v, s)) == k)) {
@@ -4976,7 +5121,8 @@ fn xa_be_a64_ev_other_mv_csel_p(ins: Val, k: Val) -> Val {
 
 /// Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 /// receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
-pub fn xa_be_a64_ev_mv_defs(h: Val, v: Val, dsts: Val, hc: Val, bind: Val, i: Val, g: Val, f: Val, acc: Val, claimed: Val) -> Val {
+// local
+fn xa_be_a64_ev_mv_defs(h: Val, v: Val, dsts: Val, hc: Val, bind: Val, i: Val, g: Val, f: Val, acc: Val, claimed: Val) -> Val {
     if (dsts.is_none() || (head(hc) < 0)) {
         cons(acc, claimed)
     } else {
@@ -5029,7 +5175,8 @@ pub fn xa_be_a64_ev_mv_defs(h: Val, v: Val, dsts: Val, hc: Val, bind: Val, i: Va
 
 /// `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 /// records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
-pub fn xa_be_a64_ev_param_defs(afn: Val, b: Val, bind: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_param_defs(afn: Val, b: Val, bind: Val, acc: Val) -> Val {
     let blks = xa_air_fn_blocks(afn);
     if (b >= xa_air_v_nblks(blks)) {
         acc
@@ -5039,7 +5186,8 @@ pub fn xa_be_a64_ev_param_defs(afn: Val, b: Val, bind: Val, acc: Val) -> Val {
 }
 
 /// Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
-pub fn xa_be_a64_ev_ra_slot_off(bind: Val, nm: Val) -> Val {
+// local
+fn xa_be_a64_ev_ra_slot_off(bind: Val, nm: Val) -> Val {
     let vid = xa_air_ra_vmap_get(al_at(bind, 7), nm);
     let loc = (if vid.is_none() { None } else { xa_be_a64_ra_loc(al_at(bind, 8), vid) });
     if (pairp(loc) && al_eq(head(loc), sym("gc-slot")) && numberp(nth(1, loc)) && (nth(1, loc) >= 0)) {
@@ -5057,7 +5205,8 @@ pub fn xa_be_a64_ev_ra_slot_off(bind: Val, nm: Val) -> Val {
 }
 
 /// xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
-pub fn xa_be_a64_ev_param_defs_loop(ps: Val, bind: Val, acc: Val) -> Val {
+// local
+fn xa_be_a64_ev_param_defs_loop(ps: Val, bind: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
@@ -5087,7 +5236,8 @@ pub fn xa_be_a64_ev_param_defs_loop(ps: Val, bind: Val, acc: Val) -> Val {
 }
 
 /// True when any operand in AIR argument list `args` is variable `nm`.
-pub fn xa_be_a64_ev_args_var_p(args: Val, nm: Val) -> Val {
+// local
+fn xa_be_a64_ev_args_var_p(args: Val, nm: Val) -> Val {
     if args.is_none() {
         None
     } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) && (xa_air_v_op_arg1(head(args)) == nm)) {
@@ -5098,7 +5248,8 @@ pub fn xa_be_a64_ev_args_var_p(args: Val, nm: Val) -> Val {
 }
 
 /// True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
-pub fn xa_be_a64_ev_store_to_slot_p(v: Val, s: Val, k: Val, soff: Val, fr: Val) -> Val {
+// local
+fn xa_be_a64_ev_store_to_slot_p(v: Val, s: Val, k: Val, soff: Val, fr: Val) -> Val {
     if ((k < s) || (soff > -16)) {
         None
     } else {
@@ -5186,7 +5337,8 @@ pub fn xa_be_a64_ev_store_to_slot_p(v: Val, s: Val, k: Val, soff: Val, fr: Val) 
 }
 
 /// True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
-pub fn xa_be_a64_ev_ovf_op_p(op: Val) -> Val {
+// local
+fn xa_be_a64_ev_ovf_op_p(op: Val) -> Val {
     (
         (op == "l.add.ovf") ||
         ((op == "l.sub.ovf") || ((op == "l.mul.ovf") || ((op == "l.add.c") || (op == "l.sub.c"))))
@@ -5194,7 +5346,8 @@ pub fn xa_be_a64_ev_ovf_op_p(op: Val) -> Val {
 }
 
 /// True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
-pub fn xa_be_a64_ev_ovf_br_fused_p(afn: Val, hs: Val, v: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_ovf_br_fused_p(afn: Val, hs: Val, v: Val, bid: Val, idx: Val) -> Val {
     let ins = xa_be_a64_ev_air_ins(afn, bid, idx);
     let r = (if ins.is_none() { None } else { xa_be_a64_ev_run_at(hs, bid, idx) });
     let tr = if (pairp(r) &&
@@ -5342,7 +5495,8 @@ pub fn xa_be_a64_ev_fused_next_p(afn: Val, hs: Val, bind: Val, o: Val, rloc: Val
 }
 
 /// True when v[s, e) holds a call.
-pub fn xa_be_a64_ev_has_call_p(v: Val, s: Val, e: Val) -> Val {
+// local
+fn xa_be_a64_ev_has_call_p(v: Val, s: Val, e: Val) -> Val {
     if (s >= e) {
         None
     } else if al_truthy(&(member(head(al_at(v, s)), vec![sym("bl"), sym("blr")]))) {
@@ -5355,7 +5509,8 @@ pub fn xa_be_a64_ev_has_call_p(v: Val, s: Val, e: Val) -> Val {
 /// Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 /// instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 /// the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
-pub fn xa_be_a64_ev_fused_prev(afn: Val, hs: Val, bind: Val, o: Val, v: Val) -> Val {
+// local
+fn xa_be_a64_ev_fused_prev(afn: Val, hs: Val, bind: Val, o: Val, v: Val) -> Val {
     let po = if (al_at(o, 1) > 0) {
         vec![al_at(o, 0), al_wrap((al_at(o, 1) - 1)), al_at(o, 2)]
     } else {
@@ -5388,7 +5543,8 @@ pub fn xa_be_a64_ev_fused_prev(afn: Val, hs: Val, bind: Val, o: Val, v: Val) -> 
 }
 
 /// The hot run of AIR position `(bid, idx)` in `hs`, or nil.
-pub fn xa_be_a64_ev_run_at(hs: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_run_at(hs: Val, bid: Val, idx: Val) -> Val {
     if hs.is_none() {
         None
     } else if al_truthy(&({
@@ -5403,7 +5559,8 @@ pub fn xa_be_a64_ev_run_at(hs: Val, bid: Val, idx: Val) -> Val {
 
 /// Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 /// a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
-pub fn xa_be_a64_ev_copy_src(ins: Val) -> Val {
+// local
+fn xa_be_a64_ev_copy_src(ins: Val) -> Val {
     let op = xa_be_a64_op_str(xa_air_inst_op(ins));
     let args = xa_air_inst_args(ins);
     let a0 = (if pairp(args) { head(args) } else { None });
@@ -5424,7 +5581,8 @@ pub fn xa_be_a64_ev_copy_src(ins: Val) -> Val {
 }
 
 /// True when `(bid, idx)` names the terminator of its block.
-pub fn xa_be_a64_ev_term_p(afn: Val, bid: Val, idx: Val) -> Val {
+// local
+fn xa_be_a64_ev_term_p(afn: Val, bid: Val, idx: Val) -> Val {
     (idx == xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(afn), bid))))
 }
 
