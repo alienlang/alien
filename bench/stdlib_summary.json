@@ -1,0 +1,1368 @@
+{
+  "language_baselines": {
+    "best_native": {
+      "suite_geomean": 1.342,
+      "suite_median": 1.313,
+      "suites": 139,
+      "suites_faster": 118,
+      "workload_geomean": 1.335,
+      "workload_median": 1.221,
+      "workload_p25": 1.048,
+      "workload_p75": 1.637,
+      "workloads": 485,
+      "workloads_faster": 404
+    },
+    "c": {
+      "suite_geomean": 1.457,
+      "suite_median": 1.365,
+      "suites": 139,
+      "suites_faster": 121,
+      "workload_geomean": 1.435,
+      "workload_median": 1.306,
+      "workload_p25": 1.078,
+      "workload_p75": 1.749,
+      "workloads": 475,
+      "workloads_faster": 412
+    },
+    "go": {
+      "suite_geomean": 2.314,
+      "suite_median": 2.312,
+      "suites": 138,
+      "suites_faster": 132,
+      "workload_geomean": 2.311,
+      "workload_median": 2.207,
+      "workload_p25": 1.538,
+      "workload_p75": 3.215,
+      "workloads": 476,
+      "workloads_faster": 448
+    },
+    "node": {
+      "suite_geomean": 4.906,
+      "suite_median": 4.459,
+      "suites": 137,
+      "suites_faster": 136,
+      "workload_geomean": 5.019,
+      "workload_median": 4.228,
+      "workload_p25": 2.65,
+      "workload_p75": 9.204,
+      "workloads": 461,
+      "workloads_faster": 452
+    },
+    "python": {
+      "suite_geomean": 22.573,
+      "suite_median": 25.772,
+      "suites": 142,
+      "suites_faster": 138,
+      "workload_geomean": 18.35,
+      "workload_median": 23.985,
+      "workload_p25": 5.511,
+      "workload_p75": 65.827,
+      "workloads": 495,
+      "workloads_faster": 465
+    },
+    "rust": {
+      "suite_geomean": 1.515,
+      "suite_median": 1.466,
+      "suites": 124,
+      "suites_faster": 114,
+      "workload_geomean": 1.493,
+      "workload_median": 1.373,
+      "workload_p25": 1.101,
+      "workload_p75": 1.855,
+      "workloads": 414,
+      "workloads_faster": 360
+    }
+  },
+  "library_baselines": {
+    "juce_8": {
+      "faster": 4,
+      "geomean": 1.729,
+      "label": "JUCE 8.0.6 (Apple M4 Pro Audio DSP)",
+      "workloads": 4
+    },
+    "libicu": {
+      "faster": 6,
+      "geomean": 2.095,
+      "label": "C libicu (Unicode 16.0)",
+      "workloads": 6
+    },
+    "media_c_codecs": {
+      "faster": 21,
+      "geomean": 1.283,
+      "label": "libjpeg-turbo / libpng / libwebp / Wuffs",
+      "workloads": 23
+    },
+    "openssl_3_5": {
+      "faster": 27,
+      "geomean": 1.541,
+      "label": "OpenSSL 3.5.9 (Crypto & TLS 1.3)",
+      "workloads": 27
+    }
+  },
+  "methodology": "Equal-suite geometric mean of (rival_time / alien_time) across all checked-in non-pillar bench/*/results.json stdlib suites (1.00x = parity; >1.00x = Alien faster), plus exact geometric means of dedicated production C/C++ library suites (OpenSSL 3.5.9, libjpeg-turbo/libpng/Wuffs/libwebp, JUCE 8.0.6, and C libicu). No outliers removed; no suites cherry-picked.",
+  "per_suite": {
+    "acoust_room": {
+      "best_native": 1.186,
+      "c": 1.311,
+      "go": 1.571,
+      "node": 1.656,
+      "python": 2.557,
+      "rust": 1.186,
+      "workloads": 3
+    },
+    "aero_vlm": {
+      "best_native": 1.729,
+      "c": 1.779,
+      "go": 3.51,
+      "node": 4.462,
+      "python": 9.312,
+      "rust": 1.815,
+      "workloads": 3
+    },
+    "ann": {
+      "best_native": 1.182,
+      "c": 1.226,
+      "go": 3.187,
+      "node": 8.965,
+      "python": 16.664,
+      "rust": 1.249,
+      "workloads": 5
+    },
+    "arrow_ipc": {
+      "python": 0.456,
+      "workloads": 10
+    },
+    "astro_ephem": {
+      "best_native": 1.765,
+      "c": 1.825,
+      "go": 2.304,
+      "node": 2.459,
+      "python": 1.693,
+      "rust": 1.783,
+      "workloads": 3
+    },
+    "atmo_met": {
+      "best_native": 1.15,
+      "c": 1.15,
+      "go": 1.459,
+      "node": 2.306,
+      "python": 29.033,
+      "rust": 1.337,
+      "workloads": 3
+    },
+    "autodiff": {
+      "best_native": 0.559,
+      "c": 0.622,
+      "go": 0.993,
+      "node": 6.356,
+      "python": 6.927,
+      "rust": 0.598,
+      "workloads": 3
+    },
+    "automata": {
+      "best_native": 2.931,
+      "c": 2.931,
+      "go": 3.858,
+      "node": 6.918,
+      "python": 41.056,
+      "workloads": 4
+    },
+    "bayes_nuts": {
+      "best_native": 0.585,
+      "c": 0.814,
+      "go": 1.501,
+      "node": 4.908,
+      "python": 39.883,
+      "rust": 0.585,
+      "workloads": 6
+    },
+    "bio": {
+      "best_native": 1.62,
+      "c": 1.936,
+      "go": 2.182,
+      "node": 5.049,
+      "python": 150.99,
+      "rust": 1.98,
+      "workloads": 3
+    },
+    "bpe": {
+      "best_native": 0.102,
+      "c": 0.561,
+      "go": 0.102,
+      "node": 0.127,
+      "python": 0.201,
+      "workloads": 3
+    },
+    "bvp_colloc": {
+      "best_native": 1.162,
+      "c": 1.236,
+      "go": 2.406,
+      "node": 6.852,
+      "python": 146.416,
+      "rust": 1.207,
+      "workloads": 3
+    },
+    "bzip2_xz": {
+      "best_native": 1.317,
+      "c": 1.317,
+      "go": 1.47,
+      "python": 2.181,
+      "workloads": 4
+    },
+    "cas_poly": {
+      "best_native": 3.667,
+      "c": 7.852,
+      "go": 7.423,
+      "node": 22.102,
+      "python": 26.683,
+      "rust": 5.014,
+      "workloads": 3
+    },
+    "cfd": {
+      "best_native": 3.502,
+      "c": 4.347,
+      "go": 6.239,
+      "node": 8.479,
+      "python": 14.715,
+      "rust": 3.527,
+      "workloads": 3
+    },
+    "cheb": {
+      "best_native": 1.322,
+      "c": 1.493,
+      "go": 1.756,
+      "node": 13.678,
+      "python": 18.28,
+      "rust": 1.322,
+      "workloads": 3
+    },
+    "chem_kinetics": {
+      "best_native": 1.279,
+      "c": 1.279,
+      "go": 2.801,
+      "node": 5.847,
+      "python": 174.337,
+      "rust": 1.916,
+      "workloads": 3
+    },
+    "color_cie": {
+      "best_native": 1.545,
+      "c": 1.554,
+      "go": 3.237,
+      "node": 2.513,
+      "python": 26.869,
+      "rust": 1.629,
+      "workloads": 3
+    },
+    "combopt": {
+      "best_native": 0.629,
+      "c": 0.629,
+      "go": 0.92,
+      "node": 3.649,
+      "python": 17.954,
+      "workloads": 4
+    },
+    "combust_cea": {
+      "best_native": 1.445,
+      "c": 1.746,
+      "go": 2.574,
+      "node": 5.34,
+      "python": 69.094,
+      "rust": 1.464,
+      "workloads": 2
+    },
+    "comp_lam": {
+      "best_native": 1.125,
+      "c": 1.271,
+      "go": 2.258,
+      "node": 1.609,
+      "python": 2.409,
+      "rust": 1.127,
+      "workloads": 3
+    },
+    "cone": {
+      "best_native": 1.69,
+      "c": 1.913,
+      "go": 3.251,
+      "node": 15.494,
+      "python": 8.073,
+      "rust": 1.69,
+      "workloads": 3
+    },
+    "control": {
+      "best_native": 0.997,
+      "c": 0.997,
+      "go": 1.49,
+      "node": 18.646,
+      "python": 24.581,
+      "rust": 1.227,
+      "workloads": 3
+    },
+    "cosmo_star": {
+      "best_native": 1.022,
+      "c": 1.075,
+      "go": 2.287,
+      "node": 1.8,
+      "python": 13.657,
+      "rust": 1.193,
+      "workloads": 3
+    },
+    "cp": {
+      "best_native": 0.627,
+      "c": 0.652,
+      "go": 0.751,
+      "node": 4.445,
+      "python": 12.578,
+      "rust": 0.693,
+      "workloads": 3
+    },
+    "cryst_xrd": {
+      "best_native": 3.32,
+      "c": 3.826,
+      "go": 4.461,
+      "node": 8.649,
+      "python": 19.324,
+      "rust": 3.558,
+      "workloads": 3
+    },
+    "datalog": {
+      "best_native": 4.515,
+      "c": 4.563,
+      "go": 5.815,
+      "node": 11.794,
+      "python": 27.415,
+      "rust": 4.679,
+      "workloads": 3
+    },
+    "ddg": {
+      "best_native": 1.633,
+      "c": 1.633,
+      "go": 3.182,
+      "node": 6.722,
+      "python": 6.232,
+      "rust": 1.916,
+      "workloads": 3
+    },
+    "delaunay": {
+      "best_native": 0.864,
+      "c": 0.878,
+      "go": 1.046,
+      "node": 1.557,
+      "python": 31.562,
+      "rust": 0.875,
+      "workloads": 3
+    },
+    "dist_copula": {
+      "best_native": 0.97,
+      "c": 1.03,
+      "go": 1.394,
+      "node": 1.605,
+      "python": 18.052,
+      "rust": 1.011,
+      "workloads": 3
+    },
+    "dsp": {
+      "best_native": 1.95,
+      "c": 1.95,
+      "go": 3.41,
+      "node": 5.352,
+      "python": 1.668,
+      "rust": 2.85,
+      "workloads": 5
+    },
+    "ecc": {
+      "best_native": 1.426,
+      "c": 2.009,
+      "go": 3.813,
+      "node": 5.713,
+      "python": 157.71,
+      "rust": 1.431,
+      "workloads": 3
+    },
+    "ecc_qr": {
+      "best_native": 2.411,
+      "c": 2.411,
+      "go": 10.832,
+      "node": 18.632,
+      "python": 112.638,
+      "workloads": 4
+    },
+    "echem_battery": {
+      "best_native": 1.23,
+      "c": 1.242,
+      "go": 1.801,
+      "node": 2.581,
+      "python": 292.015,
+      "rust": 1.501,
+      "workloads": 3
+    },
+    "econ": {
+      "best_native": 1.713,
+      "c": 1.794,
+      "go": 2.345,
+      "node": 4.285,
+      "python": 1.818,
+      "rust": 1.832,
+      "workloads": 3
+    },
+    "em_fdtd": {
+      "best_native": 1.044,
+      "c": 1.052,
+      "go": 2.496,
+      "node": 5.101,
+      "python": 6.932,
+      "rust": 1.055,
+      "workloads": 3
+    },
+    "epi_pop": {
+      "best_native": 1.555,
+      "c": 1.566,
+      "go": 2.008,
+      "node": 2.102,
+      "python": 78.959,
+      "rust": 1.594,
+      "workloads": 3
+    },
+    "fem": {
+      "best_native": 1.139,
+      "c": 1.139,
+      "go": 1.854,
+      "node": 3.299,
+      "python": 3.986,
+      "rust": 1.359,
+      "workloads": 3
+    },
+    "flight_dyn": {
+      "best_native": 1.432,
+      "c": 1.432,
+      "go": 1.973,
+      "node": 2.367,
+      "python": 46.695,
+      "rust": 1.82,
+      "workloads": 1
+    },
+    "fmm_levelset": {
+      "best_native": 1.701,
+      "c": 1.745,
+      "go": 2.527,
+      "node": 3.587,
+      "python": 44.28,
+      "rust": 1.898,
+      "workloads": 3
+    },
+    "fvm_euler": {
+      "best_native": 1.69,
+      "c": 2.084,
+      "go": 3.696,
+      "node": 4.074,
+      "python": 9.696,
+      "rust": 1.69,
+      "workloads": 3
+    },
+    "geo": {
+      "best_native": 1.472,
+      "c": 1.491,
+      "go": 2.345,
+      "node": 6.428,
+      "python": 64.409,
+      "rust": 1.691,
+      "workloads": 5
+    },
+    "geodesy": {
+      "best_native": 1.607,
+      "c": 1.61,
+      "go": 1.776,
+      "node": 3.471,
+      "python": 36.155,
+      "rust": 1.661,
+      "workloads": 3
+    },
+    "geom3d": {
+      "best_native": 1.684,
+      "c": 2.3,
+      "go": 4.938,
+      "node": 27.753,
+      "python": 45.015,
+      "rust": 1.796,
+      "workloads": 3
+    },
+    "geotech": {
+      "best_native": 1.08,
+      "c": 1.151,
+      "go": 1.148,
+      "node": 1.242,
+      "python": 14.739,
+      "rust": 1.275,
+      "workloads": 3
+    },
+    "gnss_nav": {
+      "best_native": 1.47,
+      "c": 1.553,
+      "go": 2.539,
+      "node": 4.594,
+      "python": 47.923,
+      "rust": 1.566,
+      "workloads": 3
+    },
+    "gopt": {
+      "best_native": 1.121,
+      "c": 1.176,
+      "go": 1.764,
+      "node": 2.766,
+      "python": 191.254,
+      "rust": 1.139,
+      "workloads": 3
+    },
+    "gp_bo": {
+      "best_native": 2.443,
+      "c": 2.443,
+      "go": 3.478,
+      "node": 4.351,
+      "python": 19.348,
+      "rust": 2.653,
+      "workloads": 3
+    },
+    "graph_analytics": {
+      "best_native": 1.389,
+      "c": 1.389,
+      "go": 1.866,
+      "node": 2.439,
+      "python": 43.923,
+      "rust": 1.583,
+      "workloads": 4
+    },
+    "graphnet": {
+      "best_native": 0.858,
+      "c": 0.911,
+      "go": 1.286,
+      "node": 6.893,
+      "python": 27.837,
+      "rust": 1.014,
+      "workloads": 10
+    },
+    "h2_ws": {
+      "best_native": 1.063,
+      "c": 1.064,
+      "go": 1.44,
+      "node": 4.459,
+      "python": 12.163,
+      "rust": 1.154,
+      "workloads": 3
+    },
+    "hash_sketch": {
+      "best_native": 0.774,
+      "c": 0.824,
+      "go": 1.217,
+      "node": 15.095,
+      "python": 11.92,
+      "rust": 0.803,
+      "workloads": 6
+    },
+    "heat_transfer": {
+      "best_native": 1.535,
+      "c": 1.562,
+      "go": 2.31,
+      "node": 3.015,
+      "python": 56.442,
+      "rust": 1.869,
+      "workloads": 3
+    },
+    "html5": {
+      "best_native": 1.256,
+      "c": 1.256,
+      "go": 2.667,
+      "node": 7.46,
+      "python": 76.731,
+      "workloads": 3
+    },
+    "hull3d": {
+      "best_native": 2.356,
+      "c": 2.511,
+      "go": 19.277,
+      "node": 16.277,
+      "python": 142.633,
+      "rust": 2.356,
+      "workloads": 3
+    },
+    "hydro_pipe": {
+      "best_native": 1.218,
+      "c": 1.238,
+      "go": 3.489,
+      "node": 2.54,
+      "python": 70.678,
+      "rust": 1.258,
+      "workloads": 3
+    },
+    "interp_rbf": {
+      "best_native": 1.474,
+      "c": 1.474,
+      "go": 2.925,
+      "node": 3.4,
+      "python": 16.386,
+      "rust": 1.624,
+      "workloads": 3
+    },
+    "json_web": {
+      "best_native": 2.507,
+      "c": 1.536,
+      "go": 4.35,
+      "node": 4.513,
+      "python": 6.138,
+      "rust": 1.121,
+      "workloads": 9
+    },
+    "jsonschema": {
+      "best_native": 1.436,
+      "c": 1.436,
+      "go": 2.312,
+      "node": 4.699,
+      "python": 13.472,
+      "workloads": 3
+    },
+    "linalg_fft": {
+      "best_native": 1.86,
+      "c": 1.875,
+      "go": 3.384,
+      "node": 5.53,
+      "python": 0.828,
+      "rust": 2.433,
+      "workloads": 11
+    },
+    "manifold": {
+      "best_native": 1.663,
+      "c": 1.663,
+      "go": 3.057,
+      "node": 3.835,
+      "python": 20.891,
+      "rust": 2.271,
+      "workloads": 3
+    },
+    "mat_constit": {
+      "best_native": 1.272,
+      "c": 1.272,
+      "go": 2.041,
+      "node": 2.136,
+      "python": 45.725,
+      "rust": 1.466,
+      "workloads": 3
+    },
+    "md_thermo": {
+      "best_native": 0.961,
+      "c": 0.961,
+      "go": 1.484,
+      "node": 3.164,
+      "python": 62.345,
+      "rust": 1.04,
+      "workloads": 3
+    },
+    "milp": {
+      "best_native": 0.758,
+      "c": 1.19,
+      "go": 2.689,
+      "node": 13.169,
+      "python": 39.714,
+      "rust": 1.016,
+      "workloads": 3
+    },
+    "mplan": {
+      "best_native": 1.144,
+      "c": 1.365,
+      "go": 1.418,
+      "node": 2.176,
+      "python": 59.071,
+      "rust": 1.164,
+      "workloads": 3
+    },
+    "multigrid": {
+      "best_native": 3.244,
+      "c": 3.244,
+      "go": 4.807,
+      "node": 7.745,
+      "python": 23.487,
+      "rust": 3.7,
+      "workloads": 3
+    },
+    "mvg": {
+      "best_native": 2.048,
+      "c": 2.175,
+      "go": 3.295,
+      "node": 5.485,
+      "python": 249.358,
+      "rust": 2.157,
+      "workloads": 3
+    },
+    "nbody": {
+      "best_native": 1.262,
+      "c": 1.361,
+      "go": 1.785,
+      "node": 2.694,
+      "python": 10.278,
+      "rust": 1.359,
+      "workloads": 3
+    },
+    "netarch": {
+      "best_native": 1.917,
+      "c": 1.965,
+      "go": 4.388,
+      "node": 15.52,
+      "python": 16.683,
+      "workloads": 6
+    },
+    "netflow": {
+      "best_native": 1.459,
+      "c": 1.477,
+      "go": 2.025,
+      "node": 5.027,
+      "python": 42.43,
+      "rust": 1.645,
+      "workloads": 6
+    },
+    "nfilt": {
+      "best_native": 0.849,
+      "c": 0.849,
+      "go": 2.061,
+      "node": 4.525,
+      "python": 25.422,
+      "rust": 1.235,
+      "workloads": 3
+    },
+    "nlp_opt": {
+      "best_native": 1.841,
+      "c": 1.841,
+      "go": 3.287,
+      "node": 9.233,
+      "python": 605.147,
+      "rust": 2.581,
+      "workloads": 3
+    },
+    "ntheory": {
+      "best_native": 1.788,
+      "c": 1.801,
+      "go": 1.973,
+      "node": 5.221,
+      "python": 52.421,
+      "rust": 1.892,
+      "workloads": 3
+    },
+    "nurbs": {
+      "best_native": 1.185,
+      "c": 1.191,
+      "go": 2.362,
+      "node": 3.472,
+      "python": 163.552,
+      "rust": 1.243,
+      "workloads": 3
+    },
+    "ocean_wave": {
+      "best_native": 1.457,
+      "c": 1.513,
+      "go": 2.167,
+      "node": 2.906,
+      "python": 7.302,
+      "rust": 1.501,
+      "workloads": 3
+    },
+    "optics_ray": {
+      "best_native": 2.543,
+      "c": 2.543,
+      "go": 2.978,
+      "node": 4.282,
+      "python": 7.869,
+      "rust": 2.822,
+      "workloads": 3
+    },
+    "orbital": {
+      "best_native": 1.262,
+      "c": 1.321,
+      "go": 1.931,
+      "node": 2.657,
+      "python": 54.237,
+      "rust": 1.386,
+      "workloads": 4
+    },
+    "ot": {
+      "best_native": 1.862,
+      "c": 1.972,
+      "go": 2.811,
+      "node": 3.741,
+      "python": 3.312,
+      "rust": 1.884,
+      "workloads": 3
+    },
+    "parquet": {
+      "python": 0.293,
+      "workloads": 11
+    },
+    "pathfind": {
+      "best_native": 1.345,
+      "c": 1.345,
+      "go": 1.907,
+      "node": 4.174,
+      "python": 39.428,
+      "workloads": 4
+    },
+    "pcloud": {
+      "best_native": 1.475,
+      "c": 1.475,
+      "go": 2.494,
+      "node": 3.987,
+      "python": 105.148,
+      "rust": 1.681,
+      "workloads": 3
+    },
+    "peg": {
+      "best_native": 1.079,
+      "c": 1.079,
+      "go": 4.175,
+      "node": 7.349,
+      "python": 130.838,
+      "rust": 2.37,
+      "workloads": 2
+    },
+    "pelec_motor": {
+      "best_native": 1.202,
+      "c": 1.292,
+      "go": 2.252,
+      "node": 4.038,
+      "python": 2.45,
+      "rust": 1.234,
+      "workloads": 3
+    },
+    "pgm": {
+      "best_native": 5.503,
+      "c": 5.503,
+      "go": 10.772,
+      "node": 15.854,
+      "python": 26.274,
+      "rust": 5.622,
+      "workloads": 3
+    },
+    "physics2d": {
+      "best_native": 1.597,
+      "c": 2.297,
+      "go": 2.918,
+      "node": 13.81,
+      "python": 55.78,
+      "rust": 1.597,
+      "workloads": 1
+    },
+    "physics3d": {
+      "best_native": 1.209,
+      "c": 3.509,
+      "go": 5.044,
+      "node": 24.357,
+      "python": 341.924,
+      "rust": 1.209,
+      "workloads": 3
+    },
+    "physio_pk": {
+      "best_native": 1.564,
+      "c": 1.77,
+      "go": 2.214,
+      "node": 2.318,
+      "python": 5.184,
+      "rust": 1.623,
+      "workloads": 3
+    },
+    "plasma_mhd": {
+      "best_native": 1.228,
+      "c": 1.241,
+      "go": 2.522,
+      "node": 2.343,
+      "python": 59.281,
+      "rust": 1.313,
+      "workloads": 3
+    },
+    "poly2d": {
+      "best_native": 0.947,
+      "c": 0.947,
+      "go": 2.434,
+      "node": 5.34,
+      "python": 37.156,
+      "rust": 1.18,
+      "workloads": 3
+    },
+    "power_grid": {
+      "best_native": 1.498,
+      "c": 1.498,
+      "go": 3.796,
+      "node": 5.516,
+      "python": 51.955,
+      "rust": 1.991,
+      "workloads": 3
+    },
+    "prob": {
+      "best_native": 0.839,
+      "c": 0.882,
+      "go": 1.093,
+      "node": 10.072,
+      "python": 22.964,
+      "rust": 0.839,
+      "workloads": 4
+    },
+    "proc_eng": {
+      "best_native": 1.094,
+      "c": 1.138,
+      "go": 2.471,
+      "node": 3.102,
+      "python": 34.103,
+      "rust": 1.273,
+      "workloads": 3
+    },
+    "prox_opt": {
+      "best_native": 1.22,
+      "c": 1.262,
+      "go": 2.154,
+      "node": 3.995,
+      "python": 16.153,
+      "rust": 1.674,
+      "workloads": 3
+    },
+    "pv_solar": {
+      "best_native": 1.234,
+      "c": 1.342,
+      "go": 1.927,
+      "node": 1.831,
+      "python": 18.405,
+      "rust": 1.234,
+      "workloads": 3
+    },
+    "quad_nd": {
+      "best_native": 1.414,
+      "c": 1.422,
+      "go": 2.725,
+      "node": 4.404,
+      "python": 61.931,
+      "rust": 1.677,
+      "workloads": 3
+    },
+    "quant": {
+      "best_native": 1.062,
+      "c": 1.146,
+      "go": 1.235,
+      "node": 9.177,
+      "python": 118.786,
+      "workloads": 3
+    },
+    "quantum": {
+      "best_native": 1.077,
+      "c": 1.077,
+      "go": 1.456,
+      "node": 2.529,
+      "python": 15.329,
+      "rust": 1.309,
+      "workloads": 4
+    },
+    "query": {
+      "node": 4.404,
+      "python": 13.454,
+      "workloads": 5
+    },
+    "queue_rely": {
+      "best_native": 1.979,
+      "c": 2.018,
+      "go": 2.847,
+      "node": 4.947,
+      "python": 4.767,
+      "rust": 2.149,
+      "workloads": 3
+    },
+    "raft": {
+      "best_native": 0.838,
+      "c": 0.883,
+      "go": 1.039,
+      "node": 3.064,
+      "python": 2.67,
+      "rust": 1.058,
+      "workloads": 7
+    },
+    "raster": {
+      "best_native": 1.084,
+      "c": 1.084,
+      "go": 1.554,
+      "node": 4.051,
+      "python": 4.909,
+      "workloads": 2
+    },
+    "raytrace": {
+      "best_native": 1.047,
+      "c": 1.234,
+      "go": 1.306,
+      "node": 2.915,
+      "python": 100.205,
+      "rust": 1.047,
+      "workloads": 3
+    },
+    "regcsv": {
+      "best_native": 2.123,
+      "c": 2.116,
+      "go": 6.202,
+      "node": 22.215,
+      "python": 25.772,
+      "rust": 2.326,
+      "workloads": 6
+    },
+    "rf_network": {
+      "best_native": 1.432,
+      "c": 1.53,
+      "go": 2.438,
+      "node": 5.251,
+      "python": 3.363,
+      "rust": 1.441,
+      "workloads": 3
+    },
+    "rheo_poly": {
+      "best_native": 2.254,
+      "c": 3.176,
+      "go": 3.734,
+      "node": 5.952,
+      "python": 146.044,
+      "rust": 2.879,
+      "workloads": 3
+    },
+    "robo": {
+      "best_native": 1.418,
+      "c": 1.518,
+      "go": 2.68,
+      "node": 6.575,
+      "python": 306.938,
+      "rust": 1.741,
+      "workloads": 3
+    },
+    "rope_crdt": {
+      "best_native": 1.392,
+      "c": 1.392,
+      "go": 4.118,
+      "node": 8.909,
+      "python": 38.836,
+      "workloads": 2
+    },
+    "scicomp": {
+      "best_native": 0.986,
+      "c": 1.055,
+      "go": 2.032,
+      "python": 14.071,
+      "rust": 1.391,
+      "workloads": 7
+    },
+    "sdp": {
+      "best_native": 1.349,
+      "c": 1.349,
+      "go": 2.409,
+      "node": 5.477,
+      "python": 2.692,
+      "rust": 1.492,
+      "workloads": 3
+    },
+    "seis_ray": {
+      "best_native": 1.233,
+      "c": 1.387,
+      "go": 1.628,
+      "node": 2.681,
+      "python": 76.178,
+      "rust": 1.305,
+      "workloads": 3
+    },
+    "semi_tcad": {
+      "best_native": 1.329,
+      "c": 1.351,
+      "go": 2.166,
+      "node": 2.699,
+      "python": 72.981,
+      "rust": 1.43,
+      "workloads": 3
+    },
+    "sharm_optics": {
+      "best_native": 1.551,
+      "c": 1.611,
+      "go": 2.523,
+      "node": 3.934,
+      "python": 225.76,
+      "rust": 2.043,
+      "workloads": 3
+    },
+    "sig_stats": {
+      "best_native": 2.251,
+      "c": 2.314,
+      "go": 2.764,
+      "node": 3.977,
+      "python": 6.375,
+      "rust": 2.348,
+      "workloads": 3
+    },
+    "slam": {
+      "best_native": 1.026,
+      "c": 1.039,
+      "go": 1.766,
+      "node": 8.262,
+      "python": 13.425,
+      "rust": 1.043,
+      "workloads": 3
+    },
+    "smt": {
+      "best_native": 0.541,
+      "c": 0.559,
+      "go": 0.644,
+      "node": 45.841,
+      "python": 4.988,
+      "rust": 0.569,
+      "workloads": 3
+    },
+    "sonar_ray": {
+      "best_native": 1.256,
+      "c": 1.27,
+      "go": 1.784,
+      "node": 2.369,
+      "python": 38.051,
+      "rust": 1.368,
+      "workloads": 3
+    },
+    "sparse_direct": {
+      "best_native": 1.034,
+      "c": 1.034,
+      "go": 2.209,
+      "node": 10.892,
+      "python": 2.933,
+      "rust": 1.271,
+      "workloads": 3
+    },
+    "spatial": {
+      "best_native": 1.308,
+      "c": 1.458,
+      "go": 1.659,
+      "node": 1.887,
+      "python": 17.535,
+      "rust": 1.338,
+      "workloads": 3
+    },
+    "specfn": {
+      "best_native": 1.168,
+      "c": 1.169,
+      "go": 1.684,
+      "node": 2.435,
+      "python": 38.986,
+      "rust": 1.197,
+      "workloads": 3
+    },
+    "spectral_pde": {
+      "best_native": 1.652,
+      "c": 1.673,
+      "go": 2.776,
+      "node": 7.997,
+      "python": 2.473,
+      "rust": 1.786,
+      "workloads": 3
+    },
+    "sph_xpbd": {
+      "best_native": 1.168,
+      "c": 1.171,
+      "go": 2.018,
+      "node": 3.07,
+      "python": 173.941,
+      "rust": 1.261,
+      "workloads": 3
+    },
+    "spice": {
+      "best_native": 1.299,
+      "c": 1.299,
+      "go": 2.264,
+      "node": 15.638,
+      "python": 19.089,
+      "rust": 1.401,
+      "workloads": 3
+    },
+    "ssm": {
+      "best_native": 1.118,
+      "c": 1.118,
+      "go": 2.256,
+      "node": 6.656,
+      "python": 37.093,
+      "rust": 1.338,
+      "workloads": 3
+    },
+    "stats_ml": {
+      "best_native": 0.687,
+      "c": 0.821,
+      "go": 1.091,
+      "python": 3.016,
+      "rust": 0.717,
+      "workloads": 4
+    },
+    "stiff_ode": {
+      "best_native": 1.28,
+      "c": 1.28,
+      "go": 1.832,
+      "node": 4.211,
+      "python": 276.1,
+      "rust": 1.586,
+      "workloads": 4
+    },
+    "stoch": {
+      "best_native": 0.417,
+      "c": 0.592,
+      "go": 0.656,
+      "node": 8.459,
+      "python": 26.371,
+      "rust": 0.426,
+      "workloads": 3
+    },
+    "struct_frame": {
+      "best_native": 1.234,
+      "c": 1.875,
+      "go": 1.859,
+      "node": 3.487,
+      "python": 3.278,
+      "rust": 1.234,
+      "workloads": 3
+    },
+    "survival": {
+      "best_native": 1.951,
+      "c": 1.981,
+      "go": 3.392,
+      "node": 4.856,
+      "python": 87.765,
+      "rust": 2.309,
+      "workloads": 3
+    },
+    "sysid": {
+      "best_native": 2.121,
+      "c": 2.126,
+      "go": 3.513,
+      "node": 8.61,
+      "python": 84.988,
+      "rust": 2.324,
+      "workloads": 3
+    },
+    "tensor_decomp": {
+      "best_native": 1.82,
+      "c": 2.846,
+      "go": 3.227,
+      "node": 7.667,
+      "python": 23.813,
+      "rust": 1.82,
+      "workloads": 3
+    },
+    "textfmt": {
+      "best_native": 1.001,
+      "c": 1.001,
+      "go": 2.766,
+      "node": 16.947,
+      "python": 15.401,
+      "rust": 1.384,
+      "workloads": 4
+    },
+    "textidx": {
+      "best_native": 1.13,
+      "c": 1.23,
+      "go": 1.556,
+      "node": 3.489,
+      "python": 93.067,
+      "rust": 1.137,
+      "workloads": 4
+    },
+    "timeseries": {
+      "best_native": 1.759,
+      "c": 1.759,
+      "go": 2.925,
+      "node": 9.824,
+      "python": 134.612,
+      "workloads": 4
+    },
+    "tomo_radon": {
+      "best_native": 1.26,
+      "c": 1.26,
+      "go": 3.181,
+      "node": 3.533,
+      "python": 5.827,
+      "rust": 2.021,
+      "workloads": 3
+    },
+    "tsa": {
+      "best_native": 1.945,
+      "c": 1.945,
+      "go": 2.776,
+      "node": 3.056,
+      "python": 228.059,
+      "rust": 1.987,
+      "workloads": 3
+    },
+    "turbo_cycle": {
+      "best_native": 1.76,
+      "c": 1.793,
+      "go": 4.35,
+      "node": 3.727,
+      "python": 44.682,
+      "rust": 1.808,
+      "workloads": 3
+    },
+    "u64": {
+      "best_native": 1.11,
+      "c": 1.11,
+      "workloads": 6
+    },
+    "vib_rotor": {
+      "best_native": 0.677,
+      "c": 0.679,
+      "go": 1.235,
+      "node": 1.504,
+      "python": 87.288,
+      "rust": 0.88,
+      "workloads": 3
+    },
+    "vision": {
+      "best_native": 1.313,
+      "c": 1.313,
+      "go": 1.964,
+      "node": 3.684,
+      "python": 13.852,
+      "workloads": 4
+    },
+    "wasm": {
+      "node": 2.962,
+      "workloads": 7
+    },
+    "wavelet": {
+      "best_native": 1.106,
+      "c": 1.257,
+      "go": 1.583,
+      "node": 3.713,
+      "python": 3.867,
+      "rust": 1.193,
+      "workloads": 5
+    },
+    "wire": {
+      "best_native": 1.066,
+      "c": 1.113,
+      "go": 1.866,
+      "node": 29.728,
+      "python": 20.657,
+      "rust": 1.077,
+      "workloads": 4
+    },
+    "xlang": {
+      "best_native": 1.513,
+      "c": 2.217,
+      "go": 2.666,
+      "node": 8.038,
+      "python": 9.757,
+      "rust": 1.513,
+      "workloads": 8
+    },
+    "xlsx": {
+      "python": 7.738,
+      "workloads": 2
+    }
+  },
+  "schema": "alien-stdlib-summary/1",
+  "suites_included": 144,
+  "suites_skipped_schema": [
+    "audio",
+    "bem_hmatrix",
+    "cas",
+    "fem2d",
+    "pdf",
+    "sat",
+    "search",
+    "tsdb"
+  ]
+}
