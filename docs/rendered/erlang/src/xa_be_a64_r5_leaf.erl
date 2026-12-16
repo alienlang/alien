@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 104 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_sba_du/4, xa_sba_s/2, xa_be_a64_pair_gap1_store/2, xa_be_a64_pp_re_pair/3, xa_be_a64_pp_fold_shift_pub/8, xa_be_a64_pp_ext_rule/8, xa_be_a64_pp_try_cset_gap/8, xa_be_a64_pp_val_cse/1, xa_be_a64_pp_fwd_fp_reloads/2, xa_be_a64_lh_regoff_op_p/1, xa_be_a64_lh_regoff_st_p/1, xa_be_a64_lh_jmp_tgt/1, xa_be_a64_lh_live_at/3, xa_be_a64_lh_index_pub/5, xa_be_a64_pp_hoist_base_off/6, xa_be_a64_pp_hoist_arg_base/6, xa_be_a64_peep_fold_csel_fuse3/3]).
 
@@ -213,68 +213,67 @@ xa_r5a_dup_s4_full(Vd, C, Acc) ->
     end,
     al_cons(xa_r4a_r2(1308888064, Vd, 14), A0).
 
-%% Hoist exact 32-bit JPEG BT.601 constants into v20..v23, v25 (.4s): 91881, -22554, -46802, 116130, 32768.
+%% Hoist exact 16-bit JPEG BT.601 constants into v20..v23 (.8h): 13172 (R), -7471 (B), -22554 (G cb), 18734 (G cr).
 % local
 xa_r5a_hoist_jpeg_ycc(Acc) ->
-    _Th1 = Acc,
-    _Th2 = xa_r5a_dup_s4_full(20, 91881, _Th1),
-    _Th3 = xa_r5a_dup_s4_full(21, -22554, _Th2),
-    _Th4 = xa_r5a_dup_s4_full(22, -46802, _Th3),
-    _Th5 = xa_r5a_dup_s4_full(23, 116130, _Th4),
-    xa_r5a_dup_s4_full(25, 32768, _Th5).
+    xa_sba_s(
+        "mz 14 13172 0;q3 20 14;movn 14 7470 0;q3 21 14;movn 14 22553 0;q3 22 14;mz 14 18734 0;q3 23 14",
+        Acc
+    ).
 
-%% Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
-%% Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h), v24 = odd-bias delta (8h, when sub128). Preserves v2!
+%% Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16/s16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
+%% When sub128 is true (JPEG), uses hoisted v26.8b=3, v25.8h=3, v27.8h=-2040/-2041, v24.8h=-1/+1 and post-indexes r0,r1 by +8.
 % local
 xa_r5a_fancy_ch(R0, R1, VLo, VHi, Sub128, Acc) ->
-    A0 = begin
-        _Th1 = Acc,
-        _Th2 = al_cons(['ldr-d', 0, R0, 0], _Th1),
-        _Th3 = al_cons(['ldr-d', 1, R1, 0], _Th2),
-        _Th4 = xa_sba_s("q1 0 0;q1 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1", _Th3),
-        _Th5 = al_cons(['add-i', 14, R0, 2], _Th4),
-        _Th6 = al_cons(['add-i', 15, R1, 2], _Th5),
-        xa_sba_s(
-            "ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30",
-            _Th6
-        )
-    end,
-    A1 = case al_truthy(Sub128) of
-        true -> xa_sba_s("v-add h8 30 30 24;r2 1864107008 30 30", A0);
-        false -> al_cons(xa_r4a_r2(1864107008, 30, 30), A0)
-    end,
-    A2 = begin
-        _Th1_1 = A1,
-        _Th2_1 = al_cons(xa_r4a_r3(1312831488, VLo, 28, 30), _Th1_1),
-        al_cons(xa_r4a_r3(1312847872, VHi, 28, 30), _Th2_1)
-    end,
     case al_truthy(Sub128) of
         true ->
-            _Th1_2 = A2,
-            _Th2_2 = al_cons(['v-sub', h8, VLo, VLo, 26], _Th1_2),
-            al_cons(['v-sub', h8, VHi, VHi, 26], _Th2_2);
-        false -> A2
+            _Th1 = Acc,
+            _Th2 = al_cons(xa_r4a_r2(4232060928, 0, R0), _Th1),
+            _Th3 = al_cons(xa_r4a_r2(4232060928, 1, R1), _Th2),
+            _Th4 = xa_sba_s("r3 773898240 30 0 26;r3 773853184 30 30 1", _Th3),
+            _Th5 = al_cons(xa_r4a_r2(4232086528, 0, R0), _Th4),
+            _Th6 = al_cons(xa_r4a_r2(4232086528, 1, R1), _Th5),
+            _Th7 = xa_sba_s(
+                "r3 773898240 28 0 26;r3 773853184 28 28 1;v-ext 29 28 30 2;ru 1847486429;v-mov 31 27;r3 1314952192 31 29 25;v-add h8 28 31 28;r2 1327236096 28 28;v-add h8 30 31 30;v-add h8 30 30 24;r2 1327236096 30 30",
+                _Th6
+            ),
+            _Th8 = al_cons(xa_r4a_r3(1312831488, VLo, 28, 30), _Th7),
+            al_cons(xa_r4a_r3(1312847872, VHi, 28, 30), _Th8);
+        false ->
+            _Th1_1 = Acc,
+            _Th2_1 = al_cons(['ldr-d', 0, R0, 0], _Th1_1),
+            _Th3_1 = al_cons(['ldr-d', 1, R1, 0], _Th2_1),
+            _Th4_1 = xa_sba_s("q1 0 0;q1 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1", _Th3_1),
+            _Th5_1 = al_cons(['add-i', 14, R0, 2], _Th4_1),
+            _Th6_1 = al_cons(['add-i', 15, R1, 2], _Th5_1),
+            _Th7_1 = xa_sba_s(
+                "ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30;r2 1864107008 30 30",
+                _Th6_1
+            ),
+            _Th8_1 = al_cons(xa_r4a_r3(1312831488, VLo, 28, 30), _Th7_1),
+            al_cons(xa_r4a_r3(1312847872, VHi, 28, 30), _Th8_1)
     end.
 
-%% Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (.8h) via native s4 mla + uzp2.8h!
-%% Hoisted .4s constants: v20=91881, v21=-22554, v22=-46802, v23=116130, v25=32768. Zero sshr, zero sqxtn, bit-exact!
+%% Convert 8 pixels (vy.8h, vcb.8h signed, vcr.8h signed) -> R/G/B in v28/v29/v30 (.8h), bit-exact across all 256^3 triples!
+%% Uses 8-wide sqrdmulh.8h for R/B and smull/smlal+rshrn #16 for G; hoisted .8h: v20=13172, v21=-7471, v22=-22554, v23=18734.
 % local
 xa_r5a_jpeg_ycc8(Vy, Vcb, Vcr, Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons(xa_r4a_r2(789619712, 2, Vy), _Th1),
-    _Th3 = xa_sba_s("r2 1328567296 2 2;a 2 2 25", _Th2),
-    _Th4 = al_cons(xa_r4a_r2(252748800, 3, Vcb), _Th3),
-    _Th5 = al_cons(xa_r4a_r2(252748800, 31, Vcr), _Th4),
-    _Th6 = xa_sba_s("v-mov 28 2;p0 28 31 20;v-mov 29 2;p0 29 3 21;p0 29 31 22;v-mov 30 2;p0 30 3 23", _Th5),
-    _Th7 = al_cons(xa_r4a_r2(1863361536, 2, Vy), _Th6),
-    _Th8 = xa_sba_s("r2 1328567296 2 2;a 2 2 25", _Th7),
-    _Th9 = al_cons(xa_r4a_r2(1326490624, 31, Vcr), _Th8),
-    _Th10 = xa_sba_s("v-mov 3 2;p0 3 31 20;r3 1312839680 28 28 3", _Th9),
-    _Th11 = al_cons(xa_r4a_r2(1326490624, 3, Vcb), _Th10),
-    xa_sba_s(
-        "m 31 31 22;p0 31 3 21;a 31 31 2;r3 1312839680 29 29 31;p0 2 3 23;r3 1312839680 30 30 2",
-        _Th11
-    ).
+    _Th2 = al_cons(xa_r4a_r3(1851831296, 28, Vcr, 20), _Th1),
+    _Th3 = al_cons(['v-add', h8, 28, 28, Vcr], _Th2),
+    _Th4 = al_cons(['v-add', h8, 28, 28, Vy], _Th3),
+    _Th5 = al_cons(xa_r4a_r3(1851831296, 30, Vcb, 21), _Th4),
+    _Th6 = al_cons(['v-add', h8, 30, 30, Vcb], _Th5),
+    _Th7 = al_cons(['v-add', h8, 30, 30, Vcb], _Th6),
+    _Th8 = al_cons(['v-add', h8, 30, 30, Vy], _Th7),
+    _Th9 = al_cons(xa_r4a_r3(241221632, 2, Vcb, 22), _Th8),
+    _Th10 = al_cons(xa_r4a_r3(241205248, 2, Vcr, 23), _Th9),
+    _Th11 = xa_sba_s("r2 252742656 29 2", _Th10),
+    _Th12 = al_cons(xa_r4a_r3(1314963456, 2, Vcb, 22), _Th11),
+    _Th13 = al_cons(xa_r4a_r3(1314947072, 2, Vcr, 23), _Th12),
+    _Th14 = xa_sba_s("r2 1326484480 29 2", _Th13),
+    _Th15 = al_cons(['v-sub', h8, 29, 29, Vcr], _Th14),
+    al_cons(['v-add', h8, 29, 29, Vy], _Th15).
 
 %% Convert 8 pixels (vy.8h, vu.8h, vv.8h unsigned) -> R/G/B in v28/v29/v30 (8h) using exact 32b VP8 ITU-R BT.601!
 %% Hoisted constants: v20=19077, v21=26149, v22=6419, v23=13320, v24=33050, v25=-14234, v26=8708, v19=255(16b).
@@ -344,7 +343,7 @@ xa_r5a_color_onto(Acc) ->
     ),
     _Th3 = xa_r5a_hoist_jpeg_ycc(_Th2),
     _Th4 = xa_sba_s(
-        "mz 14 128 0;q3 26 14;mz 14 8 0;movn 13 0 0;ci 7 3;bc ne .Lq18;mz 14 7 0;mz 13 1 0;l .Lq18;q3 27 14;q3 24 13;l .Lq19",
+        "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 7 3;bc ne .Lq18;movn 14 2040 0;mz 13 1 0;l .Lq18;q3 27 14;q3 24 13;l .Lq19",
         _Th3
     ),
     _Th5 = xa_r5a_fancy_ch(3, 9, 4, 5, true, _Th4),
@@ -354,7 +353,7 @@ xa_r5a_color_onto(Acc) ->
     _Th9 = xa_sba_s("q2 16 28;q2 17 29;q2 18 30", _Th8),
     _Th10 = xa_r5a_jpeg_ycc8(1, 5, 7, _Th9),
     _Th11 = xa_sba_s(
-        "q6 16 28;q6 17 29;q6 18 30;ru 1285505072;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;si 12 12 16;nz 12 .Lq19;mr 0 6;b .Lq9;l .Lq15;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 7 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 7 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lq1c;ci 7 3;bc eq .Lq1d",
+        "q6 16 28;q6 17 29;q6 18 30;ru 1285505072;si 12 12 16;nz 12 .Lq19;mr 0 6;b .Lq9;l .Lq15;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 7 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 7 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 6;mz 14 19077 0;v-dup-gpr h8 20 14;mz 14 26149 0;v-dup-gpr h8 21 14;mz 14 6419 0;v-dup-gpr h8 22 14;mz 14 13320 0;v-dup-gpr h8 23 14;mz 14 282 0;v-dup-gpr h8 24 14;mz 14 51302 0;v-dup-gpr h8 25 14;mz 14 8708 0;v-dup-gpr h8 26 14;mz 14 47851 0;v-dup-gpr h8 2 14;mz 14 8 0;v-dup-gpr h8 27 14;ru 1325918195;l .Lq1c;ci 7 3;bc eq .Lq1d",
         _Th10
     ),
     _Th12 = xa_r5a_fancy_ch(3, 9, 4, 5, nil, _Th11),
@@ -396,70 +395,118 @@ xa_r5a_jdec_refill_ex(Pfx, SendOff, Acc) ->
     _Th2_1 = xa_sba_s("bl .Lqm", _Th1_1),
     al_cons([lbl, Lok], _Th2_1).
 
-%% Emit inline 32-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536]).
+%% Emit inline 48-bit (6-byte) 64-bit-SWAR JPEG refill for `.Lq1f` (`x23 = send - 8`, `x12 = 0x0101..01`, `x13 = 0x8080..80`).
+%% Refills whenever `bc <= 16` so fast path guarantees `bc >= 17` (6 bytes loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
+% local
+xa_r5a_jdec_refill_48_body(Lsl, Lok, Acc) ->
+    _Th1 = Acc,
+    _Th2 = xa_sba_s("cr 22 23", _Th1),
+    _Th3 = al_cons([bcond, "hi", Lsl], _Th2),
+    _Th4 = xa_sba_s("lx 0 22 0;ru 3670019072;ub 0 0 16 63;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13", _Th3),
+    _Th5 = al_cons([cbnz, 6, Lsl], _Th4),
+    _Th6 = xa_sba_s("mz 1 16 0;sr 1 1 25;lv 0 0 1;or 24 24 0;ai 25 25 48;ai 22 22 6", _Th5),
+    _Th7 = al_cons([b, Lok], _Th6),
+    _Th8 = al_cons([lbl, Lsl], _Th7),
+    xa_sba_s("lx 2 31 536;bl .Lqm", _Th8).
+
+%% Emit inline 48-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536], triggers when `bc <= 12` so `bc_new <= 60`).
 % local
 xa_r5a_jdec_refill(Pfx, Acc) ->
-    xa_r5a_jdec_refill_ex(Pfx, 536, Acc).
+    Lok = (Pfx ++ "_ok"),
+    Lsl = (Pfx ++ "_sl"),
+    _Th1 = Acc,
+    _Th2 = xa_sba_s("ci 25 12", _Th1),
+    _Th3 = al_cons([bcond, "hi", Lok], _Th2),
+    _Th4 = xa_r5a_jdec_refill_48_body(Lsl, Lok, _Th3),
+    al_cons([lbl, Lok], _Th4).
 
 %% Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC).
+%% Ensures `bc >= 16` while preserving `bc <= 60` and computes `slow_ptr` directly from `x21` + `[sp+624]` (zero per-block spill).
 % local
 xa_r5a_jdec_slow(TblOff, Pfx, Lgot, Acc) ->
     Llp = (Pfx ++ "_lp"),
     Lnx = (Pfx ++ "_nx"),
-    _Th1 = xa_r5a_jdec_refill((Pfx ++ "_r"), Acc),
-    _Th2 = xa_sba_s("lx 11 31 664", _Th1),
-    _Th3 = al_cons(['add-i', 11, 11, TblOff], _Th2),
-    _Th4 = xa_sba_s("mz 6 1 0", _Th3),
-    _Th5 = al_cons([lbl, Llp], _Th4),
+    Lok = (Pfx ++ "_rok"),
+    Lsl = (Pfx ++ "_rsl"),
+    Lcy = (Pfx ++ "_cy"),
+    _Th1 = Acc,
+    _Th2 = xa_sba_s("ci 25 16", _Th1),
+    _Th3 = al_cons([bcond, "hs", Lok], _Th2),
+    _Th4 = xa_sba_s("ci 25 12", _Th3),
+    _Th5 = al_cons([bcond, "hi", Lsl], _Th4),
+    _Th6 = xa_r5a_jdec_refill_48_body(Lsl, Lok, _Th5),
+    _Th7 = al_cons([lbl, Lok], _Th6),
+    _Th8 = xa_sba_s("add-i12 11 21 4;lx 2 31 624", _Th7),
+    _Th9 = al_cons([cbz, 2, Lcy], _Th8),
+    _Th10 = xa_sba_s("ai 11 11 1024", _Th9),
+    _Th11 = al_cons([lbl, Lcy], _Th10),
+    _Th12 = al_cons(['add-i', 11, 11, (512 + TblOff)], _Th11),
+    _Th13 = xa_sba_s("mz 6 1 0", _Th12),
+    _Th14 = al_cons([lbl, Llp], _Th13),
+    _Th15 = xa_sba_s(
+        "ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;neg-r 1 6;lsrv 0 24 1;cr 0 9",
+        _Th14
+    ),
+    _Th16 = al_cons([bcond, "ge", Lnx], _Th15),
+    _Th17 = xa_sba_s(
+        "lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128",
+        _Th16
+    ),
+    _Th18 = al_cons([b, Lgot], _Th17),
+    _Th19 = al_cons([lbl, Lnx], _Th18),
+    _Th20 = xa_sba_s("ai 6 6 1", _Th19),
+    al_cons([b, Llp], _Th20).
+
+%% Emit compact `bs == 1` (1/8 thumbnail) AC skip loop (`x16 = k - 64`) so full/1/2/1/4 AC hot path never checks `x14 == 1`.
+% local
+xa_r5a_jdec_ac_skip1(Acc) ->
+    _Th1 = Acc,
+    _Th2 = xa_sba_s("l .Lq6k", _Th1),
+    _Th3 = xa_r5a_jdec_refill(".Lq6l", _Th2),
+    _Th4 = xa_sba_s(
+        "ci 25 10;bc lo .Lq6m;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq6n;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;b .Lq6o;l .Lq6m",
+        _Th3
+    ),
+    _Th5 = xa_r5a_jdec_slow(512, ".Lq6p", ".Lq6q", _Th4),
     _Th6 = xa_sba_s(
-        "ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9",
+        "l .Lq6n;cz 0 .Lq6m;ub 0 0 6 31;l .Lq6q;cz 0 .Lqp;ci 0 240;bc ne .Lq6r;adds-i 16 16 16;bc gt .Lq1;bc eq .Lqp;b .Lq6k;l .Lq6r;ub 9 0 0 3;cz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;adds-r 16 16 6;bc ge .Lq1",
         _Th5
     ),
-    _Th7 = al_cons([bcond, "ge", Lnx], _Th6),
-    _Th8 = xa_sba_s(
-        "lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128",
-        _Th7
-    ),
-    _Th9 = al_cons([b, Lgot], _Th8),
-    _Th10 = al_cons([lbl, Lnx], _Th9),
-    _Th11 = xa_sba_s("ai 6 6 1", _Th10),
-    al_cons([b, Llp], _Th11).
+    _Th7 = xa_r5a_jdec_refill(".Lq6s", _Th6),
+    xa_sba_s("cr 9 25;bc hi .Lq1;lv 24 24 9;sr 25 25 9;l .Lq6o;adds-i 16 16 1;bc lt .Lq6k;b .Lqp", _Th7).
 
-%% Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [sp+256..383] (sets x17=has_ac, x14=bs, [sp+672]=dc0).
+%% Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [x8+0..127] (entry: x14=bs, x15=qzz, x10=htab_dc).
+%% Sets x17=sparsity mask (bit 6=row>=4, bit 3=col>=4), x27=dc0, x16=k-64; 25-insn hot AC loop with 48-bit refill.
 % local
 xa_r5a_jdec_huff(Acc) ->
     _Th1 = Acc,
-    _Th2 = xa_sba_s(
-        "mz 17 0 0;lx 14 31 752;ci 14 1;bc eq .Lq1g;v-movi0 0;mr 6 8;ru 2894135488;ru 2894135488;ru 2894135488;ru 2894135488;l .Lq1g",
-        _Th1
-    ),
+    _Th2 = xa_sba_s("mz 17 0 0", _Th1),
     _Th3 = xa_r5a_jdec_refill(".Lq5r", _Th2),
     _Th4 = xa_sba_s(
-        "ci 25 10;bc lo .LqS;ub 0 24 54 63;lx 11 31 656;ldr-rw 0 11 0 1;cbz 0 .LqS;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1h;ub 0 0 10 31;si 0 0 2048;b .LqT;l .LqS",
+        "ci 25 10;bc lo .LqS;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1h;ub 0 0 10 31;si 0 0 2048;b .LqT;l .LqS",
         _Th3
     ),
     _Th5 = xa_r5a_jdec_slow(0, ".Lq5s", ".Lq1i", _Th4),
-    _Th6 = xa_sba_s("l .Lq1h;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cbz 0 .LqT;mr 9 0", _Th5),
+    _Th6 = xa_sba_s("l .Lq1h;cz 0 .LqS;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cz 0 .LqT;mr 9 0", _Th5),
     _Th7 = xa_r5a_jdec_refill(".Lq5t", _Th6),
     _Th8 = xa_sba_s(
-        "cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1j;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1j;lslv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;lx 15 31 648;ldr-h 2 15 2;sb 2 2 0 15;mul 0 0 2;sx 0 31 672;str-h 0 8 0;mz 16 1 0;lx 10 31 656;add-i12 10 10 1;l .LqU;ci 16 64;bc hs .Lqp",
+        "cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;ldr-h 2 15 2;sb 2 2 0 15;mul 27 0 2;str-h 27 8 0;ai 15 15 256;movn 16 62 0;add-i12 10 10 1;ci 14 1;bc eq .Lq6k;l .LqU;ci 25 12;bc ls .Lq6f;l .Lq6g;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1k;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;ub 0 0 10 31;si 0 0 2048;l .Lq1l;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;str-rh 0 8 6 0;or 17 17 6;adds-i 16 16 1;bc lt .LqU;b .Lqp;l .Lq6f",
         _Th7
     ),
-    _Th9 = xa_r5a_jdec_refill(".Lq5u", _Th8),
-    _Th10 = xa_sba_s(
-        "ci 25 10;bc lo .LqV;ub 0 24 54 63;ldr-rw 0 10 0 1;cbz 0 .LqV;ub 1 0 0 4;cr 1 25;bc hi .Lq1;lslv 24 24 1;sr 25 25 1;ub 6 0 5 5;cbz 6 .Lq1k;ub 6 0 6 9;ar 16 16 6;ci 16 64;bc hs .Lq1;ub 0 0 10 31;si 0 0 2048;b .Lq1l;l .LqV",
-        _Th9
-    ),
+    _Th9 = xa_r5a_jdec_refill_48_body(".Lq6i", ".Lq6g", _Th8),
+    _Th10 = xa_sba_s("ci 25 10;bc hs .Lq6g;l .LqV", _Th9),
     _Th11 = xa_r5a_jdec_slow(512, ".Lq5v", ".Lq1m", _Th10),
     _Th12 = xa_sba_s(
-        "l .Lq1k;ub 0 0 6 31;l .Lq1m;cbz 0 .Lqp;ci 0 240;bc ne .Lq1n;ai 16 16 16;ci 16 64;bc hi .Lq1;bc eq .Lqp;b .LqU;l .Lq1n;ub 9 0 0 3;cbz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;ar 16 16 6;ci 16 64;bc hs .Lq1",
+        "l .Lq1k;cz 0 .LqV;ub 0 0 6 31;l .Lq1m;cz 0 .Lqp;ci 0 240;bc ne .Lq1n;adds-i 16 16 16;bc gt .Lq1;bc eq .Lqp;b .LqU;l .Lq1n;ub 9 0 0 3;cz 9 .Lq1;ci 9 11;bc hi .Lq1;ub 6 0 4 7;adds-r 16 16 6;bc ge .Lq1",
         _Th11
     ),
     _Th13 = xa_r5a_jdec_refill(".Lq5w", _Th12),
-    xa_sba_s(
-        "cr 9 25;bc hi .Lq1;mz 1 64 0;sr 1 1 9;lsrv 0 24 1;ci 24 0;bc lt .Lq1o;r3 2854223872 2 31 24;lsrv 2 2 1;sr 0 31 2;l .Lq1o;lv 24 24 9;sr 25 25 9;l .Lq1l;ci 14 1;bc eq .Lq1p;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;ar 11 8 6;str-h 0 11 0;mz 17 1 0;l .Lq1p;ai 16 16 1;b .LqU;l .Lqp",
+    _Th14 = xa_sba_s(
+        "cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;b .Lq1l",
         _Th13
-    ).
+    ),
+    _Th15 = xa_r5a_jdec_ac_skip1(_Th14),
+    xa_sba_s("l .Lqp", _Th15).
 
 %% Emit one NEON exact s4 4x4 scaled IDCT pass (IJG jidctred) from [sp+256] to [sp+0] (ncol_b=32 for Pass 1, 16 for Pass 2).
 % local
