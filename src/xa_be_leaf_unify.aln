@@ -194,13 +194,15 @@
          (xa-be-leaf-ub-r3-cands-acc ref (cdr ns) pc (cons (car ns) acc)))
         (t (xa-be-leaf-ub-r3-cands-acc ref (cdr ns) pc acc))))
 (def xa-be-leaf-ub-r3w-cands (ref)
-  (if (not (xa-be-leaf-ub-has-rtsym-p ref (get ref "order") '("rt_ffi_write_i64" "rt_ffi_write_u64_be")))
-    nil
-    (xa-be-leaf-ub-r3w-cands-acc ref (get ref "order") (xa-be-leaf-rw-pred-counts ref) nil)))
+  (let ((ord (get ref "order")))
+    (if (or (null ord) (not (xa-be-leaf-ub-has-rtsym-p ref ord '("rt_ffi_write_i64" "rt_ffi_write_u64_be"))))
+      nil
+      (xa-be-leaf-ub-r3w-cands-acc ref (cdr ord) (xa-be-leaf-rw-pred-counts ref) nil))))
 (def xa-be-leaf-ub-r3w-cands-acc (ref ns pc acc)
   (cond ((null ns) (reverse acc))
-        ((and (has pc (car ns)) (or (fx= (get pc (car ns)) 2) (fx= (get pc (car ns)) 3))
-              (fx<= (xa-list-len (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref (car ns)))) 1))
+        ((let ((b (xa-be-leaf-rw-blk ref (car ns))))
+           (and (has pc (car ns)) (fx= (get pc (car ns)) 1) (null (xa-be-leaf-rb-params b))
+                (not (null (xa-be-leaf-rw-r3w-only-store (xa-be-leaf-rb-insts b) nil)))))
          (xa-be-leaf-ub-r3w-cands-acc ref (cdr ns) pc (cons (car ns) acc)))
         (t (xa-be-leaf-ub-r3w-cands-acc ref (cdr ns) pc acc))))
 (def xa-be-leaf-ub-r5u-cands (ref ns acc)
@@ -313,7 +315,7 @@
 ;; Precompute once per round the set of `br` blocks `tn` that are the SOLE surviving W2 nonzero witness for some
 ;; reachable integer division in `ref` AND whose failing edge targets a cold block eligible for R8 bailout: R1 skips
 ;; folding `tn` in the search so the 1-cycle zero-test survives for R9 and both MIR verifiers. Cost separates into
-;; `iv-analyze`, W2 index construction (`single-entry-p`/`refs-to` scans `order` on multi-pred joins), and per-division
+;; `iv-analyze`, O(V) W2 index construction (`single-entry-p` fast-rejects multi-pred joins via `pc`), and per-division
 ;; classification (`alias-src`, `idom` walks in `xa-be-leaf-iv-dom-p`, and cold-arm body checks).
 (def xa-be-leaf-ub-keep-w2-map (ref)
   (if (not (xa-be-leaf-rw-has-div-p ref))
