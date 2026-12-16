@@ -724,6 +724,23 @@
 (def xa-lbl-put (lbl v ltbl)
   (put (if (null ltbl) (map) ltbl) lbl v))
 
+;; Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting.
+(def xa-lbl-put-strict (lbl v ltbl)
+  (if (and (not (null ltbl)) (has ltbl lbl))
+    (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+    (put (if (null ltbl) (map) ltbl) lbl v)))
+
+;; Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
+(def xa-lbl-local-put-strict (lbl v usemap ltbl)
+  (cond
+    (usemap
+     (if (has ltbl lbl)
+       (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+       (put ltbl lbl v)))
+    ((not (null (assoc lbl ltbl)))
+     (error (cat "xa-asm: duplicate label definition: " (str lbl))))
+    (t (cons (cons lbl v) ltbl))))
+
 ;; Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
 (def xa-reg-name ((r i64)) -> str
   (case r
