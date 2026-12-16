@@ -3020,6 +3020,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             180L
         ),
         xrtCmdJob(
+            "lib-cold-start-rss",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_cold_start_rss_test.aln", null),
+            env,
+            wd,
+            180L
+        ),
+        xrtCmdJob(
             "a64-branch-mulovf-pairing",
             "",
             xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null),

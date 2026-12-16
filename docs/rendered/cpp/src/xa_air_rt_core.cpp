@@ -2479,13 +2479,20 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
               sexp(al_sym("u<="), al_sym("np"), sexp(al_sym("hl-get")))
             )
           ),
-          sexp(al_sym("call-void"), "rt_gc_entry"),
           sexp(
-            al_sym("$x10"),
-            al_sym("p"),
-            sexp(al_sym("hp-get")),
-            al_sym("np"),
-            sexp(al_sym("+"), al_sym("p"), al_sym("sz"))
+            al_sym("if"),
+            sexp(al_sym("!="), sexp(al_sym("tc-load"), al_sym("nursery-start")), int64_t{0}),
+            sexp(
+              al_sym("progn"),
+              sexp(al_sym("call-void"), "rt_gc_entry"),
+              sexp(
+                al_sym("$x10"),
+                al_sym("p"),
+                sexp(al_sym("hp-get")),
+                al_sym("np"),
+                sexp(al_sym("+"), al_sym("p"), al_sym("sz"))
+              )
+            )
           ),
           sexp(
             al_sym("$x11"),
@@ -3545,6 +3552,11 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
               sexp(al_sym("+"), al_sym("m"), al_sym("new_sz"))
             ),
             sexp(al_sym("tc-store"), al_sym("nursery-size"), al_sym("new_sz")),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("semi-size")), int64_t{0}),
+              sexp(al_sym("tc-store"), al_sym("semi-size"), al_sym("new_sz"))
+            ),
             sexp(al_sym("hp-set"), al_sym("m")),
             sexp(al_sym("hl-set"), sexp(al_sym("+"), al_sym("m"), al_sym("new_sz")))
           ),

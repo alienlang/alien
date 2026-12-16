@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w2s_guard_routines/0, xa_air_rt_w2s_guard_routines_lazy/0, xa_air_rt_w2s_jev_routines/0, xa_air_rt_w2s_jev_routines_lazy/0, xa_air_rt_w2s_sb_routines/0, xa_air_rt_w2s_sb_routines_lazy/0]).
 
@@ -615,6 +615,77 @@ xa_air_rt_w2s_guard_g_3() ->
         ]
     ].
 
+%% Best-effort non-trapping adaptive `--lib` nursery growth (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB).
+% local
+xa_air_rt_w2s_lib_grow_nur() ->
+    [
+        [
+            routine,
+            "rt_lib_try_grow_nur",
+            [[tc, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'and',
+                    ['==', ['tc-load', 'arena-depth'], 0],
+                    ['!=', ['tc-load', sandbox], 2],
+                    ['!=', [load, i64, ['i64->ptr', ['+', tc, 272]], 0], 0],
+                    ['u<', ['tc-load', 'nursery-size'], 4194304],
+                    ['>=', ['tc-load', 'gc-minor-cnt'], 4],
+                    ['==', ['and', ['tc-load', 'gc-minor-cnt'], 3], 0]
+                ],
+                [
+                    'let*',
+                    [
+                        [tgt0, i64, [shl, ['tc-load', 'nursery-size'], 2]],
+                        [tgt1, i64, ['if', ['u>', tgt0, 4194304], 4194304, tgt0]],
+                        [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                        [tgt, i64, ['if', ['and', ['>', mcap, 0], ['u>', tgt1, mcap]], mcap, tgt1]]
+                    ],
+                    [
+                        'if',
+                        ['u>', tgt, ['tc-load', 'nursery-size']],
+                        [
+                            'let',
+                            [[m, i64, [sys, mmap, 0, tgt, 3, 34, -1, 0]]],
+                            [
+                                'if',
+                                ['and', ['>', m, 0], ['u<=', m, -4096]],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['!=', ['and', ['tc-load', 'old-alt-start'], 1], 0],
+                                        ['call-void', "rt_w1s_ring_leave", ['tc-load', 'old-start'], ['tc-load', 'old-end']]
+                                    ],
+                                    [
+                                        'let',
+                                        [
+                                            [alt_s, i64, ['tc-load', 'old-alt-start']],
+                                            [alt_e, i64, ['tc-load', 'old-alt-end']],
+                                            [os, i64, ['tc-load', 'old-start']]
+                                        ],
+                                        [
+                                            'if',
+                                            ['and', ['!=', alt_s, 0], ['u>', alt_e, alt_s], ['!=', alt_s, os]],
+                                            ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
+                                        ]
+                                    ],
+                                    ['tc-store', 'old-alt-start', m],
+                                    ['tc-store', 'old-alt-end', ['+', m, tgt]],
+                                    ['call-void', "rt_gc_entry"]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Compact Wave 2 sandbox guard routines (part 4).
 % local
 xa_air_rt_w2s_guard_g_4() ->
@@ -771,7 +842,15 @@ xa_air_rt_w2s_guard_g_4() ->
                             ]
                         ]
                     ],
-                    ['call-void', "rt_gc_entry"],
+                    [
+                        'if',
+                        ['!=', ['tc-load', 'nursery-start'], 0],
+                        [
+                            progn,
+                            ['call-void', "rt_gc_entry"],
+                            [impl, [static, [progn]], [portable, ['call-void', "rt_lib_try_grow_nur", tc]]]
+                        ]
+                    ],
                     [
                         '$x8',
                         [c1, ['hp-get'], l1, ['hl-get'], n1, ['+', c1, sz]],
@@ -3534,7 +3613,7 @@ xa_air_rt_w2s_guard_g_2b() ->
 %% Raw compact guard routine group for w2_sb_iso.
 % local
 xa_air_rt_w2s_guard_raw() ->
-    (xa_air_rt_w2s_guard_g_1() ++ (xa_air_rt_w2s_guard_g_2() ++ (xa_air_rt_w2s_guard_g_2b() ++ (xa_air_rt_w2s_guard_g_3() ++ xa_air_rt_w2s_guard_g_4())))).
+    (xa_air_rt_w2s_guard_g_1() ++ (xa_air_rt_w2s_guard_g_2() ++ (xa_air_rt_w2s_guard_g_2b() ++ (xa_air_rt_w2s_guard_g_3() ++ xa_append_fast(xa_air_rt_w2s_lib_grow_nur(), xa_air_rt_w2s_guard_g_4()))))).
 
 %% Raw compact JEV routine group for w2_sb_iso.
 % local

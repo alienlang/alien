@@ -691,12 +691,26 @@ fn xa_air_rt_pal_lib_thread_contexts() -> Val {
                 sym("ns"),
                 vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 16]], 0],
                 sym("ne"),
-                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 24]], 0]
+                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 24]], 0],
+                sym("nsz"),
+                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 32]], 0]
             ],
             vec![
-                sym("if"),
-                vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), sym("ne"), sym("ns")]],
-                vec![sym("call-void"), "rt_pal_munmap_raw", sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]]
+                sym("$x9"),
+                vec![
+                    sym("span"),
+                    vec![sym("if"), vec![sym("u>"), sym("ne"), sym("ns")], vec![sym("-"), sym("ne"), sym("ns")], 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("u>"), sym("nsz"), sym("span")],
+                    vec![sym("set!"), sym("span"), sym("nsz")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym(">"), sym("span"), 0]],
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("ns"), sym("span")]
+                ]
             ]
         ],
         vec![sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072]
@@ -749,29 +763,13 @@ fn xa_air_rt_pal_lib_thread_contexts() -> Val {
                     vec![sym("or"), vec![sym("<="), sym("tc"), 0], vec![sym("u>"), sym("tc"), -4096]],
                     vec![sym("ret"), 0]
                 ],
-                vec![
-                    sym("$x9"),
-                    vec![sym("nur"), vec![sym("call"), "rt_pal_mmap_anon_raw", 4194304]],
-                    vec![
-                        sym("$x11"),
-                        vec![sym("or"), vec![sym("<="), sym("nur"), 0], vec![sym("u>"), sym("nur"), -4096]],
-                        vec![sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072],
-                        vec![sym("ret"), 0]
-                    ],
-                    vec![sym("$x45"), sym("tc"), 0, sym("tc")],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 16], 0, sym("nur")],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 24], 0, vec![sym("+"), sym("nur"), 4194304]],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 32], 0, 4194304],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 80], 0, 4194304],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 272], 0, sym("non_main")],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 320], 0, 3],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 504], 0, sym("slim")],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 73808], 0, sym("slim")],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 70136], 0, 1],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 70016], 0, sym("nur")],
-                    vec![sym("$x45"), vec![sym("+"), sym("tc"), 70024], 0, vec![sym("+"), sym("nur"), 4194304]],
-                    vec![sym("ret"), sym("tc")]
-                ]
+                vec![sym("$x45"), sym("tc"), 0, sym("tc")],
+                vec![sym("$x45"), vec![sym("+"), sym("tc"), 272], 0, sym("non_main")],
+                vec![sym("$x45"), vec![sym("+"), sym("tc"), 320], 0, 3],
+                vec![sym("$x45"), vec![sym("+"), sym("tc"), 504], 0, sym("slim")],
+                vec![sym("$x45"), vec![sym("+"), sym("tc"), 73808], 0, sym("slim")],
+                vec![sym("$x45"), vec![sym("+"), sym("tc"), 70136], 0, 1],
+                vec![sym("ret"), sym("tc")]
             ]
         ]
     ], vec![

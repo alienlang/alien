@@ -3060,6 +3060,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "lib-cold-start-rss",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/lib_cold_start_rss_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "a64-branch-mulovf-pairing",
             "",
             xrt_aln_script(Repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),

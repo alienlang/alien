@@ -627,12 +627,19 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                     "ns",
                     listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 16L)), 0L),
                     "ne",
-                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 24L)), 0L)
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 24L)), 0L),
+                    "nsz",
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 32L)), 0L)
                 ),
                 listOf(
-                    "if",
-                    listOf("and", listOf("!=", "ns", 0L), listOf("u>", "ne", "ns")),
-                    listOf("call-void", "rt_pal_munmap_raw", "ns", listOf("-", "ne", "ns"))
+                    "\$x9",
+                    listOf("span", listOf("if", listOf("u>", "ne", "ns"), listOf("-", "ne", "ns"), 0L)),
+                    listOf("if", listOf("u>", "nsz", "span"), listOf("set!", "span", "nsz")),
+                    listOf(
+                        "if",
+                        listOf("and", listOf("!=", "ns", 0L), listOf(">", "span", 0L)),
+                        listOf("call-void", "rt_pal_munmap_raw", "ns", "span")
+                    )
                 )
             ),
             listOf("call-void", "rt_pal_munmap_raw", "tc", 131072L)
@@ -683,29 +690,13 @@ private fun xaAirRtPalLibThreadContexts(): Any? {
                         listOf("or", listOf("<=", "tc", 0L), listOf("u>", "tc", -4096L)),
                         listOf("ret", 0L)
                     ),
-                    listOf(
-                        "\$x9",
-                        listOf("nur", listOf("call", "rt_pal_mmap_anon_raw", 4194304L)),
-                        listOf(
-                            "\$x11",
-                            listOf("or", listOf("<=", "nur", 0L), listOf("u>", "nur", -4096L)),
-                            listOf("call-void", "rt_pal_munmap_raw", "tc", 131072L),
-                            listOf("ret", 0L)
-                        ),
-                        listOf("\$x45", "tc", 0L, "tc"),
-                        listOf("\$x45", listOf("+", "tc", 16L), 0L, "nur"),
-                        listOf("\$x45", listOf("+", "tc", 24L), 0L, listOf("+", "nur", 4194304L)),
-                        listOf("\$x45", listOf("+", "tc", 32L), 0L, 4194304L),
-                        listOf("\$x45", listOf("+", "tc", 80L), 0L, 4194304L),
-                        listOf("\$x45", listOf("+", "tc", 272L), 0L, "non_main"),
-                        listOf("\$x45", listOf("+", "tc", 320L), 0L, 3L),
-                        listOf("\$x45", listOf("+", "tc", 504L), 0L, "slim"),
-                        listOf("\$x45", listOf("+", "tc", 73808L), 0L, "slim"),
-                        listOf("\$x45", listOf("+", "tc", 70136L), 0L, 1L),
-                        listOf("\$x45", listOf("+", "tc", 70016L), 0L, "nur"),
-                        listOf("\$x45", listOf("+", "tc", 70024L), 0L, listOf("+", "nur", 4194304L)),
-                        listOf("ret", "tc")
-                    )
+                    listOf("\$x45", "tc", 0L, "tc"),
+                    listOf("\$x45", listOf("+", "tc", 272L), 0L, "non_main"),
+                    listOf("\$x45", listOf("+", "tc", 320L), 0L, 3L),
+                    listOf("\$x45", listOf("+", "tc", 504L), 0L, "slim"),
+                    listOf("\$x45", listOf("+", "tc", 73808L), 0L, "slim"),
+                    listOf("\$x45", listOf("+", "tc", 70136L), 0L, 1L),
+                    listOf("ret", "tc")
                 )
             )
         ),
