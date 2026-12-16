@@ -374,7 +374,19 @@ private func xaBeWasmDietGcHooks(_ usesSyms: Any?, _ rtSet: Any?, _ compactP: An
                 [
                     ["nsz", "i64", ["tc-load", "nursery-size"]],
                     ["yz", "i64", ["if", ["u>", "young", "nsz"], "young", "nsz"]],
-                    ["k0", "i64", ["+", ["+", ["shl", "live_o", 1], ["call", "rt_w1s_req_room", "req"]], 4096]],
+                    [
+                        "k0",
+                        "i64",
+                        [
+                            "+",
+                            [
+                                "+",
+                                (embP != nil ? ["+", "live_o", ["shr", "live_o", 1]] : ["shl", "live_o", 1]),
+                                ["call", "rt_w1s_req_room", "req"]
+                            ],
+                            4096
+                        ]
+                    ],
                     ["semi", "i64", ["tc-load", "semi-size"]],
                     ["k1", "i64", ["+", ["if", ["u>", "semi", "k0"], "semi", "k0"], "yz"]],
                     ["keep0", "i64", ["and", ["+", "k1", 4095], -4096]],
@@ -5547,16 +5559,95 @@ private func xaBeWasmDietAllocSlowRoutines(_ usesArena: Any?) -> Any? {
 private func xaBeWasmDietCompactGcRun(_ embP: Any?, _ adaptP: Any?) -> Any? {
     let minG = (embP != nil ? 16384 : 65536)
     let s0Expr = (embP != nil ? ["tc-load", "semi-size"] : ["+", ["tc-load", "semi-size"], "nsz"])
+    let nurCap = (embP != nil ? 262144 : 2097152)
+    let nurTn = (embP != nil ? ["and", ["+", ["shr", "live_o", 1], 65535], -65536] : ["and", ["+", ["shl", "live_o", 2], 65535], -65536])
+    let extraE = (embP != nil ? ["if", [">", "maj_req", 1], "maj_req", ["if", ["<", "maj_req", 0], ["-", 0, "maj_req"], 0]] : ["if", [">", "maj_req", 1], "maj_req", 0])
+    let needE = ({
+        if embP != nil {
+            return [
+                "+",
+                [
+                    "if",
+                    ["and", [">", "maj_req", 1], ["u>=", "copy_sz", 1048576]],
+                    ["if", ["u>", "extra_need", "copy_sz"], "extra_need", "copy_sz"],
+                    ["+", "copy_sz", "extra_need"]
+                ],
+                4096
+            ]
+        } else {
+            return ["+", ["+", "copy_sz", "extra_need"], 4096]
+        }
+    }())
+    let embRetry = ({
+        if embP != nil {
+            return [
+                [
+                    "if",
+                    ["and", [">", "maj_req", 1], ["u>", ["+", "live_o", "extra_need"], "new_sz"]],
+                    [
+                        "let",
+                        [["kp", "i64", ["and", ["+", "live_o", 4095], -4096]]],
+                        [
+                            "if",
+                            ["u<", "kp", "new_sz"],
+                            [
+                                "progn",
+                                ["sys-void", "munmap", ["+", "new_old", "kp"], ["-", "new_sz", "kp"]],
+                                ["tc-store", "old-end", ["+", "new_old", "kp"]]
+                            ]
+                        ],
+                        ["tc-store", "is-major", ["-", 0, "extra_need"]],
+                        ["tailcall", "rt_gc_run"]
+                    ]
+                ]
+            ]
+        } else {
+            return nil
+        }
+    }())
+    let newSzGrow = ({
+        if embP != nil {
+            return [["if", ["u<", "new_sz", "min_sz"], ["set!", "new_sz", "min_sz"]]]
+        } else {
+            return [
+                [
+                    "while",
+                    ["and", ["u<", "new_sz", "min_sz"], ["u<", "new_sz", 1073741824]],
+                    ["set!", "new_sz", ["shl", "new_sz", 1]]
+                ],
+                ["if", ["u<", "new_sz", "min_sz"], ["set!", "new_sz", "min_sz"]]
+            ]
+        }
+    }())
+    let semiUpd = ({
+        if embP != nil {
+            return [
+                [
+                    "let",
+                    [["es", "i64", ["and", ["+", ["+", ["+", "live_o", ["shr", "live_o", 1]], 65536], 4095], -4096]]],
+                    ["if", ["u>", "es", "s_cur"], ["set!", "s_cur", "es"]]
+                ]
+            ]
+        } else {
+            return [
+                [
+                    "while",
+                    ["and", ["u<=", "s_cur", "s_need"], ["u<", "s_cur", 1073741824]],
+                    ["set!", "s_cur", ["shl", "s_cur", 1]]
+                ]
+            ]
+        }
+    }())
     let adaptNur = ({
         if adaptP != nil {
             return [
                 [
                     "if",
-                    ["and", ["!=", "ns", 0], ["u>=", "live_o", 131072], ["u<", ["-", "ne", "ns"], 2097152]],
+                    ["and", ["!=", "ns", 0], ["u>=", "live_o", 131072], ["u<", ["-", "ne", "ns"], nurCap]],
                     [
                         "let",
-                        [["tn", "i64", ["and", ["+", ["shl", "live_o", 2], 65535], -65536]]],
-                        ["if", ["u>", "tn", 2097152], ["set!", "tn", 2097152]],
+                        [["tn", "i64", nurTn]],
+                        ["if", ["u>", "tn", nurCap], ["set!", "tn", nurCap]],
                         [
                             "if",
                             ["u>", "tn", ["-", "ne", "ns"]],
@@ -5755,19 +5846,15 @@ private func xaBeWasmDietCompactGcRun(_ embP: Any?, _ adaptP: Any?) -> Any? {
             "let*",
             [
                 ["old_used", "i64", ["if", ["u>=", "ob", "os"], ["-", "ob", "os"], 0]],
-                ["extra_need", "i64", ["if", [">", "maj_req", 1], "maj_req", 0]],
-                ["need", "i64", ["+", ["+", ["+", "old_used", "used_n"], "extra_need"], 4096]],
+                ["copy_sz", "i64", ["+", "old_used", "used_n"]],
+                ["extra_need", "i64", extraE],
+                ["need", "i64", needE],
                 ["min_sz", "i64", ["and", ["+", "need", 4095], -4096]],
                 ["s0", "i64", s0Expr],
                 ["new_sz", "i64", ["if", ["u<", "s0", minG], minG, "s0"]],
                 ["new_old", "i64", 0]
             ],
-            [
-                "while",
-                ["and", ["u<", "new_sz", "min_sz"], ["u<", "new_sz", 1073741824]],
-                ["set!", "new_sz", ["shl", "new_sz", 1]]
-            ],
-            ["if", ["u<", "new_sz", "min_sz"], ["set!", "new_sz", "min_sz"]],
+            alUnquoteSplice(newSzGrow),
             [
                 "if",
                 ["and", [">", "extra_need", 0], ["u>", "new_sz", ["+", "min_sz", "nsz"]]],
@@ -5828,11 +5915,7 @@ private func xaBeWasmDietCompactGcRun(_ embP: Any?, _ adaptP: Any?) -> Any? {
                     ["tc-store", "old-start", "new_old"],
                     ["tc-store", "old-end", ["+", "new_old", "new_sz"]],
                     ["tc-store", "old-bump", "final_to"],
-                    [
-                        "while",
-                        ["and", ["u<=", "s_cur", "s_need"], ["u<", "s_cur", 1073741824]],
-                        ["set!", "s_cur", ["shl", "s_cur", 1]]
-                    ],
+                    alUnquoteSplice(semiUpd),
                     ["tc-store", "semi-size", "s_cur"],
                     ["tc-store", "gc-bytes-live", "live_o"],
                     ["tc-store", "remset-count", 0],
@@ -5863,6 +5946,7 @@ private func xaBeWasmDietCompactGcRun(_ embP: Any?, _ adaptP: Any?) -> Any? {
                         ["!=", "ns", 0],
                         ["progn", ["hp-set", "ns"], ["hl-set", "ne"], ["call-void", "rt_w1s_sync_arenas", "tc", "ns"]]
                     ],
+                    alUnquoteSplice(embRetry),
                     [
                         "call-void",
                         "rt_w1s_old_trim",
