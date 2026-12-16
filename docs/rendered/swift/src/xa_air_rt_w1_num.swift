@@ -834,7 +834,17 @@ func xaAirRtW1nLazyList(_ rs: Any?, _ kind: Any?, _ ntbl: Any?, _ acc: Any?) -> 
 func xaAirRtW1nExpandLazyTag(_ ltag: Any?) -> Any? {
     let kind = ltag.1.0
     let it = ltag.1.1.0
-    let ntbl = (kind == "w1n" ? xaAirRtW1nNtbl() : xaAirRtW1dBytesNtbl())
+    let ntbl = ({
+        if kind == "w1n" {
+            return xaAirRtW1nNtbl()
+        } else if kind == "w1d" {
+            return xaAirRtW1dBytesNtbl()
+        } else if kind == "w2p" {
+            return nil
+        } else {
+            fatalError("xa-air-rt-w1n: unknown lazy routine kind")
+        }
+    }())
     let nvec = xaAirRtW1nFillNmap(ntbl, [:])
     let smap = xaAirRtW1nMakeSmap(xaAirRtW1nStmpl())
     return xaAirRtW1nExpandOne(it, nvec, smap)

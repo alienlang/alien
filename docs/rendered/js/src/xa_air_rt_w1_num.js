@@ -1025,7 +1025,7 @@ function xaAirRtW1nLazyList(rs, kind, ntbl, acc) {
 function xaAirRtW1nExpandLazyTag(ltag) {
   const kind = head(tail(ltag));
   const it = head(tail(tail(ltag)));
-  const ntbl = (al_eq(kind, sym("w1n")) ? xaAirRtW1nNtbl() : xaAirRtW1dBytesNtbl());
+  const ntbl = (al_eq(kind, sym("w1n")) ? xaAirRtW1nNtbl() : (al_eq(kind, sym("w1d")) ? xaAirRtW1dBytesNtbl() : (al_eq(kind, sym("w2p")) ? null : (() => { throw new Error("xa-air-rt-w1n: unknown lazy routine kind"); })())));
   const nvec = xaAirRtW1nFillNmap(ntbl, new Map());
   const smap = xaAirRtW1nMakeSmap(xaAirRtW1nStmpl());
   return xaAirRtW1nExpandOne(it, nvec, smap);

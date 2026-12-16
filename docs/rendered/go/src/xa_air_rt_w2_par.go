@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8118,6 +8118,23 @@ func xaAirRtW2pRoutines() any {
 			xaAirRtW2pActorRoutines(),
 			xaAirRtW2pTcpRoutines(),
 			xaAirRtW2pPoolGrowRoutines(),
+			xaAirRtW2pSymSweepRoutines(),
+			xaAirRtW2pStSymCore(),
+		},
+	)
+}
+
+// Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable.
+func xaAirRtW2pRoutinesLazy() any {
+	return xaAirRtW2pConcat(
+		[]any{
+			xaAirRtW2pLockCodecRoutinesLazy(),
+			xaAirRtW2pXferRoutinesLazy(),
+			xaAirRtW2pSymRoutines(),
+			xaAirRtW2pPoolRoutinesLazy(),
+			xaAirRtW2pActorRoutines(),
+			xaAirRtW2pTcpRoutinesLazy(),
+			xaAirRtW2pPoolGrowRoutinesLazy(),
 			xaAirRtW2pSymSweepRoutines(),
 			xaAirRtW2pStSymCore(),
 		},

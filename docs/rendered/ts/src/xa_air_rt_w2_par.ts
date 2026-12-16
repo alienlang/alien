@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 51 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6025,6 +6025,21 @@ export function xaAirRtW2pRoutines(): unknown {
     xaAirRtW2pActorRoutines(),
     xaAirRtW2pTcpRoutines(),
     xaAirRtW2pPoolGrowRoutines(),
+    xaAirRtW2pSymSweepRoutines(),
+    xaAirRtW2pStSymCore()
+  ]);
+}
+
+/** Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable. */
+export function xaAirRtW2pRoutinesLazy(): unknown {
+  return xaAirRtW2pConcat([
+    xaAirRtW2pLockCodecRoutinesLazy(),
+    xaAirRtW2pXferRoutinesLazy(),
+    xaAirRtW2pSymRoutines(),
+    xaAirRtW2pPoolRoutinesLazy(),
+    xaAirRtW2pActorRoutines(),
+    xaAirRtW2pTcpRoutinesLazy(),
+    xaAirRtW2pPoolGrowRoutinesLazy(),
     xaAirRtW2pSymSweepRoutines(),
     xaAirRtW2pStSymCore()
   ]);
