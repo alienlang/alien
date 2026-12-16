@@ -1876,25 +1876,21 @@
                     (xa-cmod-emit-data (list 46 hi)))))
         (xa-be-x64-emit (list 180 xreg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))))
 
-;; Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`.
-(def xa-be-x64-emit-f64-bits-xmm (bits xreg st)
-  (if (equal bits 0)
-    (xa-be-x64-emit (list 168 xreg xreg) st)
-    (xa-be-x64-emit-pool-v16-load bits 0 "xbx_dfk_" xreg st)))
-
-;; Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
-;; via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+;; Emit an `f64` bit pattern into `xreg`: +0.0 uses `pxor`; leaf clones use `movabs r11 + movq`; else `.rodata` pool.
+(def xa-be-x64-emit-f64-bits-xmm (bits xreg leaf-p st)
+  (cond ((equal bits 0) (xa-be-x64-emit (list 168 xreg xreg) st))
+        (leaf-p (->> st (xa-be-x64-emit (list 4 11 bits)) (xa-be-x64-emit (list 79 xreg 11))))
+        (t (xa-be-x64-emit-pool-v16-load bits 0 "xbx_dfk_" xreg st))))
+;; Load `op` into `xreg`, narrowing to `f32` when `ety == "f32"` and emitting leaf `imm-f` bits inline without `.rodata`.
 (def xa-be-x64-load-op-xmm-pooled (op ety xreg loc-map vmap fr data-map st)
   (if (eq (xa-air-v-op-tag op) 'imm-f)
     (let ((bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 op))))
-      (if (equal bits 0)
-        (xa-be-x64-emit (list 168 xreg xreg) st)
-        (let ((st1 (xa-be-x64-emit-pool-v16-load bits 0 "xbx_dfk_" xreg st)))
+      (if (equal bits 0) (xa-be-x64-emit (list 168 xreg xreg) st)
+        (let ((st1 (xa-be-x64-emit-f64-bits-xmm bits xreg (not (null (xa-be-leaf-ctx-of data-map))) st)))
           (if (equal ety "f32") (xa-be-x64-emit (list 117 xreg xreg) st1) st1))))
     (let ((st1 (xa-be-x64-load-op-xmm op xreg loc-map vmap fr data-map st)))
       (if (and (equal ety "f32") (not (eq (xa-air-v-op-tag op) 'var)))
-        (xa-be-x64-emit (list 117 xreg xreg) st1)
-        st1))))
+        (xa-be-x64-emit (list 117 xreg xreg) st1) st1))))
 
 ;;; ============================================================================
 ;;; 8d. Cold-Join Load Duplication, Emergency-Scratch Elimination & Extra Folds

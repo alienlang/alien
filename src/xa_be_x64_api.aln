@@ -1337,7 +1337,7 @@
          (ctx (vec-set ctx1 16 (xa-be-x64-backedge-scrub-map air-l-fn ctx1)))
          (st0 (list nil nil (xa-dws-x64-reset cmod2)))
          (st1 (xa-be-x64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
-         (st2 (xa-be-x64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map st1))
+         (st2 (xa-be-x64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map use-cnt-m st1))
          (st3 (xa-be-x64-lower-blks-loop (car layout) air-l-fn ctx st2))
          (dbg-m (xa-dws-x64-map st3))
          (cold-ir (reverse (nth 1 st3)))

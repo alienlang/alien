@@ -2536,7 +2536,7 @@
           (->> (if (fx>= sx 0) st (xa-be-a64-load-op-fpr (car args) 30 loc-map vmap fr data-map st))
             (xa-be-a64-emit (list 'fcvtzs-xd r-d rs))
             (xa-be-a64-emit (list 'movz 16 32768 3))
-            (xa-be-a64-emit (list 'adds-i 31 r-d 1))
+            (xa-be-a64-emit (list 'cmn-i r-d 1))
             (xa-be-a64-emit (list 'csel r-d 16 r-d "vs"))
             (xa-be-a64-emit (list 'fcmp-d rs rs))
             (xa-be-a64-emit (list 'csel r-d 16 r-d "vs"))

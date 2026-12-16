@@ -28,7 +28,7 @@
 (def xa-be-leaf-md-prefix-p (s p) (and (stringp s) (fx>= (len s) (len p)) (string-eq-at s 0 p)))
 
 ;; Label of a label instruction (x86-64 `(0 l)`, AArch64 `(lbl l)`), or nil.
-(def xa-be-leaf-md-lbl (ins isa)
+(def- xa-be-leaf-md-lbl (ins isa)
   (if (and (pairp ins) (equal (car ins) (if (equal isa "x86-64") 0 'lbl))) (nth 1 ins) nil))
 
 ;; Collect `(c-sym . fast-insts)` for every `xa_lf_fast_<c-sym>` body of code (instructions after the fast label up to
@@ -43,18 +43,18 @@
         (xa-be-leaf-md-bodies (cdr code) isa acc)))))
 
 ;; `(insts . rest)`: the instructions of xs before label stop (insts nil when stop never appears).
-(def xa-be-leaf-md-until (xs isa stop acc)
+(def- xa-be-leaf-md-until (xs isa stop acc)
   (cond
     ((null xs) (cons nil nil))
     ((equal (xa-be-leaf-md-lbl (car xs) isa) stop) (cons (reverse acc) xs))
     (t (xa-be-leaf-md-until (cdr xs) isa stop (cons (car xs) acc)))))
 
 ;; Instructions of xs after label l (nil when absent).
-(def xa-be-leaf-md-after (xs isa l)
+(def- xa-be-leaf-md-after (xs isa l)
   (cond ((null xs) nil) ((equal (xa-be-leaf-md-lbl (car xs) isa) l) (cdr xs)) (t (xa-be-leaf-md-after (cdr xs) isa l))))
 
 ;; x86-64 save slots `(kind reg off)` read from the bailout stub's restores (`mov r, [rbp+off]` / `movsd x, [rbp+off]`).
-(def xa-be-x64-leaf-md-restores (xs acc)
+(def- xa-be-x64-leaf-md-restores (xs acc)
   (cond
     ((and (pairp xs) (equal (car (car xs)) 2) (equal (nth 2 (car xs)) 5))
      (xa-be-x64-leaf-md-restores (cdr xs) (cons (list 'g (nth 1 (car xs)) (nth 3 (car xs))) acc)))
@@ -63,7 +63,7 @@
     (t (reverse acc))))
 
 ;; AArch64 save slots read from the bailout stub's `ldur-x` / `ldur-d` restores via x29.
-(def xa-be-a64-leaf-md-restores (xs acc)
+(def- xa-be-a64-leaf-md-restores (xs acc)
   (cond
     ((and (pairp xs) (eq (car (car xs)) 'ldur-x) (equal (nth 2 (car xs)) 29))
      (xa-be-a64-leaf-md-restores (cdr xs) (cons (list 'g (nth 1 (car xs)) (nth 3 (car xs))) acc)))
@@ -72,11 +72,11 @@
     (t (reverse acc))))
 
 ;; x86-64 pushes after `push rbp; mov rbp, rsp` (callee-saved set in push order).
-(def xa-be-x64-leaf-md-pushes (xs acc)
+(def- xa-be-x64-leaf-md-pushes (xs acc)
   (if (and (pairp xs) (equal (car (car xs)) 18)) (xa-be-x64-leaf-md-pushes (cdr xs) (cons (nth 1 (car xs)) acc)) (reverse acc)))
 
 ;; AArch64 callee-saved registers of the `stp-off r1 r2 29 k` pairs after the allocation (an xzr partner skipped).
-(def xa-be-a64-leaf-md-pairs (xs acc)
+(def- xa-be-a64-leaf-md-pairs (xs acc)
   (if (and (pairp xs) (eq (car (car xs)) 'stp-off) (equal (nth 3 (car xs)) 29))
     (xa-be-a64-leaf-md-pairs (cdr xs) (let ((a1 (cons (nth 1 (car xs)) acc))) (if (equal (nth 2 (car xs)) 31) a1 (cons (nth 2 (car xs)) a1))))
     (reverse acc)))
@@ -116,10 +116,10 @@
   (cond ((null xs) nil) ((equal (xa-be-leaf-md-lbl (car xs) isa) l) t) (t (xa-be-leaf-md-has-lbl-p (cdr xs) isa l))))
 
 ;; Element i of xs, or nil.
-(def xa-be-leaf-md-nth (xs i) (if (fx< i (xa-list-len xs)) (nth i xs) nil))
+(def- xa-be-leaf-md-nth (xs i) (if (fx< i (xa-list-len xs)) (nth i xs) nil))
 
 ;; True when list xs begins with list p.
-(def xa-be-leaf-md-starts-p (xs p)
+(def- xa-be-leaf-md-starts-p (xs p)
   (cond ((null p) t) ((null xs) nil) ((equal (car xs) (car p)) (xa-be-leaf-md-starts-p (cdr xs) (cdr p))) (t nil)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -127,11 +127,11 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 
 ;; Byte size of instruction ins at absolute text offset pos.
-(def xa-be-leaf-md-size (ins pos isa)
+(def- xa-be-leaf-md-size (ins pos isa)
   (if (equal isa "x86-64") (xa-inst-size-opts ins pos nil) (xa-be-a64-form-size ins pos)))
 
 ;; Vector of the end offset (relative to base) of every instruction of xs, starting at absolute offset base.
-(def xa-be-leaf-md-ends (xs isa base pos acc)
+(def- xa-be-leaf-md-ends (xs isa base pos acc)
   (if (null xs)
     (xa-air-list-to-vec (reverse acc))
     (let ((np (fx+ pos (xa-be-leaf-md-size (car xs) pos isa))))
@@ -148,14 +148,14 @@
       (t (fx+ 2 (fx+ (if alloc-p 1 0) (fxshr (fx+ k 1) 1)))))))
 
 ;; Epilogue instruction count before the tail (x86-64 `[add] pops pop-rbp`; AArch64 `ldp pairs, mov sp, ldp-post`).
-(def xa-be-leaf-md-epi-n (d)
+(def- xa-be-leaf-md-epi-n (d)
   (let ((k (xa-list-len (xa-be-leaf-desc-cs d))))
     (if (equal (xa-be-leaf-desc-isa d) "x86-64")
       (fx+ k (if (fx> (xa-be-leaf-desc-n d) 0) 2 1))
       (fx+ (fxshr (fx+ k 1) 1) 2))))
 
 ;; Epilogues `(kind start ends)` of the code vector: one per `ret` or bailout jump to slow (framed bodies only).
-(def xa-be-leaf-md-epis (code ends i d slow acc)
+(def- xa-be-leaf-md-epis (code ends i d slow acc)
   (if (fx>= i (vec-len code))
     (reverse acc)
     (let* ((ins (vec-ref code i)) (isa (xa-be-leaf-desc-isa d))
@@ -218,7 +218,7 @@
     (t -1)))
 
 ;; One record `#(c-sym c-off fast-off slow-off slow-end isa abi tier desc pro-ends epis)` or nil.
-(def xa-be-leaf-md-record (c-sym insts defs text-sz isa abi text)
+(def- xa-be-leaf-md-record (c-sym insts defs text-sz isa abi text)
   (let* ((c-off (xa-be-leaf-md-off defs c-sym))
          (fast-off (xa-be-leaf-md-off defs (xa-be-leaf-fast-lbl c-sym)))
          (slow-off (xa-be-leaf-md-off defs (xa-be-leaf-slow-lbl c-sym)))
@@ -236,14 +236,14 @@
             (if (xa-be-leaf-desc-framed-p d) (xa-be-leaf-md-epis code ends 0 d (xa-be-leaf-slow-lbl c-sym) nil) nil)))))))
 
 ;; Records of every fast body of code in a bundle (isa "x86-64" or "aarch64").
-(def xa-be-leaf-md-records (bodies defs text-sz isa abi text acc)
+(def- xa-be-leaf-md-records (bodies defs text-sz isa abi text acc)
   (if (null bodies)
     (reverse acc)
     (let ((r (xa-be-leaf-md-record (car (car bodies)) (cdr (car bodies)) defs text-sz isa abi text)))
       (xa-be-leaf-md-records (cdr bodies) defs text-sz isa abi text (if (null r) acc (cons r acc))))))
 
 ;; Byte length of an ObjBundle text payload.
-(def xa-be-leaf-md-text-len (p)
+(def- xa-be-leaf-md-text-len (p)
   (cond ((stringp p) (string-length p)) (t (xa-obj-elf-payload-len p))))
 
 ;; Attach the leaf metadata of the final code: ObjBundle field 16 gets the Section 6.3 gate payload (one record per
@@ -276,16 +276,16 @@
   (if (fx<= n 0) acc (xa-be-leaf-md-u (fxshr v 8) (fx- n 1) (cons (fxand v 255) acc))))
 
 ;; Push a list of u16 values.
-(def xa-be-leaf-md-u16s (xs acc) (if (null xs) acc (xa-be-leaf-md-u16s (cdr xs) (xa-be-leaf-md-u (car xs) 2 acc))))
+(def- xa-be-leaf-md-u16s (xs acc) (if (null xs) acc (xa-be-leaf-md-u16s (cdr xs) (xa-be-leaf-md-u (car xs) 2 acc))))
 
 ;; Push the bytes of string s.
 (def xa-be-leaf-md-str (s i acc) (if (fx>= i (len s)) acc (xa-be-leaf-md-str s (fx+ i 1) (cons (char-code-at s i) acc))))
 
 ;; Push zero padding until the byte count n is a multiple of 4.
-(def xa-be-leaf-md-pad4 (n acc) (if (fx= (fxand n 3) 0) acc (xa-be-leaf-md-pad4 (fx+ n 1) (cons 0 acc))))
+(def- xa-be-leaf-md-pad4 (n acc) (if (fx= (fxand n 3) 0) acc (xa-be-leaf-md-pad4 (fx+ n 1) (cons 0 acc))))
 
 ;; Encode one record onto reversed acc.
-(def xa-be-leaf-md-enc-rec (r acc)
+(def- xa-be-leaf-md-enc-rec (r acc)
   (let* ((d (vec-ref r 8))
          (cs (xa-be-leaf-desc-cs d))
          (sv (xa-be-leaf-desc-saves d))
@@ -307,27 +307,27 @@
       (xa-be-leaf-md-enc-saves sv)
       (xa-be-leaf-md-u16s pro)
       (xa-be-leaf-md-enc-epis epis))))
-(def xa-be-leaf-md-enc-bytes (xs acc) (if (null xs) acc (xa-be-leaf-md-enc-bytes (cdr xs) (cons (car xs) acc))))
-(def xa-be-leaf-md-enc-saves (sv acc)
+(def- xa-be-leaf-md-enc-bytes (xs acc) (if (null xs) acc (xa-be-leaf-md-enc-bytes (cdr xs) (cons (car xs) acc))))
+(def- xa-be-leaf-md-enc-saves (sv acc)
   (if (null sv) acc
     (xa-be-leaf-md-enc-saves (cdr sv)
       (xa-be-leaf-md-u (fxand (nth 2 (car sv)) 65535) 2 (cons (nth 1 (car sv)) (cons (if (eq (nth 0 (car sv)) 'g) 0 1) acc))))))
-(def xa-be-leaf-md-enc-epis (es acc)
+(def- xa-be-leaf-md-enc-epis (es acc)
   (if (null es) acc
     (let ((e (car es)))
       (xa-be-leaf-md-enc-epis (cdr es)
         (xa-be-leaf-md-u16s (nth 2 e) (xa-be-leaf-md-u (nth 1 e) 2 (cons (xa-list-len (nth 2 e)) (cons (nth 0 e) acc))))))))
 
 ;; Encode records as the metadata desc bytes (header + records + padding).
-(def xa-be-leaf-md-encode (recs)
+(def- xa-be-leaf-md-encode (recs)
   (let* ((body (xa-be-leaf-md-enc-recs recs (xa-be-leaf-md-u (xa-list-len recs) 4 (xa-be-leaf-md-u 1 4 nil))))
          (padded (xa-be-leaf-md-pad4 (xa-list-len body) body)))
     (xa-dwc-bytes padded)))
-(def xa-be-leaf-md-enc-recs (rs acc) (if (null rs) acc (xa-be-leaf-md-enc-recs (cdr rs) (xa-be-leaf-md-enc-rec (car rs) acc))))
+(def- xa-be-leaf-md-enc-recs (rs acc) (if (null rs) acc (xa-be-leaf-md-enc-recs (cdr rs) (xa-be-leaf-md-enc-rec (car rs) acc))))
 
 ;; Little-endian unsigned n-byte read of string s at off.
 (def xa-be-leaf-md-rd (s off n) (xa-be-leaf-md-rd-loop s off (fx- n 1) 0))
-(def xa-be-leaf-md-rd-loop (s off i acc)
+(def- xa-be-leaf-md-rd-loop (s off i acc)
   (if (fx< i 0) acc (xa-be-leaf-md-rd-loop s off (fx- i 1) (fxor (fxshl acc 8) (char-code-at s (fx+ off i))))))
 
 ;; Decode metadata desc bytes into records `#(name c-off fast-off slow-off slow-end isa abi tier flags n cs saves pro
@@ -336,7 +336,7 @@
   (if (or (not (stringp s)) (fx< (string-length s) 8) (not (fx= (xa-be-leaf-md-rd s 0 4) 1)))
     nil
     (xa-be-leaf-md-dec-recs s 8 (xa-be-leaf-md-rd s 4 4) nil)))
-(def xa-be-leaf-md-dec-recs (s p k acc)
+(def- xa-be-leaf-md-dec-recs (s p k acc)
   (let ((sz (string-length s)))
     (cond
       ((fx<= k 0) (reverse acc))
@@ -361,14 +361,14 @@
                          (xa-be-leaf-md-dec-u16s s q3 npro nil)
                          (car er))
                        acc))))))))))
-(def xa-be-leaf-md-dec-bytes (s p n acc) (if (fx<= n 0) (reverse acc) (xa-be-leaf-md-dec-bytes s (fx+ p 1) (fx- n 1) (cons (char-code-at s p) acc))))
-(def xa-be-leaf-md-dec-u16s (s p n acc) (if (fx<= n 0) (reverse acc) (xa-be-leaf-md-dec-u16s s (fx+ p 2) (fx- n 1) (cons (xa-be-leaf-md-rd s p 2) acc))))
-(def xa-be-leaf-md-dec-saves (s p n acc)
+(def- xa-be-leaf-md-dec-bytes (s p n acc) (if (fx<= n 0) (reverse acc) (xa-be-leaf-md-dec-bytes s (fx+ p 1) (fx- n 1) (cons (char-code-at s p) acc))))
+(def- xa-be-leaf-md-dec-u16s (s p n acc) (if (fx<= n 0) (reverse acc) (xa-be-leaf-md-dec-u16s s (fx+ p 2) (fx- n 1) (cons (xa-be-leaf-md-rd s p 2) acc))))
+(def- xa-be-leaf-md-dec-saves (s p n acc)
   (if (fx<= n 0) (reverse acc)
     (let ((o (xa-be-leaf-md-rd s (fx+ p 2) 2)))
       (xa-be-leaf-md-dec-saves s (fx+ p 4) (fx- n 1)
         (cons (list (if (fx= (char-code-at s p) 0) 'g 'f) (char-code-at s (fx+ p 1)) (if (fx>= o 32768) (fx- o 65536) o)) acc)))))
-(def xa-be-leaf-md-dec-epis (s p n sz acc)
+(def- xa-be-leaf-md-dec-epis (s p n sz acc)
   (cond
     ((fx<= n 0) (cons (reverse acc) p))
     ((fx> (fx+ p 4) sz) 'bad)
@@ -385,24 +385,24 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 
 ;; DWARF register number of x86-64 register id r (Alien ids rax rcx rdx rbx rsp rbp rsi rdi r8..r15).
-(def xa-be-leaf-cfi-x64-dw (r) (if (fx< r 8) (nth r '(0 2 1 3 7 6 4 5)) r))
+(def- xa-be-leaf-cfi-x64-dw (r) (if (fx< r 8) (nth r '(0 2 1 3 7 6 4 5)) r))
 
 ;; Push a ULEB128 value onto the reversed op list.
-(def xa-be-leaf-cfi-uleb (v acc) (xa-dwc-uleb v acc))
+(def- xa-be-leaf-cfi-uleb (v acc) (xa-dwc-uleb v acc))
 
 ;; `DW_CFA_same_value r` (0x08) for each register of rs.
-(def xa-be-leaf-cfi-same (rs acc) (if (null rs) acc (xa-be-leaf-cfi-same (cdr rs) (xa-be-leaf-cfi-uleb (car rs) (cons 8 acc)))))
+(def- xa-be-leaf-cfi-same (rs acc) (if (null rs) acc (xa-be-leaf-cfi-same (cdr rs) (xa-be-leaf-cfi-uleb (car rs) (cons 8 acc)))))
 
 ;; `DW_CFA_offset r, f` (0x80 | r) with factored offset f.
-(def xa-be-leaf-cfi-off (r f acc) (xa-be-leaf-cfi-uleb f (cons (fxor 128 r) acc)))
+(def- xa-be-leaf-cfi-off (r f acc) (xa-be-leaf-cfi-uleb f (cons (fxor 128 r) acc)))
 
 ;; Advance from loc to pc (code units of `unit` bytes): `(new-loc . acc)`.
-(def xa-be-leaf-cfi-adv (loc pc unit acc)
+(def- xa-be-leaf-cfi-adv (loc pc unit acc)
   (if (fx<= pc loc) (cons loc acc) (cons pc (xa-dwc-emit-advance (/ (fx- pc loc) unit) acc))))
 
 ;; Reversed CFI ops of a decoded record (see `xa-be-leaf-md-decode`): a frameless body keeps the CIE rule (one
 ;; `DW_CFA_nop`); a framed body gets the initial same_value rows, per-prologue rows and per-epilogue rows.
-(def xa-be-leaf-cfi-ops (r)
+(def- xa-be-leaf-cfi-ops (r)
   (cond
     ((fx= (fxand (vec-ref r 8) 1) 0) (list 0))
     ((equal (vec-ref r 5) "x86-64") (xa-be-leaf-cfi-x64 r))
@@ -410,7 +410,7 @@
 
 ;; x86-64: initial same_value rbp + <cs>; after `push rbp`: def_cfa_offset 16, offset rbp at CFA-16; after
 ;; `mov rbp, rsp`: def_cfa_register rbp; after each `push <cs_i>` (1-based i): offset <cs_i> at CFA-(16+8i).
-(def xa-be-leaf-cfi-x64 (r)
+(def- xa-be-leaf-cfi-x64 (r)
   (let* ((cs (xa-be-leaf-cfi-x64-dws (vec-ref r 10) nil)) (pro (vec-ref r 12))
          (a0 (xa-be-leaf-cfi-same (cons 6 cs) nil))
          (s1 (xa-be-leaf-cfi-adv 0 (nth 0 pro) 1 a0))
@@ -419,8 +419,8 @@
          (a2 (xa-be-leaf-cfi-uleb 6 (cons 13 (cdr s2))))
          (s3 (xa-be-leaf-cfi-x64-pushes cs (cdr (cdr pro)) 3 (car s2) a2)))
     (cdr (xa-be-leaf-cfi-x64-epis (vec-ref r 13) cs (car s3) (cdr s3)))))
-(def xa-be-leaf-cfi-x64-dws (rs acc) (if (null rs) (reverse acc) (xa-be-leaf-cfi-x64-dws (cdr rs) (cons (xa-be-leaf-cfi-x64-dw (car rs)) acc))))
-(def xa-be-leaf-cfi-x64-pushes (cs pro f loc acc)
+(def- xa-be-leaf-cfi-x64-dws (rs acc) (if (null rs) (reverse acc) (xa-be-leaf-cfi-x64-dws (cdr rs) (cons (xa-be-leaf-cfi-x64-dw (car rs)) acc))))
+(def- xa-be-leaf-cfi-x64-pushes (cs pro f loc acc)
   (if (or (null cs) (null pro))
     (cons loc acc)
     (let ((s (xa-be-leaf-cfi-adv loc (car pro) 1 acc)))
@@ -428,7 +428,7 @@
 
 ;; x86-64 epilogues: remember_state at the start; after `add rsp, N` no change; after each `pop <cs>` same_value;
 ;; after `pop rbp` def_cfa rsp+8 and same_value rbp; restore_state after the `ret` / `jmp xa_lf_slow_<c-sym>`.
-(def xa-be-leaf-cfi-x64-epis (es cs loc acc)
+(def- xa-be-leaf-cfi-x64-epis (es cs loc acc)
   (if (null es)
     (cons loc acc)
     (let* ((e (car es)) (ends (nth 2 e)) (m (xa-list-len ends))
@@ -440,19 +440,19 @@
            (a2 (xa-be-leaf-cfi-same (list 6) (xa-be-leaf-cfi-uleb 8 (xa-be-leaf-cfi-uleb 7 (cons 12 (cdr s2))))))
            (s3 (xa-be-leaf-cfi-adv (car s2) (nth (fx- m 1) ends) 1 a2)))
       (xa-be-leaf-cfi-x64-epis (cdr es) cs (car s3) (cons 11 (cdr s3))))))
-(def xa-be-leaf-cfi-x64-pops (rs ends loc acc)
+(def- xa-be-leaf-cfi-x64-pops (rs ends loc acc)
   (if (or (null rs) (null ends))
     (cons loc acc)
     (let ((s (xa-be-leaf-cfi-adv loc (car ends) 1 acc)))
       (xa-be-leaf-cfi-x64-pops (cdr rs) (cdr ends) (car s) (xa-be-leaf-cfi-same (list (car rs)) (cdr s))))))
 
 ;; The list xs without its first n elements.
-(def xa-be-leaf-md-drop (xs n) (if (or (null xs) (fx<= n 0)) xs (xa-be-leaf-md-drop (cdr xs) (fx- n 1))))
+(def- xa-be-leaf-md-drop (xs n) (if (or (null xs) (fx<= n 0)) xs (xa-be-leaf-md-drop (cdr xs) (fx- n 1))))
 
 ;; AArch64: initial same_value x29, x30, <cs>; after `stp x29, x30, [sp, #-16]!`: def_cfa_offset 16, offset x29 at
 ;; CFA-16, x30 at CFA-8; after `mov x29, sp`: def_cfa_register x29; after pair j (`[x29, #-16(j+1)]`): offsets of its
 ;; registers at CFA-(32+16j) and CFA-(24+16j) (an xzr partner gets no row).
-(def xa-be-leaf-cfi-a64 (r)
+(def- xa-be-leaf-cfi-a64 (r)
   (let* ((cs (vec-ref r 10)) (pro (vec-ref r 12))
          (a0 (xa-be-leaf-cfi-same (cons 29 (cons 30 cs)) nil))
          (s1 (xa-be-leaf-cfi-adv 0 (nth 0 pro) 4 a0))
@@ -461,7 +461,7 @@
          (a2 (xa-be-leaf-cfi-uleb 29 (cons 13 (cdr s2))))
          (s3 (xa-be-leaf-cfi-a64-pairs cs (xa-be-leaf-md-drop pro (if (fx> (vec-ref r 9) 0) 3 2)) 4 (car s2) a2)))
     (cdr (xa-be-leaf-cfi-a64-epis (vec-ref r 13) cs (car s3) (cdr s3)))))
-(def xa-be-leaf-cfi-a64-pairs (cs pro f loc acc)
+(def- xa-be-leaf-cfi-a64-pairs (cs pro f loc acc)
   (if (or (null cs) (null pro))
     (cons loc acc)
     (let* ((s (xa-be-leaf-cfi-adv loc (car pro) 4 acc))
@@ -472,7 +472,7 @@
 ;; AArch64 epilogues: remember_state; after each `ldp` pair same_value for its registers; after `mov sp, x29`
 ;; def_cfa sp+16; after `ldp x29, x30, [sp], #16` def_cfa_offset 0 + same_value x29 + same_value x30; restore_state
 ;; after the `ret` / `b xa_lf_slow_<c-sym>` (an advance past that 4-byte instruction precedes it).
-(def xa-be-leaf-cfi-a64-epis (es cs loc acc)
+(def- xa-be-leaf-cfi-a64-epis (es cs loc acc)
   (if (null es)
     (cons loc acc)
     (let* ((e (car es)) (ends (nth 2 e)) (m (xa-list-len ends)) (np (fxshr (fx+ (xa-list-len cs) 1) 1))
@@ -484,7 +484,7 @@
            (a3 (xa-be-leaf-cfi-same (list 29 30) (xa-be-leaf-cfi-uleb 0 (cons 14 (cdr s3)))))
            (s4 (xa-be-leaf-cfi-adv (car s3) (nth (fx- m 1) ends) 4 a3)))
       (xa-be-leaf-cfi-a64-epis (cdr es) cs (car s4) (cons 11 (cdr s4))))))
-(def xa-be-leaf-cfi-a64-lpairs (cs ends loc acc)
+(def- xa-be-leaf-cfi-a64-lpairs (cs ends loc acc)
   (if (or (null cs) (null ends))
     (cons loc acc)
     (let ((s (xa-be-leaf-cfi-adv loc (car ends) 4 acc)))
@@ -505,12 +505,12 @@
                 ((and g (fx= (nth 1 f) (fx- (vec-ref g 2) (vec-ref g 1)))) (list (nth 0 f) (nth 1 f) (xa-be-leaf-cfi-guard-ops g)))
                 (t f))
               acc)))))
-(def xa-be-leaf-cfi-find (recs off k)
+(def- xa-be-leaf-cfi-find (recs off k)
   (cond ((null recs) nil) ((fx= (vec-ref (car recs) k) off) (car recs)) (t (xa-be-leaf-cfi-find (cdr recs) off k))))
 
 ;; Reversed CFI ops of the frameless `c-sym` guard of record r: the initial `DW_CFA_same_value` rows of its framed fast
 ;; body (x86-64 rbp and every `<cs_i>`, AArch64 x29, x30 and every `<cs_i>`), or the CIE rule for a frameless fast body.
-(def xa-be-leaf-cfi-guard-ops (r)
+(def- xa-be-leaf-cfi-guard-ops (r)
   (cond
     ((fx= (fxand (vec-ref r 8) 1) 0) (list 0))
     ((equal (vec-ref r 5) "x86-64") (xa-be-leaf-cfi-same (cons 6 (xa-be-leaf-cfi-x64-dws (vec-ref r 10) nil)) nil))
