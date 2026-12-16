@@ -32,7 +32,8 @@
           parse-try-clauses parse-for-bounds
           join-array-p array-search-p array-concat-p
           PrimRes PText PBool PNum PTexts PThrow PFatal
-          prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop)
+          prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop
+          arr-to-num-p dom-parent-map)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -863,37 +864,46 @@
                     (cat "ERR_LIMIT: JS string method " m " exceeds 64 KiB cap"))))
          (_ (PThrow (cat "TypeError: unsupported method " m)))))))
 
-  ;; Metered recursive `Array.prototype.join` on `RealmCore` (enforces depth <= 128, 64 KiB cap, and fuel/heap).
+  ;; O(out) single-pass metered iterative loop backing `join-array-core` (depth <= 64, cap <= 64 KiB, fuel/heap per element).
+  (def- (join-array-core-iter a) ((stk (list (tuple (vec a) i64 str))) (depth i64) (sb !strbuf) (cap i64) (c RealmCore)
+                                  (lims lim/BrowserLimits)
+                                  (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str)))
+      -> (res/Result (pair str RealmCore) str)
+    (if (null stk)
+      (res/Ok (cons (strbuf-to-str sb) c))
+      (let* ((fr (car stk)) (rest (cdr stk))
+             (xs (at fr 0)) (i (at fr 1)) (sep (at fr 2)))
+        (if (fx>= i (len xs))
+          (join-array-core-iter rest (fx- depth 1) sb cap c lims is-arr is-nullish to-s)
+          (let ((k (if (fx> i 0) (len sep) 0)))
+            (if (fx> (fx+ (strbuf-len sb) k) cap)
+              (res/Err "ERR_LIMIT: Array.join output exceeds cap")
+              (match (core-charge c (fx+ 1 (fx/ k 16)) k lims)
+                ((res/Err e) (res/Err e))
+                ((res/Ok c1)
+                 (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb sep) sb))
+                        (nxt-stk (cons (vec xs (fx+ i 1) sep) rest))
+                        (v (at xs i)) (sub (is-arr v)))
+                   (if (not (null sub))
+                     (if (fx>= depth 64)
+                       (res/Err "ERR_VM_DEPTH: JS array join depth exceeded")
+                       (join-array-core-iter (cons (vec sub 0 ",") nxt-stk) (fx+ depth 1) s1 cap c1 lims is-arr is-nullish to-s))
+                     (let* ((text (if (is-nullish v) "" (to-s v))) (tn (len text)))
+                       (if (fx> (fx+ (strbuf-len s1) tn) cap)
+                         (res/Err "ERR_LIMIT: Array.join output exceeds cap")
+                         (match (core-charge c1 (fx/ tn 16) tn lims)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok c2)
+                            (join-array-core-iter nxt-stk depth (strbuf-push-str! s1 text) cap c2 lims is-arr is-nullish to-s)))))))))))))))
+
+  ;; Metered single-pass `Array.prototype.join` on `RealmCore` (enforces depth <= 64, 64 KiB cap, and fuel/heap).
   (def (join-array-core a) ((xs (vec a)) (i i64) (sep str) (sb !strbuf) (cap i64) (c RealmCore)
                             (lims lim/BrowserLimits) (depth i64)
                             (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str)))
       -> (res/Result (pair str RealmCore) str)
-    (cond
-      ((fx> depth 64) (res/Err "ERR_VM_DEPTH: JS array join depth exceeded"))
-      ((fx>= i (len xs)) (res/Ok (cons (strbuf-to-str sb) c)))
-      (t
-       (let* ((k (if (fx= i 0) 0 (len sep))) (left (fx- (fx- cap (strbuf-len sb)) k)))
-         (if (fx< left 0)
-           (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-           (match (core-charge c 1 0 lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok c1)
-              (let* ((v (at xs i)) (sub (is-arr v))
-                     (pr (if (not (null sub))
-                           (join-array-core sub 0 "," (strbuf-new 32) left c1 lims (fx+ depth 1) is-arr is-nullish to-s)
-                           (res/Ok (cons (if (is-nullish v) "" (to-s v)) c1)))))
-                (match pr
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok p2)
-                   (let ((text (car p2)) (c2 (cdr p2)))
-                     (if (fx> (len text) left)
-                       (res/Err "ERR_LIMIT: Array.join output exceeds cap")
-                       (let ((n (fx+ k (len text))))
-                         (match (core-charge c2 (fx/ n 16) n lims)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok c3)
-                            (let (((out !strbuf) (if (fx= i 0) sb (strbuf-push-str! sb sep))))
-                              (join-array-core xs (fx+ i 1) sep (strbuf-push-str! out text) cap c3 lims depth is-arr is-nullish to-s)))))))))))))))))
+    (if (fx> depth 64)
+      (res/Err "ERR_VM_DEPTH: JS array join depth exceeded")
+      (join-array-core-iter (list (vec xs i sep)) depth sb cap c lims is-arr is-nullish to-s)))
 
   ;; Metered linear `Array.prototype.indexOf`/`includes` scan on `RealmCore`.
   (def (array-search-core a) ((xs (vec a)) (i i64) (target a) (c RealmCore) (lims lim/BrowserLimits)
@@ -925,4 +935,25 @@
       ((equal prop "id") (cons 1 id-s))
       ((equal prop "tagName") (cons 1 (bytes-ascii-upcase (jsdomnode-tag nd))))
       (t (let ((ak (bi/elem-attr-key prop)))
-           (if (not (equal ak "")) (cons 1 (get-or (jsdomnode-attrs nd) ak "")) (cons 0 "")))))))
+           (if (not (equal ak "")) (cons 1 (get-or (jsdomnode-attrs nd) ak "")) (cons 0 ""))))))
+
+  ;; O(1) ECMA-262 ToNumber for arrays: `[]` -> 0, len >= 2 -> NaN (joined string contains `,`), `[x]` -> ToString->ToNumber.
+  (def- (arr-to-num-go a) ((xs (vec a)) (d i64) (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str))) -> f64
+    (cond ((or (fx> d 64) (fx> (len xs) 1)) (f64/ 0.0 0.0))
+          ((fx= (len xs) 0) 0.0)
+          (t (let* ((v (at xs 0)) (ch (is-arr v)))
+               (cond ((is-nullish v) 0.0)
+                     ((not (null ch)) (arr-to-num-go ch (fx+ d 1) is-arr is-nullish to-s))
+                     (t (bi/str-to-num (to-s v))))))))
+
+  (def (arr-to-num-p a) ((xs (vec a)) (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str))) -> f64
+    (arr-to-num-go xs 0 is-arr is-nullish to-s))
+
+  ;; Build child -> parent ID map over a DOM table for event bubbling.
+  (def- dom-parent-kids ((pid str) (kids (list str)) (acc (map str str))) -> (map str str)
+    (if (null kids) acc (dom-parent-kids pid (cdr kids) (put acc (car kids) pid))))
+
+  (def dom-parent-map ((dom (map str JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let* ((k (car ks)) (nd (get dom k)) (acc1 (dom-parent-kids k (jsdomnode-children nd) acc)))
+        (dom-parent-map dom (cdr ks) acc1)))))

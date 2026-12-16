@@ -378,21 +378,8 @@
               ((res/Err e) (if (equal e "BAIL") (js/js-exec-source-no-flush src realm limits) (res/Err e)))))))))
   ;; --- Forgiving web runtime: pure JNative builtins, bounded JSON, source-level statement runner, state snapshot ---
 
-  ;; Value of a JsVal as a number (ES ToNumber subset: decimal, Infinity, or 0x/0o/0b strings, otherwise NaN).
-  (def- nat-num ((v js/JsVal)) -> f64
-    (match v
-      ((js/JNum x) x)
-      ((js/JBool b) (if b 1.0 0.0))
-      ((js/JNull) 0.0)
-      ((js/JStr s)
-       (let* ((n (len s))
-              (rx (bi/radix-literal s))
-              (r (if (cdr rx) (cons (car rx) n) (bi/num-prefix s 0 n))))
-         (cond
-           ((< (cdr r) 0) (if (= (bi/js-skip-ws s 0 n) n) 0.0 (f64/ 0.0 0.0)))
-           ((= (bi/js-skip-ws s (cdr r) n) n) (car r))
-           (t (f64/ 0.0 0.0)))))
-      (_ (f64/ 0.0 0.0))))
+  ;; Value of a JsVal as a number (shared whole-string + array ECMA-262 ToNumber in `browser.js_vm`).
+  (def- nat-num ((v js/JsVal)) -> f64 (js/js-to-num v))
 
   ;; ECMA-262 ToInt32(x): NaN, +/-0, and +/-Infinity map to 0; finite values truncate toward zero modulo 2^32 into [-2^31, 2^31 - 1].
   (def- nat-to-int32 ((x f64)) -> i64
