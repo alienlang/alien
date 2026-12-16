@@ -12,7 +12,7 @@
           run-dynamic-pool run-solo-task run-cachegrind-tasks
           result-field verified-p gc-field gc-lines
           scan-uint scan-digits secs-to-us tail-text
-          cold-env par-compile-env warm-env clean-env-argv compile-env-argv
+          cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
           build-rss-helper sort-desc add-sample add-err
           perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
 
@@ -874,15 +874,23 @@
           (cons "ALIEN_NO_DERIVED_CACHE" "1")
           (cons "ALIEN_SCRIPT_NO_CACHE" "1")))
 
+  ;; Cold environment for pinned 1-core compile probes: disables background pool workers so taskset-pinned
+  ;; compiles do not time-slice a second worker thread on 1 CPU (eliminating +12..41% work-steal RSS jitter).
+  (def single-compile-env () -> (list any)
+    (cons (cons "ALIEN_POOL_MAX_WORKERS" "1")
+          (cons (cons "ALIEN_PAR_WORKERS" "1") (cold-env))))
+
   ;; Cold environment for solo par-compile probes: caps worker parallelism at 8 total threads (clamped by
   ;; allowed CPUs; default static ELF pool allows up to 15 helpers) to reduce high-core RSS wake-up variance.
   (def par-compile-env () -> (list any)
     (cons (cons "ALIEN_POOL_MAX_WORKERS" "8")
           (cons (cons "ALIEN_PAR_WORKERS" "8") (cold-env))))
 
-  ;; Environment overrides pointing all compiler caches into an isolated warm cache directory.
+  ;; Environment overrides pointing all compiler caches into an isolated warm cache directory (pinned 1-core).
   (def warm-env ((cache-dir str)) -> (list any)
-    (list (cons "ALIEN_DERIVED_CACHE" cache-dir)
+    (list (cons "ALIEN_POOL_MAX_WORKERS" "1")
+          (cons "ALIEN_PAR_WORKERS" "1")
+          (cons "ALIEN_DERIVED_CACHE" cache-dir)
           (cons "ALIEN_MACRO_CACHE" (cat cache-dir "/macros"))
           (cons "ALIEN_MOD_CACHE" (cat cache-dir "/mods"))
           (cons "ALIEN_SCRIPT_CACHE" (cat cache-dir "/scripts"))))

@@ -95,10 +95,10 @@ Top-level keys (unknown keys rejected in v3):
   - `AlienDW` (`bench/dw/bench_dw.aln`), `AlienAudio DSP` (`examples/audio_rt/studio/opus_audition_wasm.aln`), `AlienOS/AlienFS` (`examples/alien_os/fs_wasm.aln`, `bench/alien_os/alienfs_bench.aln`), `AlienGames` (`examples/games/hyperion_3d/hyperion_3d_wasm.aln`), `AlienBrowser Full` and `_slim` (`examples/alien_browser/browser_wasm.aln`, `browser_wasm_slim.aln`), `Alien-ML Mobile` (`lib/ml_mobile/kernels_q8.aln`), `AlienTouch Swift/Kotlin codegen` (`examples/touch/emit_swift.aln`, `emit_kotlin.aln`), `SciComp` (`bench/scicomp/bench_scicomp.aln` + `bench/perf_guard/scicomp.aln`), Wasm32 media (`lib/media_ffi_decode_wasm.aln`, `lib/media_ffi_full_wasm.aln`), all 11/11 AWFY benchmarks, and multi-worker ACR (`ALIEN_ACR_WORKERS=4` in `bench/perf_guard/actors.aln`).
 - **Developer-loop metrics:**
   - `-O0` compiles (`hello_o0_x64`, `deltablue_o0_x64`).
-  - Warm incremental compile (reusing macro/module cache on `deltablue_o2_x64`).
+  - Warm incremental compile (reusing macro/module cache on `deltablue_o2_x64`, pinned 1-core with `ALIEN_POOL_MAX_WORKERS=1` / `ALIEN_PAR_WORKERS=1`).
   - `alien-ir-verify` timing (`tools.ir_verify_richards`).
   - Live `AMDP v1` patch-to-apply latency (`bench/perf_guard/amdp_guard.aln`).
-  - Solo unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`, capped to at most 8 total threads via `ALIEN_POOL_MAX_WORKERS=8` / `ALIEN_PAR_WORKERS=8` to reduce high-core worker wake-up RSS variance).
+  - Solo unpinned parallel compiler speed and peak RSS (`compile.deltablue_o2_x64_par`, capped to at most 8 total threads via `ALIEN_POOL_MAX_WORKERS=8` / `ALIEN_PAR_WORKERS=8` to reduce high-core worker wake-up RSS variance). All taskset-pinned 1-core measured compiles use `single-compile-env` (`ALIEN_POOL_MAX_WORKERS=1` / `ALIEN_PAR_WORKERS=1`) so 1-CPU pinned compiles do not spawn a background worker thread on the same core, keeping run-to-run RSS variance under ~1% without serializing Phase 1.
   - Enforced startup latency (`startup.hello`, `startup.eval`).
 
 ## 7. Scheduler, Timing Targets, and Verification Acceptance Criteria
