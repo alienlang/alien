@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 115 fns, 17 structs | 70 effectful]
+// [Alien pure view (rust) | 120 fns, 17 structs | 71 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -21,6 +21,8 @@ pub mod acr_http_pool {
     // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close, httppoolreqopts, make-httppoolreqopts, httppoolreqopts-p, httppoolreqopts-deadline-ns, httppoolreqopts-max-header-bytes, httppoolreqopts-max-response-bytes, httppoolreqopts-no-reuse, http-pool-req-opts-default, httppoolrespex, make-httppoolrespex, httppoolrespex-p, httppoolrespex-status, httppoolrespex-header-list, httppoolrespex-head-bytes, httppoolrespex-body, httppoolerr, poolerrinvalid, poolerrtrust, poolerrconnect, poolerrtlsorconnect, poolerrreset0, poolerrreset, poolerrtimeout, poolerrheadtoolarge, poolerrbodytoolarge, poolerrprotocol, poolerrbusy, poolerrclosed, http-pool-request-pinned-ex
 
     use result as res;
+
+    use acr_ref as ref_;
 
     use acr_net as net;
 
@@ -114,15 +116,17 @@ pub mod acr_http_pool {
         TokStop,
     }
 
-    /// Opaque handle to an actor-supervised connection pool.
+    /// Opaque handle to an actor-supervised connection pool (base-h1/h2-tail precompute sorted TLS option hashes when 'sni is fixed).
     pub struct HttpPool {
         pub coord: Pid<PoolCmd>,
-        pub tok_gen: Pid<TokCmd>,
+        pub tok_gen: Option<Pid<TokCmd>>,
         pub opts: HttpPoolOpts,
+        pub base_h1_tail: String,
+        pub base_h2_tail: String,
     }
 
-    pub fn make_httppool(coord: Pid<PoolCmd>, tok_gen: Pid<TokCmd>, opts: HttpPoolOpts) -> HttpPool {
-        HttpPool { coord, tok_gen, opts }
+    pub fn make_httppool(coord: Pid<PoolCmd>, tok_gen: Option<Pid<TokCmd>>, opts: HttpPoolOpts, base_h1_tail: String, base_h2_tail: String) -> HttpPool {
+        HttpPool { coord, tok_gen, opts, base_h1_tail, base_h2_tail }
     }
 
     /// Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
@@ -176,20 +180,35 @@ pub mod acr_http_pool {
     }
 
     /// Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+    /// Uses ACR's lock-free process-wide reference generator when available, falling back to tok-gen on stock.
     // local
     // !caps: !actors
     fn next_tok(pool: HttpPool) -> i64 {
-        let me: Pid<TokReply> = self_();
-        send(httppool_tok_gen(pool), acr_http_pool::TokCmd::TokNext(me));
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
-                -1
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_http_pool::TokReply::TokVal(t0) => {
-                        t0
+        if (!al_truthy(&(__acr_rt_pid_alive(httppool_coord(pool))))) {
+            -1
+        } else {
+            let r = ref_::acr_make_ref();
+            if (!r.is_none()) {
+                r
+            } else {
+                let tg = httppool_tok_gen(pool);
+                if tg.is_none() {
+                    -1
+                } else {
+                    let me: Pid<TokReply> = self_();
+                    send(tg, acr_http_pool::TokCmd::TokNext(me));
+                    let __xar_msg = recv_timeout(2000); // recv-match
+                    match __xar_msg {
+                        None => {
+                            -1
+                        }
+                        Some(__xar_m) => {
+                            match __xar_m {
+                                acr_http_pool::TokReply::TokVal(t0) => {
+                                    t0
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -279,6 +298,24 @@ pub mod acr_http_pool {
         }
     }
 
+    /// Precompute the sorted hashed TLS-option tail when 'sni is already present in topts, else "" (fallback).
+    // local
+    fn tls_scope_tail(topts: HashMap<Symbol, String>, alpn: String) -> String {
+        if (!topts.contains_key(sym("sni"))) {
+            ""
+        } else {
+            let insec = if (al_map_get_or(topts, sym("insecure-skip-verify"), "false") == "true") {
+                "true"
+            } else {
+                "false"
+            };
+            let m0 = map_del(map_del(map_del(topts, sym("session-ticket")), sym("timeout-ms")), sym("ephemeral-seed"));
+            let m1 = map_put(map_put(m0, sym("alpn"), alpn), sym("insecure-skip-verify"), insec);
+            let sorted = sort_sym_keys(map_keys(m1), None);
+            bytes_concat(hash_tls_opts_loop(m1, sorted, None))
+        }
+    }
+
     /// Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
     /// options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
     // local
@@ -297,13 +334,23 @@ pub mod acr_http_pool {
         sha256(bytes_concat(parts))
     }
 
-    /// Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
+    /// Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
     // local
-    fn origin_key_for(scheme: String, host: String, port: i64, topts: HashMap<Symbol, String>) -> String {
+    fn origin_key_for_fast(scheme: String, host: String, port: i64, topts: HashMap<Symbol, String>, tail_2: String) -> String {
         if (scheme == "https") {
-            concat("https://", host, ":", port.to_string(), "#", tls_scope_digest("https", host, port, topts, "http/1.1"))
+            let d = if (tail_2.len() > 0) {
+                sha256(concat("alien-http-pool-tls-scope-v1", sha256("https"), sha256(host), sha256(port.to_string()), tail_2))
+            } else {
+                tls_scope_digest("https", host, port, topts, "http/1.1")
+            };
+            concat("https://", host, ":", port.to_string(), "#", d)
         } else if (scheme == "h2") {
-            concat("h2://", host, ":", port.to_string(), "#", tls_scope_digest("h2", host, port, topts, "h2"))
+            let d = if (tail_2.len() > 0) {
+                sha256(concat("alien-http-pool-tls-scope-v1", sha256("h2"), sha256(host), sha256(port.to_string()), tail_2))
+            } else {
+                tls_scope_digest("h2", host, port, topts, "h2")
+            };
+            concat("h2://", host, ":", port.to_string(), "#", d)
         } else {
             concat(scheme, "://", host, ":", port.to_string())
         }
@@ -429,7 +476,7 @@ pub mod acr_http_pool {
         PoolClose(Pid<PoolReply>, i64),
     }
 
-    /// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
+    /// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket (plus cached wall-clock bounds), and waiters.
     pub struct OriginSt {
         pub idle: Vec<IdleConn>,
         pub active: i64,
@@ -438,13 +485,15 @@ pub mod acr_http_pool {
         pub h2_connecting: i64,
         pub h2_waiters: Vec<(Pid<PoolReply>, i64)>,
         pub ticket: String,
+        pub ticket_recv: i64,
+        pub ticket_exp: i64,
     }
 
-    pub fn make_originst(idle: Vec<IdleConn>, active: i64, waiters: Vec<(Pid<PoolReply>, i64)>, h2_slots: Vec<H2Slot>, h2_connecting: i64, h2_waiters: Vec<(Pid<PoolReply>, i64)>, ticket: String) -> OriginSt {
-        OriginSt { idle, active, waiters, h2_slots, h2_connecting, h2_waiters, ticket }
+    pub fn make_originst(idle: Vec<IdleConn>, active: i64, waiters: Vec<(Pid<PoolReply>, i64)>, h2_slots: Vec<H2Slot>, h2_connecting: i64, h2_waiters: Vec<(Pid<PoolReply>, i64)>, ticket: String, ticket_recv: i64, ticket_exp: i64) -> OriginSt {
+        OriginSt { idle, active, waiters, h2_slots, h2_connecting, h2_waiters, ticket, ticket_recv, ticket_exp }
     }
 
-    /// Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
+    /// Complete pool coordinator state including active holder leases, monitored PIDs, next idle eviction, and drain state.
     pub struct PoolSt {
         pub opts: HttpPoolOpts,
         pub origins: HashMap<String, OriginSt>,
@@ -453,6 +502,7 @@ pub mod acr_http_pool {
         pub closing: bool,
         pub close_waiters: Vec<(Pid<PoolReply>, i64)>,
         pub next_h2_id: i64,
+        pub next_evict: i64,
         pub requests: i64,
         pub connects: i64,
         pub reuses: i64,
@@ -463,14 +513,61 @@ pub mod acr_http_pool {
         pub h2_streams_muxed: i64,
     }
 
-    pub fn make_poolst(opts: HttpPoolOpts, origins: HashMap<String, OriginSt>, leases: HashMap<Pid<PoolReply>, HashMap<i64, PoolLease>>, monitored: HashMap<Pid<PoolReply>, bool>, closing: bool, close_waiters: Vec<(Pid<PoolReply>, i64)>, next_h2_id: i64, requests: i64, connects: i64, reuses: i64, stale_retries: i64, idle_evictions: i64, psk_resumptions: i64, h2_conns_opened: i64, h2_streams_muxed: i64) -> PoolSt {
-        PoolSt { opts, origins, leases, monitored, closing, close_waiters, next_h2_id, requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, h2_conns_opened, h2_streams_muxed }
+    pub fn make_poolst(opts: HttpPoolOpts, origins: HashMap<String, OriginSt>, leases: HashMap<Pid<PoolReply>, HashMap<i64, PoolLease>>, monitored: HashMap<Pid<PoolReply>, bool>, closing: bool, close_waiters: Vec<(Pid<PoolReply>, i64)>, next_h2_id: i64, next_evict: i64, requests: i64, connects: i64, reuses: i64, stale_retries: i64, idle_evictions: i64, psk_resumptions: i64, h2_conns_opened: i64, h2_streams_muxed: i64) -> PoolSt {
+        PoolSt { opts, origins, leases, monitored, closing, close_waiters, next_h2_id, next_evict, requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, h2_conns_opened, h2_streams_muxed }
     }
 
     /// Empty per-origin state record.
     // local
     fn empty_origin() -> OriginSt {
-        make_originst(None, 0, None, None, 0, None, "")
+        make_originst(None, 0, None, None, 0, None, "", 0, 0)
+    }
+
+    /// Parse (received-at . expires-at) unix seconds from a scoped ACT1 ticket header in O(1), or (0 . 0) when invalid.
+    // local
+    fn ticket_bounds(ticket: String) -> (i64, i64) {
+        if ((ticket.len() < 94) ||
+            (!(al_at(ticket, 32) == 65)) ||
+            (!(al_at(ticket, 33) == 67)) ||
+            (!(al_at(ticket, 34) == 84)) ||
+            (!(al_at(ticket, 35) == 49))) {
+            cons(0, 0)
+        } else {
+            let rhi = bytes_u32be_at(ticket, 38);
+            let rlo = bytes_u32be_at(ticket, 42);
+            let recv = (al_wrap((rhi << 32)) | rlo);
+            let life = bytes_u32be_at(ticket, 46);
+            if ((rhi < 0) || (rhi >= 268435456) || (recv < 0) || (life <= 0) || (life > 604800)) {
+                cons(0, 0)
+            } else {
+                cons(recv, al_wrap((recv + life)))
+            }
+        }
+    }
+
+    /// Store a validated ticket and its O(1) wall-clock bounds on o.
+    // local
+    fn origin_set_ticket(o: OriginSt, ticket: String) -> OriginSt {
+        let b = ticket_bounds(ticket);
+        if (tail(b) <= 0) {
+            o
+        } else {
+            originst_with_ticket_exp(
+                originst_with_ticket_recv(originst_with_ticket(o, ticket), head(b)),
+                tail(b)
+            )
+        }
+    }
+
+    /// Record an earlier idle-connection eviction timestamp on st when exp is positive.
+    // local
+    fn note_evict(st: PoolSt, exp: i64) -> PoolSt {
+        let cur = poolst_next_evict(st);
+        if ((exp <= 0) || ((cur > 0) && (cur <= exp))) {
+            st
+        } else {
+            poolst_with_next_evict(st, exp)
+        }
     }
 
     /// True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
@@ -663,21 +760,46 @@ pub mod acr_http_pool {
     /// Evict expired connections and tickets, then drop origins with no remaining state.
     // local
     // !caps: (!io !actors !try)
-    fn prune_all_origins(st: PoolSt, ks: Vec<String>, now: i64) -> PoolSt {
+    fn prune_all_origins(st: PoolSt, ks: Vec<String>, now: i64, now_sec: i64) -> PoolSt {
         if ks.is_none() {
             st
         } else {
             let k = head(ks);
             let o = poolst_origins(st).get(k);
             let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st)) * 1000000));
-            let pr1 = prune_idle_list(originst_idle(o), now, None, 0);
-            let pr2 = prune_h2_slots(originst_h2_slots(o), now, idle_ns, None, 0);
-            let ticket = fresh_ticket_or_empty(originst_ticket(o));
-            let o1 = originst_with_ticket(originst_with_h2_slots(originst_with_idle(o, head(pr1)), head(pr2)), ticket);
+            let pr1 = if originst_idle(o).is_none() {
+                cons(None, 0)
+            } else {
+                prune_idle_list(originst_idle(o), now, None, 0)
+            };
+            let pr2 = if originst_h2_slots(o).is_none() {
+                cons(None, 0)
+            } else {
+                prune_h2_slots(originst_h2_slots(o), now, idle_ns, None, 0)
+            };
+            let tkt0 = originst_ticket(o);
+            let t_ok = (
+                (tkt0.len() > 0) &&
+                (
+                    (now_sec >= 0) &&
+                    ((al_wrap((now_sec + 1)) >= originst_ticket_recv(o)) && (now_sec < originst_ticket_exp(o)))
+                )
+            );
+            let o1 = if al_truthy(&(t_ok)) {
+                originst_with_h2_slots(originst_with_idle(o, head(pr1)), head(pr2))
+            } else {
+                originst_with_ticket_exp(
+                    originst_with_ticket_recv(
+                        originst_with_ticket(originst_with_h2_slots(originst_with_idle(o, head(pr1)), head(pr2)), ""),
+                        0
+                    ),
+                    0
+                )
+            };
             let ev = al_wrap((tail(pr1) + tail(pr2)));
             let empty = if head(pr1).is_none() {
                 if head(pr2).is_none() {
-                    (if (ticket == "") { origin_quiescent_p(o1) } else { None })
+                    (if (!al_truthy(&(t_ok))) { origin_quiescent_p(o1) } else { None })
                 } else {
                     None
                 }
@@ -692,7 +814,21 @@ pub mod acr_http_pool {
                 ),
                 al_wrap((poolst_idle_evictions(st) + ev))
             );
-            prune_all_origins(st1, tail(ks), now)
+            prune_all_origins(st1, tail(ks), now, now_sec)
+        }
+    }
+
+    /// Run one full prune sweep and refresh PoolSt's cached next-evict deadline.
+    // local
+    // !caps: (!io !actors !try)
+    fn prune_and_refresh(st: PoolSt, now: i64) -> PoolSt {
+        if al_truthy(&(poolst_closing(st))) {
+            st
+        } else {
+            let st1 = prune_all_origins(st, map_keys(poolst_origins(st)), now, asn1::x509_now_seconds());
+            let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st1)) * 1000000));
+            let nxt = next_evict_ns(poolst_origins(st1), map_keys(poolst_origins(st1)), idle_ns, 0);
+            poolst_with_next_evict(st1, nxt)
         }
     }
 
@@ -1014,18 +1150,27 @@ pub mod acr_http_pool {
     /// Handle an HTTP/1.1 or HTTPS checkout request for origin.
     // local
     // !caps: (!io !actors !try)
-    fn coord_checkout_h1(st: PoolSt, origin: String, reply_to: Pid<PoolReply>, tok: i64, now: i64) -> PoolSt {
+    fn coord_checkout_h1(st: PoolSt, origin: String, reply_to: Pid<PoolReply>, tok: i64) -> PoolSt {
         if al_truthy(&(poolst_closing(st))) {
             safe_send(reply_to, acr_http_pool::PoolReply::CheckoutDenied(tok, "pool closed"));
             st
         } else {
             let o0 = al_map_get_or(poolst_origins(st), origin, empty_origin());
-            let pr = prune_idle_list(originst_idle(o0), now, None, 0);
-            let o = originst_with_idle(o0, head(pr));
-            let st0 = poolst_with_idle_evictions(
-                poolst_with_requests(st, al_wrap((poolst_requests(st) + 1))),
-                al_wrap((poolst_idle_evictions(st) + tail(pr)))
-            );
+            let idle0 = originst_idle(o0);
+            let pr = if idle0.is_none() {
+                cons(None, 0)
+            } else {
+                prune_idle_list(idle0, net::acr_monotonic_ns(), None, 0)
+            };
+            let o = (if idle0.is_none() { o0 } else { originst_with_idle(o0, head(pr)) });
+            let st0 = if (tail(pr) == 0) {
+                poolst_with_requests(st, al_wrap((poolst_requests(st) + 1)))
+            } else {
+                poolst_with_idle_evictions(
+                    poolst_with_requests(st, al_wrap((poolst_requests(st) + 1))),
+                    al_wrap((poolst_idle_evictions(st) + tail(pr)))
+                )
+            };
             let idle = originst_idle(o);
             let max_c = httppoolopts_max_conns_per_origin(poolst_opts(st0));
             if (!idle.is_none()) {
@@ -1178,7 +1323,12 @@ pub mod acr_http_pool {
             let act = (if (originst_active(o1) > 0) { al_wrap((originst_active(o1) - 1)) } else { 0 });
             let idle1 = (if conn.is_none() { originst_idle(o1) } else { cons(conn, originst_idle(o1)) });
             let o2 = originst_with_active(originst_with_idle(o1, idle1), act);
-            poolst_with_origins(st, map_put(poolst_origins(st), origin, o2))
+            let st1 = poolst_with_origins(st, map_put(poolst_origins(st), origin, o2));
+            if conn.is_none() {
+                st1
+            } else {
+                note_evict(st1, idle_expires(conn))
+            }
         }
     }
 
@@ -1195,7 +1345,7 @@ pub mod acr_http_pool {
             st0
         } else {
             let o0 = al_map_get_or(poolst_origins(st0), origin, empty_origin());
-            let o1 = (if (ticket.len() > 0) { originst_with_ticket(o0, ticket) } else { o0 });
+            let o1 = (if (ticket.len() > 0) { origin_set_ticket(o0, ticket) } else { o0 });
             let st1 = poolst_with_psk_resumptions(
                 poolst_with_stale_retries(
                     poolst_with_connects(
@@ -1294,7 +1444,7 @@ pub mod acr_http_pool {
         } else {
             let o0 = al_map_get_or(poolst_origins(st0), origin, empty_origin());
             let o1 = originst_with_h2_connecting(
-                (if (ticket.len() > 0) { originst_with_ticket(o0, ticket) } else { o0 }),
+                (if (ticket.len() > 0) { origin_set_ticket(o0, ticket) } else { o0 }),
                 (if (originst_h2_connecting(o0) > 0) { al_wrap((originst_h2_connecting(o0) - 1)) } else { 0 })
             );
             if client.is_none() {
@@ -1323,10 +1473,11 @@ pub mod acr_http_pool {
                     ),
                     al_wrap((poolst_h2_conns_opened(st0) + 1))
                 );
+                let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st_base)) * 1000000));
                 let st1 = if al_truthy(&(delivered)) {
                     track_lease(poolst_with_h2_streams_muxed(st_base, al_wrap((poolst_h2_streams_muxed(st_base) + 1))), reply_to, reg_tok, acr_http_pool::PoolLease::LeaseH2Stream(origin, sid))
                 } else {
-                    st_base
+                    note_evict(st_base, al_wrap((now + idle_ns)))
                 };
                 h2_wake_waiters(st1, origin, o2, now)
             }
@@ -1370,10 +1521,16 @@ pub mod acr_http_pool {
         let res_2 = h2_release_slot(originst_h2_slots(o), slot_id, health, poolst_closing(st), now, None);
         let dead_cli = head(res_2);
         let o1 = originst_with_h2_slots(o, tail(res_2));
+        let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st)) * 1000000));
+        let st1 = h2_wake_waiters(st, origin, o1, now);
         if (!dead_cli.is_none()) {
             close_h2_async(dead_cli);
         }
-        h2_wake_waiters(st, origin, o1, now)
+        if tail(res_2).is_none() {
+            st1
+        } else {
+            note_evict(st1, al_wrap((now + idle_ns)))
+        }
     }
 
     /// Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
@@ -1507,7 +1664,14 @@ pub mod acr_http_pool {
         let os = poolst_origins(st);
         let full = ((!os.contains_key(origin)) && (os.len() >= max_origins()));
         let s = if (al_truthy(&(full)) && (!al_truthy(&(poolst_closing(st))))) {
-            evict_origin(st, map_keys(os))
+            {
+                let sp = prune_and_refresh(st, net::acr_monotonic_ns());
+                if (poolst_origins(sp).len() >= max_origins()) {
+                    evict_origin(sp, map_keys(poolst_origins(sp)))
+                } else {
+                    sp
+                }
+            }
         } else {
             st
         };
@@ -1520,11 +1684,11 @@ pub mod acr_http_pool {
         } else if al_truthy(&(h2_p)) {
             coord_checkout_h2(s, origin, holder, tok, net::acr_monotonic_ns())
         } else {
-            coord_checkout_h1(s, origin, holder, tok, net::acr_monotonic_ns())
+            coord_checkout_h1(s, origin, holder, tok)
         }
     }
 
-    /// Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+    /// Pool coordinator actor loop with lazy idle TTL eviction, holder crash reclamation, and drain-on-close.
     // local
     // !caps: (!io !actors !try)
     fn pool_coord_loop(st: PoolSt) -> Symbol {
@@ -1533,30 +1697,22 @@ pub mod acr_http_pool {
             ack_close_waiters(poolst_close_waiters(st), true);
             sym("closed")
         } else {
-            let now = net::acr_monotonic_ns();
-            let idle_ns = al_wrap((httppoolopts_max_idle_ms(poolst_opts(st)) * 1000000));
-            let st0 = if al_truthy(&(poolst_closing(st))) {
-                st
-            } else {
-                prune_all_origins(st, map_keys(poolst_origins(st)), now)
-            };
-            let nxt = if al_truthy(&(poolst_closing(st0))) {
-                0
-            } else {
-                next_evict_ns(poolst_origins(st0), map_keys(poolst_origins(st0)), idle_ns, 0)
-            };
+            let nxt0 = (if al_truthy(&(poolst_closing(st))) { 0 } else { poolst_next_evict(st) });
+            let now0 = (if (nxt0 > 0) { net::acr_monotonic_ns() } else { 0 });
+            let st0 = (if ((nxt0 > 0) && (now0 >= nxt0)) { prune_and_refresh(st, now0) } else { st });
+            let nxt = (if al_truthy(&(poolst_closing(st0))) { 0 } else { poolst_next_evict(st0) });
             let wait_ms = if (nxt == 0) {
                 60000
             } else {
                 {
-                    let diff = al_wrap((nxt - now));
+                    let diff = al_wrap((nxt - now0));
                     clamp_pos(al_wrap((al_wrap(al_div(diff, 1000000)) + 1)), 1, 1, 60000)
                 }
             };
             let __xar_msg = recv_timeout(wait_ms); // recv-match
             match __xar_msg {
                 None => {
-                    pool_coord_loop(st0)
+                    pool_coord_loop(prune_and_refresh(st0, net::acr_monotonic_ns()))
                 }
                 Some(__xar_m) => {
                     if matches!(__xar_m, acr_http_pool::PoolCmd::PoolCheckout(..)) {
@@ -1606,11 +1762,7 @@ pub mod acr_http_pool {
                     } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolStatsReq(..)) {
                         let reply_to = __xar_m.reply_to;
                         let tok = __xar_m.tok;
-                        let st1 = if al_truthy(&(poolst_closing(st0))) {
-                            st0
-                        } else {
-                            prune_all_origins(st0, map_keys(poolst_origins(st0)), net::acr_monotonic_ns())
-                        };
+                        let st1 = prune_and_refresh(st0, net::acr_monotonic_ns());
                         safe_send(reply_to, acr_http_pool::PoolReply::PoolStatsRes(tok, build_stats(st1)));
                         pool_coord_loop(st1)
                     } else if matches!(__xar_m, acr_http_pool::PoolCmd::PoolClose(..)) {
@@ -1640,37 +1792,42 @@ pub mod acr_http_pool {
         }
     }
 
-    /// Collect duplicate response header values per lowercase name in reverse order.
+    /// Finalize only keys that had duplicate response headers, joining wire-order values via !strbuf in O(D).
     // local
-    fn ex_headers_collect(hl: Vec<(String, String)>, acc: HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
-        if hl.is_none() {
-            acc
-        } else {
-            let k = hp::http_ascii_lower(head(head(hl)));
-            let v = tail(head(hl));
-            let prev = (if acc.contains_key(k) { acc.get(k) } else { None });
-            ex_headers_collect(tail(hl), map_put(acc, k, cons(v, prev)))
-        }
-    }
-
-    /// Finalize collected header lists into comma-joined values in wire order.
-    // local
-    fn ex_headers_finalize(ks: Vec<String>, raw: HashMap<String, Vec<String>>, out: HashMap<String, String>) -> HashMap<String, String> {
+    fn ex_headers_merge_dups(ks: Vec<String>, dups: HashMap<String, Vec<String>>, out: HashMap<String, String>) -> HashMap<String, String> {
         if ks.is_none() {
             out
         } else {
             let k = head(ks);
-            let vs = raw.get(k);
-            let joined = (if tail(vs).is_none() { head(vs) } else { ex_join_rev(reverse(vs), strbuf_new(64), true) });
-            ex_headers_finalize(tail(ks), raw, map_put(out, k, joined))
+            ex_headers_merge_dups(tail(ks), dups, map_put(out, k, ex_join_rev(reverse(dups.get(k)), strbuf_new(64), true)))
+        }
+    }
+
+    /// Single-pass header map builder: inserts unique headers directly into acc, spilling duplicates into dups in O(1).
+    // local
+    fn ex_headers_pass(hl: Vec<(String, String)>, acc: HashMap<String, String>, dups: HashMap<String, Vec<String>>) -> HashMap<String, String> {
+        if hl.is_none() {
+            if (dups.len() == 0) {
+                acc
+            } else {
+                ex_headers_merge_dups(map_keys(dups), dups, acc)
+            }
+        } else {
+            let k = hp::http_ascii_lower(head(head(hl)));
+            let v = tail(head(hl));
+            if acc.contains_key(k) {
+                let prev = (if dups.contains_key(k) { dups.get(k) } else { vec![acc.get(k)] });
+                ex_headers_pass(tail(hl), acc, map_put(dups, k, cons(v, prev)))
+            } else {
+                ex_headers_pass(tail(hl), map_put(acc, k, v), dups)
+            }
         }
     }
 
     /// Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
     // local
     fn ex_headers_to_map(hl: Vec<(String, String)>, acc: HashMap<String, String>) -> HashMap<String, String> {
-        let raw = ex_headers_collect(hl, HashMap::new());
-        ex_headers_finalize(map_keys(raw), raw, acc)
+        ex_headers_pass(hl, acc, HashMap::new())
     }
 
     /// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
@@ -1686,23 +1843,16 @@ pub mod acr_http_pool {
         )
     }
 
-    /// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+    /// Return ticket when its scoped ACT1 header shows a valid unexpired lifetime (full decode still runs in acr-tls-connect-opts), else "".
     // local
     // !caps: !io
     fn fresh_ticket_or_empty(ticket: String) -> String {
-        if (ticket.len() <= 36) {
+        let b = ticket_bounds(ticket);
+        if (tail(b) <= 0) {
             ""
         } else {
             let now0 = asn1::x509_now_seconds();
-            let body = (&ticket[32..ticket.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let d0 = (if (now0 < 0) { None } else { psk::tls_psk_decode_client_ticket(body, now0) });
-            let d1 = if (d0.is_none() && (now0 >= 0)) {
-                psk::tls_psk_decode_client_ticket(body, al_wrap((now0 + 1)))
-            } else {
-                d0
-            };
-            if ((!d1.is_none()) &&
-                al_truthy(&(psk::tls_psk_client_fresh_p(d1, (if d0.is_none() { al_wrap((now0 + 1)) } else { now0 }))))) {
+            if ((now0 >= 0) && (al_wrap((now0 + 1)) >= head(b)) && (now0 < tail(b))) {
                 ticket
             } else {
                 ""
@@ -2417,6 +2567,7 @@ pub mod acr_http_pool {
     // !caps: (!io !actors !try)
     pub fn http_pool_new(opts: HttpPoolOpts) -> HttpPool {
         let o = norm_opts(opts);
+        let base = httppoolopts_tls_opts(o);
         let st = make_poolst(
             o,
             HashMap::new(),
@@ -2432,17 +2583,22 @@ pub mod acr_http_pool {
             0,
             0,
             0,
+            0,
             0
         );
         let coord = spawn(pool_coord_loop, vec![st]);
-        let tgen = spawn(
-            (|| {
-                monitor(coord);
-                tok_gen_loop(1, coord)
-            }),
+        let tgen = if (!ref_::acr_make_ref().is_none()) {
             None
-        );
-        make_httppool(coord, tgen, o)
+        } else {
+            spawn(
+                (|| {
+                    monitor(coord);
+                    tok_gen_loop(1, coord)
+                }),
+                None
+            )
+        };
+        make_httppool(coord, tgen, o, tls_scope_tail(base, "http/1.1"), tls_scope_tail(base, "h2"))
     }
 
     /// Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
@@ -2491,8 +2647,13 @@ pub mod acr_http_pool {
         if (al_truthy(&(has_seed)) && ((scheme == "https") || (scheme == "h2"))) {
             None
         } else {
-            let topts = build_tls_opts(base, tls_override, "", "");
-            pool_dispatch(pool, scheme, origin_key_for(scheme, host, port, topts), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
+            let topts = if tls_override.is_none() {
+                map_del(base, sym("ephemeral-seed"))
+            } else {
+                build_tls_opts(base, tls_override, "", "")
+            };
+            let tail_2 = (if (!tls_override.is_none()) { "" } else { (if (scheme == "https") { httppool_base_h1_tail(pool) } else { (if (scheme == "h2") { httppool_base_h2_tail(pool) } else { "" }) }) });
+            pool_dispatch(pool, scheme, origin_key_for_fast(scheme, host, port, topts, tail_2), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
         }
     }
 
@@ -2647,7 +2808,12 @@ pub mod acr_http_pool {
                     }
                 }
             };
-            send(httppool_tok_gen(pool), acr_http_pool::TokCmd::TokStop);
+            {
+                let tg = httppool_tok_gen(pool);
+                if (!tg.is_none()) {
+                    send(tg, acr_http_pool::TokCmd::TokStop);
+                }
+            }
             ok
         }
     }
@@ -2935,7 +3101,8 @@ pub mod acr_http_pool {
     fn pinned_ex_run(pool: HttpPool, origin: String, https_p: bool, ip: String, port: i64, topts: HashMap<Symbol, String>, wire: String, method: String, o: HttpPoolReqOpts, mb: i64) -> res::Result<HttpPoolRespEx, HttpPoolErr> {
         let coord = httppool_coord(pool);
         let idle_ns = al_wrap((httppoolopts_max_idle_ms(httppool_opts(pool)) * 1000000));
-        let live = if al_truthy(&(__acr_rt_pid_alive(httppool_tok_gen(pool)))) {
+        let tg = httppool_tok_gen(pool);
+        let live = if al_truthy(&((if tg.is_none() { true } else { __acr_rt_pid_alive(tg) }))) {
             __acr_rt_pid_alive(coord)
         } else {
             None

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 3 structs | 72 effectful]
+// [Alien pure view (go) | 178 fns, 3 structs | 74 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -224,7 +224,7 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // module acr_tls
 
-// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, aes128-gcm-slot-seal, aes128-gcm-slot-open, aes256-gcm-slot-seal, aes256-gcm-slot-open, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+// export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, aes128-gcm-slot-seal, aes128-gcm-slot-open, aes256-gcm-slot-seal, aes256-gcm-slot-open, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-write-and-close-notify, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 // import acr_net
 
@@ -272,15 +272,15 @@ func random32() string {
 }
 
 // Independent handshake secrets expanded with HKDF from one seed (a fresh OS CSPRNG random32 unless eseed is a
-// 32-byte single-use acr_tls_vault seed): an ephemeral X25519 key, a hello random, 64 bytes of ML-KEM randomness.
+// 32-byte single-use acr_tls_vault seed): key share, hello random, and 64-byte ML-KEM seed only when hybrid is used.
 // local
 // !caps: !fs-ro
-func tlsRandSet(eseed string) []any {
+func tlsRandSet(eseed string, needKem bool) []any {
 	seed := func() any { if (alLen(eseed) == 32) { return eseed }; return random32() }()
 	return []any{
 		hkdfExpandLabelImpl(seed, "alien key share", "", 32),
 		hkdfExpandLabelImpl(seed, "alien hello random", "", 32),
-		hkdfExpandLabelImpl(seed, "alien mlkem seed", "", 64),
+		func() any { if alTruthy(needKem) { return hkdfExpandLabelImpl(seed, "alien mlkem seed", "", 64) }; return "" }(),
 	}
 }
 
@@ -755,9 +755,9 @@ func makeTlsconnmeta(updateOwed bool, cipher int64, alpn string, peerCert string
 // Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
 // both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
 // interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
-// The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
-// ahead in the metadata. lib/acr_grpc_tls.aln splits a connection only through the one-shot acr-tls-handoff and
-// carries acr-tls-read-ahead into its reader.
+// The handshake reads through the same 4 KiB read-ahead buffer as acr-tls-read and carries any unread ciphertext
+// into the connection metadata (rbuf, roff). lib/acr_grpc_tls.aln splits a connection only through the one-shot
+// acr-tls-handoff and carries acr-tls-read-ahead into its reader.
 type TLSConnection struct {
 	Fd int64
 	Client bool
@@ -870,79 +870,113 @@ func tlsDecryptRecord(rec Tlsrecord, key string, iv string, seq Word64) *struct{
 	}
 }
 
-// Read one handshake fragment under the current traffic keys (empty key means plaintext).
-// When allow-ccs is true, consumes at most one RFC 8446 middlebox compatibility CCS record.
+// Reassembled handshake message with trailing handshake fragment, next sequence, and buffered socket read-ahead.
+type TLSBufHs = []any
+
+// Read one handshake fragment through the 4 KiB read-ahead buffer under the current traffic keys (empty key means
+// plaintext). When allow-ccs is true, consumes at most one RFC 8446 middlebox compatibility CCS record.
 // local
 // !caps: !io
-func tlsReadHsFragment(fd int64, deadline int64, key string, iv string, seq Word64, allowCcs bool) P {
+func tlsReadHsFragment(fd int64, deadline int64, key string, iv string, seq Word64, allowCcs bool, rbuf string, roff int64) P {
 	result := func() P {
-		rec := tlsReadRecord(fd, deadline)
-		if (rec == nil) {
+		rr := tlsBufRecord(fd, rbuf, roff, deadline)
+		if (rr == nil) {
 			return nil
-		} else if (alTruthy(allowCcs) && alTruthy(tlsDummyCcs(rec))) {
-			return tlsReadHsFragment(fd, deadline, key, iv, seq, nil)
-		} else if alEqual(key, "") {
-			if (alAt(rec, 0) == 22) {
-				return alCons(seq, alAt(rec, 2))
-			} else {
-				panic("non-exhaustive")
-			}
 		} else {
-			dec := tlsDecryptRecord(rec, key, iv, seq)
-			if ((!(dec == nil)) && (alHead(dec) == 22)) {
-				return alCons(tlsSeqNext(seq), alTail(dec))
+			rec := alAt(rr, 0)
+			nb := alAt(rr, 1)
+			no := alAt(rr, 2)
+			if (alTruthy(allowCcs) && alTruthy(tlsDummyCcs(rec))) {
+				return tlsReadHsFragment(fd, deadline, key, iv, seq, nil, nb, no)
+			} else if alEqual(key, "") {
+				if (alAt(rec, 0) == 22) {
+					return []any{seq, alAt(rec, 2), nb, no}
+				} else {
+					panic("non-exhaustive")
+				}
 			} else {
-				panic("non-exhaustive")
+				dec := tlsDecryptRecord(rec, key, iv, seq)
+				if ((!(dec == nil)) && (alHead(dec) == 22)) {
+					return []any{tlsSeqNext(seq), alTail(dec), nb, no}
+				} else {
+					panic("non-exhaustive")
+				}
 			}
 		}
 	}()
-	alAssert(alTruthy(pair(word64, str)), "ensures")
+	alAssert(alTruthy(tuple(word64, str, str, i64)), "ensures")
 	return result
 }
 
-// Gather a known-length handshake body, copying all fragments only once at completion.
-// Disallows interleaved CCS records mid-message.
+// Gather a known-length handshake body, copying all fragments only once at completion (no interleaved CCS).
 // local
 // !caps: !io
-func tlsGatherHs(fd int64, deadline int64, key string, iv string, seq Word64, want int64, acc []string) *Tlshandshake {
-	part := tlsReadHsFragment(fd, deadline, key, iv, seq, nil)
+func tlsGatherHs(fd int64, deadline int64, key string, iv string, seq Word64, want int64, acc []string, rbuf string, roff int64) *TLSBufHs {
+	part := tlsReadHsFragment(fd, deadline, key, iv, seq, nil, rbuf, roff)
 	if (part == nil) {
 		return nil
 	} else {
-		seq_2 := alHead(part)
-		body := alTail(part)
+		seq_2 := alAt(part, 0)
+		body := alAt(part, 1)
+		nb := alAt(part, 2)
+		no := alAt(part, 3)
 		n := alLen(body)
 		if (n < want) {
-			return tlsGatherHs(fd, deadline, key, iv, seq_2, alWrap((want - n)), alCons(body, acc))
+			return tlsGatherHs(fd, deadline, key, iv, seq_2, alWrap((want - n)), alCons(body, acc), nb, no)
 		} else {
-			return []any{bytesConcat(reverse(alCons(alSub(body, 0, want), acc))), alSub(body, want, n), seq_2}
+			return []any{
+				bytesConcat(reverse(alCons(alSub(body, 0, want), acc))),
+				alSub(body, want, n),
+				seq_2,
+				nb,
+				no,
+			}
 		}
 	}
 }
 
-// Reassemble one expected message across record boundaries before deadline, with a 256 KiB message cap.
-// Only allows a single dummy CCS before the first byte of the expected message.
+// Reassemble one expected message across record boundaries before deadline (256 KiB cap; optional leading CCS).
 // local
 // !caps: !io
-func tlsReadHs(fd int64, deadline int64, key string, iv string, seq Word64, buf string, expectedType int64, allowCcs bool) *Tlshandshake {
+func tlsReadHs(fd int64, deadline int64, key string, iv string, seq Word64, buf string, expectedType int64, allowCcs bool, rbuf string, roff int64) *TLSBufHs {
 	n := alLen(buf)
 	if ((n > 0) && (!(alTruthy(tlsHsTypeOk(alAt(buf, 0), expectedType))))) {
 		return nil
 	} else if (n < 4) {
-		part := tlsReadHsFragment(fd, deadline, key, iv, seq, alAnd(allowCcs, func() any { return (n == 0) }))
+		part := tlsReadHsFragment(
+			fd,
+			deadline,
+			key,
+			iv,
+			seq,
+			alAnd(allowCcs, func() any { return (n == 0) }),
+			rbuf,
+			roff,
+		)
 		if (part == nil) {
 			return nil
 		} else {
-			return tlsReadHs(fd, deadline, key, iv, alHead(part), alCat(buf, alTail(part)), expectedType, nil)
+			return tlsReadHs(
+				fd,
+				deadline,
+				key,
+				iv,
+				alAt(part, 0),
+				alCat(buf, alAt(part, 1)),
+				expectedType,
+				nil,
+				alAt(part, 2),
+				alAt(part, 3),
+			)
 		}
 	} else {
 		end := alWrap((4 + u24BeAt(buf, 1)))
 		if (end > 262144) {
 			return nil
 		} else if (n >= end) {
-			return []any{alSub(buf, 0, end), alSub(buf, end, n), seq}
+			return []any{alSub(buf, 0, end), alSub(buf, end, n), seq, rbuf, roff}
 		} else {
-			return tlsGatherHs(fd, deadline, key, iv, seq, alWrap((end - n)), []any{buf})
+			return tlsGatherHs(fd, deadline, key, iv, seq, alWrap((end - n)), []any{buf}, rbuf, roff)
 		}
 	}
 }
@@ -1007,17 +1041,25 @@ func tlsWriteServerFlight(fd int64, deadline int64, wire string) bool {
 		alEqual(acrTcpWriteOpt(fd, wire, func() any { if (left < 0) { return 10000 }; return left }()), alLen(wire)))
 }
 
+// Build a checked ServerHello or HelloRetryRequest record with the optional compatibility CCS.
+// local
+func tlsFrameServerPlain(hello string, sendCcs bool) *string {
+	sh := tlsPlainRecord(22, hello)
+	if (sh == nil) {
+		return nil
+	} else if alTruthy(sendCcs) {
+		return alCat(sh, tlsHeader(20, 1), bytesByte(1))
+	} else {
+		return sh
+	}
+}
+
 // Send a checked ServerHello or HelloRetryRequest with the optional compatibility CCS in one write.
 // local
 // !caps: !io
 func tlsWriteServerPlain(fd int64, deadline int64, hello string, sendCcs bool) bool {
-	sh := tlsPlainRecord(22, hello)
-	return ((!(sh == nil)) &&
-		alTruthy(tlsWriteServerFlight(
-			fd,
-			deadline,
-			func() any { if alTruthy(sendCcs) { return alCat(sh, tlsHeader(20, 1), bytesByte(1)) }; return sh }(),
-		)))
+	wire := tlsFrameServerPlain(hello, sendCcs)
+	return ((!(wire == nil)) && alTruthy(tlsWriteServerFlight(fd, deadline, wire)))
 }
 
 // Derive the TLS shared secret only from a nonzero X25519 result, checked over all 32 bytes.
@@ -1101,6 +1143,9 @@ func acrTlsSelfCheck() bool {
 		alTruthy(tlsAesAlpnSelfCheck()) &&
 		alTruthy(x509SelfCheck()) &&
 		alTruthy(tlsKexSelfCheck()) &&
+		alEqual(sha256Empty(), sha256("")) &&
+		alEqual(tlsGroupsSha256([]any{29}), sha256("(29)")) &&
+		alEqual(tlsGroupsSha256([]any{4588, 29}), sha256("(4588 29)")) &&
 		alTruthy(tlsLimitSelfCheck()) &&
 		alTruthy(tlsServerFlightSelfCheck()) &&
 		alTruthy(tlsPqcSelfCheck()))
@@ -1161,10 +1206,56 @@ func tlsBuildCv(key string, kind AlSym, th string, client bool, rnd string) *str
 	}
 }
 
+// Precomputed SHA-256 of "" (avoiding redundant empty-field hashes in tls-client-ticket-scope).
+// local
+func sha256Empty() string {
+	return alCat(beWords(3820012610, 2566659092, 2600203464, 2574235940), beWords(665731556, 1687917388, 2761267483, 2018687061))
+}
+
+// Hash s with SHA-256, returning the precomputed digest directly when s is empty.
+// local
+func sha256Opt(s string) string {
+	if (alLen(s) == 0) {
+		return sha256Empty()
+	} else {
+		return sha256(s)
+	}
+}
+
+// Precomputed SHA-256 for common group lists, empty Certificate, and http/1.1 ALPN wire bytes.
+// local
+func tlsGroupsSha256(gs []int64) string {
+	if ((!(gs == nil)) && (alHead(gs) == 29) && (alTail(gs) == nil)) {
+		return alCat(beWords(2820446952, 3338239987, 3334830544, 3058523977), beWords(3266737940, 30045977, 3633815009, 607328057))
+	} else if ((!(gs == nil)) &&
+		(alHead(gs) == 4588) &&
+		(!(alTail(gs) == nil)) &&
+		(alHead(alTail(gs)) == 29) &&
+		(alTail(alTail(gs)) == nil)) {
+		return alCat(beWords(446172575, 3322722340, 3649674263, 1771018011), beWords(3706215358, 4264442888, 3269774010, 330700410))
+	} else {
+		return sha256(formatSexp(gs))
+	}
+}
+
 // Bind cached tickets to the endpoint, reference identity, groups, and credentials.
 // local
 func tlsClientTicketScope(host string, port int64, cfg Tlsclientcfg) string {
-	return sha256(alCat("alien-tls13-client-scope-v1", sha256(host), sha256(alStr(port)), sha256(tlsclientcfgSni(cfg)), sha256(tlsclientcfgPin(cfg)), sha256(tlsclientcfgCaPem(cfg)), sha256(tlsclientcfgKey(cfg)), sha256(tlsAlpnWire(tlsclientcfgAlpn(cfg), nil)), sha256(tlsBuildCert(tlsclientcfgCertChain(cfg))), sha256(func() any { if alTruthy(tlsclientcfgInsecure(cfg)) { return "1" }; return "0" }()), sha256(formatSexp(tlsclientcfgGroups(cfg)))))
+	sni := tlsclientcfgSni(cfg)
+	hHost := sha256Opt(host)
+	alpn := tlsclientcfgAlpn(cfg)
+	hAlpn := func() any {
+		if (alpn == nil) {
+			return sha256Empty()
+		} else if (alEqual(alHead(alpn), "http/1.1") && (alTail(alpn) == nil)) {
+			return alCat(beWords(495643369, 3992681254, 3858476197, 406955127), beWords(2039264337, 2467217574, 1943359659, 21589699))
+		} else {
+			return sha256(tlsAlpnWire(alpn, nil))
+		}
+	}()
+	hCert := func() any { if (tlsclientcfgCertChain(cfg) == nil) { return alCat(beWords(3760840687, 254815751, 1291246213, 710397459), beWords(2317027767, 4183239369, 393377298, 816458675)) }; return sha256(tlsBuildCert(tlsclientcfgCertChain(cfg))) }()
+	hInsec := func() any { if alTruthy(tlsclientcfgInsecure(cfg)) { return alCat(beWords(1803989619, 4281662689, 2641068110, 4284104535), beWords(1202562282, 2720996681, 3223212765, 3079101259)) }; return alCat(beWords(1609362278, 4291325752, 3646060652, 1835625593), beWords(3269182009, 3712913844, 1730795322, 670783465)) }()
+	return sha256(alCat("alien-tls13-client-scope-v1", hHost, sha256(alStr(port)), func() any { if alEqual(sni, host) { return hHost }; return sha256Opt(sni) }(), sha256Opt(tlsclientcfgPin(cfg)), sha256Opt(tlsclientcfgCaPem(cfg)), sha256Opt(tlsclientcfgKey(cfg)), hAlpn, hCert, hInsec, tlsGroupsSha256(tlsclientcfgGroups(cfg))))
 }
 
 // Advance an anchored wall-clock second base by whole elapsed monotonic seconds without phase-rollover skew:
@@ -1225,10 +1316,11 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 		if (fd == nil) {
 			return nil
 		} else {
-			rnd := tlsRandSet(eseed)
+			groups := tlsclientcfgGroups(cfg)
+			rnd := tlsRandSet(eseed, i64Member(tlsGroupHybrid(), groups))
 			priv := alAt(rnd, 0)
 			kseed := alAt(rnd, 2)
-			shares := tlsClientShares(tlsclientcfgGroups(cfg), priv, kseed, nil)
+			shares := tlsClientShares(groups, priv, kseed, nil)
 			ch0 := func() any {
 				if (shares == nil) {
 					return ""
@@ -1256,12 +1348,12 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 			}()
 			useTkt := (alLen(ch) > alLen(ch0))
 			wr := func() any { if (shares == nil) { return nil }; return tlsWriteRecord(fd, 22, ch) }()
-			rec := func() any { if (wr == nil) { return nil }; return tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 2, nil) }()
+			rec := func() any { if (wr == nil) { return nil }; return tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 2, nil, "", 0) }()
 			if ((rec == nil) || (!(alEqual(alAt(rec, 1), "")))) {
 				return tlsAbort(fd)
 			} else {
 				sh := alAt(rec, 0)
-				parsed := tlsParseServerHelloPsk(sh, tlsclientcfgCiphers(cfg), tlsclientcfgGroups(cfg), useTkt)
+				parsed := tlsParseServerHelloPsk(sh, tlsclientcfgCiphers(cfg), groups, useTkt)
 				shared := func() any { if (parsed == nil) { return nil }; return tlsClientShared(alAt(parsed, 1), priv, kseed, alAt(parsed, 2)) }()
 				if ((parsed == nil) || (shared == nil)) {
 					return tlsAbort(fd)
@@ -1279,7 +1371,19 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 						psk := func() any { if alTruthy(resumed) { return tktPsk }; return "" }()
 						hk := tlsPskDeriveHsSecrets(psk, shared, tlsTh(cipher, tr), cipher)
 						peer0 := func() any { if alTruthy(resumed) { return tktPeer }; return "" }()
-						conn := tlsClientProcessHs(fd, hk, tr, cfg, deadline, cipher, resumed, peer0, tktAlpn)
+						conn := tlsClientProcessHs(
+							fd,
+							hk,
+							tr,
+							cfg,
+							deadline,
+							cipher,
+							resumed,
+							peer0,
+							tktAlpn,
+							alAt(rec, 3),
+							alAt(rec, 4),
+						)
 						if (conn == nil) {
 							return nil
 						} else {
@@ -1663,15 +1767,28 @@ func tlsVerifyCv(msg string, certPub X509publickey, transcript string, client bo
 // and peer the server leaf DER.
 // local
 // !caps: (!io !fs-ro)
-func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg, deadline int64, expected int64, seq Word64, buf string, pub X509publickey, cipher int64, alpn string, creq string, peer string, resumed bool) *TLSConnection {
+func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg, deadline int64, expected int64, seq Word64, buf string, pub X509publickey, cipher int64, alpn string, creq string, peer string, resumed bool, rbuf string, roff int64) *TLSConnection {
 	allowCcs := ((expected == 8) && (word64Hi(seq) == 0) && (word64Lo(seq) == 0) && alEqual(buf, ""))
-	part := tlsReadHs(fd, deadline, hk[alSym("s-key")], hk[alSym("s-iv")], seq, buf, expected, allowCcs)
+	part := tlsReadHs(
+		fd,
+		deadline,
+		hk[alSym("s-key")],
+		hk[alSym("s-iv")],
+		seq,
+		buf,
+		expected,
+		allowCcs,
+		rbuf,
+		roff,
+	)
 	if (part == nil) {
 		return tlsAbort(fd)
 	} else {
 		msg := alAt(part, 0)
 		rest := alAt(part, 1)
 		next := alAt(part, 2)
+		nb := alAt(part, 3)
+		no := alAt(part, 4)
 		if (expected == 8) {
 			ext := tlsExtAt(msg, 4)
 			sel := func() any { if (ext == nil) { return nil }; return tlsEeAlpn(ext, tlsclientcfgAlpn(cfg)) }()
@@ -1693,6 +1810,8 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg,
 					creq,
 					peer,
 					resumed,
+					nb,
+					no,
 				)
 			}
 		} else if (alAt(msg, 0) == 13) {
@@ -1715,6 +1834,8 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg,
 					algs,
 					peer,
 					resumed,
+					nb,
+					no,
 				)
 			}
 		} else if (alAt(msg, 0) == 11) {
@@ -1774,6 +1895,8 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg,
 					creq,
 					alHead(ders),
 					resumed,
+					nb,
+					no,
 				)
 			}
 		} else if (expected == 15) {
@@ -1793,13 +1916,15 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg,
 					creq,
 					peer,
 					resumed,
+					nb,
+					no,
 				)
 			} else {
 				return tlsAbort(fd)
 			}
 		} else if (expected == 20) {
 			if (alEqual(rest, "") && alTruthy(tlsFinishedOk(msg, hk[alSym("s-hs")], tlsTh(cipher, tr)))) {
-				return tlsClientSendFinished(fd, hk, cfg, alCat(tr, msg), cipher, alpn, creq, peer, resumed)
+				return tlsClientSendFinished(fd, hk, cfg, alCat(tr, msg), cipher, alpn, creq, peer, resumed, nb, no)
 			} else {
 				return tlsAbort(fd)
 			}
@@ -1812,7 +1937,7 @@ func tlsClientFlight(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg,
 // Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
 // local
 // !caps: (!io !fs-ro)
-func tlsClientProcessHs(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg, deadline int64, cipher int64, resumed bool, peer string, ticketAlpn string) *TLSConnection {
+func tlsClientProcessHs(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientcfg, deadline int64, cipher int64, resumed bool, peer string, ticketAlpn string, rbuf string, roff int64) *TLSConnection {
 	return tlsClientFlight(
 		fd,
 		hk,
@@ -1828,13 +1953,15 @@ func tlsClientProcessHs(fd int64, hk map[AlSym]string, tr string, cfg Tlsclientc
 		"",
 		peer,
 		resumed,
+		rbuf,
+		roff,
 	)
 }
 
 // Install application traffic keys and secrets in non-moving SecretSlots only after expected Finished is verified.
 // Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
 // local
-func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, alpn string, peer string, resumed bool, resSecret string) TLSConnection {
+func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, alpn string, peer string, resumed bool, resSecret string, rbuf string, roff int64) TLSConnection {
 	cks := tlsSlotFromKey(ak[alSym("c-key")])
 	sks := tlsSlotFromKey(ak[alSym("s-key")])
 	css := secretSlotFromBytes(ak[alSym("c-ap")])
@@ -1855,8 +1982,8 @@ func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, 
 			cipher,
 			alpn,
 			peer,
-			"",
-			0,
+			rbuf,
+			roff,
 			0,
 			0,
 			resumed,
@@ -1877,7 +2004,7 @@ func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, 
 // server Finished (tr) and resumption_master_secret through client Finished.
 // local
 // !caps: (!io !fs-ro)
-func tlsClientSendFinished(fd int64, hk map[AlSym]string, cfg Tlsclientcfg, tr string, cipher int64, alpn string, creq string, peer string, resumed bool) *TLSConnection {
+func tlsClientSendFinished(fd int64, hk map[AlSym]string, cfg Tlsclientcfg, tr string, cipher int64, alpn string, creq string, peer string, resumed bool, rbuf string, roff int64) *TLSConnection {
 	kind := tlsclientcfgKeyKind(cfg)
 	asked := (!(alEqual(creq, "")))
 	useCert := alAnd(
@@ -1900,14 +2027,17 @@ func tlsClientSendFinished(fd int64, hk map[AlSym]string, cfg Tlsclientcfg, tr s
 			return tlsBuildCert(nil)
 		}
 	}()
-	tr2 := alCat(tr, certMsg)
+	tr2 := func() any { if alTruthy(asked) { return alCat(tr, certMsg) }; return tr }()
+	trHash := tlsTh(cipher, tr)
 	cv := func() any { if alTruthy(useCert) { return tlsBuildCv(tlsclientcfgKey(cfg), kind, tlsTh(cipher, tr2), true, sysRandomBytes(32)) }; return "" }()
 	if (cv == nil) {
 		return tlsAbort(fd)
 	} else {
 		ck := hk[alSym("c-key")]
 		civ := hk[alSym("c-iv")]
-		fin := tlsBuildFinished(hk[alSym("c-hs")], tlsTh(cipher, alCat(tr2, cv)))
+		finTr := func() any { if alTruthy(useCert) { return alCat(tr2, cv) }; return tr2 }()
+		finHash := func() any { if alTruthy(asked) { return tlsTh(cipher, finTr) }; return trHash }()
+		fin := tlsBuildFinished(hk[alSym("c-hs")], finHash)
 		s1 := tlsWriteHs(fd, ck, civ, tlsSeqZero(), certMsg, 0)
 		s2 := func() any { if (s1 == nil) { return nil }; return tlsWriteHs(fd, ck, civ, s1, cv, 0) }()
 		s3 := func() any { if (s2 == nil) { return nil }; return tlsWriteHs(fd, ck, civ, s2, fin, 0) }()
@@ -1915,9 +2045,9 @@ func tlsClientSendFinished(fd int64, hk map[AlSym]string, cfg Tlsclientcfg, tr s
 			return tlsAbort(fd)
 		} else {
 			hs := hk[alSym("hs-secret")]
-			ak := tls13DeriveAppSecrets(hs, tlsTh(cipher, tr), cipher)
-			rms := tlsPskResumptionMaster(hs, tlsTh(cipher, alCat(alCat(tr2, cv), fin)))
-			return tlsAppConnection(fd, ak, true, cipher, alpn, peer, resumed, rms)
+			ak := tls13DeriveAppSecrets(hs, trHash, cipher)
+			rms := tlsPskResumptionMaster(hs, tlsTh(cipher, alCat(finTr, fin)))
+			return tlsAppConnection(fd, ak, true, cipher, alpn, peer, resumed, rms, rbuf, roff)
 		}
 	}
 }
@@ -2100,7 +2230,7 @@ func acrTlsAcceptFd(fd int64, certDer string, privSeed string, timeoutMs int64) 
 // local
 // !caps: (!io !fs-ro)
 func tlsServerHs(fd int64, cfg TLSServerCfg, deadline int64) *TLSConnection {
-	rec := tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 1, nil)
+	rec := tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 1, nil, "", 0)
 	if ((rec == nil) ||
 		(!(alEqual(alAt(rec, 1), ""))) ||
 		(alLen(tlsservercfgCertMsg(cfg)) > 262144) ||
@@ -2108,6 +2238,8 @@ func tlsServerHs(fd int64, cfg TLSServerCfg, deadline int64) *TLSConnection {
 		return tlsAbort(fd)
 	} else {
 		ch := alAt(rec, 0)
+		nb := alAt(rec, 3)
+		no := alAt(rec, 4)
 		hello := tlsParseClientHello(ch)
 		if (hello == nil) {
 			return tlsAbort(fd)
@@ -2119,9 +2251,9 @@ func tlsServerHs(fd int64, cfg TLSServerCfg, deadline int64) *TLSConnection {
 			if ((cipher == 0) || ((kx == nil) && (rgroup == 0))) {
 				return tlsAbort(fd)
 			} else if (kx == nil) {
-				return tlsServerRetry(fd, cfg, deadline, ch, hello, cipher, rgroup)
+				return tlsServerRetry(fd, cfg, deadline, ch, hello, cipher, rgroup, nb, no)
 			} else {
-				return tlsServerHello(fd, cfg, deadline, "", ch, hello, cipher, nil, kx)
+				return tlsServerHello(fd, cfg, deadline, "", ch, hello, cipher, nil, kx, nb, no)
 			}
 		}
 	}
@@ -2130,11 +2262,11 @@ func tlsServerHs(fd int64, cfg TLSServerCfg, deadline int64) *TLSConnection {
 // Send HelloRetryRequest for group (plus compatibility CCS), then require second ClientHello to carry its share.
 // local
 // !caps: (!io !fs-ro)
-func tlsServerRetry(fd int64, cfg TLSServerCfg, deadline int64, ch1 string, hello1 Tlshello, cipher int64, group int64) *TLSConnection {
+func tlsServerRetry(fd int64, cfg TLSServerCfg, deadline int64, ch1 string, hello1 Tlshello, cipher int64, group int64, rbuf string, roff int64) *TLSConnection {
 	sid := alAt(hello1, 1)
 	hrr := tlsBuildHrr(sid, cipher, group)
 	sent := tlsWriteServerPlain(fd, deadline, hrr, (!(alEqual(sid, ""))))
-	rec := func() any { if alTruthy(sent) { return tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 1, true) }; return nil }()
+	rec := func() any { if alTruthy(sent) { return tlsReadHs(fd, deadline, "", "", tlsSeqZero(), "", 1, true, rbuf, roff) }; return nil }()
 	if ((rec == nil) || (!(alEqual(alAt(rec, 1), "")))) {
 		return tlsAbort(fd)
 	} else {
@@ -2158,6 +2290,8 @@ func tlsServerRetry(fd int64, cfg TLSServerCfg, deadline int64, ch1 string, hell
 				cipher,
 				true,
 				alCons(group, tlsHelloShare(hello, group)),
+				alAt(rec, 3),
+				alAt(rec, 4),
 			)
 		}
 	}
@@ -2239,11 +2373,12 @@ func tlsServerAuthTranscript(cfg TLSServerCfg, tr string, cipher int64, alpn str
 }
 
 // Validate the PSK binder before sending ServerHello (+ CCS, unless already sent after HRR).
-// Write it before deriving handshake keys and signing so the client can do its key exchange in parallel.
+// On full handshakes, write ServerHello before signing so client key exchange overlaps server signing;
+// on PSK resumptions (no signing), coalesce ServerHello + EncryptedExtensions + Finished into one socket write.
 // local
 // !caps: (!io !fs-ro)
-func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, ch string, hello Tlshello, cipher int64, ccsSent bool, kx struct{ Head int64; Tail string }) *TLSConnection {
-	rnd := tlsRandSet("")
+func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, ch string, hello Tlshello, cipher int64, ccsSent bool, kx struct{ Head int64; Tail string }, rbuf string, roff int64) *TLSConnection {
+	rnd := tlsRandSet("", (kx.Head == tlsGroupHybrid()))
 	ks := tlsServerKex(kx, alAt(rnd, 0), alAt(rnd, 2))
 	sid := alAt(hello, 1)
 	if (ks == nil) {
@@ -2256,7 +2391,24 @@ func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, c
 			return tlsAbort(fd)
 		} else {
 			sh := tlsBuildServerHelloPsk(alAt(rnd, 1), kx.Head, alHead(ks), sid, cipher, pskIdx)
-			if (!(alTruthy(tlsWriteServerPlain(fd, deadline, sh, ((!alTruthy(ccsSent)) && (!(alEqual(sid, "")))))))) {
+			shWire := tlsFrameServerPlain(sh, ((!alTruthy(ccsSent)) && (!(alEqual(sid, "")))))
+			if (shWire == nil) {
+				return tlsAbort(fd)
+			} else if (!(pskSel == nil)) {
+				return tlsServerEncryptedFlight(
+					fd,
+					cfg,
+					deadline,
+					alCat(hrrPfx, ch, sh),
+					alTail(ks),
+					cipher,
+					alpn,
+					pskSel,
+					shWire,
+					rbuf,
+					roff,
+				)
+			} else if (!(alTruthy(tlsWriteServerFlight(fd, deadline, shWire)))) {
 				return tlsAbort(fd)
 			} else {
 				return tlsServerEncryptedFlight(
@@ -2267,18 +2419,21 @@ func tlsServerHello(fd int64, cfg TLSServerCfg, deadline int64, hrrPfx string, c
 					alTail(ks),
 					cipher,
 					alpn,
-					pskSel,
+					nil,
+					"",
+					rbuf,
+					roff,
 				)
 			}
 		}
 	}
 }
 
-// Seal the full or resumed flight before the second write, then read the peer's handshake flight.
+// Seal the full or resumed flight before writing (coalescing sh-pfx on PSK resumption), then read the peer's flight.
 // Signing, sealing or a short write fails closed without retrying any encrypted sequence number.
 // local
 // !caps: (!io !fs-ro)
-func tlsServerEncryptedFlight(fd int64, cfg TLSServerCfg, deadline int64, tr string, shared string, cipher int64, alpn string, pskSel *struct{ Head int64; Tail Tlsserverticket }) *TLSConnection {
+func tlsServerEncryptedFlight(fd int64, cfg TLSServerCfg, deadline int64, tr string, shared string, cipher int64, alpn string, pskSel *struct{ Head int64; Tail Tlsserverticket }, shPfx string, rbuf string, roff int64) *TLSConnection {
 	psk := func() any { if (pskSel == nil) { return "" }; return tlsserverticketPsk(alTail(pskSel)) }()
 	hk := tlsPskDeriveHsSecrets(psk, shared, tlsTh(cipher, tr), cipher)
 	auth := tlsServerAuthTranscript(cfg, tr, cipher, alpn, (!(pskSel == nil)))
@@ -2286,11 +2441,20 @@ func tlsServerEncryptedFlight(fd int64, cfg TLSServerCfg, deadline int64, tr str
 		return tlsAbort(fd)
 	} else {
 		trFin := alCat(auth, tlsBuildFinished(alGet(hk, alSym("s-hs")), tlsTh(cipher, auth)))
-		wire := tlsSealServerFlight(hk, trFin, alLen(tr))
+		wire0 := tlsSealServerFlight(hk, trFin, alLen(tr))
+		wire := func() any {
+			if (wire0 == nil) {
+				return nil
+			} else if (alLen(shPfx) == 0) {
+				return wire0
+			} else {
+				return alCat(shPfx, wire0)
+			}
+		}()
 		if ((wire == nil) || (!(alTruthy(tlsWriteServerFlight(fd, deadline, wire))))) {
 			return tlsAbort(fd)
 		} else if (pskSel == nil) {
-			return tlsServerReadFin(fd, cfg, hk, trFin, deadline, cipher, alpn)
+			return tlsServerReadFin(fd, cfg, hk, trFin, deadline, cipher, alpn, rbuf, roff)
 		} else {
 			return tlsServerClientFin(
 				fd,
@@ -2306,6 +2470,8 @@ func tlsServerEncryptedFlight(fd int64, cfg TLSServerCfg, deadline int64, tr str
 				alpn,
 				tlsserverticketPeerCert(alTail(pskSel)),
 				true,
+				rbuf,
+				roff,
 			)
 		}
 	}
@@ -2316,11 +2482,38 @@ func tlsServerEncryptedFlight(fd int64, cfg TLSServerCfg, deadline int64, tr str
 // tr runs through server Finished and keys the application secrets.
 // local
 // !caps: (!io !fs-ro)
-func tlsServerReadFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, deadline int64, cipher int64, alpn string) *TLSConnection {
+func tlsServerReadFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, deadline int64, cipher int64, alpn string, rbuf string, roff int64) *TLSConnection {
 	if (tlsservercfgClientRoots(cfg) == nil) {
-		return tlsServerClientFin(fd, cfg, hk, tr, tr, deadline, tlsSeqZero(), "", true, cipher, alpn, "", nil)
+		return tlsServerClientFin(
+			fd,
+			cfg,
+			hk,
+			tr,
+			tr,
+			deadline,
+			tlsSeqZero(),
+			"",
+			true,
+			cipher,
+			alpn,
+			"",
+			nil,
+			rbuf,
+			roff,
+		)
 	} else {
-		cm := tlsReadHs(fd, deadline, hk[alSym("c-key")], hk[alSym("c-iv")], tlsSeqZero(), "", 11, true)
+		cm := tlsReadHs(
+			fd,
+			deadline,
+			hk[alSym("c-key")],
+			hk[alSym("c-iv")],
+			tlsSeqZero(),
+			"",
+			11,
+			true,
+			rbuf,
+			roff,
+		)
 		if (cm == nil) {
 			return tlsAbort(fd)
 		} else if alTruthy(tlsEmptyCertMsg(alAt(cm, 0))) {
@@ -2341,6 +2534,8 @@ func tlsServerReadFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string
 					alpn,
 					"",
 					nil,
+					alAt(cm, 3),
+					alAt(cm, 4),
 				)
 			}
 		} else {
@@ -2353,7 +2548,7 @@ func tlsServerReadFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string
 // CertificateVerify must sign the transcript through that Certificate with the client context.
 // local
 // !caps: (!io !fs-ro)
-func tlsServerClientCert(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, deadline int64, cm Tlshandshake, cipher int64, alpn string) *TLSConnection {
+func tlsServerClientCert(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, deadline int64, cm TLSBufHs, cipher int64, alpn string) *TLSConnection {
 	msg := alAt(cm, 0)
 	ders := tlsExtractCertChain(msg)
 	chain := func() any { if ((ders == nil) || (alLen(ders) > tlsMaxClientChain())) { return nil }; return x509ParseList(ders, nil) }()
@@ -2376,6 +2571,8 @@ func tlsServerClientCert(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr str
 			alAt(cm, 1),
 			15,
 			nil,
+			alAt(cm, 3),
+			alAt(cm, 4),
 		)
 		if ((cv == nil) ||
 			(!(alTruthy(tlsVerifyCv(alAt(cv, 0), x509certificatePublicKey(alHead(chain)), tr2, true, cipher))))) {
@@ -2395,6 +2592,8 @@ func tlsServerClientCert(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr str
 				alpn,
 				alHead(ders),
 				nil,
+				alAt(cv, 3),
+				alAt(cv, 4),
 			)
 		}
 	}
@@ -2431,8 +2630,19 @@ func tlsServerEmitTicket(conn TLSConnection, cfg TLSServerCfg, rms string, ciphe
 // then derive application keys from tr (through server Finished) and emit NewSessionTicket if configured.
 // local
 // !caps: (!io !fs-ro)
-func tlsServerClientFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, ftr string, deadline int64, seq Word64, buf string, allowCcs bool, cipher int64, alpn string, peer string, resumed bool) *TLSConnection {
-	fin := tlsReadHs(fd, deadline, hk[alSym("c-key")], hk[alSym("c-iv")], seq, buf, 20, allowCcs)
+func tlsServerClientFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr string, ftr string, deadline int64, seq Word64, buf string, allowCcs bool, cipher int64, alpn string, peer string, resumed bool, rbuf string, roff int64) *TLSConnection {
+	fin := tlsReadHs(
+		fd,
+		deadline,
+		hk[alSym("c-key")],
+		hk[alSym("c-iv")],
+		seq,
+		buf,
+		20,
+		allowCcs,
+		rbuf,
+		roff,
+	)
 	if ((fin == nil) || (!(alEqual(alAt(fin, 1), "")))) {
 		return tlsAbort(fd)
 	} else {
@@ -2444,7 +2654,7 @@ func tlsServerClientFin(fd int64, cfg TLSServerCfg, hk map[AlSym]string, tr stri
 			appHash := func() any { if alEq(tr, ftr) { return finHash }; return tlsTh(cipher, tr) }()
 			ak := tls13DeriveAppSecrets(hs, appHash, cipher)
 			rms := tlsPskResumptionMaster(hs, tlsTh(cipher, alCat(ftr, alAt(fin, 0))))
-			conn := tlsAppConnection(fd, ak, nil, cipher, alpn, peer, resumed, rms)
+			conn := tlsAppConnection(fd, ak, nil, cipher, alpn, peer, resumed, rms, alAt(fin, 3), alAt(fin, 4))
 			return tlsServerEmitTicket(conn, cfg, rms, cipher, alpn, peer)
 		}
 	}
@@ -2629,7 +2839,7 @@ func tlsFlush(c TLSConnection, acc []string, deadline int64) bool {
 				(!(left == 0)),
 				func() any {
 					return func() any {
-						pending := bytesConcat(reverse(acc))
+						pending := func() any { if (alTail(acc) == nil) { return alHead(acc) }; return bytesConcat(reverse(acc)) }()
 						return alEqual(acrTcpWriteOpt(
 							tlsconnectionFd(c),
 							pending,
@@ -3245,6 +3455,75 @@ func acrTlsDirSlots(conn TLSConnection) []any {
 		tlsconnmetaSKeySlot(m),
 		tlsconnmetaCSecSlot(m),
 		tlsconnmetaSSecSlot(m),
+	}
+}
+
+// Wipe all live SecretSlots on c1 only when a rotation allocated distinct slot handles from c0.
+// local
+func tlsWipeIfRotatedBang(c1 TLSConnection, c0 TLSConnection) bool {
+	m1 := tlsconnectionMeta(c1)
+	m0 := tlsconnectionMeta(c0)
+	if ((tlsconnmetaCKeySlot(m1) == tlsconnmetaCKeySlot(m0)) &&
+		(tlsconnmetaSKeySlot(m1) == tlsconnmetaSKeySlot(m0)) &&
+		(tlsconnmetaCSecSlot(m1) == tlsconnmetaCSecSlot(m0)) &&
+		(tlsconnmetaSSecSlot(m1) == tlsconnmetaSSecSlot(m0))) {
+		return true
+	} else {
+		return tlsWipeConnSlotsBang(c1)
+	}
+}
+
+// Seal and write data batches, coalescing close_notify into the final socket write, then wipe all live SecretSlots.
+// local
+// !caps: !io
+func tlsWriteCloseLoop(c TLSConnection, data string, off int64) bool {
+	b := tlsSealBatch(c, data, off, nil, 0)
+	if (b == nil) {
+		tlsAbortConnBang(c)
+		return nil
+	} else {
+		c1 := alAt(b, 0)
+		nextOff := alAt(b, 1)
+		recs := alAt(b, 2)
+		if (nextOff < alLen(data)) {
+			if alTruthy(tlsFlush(c, recs, -1)) {
+				return tlsWriteCloseLoop(c1, data, nextOff)
+			} else {
+				tlsWipeIfRotatedBang(c1, c)
+				tlsAbortConnBang(c)
+				return nil
+			}
+		} else {
+			rot := tlsTxAtLimit(c1)
+			ku := func() any { if alTruthy(rot) { return tlsSealKu(c1, nil) }; return nil }()
+			c3 := func() any { if alTruthy(rot) { return func() any { if (ku == nil) { return nil }; return alHead(ku) }() }; return c1 }()
+			recs1 := func() any { if alTruthy(rot) { return func() any { if (ku == nil) { return nil }; return alCons(alTail(ku), recs) }() }; return recs }()
+			cn := func() any { if (c3 == nil) { return nil }; return tlsSealTx(c3, 21, bytesU16Be(256)) }()
+			ok := alAnd((!(cn == nil)), func() any { return tlsFlush(c, alCons(cn, recs1), -1) })
+			tlsWipeConnSlotsBang(c)
+			tlsWipeIfRotatedBang(c1, c)
+			if (alTruthy(rot) && (!(c3 == nil))) {
+				tlsWipeIfRotatedBang(c3, c1)
+			}
+			if alTruthy(ok) {
+				return true
+			} else {
+				tlsAbort(tlsconnectionFd(c))
+				return nil
+			}
+		}
+	}
+}
+
+// Atomically retire TLS state, write data and close_notify in one flush, and deterministically wipe all SecretSlots.
+// Returns nil without touching the socket if conn was already spent by a stream or handoff.
+// !caps: !io
+func acrTlsWriteAndCloseNotify(conn TLSConnection, data string) bool {
+	c := tlsClaim(conn, 1, true)
+	if (c == nil) {
+		return nil
+	} else {
+		return tlsWriteCloseLoop(c, data, 0)
 	}
 }
 

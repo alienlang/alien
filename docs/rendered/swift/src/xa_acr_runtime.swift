@@ -500,6 +500,18 @@ private func xaAcrRtDataW12dIr(_ acc: Any?) -> Any? {
         quadData(0),
         quadData(0),
         quadData(0),
+        quadData(0),
+        label("acr_main_spin_ns"),
+        quadData(0),
+        label("acr_main_spin_streak"),
+        quadData(0),
+        quadData(0),
+        quadData(0),
+        quadData(0),
+        quadData(0),
+        quadData(0),
+        quadData(0),
+        quadData(0),
         quadData(0)
     )
 }
@@ -536,6 +548,8 @@ func xaAcrRtDataLabels() -> Any? {
             "acr_nworkers",
             "acr_allowed_cpus",
             "acr_w_asleep",
+            "acr_main_spin_ns",
+            "acr_main_spin_streak",
             "acr_slice_budget",
             "acr_stack_bytes",
             "acr_max_frame",
@@ -2286,155 +2300,175 @@ private func xaAcrRtAbiParkTimers() -> Any? {
 
 /// Build the empty-mailbox park and timeout branch.
 private func xaAcrRtAbiMailboxEmpty() -> Any? {
-    return ["if", ["==", "m", 0], [
-        "progn",
+    return ["if", ["==", "m", 0], ["progn", [
+        "if",
+        ["==", "is_green", 0],
         [
             "if",
-            ["==", "is_green", 0],
-            [
-                "if",
-                ["!=", ["call", "rt_acr_mlane_take_locked", "act"], 0],
-                ["progn", ["call-void", "rt_spin_unlock", "mlk"], ["continue"]]
-            ]
-        ],
+            ["!=", ["call", "rt_acr_mlane_take_locked", "act"], 0],
+            ["progn", ["call-void", "rt_spin_unlock", "mlk"], ["continue"]]
+        ]
+    ], [
+        "if",
+        ["==", "skip_lk", 0],
         [
             "if",
-            ["==", "skip_lk", 0],
-            [
-                "if",
-                ["and", ["!=", "is_green", 0], ["==", "dl_ns", -1]],
-                ["if", ["!=", ["call", "rt_acr_try_recv_handoff", "act"], 0], ["continue"]],
-                ["store-rel", "i64", ["i64->ptr", "mlk"], 0, 0]
-            ]
-        ],
-        ["if", ["==", "dl_ns", 0], ["ret", [nil], 0]],
+            ["and", ["!=", "is_green", 0], ["==", "dl_ns", -1]],
+            ["if", ["!=", ["call", "rt_acr_try_recv_handoff", "act"], 0], ["continue"]],
+            ["store-rel", "i64", ["i64->ptr", "mlk"], 0, 0]
+        ]
+    ], ["if", ["==", "dl_ns", 0], ["ret", [nil], 0]], [
+        "let",
+        [["now", "i64", 0]],
         [
-            "let",
-            [["now", "i64", 0]],
+            "if",
+            ["!=", "is_green", 0],
             [
                 "if",
-                ["!=", "is_green", 0],
+                ["!=", "dl_ns", -1],
                 [
-                    "if",
-                    ["!=", "dl_ns", -1],
+                    "let",
                     [
-                        "let",
                         [
+                            "stc",
+                            "i64",
                             [
-                                "stc",
+                                "load",
                                 "i64",
-                                [
-                                    "load",
-                                    "i64",
-                                    ["i64->ptr", ["+", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0], 48]],
-                                    0
-                                ]
-                            ]
-                        ],
-                        [
-                            "if",
-                            ["and", ["==", "is_green", 2], ["==", ["load", "i64", ["i64->ptr", "act"], 128], -1]],
-                            ["progn", ["store", "i64", ["i64->ptr", "act"], 128, 0], ["ret", [nil], 0]]
-                        ],
-                        [
-                            "if",
-                            ["<", "dl_ns", -1],
-                            [
-                                "if",
-                                ["==", "is_green", 2],
-                                [
-                                    "set!",
-                                    "dl_ns",
-                                    ["call", "rt_acr_dl_after", ["call", "rt_acr_clock_now", "stc"], ["-", -2, "dl_ns"]]
-                                ]
-                            ],
-                            [
-                                "progn",
-                                [
-                                    "if",
-                                    [">=", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0], "dl_ns"],
-                                    ["ret", [nil], 0]
-                                ],
-                                ["set!", "now", ["call", "rt_acr_clock_now", "stc"]],
-                                ["if", ["or", ["<", "now", 0], [">=", "now", "dl_ns"]], ["ret", [nil], 0]]
+                                ["i64->ptr", ["+", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0], 48]],
+                                0
                             ]
                         ]
-                    ]
-                ],
-                [
-                    "if",
-                    [">", "dl_ns", 0],
+                    ],
                     [
-                        "progn",
-                        ["set!", "now", ["call", "rt_acr_now_ns"]],
-                        ["if", ["or", ["<", "now", 0], [">=", "now", "dl_ns"]], ["ret", [nil], 0]]
+                        "if",
+                        ["and", ["==", "is_green", 2], ["==", ["load", "i64", ["i64->ptr", "act"], 128], -1]],
+                        ["progn", ["store", "i64", ["i64->ptr", "act"], 128, 0], ["ret", [nil], 0]]
+                    ],
+                    [
+                        "if",
+                        ["<", "dl_ns", -1],
+                        [
+                            "if",
+                            ["==", "is_green", 2],
+                            [
+                                "set!",
+                                "dl_ns",
+                                ["call", "rt_acr_dl_after", ["call", "rt_acr_clock_now", "stc"], ["-", -2, "dl_ns"]]
+                            ]
+                        ],
+                        [
+                            "progn",
+                            [
+                                "if",
+                                [">=", ["load", "i64", ["i64->ptr", ["+", "stc", 126464]], 0], "dl_ns"],
+                                ["ret", [nil], 0]
+                            ],
+                            ["set!", "now", ["call", "rt_acr_clock_now", "stc"]],
+                            ["if", ["or", ["<", "now", 0], [">=", "now", "dl_ns"]], ["ret", [nil], 0]]
+                        ]
                     ]
                 ]
             ],
             [
                 "if",
-                ["!=", "is_green", 0],
+                [">", "dl_ns", 0],
+                [
+                    "progn",
+                    ["set!", "now", ["call", "rt_acr_now_ns"]],
+                    ["if", ["or", ["<", "now", 0], [">=", "now", "dl_ns"]], ["ret", [nil], 0]]
+                ]
+            ]
+        ],
+        [
+            "if",
+            ["!=", "is_green", 0],
+            [
+                "let*",
+                [
+                    ["tc", "i64", ["tc-load", "base"]],
+                    ["w", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 122896]], 0]],
+                    ["sched_rsp", "i64", ["load", "i64", ["i64->ptr", "w"], 40]],
+                    ["sched_tc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]]
+                ],
+                [
+                    "if",
+                    ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0], 0],
+                    ["call-void", "rt_w2p_fut_drain_dead", "tc"]
+                ],
+                [
+                    "if",
+                    [
+                        ">",
+                        ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_attached"]], 0],
+                        ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0]
+                    ],
+                    ["call-void", "rt_acr_park_evac"]
+                ],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 122928]], 0, 6],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 122936]], 0, "dl_ns"],
+                ["call-void", "rt_acr_ctx_switch", ["+", "act", 24], "sched_rsp", "sched_tc"],
+                ["call-void", "rt_acr_finish_handoff"],
+                [
+                    "if",
+                    ["!=", ["load", "i64", ["i64->ptr", "act"], 248], 0],
+                    ["call-void", "rt_acr_park_restore"]
+                ],
+                ["set!", "tc0", ["tc-load", "base"]],
+                ["set!", "is_green", 2]
+            ],
+            [
+                "progn",
+                ["call-void", "rt_acr_sim_release"],
                 [
                     "let*",
                     [
-                        ["tc", "i64", ["tc-load", "base"]],
-                        ["w", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 122896]], 0]],
-                        ["sched_rsp", "i64", ["load", "i64", ["i64->ptr", "w"], 40]],
-                        ["sched_tc", "i64", ["load", "i64", ["i64->ptr", "w"], 48]]
+                        ["sp", "i64", 0],
+                        ["acpu", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_allowed_cpus"]], 0]],
+                        ["nw_m", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
+                        ["chk_os", "i64", ["if", ["and", [">", "acpu", 0], [">=", "nw_m", "acpu"]], 1, 0]],
+                        ["streak", "i64", 0]
                     ],
                     [
                         "if",
-                        ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 69720]], 0], 0],
-                        ["call-void", "rt_w2p_fut_drain_dead", "tc"]
-                    ],
-                    [
-                        "if",
+                        ["!=", "chk_os", 0],
                         [
-                            ">",
-                            ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_attached"]], 0],
-                            ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0]
-                        ],
-                        ["call-void", "rt_acr_park_evac"]
-                    ],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 122928]], 0, 6],
-                    ["store", "i64", ["i64->ptr", ["+", "tc", 122936]], 0, "dl_ns"],
-                    ["call-void", "rt_acr_ctx_switch", ["+", "act", 24], "sched_rsp", "sched_tc"],
-                    ["call-void", "rt_acr_finish_handoff"],
-                    [
-                        "if",
-                        ["!=", ["load", "i64", ["i64->ptr", "act"], 248], 0],
-                        ["call-void", "rt_acr_park_restore"]
-                    ],
-                    ["set!", "tc0", ["tc-load", "base"]],
-                    ["set!", "is_green", 2]
-                ],
-                [
-                    "progn",
-                    ["call-void", "rt_acr_sim_release"],
-                    [
-                        "let*",
-                        [
-                            ["sp", "i64", 0],
-                            ["acpu", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_allowed_cpus"]], 0]],
-                            ["nw_m", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
+                            "let*",
                             [
-                                "awk",
-                                "i64",
-                                [
-                                    "if",
-                                    ["and", [">", "acpu", 0], [">=", "nw_m", "acpu"]],
-                                    ["-", "nw_m", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0]],
-                                    0
-                                ]
+                                ["t_now", "i64", ["if", [">", "now", 0], "now", ["call", "rt_acr_now_ns"]]],
+                                ["prev_ns", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_main_spin_ns"]], 0]],
+                                ["cur_st", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_main_spin_streak"]], 0]]
                             ],
+                            [
+                                "if",
+                                ["and", [">", "prev_ns", 0], [">", "t_now", "prev_ns"], ["<", ["-", "t_now", "prev_ns"], 50000]],
+                                ["set!", "streak", ["if", ["<", "cur_st", 16], ["+", "cur_st", 1], 16]],
+                                ["set!", "streak", 0]
+                            ],
+                            ["store", "i64", ["i64->ptr", ["sym-addr", "acr_main_spin_ns"]], 0, "t_now"],
+                            ["store", "i64", ["i64->ptr", ["sym-addr", "acr_main_spin_streak"]], 0, "streak"]
+                        ]
+                    ],
+                    [
+                        "let",
+                        [
                             [
                                 "spin_lim",
                                 "i64",
                                 [
                                     "if",
-                                    ["or", ["<=", "acpu", 0], ["<", "nw_m", "acpu"]],
+                                    ["==", "chk_os", 0],
                                     4096,
-                                    ["if", [">=", "awk", "acpu"], 0, 128]
+                                    [
+                                        "if",
+                                        [
+                                            ">=",
+                                            ["-", "nw_m", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0]],
+                                            "acpu"
+                                        ],
+                                        0,
+                                        ["if", [">=", "streak", 8], 4096, 128]
+                                    ]
                                 ]
                             ]
                         ],
@@ -2446,6 +2480,20 @@ private func xaAcrRtAbiMailboxEmpty() -> Any? {
                                 ["==", ["load-acq", "i64", ["i64->ptr", "act"], 168], 0],
                                 ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_mlane_head"]], 0], 0],
                                 ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_mlane_ovf"]], 0], 0]
+                            ],
+                            [
+                                "if",
+                                [
+                                    "and",
+                                    ["!=", "chk_os", 0],
+                                    ["==", ["and", "sp", 255], 255],
+                                    [
+                                        ">=",
+                                        ["-", "nw_m", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0]],
+                                        "acpu"
+                                    ]
+                                ],
+                                ["progn", ["set!", "sp", "spin_lim"], ["break"]]
                             ],
                             ["spin-hint"],
                             ["set!", "sp", ["+", "sp", 1]]
@@ -2496,9 +2544,8 @@ private func xaAcrRtAbiMailboxEmpty() -> Any? {
                     ]
                 ]
             ]
-        ],
-        ["continue"]
-    ]]
+        ]
+    ], ["continue"]]]
 }
 
 /// Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).

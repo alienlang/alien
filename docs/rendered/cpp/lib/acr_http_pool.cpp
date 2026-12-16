@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 115 fns, 17 structs | 70 effectful]
+// [Alien pure view (cpp) | 120 fns, 17 structs | 71 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -286,6 +286,12 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
+}
+template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -603,6 +609,7 @@ using PoolCmd = std::variant<PoolCheckout, PoolWaitCancel, PoolH1Opened, PoolRel
 // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close, httppoolreqopts, make-httppoolreqopts, httppoolreqopts-p, httppoolreqopts-deadline-ns, httppoolreqopts-max-header-bytes, httppoolreqopts-max-response-bytes, httppoolreqopts-no-reuse, http-pool-req-opts-default, httppoolrespex, make-httppoolrespex, httppoolrespex-p, httppoolrespex-status, httppoolrespex-header-list, httppoolrespex-head-bytes, httppoolrespex-body, httppoolerr, poolerrinvalid, poolerrtrust, poolerrconnect, poolerrtlsorconnect, poolerrreset0, poolerrreset, poolerrtimeout, poolerrheadtoolarge, poolerrbodytoolarge, poolerrprotocol, poolerrbusy, poolerrclosed, http-pool-request-pinned-ex
 
 // namespace res = result  (import result)
+// namespace ref = acr_ref  (import acr_ref)
 // namespace net = acr_net  (import acr_net)
 // namespace tls = acr_tls  (import acr_tls)
 // namespace asn1 = acr_tls_asn1  (import acr_tls_asn1)
@@ -691,15 +698,17 @@ struct TokStop {};
 
 using TokCmd = std::variant<TokNext, TokStop>;
 
-/// Opaque handle to an actor-supervised connection pool.
+/// Opaque handle to an actor-supervised connection pool (base-h1/h2-tail precompute sorted TLS option hashes when 'sni is fixed).
 struct HttpPool {
   AlPid<AlBox<PoolCmd>> coord;
-  AlPid<TokCmd> tok_gen;
+  std::optional<AlPid<TokCmd>> tok_gen;
   HttpPoolOpts opts;
+  std::string base_h1_tail;
+  std::string base_h2_tail;
 };
 
-[[nodiscard]] inline HttpPool make_httppool(AlPid<AlBox<PoolCmd>> coord, AlPid<TokCmd> tok_gen, HttpPoolOpts opts) {
-  return HttpPool{std::move(coord), std::move(tok_gen), std::move(opts)};
+[[nodiscard]] inline HttpPool make_httppool(AlPid<AlBox<PoolCmd>> coord, std::optional<AlPid<TokCmd>> tok_gen, HttpPoolOpts opts, std::string base_h1_tail, std::string base_h2_tail) {
+  return HttpPool{std::move(coord), std::move(tok_gen), std::move(opts), std::move(base_h1_tail), std::move(base_h2_tail)};
 }
 
 /// One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline.
@@ -861,7 +870,7 @@ struct PoolClose {
   int64_t tok;
 };
 
-/// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
+/// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket (plus cached wall-clock bounds), and waiters.
 struct OriginSt {
   std::vector<IdleConn> idle;
   int64_t active;
@@ -870,13 +879,15 @@ struct OriginSt {
   int64_t h2_connecting;
   std::vector<std::pair<AlPid<PoolReply>, int64_t>> h2_waiters;
   std::string ticket;
+  int64_t ticket_recv;
+  int64_t ticket_exp;
 };
 
-[[nodiscard]] inline OriginSt make_originst(std::vector<IdleConn> idle, int64_t active, std::vector<std::pair<AlPid<PoolReply>, int64_t>> waiters, std::vector<H2Slot> h2_slots, int64_t h2_connecting, std::vector<std::pair<AlPid<PoolReply>, int64_t>> h2_waiters, std::string ticket) {
-  return OriginSt{std::move(idle), std::move(active), std::move(waiters), std::move(h2_slots), std::move(h2_connecting), std::move(h2_waiters), std::move(ticket)};
+[[nodiscard]] inline OriginSt make_originst(std::vector<IdleConn> idle, int64_t active, std::vector<std::pair<AlPid<PoolReply>, int64_t>> waiters, std::vector<H2Slot> h2_slots, int64_t h2_connecting, std::vector<std::pair<AlPid<PoolReply>, int64_t>> h2_waiters, std::string ticket, int64_t ticket_recv, int64_t ticket_exp) {
+  return OriginSt{std::move(idle), std::move(active), std::move(waiters), std::move(h2_slots), std::move(h2_connecting), std::move(h2_waiters), std::move(ticket), std::move(ticket_recv), std::move(ticket_exp)};
 }
 
-/// Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
+/// Complete pool coordinator state including active holder leases, monitored PIDs, next idle eviction, and drain state.
 struct PoolSt {
   HttpPoolOpts opts;
   std::unordered_map<std::string, OriginSt> origins;
@@ -885,6 +896,7 @@ struct PoolSt {
   bool closing;
   std::vector<std::pair<AlPid<PoolReply>, int64_t>> close_waiters;
   int64_t next_h2_id;
+  int64_t next_evict;
   int64_t requests;
   int64_t connects;
   int64_t reuses;
@@ -895,8 +907,8 @@ struct PoolSt {
   int64_t h2_streams_muxed;
 };
 
-[[nodiscard]] inline PoolSt make_poolst(HttpPoolOpts opts, std::unordered_map<std::string, OriginSt> origins, std::unordered_map<AlPid<PoolReply>, std::unordered_map<int64_t, PoolLease>> leases, std::unordered_map<AlPid<PoolReply>, bool> monitored, bool closing, std::vector<std::pair<AlPid<PoolReply>, int64_t>> close_waiters, int64_t next_h2_id, int64_t requests, int64_t connects, int64_t reuses, int64_t stale_retries, int64_t idle_evictions, int64_t psk_resumptions, int64_t h2_conns_opened, int64_t h2_streams_muxed) {
-  return PoolSt{std::move(opts), std::move(origins), std::move(leases), std::move(monitored), std::move(closing), std::move(close_waiters), std::move(next_h2_id), std::move(requests), std::move(connects), std::move(reuses), std::move(stale_retries), std::move(idle_evictions), std::move(psk_resumptions), std::move(h2_conns_opened), std::move(h2_streams_muxed)};
+[[nodiscard]] inline PoolSt make_poolst(HttpPoolOpts opts, std::unordered_map<std::string, OriginSt> origins, std::unordered_map<AlPid<PoolReply>, std::unordered_map<int64_t, PoolLease>> leases, std::unordered_map<AlPid<PoolReply>, bool> monitored, bool closing, std::vector<std::pair<AlPid<PoolReply>, int64_t>> close_waiters, int64_t next_h2_id, int64_t next_evict, int64_t requests, int64_t connects, int64_t reuses, int64_t stale_retries, int64_t idle_evictions, int64_t psk_resumptions, int64_t h2_conns_opened, int64_t h2_streams_muxed) {
+  return PoolSt{std::move(opts), std::move(origins), std::move(leases), std::move(monitored), std::move(closing), std::move(close_waiters), std::move(next_h2_id), std::move(next_evict), std::move(requests), std::move(connects), std::move(reuses), std::move(stale_retries), std::move(idle_evictions), std::move(psk_resumptions), std::move(h2_conns_opened), std::move(h2_streams_muxed)};
 }
 
 /// Options of http-pool-request-pinned-ex: absolute monotonic deadline (net/acr-monotonic-ns), wire head cap
@@ -967,10 +979,12 @@ struct OriginSt;
 struct PoolSt;
 struct HttpPoolReqOpts;
 struct HttpPoolRespEx;
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p);
 [[nodiscard]] bool h2_slots_idle_p(std::vector<H2Slot> xs);
+[[nodiscard]] int64_t next_evict_ns(std::unordered_map<std::string, OriginSt> origins, std::vector<std::string> ks, int64_t idle_ns, int64_t best);
 [[nodiscard]] std::vector<H2Slot> drain_h2_slots_on_close(std::vector<H2Slot> slots, std::vector<H2Slot> keep);
 [[nodiscard]] PoolSt release_h1_core(PoolSt st, std::string origin, std::optional<IdleConn> conn);
-[[nodiscard]] std::string fresh_ticket_or_empty(std::string ticket);
 [[nodiscard]] std::optional<HttpPoolResp> run_h2_on_slot(HttpPool pool, std::string origin, bool tls_p, std::string host, std::string auth, int64_t port, std::string method, std::string path, std::unordered_map<std::string, std::string> headers, std::string body, int64_t deadline_ns, int64_t cap, std::unordered_map<AlSym, std::string> topts, int64_t slot_id, h2::H2client cli, bool reused, bool resumed, bool can_retry, AlPid<PoolReply> me, int64_t tok);
 [[nodiscard]] hc::Httpreadex exchange_ex(hp::Dlsrc src, std::string wire, std::string method, int64_t dl, int64_t mh, int64_t mb);
 
@@ -1031,21 +1045,36 @@ struct HttpPoolRespEx;
 }
 
 /// Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+/// Uses ACR's lock-free process-wide reference generator when available, falling back to tok-gen on stock.
 // local
 // effects: !actors
 [[nodiscard]] int64_t next_tok(HttpPool pool) {
-  const AlPid<TokReply> me = al_self();
-  (void)(al_send(pool.tok_gen, TokNext{me}));
-  const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  if (!_x_acr_rt_pid_alive(pool.coord)) {
     return int64_t{-1};
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<TokVal>(xar_m)) {
-      const auto t0 = xar_v->tok;
-      return t0;
+    const auto r = ref::acr_make_ref();
+    if (!al_is_null(r)) {
+      return r;
+    } else {
+      const auto tg = pool.tok_gen;
+      if (al_is_null(tg)) {
+        return int64_t{-1};
+      } else {
+        const AlPid<TokReply> me = al_self();
+        (void)(al_send(tg, TokNext{me}));
+        const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
+        if (al_is_null(xar_msg)) {
+          return int64_t{-1};
+        } else {
+          const auto xar_m = al_at_c<1>(xar_msg);
+          if (const auto* xar_v = al_get_if<TokVal>(xar_m)) {
+            const auto t0 = xar_v->tok;
+            return t0;
+          }
+          return {};
+        }
+      }
     }
-    return {};
   }
 }
 
@@ -1053,7 +1082,7 @@ struct HttpPoolRespEx;
 /// (no monitor): whether a local pid names a live actor.
 // local
 // effects: !actors
-template <typename M = AlVal>
+template <typename M>
 [[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
   [[maybe_unused]] const auto _s = al_self();
   if (al_eq(p, _s)) {
@@ -1142,6 +1171,20 @@ template <typename M = AlVal>
   }
 }
 
+/// Precompute the sorted hashed TLS-option tail when 'sni is already present in topts, else "" (fallback).
+// local
+[[nodiscard]] std::string tls_scope_tail(std::unordered_map<AlSym, std::string> topts, std::string alpn) {
+  if (!(al_has(topts, al_sym("sni")))) {
+    return "";
+  } else {
+    const auto insec = (al_equal(al_map_get_or(topts, al_sym("insecure-skip-verify"), "false"), "true") ? "true" : "false");
+    const auto m0 = al_del(al_del(al_del(topts, al_sym("session-ticket")), al_sym("timeout-ms")), al_sym("ephemeral-seed"));
+    const auto m1 = al_put(al_put(m0, al_sym("alpn"), alpn), al_sym("insecure-skip-verify"), insec);
+    const auto sorted = sort_sym_keys(al_map_keys(m1), {});
+    return al_bytes_concat(hash_tls_opts_loop(m1, sorted, {}));
+  }
+}
+
 /// Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
 /// options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
 // local
@@ -1156,13 +1199,15 @@ template <typename M = AlVal>
   return al_sha256(al_bytes_concat(parts));
 }
 
-/// Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
+/// Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
 // local
-[[nodiscard]] std::string origin_key_for(std::string scheme, std::string host, int64_t port, std::unordered_map<AlSym, std::string> topts) {
+[[nodiscard]] std::string origin_key_for_fast(std::string scheme, std::string host, int64_t port, std::unordered_map<AlSym, std::string> topts, std::string tail) {
   if (al_equal(scheme, "https")) {
-    return al_cat("https://", host, ":", al_str(port), "#", tls_scope_digest("https", host, port, topts, "http/1.1"));
+    const auto d = al_if((al_len(tail) > int64_t{0}), [&]() { return al_sha256(al_cat("alien-http-pool-tls-scope-v1", al_sha256("https"), al_sha256(host), al_sha256(al_str(port)), tail)); }, [&]() { return tls_scope_digest("https", host, port, topts, "http/1.1"); });
+    return al_cat("https://", host, ":", al_str(port), "#", d);
   } else if (al_equal(scheme, "h2")) {
-    return al_cat("h2://", host, ":", al_str(port), "#", tls_scope_digest("h2", host, port, topts, "h2"));
+    const auto d = al_if((al_len(tail) > int64_t{0}), [&]() { return al_sha256(al_cat("alien-http-pool-tls-scope-v1", al_sha256("h2"), al_sha256(host), al_sha256(al_str(port)), tail)); }, [&]() { return tls_scope_digest("h2", host, port, topts, "h2"); });
+    return al_cat("h2://", host, ":", al_str(port), "#", d);
   } else {
     return al_cat(scheme, "://", host, ":", al_str(port));
   }
@@ -1238,7 +1283,68 @@ template <typename M = AlVal>
 /// Empty per-origin state record.
 // local
 [[nodiscard]] OriginSt empty_origin() {
-  return make_originst(nullptr, int64_t{0}, nullptr, nullptr, int64_t{0}, nullptr, "");
+  return make_originst(
+    nullptr,
+    int64_t{0},
+    nullptr,
+    nullptr,
+    int64_t{0},
+    nullptr,
+    "",
+    int64_t{0},
+    int64_t{0}
+  );
+}
+
+/// Parse (received-at . expires-at) unix seconds from a scoped ACT1 ticket header in O(1), or (0 . 0) when invalid.
+// local
+[[nodiscard]] std::pair<int64_t, int64_t> ticket_bounds(std::string ticket) {
+  if ((al_len(ticket) < int64_t{94}) ||
+    (!(al_at_c<32>(ticket) == int64_t{65})) ||
+    (!(al_at_c<33>(ticket) == int64_t{67})) ||
+    (!(al_at_c<34>(ticket) == int64_t{84})) ||
+    (!(al_at_c<35>(ticket) == int64_t{49}))) {
+    return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
+  } else {
+    const auto rhi = bytes_u32be_at(ticket, int64_t{38});
+    const auto rlo = bytes_u32be_at(ticket, int64_t{42});
+    const auto recv = (al_shl(rhi, int64_t{32}) | rlo);
+    const auto life = bytes_u32be_at(ticket, int64_t{46});
+    if ((rhi < int64_t{0}) ||
+      (rhi >= int64_t{268435456}) ||
+      (recv < int64_t{0}) ||
+      (life <= int64_t{0}) ||
+      (life > int64_t{604800})) {
+      return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
+    } else {
+      return std::pair<int64_t, int64_t>{recv, al_fx_add(recv, life)};
+    }
+  }
+}
+
+/// Store a validated ticket and its O(1) wall-clock bounds on o.
+// local
+[[nodiscard]] OriginSt origin_set_ticket(OriginSt o, std::string ticket) {
+  const auto b = ticket_bounds(ticket);
+  if (al_tail(b) <= int64_t{0}) {
+    return o;
+  } else {
+    return originst_with_ticket_exp(
+      originst_with_ticket_recv(originst_with_ticket(o, ticket), al_head(b)),
+      al_tail(b)
+    );
+  }
+}
+
+/// Record an earlier idle-connection eviction timestamp on st when exp is positive.
+// local
+[[nodiscard]] PoolSt note_evict(PoolSt st, int64_t exp_) {
+  const auto cur = st.next_evict;
+  if ((exp_ <= int64_t{0}) || ((cur > int64_t{0}) && (cur <= exp_))) {
+    return st;
+  } else {
+    return poolst_with_next_evict(st, exp_);
+  }
 }
 
 /// True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
@@ -1420,24 +1526,40 @@ template <typename M = AlVal>
 /// Evict expired connections and tickets, then drop origins with no remaining state.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] PoolSt prune_all_origins(PoolSt st, std::vector<std::string> ks, int64_t now) {
+[[nodiscard]] PoolSt prune_all_origins(PoolSt st, std::vector<std::string> ks, int64_t now, int64_t now_sec) {
   if (al_list_empty(ks)) {
     return st;
   } else {
     const auto k = al_head(ks);
     const auto o = al_get(st.origins, k);
     const auto idle_ns = al_fx_mul(st.opts.max_idle_ms, int64_t{1000000});
-    const auto pr1 = prune_idle_list(o.idle, now, {}, int64_t{0});
-    const auto pr2 = prune_h2_slots(o.h2_slots, now, idle_ns, {}, int64_t{0});
-    const auto ticket = fresh_ticket_or_empty(o.ticket);
-    const auto o1 = originst_with_ticket(
-      originst_with_h2_slots(originst_with_idle(o, al_head(pr1)), al_head(pr2)),
-      ticket
-    );
+    const auto pr1 = al_if(al_is_null(o.idle), [&]() { return al_cons(nullptr, int64_t{0}); }, [&]() { return prune_idle_list(o.idle, now, {}, int64_t{0}); });
+    const auto pr2 = al_if(al_is_null(o.h2_slots), [&]() { return al_cons(nullptr, int64_t{0}); }, [&]() { return prune_h2_slots(o.h2_slots, now, idle_ns, {}, int64_t{0}); });
+    const auto tkt0 = o.ticket;
+    const auto t_ok = ((al_len(tkt0) > int64_t{0}) &&
+      (now_sec >= int64_t{0}) &&
+      (al_fx_add(now_sec, int64_t{1}) >= o.ticket_recv) &&
+      (now_sec < o.ticket_exp));
+    const auto o1 = [&]() -> AlVal {
+      if (al_truthy(t_ok)) {
+        return originst_with_h2_slots(originst_with_idle(o, al_head(pr1)), al_head(pr2));
+      } else {
+        return originst_with_ticket_exp(
+          originst_with_ticket_recv(
+            originst_with_ticket(
+              originst_with_h2_slots(originst_with_idle(o, al_head(pr1)), al_head(pr2)),
+              ""
+            ),
+            int64_t{0}
+          ),
+          int64_t{0}
+        );
+      }
+    }();
     const auto ev = al_fx_add(al_tail(pr1), al_tail(pr2));
     const auto empty = (al_is_null(al_head(pr1)) &&
       al_is_null(al_head(pr2)) &&
-      al_equal(ticket, "") &&
+      (!al_truthy(t_ok)) &&
       origin_quiescent_p(o1));
     const auto origins = st.origins;
     const auto st1 = poolst_with_idle_evictions(
@@ -1447,7 +1569,21 @@ template <typename M = AlVal>
       ),
       al_fx_add(st.idle_evictions, ev)
     );
-    return prune_all_origins(st1, al_tail(ks), now);
+    return prune_all_origins(st1, al_tail(ks), now, now_sec);
+  }
+}
+
+/// Run one full prune sweep and refresh PoolSt's cached next-evict deadline.
+// local
+// effects: (!io !actors !try)
+[[nodiscard]] PoolSt prune_and_refresh(PoolSt st, int64_t now) {
+  if (al_truthy(st.closing)) {
+    return st;
+  } else {
+    const auto st1 = prune_all_origins(st, al_map_keys(st.origins), now, asn1::x509_now_seconds());
+    const auto idle_ns = al_fx_mul(st1.opts.max_idle_ms, int64_t{1000000});
+    const auto nxt = next_evict_ns(st1.origins, al_map_keys(st1.origins), idle_ns, int64_t{0});
+    return poolst_with_next_evict(st1, nxt);
   }
 }
 
@@ -1794,18 +1930,25 @@ template <typename M = AlVal>
 /// Handle an HTTP/1.1 or HTTPS checkout request for origin.
 // local
 // effects: (!io !actors !try)
-[[nodiscard]] PoolSt coord_checkout_h1(PoolSt st, std::string origin, AlPid<PoolReply> reply_to, int64_t tok, int64_t now) {
+[[nodiscard]] PoolSt coord_checkout_h1(PoolSt st, std::string origin, AlPid<PoolReply> reply_to, int64_t tok) {
   if (al_truthy(st.closing)) {
     (void)(safe_send(reply_to, CheckoutDenied{tok, "pool closed"}));
     return st;
   } else {
     const auto o0 = al_map_get_or(st.origins, origin, empty_origin());
-    const auto pr = prune_idle_list(o0.idle, now, {}, int64_t{0});
-    const auto o = originst_with_idle(o0, al_head(pr));
-    const auto st0 = poolst_with_idle_evictions(
-      poolst_with_requests(st, al_fx_add(st.requests, int64_t{1})),
-      al_fx_add(st.idle_evictions, al_tail(pr))
-    );
+    const auto idle0 = o0.idle;
+    const auto pr = al_if(al_is_null(idle0), [&]() { return al_cons(nullptr, int64_t{0}); }, [&]() { return prune_idle_list(idle0, net::acr_monotonic_ns(), {}, int64_t{0}); });
+    const auto o = al_if(al_is_null(idle0), [&]() { return o0; }, [&]() { return originst_with_idle(o0, al_head(pr)); });
+    const auto st0 = [&]() -> AlVal {
+      if (al_tail(pr) == int64_t{0}) {
+        return poolst_with_requests(st, al_fx_add(st.requests, int64_t{1}));
+      } else {
+        return poolst_with_idle_evictions(
+          poolst_with_requests(st, al_fx_add(st.requests, int64_t{1})),
+          al_fx_add(st.idle_evictions, al_tail(pr))
+        );
+      }
+    }();
     const auto idle = o.idle;
     const auto max_c = st0.opts.max_conns_per_origin;
     if (!al_is_null(idle)) {
@@ -1988,7 +2131,12 @@ template <typename M = AlVal>
     const auto act = al_if((o1.active > int64_t{0}), [&]() { return al_fx_sub(o1.active, int64_t{1}); }, [&]() { return int64_t{0}; });
     const auto idle1 = al_if(al_is_null(conn), [&]() { return o1.idle; }, [&]() { return al_cons(conn, o1.idle); });
     const auto o2 = originst_with_active(originst_with_idle(o1, idle1), act);
-    return poolst_with_origins(st, al_put(st.origins, origin, o2));
+    const auto st1 = poolst_with_origins(st, al_put(st.origins, origin, o2));
+    if (al_is_null(conn)) {
+      return st1;
+    } else {
+      return note_evict(st1, idle_expires((*conn)));
+    }
   }
 }
 
@@ -2005,7 +2153,7 @@ template <typename M = AlVal>
     return st0;
   } else {
     const auto o0 = al_map_get_or(st0.origins, origin, empty_origin());
-    const auto o1 = al_if((al_len(ticket) > int64_t{0}), [&]() { return originst_with_ticket(o0, ticket); }, [&]() { return o0; });
+    const auto o1 = al_if((al_len(ticket) > int64_t{0}), [&]() { return origin_set_ticket(o0, ticket); }, [&]() { return o0; });
     const auto st1 = poolst_with_psk_resumptions(
       poolst_with_stale_retries(
         poolst_with_connects(
@@ -2095,7 +2243,7 @@ template <typename M = AlVal>
   } else {
     const auto o0 = al_map_get_or(st0.origins, origin, empty_origin());
     const auto o1 = originst_with_h2_connecting(
-      al_if((al_len(ticket) > int64_t{0}), [&]() { return originst_with_ticket(o0, ticket); }, [&]() { return o0; }),
+      al_if((al_len(ticket) > int64_t{0}), [&]() { return origin_set_ticket(o0, ticket); }, [&]() { return o0; }),
       al_if((o0.h2_connecting > int64_t{0}), [&]() { return al_fx_sub(o0.h2_connecting, int64_t{1}); }, [&]() { return int64_t{0}; })
     );
     if (al_is_null(client)) {
@@ -2117,6 +2265,7 @@ template <typename M = AlVal>
         ),
         al_fx_add(st0.h2_conns_opened, int64_t{1})
       );
+      const auto idle_ns = al_fx_mul(st_base.opts.max_idle_ms, int64_t{1000000});
       const auto st1 = [&]() -> AlVal {
         if (al_truthy(delivered)) {
           return track_lease(
@@ -2126,7 +2275,7 @@ template <typename M = AlVal>
             LeaseH2Stream{origin, sid}
           );
         } else {
-          return st_base;
+          return note_evict(st_base, al_fx_add(now, idle_ns));
         }
       }();
       return h2_wake_waiters(st1, origin, o2, now);
@@ -2172,10 +2321,16 @@ template <typename M = AlVal>
   const auto res_2 = h2_release_slot(o.h2_slots, slot_id, health, al_truthy(st.closing), now, {});
   const auto dead_cli = al_head(res_2);
   const auto o1 = originst_with_h2_slots(o, al_tail(res_2));
+  const auto idle_ns = al_fx_mul(st.opts.max_idle_ms, int64_t{1000000});
+  const auto st1 = h2_wake_waiters(st, origin, o1, now);
   if (!al_is_null(dead_cli)) {
     (void)(close_h2_async(dead_cli));
   }
-  return h2_wake_waiters(st, origin, o1, now);
+  if (al_is_null(al_tail(res_2))) {
+    return st1;
+  } else {
+    return note_evict(st1, al_fx_add(now, idle_ns));
+  }
 }
 
 /// Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
@@ -2308,7 +2463,18 @@ template <typename M = AlVal>
 [[nodiscard]] PoolSt coord_checkout(PoolSt st, std::string origin, bool h2_p, AlPid<PoolReply> holder, int64_t tok) {
   const auto os = st.origins;
   const auto full = ((!(al_has(os, origin))) && (al_len(os) >= max_origins()));
-  const auto s = al_if((al_truthy(full) && (!al_truthy(st.closing))), [&]() { return evict_origin(st, al_map_keys(os)); }, [&]() { return st; });
+  const auto s = [&]() -> AlVal {
+    if (al_truthy(full) && (!al_truthy(st.closing))) {
+      const auto sp = prune_and_refresh(st, net::acr_monotonic_ns());
+      if (al_len(sp.origins) >= max_origins()) {
+        return evict_origin(sp, al_map_keys(sp.origins));
+      } else {
+        return sp;
+      }
+    } else {
+      return st;
+    }
+  }();
   if (al_truthy(s.closing)) {
     (void)(safe_send(holder, CheckoutDenied{tok, "pool closed"}));
     return s;
@@ -2318,11 +2484,11 @@ template <typename M = AlVal>
   } else if (h2_p) {
     return coord_checkout_h2(s, origin, holder, tok, net::acr_monotonic_ns());
   } else {
-    return coord_checkout_h1(s, origin, holder, tok, net::acr_monotonic_ns());
+    return coord_checkout_h1(s, origin, holder, tok);
   }
 }
 
-/// Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+/// Pool coordinator actor loop with lazy idle TTL eviction, holder crash reclamation, and drain-on-close.
 // local
 // effects: (!io !actors !try)
 [[nodiscard]] AlSym pool_coord_loop(PoolSt st) {
@@ -2330,15 +2496,15 @@ template <typename M = AlVal>
     (void)(ack_close_waiters(st.close_waiters, true));
     return al_sym("closed");
   } else {
-    const auto now = net::acr_monotonic_ns();
-    const auto idle_ns = al_fx_mul(st.opts.max_idle_ms, int64_t{1000000});
-    const auto st0 = al_if(al_truthy(st.closing), [&]() { return st; }, [&]() { return prune_all_origins(st, al_map_keys(st.origins), now); });
-    const auto nxt = al_if(al_truthy(st0.closing), [&]() { return int64_t{0}; }, [&]() { return next_evict_ns(st0.origins, al_map_keys(st0.origins), idle_ns, int64_t{0}); });
+    const auto nxt0 = al_if(al_truthy(st.closing), [&]() { return int64_t{0}; }, [&]() { return st.next_evict; });
+    const auto now0 = al_if((nxt0 > int64_t{0}), [&]() { return net::acr_monotonic_ns(); }, [&]() { return int64_t{0}; });
+    const auto st0 = al_if(((nxt0 > int64_t{0}) && (now0 >= nxt0)), [&]() { return prune_and_refresh(st, now0); }, [&]() { return st; });
+    const auto nxt = al_if(al_truthy(st0.closing), [&]() { return int64_t{0}; }, [&]() { return st0.next_evict; });
     const auto wait_ms = [&]() -> AlVal {
       if (nxt == int64_t{0}) {
         return int64_t{60000};
       } else {
-        const auto diff = al_fx_sub(nxt, now);
+        const auto diff = al_fx_sub(nxt, now0);
         return clamp_pos(
           al_fx_add(al_fx_div(diff, int64_t{1000000}), int64_t{1}),
           int64_t{1},
@@ -2349,7 +2515,7 @@ template <typename M = AlVal>
     }();
     const auto xar_msg = al_recv_timeout(wait_ms); // recv-match
     if (al_is_null(xar_msg)) {
-      return pool_coord_loop(st0);
+      return pool_coord_loop(prune_and_refresh(st0, net::acr_monotonic_ns()));
     } else {
       const auto xar_m = al_at_c<1>(xar_msg);
       if (const auto* xar_v = al_get_if<PoolCheckout>(xar_m)) {
@@ -2440,7 +2606,7 @@ template <typename M = AlVal>
       if (const auto* xar_v = al_get_if<PoolStatsReq>(xar_m)) {
         const auto reply_to = xar_v->reply_to;
         const auto tok = xar_v->tok;
-        const auto st1 = al_if(al_truthy(st0.closing), [&]() { return st0; }, [&]() { return prune_all_origins(st0, al_map_keys(st0.origins), net::acr_monotonic_ns()); });
+        const auto st1 = prune_and_refresh(st0, net::acr_monotonic_ns());
         (void)(safe_send(reply_to, PoolStatsRes{tok, build_stats(st1)}));
         return pool_coord_loop(st1);
       }
@@ -2473,37 +2639,46 @@ template <typename M = AlVal>
   }
 }
 
-/// Collect duplicate response header values per lowercase name in reverse order.
+/// Finalize only keys that had duplicate response headers, joining wire-order values via !strbuf in O(D).
 // local
-[[nodiscard]] std::unordered_map<std::string, std::vector<std::string>> ex_headers_collect(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::vector<std::string>> acc) {
-  if (al_list_empty(hl)) {
-    return acc;
-  } else {
-    const auto k = hp::http_ascii_lower(al_head(al_head(hl)));
-    const auto v = al_tail(al_head(hl));
-    const auto prev = al_if(al_has(acc, k), [&]() { return al_get(acc, k); }, [&]() { return nullptr; });
-    return ex_headers_collect(al_tail(hl), al_put(acc, k, al_cons(v, prev)));
-  }
-}
-
-/// Finalize collected header lists into comma-joined values in wire order.
-// local
-[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_finalize(std::vector<std::string> ks, std::unordered_map<std::string, std::vector<std::string>> raw, std::unordered_map<std::string, std::string> out) {
+[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_merge_dups(std::vector<std::string> ks, std::unordered_map<std::string, std::vector<std::string>> dups, std::unordered_map<std::string, std::string> out) {
   if (al_list_empty(ks)) {
     return out;
   } else {
     const auto k = al_head(ks);
-    const auto vs = al_get(raw, k);
-    const auto joined = al_if(al_is_null(al_tail(vs)), [&]() { return al_head(vs); }, [&]() { return ex_join_rev(al_reverse(vs), strbuf_new(int64_t{64}), true); });
-    return ex_headers_finalize(al_tail(ks), raw, al_put(out, k, joined));
+    return ex_headers_merge_dups(
+      al_tail(ks),
+      dups,
+      al_put(out, k, ex_join_rev(al_reverse(al_get(dups, k)), strbuf_new(int64_t{64}), true))
+    );
+  }
+}
+
+/// Single-pass header map builder: inserts unique headers directly into acc, spilling duplicates into dups in O(1).
+// local
+[[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_pass(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::string> acc, std::unordered_map<std::string, std::vector<std::string>> dups) {
+  if (al_list_empty(hl)) {
+    if (al_len(dups) == int64_t{0}) {
+      return acc;
+    } else {
+      return ex_headers_merge_dups(al_map_keys(dups), dups, acc);
+    }
+  } else {
+    const auto k = hp::http_ascii_lower(al_head(al_head(hl)));
+    const auto v = al_tail(al_head(hl));
+    if (al_has(acc, k)) {
+      const auto prev = al_if(al_has(dups, k), [&]() { return al_get(dups, k); }, [&]() { return al_list(al_get(acc, k)); });
+      return ex_headers_pass(al_tail(hl), acc, al_put(dups, k, al_cons(v, prev)));
+    } else {
+      return ex_headers_pass(al_tail(hl), al_put(acc, k, v), dups);
+    }
   }
 }
 
 /// Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
 // local
 [[nodiscard]] std::unordered_map<std::string, std::string> ex_headers_to_map(std::vector<std::pair<std::string, std::string>> hl, std::unordered_map<std::string, std::string> acc) {
-  const auto raw = ex_headers_collect(hl, {});
-  return ex_headers_finalize(al_map_keys(raw), raw, acc);
+  return ex_headers_pass(hl, acc, {});
 }
 
 /// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
@@ -2519,22 +2694,16 @@ template <typename M = AlVal>
   );
 }
 
-/// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+/// Return ticket when its scoped ACT1 header shows a valid unexpired lifetime (full decode still runs in acr-tls-connect-opts), else "".
 // local
 // effects: !io
 [[nodiscard]] std::string fresh_ticket_or_empty(std::string ticket) {
-  if (al_len(ticket) <= int64_t{36}) {
+  const auto b = ticket_bounds(ticket);
+  if (al_tail(b) <= int64_t{0}) {
     return "";
   } else {
     const auto now0 = asn1::x509_now_seconds();
-    const auto body = al_sub(ticket, int64_t{32}, al_len(ticket));
-    const auto d0 = al_if((now0 < int64_t{0}), [&]() { return nullptr; }, [&]() { return psk::tls_psk_decode_client_ticket(body, now0); });
-    const auto d1 = al_if((al_is_null(d0) && (now0 >= int64_t{0})), [&]() { return psk::tls_psk_decode_client_ticket(body, al_fx_add(now0, int64_t{1})); }, [&]() { return d0; });
-    if ((!al_is_null(d1)) &&
-      al_truthy(psk::tls_psk_client_fresh_p(
-        d1,
-        al_if(al_is_null(d0), [&]() { return al_fx_add(now0, int64_t{1}); }, [&]() { return now0; })
-      ))) {
+    if ((now0 >= int64_t{0}) && (al_fx_add(now0, int64_t{1}) >= al_head(b)) && (now0 < al_tail(b))) {
       return ticket;
     } else {
       return "";
@@ -3487,6 +3656,7 @@ template <typename M = AlVal>
 // effects: (!io !actors !try)
 [[nodiscard]] HttpPool http_pool_new(HttpPoolOpts opts) {
   const auto o = norm_opts(opts);
+  const auto base = o.tls_opts;
   const auto st = make_poolst(
     o,
     AlMap{},
@@ -3502,14 +3672,27 @@ template <typename M = AlVal>
     int64_t{0},
     int64_t{0},
     int64_t{0},
+    int64_t{0},
     int64_t{0}
   );
   const auto coord = al_spawn(pool_coord_loop, al_list(st));
-  const auto tgen = al_spawn([=]() -> AlVal {
-    (void)(al_monitor(coord));
-    return tok_gen_loop(int64_t{1}, coord);
-  }, nullptr);
-  return make_httppool(coord, tgen, o);
+  const auto tgen = [&]() -> AlVal {
+    if (!al_is_null(ref::acr_make_ref())) {
+      return nullptr;
+    } else {
+      return al_spawn([=]() -> AlVal {
+        (void)(al_monitor(coord));
+        return tok_gen_loop(int64_t{1}, coord);
+      }, nullptr);
+    }
+  }();
+  return make_httppool(
+    coord,
+    tgen,
+    o,
+    tls_scope_tail(base, "http/1.1"),
+    tls_scope_tail(base, "h2")
+  );
 }
 
 /// Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
@@ -3612,11 +3795,22 @@ template <typename M = AlVal>
   if (al_truthy(has_seed) && (al_equal(scheme, "https") || al_equal(scheme, "h2"))) {
     return std::nullopt;
   } else {
-    const auto topts = build_tls_opts(base, tls_override, "", "");
+    const auto topts = al_if(al_is_null(tls_override), [&]() { return al_del(base, al_sym("ephemeral-seed")); }, [&]() { return build_tls_opts(base, tls_override, "", ""); });
+    const auto tail = [&]() -> AlVal {
+      if (!al_is_null(tls_override)) {
+        return "";
+      } else if (al_equal(scheme, "https")) {
+        return pool.base_h1_tail;
+      } else if (al_equal(scheme, "h2")) {
+        return pool.base_h2_tail;
+      } else {
+        return "";
+      }
+    }();
     return pool_dispatch(
       pool,
       scheme,
-      origin_key_for(scheme, host, port, topts),
+      origin_key_for_fast(scheme, host, port, topts, tail),
       host,
       "",
       port,
@@ -3843,7 +4037,12 @@ template <typename M = AlVal>
         return nullptr;
       }
     }();
-    (void)(al_send(pool.tok_gen, TokStop{}));
+    {
+      const auto tg = pool.tok_gen;
+      if (!al_is_null(tg)) {
+        (void)(al_send(tg, TokStop{}));
+      }
+    }
     return al_truthy(ok);
   }
 }
@@ -4127,7 +4326,13 @@ template <typename M = AlVal>
 [[nodiscard]] res::Result<HttpPoolRespEx, HttpPoolErr> pinned_ex_run(HttpPool pool, std::string origin, bool https_p, std::string ip, int64_t port, std::unordered_map<AlSym, std::string> topts, std::string wire, std::string method, HttpPoolReqOpts o, int64_t mb) {
   const auto coord = pool.coord;
   const auto idle_ns = al_fx_mul(pool.opts.max_idle_ms, int64_t{1000000});
-  const auto live = (_x_acr_rt_pid_alive(pool.tok_gen) && _x_acr_rt_pid_alive(coord));
+  const auto tg = pool.tok_gen;
+  const auto live = al_and(
+    (al_is_null(tg) || _x_acr_rt_pid_alive(tg)),
+    [&]() -> AlVal {
+      return _x_acr_rt_pid_alive(coord);
+    }
+  );
   const auto tok = al_if(al_truthy(live), [&]() { return next_tok(pool); }, [&]() { return int64_t{-1}; });
   const auto w_ms = ms_left(o.deadline_ns);
   const AlPid<PoolReply> me = al_self();
