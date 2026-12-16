@@ -2,10 +2,21 @@
 
 (module acr_raft_wire
   (export PackedAppend pack-append packed-from packed-to packed-term packed-ok packed-match packed-round
-          tick-ms max-batch compact-threshold min-election-ticks min-election-ticks-for election-stagger-for node-group chaos-hit fill-groups-ids)
+          FastPutAppend make-fastputappend fastputappend-a fastputappend-b fastputappend-c
+          fastputappend-key fastputappend-val pack-put-append
+          fpa-from fpa-to fpa-term fpa-prev fpa-round fpa-commit fpa-prev-term
+          alive-bit-p alive-mask-all alive-mask-set alive-all
+          apply-command-res config-cmd-p apply-cfg-cmd
+          count-replicated-voters init-leader-maps-voters count-votes-voters count-acked-voters
+          tick-ms max-batch compact-threshold min-election-ticks min-election-ticks-for election-stagger-for
+          election-ticks-calc node-group chaos-hit fill-groups-ids)
+  (import acr_raft_store :as rs)
 
   ;; Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
   (type PackedAppend (pair i64 i64))
+
+  ;; Flat single-entry 'put AppendEntries message shared unchanged across leader -> router -> follower hops.
+  (struct FastPutAppend (a i64) (b i64) (c i64) (key str) (val str))
 
   ;; Encode [term:39 | destination:10 | source:10 | ok:1] and [match:29 | round:29].
   ;; A field outside its unsigned range selects the regular, full-width RPC instead.
@@ -16,6 +27,55 @@
       (cons (fxor (fxshl term 21) (fxor (fxshl to 11) (fxor (fxshl from 1) (if ok 1 0))))
             (fxor (fxshl idx 29) round))
       nil))
+
+  ;; Pack a single-entry current-term 'put AppendEntries (entry index = prev + 1, entry term = term), or nil if out of range.
+  (def pack-put-append ((from i64) (to i64) (term i64) (prev i64) (prev-term i64)
+                        (leader-commit i64) (round i64) (key str) (val str)) -> (? FastPutAppend)
+    (if (and (fx>= from 0) (fx< from 1024) (fx>= to 0) (fx< to 1024)
+             (fx>= term 0) (fx< term 549755813888)
+             (fx>= prev 0) (fx< prev 536870912) (fx>= round 0) (fx< round 536870912)
+             (fx>= leader-commit 0) (fx< leader-commit 536870912)
+             (fx>= prev-term 0) (fx< prev-term 536870912))
+      (make-fastputappend
+        (fxor (fxshl term 20) (fxor (fxshl to 10) from))
+        (fxor (fxshl prev 29) round)
+        (fxor (fxshl leader-commit 29) prev-term)
+        key val)
+      nil))
+
+  ;; Recover source replica id from FastPutAppend word a.
+  (def fpa-from ((a i64)) -> i64 (fxand a 1023))
+  ;; Recover destination replica id from FastPutAppend word a.
+  (def fpa-to ((a i64)) -> i64 (fxand (fxshr a 10) 1023))
+  ;; Recover leader term (also the single entry's term) from FastPutAppend word a.
+  (def fpa-term ((a i64)) -> i64 (fxshr a 20))
+  ;; Recover prev-index (the single entry's index is prev + 1) from FastPutAppend word b.
+  (def fpa-prev ((b i64)) -> i64 (fxshr b 29))
+  ;; Recover leader heartbeat round from FastPutAppend word b.
+  (def fpa-round ((b i64)) -> i64 (fxand b 536870911))
+  ;; Recover leader commit-index from FastPutAppend word c.
+  (def fpa-commit ((c i64)) -> i64 (fxshr c 29))
+  ;; Recover prev-term from FastPutAppend word c.
+  (def fpa-prev-term ((c i64)) -> i64 (fxand c 536870911))
+
+  ;; True when node id is in [0, 59] and its bit is set in alive-mask.
+  (def alive-bit-p ((mask i64) (id i64)) -> bool
+    (and (fx>= id 0) (fx< id 59) (not (fx= (fxand mask (fxshl 1 id)) 0))))
+
+  ;; Build a bitmask with bits [0, min(n, 59)) set for initial live dense node ids.
+  (def alive-mask-all ((n i64)) -> i64
+    (let ((k
+            (cond
+              ((fx> n 59) 59)
+              ((fx< n 0) 0)
+              (t n))))
+      (fx- (fxshl 1 k) 1)))
+
+  ;; Update bit id in alive-mask when id is in [0, 59].
+  (def alive-mask-set ((mask i64) (id i64) (alive bool)) -> i64
+    (if (or (fx< id 0) (fx>= id 59)) mask
+      (let ((bit (fxshl 1 id)))
+        (if alive (fxor mask bit) (fxand mask (fxxor bit -1))))))
 
   ;; Recover the original follower id for the leader's per-peer progress table.
   (def packed-from ((word i64)) -> i64 (fxand (fxshr word 1) 1023))
@@ -54,4 +114,71 @@
 
   ;; Set every node in ids to one partition label.
   (def fill-groups-ids ((ids (list i64)) (label i64) (groups (map i64 i64))) -> (map i64 i64)
-    (if (null ids) groups (fill-groups-ids (cdr ids) label (put groups (car ids) label)))))
+    (if (null ids) groups (fill-groups-ids (cdr ids) label (put groups (car ids) label))))
+
+  ;; Mark node ids [id, n) alive in a liveness map.
+  (def alive-all ((id i64) (n i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= id n) acc (alive-all (fx+ id 1) n (put acc id t))))
+
+  ;; Deterministic, staggered election timeout in ticks that shifts order across terms (wrap-safe).
+  (def election-ticks-calc ((id i64) (term i64) (n i64) (has-store bool)) -> i64
+    (let* ((slots (if (fx> n 0) n 1))
+           (r0 (fxmod (fxand id 1152921504606846975) slots))
+           (r1 (fxmod (fxand term 1152921504606846975) slots)))
+      (fx+ (min-election-ticks-for has-store)
+           (fx* (election-stagger-for has-store) (fxmod (fx+ r0 (fx* 3 r1)) slots)))))
+
+  ;; Apply one replicated key/value command atomically, returning updated map and CAS status.
+  (def apply-command-res ((kv (map str str)) (cmd (tuple sym str str str))) -> (pair (map str str) bool)
+    (let ((tag (at cmd 0))
+          (key (at cmd 1)))
+      (cond
+        ((eq tag 'put) (cons (put kv key (at cmd 2)) t))
+        ((eq tag 'del) (cons (if (has kv key) (del kv key) kv) t))
+        ((eq tag 'cas)
+         (if (and (has kv key) (equal (get kv key) (at cmd 2)))
+           (cons (put kv key (at cmd 3)) t)
+           (cons kv nil)))
+        (t (cons kv t)))))
+
+  ;; True when command cmd is a Raft §6 membership configuration entry.
+  (def config-cmd-p ((cmd (tuple sym str str str))) -> bool
+    (let ((tag (at cmd 0))) (or (eq tag 'cfg-add) (eq tag 'cfg-rem))))
+
+  ;; Apply one config entry to voter list vs.
+  (def apply-cfg-cmd ((vs (list i64)) (cmd (tuple sym str str str))) -> (list i64)
+    (let ((tag (at cmd 0))
+          (nid (rs/parse-node-id (at cmd 1))))
+      (cond
+        ((fx< nid 0) vs)
+        ((eq tag 'cfg-add) (rs/voters-add vs nid))
+        ((eq tag 'cfg-rem) (rs/voters-rem vs nid))
+        (t vs))))
+
+  ;; Count voters in vs whose match-index is at least idx (leader counts itself only if in vs).
+  (def count-replicated-voters ((vs (list i64)) (idx i64) (leader-id i64) (leader-last i64)
+                                (match-map (map i64 i64)) (acc i64)) -> i64
+    (if (null vs) acc
+      (let* ((id (car vs))
+             (mi (if (fx= id leader-id) leader-last (get-or match-map id 0))))
+        (count-replicated-voters (cdr vs) idx leader-id leader-last match-map
+          (if (fx>= mi idx) (fx+ acc 1) acc)))))
+
+  ;; Initialize leader next-index and match-index maps for every voter in vs.
+  (def init-leader-maps-voters ((vs (list i64)) (next-val i64)
+                                (ni (map i64 i64)) (mi (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
+    (if (null vs) (cons ni mi)
+      (init-leader-maps-voters (cdr vs) next-val (put ni (car vs) next-val) (put mi (car vs) 0))))
+
+  ;; Count votes granted by members of vs.
+  (def count-votes-voters ((vs (list i64)) (votes (map i64 bool)) (acc i64)) -> i64
+    (if (null vs) acc
+      (count-votes-voters (cdr vs) votes (if (get-or votes (car vs) nil) (fx+ acc 1) acc))))
+
+  ;; Count voters in vs (self included if in vs) that acknowledged a heartbeat round >= round.
+  (def count-acked-voters ((vs (list i64)) (self-id i64) (acked (map i64 i64))
+                           (round i64) (acc i64)) -> i64
+    (if (null vs) acc
+      (let ((id (car vs)))
+        (count-acked-voters (cdr vs) self-id acked round
+          (if (or (fx= id self-id) (fx>= (get-or acked id 0) round)) (fx+ acc 1) acc))))))
