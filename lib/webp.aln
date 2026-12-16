@@ -331,13 +331,7 @@
                (b0 (fxshl (fx+ as0 1) 3))
                (mb (c/codeclimits-max-blocks lim))
                (mp (c/codeclimits-max-pixels lim)))
-           (match (tr/decode-transforms-u8-hw bi b0 fw fh mb mp rem-lut rem-work r5-ok -1)
-             ((res/Err e0) (res/Err e0))
-             ((res/Ok rdub)
-              (let ((buds (cdr rdub)))
-                (match (car rdub)
-                  ((tr/RgbaU8 rdu) (res/Ok (cons (tr/alph-extract-u8 rdu fw fh filt) buds)))
-                  ((tr/RgbaI32 rd) (res/Ok (cons (tr/alph-extract-i32 rd fw fh filt) buds))))))))))))
+           (tr/decode-alph-u8-hw bi b0 fw fh filt mb mp rem-lut rem-work r5-ok))))))
 
   ;; Decodes one VP8L chunk [s0, e0), validating expected (ew, eh) when ew > 0, returning (rgba . (alpha-used . (rlut . rwork))).
   ;; When exact-len == 0, R5 u8 rasters are RGBA-packed in place (length >= w*h*4) for zero-alloc animation sub-frames.
@@ -374,17 +368,17 @@
                     ((tr/RgbaI32 rd)
                      (res/Ok (cons (cons (tr/vp8l-pack-rgba rd npx) ha) buds)))))))))))))
 
-  ;; Pre-validates an ALPH chunk header byte (reserved, preprocessing, compression) before any allocation.
-  (def- check-alph-header ((s str) (as0 i64)) -> (res/Result bool str)
+  ;; Pre-validates an ALPH chunk header byte (reserved, preprocessing, compression) before any allocation; "" on ok.
+  (def- check-alph-header ((s str) (as0 i64)) -> str
     (let* ((hdr (byte s as0))
            (rsv (fxand (fxshr hdr 6) 3))
            (pre (fxand (fxshr hdr 4) 3))
            (comp (fxand hdr 3)))
       (cond
-        ((not (fx= rsv 0)) (res/Err "webp: non-zero ALPH reserved bits"))
-        ((fx> pre 1) (res/Err "webp: invalid ALPH preprocessing"))
-        ((fx> comp 1) (res/Err "webp: invalid ALPH compression"))
-        (t (res/Ok t)))))
+        ((not (fx= rsv 0)) "webp: non-zero ALPH reserved bits")
+        ((fx> pre 1) "webp: invalid ALPH preprocessing")
+        ((fx> comp 1) "webp: invalid ALPH compression")
+        (t ""))))
 
   ;; Converts decoded YUV420 planes plus an optional w*h alpha plane (empty = opaque) into RGBA (fancy or nearest).
   (def- yuv-rgba ((yuv vd/Vp8Yuv) (alpha u8-vec) (fancy bool)) -> u8-vec
@@ -417,23 +411,22 @@
                          -> (res/Result (pair (pair u8-vec bool) (pair i64 i64)) str)
     (if (and (fx> ew 0) (or (fx> ew 16383) (fx> eh 16383)))
       (res/Err "webp: VP8 dimensions exceed limits")
-      (let ((achk (if (fx> as0 0) (check-alph-header s as0) (res/Ok t))))
-        (match achk
-          ((res/Err e) (res/Err e))
-          ((res/Ok _)
-           (match (check-vp8-header s s0 e0 ew eh lim)
-             ((res/Err e) (res/Err e))
-             ((res/Ok wh)
-              (if (fx> as0 0)
-                (match (decode-alph s as0 ae0 (car wh) (cdr wh) lim rem-lut rem-work r5-ok)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok ab)
-                   (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy t0)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok rgba) (res/Ok (cons (cons rgba t) (cdr ab)))))))
-                (match (decode-vp8-pixels s s0 e0 (u8-vec-make 0 0) lim fancy t0)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok rgba) (res/Ok (cons (cons rgba nil) (cons rem-lut rem-work)))))))))))))
+      (let ((aerr (if (fx> as0 0) (check-alph-header s as0) "")))
+        (if (fx> (len aerr) 0)
+          (res/Err aerr)
+          (match (check-vp8-header s s0 e0 ew eh lim)
+            ((res/Err e) (res/Err e))
+            ((res/Ok wh)
+             (if (fx> as0 0)
+               (match (decode-alph s as0 ae0 (car wh) (cdr wh) lim rem-lut rem-work r5-ok)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ab)
+                  (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy t0)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok rgba) (res/Ok (cons (cons rgba t) (cdr ab)))))))
+               (match (decode-vp8-pixels s s0 e0 (u8-vec-make 0 0) lim fancy t0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok rgba) (res/Ok (cons (cons rgba nil) (cons rem-lut rem-work))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Animation compositing (exact libwebp 1.6.0 IsKeyFrame & BlendPixelNonPremult)
@@ -490,19 +483,22 @@
       (scan-const-alpha src (fx+ sp 16) end mask)
       (scan-const-1 src sp end mask)))
 
-  ;; Blends consecutive semi-transparent pixels (1 <= sa <= 254) directly in one pass, returning to blend-spans! on 0/255.
-  (def- blend-semi-loop! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
+  ;; Scans consecutive semi-transparent pixels [sp..end) (1 <= sa <= 254), returning the first non-semi byte offset.
+  (def- scan-semi-alpha ((src &u8-vec) (sp i64) (end i64)) -> i64
+    (if (and (fx< sp end) (not (fx= (fxand (fx+ (fxshr (u8-vec-u32-at src sp) 24) 1) 254) 0)))
+      (scan-semi-alpha src (fx+ sp 4) end)
+      sp))
+
+  ;; Blends known semi-transparent span src[sp..end) over canvas[cp..) in place (pure call-free self-tail leaf loop).
+  (def- blend-semi-n! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
     (if (fx>= sp end)
       canvas
-      (let* ((spx (u8-vec-u32-at src sp))
-             (sa (fxshr spx 24)))
-        (if (fx= (fxand (fx+ sa 1) 254) 0)
-          (blend-spans! canvas src inv-a cp sp end)
-          (blend-semi-loop! (u8-vec-set-u32 canvas cp (blend-semi-u32 (u8-vec-u32-at canvas cp) spx sa inv-a))
-                            src inv-a (fx+ cp 4) (fx+ sp 4) end)))))
+      (let ((spx (u8-vec-u32-at src sp)))
+        (blend-semi-n! (u8-vec-set-u32 canvas cp (blend-semi-u32 (u8-vec-u32-at canvas cp) spx (fxshr spx 24) inv-a))
+                       src inv-a (fx+ cp 4) (fx+ sp 4) end))))
 
-  ;; Alpha-blends byte span src[spos..send) over canvas[cpos..) in place via run-length span dispatch:
-  ;; transparent runs skip 4px/step, opaque runs blit via u8-vec-copy, semi runs blend directly without pre-scanning.
+  ;; Alpha-blends byte span src[spos..send) over canvas[cpos..) in place via run-length span dispatch (strictly O(1) stack):
+  ;; transparent runs skip 4px/step, opaque runs blit via u8-vec-copy, semi runs delegate to leaf blend-semi-n!.
   (def- blend-spans! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cpos i64) (spos i64) (send i64)) -> !u8-vec
     (if (fx>= spos send)
       canvas
@@ -518,8 +514,9 @@
                   ((c1 !u8-vec) (if (fx= db 4) (u8-vec-set-u32 canvas cpos spx0) (u8-vec-copy canvas cpos src spos db))))
              (blend-spans! c1 src inv-a (fx+ cpos db) sp1 send)))
           (t
-           (blend-semi-loop! (u8-vec-set-u32 canvas cpos (blend-semi-u32 (u8-vec-u32-at canvas cpos) spx0 a0 inv-a))
-                             src inv-a (fx+ cpos 4) (fx+ spos 4) send))))))
+           (let* ((sp1 (scan-semi-alpha src (fx+ spos 4) send))
+                  ((c1 !u8-vec) (blend-semi-n! canvas src inv-a cpos spos sp1)))
+             (blend-spans! c1 src inv-a (fx+ cpos (fx- sp1 spos)) sp1 send)))))))
 
   ;; Single-loop straight-alpha row blender for very short rows (n < 16: zero span-dispatch overhead).
   (def- blend-row! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
@@ -649,14 +646,13 @@
                       ((or (not (fx= w fw)) (not (fx= h fh))) (res/Err "webp: VP8L frame dimension mismatch"))
                       (t (res/Ok rb))))))))))))
 
-  ;; Pre-validates animation frame count, ANMF rects, inner headers, reserved bits, cumulative pixel/work budgets, and chunk floor before canvas alloc.
+  ;; Pre-validates animation frame count, ANMF rects, inner headers, reserved bits, cumulative pixel/work budgets, and chunk floor before canvas alloc; "" on ok.
   (def- precheck-anim-spans ((s str) (cw i64) (ch i64) (spans (list (pair i64 i64))) (alim WebpAnimLimits)
                              (keep i64) (rem-blocks i64) (idx i64) (cum-dec i64) (cum-comp i64) (min-work i64))
-                             -> (res/Result bool str)
+                             -> str
     (cond
-      ((or (null spans) (and (fx> keep 0) (fx>= idx keep))) (res/Ok t))
-      ((fx>= idx (webpanimlimits-max-frames alim))
-       (res/Err "webp: animation frame limit exceeded"))
+      ((or (null spans) (and (fx> keep 0) (fx>= idx keep))) "")
+      ((fx>= idx (webpanimlimits-max-frames alim)) "webp: animation frame limit exceeded")
       (t
        (let* ((sp (car spans))
               (d0 (car sp))
@@ -672,17 +668,14 @@
               (comp1 (fx+ cum-comp cpx))
               (work1 (fx+ min-work (fx+ 16 (fxshl cpx 2)))))
          (cond
-           ((not (fx= rsv 0)) (res/Err "webp: non-zero ANMF reserved bits"))
-           ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) (res/Err "webp: ANMF rect out of canvas bounds"))
-           ((fx> dec1 (webpanimlimits-max-decoded-pixels alim))
-            (res/Err "webp: animation decoded pixel limit exceeded"))
-           ((fx> comp1 (webpanimlimits-max-composited-pixels alim))
-            (res/Err "webp: animation composited pixel limit exceeded"))
-           ((fx> work1 (webpanimlimits-max-work alim))
-            (res/Err "webp: animation work limit exceeded"))
+           ((not (fx= rsv 0)) "webp: non-zero ANMF reserved bits")
+           ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) "webp: ANMF rect out of canvas bounds")
+           ((fx> dec1 (webpanimlimits-max-decoded-pixels alim)) "webp: animation decoded pixel limit exceeded")
+           ((fx> comp1 (webpanimlimits-max-composited-pixels alim)) "webp: animation composited pixel limit exceeded")
+           ((fx> work1 (webpanimlimits-max-work alim)) "webp: animation work limit exceeded")
            (t
             (match (precheck-anmf-inner s d0 d1 fw fh rem-blocks (webpanimlimits-codec alim))
-              ((res/Err e) (res/Err e))
+              ((res/Err e) e)
               ((res/Ok rb1)
                (precheck-anim-spans s cw ch (cdr spans) alim keep rb1
                                     (fx+ idx 1) dec1 comp1 work1)))))))))
@@ -836,21 +829,21 @@
          (res/Err "webp: canvas exceeds limits"))
         ((rifflayout-has-anim ly)
          (let* ((alim (webp-anim-limits lim 1 (fx* cw ch) (fx* cw ch) (fxshl (fx* cw ch) 2) 4294967296))
-                ((empty (list WebpFrame)) nil))
-           (match (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 1
-                                       (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
-             ((res/Err e) (res/Err e))
-             ((res/Ok _)
-              (match (anim-loop s ly alim (anim-opts fancy 1) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
-                                (rifflayout-anmf-spans ly) 0 0 0
-                                (fx- 4294967296 (rifflayout-hdr-work ly)) (rifflayout-rem-blocks ly)
-                                (u8-vec-make 0 0)
-                                0 0 0 0 0 nil empty cons-frame)
-                ((res/Err e) (res/Err e))
-                ((res/Ok p)
-                 (if (null (car p))
-                   (res/Err "webp: animation has no ANMF frames")
-                   (res/Ok (webpframe-image (car (car p)))))))))))
+                ((empty (list WebpFrame)) nil)
+                (perr (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 1
+                                           (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))))
+           (if (fx> (len perr) 0)
+             (res/Err perr)
+             (match (anim-loop s ly alim (anim-opts fancy 1) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                               (rifflayout-anmf-spans ly) 0 0 0
+                               (fx- 4294967296 (rifflayout-hdr-work ly)) (rifflayout-rem-blocks ly)
+                               (u8-vec-make 0 0)
+                               0 0 0 0 0 nil empty cons-frame)
+               ((res/Err e) (res/Err e))
+               ((res/Ok p)
+                (if (null (car p))
+                  (res/Err "webp: animation has no ANMF frames")
+                  (res/Ok (webpframe-image (car (car p))))))))))
         ((eq (rifflayout-img-kind ly) 'vp8)
          (let ((r5-ok (if (and (fx> (rifflayout-alph-start ly) 0) (p/vp8l-r5-hw-ok?)) 1 0)))
            (match (decode-vp8-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
@@ -922,16 +915,16 @@
              ((fx> (rifflayout-hdr-work ly) (webpanimlimits-max-work alim))
               (res/Err "webp: animation work limit exceeded"))
              (t
-              (match (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 0
-                                          (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
-                ((res/Err e) (res/Err e))
-                ((res/Ok _)
-                 (anim-loop s ly alim (anim-opts t 0) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
-                            (rifflayout-anmf-spans ly) 0 0 0
-                            (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
-                            (rifflayout-rem-blocks ly)
-                            (u8-vec-make 0 0)
-                            0 0 0 0 0 nil init fold))))))))))
+              (let ((perr (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 0
+                                               (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))))
+                (if (fx> (len perr) 0)
+                  (res/Err perr)
+                  (anim-loop s ly alim (anim-opts t 0) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                             (rifflayout-anmf-spans ly) 0 0 0
+                             (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
+                             (rifflayout-rem-blocks ly)
+                             (u8-vec-make 0 0)
+                             0 0 0 0 0 nil init fold))))))))))
 
   ;; Decodes an entire animation while cumulative retained bytes fit max-retained-bytes.
   (def webp-decode-anim ((s str) (alim WebpAnimLimits)) -> (res/Result WebpAnimation str)
@@ -951,17 +944,17 @@
              ((fx> (rifflayout-hdr-work ly) (webpanimlimits-max-work alim))
               (res/Err "webp: animation work limit exceeded"))
              (t
-              (match (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 0
-                                          (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
-                ((res/Err e) (res/Err e))
-                ((res/Ok _)
-                 (let (((empty (list WebpFrame)) nil))
-                   (match (anim-loop s ly alim (anim-opts t 0) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
-                                     (rifflayout-anmf-spans ly) 0 0 0
-                                     (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
-                                     (rifflayout-rem-blocks ly)
-                                     (u8-vec-make 0 0)
-                                     0 0 0 0 0 nil empty cons-frame)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok p)
-                      (res/Ok (make-webpanimation (reverse (car p)) (cdr p) (rifflayout-bg-color ly) cw ch)))))))))))))))
+              (let ((perr (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 0
+                                               (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))))
+                (if (fx> (len perr) 0)
+                  (res/Err perr)
+                  (let (((empty (list WebpFrame)) nil))
+                    (match (anim-loop s ly alim (anim-opts t 0) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                                      (rifflayout-anmf-spans ly) 0 0 0
+                                      (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
+                                      (rifflayout-rem-blocks ly)
+                                      (u8-vec-make 0 0)
+                                      0 0 0 0 0 nil empty cons-frame)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok p)
+                       (res/Ok (make-webpanimation (reverse (car p)) (cdr p) (rifflayout-bg-color ly) cw ch)))))))))))))))
