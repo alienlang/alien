@@ -1740,6 +1740,9 @@
                  ((res/Ok sr)
                   (let* ((shards (car sr))
                          (pool (cdr sr))
+                         (mf (nc/analyze-mir-features m))
+                         (inc-ui (nc/kotlinemitopts-include-ui opts))
+                         (inc-pm (nc/kotlinemitopts-include-parity-main opts))
                          (rt-src (cat "package " pkg "\n\npublic object " app "Runtime {\n"
                                       (krt/emit-kotlin-rt-core app)
                                       (kw/emit-kotlin-wire app)
@@ -1747,10 +1750,11 @@
                          (rt-file (make-kotlinfile (cat app "Runtime.kt") rt-src))
                          (mod-file (emit-kt-models m app pkg))
                          (fac-files (emit-kt-kernel-facade m app pkg pool))
-                         (ui-files (if (nc/kotlinemitopts-include-ui opts)
-                                     (list (make-kotlinfile (cat app "Ui.kt") (kui/emit-kotlin-ui app pkg prof pol)))
+                         (ui-files (if inc-ui
+                                     (list (make-kotlinfile (cat app "Ui.kt")
+                                             (kui/emit-kotlin-ui-for app pkg prof pol mf)))
                                      nil))
-                         (pm-files (if (nc/kotlinemitopts-include-parity-main opts)
+                         (pm-files (if inc-pm
                                      (list (emit-kt-parity-main app pkg prof pol))
                                      nil))
                          (all-files (append (list rt-file mod-file)
