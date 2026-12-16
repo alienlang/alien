@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 101 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -518,11 +518,72 @@ function xaBeX64WrittenGcInLoop(ivs, lo, hi, locMap, nonimmSlotM, wrM) {
   }
 }
 
-/**
- * Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
- * ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
- */
-function xaBeX64BackedgeScrubLocs(bref, airFn, ctx) {
+/** Collect `(dst-bid t-pos loop-end dblk)` entries for every `"loop-header"` block whose loop body has a safepoint/csp. */
+// local
+/** @param {bigint} i @param {bigint} nb */
+function xaBeX64ScrubLhScan(blks, i, nb, blkSpans, bjoinM, sps, csps, acc) {
+  if ((i >= nb)) {
+    return acc;
+  } else {
+    const dblk = xaAirVBlkAt(blks, i);
+    const battrs = xaAirBlkAttrs(dblk);
+    const acc1 = (
+      (!(pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "loop-header"))))
+        ? acc
+        : (() => {
+          const sp = (blkSpans.get(i) ?? null);
+          if ((sp === null)) {
+            return acc;
+          } else {
+            const tPos = head(sp);
+            const tgtName = xaAirBlkName(dblk);
+            const loopEnd = xaBeX64LoopMaxEnd(blks, 0n, nb, tgtName, tPos, blkSpans, bjoinM, tail(sp));
+            if ((al_truthy(xaBeX64HasSpInRangeP(sps, tPos, loopEnd)) ||
+              al_truthy(xaBeX64HasSpInRangeP(csps, tPos, loopEnd)))) {
+              return cons([i, tPos, loopEnd, dblk], acc);
+            } else {
+              return acc;
+            }
+          }
+        })()
+    );
+    return xaBeX64ScrubLhScan(blks, al_wrap((i + 1n)), nb, blkSpans, bjoinM, sps, csps, acc1);
+  }
+}
+
+/** Populate `dst-bid -> slocs` for each qualifying loop header, reusing function-invariant `nonimm-m`. */
+// local
+/** @param {bigint} kRoots @param {bigint} nGc */
+function xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, acc) {
+  if ((lhs === null)) {
+    return acc;
+  } else {
+    const ent = head(lhs);
+    const dstBid = nth(0n, ent);
+    const tPos = nth(1n, ent);
+    const loopEnd = nth(2n, ent);
+    const dblk = nth(3n, ent);
+    const wrM = xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, new Map());
+    const acc1 = (
+      (al_len(wrM) === 0n)
+        ? acc
+        : (() => {
+          const live0 = xaBeX64LiveGcAtIvs(ivs, tPos, locMap, new Map());
+          const live1 = xaBeX64LiveGcBparams(xaAirBlkParams(dblk), vmap, locMap, live0);
+          const slocs = xaBeX64CollectDeadGc(kRoots, nGc, live1, wrM, null);
+          if ((slocs === null)) {
+            return acc;
+          } else {
+            return mapPut(acc, dstBid, slocs);
+          }
+        })()
+    );
+    return xaBeX64ScrubLhFill(tail(lhs), ivs, locMap, vmap, nonimmM, kRoots, nGc, acc1);
+  }
+}
+
+/** Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge). */
+function xaBeX64BackedgeScrubMap(airFn, ctx) {
   const fr = al_at(ctx, 4n);
   const raRes = al_at(ctx, 5n);
   const nGc = xaBeX64FrNGcRa(fr);
@@ -530,40 +591,90 @@ function xaBeX64BackedgeScrubLocs(bref, airFn, ctx) {
   if (((!al_truthy(xaBeX64FrCountedP(fr))) ||
     (nGc <= kRoots) ||
     al_eq(xaAirRaResMode(raRes), sym("fast")))) {
-    return null;
+    return new Map();
   } else {
-    const tgtName = xaAirVOpArg1(bref);
-    const dstBid = ((al_at(ctx, 7n)).get(tgtName) ?? null);
-    const blks = xaAirFnBlocks(airFn);
-    const dblk = xaAirVBlkAt(blks, dstBid);
-    const battrs = xaAirBlkAttrs(dblk);
-    if ((!(pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "loop-header"))))) {
+    const ivinfo = xaAirRaResIvinfo(raRes);
+    const blkSpans = ((ivinfo === null) ? null : xaAirRaIvinfoBlkSpans(ivinfo));
+    if ((blkSpans === null)) {
+      return new Map();
+    } else {
+      const blks = xaAirFnBlocks(airFn);
+      const nb = xaAirVNblks(blks);
+      const bjoinM = ((al_len(ctx) > 9n) ? al_at(ctx, 9n) : null);
+      const lhs = xaBeX64ScrubLhScan(blks, 0n, nb, blkSpans, bjoinM, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCsps(ivinfo), null);
+      if ((lhs === null)) {
+        return new Map();
+      } else {
+        const ivs = xaAirRaIvinfoIvs(ivinfo);
+        const locMap = al_at(ctx, 2n);
+        const vmap = al_at(ctx, 3n);
+        const immM = xaBeX64ImmVidMap(airFn, vmap);
+        const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
+        return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, new Map());
+      }
+    }
+  }
+}
+
+/**
+ * Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
+ * ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
+ */
+function xaBeX64BackedgeScrubLocs(bref, airFn, ctx) {
+  if ((al_len(ctx) > 16n)) {
+    const sm = al_at(ctx, 16n);
+    if (((sm === null) || (al_len(sm) === 0n))) {
       return null;
     } else {
-      const ivinfo = xaAirRaResIvinfo(raRes);
-      const blkSpans = ((ivinfo === null) ? null : xaAirRaIvinfoBlkSpans(ivinfo));
-      const sp = ((blkSpans === null) ? null : (blkSpans.get(dstBid) ?? null));
-      if ((sp === null)) {
+      return (sm.get(((al_at(ctx, 7n)).get(xaAirVOpArg1(bref)) ?? null)) ?? null);
+    }
+  } else {
+    const fr = al_at(ctx, 4n);
+    const raRes = al_at(ctx, 5n);
+    const nGc = xaBeX64FrNGcRa(fr);
+    const kRoots = xaListLen(xaBeX64FrSavedRoots(fr));
+    if (((!al_truthy(xaBeX64FrCountedP(fr))) ||
+      (nGc <= kRoots) ||
+      al_eq(xaAirRaResMode(raRes), sym("fast")))) {
+      return null;
+    } else {
+      const tgtName = xaAirVOpArg1(bref);
+      const dstBid = ((al_at(ctx, 7n)).get(tgtName) ?? null);
+      if ((dstBid === null)) {
         return null;
       } else {
-        const tPos = head(sp);
-        const bjoinM = ((al_len(ctx) > 9n) ? al_at(ctx, 9n) : null);
-        const loopEnd = xaBeX64LoopMaxEnd(blks, 0n, xaAirVNblks(blks), tgtName, tPos, blkSpans, bjoinM, tail(sp));
-        if ((!(al_truthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoSafepoints(ivinfo), tPos, loopEnd)) ||
-          al_truthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoCsps(ivinfo), tPos, loopEnd))))) {
+        const blks = xaAirFnBlocks(airFn);
+        const dblk = xaAirVBlkAt(blks, dstBid);
+        const battrs = xaAirBlkAttrs(dblk);
+        if ((!(pairp(battrs) && al_truthy(xaAirVHasAttrP(battrs, "loop-header"))))) {
           return null;
         } else {
-          const ivs = xaAirRaIvinfoIvs(ivinfo);
-          const locMap = al_at(ctx, 2n);
-          const immM = xaBeX64ImmVidMap(airFn, al_at(ctx, 3n));
-          const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
-          const wrM = xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, new Map());
-          if ((al_len(wrM) === 0n)) {
+          const ivinfo = xaAirRaResIvinfo(raRes);
+          const blkSpans = ((ivinfo === null) ? null : xaAirRaIvinfoBlkSpans(ivinfo));
+          const sp = ((blkSpans === null) ? null : (blkSpans.get(dstBid) ?? null));
+          if ((sp === null)) {
             return null;
           } else {
-            const live0 = xaBeX64LiveGcAtIvs(ivs, tPos, locMap, new Map());
-            const live1 = xaBeX64LiveGcBparams(xaAirBlkParams(dblk), al_at(ctx, 3n), locMap, live0);
-            return xaBeX64CollectDeadGc(kRoots, nGc, live1, wrM, null);
+            const tPos = head(sp);
+            const bjoinM = ((al_len(ctx) > 9n) ? al_at(ctx, 9n) : null);
+            const loopEnd = xaBeX64LoopMaxEnd(blks, 0n, xaAirVNblks(blks), tgtName, tPos, blkSpans, bjoinM, tail(sp));
+            if ((!(al_truthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoSafepoints(ivinfo), tPos, loopEnd)) ||
+              al_truthy(xaBeX64HasSpInRangeP(xaAirRaIvinfoCsps(ivinfo), tPos, loopEnd))))) {
+              return null;
+            } else {
+              const ivs = xaAirRaIvinfoIvs(ivinfo);
+              const locMap = al_at(ctx, 2n);
+              const immM = xaBeX64ImmVidMap(airFn, al_at(ctx, 3n));
+              const nonimmM = xaBeX64NonimmGcSlots(ivs, locMap, immM, new Map());
+              const wrM = xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, new Map());
+              if ((al_len(wrM) === 0n)) {
+                return null;
+              } else {
+                const live0 = xaBeX64LiveGcAtIvs(ivs, tPos, locMap, new Map());
+                const live1 = xaBeX64LiveGcBparams(xaAirBlkParams(dblk), al_at(ctx, 3n), locMap, live0);
+                return xaBeX64CollectDeadGc(kRoots, nGc, live1, wrM, null);
+              }
+            }
           }
         }
       }

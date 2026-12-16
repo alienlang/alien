@@ -2801,7 +2801,7 @@ func xaAirH2lEmitF64Unbox(_ xOp: Any?, _ knownF64: Any?, _ dst: Any?, _ st: Any?
     if (uv != nil && dst != nil && (xaSbHasP(dst, xaAirH2lStLocalf(st))) != nil) {
         return xaAirH2lStSetSubst(st, xaSbPut(dst, uv, xaAirH2lStSubst(st)))
     } else if uv != nil {
-        return xaAirH2lEmitDst(dst, "f64", "l.fsub", [["var", uv], ["imm-f", "0.0"]], nil, st)
+        return xaAirH2lEmitDst(dst, "f64", "l.bitcast", [["imm-type", "f64"], ["var", uv]], nil, st)
     } else if knownF64 != nil {
         return xaAirH2lEmitDst(dst, "f64", "l.load", [["imm-type", "f64"], xOp, ["imm-i", 3]], nil, st)
     } else {
@@ -3886,14 +3886,22 @@ private func xaAirH2lLowerRtAccess(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, 
             st0
         )
     } else if (xaAirH2lWordB2fP(cname, args, valtbl)) != nil {
-        return xaAirH2lWordEmitB2f(
-            nth(1, args),
-            xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
-            dst,
-            facts,
-            attrs,
-            st0
-        )
+        let cb = xaWordB2fConstBits(nth(1, args), nth(1, origArgs), valtbl, blocks, xaAirH2lStDkmap(st0))
+        if cb == nil {
+            return xaAirH2lWordEmitB2f(
+                nth(1, args),
+                xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
+                dst,
+                facts,
+                attrs,
+                st0
+            )
+        } else if dst == nil {
+            return st0
+        } else {
+            let fr = xaAirH2lEmitFresh("f64", "l.bitcast", [["imm-type", "f64"], ["imm-i", cb.1]], st0)
+            return (xaAirH2lBoxF64To(fr.0, dst, facts, attrs, fr.1)).1
+        }
     } else if (xaAirH2lWordF64P(cname, args, valtbl)) != nil {
         return xaAirH2lWordEmitF64(
             cname,

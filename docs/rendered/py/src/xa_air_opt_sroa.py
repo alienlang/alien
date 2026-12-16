@@ -3227,17 +3227,30 @@ def xa_air_opt_sroa_fn(fn):
 # routines (no `loop-opt`) keep the stricter rule.
 def xa_air_opt_sroa_inl_kinds(fn, data_kinds):
     p0 = head(xa_air_fn_params(fn))
+    attrs = xa_air_fn_attrs(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
-    if ((not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt"))) or
+    sz_p = al_or(
+        xa_air_v_has_attr_p(attrs, "opt-size"),
+        lambda: xa_air_v_has_attr_p(attrs, "wasm-compact")
+    )
+    if ((not al_truthy(xa_air_opt_licm_tag_p(attrs, "loop-opt"))) or
         (pairp(p0) and al_equal(str(xa_air_v_param_name(p0)), "__xa_sv"))):
         return data_kinds
-    elif (al_truthy(xa_air_sroa_traps_cold_p(blocks, 0, nb)) or
-        al_truthy(xa_air_sroa_returns_fresh_p(blocks, 0, nb)) or
-        (xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0) <= 40)):
-        return map_put(map_put(data_kinds, sym("rt-ok"), True), sym("trap-ok"), True)
     else:
-        return map_put(data_kinds, sym("rt-ok"), True)
+        ni = xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0)
+        d1 = map_put(data_kinds, sym("rt-ok"), True)
+        d2 = (
+            map_put(d1, sym("bytes-rt-ok"), True)
+            if ((not al_truthy(sz_p)) and (nb <= 7) and (ni <= 75))
+            else d1
+        )
+        if (al_truthy(xa_air_sroa_traps_cold_p(blocks, 0, nb)) or
+            al_truthy(xa_air_sroa_returns_fresh_p(blocks, 0, nb)) or
+            (ni <= 40)):
+            return map_put(d2, sym("trap-ok"), True)
+        else:
+            return d2
 
 # True when every block ending in `trap` is marked `cold`.
 def xa_air_sroa_traps_cold_p(blocks, b, nb):
@@ -3286,70 +3299,80 @@ def xa_air_sroa_defined_fresh_p(insts, i, n, v):
 def xa_air_opt_sroa_inl_rt_p(rt_name, data_kinds):
     return al_or(
         xa_air_opt_h_inline_leaf_rt_p(rt_name),
-        lambda: (
-            al_or(
-                xa_word_rt_bitop_p(rt_name),
-                lambda: al_or(
-                    xa_word_rt_fix_p(rt_name),
+        lambda: al_or(
+            (
+                al_or(
+                    xa_word_rt_f64_p(rt_name),
+                    lambda: (al_equal(rt_name, "rt_b_bytes_u64_at") or al_equal(rt_name, "rt_b_bytes_i64_at"))
+                )
+                if (not (data_kinds.get(sym("bytes-rt-ok")) is None))
+                else None
+            ),
+            lambda: (
+                al_or(
+                    xa_word_rt_bitop_p(rt_name),
                     lambda: al_or(
-                        xa_word_u64_rt_p(rt_name),
-                        lambda: (
-                            al_equal(rt_name, "rt_val_to_raw_i64") or
-                            (
-                                al_equal(rt_name, "rt_i64_to_val") or
+                        xa_word_rt_fix_p(rt_name),
+                        lambda: al_or(
+                            xa_word_u64_rt_p(rt_name),
+                            lambda: (
+                                al_equal(rt_name, "rt_val_to_raw_i64") or
                                 (
-                                    al_equal(rt_name, "rt_b_vec_ref") or
+                                    al_equal(rt_name, "rt_i64_to_val") or
                                     (
-                                        al_equal(rt_name, "rt_b_f64") or
+                                        al_equal(rt_name, "rt_b_vec_ref") or
                                         (
-                                            al_equal(rt_name, "rt_b_f64_i64") or
+                                            al_equal(rt_name, "rt_b_f64") or
                                             (
-                                                al_equal(rt_name, "rt_f64_from_i64_u") or
+                                                al_equal(rt_name, "rt_b_f64_i64") or
                                                 (
-                                                    al_equal(rt_name, "rt_b_f64_add") or
+                                                    al_equal(rt_name, "rt_f64_from_i64_u") or
                                                     (
-                                                        al_equal(rt_name, "rt_b_f64_sub") or
+                                                        al_equal(rt_name, "rt_b_f64_add") or
                                                         (
-                                                            al_equal(rt_name, "rt_b_f64_mul") or
+                                                            al_equal(rt_name, "rt_b_f64_sub") or
                                                             (
-                                                                al_equal(rt_name, "rt_b_f64_div") or
+                                                                al_equal(rt_name, "rt_b_f64_mul") or
                                                                 (
-                                                                    al_equal(rt_name, "rt_b_f64_lt") or
+                                                                    al_equal(rt_name, "rt_b_f64_div") or
                                                                     (
-                                                                        al_equal(rt_name, "rt_b_f64_gt") or
+                                                                        al_equal(rt_name, "rt_b_f64_lt") or
                                                                         (
-                                                                            al_equal(rt_name, "rt_b_f64_eq") or
+                                                                            al_equal(rt_name, "rt_b_f64_gt") or
                                                                             (
-                                                                                al_equal(rt_name, "rt_b_f64_sqrt") or
+                                                                                al_equal(rt_name, "rt_b_f64_eq") or
                                                                                 (
-                                                                                    al_equal(rt_name, "rt_b_f64_floor") or
+                                                                                    al_equal(rt_name, "rt_b_f64_sqrt") or
                                                                                     (
-                                                                                        al_equal(rt_name, "rt_b_f64_ceil") or
+                                                                                        al_equal(rt_name, "rt_b_f64_floor") or
                                                                                         (
-                                                                                            al_equal(rt_name, "rt_b_f64_trunc") or
+                                                                                            al_equal(rt_name, "rt_b_f64_ceil") or
                                                                                             (
-                                                                                                al_equal(rt_name, "rt_b_f64_to_int") or
+                                                                                                al_equal(rt_name, "rt_b_f64_trunc") or
                                                                                                 (
-                                                                                                    al_equal(rt_name, "rt_b_f64_to_bits") or
+                                                                                                    al_equal(rt_name, "rt_b_f64_to_int") or
                                                                                                     (
-                                                                                                        al_equal(rt_name, "rt_b_bits_to_f64") or
+                                                                                                        al_equal(rt_name, "rt_b_f64_to_bits") or
                                                                                                         (
-                                                                                                            al_equal(rt_name, "rt_b_f64_vec_ref") or
+                                                                                                            al_equal(rt_name, "rt_b_bits_to_f64") or
                                                                                                             (
-                                                                                                                al_equal(rt_name, "rt_b_f32_vec_ref") or
+                                                                                                                al_equal(rt_name, "rt_b_f64_vec_ref") or
                                                                                                                 (
-                                                                                                                    al_equal(rt_name, "rt_b_i64_vec_ref") or
+                                                                                                                    al_equal(rt_name, "rt_b_f32_vec_ref") or
                                                                                                                     (
-                                                                                                                        al_equal(rt_name, "rt_b_i32_vec_ref") or
+                                                                                                                        al_equal(rt_name, "rt_b_i64_vec_ref") or
                                                                                                                         (
-                                                                                                                            al_equal(rt_name, "rt_b_u8_vec_ref") or
+                                                                                                                            al_equal(rt_name, "rt_b_i32_vec_ref") or
                                                                                                                             (
-                                                                                                                                al_equal(rt_name, "rt_fbip_i64_vec_set") or
+                                                                                                                                al_equal(rt_name, "rt_b_u8_vec_ref") or
                                                                                                                                 (
-                                                                                                                                    al_equal(rt_name, "rt_fbip_f64_vec_set") or
+                                                                                                                                    al_equal(rt_name, "rt_fbip_i64_vec_set") or
                                                                                                                                     (
-                                                                                                                                        al_equal(rt_name, "rt_fbip_i32_vec_set") or
-                                                                                                                                        (al_equal(rt_name, "rt_fbip_f32_vec_set") or al_equal(rt_name, "rt_fbip_u8_vec_set"))
+                                                                                                                                        al_equal(rt_name, "rt_fbip_f64_vec_set") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(rt_name, "rt_fbip_i32_vec_set") or
+                                                                                                                                            (al_equal(rt_name, "rt_fbip_f32_vec_set") or al_equal(rt_name, "rt_fbip_u8_vec_set"))
+                                                                                                                                        )
                                                                                                                                     )
                                                                                                                                 )
                                                                                                                             )
@@ -3380,9 +3403,9 @@ def xa_air_opt_sroa_inl_rt_p(rt_name, data_kinds):
                         )
                     )
                 )
+                if (not (data_kinds.get(sym("rt-ok")) is None))
+                else None
             )
-            if (not (data_kinds.get(sym("rt-ok")) is None))
-            else None
         )
     )
 

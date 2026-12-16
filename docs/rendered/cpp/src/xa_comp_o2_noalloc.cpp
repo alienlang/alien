@@ -529,47 +529,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Unary builtins guaranteed never to allocate heap memory or trigger GC.
 [[nodiscard]] AlVal xa_o2_noalloc_builtin1_p(auto hn) {
-  return xa_str_in(
+  return xa_set_has(
     hn,
-    "car",
-    "cdr",
-    "cadr",
-    "cddr",
-    "caar",
-    "cdar",
-    "null",
-    "not",
-    "pairp",
-    "symbolp",
-    "stringp",
-    "numberp",
-    "vecp",
-    "__xa_plain_vec_p",
-    "mapp",
-    "slicep",
-    "pidp",
-    "f64p",
-    "i64-vecp",
-    "f64-vecp",
-    "f32-vecp",
-    "i32-vecp",
-    "u8-vecp",
-    "functionp",
-    "futurep",
-    "fx-",
-    "string-length",
-    "vec-len",
-    "map-len",
-    "slice-len",
-    "i64-vec-len",
-    "f64-vec-len",
-    "f32-vec-len",
-    "i32-vec-len",
-    "u8-vec-len",
-    "u8-vec-sum",
-    "len",
-    "length",
-    "char-code"
+    " car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp slicep pidp f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep fx- string-length vec-len map-len slice-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len u8-vec-sum len length char-code "
   );
 }
 

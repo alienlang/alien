@@ -821,23 +821,10 @@ private fun xaObjBssSecP(sec: Any?): Any? {
 
 // True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 private fun xaObjRtBssPrunableP(nm: Any?): Any? {
-    return (stringp(nm) &&
-        (nm == "rt_actor_buckets" ||
-            nm == "rt_pool_l0_inline_job" ||
-            nm == "rt_pool_l1_inline_job" ||
-            nm == "rt_peer_buckets" ||
-            nm == "rt_conn_pend" ||
-            nm == "rt_hs_slots" ||
-            nm == "rt_unix_fd_tab" ||
-            nm == "rt_shm_tab" ||
-            nm == "rt_proc_tab" ||
-            nm == "rt_mmap_tab" ||
-            nm == "rt_uring_tab" ||
-            nm == "rt_pal_futex_table" ||
-            nm == "rt_lib_init_errbuf" ||
-            nm == "rt_lib_pool_thr" ||
-            nm == "rt_slab_pool" ||
-            nm == "xa_qs_cells"))
+    return xaSetHas(
+        nm,
+        " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "
+    )
 }
 
 // Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
@@ -1035,32 +1022,36 @@ fun xaObjMarkRoOk(b: Any?): Any? {
 
 // Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 private fun xaObjX64DataPayloadSz(insts: Any?, acc: Any?): Any? {
-    if (insts == null) {
-        return acc
-    } else if (!pairp(insts.first)) {
-        return 0L
-    } else {
-        val ins = insts.first
-        when (ins.first) {
-            0L, 50L, 51L -> {
-                return acc
-            }
-            46L, 47L -> {
-                return xaObjX64DataPayloadSz(insts.second, acc + 8L)
-            }
-            48L -> {
-                return xaObjX64DataPayloadSz(insts.second, acc + (nth(1L, ins)).size)
-            }
-            49L -> {
-                val n = nth(1L, ins)
-                if (numberp(n) && !f64p(n) && n >= 0L) {
-                    return xaObjX64DataPayloadSz(insts.second, acc + n)
-                } else {
+    when {
+        insts == null -> {
+            return acc
+        }
+        !pairp(insts.first) -> {
+            return 0L
+        }
+        else -> {
+            val ins = insts.first
+            when (ins.first) {
+                0L, 50L, 51L -> {
+                    return acc
+                }
+                46L, 47L -> {
+                    return xaObjX64DataPayloadSz(insts.second, acc + 8L)
+                }
+                48L -> {
+                    return xaObjX64DataPayloadSz(insts.second, acc + (nth(1L, ins)).size)
+                }
+                49L -> {
+                    val n = nth(1L, ins)
+                    if (numberp(n) && !f64p(n) && n >= 0L) {
+                        return xaObjX64DataPayloadSz(insts.second, acc + n)
+                    } else {
+                        return 0L
+                    }
+                }
+                else -> {
                     return 0L
                 }
-            }
-            else -> {
-                return 0L
             }
         }
     }
@@ -1087,89 +1078,41 @@ fun xaObjX64DataDefs(insts: Any?, dataM: Any?, grp: Any?, acc: Any?): Any? {
         return reverse(if (grp == null) acc else xaObjX64FlushDgrp(reverse(grp), 0L, acc))
     } else {
         val ins = insts.first
-        if (pairp(ins) && ins.first == 0L) {
-            val nm = nth(1L, ins)
-            if (!stringp(nm)) {
-                return xaObjX64DataDefs(insts.second, dataM, grp, acc)
-            } else {
-                val off = dataM[nm]
-                if (!numberp(off)) {
-                    error("undef " + nm)
+        when {
+            (pairp(ins) && ins.first == 0L) -> {
+                val nm = nth(1L, ins)
+                if (!stringp(nm)) {
+                    return xaObjX64DataDefs(insts.second, dataM, grp, acc)
                 } else {
-                    return xaObjX64DataDefs(insts.second, dataM, Pair(Pair(nm, off), grp), acc)
+                    val off = dataM[nm]
+                    if (!numberp(off)) {
+                        error("undef " + nm)
+                    } else {
+                        return xaObjX64DataDefs(insts.second, dataM, Pair(Pair(nm, off), grp), acc)
+                    }
                 }
             }
-        } else if (grp == null) {
-            return xaObjX64DataDefs(insts.second, dataM, null, acc)
-        } else {
-            return xaObjX64DataDefs(
-                insts.second,
-                dataM,
-                null,
-                xaObjX64FlushDgrp(reverse(grp), xaObjX64DataPayloadSz(insts, 0L), acc)
-            )
+            grp == null -> {
+                return xaObjX64DataDefs(insts.second, dataM, null, acc)
+            }
+            else -> {
+                return xaObjX64DataDefs(
+                    insts.second,
+                    dataM,
+                    null,
+                    xaObjX64FlushDgrp(reverse(grp), xaObjX64DataPayloadSz(insts, 0L), acc)
+                )
+            }
         }
     }
 }
 
 // Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
 fun xaAirRawDataRoP(nm: Any?): Any? {
-    return (stringp(nm) &&
-        (nm == "rt_d_aes_rcon" ||
-            nm == "rt_d_bit32" ||
-            nm == "rt_d_blake2b_iv" ||
-            nm == "rt_d_byte_strs" ||
-            nm == "rt_d_crc32c_s8" ||
-            nm == "rt_d_empty_map_raw" ||
-            nm == "rt_d_f64_pow10" ||
-            nm == "rt_d_hmac_consts" ||
-            nm == "rt_d_keccak_rc" ||
-            nm == "rt_d_lut_delim" ||
-            nm == "rt_d_lut_ws" ||
-            nm == "rt_d_mask8_idx" ||
-            nm == "rt_d_mldsa_zeta" ||
-            nm == "rt_d_mlkem_zeta" ||
-            nm == "rt_d_pow10_16" ||
-            nm == "rt_d_pq_mul_zeta" ||
-            nm == "rt_d_pq_ntt_aux" ||
-            nm == "rt_d_ryu_binv" ||
-            nm == "rt_d_ryu_bsp" ||
-            nm == "rt_d_ryu_cinv" ||
-            nm == "rt_d_ryu_csp" ||
-            nm == "rt_d_ryu_p5" ||
-            nm == "rt_d_ryu_pow10_u64" ||
-            nm == "rt_d_sha1_iv" ||
-            nm == "rt_d_sha384_iv" ||
-            nm == "rt_d_sha512_iv" ||
-            nm == "rt_d_sha512_k" ||
-            nm == "rt_d_sha_h0" ||
-            nm == "rt_d_sha_k" ||
-            nm == "rt_d_sha_k64" ||
-            nm == "rt_d_simd_atom_k" ||
-            nm == "rt_d_simd_delim" ||
-            nm == "rt_d_simd_hmask" ||
-            nm == "rt_d_simd_html" ||
-            nm == "rt_d_simd_ws" ||
-            nm == "rt_d_w1f_crc32_ieee_s8" ||
-            nm == "rt_d_w1f_crc32_ieee_t0" ||
-            nm == "rt_d_w1f_crc32c_tab" ||
-            nm == "rt_d_w1n_i100_strs" ||
-            nm == "rt_d_w1n_p5div" ||
-            nm == "rt_d_w1n_ryu_hot_inv" ||
-            nm == "rt_d_w1n_ryu_hot_pos" ||
-            nm == "rt_d_w1r5_qrecip" ||
-            nm == "rt_d_w1s_pl_delim" ||
-            nm == "rt_d_w2p_lc256" ||
-            nm == "rt_d_w2p_mask8" ||
-            nm == "rt_d_w2p_nsec_lbl_c" ||
-            nm == "rt_d_w2p_nsec_lbl_s" ||
-            nm == "rt_d_w2p_nsec_magic" ||
-            nm == "acr_d_down_error" ||
-            nm == "acr_d_down_normal" ||
-            nm == "acr_d_node_lbl_c" ||
-            nm == "acr_d_node_lbl_s" ||
-            nm == "acr_d_node_magic" ||
-            nm == "acr_d_probe_bytes"))
+    return xaSetHas(
+        nm,
+        " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "
+    )
 }
 
 // True when a symbol/reloc section tag denotes `.rodata`.
@@ -1199,11 +1142,11 @@ private fun xaObjRoSymCls(nm: Any?): Any? {
                 return 1L
             }
             ((n >= 10L && (stringEqAt(nm, 0L, "m4b_shani_")) != null) ||
-                (nm == "a64_sha256_k64" ||
-                    nm == "Lr5pf_shuf" ||
-                    nm == "Lr5v_lpf_consts" ||
-                    nm == "Lr5vf_fl16" ||
-                    nm == "Lr5v_ntu_tab")) -> {
+                nm == "a64_sha256_k64" ||
+                nm == "Lr5pf_shuf" ||
+                nm == "Lr5v_lpf_consts" ||
+                nm == "Lr5vf_fl16" ||
+                nm == "Lr5v_ntu_tab") -> {
                 return 16L
             }
             ((n >= 5L && (stringEqAt(nm, 0L, "xstr_")) != null) ||
@@ -1519,12 +1462,16 @@ private fun xaObjRoPinOne(s1: Any?, s2: Any?, e1: Any?, e2: Any?, rngM: Any?, pi
                         }
                     }
                 }
-                if (so > eo) {
-                    return "bad"
-                } else if (so < eo) {
-                    return Pair(Pair(so, eo), pins)
-                } else {
-                    return pins
+                when {
+                    so > eo -> {
+                        return "bad"
+                    }
+                    so < eo -> {
+                        return Pair(Pair(so, eo), pins)
+                    }
+                    else -> {
+                        return pins
+                    }
                 }
             }
         }

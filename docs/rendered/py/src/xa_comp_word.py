@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1802,6 +1802,16 @@ def xa_air_h2l_word_emit_b2f(x_op, kf, dst, facts, attrs, st):
         fvr = xa_air_h2l_fresh_val(st5)
         st6 = xa_air_h2l_open_blk(jblk, [[head(fvr), "f64", None]], None, tail(fvr))
         return tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, attrs, st6))
+
+# Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil.
+def xa_word_b2f_const_bits(x_op, orig_x, valtbl, blocks, dkmap):
+    if al_truthy(xa_word_u64_const_canon(x_op, valtbl, blocks, dkmap)):
+        return xa_word_u64_const_i64(x_op, valtbl, blocks, dkmap)
+    elif ((not al_eq(orig_x, x_op)) and
+        al_truthy(xa_word_u64_const_canon(orig_x, valtbl, blocks, dkmap))):
+        return xa_word_u64_const_i64(orig_x, valtbl, blocks, dkmap)
+    else:
+        return None
 
 # Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination).
 def xa_air_h2l_word_bitop_p(cname, args, valtbl, dst):

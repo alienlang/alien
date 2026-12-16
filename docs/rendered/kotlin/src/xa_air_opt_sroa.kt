@@ -4543,20 +4543,23 @@ fun xaAirOptSroaFn(fn: Any?): Any? {
 // routines (no `loop-opt`) keep the stricter rule.
 fun xaAirOptSroaInlKinds(fn: Any?, dataKinds: Any?): Any? {
     val p0 = xaAirFnParams(fn).first
+    val attrs = xaAirFnAttrs(fn)
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
-    when {
-        (!((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != null) ||
-            (pairp(p0) && xaAirVParamName(p0).toString() == "__xa_sv")) -> {
-            return dataKinds
-        }
-        ((xaAirSroaTrapsColdP(blocks, 0L, nb)) != null ||
+    val szP = ((xaAirVHasAttrP(attrs, "opt-size")) != null || (xaAirVHasAttrP(attrs, "wasm-compact")) != null)
+    if (!((xaAirOptLicmTagP(attrs, "loop-opt")) != null) ||
+        (pairp(p0) && xaAirVParamName(p0).toString() == "__xa_sv")) {
+        return dataKinds
+    } else {
+        val ni = xaAirOptHInlineCountInstsBlks(blocks, 0L, nb, 0L)
+        val d1 = (dataKinds + ("rt-ok" to true))
+        val d2 = if (!(szP != null) && nb <= 7L && ni <= 75L) (d1 + ("bytes-rt-ok" to true)) else d1
+        if ((xaAirSroaTrapsColdP(blocks, 0L, nb)) != null ||
             (xaAirSroaReturnsFreshP(blocks, 0L, nb)) != null ||
-            xaAirOptHInlineCountInstsBlks(blocks, 0L, nb, 0L) <= 40L) -> {
-            return ((dataKinds + ("rt-ok" to true)) + ("trap-ok" to true))
-        }
-        else -> {
-            return (dataKinds + ("rt-ok" to true))
+            ni <= 40L) {
+            return (d2 + ("trap-ok" to true))
+        } else {
+            return d2
         }
     }
 }
@@ -4615,6 +4618,8 @@ fun xaAirSroaDefinedFreshP(insts: Any?, i: Any?, n: Any?, v: Any?): Any? {
 // the scalar boxing/unboxing and checked-read slow paths of typed struct constructors and accessors.
 fun xaAirOptSroaInlRtP(rtName: Any?, dataKinds: Any?): Any? {
     return (xaAirOptHInlineLeafRtP(rtName) != null ||
+        (dataKinds["bytes-rt-ok"] != null &&
+            (xaWordRtF64P(rtName) != null || rtName == "rt_b_bytes_u64_at" || rtName == "rt_b_bytes_i64_at")) ||
         (dataKinds["rt-ok"] != null &&
             (xaWordRtBitopP(rtName) != null ||
                 xaWordRtFixP(rtName) != null ||

@@ -1816,31 +1816,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 [[nodiscard]] AlVal xa_be_a64_ccsw_rt_arg_mask(auto lbl) {
-  if (al_equal(lbl, "rt_neg")) {
-    return int64_t{1};
-  } else if (al_equal(lbl, "rt_b_char_code_at") ||
-    al_equal(lbl, "rt_b_vec_ref") ||
-    al_equal(lbl, "rt_b_string_ref") ||
-    al_equal(lbl, "rt_add2") ||
-    al_equal(lbl, "rt_sub2") ||
-    al_equal(lbl, "rt_mul2") ||
-    al_equal(lbl, "rt_div2") ||
-    al_equal(lbl, "rt_mod2") ||
-    al_equal(lbl, "rt_add2_fold") ||
-    al_equal(lbl, "rt_sub2_fold") ||
-    al_equal(lbl, "rt_mul2_fold") ||
-    al_equal(lbl, "rt_cmp") ||
-    al_equal(lbl, "rt_b_lt") ||
-    al_equal(lbl, "rt_b_gt") ||
-    al_equal(lbl, "rt_b_le") ||
-    al_equal(lbl, "rt_b_ge") ||
-    al_equal(lbl, "rt_b_num_eq") ||
-    al_equal(lbl, "rt_b_at")) {
-    return int64_t{3};
-  } else if (al_equal(lbl, "rt_b_bytes_skip_ws") || al_equal(lbl, "rt_b_bytes_scan_atom")) {
-    return int64_t{7};
-  } else if (al_equal(lbl, "rt_b_bytes_find_byte")) {
-    return int64_t{15};
+  const auto v = xa_kv_uint(
+    lbl,
+    " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+  );
+  if (v >= int64_t{0}) {
+    return v;
   } else {
     return int64_t{255};
   }

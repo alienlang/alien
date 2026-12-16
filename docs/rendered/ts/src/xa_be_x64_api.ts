@@ -2618,9 +2618,11 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
     jtblBlkM,
     td,
     xaBeX64NzCtzMap(airLFn),
+    null,
     null
   ];
-  const ctx = vecSet(ctx0, 15n, xaBeX64RmwMap(airLFn, ctx0));
+  const ctx1 = vecSet(ctx0, 15n, xaBeX64RmwMap(airLFn, ctx0));
+  const ctx = vecSet(ctx1, 16n, xaBeX64BackedgeScrubMap(airLFn, ctx1));
   const st0 = [null, null, xaDwsX64Reset(cmod2)];
   const st1 = xaBeX64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeX64EmitEntryParamsDm(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, dataMap, st1);
@@ -3651,129 +3653,9 @@ function xaBeX64PpHbmHasBtP(xs: unknown): boolean {
  */
 // local
 function xaBeX64CrfNhrFatalTrapP(tgt: string): boolean {
-  return (
-    al_equal(tgt, "rt_prim_oob") ||
-    (
-      al_equal(tgt, "rt_prim_oob_val") ||
-      (
-        al_equal(tgt, "rt_div_zero") ||
-        (
-          al_equal(tgt, "rt_gc_oom") ||
-          (
-            al_equal(tgt, "rt_sb_stack_err") ||
-            (
-              al_equal(tgt, "rt_sandbox_fuel_err") ||
-              (
-                al_equal(tgt, "rt_err_pair") ||
-                (
-                  al_equal(tgt, "rt_err_pair_val") ||
-                  (
-                    al_equal(tgt, "rt_err_not_num") ||
-                    (
-                      al_equal(tgt, "rt_err_not_num_val") ||
-                      (
-                        al_equal(tgt, "rt_err_not_str") ||
-                        (
-                          al_equal(tgt, "rt_err_not_str_val") ||
-                          (
-                            al_equal(tgt, "rt_err_not_vec") ||
-                            (
-                              al_equal(tgt, "rt_err_arity") ||
-                              (
-                                al_equal(tgt, "rt_err_notfn") ||
-                                (
-                                  al_equal(tgt, "rt_err_type") ||
-                                  (
-                                    al_equal(tgt, "rt_err_type_val") ||
-                                    (
-                                      al_equal(tgt, "rt_err_i64raw_ovf") ||
-                                      (
-                                        al_equal(tgt, "rt_err_not_map") ||
-                                        (
-                                          al_equal(tgt, "rt_err_not_slice") ||
-                                          (
-                                            al_equal(tgt, "rt_err_i32_rng") ||
-                                            (
-                                              al_equal(tgt, "rt_err_u8_rng") ||
-                                              (
-                                                al_equal(tgt, "rt_err_depth") ||
-                                                (
-                                                  al_equal(tgt, "rt_err_str_big") ||
-                                                  (
-                                                    al_equal(tgt, "rt_err_str_big_val") ||
-                                                    (
-                                                      al_equal(tgt, "rt_err_i64_val") ||
-                                                      (
-                                                        al_equal(tgt, "rt_err_expects") ||
-                                                        (
-                                                          al_equal(tgt, "rt_err_arity_clo") ||
-                                                          (
-                                                            al_equal(tgt, "rt_err_len_type") ||
-                                                            (
-                                                              al_equal(tgt, "rt_err_vsz") ||
-                                                              (
-                                                                al_equal(tgt, "rt_err_not_f64") ||
-                                                                (
-                                                                  al_equal(tgt, "rt_err_not_i64v") ||
-                                                                  (
-                                                                    al_equal(tgt, "rt_err_not_f64v") ||
-                                                                    (
-                                                                      al_equal(tgt, "rt_err_not_f32v") ||
-                                                                      (
-                                                                        al_equal(tgt, "rt_err_not_i32v") ||
-                                                                        (
-                                                                          al_equal(tgt, "rt_err_not_u8v") ||
-                                                                          (
-                                                                            al_equal(tgt, "rt_err_f32add_len") ||
-                                                                            (
-                                                                              al_equal(tgt, "rt_err_i32add_len") ||
-                                                                              (
-                                                                                al_equal(tgt, "rt_err_nul") ||
-                                                                                (
-                                                                                  al_equal(tgt, "rt_err_io") ||
-                                                                                  (
-                                                                                    al_equal(tgt, "rt_err_f64_int") ||
-                                                                                    (al_equal(tgt, "rt_err_arena_depth") || al_equal(tgt, "rt_err_catch_depth"))
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    tgt,
+    " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth "
   );
 }
 

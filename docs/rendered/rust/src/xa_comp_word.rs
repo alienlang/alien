@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2162,6 +2162,18 @@ pub fn xa_air_h2l_word_emit_b2f(x_op: Val, kf: Val, dst: Val, facts: Val, attrs:
         let fvr = xa_air_h2l_fresh_val(st5);
         let st6 = xa_air_h2l_open_blk(jblk, vec![vec![head(fvr), "f64", None]], None, tail(fvr));
         tail(xa_air_h2l_box_f64_to(head(fvr), dst, facts, attrs, st6))
+    }
+}
+
+/// Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil.
+pub fn xa_word_b2f_const_bits(x_op: Val, orig_x: Val, valtbl: Val, blocks: Val, dkmap: Val) -> Val {
+    if al_truthy(&(xa_word_u64_const_canon(x_op, valtbl, blocks, dkmap))) {
+        xa_word_u64_const_i64(x_op, valtbl, blocks, dkmap)
+    } else if ((!(al_eq(orig_x, x_op))) &&
+        al_truthy(&(xa_word_u64_const_canon(orig_x, valtbl, blocks, dkmap)))) {
+        xa_word_u64_const_i64(orig_x, valtbl, blocks, dkmap)
+    } else {
+        None
     }
 }
 

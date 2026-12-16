@@ -2246,7 +2246,22 @@ xa_air_rt_w1d_hamt_part_02() ->
             6312,
             cnt,
             root,
-            [[ret, ['i64->val', ['or', p, 5]]]]
+            [
+                [
+                    'let',
+                    [[ad, i64, ['tc-load', 'arena-depth']]],
+                    [
+                        'if',
+                        ['!=', ad, 0],
+                        [
+                            'let',
+                            [[ep, ptr, ['i64->ptr', ['+', ['+', ['tc-load', base], 63424], [shl, ['-', ad, 1], 5]]]]],
+                            [store, i64, ep, 16, ['or', [load, i64, ep, 16], 4]]
+                        ]
+                    ]
+                ],
+                [ret, ['i64->val', ['or', p, 5]]]
+            ]
         ],
         [
             routine,
@@ -2257,7 +2272,22 @@ xa_air_rt_w1d_hamt_part_02() ->
             6312,
             cnt,
             root,
-            [[ret, ['i64->val', ['or', cur, 5]]]],
+            [
+                [
+                    'let',
+                    [[ad, i64, ['tc-load', 'arena-depth']]],
+                    [
+                        'if',
+                        ['!=', ad, 0],
+                        [
+                            'let',
+                            [[ep, ptr, ['i64->ptr', ['+', ['+', ['tc-load', base], 63424], [shl, ['-', ad, 1], 5]]]]],
+                            [store, i64, ep, 16, ['or', [load, i64, ep, 16], 4]]
+                        ]
+                    ]
+                ],
+                [ret, ['i64->val', ['or', cur, 5]]]
+            ],
             [tailcall, "rt_w1d_map_alloc_slow", cnt, root]
         ],
         [

@@ -1873,6 +1873,25 @@ private func xaAirRtW1dHamtP19() -> Any? {
             ["val"],
             ["attrs", "noguard"],
             [
+                "let",
+                [["ad", "i64", ["tc-load", "arena-depth"]]],
+                [
+                    "if",
+                    ["!=", "ad", 0],
+                    [
+                        "let",
+                        [
+                            [
+                                "ep",
+                                "ptr",
+                                ["i64->ptr", ["+", ["+", ["tc-load", "base"], 63424], ["shl", ["-", "ad", 1], 5]]]
+                            ]
+                        ],
+                        ["store", "i64", "ep", 16, ["or", ["load", "i64", "ep", 16], 4]]
+                    ]
+                ]
+            ],
+            [
                 "let*",
                 [
                     ["mp", "ptr", ["i64->ptr", ["-", ["val->i64", "m"], 5]]],
@@ -1996,6 +2015,25 @@ private func xaAirRtW1dHamtP20() -> Any? {
                 "let",
                 [["mp", "ptr", ["i64->ptr", ["-", "w", 5]]]],
                 ["if", ["!=", ["load", "i64", "mp", 0], 6312], ["tailcall", "rt_w1d_err_not_map_val"]],
+                [
+                    "let",
+                    [["ad", "i64", ["tc-load", "arena-depth"]]],
+                    [
+                        "if",
+                        ["!=", "ad", 0],
+                        [
+                            "let",
+                            [
+                                [
+                                    "ep",
+                                    "ptr",
+                                    ["i64->ptr", ["+", ["+", ["tc-load", "base"], 63424], ["shl", ["-", "ad", 1], 5]]]
+                                ]
+                            ],
+                            ["store", "i64", "ep", 16, ["or", ["load", "i64", "ep", 16], 4]]
+                        ]
+                    ]
+                ],
                 [
                     "let*",
                     [["kw", "i64", ["val->i64", "k"]], ["tg", "i64", ["and", "kw", 7]], ["h", "i64", 0]],

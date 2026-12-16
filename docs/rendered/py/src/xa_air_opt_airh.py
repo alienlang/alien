@@ -2878,7 +2878,7 @@ def xa_air_opt_h_inline_callee_tc_safe_p(blocks, b, nb, caller_name):
 # Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 # `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 # so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m):
+def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, cold_tc_p, used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m):
     if (crpo is None):
         return [used_names, cur_vt, cnt, inl_subst, next_bid, extra_blks_m]
     else:
@@ -2900,7 +2900,16 @@ def xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bname, 
         vt2 = nth(3, tr)
         cnt2 = nth(4, tr)
         ninsts = xa_air_list_to_vec(reverse((nth(4, cl) if (tc_extra is None) else cons(head(tc_extra), nth(4, cl)))))
-        return xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), map_put(extra_blks_m, next_bid, xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, xa_air_blk_attrs(cblk))))
+        battrs0 = xa_air_blk_attrs(cblk)
+        battrs = (
+            cons("cold", battrs0)
+            if (al_truthy(cold_tc_p) and
+                (not (tc_extra is None)) and
+                (not al_num_eq(cb, 0)) and
+                (not al_truthy(xa_air_v_has_attr_p(battrs0, "cold"))))
+            else battrs0
+        )
+        return xa_air_opt_h_inline_clone_blks_rpo_tc(tail(crpo), cblocks, bname_map, post_bname, call_src, callee_frets, mv_exact_p, cold_tc_p, u2, vt2, cnt2, nth(3, cl), al_wrap((next_bid + 1)), map_put(extra_blks_m, next_bid, xa_air_mk_blk(next_bid, new_bn, nbparams, ninsts, nterm, battrs)))
 
 # Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
 def xa_air_opt_h_op_proven_fix_p(opnd, valtbl):
@@ -3211,7 +3220,10 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), [cur_bid, i, cnt]), xa_air_fn_rets(callee), (
                     al_bool((not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact") is None))) and
                     al_bool(al_num_eq(xa_list_len(dsts), xa_list_len(xa_air_fn_rets(callee))))
-                ), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
+                ), (
+                    lambda fr:
+                        (pairp(fr) and (al_bool((tail(fr) is None)) and al_equal(str(head(fr)), "f64")))
+                )(xa_air_fn_rets(callee)), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
                 u2 = nth(0, clb)
                 vt2 = nth(1, clb)
                 cnt2 = nth(2, clb)

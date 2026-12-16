@@ -3750,7 +3750,7 @@ func xaAirOptHInlineCalleeTcSafeP(blocks any, b any, nb any, callerName any) any
 // Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 // `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 // so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBname any, callSrc any, calleeFrets any, mvExactP any, usedNames any, curVt any, cnt any, inlSubst any, nextBid any, extraBlksM any) any {
+func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBname any, callSrc any, calleeFrets any, mvExactP any, coldTcP any, usedNames any, curVt any, cnt any, inlSubst any, nextBid any, extraBlksM any) any {
 	if (crpo == nil) {
 		return []any{usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM}
 	} else {
@@ -3789,6 +3789,17 @@ func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBnam
 		vt2 := nth(3, tr)
 		cnt2 := nth(4, tr)
 		ninsts := xaAirListToVec(reverse(func() any { if (tcExtra == nil) { return nth(4, cl) }; return alCons(alHead(tcExtra), nth(4, cl)) }()))
+		battrs0 := xaAirBlkAttrs(cblk)
+		battrs := func() any {
+			if (alTruthy(coldTcP) &&
+				(!(tcExtra == nil)) &&
+				(!(cb == 0)) &&
+				(!(alTruthy(xaAirVHasAttrP(battrs0, "cold"))))) {
+				return alCons("cold", battrs0)
+			} else {
+				return battrs0
+			}
+		}()
 		return xaAirOptHInlineCloneBlksRpoTc(
 			alTail(crpo),
 			cblocks,
@@ -3797,12 +3808,13 @@ func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBnam
 			callSrc,
 			calleeFrets,
 			mvExactP,
+			coldTcP,
 			u2,
 			vt2,
 			cnt2,
 			nth(3, cl),
 			alWrap((nextBid + 1)),
-			alPut(extraBlksM, nextBid, xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, xaAirBlkAttrs(cblk))),
+			alPut(extraBlksM, nextBid, xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, battrs)),
 		)
 	}
 }
@@ -4284,6 +4296,10 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					xaAirFnRets(callee),
 					((!(xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact") == nil)) &&
 						(xaListLen(dsts) == xaListLen(xaAirFnRets(callee)))),
+					func() any {
+						fr := xaAirFnRets(callee)
+						return (pairp(fr) && (alTail(fr) == nil) && alEqual(alStr(alHead(fr)), "f64"))
+					}(),
 					u1,
 					vt1,
 					cnt1,

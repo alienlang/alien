@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1189,6 +1189,8 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
                 xa_air_opt_l_sr_val_bits(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, args, facts, isrc, attrs, ins_2, fit61_m, alloc_m, fstore1)
             } else if ((c2 == 102) && (opstr == "l.fix.word") && pairp(args)) {
                 xa_air_opt_l_sr_fix_word(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, op, args, facts, isrc, attrs, ins_2, sub_chg_2, fit61_m)
+            } else if ((c2 == 98) && (opstr == "l.bitcast") && pairp(args) && pairp(tail(args))) {
+                xa_air_opt_l_sr_bitcast(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, dty, args, facts, isrc, attrs, ins_2, fit61_m, alloc_m, fstore1)
             } else if ((c2 == 97) && (opstr == "l.alloc")) {
                 xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, vec![
                     fit61_m,
@@ -1510,6 +1512,76 @@ fn xa_air_opt_l_sr_f64_load(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks
     } else {
         let cr = xa_air_opt_l_copy_to_op(d0, fwd, "f64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, true), true)
+    }
+}
+
+/// Constant-folds `l.bitcast` across `f64 <-> i64` constants and cancels bit-exact `f64 <-> i64` / same-type `f64` copies.
+// local
+fn xa_air_opt_l_sr_bitcast(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: Val, tag0_m: Val, ci64_m: Val, cb1_m: Val, not_b1_m: Val, def_m: Val, subst: Val, ext1: Val, tmp_id: Val, acc: Val, chg: Val, acc_keep: Val, nchg_keep: Val, d0: Val, dsts: Val, dty: Val, args: Val, facts: Val, isrc: Val, attrs: Val, ins: Val, fit61_m: Val, alloc_m: Val, fstore1: Val) -> Val {
+    let ok2 = (
+        pairp(args) &&
+        (
+            pairp(tail(args)) &&
+            (tail(tail(args)).is_none() && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+        )
+    );
+    let src_op = (if al_truthy(&(ok2)) { nth(1, args) } else { None });
+    let s_var = if (al_truthy(&(ok2)) && al_eq(xa_air_v_op_tag(src_op), sym("var"))) {
+        xa_air_v_op_arg1(src_op)
+    } else {
+        None
+    };
+    let s_ty = (if s_var.is_none() { "" } else { (xa_air_v_op_type(src_op, valtbl)).to_string() });
+    let sd = (if s_var.is_none() { None } else { def_m.get(s_var) });
+    let ci = if (al_truthy(&(ok2)) && (dty == "f64")) {
+        xa_air_opt_l_op_const_i64(src_op, ci64_m)
+    } else {
+        None
+    };
+    if ((!ci.is_none()) &&
+        numberp(tail(ci)) &&
+        (!f64p(tail(ci))) &&
+        al_truthy(&(xa_air_opt_kb_word_p(tail(ci))))) {
+        let ndef = map_put(def_m, d0, vec![sym("f64-bits"), tail(ci)]);
+        if al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) {
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        } else {
+            let nins = xa_air_mk_inst(
+                dsts,
+                "l.bitcast",
+                vec![head(args), vec![sym("imm-i"), tail(ci)]],
+                facts,
+                isrc,
+                attrs
+            );
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
+        }
+    } else if (al_truthy(&(ok2)) && (dty == "i64") && (!sd.is_none()) && al_eq(head(sd), sym("f64-bits"))) {
+        let rv = nth(1, sd);
+        let nins = xa_air_mk_inst(
+            dsts,
+            "l.add",
+            vec![vec![sym("imm-i"), rv], vec![sym("imm-i"), 0]],
+            facts,
+            isrc,
+            attrs
+        );
+        let ntag0 = (if (al_mod(rv, 8) == 0) { map_put(tag0_m, d0, true) } else { tag0_m });
+        let nfit = (if al_truthy(&(xa_air_l_fixnum_fits(rv))) { map_put(fit61_m, d0, true) } else { fit61_m });
+        xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, map_put(ci64_m, d0, rv), cb1_m, not_b1_m, def_m, map_put(subst, d0, vec![sym("imm-i"), rv]), vec![nfit, alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
+    } else if (al_truthy(&(ok2)) &&
+        (!s_var.is_none()) &&
+        (((dty == "f64") && (s_ty == "f64")) ||
+            ((!sd.is_none()) &&
+                (((dty == "f64") && al_eq(head(sd), sym("i64-from-f64"))) ||
+                    ((dty == "i64") && al_eq(head(sd), sym("f64-from-i64")))) &&
+                al_eq(xa_air_v_op_tag(nth(1, sd)), sym("var")) &&
+                ((xa_air_v_op_type(nth(1, sd), valtbl)).to_string() == dty)))) {
+        let cr = xa_air_opt_l_copy_to_op(d0, (if (s_ty == dty) { src_op } else { nth(1, sd) }), dty, valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
+        xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), vec![nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, true), true)
+    } else {
+        let ndef = (if (al_truthy(&(ok2)) && (dty == "f64") && (s_ty == "i64")) { map_put(def_m, d0, vec![sym("f64-from-i64"), src_op]) } else { (if (al_truthy(&(ok2)) && (dty == "i64") && (s_ty == "f64")) { map_put(def_m, d0, vec![sym("i64-from-f64"), src_op]) } else { def_m }) });
+        xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, acc_keep, nchg_keep)
     }
 }
 
@@ -2125,8 +2197,11 @@ fn xa_air_opt_l_sr_compare(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks:
         al_eq(xa_air_v_op_tag(a1), sym("var")) &&
         (xa_air_v_op_arg1(a0) == xa_air_v_op_arg1(a1))) { xa_air_opt_l_same_cmp_truth(opstr) } else { (if ((!ca.is_none()) &&
         (!cb.is_none()) &&
-        al_truthy(&(xa_air_l_fixnum_fits(tail(ca)))) &&
-        al_truthy(&(xa_air_l_fixnum_fits(tail(cb))))) { xa_air_opt_l_eval_cmp(opstr, tail(ca), tail(cb)) } else { None }) });
+        ((al_truthy(&(xa_air_l_fixnum_fits(tail(ca)))) && al_truthy(&(xa_air_l_fixnum_fits(tail(cb))))) ||
+            (al_truthy(&(xa_air_opt_kb_word_p(tail(ca)))) &&
+                al_truthy(&(xa_air_opt_kb_word_p(tail(cb)))) &&
+                al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(a0, valtbl), "i64"))) &&
+                al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(a1, valtbl), "i64")))))) { xa_air_opt_l_eval_cmp(opstr, tail(ca), tail(cb)) } else { None }) });
     if (!res.is_none()) {
         let truth = tail(res);
         let nins = xa_air_opt_l_b1_fold_inst(dsts, isrc, attrs, truth);

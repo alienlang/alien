@@ -3604,8 +3604,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     td,
     xa_be_x64_nz_ctz_map(air_l_fn),
     nullptr,
+    nullptr,
   };
-  const auto ctx = al_vec_set(ctx0, int64_t{15}, xa_be_x64_rmw_map(air_l_fn, ctx0));
+  const auto ctx1 = al_vec_set(ctx0, int64_t{15}, xa_be_x64_rmw_map(air_l_fn, ctx0));
+  const auto ctx = al_vec_set(ctx1, int64_t{16}, xa_be_x64_backedge_scrub_map(air_l_fn, ctx1));
   const auto st0 = al_list(nullptr, nullptr, xa_dws_x64_reset(cmod2));
   const auto st1 = xa_be_x64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
   const auto st2 = xa_be_x64_emit_entry_params_dm(
@@ -5012,49 +5014,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `xa-be-x64-noreturn-rt-p`; excludes `rt_b_error`, `rt_err_user`, `rt_fatal_str`, and returning `rt_err_i64_msg`).
 // local
 [[nodiscard]] bool xa_be_x64_crf_nhr_fatal_trap_p(std::string tgt) {
-  return (al_equal(tgt, "rt_prim_oob") ||
-    al_equal(tgt, "rt_prim_oob_val") ||
-    al_equal(tgt, "rt_div_zero") ||
-    al_equal(tgt, "rt_gc_oom") ||
-    al_equal(tgt, "rt_sb_stack_err") ||
-    al_equal(tgt, "rt_sandbox_fuel_err") ||
-    al_equal(tgt, "rt_err_pair") ||
-    al_equal(tgt, "rt_err_pair_val") ||
-    al_equal(tgt, "rt_err_not_num") ||
-    al_equal(tgt, "rt_err_not_num_val") ||
-    al_equal(tgt, "rt_err_not_str") ||
-    al_equal(tgt, "rt_err_not_str_val") ||
-    al_equal(tgt, "rt_err_not_vec") ||
-    al_equal(tgt, "rt_err_arity") ||
-    al_equal(tgt, "rt_err_notfn") ||
-    al_equal(tgt, "rt_err_type") ||
-    al_equal(tgt, "rt_err_type_val") ||
-    al_equal(tgt, "rt_err_i64raw_ovf") ||
-    al_equal(tgt, "rt_err_not_map") ||
-    al_equal(tgt, "rt_err_not_slice") ||
-    al_equal(tgt, "rt_err_i32_rng") ||
-    al_equal(tgt, "rt_err_u8_rng") ||
-    al_equal(tgt, "rt_err_depth") ||
-    al_equal(tgt, "rt_err_str_big") ||
-    al_equal(tgt, "rt_err_str_big_val") ||
-    al_equal(tgt, "rt_err_i64_val") ||
-    al_equal(tgt, "rt_err_expects") ||
-    al_equal(tgt, "rt_err_arity_clo") ||
-    al_equal(tgt, "rt_err_len_type") ||
-    al_equal(tgt, "rt_err_vsz") ||
-    al_equal(tgt, "rt_err_not_f64") ||
-    al_equal(tgt, "rt_err_not_i64v") ||
-    al_equal(tgt, "rt_err_not_f64v") ||
-    al_equal(tgt, "rt_err_not_f32v") ||
-    al_equal(tgt, "rt_err_not_i32v") ||
-    al_equal(tgt, "rt_err_not_u8v") ||
-    al_equal(tgt, "rt_err_f32add_len") ||
-    al_equal(tgt, "rt_err_i32add_len") ||
-    al_equal(tgt, "rt_err_nul") ||
-    al_equal(tgt, "rt_err_io") ||
-    al_equal(tgt, "rt_err_f64_int") ||
-    al_equal(tgt, "rt_err_arena_depth") ||
-    al_equal(tgt, "rt_err_catch_depth"));
+  return al_truthy(xa_set_has(
+    tgt,
+    " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth "
+  ));
 }
 
 /// True when `ir` satisfies `mir-nhr` self-recursive non-allocating rules: zero TC alloc/catch writes, zero `r12`/`r13`,

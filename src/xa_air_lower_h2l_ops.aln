@@ -2021,7 +2021,7 @@
       ((and (not (null uv)) (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-localf st)))
        (xa-air-h2l-st-set-subst st (xa-sb-put dst uv (xa-air-h2l-st-subst st))))
       ((not (null uv))
-       (xa-air-h2l-emit-dst dst "f64" "l.fsub" (list (list 'var uv) (list 'imm-f "0.0")) nil st))
+       (xa-air-h2l-emit-dst dst "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'var uv)) nil st))
       (known-f64
        (xa-air-h2l-emit-dst dst "f64" "l.load" (list (list 'imm-type "f64") x-op (list 'imm-i 3)) nil st))
       (t
@@ -2764,8 +2764,12 @@
     ((xa-air-h2l-word-bitop-p cname args valtbl dst)
      (xa-air-h2l-word-emit-bitop cname (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst st0))
     ((xa-air-h2l-word-b2f-p cname args valtbl)
-     (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs
-       st0))
+     (let ((cb (xa-word-b2f-const-bits (nth 1 args) (nth 1 orig-args) valtbl blocks (xa-air-h2l-st-dkmap st0))))
+       (cond
+         ((null cb) (xa-air-h2l-word-emit-b2f (nth 1 args) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks) dst facts attrs st0))
+         ((null dst) st0)
+         (t (let ((fr (xa-air-h2l-emit-fresh "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'imm-i (cdr cb))) st0)))
+              (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr))))))))
     ((xa-air-h2l-word-f64-p cname args valtbl)
      (xa-air-h2l-word-emit-f64 cname args orig-args ak1 ak2 kmap valtbl blocks dst facts attrs st0))
     ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)

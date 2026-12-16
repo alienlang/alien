@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 197 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1972,6 +1972,17 @@ function xaAirH2lWordEmitB2f(xOp, kf, dst, facts, attrs, st) {
     const fvr = xaAirH2lFreshVal(st5);
     const st6 = xaAirH2lOpenBlk(jblk, [[head(fvr), "f64", null]], null, tail(fvr));
     return tail(xaAirH2lBoxF64To(head(fvr), dst, facts, attrs, st6));
+  }
+}
+
+/** Exact signed 64-bit pattern `(t . i64)` for a constant canonical `[0, 2^64 - 1]` operand of `bits->f64`, else nil. */
+function xaWordB2fConstBits(xOp, origX, valtbl, blocks, dkmap) {
+  if (al_truthy(xaWordU64ConstCanon(xOp, valtbl, blocks, dkmap))) {
+    return xaWordU64ConstI64(xOp, valtbl, blocks, dkmap);
+  } else if (((!(al_eq(origX, xOp))) && al_truthy(xaWordU64ConstCanon(origX, valtbl, blocks, dkmap)))) {
+    return xaWordU64ConstI64(origX, valtbl, blocks, dkmap);
+  } else {
+    return null;
   }
 }
 

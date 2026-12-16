@@ -3665,48 +3665,10 @@ private fun xaAirR17spInboundsAtP(fn: Any?, blks: List<Any?>, base: String, off:
 
 // Pure non-memory allowlist for `F` blocks (forbids calls, allocs, barriers, unknown side effects).
 fun xaAirR17spPureOpP(op: String): Boolean {
-    return (op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.bitcast" ||
-        op == "h.const" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.sar" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.lshr" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "l.fadd" ||
-        op == "l.fsub" ||
-        op == "l.fmul" ||
-        op == "l.fdiv" ||
-        op == "l.fsqrt" ||
-        op == "l.feq" ||
-        op == "l.flt" ||
-        op == "l.fle" ||
-        op == "l.fgt" ||
-        op == "l.fge" ||
-        op == "l.i2f" ||
-        op == "l.f2i" ||
-        op == "l.fneg" ||
-        op == "l.fabs")
+    return xaSetHas(
+        op,
+        " l.val.bits l.fix.word l.bitcast h.const l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.feq l.flt l.fle l.fgt l.fge l.i2f l.f2i l.fneg l.fabs "
+    )
 }
 
 // True when SSA var `v` is proven a multiple of `1 << k` (`1 <= k <= 4`): either directly `(l.shl _ (i k))`,

@@ -3622,70 +3622,12 @@ def xa_fs_build_outputs(cfg, structs, leaves, lfuncs, prepped, has_oob, lay, enc
 # Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
 # local
 def xa_fs_hl_op_p(op, is_x64):
-    return (
-        True
-        if al_equal(op, "l.mul")
-        else (
-            True
-            if al_equal(op, "l.mulh")
-            else (
-                True
-                if al_equal(op, "l.umulh")
-                else (
-                    True
-                    if al_equal(op, "l.add")
-                    else (
-                        True
-                        if al_equal(op, "l.sub")
-                        else (
-                            True
-                            if al_equal(op, "l.eq")
-                            else (
-                                True
-                                if al_equal(op, "l.ne")
-                                else (
-                                    True
-                                    if al_equal(op, "l.lt")
-                                    else (
-                                        True
-                                        if al_equal(op, "l.le")
-                                        else (
-                                            True
-                                            if al_equal(op, "l.gt")
-                                            else (
-                                                True
-                                                if al_equal(op, "l.ge")
-                                                else (
-                                                    True
-                                                    if al_equal(op, "l.ult")
-                                                    else (
-                                                        True
-                                                        if al_equal(op, "l.ule")
-                                                        else (
-                                                            True
-                                                            if al_equal(op, "l.ugt")
-                                                            else (
-                                                                True
-                                                                if al_equal(op, "l.uge")
-                                                                else (
-                                                                    (al_equal(op, "l.and") or (al_equal(op, "l.or") or al_equal(op, "l.xor")))
-                                                                    if al_truthy(is_x64)
-                                                                    else None
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return al_or(
+        xa_set_has(
+            op,
+            " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+        ),
+        lambda: (xa_set_has(op, " l.and l.or l.xor ") if al_truthy(is_x64) else None)
     )
 
 # Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.

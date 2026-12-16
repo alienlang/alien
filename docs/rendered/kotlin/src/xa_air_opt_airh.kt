@@ -3515,7 +3515,7 @@ fun xaAirOptHInlineCalleeTcSafeP(blocks: Any?, b: Any?, nb: Any?, callerName: An
 // Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
 // `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
 // so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
-fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, postBname: Any?, callSrc: Any?, calleeFrets: Any?, mvExactP: Any?, usedNames: Any?, curVt: Any?, cnt: Any?, inlSubst: Any?, nextBid: Any?, extraBlksM: Any?): Any? {
+fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, postBname: Any?, callSrc: Any?, calleeFrets: Any?, mvExactP: Any?, coldTcP: Any?, usedNames: Any?, curVt: Any?, cnt: Any?, inlSubst: Any?, nextBid: Any?, extraBlksM: Any?): Any? {
     if (crpo == null) {
         return listOf(usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM)
     } else {
@@ -3554,6 +3554,17 @@ fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, pos
         val vt2 = nth(3L, tr)
         val cnt2 = nth(4L, tr)
         val ninsts = xaAirListToVec(reverse(if (tcExtra == null) nth(4L, cl) else Pair(tcExtra.first, nth(4L, cl))))
+        val battrs0 = xaAirBlkAttrs(cblk)
+        val battrs = run {
+            if (coldTcP != null &&
+                tcExtra != null &&
+                !(cb == 0L) &&
+                !((xaAirVHasAttrP(battrs0, "cold")) != null)) {
+                Pair("cold", battrs0)
+            } else {
+                battrs0
+            }
+        }
         return xaAirOptHInlineCloneBlksRpoTc(
             crpo.second,
             cblocks,
@@ -3562,12 +3573,13 @@ fun xaAirOptHInlineCloneBlksRpoTc(crpo: Any?, cblocks: Any?, bnameMap: Any?, pos
             callSrc,
             calleeFrets,
             mvExactP,
+            coldTcP,
             u2,
             vt2,
             cnt2,
             nth(3L, cl),
             nextBid + 1L,
-            (extraBlksM + (nextBid to xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, xaAirBlkAttrs(cblk))))
+            (extraBlksM + (nextBid to xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, battrs)))
         )
     }
 }
@@ -4026,6 +4038,10 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
                         xaAirFnRets(callee),
                         ((xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact")) != null &&
                             xaListLen(dsts) == xaListLen(xaAirFnRets(callee))),
+                        run {
+                            val fr = xaAirFnRets(callee)
+                            (pairp(fr) && fr.second == null && fr.first.toString() == "f64")
+                        },
                         u1,
                         vt1,
                         cnt1,

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 118 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1704,17 +1704,23 @@ function xaAirRtNoFutElfAlts() {
   ];
 }
 
-/** Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes. */
-// local
-function xaAirRtCliMinElfAlts() {
+/** Closed-world static-ELF aliases for programs with no reachable with-arena entry or parallel tasks. */
+function xaAirRtNoArenaElfAlts() {
   return [
     cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
     cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
     cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-    cons("rt_w1s_arena_grow", "rt_pal_futex_table_init"),
-    cons("rt_b_vec", "rt_pal_futex_table_init"),
-    cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init")
+    cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
   ];
+}
+
+/** Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes. */
+// local
+function xaAirRtCliMinElfAlts() {
+  return cons(
+    cons("rt_b_vec", "rt_pal_futex_table_init"),
+    cons(cons("rt_w1s_file_str_storage", "rt_pal_futex_table_init"), xaAirRtNoArenaElfAlts())
+  );
 }
 
 /** Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target. */

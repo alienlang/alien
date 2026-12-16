@@ -1108,29 +1108,15 @@ fun xaBeWasmSwitchArms(scrut: Any?, valp: Any?, arms: Any?, dflt: Any?, bi: Any?
 
 // Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 fun xaBeWasmOpSupportedP(op: Any?): Any? {
-    return (op == "h.const" ||
-        op == "h.refine" ||
-        op == "h.clo.new" ||
-        op == "h.arena.enter" ||
-        op == "h.arena.exit" ||
-        op == "h.mv.call" ||
-        op == "call" ||
-        op == "call.u" ||
-        op == "call.rt" ||
-        op == "call.clo" ||
-        op == "call.ext" ||
-        op == "call.ext.raw" ||
-        op == "v.load" ||
-        op == "v.store" ||
-        op == "v.zeroupper" ||
+    return ((xaSetHas(
+            op,
+            " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper "
+        )) != null ||
         xaBeWasmSimdOpP(op) != null ||
         (op.size >= 2L &&
             sub(op, 0L, 2L) == "l." &&
             xaAirOpInfo(op) != null &&
-            !(op == "l.alloca.dyn") &&
-            !(op == "l.load.vol") &&
-            !(op == "l.store.vol") &&
-            !(op == "l.isa")))
+            !((xaSetHas(op, " l.alloca.dyn l.load.vol l.store.vol l.isa ")) != null)))
 }
 
 // Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.

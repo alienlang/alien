@@ -1325,33 +1325,64 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 [[nodiscard]] AlVal xa_be_a64_fcmp_single_cc(auto pred) {
-  if (al_equal(pred, "oeq") || al_equal(pred, "eq")) {
-    return "eq";
-  } else if (al_equal(pred, "une") || al_equal(pred, "ne")) {
-    return "ne";
-  } else if (al_equal(pred, "olt") || al_equal(pred, "lt")) {
-    return "mi";
-  } else if (al_equal(pred, "ole") || al_equal(pred, "le")) {
-    return "ls";
-  } else if (al_equal(pred, "ogt") || al_equal(pred, "gt")) {
-    return "gt";
-  } else if (al_equal(pred, "oge") || al_equal(pred, "ge")) {
-    return "ge";
-  } else if (al_equal(pred, "ult")) {
-    return "lt";
-  } else if (al_equal(pred, "ule")) {
-    return "le";
-  } else if (al_equal(pred, "ugt")) {
-    return "hi";
-  } else if (al_equal(pred, "uge")) {
-    return "pl";
-  } else if (al_equal(pred, "ord")) {
-    return "vc";
-  } else if (al_equal(pred, "uno")) {
-    return "vs";
-  } else {
-    return nullptr;
+  const auto xar_case_k = xa_kv_uint(
+    pred,
+    " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 "
+  );
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{0}:
+      {
+        return "eq";
+      }
+      case int64_t{1}:
+      {
+        return "ne";
+      }
+      case int64_t{2}:
+      {
+        return "mi";
+      }
+      case int64_t{3}:
+      {
+        return "ls";
+      }
+      case int64_t{4}:
+      {
+        return "gt";
+      }
+      case int64_t{5}:
+      {
+        return "ge";
+      }
+      case int64_t{6}:
+      {
+        return "lt";
+      }
+      case int64_t{7}:
+      {
+        return "le";
+      }
+      case int64_t{8}:
+      {
+        return "hi";
+      }
+      case int64_t{9}:
+      {
+        return "pl";
+      }
+      case int64_t{10}:
+      {
+        return "vc";
+      }
+      case int64_t{11}:
+      {
+        return "vs";
+      }
+      default: break;
+    }
   }
+  return nullptr;
 }
 
 /// Materialize an IEEE-754 floating-point comparison to 0/1 via `cset` (combining two `cset`s for `ueq`/`one`).

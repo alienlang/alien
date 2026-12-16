@@ -3218,6 +3218,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "arena-streaming-rss",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/arena_streaming_rss_test.aln", nil),
+            Env,
+            Wd,
+            300
         )
     ].
 

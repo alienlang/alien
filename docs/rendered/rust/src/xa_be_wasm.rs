@@ -2241,59 +2241,14 @@ pub fn xa_be_wasm_fidx(nm: Val, mc: Val) -> Val {
 
 /// Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 pub fn xa_be_wasm_ld64_specs() -> Val {
-    vec![
-        vec!["__wasm_ld64", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_ld64_m5", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_3", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_6", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_7", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_8", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_11", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_14", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_15", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_16", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_19", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_24", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld64_27", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld8", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-        vec!["__wasm_ld8_o", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]],
-        vec!["__wasm_st8", vec!["i64", "i64"], None, vec![126, 126], None],
-        vec!["__wasm_st8_o", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None]
-    ]
+    xa_be_wasm_parse_stubs_str("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ")
 }
 
 /// Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
 pub fn xa_be_wasm_compact_specs() -> Val {
     xa_append_fast(
-        xa_be_wasm_ld64_specs(),
-        xa_append_fast(
-            xa_be_wasm_diet_stub_specs(),
-            vec![
-                vec!["__wasm_st64", vec!["i64", "i64"], None, vec![126, 126], None],
-                vec!["__wasm_st64_o", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-                vec!["__wasm_st64_8", vec!["i64", "i64"], None, vec![126, 126], None],
-                vec!["__wasm_st64_16", vec!["i64", "i64"], None, vec![126, 126], None],
-                vec!["__wasm_st64_24", vec!["i64", "i64"], None, vec![126, 126], None],
-                vec!["__wasm_st64_32", vec!["i64", "i64"], None, vec![126, 126], None],
-                vec!["__wasm_chk1", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-                vec!["__wasm_chk2", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-                vec!["__wasm_chk4", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-                vec!["__wasm_chk8", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-                vec!["__wasm_chk16", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-                vec!["__wasm_chk16_off", vec!["i64", "i64"], vec!["i32"], vec![126, 126], vec![127]],
-                vec!["__wasm_pro", vec!["i32", "i32"], vec!["i32"], vec![127, 127], vec![127]],
-                vec!["__wasm_pro_ng", vec!["i32", "i32"], vec!["i32"], vec![127, 127], vec![127]],
-                vec!["__wasm_pro_v", vec!["i32", "i32"], None, vec![127, 127], None],
-                vec!["__wasm_pro_v_ng", vec!["i32", "i32"], None, vec![127, 127], None],
-                vec!["__wasm_pro0", None, None, None, None],
-                vec!["__wasm_pro0_ng", None, None, None, None],
-                vec!["__wasm_epi", None, None, None, None],
-                vec!["__wasm_epi1", None, None, None, None],
-                vec!["__wasm_try_alloc", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-                vec!["__wasm_alloc_hdr", vec!["i64", "i64"], vec!["i64"], vec![126, 126], vec![126]]
-            ]
-        )
+        xa_append_fast(xa_be_wasm_ld64_specs(), xa_be_wasm_diet_stub_specs()),
+        xa_be_wasm_parse_stubs_str("__wasm_st64:66:- __wasm_st64_o:666:- __wasm_st64_8:66:- __wasm_st64_16:66:- __wasm_st64_24:66:- __wasm_st64_32:66:- __wasm_chk1:6:3 __wasm_chk2:6:3 __wasm_chk4:6:3 __wasm_chk8:6:3 __wasm_chk16:6:3 __wasm_chk16_off:66:3 __wasm_pro:33:3 __wasm_pro_ng:33:3 __wasm_pro_v:33:- __wasm_pro_v_ng:33:- __wasm_pro0:-:- __wasm_pro0_ng:-:- __wasm_epi:-:- __wasm_epi1:-:- __wasm_try_alloc:6:6 __wasm_alloc_hdr:66:6 ")
     )
 }
 
@@ -2301,49 +2256,7 @@ pub fn xa_be_wasm_compact_specs() -> Val {
 pub fn xa_be_wasm_stub_specs() -> Val {
     xa_append_fast(
         xa_be_wasm_compact_specs(),
-        vec![
-            vec!["rt_gc_entry", None, None, None, None],
-            vec!["rt_call_clo", vec!["val", "i64", "ptr"], vec!["val"], vec![126, 126, 126], vec![126]],
-            vec!["rt_call_clo_vec", vec!["val", "val"], vec!["val"], vec![126, 126], vec![126]],
-            vec!["rt_sha256_blocks_shani", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
-            vec!["rt_crc32c_hw", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-            vec!["rt_wasm_memory_size", None, vec!["i64"], None, vec![126]],
-            vec!["rt_wasm_memory_grow", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-            vec!["rt_wasm_host_write", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-            vec!["rt_wasm_host_read", vec!["i64", "i64", "i64"], vec!["i64"], vec![126, 126, 126], vec![126]],
-            vec!["rt_wasm_host_exit", vec!["i64"], None, vec![126], None],
-            vec!["rt_wasm_clock_ns", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-            vec!["rt_wasm_wall_ns", None, vec!["i64"], None, vec![126]],
-            vec!["rt_sb_longjmp", vec!["i64"], None, vec![126], None],
-            vec![
-                "rt_jit_invoke_tramp",
-                vec!["i64", "i64", "i64", "i64", "i64", "i64", "i64"],
-                vec!["val"],
-                vec![126, 126, 126, 126, 126, 126, 126],
-                vec![126]
-            ],
-            vec![
-                "rt_clone_thread",
-                vec!["i64", "i64", "i64", "i64"],
-                vec!["i64"],
-                vec![126, 126, 126, 126],
-                vec![126]
-            ],
-            vec!["rt_lib_run_init_on_tc", vec!["i64"], vec!["i64"], vec![126], vec![126]],
-            vec!["rt_wasm_oob_trap", None, None, None, None],
-            vec!["rt_wasm_stack_trap", None, None, None, None],
-            vec!["rt_wasm_reset_state", None, None, None, None],
-            vec![
-                "rt_wasm_restore_state",
-                vec!["i64", "i64", "i64", "i64", "i64", "i64"],
-                None,
-                vec![126, 126, 126, 126, 126, 126],
-                None
-            ],
-            vec!["rt_wasm_host_return", None, None, None, None],
-            vec!["rt_wasm_sync_memlim", None, None, None, None],
-            vec!["rt_wasm_leaf_cold", vec!["i32"], None, vec![127], None]
-        ]
+        xa_be_wasm_parse_stubs_str("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
     )
 }
 

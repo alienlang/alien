@@ -5846,84 +5846,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 // local
 [[nodiscard]] AlVal xa_fs_hl_op_p(auto op, auto is_x64) {
   return al_or(
-    al_equal(op, "l.mul"),
+    xa_set_has(
+      op,
+      " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+    ),
     [&]() -> AlVal {
-      return al_or(
-        al_equal(op, "l.mulh"),
-        [&]() -> AlVal {
-          return al_or(
-            al_equal(op, "l.umulh"),
-            [&]() -> AlVal {
-              return al_or(
-                al_equal(op, "l.add"),
-                [&]() -> AlVal {
-                  return al_or(
-                    al_equal(op, "l.sub"),
-                    [&]() -> AlVal {
-                      return al_or(
-                        al_equal(op, "l.eq"),
-                        [&]() -> AlVal {
-                          return al_or(
-                            al_equal(op, "l.ne"),
-                            [&]() -> AlVal {
-                              return al_or(
-                                al_equal(op, "l.lt"),
-                                [&]() -> AlVal {
-                                  return al_or(
-                                    al_equal(op, "l.le"),
-                                    [&]() -> AlVal {
-                                      return al_or(
-                                        al_equal(op, "l.gt"),
-                                        [&]() -> AlVal {
-                                          return al_or(
-                                            al_equal(op, "l.ge"),
-                                            [&]() -> AlVal {
-                                              return al_or(
-                                                al_equal(op, "l.ult"),
-                                                [&]() -> AlVal {
-                                                  return al_or(
-                                                    al_equal(op, "l.ule"),
-                                                    [&]() -> AlVal {
-                                                      return al_or(
-                                                        al_equal(op, "l.ugt"),
-                                                        [&]() -> AlVal {
-                                                          return al_or(
-                                                            al_equal(op, "l.uge"),
-                                                            [&]() -> AlVal {
-                                                              return al_and(
-                                                                is_x64,
-                                                                [&]() -> AlVal {
-                                                                  return (al_equal(op, "l.and") || al_equal(op, "l.or") || al_equal(op, "l.xor"));
-                                                                }
-                                                              );
-                                                            }
-                                                          );
-                                                        }
-                                                      );
-                                                    }
-                                                  );
-                                                }
-                                              );
-                                            }
-                                          );
-                                        }
-                                      );
-                                    }
-                                  );
-                                }
-                              );
-                            }
-                          );
-                        }
-                      );
-                    }
-                  );
-                }
-              );
-            }
-          );
-        }
-      );
+      return al_and(is_x64, [&]() -> AlVal { return xa_set_has(op, " l.and l.or l.xor "); });
     }
   );
 }

@@ -4,96 +4,10 @@
 /// Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 /// when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
 func xaAirOptGvnNonbarrierFastP(_ op: Any?) -> Any? {
-    if Int64(op.count) < 3 {
-        return nil
-    } else {
-        let c0 = charCodeAt(op, 0)
-        let c2 = charCodeAt(op, 2)
-        if c0 == 104 {
-            if c2 == 99 {
-                return (op == "h.const" || op == "h.car" || op == "h.cdr")
-            } else if c2 == 101 {
-                return op == "h.eq"
-            } else if c2 == 102 {
-                return (op == "h.fx.add" ||
-                    op == "h.fx.sub" ||
-                    op == "h.fx.mul" ||
-                    op == "h.fx.and" ||
-                    op == "h.fx.or" ||
-                    op == "h.fx.xor" ||
-                    op == "h.fx.shl" ||
-                    op == "h.fx.shr" ||
-                    op == "h.fx.eq" ||
-                    op == "h.fx.lt" ||
-                    op == "h.fx.gt" ||
-                    op == "h.fx.le" ||
-                    op == "h.fx.ge")
-            } else if c2 == 105 {
-                return op == "h.is"
-            } else if c2 == 110 {
-                return op == "h.null?"
-            } else if c2 == 114 {
-                return op == "h.refine"
-            } else if c2 == 115 {
-                return (op == "h.str.len" || op == "h.str.byte")
-            } else if c2 == 118 {
-                return (op == "h.vec.len" || op == "h.vec.ref")
-            } else {
-                return nil
-            }
-        } else if !(c0 == 108) {
-            return nil
-        } else if c2 == 97 {
-            return (op == "l.add" || op == "l.and" || op == "l.add.ovf")
-        } else if c2 == 101 {
-            return op == "l.eq"
-        } else if c2 == 102 {
-            return (op == "l.fix.word" ||
-                op == "l.fadd" ||
-                op == "l.fsub" ||
-                op == "l.fmul" ||
-                op == "l.fdiv" ||
-                op == "l.fsqrt" ||
-                op == "l.ffloor" ||
-                op == "l.fceil" ||
-                op == "l.ftrunc" ||
-                op == "l.fma" ||
-                op == "l.fmsub" ||
-                op == "l.fcmp" ||
-                op == "l.fmin" ||
-                op == "l.fmax")
-        } else if c2 == 103 {
-            return (op == "l.gt" || op == "l.ge")
-        } else if c2 == 108 {
-            return (op == "l.load" || op == "l.loadx" || op == "l.load.imm" || op == "l.lt" || op == "l.le")
-        } else if c2 == 109 {
-            return (op == "l.mul" || op == "l.mul.ovf")
-        } else if c2 == 110 {
-            return (op == "l.ne" || op == "l.neg" || op == "l.not")
-        } else if c2 == 111 {
-            return op == "l.or"
-        } else if c2 == 115 {
-            return (op == "l.sub" ||
-                op == "l.sub.ovf" ||
-                op == "l.shl" ||
-                op == "l.shr" ||
-                op == "l.sar" ||
-                op == "l.select" ||
-                op == "l.sext")
-        } else if c2 == 116 {
-            return (op == "l.tag" || op == "l.tc.load")
-        } else if c2 == 117 {
-            return (op == "l.ult" || op == "l.ule" || op == "l.ugt" || op == "l.uge")
-        } else if c2 == 118 {
-            return op == "l.val.bits"
-        } else if c2 == 120 {
-            return op == "l.xor"
-        } else if c2 == 122 {
-            return op == "l.zext"
-        } else {
-            return nil
-        }
-    }
+    return xaSetHas(
+        op,
+        " h.const h.car h.cdr h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.gt h.fx.le h.fx.ge h.is h.null? h.refine h.str.len h.str.byte h.vec.len h.vec.ref l.add l.and l.add.ovf l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fcmp l.fmin l.fmax l.gt l.ge l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.ne l.neg l.not l.or l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.tag l.tc.load l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
+    )
 }
 
 /// Reuse is bounded by calls, allocation, mutation, synchronization and GC. In particular,

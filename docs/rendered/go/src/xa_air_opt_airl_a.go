@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1435,6 +1435,37 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					subChg_2,
 					fit61M,
 				)
+			} else if ((c2 == 98) && alEqual(opstr, "l.bitcast") && pairp(args) && pairp(alTail(args))) {
+				return xaAirOptLSrBitcast(
+					insts,
+					i,
+					n,
+					valtbl,
+					blocks,
+					tag0M,
+					ci64M,
+					cb1M,
+					notB1M,
+					defM,
+					subst,
+					ext1,
+					tmpId,
+					acc,
+					chg,
+					accKeep,
+					nchgKeep,
+					d0,
+					dsts,
+					dty,
+					args,
+					facts,
+					isrc,
+					attrs,
+					ins_2,
+					fit61M,
+					allocM,
+					fstore1,
+				)
 			} else if ((c2 == 97) && alEqual(opstr, "l.alloc")) {
 				return xaAirOptLSrInsts(
 					insts,
@@ -2382,6 +2413,163 @@ func xaAirOptLSrF64Load(insts []any, i int64, n int64, valtbl any, blocks any, t
 			tmpId,
 			xaAirOptLSrAcc(insts, i, ins, acc, chg, true),
 			true,
+		)
+	}
+}
+
+// Constant-folds `l.bitcast` across `f64 <-> i64` constants and cancels bit-exact `f64 <-> i64` / same-type `f64` copies.
+// local
+func xaAirOptLSrBitcast(insts []any, i int64, n int64, valtbl any, blocks any, tag0M any, ci64M any, cb1M any, notB1M any, defM any, subst any, ext1 any, tmpId any, acc any, chg any, accKeep any, nchgKeep any, d0 any, dsts any, dty any, args any, facts any, isrc any, attrs any, ins any, fit61M any, allocM any, fstore1 any) any {
+	ok2 := (pairp(args) &&
+		pairp(alTail(args)) &&
+		(alTail(alTail(args)) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+	srcOp := func() any { if alTruthy(ok2) { return nth(1, args) }; return nil }()
+	sVar := func() any { if (alTruthy(ok2) && alEq(xaAirVOpTag(srcOp), alSym("var"))) { return xaAirVOpArg1(srcOp) }; return nil }()
+	sTy := func() any { if (sVar == nil) { return "" }; return alStr(xaAirVOpType(srcOp, valtbl)) }()
+	sd := func() any { if (sVar == nil) { return nil }; return alGet(defM, sVar) }()
+	ci := func() any { if (alTruthy(ok2) && alEqual(dty, "f64")) { return xaAirOptLOpConstI64(srcOp, ci64M) }; return nil }()
+	if ((!(ci == nil)) &&
+		numberp(alTail(ci)) &&
+		(!f64p(alTail(ci))) &&
+		alTruthy(xaAirOptKbWordP(alTail(ci)))) {
+		ndef := alPut(defM, d0, []any{alSym("f64-bits"), alTail(ci)})
+		if alEq(xaAirVOpTag(srcOp), alSym("imm-i")) {
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				ndef,
+				subst,
+				ext1,
+				tmpId,
+				accKeep,
+				nchgKeep,
+			)
+		} else {
+			nins := xaAirMkInst(
+				dsts,
+				"l.bitcast",
+				[]any{alHead(args), []any{alSym("imm-i"), alTail(ci)}},
+				facts,
+				isrc,
+				attrs,
+			)
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				ndef,
+				subst,
+				ext1,
+				tmpId,
+				xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+				true,
+			)
+		}
+	} else if (alTruthy(ok2) && alEqual(dty, "i64") && (!(sd == nil)) && alEq(alHead(sd), alSym("f64-bits"))) {
+		rv := nth(1, sd)
+		nins := xaAirMkInst(
+			dsts,
+			"l.add",
+			[]any{[]any{alSym("imm-i"), rv}, []any{alSym("imm-i"), 0}},
+			facts,
+			isrc,
+			attrs,
+		)
+		ntag0 := func() any { if (alMod(rv, 8) == 0) { return alPut(tag0M, d0, true) }; return tag0M }()
+		nfit := func() any { if alTruthy(xaAirLFixnumFits(rv)) { return alPut(fit61M, d0, true) }; return fit61M }()
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			ntag0,
+			alPut(ci64M, d0, rv),
+			cb1M,
+			notB1M,
+			defM,
+			alPut(subst, d0, []any{alSym("imm-i"), rv}),
+			[]any{nfit, allocM, fstore1},
+			tmpId,
+			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+			true,
+		)
+	} else if (alTruthy(ok2) &&
+		(!(sVar == nil)) &&
+		((alEqual(dty, "f64") && alEqual(sTy, "f64")) ||
+			((!(sd == nil)) &&
+				((alEqual(dty, "f64") && alEq(alHead(sd), alSym("i64-from-f64"))) ||
+					(alEqual(dty, "i64") && alEq(alHead(sd), alSym("f64-from-i64")))) &&
+				alEq(xaAirVOpTag(nth(1, sd)), alSym("var")) &&
+				alEqual(alStr(xaAirVOpType(nth(1, sd), valtbl)), dty)))) {
+		cr := xaAirOptLCopyToOp(
+			d0,
+			func() any { if alEqual(sTy, dty) { return srcOp }; return nth(1, sd) }(),
+			dty,
+			valtbl,
+			tag0M,
+			ci64M,
+			defM,
+			fit61M,
+			subst,
+		)
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			nth(1, cr),
+			nth(2, cr),
+			cb1M,
+			notB1M,
+			nth(3, cr),
+			nth(0, cr),
+			[]any{nth(4, cr), allocM, fstore1},
+			tmpId,
+			xaAirOptLSrAcc(insts, i, ins, acc, chg, true),
+			true,
+		)
+	} else {
+		ndef := func() any {
+			if (alTruthy(ok2) && alEqual(dty, "f64") && alEqual(sTy, "i64")) {
+				return alPut(defM, d0, []any{alSym("f64-from-i64"), srcOp})
+			} else if (alTruthy(ok2) && alEqual(dty, "i64") && alEqual(sTy, "f64")) {
+				return alPut(defM, d0, []any{alSym("i64-from-f64"), srcOp})
+			} else {
+				return defM
+			}
+		}()
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			ndef,
+			subst,
+			ext1,
+			tmpId,
+			accKeep,
+			nchgKeep,
 		)
 	}
 }
@@ -3527,8 +3715,11 @@ func xaAirOptLSrCompare(insts []any, i int64, n int64, valtbl any, blocks any, t
 			return xaAirOptLSameCmpTruth(opstr)
 		} else if ((!(ca == nil)) &&
 			(!(cb == nil)) &&
-			alTruthy(xaAirLFixnumFits(alTail(ca))) &&
-			alTruthy(xaAirLFixnumFits(alTail(cb)))) {
+			((alTruthy(xaAirLFixnumFits(alTail(ca))) && alTruthy(xaAirLFixnumFits(alTail(cb)))) ||
+				(alTruthy(xaAirOptKbWordP(alTail(ca))) &&
+					alTruthy(xaAirOptKbWordP(alTail(cb))) &&
+					alTruthy(xaAirVTypeIsP(xaAirVOpType(a0, valtbl), "i64")) &&
+					alTruthy(xaAirVTypeIsP(xaAirVOpType(a1, valtbl), "i64"))))) {
 			return xaAirOptLEvalCmp(opstr, alTail(ca), alTail(cb))
 		} else {
 			return nil

@@ -4948,8 +4948,8 @@ func xaAirH2lEmitF64Unbox(xOp any, knownF64 any, dst any, st any) any {
 		return xaAirH2lEmitDst(
 			dst,
 			"f64",
-			"l.fsub",
-			[]any{[]any{alSym("var"), uv}, []any{alSym("imm-f"), "0.0"}},
+			"l.bitcast",
+			[]any{[]any{alSym("imm-type"), "f64"}, []any{alSym("var"), uv}},
 			nil,
 			st,
 		)
@@ -6653,14 +6653,27 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 			st0,
 		)
 	} else if alTruthy(xaAirH2lWordB2fP(cname, args, valtbl)) {
-		return xaAirH2lWordEmitB2f(
-			nth(1, args),
-			xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
-			dst,
-			facts,
-			attrs,
-			st0,
-		)
+		cb := xaWordB2fConstBits(nth(1, args), nth(1, origArgs), valtbl, blocks, xaAirH2lStDkmap(st0))
+		if (cb == nil) {
+			return xaAirH2lWordEmitB2f(
+				nth(1, args),
+				xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks),
+				dst,
+				facts,
+				attrs,
+				st0,
+			)
+		} else if (dst == nil) {
+			return st0
+		} else {
+			fr := xaAirH2lEmitFresh(
+				"f64",
+				"l.bitcast",
+				[]any{[]any{alSym("imm-type"), "f64"}, []any{alSym("imm-i"), alTail(cb)}},
+				st0,
+			)
+			return alTail(xaAirH2lBoxF64To(alHead(fr), dst, facts, attrs, alTail(fr)))
+		}
 	} else if alTruthy(xaAirH2lWordF64P(cname, args, valtbl)) {
 		return xaAirH2lWordEmitF64(
 			cname,

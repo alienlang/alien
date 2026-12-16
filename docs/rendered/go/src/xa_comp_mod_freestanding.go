@@ -4586,84 +4586,12 @@ func xaFsBuildOutputs(cfg any, structs any, leaves any, lfuncs any, prepped any,
 // local
 func xaFsHlOpP(op any, isX64 any) any {
 	return alOr(
-		alEqual(op, "l.mul"),
+		xaSetHas(
+			op,
+			" l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ",
+		),
 		func() any {
-			return alOr(
-				alEqual(op, "l.mulh"),
-				func() any {
-					return alOr(
-						alEqual(op, "l.umulh"),
-						func() any {
-							return alOr(
-								alEqual(op, "l.add"),
-								func() any {
-									return alOr(
-										alEqual(op, "l.sub"),
-										func() any {
-											return alOr(
-												alEqual(op, "l.eq"),
-												func() any {
-													return alOr(
-														alEqual(op, "l.ne"),
-														func() any {
-															return alOr(
-																alEqual(op, "l.lt"),
-																func() any {
-																	return alOr(
-																		alEqual(op, "l.le"),
-																		func() any {
-																			return alOr(
-																				alEqual(op, "l.gt"),
-																				func() any {
-																					return alOr(
-																						alEqual(op, "l.ge"),
-																						func() any {
-																							return alOr(
-																								alEqual(op, "l.ult"),
-																								func() any {
-																									return alOr(
-																										alEqual(op, "l.ule"),
-																										func() any {
-																											return alOr(
-																												alEqual(op, "l.ugt"),
-																												func() any {
-																													return alOr(
-																														alEqual(op, "l.uge"),
-																														func() any {
-																															return alAnd(
-																																isX64,
-																																func() any {
-																																	return (alEqual(op, "l.and") || alEqual(op, "l.or") || alEqual(op, "l.xor"))
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return alAnd(isX64, func() any { return xaSetHas(op, " l.and l.or l.xor ") })
 		},
 	)
 }

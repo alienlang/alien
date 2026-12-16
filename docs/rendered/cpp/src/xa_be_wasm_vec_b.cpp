@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 127 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1015,9 +1015,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_cons(al_reverse(syms), al_reverse(bytes));
   } else {
     const auto c = al_at(s, i);
-    if (c == int64_t{45}) {
-      return al_cons(nullptr, nullptr);
-    } else if (c == int64_t{51}) {
+    if (c == int64_t{51}) {
       return xa_be_wasm_stub_tys(
         s,
         al_fx_add(i, int64_t{1}),
@@ -1033,7 +1031,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons("i64", syms),
         al_cons(int64_t{126}, bytes)
       );
-    } else {
+    } else if (c == int64_t{102}) {
       return xa_be_wasm_stub_tys(
         s,
         al_fx_add(i, int64_t{1}),
@@ -1041,7 +1039,34 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons("f64", syms),
         al_cons(int64_t{124}, bytes)
       );
+    } else if (c == int64_t{118}) {
+      return xa_be_wasm_stub_tys(
+        s,
+        al_fx_add(i, int64_t{1}),
+        end,
+        al_cons("val", syms),
+        al_cons(int64_t{126}, bytes)
+      );
+    } else if (c == int64_t{112}) {
+      return xa_be_wasm_stub_tys(
+        s,
+        al_fx_add(i, int64_t{1}),
+        end,
+        al_cons("ptr", syms),
+        al_cons(int64_t{126}, bytes)
+      );
+    } else {
+      return nullptr;
     }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_stub_fld(auto s, int64_t lo, int64_t hi) {
+  if ((al_fx_sub(hi, lo) == int64_t{1}) && (al_at(s, lo) == int64_t{45})) {
+    return al_cons(nullptr, nullptr);
+  } else {
+    return xa_be_wasm_stub_tys(s, lo, hi, nullptr, nullptr);
   }
 }
 
@@ -1053,16 +1078,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto sp = al_string_find(s, " ", i);
     const auto end = al_if((sp < int64_t{0}), [&]() { return n; }, [&]() { return sp; });
     const auto c1 = al_string_find(s, ":", i);
-    const auto c2 = al_string_find(s, ":", al_fx_add(c1, int64_t{1}));
-    const auto ps = xa_be_wasm_stub_tys(s, al_fx_add(c1, int64_t{1}), c2, nullptr, nullptr);
-    const auto rs = xa_be_wasm_stub_tys(s, al_fx_add(c2, int64_t{1}), end, nullptr, nullptr);
-    return xa_be_wasm_parse_stubs(
-      s,
-      al_fx_add(end, int64_t{1}),
-      n,
-      al_cons(al_list(al_sub(s, i, c1), al_head(ps), al_head(rs), al_tail(ps), al_tail(rs)), acc)
-    );
+    const auto c2 = (((c1 > i) && (c1 < end)) ? al_string_find(s, ":", al_fx_add(c1, int64_t{1})) : int64_t{-1});
+    if ((c2 > al_fx_add(c1, int64_t{1})) && (al_fx_add(c2, int64_t{1}) < end)) {
+      const auto ps = xa_be_wasm_stub_fld(s, al_fx_add(c1, int64_t{1}), c2);
+      const auto rs = xa_be_wasm_stub_fld(s, al_fx_add(c2, int64_t{1}), end);
+      if (al_truthy(ps) && al_truthy(rs)) {
+        return xa_be_wasm_parse_stubs(
+          s,
+          al_fx_add(end, int64_t{1}),
+          n,
+          al_cons(al_list(al_sub(s, i, c1), al_head(ps), al_head(rs), al_tail(ps), al_tail(rs)), acc)
+        );
+      } else {
+        return xa_be_wasm_parse_stubs(s, al_fx_add(end, int64_t{1}), n, acc);
+      }
+    } else {
+      return xa_be_wasm_parse_stubs(s, al_fx_add(end, int64_t{1}), n, acc);
+    }
   }
+}
+
+[[nodiscard]] AlVal xa_be_wasm_parse_stubs_str(auto s) {
+  return xa_be_wasm_parse_stubs(s, int64_t{0}, al_len(s), nullptr);
 }
 
 [[nodiscard]] AlVal xa_be_wasm_diet_stub_specs() {

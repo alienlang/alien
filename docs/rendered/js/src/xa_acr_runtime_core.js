@@ -228,6 +228,16 @@ function xaAcrRtCoreEnvAndTcCleanup() {
         sym("if"),
         [sym("!="), [sym("@l"), [sym("+"), sym("tc"), 70080n], 0n], 0n],
         [sym("@s"), [sym("+"), sym("tc"), 70080n], 0n, 0n]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("@l"), [sym("+"), sym("tc"), 73816n], 0n], 0n],
+        [sym("@s"), [sym("+"), sym("tc"), 73816n], 0n, 0n]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("@l"), [sym("+"), sym("tc"), 73824n], 0n], 0n],
+        [sym("@s"), [sym("+"), sym("tc"), 73824n], 0n, 0n]
       ]
     ]
   ];
@@ -1256,6 +1266,16 @@ function xaAcrRtCoreTcPoolState() {
         ],
         [sym("@s"), [sym("+"), sym("tc"), 122992n], 0n, 0n],
         [sym("@s"), [sym("+"), sym("tc"), 123000n], 0n, 0n],
+        [
+          sym("if"),
+          [sym("!="), [sym("@l"), [sym("+"), sym("tc"), 73816n], 0n], 0n],
+          [sym("@s"), [sym("+"), sym("tc"), 73816n], 0n, 0n]
+        ],
+        [
+          sym("if"),
+          [sym("!="), [sym("@l"), [sym("+"), sym("tc"), 73824n], 0n], 0n],
+          [sym("@s"), [sym("+"), sym("tc"), 73824n], 0n, 0n]
+        ],
         [
           sym("if"),
           [sym("<="), [sym("@gla"), "acr_pool_cap"], 16n],
