@@ -175,7 +175,9 @@ enum AcrEtsCore {
         if (p >= n || p >= maxCap || p >= 576460752303423488) {
             return p
         } else {
-            return pow2Loop(n, p << 1, maxCap)
+            let hi = (maxCap < 576460752303423488 ? maxCap : 576460752303423488)
+            let lim = (n < hi ? n : hi)
+            return 1 << (64 - i64Clz(lim - 1))
         }
     }
 

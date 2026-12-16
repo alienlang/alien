@@ -87,9 +87,12 @@ function AcrH2Hpack__HpackStrOk(val, nextPos) { return { tag: "AcrH2Hpack__Hpack
 /** @param {string} detail @returns {AcrH2Hpack__HpackStrRes} */
 function AcrH2Hpack__HpackStrErr(detail) { return { tag: "AcrH2Hpack__HpackStrErr", detail }; }
 
-/** RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest). */
+/**
+ * RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+ * with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
+ */
 class AcrH2Hpack__HpackCtx {
-  constructor(table, tail, head, size, maxSize, protoMaxSize, huff, pendingUpd, staticNames) {
+  constructor(table, tail, head, size, maxSize, protoMaxSize, huff, pendingUpd, staticNames, byName, byPair) {
     this.table = table;
     this.tail = tail;
     this.head = head;
@@ -99,6 +102,8 @@ class AcrH2Hpack__HpackCtx {
     this.huff = huff;
     this.pendingUpd = pendingUpd;
     this.staticNames = staticNames;
+    this.byName = byName;
+    this.byPair = byPair;
     Object.freeze(this);
   }
 }
@@ -870,97 +875,86 @@ function acr_h2_hpack__huffBitlensVec() {
   ];
 }
 
-/** Count how many Huffman symbols have each bit length 1..30. */
+/** Count how many Huffman symbols have each bit length 1..30 in place. */
 // local
-/** @param {readonly bigint[]} lens @param {bigint} i @param {bigint[]} counts @returns {bigint[]} */
+/** @param {readonly bigint[]} lens @param {bigint} i @param {bigint[]} counts @unique counts: !i64-vec @returns {bigint[]} */
 function acr_h2_hpack__huffCountLens(lens, i, counts) {
   if ((i >= 257n)) {
     return counts;
   } else {
     const bl = al_at(lens, i);
-    const c1 = i64VecSet(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1n)));
+    const c1 = i64VecSet(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1n))); // !unique
     return acr_h2_hpack__huffCountLens(lens, al_wrap((i + 1n)), c1);
   }
 }
 
-/** Compute the starting canonical Huffman code for each bit length 1..30. */
+/** Compute the starting canonical Huffman code for each bit length 1..30 in place. */
 // local
-/** @param {bigint[]} counts @param {bigint} bl @param {bigint} code @param {bigint[]} nextC @returns {bigint[]} */
+/** @param {bigint[]} counts @param {bigint} bl @param {bigint} code @param {bigint[]} nextC @unique nextC: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function acr_h2_hpack__huffNextCodes(counts, bl, code, nextC) {
   if ((bl > 30n)) {
     return nextC;
   } else {
     const nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1n))))) << 1n));
-    const nextC1 = i64VecSet(nextC, bl, nc);
+    const nextC1 = i64VecSet(nextC, bl, nc); // !unique
     return acr_h2_hpack__huffNextCodes(counts, al_wrap((bl + 1n)), nc, nextC1);
   }
 }
 
-/** Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order. */
+/** Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place. */
 // local
-/** @param {readonly bigint[]} lens @param {bigint[]} nextC @param {bigint} i @param {bigint[]} codes @returns {bigint[]} */
+/** @param {readonly bigint[]} lens @param {bigint[]} nextC @param {bigint} i @param {bigint[]} codes @unique nextC: !i64-vec, codes: !i64-vec @returns {bigint[]} */
 function acr_h2_hpack__huffAssignCodes(lens, nextC, i, codes) {
   if ((i >= 257n)) {
     return codes;
   } else {
     const bl = al_at(lens, i);
     const c = al_vec_ref(nextC, bl);
-    const codes1 = i64VecSet(codes, i, c);
-    const nextC1 = i64VecSet(nextC, bl, al_wrap((c + 1n)));
+    const codes1 = i64VecSet(codes, i, c); // !unique
+    const nextC1 = i64VecSet(nextC, bl, al_wrap((c + 1n))); // !unique
     return acr_h2_hpack__huffAssignCodes(lens, nextC1, al_wrap((i + 1n)), codes1);
   }
 }
 
-/** Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc. */
+/** Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW). */
 // local
-/** @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} node @param {bigint} code @param {bigint} bitIdx @param {bigint} sym_2 @param {bigint} alloc @returns {AcrH2Hpack__HuffTrieAcc} */
-function acr_h2_hpack__huffTrieInsertBits(left, right, syms, node, code, bitIdx, sym_2, alloc) {
-  if ((bitIdx < 0n)) {
-    return acr_h2_hpack__makeHufftrieacc(left, right, i64VecSet(syms, node, sym_2), alloc);
+/** @param {bigint[]} codes @param {readonly bigint[]} lens @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} i @param {bigint} node @param {bigint} code @param {bigint} bitIdx @param {bigint} alloc @unique left: !i64-vec, right: !i64-vec, syms: !i64-vec @returns {AcrH2Hpack__H2HuffTable} */
+function acr_h2_hpack__huffTrieBuild(codes, lens, left, right, syms, i, node, code, bitIdx, alloc) {
+  if ((i >= 257n)) {
+    return acr_h2_hpack__makeH2hufftable(codes, lens, left, right, syms);
+  } else if ((bitIdx < 0n)) {
+    const syms1 = i64VecSet(syms, node, i); // !unique
+    const ni = al_wrap((i + 1n));
+    if ((ni >= 257n)) {
+      return acr_h2_hpack__makeH2hufftable(codes, lens, left, right, syms1);
+    } else {
+      return acr_h2_hpack__huffTrieBuild(codes, lens, left, right, syms1, ni, 0n, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1n)), alloc);
+    }
   } else {
     const b = ((code >> (bitIdx & 63n)) & 1n);
     const child = ((b === 0n) ? al_vec_ref(left, node) : al_vec_ref(right, node));
     if ((child >= 0n)) {
-      return acr_h2_hpack__huffTrieInsertBits(left, right, syms, child, code, al_wrap((bitIdx - 1n)), sym_2, alloc);
+      return acr_h2_hpack__huffTrieBuild(codes, lens, left, right, syms, i, child, code, al_wrap((bitIdx - 1n)), alloc);
     } else {
       const nn = alloc;
       if ((b === 0n)) {
-        return acr_h2_hpack__huffTrieInsertBits(i64VecSet(left, node, nn), right, syms, nn, code, al_wrap((bitIdx - 1n)), sym_2, al_wrap((alloc + 1n)));
+        return acr_h2_hpack__huffTrieBuild(codes, lens, i64VecSet(left, node, nn), right, syms, i, nn, code, al_wrap((bitIdx - 1n)), al_wrap((alloc + 1n)));
       } else {
-        return acr_h2_hpack__huffTrieInsertBits(left, i64VecSet(right, node, nn), syms, nn, code, al_wrap((bitIdx - 1n)), sym_2, al_wrap((alloc + 1n)));
+        return acr_h2_hpack__huffTrieBuild(codes, lens, left, i64VecSet(right, node, nn), syms, i, nn, code, al_wrap((bitIdx - 1n)), al_wrap((alloc + 1n)));
       }
     }
   }
 }
 
-/** Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256). */
-// local
-/** @param {bigint[]} codes @param {readonly bigint[]} lens @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} i @param {bigint} alloc @returns {AcrH2Hpack__HuffTrieAcc} */
-function acr_h2_hpack__huffTrieBuild(codes, lens, left, right, syms, i, alloc) {
-  if ((i >= 257n)) {
-    return acr_h2_hpack__makeHufftrieacc(left, right, syms, alloc);
-  } else {
-    const acc1 = acr_h2_hpack__huffTrieInsertBits(left, right, syms, 0n, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1n)), i, alloc);
-    return acr_h2_hpack__huffTrieBuild(codes, lens, acr_h2_hpack__hufftrieaccLeft(acc1), acr_h2_hpack__hufftrieaccRight(acc1), acr_h2_hpack__hufftrieaccSyms(acc1), al_wrap((i + 1n)), acr_h2_hpack__hufftrieaccAlloc(acc1));
-  }
-}
-
-/** Construct the complete RFC 7541 Appendix B Huffman encode and decode tables. */
+/** Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies. */
 // local
 /** @returns {AcrH2Hpack__H2HuffTable} */
 function acr_h2_hpack__buildHuffTable() {
   const lens = acr_h2_hpack__huffBitlensVec();
   const counts = acr_h2_hpack__huffCountLens(lens, 0n, new Array(al_idx(32n)).fill(0n));
-  const nextC = acr_h2_hpack__huffNextCodes(counts, 1n, 0n, new Array(al_idx(32n)).fill(0n));
+  const nextC = acr_h2_hpack__huffNextCodes(counts, 1n, 0n, new Array(al_idx(32n)).fill(0n)); // !unique
   const codes = acr_h2_hpack__huffAssignCodes(lens, nextC, 0n, new Array(al_idx(257n)).fill(0n));
-  const tacc = acr_h2_hpack__huffTrieBuild(codes, lens, new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), 0n, 1n);
-  return acr_h2_hpack__makeH2hufftable(
-    codes,
-    lens,
-    acr_h2_hpack__hufftrieaccLeft(tacc),
-    acr_h2_hpack__hufftrieaccRight(tacc),
-    acr_h2_hpack__hufftrieaccSyms(tacc)
-  );
+  return acr_h2_hpack__huffTrieBuild(codes, lens, new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), 0n, 0n, al_vec_ref(codes, 0n), al_wrap((al_at(lens, 0n) - 1n)), 1n);
 }
 
 /** Drain the up-to-four trailing bytes (lowest byte first) and join output once. */
@@ -1148,29 +1142,56 @@ function acr_h2_hpack__acrH2HpackNew(maxTableSize) {
     msz,
     acr_h2_hpack__buildHuffTable(),
     -1n,
-    acr_h2_hpack__hpackIndexNames(61n, new Map())
+    acr_h2_hpack__hpackIndexNames(61n, new Map()),
+    new Map(),
+    new Map()
   );
+}
+
+/** Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding. */
+// local
+/** @param {ReadonlyMap<string, ReadonlyMap<string, bigint>>} bp @param {string} name @param {string} val @param {bigint} seq @returns {ReadonlyMap<string, ReadonlyMap<string, bigint>>} */
+function acr_h2_hpack__hpackUnindexPair(bp, name, val, seq) {
+  if ((!bp.has(name))) {
+    return bp;
+  } else {
+    const vm = (bp.get(name) ?? null);
+    if ((!(al_map_get_or(vm, val, -1n) === seq))) {
+      return bp;
+    } else {
+      const vm1 = mapDel(vm, val);
+      if ((al_len(vm1) === 0n)) {
+        return mapDel(bp, name);
+      } else {
+        return mapPut(bp, name, vm1);
+      }
+    }
+  }
 }
 
 /**
  * Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
- * emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
+ * emptying the table resets sequence indices and reverse maps to empty in O(1).
  */
 // local
-/** @param {ReadonlyMap<bigint, [string, string]>} tbl @param {bigint} tail_2 @param {bigint} head_2 @param {bigint} sz @param {bigint} targetMax @returns {[ReadonlyMap<bigint, [string, string]>, bigint, bigint, bigint]} */
-function acr_h2_hpack__hpackEvict(tbl, tail_2, head_2, sz, targetMax) {
+/** @param {ReadonlyMap<bigint, [string, string]>} tbl @param {ReadonlyMap<string, bigint>} bn @param {ReadonlyMap<string, ReadonlyMap<string, bigint>>} bp @param {bigint} tail_2 @param {bigint} head_2 @param {bigint} sz @param {bigint} targetMax @returns {[ReadonlyMap<bigint, [string, string]>, ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>, bigint, bigint, bigint]} */
+function acr_h2_hpack__hpackEvict(tbl, bn, bp, tail_2, head_2, sz, targetMax) {
   if (((targetMax <= 0n) || (tail_2 >= head_2))) {
-    return [new Map(), 0n, 0n, 0n];
+    return [new Map(), new Map(), new Map(), 0n, 0n, 0n];
   } else if ((sz <= targetMax)) {
-    return [tbl, tail_2, head_2, sz];
+    return [tbl, bn, bp, tail_2, head_2, sz];
   } else {
     const old = (tbl.get(tail_2) ?? null);
-    const esz = acr_h2_hpack__hpackEntrySize(head(old), tail(old));
+    const on = head(old);
+    const ov = tail(old);
+    const esz = acr_h2_hpack__hpackEntrySize(on, ov);
     const ntail = al_wrap((tail_2 + 1n));
     if ((ntail >= head_2)) {
-      return [new Map(), 0n, 0n, 0n];
+      return [new Map(), new Map(), new Map(), 0n, 0n, 0n];
     } else {
-      return acr_h2_hpack__hpackEvict(mapDel(tbl, tail_2), ntail, head_2, al_wrap((sz - esz)), targetMax);
+      const bn1 = ((al_map_get_or(bn, on, -1n) === tail_2) ? mapDel(bn, on) : bn);
+      const bp1 = acr_h2_hpack__hpackUnindexPair(bp, on, ov, tail_2);
+      return acr_h2_hpack__hpackEvict(mapDel(tbl, tail_2), bn1, bp1, ntail, head_2, al_wrap((sz - esz)), targetMax);
     }
   }
 }
@@ -1179,7 +1200,7 @@ function acr_h2_hpack__hpackEvict(tbl, tail_2, head_2, sz, targetMax) {
 /** @param {AcrH2Hpack__HpackCtx} ctx @param {bigint} newMax @returns {AcrH2Hpack__HpackCtx} */
 function acr_h2_hpack__acrH2HpackSetMaxSize(ctx, newMax) {
   const nm = ((newMax < 0n) ? 0n : newMax);
-  const [tbl, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), nm);
+  const [tbl, bn, bp, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxByName(ctx), acr_h2_hpack__hpackctxByPair(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), nm);
   return acr_h2_hpack__makeHpackctx(
     tbl,
     tail_2,
@@ -1189,7 +1210,9 @@ function acr_h2_hpack__acrH2HpackSetMaxSize(ctx, newMax) {
     acr_h2_hpack__hpackctxProtoMaxSize(ctx),
     acr_h2_hpack__hpackctxHuff(ctx),
     acr_h2_hpack__hpackctxPendingUpd(ctx),
-    acr_h2_hpack__hpackctxStaticNames(ctx)
+    acr_h2_hpack__hpackctxStaticNames(ctx),
+    bn,
+    bp
   );
 }
 
@@ -1203,7 +1226,7 @@ function acr_h2_hpack__acrH2HpackSetProtoMax(ctx, protoMax) {
   const oldMax = acr_h2_hpack__hpackctxMaxSize(ctx);
   const effMax = acr_h2_hpack__fxMin(oldMax, pm);
   const pend = ((effMax === oldMax) ? acr_h2_hpack__hpackctxPendingUpd(ctx) : effMax);
-  const [tbl, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), effMax);
+  const [tbl, bn, bp, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxByName(ctx), acr_h2_hpack__hpackctxByPair(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), effMax);
   return acr_h2_hpack__makeHpackctx(
     tbl,
     tail_2,
@@ -1213,14 +1236,19 @@ function acr_h2_hpack__acrH2HpackSetProtoMax(ctx, protoMax) {
     pm,
     acr_h2_hpack__hpackctxHuff(ctx),
     pend,
-    acr_h2_hpack__hpackctxStaticNames(ctx)
+    acr_h2_hpack__hpackctxStaticNames(ctx),
+    bn,
+    bp
   );
 }
 
-/** Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1). */
+/**
+ * Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+ * idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+ */
 // local
-/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @returns {AcrH2Hpack__HpackCtx} */
-function acr_h2_hpack__hpackInsert(ctx, name, val) {
+/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @param {boolean} idx @returns {AcrH2Hpack__HpackCtx} */
+function acr_h2_hpack__hpackInsert(ctx, name, val, idx) {
   const esz = acr_h2_hpack__hpackEntrySize(name, val);
   const msz = acr_h2_hpack__hpackctxMaxSize(ctx);
   const pmsz = acr_h2_hpack__hpackctxProtoMaxSize(ctx);
@@ -1235,10 +1263,17 @@ function acr_h2_hpack__hpackInsert(ctx, name, val) {
       pmsz,
       ht,
       acr_h2_hpack__hpackctxPendingUpd(ctx),
-      acr_h2_hpack__hpackctxStaticNames(ctx)
+      acr_h2_hpack__hpackctxStaticNames(ctx),
+      new Map(),
+      new Map()
     );
   } else {
-    const [tbl, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), al_wrap((msz - esz)));
+    const [tbl, bn, bp, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxByName(ctx), acr_h2_hpack__hpackctxByPair(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), al_wrap((msz - esz)));
+    const bp1 = (
+      al_truthy(idx)
+        ? mapPut(bp, name, mapPut((bp.has(name) ? (bp.get(name) ?? null) : new Map()), val, head_2))
+        : bp
+    );
     return acr_h2_hpack__makeHpackctx(
       mapPut(tbl, head_2, cons(name, val)),
       tail_2,
@@ -1248,7 +1283,9 @@ function acr_h2_hpack__hpackInsert(ctx, name, val) {
       pmsz,
       ht,
       acr_h2_hpack__hpackctxPendingUpd(ctx),
-      acr_h2_hpack__hpackctxStaticNames(ctx)
+      acr_h2_hpack__hpackctxStaticNames(ctx),
+      (al_truthy(idx) ? mapPut(bn, name, head_2) : bn),
+      bp1
     );
   }
 }
@@ -1291,27 +1328,28 @@ function acr_h2_hpack__hpackStaticExact(name, val, idx) {
   }
 }
 
-/** Search dynamic table entries from seq down to tail (newest first) for exact or name-only match. */
+/** Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first. */
 // local
-/** @param {ReadonlyMap<bigint, [string, string]>} tbl @param {bigint} seq @param {bigint} tail_2 @param {string} name @param {string} val @param {bigint} idx @param {bigint} nameIdx @returns {[bigint, boolean]} */
-function acr_h2_hpack__hpackFindDynamic(tbl, seq, tail_2, name, val, idx, nameIdx) {
-  if ((seq < tail_2)) {
-    return cons(nameIdx, null);
+/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @param {bigint} first @returns {[bigint, boolean]} */
+function acr_h2_hpack__hpackFindDynamic(ctx, name, val, first) {
+  const head1 = al_wrap((acr_h2_hpack__hpackctxHead(ctx) - 1n));
+  const bp = acr_h2_hpack__hpackctxByPair(ctx);
+  const pseq = (bp.has(name) ? al_map_get_or((bp.get(name) ?? null), val, -1n) : -1n);
+  if ((pseq >= 0n)) {
+    return cons(al_wrap((62n + al_wrap((head1 - pseq)))), true);
+  } else if ((first > 0n)) {
+    return cons(first, null);
   } else {
-    const e = (tbl.get(seq) ?? null);
-    if (al_equal(head(e), name)) {
-      if (al_equal(tail(e), val)) {
-        return cons(idx, true);
-      } else {
-        return acr_h2_hpack__hpackFindDynamic(tbl, al_wrap((seq - 1n)), tail_2, name, val, al_wrap((idx + 1n)), ((nameIdx === 0n) ? idx : nameIdx));
-      }
+    const nseq = al_map_get_or(acr_h2_hpack__hpackctxByName(ctx), name, -1n);
+    if ((nseq >= 0n)) {
+      return cons(al_wrap((62n + al_wrap((head1 - nseq)))), null);
     } else {
-      return acr_h2_hpack__hpackFindDynamic(tbl, al_wrap((seq - 1n)), tail_2, name, val, al_wrap((idx + 1n)), nameIdx);
+      return cons(0n, null);
     }
   }
 }
 
-/** Search static then dynamic table for (name . val), returning (cons index exact-match-p). */
+/** Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p). */
 // local
 /** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @returns {[bigint, boolean]} */
 function acr_h2_hpack__hpackFind(ctx, name, val) {
@@ -1320,7 +1358,7 @@ function acr_h2_hpack__hpackFind(ctx, name, val) {
   if ((exact > 0n)) {
     return cons(exact, true);
   } else {
-    return acr_h2_hpack__hpackFindDynamic(acr_h2_hpack__hpackctxTable(ctx), al_wrap((acr_h2_hpack__hpackctxHead(ctx) - 1n)), acr_h2_hpack__hpackctxTail(ctx), name, val, 62n, first);
+    return acr_h2_hpack__hpackFindDynamic(ctx, name, val, first);
   }
 }
 
@@ -1355,12 +1393,12 @@ function acr_h2_hpack__hpackEncodeLoop(ctx, hdrs, useHuffman, acc) {
       return acr_h2_hpack__hpackEncodeLoop(ctx, tail(hdrs), useHuffman, cons(wire, acc));
     } else if ((idx > 0n)) {
       const chunks = acr_h2_hpack__hpackEncodeStr(ht, val, useHuffman, cons(acr_h2_hpack__acrH2HpackIntEncode(idx, 64n, 6n), acc));
-      const ctx1 = acr_h2_hpack__hpackInsert(ctx, name, val);
+      const ctx1 = acr_h2_hpack__hpackInsert(ctx, name, val, true);
       return acr_h2_hpack__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, chunks);
     } else {
       const nameChunks = acr_h2_hpack__hpackEncodeStr(ht, name, useHuffman, cons(bytesByte(64n), acc));
       const chunks = acr_h2_hpack__hpackEncodeStr(ht, val, useHuffman, nameChunks);
-      const ctx1 = acr_h2_hpack__hpackInsert(ctx, name, val);
+      const ctx1 = acr_h2_hpack__hpackInsert(ctx, name, val, true);
       return acr_h2_hpack__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, chunks);
     }
   }
@@ -1382,7 +1420,9 @@ function acr_h2_hpack__acrH2HpackEncode(ctx, headers, useHuffman) {
       acr_h2_hpack__hpackctxProtoMaxSize(ctx),
       acr_h2_hpack__hpackctxHuff(ctx),
       -1n,
-      acr_h2_hpack__hpackctxStaticNames(ctx)
+      acr_h2_hpack__hpackctxStaticNames(ctx),
+      acr_h2_hpack__hpackctxByName(ctx),
+      acr_h2_hpack__hpackctxByPair(ctx)
     );
     return acr_h2_hpack__hpackEncodeLoop(ctx1, headers, useHuffman, [acr_h2_hpack__acrH2HpackIntEncode(pend, 32n, 5n)]);
   }
@@ -1579,7 +1619,7 @@ function acr_h2_hpack__hpackDecodeLoop(ctx, block, pos, blen, updsLeft, acc, use
         if ((used1 > acr_h2_hpack__acrH2MaxHeaderList())) {
           return AcrH2Hpack__HpDecErr(acr_h2_hpack__hpackListErr());
         } else {
-          return acr_h2_hpack__hpackDecodeLoop((al_truthy(doIndex) ? acr_h2_hpack__hpackInsert(ctx, name, val) : ctx), block, p2, blen, -1n, cons(cons(name, val), acc), used1);
+          return acr_h2_hpack__hpackDecodeLoop((al_truthy(doIndex) ? acr_h2_hpack__hpackInsert(ctx, name, val, null) : ctx), block, p2, blen, -1n, cons(cons(name, val), acc), used1);
         }
       }
     }

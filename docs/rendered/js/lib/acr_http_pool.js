@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 112 fns, 17 structs | 70 effectful]
+// [Alien pure view (js) | 115 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1833,17 +1833,52 @@ function acr_http_pool__poolCoordLoop(st) {
   }
 }
 
-/** Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ". */
+/** Join reversed header values with ", " into a single !strbuf in O(D). */
 // local
-/** @param {readonly [string, string][]} hl @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
-function acr_http_pool__exHeadersToMap(hl, acc) {
+/** @param {readonly string[]} vs @param {Strbuf} sb @param {boolean} first @unique sb: !strbuf @returns {string} */
+function acr_http_pool__exJoinRev(vs, sb, first) {
+  if ((vs === null)) {
+    return strbufToStr(sb);
+  } else {
+    const sb1 = (al_truthy(first) ? sb : strbufPushStrBang(sb, ", ")); // !unique
+    return acr_http_pool__exJoinRev(tail(vs), strbufPushStrBang(sb1, head(vs)), null);
+  }
+}
+
+/** Collect duplicate response header values per lowercase name in reverse order. */
+// local
+/** @param {readonly [string, string][]} hl @param {ReadonlyMap<string, readonly string[]>} acc @returns {ReadonlyMap<string, readonly string[]>} */
+function acr_http_pool__exHeadersCollect(hl, acc) {
   if ((hl === null)) {
     return acc;
   } else {
     const k = hp.httpAsciiLower(head(head(hl)));
     const v = tail(head(hl));
-    return acr_http_pool__exHeadersToMap(tail(hl), mapPut(acc, k, (acc.has(k) ? ((acc.get(k) ?? null) + ", " + v) : v)));
+    const prev = (acc.has(k) ? (acc.get(k) ?? null) : null);
+    return acr_http_pool__exHeadersCollect(tail(hl), mapPut(acc, k, cons(v, prev)));
   }
+}
+
+/** Finalize collected header lists into comma-joined values in wire order. */
+// local
+/** @param {readonly string[]} ks @param {ReadonlyMap<string, readonly string[]>} raw @param {ReadonlyMap<string, string>} out @returns {ReadonlyMap<string, string>} */
+function acr_http_pool__exHeadersFinalize(ks, raw, out) {
+  if ((ks === null)) {
+    return out;
+  } else {
+    const k = head(ks);
+    const vs = (raw.get(k) ?? null);
+    const joined = ((tail(vs) === null) ? head(vs) : acr_http_pool__exJoinRev(reverse(vs), strbufNew(64n), true));
+    return acr_http_pool__exHeadersFinalize(tail(ks), raw, mapPut(out, k, joined));
+  }
+}
+
+/** Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ". */
+// local
+/** @param {readonly [string, string][]} hl @param {ReadonlyMap<string, string>} acc @returns {ReadonlyMap<string, string>} */
+function acr_http_pool__exHeadersToMap(hl, acc) {
+  const raw = acr_http_pool__exHeadersCollect(hl, new Map());
+  return acr_http_pool__exHeadersFinalize(mapKeys(raw), raw, acc);
 }
 
 /** Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record. */

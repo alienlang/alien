@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 76 fns, 3 structs | 0 effectful]
+// [Alien pure view (js) | 90 fns, 6 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -65,7 +65,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hdr-clen, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok, grpcsettings, grpcsettings-err, grpcsettings-has-ht, grpcsettings-ht, grpcsettings-min-ht, grpcsettings-iw, grpcsettings-mf, grpcsettings-ms, grpc-settings-has-iws-p, grpc-parse-settings, dlheap, dltip, dl-empty-p, dl-top-at, dl-top-sid, dl-push, dl-pop, gsstreamidx, make-gsstreamidx, gsstreamidx-dl, gsstreamidx-dl-n, gsstreamidx-busy, gsstreamidx-out-sids, gs-idx-empty, gs-idx-drop, gs-idx-put, gs-idx-pop, gs-idx-with-dl
 
 // import acr_h2 as h2
 
@@ -1334,5 +1334,215 @@ function acr_grpc_codec__grpcParseSettings(p, oldIw, maxWin, oldMf, oldMs, fromS
   } else {
     return acr_grpc_codec__parseSettingsGo(p, 0n, n, oldIw, maxWin, fromServer, null, 0n, 0n, oldIw, oldMf, oldMs);
   }
+}
+
+/** Persistent leftist min-heap ordered by (at-ns, sid) for O(1) earliest-deadline peek. */
+/** @typedef {{ tag: "AcrGrpcCodec__DlTip" } | { tag: "AcrGrpcCodec__DlNode", at: bigint, sid: bigint, rank: bigint, l: AcrGrpcCodec__DlHeap, r: AcrGrpcCodec__DlHeap }} AcrGrpcCodec__DlHeap */
+/** @returns {AcrGrpcCodec__DlHeap} */
+function AcrGrpcCodec__DlTip() { return { tag: "AcrGrpcCodec__DlTip" }; }
+/** @param {bigint} at @param {bigint} sid @param {bigint} rank @param {AcrGrpcCodec__DlHeap} l @param {AcrGrpcCodec__DlHeap} r @returns {AcrGrpcCodec__DlHeap} */
+function AcrGrpcCodec__DlNode(at, sid, rank, l, r) { return { tag: "AcrGrpcCodec__DlNode", at, sid, rank, l, r }; }
+
+/** Spine frame pushed during tail-recursive leftist merge so stack usage stays O(1). */
+class AcrGrpcCodec__DlFrame {
+  constructor(at, sid, l) {
+    this.at = at;
+    this.sid = sid;
+    this.l = l;
+    Object.freeze(this);
+  }
+}
+
+/** Right-spine rank of a leftist heap node (0 for empty). */
+// local
+/** @param {AcrGrpcCodec__DlHeap} h @returns {bigint} */
+function acr_grpc_codec__dlRank(h) {
+  const __xar_m = h;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlNode")) {
+    const r = __xar_m.rank;
+    return r;
+  }
+  return 0n;
+}
+
+/** Build a leftist heap node preserving rank(left) >= rank(right). */
+// local
+/** @param {bigint} at @param {bigint} sid @param {AcrGrpcCodec__DlHeap} a @param {AcrGrpcCodec__DlHeap} b @returns {AcrGrpcCodec__DlHeap} */
+function acr_grpc_codec__dlMk(at, sid, a, b) {
+  const ra = acr_grpc_codec__dlRank(a);
+  const rb = acr_grpc_codec__dlRank(b);
+  if ((ra >= rb)) {
+    return AcrGrpcCodec__DlNode(at, sid, al_wrap((rb + 1n)), a, b);
+  } else {
+    return AcrGrpcCodec__DlNode(at, sid, al_wrap((ra + 1n)), b, a);
+  }
+}
+
+/** Rebuild merged spine bottom-up in O(1) stack. */
+// local
+/** @param {readonly AcrGrpcCodec__DlFrame[]} fs @param {AcrGrpcCodec__DlHeap} acc @returns {AcrGrpcCodec__DlHeap} */
+function acr_grpc_codec__dlUnwind(fs, acc) {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    const f = head(fs);
+    return acr_grpc_codec__dlUnwind(tail(fs), acr_grpc_codec__dlMk(acr_grpc_codec__dlframeAt(f), acr_grpc_codec__dlframeSid(f), acr_grpc_codec__dlframeL(f), acc));
+  }
+}
+
+/** Strictly self-tail-recursive leftist heap merge ordered by ascending (at, sid). */
+// local
+/** @param {AcrGrpcCodec__DlHeap} a @param {AcrGrpcCodec__DlHeap} b @param {readonly AcrGrpcCodec__DlFrame[]} fs @returns {AcrGrpcCodec__DlHeap} */
+function acr_grpc_codec__dlMergeGo(a, b, fs) {
+  const __xar_m = a;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlTip")) {
+    return acr_grpc_codec__dlUnwind(fs, b);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlNode")) {
+    const aa = __xar_m.at;
+    const as = __xar_m.sid;
+    const al = __xar_m.l;
+    const ar = __xar_m.r;
+    const __xar_m_2 = b;
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrGrpcCodec__DlTip")) {
+      return acr_grpc_codec__dlUnwind(fs, a);
+    }
+    if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrGrpcCodec__DlNode")) {
+      const ba = __xar_m_2.at;
+      const bs = __xar_m_2.sid;
+      const bl = __xar_m_2.l;
+      const br = __xar_m_2.r;
+      if (((aa < ba) || ((aa === ba) && (as <= bs)))) {
+        return acr_grpc_codec__dlMergeGo(ar, b, cons(acr_grpc_codec__makeDlframe(aa, as, al), fs));
+      } else {
+        return acr_grpc_codec__dlMergeGo(a, br, cons(acr_grpc_codec__makeDlframe(ba, bs, bl), fs));
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+/** True when deadline heap h is empty. */
+/** @param {AcrGrpcCodec__DlHeap} h @returns {boolean} */
+function acr_grpc_codec__dlEmptyP(h) {
+  const __xar_m = h;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlTip")) {
+    return true;
+  }
+  return null;
+}
+
+/** Earliest deadline timestamp at the root of h (0 when empty). */
+/** @param {AcrGrpcCodec__DlHeap} h @returns {bigint} */
+function acr_grpc_codec__dlTopAt(h) {
+  const __xar_m = h;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlNode")) {
+    const at = __xar_m.at;
+    return at;
+  }
+  return 0n;
+}
+
+/** Stream id of the earliest deadline entry at the root of h (0 when empty). */
+/** @param {AcrGrpcCodec__DlHeap} h @returns {bigint} */
+function acr_grpc_codec__dlTopSid(h) {
+  const __xar_m = h;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlNode")) {
+    const sid = __xar_m.sid;
+    return sid;
+  }
+  return 0n;
+}
+
+/** Push (at, sid) into the persistent deadline min-heap in O(log S). */
+/** @param {AcrGrpcCodec__DlHeap} h @param {bigint} at @param {bigint} sid @returns {AcrGrpcCodec__DlHeap} */
+function acr_grpc_codec__dlPush(h, at, sid) {
+  return acr_grpc_codec__dlMergeGo(h, AcrGrpcCodec__DlNode(at, sid, 1n, AcrGrpcCodec__DlTip(), AcrGrpcCodec__DlTip()), null);
+}
+
+/** Drop the minimum entry from the persistent deadline min-heap in O(log S). */
+/** @param {AcrGrpcCodec__DlHeap} h @returns {AcrGrpcCodec__DlHeap} */
+function acr_grpc_codec__dlPop(h) {
+  const __xar_m = h;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrGrpcCodec__DlNode")) {
+    const l = __xar_m.l;
+    const r = __xar_m.r;
+    return acr_grpc_codec__dlMergeGo(l, r, null);
+  }
+  return h;
+}
+
+/** Per-connection O(1) stream index: lazy deadline min-heap, live busy-handler count, and pending-output stream set. */
+class AcrGrpcCodec__GsStreamIdx {
+  constructor(dl, dlN, busy, outSids) {
+    this.dl = dl;
+    this.dlN = dlN;
+    this.busy = busy;
+    this.outSids = outSids;
+    Object.freeze(this);
+  }
+}
+
+/** Empty stream index for a fresh gRPC server connection. */
+/** @returns {AcrGrpcCodec__GsStreamIdx} */
+function acr_grpc_codec__gsIdxEmpty() {
+  return acr_grpc_codec__makeGsstreamidx(AcrGrpcCodec__DlTip(), 0n, 0n, new Map());
+}
+
+/** Replace the deadline heap and entry count while keeping busy count and pending-output set. */
+/** @param {AcrGrpcCodec__GsStreamIdx} ix @param {AcrGrpcCodec__DlHeap} h @param {bigint} n @returns {AcrGrpcCodec__GsStreamIdx} */
+function acr_grpc_codec__gsIdxWithDl(ix, h, n) {
+  return acr_grpc_codec__makeGsstreamidx(
+    h,
+    n,
+    acr_grpc_codec__gsstreamidxBusy(ix),
+    acr_grpc_codec__gsstreamidxOutSids(ix)
+  );
+}
+
+/** Pop one entry from the deadline heap of ix. */
+/** @param {AcrGrpcCodec__GsStreamIdx} ix @returns {AcrGrpcCodec__GsStreamIdx} */
+function acr_grpc_codec__gsIdxPop(ix) {
+  const n1 = al_wrap((acr_grpc_codec__gsstreamidxDlN(ix) - 1n));
+  return acr_grpc_codec__makeGsstreamidx(
+    acr_grpc_codec__dlPop(acr_grpc_codec__gsstreamidxDl(ix)),
+    ((n1 < 0n) ? 0n : n1),
+    acr_grpc_codec__gsstreamidxBusy(ix),
+    acr_grpc_codec__gsstreamidxOutSids(ix)
+  );
+}
+
+/** Update stream index when removing sid (resets lazy deadline heap when last stream closes). */
+/** @param {AcrGrpcCodec__GsStreamIdx} ix @param {bigint} sid @param {boolean} wasBusy @param {boolean} nowEmpty @returns {AcrGrpcCodec__GsStreamIdx} */
+function acr_grpc_codec__gsIdxDrop(ix, sid, wasBusy, nowEmpty) {
+  const b1 = (
+    al_truthy(wasBusy)
+      ? al_wrap((acr_grpc_codec__gsstreamidxBusy(ix) - 1n))
+      : acr_grpc_codec__gsstreamidxBusy(ix)
+  );
+  const os0 = acr_grpc_codec__gsstreamidxOutSids(ix);
+  const os1 = (os0.has(sid) ? mapDel(os0, sid) : os0);
+  return acr_grpc_codec__makeGsstreamidx(
+    (al_truthy(nowEmpty) ? AcrGrpcCodec__DlTip() : acr_grpc_codec__gsstreamidxDl(ix)),
+    (al_truthy(nowEmpty) ? 0n : acr_grpc_codec__gsstreamidxDlN(ix)),
+    ((b1 < 0n) ? 0n : b1),
+    os1
+  );
+}
+
+/** Update stream index on stream insert/mutation with O(1) busy/out tracking and O(log S) deadline push. */
+/** @param {AcrGrpcCodec__GsStreamIdx} ix @param {bigint} sid @param {boolean} oldBusy @param {boolean} newBusy @param {boolean} newOut @param {boolean} addD @param {bigint} d @param {boolean} addA @param {bigint} a @returns {AcrGrpcCodec__GsStreamIdx} */
+function acr_grpc_codec__gsIdxPut(ix, sid, oldBusy, newBusy, newOut, addD, d, addA, a) {
+  const b1 = al_wrap((acr_grpc_codec__gsstreamidxBusy(ix) + (al_truthy(newBusy) ? (al_truthy(oldBusy) ? 0n : 1n) : (al_truthy(oldBusy) ? -1n : 0n))));
+  const os0 = acr_grpc_codec__gsstreamidxOutSids(ix);
+  const os1 = (al_truthy(newOut) ? (os0.has(sid) ? os0 : mapPut(os0, sid, true)) : (os0.has(sid) ? mapDel(os0, sid) : os0));
+  const h0 = acr_grpc_codec__gsstreamidxDl(ix);
+  const n0 = acr_grpc_codec__gsstreamidxDlN(ix);
+  const h1 = (al_truthy(addD) ? acr_grpc_codec__dlPush(h0, d, sid) : h0);
+  const n1 = (al_truthy(addD) ? al_wrap((n0 + 1n)) : n0);
+  const h2_2 = (al_truthy(addA) ? acr_grpc_codec__dlPush(h1, a, sid) : h1);
+  const n2 = (al_truthy(addA) ? al_wrap((n1 + 1n)) : n1);
+  return acr_grpc_codec__makeGsstreamidx(h2_2, n2, ((b1 < 0n) ? 0n : b1), os1);
 }
 

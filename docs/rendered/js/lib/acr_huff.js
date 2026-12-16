@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 15 fns, 1 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,17 +57,6 @@ class AcrHuff__HuffTable {
     this.left = left;
     this.right = right;
     this.syms = syms;
-    Object.freeze(this);
-  }
-}
-
-/** Mutable-style accumulator record passed while building the 520-node Huffman decode trie. */
-class AcrHuff__HuffTrieAcc {
-  constructor(left, right, syms, alloc) {
-    this.left = left;
-    this.right = right;
-    this.syms = syms;
-    this.alloc = alloc;
     Object.freeze(this);
   }
 }
@@ -351,96 +340,85 @@ function acr_huff__u32Be(w) {
   return bytesU32(acr_huff__swapU32(w));
 }
 
-/** Count how many Huffman symbols occupy each bit length 1..30. */
+/** Count how many Huffman symbols occupy each bit length 1..30 in place. */
 // local
-/** @param {readonly bigint[]} lens @param {bigint} i @param {bigint[]} counts @returns {bigint[]} */
+/** @param {readonly bigint[]} lens @param {bigint} i @param {bigint[]} counts @unique counts: !i64-vec @returns {bigint[]} */
 function acr_huff__huffCountLens(lens, i, counts) {
   if ((i >= 257n)) {
     return counts;
   } else {
     const bl = al_at(lens, i);
-    const c1 = i64VecSet(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1n)));
+    const c1 = i64VecSet(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1n))); // !unique
     return acr_huff__huffCountLens(lens, al_wrap((i + 1n)), c1);
   }
 }
 
-/** Compute the starting canonical Huffman codeword for each bit length 1..30. */
+/** Compute the starting canonical Huffman codeword for each bit length 1..30 in place. */
 // local
-/** @param {bigint[]} counts @param {bigint} bl @param {bigint} code @param {bigint[]} nextC @returns {bigint[]} */
+/** @param {bigint[]} counts @param {bigint} bl @param {bigint} code @param {bigint[]} nextC @unique nextC: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function acr_huff__huffNextCodes(counts, bl, code, nextC) {
   if ((bl > 30n)) {
     return nextC;
   } else {
     const nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1n))))) << 1n));
-    const nextC1 = i64VecSet(nextC, bl, nc);
+    const nextC1 = i64VecSet(nextC, bl, nc); // !unique
     return acr_huff__huffNextCodes(counts, al_wrap((bl + 1n)), nc, nextC1);
   }
 }
 
-/** Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order. */
+/** Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place. */
 // local
-/** @param {readonly bigint[]} lens @param {bigint[]} nextC @param {bigint} i @param {bigint[]} codes @returns {bigint[]} */
+/** @param {readonly bigint[]} lens @param {bigint[]} nextC @param {bigint} i @param {bigint[]} codes @unique nextC: !i64-vec, codes: !i64-vec @returns {bigint[]} */
 function acr_huff__huffAssignCodes(lens, nextC, i, codes) {
   if ((i >= 257n)) {
     return codes;
   } else {
     const bl = al_at(lens, i);
     const c = al_vec_ref(nextC, bl);
-    const codes1 = i64VecSet(codes, i, c);
-    const nextC1 = i64VecSet(nextC, bl, al_wrap((c + 1n)));
+    const codes1 = i64VecSet(codes, i, c); // !unique
+    const nextC1 = i64VecSet(nextC, bl, al_wrap((c + 1n))); // !unique
     return acr_huff__huffAssignCodes(lens, nextC1, al_wrap((i + 1n)), codes1);
   }
 }
 
-/** Insert one symbol codeword into the binary Huffman decode trie. */
+/** Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW). */
 // local
-/** @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} node @param {bigint} code @param {bigint} bitIdx @param {bigint} sym_2 @param {bigint} alloc @returns {AcrHuff__HuffTrieAcc} */
-function acr_huff__huffTrieInsertBits(left, right, syms, node, code, bitIdx, sym_2, alloc) {
-  if ((bitIdx < 0n)) {
-    return acr_huff__makeHufftrieacc(left, right, i64VecSet(syms, node, sym_2), alloc);
+/** @param {bigint[]} codes @param {readonly bigint[]} lens @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} i @param {bigint} node @param {bigint} code @param {bigint} bitIdx @param {bigint} alloc @unique left: !i64-vec, right: !i64-vec, syms: !i64-vec @returns {AcrHuff__HuffTable} */
+function acr_huff__huffTrieBuild(codes, lens, left, right, syms, i, node, code, bitIdx, alloc) {
+  if ((i >= 257n)) {
+    return acr_huff__makeHufftable(codes, lens, left, right, syms);
+  } else if ((bitIdx < 0n)) {
+    const syms1 = i64VecSet(syms, node, i); // !unique
+    const ni = al_wrap((i + 1n));
+    if ((ni >= 257n)) {
+      return acr_huff__makeHufftable(codes, lens, left, right, syms1);
+    } else {
+      return acr_huff__huffTrieBuild(codes, lens, left, right, syms1, ni, 0n, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1n)), alloc);
+    }
   } else {
     const b = ((code >> (bitIdx & 63n)) & 1n);
     const child = ((b === 0n) ? al_vec_ref(left, node) : al_vec_ref(right, node));
     if ((child >= 0n)) {
-      return acr_huff__huffTrieInsertBits(left, right, syms, child, code, al_wrap((bitIdx - 1n)), sym_2, alloc);
+      return acr_huff__huffTrieBuild(codes, lens, left, right, syms, i, child, code, al_wrap((bitIdx - 1n)), alloc);
     } else {
       const nn = alloc;
       if ((b === 0n)) {
-        return acr_huff__huffTrieInsertBits(i64VecSet(left, node, nn), right, syms, nn, code, al_wrap((bitIdx - 1n)), sym_2, al_wrap((alloc + 1n)));
+        return acr_huff__huffTrieBuild(codes, lens, i64VecSet(left, node, nn), right, syms, i, nn, code, al_wrap((bitIdx - 1n)), al_wrap((alloc + 1n)));
       } else {
-        return acr_huff__huffTrieInsertBits(left, i64VecSet(right, node, nn), syms, nn, code, al_wrap((bitIdx - 1n)), sym_2, al_wrap((alloc + 1n)));
+        return acr_huff__huffTrieBuild(codes, lens, left, i64VecSet(right, node, nn), syms, i, nn, code, al_wrap((bitIdx - 1n)), al_wrap((alloc + 1n)));
       }
     }
   }
 }
 
-/** Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols. */
-// local
-/** @param {bigint[]} codes @param {readonly bigint[]} lens @param {bigint[]} left @param {bigint[]} right @param {bigint[]} syms @param {bigint} i @param {bigint} alloc @returns {AcrHuff__HuffTrieAcc} */
-function acr_huff__huffTrieBuild(codes, lens, left, right, syms, i, alloc) {
-  if ((i >= 257n)) {
-    return acr_huff__makeHufftrieacc(left, right, syms, alloc);
-  } else {
-    const acc1 = acr_huff__huffTrieInsertBits(left, right, syms, 0n, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1n)), i, alloc);
-    return acr_huff__huffTrieBuild(codes, lens, acr_huff__hufftrieaccLeft(acc1), acr_huff__hufftrieaccRight(acc1), acr_huff__hufftrieaccSyms(acc1), al_wrap((i + 1n)), acr_huff__hufftrieaccAlloc(acc1));
-  }
-}
-
-/** Build the complete RFC 7541 Appendix B Huffman encode/decode table. */
+/** Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies. */
 /** @returns {AcrHuff__HuffTable} */
 function acr_huff__acrHuffBuildTable() {
   const lens = acr_huff__huffBitlensVec();
   const counts = acr_huff__huffCountLens(lens, 0n, new Array(al_idx(32n)).fill(0n));
-  const nextC = acr_huff__huffNextCodes(counts, 1n, 0n, new Array(al_idx(32n)).fill(0n));
+  const nextC = acr_huff__huffNextCodes(counts, 1n, 0n, new Array(al_idx(32n)).fill(0n)); // !unique
   const codes = acr_huff__huffAssignCodes(lens, nextC, 0n, new Array(al_idx(257n)).fill(0n));
-  const tacc = acr_huff__huffTrieBuild(codes, lens, new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), 0n, 1n);
-  return acr_huff__makeHufftable(
-    codes,
-    lens,
-    acr_huff__hufftrieaccLeft(tacc),
-    acr_huff__hufftrieaccRight(tacc),
-    acr_huff__hufftrieaccSyms(tacc)
-  );
+  return acr_huff__huffTrieBuild(codes, lens, new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), 0n, 0n, al_vec_ref(codes, 0n), al_wrap((al_at(lens, 0n) - 1n)), 1n);
 }
 
 /**

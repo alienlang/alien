@@ -97,8 +97,10 @@ def acr_ets_wheel__w_max_pcap() -> int:
 def acr_ets_wheel__next_pow2(n: int, p: int) -> int:
     if ((p >= n) or (p >= acr_ets_wheel__w_max_pcap())):
         return p
+    elif (n >= acr_ets_wheel__w_max_pcap()):
+        return acr_ets_wheel__w_max_pcap()
     else:
-        return acr_ets_wheel__next_pow2(n, al_wrap((p << 1)))
+        return al_wrap((1 << (al_wrap((64 - i64_clz(al_wrap((n - 1))))) & 63)))
 
 # Initialize all 161 bucket heads to -1 (empty).
 # local

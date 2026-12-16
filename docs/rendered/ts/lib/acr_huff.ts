@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 16 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 15 fns, 1 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,14 +55,6 @@ export namespace acr_huff {
     readonly left: bigint[];
     readonly right: bigint[];
     readonly syms: bigint[];
-  }
-
-  /** Mutable-style accumulator record passed while building the 520-node Huffman decode trie. */
-  export interface HuffTrieAcc {
-    readonly left: bigint[];
-    readonly right: bigint[];
-    readonly syms: bigint[];
-    readonly alloc: bigint;
   }
 
   /** Return the 257-element RFC 7541 Appendix B Huffman code bit-length vector (0..255 + EOS=256). */
@@ -341,84 +333,84 @@ export namespace acr_huff {
     return bytesU32(swapU32(w));
   }
 
-  /** Count how many Huffman symbols occupy each bit length 1..30. */
+  /** Count how many Huffman symbols occupy each bit length 1..30 in place. */
   // local
+  /** @unique counts: !i64-vec */
   function huffCountLens(lens: readonly bigint[], i: bigint, counts: bigint[]): bigint[] {
     if ((i >= 257n)) {
       return counts;
     } else {
       const bl = al_at(lens, i);
-      const c1 = i64VecSet(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1n)));
+      const c1: bigint[] = i64VecSet(counts, bl, al_wrap((al_vec_ref(counts, bl) + 1n))); // !unique
       return huffCountLens(lens, al_wrap((i + 1n)), c1);
     }
   }
 
-  /** Compute the starting canonical Huffman codeword for each bit length 1..30. */
+  /** Compute the starting canonical Huffman codeword for each bit length 1..30 in place. */
   // local
-  function huffNextCodes(counts: bigint[], bl: bigint, code: bigint, nextC: bigint[]): bigint[] {
+  /** @unique nextC: !i64-vec, -> !i64-vec */
+  function huffNextCodes(counts: readonly bigint[], bl: bigint, code: bigint, nextC: bigint[]): bigint[] {
     if ((bl > 30n)) {
       return nextC;
     } else {
       const nc = al_wrap((al_wrap((code + al_vec_ref(counts, al_wrap((bl - 1n))))) << 1n));
-      const nextC1 = i64VecSet(nextC, bl, nc);
+      const nextC1: bigint[] = i64VecSet(nextC, bl, nc); // !unique
       return huffNextCodes(counts, al_wrap((bl + 1n)), nc, nextC1);
     }
   }
 
-  /** Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order. */
+  /** Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place. */
   // local
+  /** @unique nextC: !i64-vec, codes: !i64-vec */
   function huffAssignCodes(lens: readonly bigint[], nextC: bigint[], i: bigint, codes: bigint[]): bigint[] {
     if ((i >= 257n)) {
       return codes;
     } else {
       const bl = al_at(lens, i);
       const c = al_vec_ref(nextC, bl);
-      const codes1 = i64VecSet(codes, i, c);
-      const nextC1 = i64VecSet(nextC, bl, al_wrap((c + 1n)));
+      const codes1: bigint[] = i64VecSet(codes, i, c); // !unique
+      const nextC1: bigint[] = i64VecSet(nextC, bl, al_wrap((c + 1n))); // !unique
       return huffAssignCodes(lens, nextC1, al_wrap((i + 1n)), codes1);
     }
   }
 
-  /** Insert one symbol codeword into the binary Huffman decode trie. */
+  /** Populate the 520-node binary decode trie in place across all 257 RFC 7541 symbols (self-tail, zero COW). */
   // local
-  function huffTrieInsertBits(left: bigint[], right: bigint[], syms: bigint[], node: bigint, code: bigint, bitIdx: bigint, sym_2: bigint, alloc: bigint): HuffTrieAcc {
-    if ((bitIdx < 0n)) {
-      return makeHufftrieacc(left, right, i64VecSet(syms, node, sym_2), alloc);
+  /** @unique left: !i64-vec, right: !i64-vec, syms: !i64-vec */
+  function huffTrieBuild(codes: bigint[], lens: readonly bigint[], left: bigint[], right: bigint[], syms: bigint[], i: bigint, node: bigint, code: bigint, bitIdx: bigint, alloc: bigint): HuffTable {
+    if ((i >= 257n)) {
+      return makeHufftable(codes, lens, left, right, syms);
+    } else if ((bitIdx < 0n)) {
+      const syms1: bigint[] = i64VecSet(syms, node, i); // !unique
+      const ni = al_wrap((i + 1n));
+      if ((ni >= 257n)) {
+        return makeHufftable(codes, lens, left, right, syms1);
+      } else {
+        return huffTrieBuild(codes, lens, left, right, syms1, ni, 0n, al_vec_ref(codes, ni), al_wrap((al_at(lens, ni) - 1n)), alloc);
+      }
     } else {
       const b = ((code >> (bitIdx & 63n)) & 1n);
       const child = ((b === 0n) ? al_vec_ref(left, node) : al_vec_ref(right, node));
       if ((child >= 0n)) {
-        return huffTrieInsertBits(left, right, syms, child, code, al_wrap((bitIdx - 1n)), sym_2, alloc);
+        return huffTrieBuild(codes, lens, left, right, syms, i, child, code, al_wrap((bitIdx - 1n)), alloc);
       } else {
         const nn = alloc;
         if ((b === 0n)) {
-          return huffTrieInsertBits(i64VecSet(left, node, nn), right, syms, nn, code, al_wrap((bitIdx - 1n)), sym_2, al_wrap((alloc + 1n)));
+          return huffTrieBuild(codes, lens, i64VecSet(left, node, nn), right, syms, i, nn, code, al_wrap((bitIdx - 1n)), al_wrap((alloc + 1n)));
         } else {
-          return huffTrieInsertBits(left, i64VecSet(right, node, nn), syms, nn, code, al_wrap((bitIdx - 1n)), sym_2, al_wrap((alloc + 1n)));
+          return huffTrieBuild(codes, lens, left, i64VecSet(right, node, nn), syms, i, nn, code, al_wrap((bitIdx - 1n)), al_wrap((alloc + 1n)));
         }
       }
     }
   }
 
-  /** Populate the binary decode trie for all 257 RFC 7541 Appendix B symbols. */
-  // local
-  function huffTrieBuild(codes: bigint[], lens: readonly bigint[], left: bigint[], right: bigint[], syms: bigint[], i: bigint, alloc: bigint): HuffTrieAcc {
-    if ((i >= 257n)) {
-      return makeHufftrieacc(left, right, syms, alloc);
-    } else {
-      const acc1 = huffTrieInsertBits(left, right, syms, 0n, al_vec_ref(codes, i), al_wrap((al_at(lens, i) - 1n)), i, alloc);
-      return huffTrieBuild(codes, lens, hufftrieaccLeft(acc1), hufftrieaccRight(acc1), hufftrieaccSyms(acc1), al_wrap((i + 1n)), hufftrieaccAlloc(acc1));
-    }
-  }
-
-  /** Build the complete RFC 7541 Appendix B Huffman encode/decode table. */
+  /** Build the complete RFC 7541 Appendix B Huffman encode/decode table with zero intermediate COW copies. */
   export function acrHuffBuildTable(): HuffTable {
     const lens = huffBitlensVec();
     const counts = huffCountLens(lens, 0n, new Array(al_idx(32n)).fill(0n));
-    const nextC = huffNextCodes(counts, 1n, 0n, new Array(al_idx(32n)).fill(0n));
+    const nextC: bigint[] = huffNextCodes(counts, 1n, 0n, new Array(al_idx(32n)).fill(0n)); // !unique
     const codes = huffAssignCodes(lens, nextC, 0n, new Array(al_idx(257n)).fill(0n));
-    const tacc = huffTrieBuild(codes, lens, new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), 0n, 1n);
-    return makeHufftable(codes, lens, hufftrieaccLeft(tacc), hufftrieaccRight(tacc), hufftrieaccSyms(tacc));
+    return huffTrieBuild(codes, lens, new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), new Array(al_idx(520n)).fill(-1n), 0n, 0n, al_vec_ref(codes, 0n), al_wrap((al_at(lens, 0n) - 1n)), 1n);
   }
 
   /**

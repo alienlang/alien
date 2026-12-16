@@ -24,7 +24,8 @@ object AcrH2Hpack {
         data class Hpackstrerr(val detail: String) : HpackStrRes
     }
 
-    // RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest).
+    // RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
+    // with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
     data class HpackCtx(
         val table: Map<Long, Pair<String, String>>,
         val tail: Long,
@@ -34,7 +35,9 @@ object AcrH2Hpack {
         val protoMaxSize: Long,
         val huff: H2HuffTable,
         val pendingUpd: Long,
-        val staticNames: Map<String, Long>
+        val staticNames: Map<String, Long>,
+        val byName: Map<String, Long>,
+        val byPair: Map<String, Map<String, Long>>
     )
 
     // Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -605,105 +608,128 @@ object AcrH2Hpack {
         )
     }
 
-    // Count how many Huffman symbols have each bit length 1..30.
+    // Count how many Huffman symbols have each bit length 1..30 in place.
+    // !unique: counts: !i64-vec
     private fun huffCountLens(lens: List<Long>, i: Long, counts: LongArray): LongArray {
         if (i >= 257L) {
             return counts
         } else {
             val bl = lens[i.toInt()]
-            val c1 = i64VecSet(counts, bl, counts[bl.toInt()] + 1L)
+            val c1: LongArray = i64VecSet(counts, bl, counts[bl.toInt()] + 1L) // !unique
             return huffCountLens(lens, i + 1L, c1)
         }
     }
 
-    // Compute the starting canonical Huffman code for each bit length 1..30.
+    // Compute the starting canonical Huffman code for each bit length 1..30 in place.
+    // !unique: nextC: !i64-vec, -> !i64-vec
     private fun huffNextCodes(counts: LongArray, bl: Long, code: Long, nextC: LongArray): LongArray {
         if (bl > 30L) {
             return nextC
         } else {
             val nc = (code + counts[(bl - 1L).toInt()]) shl 1L
-            val nextC1 = i64VecSet(nextC, bl, nc)
+            val nextC1: LongArray = i64VecSet(nextC, bl, nc) // !unique
             return huffNextCodes(counts, bl + 1L, nc, nextC1)
         }
     }
 
-    // Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order.
+    // Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order in place.
+    // !unique: nextC: !i64-vec, codes: !i64-vec
     private fun huffAssignCodes(lens: List<Long>, nextC: LongArray, i: Long, codes: LongArray): LongArray {
         if (i >= 257L) {
             return codes
         } else {
             val bl = lens[i.toInt()]
             val c = nextC[bl.toInt()]
-            val codes1 = i64VecSet(codes, i, c)
-            val nextC1 = i64VecSet(nextC, bl, c + 1L)
+            val codes1: LongArray = i64VecSet(codes, i, c) // !unique
+            val nextC1: LongArray = i64VecSet(nextC, bl, c + 1L) // !unique
             return huffAssignCodes(lens, nextC1, i + 1L, codes1)
         }
     }
 
-    // Insert one Huffman symbol codeword into the binary decode trie, returning updated HuffTrieAcc.
-    private fun huffTrieInsertBits(left: LongArray, right: LongArray, syms: LongArray, node: Long, code: Long, bitIdx: Long, sym: Long, alloc: Long): HuffTrieAcc {
-        if (bitIdx < 0L) {
-            return HuffTrieAcc(left, right, i64VecSet(syms, node, sym), alloc)
-        } else {
-            val b = (code shr bitIdx) and 1L
-            val child = if (b == 0L) left[node.toInt()] else right[node.toInt()]
-            if (child >= 0L) {
-                return huffTrieInsertBits(left, right, syms, child, code, bitIdx - 1L, sym, alloc)
-            } else {
-                val nn = alloc
-                if (b == 0L) {
-                    return huffTrieInsertBits(
-                        i64VecSet(left, node, nn),
-                        right,
-                        syms,
-                        nn,
-                        code,
-                        bitIdx - 1L,
-                        sym,
-                        alloc + 1L
-                    )
+    // Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
+    // !unique: left: !i64-vec, right: !i64-vec, syms: !i64-vec
+    private fun huffTrieBuild(codes: LongArray, lens: List<Long>, left: LongArray, right: LongArray, syms: LongArray, i: Long, node: Long, code: Long, bitIdx: Long, alloc: Long): H2HuffTable {
+        when {
+            i >= 257L -> {
+                return H2HuffTable(codes, lens, left, right, syms)
+            }
+            bitIdx < 0L -> {
+                val syms1: LongArray = i64VecSet(syms, node, i) // !unique
+                val ni = i + 1L
+                if (ni >= 257L) {
+                    return H2HuffTable(codes, lens, left, right, syms1)
                 } else {
-                    return huffTrieInsertBits(
+                    return huffTrieBuild(
+                        codes,
+                        lens,
                         left,
-                        i64VecSet(right, node, nn),
-                        syms,
-                        nn,
-                        code,
-                        bitIdx - 1L,
-                        sym,
-                        alloc + 1L
+                        right,
+                        syms1,
+                        ni,
+                        0L,
+                        codes[ni.toInt()],
+                        lens[ni.toInt()] - 1L,
+                        alloc
                     )
+                }
+            }
+            else -> {
+                val b = (code shr bitIdx) and 1L
+                val child = if (b == 0L) left[node.toInt()] else right[node.toInt()]
+                if (child >= 0L) {
+                    return huffTrieBuild(codes, lens, left, right, syms, i, child, code, bitIdx - 1L, alloc)
+                } else {
+                    val nn = alloc
+                    if (b == 0L) {
+                        return huffTrieBuild(
+                            codes,
+                            lens,
+                            i64VecSet(left, node, nn),
+                            right,
+                            syms,
+                            i,
+                            nn,
+                            code,
+                            bitIdx - 1L,
+                            alloc + 1L
+                        )
+                    } else {
+                        return huffTrieBuild(
+                            codes,
+                            lens,
+                            left,
+                            i64VecSet(right, node, nn),
+                            syms,
+                            i,
+                            nn,
+                            code,
+                            bitIdx - 1L,
+                            alloc + 1L
+                        )
+                    }
                 }
             }
         }
     }
 
-    // Populate the Huffman decode trie for all 257 symbols (0..255 + EOS=256).
-    private fun huffTrieBuild(codes: LongArray, lens: List<Long>, left: LongArray, right: LongArray, syms: LongArray, i: Long, alloc: Long): HuffTrieAcc {
-        if (i >= 257L) {
-            return HuffTrieAcc(left, right, syms, alloc)
-        } else {
-            val acc1 = huffTrieInsertBits(left, right, syms, 0L, codes[i.toInt()], lens[i.toInt()] - 1L, i, alloc)
-            return huffTrieBuild(codes, lens, acc1.left, acc1.right, acc1.syms, i + 1L, acc1.alloc)
-        }
-    }
-
-    // Construct the complete RFC 7541 Appendix B Huffman encode and decode tables.
+    // Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
     private fun buildHuffTable(): H2HuffTable {
         val lens = huffBitlensVec()
         val counts = huffCountLens(lens, 0L, LongArray(32) { 0L })
-        val nextC = huffNextCodes(counts, 1L, 0L, LongArray(32) { 0L })
+        val nextC: LongArray = huffNextCodes(counts, 1L, 0L, LongArray(32) { 0L }) // !unique
         val codes = huffAssignCodes(lens, nextC, 0L, LongArray(257) { 0L })
-        val tacc = huffTrieBuild(
+        return huffTrieBuild(
             codes,
             lens,
             LongArray(520) { -1L },
             LongArray(520) { -1L },
             LongArray(520) { -1L },
             0L,
+            0L,
+            codes[0],
+            lens[0] - 1L,
             1L
         )
-        return H2HuffTable(codes, lens, tacc.left, tacc.right, tacc.syms)
     }
 
     // Drain the up-to-four trailing bytes (lowest byte first) and join output once.
@@ -1017,27 +1043,50 @@ object AcrH2Hpack {
     // Construct a fresh HPACK context with the given initial and protocol max dynamic table size (clamped >= 0).
     fun acrH2HpackNew(maxTableSize: Long): HpackCtx {
         val msz = if (maxTableSize < 0L) 0L else maxTableSize
-        return HpackCtx(emptyMap(), 0L, 0L, 0L, msz, msz, buildHuffTable(), -1L, hpackIndexNames(61L, emptyMap()))
+        return HpackCtx(emptyMap(), 0L, 0L, 0L, msz, msz, buildHuffTable(), -1L, hpackIndexNames(61L, emptyMap()), emptyMap(), emptyMap())
+    }
+
+    // Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
+    private fun hpackUnindexPair(bp: Map<String, Map<String, Long>>, name: String, `val`: String, seq: Long): Map<String, Map<String, Long>> {
+        if (!bp.containsKey(name)) {
+            return bp
+        } else {
+            val vm = bp[name]
+            if (!(vm.getOrDefault(`val`, -1L) == seq)) {
+                return bp
+            } else {
+                val vm1 = (vm - `val`)
+                if (vm1.size == 0L) {
+                    return (bp - name)
+                } else {
+                    return (bp + (name to vm1))
+                }
+            }
+        }
     }
 
     // Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
-    // emptying the table resets sequence indices to 0 in O(1) to prevent O(N^2) churn and 61-bit growth.
-    private fun hpackEvict(tbl: Map<Long, Pair<String, String>>, tail: Long, head: Long, sz: Long, targetMax: Long): List<Any?> /* (Map<Long, Pair<String, String>>, Long, Long, Long) */ {
+    // emptying the table resets sequence indices and reverse maps to empty in O(1).
+    private fun hpackEvict(tbl: Map<Long, Pair<String, String>>, bn: Map<String, Long>, bp: Map<String, Map<String, Long>>, tail: Long, head: Long, sz: Long, targetMax: Long): List<Any?> /* (Map<Long, Pair<String, String>>, Map<String, Long>, Map<String, Map<String, Long>>, Long, Long, Long) */ {
         when {
             (targetMax <= 0L || tail >= head) -> {
-                return listOf(emptyMap(), 0L, 0L, 0L)
+                return listOf(emptyMap(), emptyMap(), emptyMap(), 0L, 0L, 0L)
             }
             sz <= targetMax -> {
-                return listOf(tbl, tail, head, sz)
+                return listOf(tbl, bn, bp, tail, head, sz)
             }
             else -> {
                 val old = tbl[tail]
-                val esz = hpackEntrySize(old.first, old.second)
+                val on = old.first
+                val ov = old.second
+                val esz = hpackEntrySize(on, ov)
                 val ntail = tail + 1L
                 if (ntail >= head) {
-                    return listOf(emptyMap(), 0L, 0L, 0L)
+                    return listOf(emptyMap(), emptyMap(), emptyMap(), 0L, 0L, 0L)
                 } else {
-                    return hpackEvict((tbl - tail), ntail, head, sz - esz, targetMax)
+                    val bn1 = if (bn.getOrDefault(on, -1L) == tail) (bn - on) else bn
+                    val bp1 = hpackUnindexPair(bp, on, ov, tail)
+                    return hpackEvict((tbl - tail), bn1, bp1, ntail, head, sz - esz, targetMax)
                 }
             }
         }
@@ -1046,8 +1095,8 @@ object AcrH2Hpack {
     // Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
     fun acrH2HpackSetMaxSize(ctx: HpackCtx, newMax: Long): HpackCtx {
         val nm = if (newMax < 0L) 0L else newMax
-        val (tbl, tail, head, sz) = hpackEvict(ctx.table, ctx.tail, ctx.head, ctx.size, nm)
-        return HpackCtx(tbl, tail, head, sz, nm, ctx.protoMaxSize, ctx.huff, ctx.pendingUpd, ctx.staticNames)
+        val (tbl, bn, bp, tail, head, sz) = hpackEvict(ctx.table, ctx.byName, ctx.byPair, ctx.tail, ctx.head, ctx.size, nm)
+        return HpackCtx(tbl, tail, head, sz, nm, ctx.protoMaxSize, ctx.huff, ctx.pendingUpd, ctx.staticNames, bn, bp)
     }
 
     // Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
@@ -1057,21 +1106,23 @@ object AcrH2Hpack {
         val oldMax = ctx.maxSize
         val effMax = fxMin(oldMax, pm)
         val pend = if (effMax == oldMax) ctx.pendingUpd else effMax
-        val (tbl, tail, head, sz) = hpackEvict(ctx.table, ctx.tail, ctx.head, ctx.size, effMax)
-        return HpackCtx(tbl, tail, head, sz, effMax, pm, ctx.huff, pend, ctx.staticNames)
+        val (tbl, bn, bp, tail, head, sz) = hpackEvict(ctx.table, ctx.byName, ctx.byPair, ctx.tail, ctx.head, ctx.size, effMax)
+        return HpackCtx(tbl, tail, head, sz, effMax, pm, ctx.huff, pend, ctx.staticNames, bn, bp)
     }
 
-    // Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1).
-    private fun hpackInsert(ctx: HpackCtx, name: String, `val`: String): HpackCtx {
+    // Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
+    // idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+    private fun hpackInsert(ctx: HpackCtx, name: String, `val`: String, idx: Boolean): HpackCtx {
         val esz = hpackEntrySize(name, `val`)
         val msz = ctx.maxSize
         val pmsz = ctx.protoMaxSize
         val ht = ctx.huff
         if (esz > msz) {
-            return HpackCtx(emptyMap(), 0L, 0L, 0L, msz, pmsz, ht, ctx.pendingUpd, ctx.staticNames)
+            return HpackCtx(emptyMap(), 0L, 0L, 0L, msz, pmsz, ht, ctx.pendingUpd, ctx.staticNames, emptyMap(), emptyMap())
         } else {
-            val (tbl, tail, head, sz) = hpackEvict(ctx.table, ctx.tail, ctx.head, ctx.size, msz - esz)
-            return HpackCtx((tbl + (head to Pair(name, `val`))), tail, head + 1L, sz + esz, msz, pmsz, ht, ctx.pendingUpd, ctx.staticNames)
+            val (tbl, bn, bp, tail, head, sz) = hpackEvict(ctx.table, ctx.byName, ctx.byPair, ctx.tail, ctx.head, ctx.size, msz - esz)
+            val bp1 = if (idx) (bp + (name to ((if (bp.containsKey(name)) bp[name] else emptyMap()) + (`val` to head)))) else bp
+            return HpackCtx((tbl + (head to Pair(name, `val`))), tail, head + 1L, sz + esz, msz, pmsz, ht, ctx.pendingUpd, ctx.staticNames, if (idx) (bn + (name to head)) else bn, bp1)
         }
     }
 
@@ -1117,40 +1168,37 @@ object AcrH2Hpack {
         }
     }
 
-    // Search dynamic table entries from seq down to tail (newest first) for exact or name-only match.
-    private fun hpackFindDynamic(tbl: Map<Long, Pair<String, String>>, seq: Long, tail: Long, name: String, `val`: String, idx: Long, nameIdx: Long): Pair<Long, Boolean> {
-        if (seq < tail) {
-            return Pair(nameIdx, null)
-        } else {
-            val e = tbl[seq]
-            if (e.first == name) {
-                if (e.second == `val`) {
-                    return Pair(idx, true)
+    // Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
+    private fun hpackFindDynamic(ctx: HpackCtx, name: String, `val`: String, first: Long): Pair<Long, Boolean> {
+        val head1 = ctx.head - 1L
+        val bp = ctx.byPair
+        val pseq = if (bp.containsKey(name)) bp[name].getOrDefault(`val`, -1L) else -1L
+        when {
+            pseq >= 0L -> {
+                return Pair(62L + (head1 - pseq), true)
+            }
+            first > 0L -> {
+                return Pair(first, null)
+            }
+            else -> {
+                val nseq = ctx.byName.getOrDefault(name, -1L)
+                if (nseq >= 0L) {
+                    return Pair(62L + (head1 - nseq), null)
                 } else {
-                    return hpackFindDynamic(
-                        tbl,
-                        seq - 1L,
-                        tail,
-                        name,
-                        `val`,
-                        idx + 1L,
-                        if (nameIdx == 0L) idx else nameIdx
-                    )
+                    return Pair(0L, null)
                 }
-            } else {
-                return hpackFindDynamic(tbl, seq - 1L, tail, name, `val`, idx + 1L, nameIdx)
             }
         }
     }
 
-    // Search static then dynamic table for (name . val), returning (cons index exact-match-p).
+    // Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
     private fun hpackFind(ctx: HpackCtx, name: String, `val`: String): Pair<Long, Boolean> {
         val first = ctx.staticNames.getOrDefault(name, 0L)
         val exact = if (first == 0L) 0L else hpackStaticExact(name, `val`, first)
         if (exact > 0L) {
             return Pair(exact, true)
         } else {
-            return hpackFindDynamic(ctx.table, ctx.head - 1L, ctx.tail, name, `val`, 62L, first)
+            return hpackFindDynamic(ctx, name, `val`, first)
         }
     }
 
@@ -1183,13 +1231,13 @@ object AcrH2Hpack {
                 }
                 idx > 0L -> {
                     val chunks = hpackEncodeStr(ht, `val`, useHuffman, Pair(acrH2HpackIntEncode(idx, 64L, 6L), acc))
-                    val ctx1 = hpackInsert(ctx, name, `val`)
+                    val ctx1 = hpackInsert(ctx, name, `val`, true)
                     return hpackEncodeLoop(ctx1, hdrs.second, useHuffman, chunks)
                 }
                 else -> {
                     val nameChunks = hpackEncodeStr(ht, name, useHuffman, Pair(bytesByte(64L), acc))
                     val chunks = hpackEncodeStr(ht, `val`, useHuffman, nameChunks)
-                    val ctx1 = hpackInsert(ctx, name, `val`)
+                    val ctx1 = hpackInsert(ctx, name, `val`, true)
                     return hpackEncodeLoop(ctx1, hdrs.second, useHuffman, chunks)
                 }
             }
@@ -1202,7 +1250,7 @@ object AcrH2Hpack {
         if (pend < 0L) {
             return hpackEncodeLoop(ctx, headers, useHuffman, null)
         } else {
-            val ctx1 = HpackCtx(ctx.table, ctx.tail, ctx.head, ctx.size, ctx.maxSize, ctx.protoMaxSize, ctx.huff, -1L, ctx.staticNames)
+            val ctx1 = HpackCtx(ctx.table, ctx.tail, ctx.head, ctx.size, ctx.maxSize, ctx.protoMaxSize, ctx.huff, -1L, ctx.staticNames, ctx.byName, ctx.byPair)
             return hpackEncodeLoop(ctx1, headers, useHuffman, listOf(acrH2HpackIntEncode(pend, 32L, 5L)))
         }
     }
@@ -1403,7 +1451,7 @@ object AcrH2Hpack {
                             return HpDecRes.Hpdecerr(hpackListErr())
                         } else {
                             return hpackDecodeLoop(
-                                if (doIndex != null) hpackInsert(ctx, name, `val`) else ctx,
+                                if (doIndex != null) hpackInsert(ctx, name, `val`, null) else ctx,
                                 block,
                                 p2,
                                 blen,

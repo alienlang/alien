@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 129 fns, 23 structs | 79 effectful]
+% [Alien pure view (erlang) | 130 fns, 23 structs | 79 effectful]
 % effects: spawn=5
 -module(acr_reload).
 -export([reload_sha256_hex/1, reload_validate_xao_bytes/3, reload_validate_xao_file/3, reload_build_xao7_bytes/5, versionspec_version/1, versionspec_metadata/1, versionspec_xao_info/1, make_version_spec/7, reload_registry_start/0, reload_register_version/2, reload_load_xao_version/5, reload_get_version/2, reload_current_version/1, reload_history/1, reload_registry_stop/1, reload_server_start/3, reload_call_result/3, reload_call/3, reload_cast/2, reload_upgrade/5, reload_downgrade/4, reload_suspend_lease/3, reload_suspend/2, reload_resume/2, reload_status/2, reload_server_stop/2, reload_fleet_start/4, reload_fleet_stop/2, reload_fleet_upgrade/8]).
@@ -2724,17 +2724,25 @@ fleetitem_with_upgrade(Rec, Val) -> Rec#fleetitem{upgrade = Val}.
 fleetitem_error(#fleetitem{error = Val}) -> Val.
 fleetitem_with_error(Rec, Val) -> Rec#fleetitem{error = Val}.
 
-%% True when some pid occurs twice in the worker list.
+%% Scan workers against seen map in O(N) to detect duplicate pids.
+% local
+% -spec fleet_dup_go(list(reloadsrvpid(S, Q, R, K, X)), #{reloadsrvpid(S, Q, R, K, X) => boolean()}) -> boolean().
+fleet_dup_go(Workers, Seen) ->
+    case (Workers =:= nil orelse Workers =:= []) of
+        true -> nil;
+        false ->
+            W = al_car(Workers),
+            case maps:is_key(W, Seen) of
+                true -> true;
+                false -> fleet_dup_go(al_cdr(Workers), al_put(Seen, W, true))
+            end
+    end.
+
+%% True when some pid occurs twice in the worker list in O(N).
 % local
 % -spec fleet_dup_p(list(reloadsrvpid(S, Q, R, K, X))) -> boolean().
 fleet_dup_p(Workers) ->
-    case (Workers =:= nil orelse Workers =:= []) of
-        true -> nil;
-        false -> case al_truthy(member(al_car(Workers), al_cdr(Workers))) of
-            true -> true;
-            false -> fleet_dup_p(al_cdr(Workers))
-        end
-    end.
+    fleet_dup_go(Workers, #{}).
 
 %% Reserve and query every worker before starting migration; nil status is a failure, not a skip.
 % local

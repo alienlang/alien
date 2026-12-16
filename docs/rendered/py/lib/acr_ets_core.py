@@ -183,7 +183,9 @@ def acr_ets_core__pow2_loop(n: int, p: int, max_cap: int) -> int:
     if ((p >= n) or (p >= max_cap) or (p >= 576460752303423488)):
         return p
     else:
-        return acr_ets_core__pow2_loop(n, al_wrap((p << 1)), max_cap)
+        hi = (max_cap if (max_cap < 576460752303423488) else 576460752303423488)
+        lim = (n if (n < hi) else hi)
+        return al_wrap((1 << (al_wrap((64 - i64_clz(al_wrap((lim - 1))))) & 63)))
 
 # Compute a valid power-of-two table capacity in [16, min(max-cap, 2^59)].
 def acr_ets_core__ets_pow2_cap(n: int, max_cap: int) -> int:

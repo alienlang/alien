@@ -205,12 +205,23 @@
   ;; Pure helper `hex-nib`: `((v i64)) -> i64`.
   (def hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Smallest power of two >= cap starting from p (or 1 if p <= 0), capped at 2^59 without wraparound.
+  ;; Smallest power-of-2 multiple of p >= cap (starting at 1 if p <= 0), capped at 2^59, in O(1) via i64-clz.
+  (def- pow2-ceil-from ((cap i64) (p i64)) -> i64
+    (let ((p0 (if (fx<= p 0) 1 p)))
+      (cond
+        ((or (fx>= p0 cap) (fx>= p0 576460752303423488)) p0)
+        ((fx= (fxand p0 (fx- p0 1)) 0)
+         (if (fx>= cap 576460752303423488) 576460752303423488
+           (fxshl 1 (fx- 64 (i64-clz (fx- cap 1))))))
+        (t
+         (let* ((lim (if (fx> cap 576460752303423488) 576460752303423488 cap))
+                (s (fx- (i64-clz p0) (i64-clz (fx- lim 1))))
+                (q (if (fx> s 0) (fxshl p0 s) p0)))
+           (if (or (fx>= q lim) (fx>= q 576460752303423488)) q (fxshl q 1)))))))
+
+  ;; Smallest power of two >= cap starting from p (or 1 if p <= 0), capped at 2^59 without wraparound, in O(1).
   (def next-pow2 ((cap i64) (p i64)) -> i64
-    (cond
-      ((fx<= p 0) (next-pow2 cap 1))
-      ((or (fx>= p cap) (fx>= p 576460752303423488)) p)
-      (t (next-pow2 cap (fxshl p 1)))))
+    (pow2-ceil-from cap p))
 
   ;; Pure helper `last-slash`: `((p str) (i i64)) -> i64`.
   (def last-slash ((p str) (i i64)) -> i64
@@ -372,9 +383,9 @@
   (def take-split ((xs (list i64)) (k i64) (acc (list i64))) -> (pair (list i64) (list i64))
     (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (take-split (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
-  ;; Pure helper `ilog2-i64`: `((n i64) (acc i64)) -> i64`.
+  ;; Pure helper `ilog2-i64`: `((n i64) (acc i64)) -> i64` in O(1) via i64-clz.
   (def ilog2-i64 ((n i64) (acc i64)) -> i64
-    (if (fx<= n 1) acc (ilog2-i64 (fxshr n 1) (fx+ acc 1))))
+    (if (fx<= n 1) acc (fx+ acc (fx- 63 (i64-clz n)))))
 
   ;; Pure helper `check-nul-pad`: `((raw str) (i i64) (end i64)) -> bool`.
   (def check-nul-pad ((raw str) (i i64) (end i64)) -> bool
@@ -429,12 +440,9 @@
       ((fx= (i64-vec-ref ks sl) k) sl)
       (t (grp-hash-probe-i64 ks us k (fxand (fx+ sl 1) mask) mask))))
 
-  ;; Smallest power of two >= n starting from p (or 1 if p <= 0), capped at 2^59 without wraparound.
+  ;; Smallest power of two >= n starting from p (or 1 if p <= 0), capped at 2^59 without wraparound, in O(1).
   (def next-pow2-2 ((n i64) (p i64)) -> i64
-    (cond
-      ((fx<= p 0) (next-pow2-2 n 1))
-      ((or (fx>= p n) (fx>= p 576460752303423488)) p)
-      (t (next-pow2-2 n (fxshl p 1)))))
+    (pow2-ceil-from n p))
 
   ;; Pure stdlib helper `ptr-params`.
   (def ptr-params ((names (list str))) -> (list str)
@@ -487,12 +495,9 @@
           (cat "  and.b64 %rd30, " rp ", " (str mask) "; setp.ne.u64 %p0, %rd30, 0; @%p0 trap;")
           (cat "  setp.lt.u64 %p0, " rl ", " req "; @%p0 trap;")))
 
-  ;; Smallest power of two >= n starting from p (or 1 if p <= 0), capped at 2^59 without wraparound.
+  ;; Smallest power of two >= n starting from p (or 1 if p <= 0), capped at 2^59 without wraparound, in O(1).
   (def next-pow2-3 ((n i64) (p i64)) -> i64
-    (cond
-      ((fx<= p 0) (next-pow2-3 n 1))
-      ((or (fx>= p n) (fx>= p 576460752303423488)) p)
-      (t (next-pow2-3 n (fxshl p 1)))))
+    (pow2-ceil-from n p))
 
   ;; Pure helper `id-start?`: `((b i64)) -> bool`.
   (def id-start? ((b i64)) -> bool

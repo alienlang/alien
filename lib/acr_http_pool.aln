@@ -979,12 +979,32 @@
   ;; 5. Client Exchange Helpers (HTTP/1.1, HTTPS + PSK, H2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
-  (def- ex-headers-to-map ((hl (list (pair str str))) (acc (map str str))) -> (map str str)
+  ;; Join reversed header values with ", " into a single !strbuf in O(D).
+  (def- ex-join-rev ((vs (list str)) (sb !strbuf) (first bool)) -> str
+    (if (null vs) (strbuf-to-str sb)
+      (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
+        (ex-join-rev (cdr vs) (strbuf-push-str! sb1 (car vs)) nil))))
+
+  ;; Collect duplicate response header values per lowercase name in reverse order.
+  (def- ex-headers-collect ((hl (list (pair str str))) (acc (map str (list str)))) -> (map str (list str))
     (if (null hl) acc
       (let* ((k (hp/http-ascii-lower (car (car hl))))
-             (v (cdr (car hl))))
-        (ex-headers-to-map (cdr hl) (put acc k (if (has acc k) (cat (get acc k) ", " v) v))))))
+             (v (cdr (car hl)))
+             (prev (if (has acc k) (get acc k) nil)))
+        (ex-headers-collect (cdr hl) (put acc k (cons v prev))))))
+
+  ;; Finalize collected header lists into comma-joined values in wire order.
+  (def- ex-headers-finalize ((ks (list str)) (raw (map str (list str))) (out (map str str))) -> (map str str)
+    (if (null ks) out
+      (let* ((k (car ks))
+             (vs (get raw k))
+             (joined (if (null (cdr vs)) (car vs) (ex-join-rev (reverse vs) (strbuf-new 64) t))))
+        (ex-headers-finalize (cdr ks) raw (put out k joined)))))
+
+  ;; Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
+  (def- ex-headers-to-map ((hl (list (pair str str))) (acc (map str str))) -> (map str str)
+    (let ((raw (ex-headers-collect hl (map))))
+      (ex-headers-finalize (map-keys raw) raw acc)))
 
   ;; Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
   (def- resp-ex-to-struct ((rp hc/HttpRespEx) (reused bool) (resumed bool)) -> HttpPoolResp

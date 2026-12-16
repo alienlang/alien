@@ -700,7 +700,7 @@
           (basket-path st (f64-vec-make (fx* 2 d) 0.0) cx a b 0.0 0.0)))))
 
   ;; Cholesky step for entry (i, j), j <= i, of a correlation matrix; NaN when it is not positive semi-definite.
-  (def- chol-entry ((c f64-vec) (l f64-vec) (d i64) (i i64) (j i64)) -> f64
+  (def- chol-entry ((c &f64-vec) (l &f64-vec) (d i64) (i i64) (j i64)) -> f64
     (let ((acc (chol-sub l d i j 0 (f64-vec-ref c (fx+ (fx* i d) j)))))
       (if (fx= i j)
         (if (f64< acc 1e-14) (if (f64< acc -1e-10) (f64/ 0.0 0.0) 0.0) (f64sqrt acc))
@@ -711,15 +711,15 @@
             (t 0.0))))))
 
   ;; Subtracts sum_{m < j} L_im L_jm from acc.
-  (def- chol-sub ((l f64-vec) (d i64) (i i64) (j i64) (m i64) (acc f64)) -> f64
+  (def- chol-sub ((l &f64-vec) (d i64) (i i64) (j i64) (m i64) (acc f64)) -> f64
     (if (fx>= m j) acc (chol-sub l d i j (fx+ m 1) (f64- acc (f64* (f64-vec-ref l (fx+ (fx* i d) m)) (f64-vec-ref l (fx+ (fx* j d) m)))))))
 
-  ;; Builds the lower Cholesky factor row by row (semi-definite pivots below 1e-14 become 0).
-  (def- chol-loop ((c f64-vec) (l f64-vec) (d i64) (i i64) (j i64)) -> f64-vec
+  ;; Builds the lower Cholesky factor row by row in place (semi-definite pivots below 1e-14 become 0).
+  (def- chol-loop ((c &f64-vec) (l !f64-vec) (d i64) (i i64) (j i64)) -> f64-vec
     (cond
       ((fx>= i d) l)
       ((fx> j i) (chol-loop c l d (fx+ i 1) 0))
-      (t (let ((v (chol-entry c l d i j))) (chol-loop c (put l (fx+ (fx* i d) j) v) d i (fx+ j 1))))))
+      (t (let ((v (chol-entry c l d i j))) (chol-loop c (f64-vec-set l (fx+ (fx* i d) j) v) d i (fx+ j 1))))))
 
   ;; Checks a correlation matrix: d x d, finite, symmetric within 1e-12, unit diagonal and entries in [-1, 1].
   (def- corr-ok? ((c f64-vec) (d i64) (i i64)) -> bool

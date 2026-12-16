@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 112 fns, 17 structs | 70 effectful]
+// [Alien pure view (rust) | 115 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1628,16 +1628,49 @@ pub mod acr_http_pool {
         }
     }
 
-    /// Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
+    /// Join reversed header values with ", " into a single !strbuf in O(D).
     // local
-    fn ex_headers_to_map(hl: Vec<(String, String)>, acc: HashMap<String, String>) -> HashMap<String, String> {
+    // !unique: sb: !strbuf
+    fn ex_join_rev(vs: Vec<String>, sb: Strbuf, first: bool) -> String {
+        if vs.is_none() {
+            strbuf_to_str(sb)
+        } else {
+            let sb1: Strbuf = (if al_truthy(&(first)) { sb } else { strbuf_push_str_bang(sb, ", ") }); // !unique
+            ex_join_rev(tail(vs), strbuf_push_str_bang(sb1, head(vs)), None)
+        }
+    }
+
+    /// Collect duplicate response header values per lowercase name in reverse order.
+    // local
+    fn ex_headers_collect(hl: Vec<(String, String)>, acc: HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
         if hl.is_none() {
             acc
         } else {
             let k = hp::http_ascii_lower(head(head(hl)));
             let v = tail(head(hl));
-            ex_headers_to_map(tail(hl), map_put(acc, k, (if acc.contains_key(k) { concat(acc.get(k), ", ", v) } else { v })))
+            let prev = (if acc.contains_key(k) { acc.get(k) } else { None });
+            ex_headers_collect(tail(hl), map_put(acc, k, cons(v, prev)))
         }
+    }
+
+    /// Finalize collected header lists into comma-joined values in wire order.
+    // local
+    fn ex_headers_finalize(ks: Vec<String>, raw: HashMap<String, Vec<String>>, out: HashMap<String, String>) -> HashMap<String, String> {
+        if ks.is_none() {
+            out
+        } else {
+            let k = head(ks);
+            let vs = raw.get(k);
+            let joined = (if tail(vs).is_none() { head(vs) } else { ex_join_rev(reverse(vs), strbuf_new(64), true) });
+            ex_headers_finalize(tail(ks), raw, map_put(out, k, joined))
+        }
+    }
+
+    /// Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
+    // local
+    fn ex_headers_to_map(hl: Vec<(String, String)>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        let raw = ex_headers_collect(hl, HashMap::new());
+        ex_headers_finalize(map_keys(raw), raw, acc)
     }
 
     /// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.

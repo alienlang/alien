@@ -270,7 +270,7 @@
 
   ;; Counts set bits in a nonnegative 60-bit mask.
   (def- popcount-mask ((m i64) (acc i64)) -> i64
-    (if (fx= m 0) acc (popcount-mask (fxand m (fx- m 1)) (fx+ acc 1))))
+    (fx+ acc (if (fx< m 0) (fx- (i64-popcnt m) 3) (i64-popcnt m))))
 
   ;; Verifies every adjacency entry in xs is a valid node ID in [0, n).
   (def- nodes-in-range? ((xs (list i64)) (n i64)) -> bool

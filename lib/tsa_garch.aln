@@ -207,7 +207,7 @@
         (student-kernel p o q d ring (f64-vec-ref z s)))))
 
   ;; Past data carry realized squared innovations; future innovations use their conditional expected squares.
-  (def- news ((y f64-vec) (ring f64-vec) (bc f64) (t0 i64) (lag i64) (neg bool)) -> f64
+  (def- news ((y f64-vec) (ring &f64-vec) (bc f64) (t0 i64) (lag i64) (neg bool)) -> f64
     (let ((j (fx- t0 lag)))
       (if (and (fx>= j 0) (fx< j (len y)))
         (let ((s (f64-vec-ref y j))) (if (or (not neg) (f64< s 0.0)) (f64* s s) 0.0))
@@ -215,7 +215,7 @@
           (if neg (f64* 0.5 v) v)))))
 
   ;; The partial of h_t holding its lagged h values fixed is the local innovation or variance regressor.
-  (def- direct ((y f64-vec) (ring f64-vec) (bc f64) (t0 i64) (i i64) (a i64) (g i64) (end i64)) -> f64
+  (def- direct ((y f64-vec) (ring &f64-vec) (bc f64) (t0 i64) (i i64) (a i64) (g i64) (end i64)) -> f64
     (cond ((fx= i 0) 1.0)
           ((fx< i a) (news y ring bc t0 i nil))
           ((fx< i g) (news y ring bc t0 (fx+ 1 (fx- i a)) t))
@@ -231,7 +231,7 @@
       (t (or (not (f64> (f64-vec-ref z i) 0.0)) (safe-arch-needed? z (fx+ i 1) a g)))))
 
   ;; Combined ARCH+GJR contribution for lag 1..max(p,o), factoring (alpha + gamma) before multiplying by e^2 and skipping 0*Inf.
-  (def- arch-combined ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (t0 i64)
+  (def- arch-combined ((z f64-vec) (y f64-vec) (ring &f64-vec) (bc f64) (t0 i64)
                        (lag i64) (p i64) (o i64) (a i64) (s f64)) -> f64
     (if (and (fx> lag p) (fx> lag o)) s
       (let* ((al (lag-value z 1 (fx- lag 1) p)) (gl (lag-value z a (fx- lag 1) o)) (j (fx- t0 lag))
@@ -244,36 +244,42 @@
         (arch-combined z y ring bc t0 (fx+ lag 1) p o a (f64+ s term)))))
 
   ;; Accumulates beta * lagged-variance terms for the safe ARCH+GJR conditional variance path.
-  (def- beta-variance ((z f64-vec) (ring f64-vec) (bc f64) (t0 i64) (i i64) (g i64) (end i64) (s f64)) -> f64
+  (def- beta-variance ((z f64-vec) (ring &f64-vec) (bc f64) (t0 i64) (i i64) (g i64) (end i64) (s f64)) -> f64
     (if (fx= i end) s
       (let* ((lag (fx+ 1 (fx- i g)))
              (v (if (fx< t0 lag) bc (f64-vec-ref ring (lag-slot t0 lag (len ring))))))
         (beta-variance z ring bc t0 (fx+ i 1) g end (f64+ s (f64* (f64-vec-ref z i) v))))))
 
   ;; Cancellation- and 0*Inf-safe conditional variance for models with zero alpha or non-positive gamma.
-  (def- variance-safe ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (t0 i64) (a i64) (g i64) (end i64)) -> f64
+  (def- variance-safe ((z f64-vec) (y f64-vec) (ring &f64-vec) (bc f64) (t0 i64) (a i64) (g i64) (end i64)) -> f64
     (beta-variance z ring bc t0 g g end
       (arch-combined z y ring bc t0 1 (fx- a 1) (fx- g a) a (f64-vec-ref z 0))))
 
   ;; Conditional variance is a dot product with local regressors.
-  (def- variance ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (t0 i64)
+  (def- variance ((z f64-vec) (y f64-vec) (ring &f64-vec) (bc f64) (t0 i64)
                    (i i64) (a i64) (g i64) (end i64) (s f64)) -> f64
     (if (fx= i end) s
       (variance z y ring bc t0 (fx+ i 1) a g end
         (f64+ s (f64* (f64-vec-ref z i) (direct y ring bc t0 i a g end))))))
 
   ;; Propagate the analytic conditional variance derivative through the beta recursion.
-  (def- dh-lag ((z f64-vec) (hist (vec f64-vec)) (t0 i64) (i i64) (g i64) (end i64) (lag i64) (acc f64)) -> f64
+  (def- dh-lag ((z f64-vec) (hist (&vec f64-vec)) (t0 i64) (i i64) (g i64) (end i64) (lag i64) (acc f64)) -> f64
     (if (or (fx= (fx+ g lag) (fx+ end 1)) (fx< t0 lag)) acc
       (let ((old (at hist (lag-slot t0 lag (len hist)))))
         (dh-lag z hist t0 i g end (fx+ lag 1)
           (f64+ acc (f64* (f64-vec-ref z (fx- (fx+ g lag) 1)) (f64-vec-ref old i)))))))
 
+  ;; Fills derivative row out[i..n) directly into an affine !f64-vec without closure capture.
+  (def- derivatives-fill ((z f64-vec) (y f64-vec) (ring &f64-vec) (history (&vec f64-vec)) (bc f64) (t0 i64)
+                          (a i64) (g i64) (end i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (derivatives-fill z y ring history bc t0 a g end (fx+ i 1) n
+        (f64-vec-set out i (dh-lag z history t0 i g end 1 (direct y ring bc t0 i a g end))))))
+
   ;; Fill one derivative row, retaining the local terms separately from prior sensitivities.
-  (def- derivatives ((z f64-vec) (y f64-vec) (ring f64-vec) (history (vec f64-vec)) (bc f64) (t0 i64)
+  (def- derivatives ((z f64-vec) (y f64-vec) (ring &f64-vec) (history (&vec f64-vec)) (bc f64) (t0 i64)
                       (a i64) (g i64) (end i64)) -> f64-vec
-    (b/tsa-tabulate (len z) (lambda ((i i64)) -> f64
-      (dh-lag z history t0 i g end 1 (direct y ring bc t0 i a g end)))))
+    (let ((n (len z))) (derivatives-fill z y ring history bc t0 a g end 0 n (f64-vec-make n 0.0))))
 
   ;; For small u=a/(1+a), evaluate u+log(1-u) without subtracting its first-order term.
   (def- log-remainder ((u f64) (j i64) (s f64)) -> f64
@@ -327,9 +333,9 @@
           (t (score-row (f64-vec-set out (fx+ base i) (if (fx= i end) dn (f64* s (f64-vec-ref d i))))
                d base (fx+ i 1) n s dn end))))
 
-  ;; Evaluate log likelihood and analytic score with a fixed-size lag ring. Kahan summation keeps L-BFGS stable.
+  ;; Evaluate log likelihood and analytic score with a fixed-size lag ring in place. Kahan summation keeps L-BFGS stable.
   (def- evaluate-loop ((z f64-vec) (y f64-vec) (k Kernel) (bc f64) (t0 i64) (sum f64) (corr f64)
-                        (ring f64-vec) (history (vec f64-vec)) (grad f64-vec) (tape !f64-vec) (save bool))
+                        (ring !f64-vec) (history (!vec f64-vec)) (grad f64-vec) (tape !f64-vec) (save bool))
     -> (r/Result Evaluation str)
     (if (fx= t0 (len y))
       (if (and (c/ctrl-finite? sum) (c/ctrl-vec-finite? grad)) (r/Ok (make-evaluation sum grad tape ring))
@@ -346,7 +352,7 @@
 
   ;; Safe variant of evaluate-loop for models with zero ARCH or non-positive GJR coefficients.
   (def- evaluate-loop-safe ((z f64-vec) (y f64-vec) (k Kernel) (bc f64) (t0 i64) (sum f64) (corr f64)
-                            (ring f64-vec) (history (vec f64-vec)) (grad f64-vec) (tape !f64-vec) (save bool))
+                            (ring !f64-vec) (history (!vec f64-vec)) (grad f64-vec) (tape !f64-vec) (save bool))
     -> (r/Result Evaluation str)
     (if (fx= t0 (len y))
       (if (and (c/ctrl-finite? sum) (c/ctrl-vec-finite? grad)) (r/Ok (make-evaluation sum grad tape ring))
@@ -366,8 +372,8 @@
     (match (kernel p o q z)
       ((r/Err e) (r/Err e))
       ((r/Ok k)
-       (let* ((n (kernel-ring k)) (d (kernel-size k)) (ring (f64-vec-make n 0.0))
-              (hist (vec-make n (f64-vec-make d 0.0))) (grad (f64-vec-make d 0.0))
+       (let* ((n (kernel-ring k)) (d (kernel-size k)) ((ring !f64-vec) (f64-vec-make n 0.0))
+              ((hist (!vec f64-vec)) (vec-make n (f64-vec-make d 0.0))) (grad (f64-vec-make d 0.0))
               ((tape !f64-vec) (f64-vec-make (if save (fx* (len y) d) 0) 0.0)))
          (if (safe-arch-needed? z 1 (fx+ 1 p) (fx+ (fx+ 1 p) o))
            (evaluate-loop-safe z y k bc 0 0.0 0.0 ring hist grad tape save)
@@ -586,24 +592,26 @@
               (let* ((e1 (f64-vec-ref y t1)) (r (f64sqrt hn)) (x (f64/ e1 r)) (q1 (f64* x x)))
                 (gauss-run y kv t1 norm hn (log-near hn kv nil) q1 sn cn))))))))
 
-  ;; Run general-order likelihood using only the variance ring and a compensated sum.
-  (def- loglik-loop ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (a i64) (g i64) (end i64)
+  ;; Run general-order likelihood using only the affine variance ring and a compensated sum.
+  (def- loglik-loop ((z f64-vec) (y f64-vec) (ring !f64-vec) (bc f64) (a i64) (g i64) (end i64)
                      (nu f64) (norm f64) (t0 i64) (s f64) (sc f64)) -> f64
     (if (fx= t0 (len y)) s
       (let ((h (variance z y ring bc t0 0 a g end 0.0)))
         (if (not (and (f64> h 0.0) (c/ctrl-finite? h))) (f64/ 0.0 0.0)
-          (let* ((v (f64- (log-density (f64-vec-ref y t0) h nu norm) sc)) (sn (f64+ s v)))
-            (loglik-loop z y (f64-vec-set ring (fxmod t0 (len ring)) h) bc a g end nu norm
+          (let* ((v (f64- (log-density (f64-vec-ref y t0) h nu norm) sc)) (sn (f64+ s v))
+                 (slot (fxmod t0 (len ring))))
+            (loglik-loop z y (f64-vec-set ring slot h) bc a g end nu norm
               (fx+ t0 1) sn (f64- (f64- sn s) v)))))))
 
   ;; Safe variant of loglik-loop for general-order models with zero ARCH or non-positive GJR coefficients.
-  (def- loglik-loop-safe ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (a i64) (g i64) (end i64)
+  (def- loglik-loop-safe ((z f64-vec) (y f64-vec) (ring !f64-vec) (bc f64) (a i64) (g i64) (end i64)
                           (nu f64) (norm f64) (t0 i64) (s f64) (sc f64)) -> f64
     (if (fx= t0 (len y)) s
       (let ((h (variance-safe z y ring bc t0 a g end)))
         (if (not (and (f64> h 0.0) (c/ctrl-finite? h))) (f64/ 0.0 0.0)
-          (let* ((v (f64- (log-density (f64-vec-ref y t0) h nu norm) sc)) (sn (f64+ s v)))
-            (loglik-loop-safe z y (f64-vec-set ring (fxmod t0 (len ring)) h) bc a g end nu norm
+          (let* ((v (f64- (log-density (f64-vec-ref y t0) h nu norm) sc)) (sn (f64+ s v))
+                 (slot (fxmod t0 (len ring))))
+            (loglik-loop-safe z y (f64-vec-set ring slot h) bc a g end nu norm
               (fx+ t0 1) sn (f64- (f64- sn s) v)))))))
 
   ;; Fills hs[0..m-1] with conditional variances for y[off..off+m-1], storing next h (or NaN if any h left
@@ -1201,14 +1209,19 @@
              (if (and (fx> n d) (fx> (b/tsa-cells n d cap) 0)) (optimize y pp oo qq family d (at w 3))
                (r/Err "tsa-garch: sample or sandwich workspace too small"))))))))
 
-  ;; Recursively replace unobserved squared residuals by their expected variances, half for negative news.
-  (def- forecast-loop ((z f64-vec) (y f64-vec) (ring f64-vec) (bc f64) (a i64) (g i64) (end i64)
+  ;; Copies an immutable f64-vec into a fresh affine !f64-vec for in-place forecast ring updates.
+  (def- copy-f64-ring ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-ring src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+
+  ;; Recursively replace unobserved squared residuals by their expected variances, half for negative news, in place.
+  (def- forecast-loop ((z f64-vec) (y f64-vec) (ring !f64-vec) (bc f64) (a i64) (g i64) (end i64)
                        (t0 i64) (i i64) (n i64) (out !f64-vec) (safe bool)) -> (r/Result f64-vec str)
     (if (fx= i n) (r/Ok out)
       (let ((v (if safe (variance-safe z y ring bc t0 a g end) (variance z y ring bc t0 0 a g end 0.0))))
         (if (not (and (c/ctrl-finite? v) (f64> v 0.0))) (r/Err "tsa-garch: forecast overflow")
-          (forecast-loop z y (f64-vec-set ring (fxmod t0 (len ring)) v) bc a g end (fx+ t0 1)
-            (fx+ i 1) n (f64-vec-set out i v) safe)))))
+          (let ((slot (fxmod t0 (len ring))))
+            (forecast-loop z y (f64-vec-set ring slot v) bc a g end (fx+ t0 1)
+              (fx+ i 1) n (f64-vec-set out i v) safe))))))
 
   ;; Check the model and reuse the terminal conditional variance ring to forecast variances.
   (def (tsa-garch-forecast a l) ((y f64-vec) (model a) (back f64) (h int) (limits l)) -> (r/Result f64-vec str)
@@ -1221,5 +1234,8 @@
                 (o (c/ctrl-lane (tsagarch-o g))) (q (c/ctrl-lane (tsagarch-q g))) (a (fx+ 1 p)) (g0 (fx+ a o)))
            (match (evaluate z y p o q back nil)
              ((r/Err e) (r/Err e))
-             ((r/Ok e) (forecast-loop z y (evaluation-ring e) back a g0 (fx+ g0 q) (len y) 0 h (f64-vec-make h 0.0)
-                         (safe-arch-needed? z 1 a g0))))))))))
+             ((r/Ok e)
+              (let* ((er (evaluation-ring e)) (rn (len er))
+                     ((r0 !f64-vec) (copy-f64-ring er 0 rn (f64-vec-make rn 0.0))))
+                (forecast-loop z y r0 back a g0 (fx+ g0 q) (len y) 0 h (f64-vec-make h 0.0)
+                  (safe-arch-needed? z 1 a g0)))))))))))

@@ -242,7 +242,9 @@ export namespace acr_ets_core {
     if (((p >= n) || (p >= maxCap) || (p >= 576460752303423488n))) {
       return p;
     } else {
-      return pow2Loop(n, al_wrap((p << 1n)), maxCap);
+      const hi = ((maxCap < 576460752303423488n) ? maxCap : 576460752303423488n);
+      const lim = ((n < hi) ? n : hi);
+      return al_wrap((1n << (al_wrap((64n - i64Clz(al_wrap((lim - 1n))))) & 63n)));
     }
   }
 

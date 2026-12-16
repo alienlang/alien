@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 231 fns, 26 structs | 134 effectful]
+# [Alien pure view (python) | 236 fns, 26 structs | 137 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -630,6 +630,7 @@ class AcrGrpc__GsConn:
     watchers: dict[Pid[AcrGrpc__GsWatchMsg], int]
     idle: list[Pid[AcrGrpc__GsWatchMsg]]
     flood: gc.Gsflood
+    idx: gc.Gsstreamidx
 
 # Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 @dataclass(frozen=True)
@@ -976,7 +977,40 @@ def acr_grpc__gs_ack_pull(w: tuple[Pid[AcrGrpc__GsAck], int] | None, item: AcrGr
         send(head(w), AcrGrpc__GsPullRes(tail(w), item))
     return True
 
-# Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
+# True when stream s has a live running handler (keeps the connection non-idle).
+# local
+def acr_grpc__gs_stream_busy_p(s: AcrGrpc__GsStream) -> bool:
+    return (
+        al_bool((not (acr_grpc__gsstream_watcher(s) is None))) and
+        al_bool((not al_truthy(acr_grpc__gsstream_finished(s))))
+    )
+
+# True when stream s has pending response DATA, trailers, or an emit waiter.
+# local
+def acr_grpc__gs_stream_out_p(s: AcrGrpc__GsStream) -> bool:
+    return (
+        al_bool((not (acr_grpc__gsstream_out(s) is None))) or
+        (
+            al_bool((not (acr_grpc__gsstream_trailers(s) is None))) or
+            al_bool((not (acr_grpc__gsstream_waiter(s) is None)))
+        )
+    )
+
+# Rebuild the deadline heap from live streams when lazy tombstones exceed 4x live count.
+# local
+def acr_grpc__gs_dl_rebuild(ss: dict[int, AcrGrpc__GsStream], ks: list[int], idle_ns: int, h: gc.Dlheap, n: int) -> tuple[gc.Dlheap, int]:
+    if (ks is None):
+        return cons(h, n)
+    else:
+        sid = head(ks)
+        s = ss.get(sid)
+        d = acr_grpc__gsstream_deadline(s)
+        aw = acr_grpc__gs_awaiting_p(s)
+        h1 = (gc.dl_push(h, d, sid) if (d > 0) else h)
+        n1 = (al_wrap((n + 1)) if (d > 0) else n)
+        return acr_grpc__gs_dl_rebuild(ss, tail(ks), idle_ns, (gc.dl_push(h1, al_wrap((acr_grpc__gsstream_rx_at(s) + idle_ns)), sid) if al_truthy(aw) else h1), (al_wrap((n1 + 1)) if al_truthy(aw) else n1))
+
+# Forget stream sid: cancel its handler watcher, release buffered request bytes, update O(1) stream index, and wake waiters.
 # local
 # !caps: (!actors !e)
 def acr_grpc__gs_drop(st: AcrGrpc__GsConn, sid: int) -> AcrGrpc__GsConn:
@@ -986,14 +1020,24 @@ def acr_grpc__gs_drop(st: AcrGrpc__GsConn, sid: int) -> AcrGrpc__GsConn:
     else:
         s = ss.get(sid)
         w = acr_grpc__gsstream_watcher(s)
+        ss1 = map_del(ss, sid)
         nbuf = gs.grpc_buf_sub(acr_grpc__gsconn_buf_bytes(st), acr_grpc__gsstream_recv_bytes(s))
+        ix1 = gc.gs_idx_drop(
+            acr_grpc__gsconn_idx(st),
+            sid,
+            acr_grpc__gs_stream_busy_p(s),
+            al_bool(al_num_eq(al_len(ss1), 0))
+        )
         if (w is None):
             None
         else:
             send(w, AcrGrpc__GsWatchCancel(sid))
         acr_grpc__gs_ack(acr_grpc__gsstream_waiter(s), None)
         acr_grpc__gs_ack_pull(acr_grpc__gsinstate_waiter(acr_grpc__gsstream_in(s)), gs.grpcrecverr(1, "stream cancelled"))
-        return acr_grpc__gsconn_with_buf_bytes(acr_grpc__gsconn_with_streams(st, map_del(ss, sid)), nbuf)
+        return acr_grpc__gsconn_with_idx(
+            acr_grpc__gsconn_with_buf_bytes(acr_grpc__gsconn_with_streams(st, ss1), nbuf),
+            ix1
+        )
 
 # Reset stream sid with err-code and forget it.
 # local
@@ -1038,11 +1082,51 @@ def acr_grpc__gs_reject_http(st: AcrGrpc__GsConn, sid: int, es: bool, status: in
     st1 = acr_grpc__gs_http_error(st, sid, status)
     return acr_grpc__gs_drop((st1 if al_truthy(es) else acr_grpc__gs_push(st1, h2.acr_h2_frame_rst_stream(sid, 0))), sid)
 
-# Store an updated stream record.
+# Store an updated stream record and maintain O(1) busy count, pending-output set, and deadline min-heap.
 # local
 # !caps: !e
 def acr_grpc__gs_put(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream) -> AcrGrpc__GsConn:
-    return acr_grpc__gsconn_with_streams(st, map_put(acr_grpc__gsconn_streams(st), sid, s))
+    ss = acr_grpc__gsconn_streams(st)
+    old = al_map_get_or(ss, sid, None)
+    ss1 = map_put(ss, sid, s)
+    idle_ns = acr_grpc__gs_idle_ns(st)
+    d = acr_grpc__gsstream_deadline(s)
+    add_d = (
+        al_bool((d > 0)) and
+        (al_bool((old is None)) or al_bool((not al_num_eq(acr_grpc__gsstream_deadline(old), d))))
+    )
+    add_a = (
+        (
+            al_bool((old is None)) or
+            (
+                al_bool((not al_truthy(acr_grpc__gs_awaiting_p(old)))) or
+                al_bool((not al_num_eq(acr_grpc__gsstream_rx_at(old), acr_grpc__gsstream_rx_at(s))))
+            )
+        )
+        if al_truthy(acr_grpc__gs_awaiting_p(s))
+        else None
+    )
+    ix1 = gc.gs_idx_put(
+        acr_grpc__gsconn_idx(st),
+        sid,
+        (acr_grpc__gs_stream_busy_p(old) if (not (old is None)) else None),
+        acr_grpc__gs_stream_busy_p(s),
+        acr_grpc__gs_stream_out_p(s),
+        add_d,
+        d,
+        add_a,
+        al_wrap((acr_grpc__gsstream_rx_at(s) + idle_ns))
+    )
+    cap = (lambda c: (c if (c > 128) else 128))(al_wrap((al_len(ss1) << 2)))
+    ix2 = (
+        ix1
+        if (gc.gsstreamidx_dl_n(ix1) <= cap)
+        else (
+            lambda hn:
+                gc.gs_idx_with_dl(ix1, head(hn), tail(hn))
+        )(acr_grpc__gs_dl_rebuild(ss1, map_keys(ss1), idle_ns, gc.dltip(), 0))
+    )
+    return acr_grpc__gsconn_with_idx(acr_grpc__gsconn_with_streams(st, ss1), ix2)
 
 # Largest DATA payload sent per frame, whatever SETTINGS_MAX_FRAME_SIZE the peer allows, so one frame
 # can never overshoot the per-iteration drain cap.
@@ -1139,12 +1223,16 @@ def acr_grpc__gs_drain_cap() -> int:
 # local
 # !caps: (!actors !e)
 def acr_grpc__gs_drain_from(st: AcrGrpc__GsConn, win0: int) -> AcrGrpc__GsConn:
-    r = acr_grpc__gs_drain_pass(st, map_keys(acr_grpc__gsconn_streams(st)), None)
-    if (al_truthy(acr_grpc__gspass_progressed(r)) and
-        (al_wrap((win0 - acr_grpc__gsconn_conn_send_win(acr_grpc__gspass_st(r)))) < acr_grpc__gs_drain_cap())):
-        return acr_grpc__gs_drain_from(acr_grpc__gspass_st(r), win0)
+    os = gc.gsstreamidx_out_sids(acr_grpc__gsconn_idx(st))
+    if al_num_eq(al_len(os), 0):
+        return st
     else:
-        return acr_grpc__gspass_st(r)
+        r = acr_grpc__gs_drain_pass(st, map_keys(os), None)
+        if (al_truthy(acr_grpc__gspass_progressed(r)) and
+            (al_wrap((win0 - acr_grpc__gsconn_conn_send_win(acr_grpc__gspass_st(r)))) < acr_grpc__gs_drain_cap())):
+            return acr_grpc__gs_drain_from(acr_grpc__gspass_st(r), win0)
+        else:
+            return acr_grpc__gspass_st(r)
 
 # Send queued DATA round-robin until everything is out, the windows block, or the drain cap is hit.
 # local
@@ -1152,22 +1240,35 @@ def acr_grpc__gs_drain_from(st: AcrGrpc__GsConn, win0: int) -> AcrGrpc__GsConn:
 def acr_grpc__gs_drain(st: AcrGrpc__GsConn) -> AcrGrpc__GsConn:
     return acr_grpc__gs_drain_from(st, acr_grpc__gsconn_conn_send_win(st))
 
-# True when some stream still has queued DATA the current windows allow sending.
+# True when some stream in ks still has queued DATA with a positive stream send window.
 # local
 # !caps: !e
-def acr_grpc__gs_sendable_p(st: AcrGrpc__GsConn, ks: list[int]) -> bool:
-    if ((ks is None) or (acr_grpc__gsconn_conn_send_win(st) <= 0)):
+def acr_grpc__gs_sendable_keys_p(ss: dict[int, AcrGrpc__GsStream], ks: list[int]) -> bool:
+    if (ks is None):
         return None
     elif al_truthy((
         lambda s:
             (
-                al_bool((not (acr_grpc__gsstream_out(s) is None))) and
-                al_bool((acr_grpc__gsstream_send_win(s) > 0))
+                al_bool((not (s is None))) and
+                (
+                    al_bool((not (acr_grpc__gsstream_out(s) is None))) and
+                    al_bool((acr_grpc__gsstream_send_win(s) > 0))
+                )
             )
-    )(acr_grpc__gsconn_streams(st).get(head(ks)))):
+    )(al_map_get_or(ss, head(ks), None))):
         return True
     else:
-        return acr_grpc__gs_sendable_p(st, tail(ks))
+        return acr_grpc__gs_sendable_keys_p(ss, tail(ks))
+
+# True when some stream still has queued DATA the current windows allow sending (O(1) when output queue is empty).
+# local
+# !caps: !e
+def acr_grpc__gs_sendable_p(st: AcrGrpc__GsConn) -> bool:
+    os = gc.gsstreamidx_out_sids(acr_grpc__gsconn_idx(st))
+    if ((acr_grpc__gsconn_conn_send_win(st) <= 0) or al_num_eq(al_len(os), 0)):
+        return None
+    else:
+        return acr_grpc__gs_sendable_keys_p(acr_grpc__gsconn_streams(st), map_keys(os))
 
 # Queue one encoded gRPC message on stream sid, sending the response HEADERS first if needed.
 # local
@@ -2424,58 +2525,67 @@ def acr_grpc__gs_stalled_p(s: AcrGrpc__GsStream, now: int, idle_ns: int) -> bool
         else None
     )
 
-# Expire all due RPCs and cancel stalled requests before processing another frame or handler output.
+# True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff.
+# local
+def acr_grpc__gs_dl_live_p(s: AcrGrpc__GsStream, at: int, idle_ns: int) -> bool:
+    return (
+        True
+        if ((acr_grpc__gsstream_deadline(s) > 0) and al_num_eq(at, acr_grpc__gsstream_deadline(s)))
+        else (
+            al_bool(al_num_eq(at, al_wrap((acr_grpc__gsstream_rx_at(s) + idle_ns))))
+            if al_truthy(acr_grpc__gs_awaiting_p(s))
+            else None
+        )
+    )
+
+# Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due).
 # local
 # !caps: (!actors !e)
-def acr_grpc__gs_expire_due(st: AcrGrpc__GsConn, keys: list[int], now: int) -> AcrGrpc__GsConn:
-    if (keys is None):
+def acr_grpc__gs_expire_due(st: AcrGrpc__GsConn, now: int) -> AcrGrpc__GsConn:
+    ix = acr_grpc__gsconn_idx(st)
+    h = gc.gsstreamidx_dl(ix)
+    if (al_truthy(gc.dl_empty_p(h)) or (gc.dl_top_at(h) > now)):
         return st
     else:
-        sid = head(keys)
-        s = acr_grpc__gsconn_streams(st).get(sid)
-        return acr_grpc__gs_expire_due((acr_grpc__gs_expire(st, sid, s) if al_truthy(acr_grpc__gs_expired_p(s, now)) else ((
-            acr_grpc__gs_reset(st, sid, 8)
+        at = gc.dl_top_at(h)
+        sid = gc.dl_top_sid(h)
+        st1 = acr_grpc__gsconn_with_idx(st, gc.gs_idx_pop(ix))
+        s = al_map_get_or(acr_grpc__gsconn_streams(st1), sid, None)
+        idle_ns = acr_grpc__gs_idle_ns(st1)
+        return acr_grpc__gs_expire_due((st1 if ((s is None) or (not al_truthy(acr_grpc__gs_dl_live_p(s, at, idle_ns)))) else (acr_grpc__gs_expire(st1, sid, s) if al_truthy(acr_grpc__gs_expired_p(s, now)) else ((
+            acr_grpc__gs_reset(st1, sid, 8)
             if al_truthy(acr_grpc__gsstream_resp_started(s))
-            else acr_grpc__gs_reject(st, sid, None, 1, "request idle timeout")
-        ) if al_truthy(acr_grpc__gs_stalled_p(s, now, acr_grpc__gs_idle_ns(st))) else st)), tail(keys), now)
+            else acr_grpc__gs_reject(st1, sid, None, 1, "request idle timeout")
+        ) if al_truthy(acr_grpc__gs_stalled_p(s, now, idle_ns)) else st1))), now)
 
 # Recheck expiry after a blocking receive, before accepting new work for any stream.
 # local
 # !caps: (!io !actors !e)
 def acr_grpc__gs_check_deadlines(st: AcrGrpc__GsConn) -> AcrGrpc__GsConn:
-    return acr_grpc__gs_expire_due(st, map_keys(acr_grpc__gsconn_streams(st)), net.acr_monotonic_ns())
+    return acr_grpc__gs_expire_due(st, net.acr_monotonic_ns())
 
-# Bound the next blocking operation by the earliest RPC deadline or stalled-request cutoff.
+# Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops).
 # local
-def acr_grpc__gs_next_deadline(streams: dict[int, AcrGrpc__GsStream], keys: list[int], until: int, idle_ns: int) -> int:
-    if (keys is None):
-        return until
+# !caps: !e
+def acr_grpc__gs_next_deadline(st: AcrGrpc__GsConn, until: int, idle_ns: int) -> tuple[int, AcrGrpc__GsConn]:
+    ix = acr_grpc__gsconn_idx(st)
+    h = gc.gsstreamidx_dl(ix)
+    if (al_truthy(gc.dl_empty_p(h)) or (gc.dl_top_at(h) >= until)):
+        return cons(until, st)
     else:
-        s = streams.get(head(keys))
-        d = acr_grpc__gsstream_deadline(s)
-        u1 = (gc.imin(until, d) if (d > 0) else until)
-        u2 = (
-            gc.imin(u1, al_wrap((acr_grpc__gsstream_rx_at(s) + idle_ns)))
-            if al_truthy(acr_grpc__gs_awaiting_p(s))
-            else u1
-        )
-        return acr_grpc__gs_next_deadline(streams, tail(keys), u2, idle_ns)
+        at = gc.dl_top_at(h)
+        sid = gc.dl_top_sid(h)
+        s = al_map_get_or(acr_grpc__gsconn_streams(st), sid, None)
+        if ((not (s is None)) and al_truthy(acr_grpc__gs_dl_live_p(s, at, idle_ns))):
+            return cons(at, st)
+        else:
+            return acr_grpc__gs_next_deadline(acr_grpc__gsconn_with_idx(st, gc.gs_idx_pop(ix)), until, idle_ns)
 
-# True when some stream's handler is still running: the connection then never counts as idle.
+# True when some stream's handler is still running (O(1) cached counter).
 # local
-def acr_grpc__gs_busy_p(streams: dict[int, AcrGrpc__GsStream], keys: list[int]) -> bool:
-    if (keys is None):
-        return None
-    elif al_truthy((
-        lambda s:
-            (
-                al_bool((not (acr_grpc__gsstream_watcher(s) is None))) and
-                al_bool((not al_truthy(acr_grpc__gsstream_finished(s))))
-            )
-    )(streams.get(head(keys)))):
-        return True
-    else:
-        return acr_grpc__gs_busy_p(streams, tail(keys))
+# !caps: !e
+def acr_grpc__gs_busy_p(st: AcrGrpc__GsConn) -> bool:
+    return al_bool((gc.gsstreamidx_busy(acr_grpc__gsconn_idx(st)) > 0))
 
 # Retract a timed-out emit, leaving a later emit's waiter untouched.
 # local
@@ -2529,29 +2639,32 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
     init = al_bool((not al_truthy(acr_grpc__gsconn_got_settings(st))))
     in_cont = al_bool((not al_num_eq(acr_grpc__gsconn_cont_sid(st), 0)))
     cont_until = (al_wrap((acr_grpc__gsconn_cont_at(st) + 2000000000)) if al_truthy(in_cont) else 0)
-    s0 = acr_grpc__gs_expire_due(st, map_keys(acr_grpc__gsconn_streams(st)), now)
-    sendable = acr_grpc__gs_sendable_p(s0, map_keys(acr_grpc__gsconn_streams(s0)))
+    s0 = acr_grpc__gs_expire_due(st, now)
+    sendable = acr_grpc__gs_sendable_p(s0)
     s1 = (acr_grpc__gs_drain(s0) if al_truthy(sendable) else s0)
-    ss = acr_grpc__gsconn_streams(s1)
-    keys = map_keys(ss)
-    busy = acr_grpc__gs_busy_p(ss, keys)
-    s = (
+    busy = acr_grpc__gs_busy_p(s1)
+    s1a = (
         acr_grpc__gsconn_with_progress_at(s1, now)
         if (al_truthy(busy) or (not al_num_eq(acr_grpc__gsconn_activity(s1), seen)))
         else s1
     )
-    idle_ns = acr_grpc__gs_idle_ns(s)
-    idle_at = al_wrap((acr_grpc__gsconn_progress_at(s) + idle_ns))
-    base_until = (acr_grpc__gsconn_preface_until(s) if al_truthy(init) else idle_at)
+    idle_ns = acr_grpc__gs_idle_ns(s1a)
+    idle_at = al_wrap((acr_grpc__gsconn_progress_at(s1a) + idle_ns))
+    base_until = (acr_grpc__gsconn_preface_until(s1a) if al_truthy(init) else idle_at)
     batch = (
         al_bool((turn > 0)) and
-        (al_bool((acr_grpc__gsconn_wbytes(s) > 0)) and al_bool((acr_grpc__gsconn_wbytes(s) < 16384)))
+        (
+            al_bool((acr_grpc__gsconn_wbytes(s1a) > 0)) and
+            al_bool((acr_grpc__gsconn_wbytes(s1a) < 16384))
+        )
     )
-    until = (
-        now
-        if (al_truthy(batch) or (al_truthy(sendable) and al_truthy(acr_grpc__gs_sendable_p(s, keys))))
-        else acr_grpc__gs_next_deadline(ss, keys, (gc.imin(base_until, cont_until) if al_truthy(in_cont) else base_until), idle_ns)
+    dl_res = (
+        cons(now, s1a)
+        if (al_truthy(batch) or (al_truthy(sendable) and al_truthy(acr_grpc__gs_sendable_p(s1a))))
+        else acr_grpc__gs_next_deadline(s1a, (gc.imin(base_until, cont_until) if al_truthy(in_cont) else base_until), idle_ns)
     )
+    until = head(dl_res)
+    s = tail(dl_res)
     if (al_truthy(init) and (now >= acr_grpc__gsconn_preface_until(s))):
         acr_grpc__gs_shutdown(s)
         return sym("preface-timeout")
@@ -2676,7 +2789,8 @@ def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDisp, paths: 
         0,
         {},
         None,
-        gc.gs_flood_new()
+        gc.gs_flood_new(),
+        gc.gs_idx_empty()
     )
     monitor(reader)
     return acr_grpc__gs_loop(st, reader, 0, 0)

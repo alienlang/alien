@@ -593,7 +593,9 @@ namespace acr_ets_core {
   if ((p >= n) || (p >= max_cap) || (p >= int64_t{576460752303423488LL})) {
     return p;
   } else {
-    return pow2_loop(n, al_shl(p, int64_t{1}), max_cap);
+    const auto hi = ((max_cap < int64_t{576460752303423488LL}) ? max_cap : int64_t{576460752303423488LL});
+    const auto lim = al_if((n < hi), [&]() { return n; }, [&]() { return hi; });
+    return al_shl(int64_t{1}, al_fx_sub(int64_t{64}, i64_clz(al_fx_sub(lim, int64_t{1}))));
   }
 }
 

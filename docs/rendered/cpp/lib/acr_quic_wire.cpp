@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 13 structs | 2 effectful]
+// [Alien pure view (cpp) | 175 fns, 15 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -387,10 +387,10 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
-template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
-  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
-  else { (void)b; }
-  return a;
+template <typename C> inline auto al_vec_from_list(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
+  else { (void)xs; return std::vector<AlVal>{}; }
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -525,7 +525,7 @@ inline auto al_get_if(const U& x) {
 
 namespace acr_quic_wire {
 
-// export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, fx-sat-add, fx-sat-sub, fx-sat-mul-pos, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-head, qstream-tx-pos, qstream-tx-q, qstream-tx-rq, qstream-tx-unsent, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-peer-max-udp, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qflow-with-peer-max-udp, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-priv, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-del-acked, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, stream-tx-done, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit
+// export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, fx-sat-add, fx-sat-sub, fx-sat-mul-pos, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-head, qstream-tx-pos, qstream-tx-q, qstream-tx-rq, qstream-tx-unsent, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-peer-max-udp, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qflow-with-peer-max-udp, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-priv, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-del-acked, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, stream-tx-done, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit, ranges-to-vec, range-vec-has, sidq, sidq-empty, sidq-single, sidq-empty-p, sidq-push, sidq-pop, fifoq, fifoq-empty, fifoq-empty-p, fifoq-push, fifoq-pop, fifoq-drop-eq
 
 // namespace tc = acr_tls_crypto  (import acr_tls_crypto)
 
@@ -702,6 +702,29 @@ struct QHs {
   return QHs{std::move(priv), std::move(pub), std::move(random), std::move(transcript), std::move(hs_secret), std::move(c_hs), std::move(s_hs), std::move(peer_key), std::move(step), std::move(cipher), std::move(cipher_pref)};
 }
 
+/// Deduplicated O(1)-amortized FIFO stream-id send queue.
+struct SidQ {
+  std::vector<int64_t> front;
+  std::vector<int64_t> back;
+  std::unordered_map<int64_t, bool> seen;
+};
+
+[[nodiscard]] inline SidQ make_sidq(std::vector<int64_t> front, std::vector<int64_t> back, std::unordered_map<int64_t, bool> seen) {
+  return SidQ{std::move(front), std::move(back), std::move(seen)};
+}
+
+/// Generic O(1)-amortized Okasaki FIFO queue.
+template <typename A = AlVal>
+struct FifoQ {
+  std::vector<A> front;
+  std::vector<A> back;
+};
+
+template <typename A>
+[[nodiscard]] inline FifoQ<A> make_fifoq(std::vector<A> front, std::vector<A> back) {
+  return FifoQ<A>{std::move(front), std::move(back)};
+}
+
 /// Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
 /// newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
 struct RxIns {
@@ -774,6 +797,9 @@ struct QCong;
 struct QFlow;
 struct QCnt;
 struct QHs;
+struct SidQ;
+template <typename A>
+struct FifoQ;
 struct RxIns;
 struct HdrRaw;
 struct StreamRxRes;
@@ -781,8 +807,11 @@ struct StreamResetRes;
 struct CreditRes;
 [[nodiscard]] std::string zeros_pos(int64_t n);
 [[nodiscard]] int64_t imin(int64_t a, int64_t b);
+[[nodiscard]] bool ranges_descending(std::vector<std::pair<int64_t, int64_t>> rs);
 [[nodiscard]] bool ranges_desc_loop(std::vector<std::pair<int64_t, int64_t>> rs, std::pair<int64_t, int64_t> prev);
 [[nodiscard]] int64_t pn_encode_len(int64_t pn, int64_t largest_acked);
+template <typename V = AlVal>
+[[nodiscard]] std::vector<V> list_drop_eq(std::vector<V> xs, V target, std::vector<V> acc);
 
 /// Encode the low 8 bits of v as one byte.
 [[nodiscard]] std::string b1(int64_t v) {
@@ -1427,27 +1456,37 @@ template <typename F = AlVal>
   }
 }
 
+/// Prepend reversed prefix ranges onto tail in one pass without append.
+// local
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> rev_ranges(std::vector<std::pair<int64_t, int64_t>> pre, std::vector<std::pair<int64_t, int64_t>> tail) {
+  if (al_list_empty(pre)) {
+    return tail;
+  } else {
+    return rev_ranges(al_tail(pre), al_cons(al_head(pre), tail));
+  }
+}
+
 /// Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
 [[nodiscard]] std::vector<std::pair<int64_t, int64_t>> ranges_add_loop(std::vector<std::pair<int64_t, int64_t>> rs, int64_t pn, std::vector<std::pair<int64_t, int64_t>> prefix) {
   if (al_list_empty(rs)) {
-    return al_append(al_reverse(prefix), al_list(al_cons(pn, pn)));
+    return rev_ranges(prefix, std::vector<std::pair<int64_t, int64_t>>{al_cons(pn, pn)});
   } else {
     const auto hi = al_head(al_head(rs));
     const auto lo = al_tail(al_head(rs));
     if ((pn > hi) && (al_fx_sub(pn, hi) > int64_t{1})) {
-      return al_append(al_reverse(prefix), al_cons(al_cons(pn, pn), rs));
+      return rev_ranges(prefix, al_cons(al_cons(pn, pn), rs));
     } else if ((pn > hi) && (al_fx_sub(pn, hi) == int64_t{1})) {
-      return al_append(al_reverse(prefix), al_cons(al_cons(pn, lo), al_tail(rs)));
+      return rev_ranges(prefix, al_cons(al_cons(pn, lo), al_tail(rs)));
     } else if (pn >= lo) {
-      return al_append(al_reverse(prefix), rs);
+      return rev_ranges(prefix, rs);
     } else if (al_fx_sub(lo, pn) == int64_t{1}) {
       const auto rest = al_tail(rs);
       if ((!al_list_empty(rest)) &&
         (pn > al_head(al_head(rest))) &&
         (al_fx_sub(pn, al_head(al_head(rest))) == int64_t{1})) {
-        return al_append(al_reverse(prefix), al_cons(al_cons(hi, al_tail(al_head(rest))), al_tail(rest)));
+        return rev_ranges(prefix, al_cons(al_cons(hi, al_tail(al_head(rest))), al_tail(rest)));
       } else {
-        return al_append(al_reverse(prefix), al_cons(al_cons(hi, pn), rest));
+        return rev_ranges(prefix, al_cons(al_cons(hi, pn), rest));
       }
     } else {
       return ranges_add_loop(al_tail(rs), pn, al_cons(al_head(rs), prefix));
@@ -1475,10 +1514,190 @@ template <typename F = AlVal>
   }
 }
 
-/// True when pn lies in one of the acknowledged ranges.
+/// Merge two descending range lists ordered by high bound (car) into reversed accumulator.
 // local
-[[nodiscard]] bool in_ranges(std::vector<std::pair<int64_t, int64_t>> rs, int64_t pn) {
-  return ranges_has(rs, pn);
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> merge_ranges_desc(std::vector<std::pair<int64_t, int64_t>> a, std::vector<std::pair<int64_t, int64_t>> b, std::vector<std::pair<int64_t, int64_t>> acc) {
+  if (al_list_empty(a)) {
+    return rev_ranges(acc, b);
+  } else if (al_list_empty(b)) {
+    return rev_ranges(acc, a);
+  } else if (al_head(al_head(a)) >= al_head(al_head(b))) {
+    return merge_ranges_desc(al_tail(a), b, al_cons(al_head(a), acc));
+  } else {
+    return merge_ranges_desc(a, al_tail(b), al_cons(al_head(b), acc));
+  }
+}
+
+/// Pairwise merge pass for bottom-up tail-recursive range merge sort.
+// local
+[[nodiscard]] std::vector<std::vector<std::pair<int64_t, int64_t>>> merge_range_runs(std::vector<std::vector<std::pair<int64_t, int64_t>>> runs, std::vector<std::vector<std::pair<int64_t, int64_t>>> acc) {
+  if (al_list_empty(runs)) {
+    return acc;
+  } else if (al_list_empty(al_tail(runs))) {
+    return al_cons(al_head(runs), acc);
+  } else {
+    return merge_range_runs(
+      al_tail(al_tail(runs)),
+      al_cons(merge_ranges_desc(al_head(runs), al_head(al_tail(runs)), {}), acc)
+    );
+  }
+}
+
+/// Reduce run list until one sorted descending range list remains.
+// local
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> merge_runs_all(std::vector<std::vector<std::pair<int64_t, int64_t>>> runs) {
+  if (al_list_empty(runs)) {
+    return {};
+  } else if (al_list_empty(al_tail(runs))) {
+    return al_head(runs);
+  } else {
+    return merge_runs_all(merge_range_runs(runs, {}));
+  }
+}
+
+/// Keep only non-empty ranges (lo <= hi) as singleton runs for bottom-up sort.
+// local
+[[nodiscard]] std::vector<std::vector<std::pair<int64_t, int64_t>>> valid_range_runs(std::vector<std::pair<int64_t, int64_t>> rs, std::vector<std::vector<std::pair<int64_t, int64_t>>> acc) {
+  if (al_list_empty(rs)) {
+    return acc;
+  } else {
+    const auto r = al_head(rs);
+    return valid_range_runs(
+      al_tail(rs),
+      al_if((al_tail(r) <= al_head(r)), [&]() { return al_cons(al_list(r), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Coalesce descending ranges sorted by hi into disjoint descending ranges.
+// local
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> coalesce_ranges_desc(std::vector<std::pair<int64_t, int64_t>> rs, std::pair<int64_t, int64_t> cur, std::vector<std::pair<int64_t, int64_t>> acc) {
+  if (al_list_empty(rs)) {
+    return al_reverse(al_cons(cur, acc));
+  } else {
+    const auto r = al_head(rs);
+    if (al_head(r) >= al_tail(cur)) {
+      return coalesce_ranges_desc(
+        al_tail(rs),
+        std::pair<int64_t, int64_t>{al_head(cur), imin(al_tail(cur), al_tail(r))},
+        acc
+      );
+    } else {
+      return coalesce_ranges_desc(al_tail(rs), r, al_cons(cur, acc));
+    }
+  }
+}
+
+/// Materialize a descending disjoint range vector for O(log R) range membership queries.
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> ranges_to_vec(std::vector<std::pair<int64_t, int64_t>> rs) {
+  if (al_list_empty(rs)) {
+    return std::vector<std::pair<int64_t, int64_t>>{};
+  } else if (ranges_descending(rs)) {
+    return al_vec_from_list(rs);
+  } else {
+    const auto sorted = merge_runs_all(valid_range_runs(rs, {}));
+    if (al_list_empty(sorted)) {
+      return std::vector<std::pair<int64_t, int64_t>>{};
+    } else {
+      return al_vec_from_list(coalesce_ranges_desc(al_tail(sorted), al_head(sorted), {}));
+    }
+  }
+}
+
+/// Binary search descending disjoint range vector rv[lo..hi) for pn in O(log R).
+// local
+[[nodiscard]] bool range_vec_bs(std::vector<std::pair<int64_t, int64_t>> rv, int64_t pn, int64_t lo, int64_t hi) {
+  if (lo >= hi) {
+    return false;
+  } else {
+    const auto mid = al_shr(al_fx_add(lo, hi), int64_t{1});
+    const auto r = al_at(rv, mid);
+    if (pn > al_head(r)) {
+      return range_vec_bs(rv, pn, lo, mid);
+    } else if (pn < al_tail(r)) {
+      return range_vec_bs(rv, pn, al_fx_add(mid, int64_t{1}), hi);
+    } else {
+      return true;
+    }
+  }
+}
+
+/// True when pn lies in any range of descending disjoint range vector rv in O(log R).
+[[nodiscard]] bool range_vec_has(std::vector<std::pair<int64_t, int64_t>> rv, int64_t pn) {
+  return range_vec_bs(rv, pn, int64_t{0}, al_len(rv));
+}
+
+/// Empty SidQ.
+[[nodiscard]] SidQ sidq_empty() {
+  return make_sidq(nullptr, nullptr, AlMap{});
+}
+
+/// Singleton SidQ containing sid.
+[[nodiscard]] SidQ sidq_single(int64_t sid) {
+  return make_sidq(al_list(sid), nullptr, al_put(AlMap{}, sid, true));
+}
+
+/// True when SidQ has no queued stream IDs.
+[[nodiscard]] bool sidq_empty_p(SidQ q) {
+  return (al_is_null(q.front) && al_is_null(q.back));
+}
+
+/// Enqueue sid in O(1) unless already present.
+[[nodiscard]] SidQ sidq_push(SidQ q, int64_t sid) {
+  if (al_has(q.seen, sid)) {
+    return q;
+  } else {
+    return make_sidq(q.front, al_cons(sid, q.back), al_put(q.seen, sid, true));
+  }
+}
+
+/// Pop front stream ID from a non-empty SidQ in O(1) amortized.
+[[nodiscard]] std::pair<int64_t, SidQ> sidq_pop(SidQ q) {
+  const auto f = q.front;
+  if (al_is_null(f)) {
+    const auto f1 = al_reverse(q.back);
+    const auto h = al_head(f1);
+    return std::pair<int64_t, SidQ>{h, make_sidq(al_tail(f1), nullptr, al_del(q.seen, h))};
+  } else {
+    const auto h = al_head(f);
+    return std::pair<int64_t, SidQ>{h, make_sidq(al_tail(f), q.back, al_del(q.seen, h))};
+  }
+}
+
+/// Empty generic FIFO queue.
+template <typename A = AlVal>
+[[nodiscard]] FifoQ<A> fifoq_empty() {
+  return make_fifoq(nullptr, nullptr);
+}
+
+/// True when generic FIFO queue q is empty.
+template <typename A = AlVal>
+[[nodiscard]] bool fifoq_empty_p(FifoQ<A> q) {
+  return (al_is_null(q.front) && al_is_null(q.back));
+}
+
+/// Enqueue x at the back of q in O(1).
+template <typename A = AlVal>
+[[nodiscard]] FifoQ<A> fifoq_push(FifoQ<A> q, A x) {
+  return make_fifoq(q.front, al_cons(x, q.back));
+}
+
+/// Pop the front item of non-empty queue q in O(1) amortized.
+template <typename A = AlVal>
+[[nodiscard]] std::pair<A, FifoQ<A>> fifoq_pop(FifoQ<A> q) {
+  const auto f = q.front;
+  if (al_is_null(f)) {
+    const auto f1 = al_reverse(q.back);
+    return std::pair<A, FifoQ<A>>{al_head(f1), make_fifoq(al_tail(f1), nullptr)};
+  } else {
+    return std::pair<A, FifoQ<A>>{al_head(f), make_fifoq(al_tail(f), q.back)};
+  }
+}
+
+/// Remove all occurrences equal to target from q while preserving FIFO order.
+template <typename A = AlVal>
+[[nodiscard]] FifoQ<A> fifoq_drop_eq(FifoQ<A> q, A target) {
+  return make_fifoq(list_drop_eq(q.front, target, {}), list_drop_eq(q.back, target, {}));
 }
 
 /// Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
@@ -2471,17 +2690,17 @@ template <typename F = AlVal>
   }
 }
 
-/// In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
+/// In-flight packets of ps (ascending) inside any range of rv, prepended to acc (so in descending order).
 // local
 template <typename F = AlVal>
-[[nodiscard]] std::vector<QSent<F>> acked_scan(std::vector<QSent<F>> ps, std::vector<std::pair<int64_t, int64_t>> rs, std::vector<QSent<F>> acc) {
+[[nodiscard]] std::vector<QSent<F>> acked_scan(std::vector<QSent<F>> ps, std::vector<std::pair<int64_t, int64_t>> rv, std::vector<QSent<F>> acc) {
   if (al_list_empty(ps)) {
     return acc;
   } else {
     return acked_scan(
       al_tail(ps),
-      rs,
-      al_if(in_ranges(rs, al_head(ps).pn), [&]() { return al_cons(al_head(ps), acc); }, [&]() { return acc; })
+      rv,
+      al_if(range_vec_has(rv, al_head(ps).pn), [&]() { return al_cons(al_head(ps), acc); }, [&]() { return acc; })
     );
   }
 }
@@ -2503,13 +2722,13 @@ template <typename F = AlVal>
 
 /// In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
 /// and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-/// over every packet in flight; any other range list (built only by local callers) is scanned in full.
+/// over every packet in flight; any other range list is sorted and queried in O((R + P) log R).
 template <typename F = AlVal>
 [[nodiscard]] std::vector<QSent<F>> acked_packets(SentTree<F> sent, std::vector<std::pair<int64_t, int64_t>> rs) {
   if (ranges_descending(rs)) {
     return acked_ranges_loop(sent, al_reverse(rs), {});
   } else {
-    return acked_scan(al_reverse(sn_all(sent, {})), rs, {});
+    return acked_scan(al_reverse(sn_all(sent, {})), ranges_to_vec(rs), {});
   }
 }
 
@@ -2795,7 +3014,7 @@ template <typename V = AlVal>
 }
 
 /// Remove all entries equal to target from xs, preserving order.
-template <typename V = AlVal>
+template <typename V>
 [[nodiscard]] std::vector<V> list_drop_eq(std::vector<V> xs, V target, std::vector<V> acc) {
   if (al_list_empty(xs)) {
     return al_reverse(acc);

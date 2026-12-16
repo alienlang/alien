@@ -741,7 +741,10 @@
 
   ;; Smallest power of two in [4096, 16777216] that is at least v (keeps strbuf growth on the exact 4 KiB doubling ladder).
   (def- pow2-up-4k ((v i64) (p i64)) -> i64
-    (if (or (fx>= p v) (fx>= p 16777216)) p (pow2-up-4k v (fxshl p 1))))
+    (cond
+      ((or (fx>= p v) (fx>= p 16777216)) p)
+      ((fx>= v 16777216) 16777216)
+      (t (fxshl 1 (fx- 64 (i64-clz (fx- v 1)))))))
 
   ;; Cap-bounded, power-of-two aligned initial strbuf capacity hint over src[start..end) (8x input, capped at 16 MiB).
   ;; Falls back to <= 4096 B on short inputs or reserved first-block BTYPE == 3 to avoid speculative reservation.

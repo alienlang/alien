@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 23 structs | 79 effectful]
+// [Alien pure view (rust) | 130 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2883,16 +2883,25 @@ pub mod acr_reload {
         FleetItem { worker, reserved, upgrade, error }
     }
 
-    /// True when some pid occurs twice in the worker list.
+    /// Scan workers against seen map in O(N) to detect duplicate pids.
     // local
-    fn fleet_dup_p<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>) -> bool {
+    fn fleet_dup_go<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>, seen: HashMap<ReloadSrvPid<S, Q, R, K, X>, bool>) -> bool {
         if workers.is_none() {
             None
-        } else if al_truthy(&(member(head(workers), tail(workers)))) {
-            true
         } else {
-            fleet_dup_p(tail(workers))
+            let w = head(workers);
+            if seen.contains_key(w) {
+                true
+            } else {
+                fleet_dup_go(tail(workers), map_put(seen, w, true))
+            }
         }
+    }
+
+    /// True when some pid occurs twice in the worker list in O(N).
+    // local
+    fn fleet_dup_p<S, Q, R, K, X>(workers: Vec<ReloadSrvPid<S, Q, R, K, X>>) -> bool {
+        fleet_dup_go(workers, HashMap::new())
     }
 
     /// Reserve and query every worker before starting migration; nil status is a failure, not a skip.

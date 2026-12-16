@@ -525,8 +525,15 @@
   (def- le-unsigned ((s str) (p i64) (k i64) (acc int)) -> int
     (if (fx< k 0) acc (le-unsigned s p (fx- k 1) (+ (* acc 256) (byte s (fx+ p k))))))
 
-  ;; 256^n as an exact integer.
-  (def- expt-256 ((n i64) (i i64) (acc int)) -> int (if (fx>= i n) acc (expt-256 n (fx+ i 1) (* acc 256))))
+  ;; Binary exponentiation loop: acc * b^k in O(log k).
+  (def- expt-bin ((k i64) (b int) (acc int)) -> int
+    (cond
+      ((fx<= k 0) acc)
+      ((fx= (fxand k 1) 1) (expt-bin (fxshr k 1) (* b b) (* acc b)))
+      (t (expt-bin (fxshr k 1) (* b b) acc))))
+
+  ;; 256^n as an exact integer in O(log n).
+  (def- expt-256 ((n i64) (i i64) (acc int)) -> int (expt-bin (fx- n i) 256 acc))
 
   ;; Child index range (start . end) of entry i of a list, large list, map or fixed-size list ((0 . 0) when null or
   ;; dictionary-encoded).
