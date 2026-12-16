@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 196 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -543,7 +543,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_word_u64_scan_tm_ops(auto ops, auto subst, auto ucands, auto bpm, auto bad, auto deps);
 [[nodiscard]] AlVal xa_word_u64_scan_edge_deps(auto args, auto qs, auto subst, auto ucands, auto bad, auto deps);
 [[nodiscard]] AlVal xa_word_u64_filter_names(auto ps, auto kset, auto acc);
-[[nodiscard]] AlVal xa_word_u64_eq_prune_ps(auto ps, auto j, auto edges, auto subst, auto canon_set, auto need, auto kset, auto mb, auto valtbl, auto blocks, auto dkmap, auto chg);
+[[nodiscard]] AlVal xa_word_u64_eq_prune_ps(auto ps, auto j, auto edges, auto subst, auto canon_set, auto need, auto kset, auto fixp, auto mb, auto valtbl, auto blocks, auto dkmap, auto chg);
 [[nodiscard]] AlVal xa_word_u64_scan_elide(auto blocks, auto b, auto nb, auto valtbl, auto subst, auto def_blk, auto canon_set, auto signed_set, auto kmap, auto uconv, auto bpm, auto must_box);
 [[nodiscard]] AlVal xa_word_u64_scan_elide_is(auto insts, auto i, auto n, auto b, auto valtbl, auto subst, auto def_blk, auto canon_set, auto signed_set, auto kmap, auto must_box);
 [[nodiscard]] AlVal xa_word_u64_mat_blk(auto ps, auto uconv, auto st);
@@ -5353,6 +5353,187 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+/// or an already-seeded param in `real`) at parameter index `j`.
+// local
+[[nodiscard]] AlVal xa_word_u64_edges_real_p(auto edges, auto j, auto subst, auto canon_set, auto real, auto valtbl, auto blocks, auto dkmap) {
+  if (al_is_null(edges)) {
+    return nullptr;
+  } else {
+    const auto a = al_nth(j, al_tail(al_head(edges)));
+    const auto cc = xa_word_u64_const_canon(a, valtbl, blocks, dkmap);
+    if (al_eq(cc, al_sym("big"))) {
+      return true;
+    } else if (al_eq(xa_air_v_op_tag(a), al_sym("var")) &&
+      al_truthy([&]() -> AlVal {
+        const auto rv = xa_air_h2l_resolve_var(xa_air_v_op_arg1(a), subst, int64_t{0});
+        return al_or(xa_sb_has_p(rv, canon_set), [&]() -> AlVal { return xa_sb_has_p(rv, real); });
+      }())) {
+      return true;
+    } else {
+      return xa_word_u64_edges_real_p(
+        al_tail(edges),
+        j,
+        subst,
+        canon_set,
+        real,
+        valtbl,
+        blocks,
+        dkmap
+      );
+    }
+  }
+}
+
+/// One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`.
+// local
+[[nodiscard]] AlVal xa_word_u64_real_step_ps(auto ps, auto j, auto edges, auto subst, auto canon_set, auto ucands, auto real, auto valtbl, auto blocks, auto dkmap, auto chg) {
+  if (al_is_null(ps)) {
+    return al_cons(real, chg);
+  } else {
+    const auto pnm = al_nth(int64_t{0}, al_head(ps));
+    if (al_truthy(xa_sb_has_p(pnm, ucands)) &&
+      (!(al_truthy(xa_sb_has_p(pnm, real)))) &&
+      al_truthy(xa_word_u64_edges_real_p(edges, j, subst, canon_set, real, valtbl, blocks, dkmap))) {
+      return xa_word_u64_real_step_ps(
+        al_tail(ps),
+        al_fx_add(j, int64_t{1}),
+        edges,
+        subst,
+        canon_set,
+        ucands,
+        xa_sb_put(pnm, true, real),
+        valtbl,
+        blocks,
+        dkmap,
+        true
+      );
+    } else {
+      return xa_word_u64_real_step_ps(
+        al_tail(ps),
+        al_fx_add(j, int64_t{1}),
+        edges,
+        subst,
+        canon_set,
+        ucands,
+        real,
+        valtbl,
+        blocks,
+        dkmap,
+        chg
+      );
+    }
+  }
+}
+
+/// Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability.
+// local
+[[nodiscard]] AlVal xa_word_u64_real_step(auto blocks, auto b, auto nb, auto emap, auto subst, auto canon_set, auto ucands, auto real, auto valtbl, auto dkmap, auto chg) {
+  if (b >= nb) {
+    return al_cons(real, chg);
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto ps = xa_air_blk_params(blk);
+    const auto edges = xa_sb_get_val(xa_air_blk_name(blk), emap);
+    const auto r = [&]() -> AlVal {
+      if (al_is_pair(ps) && al_is_pair(edges)) {
+        return xa_word_u64_real_step_ps(
+          ps,
+          int64_t{0},
+          edges,
+          subst,
+          canon_set,
+          ucands,
+          real,
+          valtbl,
+          blocks,
+          dkmap,
+          chg
+        );
+      } else {
+        return al_cons(real, chg);
+      }
+    }();
+    return xa_word_u64_real_step(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      emap,
+      subst,
+      canon_set,
+      ucands,
+      al_head(r),
+      valtbl,
+      dkmap,
+      al_tail(r)
+    );
+  }
+}
+
+/// Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer.
+// local
+[[nodiscard]] AlVal xa_word_u64_real_fix(auto blocks, auto nb, auto emap, auto subst, auto canon_set, auto ucands, auto real, auto valtbl, auto dkmap) {
+  const auto r = xa_word_u64_real_step(
+    blocks,
+    int64_t{1},
+    nb,
+    emap,
+    subst,
+    canon_set,
+    ucands,
+    real,
+    valtbl,
+    dkmap,
+    nullptr
+  );
+  if (al_truthy(al_tail(r))) {
+    return xa_word_u64_real_fix(
+      blocks,
+      nb,
+      emap,
+      subst,
+      canon_set,
+      ucands,
+      al_head(r),
+      valtbl,
+      dkmap
+    );
+  } else {
+    return al_head(r);
+  }
+}
+
+/// Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`.
+// local
+[[nodiscard]] AlVal xa_word_u64_split_real(auto ks, auto u0, auto real, auto uc1, auto fixp) {
+  if (al_is_null(ks)) {
+    return al_cons(uc1, fixp);
+  } else {
+    const auto k = al_head(ks);
+    if (al_truthy(xa_sb_has_p(k, real))) {
+      return xa_word_u64_split_real(
+        al_tail(ks),
+        u0,
+        real,
+        xa_sb_put(k, xa_sb_get_val(k, u0), uc1),
+        fixp
+      );
+    } else {
+      return xa_word_u64_split_real(al_tail(ks), u0, real, uc1, xa_sb_put(k, true, fixp));
+    }
+  }
+}
+
+/// Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`.
+// local
+[[nodiscard]] AlVal xa_word_u64_mark_fixp(auto ks, auto kmap) {
+  if (al_is_null(ks)) {
+    return kmap;
+  } else {
+    return xa_word_u64_mark_fixp(al_tail(ks), xa_sb_put(al_head(ks), "fix", kmap));
+  }
+}
+
 /// Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`).
 [[nodiscard]] AlVal xa_word_u64_mark_box(auto stk, auto subst, auto ucands, auto acc) {
   if (al_is_null(stk)) {
@@ -5581,10 +5762,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
-/// fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
-/// Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
-[[nodiscard]] AlVal xa_word_u64_eq_edge_ok_p(auto a, auto subst, auto canon_set, auto kset, auto mb, auto valtbl, auto blocks, auto dkmap) {
+/// True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod).
+[[nodiscard]] AlVal xa_word_u64_eq_edge_ok_p(auto a, auto subst, auto canon_set, auto kset, auto fixp, auto mb, auto valtbl, auto blocks, auto dkmap) {
   const auto cc = xa_word_u64_const_canon(a, valtbl, blocks, dkmap);
   if (al_eq(cc, al_sym("fix"))) {
     return true;
@@ -5597,10 +5776,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_or(
       xa_sb_has_p(rv, kset),
       [&]() -> AlVal {
-        return al_and(
-          xa_sb_has_p(rv, canon_set),
+        return al_or(
+          xa_sb_has_p(rv, fixp),
           [&]() -> AlVal {
-            return (!(al_truthy(xa_sb_has_p(rv, mb))));
+            return al_and(
+              xa_sb_has_p(rv, canon_set),
+              [&]() -> AlVal {
+                return (!(al_truthy(xa_sb_has_p(rv, mb))));
+              }
+            );
           }
         );
       }
@@ -5609,7 +5793,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every incoming edge at param index `j` passes an `eq`-safe argument.
-[[nodiscard]] AlVal xa_word_u64_eq_edges_ok(auto edges, auto j, auto subst, auto canon_set, auto kset, auto mb, auto valtbl, auto blocks, auto dkmap) {
+[[nodiscard]] AlVal xa_word_u64_eq_edges_ok(auto edges, auto j, auto subst, auto canon_set, auto kset, auto fixp, auto mb, auto valtbl, auto blocks, auto dkmap) {
   if (al_is_null(edges)) {
     return true;
   } else if (al_truthy(xa_word_u64_eq_edge_ok_p(
@@ -5617,6 +5801,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     subst,
     canon_set,
     kset,
+    fixp,
     mb,
     valtbl,
     blocks,
@@ -5628,6 +5813,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       subst,
       canon_set,
       kset,
+      fixp,
       mb,
       valtbl,
       blocks,
@@ -5639,7 +5825,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity.
-[[nodiscard]] AlVal xa_word_u64_eq_prune_blks(auto blocks, auto b, auto nb, auto emap, auto subst, auto canon_set, auto need, auto kset, auto mb, auto valtbl, auto dkmap, auto chg) {
+[[nodiscard]] AlVal xa_word_u64_eq_prune_blks(auto blocks, auto b, auto nb, auto emap, auto subst, auto canon_set, auto need, auto kset, auto fixp, auto mb, auto valtbl, auto dkmap, auto chg) {
   if (b >= nb) {
     return al_cons(kset, chg);
   } else {
@@ -5656,6 +5842,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           canon_set,
           need,
           kset,
+          fixp,
           mb,
           valtbl,
           blocks,
@@ -5675,6 +5862,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       canon_set,
       need,
       al_head(r),
+      fixp,
       mb,
       valtbl,
       dkmap,
@@ -5684,14 +5872,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check parameters of one block against `need` and `eq`-safety.
-[[nodiscard]] AlVal xa_word_u64_eq_prune_ps(auto ps, auto j, auto edges, auto subst, auto canon_set, auto need, auto kset, auto mb, auto valtbl, auto blocks, auto dkmap, auto chg) {
+[[nodiscard]] AlVal xa_word_u64_eq_prune_ps(auto ps, auto j, auto edges, auto subst, auto canon_set, auto need, auto kset, auto fixp, auto mb, auto valtbl, auto blocks, auto dkmap, auto chg) {
   if (al_is_null(ps)) {
     return al_cons(kset, chg);
   } else {
     const auto pnm = al_nth(int64_t{0}, al_head(ps));
     if ((!(al_truthy(xa_sb_has_p(pnm, need)))) ||
       (!(al_truthy(xa_sb_has_p(pnm, kset)))) ||
-      al_truthy(xa_word_u64_eq_edges_ok(edges, j, subst, canon_set, kset, mb, valtbl, blocks, dkmap))) {
+      al_truthy(xa_word_u64_eq_edges_ok(
+        edges,
+        j,
+        subst,
+        canon_set,
+        kset,
+        fixp,
+        mb,
+        valtbl,
+        blocks,
+        dkmap
+      ))) {
       return xa_word_u64_eq_prune_ps(
         al_tail(ps),
         al_fx_add(j, int64_t{1}),
@@ -5700,6 +5899,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         canon_set,
         need,
         kset,
+        fixp,
         mb,
         valtbl,
         blocks,
@@ -5715,6 +5915,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         canon_set,
         need,
         al_del(kset, pnm),
+        fixp,
         mb,
         valtbl,
         blocks,
@@ -5726,7 +5927,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-[[nodiscard]] AlVal xa_word_u64_eq_fix(auto blocks, auto nb, auto emap, auto subst, auto def_blk, auto canon_set, auto signed_set, auto kmap, auto bpm, auto valtbl, auto dkmap, auto deps, auto rets, auto mat, auto mbox, auto kset) {
+[[nodiscard]] AlVal xa_word_u64_eq_fix(auto blocks, auto nb, auto emap, auto subst, auto def_blk, auto canon_set, auto signed_set, auto kmap, auto bpm, auto valtbl, auto dkmap, auto deps, auto rets, auto mat, auto mbox, auto kset, auto fixp) {
   const auto mb = xa_word_u64_scan_elide(
     blocks,
     int64_t{0},
@@ -5767,6 +5968,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         canon_set,
         need,
         kset,
+        fixp,
         mb,
         valtbl,
         dkmap,
@@ -5791,7 +5993,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       rets,
       mat,
       mbox,
-      xa_air_h2l_fp_prune_fix(deps, al_head(pr))
+      xa_air_h2l_fp_prune_fix(deps, al_head(pr)),
+      fixp
     );
   } else {
     return al_cons(kset, mb);
@@ -6074,7 +6277,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }();
-    const auto uc1 = [&]() -> AlVal {
+    const auto u0 = [&]() -> AlVal {
       if (al_len(uc0) == int64_t{0}) {
         return uc0;
       } else {
@@ -6091,6 +6294,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }();
+    const auto sp = [&]() -> AlVal {
+      if (al_len(u0) == int64_t{0}) {
+        return al_cons(u0, AlMap{});
+      } else {
+        return xa_word_u64_split_real(
+          al_map_keys(u0),
+          u0,
+          xa_word_u64_real_fix(
+            blocks,
+            nb,
+            al_head(escan),
+            subst,
+            canon_set,
+            u0,
+            AlMap{},
+            valtbl,
+            dkmap
+          ),
+          AlMap{},
+          AlMap{}
+        );
+      }
+    }();
+    const auto uc1 = al_head(sp);
+    const auto fixp = al_tail(sp);
+    const auto kmap1 = al_if((al_len(fixp) == int64_t{0}), [&]() { return kmap; }, [&]() { return xa_word_u64_mark_fixp(al_map_keys(fixp), kmap); });
     const auto sr = [&]() -> AlVal {
       if (al_len(uc1) == int64_t{0}) {
         return al_list(AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{});
@@ -6103,7 +6332,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           subst,
           valtbl,
           uc1,
-          kmap,
+          kmap1,
           bpm,
           er,
           AlMap{},
@@ -6150,7 +6379,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       def_blk,
       canon_set,
       signed_set,
-      kmap,
+      kmap1,
       bpm,
       valtbl,
       dkmap,
@@ -6158,7 +6387,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{2}, sr),
       al_nth(int64_t{3}, sr),
       al_nth(int64_t{4}, sr),
-      al_nth(int64_t{0}, sr)
+      al_nth(int64_t{0}, sr),
+      fixp
     );
     const auto kset = al_head(eqr);
     const auto mb = al_tail(eqr);
@@ -6175,7 +6405,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto elide = xa_air_h2l_build_elide_set(cands, mb, AlMap{});
-    const auto st1 = xa_air_h2l_st_set_elideu64(st, elide);
+    const auto st0k = al_if((al_len(fixp) == int64_t{0}), [&]() { return st; }, [&]() { return xa_air_h2l_st_set_kinds(st, kmap1, xa_air_h2l_st_dkmap(st)); });
+    const auto st1 = xa_air_h2l_st_set_elideu64(st0k, elide);
     if (al_len(kset) == int64_t{0}) {
       return al_cons(nullptr, st1);
     } else {

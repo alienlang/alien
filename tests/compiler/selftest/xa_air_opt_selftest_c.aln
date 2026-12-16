@@ -2407,7 +2407,8 @@
           (xa-air-opt-licm-st-fails
             (cons (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "p2-audit-fixture-verify")
               (append (xa-air-opt-p2-st-checks m-iso "p2-iso")
-                (append (xa-air-opt-p2-st-checks m-full "p2-full") (xa-air-opt-p2-r2-reg-checks))))
+                (append (xa-air-opt-p2-st-checks m-full "p2-full")
+                  (append (xa-air-opt-p2-r2-reg-checks) (xa-air-opt-u64-ct-reg-checks)))))
             nil))))))
 
 ;; Count instructions with opcode `op` inside the named block `bnm` of function `fn` (-1 if block absent).
@@ -2531,3 +2532,90 @@
                                        (not (xa-air-opt-p2-has-lhk-p f-dm 4294967295)))
             "p2-o2-demanded-before-hoist")
           (xa-air-opt-kb-st-check (xa-air-opt-p2-has-lhk-p f-hk 34359738360) "p2-o2-hoist-live-and-kept"))))))
+
+;; Count `call.rt` instructions targeting runtime helper `sym` across all blocks of function `fn`.
+(def- xa-air-opt-u64-rt-cnt (fn sym)
+  (xa-air-opt-u64-rt-blks (xa-air-fn-blocks fn) 0 sym 0))
+
+;; Walk blocks `b..` counting `call.rt (sym <sym>)` instructions.
+(def- xa-air-opt-u64-rt-blks ((blks vec) (b i64) sym (acc i64))
+  (if (fx>= b (vec-len blks)) acc
+    (xa-air-opt-u64-rt-blks blks (fx+ b 1) sym
+      (xa-air-opt-u64-rt-is (xa-air-blk-insts (vec-ref blks b)) 0 sym acc))))
+
+;; Walk instructions `i..` counting `call.rt (sym <sym>)` instructions.
+(def- xa-air-opt-u64-rt-is ((is vec) (i i64) sym (acc i64))
+  (if (fx>= i (vec-len is)) acc
+    (let* ((ins (vec-ref is i)) (as (xa-air-inst-args ins))
+           (hit (and (equal (str (xa-air-inst-op ins)) "call.rt") (pairp as)
+                     (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                     (equal (str (xa-air-v-op-arg1 (car as))) sym))))
+      (xa-air-opt-u64-rt-is is (fx+ i 1) sym (if hit (fx+ acc 1) acc)))))
+
+;; AIR-H fixtures pinning u64 param split (`fixp` vs `real`) and i64-vec copy+popcnt cold `rt_i64_to_val`.
+(def- xa-air-opt-u64-ct-reg-src ()
+  (cat
+    "(air-module u64_ct_reg\n"
+    "  (func u64_fix_only ((f val) (x val (fix))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div))\n"
+    "    (block entry ((f val) (x val (fix)))\n"
+    "      (= (c b1) (h.null? f))\n"
+    "      (br c b1 b2))\n"
+    "    (block b1 () (= (k1 val) (h.const (i 209))) (jump m k1))\n"
+    "    (block b2 () (= (k2 val) (h.const (i 211))) (jump m k2))\n"
+    "    (block m ((p val))\n"
+    "      (= (pc val) (call.rt (sym rt_b_i64_popcnt) x))\n"
+    "      (= (r val) (h.fx.add p pc))\n"
+    "      (ret r)))\n"
+    "  (func u64_fix_into_real ((f1 val) (f2 val) (x val (fix))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div))\n"
+    "    (block entry ((f1 val) (f2 val) (x val (fix)))\n"
+    "      (= (c1 b1) (h.null? f1))\n"
+    "      (br c1 a1 a2))\n"
+    "    (block a1 () (= (k1 val) (h.const (i 209))) (jump mp k1))\n"
+    "    (block a2 () (= (k2 val) (h.const (i 211))) (jump mp k2))\n"
+    "    (block mp ((p val))\n"
+    "      (= (c2 b1) (h.null? f2))\n"
+    "      (br c2 b1 b2))\n"
+    "    (block b1 () (jump mq p))\n"
+    "    (block b2 ()\n"
+    "      (= (ux val) (call.rt (sym rt_b_u64) x))\n"
+    "      (= (k5 val) (h.const (i 5)))\n"
+    "      (= (ua val) (call.rt (sym rt_b_u64_add) ux k5))\n"
+    "      (jump mq ua))\n"
+    "    (block mq ((q val))\n"
+    "      (= (pc val) (call.rt (sym rt_b_i64_popcnt) q))\n"
+    "      (ret pc)))\n"
+    "  (func u64_copy_popcnt ((src val ((kind i64-vec))) (dst val ((kind i64-vec))) (i val (fix))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div))\n"
+    "    (block entry ((src val ((kind i64-vec))) (dst val ((kind i64-vec))) (i val (fix)))\n"
+    "      (= (w val) (call.rt (sym rt_b_i64_vec_ref) src i))\n"
+    "      (= (pc val) (call.rt (sym rt_b_i64_popcnt) w))\n"
+    "      (= (d2 val) (call.rt (sym rt_fbip_i64_vec_set) dst i w))\n"
+    "      (ret pc))))\n"))
+
+;; Verify H->L lowering of u64 fixnum-only params, fixp->real joins, and unboxed i64-vec copy+popcnt.
+(def- xa-air-opt-u64-ct-reg-checks ()
+  (let ((pr (xa-air-parse-str (xa-air-opt-u64-ct-reg-src))))
+    (if (xa-air-err-p pr)
+      (list (xa-air-opt-kb-st-check nil "u64-ct-reg-parse"))
+      (let* ((mh (cdr pr))
+             (vh-ok (not (null (car (xa-air-verify-mod mh)))))
+             (lr (xa-air-h2l-mod mh)))
+        (if (xa-air-err-p lr)
+          (list (xa-air-opt-kb-st-check nil "u64-ct-reg-lower"))
+          (let* ((ml (cdr lr))
+                 (f-fix (xa-air-opt-licm-st-find-fn ml "u64_fix_only"))
+                 (f-join (xa-air-opt-licm-st-find-fn ml "u64_fix_into_real"))
+                 (f-copy (xa-air-opt-licm-st-find-fn ml "u64_copy_popcnt")))
+            (list
+              (xa-air-opt-kb-st-check (and vh-ok (not (null (car (xa-air-verify-mod ml))))) "u64-ct-reg-verify")
+              (xa-air-opt-kb-st-check (fx= (xa-air-opt-u64-rt-cnt f-fix "rt_w1d_u64_to_val") 0) "u64-fix-only-no-u64-box")
+              (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-u64-rt-cnt f-join "rt_w1d_u64_to_val") 0)
+                                           (fx= (xa-air-opt-u64-rt-cnt f-join "rt_w1d_val_to_low_u64") 0))
+                "u64-fix-into-real-unboxed")
+              (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-u64-rt-cnt f-copy "rt_b_i64_vec_ref") 0)
+                                           (fx= (xa-air-opt-kb-st-ops ml "u64_copy_popcnt" "l.mul.ovf") 0)
+                                           (fx= (xa-air-opt-u64-rt-cnt f-copy "rt_w1d_i64_to_val") 0)
+                                           (fx= (xa-air-opt-u64-rt-cnt f-copy "rt_i64_to_val") 1))
+                "u64-copy-popcnt-elided-rt-i64"))))))))

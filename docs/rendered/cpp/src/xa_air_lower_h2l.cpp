@@ -2479,7 +2479,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto bx = xa_air_h2l_emit_fresh(
       "val",
       "call.rt",
-      al_list(al_list(al_sym("imm-sym"), "rt_w1d_i64_to_val"), al_list(al_sym("var"), u64_x)),
+      al_list(al_list(al_sym("imm-sym"), "rt_i64_to_val"), al_list(al_sym("var"), u64_x)),
       st
     );
     return xa_air_h2l_emit_dst(

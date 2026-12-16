@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 196 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3531,6 +3531,102 @@ function xaWordU64EdgeFix(blocks, nb, emap, subst, defBlk, canonSet, ucands, val
   }
 }
 
+/**
+ * True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+ * or an already-seeded param in `real`) at parameter index `j`.
+ */
+// local
+function xaWordU64EdgesRealP(edges, j, subst, canonSet, real, valtbl, blocks, dkmap) {
+  if ((edges === null)) {
+    return null;
+  } else {
+    const a = nth(j, tail(head(edges)));
+    const cc = xaWordU64ConstCanon(a, valtbl, blocks, dkmap);
+    if (al_eq(cc, sym("big"))) {
+      return true;
+    } else if ((al_eq(xaAirVOpTag(a), sym("var")) &&
+      al_truthy((() => {
+        const rv = xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0n);
+        return al_or(xaSbHasP(rv, canonSet), () => xaSbHasP(rv, real));
+      })()))) {
+      return true;
+    } else {
+      return xaWordU64EdgesRealP(tail(edges), j, subst, canonSet, real, valtbl, blocks, dkmap);
+    }
+  }
+}
+
+/** One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`. */
+// local
+function xaWordU64RealStepPs(ps, j, edges, subst, canonSet, ucands, real, valtbl, blocks, dkmap, chg) {
+  if ((ps === null)) {
+    return cons(real, chg);
+  } else {
+    const pnm = nth(0n, head(ps));
+    if ((al_truthy(xaSbHasP(pnm, ucands)) &&
+      (!(al_truthy(xaSbHasP(pnm, real)))) &&
+      al_truthy(xaWordU64EdgesRealP(edges, j, subst, canonSet, real, valtbl, blocks, dkmap)))) {
+      return xaWordU64RealStepPs(tail(ps), al_wrap((j + 1n)), edges, subst, canonSet, ucands, xaSbPut(pnm, true, real), valtbl, blocks, dkmap, true);
+    } else {
+      return xaWordU64RealStepPs(tail(ps), al_wrap((j + 1n)), edges, subst, canonSet, ucands, real, valtbl, blocks, dkmap, chg);
+    }
+  }
+}
+
+/** Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability. */
+// local
+function xaWordU64RealStep(blocks, b, nb, emap, subst, canonSet, ucands, real, valtbl, dkmap, chg) {
+  if ((b >= nb)) {
+    return cons(real, chg);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const ps = xaAirBlkParams(blk);
+    const edges = xaSbGetVal(xaAirBlkName(blk), emap);
+    const r = (
+      (pairp(ps) && pairp(edges))
+        ? xaWordU64RealStepPs(ps, 0n, edges, subst, canonSet, ucands, real, valtbl, blocks, dkmap, chg)
+        : cons(real, chg)
+    );
+    return xaWordU64RealStep(blocks, al_wrap((b + 1n)), nb, emap, subst, canonSet, ucands, head(r), valtbl, dkmap, tail(r));
+  }
+}
+
+/** Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer. */
+// local
+function xaWordU64RealFix(blocks, nb, emap, subst, canonSet, ucands, real, valtbl, dkmap) {
+  const r = xaWordU64RealStep(blocks, 1n, nb, emap, subst, canonSet, ucands, real, valtbl, dkmap, null);
+  if (al_truthy(tail(r))) {
+    return xaWordU64RealFix(blocks, nb, emap, subst, canonSet, ucands, head(r), valtbl, dkmap);
+  } else {
+    return head(r);
+  }
+}
+
+/** Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`. */
+// local
+function xaWordU64SplitReal(ks, u0, real, uc1, fixp) {
+  if ((ks === null)) {
+    return cons(uc1, fixp);
+  } else {
+    const k = head(ks);
+    if (al_truthy(xaSbHasP(k, real))) {
+      return xaWordU64SplitReal(tail(ks), u0, real, xaSbPut(k, xaSbGetVal(k, u0), uc1), fixp);
+    } else {
+      return xaWordU64SplitReal(tail(ks), u0, real, uc1, xaSbPut(k, true, fixp));
+    }
+  }
+}
+
+/** Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`. */
+// local
+function xaWordU64MarkFixp(ks, kmap) {
+  if ((ks === null)) {
+    return kmap;
+  } else {
+    return xaWordU64MarkFixp(tail(ks), xaSbPut(head(ks), "fix", kmap));
+  }
+}
+
 /** Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`). */
 function xaWordU64MarkBox(stk, subst, ucands, acc) {
   if ((stk === null)) {
@@ -3667,12 +3763,8 @@ function xaWordU64FilterNames(ps, kset, acc) {
   }
 }
 
-/**
- * True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
- * fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
- * Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
- */
-function xaWordU64EqEdgeOkP(a, subst, canonSet, kset, mb, valtbl, blocks, dkmap) {
+/** True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod). */
+function xaWordU64EqEdgeOkP(a, subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap) {
   const cc = xaWordU64ConstCanon(a, valtbl, blocks, dkmap);
   if (al_eq(cc, sym("fix"))) {
     return true;
@@ -3684,24 +3776,27 @@ function xaWordU64EqEdgeOkP(a, subst, canonSet, kset, mb, valtbl, blocks, dkmap)
     const rv = xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0n);
     return al_or(
       xaSbHasP(rv, kset),
-      () => (al_truthy(xaSbHasP(rv, canonSet)) ? al_bool((!(al_truthy(xaSbHasP(rv, mb))))) : null)
+      () => al_or(
+        xaSbHasP(rv, fixp),
+        () => (al_truthy(xaSbHasP(rv, canonSet)) ? al_bool((!(al_truthy(xaSbHasP(rv, mb))))) : null)
+      )
     );
   }
 }
 
 /** True when every incoming edge at param index `j` passes an `eq`-safe argument. */
-function xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap) {
+function xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap) {
   if ((edges === null)) {
     return true;
-  } else if (al_truthy(xaWordU64EqEdgeOkP(nth(j, tail(head(edges))), subst, canonSet, kset, mb, valtbl, blocks, dkmap))) {
-    return xaWordU64EqEdgesOk(tail(edges), j, subst, canonSet, kset, mb, valtbl, blocks, dkmap);
+  } else if (al_truthy(xaWordU64EqEdgeOkP(nth(j, tail(head(edges))), subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap))) {
+    return xaWordU64EqEdgesOk(tail(edges), j, subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap);
   } else {
     return null;
   }
 }
 
 /** Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity. */
-function xaWordU64EqPruneBlks(blocks, b, nb, emap, subst, canonSet, need, kset, mb, valtbl, dkmap, chg) {
+function xaWordU64EqPruneBlks(blocks, b, nb, emap, subst, canonSet, need, kset, fixp, mb, valtbl, dkmap, chg) {
   if ((b >= nb)) {
     return cons(kset, chg);
   } else {
@@ -3710,31 +3805,31 @@ function xaWordU64EqPruneBlks(blocks, b, nb, emap, subst, canonSet, need, kset, 
     const edges = xaSbGetVal(xaAirBlkName(blk), emap);
     const r = (
       (pairp(ps) && pairp(edges))
-        ? xaWordU64EqPrunePs(ps, 0n, edges, subst, canonSet, need, kset, mb, valtbl, blocks, dkmap, chg)
+        ? xaWordU64EqPrunePs(ps, 0n, edges, subst, canonSet, need, kset, fixp, mb, valtbl, blocks, dkmap, chg)
         : cons(kset, chg)
     );
-    return xaWordU64EqPruneBlks(blocks, al_wrap((b + 1n)), nb, emap, subst, canonSet, need, head(r), mb, valtbl, dkmap, tail(r));
+    return xaWordU64EqPruneBlks(blocks, al_wrap((b + 1n)), nb, emap, subst, canonSet, need, head(r), fixp, mb, valtbl, dkmap, tail(r));
   }
 }
 
 /** Check parameters of one block against `need` and `eq`-safety. */
-function xaWordU64EqPrunePs(ps, j, edges, subst, canonSet, need, kset, mb, valtbl, blocks, dkmap, chg) {
+function xaWordU64EqPrunePs(ps, j, edges, subst, canonSet, need, kset, fixp, mb, valtbl, blocks, dkmap, chg) {
   if ((ps === null)) {
     return cons(kset, chg);
   } else {
     const pnm = nth(0n, head(ps));
     if (((!(al_truthy(xaSbHasP(pnm, need)))) ||
       (!(al_truthy(xaSbHasP(pnm, kset)))) ||
-      al_truthy(xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap)))) {
-      return xaWordU64EqPrunePs(tail(ps), al_wrap((j + 1n)), edges, subst, canonSet, need, kset, mb, valtbl, blocks, dkmap, chg);
+      al_truthy(xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap)))) {
+      return xaWordU64EqPrunePs(tail(ps), al_wrap((j + 1n)), edges, subst, canonSet, need, kset, fixp, mb, valtbl, blocks, dkmap, chg);
     } else {
-      return xaWordU64EqPrunePs(tail(ps), al_wrap((j + 1n)), edges, subst, canonSet, need, mapDel(kset, pnm), mb, valtbl, blocks, dkmap, true);
+      return xaWordU64EqPrunePs(tail(ps), al_wrap((j + 1n)), edges, subst, canonSet, need, mapDel(kset, pnm), fixp, mb, valtbl, blocks, dkmap, true);
     }
   }
 }
 
 /** Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`. */
-function xaWordU64EqFix(blocks, nb, emap, subst, defBlk, canonSet, signedSet, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, kset) {
+function xaWordU64EqFix(blocks, nb, emap, subst, defBlk, canonSet, signedSet, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, kset, fixp) {
   const mb = xaWordU64ScanElide(blocks, 0n, nb, valtbl, subst, defBlk, canonSet, signedSet, kmap, kset, bpm, mbox);
   const need0 = xaAirH2lFpMatCands(mapKeys(mat), mat, rets);
   const need = (
@@ -3745,10 +3840,10 @@ function xaWordU64EqFix(blocks, nb, emap, subst, defBlk, canonSet, signedSet, km
   const pr = (
     (al_len(need) === 0n)
       ? cons(kset, null)
-      : xaWordU64EqPruneBlks(blocks, 1n, nb, emap, subst, canonSet, need, kset, mb, valtbl, dkmap, null)
+      : xaWordU64EqPruneBlks(blocks, 1n, nb, emap, subst, canonSet, need, kset, fixp, mb, valtbl, dkmap, null)
   );
   if (al_truthy(tail(pr))) {
-    return xaWordU64EqFix(blocks, nb, emap, subst, defBlk, canonSet, signedSet, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, xaAirH2lFpPruneFix(deps, head(pr)));
+    return xaWordU64EqFix(blocks, nb, emap, subst, defBlk, canonSet, signedSet, kmap, bpm, valtbl, dkmap, deps, rets, mat, mbox, xaAirH2lFpPruneFix(deps, head(pr)), fixp);
   } else {
     return cons(kset, mb);
   }
@@ -3875,17 +3970,25 @@ function xaWordU64Init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, ha
         ? new Map()
         : xaWordU64ParamCands(blocks, 1n, nb, head(escan), tail(escan), fpConv, new Map())
     );
-    const uc1 = (
+    const u0 = (
       (al_len(uc0) === 0n)
         ? uc0
         : xaWordU64EdgeFix(blocks, nb, head(escan), subst, defBlk, canonSet, uc0, valtbl, dkmap)
     );
+    const sp = (
+      (al_len(u0) === 0n)
+        ? cons(u0, new Map())
+        : xaWordU64SplitReal(mapKeys(u0), u0, xaWordU64RealFix(blocks, nb, head(escan), subst, canonSet, u0, new Map(), valtbl, dkmap), new Map(), new Map())
+    );
+    const uc1 = head(sp);
+    const fixp = tail(sp);
+    const kmap1 = ((al_len(fixp) === 0n) ? kmap : xaWordU64MarkFixp(mapKeys(fixp), kmap));
     const sr = (
       (al_len(uc1) === 0n)
         ? [new Map(), new Map(), new Map(), new Map(), new Map()]
         : (() => {
           const er = xaAirH2lFpEr(blocks, nb, tail(escan), new Map());
-          const ur = xaWordU64ScanPuses(blocks, 0n, nb, subst, valtbl, uc1, kmap, bpm, er, new Map(), new Map(), new Map(), new Map(), new Map());
+          const ur = xaWordU64ScanPuses(blocks, 0n, nb, subst, valtbl, uc1, kmap1, bpm, er, new Map(), new Map(), new Map(), new Map(), new Map());
           const mat = nth(3n, ur);
           const r1 = nth(4n, ur);
           const us = mapKeys(xaAirLRccNameSet(mapKeys(r1), xaAirLRccNameSet(mapKeys(mat), new Map())));
@@ -3898,7 +4001,7 @@ function xaWordU64Init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, ha
           return [k0, nth(1n, ur), nth(2n, ur), mat, tail(bm)];
         })()
     );
-    const eqr = xaWordU64EqFix(blocks, nb, head(escan), subst, defBlk, canonSet, signedSet, kmap, bpm, valtbl, dkmap, nth(1n, sr), nth(2n, sr), nth(3n, sr), nth(4n, sr), nth(0n, sr));
+    const eqr = xaWordU64EqFix(blocks, nb, head(escan), subst, defBlk, canonSet, signedSet, kmap1, bpm, valtbl, dkmap, nth(1n, sr), nth(2n, sr), nth(3n, sr), nth(4n, sr), nth(0n, sr), fixp);
     const kset = head(eqr);
     const mb = tail(eqr);
     const umat = (
@@ -3907,7 +4010,8 @@ function xaWordU64Init(blocks, nb, blkidx, escan, kmap, subst, valtbl, dkmap, ha
         : xaWordU64FilterUmat(mapKeys(nth(3n, sr)), nth(3n, sr), kset, new Map())
     );
     const elide = xaAirH2lBuildElideSet(cands, mb, new Map());
-    const st1 = xaAirH2lStSetElideu64(st, elide);
+    const st0k = ((al_len(fixp) === 0n) ? st : xaAirH2lStSetKinds(st, kmap1, xaAirH2lStDkmap(st)));
+    const st1 = xaAirH2lStSetElideu64(st0k, elide);
     if ((al_len(kset) === 0n)) {
       return cons(null, st1);
     } else {
