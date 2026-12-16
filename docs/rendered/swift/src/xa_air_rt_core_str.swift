@@ -2227,6 +2227,53 @@ private func xaAirRtCoreVecIoPart1() -> Any? {
         ],
         [
             "routine",
+            "rt_vec2_slow",
+            [["a", "val"], ["b", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "let*",
+                [["p", "i64", ["call", "rt_alloc", 32]], ["pp", "ptr", ["i64->ptr", "p"]]],
+                ["store", "i64", "pp", 0, 8296],
+                ["store", "i64", "pp", 8, 2],
+                ["store", "val", "pp", 16, "a"],
+                ["store", "val", "pp", 24, "b"],
+                ["ret", ["i64->val", ["or", "p", 5]]]
+            ]
+        ],
+        [
+            "routine",
+            "rt_b_vec2",
+            [["a", "val"], ["b", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "let*",
+                [["cur", "i64", ["hp-get"]], ["nxt", "i64", ["+", "cur", 32]]],
+                [
+                    "if",
+                    ["u<=", "nxt", ["hl-get"]],
+                    [
+                        "progn",
+                        ["hp-set", "nxt"],
+                        [
+                            "let",
+                            [["pp", "ptr", ["i64->ptr", "cur"]]],
+                            ["store", "i64", "pp", 0, 8296],
+                            ["store", "i64", "pp", 8, 2],
+                            ["store", "val", "pp", 16, "a"],
+                            ["store", "val", "pp", 24, "b"],
+                            ["ret", ["i64->val", ["or", "cur", 5]]]
+                        ]
+                    ],
+                    ["tailcall", "rt_vec2_slow", "a", "b"]
+                ]
+            ]
+        ],
+        [
+            "routine",
             "rt_b_vec_len",
             [["v", "val"]],
             "->",

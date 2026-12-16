@@ -1657,7 +1657,7 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
             FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs0, FnLblMap0, 0),
             LamDacc = xa_air_emit_lam_clos_loop(Lfuncs0, FnLblMap, TopFn, xa_cmod_xcmfuns(Cmod0), xa_cmod_xcmdata(Cmod0)),
             Cmod0b = xa_be_a64_cmod_set_data(Cmod0, LamDacc),
-            Cmod0p = xa_air_preintern_data_loop(ModData, Cmod0b),
+            Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod), Cmod0b),
             Lfuncs = case (ProfReal =:= nil orelse ProfReal =:= []) of
                 true -> Lfuncs0;
                 false -> xa_air_attach_prof_fids_loop(Lfuncs0, xa_cmod_xcmfuns(Cmod0p), TopFn, nil)

@@ -1000,30 +1000,33 @@ def xa_be_x64_peep_rt_sv_p(lbl):
                                 (
                                     al_equal(lbl, "rt_b_cons") or
                                     (
-                                        al_equal(lbl, "rt_b_equal") or
+                                        al_equal(lbl, "rt_b_vec2") or
                                         (
-                                            al_equal(lbl, "rt_b_str_eq") or
+                                            al_equal(lbl, "rt_b_equal") or
                                             (
-                                                al_equal(lbl, "rt_b_bytes_skip_ws") or
+                                                al_equal(lbl, "rt_b_str_eq") or
                                                 (
-                                                    al_equal(lbl, "rt_b_bytes_find_html_special") or
+                                                    al_equal(lbl, "rt_b_bytes_skip_ws") or
                                                     (
-                                                        al_equal(lbl, "rt_b_bytes_scan_atom") or
+                                                        al_equal(lbl, "rt_b_bytes_find_html_special") or
                                                         (
-                                                            al_equal(lbl, "rt_b_bytes_find_byte") or
+                                                            al_equal(lbl, "rt_b_bytes_scan_atom") or
                                                             (
-                                                                al_equal(lbl, "rt_b_map_get") or
+                                                                al_equal(lbl, "rt_b_bytes_find_byte") or
                                                                 (
-                                                                    al_equal(lbl, "rt_b_map_put") or
+                                                                    al_equal(lbl, "rt_b_map_get") or
                                                                     (
-                                                                        al_equal(lbl, "rt_b_map_get_id_sub") or
+                                                                        al_equal(lbl, "rt_b_map_put") or
                                                                         (
-                                                                            al_equal(lbl, "rt_b_map_get_sym_raw") or
+                                                                            al_equal(lbl, "rt_b_map_get_id_sub") or
                                                                             (
-                                                                                al_equal(lbl, "rt_b_map_has_sym_raw") or
+                                                                                al_equal(lbl, "rt_b_map_get_sym_raw") or
                                                                                 (
-                                                                                    al_equal(lbl, "rt_b_map_get_str_sub") or
-                                                                                    (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
+                                                                                    al_equal(lbl, "rt_b_map_has_sym_raw") or
+                                                                                    (
+                                                                                        al_equal(lbl, "rt_b_map_get_str_sub") or
+                                                                                        (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )

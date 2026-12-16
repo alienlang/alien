@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3241,6 +3241,141 @@ func xaAirM4bBuildMvExclMap(defs any, topDefs any) any {
 		} else {
 			return alCons(closed, rtM)
 		}
+	}
+}
+
+// Add relocation target label names from a worker chunk's `rels` list into map `m`.
+// local
+func xaM4bLitRels(rels any, m any) any {
+	if (rels == nil) {
+		return m
+	} else {
+		lbl := alHead(alTail(alHead(rels)))
+		return xaM4bLitRels(
+			alTail(rels),
+			func() any { if stringp(lbl) { return xaSbPut(lbl, true, m) }; return m }(),
+		)
+	}
+}
+
+// Push elements `i..n-1` of vector `v` onto worklist `wl`.
+// local
+func xaM4bQvalPushVec(v any, i int64, n int64, wl any) any {
+	if (i >= n) {
+		return wl
+	} else {
+		return xaM4bQvalPushVec(v, alWrap((i + 1)), n, alCons(alVecRef(v, i), wl))
+	}
+}
+
+// Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
+// returning `'bail` if an unknown compound value type appears.
+// local
+func xaM4bScanQvals(wl any, qsym any, qstr any, qbig any) any {
+	if (wl == nil) {
+		return []any{qsym, qstr, qbig}
+	} else {
+		v := alHead(wl)
+		rem := alTail(wl)
+		if ((v == nil) || alEq(v, true) || f64p(v)) {
+			return xaM4bScanQvals(rem, qsym, qstr, qbig)
+		} else if numberp(v) {
+			if ((v >= -1152921504606846976) && (v <= 1152921504606846975)) {
+				return xaM4bScanQvals(rem, qsym, qstr, qbig)
+			} else {
+				return xaM4bScanQvals(rem, qsym, qstr, xaSbPut(alStr(v), true, qbig))
+			}
+		} else if symbolp(v) {
+			low := stringDowncase(alStr(v))
+			return xaM4bScanQvals(
+				rem,
+				func() any { if alEqual(low, "t") { return qsym }; return xaSbPut(low, true, qsym) }(),
+				qstr,
+				qbig,
+			)
+		} else if stringp(v) {
+			return xaM4bScanQvals(
+				rem,
+				qsym,
+				func() any { if (alLen(v) > 0) { return xaSbPut(v, true, qstr) }; return qstr }(),
+				qbig,
+			)
+		} else if pairp(v) {
+			return xaM4bScanQvals(alCons(alHead(v), alCons(alTail(v), rem)), qsym, qstr, qbig)
+		} else if vecp(v) {
+			return xaM4bScanQvals(xaM4bQvalPushVec(v, 0, alLen(v), rem), qsym, qstr, qbig)
+		} else {
+			return alSym("bail")
+		}
+	}
+}
+
+// Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order).
+// local
+func xaM4bFilterQuos(quos any, cmod any, liveM any, acc any) any {
+	if (quos == nil) {
+		return reverse(acc)
+	} else {
+		q := alHead(quos)
+		return xaM4bFilterQuos(
+			alTail(quos),
+			cmod,
+			liveM,
+			func() any { if alTruthy(xaSbHasP(xaObjSym("xq_", alHead(q), cmod), liveM)) { return alCons(q, acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect quote payload values from `quos` into a worklist.
+// local
+func xaM4bQuosVals(quos any, acc any) any {
+	if (quos == nil) {
+		return acc
+	} else {
+		return xaM4bQuosVals(alTail(quos), alCons(alTail(alHead(quos)), acc))
+	}
+}
+
+// Filter `(id . payload)` intern-order list keeping entries referenced by `pfx` in `live-m` or payload in `q-m`.
+// local
+func xaM4bFilterOrd(ord any, pfx any, cmod any, liveM any, qM any, acc any) any {
+	if (ord == nil) {
+		return reverse(acc)
+	} else {
+		e := alHead(ord)
+		return xaM4bFilterOrd(
+			alTail(ord),
+			pfx,
+			cmod,
+			liveM,
+			qM,
+			func() any { if (alTruthy(xaSbHasP(xaObjSym(pfx, alHead(e), cmod), liveM)) || alTruthy(xaSbHasP(alTail(e), qM))) { return alCons(e, acc) }; return acc }(),
+		)
+	}
+}
+
+// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+func xaAirM4bShakeCmodLits(cmod any, sst any, topCres any) any {
+	m0 := xaAirM4bCollectUdataLbls(
+		xaCmodXcmdata(cmod),
+		xaAirM4bCollectCodeaccLbls(nth(2, sst), map[any]any{}),
+	)
+	liveM := func() any { if (topCres == nil) { return m0 }; return xaM4bLitRels(nth(3, topCres), m0) }()
+	quos0 := xaCmodXcmquos(cmod)
+	quos1 := xaM4bFilterQuos(quos0, cmod, liveM, nil)
+	qs := xaM4bScanQvals(xaM4bQuosVals(quos1, nil), map[any]any{}, map[any]any{}, map[any]any{})
+	if alEq(qs, alSym("bail")) {
+		if (xaListLen(quos1) == xaListLen(quos0)) {
+			return cmod
+		} else {
+			return xaCmodUpd(cmod, _quos, quos1)
+		}
+	} else {
+		syms1 := xaM4bFilterOrd(xaCmodXcmsymord(cmod), "xsym_", cmod, liveM, nth(0, qs), nil)
+		strs1 := xaM4bFilterOrd(xaCmodXcmstrord(cmod), "xstr_", cmod, liveM, nth(1, qs), nil)
+		bigs1 := xaM4bFilterOrd(xaCmodXcmbigord(cmod), "xbig_", cmod, liveM, nth(2, qs), nil)
+		return xaCmodUpd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1)
 	}
 }
 

@@ -4299,7 +4299,7 @@ function xaAirOptLMod(lmod) {
     const fns1 = xaAirPtwPostFnsData(fns0b, xaAirModData(lmod));
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
-    return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));
+    return xaAirOk(xaAirShakeModData(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod))));
   }
 }
 

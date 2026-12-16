@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -34,6 +34,7 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # List of strings used across compiler-driver symbol, export, and path tables.
@@ -2456,4 +2457,102 @@ def xa_air_m4b_build_mv_excl_map(defs, top_defs):
             return None
         else:
             return cons(closed, rt_m)
+
+# Add relocation target label names from a worker chunk's `rels` list into map `m`.
+# local
+def xa_m4b_lit_rels(rels, m):
+    if (rels is None):
+        return m
+    else:
+        lbl = head(tail(head(rels)))
+        return xa_m4b_lit_rels(tail(rels), (xa_sb_put(lbl, True, m) if stringp(lbl) else m))
+
+# Push elements `i..n-1` of vector `v` onto worklist `wl`.
+# local
+def xa_m4b_qval_push_vec(v, i: int, n: int, wl):
+    if (i >= n):
+        return wl
+    else:
+        return xa_m4b_qval_push_vec(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), wl))
+
+# Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
+# returning `'bail` if an unknown compound value type appears.
+# local
+def xa_m4b_scan_qvals(wl, qsym, qstr, qbig):
+    if (wl is None):
+        return [qsym, qstr, qbig]
+    else:
+        v = head(wl)
+        rem = tail(wl)
+        if ((v is None) or al_eq(v, True) or f64p(v)):
+            return xa_m4b_scan_qvals(rem, qsym, qstr, qbig)
+        elif numberp(v):
+            if ((v >= -1152921504606846976) and (v <= 1152921504606846975)):
+                return xa_m4b_scan_qvals(rem, qsym, qstr, qbig)
+            else:
+                return xa_m4b_scan_qvals(rem, qsym, qstr, xa_sb_put(number_to_string(v), True, qbig))
+        elif symbolp(v):
+            low = string_downcase(symbol_to_string(v))
+            return xa_m4b_scan_qvals(rem, (qsym if al_equal(low, "t") else xa_sb_put(low, True, qsym)), qstr, qbig)
+        elif stringp(v):
+            return xa_m4b_scan_qvals(rem, qsym, (xa_sb_put(v, True, qstr) if (al_len(v) > 0) else qstr), qbig)
+        elif pairp(v):
+            return xa_m4b_scan_qvals(cons(head(v), cons(tail(v), rem)), qsym, qstr, qbig)
+        elif vecp(v):
+            return xa_m4b_scan_qvals(xa_m4b_qval_push_vec(v, 0, al_len(v), rem), qsym, qstr, qbig)
+        else:
+            return sym("bail")
+
+# Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order).
+# local
+def xa_m4b_filter_quos(quos, cmod, live_m, acc):
+    if (quos is None):
+        return reverse(acc)
+    else:
+        q = head(quos)
+        return xa_m4b_filter_quos(tail(quos), cmod, live_m, (cons(q, acc) if al_truthy(xa_sb_has_p(xa_obj_sym("xq_", head(q), cmod), live_m)) else acc))
+
+# Collect quote payload values from `quos` into a worklist.
+# local
+def xa_m4b_quos_vals(quos, acc):
+    if (quos is None):
+        return acc
+    else:
+        return xa_m4b_quos_vals(tail(quos), cons(tail(head(quos)), acc))
+
+# Filter `(id . payload)` intern-order list keeping entries referenced by `pfx` in `live-m` or payload in `q-m`.
+# local
+def xa_m4b_filter_ord(ord, pfx, cmod, live_m, q_m, acc):
+    if (ord is None):
+        return reverse(acc)
+    else:
+        e = head(ord)
+        return xa_m4b_filter_ord(tail(ord), pfx, cmod, live_m, q_m, (
+            cons(e, acc)
+            if (al_truthy(xa_sb_has_p(xa_obj_sym(pfx, head(e), cmod), live_m)) or
+                al_truthy(xa_sb_has_p(tail(e), q_m)))
+            else acc
+        ))
+
+# Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+# compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+def xa_air_m4b_shake_cmod_lits(cmod, sst, top_cres):
+    m0 = xa_air_m4b_collect_udata_lbls(
+        xa_cmod_xcmdata(cmod),
+        xa_air_m4b_collect_codeacc_lbls(nth(2, sst), {})
+    )
+    live_m = (m0 if (top_cres is None) else xa_m4b_lit_rels(nth(3, top_cres), m0))
+    quos0 = xa_cmod_xcmquos(cmod)
+    quos1 = xa_m4b_filter_quos(quos0, cmod, live_m, None)
+    qs = xa_m4b_scan_qvals(xa_m4b_quos_vals(quos1, None), {}, {}, {})
+    if al_eq(qs, sym("bail")):
+        if al_num_eq(xa_list_len(quos1), xa_list_len(quos0)):
+            return cmod
+        else:
+            return xa_cmod_upd(cmod, _quos, quos1)
+    else:
+        syms1 = xa_m4b_filter_ord(xa_cmod_xcmsymord(cmod), "xsym_", cmod, live_m, nth(0, qs), None)
+        strs1 = xa_m4b_filter_ord(xa_cmod_xcmstrord(cmod), "xstr_", cmod, live_m, nth(1, qs), None)
+        bigs1 = xa_m4b_filter_ord(xa_cmod_xcmbigord(cmod), "xbig_", cmod, live_m, nth(2, qs), None)
+        return xa_cmod_upd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1)
 

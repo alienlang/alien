@@ -138,21 +138,41 @@ func xaAirH2lRtOpName(_ op: Any?, _ args: Any?) -> Any? {
 }
 
 /// Pair alloc / car / cdr
-/// Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
-/// pointer tagging.
+/// Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+/// car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
 func xaAirH2lEmitCons(_ aOp: Any?, _ bOp: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
-    let pr = xaAirH2lEmitFresh("ptr", "l.alloc", [["imm-i", 24], ["imm-i", 6152]], st)
-    let p = pr.0
-    let __th_1 = xaAirH2lEmit(nil, "l.store", [["imm-type", "val"], ["var", p], ["imm-i", 8], aOp], nil, pr.1)
-    let __th_2 = xaAirH2lEmit(nil, "l.store", [["imm-type", "val"], ["var", p], ["imm-i", 16], bOp], nil, __th_1)
-    return xaAirH2lEmitFacts([[dst, "val"]], "l.tag", [["var", p], ["imm-i", 1]], facts, attrs, __th_2)
+    if (xaAirH2lStSzP(st) != nil && !(xaAirH2lStSzWasmP(st) != nil)) {
+        return xaAirH2lEmitFacts(
+            [[dst, "val"]],
+            "call.rt",
+            [["imm-sym", "rt_b_cons"], aOp, bOp],
+            facts,
+            attrs,
+            st
+        )
+    } else {
+        let pr = xaAirH2lEmitFresh("ptr", "l.alloc", [["imm-i", 24], ["imm-i", 6152]], st)
+        let p = pr.0
+        let __th_1 = xaAirH2lEmit(nil, "l.store", [["imm-type", "val"], ["var", p], ["imm-i", 8], aOp], nil, pr.1)
+        let __th_2 = xaAirH2lEmit(nil, "l.store", [["imm-type", "val"], ["var", p], ["imm-i", 16], bOp], nil, __th_1)
+        return xaAirH2lEmitFacts([[dst, "val"]], "l.tag", [["var", p], ["imm-i", 1]], facts, attrs, __th_2)
+    }
 }
 
-/// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
-/// non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+/// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+/// or inline tag-1 / nil-7 check with `pair` trap.
 func xaAirH2lEmitCarCdr(_ off: Any?, _ xOp: Any?, _ dst: Any?, _ knownPair: Any?, _ nonNilP: Any?, _ st: Any?) -> Any? {
     if knownPair != nil {
         return xaAirH2lEmitDst(dst, "val", "l.load", [["imm-type", "val"], xOp, ["imm-i", off]], nil, st)
+    } else if (xaAirH2lStSzP(st) != nil && !(xaAirH2lStSzWasmP(st) != nil)) {
+        return xaAirH2lEmitDst(
+            dst,
+            "val",
+            "call.rt",
+            [["imm-sym", (off == 7 ? "rt_b_car" : "rt_b_cdr")], xOp],
+            nil,
+            st
+        )
     } else if nonNilP != nil {
         let src = xaAirH2lStSrc(st)
         let wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], st)
@@ -798,19 +818,30 @@ func xaAirH2lStoreVecElems(_ p: Any?, _ elems: Any?, _ idx: Any?, _ st: Any?) ->
 /// element stores, and tag 5.
 func xaAirH2lEmitVecNew(_ args: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
     let n = xaListLen(args)
-    let totb = 16 + (n * 8)
-    let hdr = (totb * 256) + 104
-    let pr = xaAirH2lEmitFresh("ptr", "l.alloc", [["imm-i", totb], ["imm-i", hdr]], st)
-    let p = pr.0
-    let __th_1 = xaAirH2lEmit(
-        nil,
-        "l.store",
-        [["imm-type", "i64"], ["var", p], ["imm-i", 8], ["imm-i", n]],
-        nil,
-        pr.1
-    )
-    let __th_2 = xaAirH2lStoreVecElems(p, args, 0, __th_1)
-    return xaAirH2lEmitFacts([[dst, "val"]], "l.tag", [["var", p], ["imm-i", 5]], facts, attrs, __th_2)
+    if (n == 2 && xaAirH2lStSzP(st) != nil && !(xaAirH2lStSzWasmP(st) != nil)) {
+        return xaAirH2lEmitFacts(
+            [[dst, "val"]],
+            "call.rt",
+            [["imm-sym", "rt_b_vec2"], nth(0, args), nth(1, args)],
+            facts,
+            attrs,
+            st
+        )
+    } else {
+        let totb = 16 + (n * 8)
+        let hdr = (totb * 256) + 104
+        let pr = xaAirH2lEmitFresh("ptr", "l.alloc", [["imm-i", totb], ["imm-i", hdr]], st)
+        let p = pr.0
+        let __th_1 = xaAirH2lEmit(
+            nil,
+            "l.store",
+            [["imm-type", "i64"], ["var", p], ["imm-i", 8], ["imm-i", n]],
+            nil,
+            pr.1
+        )
+        let __th_2 = xaAirH2lStoreVecElems(p, args, 0, __th_1)
+        return xaAirH2lEmitFacts([[dst, "val"]], "l.tag", [["var", p], ["imm-i", 5]], facts, attrs, __th_2)
+    }
 }
 
 /// Lower `rt_b_numberp` inline as `(tag == 0 || tag == 6)` (fixnum or bigint, excluding f64) into a
@@ -855,6 +886,8 @@ func xaAirH2lEmitVecLen(_ vOp: Any?, _ dst: Any?, _ knownVecNew: Any?, _ knownVe
         let lr = xaAirH2lEmitFresh("i64", "l.load", [["imm-type", "i64"], vOp, ["imm-i", 3]], st)
         let shr = xaAirH2lEmitFresh("i64", "l.shl", [["var", lr.0], ["imm-i", 3]], lr.1)
         return xaAirH2lEmitDst(dst, "val", "l.fix.word", [["var", shr.0]], [["tag0", true]], shr.1)
+    } else if (xaAirH2lStSzP(st) != nil && !(xaAirH2lStSzWasmP(st) != nil)) {
+        return xaAirH2lEmitDst(dst, "val", "call.rt", [["imm-sym", "rt_b_vec_len"], vOp], nil, st)
     } else if knownVec != nil {
         let src = xaAirH2lStSrc(st)
         let hr = xaAirH2lVsHdr(vOp, st)
@@ -1048,7 +1081,7 @@ func xaAirH2lEmitVecRef(_ vOp: Any?, _ idxOp: Any?, _ isI64Idx: Any?, _ knownFix
     } else if (xaAirH2lStSzP(st) != nil &&
         !(knownVecNew != nil) &&
         !(isI64Idx != nil) &&
-        !(knownVec != nil && constK != nil && constK == 0)) {
+        !(xaAirH2lStSzWasmP(st) != nil && knownVec != nil && constK != nil && constK == 0)) {
         return xaAirH2lEmitDst(dst, "val", "call.rt", [["imm-sym", "rt_b_vec_ref"], vOp, idxOp], nil, st)
     } else {
         let src = xaAirH2lStSrc(st)
@@ -1247,20 +1280,24 @@ func xaAirH2lEmitStrLen(_ sOp: Any?, _ dst: Any?, _ knownStr: Any?, _ st: Any?) 
     }
 }
 
-/// Inline a checked byte read, preserving char-code-at as the cold fallback.
+/// Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`).
 func xaAirH2lEmitStrByte(_ sOp: Any?, _ idxOp: Any?, _ isI64Idx: Any?, _ knownStr: Any?, _ knownFixIdx: Any?, _ constK: Any?, _ dst: Any?, _ st: Any?) -> Any? {
-    return xaAirH2lEmitStrWord(
-        sOp,
-        idxOp,
-        isI64Idx,
-        knownStr,
-        knownFixIdx,
-        constK,
-        "i8",
-        "rt_b_char_code_at",
-        dst,
-        st
-    )
+    if (xaAirH2lStSzP(st) != nil && !(knownStr != nil) && !(isI64Idx != nil)) {
+        return xaAirH2lEmitDst(dst, "val", "call.rt", [["imm-sym", "rt_b_char_code_at"], sOp, idxOp], nil, st)
+    } else {
+        return xaAirH2lEmitStrWord(
+            sOp,
+            idxOp,
+            isI64Idx,
+            knownStr,
+            knownFixIdx,
+            constK,
+            "i8",
+            "rt_b_char_code_at",
+            dst,
+            st
+        )
+    }
 }
 
 /// Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
@@ -3343,7 +3380,7 @@ private func xaAirH2lLowerRtTvecRef(_ origArgs: Any?, _ args: Any?, _ facts: Any
             return nil
         }
     }())
-    if (xaAirH2lTvecRefSzP(tvk, cname, known, attrs, dst, st0)) != nil {
+    if (xaAirH2lTvecRefSzP(tvk, cname, known, inb, attrs, dst, st0)) != nil {
         return xaAirH2lEmitFacts(
             [[dst, "val"]],
             "call.rt",

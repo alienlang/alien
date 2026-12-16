@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 198 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_tco_rt_ok_p/1, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_nz_ctz_map/1, xa_be_x64_nz_ctz_p/2, xa_be_x64_rmw_map/2, xa_be_x64_rmw_alu_p/1, xa_be_x64_rmw_entry/2, xa_be_x64_rmw_near_p/5, xa_be_x64_emit_rmw/3, xa_be_x64_pred_sets/5, xa_be_x64_pred_add/3, xa_be_x64_ft_align_m/4, xa_be_x64_ft_align_loop/4, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_crf_self_nogc_ok_p/4, xa_be_x64_pp_hoist_bt_mask_ex/3, xa_be_x64_pp_hoist_bt_mask/2, xa_be_x64_pp_dm120_lbl_map/2, xa_be_x64_pp_csf_frame_split_p/2, xa_be_x64_pp_cmov_stlf_fwd/3, xa_be_x64_pp_reloc_bridge/1, xa_be_x64_pp_demote_movsxd_rx32/2, xa_be_x64_pp_thread_cmp_jmp/1, xa_be_x64_pp_abl_scan/4, xa_be_x64_pp_align_back_loops_ex/2, xa_be_x64_pp_align_back_loops/1, xa_be_x64_lcf_rw_fn/10, xa_be_x64_lcf_build_stubs/2]).
+-export([xa_be_x64_sh_mov_info/1, xa_be_x64_sh_stub/5, xa_be_x64_sh_overlap_p/3, xa_be_x64_sh_slot_touch/3, xa_be_x64_sh_pause_exit_p/2, xa_be_x64_sh_exit_ok_p/3, xa_be_x64_sh_path_body/3, xa_be_x64_sh_moves_dead_p/7, xa_be_x64_sh_gc_lo/2, xa_be_x64_sh_find_push/3, xa_be_x64_sh_hdr_written_p/3, xa_be_x64_sh_flag_src_mask/1, xa_be_x64_sh_hot_arm_p/2, xa_be_x64_sh_cc_class/1, xa_be_x64_sh_moves_wmask/2, xa_be_x64_sh_locs/2, xa_be_x64_sh_has_sete_p/3, xa_be_x64_sh_moves_reg_store_p/1, xa_be_x64_sh_moves_read_reg_p/1, xa_be_x64_sh_reg_killed_p/4, xa_be_x64_sh_srcs_killed_p/4, xa_be_x64_sh_guard_hazard_p/4, xa_be_x64_sh_first_lbl/3, xa_be_x64_sh_collect/10, xa_be_x64_sh_apply/6, xa_be_x64_sh_maps/3, xa_be_x64_sh_moves_safe_p/2, xa_be_x64_sh_stub_list_p/2, xa_be_x64_stub_hoist/4, xa_be_x64_stub_hoist_run/3, xa_be_x64_jrf_fact/3, xa_be_x64_jrf_all_p/2, xa_be_x64_jrf_rw/5, xa_be_x64_jrf_run_lbls/3, xa_be_x64_jrf_term_p/1, xa_be_x64_jrf_label_facts/3, xa_be_x64_jrf_any_bad_p/1, xa_be_x64_join_reload_fwd/1, xa_be_x64_rtc_ins3_p/4, xa_be_x64_rtc_mv_clear_p/1, xa_be_x64_rtc_epi/3, xa_be_x64_steady_prescan/5, xa_be_x64_sh_rbp_escape_p/1, xa_be_x64_steady_peep/6, xa_be_x64_tco_rt_ok_p/1, xa_be_x64_rt_tailcall_any_p/1, xa_be_x64_rt_tailcall/2, xa_be_x64_gs_grow_p/1, xa_be_x64_gs_pushes/4, xa_be_x64_gs_clobber_ok_p/4, xa_be_x64_gs_local_clobber/6, xa_be_x64_gs_rebuild/5, xa_be_x64_gs_precheck/1, xa_be_x64_gs_has_push_p/1, xa_be_x64_gs_push_rbp_p/1, xa_be_x64_gs_fast_guard_p/3, xa_be_x64_gs_skip_lbls/3, xa_be_x64_guard_sink/2, xa_be_x64_gs_traps_only_p/1, xa_be_x64_fgs_trap_frame_p/1, xa_be_x64_gs_sink_list/3, xa_be_x64_guard_sink_cfg/1, xa_be_x64_nz_ctz_map/1, xa_be_x64_nz_ctz_p/2, xa_be_x64_rmw_map/2, xa_be_x64_rmw_alu_p/1, xa_be_x64_rmw_entry/2, xa_be_x64_rmw_near_p/5, xa_be_x64_emit_rmw/3, xa_be_x64_pred_sets/5, xa_be_x64_pred_add/3, xa_be_x64_ft_align_m/4, xa_be_x64_ft_align_loop/4, xa_be_x64_emit_fn_body_sv_td/20, xa_be_x64_gcd_split/6, xa_be_x64_gcd_skip_nils/3, xa_be_x64_gcd_noreturn_lbl_p/1, xa_be_x64_gcd_mark_traps/3, xa_be_x64_gcd_has_hot_plan_p/2, xa_be_x64_gcd_hot_blks/11, xa_be_x64_gcd_has_back_p/3, xa_be_x64_gcd_seed_back/5, xa_be_x64_gcd_succ_in_loop_p/3, xa_be_x64_gcd_loop_sweep/6, xa_be_x64_gcd_loop_fix/5, xa_be_x64_gcd_max_loop_plan/5, xa_be_x64_gcd_safe_floor/5, xa_be_x64_gcd_filter_plan/4, xa_be_x64_gcd_opts/6, xa_be_x64_gcd/5, xa_be_x64_gcd_cold_idx/3, xa_be_x64_gcd_set_count/4, xa_be_x64_crf_self_nogc_ok_p/4, xa_be_x64_pp_hoist_bt_mask_ex/3, xa_be_x64_pp_hoist_bt_mask/2, xa_be_x64_pp_dm120_lbl_map/2, xa_be_x64_pp_csf_frame_split_p/2, xa_be_x64_pp_cmov_stlf_fwd/3, xa_be_x64_pp_reloc_bridge/1, xa_be_x64_pp_demote_movsxd_rx32/2, xa_be_x64_pp_thread_cmp_jmp/1, xa_be_x64_pp_abl_scan/4, xa_be_x64_pp_align_back_loops_ex/2, xa_be_x64_pp_align_back_loops/1, xa_be_x64_lcf_rw_fn/10, xa_be_x64_lcf_build_stubs/2]).
 
 %% Classify a hoistable stub move as `(list kind dst read-key)`: kind 'reg (GPR destination) or 'slot (8-byte
 %% `[rbp + off]` destination below the GC count header), read-key the GPR id or slot offset it reads (nil for an
@@ -1239,7 +1239,10 @@ xa_be_x64_steady_peep(Ir, Fr, HasFpGetP, CallArityM, SafeMin, CmodOut) ->
 %% stay calls so runtime backtraces preserve the calling frame.
 xa_be_x64_tco_rt_ok_p(Lbl) ->
     (is_list(Lbl) andalso
-        ((Lbl =:= "rt_alloc") orelse (Lbl =:= "rt_alloc_slow") orelse (Lbl =:= "rt_b_cons"))).
+        ((Lbl =:= "rt_alloc") orelse
+            (Lbl =:= "rt_alloc_slow") orelse
+            (Lbl =:= "rt_b_cons") orelse
+            (Lbl =:= "rt_b_vec2"))).
 
 %% True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 %% passing the same test), so a list without one is kept as is.
@@ -2566,6 +2569,7 @@ end, al_nth(1, ColdFirst), true);
         false -> xa_be_x64_collect_fn_arities(Blks, 0, xa_air_v_nblks(Blks), FnLblMap, #{})
     end,
     IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "isr"),
+    SzP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "opt-size"),
     LeafCabiP = (not al_null(xa_be_leaf_ctx_of(DataMap))),
     MvRetP = (xa_be_x64_ret_gpr_count(xa_air_fn_rets(AirLFn), 0) >= 2),
     IrPeep = case al_truthy(IsrP) of
@@ -2588,9 +2592,15 @@ end, al_nth(1, ColdFirst), true);
         true -> IrPeep;
         false -> xa_be_x64_remap_callee_saved_ex(IrPeep, Fr, CloSelfVids, HasFpGet, CallArM, MvRetP)
     end,
-    IrGcd = case al_truthy(IsrP) of
+    IrDts = case (al_truthy(IsrP) orelse
+        al_truthy(LeafCabiP) orelse
+        al_truthy(xa_air_dt_unsafe_p(Blks, 0, xa_air_v_nblks(Blks)))) of
         true -> xa_be_x64_trim_frame(IrRcs, Fr);
-        false -> xa_be_x64_gcd(xa_be_x64_trim_frame(IrRcs, Fr), Fr, Cmod1, al_nth(2, St3), GcdColdM)
+        false -> xa_be_x64_dedup_trap_stubs(xa_be_x64_trim_frame(IrRcs, Fr))
+    end,
+    IrGcd = case al_truthy(IsrP) of
+        true -> IrDts;
+        false -> xa_be_x64_gcd_opts(IrDts, Fr, Cmod1, al_nth(2, St3), GcdColdM, SzP)
     end,
     CcwRes = case (al_truthy(IsrP) orelse al_truthy(LeafCabiP)) of
         true -> al_cons(IrGcd, al_nth(2, St3));
@@ -2675,7 +2685,13 @@ end, al_nth(1, ColdFirst), true);
             end
     end,
     xa_dws_x64_finish_fn(
-        xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)),
+        begin
+            IrFin = xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)),
+            case (al_truthy(IsrP) orelse al_truthy(LeafCabiP)) of
+                true -> IrFin;
+                false -> xa_be_x64_pack_nil_runs(IrFin)
+            end
+        end,
         DbgM,
         FnLbl,
         AirLFn,
@@ -3063,10 +3079,10 @@ xa_be_x64_gcd_filter_plan(Plan, Fl2, ClearM, Acc) ->
             end
     end.
 
-%% Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+%% Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 %% of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
-%% safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
-xa_be_x64_gcd(Ir, Fr, CmodIn, CmodOut, ColdFirst) ->
+%% safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
+xa_be_x64_gcd_opts(Ir, Fr, CmodIn, CmodOut, ColdFirst, SzP) ->
     case ((not al_truthy(xa_be_x64_fr_counted_p(Fr))) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
         (not al_truthy(xa_cmod_o2_p(CmodOut)))) of
@@ -3120,10 +3136,18 @@ xa_be_x64_gcd(Ir, Fr, CmodIn, CmodOut, ColdFirst) ->
                                 true -> al_cons([12, 4, Sub], Pre);
                                 false -> Pre
                             end,
-                            lists:reverse(xa_gcd_rewrite(al_nth(2, Sp), nil, 0, Plan, xa_gcd_emit_fills(Initm, 0, Acc)))
+                            Cand = lists:reverse(xa_gcd_rewrite(al_nth(2, Sp), nil, 0, Plan, xa_gcd_emit_fills(Initm, 0, Acc))),
+                            case (al_truthy(SzP) andalso (not al_truthy(xa_be_x64_gcd_cand_smaller_p(Ir, Cand)))) of
+                                true -> Ir;
+                                false -> Cand
+                            end
                     end
             end
     end.
+
+%% Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
+xa_be_x64_gcd(Ir, Fr, CmodIn, CmodOut, ColdFirst) ->
+    xa_be_x64_gcd_opts(Ir, Fr, CmodIn, CmodOut, ColdFirst, nil).
 
 %% Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold
 %% label names -> t) that starts the out-of-line cold code, or a huge index when absent.

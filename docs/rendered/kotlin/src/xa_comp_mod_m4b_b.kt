@@ -401,7 +401,7 @@ fun xaAirM4bStage1UserMtFpc(forms: Any?, capsStr: Any?, shk: Any?, pure: Any?, o
             val lmod = xaAirOptCompileHmod(null, hmod)
             val lfuncs = xaAirModFuncs(lmod)
             val fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0L)
-            val cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
+            val cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
             listOf(fnLblMap, cmod0b, dataMap, lmod)
         }
     }
@@ -1388,7 +1388,11 @@ fun xaAirM4bFinishUnifiedJit(cmodp: Any?, topFn: Any?, userTasks: Any?, topTask:
     val topCres = if (hasTop != null) resVec[kUser.toInt()] else null
     val cmod1a = xaCmodUpd(fpr.first, _code, null)
     val cmod1b = if (topCres == null) cmod1a else xaAirMergeChunkCmod(topCres, cmod1a)
-    val cmod1 = xaCmodUpd(cmod1b, _id, idBase + ((rtOff + 5L) * 10000000L))
+    val cmod1 = xaAirM4bShakeCmodLits(
+        xaCmodUpd(cmod1b, _id, idBase + ((rtOff + 5L) * 10000000L)),
+        fpr.second,
+        topCres
+    )
     val sst3 = fpr.second
     val iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
     val ipr = iq.first
@@ -1620,8 +1624,9 @@ fun xaAirM4bFinishHmodPar(cmod0: Any?, topFn: Any?, prof: Any?, hfuncs: Any?, mo
                 true
             )
             val cmod1a = xaCmodUpd(fpr.first, _code, null)
-            val cmod1 = if (topCres == null) cmod1a else xaAirMergeChunkCmod(topCres, cmod1a)
+            val cmod1b = if (topCres == null) cmod1a else xaAirMergeChunkCmod(topCres, cmod1a)
             val sst3 = fpr.second
+            val cmod1 = xaAirM4bShakeCmodLits(cmod1b, sst3, topCres)
             val iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
             val ipr = iq.first
             val modf = ipr.first
@@ -2405,8 +2410,9 @@ fun xaCompileAirM4bCmodElfPlan(cmod0: Any?, prof: Any?, chk: Any?): Any? {
                         true
                     )
                     val cmod1a = xaCmodUpd(fpr.first, _code, null)
-                    val cmod1 = if (topCres == null) cmod1a else xaAirMergeChunkCmod(topCres, cmod1a)
+                    val cmod1b = if (topCres == null) cmod1a else xaAirMergeChunkCmod(topCres, cmod1a)
                     val sst3 = fpr.second
+                    val cmod1 = xaAirM4bShakeCmodLits(cmod1b, sst3, topCres)
                     val iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
                     val ipr = iq.first
                     val modf = ipr.first
@@ -2469,7 +2475,7 @@ private fun xaAirM4bFinishHmodChk(cmod0: Any?, topFn: Any?, prof: Any?, inlineP:
     val lmod0 = optRes.first
     val lfuncs0 = xaAirModFuncs(lmod0)
     val fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0L)
-    val cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0))
+    val cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod0), xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0))
     val lmod0b = run {
         if (prof == null) {
             lmod0
@@ -2723,7 +2729,7 @@ fun xaDumpAirM4bImageTo(forms: Any?, elfPath: Any?, dumpPath: Any?, o2: Any?): A
     val lmod = xaAirOptCompileHmod(null, hmod)
     val lfuncs = xaAirModFuncs(lmod)
     val fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0L)
-    val cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
+    val cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
     val _verify = xaAirM4bVerifyUser(lmod)
     val bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b)
     val bcloTbl = xaAirRtBcloTable()

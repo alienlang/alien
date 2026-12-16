@@ -6146,9 +6146,15 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
             case (not al_truthy(LoopP)) of
                 true ->
                     Q5 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(Q1)),
-                    case al_null(xa_air_wproof_calls_of(Q5)) of
+                    Q5b = case al_null(xa_air_wproof_calls_of(Q5)) of
                         true -> Q5;
                         false -> xa_air_wproof_l_check(Q5)
+                    end,
+                    Fa = xa_air_fn_attrs(Q5b),
+                    case (al_truthy(xa_air_v_has_attr_p(Fa, "opt-size")) orelse
+                        al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm"))) of
+                        true -> xa_air_opt_dedup_traps_fn(Q5b);
+                        false -> Q5b
                     end;
                 false ->
                     Q6 = xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(Q1)))),
@@ -6202,21 +6208,27 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
                         end
                     ),
                     Q17b = begin
-                        Fa = xa_air_fn_attrs(Q17),
+                        Fa_1 = xa_air_fn_attrs(Q17),
                         case ((not al_truthy(Cyc)) orelse
-                            al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")) orelse
-                            al_truthy(xa_air_v_has_attr_p(Fa, "opt-size"))) of
+                            al_truthy(xa_air_v_has_attr_p(Fa_1, "tgt-wasm")) orelse
+                            al_truthy(xa_air_v_has_attr_p(Fa_1, "opt-size"))) of
                             true -> Q17;
                             false -> xa_air_opt_l_hoist_imm64_fn(Q17)
                         end
                     end,
                     Q18 = xa_air_opt_r1_sink_cold_fn(Q17b),
-                    xa_be_wasm_spec_str_fn(
+                    Q19 = xa_be_wasm_spec_str_fn(
                         case al_null(xa_air_wproof_calls_of(Q18)) of
                             true -> Q18;
                             false -> xa_air_wproof_l_check(Q18)
                         end
-                    )
+                    ),
+                    Fa19 = xa_air_fn_attrs(Q19),
+                    case (al_truthy(xa_air_v_has_attr_p(Fa19, "opt-size")) orelse
+                        al_truthy(xa_air_v_has_attr_p(Fa19, "tgt-wasm"))) of
+                        true -> xa_air_opt_dedup_traps_fn(Q19);
+                        false -> Q19
+                    end
             end
     end.
 

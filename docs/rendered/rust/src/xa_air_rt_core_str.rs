@@ -3367,6 +3367,59 @@ fn xa_air_rt_core_vec_io_part_1() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_vec2_slow",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("p"), sym("i64"), vec![sym("call"), "rt_alloc", 32]],
+                    vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("p")]]
+                ],
+                vec![sym("store"), sym("i64"), sym("pp"), 0, 8296],
+                vec![sym("store"), sym("i64"), sym("pp"), 8, 2],
+                vec![sym("store"), sym("val"), sym("pp"), 16, sym("a")],
+                vec![sym("store"), sym("val"), sym("pp"), 24, sym("b")],
+                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("p"), 5]]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_vec2",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("cur"), sym("i64"), vec![sym("hp-get")]],
+                    vec![sym("nxt"), sym("i64"), vec![sym("+"), sym("cur"), 32]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("u<="), sym("nxt"), vec![sym("hl-get")]],
+                    vec![
+                        sym("progn"),
+                        vec![sym("hp-set"), sym("nxt")],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("pp"), sym("ptr"), vec![sym("i64->ptr"), sym("cur")]]],
+                            vec![sym("store"), sym("i64"), sym("pp"), 0, 8296],
+                            vec![sym("store"), sym("i64"), sym("pp"), 8, 2],
+                            vec![sym("store"), sym("val"), sym("pp"), 16, sym("a")],
+                            vec![sym("store"), sym("val"), sym("pp"), 24, sym("b")],
+                            vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 5]]]
+                        ]
+                    ],
+                    vec![sym("tailcall"), "rt_vec2_slow", sym("a"), sym("b")]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_b_vec_len",
             vec![vec![sym("v"), sym("val")]],
             sym("->"),

@@ -1006,8 +1006,9 @@
   (cond ((= k 0) "__wasm_ld64") ((= k -5) "__wasm_ld64_m5") ((= k 3) "__wasm_ld64_3")
         ((= k 6) "__wasm_ld64_6") ((= k 7) "__wasm_ld64_7") ((= k 8) "__wasm_ld64_8")
         ((= k 11) "__wasm_ld64_11") ((= k 14) "__wasm_ld64_14") ((= k 15) "__wasm_ld64_15")
-        ((= k 16) "__wasm_ld64_16") ((= k 19) "__wasm_ld64_19")
-        ((= k 24) "__wasm_ld64_24") ((= k 27) "__wasm_ld64_27") (t nil)))
+        ((= k 16) "__wasm_ld64_16") ((= k 19) "__wasm_ld64_19") ((= k 22) "__wasm_ld64_22")
+        ((= k 24) "__wasm_ld64_24") ((= k 27) "__wasm_ld64_27") ((= k 35) "__wasm_ld64_35")
+        ((= k 43) "__wasm_ld64_43") ((= k 51) "__wasm_ld64_51") ((= k 59) "__wasm_ld64_59") (t nil)))
 
 ;; Name of the specialized 2-arg 64-bit store helper for constant offset `k`, or nil.
 (def xa-be-wasm-st64-off-stub (k)

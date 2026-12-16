@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 76 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -12,6 +12,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -2129,4 +2130,509 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
             return xa_be_x64_emit([2, areg, 5, tmp0], st2)
         else:
             return st2
+
+# Exact encoded byte size of prologue, nil-fill, and count-store instructions that `xa-be-x64-gcd` and
+# `xa-be-x64-pack-nil-runs` can add, remove, or rewrite, delegated directly to the authoritative encoder `xa-inst-size`.
+# local
+def xa_be_x64_gcd_os_bytes(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        ins = head(xs)
+        op = head(ins)
+        b = (
+            xa_inst_size(ins, 0)
+            if (al_num_eq(op, 20) or
+                (al_num_eq(op, 12) and al_num_eq(nth(1, ins), 4)) or
+                (al_num_eq(op, 142) and al_num_eq(nth(1, ins), 5)) or
+                (al_num_eq(op, 4) and al_num_eq(nth(1, ins), 11) and al_equal(nth(2, ins), 7)) or
+                (al_num_eq(op, 3) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(3, ins), 11)))
+            else 0
+        )
+        return xa_be_x64_gcd_os_bytes(tail(xs), al_wrap((acc + b)))
+
+# True when GCD candidate `cand` encodes to strictly fewer bytes than original `ir` after `xa-be-x64-pack-nil-runs`
+# (accounts for `r11`-live unpacked stores, disp8/disp32 offsets, and `push $7` vs `sub rsp` deltas exactly).
+def xa_be_x64_gcd_cand_smaller_p(ir, cand):
+    return al_bool((xa_be_x64_gcd_os_bytes(xa_be_x64_pack_nil_runs(cand), 0) < xa_be_x64_gcd_os_bytes(xa_be_x64_pack_nil_runs(ir), 0)))
+
+# True when `ins` is a GC/stack slot nil-fill `(142 5 off 7)` (`off <= -16`; never the `[rbp-8]` frame header!).
+# local
+def xa_be_x64_nil_store_p(ins):
+    return (
+        pairp(ins) and
+        (
+            al_bool(al_num_eq(head(ins), 142)) and
+            (
+                al_bool(al_num_eq(nth(1, ins), 5)) and
+                (al_bool((nth(2, ins) <= -16)) and al_equal(nth(3, ins), 7))
+            )
+        )
+    )
+
+# Take consecutive `(142 5 off 7)` stores from `xs`, returning `(list rev-stores count rest)`.
+# local
+def xa_be_x64_take_nil_run(xs, acc, n):
+    if (pairp(xs) and al_truthy(xa_be_x64_nil_store_p(head(xs)))):
+        return xa_be_x64_take_nil_run(tail(xs), cons(head(xs), acc), al_wrap((n + 1)))
+    else:
+        return [acc, n, xs]
+
+# Collect all defined label names `(0 lbl)` in `xs` into map `m`.
+# local
+def xa_be_x64_pn_def_lbls(xs, m):
+    if (xs is None):
+        return m
+    else:
+        ins = head(xs)
+        return xa_be_x64_pn_def_lbls(tail(xs), (map_put(m, nth(1, ins), True) if al_num_eq(head(ins), 0) else m))
+
+# True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
+# (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
+# local
+def xa_be_x64_ext_kills_r11_p(tgt, lbl_m):
+    return (
+        (
+            (
+                (
+                    (
+                        al_or(
+                            (string_eq_at(tgt, 0, "xfn_") if (al_len(tgt) >= 4) else None),
+                            lambda: al_or(
+                                (string_eq_at(tgt, 0, "rt_") if (al_len(tgt) >= 3) else None),
+                                lambda: (string_eq_at(tgt, 0, "__air_") if (al_len(tgt) >= 6) else None)
+                            )
+                        )
+                        if (not al_equal(tgt, "rt_err_i64_r11"))
+                        else None
+                    )
+                    if (not al_equal(tgt, "rt_tail_guard_chk"))
+                    else None
+                )
+                if (not al_equal(tgt, "rt_tail_guard"))
+                else None
+            )
+            if (not (tgt in lbl_m))
+            else None
+        )
+        if stringp(tgt)
+        else None
+    )
+
+# Classify one x86-64 MIR instruction's effect on `r11` (reg 11): `'kill` (overwrites without reading),
+# `'none` (neither reads nor requires `r11`), or `'read` (may read `r11`; fails closed on unknown ops, local calls,
+# `rt_tail_guard*`, `rt_err_i64_r11`, and unknown external jumps).
+# local
+def xa_be_x64_r11_eff(ins, lbl_m):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267):
+        return sym("none")
+    elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
+        if ((nth(2, ins) in lbl_m) or al_truthy(xa_be_x64_zero_arg_trap_p(nth(2, ins)))):
+            return sym("none")
+        else:
+            return sym("read")
+    elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
+        if (nth(1, ins) in lbl_m):
+            return sym("none")
+        elif al_truthy(xa_be_x64_ext_kills_r11_p(nth(1, ins), lbl_m)):
+            return sym("kill")
+        else:
+            return sym("read")
+    elif al_equal(__xar_case_k, 21):
+        return sym("kill")
+    elif al_equal(__xar_case_k, 9):
+        if al_truthy(xa_be_x64_ext_kills_r11_p(nth(1, ins), lbl_m)):
+            return sym("kill")
+        else:
+            return sym("read")
+    elif al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 70):
+        if al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 163):
+        if (al_num_eq(nth(1, ins), 11) and al_num_eq(nth(2, ins), 11)):
+            return sym("kill")
+        elif (al_num_eq(nth(1, ins), 11) or al_num_eq(nth(2, ins), 11)):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 1):
+        if al_num_eq(nth(2, ins), 11):
+            return sym("read")
+        elif al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261):
+        if al_num_eq(nth(2, ins), 11):
+            return sym("read")
+        elif al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
+        if (al_num_eq(nth(1, ins), 11) or al_num_eq(nth(3, ins), 11)):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 142):
+        if al_num_eq(nth(1, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 259):
+        if al_num_eq(nth(2, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 260) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272):
+        if al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 266):
+        if al_num_eq(nth(1, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 263):
+        if (al_num_eq(nth(1, ins), 11) or al_num_eq(nth(2, ins), 11)):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 140):
+        if al_num_eq(nth(2, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 141):
+        if al_num_eq(nth(1, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 145):
+        if al_num_eq(nth(3, ins), 11):
+            return sym("read")
+        elif al_num_eq(nth(2, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 189):
+        if al_num_eq(nth(2, ins), 11):
+            return sym("read")
+        elif al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
+        if (al_num_eq(nth(1, ins), 11) or al_num_eq(nth(2, ins), 11)):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 76):
+        if (al_num_eq(nth(2, ins), 11) or al_num_eq(nth(3, ins), 11)):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 148):
+        if (al_num_eq(nth(2, ins), 11) or al_num_eq(nth(3, ins), 11)):
+            return sym("read")
+        elif al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
+        if (al_num_eq(nth(2, ins), 11) or al_num_eq(nth(3, ins), 11)):
+            return sym("read")
+        elif al_num_eq(nth(1, ins), 11):
+            return sym("kill")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 248):
+        if (al_num_eq(nth(1, ins), 11) or al_num_eq(nth(2, ins), 11) or al_num_eq(nth(3, ins), 11)):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+        if al_num_eq(nth(2, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 151):
+        if al_num_eq(nth(1, ins), 11):
+            return sym("read")
+        else:
+            return sym("none")
+    elif al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 192) or al_equal(__xar_case_k, 193) or al_equal(__xar_case_k, 195) or al_equal(__xar_case_k, 199) or al_equal(__xar_case_k, 200) or al_equal(__xar_case_k, 201) or al_equal(__xar_case_k, 202) or al_equal(__xar_case_k, 203) or al_equal(__xar_case_k, 204) or al_equal(__xar_case_k, 205) or al_equal(__xar_case_k, 206):
+        return sym("none")
+    else:
+        return sym("read")
+
+# True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
+# When false, `r11` is proven dead at every local label boundary across the entire function.
+# local
+def xa_be_x64_any_lbl_reads_r11_p(xs, lbl_m, r11_killed):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            return xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, None)
+        elif (al_num_eq(op, 21) or ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in lbl_m))):
+            return xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, True)
+        else:
+            ef = xa_be_x64_r11_eff(ins, lbl_m)
+            if al_eq(ef, sym("kill")):
+                return xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, True)
+            elif al_eq(ef, sym("none")):
+                return xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, r11_killed)
+            elif al_truthy(r11_killed):
+                return xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, True)
+            else:
+                return True
+
+# Straight-line proof that `r11` is dead at the start of `xs`; local branches/jumps require `no-lbl-r11`,
+# known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
+# local
+def xa_be_x64_r11_dead_after_p(xs, lbl_m, no_lbl_r11, fuel):
+    if (xs is None):
+        return no_lbl_r11
+    elif (fuel <= 0):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if al_num_eq(op, 0):
+            return no_lbl_r11
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
+            if (nth(1, ins) in lbl_m):
+                return no_lbl_r11
+            else:
+                return xa_be_x64_ext_kills_r11_p(nth(1, ins), lbl_m)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            if al_truthy((no_lbl_r11 if (nth(2, ins) in lbl_m) else xa_be_x64_zero_arg_trap_p(nth(2, ins)))):
+                return xa_be_x64_r11_dead_after_p(tail(xs), lbl_m, no_lbl_r11, al_wrap((fuel - 1)))
+            else:
+                return None
+        else:
+            ef = xa_be_x64_r11_eff(ins, lbl_m)
+            if al_eq(ef, sym("kill")):
+                return True
+            elif al_eq(ef, sym("none")):
+                return xa_be_x64_r11_dead_after_p(tail(xs), lbl_m, no_lbl_r11, al_wrap((fuel - 1)))
+            else:
+                return None
+
+# Emit `(3 5 off 11)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`.
+# local
+def xa_be_x64_emit_r11_nils(stores, acc):
+    if (stores is None):
+        return acc
+    else:
+        return xa_be_x64_emit_r11_nils(tail(stores), cons([3, 5, nth(2, head(stores)), 11], acc))
+
+# Advance the strict prologue-prefix state (`0`=pre-rbp, `1`=in-prologue, `2`=body) over `ins`.
+# On SysV/Win64 and closure entry ABIs, `r11` is caller-saved and never carries an incoming parameter, so prologue
+# nil-slot initialization (`st == 1`) may unconditionally scratch `r11` without reading `r11-dead-after-p`.
+# local
+def xa_be_x64_pn_pro_state(st, ins):
+    op = head(ins)
+    if al_num_eq(st, 0):
+        if al_equal(ins, [18, 5]):
+            return 1
+        elif (al_num_eq(op, 0) or
+            al_equal(ins, [70, 11, 504]) or
+            al_equal(ins, [22, 4, 11]) or
+            al_equal(ins, [5, "be", "rt_sb_stack_err"])):
+            return 0
+        else:
+            return 2
+    elif al_num_eq(st, 1):
+        if (al_equal(ins, [1, 5, 4]) or
+            al_num_eq(op, 20) or
+            al_num_eq(op, 18) or
+            (al_num_eq(op, 12) and al_num_eq(nth(1, ins), 4))):
+            return 1
+        else:
+            return 2
+    else:
+        return 2
+
+# Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
+# local
+def xa_be_x64_pack_nil_loop(xs, min_k, pro_st, lbl_m, no_lbl_r11, acc, chg):
+    if (xs is None):
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return None
+    else:
+        ins = head(xs)
+        if al_truthy(xa_be_x64_nil_store_p(ins)):
+            run = xa_be_x64_take_nil_run(xs, None, 0)
+            rev_s = nth(0, run)
+            cnt = nth(1, run)
+            rest = nth(2, run)
+            if ((cnt >= min_k) and
+                (al_num_eq(pro_st, 1) or al_truthy(xa_be_x64_r11_dead_after_p(rest, lbl_m, no_lbl_r11, 32)))):
+                return xa_be_x64_pack_nil_loop(rest, min_k, 2, lbl_m, no_lbl_r11, xa_be_x64_emit_r11_nils(reverse(rev_s), cons([4, 11, 7], acc)), True)
+            else:
+                return xa_be_x64_pack_nil_loop(rest, min_k, 2, lbl_m, no_lbl_r11, xa_append_fast(rev_s, acc), chg)
+        else:
+            return xa_be_x64_pack_nil_loop(tail(xs), min_k, xa_be_x64_pn_pro_state(pro_st, ins), lbl_m, no_lbl_r11, cons(ins, acc), chg)
+
+# Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
+# whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
+def xa_be_x64_pack_nil_runs(ir):
+    lbl_m = xa_be_x64_pn_def_lbls(ir, {})
+    no_lbl_r11 = al_bool((not al_truthy(xa_be_x64_any_lbl_reads_r11_p(ir, lbl_m, True))))
+    r = xa_be_x64_pack_nil_loop(ir, 2, 0, lbl_m, no_lbl_r11, None, None)
+    if (r is None):
+        return ir
+    else:
+        return r
+
+# True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
+# local
+def xa_be_x64_zero_arg_trap_p(tgt):
+    return (
+        stringp(tgt) and
+        (
+            al_equal(tgt, "rt_err_type") or
+            (
+                al_equal(tgt, "rt_err_pair") or
+                (
+                    al_equal(tgt, "rt_err_not_num") or
+                    (
+                        al_equal(tgt, "rt_err_not_str") or
+                        (
+                            al_equal(tgt, "rt_err_not_vec") or
+                            (
+                                al_equal(tgt, "rt_err_notfn") or
+                                (
+                                    al_equal(tgt, "rt_prim_oob") or
+                                    (
+                                        al_equal(tgt, "rt_div_zero") or
+                                        (
+                                            al_equal(tgt, "rt_err_arity") or
+                                            (
+                                                al_equal(tgt, "rt_err_i64raw_ovf") or
+                                                (
+                                                    al_equal(tgt, "rt_sb_cap_err") or
+                                                    (
+                                                        al_equal(tgt, "rt_sb_stack_err") or
+                                                        (al_equal(tgt, "rt_sandbox_fuel_err") or al_equal(tgt, "rt_gc_oom"))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
+# `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`), and `br-m` holds labels targeted by branches/jumps (`5..8`).
+# local
+def xa_be_x64_dts_refs(xs, addr_m, br_m):
+    if (xs is None):
+        return cons(addr_m, br_m)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            return xa_be_x64_dts_refs(tail(xs), addr_m, map_put(br_m, nth(2, ins), True))
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
+            return xa_be_x64_dts_refs(tail(xs), addr_m, map_put(br_m, nth(1, ins), True))
+        elif (al_num_eq(op, 9) or al_num_eq(op, 17) or al_num_eq(op, 47)):
+            return xa_be_x64_dts_refs(tail(xs), map_put(addr_m, nth(1, ins), True), br_m)
+        elif (al_num_eq(op, 15) or al_num_eq(op, 16) or al_num_eq(op, 180)):
+            return xa_be_x64_dts_refs(tail(xs), map_put(addr_m, nth(2, ins), True), br_m)
+        else:
+            return xa_be_x64_dts_refs(tail(xs), addr_m, br_m)
+
+# Scan `xs` for duplicate non-fallthrough zero-arg cold trap stubs `(0 L) [(18 5) (1 5 4)] (9 trap) (75)`.
+# local
+def xa_be_x64_dts_scan(xs, prev_nf, addr_m, br_m, seen, redir):
+    if (xs is None):
+        return redir
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_truthy(prev_nf) and
+            al_num_eq(op, 0) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and
+            (nth(1, ins) in br_m) and
+            (not (nth(1, ins) in addr_m))):
+            lbl = nth(1, ins)
+            r1 = tail(xs)
+            hit = (cons(("t:" + nth(1, head(r1))), tail(tail(r1))) if (pairp(r1) and
+                pairp(tail(r1)) and
+                al_num_eq(head(head(r1)), 9) and
+                al_truthy(xa_be_x64_zero_arg_trap_p(nth(1, head(r1)))) and
+                al_equal(head(tail(r1)), [75])) else (cons(("ft:" + nth(1, head(tail(tail(r1))))), tail(tail(tail(tail(r1))))) if (pairp(r1) and
+                al_equal(head(r1), [18, 5]) and
+                pairp(tail(r1)) and
+                al_equal(head(tail(r1)), [1, 5, 4]) and
+                pairp(tail(tail(r1))) and
+                pairp(tail(tail(tail(r1)))) and
+                al_num_eq(head(head(tail(tail(r1)))), 9) and
+                al_truthy(xa_be_x64_zero_arg_trap_p(nth(1, head(tail(tail(r1)))))) and
+                al_equal(head(tail(tail(tail(r1)))), [75])) else None))
+            if (hit is None):
+                return xa_be_x64_dts_scan(r1, None, addr_m, br_m, seen, redir)
+            else:
+                c = seen.get(head(hit))
+                if (c is None):
+                    return xa_be_x64_dts_scan(tail(hit), True, addr_m, br_m, map_put(seen, head(hit), lbl), redir)
+                else:
+                    return xa_be_x64_dts_scan(tail(hit), True, addr_m, br_m, seen, map_put(redir, lbl, c))
+        else:
+            return xa_be_x64_dts_scan(tail(xs), (
+                al_bool(al_num_eq(op, 7)) or
+                (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 21)) or al_bool(al_num_eq(op, 60))))
+            ), addr_m, br_m, seen, redir)
+
+# Rewrite branch/jump targets via `redir` and drop duplicate cold trap stubs from `xs` (widening `6->5`, `8->7`).
+# local
+def xa_be_x64_dts_apply(xs, redir, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) and (nth(1, ins) in redir)):
+            r1 = tail(xs)
+            if (pairp(r1) and al_equal(head(r1), [18, 5])):
+                return xa_be_x64_dts_apply(tail(tail(tail(tail(r1)))), redir, acc)
+            else:
+                return xa_be_x64_dts_apply(tail(tail(r1)), redir, acc)
+        elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and (nth(2, ins) in redir)):
+            return xa_be_x64_dts_apply(tail(xs), redir, cons([5, nth(1, ins), redir.get(nth(2, ins))], acc))
+        elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (nth(1, ins) in redir)):
+            return xa_be_x64_dts_apply(tail(xs), redir, cons([7, redir.get(nth(1, ins))], acc))
+        else:
+            return xa_be_x64_dts_apply(tail(xs), redir, cons(ins, acc))
+
+# Deduplicate identical zero-arg cold trap stubs (such as repeated `rt_div_zero` from `l.sdiv`/`l.srem`)
+# before `xa-be-x64-gcd` so running-count GC analysis sees the merged CFG.
+def xa_be_x64_dedup_trap_stubs(ir):
+    if (ir is None):
+        return ir
+    else:
+        refs = xa_be_x64_dts_refs(ir, {}, {})
+        redir = xa_be_x64_dts_scan(ir, None, head(refs), tail(refs), {}, {})
+        if al_num_eq(al_len(redir), 0):
+            return ir
+        else:
+            return xa_be_x64_dts_apply(ir, redir, None)
 

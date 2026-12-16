@@ -162,37 +162,48 @@ fun xaAirH2lRtOpName(op: Any?, args: Any?): Any? {
 }
 
 // Pair alloc / car / cdr
-// Lower `h.cons` into a 24-byte `l.alloc` (header 6152), car/cdr stores at offsets 8 and 16, and tag-1
-// pointer tagging.
+// Lower `h.cons` into a compact `call.rt rt_b_cons` under native `-Os`, or inline 24-byte `l.alloc` (header 6152),
+// car/cdr stores at offsets 8 and 16, and tag-1 pointer tagging (Wasm32 outlines inline cons after AIR-L opt/verify).
 fun xaAirH2lEmitCons(aOp: Any?, bOp: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
-    val pr = xaAirH2lEmitFresh("ptr", "l.alloc", listOf(listOf("imm-i", 24L), listOf("imm-i", 6152L)), st)
-    val p = pr.first
-    val __th_1 = xaAirH2lEmit(
-        null,
-        "l.store",
-        listOf(listOf("imm-type", "val"), listOf("var", p), listOf("imm-i", 8L), aOp),
-        null,
-        pr.second
-    )
-    val __th_2 = xaAirH2lEmit(
-        null,
-        "l.store",
-        listOf(listOf("imm-type", "val"), listOf("var", p), listOf("imm-i", 16L), bOp),
-        null,
-        __th_1
-    )
-    return xaAirH2lEmitFacts(
-        listOf(listOf(dst, "val")),
-        "l.tag",
-        listOf(listOf("var", p), listOf("imm-i", 1L)),
-        facts,
-        attrs,
-        __th_2
-    )
+    if (xaAirH2lStSzP(st) != null && !(xaAirH2lStSzWasmP(st) != null)) {
+        return xaAirH2lEmitFacts(
+            listOf(listOf(dst, "val")),
+            "call.rt",
+            listOf(listOf("imm-sym", "rt_b_cons"), aOp, bOp),
+            facts,
+            attrs,
+            st
+        )
+    } else {
+        val pr = xaAirH2lEmitFresh("ptr", "l.alloc", listOf(listOf("imm-i", 24L), listOf("imm-i", 6152L)), st)
+        val p = pr.first
+        val __th_1 = xaAirH2lEmit(
+            null,
+            "l.store",
+            listOf(listOf("imm-type", "val"), listOf("var", p), listOf("imm-i", 8L), aOp),
+            null,
+            pr.second
+        )
+        val __th_2 = xaAirH2lEmit(
+            null,
+            "l.store",
+            listOf(listOf("imm-type", "val"), listOf("var", p), listOf("imm-i", 16L), bOp),
+            null,
+            __th_1
+        )
+        return xaAirH2lEmitFacts(
+            listOf(listOf(dst, "val")),
+            "l.tag",
+            listOf(listOf("var", p), listOf("imm-i", 1L)),
+            facts,
+            attrs,
+            __th_2
+        )
+    }
 }
 
-// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a tag-1 trap-pair check when proven
-// non-nil, otherwise check tag 1, return `nil` on `nil` (word 7), or trap `pair`.
+// Lower `h.car`/`h.cdr` into a direct `l.load` when known-pair, a compact `rt_b_car`/`rt_b_cdr` call under `sz-p`,
+// or inline tag-1 / nil-7 check with `pair` trap.
 fun xaAirH2lEmitCarCdr(off: Any?, xOp: Any?, dst: Any?, knownPair: Any?, nonNilP: Any?, st: Any?): Any? {
     when {
         knownPair != null -> {
@@ -201,6 +212,16 @@ fun xaAirH2lEmitCarCdr(off: Any?, xOp: Any?, dst: Any?, knownPair: Any?, nonNilP
                 "val",
                 "l.load",
                 listOf(listOf("imm-type", "val"), xOp, listOf("imm-i", off)),
+                null,
+                st
+            )
+        }
+        (xaAirH2lStSzP(st) != null && !(xaAirH2lStSzWasmP(st) != null)) -> {
+            return xaAirH2lEmitDst(
+                dst,
+                "val",
+                "call.rt",
+                listOf(listOf("imm-sym", if (off == 7L) "rt_b_car" else "rt_b_cdr"), xOp),
                 null,
                 st
             )
@@ -1191,26 +1212,37 @@ fun xaAirH2lStoreVecElems(p: Any?, elems: Any?, idx: Any?, st: Any?): Any? {
 // element stores, and tag 5.
 fun xaAirH2lEmitVecNew(args: Any?, dst: Any?, facts: Any?, attrs: Any?, st: Any?): Any? {
     val n = xaListLen(args)
-    val totb = 16L + (n * 8L)
-    val hdr = (totb * 256L) + 104L
-    val pr = xaAirH2lEmitFresh("ptr", "l.alloc", listOf(listOf("imm-i", totb), listOf("imm-i", hdr)), st)
-    val p = pr.first
-    val __th_1 = xaAirH2lEmit(
-        null,
-        "l.store",
-        listOf(listOf("imm-type", "i64"), listOf("var", p), listOf("imm-i", 8L), listOf("imm-i", n)),
-        null,
-        pr.second
-    )
-    val __th_2 = xaAirH2lStoreVecElems(p, args, 0L, __th_1)
-    return xaAirH2lEmitFacts(
-        listOf(listOf(dst, "val")),
-        "l.tag",
-        listOf(listOf("var", p), listOf("imm-i", 5L)),
-        facts,
-        attrs,
-        __th_2
-    )
+    if (n == 2L && xaAirH2lStSzP(st) != null && !(xaAirH2lStSzWasmP(st) != null)) {
+        return xaAirH2lEmitFacts(
+            listOf(listOf(dst, "val")),
+            "call.rt",
+            listOf(listOf("imm-sym", "rt_b_vec2"), nth(0L, args), nth(1L, args)),
+            facts,
+            attrs,
+            st
+        )
+    } else {
+        val totb = 16L + (n * 8L)
+        val hdr = (totb * 256L) + 104L
+        val pr = xaAirH2lEmitFresh("ptr", "l.alloc", listOf(listOf("imm-i", totb), listOf("imm-i", hdr)), st)
+        val p = pr.first
+        val __th_1 = xaAirH2lEmit(
+            null,
+            "l.store",
+            listOf(listOf("imm-type", "i64"), listOf("var", p), listOf("imm-i", 8L), listOf("imm-i", n)),
+            null,
+            pr.second
+        )
+        val __th_2 = xaAirH2lStoreVecElems(p, args, 0L, __th_1)
+        return xaAirH2lEmitFacts(
+            listOf(listOf(dst, "val")),
+            "l.tag",
+            listOf(listOf("var", p), listOf("imm-i", 5L)),
+            facts,
+            attrs,
+            __th_2
+        )
+    }
 }
 
 // Lower `rt_b_numberp` inline as `(tag == 0 || tag == 6)` (fixnum or bigint, excluding f64) into a
@@ -1278,6 +1310,9 @@ fun xaAirH2lEmitVecLen(vOp: Any?, dst: Any?, knownVecNew: Any?, knownVec: Any?, 
                 listOf(listOf("tag0", true)),
                 shr.second
             )
+        }
+        (xaAirH2lStSzP(st) != null && !(xaAirH2lStSzWasmP(st) != null)) -> {
+            return xaAirH2lEmitDst(dst, "val", "call.rt", listOf(listOf("imm-sym", "rt_b_vec_len"), vOp), null, st)
         }
         knownVec != null -> {
             val src = xaAirH2lStSrc(st)
@@ -1587,7 +1622,7 @@ fun xaAirH2lEmitVecRef(vOp: Any?, idxOp: Any?, isI64Idx: Any?, knownFixIdx: Any?
         (xaAirH2lStSzP(st) != null &&
             !(knownVecNew != null) &&
             !(isI64Idx != null) &&
-            !(knownVec != null && constK != null && constK == 0L)) -> {
+            !(xaAirH2lStSzWasmP(st) != null && knownVec != null && constK != null && constK == 0L)) -> {
             return xaAirH2lEmitDst(
                 dst,
                 "val",
@@ -1963,12 +1998,23 @@ fun xaAirH2lEmitStrLen(sOp: Any?, dst: Any?, knownStr: Any?, st: Any?): Any? {
     }
 }
 
-// Inline a checked byte read, preserving char-code-at as the cold fallback.
+// Inline a checked byte read, preserving char-code-at as the cold fallback (direct `call.rt` on unproven str under `sz-p`).
 fun xaAirH2lEmitStrByte(sOp: Any?, idxOp: Any?, isI64Idx: Any?, knownStr: Any?, knownFixIdx: Any?, constK: Any?, dst: Any?, st: Any?): Any? {
-    return xaAirH2lEmitStrWord(
-        sOp, idxOp, isI64Idx, knownStr, knownFixIdx, constK, "i8",
-        "rt_b_char_code_at", dst, st
-    )
+    if (xaAirH2lStSzP(st) != null && !(knownStr != null) && !(isI64Idx != null)) {
+        return xaAirH2lEmitDst(
+            dst,
+            "val",
+            "call.rt",
+            listOf(listOf("imm-sym", "rt_b_char_code_at"), sOp, idxOp),
+            null,
+            st
+        )
+    } else {
+        return xaAirH2lEmitStrWord(
+            sOp, idxOp, isI64Idx, knownStr, knownFixIdx, constK, "i8",
+            "rt_b_char_code_at", dst, st
+        )
+    }
 }
 
 // Tagged bits of an `h.const` fixnum or nil operand, or nil: `equal` against such a value is word identity, since
@@ -5104,7 +5150,7 @@ private fun xaAirH2lLowerRtTvecRef(origArgs: Any?, args: Any?, facts: Any?, attr
             }
         }
     }
-    if ((xaAirH2lTvecRefSzP(tvk, cname, known, attrs, dst, st0)) != null) {
+    if ((xaAirH2lTvecRefSzP(tvk, cname, known, inb, attrs, dst, st0)) != null) {
         return xaAirH2lEmitFacts(
             listOf(listOf(dst, "val")),
             "call.rt",

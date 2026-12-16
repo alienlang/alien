@@ -2432,16 +2432,19 @@ export function xavRtNonfxRetP(tgt: unknown): unknown {
     (
       al_equal(tgt, "rt_b_cons") ||
       (
-        al_equal(tgt, "rt_alloc_clo") ||
+        al_equal(tgt, "rt_b_vec2") ||
         (
-          al_equal(tgt, "rt_make_clo") ||
+          al_equal(tgt, "rt_alloc_clo") ||
           (
-            al_equal(tgt, "rt_b_vec") ||
+            al_equal(tgt, "rt_make_clo") ||
             (
-              al_equal(tgt, "rt_b_cat") ||
+              al_equal(tgt, "rt_b_vec") ||
               (
-                al_equal(tgt, "rt_b_str") ||
-                (al_equal(tgt, "rt_b_list") || (al_equal(tgt, "rt_b_map") || al_equal(tgt, "rt_b_f64_box")))
+                al_equal(tgt, "rt_b_cat") ||
+                (
+                  al_equal(tgt, "rt_b_str") ||
+                  (al_equal(tgt, "rt_b_list") || (al_equal(tgt, "rt_b_map") || al_equal(tgt, "rt_b_f64_box")))
+                )
               )
             )
           )

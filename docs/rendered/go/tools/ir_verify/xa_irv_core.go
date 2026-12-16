@@ -3329,6 +3329,7 @@ func xavX64LowerEdgeNonEdges() []any {
 		"rt_sha1_blocks_shani",
 		"rt_alloc_slow",
 		"rt_b_cons",
+		"rt_b_vec2",
 	}
 }
 

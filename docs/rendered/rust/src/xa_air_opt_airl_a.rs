@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1183,6 +1183,13 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
             let is_i64 = (dty == "i64");
             if (c0 == 104) {
                 xa_air_opt_l_sr_high(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, op, opstr, c2, args, facts, isrc, attrs, ins_2, sub_chg_2, fit61_m, alloc_m, fstore1)
+            } else if ((c0 == 99) &&
+                (opstr == "call.rt") &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
+                let cn = xa_air_v_op_arg1(head(args)).to_string();
+                let rtg = (if (cn == "rt_b_cons") { 1 } else { (if (cn == "rt_b_vec2") { 5 } else { -1 }) });
+                xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, (if (rtg >= 0) { map_put(def_m, d0, vec![sym("tag"), None, rtg]) } else { def_m }), subst, ext1, tmp_id, acc_keep, nchg_keep)
             } else if (!(c0 == 108)) {
                 xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
             } else if ((c2 == 118) && (opstr == "l.val.bits") && pairp(args)) {
@@ -4324,6 +4331,88 @@ pub fn xa_air_ipa_lr_narrow_inter(ks: Val, m_old: Val, m_new: Val, out: Val) -> 
             }
         } else {
             None
+        }
+    }
+}
+
+/// Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive).
+// local
+fn xa_air_shake_ops_data(ops: Val, m: Val) -> Val {
+    if ops.is_none() {
+        m
+    } else {
+        let o = head(ops);
+        let tg = (if pairp(o) { head(o) } else { None });
+        if (al_eq(tg, sym("imm-data")) || al_eq(tg, sym("imm-sym"))) {
+            xa_air_shake_ops_data(tail(ops), map_put(m, (nth(1, o)).to_string(), true))
+        } else if al_eq(tg, sym("blk-ref")) {
+            xa_air_shake_ops_data(xa_append_fast(nth(2, o), tail(ops)), m)
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_air_shake_ops_data(xa_append_fast(nth(2, nth(2, o)), tail(ops)), m)
+        } else {
+            xa_air_shake_ops_data(tail(ops), m)
+        }
+    }
+}
+
+/// Scan instruction vector `insts[i..n)` collecting referenced `imm-data` labels into `m`.
+// local
+fn xa_air_shake_insts_data(insts: Val, i: i64, n: i64, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_air_shake_insts_data(insts, al_wrap((i + 1)), n, xa_air_shake_ops_data(xa_air_inst_args(al_vec_ref(insts, i)), m))
+    }
+}
+
+/// Scan function block vector `blks[bi..nb)` collecting referenced `imm-data` labels into `m`.
+// local
+fn xa_air_shake_blks_data(blks: Val, bi: i64, nb: i64, m: Val) -> Val {
+    if (bi >= nb) {
+        m
+    } else {
+        let b = al_vec_ref(blks, bi);
+        let is = xa_air_blk_insts(b);
+        let m1 = xa_air_shake_insts_data(is, 0, (if vecp(is) { is.len() } else { 0 }), m);
+        let tm = xa_air_blk_term(b);
+        xa_air_shake_blks_data(blks, al_wrap((bi + 1)), nb, (if tm.is_none() { m1 } else { xa_air_shake_ops_data(xa_air_term_args(tm), m1) }))
+    }
+}
+
+/// Scan AIR-L function list `fns` collecting all live `imm-data` labels into `m`.
+// local
+fn xa_air_shake_fns_data(fns: Val, m: Val) -> Val {
+    if fns.is_none() {
+        m
+    } else {
+        let bs = xa_air_fn_blocks(head(fns));
+        xa_air_shake_fns_data(tail(fns), (if vecp(bs) { xa_air_shake_blks_data(bs, 0, bs.len(), m) } else { m }))
+    }
+}
+
+/// Keep only `(lbl kind payload)` items in `items` whose label appears in `live-m` (preserving order).
+// local
+fn xa_air_shake_filter_data(items: Val, live_m: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        xa_air_shake_filter_data(tail(items), live_m, (if live_m.contains_key((nth(0, it)).to_string()) { cons(it, acc) } else { acc }))
+    }
+}
+
+/// Shake unreferenced `(data ...)` entries (such as unboxed `f64` constants and folded strings) from AIR-L module `lmod`.
+pub fn xa_air_shake_mod_data(lmod: Val) -> Val {
+    let ds = xa_air_mod_data(lmod);
+    if ds.is_none() {
+        lmod
+    } else {
+        let live_m = xa_air_shake_fns_data(xa_air_mod_funcs(lmod), HashMap::new());
+        let kept = xa_air_shake_filter_data(ds, live_m, None);
+        if (xa_list_len(kept) == xa_list_len(ds)) {
+            lmod
+        } else {
+            xa_air_mk_mod(xa_air_mod_name(lmod), kept, xa_air_mod_funcs(lmod), xa_air_mod_attrs(lmod))
         }
     }
 }

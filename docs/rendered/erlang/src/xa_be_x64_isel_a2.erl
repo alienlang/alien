@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_mark_os_direct_allocs/1, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
 
@@ -314,33 +314,51 @@ xa_be_x64_emit_csp_saves_in(ColdP, Saves, Fr, St) ->
             )
     end.
 
-%% Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
-%% stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
-xa_be_x64_emit_csp_restores_in(ColdP, Saves, Fr, St) ->
+%% Emit only the register reloads of a cold safepoint's save plan.
+% local
+xa_be_x64_emit_csp_reloads_in(ColdP, Saves, Fr, St) ->
     case (Saves =:= nil orelse Saves =:= []) of
         true -> St;
         false ->
             Sv = al_car(Saves),
             Rx = xa_be_x64_resolve_loc(al_nth(0, Sv), Fr),
             Sx = xa_be_x64_resolve_loc(al_nth(1, Sv), Fr),
-            St1 = xa_be_x64_emit_in(
-                ColdP,
-                case (al_car(Rx) =:= xmm) of
-                    true -> [95, al_cdr(Rx), 5, al_cdr(Sx)];
-                    false -> [2, al_cdr(Rx), 5, al_cdr(Sx)]
-                end,
-                St
-            ),
-            xa_be_x64_emit_csp_restores_in(
+            xa_be_x64_emit_csp_reloads_in(
                 ColdP,
                 al_cdr(Saves),
                 Fr,
-                case al_truthy(xa_air_ra_gc_slot_p(al_nth(1, Sv))) of
-                    true -> xa_be_x64_emit_in(ColdP, [142, 5, al_cdr(Sx), 7], St1);
-                    false -> St1
-                end
+                xa_be_x64_emit_in(
+                    ColdP,
+                    case (al_car(Rx) =:= xmm) of
+                        true -> [95, al_cdr(Rx), 5, al_cdr(Sx)];
+                        false -> [2, al_cdr(Rx), 5, al_cdr(Sx)]
+                    end,
+                    St
+                )
             )
     end.
+
+%% Emit the consecutive GC save-slot nil scrubs of a cold safepoint's save plan so `xa-be-x64-pack-nil-runs`
+%% packs >= 2 scrubs into a single `mov $7, %r11d` + `mov %r11, off(%rbp)` run.
+% local
+xa_be_x64_emit_csp_scrubs_in(ColdP, Saves, Fr, St) ->
+    case (Saves =:= nil orelse Saves =:= []) of
+        true -> St;
+        false ->
+            Sv = al_car(Saves),
+            St1 = case al_truthy(xa_air_ra_gc_slot_p(al_nth(1, Sv))) of
+                true ->
+                    Sx = xa_be_x64_resolve_loc(al_nth(1, Sv), Fr),
+                    xa_be_x64_emit_in(ColdP, [142, 5, al_cdr(Sx), 7], St);
+                false -> St
+            end,
+            xa_be_x64_emit_csp_scrubs_in(ColdP, al_cdr(Saves), Fr, St1)
+    end.
+
+%% Emit the reloads of a cold safepoint's saved registers after its call, then reset each GC save slot to nil so no
+%% stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+xa_be_x64_emit_csp_restores_in(ColdP, Saves, Fr, St) ->
+    xa_be_x64_emit_csp_scrubs_in(ColdP, Saves, Fr, xa_be_x64_emit_csp_reloads_in(ColdP, Saves, Fr, St)).
 
 %% Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
 %% (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.

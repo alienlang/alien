@@ -1571,10 +1571,20 @@ pub fn xa_be_wasm_ld64_off_stub(k: Val) -> Val {
         "__wasm_ld64_16"
     } else if (k == 19) {
         "__wasm_ld64_19"
+    } else if (k == 22) {
+        "__wasm_ld64_22"
     } else if (k == 24) {
         "__wasm_ld64_24"
     } else if (k == 27) {
         "__wasm_ld64_27"
+    } else if (k == 35) {
+        "__wasm_ld64_35"
+    } else if (k == 43) {
+        "__wasm_ld64_43"
+    } else if (k == 51) {
+        "__wasm_ld64_51"
+    } else if (k == 59) {
+        "__wasm_ld64_59"
     } else {
         None
     }

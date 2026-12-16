@@ -1855,7 +1855,8 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
         else:
             return -1
     elif al_equal(__xar_case_k, 118):
-        if (al_equal(nm, "rt_b_vec_ref") or
+        if (al_equal(nm, "rt_b_vec2") or
+            al_equal(nm, "rt_b_vec_ref") or
             al_equal(nm, "rt_b_vec_make") or
             al_equal(nm, "rt_b_vecx_append") or
             al_equal(nm, "rt_b_vecx_push") or
@@ -2676,7 +2677,7 @@ def xav_amir_rt_val_arg_n(tgt: str) -> int:
         elif al_equal(__xar_case_k, 118):
             if (al_equal(tgt, "rt_b_vecp") or al_equal(tgt, "rt_b_vec_len")):
                 return 1
-            elif (al_equal(tgt, "rt_b_vec_ref") or al_equal(tgt, "rt_b_vec_make")):
+            elif (al_equal(tgt, "rt_b_vec2") or al_equal(tgt, "rt_b_vec_ref") or al_equal(tgt, "rt_b_vec_make")):
                 return 2
             elif al_equal(tgt, "rt_b_vec_set"):
                 return 3

@@ -3481,7 +3481,7 @@ fun xaAirOptCompileHmodOpts(fastP: Any?, hmod: Any?, noInlineP: Any?): Any? {
             val dataKinds = xaAirH2lBuildDataKinds(xaAirModData(hmod1), emptyMap())
             val privP = xaAirVHasAttrP(xaAirModAttrs(hmod1), "privileged")
             val lfns = xaAirLFixEffectsOpts(xaAirOptHlFns(xaAirModFuncs(hmod1), dataKinds, xaAirModData(hmod1)), privP)
-            return xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1))
+            return xaAirShakeModData(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), lfns, xaAirModAttrs(hmod1)))
         }
     }
 }

@@ -2547,3 +2547,128 @@
                        (f3 (xa-air-rt-s-sum-revive (xa-air-rt-s-atoms f2 nil) f2))
                        (efs1 (xa-air-rt-s-fact-add entry-fs c bnd -1)))
                   (xa-air-rt-s-sum3-after-while (nth 1 wh) (cdr (cdr wh)) assigned efs1 f3))))))))))
+
+;; True when any instruction in `is[i..n)` is a region, catch, or `h.case` op (disables trap dedup).
+(def- xa-air-dt-unsafe-insts-p (is (i i64) (n i64))
+  (if (fx>= i n)
+    nil
+    (let ((op (str (xa-air-inst-op (vec-ref is i)))))
+      (if (or (equal op "h.arena.enter") (equal op "h.arena.exit")
+              (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.case"))
+        t
+        (xa-air-dt-unsafe-insts-p is (fx+ i 1) n)))))
+
+;; True when function blocks `blks[bi..nb)` contain handlers, regions, or `h.case` (disables trap block dedup).
+(def xa-air-dt-unsafe-p (blks (bi i64) (nb i64))
+  (if (fx>= bi nb)
+    nil
+    (let* ((b (vec-ref blks bi))
+           (is (xa-air-blk-insts b)))
+      (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs b) "handler")
+              (and (vecp is) (xa-air-dt-unsafe-insts-p is 0 (vec-len is))))
+        t
+        (xa-air-dt-unsafe-p blks (fx+ bi 1) nb)))))
+
+;; Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+(def- xa-air-dt-blk-key (b)
+  (let* ((ps (xa-air-blk-params b))
+         (is (xa-air-blk-insts b))
+         (ni (if (vecp is) (vec-len is) 0))
+         (tm (xa-air-blk-term b)))
+    (if (null tm)
+      nil
+      (let ((top (str (xa-air-term-op tm)))
+            (ta (xa-air-term-args tm)))
+        (cond
+          ((null ps)
+           (cond
+             ((and (fx= ni 0) (equal top "unreachable")) "unr")
+             ((and (fx= ni 0) (equal top "trap") (fx= (xa-list-len ta) 1) (eq (xa-air-v-op-tag (car ta)) 'imm-sym))
+              (cat "t0:" (str (xa-air-v-op-arg1 (car ta)))))
+             ((and (fx= ni 0) (equal top "trap") (fx= (xa-list-len ta) 2)
+                   (eq (xa-air-v-op-tag (car ta)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ta))) "user")
+                   (eq (xa-air-v-op-tag (nth 1 ta)) 'imm-data))
+              (cat "u1:" (str (xa-air-v-op-arg1 (nth 1 ta)))))
+             ((and (fx= ni 1) (equal top "trap") (fx= (xa-list-len ta) 2)
+                   (eq (xa-air-v-op-tag (car ta)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ta))) "user")
+                   (eq (xa-air-v-op-tag (nth 1 ta)) 'var))
+              (let* ((i0 (vec-ref is 0))
+                     (ds (xa-air-inst-dsts i0))
+                     (ia (xa-air-inst-args i0)))
+                (if (and (equal (str (xa-air-inst-op i0)) "h.const")
+                         (pairp ds) (null (cdr ds)) (equal (nth 0 (car ds)) (xa-air-v-op-arg1 (nth 1 ta)))
+                         (fx= (xa-list-len ia) 1) (eq (xa-air-v-op-tag (car ia)) 'imm-data))
+                  (cat "u1:" (str (xa-air-v-op-arg1 (car ia))))
+                  nil)))
+             (t nil)))
+          ((and (pairp ps) (null (cdr ps)) (equal (str (nth 1 (car ps))) "val")
+                (null (xa-air-v-param-facts (car ps)))
+                (fx= ni 0) (equal top "trap") (fx= (xa-list-len ta) 2)
+                (eq (xa-air-v-op-tag (car ta)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ta))) "i64")
+                (eq (xa-air-v-op-tag (nth 1 ta)) 'var)
+                (equal (xa-air-v-op-arg1 (nth 1 ta)) (nth 0 (car ps))))
+           "i64p")
+          (t nil))))))
+
+;; Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
+(def- xa-air-dt-scan (blks (bi i64) seen redir)
+  (if (fx<= bi 0)
+    redir
+    (let* ((b (vec-ref blks bi))
+           (k (xa-air-dt-blk-key b)))
+      (if (null k)
+        (xa-air-dt-scan blks (fx- bi 1) seen redir)
+        (let ((bn (xa-air-blk-name b))
+              (c (get seen k)))
+          (if (null c)
+            (xa-air-dt-scan blks (fx- bi 1) (put seen k bn) redir)
+            (xa-air-dt-scan blks (fx- bi 1) seen (put redir bn c))))))))
+
+;; Rewrite `'blk-ref` and `'sw-arm` targets inside terminator operand list `ops` via `redir`.
+(def- xa-air-dt-rw-ops (ops redir acc chg)
+  (if (null ops)
+    (if chg (reverse acc) nil)
+    (let* ((o (car ops))
+           (tg (if (pairp o) (car o) nil)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((nt (get redir (nth 1 o))))
+           (if (null nt)
+             (xa-air-dt-rw-ops (cdr ops) redir (cons o acc) chg)
+             (xa-air-dt-rw-ops (cdr ops) redir (cons (list 'blk-ref nt (nth 2 o)) acc) t))))
+        ((eq tg 'sw-arm)
+         (let* ((br (nth 2 o))
+                (nt (get redir (nth 1 br))))
+           (if (null nt)
+             (xa-air-dt-rw-ops (cdr ops) redir (cons o acc) chg)
+             (xa-air-dt-rw-ops (cdr ops) redir (cons (list 'sw-arm (nth 1 o) (list 'blk-ref nt (nth 2 br))) acc) t))))
+        (t (xa-air-dt-rw-ops (cdr ops) redir (cons o acc) chg))))))
+
+;; Drop redirected trap blocks and rewrite remaining terminator targets across `blks[bi..nb)`.
+(def- xa-air-dt-apply (blks (bi i64) (nb i64) redir acc)
+  (if (fx>= bi nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((b (vec-ref blks bi))
+           (bn (xa-air-blk-name b)))
+      (if (has redir bn)
+        (xa-air-dt-apply blks (fx+ bi 1) nb redir acc)
+        (let* ((tm (xa-air-blk-term b))
+               (na (if (null tm) nil (xa-air-dt-rw-ops (xa-air-term-args tm) redir nil nil)))
+               (nb1 (if (null na) b
+                      (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-blk-insts b)
+                        (xa-air-mk-term (xa-air-term-op tm) na (xa-air-term-src tm) (xa-air-term-attrs tm))
+                        (xa-air-blk-attrs b)))))
+          (xa-air-dt-apply blks (fx+ bi 1) nb redir (cons nb1 acc)))))))
+
+;; Deduplicate identical cold trap blocks (zero-arg traps, const-message user errors, parameterized i64 traps)
+;; in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
+;; Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
+(def xa-air-opt-dedup-traps-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn))
+         (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (fx<= nb 2) (xa-air-dt-unsafe-p blks 0 nb))
+      fn
+      (let ((redir (xa-air-dt-scan blks (fx- nb 1) (map) (map))))
+        (if (fx= (map-len redir) 0)
+          fn
+          (xa-air-opt-rebuild-fn fn (xa-air-dt-apply blks 0 nb redir nil)))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1356,6 +1356,37 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					fit61M,
 					allocM,
 					fstore1,
+				)
+			} else if ((c0 == 99) &&
+				alEqual(opstr, "call.rt") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+				cn := alStr(xaAirVOpArg1(alHead(args)))
+				rtg := func() any {
+					if alEqual(cn, "rt_b_cons") {
+						return 1
+					} else if alEqual(cn, "rt_b_vec2") {
+						return 5
+					} else {
+						return -1
+					}
+				}()
+				return xaAirOptLSrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					blocks,
+					tag0M,
+					ci64M,
+					cb1M,
+					notB1M,
+					func() any { if (rtg >= 0) { return alPut(defM, d0, []any{alSym("tag"), nil, rtg}) }; return defM }(),
+					subst,
+					ext1,
+					tmpId,
+					accKeep,
+					nchgKeep,
 				)
 			} else if (!(c0 == 108)) {
 				return xaAirOptLSrInsts(
@@ -6575,6 +6606,105 @@ func xaAirIpaLrNarrowInter(ks any, mOld any, mNew any, out any) any {
 			}
 		} else {
 			return nil
+		}
+	}
+}
+
+// Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive).
+// local
+func xaAirShakeOpsData(ops any, m any) any {
+	if (ops == nil) {
+		return m
+	} else {
+		o := alHead(ops)
+		tg := func() any { if pairp(o) { return alHead(o) }; return nil }()
+		if (alEq(tg, alSym("imm-data")) || alEq(tg, alSym("imm-sym"))) {
+			return xaAirShakeOpsData(alTail(ops), alPut(m, alStr(nth(1, o)), true))
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirShakeOpsData(xaAppendFast(nth(2, o), alTail(ops)), m)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirShakeOpsData(xaAppendFast(nth(2, nth(2, o)), alTail(ops)), m)
+		} else {
+			return xaAirShakeOpsData(alTail(ops), m)
+		}
+	}
+}
+
+// Scan instruction vector `insts[i..n)` collecting referenced `imm-data` labels into `m`.
+// local
+func xaAirShakeInstsData(insts any, i int64, n int64, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaAirShakeInstsData(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaAirShakeOpsData(xaAirInstArgs(alVecRef(insts, i)), m),
+		)
+	}
+}
+
+// Scan function block vector `blks[bi..nb)` collecting referenced `imm-data` labels into `m`.
+// local
+func xaAirShakeBlksData(blks any, bi int64, nb int64, m any) any {
+	if (bi >= nb) {
+		return m
+	} else {
+		b := alVecRef(blks, bi)
+		is := xaAirBlkInsts(b)
+		m1 := xaAirShakeInstsData(is, 0, func() any { if vecp(is) { return alLen(is) }; return 0 }(), m)
+		tm := xaAirBlkTerm(b)
+		return xaAirShakeBlksData(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			func() any { if (tm == nil) { return m1 }; return xaAirShakeOpsData(xaAirTermArgs(tm), m1) }(),
+		)
+	}
+}
+
+// Scan AIR-L function list `fns` collecting all live `imm-data` labels into `m`.
+// local
+func xaAirShakeFnsData(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		bs := xaAirFnBlocks(alHead(fns))
+		return xaAirShakeFnsData(
+			alTail(fns),
+			func() any { if vecp(bs) { return xaAirShakeBlksData(bs, 0, alLen(bs), m) }; return m }(),
+		)
+	}
+}
+
+// Keep only `(lbl kind payload)` items in `items` whose label appears in `live-m` (preserving order).
+// local
+func xaAirShakeFilterData(items any, liveM any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		return xaAirShakeFilterData(
+			alTail(items),
+			liveM,
+			func() any { if alHas(liveM, alStr(nth(0, it))) { return alCons(it, acc) }; return acc }(),
+		)
+	}
+}
+
+// Shake unreferenced `(data ...)` entries (such as unboxed `f64` constants and folded strings) from AIR-L module `lmod`.
+func xaAirShakeModData(lmod any) any {
+	ds := xaAirModData(lmod)
+	if (ds == nil) {
+		return lmod
+	} else {
+		liveM := xaAirShakeFnsData(xaAirModFuncs(lmod), map[any]any{})
+		kept := xaAirShakeFilterData(ds, liveM, nil)
+		if (xaListLen(kept) == xaListLen(ds)) {
+			return lmod
+		} else {
+			return xaAirMkMod(xaAirModName(lmod), kept, xaAirModFuncs(lmod), xaAirModAttrs(lmod))
 		}
 	}
 }

@@ -1937,3 +1937,72 @@
               (closed (xa-air-m4b-tail-bfs (map-keys m1) bmap rt-m m1)))
          (if (null closed) nil (cons closed rt-m)))))))
 
+;; Add relocation target label names from a worker chunk's `rels` list into map `m`.
+(def- xa-m4b-lit-rels (rels m)
+  (if (null rels)
+    m
+    (let ((lbl (car (cdr (car rels)))))
+      (xa-m4b-lit-rels (cdr rels) (if (stringp lbl) (xa-sb-put lbl t m) m)))))
+
+;; Push elements `i..n-1` of vector `v` onto worklist `wl`.
+(def- xa-m4b-qval-push-vec (v (i i64) (n i64) wl)
+  (if (fx>= i n) wl (xa-m4b-qval-push-vec v (fx+ i 1) n (cons (vec-ref v i) wl))))
+
+;; Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
+;; returning `'bail` if an unknown compound value type appears.
+(def- xa-m4b-scan-qvals (wl qsym qstr qbig)
+  (if (null wl)
+    (list qsym qstr qbig)
+    (let ((v (car wl)) (rem (cdr wl)))
+      (cond
+        ((or (null v) (eq v t) (f64p v)) (xa-m4b-scan-qvals rem qsym qstr qbig))
+        ((numberp v)
+         (if (and (>= v -1152921504606846976) (<= v 1152921504606846975))
+           (xa-m4b-scan-qvals rem qsym qstr qbig)
+           (xa-m4b-scan-qvals rem qsym qstr (xa-sb-put (number-to-string v) t qbig))))
+        ((symbolp v)
+         (let ((low (string-downcase (symbol-to-string v))))
+           (xa-m4b-scan-qvals rem (if (equal low "t") qsym (xa-sb-put low t qsym)) qstr qbig)))
+        ((stringp v)
+         (xa-m4b-scan-qvals rem qsym (if (fx> (len v) 0) (xa-sb-put v t qstr) qstr) qbig))
+        ((pairp v) (xa-m4b-scan-qvals (cons (car v) (cons (cdr v) rem)) qsym qstr qbig))
+        ((vecp v) (xa-m4b-scan-qvals (xa-m4b-qval-push-vec v 0 (vec-len v) rem) qsym qstr qbig))
+        (t 'bail)))))
+
+;; Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order).
+(def- xa-m4b-filter-quos (quos cmod live-m acc)
+  (if (null quos)
+    (reverse acc)
+    (let ((q (car quos)))
+      (xa-m4b-filter-quos (cdr quos) cmod live-m
+        (if (xa-sb-has-p (xa-obj-sym "xq_" (car q) cmod) live-m) (cons q acc) acc)))))
+
+;; Collect quote payload values from `quos` into a worklist.
+(def- xa-m4b-quos-vals (quos acc)
+  (if (null quos) acc (xa-m4b-quos-vals (cdr quos) (cons (cdr (car quos)) acc))))
+
+;; Filter `(id . payload)` intern-order list keeping entries referenced by `pfx` in `live-m` or payload in `q-m`.
+(def- xa-m4b-filter-ord (ord pfx cmod live-m q-m acc)
+  (if (null ord)
+    (reverse acc)
+    (let ((e (car ord)))
+      (xa-m4b-filter-ord (cdr ord) pfx cmod live-m q-m
+        (if (or (xa-sb-has-p (xa-obj-sym pfx (car e) cmod) live-m) (xa-sb-has-p (cdr e) q-m))
+          (cons e acc)
+          acc)))))
+
+;; Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+;; compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+(def xa-air-m4b-shake-cmod-lits (cmod sst top-cres)
+  (let* ((m0 (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata cmod)
+               (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))
+         (live-m (if (null top-cres) m0 (xa-m4b-lit-rels (nth 3 top-cres) m0)))
+         (quos0 (xa-cmod-xcmquos cmod))
+         (quos1 (xa-m4b-filter-quos quos0 cmod live-m nil))
+         (qs (xa-m4b-scan-qvals (xa-m4b-quos-vals quos1 nil) (map) (map) (map))))
+    (if (eq qs 'bail)
+      (if (fx= (xa-list-len quos1) (xa-list-len quos0)) cmod (xa-cmod-upd cmod :quos quos1))
+      (let* ((syms1 (xa-m4b-filter-ord (xa-cmod-xcmsymord cmod) "xsym_" cmod live-m (nth 0 qs) nil))
+             (strs1 (xa-m4b-filter-ord (xa-cmod-xcmstrord cmod) "xstr_" cmod live-m (nth 1 qs) nil))
+             (bigs1 (xa-m4b-filter-ord (xa-cmod-xcmbigord cmod) "xbig_" cmod live-m (nth 2 qs) nil)))
+        (xa-cmod-upd cmod :quos quos1 :symord syms1 :strord strs1 :bigord bigs1)))))

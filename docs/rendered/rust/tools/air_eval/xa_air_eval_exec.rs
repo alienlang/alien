@@ -147,6 +147,14 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeState) -> Val {
                     (true, vec![xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])
                 )
             }
+            "rt_vec2_slow" | "rt_b_vec2" => {
+                xaire_req_arity(
+                    2,
+                    rname,
+                    vals,
+                    (true, vec![xaire_wrap_arena(vec![nth(0, vals), nth(1, vals)], astk)])
+                )
+            }
             "rt_f64_box" => {
                 xaire_req_arity(
                     1,

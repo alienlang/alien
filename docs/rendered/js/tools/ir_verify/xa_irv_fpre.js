@@ -2736,7 +2736,10 @@ function xavFpRtsvP(nm) {
         al_equal(nm, "rt_b_string_length") ||
         (
           al_equal(nm, "rt_b_cons") ||
-          (al_equal(nm, "rt_b_vec") || al_equal(nm, "rt_b_number_to_string"))
+          (
+            al_equal(nm, "rt_b_vec2") ||
+            (al_equal(nm, "rt_b_vec") || al_equal(nm, "rt_b_number_to_string"))
+          )
         )
       )
     )

@@ -429,7 +429,8 @@ func xaAirH2lStO2P(st any) any {
 
 // Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 func xaAirH2lStSzP(st any) any {
-	return alEq(alVecRef(alVecRef(st, 5), 14), alSym("size"))
+	v := alVecRef(alVecRef(st, 5), 14)
+	return (alEq(v, alSym("size")) || alEq(v, alSym("size-wasm")))
 }
 
 // Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -1792,16 +1793,18 @@ func xaAirH2lEmitPackedSetDirect(ek any, args any, dst any, st any) any {
 	}
 }
 
-// True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
-func xaAirH2lTvecRefSzP(ek any, rtn any, known any, attrs any, dst any, st any) any {
+// True when a typed-vector read can stay a direct `call.rt` under `sz-p`: unknown `rt_b_at`, or non-`fxuse` integer
+// typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
+func xaAirH2lTvecRefSzP(ek any, rtn any, known any, inb any, attrs any, dst any, st any) any {
 	return alAnd(
 		xaAirH2lStSzP(st),
 		func() any {
-			return ((!(((!(alEq(ek, alSym("i64")))) ||
-						(!(xaAirVGetAttr(attrs, "fxuse") == nil)) ||
-						alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(st)))) &&
-					(alTruthy(known) || (!(alEqual(rtn, "rt_b_at")))))) &&
-				(!(alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st))))))
+			return ((((!alTruthy(known)) && alEqual(rtn, "rt_b_at")) ||
+					((!alTruthy(xaAirH2lTvecFloatP(ek))) &&
+						(xaAirVGetAttr(attrs, "fxuse") == nil) &&
+						((!alTruthy(known)) || (!alTruthy(inb)) || alEq(ek, alSym("i64"))))) &&
+				(!(alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st))))) &&
+				(!(alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(st))))))
 		},
 	)
 }
@@ -2528,13 +2531,19 @@ func xaAirH2lEmitIs(kind any, xOp any, dstOpt any, st any) any {
 				[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
 				alTail(rfr),
 			)
-			sr := xaAirH2lEmitFresh(
-				"i64",
-				"l.and",
-				[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
-				alTail(hr),
-			)
-			st4 := xaAirH2lEmitSubtagLoop(alHead(sr), alTail(spec), jblk, src, alTail(sr))
+			st4 := func() any {
+				if alEqual(alTail(spec), []any{104, 120, 152}) {
+					return xaAirH2lEmitSubtagVec(alHead(hr), jblk, src, alTail(hr))
+				} else {
+					sr := xaAirH2lEmitFresh(
+						"i64",
+						"l.and",
+						[]any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 248}},
+						alTail(hr),
+					)
+					return xaAirH2lEmitSubtagLoop(alHead(sr), alTail(spec), jblk, src, alTail(sr))
+				}
+			}()
 			rr := xaAirH2lEmitIsJoinRes(dstOpt, st4)
 			rv := alHead(rr)
 			return alCons(rv, xaAirH2lOpenBlk(jblk, []any{[]any{rv, "b1", nil}}, nil, alTail(rr)))
@@ -3381,111 +3390,145 @@ func xaAirH2lEmitGenArithBody(ovfOp any, isMul any, waOp any, wbOp any, aConst a
 // runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
 // first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 func xaAirH2lEmitGenArith(info any, aOp any, bOp any, dst any, aFix any, bFix any, aConst any, bConst any, st any) any {
-	ovfOp := nth(0, info)
-	rtLbl := nth(1, info)
-	isMul := nth(2, info)
-	src := xaAirH2lStSrc(st)
-	ar := xaAirH2lFxUnbox(aOp, aConst, st)
-	waOp := alHead(ar)
-	br := xaAirH2lFxUnbox(bOp, bConst, alTail(ar))
-	wbOp := alHead(br)
-	cr := xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, alTail(br))
-	okV := alHead(cr)
-	st1 := alTail(cr)
-	bro := xaAirH2lFreshBlk(st1)
-	oblk := alHead(bro)
-	brs := xaAirH2lFreshBlk(alTail(bro))
-	sblk := alHead(brs)
-	brj := xaAirH2lFreshBlk(alTail(brs))
-	jblk := alHead(brj)
-	st2 := func() any {
-		if (okV == nil) {
-			return alTail(brj)
-		} else {
-			brf := xaAirH2lFreshBlk(alTail(brj))
-			fblk := alHead(brf)
-			s0 := xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, nil, sblk, nil, src), alTail(brf))
-			return xaAirH2lOpenBlk(fblk, nil, nil, s0)
-		}
-	}()
-	sw := alAnd(
-		isMul,
-		func() any {
-			return alAnd(
-				(aConst == nil),
-				func() any {
-					return alAnd((bConst == nil), func() any { return xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) })
-				},
-			)
-		},
-	)
-	bdr := xaAirH2lEmitGenArithBody(
-		ovfOp,
-		isMul,
-		func() any { if alTruthy(sw) { return wbOp }; return waOp }(),
-		func() any { if alTruthy(sw) { return waOp }; return wbOp }(),
-		aConst,
-		bConst,
-		(okV == nil),
-		oblk,
-		sblk,
-		src,
-		st2,
-	)
-	rw := alHead(bdr)
-	st5 := alTail(bdr)
-	st6 := xaAirH2lOpenBlk(oblk, nil, nil, st5)
-	fvr := xaAirH2lEmitFreshAttrs(
-		"val",
-		"l.fix.word",
-		[]any{[]any{alSym("var"), rw}},
-		[]any{[]any{"tag0", true}},
-		st6,
-	)
-	st7 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fvr)}, src), alTail(fvr))
-	st8 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st7)
-	svr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st8)
-	st9 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr))
-	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st9)
-}
-
-// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
-// fallback for bignums/f64.
-func xaAirH2lEmitGenCmp(info any, aOp any, bOp any, dst any, aFix any, bFix any, aConst any, bConst any, st any) any {
-	lcmp := nth(0, info)
-	rtLbl := nth(1, info)
-	src := xaAirH2lStSrc(st)
-	ar := xaAirH2lFxUnbox(aOp, aConst, st)
-	waOp := alHead(ar)
-	br := xaAirH2lFxUnbox(bOp, bConst, alTail(ar))
-	wbOp := alHead(br)
-	cr := xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, alTail(br))
-	okV := alHead(cr)
-	st1 := alTail(cr)
-	if (okV == nil) {
-		return xaAirH2lEmitDst(dst, "b1", lcmp, []any{waOp, wbOp}, nil, st1)
+	if (alTruthy(xaAirH2lStSzP(st)) && (!(alTruthy(aFix) && alTruthy(bFix)))) {
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), nth(1, info)}, aOp, bOp},
+			nil,
+			st,
+		)
 	} else {
-		brf := xaAirH2lFreshBlk(st1)
-		fblk := alHead(brf)
-		brs := xaAirH2lFreshBlk(alTail(brf))
+		ovfOp := nth(0, info)
+		rtLbl := nth(1, info)
+		isMul := nth(2, info)
+		src := xaAirH2lStSrc(st)
+		ar := xaAirH2lFxUnbox(aOp, aConst, st)
+		waOp := alHead(ar)
+		br := xaAirH2lFxUnbox(bOp, bConst, alTail(ar))
+		wbOp := alHead(br)
+		cr := xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, alTail(br))
+		okV := alHead(cr)
+		st1 := alTail(cr)
+		bro := xaAirH2lFreshBlk(st1)
+		oblk := alHead(bro)
+		brs := xaAirH2lFreshBlk(alTail(bro))
 		sblk := alHead(brs)
 		brj := xaAirH2lFreshBlk(alTail(brs))
 		jblk := alHead(brj)
-		st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, nil, sblk, nil, src), alTail(brj))
-		st3 := xaAirH2lOpenBlk(fblk, nil, nil, st2)
-		fcr := xaAirH2lEmitFresh("b1", lcmp, []any{waOp, wbOp}, st3)
-		st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fcr)}, src), alTail(fcr))
-		st5 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st4)
-		srr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st5)
-		swr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{[]any{alSym("var"), alHead(srr)}}, alTail(srr))
-		scr := xaAirH2lEmitFresh(
-			"b1",
-			"l.ne",
-			[]any{[]any{alSym("var"), alHead(swr)}, []any{alSym("imm-i"), 7}},
-			alTail(swr),
+		st2 := func() any {
+			if (okV == nil) {
+				return alTail(brj)
+			} else {
+				brf := xaAirH2lFreshBlk(alTail(brj))
+				fblk := alHead(brf)
+				s0 := xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, nil, sblk, nil, src), alTail(brf))
+				return xaAirH2lOpenBlk(fblk, nil, nil, s0)
+			}
+		}()
+		sw := alAnd(
+			isMul,
+			func() any {
+				return alAnd(
+					(aConst == nil),
+					func() any {
+						return alAnd((bConst == nil), func() any { return xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) })
+					},
+				)
+			},
 		)
-		st6 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(scr)}, src), alTail(scr))
-		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "b1", nil}}, nil, st6)
+		bdr := xaAirH2lEmitGenArithBody(
+			ovfOp,
+			isMul,
+			func() any { if alTruthy(sw) { return wbOp }; return waOp }(),
+			func() any { if alTruthy(sw) { return waOp }; return wbOp }(),
+			aConst,
+			bConst,
+			(okV == nil),
+			oblk,
+			sblk,
+			src,
+			st2,
+		)
+		st6 := xaAirH2lOpenBlk(oblk, nil, nil, alTail(bdr))
+		fvr := xaAirH2lEmitFreshAttrs(
+			"val",
+			"l.fix.word",
+			[]any{[]any{alSym("var"), alHead(bdr)}},
+			[]any{[]any{"tag0", true}},
+			st6,
+		)
+		st8 := xaAirH2lOpenBlk(
+			sblk,
+			nil,
+			[]any{"cold"},
+			xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fvr)}, src), alTail(fvr)),
+		)
+		svr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st8)
+		return xaAirH2lOpenBlk(
+			jblk,
+			[]any{[]any{dst, "val", nil}},
+			nil,
+			xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr)),
+		)
+	}
+}
+
+// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
+func xaAirH2lEmitGenCmp(info any, aOp any, bOp any, dst any, aFix any, bFix any, aConst any, bConst any, st any) any {
+	if (alTruthy(xaAirH2lStSzP(st)) &&
+		(!alTruthy(xaAirH2lStSzWasmP(st))) &&
+		(!(alTruthy(aFix) && alTruthy(bFix)))) {
+		return xaAirH2lEmitGenCmpRt(nth(1, info), aOp, bOp, dst, st)
+	} else {
+		lcmp := nth(0, info)
+		rtLbl := nth(1, info)
+		src := xaAirH2lStSrc(st)
+		ar := xaAirH2lFxUnbox(aOp, aConst, st)
+		waOp := alHead(ar)
+		br := xaAirH2lFxUnbox(bOp, bConst, alTail(ar))
+		wbOp := alHead(br)
+		cr := xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, alTail(br))
+		okV := alHead(cr)
+		st1 := alTail(cr)
+		if (okV == nil) {
+			return xaAirH2lEmitDst(dst, "b1", lcmp, []any{waOp, wbOp}, nil, st1)
+		} else {
+			brf := xaAirH2lFreshBlk(st1)
+			fblk := alHead(brf)
+			brs := xaAirH2lFreshBlk(alTail(brf))
+			sblk := alHead(brs)
+			brj := xaAirH2lFreshBlk(alTail(brs))
+			jblk := alHead(brj)
+			st3 := xaAirH2lOpenBlk(
+				fblk,
+				nil,
+				nil,
+				xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, nil, sblk, nil, src), alTail(brj)),
+			)
+			fcr := xaAirH2lEmitFresh("b1", lcmp, []any{waOp, wbOp}, st3)
+			st5 := xaAirH2lOpenBlk(
+				sblk,
+				nil,
+				[]any{"cold"},
+				xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fcr)}, src), alTail(fcr)),
+			)
+			srr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st5)
+			swr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{[]any{alSym("var"), alHead(srr)}}, alTail(srr))
+			scr := xaAirH2lEmitFresh(
+				"b1",
+				"l.ne",
+				[]any{[]any{alSym("var"), alHead(swr)}, []any{alSym("imm-i"), 7}},
+				alTail(swr),
+			)
+			return xaAirH2lOpenBlk(
+				jblk,
+				[]any{[]any{dst, "b1", nil}},
+				nil,
+				xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(scr)}, src), alTail(scr)),
+			)
+		}
 	}
 }
 

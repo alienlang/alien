@@ -2938,8 +2938,11 @@
              (q1 (if (or (not loop-p) (eq q1a q0)) q1a
                    (xa-air-opt-l-demanded-mask-fn (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn q1a))))))
         (if (not loop-p)
-          (let ((q5 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn q1))))
-            (if (null (xa-air-wproof-calls-of q5)) q5 (xa-air-wproof-l-check q5)))
+          (let* ((q5 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn q1)))
+                 (q5b (if (null (xa-air-wproof-calls-of q5)) q5 (xa-air-wproof-l-check q5)))
+                 (fa (xa-air-fn-attrs q5b)))
+            (if (or (xa-air-v-has-attr-p fa "opt-size") (xa-air-v-has-attr-p fa "tgt-wasm"))
+              (xa-air-opt-dedup-traps-fn q5b) q5b))
           (let* ((q6 (xa-air-opt-r1-dedup-phi-fn (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn q1)))))
                  (qblks (xa-air-fn-blocks q6))
                  (qnb (vec-len qblks))
@@ -2961,8 +2964,11 @@
                  (q17b (let ((fa (xa-air-fn-attrs q17)))
                          (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))
                            q17 (xa-air-opt-l-hoist-imm64-fn q17))))
-                 (q18 (xa-air-opt-r1-sink-cold-fn q17b)))
-            (xa-be-wasm-spec-str-fn (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18)))))))))
+                 (q18 (xa-air-opt-r1-sink-cold-fn q17b))
+                 (q19 (xa-be-wasm-spec-str-fn (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18))))
+                 (fa19 (xa-air-fn-attrs q19)))
+            (if (or (xa-air-v-has-attr-p fa19 "opt-size") (xa-air-v-has-attr-p fa19 "tgt-wasm"))
+              (xa-air-opt-dedup-traps-fn q19) q19)))))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 (def xa-air-m4b-opt-l-fn (fn0)

@@ -70,6 +70,9 @@
       (("rt_cons_slow" "rt_b_cons")
        (xaire-req-arity 2 rname vals
          (values t (list (xaire-wrap-arena (cons (nth 0 vals) (nth 1 vals)) astk)))))
+      (("rt_vec2_slow" "rt_b_vec2")
+       (xaire-req-arity 2 rname vals
+         (values t (list (xaire-wrap-arena (vec (nth 0 vals) (nth 1 vals)) astk)))))
       ("rt_f64_box"
        (xaire-req-arity 1 "rt_f64_box" vals
          (let ((fv (xaire-unwrap-f64 (nth 0 vals))))

@@ -170,19 +170,34 @@
         (xa-be-x64-emit-in cold-p (if (eq (car rx) 'xmm) (list 96 5 (cdr sx) (cdr rx)) (list 3 5 (cdr sx) (cdr rx)))
           st)))))
 
-;; Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
-;; stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
-(def xa-be-x64-emit-csp-restores-in (cold-p saves fr st)
+;; Emit only the register reloads of a cold safepoint's save plan.
+(def- xa-be-x64-emit-csp-reloads-in (cold-p saves fr st)
   (if (null saves)
     st
     (let* ((sv (car saves))
            (rx (xa-be-x64-resolve-loc (nth 0 sv) fr))
-           (sx (xa-be-x64-resolve-loc (nth 1 sv) fr))
-           (st1 (xa-be-x64-emit-in cold-p
-                  (if (eq (car rx) 'xmm) (list 95 (cdr rx) 5 (cdr sx)) (list 2 (cdr rx) 5 (cdr sx)))
+           (sx (xa-be-x64-resolve-loc (nth 1 sv) fr)))
+      (xa-be-x64-emit-csp-reloads-in cold-p (cdr saves) fr
+        (xa-be-x64-emit-in cold-p
+          (if (eq (car rx) 'xmm) (list 95 (cdr rx) 5 (cdr sx)) (list 2 (cdr rx) 5 (cdr sx)))
+          st)))))
+
+;; Emit the consecutive GC save-slot nil scrubs of a cold safepoint's save plan so `xa-be-x64-pack-nil-runs`
+;; packs >= 2 scrubs into a single `mov $7, %r11d` + `mov %r11, off(%rbp)` run.
+(def- xa-be-x64-emit-csp-scrubs-in (cold-p saves fr st)
+  (if (null saves)
+    st
+    (let* ((sv (car saves))
+           (st1 (if (xa-air-ra-gc-slot-p (nth 1 sv))
+                  (let ((sx (xa-be-x64-resolve-loc (nth 1 sv) fr)))
+                    (xa-be-x64-emit-in cold-p (list 142 5 (cdr sx) 7) st))
                   st)))
-      (xa-be-x64-emit-csp-restores-in cold-p (cdr saves) fr
-        (if (xa-air-ra-gc-slot-p (nth 1 sv)) (xa-be-x64-emit-in cold-p (list 142 5 (cdr sx) 7) st1) st1)))))
+      (xa-be-x64-emit-csp-scrubs-in cold-p (cdr saves) fr st1))))
+
+;; Emit the reloads of a cold safepoint's saved registers after its call, then reset each GC save slot to nil so no
+;; stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+(def xa-be-x64-emit-csp-restores-in (cold-p saves fr st)
+  (xa-be-x64-emit-csp-scrubs-in cold-p saves fr (xa-be-x64-emit-csp-reloads-in cold-p saves fr st)))
 
 ;; Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
 ;; (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.

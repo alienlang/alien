@@ -693,13 +693,15 @@
         (t (xa-be-leaf-ub-r12-shr-read-p ref (cdr os)))))
 
 ;; R12 passes to a fixpoint (at most fuel passes), each over the candidates of the current ref; an R12g pass starts with
-;; an explicit `R12w` analysis refresh (a script step, so the replay refreshes at the same point), because R12g's
-;; distributions keep the cached analysis within a pass, and a g fixpoint that ends with an R12g step after its last
-;; `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes with one more `R12w`, budget or not, so the
-;; later rules never read an analysis older than the last R12g step.
+;; an explicit `R12w` analysis refresh when a prior `R12g` step has not yet been refreshed (a script step, so the replay
+;; refreshes at the same point), because R12g's distributions keep the cached analysis within a pass, and a g fixpoint
+;; that ends with an R12g step after its last `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes
+;; with one more `R12w`, budget or not, so the later rules never read an analysis older than the last R12g step.
 (def xa-be-leaf-ub-r12-fix (s rnd fuel g)
   (let* ((cs (if (fx<= (nth 3 s) 0) nil (xa-be-leaf-ub-r12-cands (nth 0 s) (get (nth 0 s) "order") nil g)))
-         (s0 (if (and g cs) (xa-be-leaf-ub-try (list (nth 0 s) (nth 1 s) nil (nth 3 s)) (list rnd 'R12w)) (list (nth 0 s) (nth 1 s) nil (nth 3 s))))
+         (s0 (if (and g cs (xa-be-leaf-ub-r12w-pending-p (nth 1 s)))
+               (xa-be-leaf-ub-try (list (nth 0 s) (nth 1 s) nil (nth 3 s)) (list rnd 'R12w))
+               (list (nth 0 s) (nth 1 s) nil (nth 3 s))))
          (s1 (if (null cs) s0 (xa-be-leaf-ub-try-each-w (list (nth 0 s0) (nth 1 s0) nil (nth 3 s0)) rnd (if g 'R12g 'R12) cs))))
     (if (or (not (nth 2 s1)) (fx<= fuel 1) (fx<= (nth 3 s1) 0))
       (let ((s2 (if (and g (xa-be-leaf-ub-r12w-pending-p (nth 1 s1))) (xa-be-leaf-ub-r12w-close s1 rnd) s1)))

@@ -384,7 +384,7 @@ func xaAirM4bStage1UserMtFpc(_ forms: Any?, _ capsStr: Any?, _ shk: Any?, _ pure
             let lmod = xaAirOptCompileHmod(nil, hmod)
             let lfuncs = xaAirModFuncs(lmod)
             let fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
-            let cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
+            let cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
             return [fnLblMap, cmod0b, dataMap, lmod]
         }
     }())
@@ -1303,7 +1303,7 @@ func xaAirM4bFinishUnifiedJit(_ cmodp: Any?, _ topFn: Any?, _ userTasks: Any?, _
     let topCres = (hasTop != nil ? resVec[Int(kUser)] : nil)
     let cmod1a = xaCmodUpd(fpr.0, _code, nil)
     let cmod1b = (topCres == nil ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a))
-    let cmod1 = xaCmodUpd(cmod1b, _id, idBase + ((rtOff + 5) * 10000000))
+    let cmod1 = xaAirM4bShakeCmodLits(xaCmodUpd(cmod1b, _id, idBase + ((rtOff + 5) * 10000000)), fpr.1, topCres)
     let sst3 = fpr.1
     let iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
     let ipr = iq.0
@@ -1477,8 +1477,9 @@ func xaAirM4bFinishHmodPar(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _ hfuncs:
                 true
             )
             let cmod1a = xaCmodUpd(fpr.0, _code, nil)
-            let cmod1 = (topCres == nil ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a))
+            let cmod1b = (topCres == nil ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a))
             let sst3 = fpr.1
+            let cmod1 = xaAirM4bShakeCmodLits(cmod1b, sst3, topCres)
             let iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
             let ipr = iq.0
             let modf = ipr.0
@@ -2180,8 +2181,9 @@ func xaCompileAirM4bCmodElfPlan(_ cmod0: Any?, _ prof: Any?, _ chk: Any?) -> Any
                     true
                 )
                 let cmod1a = xaCmodUpd(fpr.0, _code, nil)
-                let cmod1 = (topCres == nil ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a))
+                let cmod1b = (topCres == nil ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a))
                 let sst3 = fpr.1
+                let cmod1 = xaAirM4bShakeCmodLits(cmod1b, sst3, topCres)
                 let iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
                 let ipr = iq.0
                 let modf = ipr.0
@@ -2229,7 +2231,7 @@ private func xaAirM4bFinishHmodChk(_ cmod0: Any?, _ topFn: Any?, _ prof: Any?, _
     let lmod0 = optRes.0
     let lfuncs0 = xaAirModFuncs(lmod0)
     let fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0)
-    let cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0))
+    let cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod0), xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0))
     let lmod0b = ({
         if prof == nil {
             return lmod0
@@ -2455,7 +2457,7 @@ func xaDumpAirM4bImageTo(_ forms: Any?, _ elfPath: Any?, _ dumpPath: Any?, _ o2:
     let lmod = xaAirOptCompileHmod(nil, hmod)
     let lfuncs = xaAirModFuncs(lmod)
     let fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
-    let cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
+    let cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
     let _verify = xaAirM4bVerifyUser(lmod)
     let bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b)
     let bcloTbl = xaAirRtBcloTable()

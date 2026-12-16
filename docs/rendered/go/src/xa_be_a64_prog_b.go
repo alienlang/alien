@@ -1747,7 +1747,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		fnLblMap := xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0)
 		lamDacc := xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0))
 		cmod0b := xaBeA64CmodSetData(cmod0, lamDacc)
-		cmod0p := xaAirPreinternDataLoop(modData, cmod0b)
+		cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b)
 		lfuncs := func() any { if (profReal == nil) { return lfuncs0 }; return xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0p), topFn, nil) }()
 		fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
 		uNhr := xaBeA64UserNhrFns(alHead(fSp), cmod0p)

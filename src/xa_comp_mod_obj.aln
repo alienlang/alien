@@ -1786,7 +1786,7 @@
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
          (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0) (xa-cmod-xcmdata cmod0)))
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
-         (cmod0p (xa-air-preintern-data-loop mod-data cmod0b)))
+         (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
 
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32

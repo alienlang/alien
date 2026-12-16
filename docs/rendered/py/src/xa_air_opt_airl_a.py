@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1088,6 +1088,13 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
             is_i64 = al_equal(dty, "i64")
             if al_num_eq(c0, 104):
                 return xa_air_opt_l_sr_high(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, op, opstr, c2, args, facts, isrc, attrs, ins_2, sub_chg_2, fit61_m, alloc_m, fstore1)
+            elif (al_num_eq(c0, 99) and
+                al_equal(opstr, "call.rt") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+                cn = str(xa_air_v_op_arg1(head(args)))
+                rtg = (1 if al_equal(cn, "rt_b_cons") else (5 if al_equal(cn, "rt_b_vec2") else -1))
+                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, (map_put(def_m, d0, [sym("tag"), None, rtg]) if (rtg >= 0) else def_m), subst, ext1, tmp_id, acc_keep, nchg_keep)
             elif (not al_num_eq(c0, 108)):
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
             elif (al_num_eq(c2, 118) and al_equal(opstr, "l.val.bits") and pairp(args)):
@@ -3826,4 +3833,72 @@ def xa_air_ipa_lr_narrow_inter(ks, m_old, m_new, out):
                 return None
         else:
             return None
+
+# Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive).
+# local
+def xa_air_shake_ops_data(ops, m):
+    if (ops is None):
+        return m
+    else:
+        o = head(ops)
+        tg = (head(o) if pairp(o) else None)
+        if (al_eq(tg, sym("imm-data")) or al_eq(tg, sym("imm-sym"))):
+            return xa_air_shake_ops_data(tail(ops), map_put(m, str(nth(1, o)), True))
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_air_shake_ops_data(xa_append_fast(nth(2, o), tail(ops)), m)
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_shake_ops_data(xa_append_fast(nth(2, nth(2, o)), tail(ops)), m)
+        else:
+            return xa_air_shake_ops_data(tail(ops), m)
+
+# Scan instruction vector `insts[i..n)` collecting referenced `imm-data` labels into `m`.
+# local
+def xa_air_shake_insts_data(insts, i: int, n: int, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_air_shake_insts_data(insts, al_wrap((i + 1)), n, xa_air_shake_ops_data(xa_air_inst_args(al_vec_ref(insts, i)), m))
+
+# Scan function block vector `blks[bi..nb)` collecting referenced `imm-data` labels into `m`.
+# local
+def xa_air_shake_blks_data(blks, bi: int, nb: int, m):
+    if (bi >= nb):
+        return m
+    else:
+        b = al_vec_ref(blks, bi)
+        is_ = xa_air_blk_insts(b)
+        m1 = xa_air_shake_insts_data(is_, 0, (al_len(is_) if vecp(is_) else 0), m)
+        tm = xa_air_blk_term(b)
+        return xa_air_shake_blks_data(blks, al_wrap((bi + 1)), nb, (m1 if (tm is None) else xa_air_shake_ops_data(xa_air_term_args(tm), m1)))
+
+# Scan AIR-L function list `fns` collecting all live `imm-data` labels into `m`.
+# local
+def xa_air_shake_fns_data(fns, m):
+    if (fns is None):
+        return m
+    else:
+        bs = xa_air_fn_blocks(head(fns))
+        return xa_air_shake_fns_data(tail(fns), (xa_air_shake_blks_data(bs, 0, al_len(bs), m) if vecp(bs) else m))
+
+# Keep only `(lbl kind payload)` items in `items` whose label appears in `live-m` (preserving order).
+# local
+def xa_air_shake_filter_data(items, live_m, acc):
+    if (items is None):
+        return reverse(acc)
+    else:
+        it = head(items)
+        return xa_air_shake_filter_data(tail(items), live_m, (cons(it, acc) if (str(nth(0, it)) in live_m) else acc))
+
+# Shake unreferenced `(data ...)` entries (such as unboxed `f64` constants and folded strings) from AIR-L module `lmod`.
+def xa_air_shake_mod_data(lmod):
+    ds = xa_air_mod_data(lmod)
+    if (ds is None):
+        return lmod
+    else:
+        live_m = xa_air_shake_fns_data(xa_air_mod_funcs(lmod), {})
+        kept = xa_air_shake_filter_data(ds, live_m, None)
+        if al_num_eq(xa_list_len(kept), xa_list_len(ds)):
+            return lmod
+        else:
+            return xa_air_mk_mod(xa_air_mod_name(lmod), kept, xa_air_mod_funcs(lmod), xa_air_mod_attrs(lmod))
 

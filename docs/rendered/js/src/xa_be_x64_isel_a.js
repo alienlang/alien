@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 76 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -1986,6 +1987,784 @@ function xaBeX64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap
       return xaBeX64Emit([2n, areg, 5n, tmp0], st2);
     } else {
       return st2;
+    }
+  }
+}
+
+/**
+ * Exact encoded byte size of prologue, nil-fill, and count-store instructions that `xa-be-x64-gcd` and
+ * `xa-be-x64-pack-nil-runs` can add, remove, or rewrite, delegated directly to the authoritative encoder `xa-inst-size`.
+ */
+// local
+function xaBeX64GcdOsBytes(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const b = (
+      ((op === 20n) ||
+        ((op === 12n) && (nth(1n, ins) === 4n)) ||
+        ((op === 142n) && (nth(1n, ins) === 5n)) ||
+        ((op === 4n) && (nth(1n, ins) === 11n) && al_equal(nth(2n, ins), 7n)) ||
+        ((op === 3n) && (nth(1n, ins) === 5n) && (nth(3n, ins) === 11n)))
+        ? xaInstSize(ins, 0n)
+        : 0n
+    );
+    return xaBeX64GcdOsBytes(tail(xs), al_wrap((acc + b)));
+  }
+}
+
+/**
+ * True when GCD candidate `cand` encodes to strictly fewer bytes than original `ir` after `xa-be-x64-pack-nil-runs`
+ * (accounts for `r11`-live unpacked stores, disp8/disp32 offsets, and `push $7` vs `sub rsp` deltas exactly).
+ */
+function xaBeX64GcdCandSmallerP(ir, cand) {
+  return al_bool((xaBeX64GcdOsBytes(xaBeX64PackNilRuns(cand), 0n) < xaBeX64GcdOsBytes(xaBeX64PackNilRuns(ir), 0n)));
+}
+
+/** True when `ins` is a GC/stack slot nil-fill `(142 5 off 7)` (`off <= -16`; never the `[rbp-8]` frame header!). */
+// local
+function xaBeX64NilStoreP(ins) {
+  return (
+    pairp(ins) &&
+    (
+      al_bool((head(ins) === 142n)) &&
+      (
+        al_bool((nth(1n, ins) === 5n)) &&
+        (al_bool((nth(2n, ins) <= -16n)) && al_equal(nth(3n, ins), 7n))
+      )
+    )
+  );
+}
+
+/** Take consecutive `(142 5 off 7)` stores from `xs`, returning `(list rev-stores count rest)`. */
+// local
+function xaBeX64TakeNilRun(xs, acc, n) {
+  if ((pairp(xs) && al_truthy(xaBeX64NilStoreP(head(xs))))) {
+    return xaBeX64TakeNilRun(tail(xs), cons(head(xs), acc), al_wrap((n + 1n)));
+  } else {
+    return [acc, n, xs];
+  }
+}
+
+/** Collect all defined label names `(0 lbl)` in `xs` into map `m`. */
+// local
+function xaBeX64PnDefLbls(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const ins = head(xs);
+    return xaBeX64PnDefLbls(tail(xs), ((head(ins) === 0n) ? mapPut(m, nth(1n, ins), true) : m));
+  }
+}
+
+/**
+ * True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
+ * (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
+ */
+// local
+function xaBeX64ExtKillsR11P(tgt, lblM) {
+  return (
+    stringp(tgt)
+      ? (
+        (!lblM.has(tgt))
+          ? (
+            (!(al_equal(tgt, "rt_tail_guard")))
+              ? (
+                (!(al_equal(tgt, "rt_tail_guard_chk")))
+                  ? (
+                    (!(al_equal(tgt, "rt_err_i64_r11")))
+                      ? al_or(
+                        ((al_len(tgt) >= 4n) ? stringEqAt(tgt, 0n, "xfn_") : null),
+                        () => al_or(
+                          ((al_len(tgt) >= 3n) ? stringEqAt(tgt, 0n, "rt_") : null),
+                          () => ((al_len(tgt) >= 6n) ? stringEqAt(tgt, 0n, "__air_") : null)
+                        )
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Classify one x86-64 MIR instruction's effect on `r11` (reg 11): `'kill` (overwrites without reading),
+ * `'none` (neither reads nor requires `r11`), or `'read` (may read `r11`; fails closed on unknown ops, local calls,
+ * `rt_tail_guard*`, `rt_err_i64_r11`, and unknown external jumps).
+ */
+// local
+function xaBeX64R11Eff(ins, lblM) {
+  const op = head(ins);
+  switch (op) {
+    case 0n:
+    case 20n:
+    case 51n:
+    case 75n:
+    case 150n:
+    case 191n:
+    case 267n:
+    {
+      return sym("none");
+    }
+    case 5n:
+    case 6n:
+    {
+      if ((lblM.has(nth(2n, ins)) || al_truthy(xaBeX64ZeroArgTrapP(nth(2n, ins))))) {
+        return sym("none");
+      } else {
+        return sym("read");
+      }
+    }
+    case 7n:
+    case 8n:
+    {
+      if (lblM.has(nth(1n, ins))) {
+        return sym("none");
+      } else if (al_truthy(xaBeX64ExtKillsR11P(nth(1n, ins), lblM))) {
+        return sym("kill");
+      } else {
+        return sym("read");
+      }
+    }
+    case 21n:
+    {
+      return sym("kill");
+    }
+    case 9n:
+    {
+      if (al_truthy(xaBeX64ExtKillsR11P(nth(1n, ins), lblM))) {
+        return sym("kill");
+      } else {
+        return sym("read");
+      }
+    }
+    case 4n:
+    case 15n:
+    case 16n:
+    case 70n:
+    {
+      if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 163n:
+    {
+      if (((nth(1n, ins) === 11n) && (nth(2n, ins) === 11n))) {
+        return sym("kill");
+      } else if (((nth(1n, ins) === 11n) || (nth(2n, ins) === 11n))) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 1n:
+    {
+      if ((nth(2n, ins) === 11n)) {
+        return sym("read");
+      } else if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 2n:
+    case 14n:
+    case 38n:
+    case 135n:
+    case 143n:
+    case 245n:
+    case 261n:
+    {
+      if ((nth(2n, ins) === 11n)) {
+        return sym("read");
+      } else if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 3n:
+    case 39n:
+    case 136n:
+    case 144n:
+    {
+      if (((nth(1n, ins) === 11n) || (nth(3n, ins) === 11n))) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 142n:
+    {
+      if ((nth(1n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 17n:
+    case 71n:
+    case 79n:
+    case 92n:
+    case 259n:
+    {
+      if ((nth(2n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 19n:
+    case 80n:
+    case 84n:
+    case 93n:
+    case 132n:
+    case 260n:
+    case 271n:
+    case 272n:
+    {
+      if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 10n:
+    case 11n:
+    case 12n:
+    case 13n:
+    case 18n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 61n:
+    case 62n:
+    case 137n:
+    case 138n:
+    case 183n:
+    case 207n:
+    case 266n:
+    {
+      if ((nth(1n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 37n:
+    case 263n:
+    {
+      if (((nth(1n, ins) === 11n) || (nth(2n, ins) === 11n))) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 140n:
+    {
+      if ((nth(2n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 141n:
+    {
+      if ((nth(1n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 145n:
+    {
+      if ((nth(3n, ins) === 11n)) {
+        return sym("read");
+      } else if ((nth(2n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 56n:
+    case 69n:
+    case 77n:
+    case 189n:
+    {
+      if ((nth(2n, ins) === 11n)) {
+        return sym("read");
+      } else if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 78n:
+    case 139n:
+    {
+      if (((nth(1n, ins) === 11n) || (nth(2n, ins) === 11n))) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 76n:
+    {
+      if (((nth(2n, ins) === 11n) || (nth(3n, ins) === 11n))) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 148n:
+    {
+      if (((nth(2n, ins) === 11n) || (nth(3n, ins) === 11n))) {
+        return sym("read");
+      } else if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 40n:
+    case 42n:
+    case 44n:
+    case 120n:
+    case 187n:
+    case 246n:
+    case 247n:
+    {
+      if (((nth(2n, ins) === 11n) || (nth(3n, ins) === 11n))) {
+        return sym("read");
+      } else if ((nth(1n, ins) === 11n)) {
+        return sym("kill");
+      } else {
+        return sym("none");
+      }
+    }
+    case 41n:
+    case 43n:
+    case 45n:
+    case 188n:
+    case 190n:
+    case 248n:
+    {
+      if (((nth(1n, ins) === 11n) || (nth(2n, ins) === 11n) || (nth(3n, ins) === 11n))) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 81n:
+    case 95n:
+    case 97n:
+    case 106n:
+    case 111n:
+    case 114n:
+    case 121n:
+    case 126n:
+    case 127n:
+    case 134n:
+    case 171n:
+    {
+      if ((nth(2n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 96n:
+    case 98n:
+    case 107n:
+    case 115n:
+    case 122n:
+    case 128n:
+    case 151n:
+    {
+      if ((nth(1n, ins) === 11n)) {
+        return sym("read");
+      } else {
+        return sym("none");
+      }
+    }
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 94n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 108n:
+    case 109n:
+    case 110n:
+    case 112n:
+    case 113n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 152n:
+    case 168n:
+    case 184n:
+    case 185n:
+    case 192n:
+    case 193n:
+    case 195n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
+    {
+      return sym("none");
+    }
+    default:
+    {
+      return sym("read");
+    }
+  }
+}
+
+/**
+ * True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
+ * When false, `r11` is proven dead at every local label boundary across the entire function.
+ */
+// local
+function xaBeX64AnyLblReadsR11P(xs, lblM, r11Killed) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      return xaBeX64AnyLblReadsR11P(tail(xs), lblM, null);
+    } else if (((op === 21n) || (((op === 7n) || (op === 8n)) && lblM.has(nth(1n, ins))))) {
+      return xaBeX64AnyLblReadsR11P(tail(xs), lblM, true);
+    } else {
+      const ef = xaBeX64R11Eff(ins, lblM);
+      if (al_eq(ef, sym("kill"))) {
+        return xaBeX64AnyLblReadsR11P(tail(xs), lblM, true);
+      } else if (al_eq(ef, sym("none"))) {
+        return xaBeX64AnyLblReadsR11P(tail(xs), lblM, r11Killed);
+      } else if (al_truthy(r11Killed)) {
+        return xaBeX64AnyLblReadsR11P(tail(xs), lblM, true);
+      } else {
+        return true;
+      }
+    }
+  }
+}
+
+/**
+ * Straight-line proof that `r11` is dead at the start of `xs`; local branches/jumps require `no-lbl-r11`,
+ * known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
+ */
+// local
+function xaBeX64R11DeadAfterP(xs, lblM, noLblR11, fuel) {
+  if ((xs === null)) {
+    return noLblR11;
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      return noLblR11;
+    } else if (((op === 7n) || (op === 8n))) {
+      if (lblM.has(nth(1n, ins))) {
+        return noLblR11;
+      } else {
+        return xaBeX64ExtKillsR11P(nth(1n, ins), lblM);
+      }
+    } else if (((op === 5n) || (op === 6n))) {
+      if (al_truthy((lblM.has(nth(2n, ins)) ? noLblR11 : xaBeX64ZeroArgTrapP(nth(2n, ins))))) {
+        return xaBeX64R11DeadAfterP(tail(xs), lblM, noLblR11, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else {
+      const ef = xaBeX64R11Eff(ins, lblM);
+      if (al_eq(ef, sym("kill"))) {
+        return true;
+      } else if (al_eq(ef, sym("none"))) {
+        return xaBeX64R11DeadAfterP(tail(xs), lblM, noLblR11, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Emit `(3 5 off 11)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`. */
+// local
+function xaBeX64EmitR11Nils(stores, acc) {
+  if ((stores === null)) {
+    return acc;
+  } else {
+    return xaBeX64EmitR11Nils(tail(stores), cons([3n, 5n, nth(2n, head(stores)), 11n], acc));
+  }
+}
+
+/**
+ * Advance the strict prologue-prefix state (`0`=pre-rbp, `1`=in-prologue, `2`=body) over `ins`.
+ * On SysV/Win64 and closure entry ABIs, `r11` is caller-saved and never carries an incoming parameter, so prologue
+ * nil-slot initialization (`st == 1`) may unconditionally scratch `r11` without reading `r11-dead-after-p`.
+ */
+// local
+function xaBeX64PnProState(st, ins) {
+  const op = head(ins);
+  if ((st === 0n)) {
+    if (al_equal(ins, [18n, 5n])) {
+      return 1n;
+    } else if (((op === 0n) ||
+      al_equal(ins, [70n, 11n, 504n]) ||
+      al_equal(ins, [22n, 4n, 11n]) ||
+      al_equal(ins, [5n, "be", "rt_sb_stack_err"]))) {
+      return 0n;
+    } else {
+      return 2n;
+    }
+  } else if ((st === 1n)) {
+    if ((al_equal(ins, [1n, 5n, 4n]) ||
+      (op === 20n) ||
+      (op === 18n) ||
+      ((op === 12n) && (nth(1n, ins) === 4n)))) {
+      return 1n;
+    } else {
+      return 2n;
+    }
+  } else {
+    return 2n;
+  }
+}
+
+/** Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead. */
+// local
+function xaBeX64PackNilLoop(xs, minK, proSt, lblM, noLblR11, acc, chg) {
+  if ((xs === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const ins = head(xs);
+    if (al_truthy(xaBeX64NilStoreP(ins))) {
+      const run = xaBeX64TakeNilRun(xs, null, 0n);
+      const revS = nth(0n, run);
+      const cnt = nth(1n, run);
+      const rest = nth(2n, run);
+      if (((cnt >= minK) &&
+        ((proSt === 1n) || al_truthy(xaBeX64R11DeadAfterP(rest, lblM, noLblR11, 32n))))) {
+        return xaBeX64PackNilLoop(rest, minK, 2n, lblM, noLblR11, xaBeX64EmitR11Nils(reverse(revS), cons([4n, 11n, 7n], acc)), true);
+      } else {
+        return xaBeX64PackNilLoop(rest, minK, 2n, lblM, noLblR11, xaAppendFast(revS, acc), chg);
+      }
+    } else {
+      return xaBeX64PackNilLoop(tail(xs), minK, xaBeX64PnProState(proSt, ins), lblM, noLblR11, cons(ins, acc), chg);
+    }
+  }
+}
+
+/**
+ * Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
+ * whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
+ */
+function xaBeX64PackNilRuns(ir) {
+  const lblM = xaBeX64PnDefLbls(ir, new Map());
+  const noLblR11 = al_bool((!(al_truthy(xaBeX64AnyLblReadsR11P(ir, lblM, true)))));
+  const r = xaBeX64PackNilLoop(ir, 2n, 0n, lblM, noLblR11, null, null);
+  if ((r === null)) {
+    return ir;
+  } else {
+    return r;
+  }
+}
+
+/** True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication. */
+// local
+function xaBeX64ZeroArgTrapP(tgt) {
+  return (
+    stringp(tgt) &&
+    (
+      al_equal(tgt, "rt_err_type") ||
+      (
+        al_equal(tgt, "rt_err_pair") ||
+        (
+          al_equal(tgt, "rt_err_not_num") ||
+          (
+            al_equal(tgt, "rt_err_not_str") ||
+            (
+              al_equal(tgt, "rt_err_not_vec") ||
+              (
+                al_equal(tgt, "rt_err_notfn") ||
+                (
+                  al_equal(tgt, "rt_prim_oob") ||
+                  (
+                    al_equal(tgt, "rt_div_zero") ||
+                    (
+                      al_equal(tgt, "rt_err_arity") ||
+                      (
+                        al_equal(tgt, "rt_err_i64raw_ovf") ||
+                        (
+                          al_equal(tgt, "rt_sb_cap_err") ||
+                          (
+                            al_equal(tgt, "rt_sb_stack_err") ||
+                            (al_equal(tgt, "rt_sandbox_fuel_err") || al_equal(tgt, "rt_gc_oom"))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
+ * `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`), and `br-m` holds labels targeted by branches/jumps (`5..8`).
+ */
+// local
+function xaBeX64DtsRefs(xs, addrM, brM) {
+  if ((xs === null)) {
+    return cons(addrM, brM);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 5n) || (op === 6n))) {
+      return xaBeX64DtsRefs(tail(xs), addrM, mapPut(brM, nth(2n, ins), true));
+    } else if (((op === 7n) || (op === 8n))) {
+      return xaBeX64DtsRefs(tail(xs), addrM, mapPut(brM, nth(1n, ins), true));
+    } else if (((op === 9n) || (op === 17n) || (op === 47n))) {
+      return xaBeX64DtsRefs(tail(xs), mapPut(addrM, nth(1n, ins), true), brM);
+    } else if (((op === 15n) || (op === 16n) || (op === 180n))) {
+      return xaBeX64DtsRefs(tail(xs), mapPut(addrM, nth(2n, ins), true), brM);
+    } else {
+      return xaBeX64DtsRefs(tail(xs), addrM, brM);
+    }
+  }
+}
+
+/** Scan `xs` for duplicate non-fallthrough zero-arg cold trap stubs `(0 L) [(18 5) (1 5 4)] (9 trap) (75)`. */
+// local
+function xaBeX64DtsScan(xs, prevNf, addrM, brM, seen, redir) {
+  if ((xs === null)) {
+    return redir;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((al_truthy(prevNf) &&
+      (op === 0n) &&
+      al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))) &&
+      brM.has(nth(1n, ins)) &&
+      (!(addrM.has(nth(1n, ins)))))) {
+      const lbl = nth(1n, ins);
+      const r1 = tail(xs);
+      const hit = ((pairp(r1) &&
+        pairp(tail(r1)) &&
+        (head(head(r1)) === 9n) &&
+        al_truthy(xaBeX64ZeroArgTrapP(nth(1n, head(r1)))) &&
+        al_equal(head(tail(r1)), [75n])) ? cons(("t:" + nth(1n, head(r1))), tail(tail(r1))) : ((pairp(r1) &&
+        al_equal(head(r1), [18n, 5n]) &&
+        pairp(tail(r1)) &&
+        al_equal(head(tail(r1)), [1n, 5n, 4n]) &&
+        pairp(tail(tail(r1))) &&
+        pairp(tail(tail(tail(r1)))) &&
+        (head(head(tail(tail(r1)))) === 9n) &&
+        al_truthy(xaBeX64ZeroArgTrapP(nth(1n, head(tail(tail(r1)))))) &&
+        al_equal(head(tail(tail(tail(r1)))), [75n])) ? cons(("ft:" + nth(1n, head(tail(tail(r1))))), tail(tail(tail(tail(r1))))) : null));
+      if ((hit === null)) {
+        return xaBeX64DtsScan(r1, null, addrM, brM, seen, redir);
+      } else {
+        const c = (seen.get(head(hit)) ?? null);
+        if ((c === null)) {
+          return xaBeX64DtsScan(tail(hit), true, addrM, brM, mapPut(seen, head(hit), lbl), redir);
+        } else {
+          return xaBeX64DtsScan(tail(hit), true, addrM, brM, seen, mapPut(redir, lbl, c));
+        }
+      }
+    } else {
+      return xaBeX64DtsScan(tail(xs), (
+        al_bool((op === 7n)) ||
+        (al_bool((op === 8n)) || (al_bool((op === 21n)) || al_bool((op === 60n))))
+      ), addrM, brM, seen, redir);
+    }
+  }
+}
+
+/** Rewrite branch/jump targets via `redir` and drop duplicate cold trap stubs from `xs` (widening `6->5`, `8->7`). */
+// local
+function xaBeX64DtsApply(xs, redir, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) && redir.has(nth(1n, ins)))) {
+      const r1 = tail(xs);
+      if ((pairp(r1) && al_equal(head(r1), [18n, 5n]))) {
+        return xaBeX64DtsApply(tail(tail(tail(tail(r1)))), redir, acc);
+      } else {
+        return xaBeX64DtsApply(tail(tail(r1)), redir, acc);
+      }
+    } else if ((((op === 5n) || (op === 6n)) && redir.has(nth(2n, ins)))) {
+      return xaBeX64DtsApply(tail(xs), redir, cons([5n, nth(1n, ins), (redir.get(nth(2n, ins)) ?? null)], acc));
+    } else if ((((op === 7n) || (op === 8n)) && redir.has(nth(1n, ins)))) {
+      return xaBeX64DtsApply(tail(xs), redir, cons([7n, (redir.get(nth(1n, ins)) ?? null)], acc));
+    } else {
+      return xaBeX64DtsApply(tail(xs), redir, cons(ins, acc));
+    }
+  }
+}
+
+/**
+ * Deduplicate identical zero-arg cold trap stubs (such as repeated `rt_div_zero` from `l.sdiv`/`l.srem`)
+ * before `xa-be-x64-gcd` so running-count GC analysis sees the merged CFG.
+ */
+function xaBeX64DedupTrapStubs(ir) {
+  if ((ir === null)) {
+    return ir;
+  } else {
+    const refs = xaBeX64DtsRefs(ir, new Map(), new Map());
+    const redir = xaBeX64DtsScan(ir, null, head(refs), tail(refs), new Map(), new Map());
+    if ((al_len(redir) === 0n)) {
+      return ir;
+    } else {
+      return xaBeX64DtsApply(ir, redir, null);
     }
   }
 }
