@@ -2790,8 +2790,11 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const cbs = xaFfiCollectCallbacks(cmod0b);
       const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
       const extraRoots = xaAppendFast(
-        (al_truthy(libP) ? xaFfiEbRtRoots() : null),
-        xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+        (pairp(exps) ? ["rt_lib_exit_maybe_trim"] : null),
+        xaAppendFast(
+          (al_truthy(libP) ? xaFfiEbRtRoots() : null),
+          xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+        )
       );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);

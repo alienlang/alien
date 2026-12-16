@@ -1705,7 +1705,7 @@ function xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
         }
       }
     } else {
-      return xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr);
+      return xaBeA64LowerTermG2(st, bid, airFn, opstr, args, dataMap, locMap, vmap, fr);
     }
   }
 }
@@ -1715,7 +1715,7 @@ function xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
  * respect the function size cap; it also holds the original fallback.
  */
 // local
-function xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr) {
+function xaBeA64LowerTermG2(st, bid, airFn, opstr, args, dataMap, locMap, vmap, fr) {
   if (al_equal(opstr, "h.catch-ret")) {
     const m = xaListLen(args);
     if ((m === 0n)) {
@@ -1774,7 +1774,7 @@ function xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr) {
   } else if (al_equal(opstr, "trap")) {
     const kind = xaBeA64OpStr(xaAirVOpArg1(head(args)));
     if (al_equal(kind, "leaf_bail")) {
-      return xaBeA64LeafBailLower(dataMap, st);
+      return xaBeA64LeafBailLower(dataMap, xaAirBlkName(xaAirVBlkAt(xaAirFnBlocks(airFn), bid)), st);
     } else if (al_equal(kind, "user")) {
       const targs = tail(args);
       const argc = xaListLen(targs);

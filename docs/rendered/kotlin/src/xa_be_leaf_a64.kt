@@ -2645,7 +2645,7 @@ fun xaBeA64LeafUCompilePlan(lfn: Any?, flbl: Any?, cSym: Any?, raTgt: Any?, plan
     val ro = if (rp != null) nth(3L, plan) else null
     val rbl = if (rp != null && xaListLen(plan) > 4L) nth(4L, plan) else null
     val fm = (emptyMap() + (xaAirFnName(lfn) to listOf(flbl, "")))
-    val dm0 = if (pairp(rbl)) (emptyMap() + ("xa-leaf-clone-ctx" to listOf("leaf-ctx", cSym, xaBeLeafBailLbl(cSym), p0, ".Lleaf_bail_ro_" + cSym, rbl))) else xaBeLeafCtxDataMap(cSym, p0)
+    val dm0 = if (mapp(rbl) && rbl.size > 0L) (emptyMap() + ("xa-leaf-clone-ctx" to listOf("leaf-ctx", cSym, xaBeLeafBailLbl(cSym), p0, ".Lleaf_bail_ro_" + cSym, rbl))) else xaBeLeafCtxDataMap(cSym, p0)
     val dm = xaBeLeafRoAddDm(dm0, rns, ro)
     val cr = xaBeA64CompileFnWithTgtSvNhr(
         xaBeLeafNojtFn(lfn, true),
@@ -2818,16 +2818,16 @@ fun xaBeA64LeafUTryTdOptU(d: Any?, flbl: Any?, idx: Any?, td: Any?, untagP: Any?
             val mdata = xaBeLeafIdxModData(idx)
             val ro = xaBeLeafMdRo(mdata)
             val roNames = xaBeLeafFnRoLbls(lfn, mdata)
-            val roErrLbls = xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
+            val roErrBlks = xaBeLeafWitsRoErrBlks(wits)
             val fplan0 = listOf("leaf-c-abi", clsList, tags, if (td == null) xaTgtLookup("aarch64-linux") else td)
-            val fplan = if (pairp(roNames) || pairp(roErrLbls)) listOf("plan-ro", fplan0, roNames, ro, roErrLbls) else fplan0
+            val fplan = if (pairp(roNames) || mapp(roErrBlks)) listOf("plan-ro", fplan0, roNames, ro, roErrBlks) else fplan0
             val plan = run {
                 when {
                     hasStkP != null -> {
                         fplan
                     }
-                    (pairp(roNames) || pairp(roErrLbls)) -> {
-                        listOf("plan-ro", null, roNames, ro, roErrLbls)
+                    (pairp(roNames) || mapp(roErrBlks)) -> {
+                        listOf("plan-ro", null, roNames, ro, roErrBlks)
                     }
                     else -> {
                         null

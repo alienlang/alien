@@ -6149,14 +6149,35 @@ func xaAirRtW2pPoolG14() any {
 		alSym("->"),
 		nil,
 		[]any{
-			alSym("$x9"),
+			alSym("$x8"),
 			[]any{
 				alSym("save_buf"),
 				[]any{alSym("ptr->i64"), []any{alSym("alloca"), 3088}},
 				alSym("jn"),
 				[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 8},
+				alSym("slim"),
+				[]any{alSym("tc-load"), alSym("stack-limit")},
+				alSym("can_steal"),
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("slim"), 0},
+						[]any{
+							alSym("and"),
+							[]any{alSym("u<="), alSym("slim"), -8193},
+							[]any{alSym("u>"), []any{alSym("fp-get")}, []any{alSym("+"), alSym("slim"), 8192}},
+						},
+					},
+					1,
+					0,
+				},
 			},
-			[]any{alSym("call-void"), "rt_w2p_pool_enter_steal", alSym("save_buf"), 0},
+			[]any{
+				alSym("$x12"),
+				alSym("can_steal"),
+				[]any{alSym("call-void"), "rt_w2p_pool_enter_steal", alSym("save_buf"), 0},
+			},
 			[]any{
 				alSym("store-rel"),
 				alSym("i64"),
@@ -6200,18 +6221,25 @@ func xaAirRtW2pPoolG14() any {
 				0,
 				0,
 			},
-			[]any{alSym("call-void"), "rt_w2p_pool_grow", []any{alSym("-"), alSym("jn"), 1}},
 			[]any{
-				alSym("while"),
-				[]any{alSym("=="), 1, 1},
+				alSym("$x12"),
+				alSym("can_steal"),
 				[]any{
-					alSym("$x9"),
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_w2p_pool_grow", []any{alSym("-"), alSym("jn"), 1}},
 					[]any{
-						alSym("idx"),
-						[]any{alSym("xadd"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 16, 1},
+						alSym("while"),
+						[]any{alSym("=="), 1, 1},
+						[]any{
+							alSym("$x9"),
+							[]any{
+								alSym("idx"),
+								[]any{alSym("xadd"), alSym("i64"), []any{alSym("i64->ptr"), alSym("job")}, 16, 1},
+							},
+							[]any{alSym("if"), []any{alSym("u>="), alSym("idx"), alSym("jn")}, []any{alSym("break")}},
+							[]any{alSym("call-void"), "rt_pool_exec_task", alSym("job"), alSym("idx")},
+						},
 					},
-					[]any{alSym("if"), []any{alSym("u>="), alSym("idx"), alSym("jn")}, []any{alSym("break")}},
-					[]any{alSym("call-void"), "rt_pool_exec_task", alSym("job"), alSym("idx")},
 				},
 			},
 			[]any{
@@ -6272,7 +6300,11 @@ func xaAirRtW2pPoolG14() any {
 				0,
 				0,
 			},
-			[]any{alSym("call-void"), "rt_w2p_pool_exit_steal", alSym("save_buf")},
+			[]any{
+				alSym("$x12"),
+				alSym("can_steal"),
+				[]any{alSym("call-void"), "rt_w2p_pool_exit_steal", alSym("save_buf")},
+			},
 		},
 	}, []any{alSym("routine"), "rt_b_pmap", []any{[]any{alSym("fn"), alSym("val")}, []any{alSym("xs"), alSym("val")}}, alSym("->"), []any{alSym("val")}, []any{
 		alSym("if"),

@@ -3359,8 +3359,11 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let cbs = xa_ffi_collect_callbacks(cmod0b);
             let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
             let extra_roots = xa_append_fast(
-                (if al_truthy(&(lib_p)) { xa_ffi_eb_rt_roots() } else { None }),
-                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+                (if pairp(exps) { vec!["rt_lib_exit_maybe_trim"] } else { None }),
+                xa_append_fast(
+                    (if al_truthy(&(lib_p)) { xa_ffi_eb_rt_roots() } else { None }),
+                    xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+                )
             );
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
             let rt_mod = head(rt_pr);

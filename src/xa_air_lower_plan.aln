@@ -2920,18 +2920,18 @@
   (if (fx>= b nb) cnt
     (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (c1 (xa-air-l-r1w-cnt-i is 0 (vec-len is) watch cnt)))
       (xa-air-l-r1w-cnt-b blocks (fx+ b 1) nb watch (if (null tm) c1 (xa-air-l-r1w-cnt-ops (xa-air-term-args tm) watch c1))))))
-;; Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
-(def- xa-air-l-r1w-nc-i (is j n nc) (if (fx>= j n) nc (let ((ins (vec-ref is j))) (xa-air-l-r1w-nc-i is (fx+ j 1) n (if (xa-air-l-r1w-clears-p ins) nc (xa-air-l-r1w-cnt-ops (xa-air-inst-args ins) nil nc))))))
+;; Collect vars with any use outside surviving `xa-air-l-r1w-clears-p` (excluding `l.and _ -8`, which A64 peephole may elide) or in a terminator.
+(def- xa-air-l-r1w-nc-i (is j n nc) (if (fx>= j n) nc (let ((ins (vec-ref is j))) (xa-air-l-r1w-nc-i is (fx+ j 1) n (if (and (xa-air-l-r1w-clears-p ins) (not (and (equal (str (xa-air-inst-op ins)) "l.and") (= (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ins))) -8)))) nc (xa-air-l-r1w-cnt-ops (xa-air-inst-args ins) nil nc))))))
 (def- xa-air-l-r1w-nc-b (blocks b nb nc) (if (fx>= b nb) nc (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (nc1 (xa-air-l-r1w-nc-i is 0 (vec-len is) nc))) (xa-air-l-r1w-nc-b blocks (fx+ b 1) nb (if (null tm) nc1 (xa-air-l-r1w-cnt-ops (xa-air-term-args tm) nil nc1))))))
-;; If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+;; If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c` (`c != 1` for `rt0`-only), return `(list w new-c k)`.
 (def- xa-air-l-r1w-sm-pair (av ac p fx rt0 nc sar3m cm ok-cm)
-  (let ((w (if (eq (xa-air-v-op-tag av) 'var) (get sar3m (xa-air-v-op-arg1 av)) nil)))
-    (cond ((or (null w) (not (or (has fx w) (and (has rt0 w) (not (has nc p)))))) nil)
+  (let* ((w (if (eq (xa-air-v-op-tag av) 'var) (get sar3m (xa-air-v-op-arg1 av)) nil)) (fxp (and (not (null w)) (has fx w))))
+    (cond ((or (null w) (not (or fxp (and (has rt0 w) (not (has nc p)))))) nil)
           ((eq (xa-air-v-op-tag ac) 'imm-i)
-           (let ((c (xa-air-v-op-arg1 ac))) (if (and (numberp c) (not (f64p c)) (not (= c 0)) (= (mod c 8) 0)) (list w (list 'imm-i (/ c 8)) nil) nil)))
+           (let ((c (xa-air-v-op-arg1 ac))) (if (and (numberp c) (not (f64p c)) (not (= c 0)) (or fxp (not (= c 8))) (= (mod c 8) 0)) (list w (list 'imm-i (/ c 8)) nil) nil)))
           ((eq (xa-air-v-op-tag ac) 'var)
            (let* ((kn (xa-air-v-op-arg1 ac)) (c (if (equal kn w) nil (get cm kn))) (c8 (if (null c) 0 (/ c 8))))
-             (cond ((null c) nil) ((and (>= c8 -2147483648) (<= c8 2147483647)) (list w (list 'imm-i c8) kn))
+             (cond ((or (null c) (and (not fxp) (= c 8))) nil) ((and (>= c8 -2147483648) (<= c8 2147483647)) (list w (list 'imm-i c8) kn))
                    ((or (null ok-cm) (has ok-cm kn)) (list w ac kn)) (t nil))))
           (t nil))))
 ;; Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` (`fx` or `rt0`+clear-only).

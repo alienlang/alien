@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -227,34 +227,6 @@ func xaBeLeafMergeRoBail(xs any, isa any, bail any, roBail any, acc any) any {
 	}
 }
 
-// Map AIR `R8e` block names in `blks` to their reserved MIR block label ids (`1 + bid` on fresh `(xa-cmod-new)`).
-func xaBeLeafRoErrMirLbls(lfn any, blks any) any {
-	if (!mapp(blks)) {
-		return nil
-	} else {
-		bs := xaAirFnBlocks(lfn)
-		m := xaBeLeafRoErrMirLoop(bs, 0, blks, map[any]any{})
-		if (alLen(m) > 0) {
-			return alCons(xaAirVNblks(bs), m)
-		} else {
-			return nil
-		}
-	}
-}
-
-func xaBeLeafRoErrMirLoop(bs any, i any, blks any, acc any) any {
-	if (i >= xaAirVNblks(bs)) {
-		return acc
-	} else {
-		return xaBeLeafRoErrMirLoop(
-			bs,
-			alWrap((i + 1)),
-			blks,
-			func() any { if alHas(blks, xaAirBlkName(xaAirVBlkAt(bs, i))) { return alPut(acc, alWrap((1 + i)), true) }; return acc }(),
-		)
-	}
-}
-
 // Local non-dot fast-body symbol of export c-sym.
 func xaBeLeafFastLbl(cSym any) any {
 	return alCat("xa_lf_fast_", cSym)
@@ -389,7 +361,7 @@ func xaBeLeafNojtJinfo(nojt any, ji any) any {
 	}
 }
 
-// The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-lbls])` carried by data-map, or nil outside a clone compile.
+// The clone context `#(leaf-ctx c-sym bail-lbl plan [ro-bail-lbl ro-err-blks])` carried by data-map, or nil outside a clone compile.
 func xaBeLeafCtxOf(dataMap any) any {
 	if (mapp(dataMap) && alHas(dataMap, alSym("xa-leaf-clone-ctx"))) {
 		c := alGet(dataMap, alSym("xa-leaf-clone-ctx"))
@@ -406,45 +378,28 @@ func xaBeLeafCtxOf(dataMap any) any {
 	}
 }
 
-// Nearest preceding reserved block label in `[1, nblks]` from newest-first code list `xs` (for per-site `R8e`).
-func xaBeLeafLastLbl(xs any, lblOp any, nblks any) any {
-	if (xs == nil) {
-		return nil
-	} else if (pairp(alHead(xs)) &&
-		alEqual(alHead(alHead(xs)), lblOp) &&
-		numberp(nth(1, alHead(xs))) &&
-		(nth(1, alHead(xs)) >= 1) &&
-		(nth(1, alHead(xs)) <= nblks)) {
-		return nth(1, alHead(xs))
-	} else {
-		return xaBeLeafLastLbl(alTail(xs), lblOp, nblks)
-	}
-}
-
-// Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-// every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-func xaBeX64LeafBailLower(dataMap any, st any) any {
+// Lower `(trap "leaf_bail")` on x86-64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+// and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+func xaBeX64LeafBailLower(dataMap any, bname any, st any) any {
 	c := xaBeLeafCtxOf(dataMap)
 	if (c == nil) {
 		panic("x86-64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context")
 	} else {
-		rl := func() any { if (alLen(c) >= 6) { return alVecRef(c, 5) }; return nil }()
-		cur := func() any { if pairp(rl) { return xaBeLeafLastLbl(alHead(st), 0, alHead(rl)) }; return nil }()
-		tgt := func() any { if (alTruthy(cur) && alHas(alTail(rl), cur)) { return alVecRef(c, 4) }; return alVecRef(c, 2) }()
+		rb := func() any { if (alLen(c) >= 6) { return alVecRef(c, 5) }; return nil }()
+		tgt := func() any { if (mapp(rb) && stringp(bname) && alHas(rb, bname)) { return alVecRef(c, 4) }; return alVecRef(c, 2) }()
 		return xaBeX64Emit([]any{7, tgt}, st)
 	}
 }
 
-// Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` blocks to `.Lleaf_bail_ro_<c-sym>` and
-// every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
-func xaBeA64LeafBailLower(dataMap any, st any) any {
+// Lower `(trap "leaf_bail")` on AArch64: routes verified per-site `R8e` AIR block names to `.Lleaf_bail_ro_<c-sym>`
+// and every other bailout to strict `.Lleaf_bail_<c-sym>`, else errors outside a clone context.
+func xaBeA64LeafBailLower(dataMap any, bname any, st any) any {
 	c := xaBeLeafCtxOf(dataMap)
 	if (c == nil) {
 		panic("aarch64: (trap \"leaf_bail\") lowered outside an explicit internal leaf clone context")
 	} else {
-		rl := func() any { if (alLen(c) >= 6) { return alVecRef(c, 5) }; return nil }()
-		cur := func() any { if pairp(rl) { return xaBeLeafLastLbl(alHead(st), alSym("lbl"), alHead(rl)) }; return nil }()
-		tgt := func() any { if (alTruthy(cur) && alHas(alTail(rl), cur)) { return alVecRef(c, 4) }; return alVecRef(c, 2) }()
+		rb := func() any { if (alLen(c) >= 6) { return alVecRef(c, 5) }; return nil }()
+		tgt := func() any { if (mapp(rb) && stringp(bname) && alHas(rb, bname)) { return alVecRef(c, 4) }; return alVecRef(c, 2) }()
 		return xaBeA64Emit([]any{alSym("b"), tgt}, st)
 	}
 }
@@ -3680,7 +3635,7 @@ func xaBeX64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, td any, pla
 	ro := func() any { if alTruthy(rp) { return nth(3, plan) }; return nil }()
 	rbl := func() any { if (alTruthy(rp) && (xaListLen(plan) > 4)) { return nth(4, plan) }; return nil }()
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
-	dm0 := func() any { if pairp(rbl) { return alPut(map[any]any{}, alSym("xa-leaf-clone-ctx"), []any{alSym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, alCat(".Lleaf_bail_ro_", cSym), rbl}) }; return xaBeLeafCtxDataMap(cSym, p0) }()
+	dm0 := func() any { if (mapp(rbl) && (alLen(rbl) > 0)) { return alPut(map[any]any{}, alSym("xa-leaf-clone-ctx"), []any{alSym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, alCat(".Lleaf_bail_ro_", cSym), rbl}) }; return xaBeLeafCtxDataMap(cSym, p0) }()
 	dm := xaBeLeafRoAddDm(dm0, rns, ro)
 	cr := xaBeX64CompileFnRaSvTdNhr(
 		xaBeLeafNojtFn(lfn, nil),
@@ -3874,7 +3829,7 @@ func xaBeX64LeafUCloneCheckedEx(irH any, flbl any, cSym any, fixr any, win64P an
 				nil,
 				-4096,
 				fhi0,
-				nil,
+				win64P,
 				true,
 				memP,
 				0,
@@ -4004,9 +3959,9 @@ func xaBeX64LeafUTryOptU(d any, flbl any, idx any, td any, untagP any, pu any) a
 			mdata := xaBeLeafIdxModData(idx)
 			ro := xaBeLeafMdRo(mdata)
 			roNames := xaBeLeafFnRoLbls(lfn, mdata)
-			roErrLbls := xaBeLeafRoErrMirLbls(lfn, xaBeLeafWitsRoErrBlks(wits))
+			roErrBlks := xaBeLeafWitsRoErrBlks(wits)
 			plan0 := func() any { if alTruthy(hasStkP) { return []any{alSym("leaf-c-abi"), clsList, tags, td0} }; return nil }()
-			plan := func() any { if (pairp(roNames) || pairp(roErrLbls)) { return []any{alSym("plan-ro"), plan0, roNames, ro, roErrLbls} }; return plan0 }()
+			plan := func() any { if (pairp(roNames) || mapp(roErrBlks)) { return []any{alSym("plan-ro"), plan0, roNames, ro, roErrBlks} }; return plan0 }()
 			eps := xaBeLeafEntryParams(params, tags)
 			fixr := func() any {
 				if alTruthy(hasStkP) {
