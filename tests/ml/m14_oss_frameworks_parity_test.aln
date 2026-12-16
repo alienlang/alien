@@ -369,9 +369,17 @@
     (let* ((x (f32-vec-ref v i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
       (max-abs v (fx+ i 1) n (if (f64> a acc) a acc)))))
 
-;; True when two host vectors are bit-identical over [0, n) (compared as f32 values, NaN-free inputs).
-(def- same-vec ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (or (fx>= i n) (and (f64= (f32-vec-ref a i) (f32-vec-ref b i)) (same-vec a b (fx+ i 1) n))))
+;; True when two host f32 vectors are sign-aware bit-identical over [0, n) (distinguishes +0.0 vs -0.0, rejects NaN).
+(def- f32-vec-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((va (f32-vec-ref a i))
+          (vb (f32-vec-ref b i)))
+      (if (and (f64= va vb)
+               (or (not (f64= va 0.0))
+                   (f64= (f64/ 1.0 va) (f64/ 1.0 vb))))
+        (f32-vec-bit-eq a b (fx+ i 1) n)
+        nil))))
 
 ;; Packed XFORM_GEMM y[M,N] = x[M,K] @ w[N,K]^T (the skinny / plan routes) against the same GEMM through the
 ;; strided cuBLAS route (ldc = N + 8), then a CUDA Graph replay (twice) that must equal the eager output bit for bit.
@@ -402,7 +410,7 @@
            (_z (must "zero y" (xf/xf-zero! sess y (fx* m n))))
            (_r1 (must "cg run" (cg/cg-run! sess gid t 2)))
            (gv (dl-as-f32! sess y dt-out (fx* m n))))
-      (gcheck (cat label ": CUDA Graph replay x2 == eager (bit-exact)") (same-vec yv gv 0 (fx* m n)))
+      (gcheck (cat label ": CUDA Graph replay x2 == eager (bit-exact)") (f32-vec-bit-eq yv gv 0 (fx* m n)))
       (must "cg free" (cg/cg-free! sess gid))
       (free-all! sess (list x w y yr)))))
 
@@ -432,18 +440,58 @@
             (not (f64> err 1.0e-5)))
     (free-all! sess (list x w y))))
 
-;; Value after a "--flag" in args, or dflt.
+;; True iff flag appears in args.
+(def- cli-has-flag ((args (list str)) (flag str)) -> bool
+  (not (null (member flag args))))
+
+;; Rejects --rt=... forms so invalid daemon paths never silently fall back to rt-build-daemon.
+(def- cli-reject-rt-eq! ((args (list str))) -> bool
+  (cond
+    ((null args) t)
+    ((s/starts-with (car args) "--rt=")
+     (error (cat "M14 OSS FRAMEWORKS FAIL: use '--rt <path>' instead of " (car args))))
+    (t (cli-reject-rt-eq! (cdr args)))))
+
+;; Counts occurrences of flag in args (for rejecting duplicate --rt flags).
+(def- cli-count-flag ((args (list str)) (flag str) (acc i64)) -> i64
+  (cond
+    ((null args) acc)
+    ((equal (car args) flag) (cli-count-flag (cdr args) flag (fx+ acc 1)))
+    (t (cli-count-flag (cdr args) flag acc))))
+
+;; Value after a "--flag" in args, raising on a dangling flag and returning dflt when absent.
 (def- cli-flag ((args (list str)) (flag str) (dflt str)) -> str
   (cond
-    ((or (null args) (null (cdr args))) dflt)
-    ((equal (car args) flag) (car (cdr args)))
+    ((null args) dflt)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "M14 OSS FRAMEWORKS FAIL: missing value for " flag))
+       (car (cdr args))))
     (t (cli-flag (cdr args) flag dflt))))
 
-;; Resolves the alien-ml-rt daemon (--rt, else a cached rt-build-daemon build); nil when no C11 compiler exists.
+;; Single-quotes a string for POSIX sh so paths with spaces pass verbatim.
+(def- sh-quote ((txt str)) -> str
+  (cat "'" (s/replace-all txt "'" "'\\''") "'"))
+
+;; Validates any explicit --rt flag early (even with --no-gpu): rejects --rt=, duplicate, dangling, empty, missing, or non-executable.
+(def- validate-explicit-rt! ((args (list str))) -> (? str) !fs-ro
+  (let* ((_eq (cli-reject-rt-eq! args))
+         (nrt (cli-count-flag args "--rt" 0)))
+    (cond
+      ((fx> nrt 1) (error "M14 OSS FRAMEWORKS FAIL: duplicate --rt flag"))
+      ((fx= nrt 0) nil)
+      (t
+       (let ((o (cli-flag args "--rt" "")))
+         (if (and (fx> (len o) 0) (sh/exec-p o))
+           o
+           (error (cat "M14 OSS FRAMEWORKS FAIL: --rt binary not found or not executable: " o))))))))
+
+;; Resolves the alien-ml-rt daemon (explicit --rt never falls through; else rt-build-daemon);
+;; nil only when no C11 compiler exists.
 (def- resolve-rt! ((args (list str))) -> (? str) (!fs !fs-ro !exec)
-  (let ((o (cli-flag args "--rt" "")))
-    (if (and (fx> (len o) 0) (sh/exec-p o))
-      o
+  (let ((explicit (validate-explicit-rt! args)))
+    (if (not (null explicit))
+      explicit
       (let ((br (rt/rt-build-daemon "." nil)))
         (cond
           ((eq (car br) 'ok) (cdr br))
@@ -498,6 +546,101 @@
     (must "cg free" (cg/cg-free! sess gid))
     (free-all! sess (list x y yr w2))))
 
+;; Reads an integer field from daemon INFO, returning -1 if missing.
+(def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let* ((m (must "rt-info" (rt/rt-info sess)))
+         (v (s/parse-int-strict (map-get-or m k "-1"))))
+    (if (null v) -1 v)))
+
+;; Verifies M=512 strict IEEE FP32 RT_LT_RED_ALL INPLACE split-K selection (eager + capture + recycled g3),
+;; workspace lease recycling (lt_graph_ws_recycled), sign-aware bitwise replay, and clean revocation.
+(def- test-f32-inplace-splitk! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 512) (n 3072) (k 8192) (ldr (fx+ n 8))
+         (hits0 (info-int! sess "sk_f32_inplace_hits"))
+         (x (must "fill x" (rt/rt-rpc-i64 sess (cat "FILL_RAND f32 " (str (fx* m k)) " 21 0.25") "fill x")))
+         (w (must "fill w" (rt/rt-rpc-i64 sess (cat "FILL_RAND f32 " (str (fx* n k)) " 22 0.03") "fill w")))
+         (w2 (must "fill w2" (rt/rt-rpc-i64 sess (cat "FILL_RAND f32 " (str (fx* n k)) " 23 0.03") "fill w2")))
+         (y1 (must "alloc y1" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (y2 (must "alloc y2" (cg/cg-alloc! sess "f32" (fx* m n))))
+         (yr (must "alloc yr" (cg/cg-alloc! sess "f32" (fx* m ldr))))
+         (xb (must "fill xb" (rt/rt-rpc-i64 sess (cat "FILL_RAND f32 " (str (fx* 512 1024)) " 24 0.25") "fill xb")))
+         (wb (must "fill wb" (rt/rt-rpc-i64 sess (cat "FILL_RAND f32 " (str (fx* 1024 1024)) " 25 0.03") "fill wb")))
+         (yb (must "alloc yb" (cg/cg-alloc! sess "f32" (fx* 512 1024))))
+         (_z (must "zero yr" (xf/xf-zero! sess yr (fx* m ldr))))
+         (_ref (must "ref strided" (xf/xf-gemm! sess x w yr 1 m n k nil t -1 -1 ldr -1 -1 -1 1.0 0.0)))
+         (_e1 (must "eager 1" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_e2 (must "eager 2" (xf/xf-gemm! sess x w y2 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (hits-e (info-int! sess "sk_f32_inplace_hits"))
+         (vref (dl-as-f32! sess yr "f32" (fx* m ldr)))
+         (ve1 (dl-as-f32! sess y1 "f32" (fx* m n)))
+         (ve2 (dl-as-f32! sess y2 "f32" (fx* m n)))
+         (cm (cmp-acc ve1 vref n ldr 0 (fx* m n) 0.0 0.0 0.0 0.0))
+         (eq-e (f32-vec-bit-eq ve1 ve2 0 (fx* m n)))
+         (_cb1 (must "cg1 begin" (cg/cg-begin! sess)))
+         (_cg1 (must "cg1 gemm" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (g1 (must "cg1 end" (cg/cg-end! sess)))
+         (hits-g1 (info-int! sess "sk_f32_inplace_hits"))
+         (_cb2 (must "cg2 begin" (cg/cg-begin! sess)))
+         (_cg2a (must "cg2 gemm a" (xf/xf-gemm! sess x w y2 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_cg2b (must "cg2 gemm b" (xf/xf-gemm! sess xb wb yb 1 512 1024 1024 nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (g2 (must "cg2 end" (cg/cg-end! sess)))
+         (_z1 (must "zero y1" (xf/xf-zero! sess y1 (fx* m n))))
+         (_r1a (must "run g1a" (cg/cg-run! sess g1 t 1)))
+         (vg1 (dl-as-f32! sess y1 "f32" (fx* m n)))
+         (_r2 (must "run g2 ws" (cg/cg-run! sess g2 t 1)))
+         (_z2 (must "zero y1b" (xf/xf-zero! sess y1 (fx* m n))))
+         (_r1b (must "run g1b" (cg/cg-run! sess g1 t 1)))
+         (vg2 (dl-as-f32! sess y1 "f32" (fx* m n)))
+         (rec0 (info-int! sess "lt_graph_ws_recycled"))
+         (alloc0 (info-int! sess "cuda_allocs"))
+         (_fg2 (must "free g2" (cg/cg-free! sess g2)))
+         (hits-pre3 (info-int! sess "sk_f32_inplace_hits"))
+         (_cb3 (must "cg3 begin" (cg/cg-begin! sess)))
+         (_cg3 (must "cg3 gemm" (xf/xf-gemm! sess x w y2 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (g3 (must "cg3 end" (cg/cg-end! sess)))
+         (rec1 (info-int! sess "lt_graph_ws_recycled"))
+         (alloc1 (info-int! sess "cuda_allocs"))
+         (hits-g3 (info-int! sess "sk_f32_inplace_hits"))
+         (splitk-n (info-int! sess "sk_f32_inplace_last_splitk"))
+         (_z3 (must "zero y2" (xf/xf-zero! sess y2 (fx* m n))))
+         (_r3 (must "run g3" (cg/cg-run! sess g3 t 1)))
+         (vg3 (dl-as-f32! sess y2 "f32" (fx* m n)))
+         (_z4 (must "zero y1c" (xf/xf-zero! sess y1 (fx* m n))))
+         (_r1c0 (must "run g1c" (cg/cg-run! sess g1 t 1)))
+         (vg1c (dl-as-f32! sess y1 "f32" (fx* m n)))
+         (eq-cg (and (f32-vec-bit-eq ve1 vg1 0 (fx* m n)) (f32-vec-bit-eq vg1 vg2 0 (fx* m n))
+                     (f32-vec-bit-eq ve1 vg3 0 (fx* m n)) (f32-vec-bit-eq ve1 vg1c 0 (fx* m n))))
+         (_off (must "sw off" (rt/rt-rpc sess "XFORM_STATIC_WEIGHTS 0")))
+         (r-stale (cg/cg-run! sess g1 t 1))
+         (_cp (must "copy w2->w" (rt/rt-rpc sess (cat "COPY_INTO " (str w2) " " (str w)))))
+         (_z5 (must "zero yr2" (xf/xf-zero! sess yr (fx* m ldr))))
+         (_rmut (must "mut ref" (xf/xf-gemm! sess x w2 yr 1 m n k nil t -1 -1 ldr -1 -1 -1 1.0 0.0)))
+         (_emut (must "mut run" (xf/xf-gemm! sess x w y1 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (vmutr (dl-as-f32! sess yr "f32" (fx* m ldr)))
+         (cm-mut (cmp-acc (dl-as-f32! sess y1 "f32" (fx* m n)) vmutr n ldr 0 (fx* m n) 0.0 0.0 0.0 0.0))
+         (km-revoked (and (eq (car r-stale) 'err) (s/contains (str (cdr r-stale)) " ERR_STALE_HANDLE ")))
+         (_r1d (if km-revoked nil (progn (must "zero y1d" (xf/xf-zero! sess y1 (fx* m n)))
+                                         (must "run g1 live-w" (cg/cg-run! sess g1 t 1)))))
+         (cm-live (if km-revoked
+                    (cons 1.0 0.0)
+                    (cmp-acc (dl-as-f32! sess y1 "f32" (fx* m n)) vmutr n ldr 0 (fx* m n) 0.0 0.0 0.0 0.0)))
+         (ok-rev (or km-revoked (and (eq (car r-stale) 'ok) (not (f64< (car cm-live) 0.999999))
+                                     (not (f64> (cdr cm-live) 0.0001))))))
+    (must "free g1" (cg/cg-free! sess g1))
+    (must "free g3" (cg/cg-free! sess g3))
+    (free-all! sess (list x w w2 y1 y2 yr xb wb yb))
+    (gcheck (cat "f32 M=512 INPLACE split-K: hits=" (str hits0) "->" (str hits-e) "->" (str hits-g1)
+                 "->" (str hits-g3) " splitk=" (str splitk-n)
+                 " ws_rec=" (str rec0) "->" (str rec1) " allocs=" (str alloc0) "->" (str alloc1)
+                 " cos=" (str (car cm)) " max_abs=" (str (cdr cm))
+                 " bit_eq=" (if (and eq-e eq-cg) "true" "false")
+                 " rev=" (if km-revoked "ERR_STALE_HANDLE" (cat "live-w(" (str (cdr cm-live)) ")"))
+                 " mut_cos=" (str (car cm-mut)))
+            (and (fx> hits-e hits0) (fx> hits-g1 hits-e) (fx> hits-g3 hits-pre3)
+                 (fx> splitk-n 1) (fx> rec1 rec0) (fx= alloc1 alloc0)
+                 (not (f64< (car cm) 0.999999)) (not (f64> (cdr cm) 0.0001))
+                 eq-e eq-cg ok-rev (not (f64< (car cm-mut) 0.999999))))))
+
 ;; Static-weight mode (ALIEN_ML_STATIC_WEIGHTS=1): FP32 GEMMs with M > 8 may run NN on K-major weight copies. Each
 ;; shape runs twice with different weights, once through a CUDA Graph, and a weight is replaced in its slot.
 (def- run-static-suite! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -507,7 +650,9 @@
   (test-gemm! sess 32 2048 8192 "f32" "f32" 4)
   (test-gemm! sess 32 2048 8192 "f32" "f32" 5)
   (test-gemm! sess 8 2048 2048 "f32" "f32" 6)
+  (test-gemm! sess 128 768 4096 "f32" "f32" 7)
   (test-static-slot-reuse! sess 128 2048 2048)
+  (test-f32-inplace-splitk! sess)
   (let ((m (must "rt-info" (rt/rt-info sess))))
     (gcheck "static-weight suite: active_handles == 0" (equal (map-get-or m "active_handles" "-1") "0"))))
 
@@ -515,7 +660,7 @@
 (def- static-wrapper! ((rt-bin str)) -> str (!fs !fs-ro !exec !try)
   (let* ((dir (sh/mktemp-dir "m14_static_"))
          (path (sh/path-join dir "alien-ml-rt-static")))
-    (sh/write-atomic path (cat "#!/bin/sh\nALIEN_ML_STATIC_WEIGHTS=1 exec '" rt-bin "' \"$@\"\n") 448)
+    (sh/write-atomic path (cat "#!/bin/sh\nALIEN_ML_STATIC_WEIGHTS=1 exec " (sh-quote rt-bin) " \"$@\"\n") 448)
     path))
 
 ;; Runs one GPU suite on a fresh CUDA session of rt-bin, stopping the session on every path.
@@ -536,7 +681,21 @@
       (progn (print "[SKIP] m14 GPU kernels: alien-ml-rt not available (no C11 compiler)") t)
       (let ((sr (rt/rt-start-device rt-bin "cuda" 0)))
         (if (eq (car sr) 'err)
-          (progn (print (cat "[SKIP] m14 GPU kernels: CUDA GPU not available (" (str (cdr sr)) ")")) t)
+          (let ((cerr (str (cdr sr))))
+            (if (not (s/starts-with cerr "ERR_NO_CUDA UNAVAILABLE:"))
+              (error (cat "M14 OSS FRAMEWORKS FAIL: CUDA daemon startup failed for " rt-bin ": " cerr))
+              (let ((cpu-r (rt/rt-start rt-bin "cpu")))
+                (if (eq (car cpu-r) 'err)
+                  (error (cat "M14 OSS FRAMEWORKS FAIL: failed to start daemon " rt-bin ": " (str (cdr cpu-r))))
+                  (let* ((cs (cdr cpu-r))
+                         (ir (rt/rt-info cs)))
+                    (rt/rt-stop cs)
+                    (if (and (eq (car ir) 'ok)
+                             (equal (map-get-or (cdr ir) "backend" "") "cpu")
+                             (equal (map-get-or (cdr ir) "sm_arch" "") "none"))
+                      (progn (print (cat "[SKIP] m14 GPU kernels: CUDA GPU not available (" cerr ")")) t)
+                      (error (cat "M14 OSS FRAMEWORKS FAIL: daemon CPU INFO probe failed for " rt-bin ": "
+                                  (str (cdr ir))))))))))
           (let* ((sess (cdr sr))
                  (r (xa-try (lambda () (run-gpu-suite! sess)))))
             (rt/rt-stop sess)
@@ -547,9 +706,11 @@
                 (if (eq (at r2 0) 'ok) t (error (str (at r2 1)))))
               (error (str (at r 1))))))))))
 
-;; Runs every check and prints the pass marker.
+;; Runs every check and prints the pass marker; validates CLI flags before branching on --no-gpu.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((path "bench/ml/results_a100_oss_frameworks.json")
+  (let* ((args (cdr (sys-argv)))
+         (_rt-chk (validate-explicit-rt! args))
+         (path "bench/ml/results_a100_oss_frameworks.json")
          (r (load-json path))
          (par (j/jget-map r "parity" nil))
          (pfw (j/jget-map par "frameworks" (map)))
@@ -574,6 +735,6 @@
     (check-hygiene path)
     (check-hygiene "tests/ml/m14_oss_frameworks_parity_test.aln")
     (print (cat "  cells=" (str (length (jlist r "cells"))) " framework_losses=" (str losses)))
-    (if (null (member "--no-gpu" (sys-argv))) (gpu-suite! (cdr (sys-argv))) nil)
+    (if (not (cli-has-flag args "--no-gpu")) (gpu-suite! args) nil)
     (print "M14_OSS_FRAMEWORKS_PARITY_OK")
     0))
