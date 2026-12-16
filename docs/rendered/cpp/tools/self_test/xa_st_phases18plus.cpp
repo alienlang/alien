@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 138 fns, 0 structs | 68 effectful]
+// [Alien pure view (cpp) | 139 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 
 #include <any>
@@ -2328,20 +2328,41 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   }
 }
 
-/// Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
+/// Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`.
+[[nodiscard]] AlVal xat_p19_sym_end(auto txt, auto i, auto n) {
+  if (i >= n) {
+    return i;
+  } else {
+    const auto c = al_at(txt, i);
+    if ((c == int64_t{32}) ||
+      (c == int64_t{40}) ||
+      (c == int64_t{41}) ||
+      (c == int64_t{9}) ||
+      (c == int64_t{10}) ||
+      (c == int64_t{13}) ||
+      (c == int64_t{59})) {
+      return i;
+    } else {
+      return xat_p19_sym_end(txt, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified).
 [[nodiscard]] AlVal xat_p19_collect_std(auto txt, auto pos, auto acc) {
-  const auto p = al_string_find(txt, "`defun ", pos);
+  const auto p = al_string_find(txt, "(defun ", pos);
   if (p < int64_t{0}) {
     return al_reverse(acc);
   } else {
     const auto s = al_fx_add(p, int64_t{7});
-    const auto q = al_string_find(txt, " ", s);
+    const auto q = xat_p19_sym_end(txt, s, al_len(txt));
     const auto nm = al_sub(txt, s, q);
     return xat_p19_collect_std(
       txt,
       q,
       [&]() -> AlVal {
-        if ((al_string_find(nm, "\"", int64_t{0}) >= int64_t{0}) ||
+        if ((al_len(nm) == int64_t{0}) ||
+          (al_string_find(nm, "\"", int64_t{0}) >= int64_t{0}) ||
           ((al_len(nm) >= int64_t{3}) && al_equal(al_sub(nm, int64_t{0}, int64_t{3}), "xa-"))) {
           return acc;
         } else {
@@ -2466,8 +2487,9 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   const auto emb = al_read_file(xat_path_join(dir, "xa_stdlib_embed.aln"));
   const auto a = al_string_find(anal, "(def xa-builtin-info-a", int64_t{0});
   const auto z = al_string_find(anal, "(def xa-builtin-arity-range", int64_t{0});
+  const auto std_names = xat_p19_collect_std(emb, int64_t{0}, nullptr);
   const auto names = xat_p19_drop_ffi(
-    al_append(xat_p19_collect_names(anal, a, z, nullptr), al_append(xat_p19_collect_tbls(anal, a, z, nullptr), xat_p19_collect_std(emb, int64_t{0}, nullptr))),
+    al_append(xat_p19_collect_names(anal, a, z, nullptr), al_append(xat_p19_collect_tbls(anal, a, z, nullptr), std_names)),
     nullptr
   );
   const auto n = al_len(names);
@@ -2480,8 +2502,8 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   const auto bp = xat_path_join(td, "p19_builtins_elf");
   const auto src = al_string_join(al_append(xat_p19_builtin_defs(names, caps_all, int64_t{0}, nullptr), al_list(xat_p19_builtin_sum(n, caps_all, int64_t{0}, nullptr))), "\n");
   const auto srcs = al_string_join(al_append(xat_p19_builtin_defs(sbnames, caps_sb, int64_t{0}, nullptr), al_list(xat_p19_builtin_sum(nsb, caps_sb, int64_t{0}, nullptr))), "\n");
-  if ((a < int64_t{0}) || (z < a) || (n < int64_t{150})) {
-    return al_cat("Phase19 builtin-name scan failed (found ", al_str(n), " names)");
+  if ((a < int64_t{0}) || (z < a) || (n < int64_t{150}) || (al_len(std_names) < int64_t{10})) {
+    return al_cat("Phase19 builtin-name scan failed (found ", al_str(n), " names, ", al_str(al_len(std_names)), " stdlib)");
   } else {
     (void)(al_write_file(lp, src));
     (void)(al_write_file(lps, srcs));

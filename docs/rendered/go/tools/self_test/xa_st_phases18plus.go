@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 68 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 package alien
 
@@ -1974,19 +1974,41 @@ func xatP19CollectNames(txt any, pos any, lim any, acc any) any {
 	}
 }
 
-// Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
+// Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`.
+func xatP19SymEnd(txt any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(txt, i)
+		if ((c == 32) || (c == 40) || (c == 41) || (c == 9) || (c == 10) || (c == 13) || (c == 59)) {
+			return i
+		} else {
+			return xatP19SymEnd(txt, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified).
 func xatP19CollectStd(txt any, pos any, acc any) any {
-	p := stringFind(txt, "`defun ", pos)
+	p := stringFind(txt, "(defun ", pos)
 	if (p < 0) {
 		return reverse(acc)
 	} else {
 		s := alWrap((p + 7))
-		q := stringFind(txt, " ", s)
+		q := xatP19SymEnd(txt, s, alLen(txt))
 		nm := alSub(txt, s, q)
 		return xatP19CollectStd(
 			txt,
 			q,
-			func() any { if ((stringFind(nm, "\"", 0) >= 0) || ((alLen(nm) >= 3) && alEqual(alSub(nm, 0, 3), "xa-"))) { return acc }; return alCons(nm, acc) }(),
+			func() any {
+				if ((alLen(nm) == 0) ||
+					(stringFind(nm, "\"", 0) >= 0) ||
+					((alLen(nm) >= 3) && alEqual(alSub(nm, 0, 3), "xa-"))) {
+					return acc
+				} else {
+					return alCons(nm, acc)
+				}
+			}(),
 		)
 	}
 }
@@ -2083,10 +2105,11 @@ func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
 	emb := readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"))
 	a := stringFind(anal, "(def xa-builtin-info-a", 0)
 	z := stringFind(anal, "(def xa-builtin-arity-range", 0)
+	stdNames := xatP19CollectStd(emb, 0, nil)
 	names := xatP19DropFfi(
 		append(
 			xatP19CollectNames(anal, a, z, nil),
-			append(xatP19CollectTbls(anal, a, z, nil), xatP19CollectStd(emb, 0, nil)),
+			append(xatP19CollectTbls(anal, a, z, nil), stdNames),
 		),
 		nil,
 	)
@@ -2106,8 +2129,8 @@ func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
 		append(xatP19BuiltinDefs(sbnames, capsSb, 0, nil), []any{xatP19BuiltinSum(nsb, capsSb, 0, nil)}),
 		"\n",
 	)
-	if ((a < 0) || (z < a) || (n < 150)) {
-		return alCat("Phase19 builtin-name scan failed (found ", alStr(n), " names)")
+	if ((a < 0) || (z < a) || (n < 150) || (alLen(stdNames) < 10)) {
+		return alCat("Phase19 builtin-name scan failed (found ", alStr(n), " names, ", alStr(alLen(stdNames)), " stdlib)")
 	} else {
 		writeFile(lp, src)
 		writeFile(lps, srcs)
