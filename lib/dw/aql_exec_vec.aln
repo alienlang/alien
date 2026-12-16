@@ -1007,13 +1007,13 @@
                                    (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> (pvec c/DwChunk)
     (probe-2k-slice-lp ht lk0 lk1 (pvec-ref (dwvechashtable-bcols ht) rk1) items lo hi (pvec-empty)))
 
-  ;; Zero-copy columnar PlanProject (supports ExprCol and ExprLit I64/F64 -> 0 row boxing!).
-  (def- col-proj-exprs-p ((es (pvec p/DwExpr)) (i i64) (n i64)) -> bool
+  ;; Zero-copy columnar PlanProject (supports in-bounds ExprCol and ExprLit I64/F64 -> 0 row boxing!).
+  (def- col-proj-exprs-p ((es (pvec p/DwExpr)) (nc i64) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (match (pvec-ref es i)
-        ((p/ExprCol _) (col-proj-exprs-p es (fx+ i 1) n))
-        ((p/ExprLit (s/DwValI64 _)) (col-proj-exprs-p es (fx+ i 1) n))
-        ((p/ExprLit (s/DwValF64 _)) (col-proj-exprs-p es (fx+ i 1) n))
+        ((p/ExprCol ci) (and (fx>= ci 0) (fx< ci nc) (col-proj-exprs-p es nc (fx+ i 1) n)))
+        ((p/ExprLit (s/DwValI64 _)) (col-proj-exprs-p es nc (fx+ i 1) n))
+        ((p/ExprLit (s/DwValF64 _)) (col-proj-exprs-p es nc (fx+ i 1) n))
         (_ nil))))
 
   (def- proj-schema-exprs ((sc s/DwSchema) (es (pvec p/DwExpr)) (nms (pvec str)) (i i64) (n i64)
@@ -1054,11 +1054,12 @@
                          (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) out-sc pchs 0))))))
 
   (def dw-vec-project-table ((tbl c/DwTable) (es (pvec p/DwExpr)) (nms (pvec str))) -> (? c/DwTable)
-    (if (not (col-proj-exprs-p es 0 (pvec-len es)))
-      (ext/dw-ext-project-table tbl es nms)
-      (let* ((out-sc (proj-schema-exprs (c/dwtable-schema tbl) es nms 0 (pvec-len es) (pvec-empty)))
-             (sts (c/dwtable-stripes tbl)))
-        (c/dw-table-from-stripes out-sc (proj-stripes-lp sts out-sc es 0 (pvec-len sts) (pvec-empty))))))
+    (let ((sc (c/dwtable-schema tbl)))
+      (if (not (col-proj-exprs-p es (s/dw-schema-col-count sc) 0 (pvec-len es)))
+        (ext/dw-ext-project-table tbl es nms)
+        (let* ((out-sc (proj-schema-exprs sc es nms 0 (pvec-len es) (pvec-empty)))
+               (sts (c/dwtable-stripes tbl)))
+          (c/dw-table-from-stripes out-sc (proj-stripes-lp sts out-sc es 0 (pvec-len sts) (pvec-empty)))))))
 
   (def- rename-cols-lp ((cols (pvec s/DwColDef)) (nms (pvec str)) (i i64) (n i64) (acc (pvec s/DwColDef))) -> (pvec s/DwColDef)
     (if (fx>= i n) acc

@@ -5437,12 +5437,174 @@
                          (_ nil)))))
     (and ice-rej cmp-ok d-no-match mix-inner mix-anti agg-sym)))
 
+;; Check that column 0 of tbl has exact DwType name want.
+(def- tbl-col0-type-is ((tbl dw.column/DwTable) (want str)) -> bool
+  (let ((cols (dw.schema/dwschema-cols (dw.column/dwtable-schema tbl))))
+    (and (fx> (pvec-len cols) 0)
+         (equal (dw.schema/dw-type-name (dw.schema/dwcoldef-type (pvec-ref cols 0))) want))))
+
+;; Check exact DwValDec64 variant, unscaled mantissa, and scale (no cross-variant coercion).
+(def- val-is-dec64 ((v dw.schema/DwVal) (m i64) (sc i64)) -> bool
+  (match v
+    ((dw.schema/DwValDec64 vm vsc) (and (fx= vm m) (fx= vsc sc)))
+    (_ nil)))
+
+;; Check exact DwValF64 variant and float value (no cross-variant coercion).
+(def- val-is-f64 ((v dw.schema/DwVal) (want f64)) -> bool
+  (match v
+    ((dw.schema/DwValF64 x) (f64= x want))
+    (_ nil)))
+
+;; Build a 2-row single-column table via dw-rows->table for schema and coercion checks.
+(def- rows2->tbl ((nm str) (v0 dw.schema/DwVal) (v1 dw.schema/DwVal)) -> dw.column/DwTable
+  (dw.ref_eval/dw-rows->table nm (pvec-push (pvec-empty) "x")
+    (list (pvec-push (pvec-empty) v0) (pvec-push (pvec-empty) v1))))
+
+;; Build a CTE whose body projects column 0 of an inner hash join with join keys lk and rk.
+(def- make-cte-proj-join ((lk i64) (rk i64)) -> dw.plan/DwPlan
+  (let ((body (dw.plan/PlanProject
+                (dw.plan/PlanHashJoin (dw.plan/JoinInner)
+                  (dw.plan/PlanScan "ti" (pvec-empty) nil)
+                  (dw.plan/PlanScan "ti" (pvec-empty) nil)
+                  (pvec-push (pvec-empty) lk) (pvec-push (pvec-empty) rk) nil nil)
+                (pvec-push (pvec-empty) (dw.plan/ExprCol 0)) (pvec-push (pvec-empty) "x"))))
+    (dw.plan/PlanWith "c" (pvec-push (pvec-empty) "x") body (dw.plan/PlanScan "c" (pvec-empty) nil))))
+
+;; Check that ref, vec, and par evaluators all return identical DwErrInvalidArg on pl.
+(def- oob-plan-err-parity-p ((cfg dw.schema/DwExecConfig) (cat (map str dw.column/DwTable)) (pl dw.plan/DwPlan))
+                            -> bool !actors
+  (let ((r (dw.ref_eval/dw-ref-eval-plan cfg cat pl)))
+    (and (match r ((result/Err (dw.schema/DwErrInvalidArg _)) t) (_ nil))
+         (equal r (dw.aql_exec_vec/dw-vec-eval-plan cfg cat pl))
+         (equal r (dw.aql_exec_par/dw-par-eval-plan 4 cfg cat pl)))))
+
+;; Regressions for CTE mixed-scale Dec64 materialization, exact schema types, and overflow fallback.
+(def- audit-cte-dec64-ok () -> bool !actors
+  (let* ((cfg (dw.schema/dw-default-config))
+         (tb (dw.schema/dw-sbbf-make-table))
+         (sc1 (dw.schema/make-dwschema "t1" (pvec-push (pvec-empty) (dw.schema/make-dwcoldef "d" (dw.schema/DwDec64 1) nil)) (pvec-empty) 0))
+         (sc2 (dw.schema/make-dwschema "t2" (pvec-push (pvec-empty) (dw.schema/make-dwcoldef "d" (dw.schema/DwDec64 2) nil)) (pvec-empty) 0))
+         (t1 (dw.column/dw-build-table-from-rows tb sc1 (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValDec64 15 1))) 0))
+         (t2 (dw.column/dw-build-table-from-rows tb sc2 (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValDec64 25 2))) 0))
+         (cat0 (map-put (map-put (make-map) "t1" t1) "t2" t2))
+         (u12 (dw.plan/PlanWith "u" (pvec-push (pvec-empty) "d")
+                (dw.plan/PlanSetOp (dw.plan/SetUnionAll) (dw.plan/PlanScan "t1" (pvec-empty) nil) (dw.plan/PlanScan "t2" (pvec-empty) nil))
+                (dw.plan/PlanScan "u" (pvec-empty) nil)))
+         (u21 (dw.plan/PlanWith "u" (pvec-push (pvec-empty) "d")
+                (dw.plan/PlanSetOp (dw.plan/SetUnionAll) (dw.plan/PlanScan "t2" (pvec-empty) nil) (dw.plan/PlanScan "t1" (pvec-empty) nil))
+                (dw.plan/PlanScan "u" (pvec-empty) nil)))
+         (rr12 (dw.ref_eval/dw-ref-eval-plan cfg cat0 u12))
+         (vr12 (dw.aql_exec_vec/dw-vec-eval-plan cfg cat0 u12))
+         (pr12 (dw.aql_exec_par/dw-par-eval-plan 4 cfg cat0 u12))
+         (rr21 (dw.ref_eval/dw-ref-eval-plan cfg cat0 u21))
+         (cte-dec-ok (and (equal rr12 vr12) (equal rr12 pr12)
+                          (match rr12
+                            ((result/Ok rs)
+                             (and (fx= (len rs) 2)
+                                  (val-is-dec64 (pvec-ref (car rs) 0) 150 2)
+                                  (val-is-dec64 (pvec-ref (cadr rs) 0) 25 2)))
+                            (_ nil))
+                          (match rr21
+                            ((result/Ok rs)
+                             (and (fx= (len rs) 2)
+                                  (val-is-dec64 (pvec-ref (car rs) 0) 25 2)
+                                  (val-is-dec64 (pvec-ref (cadr rs) 0) 150 2)))
+                            (_ nil))))
+         (t-d12 (rows2->tbl "d12" (dw.schema/DwValDec64 15 1) (dw.schema/DwValDec64 25 2)))
+         (t-d21 (rows2->tbl "d21" (dw.schema/DwValDec64 25 2) (dw.schema/DwValDec64 15 1)))
+         (t-id (rows2->tbl "mid" (dw.schema/DwValI64 3) (dw.schema/DwValDec64 25 2)))
+         (t-di64 (rows2->tbl "mdi64" (dw.schema/DwValDec64 25 2) (dw.schema/DwValI64 3)))
+         (t-di32 (rows2->tbl "mdi32" (dw.schema/DwValDec64 25 2) (dw.schema/DwValI32 4)))
+         (t-i32d (rows2->tbl "mi32d" (dw.schema/DwValI32 4) (dw.schema/DwValDec64 25 2)))
+         (t-fd (rows2->tbl "mfd" (dw.schema/DwValF64 1.5) (dw.schema/DwValDec64 25 2)))
+         (t-df (rows2->tbl "mdf" (dw.schema/DwValDec64 25 2) (dw.schema/DwValF64 1.5)))
+         (t-ov (rows2->tbl "mov" (dw.schema/DwValDec64 500000000000000000 0) (dw.schema/DwValDec64 1 2)))
+         (t-ovi (rows2->tbl "movi" (dw.schema/DwValDec64 1 2) (dw.schema/DwValI64 500000000000000000)))
+         (r-d12 (dw.ref_eval/dw-table->rows t-d12))
+         (r-d21 (dw.ref_eval/dw-table->rows t-d21))
+         (r-id (dw.ref_eval/dw-table->rows t-id))
+         (r-di64 (dw.ref_eval/dw-table->rows t-di64))
+         (r-di32 (dw.ref_eval/dw-table->rows t-di32))
+         (r-i32d (dw.ref_eval/dw-table->rows t-i32d))
+         (r-fd (dw.ref_eval/dw-table->rows t-fd))
+         (r-df (dw.ref_eval/dw-table->rows t-df))
+         (r-ov (dw.ref_eval/dw-table->rows t-ov))
+         (r-ovi (dw.ref_eval/dw-table->rows t-ovi))
+         (dec-widen-ok
+           (and (tbl-col0-type-is t-d12 "dec64(2)")
+                (val-is-dec64 (pvec-ref (car r-d12) 0) 150 2)
+                (val-is-dec64 (pvec-ref (cadr r-d12) 0) 25 2)
+                (tbl-col0-type-is t-d21 "dec64(2)")
+                (val-is-dec64 (pvec-ref (car r-d21) 0) 25 2)
+                (val-is-dec64 (pvec-ref (cadr r-d21) 0) 150 2)
+                (tbl-col0-type-is t-id "dec64(2)")
+                (val-is-dec64 (pvec-ref (car r-id) 0) 300 2)
+                (val-is-dec64 (pvec-ref (cadr r-id) 0) 25 2)
+                (tbl-col0-type-is t-di64 "dec64(2)")
+                (val-is-dec64 (pvec-ref (car r-di64) 0) 25 2)
+                (val-is-dec64 (pvec-ref (cadr r-di64) 0) 300 2)
+                (tbl-col0-type-is t-di32 "dec64(2)")
+                (val-is-dec64 (pvec-ref (car r-di32) 0) 25 2)
+                (val-is-dec64 (pvec-ref (cadr r-di32) 0) 400 2)
+                (tbl-col0-type-is t-i32d "dec64(2)")
+                (val-is-dec64 (pvec-ref (car r-i32d) 0) 400 2)
+                (val-is-dec64 (pvec-ref (cadr r-i32d) 0) 25 2)))
+         (f64-fallback-ok
+           (and (tbl-col0-type-is t-fd "f64")
+                (val-is-f64 (pvec-ref (car r-fd) 0) 1.5)
+                (val-is-f64 (pvec-ref (cadr r-fd) 0) 0.25)
+                (tbl-col0-type-is t-df "f64")
+                (val-is-f64 (pvec-ref (car r-df) 0) 0.25)
+                (val-is-f64 (pvec-ref (cadr r-df) 0) 1.5)
+                (tbl-col0-type-is t-ov "f64")
+                (val-is-f64 (pvec-ref (car r-ov) 0) 500000000000000000.0)
+                (val-is-f64 (pvec-ref (cadr r-ov) 0) 0.01)
+                (tbl-col0-type-is t-ovi "f64")
+                (val-is-f64 (pvec-ref (car r-ovi) 0) 0.01)
+                (val-is-f64 (pvec-ref (cadr r-ovi) 0) 500000000000000000.0))))
+    (and cte-dec-ok dec-widen-ok f64-fallback-ok)))
+
+;; Regressions for out-of-bounds PlanScan, PlanProject, and CTE projected-join lk/rk parity.
+(def- audit-proj-join-oob-ok () -> bool !actors
+  (let* ((cfg (dw.schema/dw-default-config))
+         (tb (dw.schema/dw-sbbf-make-table))
+         (sci (dw.schema/make-dwschema "ti" (pvec-push (pvec-empty) (dw.schema/make-dwcoldef "a" (dw.schema/DwI64) nil)) (pvec-empty) 0))
+         (ti (dw.column/dw-build-table-from-rows tb sci (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValI64 7))) 0))
+         (cati (map-put (make-map) "ti" ti))
+         (pl-hi (dw.plan/PlanProject (dw.plan/PlanScan "ti" (pvec-empty) nil) (pvec-push (pvec-empty) (dw.plan/ExprCol 99)) (pvec-push (pvec-empty) "bad")))
+         (pl-lo (dw.plan/PlanProject (dw.plan/PlanScan "ti" (pvec-empty) nil) (pvec-push (pvec-empty) (dw.plan/ExprCol -1)) (pvec-push (pvec-empty) "bad")))
+         (pl-sc (dw.plan/PlanScan "ti" (pvec-push (pvec-empty) 9) nil))
+         (pl-jp (dw.plan/PlanProject
+                  (dw.plan/PlanHashJoin (dw.plan/JoinInner) (dw.plan/PlanScan "ti" (pvec-empty) nil) (dw.plan/PlanScan "ti" (pvec-empty) nil)
+                                        (pvec-push (pvec-empty) 0) (pvec-push (pvec-empty) 0) nil nil)
+                  (pvec-push (pvec-empty) (dw.plan/ExprCol 5)) (pvec-push (pvec-empty) "bad")))
+         (cte-sc (dw.plan/PlanWith "c" (pvec-push (pvec-empty) "x") pl-sc (dw.plan/PlanScan "c" (pvec-empty) nil)))
+         (cte-hi (dw.plan/PlanWith "c" (pvec-push (pvec-empty) "x") pl-hi (dw.plan/PlanScan "c" (pvec-empty) nil)))
+         (cte-jp (dw.plan/PlanWith "c" (pvec-push (pvec-empty) "x") pl-jp (dw.plan/PlanScan "c" (pvec-empty) nil))))
+    (and (oob-plan-err-parity-p cfg cati pl-hi)
+         (oob-plan-err-parity-p cfg cati pl-lo)
+         (oob-plan-err-parity-p cfg cati pl-sc)
+         (oob-plan-err-parity-p cfg cati pl-jp)
+         (oob-plan-err-parity-p cfg cati cte-sc)
+         (oob-plan-err-parity-p cfg cati cte-hi)
+         (oob-plan-err-parity-p cfg cati cte-jp)
+         (oob-plan-err-parity-p cfg cati (make-cte-proj-join 3 0))
+         (oob-plan-err-parity-p cfg cati (make-cte-proj-join 99 0))
+         (oob-plan-err-parity-p cfg cati (make-cte-proj-join -1 0))
+         (oob-plan-err-parity-p cfg cati (make-cte-proj-join 0 3))
+         (oob-plan-err-parity-p cfg cati (make-cte-proj-join 0 99))
+         (oob-plan-err-parity-p cfg cati (make-cte-proj-join 0 -1)))))
+
+;; Regressions for CTE mixed-scale Dec64 materialization and out-of-bounds PlanProject/PlanScan parity.
+(def- audit-cte-dec64-and-proj-oob-ok () -> bool !actors
+  (and (audit-cte-dec64-ok) (audit-proj-join-oob-ok)))
+
 ;; Suite 34: Scan/zone-map/join/Arrow/optimizer/window adversarial hardening regressions.
-(def- test-audit-exec-codec-hardening () -> i64 !io
+(def- test-audit-exec-codec-hardening () -> i64 (!io !actors)
   (check "audit-exec-codec-hardening"
          (and (audit-scan-zone-ok) (audit-join-arrow-ok) (audit-like-agg-dec-ok)
               (audit-opt-win-stack-ok) (audit-wasm-stack-and-snappy-bomb-ok) (audit-d2q1-and-fj-ok)
-              (audit-dec64-join-agg-ok))))
+              (audit-dec64-join-agg-ok) (audit-cte-dec64-and-proj-oob-ok))))
 
 ;; Execute all 34 DW test suites using a single per-run temporary root directory.
 (def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
