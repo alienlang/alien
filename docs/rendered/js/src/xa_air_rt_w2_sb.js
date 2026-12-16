@@ -3,6 +3,19 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
 
 /** Tail-recursively flattens reversed routine-group lists while preserving routine order. */
 function xaAirRtW2sConcatRev(revLists, acc) {
@@ -26,170 +39,108 @@ function xaAirRtW2sConcat(parts) {
  * isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
  */
 function xaAirRtW2sData() {
-  return [
+  const a0 = xaRevPrepend(
     [
-      sym("data"),
-      "rt_vdso_clock_clo",
-      "raw",
       [
-        32n,
-        32n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        2n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n
+        sym("data"),
+        "rt_vdso_clock_clo",
+        "raw",
+        [
+          32n,
+          32n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          2n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n
+        ]
+      ],
+      [sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"],
+      [sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"]
+    ],
+    null
+  );
+  const s1 = "rt_d_w2s_ok\tok|rt_d_w2s_err\terr|rt_d_w2s_jit_comp\txa-jit-compile|rt_d_w2s_jit_dem\txa-jit-compile-demand|rt_d_w2s_jit_sb\txa-jit-compile-sandbox|rt_d_w2s_msg_sb_fuel\tSandbox fuel limit exceeded|rt_d_w2s_msg_sb_mem\tSandbox memory limit exceeded|rt_d_w2s_msg_sb_stack\tSandbox stack limit exceeded|rt_d_w2s_msg_sb_cap\tCapability violation|rt_d_w2s_msg_sb_lim\tSandbox invalid limits|rt_d_w2s_msg_sb_arity\txa-jit-sandbox expects 6 arguments|rt_d_w2s_msg_sb_err\tSandbox runtime error|rt_d_w2s_msg_sb_jitcall\txa-jit-call is not allowed inside a sandbox|rt_d_w2s_msg_sb_nested\txa-jit-sandbox cannot be nested inside a sandbox or xa-try|rt_d_w2s_msg_sb_try\txa-try is not available inside a sandbox|rt_d_w2s_msg_jit_oom\tJIT compilation or mmap failed|rt_d_w2s_msg_notfound\tFunction not found|rt_d_w2s_msg_nojit\tJIT compiler is not available in this binary (JIT needs the embedded compiler)|rt_d_w2s_msg_clo_jit\tJIT function cannot return closure|rt_d_w2s_msg_depth\tMaximum recursion depth exceeded\n|rt_d_w2s_iso_self_exe\t/proc/self/exe|rt_d_w2s_iso_worker_flag\t--sandbox-worker|rt_d_w2s_iso_notc_flag\t--no-typecheck|rt_d_w2s_iso_strict_flag\t--strict-types|rt_d_w2s_iso_dashdash\t--|rt_d_w2s_iso_f_call\t--call|rt_d_w2s_iso_f_args\t--args|rt_d_w2s_iso_f_arg\t--arg|rt_d_w2s_iso_f_intarg\t--int-arg|rt_d_w2s_iso_f_farg\t--file-arg|rt_d_w2s_iso_f_farg2\t--file-arg2|rt_d_w2s_iso_f_larg\t--aln-file-arg|rt_d_w2s_iso_f_lman\t--aln-manifest|rt_d_w2s_iso_f_out\t--out|rt_d_w2s_iso_f_oelf\t--out-elf|rt_d_w2s_iso_f_ohex\t--out-elf-hex|rt_d_w2s_iso_f_jit\t--jit-aln|rt_d_w2s_iso_f_gcsz\t--gc-size|rt_d_w2s_iso_f_gcth\t--gc-thresh|rt_d_w2s_iso_f_bench\t--bench|rt_d_w2s_iso_f_rinit\t--repl-init|rt_d_w2s_iso_f_rstep\t--repl-step|rt_d_w2s_iso_f_rrep\t--repl-reply|rt_d_w2s_iso_f_tsep\t--turn-sep|rt_d_w2s_iso_f_sfile\t--script-file|rt_d_w2s_iso_f_s\t-s|rt_d_w2s_iso_none\tnone|rt_d_w2s_iso_arity\txa-jit-sandbox-isolated expects 6 or 7 arguments|rt_d_w2s_iso_fn\tIsolated sandbox invalid fn-name|rt_d_w2s_iso_args\tIsolated sandbox invalid args|rt_d_w2s_iso_caps\tIsolated sandbox requires caps=none|rt_d_w2s_iso_limits\tIsolated sandbox invalid limits|rt_d_w2s_iso_enc\tIsolated sandbox request encode failed|rt_d_w2s_iso_pipe\tIsolated sandbox pipe failed|rt_d_w2s_iso_fork\tIsolated sandbox fork failed|rt_d_w2s_iso_timeout\tIsolated sandbox timeout|rt_d_w2s_iso_seccomp\tIsolated sandbox seccomp violation|rt_d_w2s_iso_xcpu\tIsolated sandbox CPU limit exceeded|rt_d_w2s_iso_segv\tIsolated sandbox memory/stack fault|rt_d_w2s_iso_term\tIsolated sandbox terminated|rt_d_w2s_iso_inv_rep\tIsolated sandbox invalid reply|rt_d_w2s_iso_mal_rep\tIsolated sandbox malformed reply|rt_d_w2s_iso_rep_big\tIsolated sandbox reply too large|rt_d_w2s_iso_forms\tIsolated sandbox invalid forms|";
+  const __th_1 = a0;
+  const __th_2 = xaAirRtParseStrDataRev(s1, 0n, al_len(s1), __th_1);
+  const __th_3 = xaRevPrepend(
+    [
+      [
+        sym("data"),
+        "rt_d_w2s_jit_cache",
+        "bytes",
+        [
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n,
+          0n
+        ]
       ]
     ],
-    [sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"],
-    [sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"],
-    [sym("data"), "rt_d_w2s_ok", "string", "ok"],
-    [sym("data"), "rt_d_w2s_err", "string", "err"],
-    [sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
-    [sym("data"), "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"],
-    [sym("data"), "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"],
-    [sym("data"), "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"],
-    [sym("data"), "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"],
-    [sym("data"), "rt_d_w2s_msg_sb_stack", "string", "Sandbox stack limit exceeded"],
-    [sym("data"), "rt_d_w2s_msg_sb_cap", "string", "Capability violation"],
-    [sym("data"), "rt_d_w2s_msg_sb_lim", "string", "Sandbox invalid limits"],
-    [sym("data"), "rt_d_w2s_msg_sb_arity", "string", "xa-jit-sandbox expects 6 arguments"],
-    [sym("data"), "rt_d_w2s_msg_sb_err", "string", "Sandbox runtime error"],
-    [sym("data"), "rt_d_w2s_msg_sb_jitcall", "string", "xa-jit-call is not allowed inside a sandbox"],
-    [
-      sym("data"),
-      "rt_d_w2s_msg_sb_nested",
-      "string",
-      "xa-jit-sandbox cannot be nested inside a sandbox or xa-try"
-    ],
-    [sym("data"), "rt_d_w2s_msg_sb_try", "string", "xa-try is not available inside a sandbox"],
-    [sym("data"), "rt_d_w2s_msg_jit_oom", "string", "JIT compilation or mmap failed"],
-    [sym("data"), "rt_d_w2s_msg_notfound", "string", "Function not found"],
-    [
-      sym("data"),
-      "rt_d_w2s_msg_nojit",
-      "string",
-      "JIT compiler is not available in this binary (JIT needs the embedded compiler)"
-    ],
-    [sym("data"), "rt_d_w2s_msg_clo_jit", "string", "JIT function cannot return closure"],
-    [sym("data"), "rt_d_w2s_msg_depth", "string", "Maximum recursion depth exceeded\n"],
-    [sym("data"), "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"],
-    [sym("data"), "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"],
-    [sym("data"), "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"],
-    [sym("data"), "rt_d_w2s_iso_strict_flag", "string", "--strict-types"],
-    [sym("data"), "rt_d_w2s_iso_dashdash", "string", "--"],
-    [sym("data"), "rt_d_w2s_iso_f_call", "string", "--call"],
-    [sym("data"), "rt_d_w2s_iso_f_args", "string", "--args"],
-    [sym("data"), "rt_d_w2s_iso_f_arg", "string", "--arg"],
-    [sym("data"), "rt_d_w2s_iso_f_intarg", "string", "--int-arg"],
-    [sym("data"), "rt_d_w2s_iso_f_farg", "string", "--file-arg"],
-    [sym("data"), "rt_d_w2s_iso_f_farg2", "string", "--file-arg2"],
-    [sym("data"), "rt_d_w2s_iso_f_larg", "string", "--aln-file-arg"],
-    [sym("data"), "rt_d_w2s_iso_f_lman", "string", "--aln-manifest"],
-    [sym("data"), "rt_d_w2s_iso_f_out", "string", "--out"],
-    [sym("data"), "rt_d_w2s_iso_f_oelf", "string", "--out-elf"],
-    [sym("data"), "rt_d_w2s_iso_f_ohex", "string", "--out-elf-hex"],
-    [sym("data"), "rt_d_w2s_iso_f_jit", "string", "--jit-aln"],
-    [sym("data"), "rt_d_w2s_iso_f_gcsz", "string", "--gc-size"],
-    [sym("data"), "rt_d_w2s_iso_f_gcth", "string", "--gc-thresh"],
-    [sym("data"), "rt_d_w2s_iso_f_bench", "string", "--bench"],
-    [sym("data"), "rt_d_w2s_iso_f_rinit", "string", "--repl-init"],
-    [sym("data"), "rt_d_w2s_iso_f_rstep", "string", "--repl-step"],
-    [sym("data"), "rt_d_w2s_iso_f_rrep", "string", "--repl-reply"],
-    [sym("data"), "rt_d_w2s_iso_f_tsep", "string", "--turn-sep"],
-    [sym("data"), "rt_d_w2s_iso_f_sfile", "string", "--script-file"],
-    [sym("data"), "rt_d_w2s_iso_f_s", "string", "-s"],
-    [sym("data"), "rt_d_w2s_iso_none", "string", "none"],
-    [sym("data"), "rt_d_w2s_iso_arity", "string", "xa-jit-sandbox-isolated expects 6 or 7 arguments"],
-    [sym("data"), "rt_d_w2s_iso_fn", "string", "Isolated sandbox invalid fn-name"],
-    [sym("data"), "rt_d_w2s_iso_args", "string", "Isolated sandbox invalid args"],
-    [sym("data"), "rt_d_w2s_iso_caps", "string", "Isolated sandbox requires caps=none"],
-    [sym("data"), "rt_d_w2s_iso_limits", "string", "Isolated sandbox invalid limits"],
-    [sym("data"), "rt_d_w2s_iso_enc", "string", "Isolated sandbox request encode failed"],
-    [sym("data"), "rt_d_w2s_iso_pipe", "string", "Isolated sandbox pipe failed"],
-    [sym("data"), "rt_d_w2s_iso_fork", "string", "Isolated sandbox fork failed"],
-    [sym("data"), "rt_d_w2s_iso_timeout", "string", "Isolated sandbox timeout"],
-    [sym("data"), "rt_d_w2s_iso_seccomp", "string", "Isolated sandbox seccomp violation"],
-    [sym("data"), "rt_d_w2s_iso_xcpu", "string", "Isolated sandbox CPU limit exceeded"],
-    [sym("data"), "rt_d_w2s_iso_segv", "string", "Isolated sandbox memory/stack fault"],
-    [sym("data"), "rt_d_w2s_iso_term", "string", "Isolated sandbox terminated"],
-    [sym("data"), "rt_d_w2s_iso_inv_rep", "string", "Isolated sandbox invalid reply"],
-    [sym("data"), "rt_d_w2s_iso_mal_rep", "string", "Isolated sandbox malformed reply"],
-    [sym("data"), "rt_d_w2s_iso_rep_big", "string", "Isolated sandbox reply too large"],
-    [sym("data"), "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"],
-    [
-      sym("data"),
-      "rt_d_w2s_jit_cache",
-      "bytes",
-      [
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n,
-        0n
-      ]
-    ]
-  ];
+    __th_2
+  );
+  return reverse(__th_3);
 }
 
 /** Part 01 of the iso-codec routine bundle assembled by xa-air-rt-w2s-iso-codec-routines: iso_enc_u8/u32/i64/bytes, count_hnode, enc_hnode. */

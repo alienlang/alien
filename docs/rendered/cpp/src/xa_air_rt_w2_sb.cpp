@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -200,6 +201,21 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   else { (void)b; }
   return a;
 }
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -227,235 +243,108 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Public export returning Wave 2 Sandbox static (data ...) forms: fuel/mem/stack/capability traps,
 /// isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 [[nodiscard]] AlVal xa_air_rt_w2s_data() {
-  return sexp(
+  const auto a0 = xa_rev_prepend(
     sexp(
-      al_sym("data"),
-      "rt_vdso_clock_clo",
-      "raw",
       sexp(
-        int64_t{32},
-        int64_t{32},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{2},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0}
-      )
+        al_sym("data"),
+        "rt_vdso_clock_clo",
+        "raw",
+        sexp(
+          int64_t{32},
+          int64_t{32},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{2},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0}
+        )
+      ),
+      sexp(al_sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"),
+      sexp(al_sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime")
     ),
-    sexp(al_sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"),
-    sexp(al_sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"),
-    sexp(al_sym("data"), "rt_d_w2s_ok", "string", "ok"),
-    sexp(al_sym("data"), "rt_d_w2s_err", "string", "err"),
-    sexp(al_sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"),
-    sexp(al_sym("data"), "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"),
-    sexp(al_sym("data"), "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"),
-    sexp(al_sym("data"), "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"),
-    sexp(al_sym("data"), "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"),
-    sexp(al_sym("data"), "rt_d_w2s_msg_sb_stack", "string", "Sandbox stack limit exceeded"),
-    sexp(al_sym("data"), "rt_d_w2s_msg_sb_cap", "string", "Capability violation"),
-    sexp(al_sym("data"), "rt_d_w2s_msg_sb_lim", "string", "Sandbox invalid limits"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_sb_arity",
-      "string",
-      "xa-jit-sandbox expects 6 arguments"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_msg_sb_err", "string", "Sandbox runtime error"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_sb_jitcall",
-      "string",
-      "xa-jit-call is not allowed inside a sandbox"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_sb_nested",
-      "string",
-      "xa-jit-sandbox cannot be nested inside a sandbox or xa-try"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_sb_try",
-      "string",
-      "xa-try is not available inside a sandbox"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_msg_jit_oom", "string", "JIT compilation or mmap failed"),
-    sexp(al_sym("data"), "rt_d_w2s_msg_notfound", "string", "Function not found"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_nojit",
-      "string",
-      "JIT compiler is not available in this binary (JIT needs the embedded compiler)"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_clo_jit",
-      "string",
-      "JIT function cannot return closure"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_msg_depth",
-      "string",
-      "Maximum recursion depth exceeded\n"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_strict_flag", "string", "--strict-types"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_dashdash", "string", "--"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_call", "string", "--call"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_args", "string", "--args"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_arg", "string", "--arg"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_intarg", "string", "--int-arg"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_farg", "string", "--file-arg"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_farg2", "string", "--file-arg2"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_larg", "string", "--aln-file-arg"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_lman", "string", "--aln-manifest"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_out", "string", "--out"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_oelf", "string", "--out-elf"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_ohex", "string", "--out-elf-hex"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_jit", "string", "--jit-aln"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_gcsz", "string", "--gc-size"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_gcth", "string", "--gc-thresh"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_bench", "string", "--bench"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_rinit", "string", "--repl-init"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_rstep", "string", "--repl-step"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_rrep", "string", "--repl-reply"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_tsep", "string", "--turn-sep"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_sfile", "string", "--script-file"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_f_s", "string", "-s"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_none", "string", "none"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_arity",
-      "string",
-      "xa-jit-sandbox-isolated expects 6 or 7 arguments"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_iso_fn", "string", "Isolated sandbox invalid fn-name"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_args", "string", "Isolated sandbox invalid args"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_caps",
-      "string",
-      "Isolated sandbox requires caps=none"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_iso_limits", "string", "Isolated sandbox invalid limits"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_enc",
-      "string",
-      "Isolated sandbox request encode failed"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_iso_pipe", "string", "Isolated sandbox pipe failed"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_fork", "string", "Isolated sandbox fork failed"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_timeout", "string", "Isolated sandbox timeout"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_seccomp",
-      "string",
-      "Isolated sandbox seccomp violation"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_xcpu",
-      "string",
-      "Isolated sandbox CPU limit exceeded"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_segv",
-      "string",
-      "Isolated sandbox memory/stack fault"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_iso_term", "string", "Isolated sandbox terminated"),
-    sexp(al_sym("data"), "rt_d_w2s_iso_inv_rep", "string", "Isolated sandbox invalid reply"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_mal_rep",
-      "string",
-      "Isolated sandbox malformed reply"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_iso_rep_big",
-      "string",
-      "Isolated sandbox reply too large"
-    ),
-    sexp(al_sym("data"), "rt_d_w2s_iso_forms", "string", "Isolated sandbox invalid forms"),
-    sexp(
-      al_sym("data"),
-      "rt_d_w2s_jit_cache",
-      "bytes",
-      sexp(
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0}
-      )
-    )
+    nullptr
   );
+  const auto s1 = "rt_d_w2s_ok\tok|rt_d_w2s_err\terr|rt_d_w2s_jit_comp\txa-jit-compile|rt_d_w2s_jit_dem\txa-jit-compile-demand|rt_d_w2s_jit_sb\txa-jit-compile-sandbox|rt_d_w2s_msg_sb_fuel\tSandbox fuel limit exceeded|rt_d_w2s_msg_sb_mem\tSandbox memory limit exceeded|rt_d_w2s_msg_sb_stack\tSandbox stack limit exceeded|rt_d_w2s_msg_sb_cap\tCapability violation|rt_d_w2s_msg_sb_lim\tSandbox invalid limits|rt_d_w2s_msg_sb_arity\txa-jit-sandbox expects 6 arguments|rt_d_w2s_msg_sb_err\tSandbox runtime error|rt_d_w2s_msg_sb_jitcall\txa-jit-call is not allowed inside a sandbox|rt_d_w2s_msg_sb_nested\txa-jit-sandbox cannot be nested inside a sandbox or xa-try|rt_d_w2s_msg_sb_try\txa-try is not available inside a sandbox|rt_d_w2s_msg_jit_oom\tJIT compilation or mmap failed|rt_d_w2s_msg_notfound\tFunction not found|rt_d_w2s_msg_nojit\tJIT compiler is not available in this binary (JIT needs the embedded compiler)|rt_d_w2s_msg_clo_jit\tJIT function cannot return closure|rt_d_w2s_msg_depth\tMaximum recursion depth exceeded\n|rt_d_w2s_iso_self_exe\t/proc/self/exe|rt_d_w2s_iso_worker_flag\t--sandbox-worker|rt_d_w2s_iso_notc_flag\t--no-typecheck|rt_d_w2s_iso_strict_flag\t--strict-types|rt_d_w2s_iso_dashdash\t--|rt_d_w2s_iso_f_call\t--call|rt_d_w2s_iso_f_args\t--args|rt_d_w2s_iso_f_arg\t--arg|rt_d_w2s_iso_f_intarg\t--int-arg|rt_d_w2s_iso_f_farg\t--file-arg|rt_d_w2s_iso_f_farg2\t--file-arg2|rt_d_w2s_iso_f_larg\t--aln-file-arg|rt_d_w2s_iso_f_lman\t--aln-manifest|rt_d_w2s_iso_f_out\t--out|rt_d_w2s_iso_f_oelf\t--out-elf|rt_d_w2s_iso_f_ohex\t--out-elf-hex|rt_d_w2s_iso_f_jit\t--jit-aln|rt_d_w2s_iso_f_gcsz\t--gc-size|rt_d_w2s_iso_f_gcth\t--gc-thresh|rt_d_w2s_iso_f_bench\t--bench|rt_d_w2s_iso_f_rinit\t--repl-init|rt_d_w2s_iso_f_rstep\t--repl-step|rt_d_w2s_iso_f_rrep\t--repl-reply|rt_d_w2s_iso_f_tsep\t--turn-sep|rt_d_w2s_iso_f_sfile\t--script-file|rt_d_w2s_iso_f_s\t-s|rt_d_w2s_iso_none\tnone|rt_d_w2s_iso_arity\txa-jit-sandbox-isolated expects 6 or 7 arguments|rt_d_w2s_iso_fn\tIsolated sandbox invalid fn-name|rt_d_w2s_iso_args\tIsolated sandbox invalid args|rt_d_w2s_iso_caps\tIsolated sandbox requires caps=none|rt_d_w2s_iso_limits\tIsolated sandbox invalid limits|rt_d_w2s_iso_enc\tIsolated sandbox request encode failed|rt_d_w2s_iso_pipe\tIsolated sandbox pipe failed|rt_d_w2s_iso_fork\tIsolated sandbox fork failed|rt_d_w2s_iso_timeout\tIsolated sandbox timeout|rt_d_w2s_iso_seccomp\tIsolated sandbox seccomp violation|rt_d_w2s_iso_xcpu\tIsolated sandbox CPU limit exceeded|rt_d_w2s_iso_segv\tIsolated sandbox memory/stack fault|rt_d_w2s_iso_term\tIsolated sandbox terminated|rt_d_w2s_iso_inv_rep\tIsolated sandbox invalid reply|rt_d_w2s_iso_mal_rep\tIsolated sandbox malformed reply|rt_d_w2s_iso_rep_big\tIsolated sandbox reply too large|rt_d_w2s_iso_forms\tIsolated sandbox invalid forms|";
+  [[maybe_unused]] const auto _x_th_1 = a0;
+  [[maybe_unused]] const auto _x_th_2 = xa_air_rt_parse_str_data_rev(s1, int64_t{0}, al_len(s1), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_rev_prepend(
+    sexp(
+      sexp(
+        al_sym("data"),
+        "rt_d_w2s_jit_cache",
+        "bytes",
+        sexp(
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0}
+        )
+      )
+    ),
+    _x_th_2
+  );
+  return al_reverse(_x_th_3);
 }
 
 /// Part 01 of the iso-codec routine bundle assembled by xa-air-rt-w2s-iso-codec-routines: iso_enc_u8/u32/i64/bytes, count_hnode, enc_hnode.
