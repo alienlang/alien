@@ -7,7 +7,7 @@
           row-limit budget-of profile-metrics
           load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value
-          load-baseline-map baseline-mode-of
+          load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p
           check-budget-diff check-budget-diff-files check-workloads check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered maybe-ratchet)
 
@@ -694,9 +694,13 @@
       (get base-m "__stage2_rss_mode__")
       ""))
 
-  ;; Parses a v1 or v2 perf-guard JSON report into a map id -> #(value samples) (plus "__stage2_rss_mode__"),
-  ;; or a map with "error". Captures rows and stage2_rss_mode from ONE decoded snapshot (zero TOCTOU) and
-  ;; rejects malformed/unknown stage2_rss_mode values fail-closed.
+  ;; Returns the boolean pc_lib_os_rss_solo flag captured from the same baseline JSON snapshot (nil for legacy).
+  (def baseline-pc-lib-os-solo-p ((base-m any)) -> bool
+    (and (mapp base-m) (has base-m "__pc_lib_os_rss_solo__") (not (null (get base-m "__pc_lib_os_rss_solo__")))))
+
+  ;; Parses a v1 or v2 perf-guard JSON report into a map id -> #(value samples) (plus "__stage2_rss_mode__"
+  ;; and "__pc_lib_os_rss_solo__"), or a map with "error". Captures rows and RSS mode flags from ONE decoded
+  ;; snapshot (zero TOCTOU) and rejects malformed/unknown mode fields fail-closed.
   (def load-baseline-map ((path str)) -> any (!fs-ro !try)
     (cond
       ((not (sh/file-p path)) (map "error" (cat "baseline report not found: " path)))
@@ -712,6 +716,9 @@
                   (map "error" (cat path ": unsupported baseline report schema")))
                  ((not (valid-stage2-mode-field-p (cdr d)))
                   (map "error" (cat path ": malformed or unknown stage2_rss_mode in baseline report")))
+                 ((and (has (cdr d) "pc_lib_os_rss_solo")
+                       (not (js/json-bool-p (get (cdr d) "pc_lib_os_rss_solo"))))
+                  (map "error" (cat path ": malformed pc_lib_os_rss_solo in baseline report")))
                  ((not (equal (js/jget-str (cdr d) "status" "") "PASS"))
                   (map "error" (cat path ": baseline report status must be PASS (got "
                                     (js/jget-str (cdr d) "status" "<missing>") ")")))
@@ -725,8 +732,9 @@
                  (t (let ((vm (rows-to-val-map path (vec-to-list (get (cdr d) "rows")) (make-map))))
                       (if (has vm "error")
                         vm
-                        (let ((s2m (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")))
-                          (put vm "__stage2_rss_mode__" s2m))))))))))))
+                        (let ((s2m (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") ""))
+                              (pcs (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil)))
+                          (put (put vm "__stage2_rss_mode__" s2m) "__pc_lib_os_rss_solo__" pcs))))))))))))
 
   ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, reserved, negative, failing, or duplicate rows.
   ;; Missing "samples" in legacy v1 reports defaults fail-closed to 1.
@@ -735,7 +743,8 @@
       acc
       (let ((r (car rs)))
         (cond
-          ((or (not (mapp r)) (not (stringp (get r "id"))) (equal (get r "id") "__stage2_rss_mode__")
+          ((or (not (mapp r)) (not (stringp (get r "id")))
+               (equal (get r "id") "__stage2_rss_mode__") (equal (get r "id") "__pc_lib_os_rss_solo__")
                (not (fixnump (get r "value"))) (fx< (get r "value") 0))
            (map "error" (cat path ": malformed or negative row value in baseline report")))
           ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
