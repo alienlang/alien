@@ -469,6 +469,22 @@
   (def silk-bwexpander ((a i64-vec) (d i64) (chirp-q16 i64)) -> i64-vec
     (bwe-loop (clone-i64 a (i64-vec-make d 0) 0 d) 0 d chirp-q16 (fx- 65536 chirp-q16)))
 
+  ;; Bit-exact `silk_bwexpander_32` loop (`ar[i] = silk_SMULWW(chirp, ar[i])`).
+  (def- bwe32-loop ((ar !i64-vec) (i i64) (d i64) (chirp i64) (cm1 i64)) -> i64-vec
+    (if (fx>= i d)
+      ar
+      (let ((nv (silk-smulww chirp (i64-vec-ref ar i))))
+        (if (fx>= (fx+ i 1) d)
+          (i64-vec-set ar i nv)
+          (let ((nc (fx+ chirp (silk-rshift-round (fx* chirp cm1) 16))))
+            (bwe32-loop (i64-vec-set ar i nv) (fx+ i 1) d nc cm1))))))
+
+  ;; Apply bit-exact `silk_bwexpander_32` on 32-bit LPC vector `a` of order `d`.
+  (def- silk-bwexpander-32 ((a i64-vec) (d i64) (chirp-q16 i64)) -> i64-vec
+    (if (fx<= d 0)
+      (i64-vec-make 0 0)
+      (bwe32-loop (clone-i64 a (i64-vec-make d 0) 0 d) 0 d chirp-q16 (fx- chirp-q16 65536))))
+
   ;; ===========================================================================
   ;; SILK NLSF Unpack, Residual Decode, Stabilization & NLSF2A
   ;; ===========================================================================
@@ -653,18 +669,25 @@
       dst
       (a32-to-q12 a (fx+ k 1) d (i64-vec-set dst k (silk-sat16 (silk-rshift-round (i64-vec-ref a k) 5))))))
 
-  ;; Fit `a32` into Q12 signed 16-bit range via bandwidth expansion (`silk_LPC_fit`).
-  (def- lpc-fit-loop ((a i64-vec) (d i64) (it i64)) -> i64-vec
+  ;; Round `a32` from Q17 to clipped Q12 and write back `q12 << 5` into `a32-o` on iteration-cap saturation.
+  (def- a32-to-q12-clip ((a i64-vec) (k i64) (d i64) (a12 !i64-vec) (a32-o !i64-vec)) -> (values i64-vec i64-vec)
+    (if (fx>= k d)
+      (values a12 a32-o)
+      (let ((q (silk-sat16 (silk-rshift-round (i64-vec-ref a k) 5))))
+        (a32-to-q12-clip a (fx+ k 1) d (i64-vec-set a12 k q) (i64-vec-set a32-o k (fxshl q 5))))))
+
+  ;; Fit `a32` into Q12 signed 16-bit range via bandwidth expansion (`silk_LPC_fit`), returning `(values a-q12 a32-fit)`.
+  (def- lpc-fit-loop ((a i64-vec) (d i64) (it i64)) -> (values i64-vec i64-vec)
     (if (fx>= it 10)
-      (a32-to-q12 a 0 d (i64-vec-make d 0))
+      (a32-to-q12-clip a 0 d (i64-vec-make d 0) (i64-vec-make d 0))
       (bind (mx0 idx) (a32-maxabs a 0 d 0 0)
         (let ((mx (silk-rshift-round mx0 5)))
           (if (fx<= mx 32767)
-            (a32-to-q12 a 0 d (i64-vec-make d 0))
+            (values (a32-to-q12 a 0 d (i64-vec-make d 0)) a)
             (let* ((mxc (imin mx 163838))
                    (den (imax 1 (fxshr (fx* mxc (fx+ idx 1)) 2)))
                    (chirp (fx- 65470 (fx/ (fxshl (fx- mxc 32767) 14) den))))
-              (lpc-fit-loop (silk-bwexpander a d chirp) d (fx+ it 1))))))))
+              (lpc-fit-loop (silk-bwexpander-32 a d chirp) d (fx+ it 1))))))))
 
   ;; Schur-Cohn inverse prediction gain stability check matching `silk_LPC_inverse_pred_gain`.
   (def- lpc-inv-red ((cur f64-vec) (nxt !f64-vec) (j i64) (k i64) (rc f64) (den f64)) -> f64-vec
@@ -694,7 +717,7 @@
   (def- lpc-stabilize-loop ((a-q12 i64-vec) (a32 i64-vec) (d i64) (i i64)) -> i64-vec
     (if (or (fx>= i 16) (lpc-inv-step (q12-to-f64 a-q12 0 d (f64-vec-make d 0.0)) (fx- d 1) 1.0))
       a-q12
-      (let* ((na32 (silk-bwexpander a32 d (fx- 65536 (fxshl 2 i))))
+      (let* ((na32 (silk-bwexpander-32 a32 d (fx- 65536 (fxshl 2 i))))
              (na12 (a32-to-q12 na32 0 d (i64-vec-make d 0))))
         (lpc-stabilize-loop na12 na32 d (fx+ i 1)))))
 
@@ -706,9 +729,9 @@
            ((q0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 1))))
            (p (poly-outer p0 clsf 0 1 dd))
            (q (poly-outer q0 clsf 1 1 dd))
-           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0)))
-           (a12 (lpc-fit-loop a32 d 0)))
-      (lpc-stabilize-loop a12 a32 d 0)))
+           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
+      (bind (a12 a32-fit) (lpc-fit-loop a32 d 0)
+        (lpc-stabilize-loop a12 a32-fit d 0))))
 
   ;; ===========================================================================
   ;; SILK Gain Dequantization / Quantization & Pitch Lag Decoding
@@ -975,10 +998,9 @@
            ((q0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ dd 1) 0) 0 65536) 1 (fx- 0 (i64-vec-ref clsf 1))))
            (p (poly-outer p0 clsf 0 1 dd))
            (q (poly-outer q0 clsf 1 1 dd))
-           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0)))
-           (a32-fit (lpc-fit-loop a32 d 0))
-           (a-q12 (a32-to-q12 a32-fit 0 d (i64-vec-make d 0))))
-      (lpc-stabilize-loop a-q12 a32-fit d 0)))
+           (a32 (poly-to-a32 p q d dd 0 (i64-vec-make d 0))))
+      (bind (a12 a32-fit) (lpc-fit-loop a32 d 0)
+        (lpc-stabilize-loop a12 a32-fit d 0))))
 
   ;; Cached `silk-decode-pitch` using precomputed `tbl`.
   (def silk-decode-pitch-fast ((tbl SilkTables) (lag-idx i64) (contour i64) (fs-khz i64) (nb-subfr i64)) -> i64-vec
