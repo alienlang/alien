@@ -620,12 +620,12 @@
          (starts (xa-comp-rt-tmpl-starts rt-rforms tmpl m0 nil))
          (res (if (not (null starts))
                 (xa-comp-rt-tmpl-chunk-loop starts (xa-cmod-xcmid m0) m0 0 nil nil nil nil tmpl)
-                (let* ((full-forms (xa-air-rt-full-merged-forms))
+                (let* ((full-forms (xa-air-rt-full-merged-forms-lazy))
                        (sigs (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)))
                        (full-lbl-map (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))))
                        (rt-dm (xa-be-x64-build-data-map-loop rt-data (map)))
                        (target (xa-air-ra-target-x64)))
-                  (xa-air-par-rt-lower-compile-loop rt-rforms "x86-64" sigs nil full-lbl-map rt-dm m0
+                  (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms rt-rforms nil) "x86-64" sigs nil full-lbl-map rt-dm m0
                     (xa-stream-new 0 nil) nil target nil tmpl))))
          (mf (nth 0 res))
          (csst (nth 1 res))

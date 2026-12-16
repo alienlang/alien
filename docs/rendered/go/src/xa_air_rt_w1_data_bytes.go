@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -14506,8 +14506,7 @@ func xaAirRtW1dMgrp1() any {
 	}
 }
 
-// Combined numeric template table for w1_data_bytes routines.
-// local
+// Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion).
 func xaAirRtW1dBytesNtbl() any {
 	return append(
 		xaAirRtW1dBntmpl1(),
@@ -14518,56 +14517,50 @@ func xaAirRtW1dBytesNtbl() any {
 	)
 }
 
-// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
-func xaAirRtW1dSimdMaskF64() any {
-	return xaAirRtW1nExpandList(xaAirRtW1dMgrp1(), xaAirRtW1dBytesNtbl(), xaAirRtW1nStmpl(), nil)
-}
-
-// Public export returning the Group E bytes, typed-vector, and SIMD routine bundle.
-func xaAirRtW1dBytesRoutines() any {
-	return xaAirRtW1nExpandList(
+// Raw compact Group E bytes, typed-vector, and SIMD routine list.
+// local
+func xaAirRtW1dBgrpAll() any {
+	return append(
+		xaAirRtW1dBgrp1(),
 		append(
-			xaAirRtW1dBgrp1(),
+			xaAirRtW1dBgrp2(),
 			append(
-				xaAirRtW1dBgrp2(),
+				xaAirRtW1dBgrp3(),
 				append(
-					xaAirRtW1dBgrp3(),
+					xaAirRtW1dBgrp4(),
 					append(
-						xaAirRtW1dBgrp4(),
+						xaAirRtW1dBgrp5(),
 						append(
-							xaAirRtW1dBgrp5(),
+							xaAirRtW1dBgrp6(),
 							append(
-								xaAirRtW1dBgrp6(),
+								xaAirRtW1dBgrp7(),
 								append(
-									xaAirRtW1dBgrp7(),
+									xaAirRtW1dBgrp8(),
 									append(
-										xaAirRtW1dBgrp8(),
+										xaAirRtW1dBgrp9(),
 										append(
-											xaAirRtW1dBgrp9(),
+											xaAirRtW1dBgrp10(),
 											append(
-												xaAirRtW1dBgrp10(),
+												xaAirRtW1dBgrp11(),
 												append(
-													xaAirRtW1dBgrp11(),
+													xaAirRtW1dBgrp12(),
 													append(
-														xaAirRtW1dBgrp12(),
+														xaAirRtW1dBgrp13(),
 														append(
-															xaAirRtW1dBgrp13(),
+															xaAirRtW1dBgrp14(),
 															append(
-																xaAirRtW1dBgrp14(),
+																xaAirRtW1dBgrp15(),
 																append(
-																	xaAirRtW1dBgrp15(),
+																	xaAirRtW1dBgrp16(),
 																	append(
-																		xaAirRtW1dBgrp16(),
+																		xaAirRtW1dBgrp17(),
 																		append(
-																			xaAirRtW1dBgrp17(),
+																			xaAirRtW1dBgrp18(),
 																			append(
-																				xaAirRtW1dBgrp18(),
+																				xaAirRtW1dBgrp19(),
 																				append(
-																					xaAirRtW1dBgrp19(),
-																					append(
-																						xaAirRtW1dBgrp20(),
-																						append(xaAirRtW1dBgrp21(), append(xaAirRtW1dBgrp22(), xaAirRtW1dBgrp23())),
-																					),
+																					xaAirRtW1dBgrp20(),
+																					append(xaAirRtW1dBgrp21(), append(xaAirRtW1dBgrp22(), xaAirRtW1dBgrp23())),
 																				),
 																			),
 																		),
@@ -14587,9 +14580,21 @@ func xaAirRtW1dBytesRoutines() any {
 				),
 			),
 		),
-		xaAirRtW1dBytesNtbl(),
-		xaAirRtW1nStmpl(),
-		nil,
 	)
+}
+
+// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
+func xaAirRtW1dSimdMaskF64() any {
+	return xaAirRtW1nExpandList(xaAirRtW1dMgrp1(), xaAirRtW1dBytesNtbl(), xaAirRtW1nStmpl(), nil)
+}
+
+// Public export returning the Group E bytes, typed-vector, and SIMD routine bundle (eagerly expanded).
+func xaAirRtW1dBytesRoutines() any {
+	return xaAirRtW1nExpandList(xaAirRtW1dBgrpAll(), xaAirRtW1dBytesNtbl(), xaAirRtW1nStmpl(), nil)
+}
+
+// Lazy Group E bytes, typed-vector, and SIMD routines expanded on demand only when reachable.
+func xaAirRtW1dBytesRoutinesLazy() any {
+	return xaAirRtW1nLazyList(xaAirRtW1dBgrpAll(), alSym("w1d"), xaAirRtW1dBytesNtbl(), nil)
 }
 

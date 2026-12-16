@@ -1080,13 +1080,13 @@ function xaCompRtParFullWorker(task) {
     (!(starts === null))
       ? xaCompRtTmplChunkLoop(starts, xaCmodXcmid(m0), m0, 0n, null, null, null, null, tmpl)
       : (() => {
-        const fullForms = xaAirRtFullMergedForms();
+        const fullForms = xaAirRtFullMergedFormsLazy();
         const sigs = xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs());
         const fullLblMap = xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map()));
         const rtDm = xaBeX64BuildDataMapLoop(rtData, new Map());
         const target = xaAirRaTargetX64();
         return xaAirParRtLowerCompileLoop(
-          rtRforms,
+          xaAirRtW1nExpandLazyForms(rtRforms, null),
           "x86-64",
           sigs,
           null,

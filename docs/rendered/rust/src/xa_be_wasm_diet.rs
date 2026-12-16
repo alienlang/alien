@@ -8347,7 +8347,11 @@ fn xa_be_wasm_raw_has_f64_prod_p(ks: Val, body_m: Val, td: Val, bclo_tbl: Val) -
     } else {
         let nm = head(ks);
         let bh = (if al_truthy(&(xa_be_wasm_generic_f64_hub_p(nm))) { None } else { xa_sb_get(nm, body_m) });
-        let refs = (if bh.is_none() { None } else { xa_air_rt_raw_scan_body(tail(bh), td, bclo_tbl, None) });
+        let refs = if bh.is_none() {
+            None
+        } else {
+            xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(tail(bh)), td, bclo_tbl, None)
+        };
         if (al_truthy(&(xa_air_v_in_list_p("rt_f64_box", refs))) ||
             al_truthy(&(xa_air_v_in_list_p("rt_w1d_f64_box", refs)))) {
             true
@@ -8692,7 +8696,7 @@ fn xa_be_wasm_pick_forms(forms: Val, vis: Val, ovr_set: Val, want_ovr: Val, acc:
         if (pairp(f) && (xa_air_rt_kw_str(head(f)) == "routine")) {
             let nm = xa_air_rt_routine_name(f);
             let keep = ((!vis.get(nm).is_none()) && al_eq((!ovr_set.get(nm).is_none()), want_ovr));
-            xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, (if al_truthy(&(keep)) { cons(f, acc) } else { acc }))
+            xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, (if al_truthy(&(keep)) { cons(xa_air_rt_w1n_expand_if_lazy(f), acc) } else { acc }))
         } else {
             xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, acc)
         }
@@ -9300,7 +9304,7 @@ pub fn xa_be_wasm_build_rt_mode(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flb
 fn xa_be_wasm_build_rt_general(td: Val, cmod: Val, roots: Val, own_base: Val, bclo_refs0: Val, bclo_tbl: Val, caps0: Val, ffi_fix_p: Val, mcu_p: Val) -> Val {
     let wo = nth(8, td);
     let compact_p = ((!wo.is_none()) && (!wo.get("compact").is_none()));
-    let forms = xa_air_rt_full_merged_forms_for(td);
+    let forms = xa_air_rt_full_merged_forms_for_lazy(td);
     let maps = xa_air_rt_raw_build_maps_and_lbls(
         forms,
         HashMap::new(),

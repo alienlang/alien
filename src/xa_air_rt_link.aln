@@ -75,12 +75,12 @@
           pal)
     nil))
 
-;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-(def xa-air-rt-full-merged-forms ()
+;; Internal helper assembling merged runtime forms with caller-supplied w1n/w1d routine lists (eager or lazy).
+(def- xa-air-rt-full-merged-forms-with (w1n-rs w1d-rs)
   (let* ((dlist (xa-air-rt-full-data-forms))
          (routine-lists (list (xa-air-rt-core-routines)
-                              (xa-air-rt-w1n-routines)
-                              (xa-air-rt-w1d-routines)
+                              w1n-rs
+                              w1d-rs
                               (xa-air-rt-w1s-routines)
                               (xa-air-rt-w1f-routines)
                               (xa-air-rt-w1u-routines)
@@ -89,6 +89,14 @@
                               (xa-air-rt-pal-routines)))
          (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
     (xa-append-fast dlist routines)))
+
+;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+(def xa-air-rt-full-merged-forms ()
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines)))
+
+;; Lazy variant keeping w1_num and w1_data_bytes compact routine bodies unexpanded until actually reachable.
+(def xa-air-rt-full-merged-forms-lazy ()
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy)))
 
 ;; Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 (def- xa-air-rt-add-tramp-flat (s (i i64) (n i64) m)
@@ -124,8 +132,8 @@
   (let ((ch (xa-air-rt-target-chain target)))
     (and (not (null (xa-air-rt-in-list-p "aarch64" ch)))
          (xa-air-rt-target-apple-p target))))
-;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
-(def xa-air-rt-full-merged-forms-for (target)
+;; Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
+(def- xa-air-rt-full-merged-forms-for-opt (target lazy-p)
   (cond
     ((xa-air-rt-target-windows-p target)
      (let* ((data-list (list (xa-air-rt-core-data)
@@ -139,8 +147,8 @@
                              (xa-air-rt-pal-data)
                              (xa-air-rt-pal-win-data)))
             (routine-lists (list (xa-air-rt-core-routines)
-                                 (xa-air-rt-w1n-routines)
-                                 (xa-air-rt-w1d-routines)
+                                 (if lazy-p (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1n-routines))
+                                 (if lazy-p (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1d-routines))
                                  (xa-air-rt-w1d-aead-nonx64-stubs)
                                  (xa-air-rt-w1d-modexp-nonx64-stubs)
                                  (xa-air-rt-w1s-routines)
@@ -155,7 +163,7 @@
             (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
        (xa-append-fast dlist routines)))
     (t
-     (let* ((f0 (xa-air-rt-full-merged-forms))
+     (let* ((f0 (if lazy-p (xa-air-rt-full-merged-forms-lazy) (xa-air-rt-full-merged-forms)))
             (f1 (cond
                   ((xa-air-rt-target-x64-sysv-p target) f0)
                   ((xa-air-rt-target-a64-hw-aead-p target)
@@ -164,6 +172,14 @@
                    (xa-append-fast (xa-append-fast f0 (xa-air-rt-w1d-aead-apple-stubs)) (xa-air-rt-w1d-modexp-nonx64-stubs)))
                   (t (xa-append-fast (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs)) (xa-air-rt-w1d-modexp-nonx64-stubs))))))
        (if (xa-air-rt-target-x64-sysv-p target) f1 (xa-append-fast f1 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)))))))
+
+;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
+(def xa-air-rt-full-merged-forms-for (target)
+  (xa-air-rt-full-merged-forms-for-opt target nil))
+
+;; Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable.
+(def xa-air-rt-full-merged-forms-for-lazy (target)
+  (xa-air-rt-full-merged-forms-for-opt target t))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -195,7 +211,7 @@
 
 ;; Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
 (def xa-air-rt-full-fn-lbl-map ()
-  (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop (xa-air-rt-full-merged-forms) (map))))
+  (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop (xa-air-rt-full-merged-forms-lazy) (map))))
 
 ;; Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
 (def xa-air-rt-bclo-add-specs (specs m)
@@ -834,6 +850,8 @@
          (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((not (pairp form))
          (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
+        ((eq (car form) 'xa-lazy-rt)
+         (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (xa-air-rt-w1n-expand-lazy-body (list form)) rem) target bclo-tbl acc))
         ((not (xa-air-proper-list-p form))
          (xa-air-rt-raw-scan-body (cons (car form) (cons (cdr form) rem)) target bclo-tbl acc))
         (t
@@ -953,7 +971,8 @@
             (xa-air-rt-raw-worklist rest visited alias-m body-m target bclo-tbl)
             (let* ((visited1 (xa-sb-put cname t visited))
                    (bh (xa-sb-get cname body-m))
-                   (refs (if (null bh) nil (xa-air-rt-raw-scan-body (cdr bh) target bclo-tbl nil))))
+                   (refs (if (null bh) nil
+                           (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) target bclo-tbl nil))))
               (xa-air-rt-raw-worklist (xa-rev-prepend refs rest) visited1 alias-m body-m target bclo-tbl))))))))
 
 ;; Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
@@ -964,7 +983,7 @@
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let ((nm (xa-air-rt-routine-name f)))
           (xa-air-rt-raw-filter-forms (cdr forms) visited
-            (if (null (xa-sb-get nm visited)) acc (cons f acc))))
+            (if (null (xa-sb-get nm visited)) acc (cons (xa-air-rt-w1n-expand-if-lazy f) acc))))
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
 ;; Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).

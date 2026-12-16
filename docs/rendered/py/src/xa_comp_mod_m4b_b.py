@@ -1046,7 +1046,7 @@ def xa_comp_rt_par_full_worker(task):
                                         (
                                             lambda target:
                                                 xa_air_par_rt_lower_compile_loop(
-                                                    rt_rforms,
+                                                    xa_air_rt_w1n_expand_lazy_forms(rt_rforms, None),
                                                     "x86-64",
                                                     sigs,
                                                     None,
@@ -1063,7 +1063,7 @@ def xa_comp_rt_par_full_worker(task):
                                 )(xa_be_x64_build_data_map_loop(rt_data, {}))
                         )(xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, {})))
                 )(xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()))
-        )(xa_air_rt_full_merged_forms())
+        )(xa_air_rt_full_merged_forms_lazy())
     )
     mf = nth(0, res)
     csst = nth(1, res)

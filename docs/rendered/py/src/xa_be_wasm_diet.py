@@ -7505,7 +7505,11 @@ def xa_be_wasm_raw_has_f64_prod_p(ks, body_m, td, bclo_tbl):
     else:
         nm = head(ks)
         bh = (None if al_truthy(xa_be_wasm_generic_f64_hub_p(nm)) else xa_sb_get(nm, body_m))
-        refs = (None if (bh is None) else xa_air_rt_raw_scan_body(tail(bh), td, bclo_tbl, None))
+        refs = (
+            None
+            if (bh is None)
+            else xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(tail(bh)), td, bclo_tbl, None)
+        )
         if (al_truthy(xa_air_v_in_list_p("rt_f64_box", refs)) or
             al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", refs))):
             return True
@@ -7816,7 +7820,7 @@ def xa_be_wasm_pick_forms(forms, vis, ovr_set, want_ovr, acc):
                 al_bool((not (vis.get(nm) is None))) and
                 al_eq(al_bool((not (ovr_set.get(nm) is None))), want_ovr)
             )
-            return xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, (cons(f, acc) if al_truthy(keep) else acc))
+            return xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, (cons(xa_air_rt_w1n_expand_if_lazy(f), acc) if al_truthy(keep) else acc))
         else:
             return xa_be_wasm_pick_forms(tail(forms), vis, ovr_set, want_ovr, acc)
 
@@ -8361,7 +8365,7 @@ def xa_be_wasm_build_rt_mode(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, e
 def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl, caps0, ffi_fix_p, mcu_p):
     wo = nth(8, td)
     compact_p = (al_bool((not (wo is None))) and al_bool((not (wo.get("compact") is None))))
-    forms = xa_air_rt_full_merged_forms_for(td)
+    forms = xa_air_rt_full_merged_forms_for_lazy(td)
     maps = xa_air_rt_raw_build_maps_and_lbls(
         forms,
         {},

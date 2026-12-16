@@ -2130,7 +2130,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 [[nodiscard]] AlVal xa_comp_rt_full_fast() {
-  const auto r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms(), nullptr, nullptr, AlMap{});
+  const auto r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms_lazy(), nullptr, nullptr, AlMap{});
   return al_list(al_nth(int64_t{0}, r), al_nth(int64_t{1}, r), nullptr, al_nth(int64_t{2}, r));
 }
 
@@ -3443,12 +3443,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
       const auto tmpl_full = al_if(al_is_null(tmpl), [&]() { return nullptr; }, [&]() { return xa_comp_tmpl_materialize_all(tmpl); });
-      const auto full_forms = xa_air_rt_full_merged_forms();
+      const auto full_forms = xa_air_rt_full_merged_forms_lazy();
       const auto sigs1 = al_if(al_is_null(sigs), [&]() { return xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()); }, [&]() { return sigs; });
       const auto flm1 = al_if(al_is_null(sigs), [&]() { return xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, AlMap{})); }, [&]() { return fn_lbl_map; });
       const auto dm1 = al_if(al_is_null(data_map), [&]() { return xa_be_x64_build_data_map_loop(mod_data, AlMap{}); }, [&]() { return data_map; });
       const auto tasks = xa_air_split_chunks_rr(
-        xa_air_rt_named_forms(rforms),
+        xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(rforms), nullptr),
         nworkers,
         id0,
         int64_t{10000000},
@@ -3501,12 +3501,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     }
   } else {
-    const auto full_forms = al_if(al_is_null(sigs), [&]() { return xa_air_rt_full_merged_forms(); }, [&]() { return nullptr; });
+    const auto full_forms = al_if(al_is_null(sigs), [&]() { return xa_air_rt_full_merged_forms_lazy(); }, [&]() { return nullptr; });
     const auto sigs1 = al_if(al_is_null(sigs), [&]() { return xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()); }, [&]() { return sigs; });
     const auto flm1 = al_if(al_is_null(sigs), [&]() { return xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, AlMap{})); }, [&]() { return fn_lbl_map; });
     const auto dm1 = al_if(al_is_null(data_map), [&]() { return xa_be_x64_build_data_map_loop(mod_data, AlMap{}); }, [&]() { return data_map; });
     const auto res = xa_air_par_rt_lower_compile_loop(
-      xa_air_rt_named_forms(rforms),
+      xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(rforms), nullptr),
       target_s,
       sigs1,
       bclo_tbl,

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -274,13 +274,14 @@ func xaAirRtFullDataFormsPal(pal any) any {
 	)
 }
 
-// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-func xaAirRtFullMergedForms() any {
+// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d routine lists (eager or lazy).
+// local
+func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any) any {
 	dlist := xaAirRtFullDataForms()
 	routineLists := []any{
 		xaAirRtCoreRoutines(),
-		xaAirRtW1nRoutines(),
-		xaAirRtW1dRoutines(),
+		w1nRs,
+		w1dRs,
 		xaAirRtW1sRoutines(),
 		xaAirRtW1fRoutines(),
 		xaAirRtW1uRoutines(),
@@ -290,6 +291,16 @@ func xaAirRtFullMergedForms() any {
 	}
 	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 	return xaAppendFast(dlist, routines)
+}
+
+// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+func xaAirRtFullMergedForms() any {
+	return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines())
+}
+
+// Lazy variant keeping w1_num and w1_data_bytes compact routine bodies unexpanded until actually reachable.
+func xaAirRtFullMergedFormsLazy() any {
+	return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy())
 }
 
 // Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -338,8 +349,9 @@ func xaAirRtTargetAppleA64P(target any) any {
 	)
 }
 
-// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
-func xaAirRtFullMergedFormsFor(target any) any {
+// Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
+// local
+func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 	if alTruthy(xaAirRtTargetWindowsP(target)) {
 		dataList := []any{
 			xaAirRtCoreData(),
@@ -355,8 +367,8 @@ func xaAirRtFullMergedFormsFor(target any) any {
 		}
 		routineLists := []any{
 			xaAirRtCoreRoutines(),
-			xaAirRtW1nRoutines(),
-			xaAirRtW1dRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtW1nRoutinesLazy() }; return xaAirRtW1nRoutines() }(),
+			func() any { if alTruthy(lazyP) { return xaAirRtW1dRoutinesLazy() }; return xaAirRtW1dRoutines() }(),
 			xaAirRtW1dAeadNonx64Stubs(),
 			xaAirRtW1dModexpNonx64Stubs(),
 			xaAirRtW1sRoutines(),
@@ -372,7 +384,7 @@ func xaAirRtFullMergedFormsFor(target any) any {
 		routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 		return xaAppendFast(dlist, routines)
 	} else {
-		f0 := xaAirRtFullMergedForms()
+		f0 := func() any { if alTruthy(lazyP) { return xaAirRtFullMergedFormsLazy() }; return xaAirRtFullMergedForms() }()
 		f1 := func() any {
 			if alTruthy(xaAirRtTargetX64SysvP(target)) {
 				return f0
@@ -390,6 +402,16 @@ func xaAirRtFullMergedFormsFor(target any) any {
 			return xaAppendFast(f1, xaAirRtPalFfiBmi2Nonx64Stubs())
 		}
 	}
+}
+
+// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
+func xaAirRtFullMergedFormsFor(target any) any {
+	return xaAirRtFullMergedFormsForOpt(target, nil)
+}
+
+// Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable.
+func xaAirRtFullMergedFormsForLazy(target any) any {
+	return xaAirRtFullMergedFormsForOpt(target, true)
 }
 
 // Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -428,7 +450,7 @@ func xaAirRtHdrLblLoop(forms any, acc any) any {
 
 // Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
 func xaAirRtFullFnLblMap() any {
-	return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(xaAirRtFullMergedForms(), map[any]any{}))
+	return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(xaAirRtFullMergedFormsLazy(), map[any]any{}))
 }
 
 // Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
@@ -1439,6 +1461,13 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 			return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
 		} else if (!pairp(form)) {
 			return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
+		} else if alEq(alHead(form), alSym("xa-lazy-rt")) {
+			return xaAirRtRawScanBody(
+				xaObjWasmBs(xaAirRtW1nExpandLazyBody([]any{form}), rem),
+				target,
+				bcloTbl,
+				acc,
+			)
 		} else if (!alTruthy(xaAirProperListP(form))) {
 			return xaAirRtRawScanBody(alCons(alHead(form), alCons(alTail(form), rem)), target, bcloTbl, acc)
 		} else {
@@ -1617,7 +1646,7 @@ func xaAirRtRawWorklist(wl any, visited any, aliasM any, bodyM any, target any, 
 			} else {
 				visited1 := xaSbPut(cname, true, visited)
 				bh := xaSbGet(cname, bodyM)
-				refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(alTail(bh), target, bcloTbl, nil) }()
+				refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(alTail(bh)), target, bcloTbl, nil) }()
 				return xaAirRtRawWorklist(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl)
 			}
 		}
@@ -1635,7 +1664,7 @@ func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
 			return xaAirRtRawFilterForms(
 				alTail(forms),
 				visited,
-				func() any { if (xaSbGet(nm, visited) == nil) { return acc }; return alCons(f, acc) }(),
+				func() any { if (xaSbGet(nm, visited) == nil) { return acc }; return alCons(xaAirRtW1nExpandIfLazy(f), acc) }(),
 			)
 		} else {
 			return xaAirRtRawFilterForms(alTail(forms), visited, alCons(f, acc))
