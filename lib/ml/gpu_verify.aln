@@ -119,10 +119,8 @@
 
   ;; Returns t iff two map-sets a and b contain the exact same key set.
   (def- set-eq ((a any) (b any)) -> bool
-    (let ((ka (map-keys a))
-          (kb (map-keys b)))
-      (and (fx= (length ka) (length kb))
-           (keys-subset-p ka b))))
+    (and (fx= (len a) (len b))
+         (keys-subset-p (map-keys a) b)))
 
   ;; Joins branch variable version maps, allocating a fresh version ID from vc whenever va != vb.
   (def- merge-ver-join-loop ((ks (list any)) (a any) (b any) (acc any) (vc i64)) -> (pair any i64)
@@ -205,12 +203,32 @@
       ((not (ir/expr-pure-non-trapping-p (car es))) t)
       (t (any-expr-impure-p (cdr es)))))
 
-  ;; Adds cp.async source slice sname, and every mutable slice :alias-declared with it, to set gs.
+  ;; Performs one undirected closure step over :alias pairs, returning (cons next-gs changed-p).
+  (def- alias-closure-step ((gs any) (xs (list (pair str str))) (changed bool)) -> (pair any bool)
+    (if (null xs)
+      (cons gs changed)
+      (let* ((a (car xs))
+             (ro (car a))
+             (mut (cdr a))
+             (has-ro (has gs ro))
+             (has-mut (has gs mut)))
+        (cond
+          ((and has-ro (not has-mut))
+           (alias-closure-step (put gs mut t) (cdr xs) t))
+          ((and has-mut (not has-ro))
+           (alias-closure-step (put gs ro t) (cdr xs) t))
+          (t (alias-closure-step gs (cdr xs) changed))))))
+
+  ;; Iterates alias-closure-step until the connected component of pending cp.async sources converges.
+  (def- alias-closure-fp ((gs any) (aliases (list (pair str str)))) -> any
+    (let ((r (alias-closure-step gs aliases nil)))
+      (if (cdr r)
+        (alias-closure-fp (car r) aliases)
+        (car r))))
+
+  ;; Adds cp.async source slice sname and every slice in its transitive :alias component to set gs.
   (def- add-cp-async-src ((gs any) (sname str) (aliases (list (pair str str)))) -> any
-    (if (null aliases)
-      (put gs sname t)
-      (let ((a (car aliases)))
-        (add-cp-async-src (if (equal (car a) sname) (put gs (cdr a) t) gs) sname (cdr aliases)))))
+    (alias-closure-fp (put gs sname t) aliases))
 
   ;; Rejects a global write to sname while a pending cp.async may still read that memory: the async
   ;; copy is unordered with later same-thread stores until cp-async-wait completes, so it is a WAR race.
