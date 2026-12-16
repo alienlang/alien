@@ -575,7 +575,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_equal_bool") ||
                     (rt_name == "rt_ffi_crc32c")) {
                     2
-                } else if ((rt_name == "rt_b_map_fold") || (rt_name == "rt_ryu_format")) {
+                } else if ((rt_name == "rt_b_map_fold") || (rt_name == "rt_ryu_format") || (rt_name == "rt_ffi_crc32")) {
                     3
                 } else {
                     -1

@@ -756,7 +756,7 @@ func xaAirLR1wBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tm: Any?, _ acc: Any
     }
 }
 
-/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
+/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
 private func xaAirLR1wNeedInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ mask: Int64) -> Int64 {
     if (i >= n || mask == 7) {
         return mask
@@ -764,13 +764,20 @@ private func xaAirLR1wNeedInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ mask: I
         let ins = insts[Int(i)]
         let o0 = (vecp(ins) ? ins[2] : xaAirInstOp(ins))
         let op = (stringp(o0) ? o0 : String(o0))
+        let c0 = (Int64(op.count) >= 5 ? charCodeAt(op, 0) : 0)
+        let c2 = (c0 == 108 ? charCodeAt(op, 2) : 0)
         let m1 = ({
-            if (op == "l.mul" || op == "l.mul.ovf") {
+            if (c2 == 109 && (op == "l.mul" || op == "l.mul.ovf")) {
                 return mask | 1
-            } else if op == "l.fix.word" {
+            } else if (c2 == 102 && op == "l.fix.word") {
                 return mask | 2
-            } else if op == "l.sar" {
-                return mask | 4
+            } else if (c2 == 115 && op == "l.sar" && (mask & 4) == 0) {
+                let `as` = xaAirInstArgs(ins)
+                if (pairp(`as`) && pairp(`as`.1) && nth(1, `as`) == ["imm-i", 3]) {
+                    return mask | 4
+                } else {
+                    return mask
+                }
             } else {
                 return mask
             }
@@ -795,21 +802,28 @@ private func xaAirLR1wNeedsMask(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ mask:
 /// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
 /// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 func xaAirLR1wFn(_ fn: Any?) -> Any? {
+    return xaAirLR1wFnEx(fn, nil)
+}
+
+/// Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+func xaAirLR1wFnEx(_ fn: Any?, _ rt0P: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = xaAirVNblks(blocks)
     let mask = (nb == 0 ? 0 : xaAirLR1wNeedsMask(blocks, 0, nb, 0))
     if (!((mask & 3) == 3) && !((mask & 5) == 5)) {
         return fn
     } else {
-        let fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-        let smBs = ((mask & 4) == 0 ? nil : xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)))
+        let needSm = !((mask & 4) == 0)
+        let smR = (!(needSm != nil) ? nil : xaAirLR1wSarmulRun(blocks, nb, xaAirFnBlkidx(fn)))
+        let smBs = (pairp(smR) ? smR.0 : nil)
+        let smFx = (pairp(smR) ? smR.1 : nil)
         let fn1 = (smBs == nil ? fn : xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn)))
         let bs1 = xaAirFnBlocks(fn1)
-        let fxIn1 = ((smBs == nil || !((mask & 3) == 3)) ? fxIn : xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1)))
         let tm = ({
             if !((mask & 3) == 3) {
                 return [:]
             } else {
+                let fxIn1 = ((!(rt0P != nil) && smBs == nil && smFx != nil) ? smFx : xaAirLR1wFxRunEx(bs1, nb, xaAirFnBlkidx(fn1), rt0P))
                 let preds0: [AnyHashable: Any] = [:].merging([xaAirBlkName(bs1[0]): (1, -1)]) { _, new in new } // !unique
                 let preds = xaAirLR1wPreds(bs1, 0, nb, preds0)
                 return xaAirLR1wTaintFix(bs1, nb, fn1, preds, [:], fxIn1)
@@ -1529,10 +1543,19 @@ func xaAirH2lBuildDataKinds(_ data: Any?, _ acc: Any?) -> Any? {
                         let u64 = nv % "18446744073709551616" /* BigInt */
                         let i64v = (u64 >= "9223372036854775808" /* BigInt */ ? u64 - "18446744073709551616" /* BigInt */ : u64)
                         let acc2 = xaSbPut("$i:" + nth(0, d), i64v, acc1)
+                        let acc3 = ({
+                            if nv < -1152921504606846976 {
+                                return xaSbPut("$has-bs", true, xaSbPut("$bs:" + nth(0, d), -1, acc2))
+                            } else if nv > 1152921504606846975 {
+                                return xaSbPut("$has-bs", true, xaSbPut("$bs:" + nth(0, d), 1, acc2))
+                            } else {
+                                return acc2
+                            }
+                        }())
                         if (nv >= 0 && nv < "18446744073709551616" /* BigInt */) {
-                            return xaSbPut("$u:" + nth(0, d), true, acc2)
+                            return xaSbPut("$u:" + nth(0, d), true, acc3)
                         } else {
-                            return acc2
+                            return acc3
                         }
                     } else {
                         return acc1
@@ -2662,56 +2685,6 @@ func xaAirH2lEmitGenArith(_ info: Any?, _ aOp: Any?, _ bOp: Any?, _ dst: Any?, _
             nil,
             xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [svr.0], src), svr.1)
         )
-    }
-}
-
-/// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
-func xaAirH2lEmitGenCmp(_ info: Any?, _ aOp: Any?, _ bOp: Any?, _ dst: Any?, _ aFix: Any?, _ bFix: Any?, _ aConst: Any?, _ bConst: Any?, _ st: Any?) -> Any? {
-    if (xaAirH2lStSzP(st) != nil && !(xaAirH2lStSzWasmP(st) != nil) && !(aFix != nil && bFix != nil)) {
-        return xaAirH2lEmitGenCmpRt(nth(1, info), aOp, bOp, dst, st)
-    } else {
-        let lcmp = nth(0, info)
-        let rtLbl = nth(1, info)
-        let src = xaAirH2lStSrc(st)
-        let ar = xaAirH2lFxUnbox(aOp, aConst, st)
-        let waOp = ar.0
-        let br = xaAirH2lFxUnbox(bOp, bConst, ar.1)
-        let wbOp = br.0
-        let cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, br.1)
-        let okV = cr.0
-        let st1 = cr.1
-        if okV == nil {
-            return xaAirH2lEmitDst(dst, "b1", lcmp, [waOp, wbOp], nil, st1)
-        } else {
-            let brf = xaAirH2lFreshBlk(st1)
-            let fblk = brf.0
-            let brs = xaAirH2lFreshBlk(brf.1)
-            let sblk = brs.0
-            let brj = xaAirH2lFreshBlk(brs.1)
-            let jblk = brj.0
-            let st3 = xaAirH2lOpenBlk(
-                fblk,
-                nil,
-                nil,
-                xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, nil, sblk, nil, src), brj.1)
-            )
-            let fcr = xaAirH2lEmitFresh("b1", lcmp, [waOp, wbOp], st3)
-            let st5 = xaAirH2lOpenBlk(
-                sblk,
-                nil,
-                ["cold"],
-                xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [fcr.0], src), fcr.1)
-            )
-            let srr = xaAirH2lEmitFresh("val", "call.rt", [["imm-sym", rtLbl], aOp, bOp], st5)
-            let swr = xaAirH2lEmitFresh("i64", "l.val.bits", [["var", srr.0]], srr.1)
-            let scr = xaAirH2lEmitFresh("b1", "l.ne", [["var", swr.0], ["imm-i", 7]], swr.1)
-            return xaAirH2lOpenBlk(
-                jblk,
-                [[dst, "b1", nil]],
-                nil,
-                xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [scr.0], src), scr.1)
-            )
-        }
     }
 }
 

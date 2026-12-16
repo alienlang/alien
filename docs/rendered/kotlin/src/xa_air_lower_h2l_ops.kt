@@ -5853,7 +5853,19 @@ private fun xaAirH2lLowerArithOrRt(ins: Any?, op: Any?, dsts: Any?, origArgs: An
                     return xaAirH2lEmitGenArith(gai, nth(0L, args), nth(1L, args), dst, kfix0, kfix1, aConst, bConst, st0)
                 }
                 gci != null -> {
-                    return xaAirH2lEmitGenCmp(gci, nth(0L, args), nth(1L, args), dst, kfix0, kfix1, aConst, bConst, st0)
+                    return xaAirH2lEmitGenCmp(
+                        gci,
+                        nth(0L, args),
+                        nth(1L, args),
+                        dst,
+                        kfix0,
+                        kfix1,
+                        aConst,
+                        bConst,
+                        valtbl,
+                        blocks,
+                        st0
+                    )
                 }
                 (op == "h.div" || op == "h.mod") -> {
                     return xaAirH2lEmitGenDivmod(

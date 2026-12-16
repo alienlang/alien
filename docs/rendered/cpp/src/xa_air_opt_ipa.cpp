@@ -5354,7 +5354,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     (op == int64_t{264}) ||
     (op == int64_t{265}) ||
     ((op >= int64_t{268}) && (op <= int64_t{270})) ||
-    ((op >= int64_t{273}) && (op <= int64_t{276}))) {
+    ((op >= int64_t{273}) && (op <= int64_t{278}))) {
     return true;
   } else if ((op == int64_t{79}) ||
     (op == int64_t{81}) ||
@@ -5667,7 +5667,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (op == int64_t{264}) ||
       (op == int64_t{265}) ||
       ((op >= int64_t{268}) && (op <= int64_t{270})) ||
-      ((op >= int64_t{273}) && (op <= int64_t{276}))) {
+      ((op >= int64_t{273}) && (op <= int64_t{278}))) {
       return true;
     } else if ((op == int64_t{18}) ||
       (op == int64_t{19}) ||

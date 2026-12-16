@@ -973,6 +973,16 @@ fn xav_amir_check_avx2_lane(ins: Val, fn_name: String, idx: i64, op: i64, alen: 
         } else {
             concat(fn_name, "@", idx.to_string(), ": invalid vpblendd operand in op 276")
         }
+    } else if (op == 278) {
+        if ((alen == 5) &&
+            al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+            al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+            al_truthy(&(xav_reg_ok_p(xav_i3(ins)))) &&
+            al_truthy(&(xav_reg_ok_p(xav_i4(ins))))) {
+            None
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid vpblendvb operand in op 278")
+        }
     } else if ((alen == 4) &&
         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -997,12 +1007,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 276) ||
+            (op > 278) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..276: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..278: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -1051,7 +1061,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 => {
                     xav_check_fpx_inst(ins, fn_name, idx, op, alen)
                 }
-                172 | 174 | 175 | 176 | 212 | 213 | 249 | 250 | 251 | 252 | 264 | 268 | 269 | 273 => {
+                172 | 174 | 175 | 176 | 212 | 213 | 249 | 250 | 251 | 252 | 264 | 268 | 269 | 273 | 277 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -1235,7 +1245,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid SSE/SSSE3 xxi imm8 operand in op ", op.to_string())
                     }
                 }
-                257 | 258 | 270 | 276 => {
+                257 | 258 | 270 | 276 | 278 => {
                     xav_amir_check_avx2_lane(ins, fn_name, idx, op, alen)
                 }
                 161 | 162 => {
@@ -1515,8 +1525,8 @@ pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String,
     }
 }
 
-/// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
-/// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
+/// True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`),
+/// F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 // local
 fn xav_amir_has_fpx_op_p(insts: Vec<Val>) -> bool {
     if insts.is_none() {
@@ -1537,7 +1547,13 @@ fn xav_amir_has_fpx_op_p(insts: Vec<Val>) -> bool {
                                 (op == 176) ||
                                 (
                                     (op == 215) ||
-                                    ((op == 216) || ((op == 225) || ((op == 226) || ((op == 262) || ((op == 264) || (op == 265))))))
+                                    (
+                                        (op == 216) ||
+                                        (
+                                            (op == 225) ||
+                                            ((op == 226) || ((op == 262) || ((op == 264) || ((op == 265) || ((op == 277) || (op == 278))))))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -1621,7 +1637,7 @@ fn xav_fpx_sm_kill(sm: HashMap<Val, Val>, ks: Vec<Val>, wdisp: i64, acc: HashMap
 // local
 fn xav_fpx_keep_flags_p(op: i64) -> bool {
     match op {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 14 | 15 | 16 | 17 | 18 | 19 | 79 | 80 | 142 | 259 | 273 | 274 | 275 | 276 => {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 14 | 15 | 16 | 17 | 18 | 19 | 79 | 80 | 142 | 259 | 273 | 274 | 275 | 276 | 277 | 278 => {
             true
         }
         _ => {
@@ -1634,7 +1650,7 @@ fn xav_fpx_keep_flags_p(op: i64) -> bool {
 // local
 fn xav_fpx_keep_sm_p(op: i64) -> bool {
     match op {
-        0 | 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 76 | 79 | 80 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 97 | 140 | 141 | 163 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 | 260 | 262 | 263 | 264 | 265 | 266 | 268 | 269 | 270 | 271 | 272 | 273 | 274 | 275 | 276 => {
+        0 | 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 76 | 79 | 80 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 97 | 140 | 141 | 163 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 | 260 | 262 | 263 | 264 | 265 | 266 | 268 | 269 | 270 | 271 | 272 | 273 | 274 | 275 | 276 | 277 | 278 => {
             true
         }
         _ => {
@@ -1849,8 +1865,8 @@ fn xav_amir_fpx_wl(wl: Vec<Val>, iv: Vec<Val>, n: i64, l2i: HashMap<Val, Val>, j
     }
 }
 
-/// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
-/// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
+/// Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278`), F16C (`225/226`),
+/// SSE4.1 (`262`), and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 // local
 fn xav_amir_fpx_check_sites(iv: Vec<Val>, states: Vec<Val>, i: i64, n: i64, fn_name: String) -> Option<String> {
     if (i >= n) {
@@ -1864,7 +1880,9 @@ fn xav_amir_fpx_check_sites(iv: Vec<Val>, states: Vec<Val>, i: i64, n: i64, fn_n
             (op == 175) ||
             (op == 176) ||
             (op == 215) ||
-            (op == 216)) { 1 } else { (if ((op == 225) || (op == 226)) { 2 } else { (if (op == 262) { 4 } else { (if ((op == 264) || (op == 265)) { 8 } else { 0 }) }) }) });
+            (op == 216) ||
+            (op == 277) ||
+            (op == 278)) { 1 } else { (if ((op == 225) || (op == 226)) { 2 } else { (if (op == 262) { 4 } else { (if ((op == 264) || (op == 265)) { 8 } else { 0 }) }) }) });
         if (need == 0) {
             xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
         } else {
@@ -2772,7 +2790,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 276) ||
+            (op > 278) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||

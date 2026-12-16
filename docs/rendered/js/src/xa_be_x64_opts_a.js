@@ -617,6 +617,8 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return live;
     }
@@ -750,6 +752,8 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM, lcallP) {
       case 274n:
       case 275n:
       case 276n:
+      case 277n:
+      case 278n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM, lcallP);
       }
@@ -2549,6 +2553,8 @@ function xaBeX64LvStraightRwMask(ins) {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return 0n;
     }

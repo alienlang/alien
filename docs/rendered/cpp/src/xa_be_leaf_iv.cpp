@@ -3013,16 +3013,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
           } else {
             return nullptr;
           }
+        } else if (al_equal(wty, "i8")) {
+          return (xa_be_leaf_iv_uhi(av) <= int64_t{255});
+        } else if (al_equal(wty, "i16")) {
+          return (xa_be_leaf_iv_uhi(av) <= int64_t{65535});
+        } else if (al_equal(wty, "i32")) {
+          return (xa_be_leaf_iv_uhi(av) <= int64_t{4294967295LL});
         } else {
-          if (al_equal(wty, "i8")) {
-            return (xa_be_leaf_iv_uhi(av) <= int64_t{255});
-          } else if (al_equal(wty, "i16")) {
-            return (xa_be_leaf_iv_uhi(av) <= int64_t{65535});
-          } else if (al_equal(wty, "i32")) {
-            return (xa_be_leaf_iv_uhi(av) <= int64_t{4294967295LL});
-          } else {
-            return nullptr;
-          }
+          return nullptr;
         }
       }();
     }
@@ -3133,7 +3131,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_equal(sym, "rt_ffi_write_leb128") ||
             al_equal(sym, "rt_ffi_write_zigzag")) {
             return xa_be_leaf_iv_sv(true, int64_t{-8}, int64_t{2147483648LL}, true);
-          } else if (al_equal(sym, "rt_ffi_crc32c")) {
+          } else if (al_equal(sym, "rt_ffi_crc32") || al_equal(sym, "rt_ffi_crc32c")) {
             return xa_be_leaf_iv_sv(true, int64_t{0}, int64_t{34359738360LL}, true);
           } else if (al_equal(sym, "rt_ffi_memset") ||
             al_equal(sym, "rt_ffi_memcpy") ||

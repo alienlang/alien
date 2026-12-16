@@ -3989,7 +3989,7 @@ fn xa_be_x64_ovf_slot_safe_p(op: Val, ins: Val) -> Val {
         (op == 264) ||
         (op == 265) ||
         ((op >= 268) && (op <= 270)) ||
-        ((op >= 273) && (op <= 276))) {
+        ((op >= 273) && (op <= 278))) {
         true
     } else if ((op == 79) ||
         (op == 81) ||
@@ -4238,7 +4238,7 @@ fn xa_be_x64_tc_ovf_bad_rbp_op_p(op: Val, ins: Val) -> Val {
         (op == 264) ||
         (op == 265) ||
         ((op >= 268) && (op <= 270)) ||
-        ((op >= 273) && (op <= 276))) { true } else { (if ((op == 18) ||
+        ((op >= 273) && (op <= 278))) { true } else { (if ((op == 18) ||
         (op == 19) ||
         (op == 57) ||
         (op == 58) ||

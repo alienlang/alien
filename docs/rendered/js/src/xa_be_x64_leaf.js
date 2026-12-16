@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1270,13 +1270,13 @@ function xaBeX64LeafIndex(funcs, irs, m) {
 
 /**
  * Tail-recursively emit each export's trampoline, emitting shared cold TC/gs helpers only when at least one declined
- * export actually references them (`used-out-p`).
+ * export actually references them (`used-out-p`). When `align-p` (`--lib -O2` only), 16B-align each export entry.
  */
 function xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, acc) {
-  return xaBeX64EmitExportCTrampsLoopOpt2(exps, libPfx, td, fnLblMap, idx, outP, null, acc);
+  return xaBeX64EmitExportCTrampsLoopOpt2(exps, libPfx, td, fnLblMap, idx, outP, null, null, acc);
 }
 
-function xaBeX64EmitExportCTrampsLoopOpt2(exps, libPfx, td, fnLblMap, idx, outP, usedOutP, acc) {
+function xaBeX64EmitExportCTrampsLoopOpt2(exps, libPfx, td, fnLblMap, idx, outP, usedOutP, alignP, acc) {
   if ((exps === null)) {
     const base = xaObjFlattenIrsRev(reverse(acc), null);
     if ((al_truthy(outP) && al_truthy(usedOutP))) {
@@ -1288,17 +1288,21 @@ function xaBeX64EmitExportCTrampsLoopOpt2(exps, libPfx, td, fnLblMap, idx, outP,
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
     const lir = ((idx === null) ? null : xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td));
-    const tir = ((lir === null) ? xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP) : lir);
-    return xaBeX64EmitExportCTrampsLoopOpt2(tail(exps), libPfx, td, fnLblMap, idx, outP, true, cons(tir, acc));
+    const tir0 = ((lir === null) ? xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP) : lir);
+    const tir = (
+      (al_truthy(alignP) && pairp(tir0) && (!(al_equal(head(tir0), [51n]))))
+        ? cons([51n], tir0)
+        : tir0
+    );
+    return xaBeX64EmitExportCTrampsLoopOpt2(tail(exps), libPfx, td, fnLblMap, idx, outP, true, alignP, cons(tir, acc));
   }
 }
 
 /**
- * Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
- * qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
- * outlined cold TC save/restore and `gs:` restore helpers across exports.
+ * Emit the export-c trampolines of an x86-64 relocatable object for target td, optionally 16B-aligning each export
+ * entry under strict `--lib -O2` (`align-p`).
  */
-function xaBeX64EmitExportCTrampsTdData(exps, libPfx, td, fnLblMap, libP, funcs, irs, modData) {
+function xaBeX64EmitExportCTrampsTdDataOpt(exps, libPfx, td, fnLblMap, libP, funcs, irs, modData, alignP) {
   const outP = (pairp(exps) && al_bool((!((!(td === null)) && al_truthy(xaTgtWin64AbiP(td))))));
   const idx0 = (
     (al_truthy(libP) && al_truthy(xaBeX64LeafTargetP(td)))
@@ -1309,7 +1313,11 @@ function xaBeX64EmitExportCTrampsTdData(exps, libPfx, td, fnLblMap, libP, funcs,
     (al_len(modData) >= 4n) &&
     al_eq(al_vec_ref(modData, 0n), sym("leaf-mod-data"))) ? modData : xaBeLeafModDataPack(modData)));
   const idx = ((al_truthy(idx0) && al_truthy(md)) ? mapPut(idx0, sym("xa-leaf-mod-data"), md) : idx0);
-  return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, null);
+  return xaBeX64EmitExportCTrampsLoopOpt2(exps, libPfx, td, fnLblMap, idx, outP, null, alignP, null);
+}
+
+function xaBeX64EmitExportCTrampsTdData(exps, libPfx, td, fnLblMap, libP, funcs, irs, modData) {
+  return xaBeX64EmitExportCTrampsTdDataOpt(exps, libPfx, td, fnLblMap, libP, funcs, irs, modData, null);
 }
 
 function xaBeX64EmitExportCTrampsTd(exps, libPfx, td, fnLblMap, libP, funcs, irs) {
@@ -1953,6 +1961,8 @@ function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.div") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.xor") ||

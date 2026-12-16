@@ -424,6 +424,10 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
   - **Signature:** `int i64 i64-vec -> i64`
   - **Cap:** `!ffi`
   - **Behavior:** Bulk `memcpy` from `i64-vec` `v` into `ptr[0..cap*8)`; null-checked, `(len v) <= cap`. Returns `(len v)`.
+- **`(ffi-crc32 ptr n seed)`:**
+  - **Signature:** `int i64 int -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Zero-copy hardware-accelerated IEEE 802.3 CRC32 (PCLMULQDQ/VPCLMULQDQ on x86-64, PMULL/PMULL2 on AArch64, slice-by-8 scalar fallback on Wasm32/Windows/short buffers) over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`, caller must provide readable native memory for the span) with low-32-bit `seed`; returns unsigned 32-bit CRC32 matching `(crc32-ieee-str seed (ffi-read-str ptr n) 0 n)`.
 - **`(ffi-crc32c ptr n)`:**
   - **Signature:** `int i64 -> i64`
   - **Cap:** `!ffi`

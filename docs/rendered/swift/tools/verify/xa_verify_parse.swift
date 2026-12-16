@@ -1074,6 +1074,7 @@ func xanImpureOpP(_ sym: Any?) -> Any? {
             s == "ffi-read-i32-vec-into!" ||
             s == "ffi-write-i32-vec" ||
             s == "ffi-read-bytes-into!" ||
+            s == "ffi-crc32" ||
             s == "ffi-crc32c" ||
             s == "ffi-xxh64" ||
             s == "ffi-find-byte" ||

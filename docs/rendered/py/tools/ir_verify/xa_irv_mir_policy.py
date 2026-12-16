@@ -675,7 +675,10 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                         al_equal(lbl, "rt_ffi_clear_last_err") or
                         (
                             al_equal(lbl, "rt_ffi_copy_at") or
-                            (al_equal(lbl, "rt_ffi_crc32c") or al_equal(lbl, "rt_ffi_cstr_to_val"))
+                            (
+                                al_equal(lbl, "rt_ffi_crc32") or
+                                (al_equal(lbl, "rt_ffi_crc32c") or al_equal(lbl, "rt_ffi_cstr_to_val"))
+                            )
                         )
                     )
                 )
@@ -1911,6 +1914,8 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
                 return 0
             elif (al_equal(nm, "rt_ffi_cleanup_unwind") or al_equal(nm, "rt_ffi_cstr_to_val")):
                 return 1
+            elif al_equal(nm, "rt_ffi_crc32"):
+                return 3
             elif al_equal(nm, "rt_ffi_crc32c"):
                 return 2
             elif al_equal(nm, "rt_ffi_copy_at"):

@@ -4443,6 +4443,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(
         al_sym("attrs"),
         al_sym("noguard"),
+        al_sym("no-tc"),
         al_sym("noinline"),
         al_sym("x64-hw-leaf"),
         al_sym("a64-media-hw")
@@ -4463,6 +4464,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(
         al_sym("attrs"),
         al_sym("noguard"),
+        al_sym("no-tc"),
         al_sym("noinline"),
         al_sym("x64-hw-leaf"),
         al_sym("a64-media-hw")
@@ -4495,7 +4497,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Wave 1 fd/media/u8-vec AIR routine bundle part 3.
 // local
 [[nodiscard]] AlVal xa_air_rt_w1f_part_03() {
-  return sexp(sexp(al_sym("routine"), "rt_w1f_media_hw_flags", nullptr, al_sym("->"), sexp(al_sym("i64")), sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+  return sexp(sexp(al_sym("routine"), "rt_w1f_media_hw_flags", nullptr, al_sym("->"), sexp(al_sym("i64")), sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")), sexp(
     al_sym("impl"),
     sexp(
       al_sym("wasm32"),
@@ -4842,7 +4844,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(al_sym("seed"), al_sym("i64")),
     sexp(al_sym("base"), al_sym("i64")),
     sexp(al_sym("len"), al_sym("i64"))
-  ), al_sym("->"), sexp(al_sym("i64")), sexp(al_sym("attrs"), al_sym("noguard")), sexp(
+  ), al_sym("->"), sexp(al_sym("i64")), sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")), sexp(
     al_sym("impl"),
     sexp(
       al_sym("wasm32"),
@@ -5156,7 +5158,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     al_sym("->"),
     sexp(al_sym("i64")),
-    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noinline")),
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc"), al_sym("noinline")),
     sexp(
       al_sym("if"),
       sexp(al_sym("=="), al_sym("f"), int64_t{0}),
@@ -5226,7 +5228,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     al_sym("->"),
     sexp(al_sym("i64")),
-    sexp(al_sym("attrs"), al_sym("noguard")),
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
     sexp(
       al_sym("impl"),
       sexp(
@@ -6878,17 +6880,62 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       al_sym("sp"),
                       int64_t{16}
                     )
-                  ),
-                  sexp(
-                    al_sym("v3"),
-                    sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-                    sexp(
-                      al_sym("vload"),
-                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-                      al_sym("sp"),
-                      sexp(al_sym("-"), al_sym("n"), int64_t{32})
-                    )
                   )
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("u>"), al_sym("n"), int64_t{48}),
+                  sexp(
+                    al_sym("let"),
+                    sexp(
+                      sexp(
+                        al_sym("v3"),
+                        sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                        sexp(
+                          al_sym("vload"),
+                          sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                          al_sym("sp"),
+                          int64_t{32}
+                        )
+                      )
+                    ),
+                    sexp(
+                      al_sym("vstore"),
+                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                      al_sym("dp"),
+                      sexp(al_sym("-"), al_sym("n"), int64_t{16}),
+                      al_sym("v1")
+                    ),
+                    sexp(
+                      al_sym("vstore"),
+                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                      al_sym("dp"),
+                      int64_t{32},
+                      al_sym("v3")
+                    ),
+                    sexp(
+                      al_sym("vstore"),
+                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                      al_sym("dp"),
+                      int64_t{16},
+                      al_sym("v2")
+                    ),
+                    sexp(
+                      al_sym("vstore"),
+                      sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                      al_sym("dp"),
+                      int64_t{0},
+                      al_sym("v0")
+                    ),
+                    sexp(al_sym("ret"), al_sym("dst"))
+                  )
+                ),
+                sexp(
+                  al_sym("vstore"),
+                  sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+                  al_sym("dp"),
+                  sexp(al_sym("-"), al_sym("n"), int64_t{16}),
+                  al_sym("v1")
                 ),
                 sexp(
                   al_sym("vstore"),
@@ -6901,17 +6948,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   al_sym("vstore"),
                   sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
                   al_sym("dp"),
-                  sexp(al_sym("-"), al_sym("n"), int64_t{32}),
-                  al_sym("v3")
-                )
+                  int64_t{0},
+                  al_sym("v0")
+                ),
+                sexp(al_sym("ret"), al_sym("dst"))
               )
-            ),
-            sexp(
-              al_sym("vstore"),
-              sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
-              al_sym("dp"),
-              int64_t{0},
-              al_sym("v0")
             ),
             sexp(
               al_sym("vstore"),
@@ -6919,6 +6960,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_sym("dp"),
               sexp(al_sym("-"), al_sym("n"), int64_t{16}),
               al_sym("v1")
+            ),
+            sexp(
+              al_sym("vstore"),
+              sexp(al_sym("vec"), al_sym("i8"), int64_t{16}),
+              al_sym("dp"),
+              int64_t{0},
+              al_sym("v0")
             ),
             sexp(al_sym("ret"), al_sym("dst"))
           )

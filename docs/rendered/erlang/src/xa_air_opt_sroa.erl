@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 297 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 299 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_sroa_key/2, xa_air_sroa_imm_int/1, xa_air_sroa_imm_type/1, xa_air_sroa_dst1/1, xa_air_sroa_op_ok_p/2, xa_air_sroa_mk_root/8, xa_air_sroa_r_kind/1, xa_air_sroa_r_tag/1, xa_air_sroa_r_hdr/1, xa_air_sroa_r_slots/1, xa_air_sroa_r_elems/1, xa_air_sroa_hdr_kind/1, xa_air_sroa_kind_test/2, xa_air_sroa_fact_test/2, xa_air_sroa_count_refs/3, xa_air_sroa_scan_allocs/5, xa_air_sroa_scan_ptr_uses/6, xa_air_sroa_store_slots/8, xa_air_sroa_alloc_root/5, xa_air_sroa_vec_slots/3, xa_air_sroa_value_root/3, xa_air_sroa_scan_values/5, xa_air_sroa_add_alloc_roots/4, xa_air_sroa_values_loop/4, xa_air_sroa_ptr_loop/5, xa_air_sroa_allocs_loop/4, xa_air_sroa_discover/2, xa_air_sroa_edges/2, xa_air_sroa_inst_targets/4, xa_air_sroa_mark_edge_targets/2, xa_air_sroa_cfg_loop/5, xa_air_sroa_alias_fwds/3, xa_air_sroa_common_root/4, xa_air_sroa_alias_bparams/8, xa_air_sroa_arg_lens_p/2, xa_air_sroa_alias_blocks/8, xa_air_sroa_alias_fix/7, xa_air_sroa_seed_alias/2, xa_air_sroa_op_root/3, xa_air_sroa_ci_of/2, xa_air_sroa_cv_of/2, xa_air_sroa_fold_i64/3, xa_air_sroa_fold_cmp/3, xa_air_sroa_fold_vcmp/3, xa_air_sroa_field_op/5, xa_air_sroa_hdr_load_p/2, xa_air_sroa_vec_len/1, xa_air_sroa_const_inst/4, xa_air_sroa_const_insts/6, xa_air_sroa_consts/8, xa_air_sroa_succ_names/2, xa_air_sroa_inst_succs/4, xa_air_sroa_edge_names/2, xa_air_sroa_reach/5, xa_air_sroa_alias_args/5, xa_air_sroa_alias_nested/4, xa_air_sroa_mark_bad/2, xa_air_sroa_use_action/6, xa_air_sroa_classify_insts/9, xa_air_sroa_classify_edge/6, xa_air_sroa_grp_edge_p/4, xa_air_sroa_param_name_at/3, xa_air_sroa_classify_term/4, xa_air_sroa_classify/9, xa_air_sroa_drop_bad/4, xa_air_sroa_solve/3, xa_air_sroa_grp_prop/4, xa_air_sroa_any_in_p/2, xa_air_sroa_del_all/2, xa_air_sroa_plan/5, xa_air_sroa_plan_dels/2, xa_air_sroa_plan_acts/3, xa_air_sroa_plan_aliases/5, xa_air_sroa_resolve/3, xa_air_sroa_subst_ops/3, xa_air_sroa_subst_blk_ref/2, xa_air_sroa_drop_args/6, xa_air_sroa_assq/2, xa_air_sroa_expand/4, xa_air_sroa_facts/4, xa_air_sroa_remat/4, xa_air_sroa_rw_insts/6, xa_air_sroa_rw_params/6, xa_air_sroa_rw_blocks/7, xa_air_sroa_blkidx/4, xa_air_sroa_round/2, xa_air_sroa_round_core/1, xa_air_sroa_apply/7, xa_air_sroa_plan_split/3, xa_air_sroa_spec_params/2, xa_air_sroa_cv_insts/4, xa_air_sroa_cv_scan/4, xa_air_sroa_op_const/2, xa_air_sroa_defs_insts/4, xa_air_sroa_defs_dsts/2, xa_air_sroa_defnames/4, xa_air_sroa_inc_edges/3, xa_air_sroa_inc_src/4, xa_air_sroa_src_lens_p/2, xa_air_sroa_gc_params/5, xa_air_sroa_gc_blocks/7, xa_air_sroa_arg_class/6, xa_air_sroa_gc_args_ok/6, xa_air_sroa_gc_sweep/7, xa_air_sroa_gc_fix/7, xa_air_sroa_gc_pairs_es/5, xa_air_sroa_gc_pairs/4, xa_air_sroa_lab_init/3, xa_air_sroa_lab_sweep/3, xa_air_sroa_lab_fix/3, xa_air_sroa_lab_groups/4, xa_air_sroa_gf_es/7, xa_air_sroa_gf/6, xa_air_sroa_slots_match/3, xa_air_sroa_shapes_ok/3, xa_air_sroa_slot_const/5, xa_air_sroa_slot_split/7, xa_air_sroa_on_cycle_p/3, xa_air_sroa_loop_grp_p/4, xa_air_sroa_mk_group/8, xa_air_sroa_mk_groups/10, xa_air_sroa_groups/8, xa_air_sroa_fnames/6, xa_air_sroa_spec_slots/2, xa_air_sroa_pseudo_root/3, xa_air_sroa_gx_params/6, xa_air_sroa_gx_feed/3, xa_air_sroa_gx_loop/5, xa_air_sroa_gx/5, xa_air_sroa_entry_split/1, xa_air_sroa_vp_map/3, xa_air_sroa_vp_params/4, xa_air_sroa_vplan/2, xa_air_sroa_vg_pure_p/3, xa_air_sroa_vg_tail/3, xa_air_sroa_vg_tails/5, xa_air_sroa_version_try/2, xa_air_sroa_insts_defs/4, xa_air_sroa_cl_names/4, xa_air_sroa_cl_maps/8, xa_air_sroa_cl_vars/3, xa_air_sroa_cl_ref/3, xa_air_sroa_cl_ops/4, xa_air_sroa_cl_dsts/3, xa_air_sroa_cl_insts/6, xa_air_sroa_cl_blocks/6, xa_air_sroa_vg_fresh/2, xa_air_sroa_vg_fresh_blk/1, xa_air_sroa_vg_emit/2, xa_air_sroa_vg_def/5, xa_air_sroa_vg_close/3, xa_air_sroa_vg_br/3, xa_air_sroa_vg_consts/5, xa_air_sroa_vg_loads/4, xa_air_sroa_vg_slot_op/4, xa_air_sroa_vg_stores/5, xa_air_sroa_vg_vec/6, xa_air_sroa_vg_build/3, xa_air_sroa_vg_ext/4, xa_air_sroa_ve_exts/5, xa_air_sroa_vg_exts/5, xa_air_sroa_ve_subargs/4, xa_air_sroa_ve_edge/4, xa_air_sroa_ve_ops/5, xa_air_sroa_ve_any_p/2, xa_air_sroa_chain_extend/2, xa_air_sroa_ce_blocks/6, xa_air_sroa_version/2, xa_air_sroa_fn_map/2, xa_air_sroa_clo_attrs_ok/1, xa_air_sroa_all_val_p/1, xa_air_sroa_lam_ok_p/1, xa_air_sroa_self_insts/4, xa_air_sroa_env_insts/8, xa_air_sroa_env_blocks/7, xa_air_sroa_keep_insts/6, xa_air_sroa_env_rebuild/6, xa_air_sroa_cap_params/5, xa_air_sroa_mk_like/4, xa_air_sroa_env_fn/3, xa_air_sroa_self_scan/4, xa_air_sroa_clo_kinds/1, xa_air_sroa_clo_name/4, xa_air_sroa_clo_insts/5, xa_air_sroa_clo_roots/5, xa_air_sroa_clo_alias_grps/7, xa_air_sroa_clo_alias_ps/3, xa_air_sroa_clo_alias/4, xa_air_sroa_clo_site/5, xa_air_sroa_clo_cls_insts/6, xa_air_sroa_clo_cls_term/4, xa_air_sroa_clo_cls/5, xa_air_sroa_clo_analyze/3, xa_air_sroa_clo_pick/2, xa_air_sroa_clo_hof_site/1, xa_air_sroa_inst_at/2, xa_air_sroa_drop_nth/3, xa_air_sroa_param_vars/2, xa_air_sroa_clo_call/4, xa_air_sroa_clo_reps/5, xa_air_sroa_clo_treps/8, xa_air_sroa_clo_drop/5, xa_air_sroa_clo_rw_insts/6, xa_air_sroa_clo_rw/7, xa_air_sroa_clo_apply/7, xa_air_sroa_no_tail_p/3, xa_air_sroa_has_tail_p/1, xa_air_sroa_hof_spec/7, xa_air_sroa_names_pend_p/2, xa_air_sroa_insts_pend_p/4, xa_air_sroa_refs_pend_p/4, xa_air_sroa_dead_clo_insts/6, xa_air_sroa_dead_clo_blks/6, xa_air_sroa_clo_hof/8, xa_air_sroa_clo_step/7, xa_air_sroa_clo_iter/7, xa_air_sroa_clo_fn/3, xa_air_sroa_clo_fns_loop/6, xa_air_sroa_clo_fns/2, xa_air_sroa_fn_loop/3, xa_air_sroa_has_vg_p/1, xa_air_sroa_vg_name_in_p/1, xa_air_opt_sroa_fn/1, xa_air_opt_sroa_inl_kinds_pack/1, xa_air_opt_sroa_inl_kinds_fast/3, xa_air_opt_sroa_inl_kinds/2, xa_air_sroa_traps_cold_p/3, xa_air_sroa_returns_fresh_p/3, xa_air_sroa_defined_fresh_p/4, xa_air_opt_sroa_inl_rt_p/2, xa_air_opt_sroa_fn_dk/2, xa_air_opt_h_fn_dk/2, xa_air_opt_h_fn_dk_lit/3, xa_air_bsw_op/1, xa_air_opt_l_bswap_fn/1, xa_air_opt_dp_keep_ptr_inv2/1, xa_air_opt_dp_track_rel/6, xa_air_opt_dp_eval_rel_ult/3, xa_air_uiv2_edges/6, xa_air_sroa_inc_pos/3, xa_air_opt_uiv2_fn_ex/1, xa_air_opt_uiv2_one_fn_ex/3]).
 
@@ -5311,6 +5311,66 @@ xa_air_bsw_scan_blks(Blocks, B, Nb, Defs, HasCand) ->
             xa_air_bsw_scan_blks(Blocks, al_wrap((B + 1)), Nb, al_car(R), al_cdr(R))
     end.
 
+%% Zero-allocation 5-bit pair mask check in `insts[i..n)` (1=or/xor, 2=shl/shr, 4=zext, 8=sar/trunc, 16=bswap):
+%% `xa-air-opt-l-bswap-fn` can only rewrite when `(m & 3) == 3`, `(m & 12) == 12`, or `(m & 16) != 0`.
+% local
+% -spec xa_air_bsw_cand_insts(list(), integer(), integer(), integer()) -> integer().
+xa_air_bsw_cand_insts(Insts, I, N, M) ->
+    case ((I >= N) orelse
+        ((M band 3) =:= 3) orelse
+        ((M band 12) =:= 12) orelse
+        (not ((M band 16) =:= 0))) of
+        true -> M;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = xa_air_bsw_op(Ins),
+            C2 = case ((al_len(Op) >= 4) andalso (al_at(Op, 0) =:= 108)) of
+                true -> al_at(Op, 2);
+                false -> 0
+            end,
+            Bit = case ((C2 =:= 111) andalso (Op =:= "l.or")) of
+                true -> 1;
+                false -> case ((C2 =:= 120) andalso (Op =:= "l.xor")) of
+                    true -> 1;
+                    false -> case ((C2 =:= 115) andalso ((Op =:= "l.shl") orelse (Op =:= "l.shr"))) of
+                        true -> 2;
+                        false -> case ((C2 =:= 122) andalso (Op =:= "l.zext")) of
+                            true -> 4;
+                            false -> case ((C2 =:= 115) andalso (Op =:= "l.sar")) of
+                                true -> 8;
+                                false -> case ((C2 =:= 116) andalso (Op =:= "l.trunc")) of
+                                    true -> 8;
+                                    false -> case ((C2 =:= 98) andalso (Op =:= "l.bswap")) of
+                                        true -> 16;
+                                        false -> 0
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            xa_air_bsw_cand_insts(Insts, al_wrap((I + 1)), N, (M bor Bit))
+    end.
+
+%% Zero-allocation early-exit check across `blocks[b..nb)` before allocating the `defs` HAMT map.
+% local
+% -spec xa_air_bsw_cand_blks(list(), integer(), integer(), integer()) -> boolean().
+xa_air_bsw_cand_blks(Blocks, B, Nb, M) ->
+    case (((M band 3) =:= 3) orelse ((M band 12) =:= 12) orelse (not ((M band 16) =:= 0))) of
+        true -> true;
+        false -> case (B >= Nb) of
+            true -> nil;
+            false -> Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_air_bsw_cand_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_bsw_cand_insts(Insts, 0, al_len(Insts), M)
+            )
+        end
+    end.
+
 %% Scan one block's instructions for `xa-air-bsw-scan-blks`.
 % local
 % -spec xa_air_bsw_scan_insts(list(), integer(), integer(), any(), any()) -> any().
@@ -5333,7 +5393,11 @@ xa_air_bsw_scan_insts(Insts, I, N, Defs, HasCand) ->
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
                         ((not (D =:= nil orelse D =:= [])) andalso
-                            ((Op =:= "l.or") orelse (Op =:= "l.xor") orelse (Op =:= "l.trunc") orelse (Op =:= "l.sar")))
+                            ((Op =:= "l.or") orelse
+                                (Op =:= "l.xor") orelse
+                                (Op =:= "l.trunc") orelse
+                                (Op =:= "l.sar") orelse
+                                (Op =:= "l.bswap")))
                 end
             )
     end.
@@ -5513,24 +5577,86 @@ xa_air_bsw_rw_insts(Insts, I, N, Defs, Valtbl, Nid, Sub, Acc, Chg) ->
                                     end
                                 )
                         end;
-                        false -> xa_air_bsw_rw_insts(
-                            Insts,
-                            al_wrap((I + 1)),
-                            N,
-                            case (D =:= nil orelse D =:= []) of
-                                true -> Defs;
-                                false -> al_put(Defs, D, Ins)
+                        false -> case ((not (D =:= nil orelse D =:= [])) andalso
+                            (Op =:= "l.bswap") andalso
+                            al_null(xa_air_inst_facts(Ins)) andalso
+                            (xa_list_len(As) =:= 1) andalso
+                            (not al_null(xa_air_vsum_var(al_car(As))))) of
+                            true -> Bi = maps:get(xa_air_vsum_var(al_car(As)), Defs, nil),
+                            Bty = case ((not (Bi =:= nil orelse Bi =:= [])) andalso
+                                (xa_air_bsw_op(Bi) =:= "l.bswap") andalso
+                                al_pairp(xa_air_inst_dsts(Bi))) of
+                                true -> al_str(xa_air_v_param_type(al_car(xa_air_inst_dsts(Bi))));
+                                false -> ""
                             end,
-                            Valtbl,
-                            Nid,
-                            Sub,
-                            al_cons(Ins, Acc),
-                            case Chg of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                _ ->
-                                    (not (Ins =:= Ins0))
-                            end
-                        )
+                            Bas = case (Bty =:= Dty) of
+                                true -> xa_air_inst_args(Bi);
+                                false -> nil
+                            end,
+                            Xv_1 = case ((is_list(Bas) andalso Bas =/= []) andalso al_null(al_cdr(Bas))) of
+                                true -> xa_air_vsum_var(al_car(Bas));
+                                false -> nil
+                            end,
+                            Xdi_1 = case (Xv_1 =:= nil orelse Xv_1 =:= []) of
+                                true -> nil;
+                                false -> maps:get(Xv_1, Defs, nil)
+                            end,
+                            Xty_1 = case (Xv_1 =:= nil orelse Xv_1 =:= []) of
+                                true -> "";
+                                false -> case (not (Xdi_1 =:= nil orelse Xdi_1 =:= [])) of
+                                    true -> al_str(xa_air_v_param_type(al_car(xa_air_inst_dsts(Xdi_1))));
+                                    false -> al_str(xa_air_v_op_type([var, Xv_1], Valtbl))
+                                end
+                            end,
+                            case ((not (Xv_1 =:= nil orelse Xv_1 =:= [])) andalso (Xty_1 =:= Dty)) of
+                                true ->
+                                    xa_air_bsw_rw_insts(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        Defs,
+                                        Valtbl,
+                                        Nid,
+                                        al_put(Sub, D, [var, Xv_1]),
+                                        Acc,
+                                        true
+                                    );
+                                false ->
+                                    xa_air_bsw_rw_insts(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        al_put(Defs, D, Ins),
+                                        Valtbl,
+                                        Nid,
+                                        Sub,
+                                        al_cons(Ins, Acc),
+                                        case Chg of
+                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                            _ ->
+                                                (not (Ins =:= Ins0))
+                                        end
+                                    )
+                            end;
+                            false -> xa_air_bsw_rw_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                case (D =:= nil orelse D =:= []) of
+                                    true -> Defs;
+                                    false -> al_put(Defs, D, Ins)
+                                end,
+                                Valtbl,
+                                Nid,
+                                Sub,
+                                al_cons(Ins, Acc),
+                                case Chg of
+                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                    _ ->
+                                        (not (Ins =:= Ins0))
+                                end
+                            )
+                        end
                     end
                 end
             end
@@ -5614,7 +5740,7 @@ xa_air_opt_l_bswap_fn(Fn) ->
         true -> al_len(Blocks);
         false -> 0
     end,
-    case (Nb =:= 0) of
+    case ((Nb =:= 0) orelse (not al_truthy(xa_air_bsw_cand_blks(Blocks, 0, Nb, 0)))) of
         true -> Fn;
         false ->
             Sc = xa_air_bsw_scan_blks(Blocks, 0, Nb, #{}, nil),

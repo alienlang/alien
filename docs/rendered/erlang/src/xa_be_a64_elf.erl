@@ -3737,12 +3737,12 @@ xa_be_a64_fn_layout_loop_ext(Forms, Pos, Vbase, Pending, Ltbl, FnGtbl, Sdefs, Fn
                     FnVaddr,
                     GtblIn
                 );
-                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= align32)) of
+                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= 'align16-pad') orelse (Op =:= align32)) of
                     true -> Pad = xa_be_a64_align_pad(
                         Pos,
                         case (Op =:= align32) of
                             true -> 32;
-                            false -> case (Op =:= align16) of
+                            false -> case ((Op =:= align16) orelse (Op =:= 'align16-pad')) of
                                 true -> 16;
                                 false -> 8
                             end
@@ -3868,12 +3868,12 @@ xa_be_a64_fn_layout_loop(Forms, Pos, Vbase, Pending, Ltbl, FnGtbl, Sdefs) ->
                     FnGtbl,
                     Sdefs
                 );
-                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= align32)) of
+                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= 'align16-pad') orelse (Op =:= align32)) of
                     true -> Pad = xa_be_a64_align_pad(
                         Pos,
                         case (Op =:= align32) of
                             true -> 32;
-                            false -> case (Op =:= align16) of
+                            false -> case ((Op =:= align16) orelse (Op =:= 'align16-pad')) of
                                 true -> 16;
                                 false -> 8
                             end
@@ -4201,11 +4201,11 @@ xa_be_a64_fn_encode_loop_env(Forms, Pos, Fenv, Acc, Rels, Widx, VenGtbl) ->
             Op = al_car(Form),
             case Op of
                 lbl -> xa_be_a64_fn_encode_loop_env(al_cdr(Forms), Pos, Fenv, Acc, Rels, Widx, VenGtbl);
-                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
+                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= 'align16-pad'; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                     Pos,
                     case (Op =:= align32) of
                         true -> 32;
-                        false -> case (Op =:= align16) of
+                        false -> case ((Op =:= align16) orelse (Op =:= 'align16-pad')) of
                             true -> 16;
                             false -> 8
                         end

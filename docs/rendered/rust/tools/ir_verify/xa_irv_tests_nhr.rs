@@ -4824,6 +4824,26 @@ fn xav_pol_neg_bsx_fpx_cases() -> Vec<Val> {
                 ]
             ),
             "xfn_fpx_n13@4: numeric SIMD opcode 265 requires proven rt_has_avx512vl_dq guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-unguarded-avx2-vpcmpgtq",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n14",
+                0,
+                vec![vec![0, "xfn_fpx_n14"], vec![277, 15, 8, 12], vec![105], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_fpx_n14@1: numeric SIMD opcode 277 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+        ],
+        vec![
+            "fpx-neg-unguarded-avx2-vpblendvb",
+            None,
+            xav_pol_dump(
+                "xfn_fpx_n15",
+                0,
+                vec![vec![0, "xfn_fpx_n15"], vec![278, 0, 15, 8, 12], vec![105], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_fpx_n15@1: numeric SIMD opcode 278 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
         ]
     ]
 }
@@ -5061,20 +5081,27 @@ fn xav_pol_pos_bsx_fpx_cases() -> Vec<Val> {
             )
         ],
         vec![
-            "avx2-pos-i32-sub-shift-blend-273-276",
+            "avx2-pos-i32-sub-shift-blend-273-278",
             true,
             xav_pol_dump(
                 "xfn_avxc_p2",
                 0,
                 vec![
                     vec![0, "xfn_avxc_p2"],
+                    vec![16, 1, "rt_has_avx2_fma"],
+                    vec![28, 1, 1],
+                    vec![5, "e", 9107],
                     vec![113, 8, 8, 8],
                     vec![113, 12, 12, 12],
                     vec![273, 15, 8, 12],
                     vec![274, 15, 15, 7],
                     vec![275, 0, 15, 5],
                     vec![276, 15, 0, 12, 170],
+                    vec![277, 15, 8, 12],
+                    vec![278, 0, 15, 8, 12],
+                    vec![278, 15, 8, 8, 15],
                     vec![105],
+                    vec![0, 9107],
                     vec![4, 0, 7],
                     vec![21]
                 ]
@@ -6483,6 +6510,36 @@ fn xav_pol_neg_bsx_nz_prespill_cases() -> Vec<Val> {
                 vec![vec![0, "xfn_avxc_n10"], vec![276, 0, 1, 2], vec![4, 0, 7], vec![21]]
             ),
             "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
+        ],
+        vec![
+            "avx2-neg-vpcmpgtq-badreg",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n11",
+                0,
+                vec![vec![0, "xfn_avxc_n11"], vec![277, 16, 1, 2], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n11@1: invalid VEX yyy operand in op 277"
+        ],
+        vec![
+            "avx2-neg-vpblendvb-badmask",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n12",
+                0,
+                vec![vec![0, "xfn_avxc_n12"], vec![278, 0, 1, 2, 16], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n12@1: invalid vpblendvb operand in op 278"
+        ],
+        vec![
+            "avx2-neg-vpblendvb-arity4",
+            true,
+            xav_pol_dump(
+                "xfn_avxc_n13",
+                0,
+                vec![vec![0, "xfn_avxc_n13"], vec![278, 0, 1, 2], vec![4, 0, 7], vec![21]]
+            ),
+            "xfn_avxc_n13@1: invalid vpblendvb operand in op 278"
         ]
     ]
 }

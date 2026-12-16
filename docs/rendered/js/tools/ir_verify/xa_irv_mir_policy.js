@@ -879,7 +879,10 @@ function xavAmirRtFfiAllowP(lbl) {
               al_equal(lbl, "rt_ffi_clear_last_err") ||
               (
                 al_equal(lbl, "rt_ffi_copy_at") ||
-                (al_equal(lbl, "rt_ffi_crc32c") || al_equal(lbl, "rt_ffi_cstr_to_val"))
+                (
+                  al_equal(lbl, "rt_ffi_crc32") ||
+                  (al_equal(lbl, "rt_ffi_crc32c") || al_equal(lbl, "rt_ffi_cstr_to_val"))
+                )
               )
             )
           )
@@ -2338,6 +2341,8 @@ function xavAmirRtArityFfi(nm) {
           return 0n;
         } else if ((al_equal(nm, "rt_ffi_cleanup_unwind") || al_equal(nm, "rt_ffi_cstr_to_val"))) {
           return 1n;
+        } else if (al_equal(nm, "rt_ffi_crc32")) {
+          return 3n;
         } else if (al_equal(nm, "rt_ffi_crc32c")) {
           return 2n;
         } else if (al_equal(nm, "rt_ffi_copy_at")) {

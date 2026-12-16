@@ -3657,7 +3657,7 @@ private fun xaBeA64ChkOneInstG2(ins: Any?, idx: Any?, errs: Any?, op: Any?): Any
                 return Pair("invalid sysreg operand at #" + idx.toString(), errs)
             }
         }
-        "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex" -> {
+        "ret", "nop", "align8", "align16", "align16-pad", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex" -> {
             return errs
         }
         "svc", "hvc", "smc", "brk" -> {

@@ -3218,6 +3218,7 @@ function xaAirOptLoopBceApply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf) {
     const cb3 = xaAirOptLoopTagBceFh(cb3d, fh, null);
     const dps = xaAirSroaParamVars(al_vec_ref(dk, 1n), null);
     const sp = xaAirOptLoopSplit(reverse(al_vec_ref(ms, 0n)), al_vec_ref(cr, 2n), null);
+    const fbr = xaAirOptLoopFoldFfiBase(cb3, tail(sp), fcks, fn, fx, al_vec_ref(cl, 3n));
     const tn = xaAirOptLoopFreshBlk(al_vec_ref(dk, 0n), "_t", 0n, al_vec_ref(fx, 1n), al_vec_ref(cl, 3n));
     const d0 = xaAirMkBlk(
       -1n,
@@ -3236,7 +3237,7 @@ function xaAirOptLoopBceApply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf) {
       -1n,
       tn,
       null,
-      xaAirListToVec(tail(sp)),
+      xaAirListToVec(tail(fbr)),
       xaAirMkTerm(
         "br",
         [al_vec_ref(cr, 0n), [sym("blk-ref"), fh, dps], [sym("blk-ref"), hn, dps]],
@@ -3245,7 +3246,10 @@ function xaAirOptLoopBceApply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf) {
       ),
       ((wf === null) ? null : ["lv-wdisp"])
     );
-    return cons(xaAirOptLoopAssemble(fn, fx, lp, rm, cons(d0, cons(d1, cb3)), al_vec_ref(dk, 0n)), [hn, fh]);
+    return cons(
+      xaAirOptLoopAssemble(fn, fx, lp, rm, cons(d0, cons(d1, head(fbr))), al_vec_ref(dk, 0n)),
+      [hn, fh]
+    );
   }
 }
 

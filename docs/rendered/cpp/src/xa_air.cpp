@@ -5291,15 +5291,20 @@ template <typename A = AlVal>
                                                                                                                                 al_equal(nm, "rt_ffi_write_i64_dec"),
                                                                                                                                 [&]() -> AlVal {
                                                                                                                                   return al_or(
-                                                                                                                                    al_equal(nm, "rt_ffi_crc32c"),
+                                                                                                                                    al_equal(nm, "rt_ffi_crc32"),
                                                                                                                                     [&]() -> AlVal {
                                                                                                                                       return al_or(
-                                                                                                                                        al_equal(nm, "rt_ffi_find_byte"),
+                                                                                                                                        al_equal(nm, "rt_ffi_crc32c"),
                                                                                                                                         [&]() -> AlVal {
                                                                                                                                           return al_or(
-                                                                                                                                            al_equal(nm, "rt_ffi_write_i32_vec"),
+                                                                                                                                            al_equal(nm, "rt_ffi_find_byte"),
                                                                                                                                             [&]() -> AlVal {
-                                                                                                                                              return xa_word_rt_zc_ffi_p(nm);
+                                                                                                                                              return al_or(
+                                                                                                                                                al_equal(nm, "rt_ffi_write_i32_vec"),
+                                                                                                                                                [&]() -> AlVal {
+                                                                                                                                                  return xa_word_rt_zc_ffi_p(nm);
+                                                                                                                                                }
+                                                                                                                                              );
                                                                                                                                             }
                                                                                                                                           );
                                                                                                                                         }

@@ -2812,7 +2812,7 @@ fun xaBeA64LeafUTryTdOptU(d: Any?, flbl: Any?, idx: Any?, td: Any?, untagP: Any?
         if (u == null) {
             null
         } else {
-            val lfn = nth(0L, u)
+            val lfn = xaBeLeafCseFn(nth(0L, u))
             val tags = nth(1L, u)
             val wits = nth(2L, u)
             val mdata = xaBeLeafIdxModData(idx)

@@ -4595,7 +4595,7 @@ func xaBeX64OvfSlotSafeP(op any, ins any) any {
 		(op == 264) ||
 		(op == 265) ||
 		((op >= 268) && (op <= 270)) ||
-		((op >= 273) && (op <= 276))) {
+		((op >= 273) && (op <= 278))) {
 		return true
 	} else if ((op == 79) ||
 		(op == 81) ||
@@ -4846,7 +4846,7 @@ func xaBeX64TcOvfBadRbpOpP(op any, ins any) any {
 			(op == 264) ||
 			(op == 265) ||
 			((op >= 268) && (op <= 270)) ||
-			((op >= 273) && (op <= 276))) {
+			((op >= 273) && (op <= 278))) {
 			return true
 		} else if ((op == 18) ||
 			(op == 19) ||

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -795,13 +795,58 @@ func xaMachoScanWordSpan(w any, pos any, end any, curStart any, curNext any, can
 	}
 }
 
+// True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
+func xaMachoAllNopsP(s any, lo int64, hi int64) bool {
+	if (lo >= hi) {
+		return true
+	} else if (xaMachoU32At(s, lo) == 3573751839) {
+		return xaMachoAllNopsP(s, alWrap((lo + 4)), hi)
+	} else {
+		return nil
+	}
+}
+
 // Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
-func xaMachoScanSpans(s any, pos any, end any, remCands any, curStart any, curNext any, remTrels any, candsVec any, prevW any, spans any) any {
+// Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+// against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+func xaMachoScanSpans(s any, pos any, end any, remCands any, curStart any, curNext any, remTrels any, candsVec any, padEnds any, prevW any, spans any) any {
 	if (alWrap((pos + 4)) > end) {
 		return spans
 	} else {
 		hitCand := (pairp(remCands) && (pos == alHead(remCands)))
-		spans0 := func() any { if (alTruthy(hitCand) && (pos > 0) && (!alTruthy(xaMachoA64TermP(prevW)))) { return alCons(alCons(alWrap((pos - 4)), pos), spans) }; return spans }()
+		padN := func() any { if (alTruthy(hitCand) && (!(padEnds == nil))) { return alGet(padEnds, pos) }; return nil }()
+		padOk := alAnd(
+			numberp(padN),
+			func() any {
+				return alAnd(
+					(padN > 0),
+					func() any {
+						return alAnd(
+							((padN & 3) == 0),
+							func() any {
+								return alAnd(
+									(alWrap((pos - padN)) > curStart),
+									func() any {
+										return alAnd(
+											(pos >= alWrap((padN + 4))),
+											func() any {
+												return alAnd(
+													xaMachoA64TermP(xaMachoU32At(s, alWrap((pos - alWrap((padN + 4)))))),
+													func() any {
+														return xaMachoAllNopsP(s, alWrap((pos - padN)), pos)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		spans0 := func() any { if (alTruthy(hitCand) && (pos > 0) && (!alTruthy(xaMachoA64TermP(prevW))) && (!alTruthy(padOk))) { return alCons(alCons(alWrap((pos - 4)), pos), spans) }; return spans }()
 		curStart1 := func() any { if alTruthy(hitCand) { return alHead(remCands) }; return curStart }()
 		rem1 := func() any { if alTruthy(hitCand) { return alTail(remCands) }; return remCands }()
 		curNext1 := func() any { if alTruthy(hitCand) { return func() any { if pairp(rem1) { return alHead(rem1) }; return end }() }; return curNext }()
@@ -819,6 +864,7 @@ func xaMachoScanSpans(s any, pos any, end any, remCands any, curStart any, curNe
 			curNext1,
 			remTr2,
 			candsVec,
+			padEnds,
 			w,
 			spans1,
 		)
@@ -1043,9 +1089,8 @@ func xaMachoHasUnalignedTextP(defs any) any {
 	}
 }
 
-// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
-// Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
-func xaMachoAnalyzeText(textStr any, textSz any, locals any, globals any, trelocs any) any {
+// Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`.
+func xaMachoAnalyzeTextEx(textStr any, textSz any, locals any, globals any, trelocs any, padEnds any) any {
 	if (textSz <= 0) {
 		return alCons(alVecFromList(nil), alVecFromList(nil))
 	} else if ((!((textSz & 3) == 0)) ||
@@ -1058,11 +1103,28 @@ func xaMachoAnalyzeText(textStr any, textSz any, locals any, globals any, treloc
 		candsVec := alVecFromList(cands)
 		trelOffs := xaMachoSortIntsAsc(xaMachoCollectTrelOffs(trelocs, nil))
 		cNext := func() any { if pairp(alTail(cands)) { return alHead(alTail(cands)) }; return textSz }()
-		spans0 := xaMachoScanSpans(textStr, 0, textSz, alTail(cands), 0, cNext, trelOffs, candsVec, 0, nil)
+		spans0 := xaMachoScanSpans(
+			textStr,
+			0,
+			textSz,
+			alTail(cands),
+			0,
+			cNext,
+			trelOffs,
+			candsVec,
+			padEnds,
+			0,
+			nil,
+		)
 		spans := xaMachoSortSpansAsc(spans0)
 		roots := xaMachoSweepRoots(cands, spans, -1, nil)
 		return alCons(alVecFromList(roots), candsVec)
 	}
+}
+
+// Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
+func xaMachoAnalyzeText(textStr any, textSz any, locals any, globals any, trelocs any) any {
+	return xaMachoAnalyzeTextEx(textStr, textSz, locals, globals, trelocs, nil)
 }
 
 // Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
@@ -1660,7 +1722,7 @@ func xaObjMachoEmit(bundle0 any) any {
 	trelocsIn := xaObjBTrelocs(bundle)
 	secAddrs := func() any { if alTruthy(hasRo) { return []any{0, roAddr, dataAddr, bssAddr} }; return []any{0, dataAddr, bssAddr} }()
 	secSzs := func() any { if alTruthy(hasRo) { return []any{textSz, roSz, dataSz, bssSz} }; return []any{textSz, dataSz, bssSz} }()
-	tAna := xaMachoAnalyzeText(textStr, textSz, localsIn, globalsIn, trelocsIn)
+	tAna := xaMachoAnalyzeTextEx(textStr, textSz, localsIn, globalsIn, trelocsIn, xaObjBPadEnds(bundle))
 	rootsVec := alHead(tAna)
 	candsVec := alTail(tAna)
 	rlen := alLen(rootsVec)

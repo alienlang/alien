@@ -2267,16 +2267,14 @@ func xaBeLeafIvTruncIdP(st any, env any, cfg any, se any, x any) any {
 					} else {
 						return nil
 					}
+				} else if alEqual(wty, "i8") {
+					return (xaBeLeafIvUhi(av) <= 255)
+				} else if alEqual(wty, "i16") {
+					return (xaBeLeafIvUhi(av) <= 65535)
+				} else if alEqual(wty, "i32") {
+					return (xaBeLeafIvUhi(av) <= 4294967295)
 				} else {
-					if alEqual(wty, "i8") {
-						return (xaBeLeafIvUhi(av) <= 255)
-					} else if alEqual(wty, "i16") {
-						return (xaBeLeafIvUhi(av) <= 65535)
-					} else if alEqual(wty, "i32") {
-						return (xaBeLeafIvUhi(av) <= 4294967295)
-					} else {
-						return nil
-					}
+					return nil
 				}
 			}()
 		},
@@ -2377,7 +2375,7 @@ func xaBeLeafIvInstEval(st any, env any, ins any) any {
 						alEqual(sym, "rt_ffi_write_leb128") ||
 						alEqual(sym, "rt_ffi_write_zigzag")) {
 						return xaBeLeafIvSv(true, -8, 2147483648, true)
-					} else if alEqual(sym, "rt_ffi_crc32c") {
+					} else if (alEqual(sym, "rt_ffi_crc32") || alEqual(sym, "rt_ffi_crc32c")) {
 						return xaBeLeafIvSv(true, 0, 34359738360, true)
 					} else if (alEqual(sym, "rt_ffi_memset") ||
 						alEqual(sym, "rt_ffi_memcpy") ||

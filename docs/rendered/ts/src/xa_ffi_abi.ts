@@ -2656,6 +2656,8 @@ export function xaFfiCstrRtMap(nm: unknown): unknown {
     return "rt_lib_cstr_find_html_special";
   } else if (al_equal(nm, "rt_ffi_find_byte")) {
     return "rt_lib_ffi_find_byte";
+  } else if (al_equal(nm, "rt_ffi_crc32")) {
+    return "rt_lib_ffi_crc32";
   } else if (al_equal(nm, "rt_ffi_crc32c")) {
     return "rt_lib_ffi_crc32c";
   } else if (al_equal(nm, "rt_ffi_memeq")) {
@@ -2687,6 +2689,7 @@ export function xaFfiCstrRtFixP(nm: unknown): unknown {
       "rt_b_bytes_find_json_special",
       "rt_b_bytes_find_html_special",
       "rt_ffi_find_byte",
+      "rt_ffi_crc32",
       "rt_ffi_crc32c",
       "rt_ffi_memcpy",
       "rt_ffi_memset"

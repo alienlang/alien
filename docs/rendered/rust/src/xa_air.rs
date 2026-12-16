@@ -4194,13 +4194,17 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
                                                                                                                                 if (nm == "rt_ffi_write_i64_dec") {
                                                                                                                                     true
                                                                                                                                 } else {
-                                                                                                                                    if (nm == "rt_ffi_crc32c") {
+                                                                                                                                    if (nm == "rt_ffi_crc32") {
                                                                                                                                         true
                                                                                                                                     } else {
-                                                                                                                                        if (nm == "rt_ffi_find_byte") {
+                                                                                                                                        if (nm == "rt_ffi_crc32c") {
                                                                                                                                             true
                                                                                                                                         } else {
-                                                                                                                                            (if (nm == "rt_ffi_write_i32_vec") { true } else { xa_word_rt_zc_ffi_p(nm) })
+                                                                                                                                            if (nm == "rt_ffi_find_byte") {
+                                                                                                                                                true
+                                                                                                                                            } else {
+                                                                                                                                                (if (nm == "rt_ffi_write_i32_vec") { true } else { xa_word_rt_zc_ffi_p(nm) })
+                                                                                                                                            }
                                                                                                                                         }
                                                                                                                                     }
                                                                                                                                 }

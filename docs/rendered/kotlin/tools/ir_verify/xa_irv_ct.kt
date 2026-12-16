@@ -3147,6 +3147,12 @@ fun xcbSimdOpErr(op: Long, ins: List<Any?>): String? {
                         nth(4L, ins) >= 0L &&
                         nth(4L, ins) <= 255L)
                 }
+                op == 278L -> {
+                    (al == 5L &&
+                        xavRegOkP(r2) != null &&
+                        xavRegOkP(r3) != null &&
+                        (xavRegOkP(nth(4L, ins))) != null)
+                }
                 (op == 112L ||
                     op == 155L ||
                     op == 157L ||
@@ -3265,6 +3271,9 @@ fun xcbSimdRead(st: Any?, op: Long, ins: List<Any?>): List<Any?> {
                 return listOf(xcbReg(st, d), xcbReg(st, 16L + x2), xcbReg(st, 16L + nth(3L, ins)))
             }
         }
+        op == 278L -> {
+            return listOf(xcbYmm(st, x2), xcbYmm(st, nth(3L, ins)), xcbYmm(st, nth(4L, ins)))
+        }
         xcbSimdThreeP(op) -> {
             if (v256 != null) {
                 return listOf(xcbYmm(st, x2), xcbYmm(st, nth(3L, ins)))
@@ -3370,7 +3379,7 @@ fun xcbSimdThreeP(op: Long): Boolean {
         listOf(
             108L, 109L, 110L, 113L, 123L, 124L, 125L, 129L, 130L, 131L, 161L, 162L,
             172L, 174L, 175L, 176L, 212L, 213L, 249L, 250L, 251L, 252L, 257L, 264L,
-            268L, 269L, 270L, 273L, 276L
+            268L, 269L, 270L, 273L, 276L, 277L, 278L
         )
     )
 }
@@ -5078,8 +5087,8 @@ private fun xcbAvx2AllFailP(c0: XaiCfgMap, st: Any?, xs: List<Any?>, idx: Long, 
     }
 }
 
-// Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
-// 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+// Direct xcb-step CT checks for all 11 AVX/AVX2 opcodes 268..278: upper-lane 256-bit taint flow from every source
+// (including 3-source vpblendvb mask), 256-bit VEX destination clearing, GPR-only movemask writes, vcmppd FP sink, and bounds.
 private fun xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: Any?): Boolean {
     val p0 = xctConst(0L)
     val lo0 = xctConst(42L)
@@ -5113,7 +5122,12 @@ private fun xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: Any?): Boolean {
         listOf(274L, 3L, 1L, 7L),
         listOf(275L, 3L, 1L, 5L),
         listOf(276L, 3L, 1L, 2L, 170L),
-        listOf(276L, 3L, 2L, 1L, 170L)
+        listOf(276L, 3L, 2L, 1L, 170L),
+        listOf(277L, 3L, 1L, 2L),
+        listOf(277L, 3L, 2L, 1L),
+        listOf(278L, 3L, 1L, 2L, 2L),
+        listOf(278L, 3L, 2L, 1L, 2L),
+        listOf(278L, 3L, 2L, 2L, 1L)
     )
     val pubClear = listOf(
         listOf(268L, 8L, 1L, 2L),
@@ -5126,7 +5140,10 @@ private fun xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: Any?): Boolean {
         listOf(275L, 8L, 1L, 0L),
         listOf(275L, 8L, 1L, 255L),
         listOf(276L, 8L, 1L, 2L, 0L),
-        listOf(276L, 8L, 1L, 2L, 255L)
+        listOf(276L, 8L, 1L, 2L, 255L),
+        listOf(277L, 8L, 1L, 2L),
+        listOf(278L, 8L, 1L, 2L, 2L),
+        listOf(278L, 8L, 1L, 1L, 2L)
     )
     val badOps = listOf(
         listOf(268L, -1L, 1L, 2L),
@@ -5180,7 +5197,18 @@ private fun xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: Any?): Boolean {
         listOf(276L, 8L, 1L, 2L, 1.0),
         listOf(276L, 8L, 1L, 2L, null),
         listOf(276L, 8L, 1L, 2L),
-        listOf(276L, 8L, 1L, 2L, 170L, 0L)
+        listOf(276L, 8L, 1L, 2L, 170L, 0L),
+        listOf(277L, 8L, 16L, 2L),
+        listOf(277L, 8L, 1L),
+        listOf(277L, 8L, 1L, 2L, 0L),
+        listOf(278L, 16L, 1L, 2L, 3L),
+        listOf(278L, 8L, 16L, 2L, 3L),
+        listOf(278L, 8L, 1L, 16L, 3L),
+        listOf(278L, 8L, 1L, 2L, 16L),
+        listOf(278L, 8L, 1L, 2L, -1L),
+        listOf(278L, 8L, 1L, 2L, null),
+        listOf(278L, 8L, 1L, 2L),
+        listOf(278L, 8L, 1L, 2L, 3L, 0L)
     )
     val (c1, s1, k1, t1) = xcbStep(c0, stSec, listOf(271L, 0L, 1L), 0L)
     val (c2, s2, k2, t2) = xcbStep(c0, stSec, listOf(272L, 0L, 1L), 1L)

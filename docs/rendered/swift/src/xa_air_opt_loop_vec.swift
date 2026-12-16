@@ -4576,12 +4576,21 @@ func xaAirOptLvTryLoop(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
     let step = (iv[2] != nil ? 8 : 1)
     let s1P = iv[5] == step
     let s2P = iv[5] == (2 * step)
+    let s8P = iv[5] == (8 * step)
     let hblk = fx[0][Int(lp[0])]
     let closed = xaAirOptLoopClosedP(lp[2], lp[0], lp[1], fx[0], fx[1])
     let closedTrap = (closed != nil || (xaAirOptLvClosedOrTrapP(lp[2], lp[0], lp[1], fx[0], fx[1])) != nil)
     let noMap = xaAirOptLicmTagP(xaAirFnAttrs(fn), "acr-preempt")
-    if !(iv[8] == "add" && (s1P != nil || s2P != nil) && xaAirOptLvPureBlkP(hblk) != nil) {
+    if !(iv[8] == "add" && (s1P != nil || s2P != nil || s8P != nil) && xaAirOptLvPureBlkP(hblk) != nil) {
         return nil
+    } else if s8P != nil {
+        if (closedTrap != nil &&
+            (xaAirCapAllowedP(xaAirCapBit("ffi"), xaAirFnCaps(fn))) != nil &&
+            (xaAirOptLicmTagP(xaAirBlkAttrs(hblk), "lv-bce-fh")) != nil) {
+            return xaAirOptLvTryFfiI64Red(fn, fx, lp, iv)
+        } else {
+            return nil
+        }
     } else if s2P != nil {
         let mm2 = (closed != nil ? xaAirOptLvMatchFltMm(lp, iv, fx) : nil)
         if mm2 != nil {

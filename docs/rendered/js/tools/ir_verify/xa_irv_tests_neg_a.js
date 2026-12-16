@@ -8493,7 +8493,7 @@ function xavAirNegGroup51() {
       0n,
       true,
       [0n, "xfn_avx2_6"],
-      [277n, 0n, 1n],
+      [279n, 0n, 1n],
       [21n]
     ),
     xavAmirNeg(

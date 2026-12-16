@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -81,6 +81,30 @@ pub fn xa_be_leaf_ctx_data_map(c_sym: Val, plan: Val) -> Val {
 /// that were compare chains already are unchanged); larger, more numerous or
 /// looping switches keep their jump tables (and so the general path), where the chains would cost more than the entry
 /// saves. a64-p picks the AArch64 jump-table rule. The clone stays subject to every independent MIR check.
+/// CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
+/// collapse) on a verified leaf clone before x86-64/AArch64 instruction selection.
+pub fn xa_be_leaf_cse_fn(lfn: Val) -> Val {
+    if (!(al_truthy(&(xa_be_leaf_fn_has_op_p(lfn, vec!["l.shr", "l.sar", "l.i64.to.ptr"]))))) {
+        lfn
+    } else {
+        let gr = xa_air_opt_gvn_opt_aux(
+            xa_air_fn_blocks(lfn),
+            xa_air_fn_blkidx(lfn),
+            None,
+            None,
+            xa_air_fn_valtbl(lfn),
+            None,
+            None
+        );
+        if al_truthy(&(nth(1, gr))) {
+            xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(lfn, nth(0, gr)))
+        } else {
+            lfn
+        }
+    }
+}
+
+/// Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`.
 pub fn xa_be_leaf_nojt_fn(lfn: Val, a64_p: Val) -> Val {
     if (xa_be_leaf_nojt_arms(xa_air_fn_blocks(lfn), 0, xa_air_fn_valtbl(lfn), a64_p, 0) > xa_be_leaf_nojt_max_arms()) {
         lfn
@@ -3280,7 +3304,7 @@ pub fn xa_be_x64_leaf_u_try_opt_u(d: Val, flbl: Val, idx: Val, td: Val, untag_p:
             None
         } else {
             {
-                let lfn = nth(0, u);
+                let lfn = xa_be_leaf_cse_fn(nth(0, u));
                 let tags = nth(1, u);
                 let wits = nth(2, u);
                 let mdata = xa_be_leaf_idx_mod_data(idx);

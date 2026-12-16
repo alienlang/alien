@@ -651,28 +651,17 @@ def xa_air_l_ffi_inline_p(rt_name):
         )
     )
 
-# Shared helper: from `(sum wp wo st)` produced by `xa-air-l-emit-ffi-addr-guard`, emit base `ptr`
-# (`(l.i64.to.ptr (l.shr wp 3))`) and signed byte offset `(l.sar wo 3)` returning `(list ptr off st)`.
+# Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
 # local
-def xa_air_l_emit_ffi_base_off(wp, wo, st):
-    base = xa_air_l_emit1("ffb", "i64", "l.shr", [[sym("var"), wp], [sym("imm-i"), 3]], st)
-    ptr = xa_air_l_emit1_attrs(
-        "ffp",
-        "ptr",
-        "l.i64.to.ptr",
-        [[sym("var"), head(base)]],
-        [["cap", "ffi"]],
-        tail(base)
-    )
+def xa_air_l_emit_ffi_base_off(base, wo, st):
+    ptr = xa_air_l_emit1_attrs("ffp", "ptr", "l.i64.to.ptr", [[sym("var"), base]], [["cap", "ffi"]], st)
     off = xa_air_l_emit1("ffo", "i64", "l.sar", [[sym("var"), wo], [sym("imm-i"), 3]], tail(ptr))
     return [head(ptr), head(off), tail(off)]
 
-# Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-# `b-cold` on any edge case and leave the fast block open returning `(list sum wp wo st)`.
-def xa_air_l_emit_ffi_addr_guard(pv, offv, allow_zero_sum_p, b_cold, st):
-    wpr = xa_air_l_emit1("fpw", "i64", "l.val.bits", [[sym("var"), pv]], st)
-    wp = head(wpr)
-    ptg = xa_air_l_emit1("fpt", "i64", "l.and", [[sym("var"), wp], [sym("imm-i"), 7]], tail(wpr))
+# Guard inline scalar FFI base pointer (already extracted as `wp` with pre-untagged `base` before `sb2`) and offset
+# as fixnums with `wp > 0` and non-wrapping sum; returns `(list sum base wo st)`.
+def xa_air_l_emit_ffi_addr_guard(wp, base, offv, allow_zero_sum_p, b_cold, st):
+    ptg = xa_air_l_emit1("fpt", "i64", "l.and", [[sym("var"), wp], [sym("imm-i"), 7]], st)
     pfix = xa_air_l_emit1("fpf", "b1", "l.eq", [[sym("var"), head(ptg)], [sym("imm-i"), 0]], tail(ptg))
     bp1 = xa_air_l_fresh_blk("ffp_", tail(pfix))
     st1 = xa_air_l_close_blk(
@@ -731,7 +720,7 @@ def xa_air_l_emit_ffi_addr_guard(pv, offv, allow_zero_sum_p, b_cold, st):
         ),
         tail(bfast)
     )
-    return [sum_2, wp, wo, xa_air_l_open_blk(head(bfast), None, None, st4)]
+    return [sum_2, base, wo, xa_air_l_open_blk(head(bfast), None, None, st4)]
 
 # Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
 # `b-cold` on failure and returning `(wv . st)` in the open fast block.
@@ -781,10 +770,10 @@ def xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, st):
 
 # Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
 # local
-def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
+def xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
     if (al_equal(rt_name, "rt_ffi_write_i32") or al_equal(rt_name, "rt_ffi_write_u32_be")):
         be_p = al_equal(rt_name, "rt_ffi_write_u32_be")
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))
         iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], tail(vr))
         ok = (
@@ -850,7 +839,7 @@ def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     else:
         be_p = al_equal(rt_name, "rt_ffi_read_u32_be")
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         wr0 = xa_air_l_emit1(
             "ffw",
@@ -889,9 +878,9 @@ def xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0):
 
 # Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
 # local
-def xa_air_l_emit_ffi_u64_be(rt_name, pv, offv, vnames, b_cold, b_join, st0):
+def xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st0):
     if al_equal(rt_name, "rt_ffi_write_u64_be"):
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))
         ok = xa_air_l_emit1("ffq", "b1", "l.ge", [[sym("var"), head(vr)], [sym("imm-i"), 0]], tail(vr))
         bok = xa_air_l_fresh_blk("ffok_", tail(ok))
@@ -926,7 +915,7 @@ def xa_air_l_emit_ffi_u64_be(rt_name, pv, offv, vnames, b_cold, b_join, st0):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     else:
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         raw0 = xa_air_l_emit1(
             "ffv",
@@ -987,19 +976,28 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
     bj = xa_air_l_fresh_blk("ffjn_", tail(bc))
     b_cold = head(bc)
     b_join = head(bj)
-    st0 = (tail(bj) if al_equal(rt_name, "rt_ffi_ptr_add") else xa_air_l_emit_sb2_br(b_cold, tail(bj)))
     pv = nth(0, vnames)
     offv = nth(1, vnames)
+    ptr_add_p = al_equal(rt_name, "rt_ffi_ptr_add")
+    wpr = xa_air_l_emit1("fpw", "i64", "l.val.bits", [[sym("var"), pv]], tail(bj))
+    wp = head(wpr)
+    bsr = (
+        cons(None, tail(wpr))
+        if al_truthy(ptr_add_p)
+        else xa_air_l_emit1("ffb", "i64", "l.shr", [[sym("var"), wp], [sym("imm-i"), 3]], tail(wpr))
+    )
+    base = head(bsr)
+    st0 = (tail(bsr) if al_truthy(ptr_add_p) else xa_air_l_emit_sb2_br(b_cold, tail(bsr)))
     if (al_equal(rt_name, "rt_ffi_read_i32") or
         al_equal(rt_name, "rt_ffi_read_u32") or
         al_equal(rt_name, "rt_ffi_write_i32") or
         al_equal(rt_name, "rt_ffi_read_u32_be") or
         al_equal(rt_name, "rt_ffi_write_u32_be")):
-        return xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0)
+        return xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0)
     elif (al_equal(rt_name, "rt_ffi_read_u64_be") or al_equal(rt_name, "rt_ffi_write_u64_be")):
-        return xa_air_l_emit_ffi_u64_be(rt_name, pv, offv, vnames, b_cold, b_join, st0)
-    elif al_equal(rt_name, "rt_ffi_ptr_add"):
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, True, b_cold, st0)
+        return xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st0)
+    elif al_truthy(ptr_add_p):
+        gr = xa_air_l_emit_ffi_addr_guard(wp, None, offv, True, b_cold, st0)
         fwr = xa_air_l_emit1_attrs(
             "ffx",
             "val",
@@ -1014,7 +1012,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif (al_equal(rt_name, "rt_ffi_read_i64") or al_equal(rt_name, "rt_ffi_read_i64_fx")):
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         raw = xa_air_l_emit1(
             "ffv",
@@ -1056,7 +1054,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif al_equal(rt_name, "rt_ffi_write_i64"):
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), None, b_cold, nth(3, gr))
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), tail(vr))
         iv = xa_air_l_emit1("ffi", "i64", "l.sar", [[sym("var"), head(vr)], [sym("imm-i"), 3]], nth(2, bo))
@@ -1079,7 +1077,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     elif al_equal(rt_name, "rt_ffi_read_u8"):
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), nth(3, gr))
         br = xa_air_l_emit1(
             "ffb",
@@ -1110,7 +1108,7 @@ def xa_air_l_emit_ffi_scalar(rt_name, vnames, st):
         )
         return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf)
     else:
-        gr = xa_air_l_emit_ffi_addr_guard(pv, offv, None, b_cold, st0)
+        gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, None, b_cold, st0)
         vr = xa_air_l_emit_ffi_val_guard(nth(2, vnames), True, b_cold, nth(3, gr))
         bo = xa_air_l_emit_ffi_base_off(nth(1, gr), nth(2, gr), tail(vr))
         iv = xa_air_l_emit1("ffi", "i64", "l.shr", [[sym("var"), head(vr)], [sym("imm-i"), 3]], nth(2, bo))
@@ -4570,15 +4568,16 @@ def xa_air_l_r1w_has_sm_b(blocks, b, nb, s):
             return xa_air_l_r1w_has_sm_b(blocks, al_wrap((b + 1)), nb, s)
 
 # Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-def xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, blkidx):
-    if al_num_eq(al_len(fx_in), 0):
+def xa_air_l_r1w_sarmul_run(blocks, nb, blkidx):
+    sc = xa_air_l_r1w_sar3_b(blocks, 0, nb, {}, {})
+    sar3m = head(sc)
+    cm = tail(sc)
+    if (al_num_eq(al_len(sar3m), 0) or (not al_truthy(xa_air_l_r1w_has_sm_b(blocks, 0, nb, sar3m)))):
         return None
     else:
-        sc = xa_air_l_r1w_sar3_b(blocks, 0, nb, {}, {})
-        sar3m = head(sc)
-        cm = tail(sc)
-        if (al_num_eq(al_len(sar3m), 0) or (not al_truthy(xa_air_l_r1w_has_sm_b(blocks, 0, nb, sar3m)))):
-            return None
+        fx_in = xa_air_l_r1w_fx_run(blocks, nb, blkidx)
+        if al_num_eq(al_len(fx_in), 0):
+            return cons(None, fx_in)
         else:
             rt0_in = xa_air_l_r1w_fx_run_ex(blocks, nb, blkidx, True)
             nc = xa_air_l_r1w_nc_b(blocks, 0, nb, {})
@@ -4596,9 +4595,9 @@ def xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, blkidx):
             )
             rw = nth(1, r)
             if al_num_eq(al_len(rw), 0):
-                return None
+                return cons(None, fx_in)
             else:
                 dead_c = xa_air_l_r1w_sm_mrg(map_keys(nth(2, r)), rw)
                 live = xa_air_l_r1w_cnt_b(nth(0, r), 0, nb, dead_c, {})
-                return xa_air_l_r1w_sm_fin(nth(0, r), 0, nb, dead_c, live, ok_cm, cm, None)
+                return cons(xa_air_l_r1w_sm_fin(nth(0, r), 0, nb, dead_c, live, ok_cm, cm, None), fx_in)
 

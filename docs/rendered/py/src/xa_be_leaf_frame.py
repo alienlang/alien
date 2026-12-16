@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -86,6 +86,27 @@ def xa_be_leaf_ctx_data_map(c_sym, plan):
 # that were compare chains already are unchanged); larger, more numerous or
 # looping switches keep their jump tables (and so the general path), where the chains would cost more than the entry
 # saves. a64-p picks the AArch64 jump-table rule. The clone stays subject to every independent MIR check.
+# CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
+# collapse) on a verified leaf clone before x86-64/AArch64 instruction selection.
+def xa_be_leaf_cse_fn(lfn):
+    if (not al_truthy(xa_be_leaf_fn_has_op_p(lfn, ["l.shr", "l.sar", "l.i64.to.ptr"]))):
+        return lfn
+    else:
+        gr = xa_air_opt_gvn_opt_aux(
+            xa_air_fn_blocks(lfn),
+            xa_air_fn_blkidx(lfn),
+            None,
+            None,
+            xa_air_fn_valtbl(lfn),
+            None,
+            None
+        )
+        if al_truthy(nth(1, gr)):
+            return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(lfn, nth(0, gr)))
+        else:
+            return lfn
+
+# Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`.
 def xa_be_leaf_nojt_fn(lfn, a64_p):
     if (xa_be_leaf_nojt_arms(xa_air_fn_blocks(lfn), 0, xa_air_fn_valtbl(lfn), a64_p, 0) > xa_be_leaf_nojt_max_arms()):
         return lfn
@@ -2952,7 +2973,7 @@ def xa_be_x64_leaf_u_try_opt_u(d, flbl, idx, td, untag_p, pu):
                                     )(xa_be_leaf_idx_mod_data(idx))
                             )(nth(2, u))
                     )(nth(1, u))
-            )(nth(0, u))
+            )(xa_be_leaf_cse_fn(nth(0, u)))
         ),
         xa_be_leaf_u_retry(u)
     )
