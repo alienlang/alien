@@ -167,9 +167,9 @@ export function xaAirRtFullDataFormsPal(pal: unknown): unknown {
   );
 }
 
-/** Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2p routine lists (eager or lazy). */
+/** Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy). */
 // local
-function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w2pRs: unknown): unknown {
+function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w2sRs: unknown, w2pRs: unknown): unknown {
   const dlist = xaAirRtFullDataForms();
   const routineLists = [
     xaAirRtCoreRoutines(),
@@ -178,7 +178,7 @@ function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w2pRs: unkno
     xaAirRtW1sRoutines(),
     xaAirRtW1fRoutines(),
     xaAirRtW1uRoutines(),
-    xaAirRtW2sRoutines(),
+    w2sRs,
     w2pRs,
     xaAirRtPalRoutines()
   ];
@@ -188,12 +188,12 @@ function xaAirRtFullMergedFormsWith(w1nRs: unknown, w1dRs: unknown, w2pRs: unkno
 
 /** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
 export function xaAirRtFullMergedForms(): unknown {
-  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW2pRoutines());
+  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW2sRoutines(), xaAirRtW2pRoutines());
 }
 
-/** Lazy variant keeping w1_num, w1_data_bytes, and w2_par compact routine bodies unexpanded until actually reachable. */
+/** Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable. */
 export function xaAirRtFullMergedFormsLazy(): unknown {
-  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW2pRoutinesLazy());
+  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy(), xaAirRtW2sRoutinesLazy(), xaAirRtW2pRoutinesLazy());
 }
 
 /** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
@@ -273,7 +273,7 @@ function xaAirRtFullMergedFormsForOpt(target: unknown, lazyP: unknown): unknown 
       xaAirRtW1sRoutines(),
       xaAirRtW1fRoutines(),
       xaAirRtW1uRoutines(),
-      xaAirRtW2sRoutines(),
+      (al_truthy(lazyP) ? xaAirRtW2sRoutinesLazy() : xaAirRtW2sRoutines()),
       (al_truthy(lazyP) ? xaAirRtW2pRoutinesLazy() : xaAirRtW2pRoutines()),
       xaAirRtPalRoutines(),
       xaAirRtPalFfiBmi2Nonx64Stubs(),
