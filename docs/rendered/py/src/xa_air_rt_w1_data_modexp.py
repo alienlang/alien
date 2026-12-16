@@ -1003,11 +1003,52 @@ def xa_air_rt_w1d_modexp_entry_routines():
     return [
         [
             sym("routine"),
+            "rt_w1d_crypto_stk_chk",
+            [[sym("need"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("wasm32"),
+                    [
+                        sym("if"),
+                        [sym("u<="), [sym("call"), "rt_wasm_shadow_avail"], sym("need")],
+                        [sym("call-void"), "rt_sb_stack_err"]
+                    ]
+                ],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("slim"), sym("i64"), [sym("tc-load"), sym("stack-limit")]],
+                            [sym("fp"), sym("i64"), [sym("fp-get")]]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("!="), sym("slim"), 0],
+                                [
+                                    sym("or"),
+                                    [sym("u<="), sym("fp"), sym("slim")],
+                                    [sym("u<="), [sym("-"), sym("fp"), sym("slim")], sym("need")]
+                                ]
+                            ],
+                            [sym("call-void"), "rt_sb_stack_err"]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_w1d_modexp_raw",
             [[sym("ob"), sym("i64")], [sym("oe"), sym("i64")], [sym("om"), sym("i64")], [sym("oo"), sym("i64")]],
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard")],
             [
                 sym("let*"),
                 [
@@ -1180,7 +1221,7 @@ def xa_air_rt_w1d_modexp_entry_routines():
             None,
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard"), sym("noinline")],
+            [sym("attrs"), sym("noinline")],
             [
                 sym("let"),
                 [[sym("buf"), sym("ptr"), [sym("alloca"), 14336]]],
@@ -1281,6 +1322,7 @@ def xa_air_rt_w1d_modexp_entry_routines():
                             ]
                         ]
                     ],
+                    [sym("call-void"), "rt_w1d_crypto_stk_chk", 18432],
                     [
                         sym("if"),
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
@@ -2496,7 +2538,7 @@ def xa_air_rt_w1d_p384_mulp_ops():
             None,
             sym("->"),
             None,
-            [sym("attrs"), sym("noguard"), sym("noinline")],
+            [sym("attrs"), sym("noinline")],
             [
                 sym("let"),
                 [[sym("buf"), sym("ptr"), [sym("alloca"), 7168]]],
@@ -3214,7 +3256,8 @@ def xa_air_rt_w1d_ecc_vm_run():
                             ]
                         ],
                         [sym("progn"), [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_ecc_bad"]], [sym("ret"), 0]]
-                    ]
+                    ],
+                    [sym("if"), [sym("<"), sym("u_lo"), sym("r_hi")], [sym("call-void"), "rt_w1d_crypto_stk_chk", 9216]]
                 ],
                 [sym("ret"), 1]
             ]

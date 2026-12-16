@@ -14677,7 +14677,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("u1p"),
       al_sym("hw")
     )
-  ), al_sym("->"), nullptr, sexp(al_sym("attrs"), al_sym("noguard")), sexp(al_sym("let*"), sexp(
+  ), al_sym("->"), nullptr, sexp(al_sym("let*"), sexp(
     sexp(al_sym("wq"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{2064})),
     sexp(al_sym("wg"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{2064})),
     sexp(al_sym("z0"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{32})),

@@ -2487,7 +2487,6 @@
     (routine "rt_w1d_ecc_p256_straus" (($x7 sb gp u2p u1p hw))
       ->
       ()
-      (attrs noguard)
       (let*
         ((wq ptr (alloca 2064)) (wg ptr (alloca 2064)) (z0 ptr (alloca 32)) ($x2 z0i (ptr->i64 z0) stf (+ sb 320) inf 1 drun 0 i 256))
         (call-void "rt_w1d_ecc_wnaf52" wq (i64->ptr u2p) 5)

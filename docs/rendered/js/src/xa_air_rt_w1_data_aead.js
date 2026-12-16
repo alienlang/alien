@@ -8938,7 +8938,6 @@ function xaAirRtW1dEccStraus() {
       [[sym("$x7"), sym("sb"), sym("gp"), sym("u2p"), sym("u1p"), sym("hw")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
       [
         sym("let*"),
         [

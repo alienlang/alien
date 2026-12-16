@@ -11721,7 +11721,6 @@ func xaAirRtW1dEccStraus() any {
 			[]any{[]any{alSym("$x7"), alSym("sb"), alSym("gp"), alSym("u2p"), alSym("u1p"), alSym("hw")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let*"),
 				[]any{

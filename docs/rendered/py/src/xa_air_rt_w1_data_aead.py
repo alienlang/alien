@@ -8658,7 +8658,7 @@ def xa_air_rt_w1d_ecc_straus():
             [sym("i64->ptr"), [sym("+"), sym("sb"), 672]],
             32
         ]
-    ], [sym("routine"), "rt_w1d_ecc_p256_straus", [[sym("$x7"), sym("sb"), sym("gp"), sym("u2p"), sym("u1p"), sym("hw")]], sym("->"), None, [sym("attrs"), sym("noguard")], [
+    ], [sym("routine"), "rt_w1d_ecc_p256_straus", [[sym("$x7"), sym("sb"), sym("gp"), sym("u2p"), sym("u1p"), sym("hw")]], sym("->"), None, [
         sym("let*"),
         [
             [sym("wq"), sym("ptr"), [sym("alloca"), 2064]],

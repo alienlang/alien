@@ -1,0 +1,777 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/crypto_stack_guard_test.aln -- Live 16 KiB PTHREAD_STACK_MIN + canary stack-guard regression suite
+;;; Verifies pre-entry stack-headroom guards (TC[504] native, shadow_soft Wasm32) and guarded large-alloca prologues:
+;;;   1. rt_w1d_modexp_raw (alloca 12800) & rt_w1d_modexp_scrub_stack (alloca 14336) via bytes-modexp-ct (18 KiB guard)
+;;;   2. rt_w1d_ecc_p256_straus (alloca 4160), rt_w1d_ecc_p384_mulp, & rt_w1d_ecc_scrub_stack (alloca 7168)
+;;;      via i64-vec-ecc (copying and real rt_fbip_i64_vec_ecc in-place paths; 9 KiB guard on non-empty ranges only)
+;;; Covers: 16 KiB guard-page pthreads, 16/32/64 KiB custom pthread_attr_setstack with 64 KiB 0xA5 canaries (AES-GCM,
+;;; SHA-512, BLAKE2b, and empty-range ECC at all 4 pads under both HW and ALIEN_NO_HW_AEAD=1), --lib gs and --lib-tc=r15,
+;;; direct rt_w1d_crypto_stk_chk probe (0/UINT64_MAX/slim>fp/exact cutoff +/- 1), fine-grained slim=sp-k sweep with 0xCC
+;;; stack low-water-mark and real FBIP nursery lane verification, boxed ffi-aes128-gcm-{seal,open} + rejected Wasm32
+;;; span check, x86-64/AArch64/Wasm32 parity, live qemu-aarch64 constrained-stack recovery, and Wasm32 low-headroom
+;;; pre-entry trap with zero partial FBIP mutation.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one pass/fail check in `(pass fail skip)` state.
+(def- csg-chk ((st (list i64)) (label str) (ok bool) (detail str)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (list (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn
+      (print (cat "[FAIL] " label (if (fx> (len detail) 0) (cat ": " detail) "")))
+      (list (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record one skipped optional check with explicit `[SKIP]` diagnostic.
+(def- csg-skip ((st (list i64)) (label str) (why str)) -> (list i64) !io
+  (print (cat "[SKIP] " label ": " why))
+  (list (at st 0) (at st 1) (fx+ (at st 2) 1)))
+
+;; Discover an objdump binary supporting x86-64 disassembly.
+(def- csg-find-x64-objdump () -> (? str) (!fs-ro !exec)
+  (let ((r (sh/exec-cmd
+             (list "/bin/sh" "-c"
+               "for b in /usr/local/bin/objdump llvm-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")
+             "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) nil)))
+
+;; Discover an objdump binary supporting AArch64 disassembly.
+(def- csg-find-a64-objdump () -> (? str) (!fs-ro !exec)
+  (let ((r (sh/exec-cmd
+             (list "/bin/sh" "-c"
+               "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")
+             "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) nil)))
+
+;; Extract the disassembly slice of one symbol `sym` from `objdump -d` text.
+(def- csg-sym-body ((dis str) (sym str)) -> str
+  (let ((i (string-find dis (cat "<" sym ">:") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((e (string-find dis "\n\n" i)))
+        (sub dis i (if (fx< e 0) (len dis) e))))))
+
+;; Emit core Alien crypto workload definitions (part 1: byte helpers, modexp, and ECC Straus/copy/FBIP/P-384/empty).
+(def- csg-core-aln-p1 () -> str
+  (cat
+    "(def- mk-bytes-loop ((n i64) (v i64) (sb !strbuf)) -> str\n"
+    "  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes-loop (fx- n 1) v (strbuf-push-byte! sb v))))\n"
+    "(def- mk-zero ((n i64)) -> str (mk-bytes-loop n 0 (strbuf-new n)))\n"
+    "(def- sum-bytes ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (sum-bytes s (fx+ i 1) n (fx+ (fx* acc 31) (byte s i)))))\n"
+    "(def- fbip-ecc-step ((st !i64-vec) (code str) (lo i64) (hi i64)) -> !i64-vec\n"
+    "  (i64-vec-ecc st code lo hi))\n"
+    "(def run-modexp ((n i64)) -> i64\n"
+    "  (let* ((b (cat (bytes-byte 17) (cat (bytes-byte 205) (cat (bytes-byte 91) (bytes-byte 13)))))\n"
+    "         (e (cat (bytes-byte 1) (cat (bytes-byte 0) (bytes-byte 1))))\n"
+    "         (m (cat (bytes-byte 129) (cat (bytes-byte 37) (cat (bytes-byte 199) (bytes-byte 11)))))\n"
+    "         (r (bytes-modexp-ct b e m)))\n"
+    "    (fx+ n (fxand (sum-bytes r 0 (len r) 0) 1073741823))))\n"
+    "(def run-ecc-straus ((n i64)) -> i64\n"
+    "  (let* ((st (i64-vec-make 256 0))\n"
+    "         (w (fxor 47 (fxshl 5 35)))\n"
+    "         (code (cat (bytes-u64 w) (mk-zero 4088)))\n"
+    "         (out (i64-vec-ecc st code 0 1)))\n"
+    "    (fx+ n (fx+ (at out 0) (at out 253)))))\n"
+    "(def run-ecc-copy ((n i64)) -> i64\n"
+    "  (let* ((st0 (i64-vec-make 16 11))\n"
+    "         (st (put st0 4 23))\n"
+    "         (w (fxor 2 (fxshl 4 35)))\n"
+    "         (out (i64-vec-ecc st (bytes-u64 w) 0 1)))\n"
+    "    (fx+ n (fx+ (at out 0) (at st 0)))))\n"
+    "(def run-ecc-fbip ((n i64)) -> i64\n"
+    "  (let* (((st0 !i64-vec) (i64-vec-make 16 13))\n"
+    "         ((st1 !i64-vec) (put st0 4 29))\n"
+    "         (w (fxor 2 (fxshl 4 35)))\n"
+    "         ((out !i64-vec) (fbip-ecc-step st1 (bytes-u64 w) 0 1)))\n"
+    "    (fx+ n (at out 0))))\n"
+    "(def run-ecc-p384 ((n i64)) -> i64\n"
+    "  (let* ((st0 (i64-vec-make 48 0))\n"
+    "         (st1 (put st0 18 3))\n"
+    "         (st2 (put st1 24 5))\n"
+    "         (st3 (put st2 30 7))\n"
+    "         (w (fxor 24 (fxor (fxshl 18 19) (fxshl 24 35))))\n"
+    "         (out (i64-vec-ecc st3 (bytes-u64 w) 0 4097)))\n"
+    "    (fx+ n (fxand (fx+ (at out 0) (fx+ (at out 6) (at out 12))) 1073741823))))\n"
+    "(def run-ecc-empty ((n i64)) -> i64\n"
+    "  (let* (((s0 !i64-vec) (i64-vec-make 16 77))\n"
+    "         (code (bytes-u64 (fxor 2 (fxshl 4 35))))\n"
+    "         ((s1 !i64-vec) (fbip-ecc-step s0 code 0 0))\n"
+    "         ((s2 !i64-vec) (fbip-ecc-step s1 code 1 1))\n"
+    "         (s3 (i64-vec-ecc s2 code 0 4096)))\n"
+    "    (fx+ n (at s3 0))))\n"))
+
+;; Emit core Alien crypto workload definitions (part 2: tagged real-FBIP probe, AES-GCM, SHA-512, BLAKE2b, boxed FFI).
+(def- csg-core-aln-p2 () -> str
+  (cat
+    "(def run-ecc-fbip-tagged ((tag i64) (hi i64)) -> i64\n"
+    "  (let* (((s0 !i64-vec) (i64-vec-make 16 135792468))\n"
+    "         ((s1 !i64-vec) (put s0 1 246813579))\n"
+    "         ((s2 !i64-vec) (put s1 2 357924681))\n"
+    "         ((s3 !i64-vec) (put s2 3 468135792))\n"
+    "         ((s4 !i64-vec) (put s3 4 987654321))\n"
+    "         ((s5 !i64-vec) (put s4 5 876543219))\n"
+    "         ((s6 !i64-vec) (put s5 6 765432198))\n"
+    "         ((s7 !i64-vec) (put s6 7 654321987))\n"
+    "         ((s8 !i64-vec) (put s7 15 tag))\n"
+    "         (w (fxor 2 (fxshl 4 35)))\n"
+    "         ((out !i64-vec) (fbip-ecc-step s8 (bytes-u64 w) 0 hi)))\n"
+    "    (at out 0)))\n"
+    "(def run-aes-gcm ((n i64)) -> i64\n"
+    "  (let* ((k (mk-bytes-loop 16 42 (strbuf-new 16)))\n"
+    "         (iv (mk-bytes-loop 12 7 (strbuf-new 12)))\n"
+    "         (ct (bytes-aes128-gcm-seal k iv \"aad\" \"hello-16k-stack\")))\n"
+    "    (fx+ n (fx+ (len ct) (byte ct 0)))))\n"
+    "(def run-sha512 ((n i64)) -> i64\n"
+    "  (let ((d (bytes-sha512 \"hello-16k-sha512-payload\")))\n"
+    "    (fx+ n (fxand (sum-bytes d 0 (len d) 0) 1073741823))))\n"
+    "(def run-blake2b ((n i64)) -> i64\n"
+    "  (let ((d (bytes-blake2b \"hello-16k-blake2b-payload\" 32 \"k\")))\n"
+    "    (fx+ n (fxand (sum-bytes d 0 (len d) 0) 1073741823))))\n"
+    "(def run-aes-siv ((n i64)) -> i64\n"
+    "  (let* ((k (mk-bytes-loop 32 99 (strbuf-new 32)))\n"
+    "         (iv (mk-bytes-loop 12 11 (strbuf-new 12)))\n"
+    "         (ct (bytes-aes256-gcm-siv-seal k iv \"aad\" \"hello-16k-siv\")))\n"
+    "    (fx+ n (fx+ (len ct) (byte ct 0)))))\n"
+    "(def run-ffi-aes-gcm ((check-bad-span i64)) -> i64 !ffi\n"
+    "  (let* ((k (ffi-alloc-buf 16)) (iv (ffi-alloc-buf 12)) (pt (ffi-alloc-buf 16))\n"
+    "         (ct (ffi-alloc-buf 16)) (tag (ffi-alloc-buf 16)) (dec (ffi-alloc-buf 16))\n"
+    "         (_1 (ffi-write-bytes k 16 \"0123456789abcdef\"))\n"
+    "         (_2 (ffi-write-bytes iv 12 \"0123456789ab\"))\n"
+    "         (_3 (ffi-write-bytes pt 16 \"hello-alien-cabi\"))\n"
+    "         (r1 (funcall ffi-aes128-gcm-seal k 16 iv 12 0 0 pt 16 ct 16 tag 16))\n"
+    "         (r2 (funcall ffi-aes128-gcm-open k 16 iv 12 0 0 ct 16 tag 16 dec 16))\n"
+    "         (bad1 (if (fx= check-bad-span 0) -1\n"
+    "                 (funcall ffi-aes128-gcm-seal 64 16 iv 12 0 0 pt 16 ct 16 tag 16)))\n"
+    "         (bad2 (if (fx= check-bad-span 0) -1\n"
+    "                 (funcall ffi-aes128-gcm-open k 16 iv 12 0 0 ct 16 64 16 dec 16)))\n"
+    "         (ok (and (fx= r1 16) (fx= r2 16) (fx= bad1 -1) (fx= bad2 -1)\n"
+    "                  (equal (ffi-read-str dec 16) \"hello-alien-cabi\")))\n"
+    "         (c0 (ffi-read-u8 ct 0)) (t0 (ffi-read-u8 tag 0))\n"
+    "         (_f (progn (ffi-free-buf k 16) (ffi-free-buf iv 12) (ffi-free-buf pt 16)\n"
+    "                    (ffi-free-buf ct 16) (ffi-free-buf tag 16) (ffi-free-buf dec 16))))\n"
+    "    (if ok (fx+ (fx* c0 257) t0) -99)))\n"))
+
+;; Emit the `--lib` Alien source exporting all crypto stack-guard probes, real FBIP `xa-try`, and direct helper hook.
+(def- csg-lib-src () -> str
+  (cat
+    (cat (csg-core-aln-p1) (csg-core-aln-p2))
+    "(extern-c host-direct-stk-chk \"host_direct_stk_chk\" ((need i64)) -> i64)\n"
+    "(def run-direct-stk-chk ((need i64)) -> i64 !ffi (host-direct-stk-chk need))\n"
+    "(def run-modexp-rec ((d i64) (n i64)) -> i64\n"
+    "  (if (fx<= d 0) (run-modexp n) (fx+ 1 (run-modexp-rec (fx- d 1) n))))\n"
+    "(def run-ecc-rec ((d i64) (n i64)) -> i64\n"
+    "  (if (fx<= d 0) (run-ecc-straus n) (fx+ 1 (run-ecc-rec (fx- d 1) n))))\n"
+    "(def run-modexp-try () -> i64 !try\n"
+    "  (let ((r (xa-try (lambda () (run-modexp 1)))))\n"
+    "    (if (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))\n"
+    "             (fx>= (string-find (at r 1) \"Stack overflow\" 0) 0)) 1 0)))\n"
+    "(def run-ecc-fbip-try ((tag i64)) -> i64 !try\n"
+    "  (let ((r (xa-try (lambda () (run-ecc-fbip-tagged tag 1)))))\n"
+    "    (if (and (vecp r) (eq (at r 0) 'ok))\n"
+    "      (at r 1)\n"
+    "      (if (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))\n"
+    "               (fx>= (string-find (at r 1) \"Stack overflow\" 0) 0)) -1 -2))))\n"
+    "(export-c \"al_modexp\" run-modexp ((n i64)) -> i64)\n"
+    "(export-c \"al_ecc_straus\" run-ecc-straus ((n i64)) -> i64)\n"
+    "(export-c \"al_ecc_copy\" run-ecc-copy ((n i64)) -> i64)\n"
+    "(export-c \"al_ecc_fbip\" run-ecc-fbip ((n i64)) -> i64)\n"
+    "(export-c \"al_ecc_p384\" run-ecc-p384 ((n i64)) -> i64)\n"
+    "(export-c \"al_ecc_empty\" run-ecc-empty ((n i64)) -> i64)\n"
+    "(export-c \"al_aes_gcm\" run-aes-gcm ((n i64)) -> i64)\n"
+    "(export-c \"al_sha512\" run-sha512 ((n i64)) -> i64)\n"
+    "(export-c \"al_blake2b\" run-blake2b ((n i64)) -> i64)\n"
+    "(export-c \"al_aes_siv\" run-aes-siv ((n i64)) -> i64)\n"
+    "(export-c \"al_ffi_aes_gcm\" run-ffi-aes-gcm ((check-bad-span i64)) -> i64)\n"
+    "(export-c \"al_modexp_rec\" run-modexp-rec ((d i64) (n i64)) -> i64)\n"
+    "(export-c \"al_ecc_rec\" run-ecc-rec ((d i64) (n i64)) -> i64)\n"
+    "(export-c \"al_modexp_try\" run-modexp-try () -> i64)\n"
+    "(export-c \"al_ecc_fbip_try\" run-ecc-fbip-try ((tag i64)) -> i64)\n"
+    "(export-c \"al_direct_stk_chk\" run-direct-stk-chk ((need i64)) -> i64)\n"))
+
+;; Emit standalone parity binary source printing deterministic digest across all 10 crypto workloads.
+(def- csg-parity-src ((check-bad-span str)) -> str
+  (cat
+    (cat (csg-core-aln-p1) (csg-core-aln-p2))
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (progn\n"
+    "    (print (cat \"PARITY \"\n"
+    "      (cat (str (run-modexp 1)) (cat \" \"\n"
+    "      (cat (str (run-ecc-straus 1)) (cat \" \"\n"
+    "      (cat (str (run-ecc-copy 1)) (cat \" \"\n"
+    "      (cat (str (run-ecc-fbip 1)) (cat \" \"\n"
+    "      (cat (str (run-ecc-p384 1)) (cat \" \"\n"
+    "      (cat (str (run-ecc-empty 1)) (cat \" \"\n"
+    "      (cat (str (run-aes-gcm 1)) (cat \" \"\n"
+    "      (cat (str (run-sha512 1)) (cat \" \"\n"
+    "      (cat (str (run-blake2b 1)) (cat \" \"\n"
+    "      (cat (str (run-aes-siv 1)) (cat \" \" (str (run-ffi-aes-gcm " check-bad-span "))))))))))))))))))))))))\n"
+    "    0))\n"))
+
+;; Emit C host part 1: headers, baselines, canary/nursery helpers, stack-spray meter, and direct stk_chk hook.
+(def- csg-host-c-p1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n"
+    "#include <unistd.h>\n#include <sys/syscall.h>\n"
+    "#include \"csg.h\"\n"
+    "#define CHK(c, msg) do { if (!(c)) { fprintf(stderr, \"FAIL %s\\n\", (msg)); return 1; } } while (0)\n"
+    "#ifdef TEST_TC_EDGE\n"
+    "extern uint64_t rt_lib_eb_peek_tc(void);\n"
+    "extern void rt_w1d_crypto_stk_chk(uint64_t need);\n"
+    "#endif\n"
+    "static int64_t g_m, g_es, g_ec, g_ef, g_ep, g_ee, g_ag, g_s5, g_b2, g_sv, g_fa;\n"
+    "static int64_t g_fbip_tag = 424200000000LL;\n"
+    "static int is_ovf(int64_t r) { const char *e = alien_last_error(); return r == 0 && e && strstr(e, \"Stack overflow\") != NULL; }\n"
+    "static int canary_clean(const unsigned char *b, size_t n) {\n"
+    "  if (!b) return 1;\n"
+    "  for (size_t i = 0; i < n; i++) if (b[i] != 0xA5) return 0;\n"
+    "  return 1;\n}\n"
+    "typedef struct { uint64_t *sptr; uint64_t tc; uint64_t need; uint64_t mode; int64_t delta; } DChk;\n"
+    "static DChk g_dchk;\n"
+    "static volatile int g_dchk_reached = 0;\n"
+    "int64_t host_direct_stk_chk(int64_t need) {\n"
+    "#ifdef TEST_TC_EDGE\n"
+    "  g_dchk_reached = 1; g_dchk.need = (uint64_t)need;\n"
+    "#ifdef TEST_TC_GS\n"
+    "  uint64_t old_gs = 0; syscall(SYS_arch_prctl, 0x1004, &old_gs);\n"
+    "  syscall(SYS_arch_prctl, 0x1001, (unsigned long)g_dchk.tc);\n"
+    "#endif\n"
+    "  DChk *p = &g_dchk;\n"
+    "  __asm__ volatile (\n"
+    "    \"pushq %%rbx\\n\\tpushq %%r15\\n\\tmovq %%rsp, %%rbx\\n\\tandq $-16, %%rsp\\n\\t\"\n"
+    "    \"movq %%rsp, %%rax\\n\\tsubq $16, %%rax\\n\\t\"\n"
+    "    \"movq 24(%%rsi), %%rcx\\n\\tcmpq $0, %%rcx\\n\\tje 1f\\n\\t\"\n"
+    "    \"cmpq $1, %%rcx\\n\\tje 2f\\n\\taddq 32(%%rsi), %%rax\\n\\tjmp 3f\\n\\t\"\n"
+    "    \"1: xorq %%rax, %%rax\\n\\tjmp 3f\\n\\t\"\n"
+    "    \"2: movq $-1, %%rax\\n\\t\"\n"
+    "    \"3: movq 0(%%rsi), %%rdx\\n\\tmovq %%rax, (%%rdx)\\n\\t\"\n"
+    "    \"movq 8(%%rsi), %%r15\\n\\tmovq 16(%%rsi), %%rdi\\n\\t\"\n"
+    "    \"call rt_w1d_crypto_stk_chk\\n\\t\"\n"
+    "    \"movq %%rbx, %%rsp\\n\\tpopq %%r15\\n\\tpopq %%rbx\\n\\t\"\n"
+    "    : \"+S\" (p) : : \"rax\", \"rcx\", \"rdx\", \"rdi\", \"r8\", \"r9\", \"r10\", \"r11\", \"cc\", \"memory\");\n"
+    "  *g_dchk.sptr = 0;\n"
+    "#ifdef TEST_TC_GS\n"
+    "  syscall(SYS_arch_prctl, 0x1001, (unsigned long)old_gs);\n"
+    "#endif\n"
+    "  return 42;\n"
+    "#else\n  (void)need; return 42;\n#endif\n}\n"
+    "__attribute__((noinline)) static void spray_below(void) {\n"
+    "  volatile unsigned char buf[20480]; memset((void *)buf, 0xCC, sizeof(buf));\n"
+    "  __asm__ volatile (\"\" : : \"r\"(buf) : \"memory\");\n}\n"
+    "__attribute__((noinline)) static size_t measure_touched(void) {\n"
+    "  volatile unsigned char buf[20480];\n"
+    "  __asm__ volatile (\"\" : : \"r\"(buf) : \"memory\");\n"
+    "  size_t lo = 0;\n"
+    "  while (lo < sizeof(buf) && buf[lo] == 0xCC) lo++;\n"
+    "  return sizeof(buf) - lo;\n}\n"
+    "static int nursery_check_fbip(uint64_t tc, int64_t tag, int expect_mut) {\n"
+    "  uint64_t ns = *(uint64_t *)(uintptr_t)(tc + 16), hp = *(uint64_t *)(uintptr_t)(tc + 70016);\n"
+    "  if (ns == 0 || hp <= ns || hp - ns > (64ULL << 20)) return 0;\n"
+    "  int found = 0;\n"
+    "  for (uint64_t p = ns; p + 144 <= hp; p += 8) {\n"
+    "    const int64_t *q = (const int64_t *)(uintptr_t)p;\n"
+    "    if (((uint64_t)q[0] & 248ULL) == 136ULL && q[1] == 16 && q[2 + 15] == tag && q[2 + 4] == 987654321LL) {\n"
+    "      found++;\n"
+    "      if (expect_mut) {\n"
+    "        if (q[2 + 0] != 1123446789LL) return 0;\n"
+    "      } else {\n"
+    "        if (q[2 + 0] != 135792468LL || q[2 + 1] != 246813579LL ||\n"
+    "            q[2 + 2] != 357924681LL || q[2 + 3] != 468135792LL) return 0;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  return found == 1;\n}\n"))
+
+;; Emit C host part 2: 16 KiB (all 4 pads AES-GCM/SHA-512/BLAKE2b/empty-ECC + FBIP), 32 KiB, and 64 KiB workers.
+(def- csg-host-c-p2 () -> str
+  (cat
+    "typedef struct { int kind; int pad; unsigned char *can; size_t clen; int ok; } WA;\n"
+    "static void *w_16k(void *p) {\n"
+    "  WA *w = (WA *)p;\n"
+    "  if (w->pad > 0) { volatile char *sp = __builtin_alloca((size_t)w->pad); memset((void *)sp, 0x5A, (size_t)w->pad); }\n"
+    "  int ok = 1;\n"
+    "  if (!is_ovf(al_modexp(1))) ok = 0;\n"
+    "  if (!is_ovf(al_ecc_straus(1))) ok = 0;\n"
+    "  if (!is_ovf(al_ecc_copy(1))) ok = 0;\n"
+    "  if (!is_ovf(al_ecc_fbip(1))) ok = 0;\n"
+    "  if (!is_ovf(al_ecc_p384(1))) ok = 0;\n"
+    "  if (al_ecc_empty(1) != g_ee || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_aes_gcm(1) != g_ag || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_sha512(1) != g_s5 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_blake2b(1) != g_b2 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_aes_siv(1) != g_sv || alien_last_error() != NULL) ok = 0;\n"
+    "  if (w->pad <= 2048) {\n"
+    "    if (al_modexp_try() != 1 || alien_last_error() != NULL) ok = 0;\n"
+    "    int64_t t = __sync_add_and_fetch(&g_fbip_tag, 1);\n"
+    "    if (al_ecc_fbip_try(t) != -1 || alien_last_error() != NULL) ok = 0;\n"
+    "#ifdef TEST_TC_EDGE\n"
+    "    uint64_t tc = rt_lib_eb_peek_tc();\n"
+    "    if (!(tc > 4096 && tc != (uint64_t)-1ULL && nursery_check_fbip(tc, t, 0))) ok = 0;\n"
+    "#endif\n"
+    "  } else {\n"
+    "    int64_t rm = al_modexp_try();\n"
+    "    if (!((rm == 1 && alien_last_error() == NULL) || is_ovf(rm))) ok = 0;\n"
+    "    int64_t rf = al_ecc_fbip_try(__sync_add_and_fetch(&g_fbip_tag, 1));\n"
+    "    if (!((rf == -1 && alien_last_error() == NULL) || is_ovf(rf))) ok = 0;\n"
+    "  }\n"
+    "  if (!canary_clean(w->can, w->clen)) ok = 0;\n"
+    "  if (alien_lib_thread_detach() != 0) ok = 0;\n"
+    "  w->ok = ok; return NULL;\n}\n"
+    "static void *w_32k(void *p) {\n"
+    "  WA *w = (WA *)p; int ok = 1;\n"
+    "  if (!is_ovf(al_modexp(1))) ok = 0;\n"
+    "  if (al_ecc_straus(1) != g_es || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_copy(1) != g_ec || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_fbip(1) != g_ef || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_p384(1) != g_ep || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_empty(1) != g_ee || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_aes_gcm(1) != g_ag || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_sha512(1) != g_s5 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_blake2b(1) != g_b2 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_aes_siv(1) != g_sv || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ffi_aes_gcm(0) != g_fa || alien_last_error() != NULL) ok = 0;\n"
+    "  if (!canary_clean(w->can, w->clen)) ok = 0;\n"
+    "  if (alien_lib_thread_detach() != 0) ok = 0;\n"
+    "  w->ok = ok; return NULL;\n}\n"
+    "static void *w_64k(void *p) {\n"
+    "  WA *w = (WA *)p; int ok = 1;\n"
+    "  if (al_modexp(1) != g_m || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_straus(1) != g_es || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_copy(1) != g_ec || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_fbip(1) != g_ef || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_ecc_p384(1) != g_ep || alien_last_error() != NULL) ok = 0;\n"
+    "  int saw_m_ok = 0, saw_m_ovf = 0, saw_e_ok = 0, saw_e_ovf = 0;\n"
+    "  for (int d = 0; d <= 900; d += 15) {\n"
+    "    int64_t rm = al_modexp_rec(d, 1);\n"
+    "    if (alien_last_error() == NULL && rm == g_m + d) saw_m_ok = 1;\n"
+    "    else if (is_ovf(rm)) saw_m_ovf = 1;\n"
+    "    else ok = 0;\n"
+    "    int64_t re = al_ecc_rec(d, 1);\n"
+    "    if (alien_last_error() == NULL && re == g_es + d) saw_e_ok = 1;\n"
+    "    else if (is_ovf(re)) saw_e_ovf = 1;\n"
+    "    else ok = 0;\n"
+    "  }\n"
+    "  if (!(saw_m_ok && saw_m_ovf && saw_e_ok && saw_e_ovf)) ok = 0;\n"
+    "  if (!canary_clean(w->can, w->clen)) ok = 0;\n"
+    "  if (alien_lib_thread_detach() != 0) ok = 0;\n"
+    "  w->ok = ok; return NULL;\n}\n"))
+
+;; Emit C host part 3: direct `rt_w1d_crypto_stk_chk` probe + fine-grained `slim=sp-k` boundary sweep helpers.
+(def- csg-host-c-p3 () -> str
+  (cat
+    "#ifdef TEST_TC_EDGE\n"
+    "static int run_direct_probe(uint64_t tc, uint64_t *slim, int64_t need) {\n"
+    "  struct { uint64_t mode; int64_t delta; int expect_trap; const char *name; } cases[] = {\n"
+    "    {0, 0, 0, \"direct_zero\"}, {1, 0, 1, \"direct_u64max\"},\n"
+    "    {2, 4096, 1, \"direct_above_4k\"}, {2, 1, 1, \"direct_above_1\"},\n"
+    "    {2, 0, 1, \"direct_eq_fp\"}, {2, -(need - 1), 1, \"direct_need_m1\"},\n"
+    "    {2, -need, 1, \"direct_exact_cut\"}, {2, -(need + 1), 0, \"direct_need_p1\"}\n"
+    "  };\n"
+    "  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {\n"
+    "    *slim = 0; g_dchk_reached = 0;\n"
+    "    g_dchk.sptr = slim; g_dchk.tc = tc; g_dchk.mode = cases[i].mode; g_dchk.delta = cases[i].delta;\n"
+    "    int64_t r = al_direct_stk_chk(need);\n"
+    "    *slim = 0;\n"
+    "    CHK(g_dchk_reached == 1, cases[i].name);\n"
+    "    if (cases[i].expect_trap) CHK(is_ovf(r), cases[i].name);\n"
+    "    else CHK(r == 42 && alien_last_error() == NULL, cases[i].name);\n"
+    "  }\n"
+    "  return 0;\n}\n"
+    "static int run_boundary_sweep(uint64_t tc, uint64_t *slim) {\n"
+    "  volatile uint64_t sp_probe = 0; uint64_t cur_sp = (uint64_t)(uintptr_t)&sp_probe;\n"
+    "  *slim = cur_sp - 6000; CHK(al_ecc_empty(1) == g_ee && alien_last_error() == NULL, \"empty_at_6k\");\n"
+    "  *slim = cur_sp - 6000; CHK(is_ovf(al_modexp(1)), \"tc6k_m\");\n"
+    "  *slim = cur_sp - 6000; CHK(is_ovf(al_ecc_straus(1)), \"tc6k_es\");\n"
+    "  *slim = cur_sp - 6000; CHK(is_ovf(al_ecc_fbip(1)), \"tc6k_ef\");\n"
+    "  *slim = cur_sp - 6000; CHK(is_ovf(al_ecc_p384(1)), \"tc6k_ep\");\n"
+    "  int saw_m_ovf = 0, saw_m_ok = 0, saw_e_ovf = 0, saw_e_ok = 0;\n"
+    "  int saw_f_ovf = 0, saw_f_ok = 0, saw_p_ovf = 0, saw_p_ok = 0;\n"
+    "  for (uint64_t k = 10240; k <= 22528; k += 64) {\n"
+    "    spray_below(); *slim = cur_sp - k;\n"
+    "    int64_t r = al_modexp(1);\n"
+    "    size_t touched = measure_touched();\n"
+    "    if (alien_last_error() == NULL && r == g_m) { CHK(touched > 14000, \"sweep_modexp_pos\"); saw_m_ok = 1; }\n"
+    "    else { CHK(is_ovf(r) && !saw_m_ok && touched < 4096, \"sweep_modexp_pre\"); saw_m_ovf = 1; }\n"
+    "  }\n"
+    "  for (uint64_t k = 3072; k <= 13312; k += 64) {\n"
+    "    spray_below(); *slim = cur_sp - k;\n"
+    "    int64_t rs = al_ecc_straus(1); size_t ts = measure_touched();\n"
+    "    if (alien_last_error() == NULL && rs == g_es) { CHK(ts > 7000, \"sweep_straus_pos\"); saw_e_ok = 1; }\n"
+    "    else { CHK(is_ovf(rs) && !saw_e_ok && ts < 3584, \"sweep_straus_pre\"); saw_e_ovf = 1; }\n"
+    "    spray_below(); *slim = cur_sp - k;\n"
+    "    int64_t rp = al_ecc_p384(1); size_t tp = measure_touched();\n"
+    "    if (alien_last_error() == NULL && rp == g_ep) { CHK(tp > 7000, \"sweep_p384_pos\"); saw_p_ok = 1; }\n"
+    "    else { CHK(is_ovf(rp) && !saw_p_ok && tp < 3584, \"sweep_p384_pre\"); saw_p_ovf = 1; }\n"
+    "    int64_t tag = __sync_add_and_fetch(&g_fbip_tag, 1);\n"
+    "    spray_below(); *slim = cur_sp - k;\n"
+    "    int64_t rf = al_ecc_fbip_try(tag); size_t tf = measure_touched();\n"
+    "    if (alien_last_error() == NULL && rf == 1123446789LL) {\n"
+    "      CHK(tf > 7000 && nursery_check_fbip(tc, tag, 1), \"sweep_fbip_mut\"); saw_f_ok = 1;\n"
+    "    } else {\n"
+    "      CHK(rf == -1 && alien_last_error() == NULL && !saw_f_ok && tf < 3584, \"sweep_fbip_pre\");\n"
+    "      CHK(nursery_check_fbip(tc, tag, 0), \"sweep_fbip_unmod\"); saw_f_ovf = 1;\n"
+    "    }\n"
+    "  }\n"
+    "  CHK(saw_m_ovf && saw_m_ok && saw_e_ovf && saw_e_ok && saw_p_ovf && saw_p_ok && saw_f_ovf && saw_f_ok, \"sweep_both\");\n"
+    "  return 0;\n}\n"
+    "#endif\n"))
+
+;; Emit C host part 4: `run_custom` and `main` orchestrating all pthread, canary, direct probe, and sweep checks.
+(def- csg-host-c-p4 () -> str
+  (cat
+    "static int run_custom(size_t sz, int pad, void *(*fn)(void *)) {\n"
+    "  unsigned char *b = NULL;\n"
+    "  if (posix_memalign((void **)&b, 4096, 65536 + sz + 4096) != 0) return 0;\n"
+    "  memset(b, 0xA5, 65536);\n"
+    "  WA w = {0, pad, b, 65536, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "  if (pthread_attr_setstack(&a, b + 65536, sz) != 0) { free(b); return 0; }\n"
+    "  if (pthread_create(&t, &a, fn, &w) != 0) { free(b); return 0; }\n"
+    "  pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); return w.ok;\n}\n"
+    "int main(void) {\n"
+    "  CHK(alien_lib_init() == 0, \"init\");\n"
+    "  g_m = al_modexp(1); CHK(alien_last_error() == NULL, \"main_m\");\n"
+    "  g_es = al_ecc_straus(1); CHK(alien_last_error() == NULL, \"main_es\");\n"
+    "  g_ec = al_ecc_copy(1); CHK(alien_last_error() == NULL, \"main_ec\");\n"
+    "  g_ef = al_ecc_fbip(1); CHK(alien_last_error() == NULL, \"main_ef\");\n"
+    "  g_ep = al_ecc_p384(1); CHK(alien_last_error() == NULL, \"main_ep\");\n"
+    "  g_ee = al_ecc_empty(1); CHK(alien_last_error() == NULL, \"main_ee\");\n"
+    "  g_ag = al_aes_gcm(1); CHK(alien_last_error() == NULL, \"main_ag\");\n"
+    "  g_s5 = al_sha512(1); CHK(alien_last_error() == NULL, \"main_s5\");\n"
+    "  g_b2 = al_blake2b(1); CHK(alien_last_error() == NULL, \"main_b2\");\n"
+    "  g_sv = al_aes_siv(1); CHK(alien_last_error() == NULL, \"main_sv\");\n"
+    "  g_fa = al_ffi_aes_gcm(0); CHK(alien_last_error() == NULL && g_fa >= 0, \"main_fa\");\n"
+    "  { WA w = {0, 0, NULL, 0, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "    CHK(pthread_attr_setstacksize(&a, 16384) == 0, \"set16k\");\n"
+    "    CHK(pthread_create(&t, &a, w_16k, &w) == 0, \"pth16k\");\n"
+    "    pthread_join(t, NULL); pthread_attr_destroy(&a); CHK(w.ok, \"guard16k\"); }\n"
+    "  int pads[4] = {0, 1024, 2048, 3072};\n"
+    "  for (int i = 0; i < 4; i++) CHK(run_custom(16384, pads[i], w_16k), \"custom16k\");\n"
+    "  CHK(run_custom(32768, 0, w_32k), \"custom32k\");\n"
+    "  CHK(run_custom(65536, 0, w_64k), \"custom64k\");\n"
+    "#ifdef TEST_TC_EDGE\n"
+    "  { uint64_t tc = rt_lib_eb_peek_tc();\n"
+    "    CHK(tc > 4096 && tc != (uint64_t)-1ULL, \"peek_tc\");\n"
+    "    uint64_t *slim = (uint64_t *)(uintptr_t)(tc + 504), saved = *slim;\n"
+    "    CHK(run_direct_probe(tc, slim, 18432) == 0, \"direct_18k\");\n"
+    "    CHK(run_direct_probe(tc, slim, 9216) == 0, \"direct_9k\");\n"
+    "    *slim = 0;\n"
+    "    CHK(al_modexp(1) == g_m && alien_last_error() == NULL, \"tc0_m\");\n"
+    "    CHK(al_ecc_fbip(1) == g_ef && alien_last_error() == NULL, \"tc0_ef\");\n"
+    "    CHK(run_boundary_sweep(tc, slim) == 0, \"boundary_sweep\");\n"
+    "    *slim = saved;\n"
+    "    CHK(al_modexp(1) == g_m && alien_last_error() == NULL, \"tcrest_m\"); }\n"
+    "#endif\n"
+    "  CHK(alien_lib_thread_detach() == 0, \"det\");\n"
+    "  CHK(alien_lib_shutdown() == 0, \"sd\");\n"
+    "  printf(\"PARITY %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\\n\",\n"
+    "         (long long)g_m, (long long)g_es, (long long)g_ec, (long long)g_ef, (long long)g_ep,\n"
+    "         (long long)g_ee, (long long)g_ag, (long long)g_s5, (long long)g_b2, (long long)g_sv, (long long)g_fa);\n"
+    "  return 0;\n}\n"))
+
+;; Verify x86-64 (gs or r15) disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, and real FBIP ECC call.
+(def- csg-audit-x64-disasm ((st (list i64)) (od (? str)) (obj str) (label str) (tc-tok str)) -> (list i64) (!io !exec)
+  (if (null od)
+    (csg-skip st (cat label " disassembly attestation") "objdump not found")
+    (let* ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
+           (dis (at r 1))
+           (chk (csg-sym-body dis "rt_w1d_crypto_stk_chk"))
+           (bm (csg-sym-body dis "rt_b_bytes_modexp_ct"))
+           (ec (csg-sym-body dis "rt_w1d_ecc_chk"))
+           (mr (csg-sym-body dis "rt_w1d_modexp_raw"))
+           (ms (csg-sym-body dis "rt_w1d_modexp_scrub_stack"))
+           (es (csg-sym-body dis "rt_w1d_ecc_scrub_stack"))
+           (ps (csg-sym-body dis "rt_w1d_ecc_p256_straus"))
+           (ok (and (fx= (at r 0) 0)
+                    (s/contains chk tc-tok) (s/contains chk "test") (s/contains chk "<rt_sb_stack_err>")
+                    (s/contains bm "$0x4800") (s/contains bm "<rt_w1d_crypto_stk_chk>")
+                    (s/contains ec "$0x2400") (s/contains ec "<rt_w1d_crypto_stk_chk>")
+                    (s/contains dis "<rt_fbip_i64_vec_ecc>\n")
+                    (s/contains mr tc-tok) (s/contains mr "jb") (s/contains mr "<rt_sb_stack_err>")
+                    (s/contains ms tc-tok) (s/contains ms "jb") (s/contains ms "<rt_sb_stack_err>")
+                    (s/contains es tc-tok) (s/contains es "jb") (s/contains es "<rt_sb_stack_err>")
+                    (s/contains ps tc-tok) (s/contains ps "jb") (s/contains ps "<rt_sb_stack_err>"))))
+      (csg-chk st (cat label ": 18K/9K pre-checks, 4 large-alloca TC[504] guards & real rt_fbip_i64_vec_ecc") ok ""))))
+
+;; Verify AArch64 disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, and real FBIP ECC call.
+(def- csg-audit-a64-disasm ((st (list i64)) (od (? str)) (obj str)) -> (list i64) (!io !exec)
+  (if (null od)
+    (csg-skip st "aarch64 disassembly attestation" "aarch64-capable objdump not found")
+    (let* ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
+           (dis (at r 1))
+           (chk (csg-sym-body dis "rt_w1d_crypto_stk_chk"))
+           (bm (csg-sym-body dis "rt_b_bytes_modexp_ct"))
+           (ec (csg-sym-body dis "rt_w1d_ecc_chk"))
+           (mr (csg-sym-body dis "rt_w1d_modexp_raw"))
+           (ms (csg-sym-body dis "rt_w1d_modexp_scrub_stack"))
+           (es (csg-sym-body dis "rt_w1d_ecc_scrub_stack"))
+           (ps (csg-sym-body dis "rt_w1d_ecc_p256_straus"))
+           (ok (and (fx= (at r 0) 0)
+                    (s/contains chk "[x28, #504]") (s/contains chk "cbz") (s/contains chk "<rt_sb_stack_err>")
+                    (s/contains bm "#0x4800") (s/contains bm "<rt_w1d_crypto_stk_chk>")
+                    (s/contains ec "#0x2400") (s/contains ec "<rt_w1d_crypto_stk_chk>")
+                    (s/contains dis "<rt_fbip_i64_vec_ecc>\n")
+                    (s/contains mr "[x28, #504]") (s/contains mr "b.cs") (s/contains mr "<rt_sb_stack_err>")
+                    (s/contains ms "[x28, #504]") (s/contains ms "b.cs") (s/contains ms "<rt_sb_stack_err>")
+                    (s/contains es "[x28, #504]") (s/contains es "b.cs") (s/contains es "<rt_sb_stack_err>")
+                    (s/contains ps "[x28, #504]") (s/contains ps "b.cs") (s/contains ps "<rt_sb_stack_err>"))))
+      (csg-chk st "aarch64: 18K/9K pre-checks, 4 large-alloca [x28,#504] guards & real rt_fbip_i64_vec_ecc" ok ""))))
+
+;; Extract the first `PARITY ...` line from stdout, or "".
+(def- csg-parity-line ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) "PARITY ") (s/trim (car lines)))
+    (t (csg-parity-line (cdr lines)))))
+
+;; Run live constrained-stack (`ulimit -s 128`) recovery check under `qemu-aarch64` (empty-range + 18K/9K cutoffs).
+(def- csg-run-a64-recovery ((st (list i64)) (alien str) (dir str) (qemu (? str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (if (null qemu)
+    (csg-skip st "aarch64 constrained-stack recovery (qemu-aarch64)" "qemu-aarch64 not found")
+    (let* ((src (sh/path-join dir "a64_rec.aln"))
+           (bin (sh/path-join dir "a64_rec"))
+           (_ (write-file src
+                (cat (csg-core-aln-p1) (csg-core-aln-p2)
+                     "(def- rec-p ((d i64) (k i64)) -> i64\n"
+                     "  (if (fx<= d 0)\n"
+                     "    (cond ((fx= k 0) (run-modexp 1)) ((fx= k 1) (run-ecc-fbip-tagged 7777 1))\n"
+                     "          (t (run-ecc-empty 1)))\n"
+                     "    (fx+ 1 (rec-p (fx- d 1) k))))\n"
+                     "(def- try-p ((d i64) (k i64)) -> i64 !try\n"
+                     "  (let ((r (xa-try (lambda () (rec-p d k)))))\n"
+                     "    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1)\n"
+                     "      (if (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))\n"
+                     "               (fx>= (string-find (at r 1) \"Stack overflow\" 0) 0)) -1 -2))))\n"
+                     "(def- cut ((d i64) (k i64)) -> i64 !try\n"
+                     "  (if (fx> d 12000) -1\n"
+                     "    (let ((v (try-p d k))) (if (fx= v -1) d (if (fx= v -2) -2 (cut (fx+ d 16) k))))))\n"
+                     "(def main () -> i64 (!io !try)\n"
+                     "  (let* ((cm (cut 0 0)) (ce (cut 0 1))\n"
+                     "         (em (if (fx> ce 0) (try-p ce 2) -99))\n"
+                     "         (pm (try-p 0 0)) (pe (try-p 0 1)))\n"
+                     "    (if (and (fx> cm 0) (fx> ce cm) (fx= em (fx+ 78 ce))\n"
+                     "             (fx> pm 0) (fx= pe 1123446789))\n"
+                     "      (progn (print (cat \"A64_REC_OK cm=\" (str cm) \" ce=\" (str ce))) 0)\n"
+                     "      (progn (print (cat \"A64_REC_BAD cm=\" (str cm) \" ce=\" (str ce) \" em=\" (str em))) 1))))\n")))
+           (c (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" src "--bin" bin) ""))
+           (r (if (fx= (at c 0) 0)
+                (sh/exec-cmd (list "/bin/sh" "-c" "ulimit -s 128 && exec \"$1\" \"$2\" --call main" "--" qemu bin) "")
+                (vec 1 "" (at c 2)))))
+      (csg-chk st "aarch64 live constrained-stack xa-try recovery + empty-range bypass (qemu-aarch64)"
+        (and (fx= (at c 0) 0) (fx= (at r 0) 0) (s/contains (at r 1) "A64_REC_OK"))
+        (cat (at r 1) (at r 2))))))
+
+;; Emit Wasm32 `--lib` low-headroom pre-entry trap & zero-partial-FBIP-mutation Alien source.
+(def- csg-w32-lib-src () -> str
+  (cat
+    (csg-core-aln-p1)
+    (csg-core-aln-p2)
+    "(def w32-modexp-rec ((d i64)) -> i64 (if (fx<= d 0) (run-modexp 1) (fx+ 1 (w32-modexp-rec (fx- d 1)))))\n"
+    "(def w32-fbip-rec ((d i64) (tag i64)) -> i64\n"
+    "  (if (fx<= d 0) (run-ecc-fbip-tagged tag 1) (fx+ 1 (w32-fbip-rec (fx- d 1) tag))))\n"
+    "(def w32-empty-rec ((d i64)) -> i64 (if (fx<= d 0) (run-ecc-empty 1) (fx+ 1 (w32-empty-rec (fx- d 1)))))\n"
+    "(export-c \"al_w32_modexp_rec\" w32-modexp-rec ((d i64)) -> i64)\n"
+    "(export-c \"al_w32_fbip_rec\" w32-fbip-rec ((d i64) (tag i64)) -> i64)\n"
+    "(export-c \"al_w32_empty_rec\" w32-empty-rec ((d i64)) -> i64)\n"
+    "(export-c \"al_w32_ffi_aes\" run-ffi-aes-gcm ((check-bad-span i64)) -> i64)\n"))
+
+;; Emit Node.js driver verifying Wasm32 shadow-stack headroom trap, bytecode attestation, and zero FBIP mutation.
+(def- csg-w32-probe-js () -> str
+  (cat
+    "import fs from 'fs';\n"
+    "const buf = fs.readFileSync(process.argv[2]);\n"
+    "let pos = 8;\n"
+    "const uleb = () => { let r = 0, s = 0, b; do { b = buf[pos++]; r |= (b & 0x7f) << s; s += 7; } while (b & 0x80); return r; };\n"
+    "const names = {}, bodies = [];\n"
+    "while (pos < buf.length) {\n"
+    "  const id = buf[pos++], len = uleb(), end = pos + len;\n"
+    "  if (id === 10) { const c = uleb(); for (let i = 0; i < c; i++) { const bl = uleb(); bodies.push(buf.subarray(pos, pos + bl)); pos += bl; } }\n"
+    "  else if (id === 0) { const nl = uleb(), nm = buf.subarray(pos, pos + nl).toString('utf8'); pos += nl;\n"
+    "    if (nm === 'name') while (pos < end) { const sub = buf[pos++], sl = uleb(), se = pos + sl;\n"
+    "      if (sub === 1) { const c = uleb(); for (let i = 0; i < c; i++) { const ix = uleb(), fl = uleb(); names[ix] = buf.subarray(pos, pos + fl).toString('utf8'); pos += fl; } } pos = se; } }\n"
+    "  pos = end;\n}\n"
+    "const callsOf = (fnName) => {\n"
+    "  const idx = Object.keys(names).find((k) => names[k] === fnName);\n"
+    "  if (idx === undefined) throw new Error('missing fn ' + fnName);\n"
+    "  const b = bodies[Number(idx)], out = [];\n"
+    "  for (let i = 0; i < b.length; i++) if (b[i] === 0x10 || b[i] === 0x12) {\n"
+    "    let p = i + 1, r = 0, s = 0, x; do { x = b[p++]; r |= (x & 0x7f) << s; s += 7; } while (x & 0x80);\n"
+    "    if (names[r]) out.push(names[r]);\n  }\n  return out;\n};\n"
+    "const chkCalls = callsOf('rt_w1d_crypto_stk_chk');\n"
+    "if (!chkCalls.includes('rt_wasm_shadow_avail') || !chkCalls.includes('rt_sb_stack_err')) throw new Error('stk_chk missing shadow_avail/stack_err');\n"
+    "const fbipCalls = callsOf('fbip-ecc-step');\n"
+    "if (!fbipCalls.includes('rt_fbip_i64_vec_ecc') || fbipCalls.includes('rt_b_i64_vec_ecc')) throw new Error('fbip-ecc-step not calling rt_fbip_i64_vec_ecc');\n"
+    "if (!callsOf('rt_ffi_zc_aes128_gcm_seal').includes('rt_ffi_zc_pack2')) throw new Error('seal missing rt_ffi_zc_pack2');\n"
+    "if (!callsOf('rt_ffi_zc_aes128_gcm_open').includes('rt_ffi_zc_pack2')) throw new Error('open missing rt_ffi_zc_pack2');\n"
+    "const { instance } = await WebAssembly.instantiate(buf, {});\n"
+    "const e = instance.exports;\n"
+    "const lastErr = () => { const p = Number(e.alien_last_error()); if (!p) return '';\n"
+    "  const u8 = new Uint8Array(e.memory.buffer); let q = p; while (u8[q]) q++; return Buffer.from(u8.subarray(p, q)).toString('utf8'); };\n"
+    "const scanTag = (tag, expectMut) => {\n"
+    "  const dv = new DataView(e.memory.buffer); let found = 0;\n"
+    "  for (let off = 4096; off + 144 <= dv.byteLength; off += 8) {\n"
+    "    if ((dv.getBigUint64(off, true) & 248n) === 136n && dv.getBigInt64(off + 8, true) === 16n &&\n"
+    "        dv.getBigInt64(off + 16 + 15 * 8, true) === tag && dv.getBigInt64(off + 16 + 4 * 8, true) === 987654321n) {\n"
+    "      found++;\n"
+    "      const l0 = dv.getBigInt64(off + 16, true), l1 = dv.getBigInt64(off + 24, true),\n"
+    "            l2 = dv.getBigInt64(off + 32, true), l3 = dv.getBigInt64(off + 40, true);\n"
+    "      if (expectMut) { if (l0 !== 1123446789n) throw new Error('expected FBIP mutation, got ' + l0); }\n"
+    "      else { if (l0 !== 135792468n || l1 !== 246813579n || l2 !== 357924681n || l3 !== 468135792n) throw new Error('partial FBIP mutation: ' + l0); }\n"
+    "    }\n  }\n  return found;\n};\n"
+    "let dm = -1, de = -1, tag = 919100000000n;\n"
+    "for (let d = 0; d < 400; d++) { e.al_w32_modexp_rec(BigInt(d)); if (lastErr().includes('Stack overflow')) { dm = d; break; } }\n"
+    "for (let d = 0; d < 400; d++) {\n"
+    "  tag += 1n; const r = e.al_w32_fbip_rec(BigInt(d), tag); const err = lastErr();\n"
+    "  if (err.includes('Stack overflow')) {\n"
+    "    de = d;\n"
+    "    if (scanTag(tag, false) !== 1) throw new Error('Wasm32 trap did not enter fbip-tagged or mutated lanes at d=' + d);\n"
+    "    break;\n"
+    "  }\n"
+    "  if (r !== 1123446789n + BigInt(d) || scanTag(tag, true) !== 1) throw new Error('unexpected Wasm32 fbip pass at d=' + d);\n"
+    "}\n"
+    "if (!(dm > 0 && de > dm)) throw new Error('bad Wasm32 cutoffs dm=' + dm + ' de=' + de);\n"
+    "const em = e.al_w32_empty_rec(BigInt(de));\n"
+    "if (em !== 78n + BigInt(de) || lastErr() !== '') throw new Error('Wasm32 empty-range failed at de=' + de + ' err=' + lastErr());\n"
+    "tag += 1n;\n"
+    "if (e.al_w32_fbip_rec(0n, tag) !== 1123446789n || lastErr() !== '') throw new Error('Wasm32 post-trap recovery failed');\n"
+    "const fa = e.al_w32_ffi_aes(1n);\n"
+    "if (fa < 0n || lastErr() !== '') throw new Error('Wasm32 boxed FFI AES/span check failed: ' + fa + ' ' + lastErr());\n"
+    "console.log('W32_GUARD_OK dm=' + dm + ' de=' + de + ' fa=' + fa);\n"))
+
+;; Run Wasm32 `--lib --wasm-stack-size 128` low-headroom pre-entry trap & zero-partial-FBIP-mutation check.
+(def- csg-run-w32-guard ((st (list i64)) (alien str) (dir str) (node (? str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (if (null node)
+    (csg-skip st "wasm32 low-headroom pre-entry trap & zero FBIP mutation" "node not found")
+    (let* ((wsrc (sh/path-join dir "w32_lib.aln"))
+           (wasm (sh/path-join dir "w32_lib.wasm"))
+           (js (sh/path-join dir "w32_probe.mjs"))
+           (_1 (write-file wsrc (csg-w32-lib-src)))
+           (_2 (write-file js (csg-w32-probe-js)))
+           (cw (sh/exec-cmd (list alien "-O2" "--verify-ir" "--target" "wasm32-unknown-unknown" "--lib"
+                                  "--wasm-stack-size" "128" "--file" wsrc "--out-obj" wasm) ""))
+           (rw (if (fx= (at cw 0) 0) (sh/exec-cmd (list node js wasm) "") (vec 1 "" (at cw 2)))))
+      (csg-chk st "wasm32: shadow_soft 18K/9K pre-check, zero partial FBIP mutation, empty-range & rejected FFI span"
+        (and (fx= (at cw 0) 0) (fx= (at rw 0) 0) (s/contains (at rw 1) "W32_GUARD_OK"))
+        (cat (at cw 2) (at rw 1) (at rw 2))))))
+
+;; Verify normal-stack bit-exact parity across x86-64 (-O1, -O2, GC64K), AArch64 QEMU, and Wasm32 (--wasm-stack-size 128).
+(def- csg-run-parity ((st (list i64)) (alien str) (dir str) (want str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((psrc (sh/path-join dir "parity.aln"))
+         (wsrc (sh/path-join dir "parity_w32.aln"))
+         (_1 (write-file psrc (csg-parity-src "0")))
+         (_2 (write-file wsrc (csg-parity-src "1")))
+         (b1 (sh/path-join dir "p_o1")) (b2 (sh/path-join dir "p_o2"))
+         (ba (sh/path-join dir "p_a64")) (bw (sh/path-join dir "p_w32.wasm"))
+         (c1 (sh/exec-cmd (list alien "-O1" "--file" psrc "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--file" psrc "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") (vec 1 "" "")))
+         (rg (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "")))
+         (g1 (csg-parity-line (s/split-lines (at r1 1))))
+         (g2 (csg-parity-line (s/split-lines (at r2 1))))
+         (gg (csg-parity-line (s/split-lines (at rg 1))))
+         (s1 (csg-chk st "x86-64 normal-stack parity (-O1 == -O2 == GC64K == --lib, incl. boxed FFI AES-GCM)"
+               (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)
+                    (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rg 0) 0)
+                    (equal g1 want) (equal g2 want) (equal gg want))
+               (cat "want=" want " o1=" g1 " o2=" g2 " gc=" gg)))
+         (qemu (sh/find-qemu-aarch64))
+         (s2 (if (null qemu)
+               (csg-skip s1 "aarch64 normal-stack parity (qemu-aarch64)" "qemu-aarch64 not found")
+               (let* ((ca (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" psrc "--bin" ba) ""))
+                      (ra (if (fx= (at ca 0) 0) (sh/exec-cmd (list qemu ba "--call" "main") "") (vec 1 "" "")))
+                      (ga (csg-parity-line (s/split-lines (at ra 1)))))
+                 (csg-chk s1 "aarch64 -O2 normal-stack parity (qemu-aarch64, incl. boxed FFI AES-GCM)"
+                   (and (fx= (at ca 0) 0) (fx= (at ra 0) 0) (equal ga want))
+                   (cat "want=" want " got=" ga)))))
+         (s3 (csg-run-a64-recovery s2 alien dir qemu))
+         (node (sh/which "node"))
+         (s4 (if (null node)
+               (csg-skip s3 "wasm32 --wasm-stack-size 128 normal-stack parity" "node not found")
+               (let* ((cw (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--wasm-stack-size" "128"
+                                             "--file" wsrc "--out-obj" bw) ""))
+                      (js (sh/path-join dir "run_w32.mjs"))
+                      (_j (write-file js
+                            (cat "import fs from 'fs';\n"
+                                 "const bytes = fs.readFileSync(process.argv[2]);\n"
+                                 "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                                 "const e = instance.exports;\n"
+                                 "const rc = e._start ? (e._start(), 0) : (e.main ? e.main() : 0);\n"
+                                 "const out = e.alien_out_ptr && e.alien_out_len ? "
+                                 "Buffer.from(e.memory.buffer, e.alien_out_ptr(), e.alien_out_len()).toString('utf8') : '';\n"
+                                 "process.stdout.write(out); process.exit(Number(rc) || 0);\n")))
+                      (rw (if (fx= (at cw 0) 0) (sh/exec-cmd (list node js bw) "") (vec 1 "" "")))
+                      (gw (csg-parity-line (s/split-lines (at rw 1)))))
+                 (csg-chk s3 "wasm32 --wasm-stack-size 128 parity (incl. boxed FFI AES-GCM + rejected span)"
+                   (and (fx= (at cw 0) 0) (fx= (at rw 0) 0) (equal gw want))
+                   (cat "want=" want " got=" gw " err=" (at cw 2) (at rw 2)))))))
+    (csg-run-w32-guard s4 alien dir node)))
+
+;; Link and execute x86-64 `gs` and `r15` pthread/canary/sweep hosts (both HW and ALIEN_NO_HW_AEAD=1), returning `(st . want)`.
+(def- csg-run-hosts ((st (list i64)) (dir str) (hc str) (o-gs str) (o-r15 str)) (!io !fs-ro !exec)
+  (let ((gcc (sh/which "gcc")))
+    (if (null gcc)
+      (cons (csg-skip st "live 16/32/64 KiB pthread canary + sweep host (gs + r15)" "gcc not found") "")
+      (let* ((h-gs (sh/path-join dir "host_gs"))
+             (h-r15 (sh/path-join dir "host_r15"))
+             (oc (sh/which "objcopy"))
+             (have-oc (and (not (null oc))
+                           (fx= (at (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
+                                                       "--globalize-symbol=rt_w1d_crypto_stk_chk" o-gs) "") 0) 0)
+                           (fx= (at (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
+                                                       "--globalize-symbol=rt_w1d_crypto_stk_chk" o-r15) "") 0) 0)))
+             (s0 (if have-oc st (csg-skip st "live direct stk_chk + boundary sweep probe" "objcopy not found")))
+             (df (if have-oc "-DTEST_TC_EDGE=1" "-DTEST_TC_EDGE_OFF=1"))
+             (lg (sh/exec-cmd (list gcc "-O2" df "-DTEST_TC_GS=1" (cat "-I" dir) hc o-gs "-lpthread" "-o" h-gs) ""))
+             (lr (sh/exec-cmd (list gcc "-O2" df "-DTEST_TC_R15=1" (cat "-I" dir) hc o-r15 "-lpthread" "-o" h-r15) ""))
+             (s1 (csg-chk s0 "gcc links x86-64 gs + r15 pthread canary/sweep hosts"
+                   (and (fx= (at lg 0) 0) (fx= (at lr 0) 0)) (cat (at lg 2) (at lr 2))))
+             (rg (if (fx= (at lg 0) 0) (sh/exec-cmd (list h-gs) "") (vec 1 "" "")))
+             (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list h-r15) "") (vec 1 "" "")))
+             (rsw (if (fx= (at lg 0) 0)
+                    (sh/exec-cmd (list "/bin/sh" "-c" "ALIEN_NO_HW_AEAD=1 exec \"$1\"" "--" h-gs) "")
+                    (vec 1 "" "")))
+             (pg (csg-parity-line (s/split-lines (at rg 1))))
+             (pr (csg-parity-line (s/split-lines (at rr 1))))
+             (psw (csg-parity-line (s/split-lines (at rsw 1))))
+             (s2 (csg-chk s1 "x86-64 gs: 16K(4 pads AES/SHA512/BLAKE2b/empty), 32K, 64K, direct stk_chk, 0xCC sweep & FBIP"
+                   (and (fx= (at rg 0) 0) (fx> (len pg) 0)) (cat (at rg 1) (at rg 2))))
+             (s3 (csg-chk s2 "x86-64 r15: 16K(4 pads AES/SHA512/BLAKE2b/empty), 32K, 64K, direct stk_chk, 0xCC sweep & FBIP"
+                   (and (fx= (at rr 0) 0) (equal pr pg)) (cat (at rr 1) (at rr 2))))
+             (s4 (csg-chk s3 "x86-64 gs (ALIEN_NO_HW_AEAD=1): 16K 4-pad SW AES-GCM + rt_w1d_aes_scrub_stack canary clean"
+                   (and (fx= (at rsw 0) 0) (equal psw pg)) (cat (at rsw 1) (at rsw 2)))))
+        (cons s4 pg)))))
+
+;; Build `--lib` objects, audit disassembly, run live pthread/canary/sweep hosts, and check cross-target parity.
+(def- csg-run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien (or (sh/getenv "ALIEN_BIN") "build/alien"))
+         (lsrc (sh/path-join dir "csg.aln")) (hdr (sh/path-join dir "csg.h"))
+         (o-gs (sh/path-join dir "csg_gs.o")) (o-r15 (sh/path-join dir "csg_r15.o"))
+         (o-a64 (sh/path-join dir "csg_a64.o")) (hc (sh/path-join dir "host.c"))
+         (_1 (write-file lsrc (csg-lib-src)))
+         (_2 (write-file hc (cat (csg-host-c-p1) (cat (csg-host-c-p2) (cat (csg-host-c-p3) (csg-host-c-p4))))))
+         (b-gs (sh/exec-cmd (list alien "--file" lsrc "--lib" "--out-obj" o-gs "--emit-header" hdr "-O2") ""))
+         (b-r15 (sh/exec-cmd (list alien "--file" lsrc "--lib" "--lib-tc=r15" "--out-obj" o-r15 "-O2") ""))
+         (b-a64 (sh/exec-cmd (list alien "--file" lsrc "--target" "aarch64-linux" "--lib" "--out-obj" o-a64 "-O2") ""))
+         (s0 (csg-chk (list 0 0 0) "build --lib objects (x86-64 gs, x86-64 r15, aarch64)"
+               (and (fx= (at b-gs 0) 0) (fx= (at b-r15 0) 0) (fx= (at b-a64 0) 0))
+               (cat (at b-gs 2) (at b-r15 2) (at b-a64 2))))
+         (s1 (csg-audit-x64-disasm s0 (csg-find-x64-objdump) o-gs "x86-64 gs" "%gs:0x1f8"))
+         (s2 (csg-audit-x64-disasm s1 (csg-find-x64-objdump) o-r15 "x86-64 r15" "0x1f8(%r15)"))
+         (s3 (csg-audit-a64-disasm s2 (csg-find-a64-objdump) o-a64))
+         (res-want (csg-run-hosts s3 dir hc o-gs o-r15))
+         (s4 (car res-want)) (want (cdr res-want))
+         (s5 (if (fx> (len want) 0)
+               (csg-run-parity s4 alien dir want)
+               (let* ((psrc (sh/path-join dir "p0.aln")) (b0 (sh/path-join dir "p0"))
+                      (_ (write-file psrc (csg-parity-src "0")))
+                      (c0 (sh/exec-cmd (list alien "-O2" "--file" psrc "--bin" b0) ""))
+                      (r0 (if (fx= (at c0 0) 0) (sh/exec-cmd (list b0 "--call" "main") "") (vec 1 "" ""))))
+                 (csg-run-parity s4 alien dir (csg-parity-line (s/split-lines (at r0 1))))))))
+    (print (cat "=== crypto_stack_guard_test: PASS=" (str (at s5 0))
+                " FAIL=" (str (at s5 1)) " SKIP=" (str (at s5 2)) " ==="))
+    (if (fx= (at s5 1) 0) (progn (print "CRYPTO_STACK_GUARD_PASSED") 0) 1)))
+
+;; Entrypoint creating an isolated temp dir, running all stack-guard checks, and cleaning up.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-csg" (lambda (dir) (csg-run-all dir))))
