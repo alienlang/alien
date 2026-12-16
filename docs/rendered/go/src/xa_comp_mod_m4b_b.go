@@ -587,7 +587,7 @@ func xaAirM4bStage1UserMtFpc(forms any, capsStr any, shk any, pure any, o2 any, 
 			lmod := xaAirOptCompileHmod(nil, hmod)
 			lfuncs := xaAirModFuncs(lmod)
 			fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
-			cmod0b := xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
+			cmod0b := xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
 			return []any{fnLblMap, cmod0b, dataMap, lmod}
 		}
 	}()
@@ -1566,7 +1566,11 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 	topCres := func() any { if alTruthy(hasTop) { return alAt(resVec, kUser) }; return nil }()
 	cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
 	cmod1b := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
-	cmod1 := xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5) * 10000000)))
+	cmod1 := xaAirM4bShakeCmodLits(
+		xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5) * 10000000))),
+		alTail(fpr),
+		topCres,
+	)
 	sst3 := alTail(fpr)
 	iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
 	ipr := alHead(iq)
@@ -1817,8 +1821,9 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 				true,
 			)
 			cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
-			cmod1 := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
+			cmod1b := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
 			sst3 := alTail(fpr)
+			cmod1 := xaAirM4bShakeCmodLits(cmod1b, sst3, topCres)
 			iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
 			ipr := alHead(iq)
 			modf := alHead(ipr)
@@ -2634,8 +2639,9 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 					true,
 				)
 				cmod1a := xaCmodUpd(alHead(fpr), _code, nil)
-				cmod1 := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
+				cmod1b := func() any { if (topCres == nil) { return cmod1a }; return xaAirMergeChunkCmod(topCres, cmod1a) }()
 				sst3 := alTail(fpr)
+				cmod1 := xaAirM4bShakeCmodLits(cmod1b, sst3, topCres)
 				iq := xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3)
 				ipr := alHead(iq)
 				modf := alHead(ipr)
@@ -2701,7 +2707,7 @@ func xaAirM4bFinishHmodChk(cmod0 any, topFn any, prof any, inlineP any, noInl an
 	lmod0 := alHead(optRes)
 	lfuncs0 := xaAirModFuncs(lmod0)
 	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0)
-	cmod0b := xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0))
+	cmod0b := xaAirPreinternDataLoop(xaAirModData(lmod0), xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0))
 	lmod0b := func() any {
 		if (prof == nil) {
 			return lmod0
@@ -2948,7 +2954,7 @@ func xaDumpAirM4bImageTo(forms any, elfPath any, dumpPath any, o2 any) any {
 	lmod := xaAirOptCompileHmod(nil, hmod)
 	lfuncs := xaAirModFuncs(lmod)
 	fnLblMap := xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0)
-	cmod0b := xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
+	cmod0b := xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0))
 	_verify := xaAirM4bVerifyUser(lmod)
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
 	bcloTbl := xaAirRtBcloTable()

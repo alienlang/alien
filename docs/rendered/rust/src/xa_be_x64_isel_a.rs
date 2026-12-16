@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 76 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -2075,6 +2076,602 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
             xa_be_x64_emit(vec![2, areg, 5, tmp0], st2)
         } else {
             st2
+        }
+    }
+}
+
+/// Exact encoded byte size of prologue, nil-fill, and count-store instructions that `xa-be-x64-gcd` and
+/// `xa-be-x64-pack-nil-runs` can add, remove, or rewrite, delegated directly to the authoritative encoder `xa-inst-size`.
+// local
+fn xa_be_x64_gcd_os_bytes(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let b = if ((op == 20) ||
+                ((op == 12) && (nth(1, ins) == 4)) ||
+                ((op == 142) && (nth(1, ins) == 5)) ||
+                ((op == 4) && (nth(1, ins) == 11) && (nth(2, ins) == 7)) ||
+                ((op == 3) && (nth(1, ins) == 5) && (nth(3, ins) == 11))) {
+            xa_inst_size(ins, 0)
+        } else {
+            0
+        };
+        xa_be_x64_gcd_os_bytes(tail(xs), al_wrap((acc + b)))
+    }
+}
+
+/// True when GCD candidate `cand` encodes to strictly fewer bytes than original `ir` after `xa-be-x64-pack-nil-runs`
+/// (accounts for `r11`-live unpacked stores, disp8/disp32 offsets, and `push $7` vs `sub rsp` deltas exactly).
+pub fn xa_be_x64_gcd_cand_smaller_p(ir: Val, cand: Val) -> Val {
+    (xa_be_x64_gcd_os_bytes(xa_be_x64_pack_nil_runs(cand), 0) < xa_be_x64_gcd_os_bytes(xa_be_x64_pack_nil_runs(ir), 0))
+}
+
+/// True when `ins` is a GC/stack slot nil-fill `(142 5 off 7)` (`off <= -16`; never the `[rbp-8]` frame header!).
+// local
+fn xa_be_x64_nil_store_p(ins: Val) -> Val {
+    (
+        pairp(ins) &&
+        ((head(ins) == 142) && ((nth(1, ins) == 5) && ((nth(2, ins) <= -16) && (nth(3, ins) == 7))))
+    )
+}
+
+/// Take consecutive `(142 5 off 7)` stores from `xs`, returning `(list rev-stores count rest)`.
+// local
+fn xa_be_x64_take_nil_run(xs: Val, acc: Val, n: Val) -> Val {
+    if (pairp(xs) && al_truthy(&(xa_be_x64_nil_store_p(head(xs))))) {
+        xa_be_x64_take_nil_run(tail(xs), cons(head(xs), acc), al_wrap((n + 1)))
+    } else {
+        vec![acc, n, xs]
+    }
+}
+
+/// Collect all defined label names `(0 lbl)` in `xs` into map `m`.
+// local
+fn xa_be_x64_pn_def_lbls(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        xa_be_x64_pn_def_lbls(tail(xs), (if (head(ins) == 0) { map_put(m, nth(1, ins), true) } else { m }))
+    }
+}
+
+/// True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
+/// (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
+// local
+fn xa_be_x64_ext_kills_r11_p(tgt: Val, lbl_m: Val) -> Val {
+    if stringp(tgt) {
+        if (!lbl_m.contains_key(tgt)) {
+            if (!(tgt == "rt_tail_guard")) {
+                if (!(tgt == "rt_tail_guard_chk")) {
+                    if (!(tgt == "rt_err_i64_r11")) {
+                        al_or(
+                            (if (tgt.len() >= 4) { string_eq_at(tgt, 0, "xfn_") } else { None }),
+                            || al_or(
+                                (if (tgt.len() >= 3) { string_eq_at(tgt, 0, "rt_") } else { None }),
+                                || (if (tgt.len() >= 6) { string_eq_at(tgt, 0, "__air_") } else { None })
+                            )
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Classify one x86-64 MIR instruction's effect on `r11` (reg 11): `'kill` (overwrites without reading),
+/// `'none` (neither reads nor requires `r11`), or `'read` (may read `r11`; fails closed on unknown ops, local calls,
+/// `rt_tail_guard*`, `rt_err_i64_r11`, and unknown external jumps).
+// local
+fn xa_be_x64_r11_eff(ins: Val, lbl_m: Val) -> Val {
+    let op = head(ins);
+    match op {
+        0 | 20 | 51 | 75 | 150 | 191 | 267 => {
+            sym("none")
+        }
+        5 | 6 => {
+            if (lbl_m.contains_key(nth(2, ins)) || al_truthy(&(xa_be_x64_zero_arg_trap_p(nth(2, ins))))) {
+                sym("none")
+            } else {
+                sym("read")
+            }
+        }
+        7 | 8 => {
+            if lbl_m.contains_key(nth(1, ins)) {
+                sym("none")
+            } else if al_truthy(&(xa_be_x64_ext_kills_r11_p(nth(1, ins), lbl_m))) {
+                sym("kill")
+            } else {
+                sym("read")
+            }
+        }
+        21 => {
+            sym("kill")
+        }
+        9 => {
+            if al_truthy(&(xa_be_x64_ext_kills_r11_p(nth(1, ins), lbl_m))) {
+                sym("kill")
+            } else {
+                sym("read")
+            }
+        }
+        4 | 15 | 16 | 70 => {
+            if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        163 => {
+            if ((nth(1, ins) == 11) && (nth(2, ins) == 11)) {
+                sym("kill")
+            } else if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        1 => {
+            if (nth(2, ins) == 11) {
+                sym("read")
+            } else if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        2 | 14 | 38 | 135 | 143 | 245 | 261 => {
+            if (nth(2, ins) == 11) {
+                sym("read")
+            } else if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        3 | 39 | 136 | 144 => {
+            if ((nth(1, ins) == 11) || (nth(3, ins) == 11)) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        142 => {
+            if (nth(1, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        17 | 71 | 79 | 92 | 259 => {
+            if (nth(2, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        19 | 80 | 84 | 93 | 132 | 260 | 271 | 272 => {
+            if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        10 | 11 | 12 | 13 | 18 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 137 | 138 | 183 | 207 | 266 => {
+            if (nth(1, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 263 => {
+            if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        140 => {
+            if (nth(2, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        141 => {
+            if (nth(1, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        145 => {
+            if (nth(3, ins) == 11) {
+                sym("read")
+            } else if (nth(2, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        56 | 69 | 77 | 189 => {
+            if (nth(2, ins) == 11) {
+                sym("read")
+            } else if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        78 | 139 => {
+            if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        76 => {
+            if ((nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        148 => {
+            if ((nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+                sym("read")
+            } else if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        40 | 42 | 44 | 120 | 187 | 246 | 247 => {
+            if ((nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+                sym("read")
+            } else if (nth(1, ins) == 11) {
+                sym("kill")
+            } else {
+                sym("none")
+            }
+        }
+        41 | 43 | 45 | 188 | 190 | 248 => {
+            if ((nth(1, ins) == 11) || (nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
+            if (nth(2, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        96 | 98 | 107 | 115 | 122 | 128 | 151 => {
+            if (nth(1, ins) == 11) {
+                sym("read")
+            } else {
+                sym("none")
+            }
+        }
+        86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 152 | 168 | 184 | 185 | 192 | 193 | 195 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 => {
+            sym("none")
+        }
+        _ => {
+            sym("read")
+        }
+    }
+}
+
+/// True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
+/// When false, `r11` is proven dead at every local label boundary across the entire function.
+// local
+fn xa_be_x64_any_lbl_reads_r11_p(xs: Val, lbl_m: Val, r11_killed: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 0) {
+            xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, None)
+        } else if ((op == 21) || (((op == 7) || (op == 8)) && lbl_m.contains_key(nth(1, ins)))) {
+            xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, true)
+        } else {
+            let ef = xa_be_x64_r11_eff(ins, lbl_m);
+            if al_eq(ef, sym("kill")) {
+                xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, true)
+            } else if al_eq(ef, sym("none")) {
+                xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, r11_killed)
+            } else if al_truthy(&(r11_killed)) {
+                xa_be_x64_any_lbl_reads_r11_p(tail(xs), lbl_m, true)
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Straight-line proof that `r11` is dead at the start of `xs`; local branches/jumps require `no-lbl-r11`,
+/// known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
+// local
+fn xa_be_x64_r11_dead_after_p(xs: Val, lbl_m: Val, no_lbl_r11: Val, fuel: Val) -> Val {
+    if xs.is_none() {
+        no_lbl_r11
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 0) {
+            no_lbl_r11
+        } else if ((op == 7) || (op == 8)) {
+            if lbl_m.contains_key(nth(1, ins)) {
+                no_lbl_r11
+            } else {
+                xa_be_x64_ext_kills_r11_p(nth(1, ins), lbl_m)
+            }
+        } else if ((op == 5) || (op == 6)) {
+            if al_truthy(&(if lbl_m.contains_key(nth(2, ins)) {
+                no_lbl_r11
+            } else {
+                xa_be_x64_zero_arg_trap_p(nth(2, ins))
+            })) {
+                xa_be_x64_r11_dead_after_p(tail(xs), lbl_m, no_lbl_r11, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else {
+            let ef = xa_be_x64_r11_eff(ins, lbl_m);
+            if al_eq(ef, sym("kill")) {
+                true
+            } else if al_eq(ef, sym("none")) {
+                xa_be_x64_r11_dead_after_p(tail(xs), lbl_m, no_lbl_r11, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Emit `(3 5 off 11)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`.
+// local
+fn xa_be_x64_emit_r11_nils(stores: Val, acc: Val) -> Val {
+    if stores.is_none() {
+        acc
+    } else {
+        xa_be_x64_emit_r11_nils(tail(stores), cons(vec![3, 5, nth(2, head(stores)), 11], acc))
+    }
+}
+
+/// Advance the strict prologue-prefix state (`0`=pre-rbp, `1`=in-prologue, `2`=body) over `ins`.
+/// On SysV/Win64 and closure entry ABIs, `r11` is caller-saved and never carries an incoming parameter, so prologue
+/// nil-slot initialization (`st == 1`) may unconditionally scratch `r11` without reading `r11-dead-after-p`.
+// local
+fn xa_be_x64_pn_pro_state(st: Val, ins: Val) -> Val {
+    let op = head(ins);
+    if (st == 0) {
+        if (ins == vec![18, 5]) {
+            1
+        } else if ((op == 0) ||
+            (ins == vec![70, 11, 504]) ||
+            (ins == vec![22, 4, 11]) ||
+            (ins == vec![5, "be", "rt_sb_stack_err"])) {
+            0
+        } else {
+            2
+        }
+    } else if (st == 1) {
+        if ((ins == vec![1, 5, 4]) || (op == 20) || (op == 18) || ((op == 12) && (nth(1, ins) == 4))) {
+            1
+        } else {
+            2
+        }
+    } else {
+        2
+    }
+}
+
+/// Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
+// local
+fn xa_be_x64_pack_nil_loop(xs: Val, min_k: Val, pro_st: Val, lbl_m: Val, no_lbl_r11: Val, acc: Val, chg: Val) -> Val {
+    if xs.is_none() {
+        if al_truthy(&(chg)) {
+            reverse(acc)
+        } else {
+            None
+        }
+    } else {
+        let ins = head(xs);
+        if al_truthy(&(xa_be_x64_nil_store_p(ins))) {
+            let run = xa_be_x64_take_nil_run(xs, None, 0);
+            let rev_s = nth(0, run);
+            let cnt = nth(1, run);
+            let rest = nth(2, run);
+            if ((cnt >= min_k) &&
+                ((pro_st == 1) || al_truthy(&(xa_be_x64_r11_dead_after_p(rest, lbl_m, no_lbl_r11, 32))))) {
+                xa_be_x64_pack_nil_loop(rest, min_k, 2, lbl_m, no_lbl_r11, xa_be_x64_emit_r11_nils(reverse(rev_s), cons(vec![4, 11, 7], acc)), true)
+            } else {
+                xa_be_x64_pack_nil_loop(rest, min_k, 2, lbl_m, no_lbl_r11, xa_append_fast(rev_s, acc), chg)
+            }
+        } else {
+            xa_be_x64_pack_nil_loop(tail(xs), min_k, xa_be_x64_pn_pro_state(pro_st, ins), lbl_m, no_lbl_r11, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
+/// whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
+pub fn xa_be_x64_pack_nil_runs(ir: Val) -> Val {
+    let lbl_m = xa_be_x64_pn_def_lbls(ir, HashMap::new());
+    let no_lbl_r11 = (!(al_truthy(&(xa_be_x64_any_lbl_reads_r11_p(ir, lbl_m, true)))));
+    let r = xa_be_x64_pack_nil_loop(ir, 2, 0, lbl_m, no_lbl_r11, None, None);
+    if r.is_none() {
+        ir
+    } else {
+        r
+    }
+}
+
+/// True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
+// local
+fn xa_be_x64_zero_arg_trap_p(tgt: Val) -> Val {
+    (
+        stringp(tgt) &&
+        (
+            (tgt == "rt_err_type") ||
+            (
+                (tgt == "rt_err_pair") ||
+                (
+                    (tgt == "rt_err_not_num") ||
+                    (
+                        (tgt == "rt_err_not_str") ||
+                        (
+                            (tgt == "rt_err_not_vec") ||
+                            (
+                                (tgt == "rt_err_notfn") ||
+                                (
+                                    (tgt == "rt_prim_oob") ||
+                                    (
+                                        (tgt == "rt_div_zero") ||
+                                        (
+                                            (tgt == "rt_err_arity") ||
+                                            (
+                                                (tgt == "rt_err_i64raw_ovf") ||
+                                                (
+                                                    (tgt == "rt_sb_cap_err") ||
+                                                    ((tgt == "rt_sb_stack_err") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
+/// `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`), and `br-m` holds labels targeted by branches/jumps (`5..8`).
+// local
+fn xa_be_x64_dts_refs(xs: Val, addr_m: Val, br_m: Val) -> Val {
+    if xs.is_none() {
+        cons(addr_m, br_m)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 5) || (op == 6)) {
+            xa_be_x64_dts_refs(tail(xs), addr_m, map_put(br_m, nth(2, ins), true))
+        } else if ((op == 7) || (op == 8)) {
+            xa_be_x64_dts_refs(tail(xs), addr_m, map_put(br_m, nth(1, ins), true))
+        } else if ((op == 9) || (op == 17) || (op == 47)) {
+            xa_be_x64_dts_refs(tail(xs), map_put(addr_m, nth(1, ins), true), br_m)
+        } else if ((op == 15) || (op == 16) || (op == 180)) {
+            xa_be_x64_dts_refs(tail(xs), map_put(addr_m, nth(2, ins), true), br_m)
+        } else {
+            xa_be_x64_dts_refs(tail(xs), addr_m, br_m)
+        }
+    }
+}
+
+/// Scan `xs` for duplicate non-fallthrough zero-arg cold trap stubs `(0 L) [(18 5) (1 5 4)] (9 trap) (75)`.
+// local
+fn xa_be_x64_dts_scan(xs: Val, prev_nf: Val, addr_m: Val, br_m: Val, seen: Val, redir: Val) -> Val {
+    if xs.is_none() {
+        redir
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (al_truthy(&(prev_nf)) &&
+            (op == 0) &&
+            al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins)))) &&
+            br_m.contains_key(nth(1, ins)) &&
+            (!(addr_m.contains_key(nth(1, ins))))) {
+            let lbl = nth(1, ins);
+            let r1 = tail(xs);
+            let hit = (if (pairp(r1) &&
+                pairp(tail(r1)) &&
+                (head(head(r1)) == 9) &&
+                al_truthy(&(xa_be_x64_zero_arg_trap_p(nth(1, head(r1))))) &&
+                (head(tail(r1)) == vec![75])) { cons(concat("t:", nth(1, head(r1))), tail(tail(r1))) } else { (if (pairp(r1) &&
+                (head(r1) == vec![18, 5]) &&
+                pairp(tail(r1)) &&
+                (head(tail(r1)) == vec![1, 5, 4]) &&
+                pairp(tail(tail(r1))) &&
+                pairp(tail(tail(tail(r1)))) &&
+                (head(head(tail(tail(r1)))) == 9) &&
+                al_truthy(&(xa_be_x64_zero_arg_trap_p(nth(1, head(tail(tail(r1))))))) &&
+                (head(tail(tail(tail(r1)))) == vec![75])) { cons(concat("ft:", nth(1, head(tail(tail(r1))))), tail(tail(tail(tail(r1))))) } else { None }) });
+            if hit.is_none() {
+                xa_be_x64_dts_scan(r1, None, addr_m, br_m, seen, redir)
+            } else {
+                let c = seen.get(head(hit));
+                if c.is_none() {
+                    xa_be_x64_dts_scan(tail(hit), true, addr_m, br_m, map_put(seen, head(hit), lbl), redir)
+                } else {
+                    xa_be_x64_dts_scan(tail(hit), true, addr_m, br_m, seen, map_put(redir, lbl, c))
+                }
+            }
+        } else {
+            xa_be_x64_dts_scan(tail(xs), ((op == 7) || ((op == 8) || ((op == 21) || (op == 60)))), addr_m, br_m, seen, redir)
+        }
+    }
+}
+
+/// Rewrite branch/jump targets via `redir` and drop duplicate cold trap stubs from `xs` (widening `6->5`, `8->7`).
+// local
+fn xa_be_x64_dts_apply(xs: Val, redir: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) && redir.contains_key(nth(1, ins))) {
+            let r1 = tail(xs);
+            if (pairp(r1) && (head(r1) == vec![18, 5])) {
+                xa_be_x64_dts_apply(tail(tail(tail(tail(r1)))), redir, acc)
+            } else {
+                xa_be_x64_dts_apply(tail(tail(r1)), redir, acc)
+            }
+        } else if (((op == 5) || (op == 6)) && redir.contains_key(nth(2, ins))) {
+            xa_be_x64_dts_apply(tail(xs), redir, cons(vec![5, nth(1, ins), redir.get(nth(2, ins))], acc))
+        } else if (((op == 7) || (op == 8)) && redir.contains_key(nth(1, ins))) {
+            xa_be_x64_dts_apply(tail(xs), redir, cons(vec![7, redir.get(nth(1, ins))], acc))
+        } else {
+            xa_be_x64_dts_apply(tail(xs), redir, cons(ins, acc))
+        }
+    }
+}
+
+/// Deduplicate identical zero-arg cold trap stubs (such as repeated `rt_div_zero` from `l.sdiv`/`l.srem`)
+/// before `xa-be-x64-gcd` so running-count GC analysis sees the merged CFG.
+pub fn xa_be_x64_dedup_trap_stubs(ir: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        let refs = xa_be_x64_dts_refs(ir, HashMap::new(), HashMap::new());
+        let redir = xa_be_x64_dts_scan(ir, None, head(refs), tail(refs), HashMap::new(), HashMap::new());
+        if (redir.len() == 0) {
+            ir
+        } else {
+            xa_be_x64_dts_apply(ir, redir, None)
         }
     }
 }

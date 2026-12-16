@@ -431,7 +431,7 @@ export function xaAirVUniqueAllocOpP(opstr: unknown): unknown {
 
 /** Fresh-allocating runtime calls (results never alias an input) */
 export function xaAirVUniqueAllocRtP(cname: unknown): unknown {
-  return xaAirVTokInP(cname, "|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|");
+  return xaAirVTokInP(cname, "|rt_b_cons|rt_b_vec2|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|");
 }
 
 /** In-place FBIP runtime calls: may only produce unique when marked consuming (reuse) */

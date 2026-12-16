@@ -2438,7 +2438,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       xa_cmod_xcmdata(cmod0)
     );
     const auto cmod0b = xa_be_a64_cmod_set_data(cmod0, lam_dacc);
-    const auto cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b);
+    const auto cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b);
     const auto lfuncs = al_if(al_is_null(prof_real), [&]() { return lfuncs0; }, [&]() { return xa_air_attach_prof_fids_loop(lfuncs0, xa_cmod_xcmfuns(cmod0p), top_fn, nullptr); });
     const auto f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), nullptr, nullptr);
     const auto u_nhr = xa_be_a64_user_nhr_fns(al_head(f_sp), cmod0p);

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_r22_fn/1, xa_air_r1_collect_lt/11, xa_air_r1_lt_ok_p/9, xa_air_r1_any_dom_s3/6, xa_air_opt_lv_lin_mul/4, xa_air_opt_lv_lin_mul_root/3, xa_air_opt_lv_match_sdiv/2, xa_air_opt_lv_match_fdiv/2, xa_air_opt_lv_match_fmod/3, xa_air_opt_lv_i32_unwrap/1, xa_air_opt_lv_i32_get_iv/2, xa_air_opt_lv_i32_lnames/3, xa_air_opt_lv_sv_small_div/7, xa_air_opt_r8_memloop_fn/1, xa_air_opt_r8_fold_idx_mem_fn/1, xa_air_opt_r8_constprop_index/1, xa_air_opt_r8_constprop_mod/2, xa_air_opt_r8_sink_extract_fn/1, xa_air_opt_r8_cold_ret_fn/1, xa_air_opt_r8_ifconv_inc_fn/1, xa_air_rt_s_sum_atom/2, xa_air_rt_s_sum_atom_p/1, xa_air_rt_s_sum_parts/1, xa_air_rt_s_sum_atoms_for/3, xa_air_rt_s_sum_noovf_p/3, xa_air_rt_s_prop_sum_lb/3, xa_air_rt_s_sum_inbounds_p/5, xa_air_rt_s_lin_sum_atom/2, xa_air_rt_s_post_cmp_sums/3, xa_air_rt_s_elim_sums/2, xa_air_rt_s_sum_has_p/2, xa_air_rt_s_sum3_after_while/5, xa_air_rt_s_while_nonzero_trip/4]).
+-export([xa_air_opt_r22_fn/1, xa_air_r1_collect_lt/11, xa_air_r1_lt_ok_p/9, xa_air_r1_any_dom_s3/6, xa_air_opt_lv_lin_mul/4, xa_air_opt_lv_lin_mul_root/3, xa_air_opt_lv_match_sdiv/2, xa_air_opt_lv_match_fdiv/2, xa_air_opt_lv_match_fmod/3, xa_air_opt_lv_i32_unwrap/1, xa_air_opt_lv_i32_get_iv/2, xa_air_opt_lv_i32_lnames/3, xa_air_opt_lv_sv_small_div/7, xa_air_opt_r8_memloop_fn/1, xa_air_opt_r8_fold_idx_mem_fn/1, xa_air_opt_r8_constprop_index/1, xa_air_opt_r8_constprop_mod/2, xa_air_opt_r8_sink_extract_fn/1, xa_air_opt_r8_cold_ret_fn/1, xa_air_opt_r8_ifconv_inc_fn/1, xa_air_rt_s_sum_atom/2, xa_air_rt_s_sum_atom_p/1, xa_air_rt_s_sum_parts/1, xa_air_rt_s_sum_atoms_for/3, xa_air_rt_s_sum_noovf_p/3, xa_air_rt_s_prop_sum_lb/3, xa_air_rt_s_sum_inbounds_p/5, xa_air_rt_s_lin_sum_atom/2, xa_air_rt_s_post_cmp_sums/3, xa_air_rt_s_elim_sums/2, xa_air_rt_s_sum_has_p/2, xa_air_rt_s_sum3_after_while/5, xa_air_rt_s_while_nonzero_trip/4, xa_air_dt_unsafe_p/3, xa_air_opt_dedup_traps_fn/1]).
 
 %% Seed `s61-m` with every `i64` param whose `(range lo hi)` fact lies inside signed 61-bit `[-2^60, 2^60-1]`.
 % local
@@ -6289,6 +6289,222 @@ xa_air_rt_s_while_nonzero_trip(Wh, IfSt, EntryFs, Fs2) ->
                                     xa_air_rt_s_sum3_after_while(al_nth(1, Wh), al_cdr(al_cdr(Wh)), Assigned, Efs1, F3)
                             end
                     end
+            end
+    end.
+
+%% True when any instruction in `is[i..n)` is a region, catch, or `h.case` op (disables trap dedup).
+% local
+% -spec xa_air_dt_unsafe_insts_p(any(), integer(), integer()) -> any().
+xa_air_dt_unsafe_insts_p(Is, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Op = al_str(xa_air_inst_op(al_at(Is, I))),
+            case ((Op =:= "h.arena.enter") orelse
+                (Op =:= "h.arena.exit") orelse
+                (Op =:= "h.catch.enter") orelse
+                (Op =:= "h.catch.exit") orelse
+                (Op =:= "h.case")) of
+                true -> true;
+                false -> xa_air_dt_unsafe_insts_p(Is, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% True when function blocks `blks[bi..nb)` contain handlers, regions, or `h.case` (disables trap block dedup).
+% -spec xa_air_dt_unsafe_p(any(), integer(), integer()) -> any().
+xa_air_dt_unsafe_p(Blks, Bi, Nb) ->
+    case (Bi >= Nb) of
+        true -> nil;
+        false ->
+            B = al_at(Blks, Bi),
+            Is = xa_air_blk_insts(B),
+            case (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(B), "handler")) orelse
+                ((is_tuple(Is) andalso element(1, Is) =:= al_vec) andalso
+                    al_truthy(xa_air_dt_unsafe_insts_p(Is, 0, al_len(Is))))) of
+                true -> true;
+                false -> xa_air_dt_unsafe_p(Blks, al_wrap((Bi + 1)), Nb)
+            end
+    end.
+
+%% Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+% local
+xa_air_dt_blk_key(B) ->
+    Ps = xa_air_blk_params(B),
+    Is = xa_air_blk_insts(B),
+    Ni = case (is_tuple(Is) andalso element(1, Is) =:= al_vec) of
+        true -> al_len(Is);
+        false -> 0
+    end,
+    Tm = xa_air_blk_term(B),
+    case (Tm =:= nil orelse Tm =:= []) of
+        true -> nil;
+        false ->
+            Top = al_str(xa_air_term_op(Tm)),
+            Ta = xa_air_term_args(Tm),
+            case (Ps =:= nil orelse Ps =:= []) of
+                true -> case ((Ni =:= 0) andalso (Top =:= "unreachable")) of
+                    true -> "unr";
+                    false -> case ((Ni =:= 0) andalso
+                        (Top =:= "trap") andalso
+                        (xa_list_len(Ta) =:= 1) andalso
+                        (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym')) of
+                        true -> ("t0:" ++ al_str(xa_air_v_op_arg1(al_car(Ta))));
+                        false -> case ((Ni =:= 0) andalso
+                            (Top =:= "trap") andalso
+                            (xa_list_len(Ta) =:= 2) andalso
+                            (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') andalso
+                            (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "user") andalso
+                            (xa_air_v_op_tag(al_nth(1, Ta)) =:= 'imm-data')) of
+                            true -> ("u1:" ++ al_str(xa_air_v_op_arg1(al_nth(1, Ta))));
+                            false -> case ((Ni =:= 1) andalso
+                                (Top =:= "trap") andalso
+                                (xa_list_len(Ta) =:= 2) andalso
+                                (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') andalso
+                                (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "user") andalso
+                                (xa_air_v_op_tag(al_nth(1, Ta)) =:= var)) of
+                                true -> I0 = al_at(Is, 0),
+                                Ds = xa_air_inst_dsts(I0),
+                                Ia = xa_air_inst_args(I0),
+                                case ((al_str(xa_air_inst_op(I0)) =:= "h.const") andalso
+                                    (is_list(Ds) andalso Ds =/= []) andalso
+                                    al_null(al_cdr(Ds)) andalso
+                                    (al_nth(0, al_car(Ds)) =:= xa_air_v_op_arg1(al_nth(1, Ta))) andalso
+                                    (xa_list_len(Ia) =:= 1) andalso
+                                    (xa_air_v_op_tag(al_car(Ia)) =:= 'imm-data')) of
+                                    true -> ("u1:" ++ al_str(xa_air_v_op_arg1(al_car(Ia))));
+                                    false -> nil
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end;
+                false -> case ((is_list(Ps) andalso Ps =/= []) andalso
+                    al_null(al_cdr(Ps)) andalso
+                    (al_str(al_nth(1, al_car(Ps))) =:= "val") andalso
+                    al_null(xa_air_v_param_facts(al_car(Ps))) andalso
+                    (Ni =:= 0) andalso
+                    (Top =:= "trap") andalso
+                    (xa_list_len(Ta) =:= 2) andalso
+                    (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') andalso
+                    (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "i64") andalso
+                    (xa_air_v_op_tag(al_nth(1, Ta)) =:= var) andalso
+                    (xa_air_v_op_arg1(al_nth(1, Ta)) =:= al_nth(0, al_car(Ps)))) of
+                    true -> "i64p";
+                    false -> nil
+                end
+            end
+    end.
+
+%% Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
+% local
+% -spec xa_air_dt_scan(any(), integer(), any(), any()) -> any().
+xa_air_dt_scan(Blks, Bi, Seen, Redir) ->
+    case (Bi =< 0) of
+        true -> Redir;
+        false ->
+            B = al_at(Blks, Bi),
+            K = xa_air_dt_blk_key(B),
+            case (K =:= nil orelse K =:= []) of
+                true -> xa_air_dt_scan(Blks, al_wrap((Bi - 1)), Seen, Redir);
+                false ->
+                    Bn = xa_air_blk_name(B),
+                    C = maps:get(K, Seen, nil),
+                    case (C =:= nil orelse C =:= []) of
+                        true -> xa_air_dt_scan(Blks, al_wrap((Bi - 1)), al_put(Seen, K, Bn), Redir);
+                        false -> xa_air_dt_scan(Blks, al_wrap((Bi - 1)), Seen, al_put(Redir, Bn, C))
+                    end
+            end
+    end.
+
+%% Rewrite `'blk-ref` and `'sw-arm` targets inside terminator operand list `ops` via `redir`.
+% local
+xa_air_dt_rw_ops(Ops, Redir, Acc, Chg) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true ->
+            case al_truthy(Chg) of
+                true -> lists:reverse(Acc);
+                false -> nil
+            end;
+        false ->
+            O = al_car(Ops),
+            Tg = case (is_list(O) andalso O =/= []) of
+                true -> al_car(O);
+                false -> nil
+            end,
+            case (Tg =:= 'blk-ref') of
+                true -> Nt = maps:get(al_nth(1, O), Redir, nil),
+                case (Nt =:= nil orelse Nt =:= []) of
+                    true -> xa_air_dt_rw_ops(al_cdr(Ops), Redir, al_cons(O, Acc), Chg);
+                    false -> xa_air_dt_rw_ops(al_cdr(Ops), Redir, al_cons(['blk-ref', Nt, al_nth(2, O)], Acc), true)
+                end;
+                false -> case (Tg =:= 'sw-arm') of
+                    true -> Br = al_nth(2, O),
+                    Nt_1 = maps:get(al_nth(1, Br), Redir, nil),
+                    case (Nt_1 =:= nil orelse Nt_1 =:= []) of
+                        true -> xa_air_dt_rw_ops(al_cdr(Ops), Redir, al_cons(O, Acc), Chg);
+                        false ->
+                            xa_air_dt_rw_ops(
+                                al_cdr(Ops),
+                                Redir,
+                                al_cons(['sw-arm', al_nth(1, O), ['blk-ref', Nt_1, al_nth(2, Br)]], Acc),
+                                true
+                            )
+                    end;
+                    false -> xa_air_dt_rw_ops(al_cdr(Ops), Redir, al_cons(O, Acc), Chg)
+                end
+            end
+    end.
+
+%% Drop redirected trap blocks and rewrite remaining terminator targets across `blks[bi..nb)`.
+% local
+% -spec xa_air_dt_apply(any(), integer(), integer(), any(), any()) -> any().
+xa_air_dt_apply(Blks, Bi, Nb, Redir, Acc) ->
+    case (Bi >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            B = al_at(Blks, Bi),
+            Bn = xa_air_blk_name(B),
+            case maps:is_key(Bn, Redir) of
+                true -> xa_air_dt_apply(Blks, al_wrap((Bi + 1)), Nb, Redir, Acc);
+                false ->
+                    Tm = xa_air_blk_term(B),
+                    Na = case (Tm =:= nil orelse Tm =:= []) of
+                        true -> nil;
+                        false -> xa_air_dt_rw_ops(xa_air_term_args(Tm), Redir, nil, nil)
+                    end,
+                    Nb1 = case (Na =:= nil orelse Na =:= []) of
+                        true -> B;
+                        false ->
+                            xa_air_mk_blk(
+                                xa_air_blk_id(B),
+                                Bn,
+                                xa_air_blk_params(B),
+                                xa_air_blk_insts(B),
+                                xa_air_mk_term(xa_air_term_op(Tm), Na, xa_air_term_src(Tm), xa_air_term_attrs(Tm)),
+                                xa_air_blk_attrs(B)
+                            )
+                    end,
+                    xa_air_dt_apply(Blks, al_wrap((Bi + 1)), Nb, Redir, al_cons(Nb1, Acc))
+            end
+    end.
+
+%% Deduplicate identical cold trap blocks (zero-arg traps, const-message user errors, parameterized i64 traps)
+%% in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
+%% Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
+xa_air_opt_dedup_traps_fn(Fn) ->
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of
+        true -> al_len(Blks);
+        false -> 0
+    end,
+    case ((Nb =< 2) orelse al_truthy(xa_air_dt_unsafe_p(Blks, 0, Nb))) of
+        true -> Fn;
+        false ->
+            Redir = xa_air_dt_scan(Blks, al_wrap((Nb - 1)), #{}, #{}),
+            case (al_len(Redir) =:= 0) of
+                true -> Fn;
+                false -> xa_air_opt_rebuild_fn(Fn, xa_air_dt_apply(Blks, 0, Nb, Redir, nil))
             end
     end.
 

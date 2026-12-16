@@ -1736,11 +1736,26 @@ fun xaBeWasmLd64OffStub(k: Any?): Any? {
         k == 19L -> {
             return "__wasm_ld64_19"
         }
+        k == 22L -> {
+            return "__wasm_ld64_22"
+        }
         k == 24L -> {
             return "__wasm_ld64_24"
         }
         k == 27L -> {
             return "__wasm_ld64_27"
+        }
+        k == 35L -> {
+            return "__wasm_ld64_35"
+        }
+        k == 43L -> {
+            return "__wasm_ld64_43"
+        }
+        k == 51L -> {
+            return "__wasm_ld64_51"
+        }
+        k == 59L -> {
+            return "__wasm_ld64_59"
         }
         else -> {
             return null

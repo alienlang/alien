@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3901,7 +3901,7 @@ def xa_air_h2l_fn_core(fn, fn_base, data_map):
         xa_air_v_has_attr_p(fattrs, "opt-size"),
         lambda: xa_air_v_has_attr_p(fattrs, "wasm-compact")
     )
-    o2_p = (sym("size") if al_truthy(sz_p) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None))
+    o2_p = (sym("size-wasm") if (al_truthy(sz_p) and al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) else (sym("size") if al_truthy(sz_p) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None)))
     uvals0 = (xa_air_h2l_reserve_params(fparams, valtbl) if al_truthy(nth(6, sr)) else None)
     st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
@@ -3978,6 +3978,40 @@ def xa_air_h2l_mod(hmod):
     priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged")
     fns = xa_air_l_fix_effects_opts(fns1, priv_p)
     return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))
+
+# True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+def xa_air_h2l_st_sz_wasm_p(st):
+    return al_eq(st[5][14], sym("size-wasm"))
+
+# Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
+# followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
+def xa_air_h2l_emit_subtag_vec(hdrv, jblk, src, st):
+    m1r = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), hdrv], [sym("imm-i"), 232]], st)
+    c1r = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(m1r)], [sym("imm-i"), 104]], tail(m1r))
+    brn = xa_air_h2l_fresh_blk(tail(c1r))
+    st1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(brn), None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(c1r), jblk, [head(c1r)], head(brn), None, src), __th_1))
+    )(tail(brn))
+    m2r = xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), hdrv], [sym("imm-i"), 248]], st1)
+    c2r = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(m2r)], [sym("imm-i"), 152]], tail(m2r))
+    return xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(c2r)], src), tail(c2r))
+
+# Size-compact direct `call.rt` lowering for unproven generic numeric comparisons (`rt_b_lt`/`le`/`gt`/`ge`/`num_eq`).
+def xa_air_h2l_emit_gen_cmp_rt(rt_lbl, a_op, b_op, dst, st):
+    srr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st)
+    swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr))
+    return xa_air_h2l_emit_dst(
+        dst,
+        "b1",
+        "l.ne",
+        [[sym("var"), head(swr)], [sym("imm-i"), 7]],
+        None,
+        tail(swr)
+    )
 
 # Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.
 def xa_air_lower_to_l_mod_forms(mod_name, forms, top_fn_name):

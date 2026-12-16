@@ -319,7 +319,8 @@ export function xaAirH2lStO2P(st: unknown): unknown {
 
 /** Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function. */
 export function xaAirH2lStSzP(st: unknown): unknown {
-  return al_eq(al_vec_ref(al_vec_ref(st, 5n), 14n), sym("size"));
+  const v = al_vec_ref(al_vec_ref(st, 5n), 14n);
+  return (al_eq(v, sym("size")) || al_eq(v, sym("size-wasm")));
 }
 
 /** Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function. */
@@ -1806,16 +1807,28 @@ export function xaAirH2lEmitPackedSetDirect(ek: unknown, args: unknown, dst: unk
   }
 }
 
-/** True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`. */
-export function xaAirH2lTvecRefSzP(ek: unknown, rtn: unknown, known: unknown, attrs: unknown, dst: unknown, st: unknown): unknown {
+/**
+ * True when a typed-vector read can stay a direct `call.rt` under `sz-p`: unknown `rt_b_at`, or non-`fxuse` integer
+ * typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
+ */
+export function xaAirH2lTvecRefSzP(ek: unknown, rtn: unknown, known: unknown, inb: unknown, attrs: unknown, dst: unknown, st: unknown): unknown {
   return (
     al_truthy(xaAirH2lStSzP(st))
       ? (
-        al_bool((!(((!(al_eq(ek, sym("i64")))) ||
-            (!(xaAirVGetAttr(attrs, "fxuse") === null)) ||
-            al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st)))) &&
-          (al_truthy(known) || (!(al_equal(rtn, "rt_b_at"))))))) &&
-        al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st))))))
+        (
+          (al_bool((!al_truthy(known))) && al_equal(rtn, "rt_b_at")) ||
+          (
+            al_bool((!al_truthy(xaAirH2lTvecFloatP(ek)))) &&
+            (
+              al_bool((xaAirVGetAttr(attrs, "fxuse") === null)) &&
+              (al_bool((!al_truthy(known))) || (al_bool((!al_truthy(inb))) || al_eq(ek, sym("i64"))))
+            )
+          )
+        ) &&
+        (
+          al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st)))))) &&
+          al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st))))))
+        )
       )
       : null
   );
@@ -2548,8 +2561,14 @@ export function xaAirH2lEmitIs(kind: unknown, xOp: unknown, dstOpt: unknown, st:
       const st3 = xaAirH2lOpenBlk(hblk, null, null, st2);
       const rfr = xaAirH2lRefineTag5(xOp, st3);
       const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], head(rfr), [sym("imm-i"), -5n]], tail(rfr));
-      const sr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248n]], tail(hr));
-      const st4 = xaAirH2lEmitSubtagLoop(head(sr), tail(spec), jblk, src, tail(sr));
+      const st4 = (
+        al_equal(tail(spec), [104n, 120n, 152n])
+          ? xaAirH2lEmitSubtagVec(head(hr), jblk, src, tail(hr))
+          : (() => {
+            const sr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248n]], tail(hr));
+            return xaAirH2lEmitSubtagLoop(head(sr), tail(spec), jblk, src, tail(sr));
+          })()
+      );
       const rr = xaAirH2lEmitIsJoinRes(dstOpt, st4);
       const rv = head(rr);
       return cons(rv, xaAirH2lOpenBlk(jblk, [[rv, "b1", null]], null, tail(rr)));
@@ -3217,88 +3236,88 @@ export function xaAirH2lEmitGenArithBody(ovfOp: unknown, isMul: unknown, waOp: u
  * first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
  */
 export function xaAirH2lEmitGenArith(info: unknown, aOp: unknown, bOp: unknown, dst: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
-  const ovfOp = nth(0n, info);
-  const rtLbl = nth(1n, info);
-  const isMul = nth(2n, info);
-  const src = xaAirH2lStSrc(st);
-  const ar = xaAirH2lFxUnbox(aOp, aConst, st);
-  const waOp = head(ar);
-  const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
-  const wbOp = head(br);
-  const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
-  const okV = head(cr);
-  const st1 = tail(cr);
-  const bro = xaAirH2lFreshBlk(st1);
-  const oblk = head(bro);
-  const brs = xaAirH2lFreshBlk(tail(bro));
-  const sblk = head(brs);
-  const brj = xaAirH2lFreshBlk(tail(brs));
-  const jblk = head(brj);
-  const st2 = (
-    (okV === null)
-      ? tail(brj)
-      : (() => {
-        const brf = xaAirH2lFreshBlk(tail(brj));
-        const fblk = head(brf);
-        const s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(brf));
-        return xaAirH2lOpenBlk(fblk, null, null, s0);
-      })()
-  );
-  const sw = (
-    al_truthy(isMul)
-      ? (
-        (aConst === null)
-          ? ((bConst === null) ? xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) : null)
-          : null
-      )
-      : null
-  );
-  const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, (al_truthy(sw) ? wbOp : waOp), (al_truthy(sw) ? waOp : wbOp), aConst, bConst, al_bool((okV === null)), oblk, sblk, src, st2);
-  const rw = head(bdr);
-  const st5 = tail(bdr);
-  const st6 = xaAirH2lOpenBlk(oblk, null, null, st5);
-  const fvr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), rw]], [["tag0", true]], st6);
-  const st7 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fvr)], src), tail(fvr));
-  const st8 = xaAirH2lOpenBlk(sblk, null, ["cold"], st7);
-  const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st8);
-  const st9 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
-  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st9);
-}
-
-/**
- * Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
- * fallback for bignums/f64.
- */
-export function xaAirH2lEmitGenCmp(info: unknown, aOp: unknown, bOp: unknown, dst: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
-  const lcmp = nth(0n, info);
-  const rtLbl = nth(1n, info);
-  const src = xaAirH2lStSrc(st);
-  const ar = xaAirH2lFxUnbox(aOp, aConst, st);
-  const waOp = head(ar);
-  const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
-  const wbOp = head(br);
-  const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
-  const okV = head(cr);
-  const st1 = tail(cr);
-  if ((okV === null)) {
-    return xaAirH2lEmitDst(dst, "b1", lcmp, [waOp, wbOp], null, st1);
+  if ((al_truthy(xaAirH2lStSzP(st)) && (!(al_truthy(aFix) && al_truthy(bFix))))) {
+    return xaAirH2lEmitDst(dst, "val", "call.rt", [[sym("imm-sym"), nth(1n, info)], aOp, bOp], null, st);
   } else {
-    const brf = xaAirH2lFreshBlk(st1);
-    const fblk = head(brf);
-    const brs = xaAirH2lFreshBlk(tail(brf));
+    const ovfOp = nth(0n, info);
+    const rtLbl = nth(1n, info);
+    const isMul = nth(2n, info);
+    const src = xaAirH2lStSrc(st);
+    const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+    const waOp = head(ar);
+    const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
+    const wbOp = head(br);
+    const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
+    const okV = head(cr);
+    const st1 = tail(cr);
+    const bro = xaAirH2lFreshBlk(st1);
+    const oblk = head(bro);
+    const brs = xaAirH2lFreshBlk(tail(bro));
     const sblk = head(brs);
     const brj = xaAirH2lFreshBlk(tail(brs));
     const jblk = head(brj);
-    const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(brj));
-    const st3 = xaAirH2lOpenBlk(fblk, null, null, st2);
-    const fcr = xaAirH2lEmitFresh("b1", lcmp, [waOp, wbOp], st3);
-    const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fcr)], src), tail(fcr));
-    const st5 = xaAirH2lOpenBlk(sblk, null, ["cold"], st4);
-    const srr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st5);
-    const swr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr));
-    const scr = xaAirH2lEmitFresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7n]], tail(swr));
-    const st6 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(scr)], src), tail(scr));
-    return xaAirH2lOpenBlk(jblk, [[dst, "b1", null]], null, st6);
+    const st2 = (
+      (okV === null)
+        ? tail(brj)
+        : (() => {
+          const brf = xaAirH2lFreshBlk(tail(brj));
+          const fblk = head(brf);
+          const s0 = xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(brf));
+          return xaAirH2lOpenBlk(fblk, null, null, s0);
+        })()
+    );
+    const sw = (
+      al_truthy(isMul)
+        ? (
+          (aConst === null)
+            ? ((bConst === null) ? xaAirH2lMulUntagBP(aOp, bOp, aFix, bFix, st2) : null)
+            : null
+        )
+        : null
+    );
+    const bdr = xaAirH2lEmitGenArithBody(ovfOp, isMul, (al_truthy(sw) ? wbOp : waOp), (al_truthy(sw) ? waOp : wbOp), aConst, bConst, al_bool((okV === null)), oblk, sblk, src, st2);
+    const st6 = xaAirH2lOpenBlk(oblk, null, null, tail(bdr));
+    const fvr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(bdr)]], [["tag0", true]], st6);
+    const st8 = xaAirH2lOpenBlk(sblk, null, ["cold"], xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fvr)], src), tail(fvr)));
+    const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st8);
+    return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr)));
+  }
+}
+
+/** Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback. */
+export function xaAirH2lEmitGenCmp(info: unknown, aOp: unknown, bOp: unknown, dst: unknown, aFix: unknown, bFix: unknown, aConst: unknown, bConst: unknown, st: unknown): unknown {
+  if ((al_truthy(xaAirH2lStSzP(st)) &&
+    (!al_truthy(xaAirH2lStSzWasmP(st))) &&
+    (!(al_truthy(aFix) && al_truthy(bFix))))) {
+    return xaAirH2lEmitGenCmpRt(nth(1n, info), aOp, bOp, dst, st);
+  } else {
+    const lcmp = nth(0n, info);
+    const rtLbl = nth(1n, info);
+    const src = xaAirH2lStSrc(st);
+    const ar = xaAirH2lFxUnbox(aOp, aConst, st);
+    const waOp = head(ar);
+    const br = xaAirH2lFxUnbox(bOp, bConst, tail(ar));
+    const wbOp = head(br);
+    const cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, tail(br));
+    const okV = head(cr);
+    const st1 = tail(cr);
+    if ((okV === null)) {
+      return xaAirH2lEmitDst(dst, "b1", lcmp, [waOp, wbOp], null, st1);
+    } else {
+      const brf = xaAirH2lFreshBlk(st1);
+      const fblk = head(brf);
+      const brs = xaAirH2lFreshBlk(tail(brf));
+      const sblk = head(brs);
+      const brj = xaAirH2lFreshBlk(tail(brs));
+      const jblk = head(brj);
+      const st3 = xaAirH2lOpenBlk(fblk, null, null, xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), tail(brj)));
+      const fcr = xaAirH2lEmitFresh("b1", lcmp, [waOp, wbOp], st3);
+      const st5 = xaAirH2lOpenBlk(sblk, null, ["cold"], xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fcr)], src), tail(fcr)));
+      const srr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), rtLbl], aOp, bOp], st5);
+      const swr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr));
+      const scr = xaAirH2lEmitFresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7n]], tail(swr));
+      return xaAirH2lOpenBlk(jblk, [[dst, "b1", null]], null, xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(scr)], src), tail(scr)));
+    }
   }
 }
 

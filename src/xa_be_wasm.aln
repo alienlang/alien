@@ -1152,7 +1152,7 @@
 
 ;; Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 (def xa-be-wasm-ld64-specs ()
-  (xa-be-wasm-parse-stubs-str "__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- "))
+  (xa-be-wasm-parse-stubs-str "__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_22:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld64_35:6:6 __wasm_ld64_43:6:6 __wasm_ld64_51:6:6 __wasm_ld64_59:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- "))
 
 ;; Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
 (def xa-be-wasm-compact-specs ()
@@ -1392,8 +1392,13 @@
     ("__wasm_ld64_15" (xa-be-wasm-ld64-k-body 15 mc))
     ("__wasm_ld64_16" (xa-be-wasm-ld64-k-body 16 mc))
     ("__wasm_ld64_19" (xa-be-wasm-ld64-k-body 19 mc))
+    ("__wasm_ld64_22" (xa-be-wasm-ld64-k-body 22 mc))
     ("__wasm_ld64_24" (xa-be-wasm-ld64-k-body 24 mc))
     ("__wasm_ld64_27" (xa-be-wasm-ld64-k-body 27 mc))
+    ("__wasm_ld64_35" (xa-be-wasm-ld64-k-body 35 mc))
+    ("__wasm_ld64_43" (xa-be-wasm-ld64-k-body 43 mc))
+    ("__wasm_ld64_51" (xa-be-wasm-ld64-k-body 51 mc))
+    ("__wasm_ld64_59" (xa-be-wasm-ld64-k-body 59 mc))
     ("__wasm_ld8" (xa-be-wasm-ld-k-body 0 1 48 0 mc))
     ("__wasm_ld8_o" (xa-be-wasm-ld-o-body 1 48 0 mc))
     ("__wasm_st8" (xa-be-wasm-st-k-body 0 1 60 0 mc))

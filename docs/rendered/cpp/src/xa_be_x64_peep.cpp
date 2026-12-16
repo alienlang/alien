@@ -2083,6 +2083,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                               return (al_equal(lbl, "rt_b_vec_ref") ||
                                 al_equal(lbl, "rt_b_at") ||
                                 al_equal(lbl, "rt_b_cons") ||
+                                al_equal(lbl, "rt_b_vec2") ||
                                 al_equal(lbl, "rt_b_equal") ||
                                 al_equal(lbl, "rt_b_str_eq") ||
                                 al_equal(lbl, "rt_b_bytes_skip_ws") ||

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 76 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2323,6 +2323,598 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 			return xaBeX64Emit([]any{2, areg, 5, tmp0}, st2)
 		} else {
 			return st2
+		}
+	}
+}
+
+// Exact encoded byte size of prologue, nil-fill, and count-store instructions that `xa-be-x64-gcd` and
+// `xa-be-x64-pack-nil-runs` can add, remove, or rewrite, delegated directly to the authoritative encoder `xa-inst-size`.
+// local
+func xaBeX64GcdOsBytes(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		b := func() any {
+			if ((op == 20) ||
+				((op == 12) && (nth(1, ins) == 4)) ||
+				((op == 142) && (nth(1, ins) == 5)) ||
+				((op == 4) && (nth(1, ins) == 11) && alEqual(nth(2, ins), 7)) ||
+				((op == 3) && (nth(1, ins) == 5) && (nth(3, ins) == 11))) {
+				return xaInstSize(ins, 0)
+			} else {
+				return 0
+			}
+		}()
+		return xaBeX64GcdOsBytes(alTail(xs), alWrap((acc + b)))
+	}
+}
+
+// True when GCD candidate `cand` encodes to strictly fewer bytes than original `ir` after `xa-be-x64-pack-nil-runs`
+// (accounts for `r11`-live unpacked stores, disp8/disp32 offsets, and `push $7` vs `sub rsp` deltas exactly).
+func xaBeX64GcdCandSmallerP(ir any, cand any) any {
+	return (xaBeX64GcdOsBytes(xaBeX64PackNilRuns(cand), 0) < xaBeX64GcdOsBytes(xaBeX64PackNilRuns(ir), 0))
+}
+
+// True when `ins` is a GC/stack slot nil-fill `(142 5 off 7)` (`off <= -16`; never the `[rbp-8]` frame header!).
+// local
+func xaBeX64NilStoreP(ins any) any {
+	return (pairp(ins) &&
+		(alHead(ins) == 142) &&
+		(nth(1, ins) == 5) &&
+		(nth(2, ins) <= -16) &&
+		alEqual(nth(3, ins), 7))
+}
+
+// Take consecutive `(142 5 off 7)` stores from `xs`, returning `(list rev-stores count rest)`.
+// local
+func xaBeX64TakeNilRun(xs any, acc any, n any) any {
+	if (pairp(xs) && alTruthy(xaBeX64NilStoreP(alHead(xs)))) {
+		return xaBeX64TakeNilRun(alTail(xs), alCons(alHead(xs), acc), alWrap((n + 1)))
+	} else {
+		return []any{acc, n, xs}
+	}
+}
+
+// Collect all defined label names `(0 lbl)` in `xs` into map `m`.
+// local
+func xaBeX64PnDefLbls(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		ins := alHead(xs)
+		return xaBeX64PnDefLbls(
+			alTail(xs),
+			func() any { if (alHead(ins) == 0) { return alPut(m, nth(1, ins), true) }; return m }(),
+		)
+	}
+}
+
+// True when external jump/call target `tgt` is a known SysV/Alien callee whose entry never reads `r11`
+// (excludes `rt_tail_guard*`, `rt_err_i64_r11`, local labels, and unknown custom trampolines).
+// local
+func xaBeX64ExtKillsR11P(tgt any, lblM any) any {
+	return alAnd(
+		stringp(tgt),
+		func() any {
+			return alAnd(
+				(!(alHas(lblM, tgt))),
+				func() any {
+					return alAnd(
+						(!(alEqual(tgt, "rt_tail_guard"))),
+						func() any {
+							return alAnd(
+								(!(alEqual(tgt, "rt_tail_guard_chk"))),
+								func() any {
+									return alAnd(
+										(!(alEqual(tgt, "rt_err_i64_r11"))),
+										func() any {
+											return alOr(
+												alAnd((alLen(tgt) >= 4), func() any { return stringEqAt(tgt, 0, "xfn_") }),
+												func() any {
+													return alOr(
+														alAnd((alLen(tgt) >= 3), func() any { return stringEqAt(tgt, 0, "rt_") }),
+														func() any {
+															return alAnd((alLen(tgt) >= 6), func() any { return stringEqAt(tgt, 0, "__air_") })
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Classify one x86-64 MIR instruction's effect on `r11` (reg 11): `'kill` (overwrites without reading),
+// `'none` (neither reads nor requires `r11`), or `'read` (may read `r11`; fails closed on unknown ops, local calls,
+// `rt_tail_guard*`, `rt_err_i64_r11`, and unknown external jumps).
+// local
+func xaBeX64R11Eff(ins any, lblM any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 20, 51, 75, 150, 191, 267:
+		return alSym("none")
+	case 5, 6:
+		if (alHas(lblM, nth(2, ins)) || alTruthy(xaBeX64ZeroArgTrapP(nth(2, ins)))) {
+			return alSym("none")
+		} else {
+			return alSym("read")
+		}
+	case 7, 8:
+		if alHas(lblM, nth(1, ins)) {
+			return alSym("none")
+		} else if alTruthy(xaBeX64ExtKillsR11P(nth(1, ins), lblM)) {
+			return alSym("kill")
+		} else {
+			return alSym("read")
+		}
+	case 21:
+		return alSym("kill")
+	case 9:
+		if alTruthy(xaBeX64ExtKillsR11P(nth(1, ins), lblM)) {
+			return alSym("kill")
+		} else {
+			return alSym("read")
+		}
+	case 4, 15, 16, 70:
+		if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 163:
+		if ((nth(1, ins) == 11) && (nth(2, ins) == 11)) {
+			return alSym("kill")
+		} else if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 1:
+		if (nth(2, ins) == 11) {
+			return alSym("read")
+		} else if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 2, 14, 38, 135, 143, 245, 261:
+		if (nth(2, ins) == 11) {
+			return alSym("read")
+		} else if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 3, 39, 136, 144:
+		if ((nth(1, ins) == 11) || (nth(3, ins) == 11)) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 142:
+		if (nth(1, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 17, 71, 79, 92, 259:
+		if (nth(2, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 19, 80, 84, 93, 132, 260, 271, 272:
+		if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 10, 11, 12, 13, 18, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 183, 207, 266:
+		if (nth(1, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 263:
+		if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 140:
+		if (nth(2, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 141:
+		if (nth(1, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 145:
+		if (nth(3, ins) == 11) {
+			return alSym("read")
+		} else if (nth(2, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 56, 69, 77, 189:
+		if (nth(2, ins) == 11) {
+			return alSym("read")
+		} else if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 78, 139:
+		if ((nth(1, ins) == 11) || (nth(2, ins) == 11)) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 76:
+		if ((nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 148:
+		if ((nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+			return alSym("read")
+		} else if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 40, 42, 44, 120, 187, 246, 247:
+		if ((nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+			return alSym("read")
+		} else if (nth(1, ins) == 11) {
+			return alSym("kill")
+		} else {
+			return alSym("none")
+		}
+	case 41, 43, 45, 188, 190, 248:
+		if ((nth(1, ins) == 11) || (nth(2, ins) == 11) || (nth(3, ins) == 11)) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
+		if (nth(2, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 96, 98, 107, 115, 122, 128, 151:
+		if (nth(1, ins) == 11) {
+			return alSym("read")
+		} else {
+			return alSym("none")
+		}
+	case 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 108, 109, 110, 112, 113, 116, 117, 118, 119, 152, 168, 184, 185, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206:
+		return alSym("none")
+	default:
+		return alSym("read")
+	}
+}
+
+// True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
+// When false, `r11` is proven dead at every local label boundary across the entire function.
+// local
+func xaBeX64AnyLblReadsR11P(xs any, lblM any, r11Killed any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 0) {
+			return xaBeX64AnyLblReadsR11P(alTail(xs), lblM, nil)
+		} else if ((op == 21) || (((op == 7) || (op == 8)) && alHas(lblM, nth(1, ins)))) {
+			return xaBeX64AnyLblReadsR11P(alTail(xs), lblM, true)
+		} else {
+			ef := xaBeX64R11Eff(ins, lblM)
+			if alEq(ef, alSym("kill")) {
+				return xaBeX64AnyLblReadsR11P(alTail(xs), lblM, true)
+			} else if alEq(ef, alSym("none")) {
+				return xaBeX64AnyLblReadsR11P(alTail(xs), lblM, r11Killed)
+			} else if alTruthy(r11Killed) {
+				return xaBeX64AnyLblReadsR11P(alTail(xs), lblM, true)
+			} else {
+				return true
+			}
+		}
+	}
+}
+
+// Straight-line proof that `r11` is dead at the start of `xs`; local branches/jumps require `no-lbl-r11`,
+// known SysV external tail jumps kill `r11`, and unknown external jumps/branches fail closed.
+// local
+func xaBeX64R11DeadAfterP(xs any, lblM any, noLblR11 any, fuel any) any {
+	if (xs == nil) {
+		return noLblR11
+	} else if (fuel <= 0) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (op == 0) {
+			return noLblR11
+		} else if ((op == 7) || (op == 8)) {
+			if alHas(lblM, nth(1, ins)) {
+				return noLblR11
+			} else {
+				return xaBeX64ExtKillsR11P(nth(1, ins), lblM)
+			}
+		} else if ((op == 5) || (op == 6)) {
+			if alTruthy(func() any { if alHas(lblM, nth(2, ins)) { return noLblR11 }; return xaBeX64ZeroArgTrapP(nth(2, ins)) }()) {
+				return xaBeX64R11DeadAfterP(alTail(xs), lblM, noLblR11, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		} else {
+			ef := xaBeX64R11Eff(ins, lblM)
+			if alEq(ef, alSym("kill")) {
+				return true
+			} else if alEq(ef, alSym("none")) {
+				return xaBeX64R11DeadAfterP(alTail(xs), lblM, noLblR11, alWrap((fuel - 1)))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Emit `(3 5 off 11)` onto reversed `acc` for each `(142 5 off 7)` in forward list `stores`.
+// local
+func xaBeX64EmitR11Nils(stores any, acc any) any {
+	if (stores == nil) {
+		return acc
+	} else {
+		return xaBeX64EmitR11Nils(alTail(stores), alCons([]any{3, 5, nth(2, alHead(stores)), 11}, acc))
+	}
+}
+
+// Advance the strict prologue-prefix state (`0`=pre-rbp, `1`=in-prologue, `2`=body) over `ins`.
+// On SysV/Win64 and closure entry ABIs, `r11` is caller-saved and never carries an incoming parameter, so prologue
+// nil-slot initialization (`st == 1`) may unconditionally scratch `r11` without reading `r11-dead-after-p`.
+// local
+func xaBeX64PnProState(st any, ins any) any {
+	op := alHead(ins)
+	if (st == 0) {
+		if alEqual(ins, []any{18, 5}) {
+			return 1
+		} else if ((op == 0) ||
+			alEqual(ins, []any{70, 11, 504}) ||
+			alEqual(ins, []any{22, 4, 11}) ||
+			alEqual(ins, []any{5, "be", "rt_sb_stack_err"})) {
+			return 0
+		} else {
+			return 2
+		}
+	} else if (st == 1) {
+		if (alEqual(ins, []any{1, 5, 4}) || (op == 20) || (op == 18) || ((op == 12) && (nth(1, ins) == 4))) {
+			return 1
+		} else {
+			return 2
+		}
+	} else {
+		return 2
+	}
+}
+
+// Pack consecutive runs of `>= min-k` `(142 5 off 7)` stores into `(4 11 7)` + `(3 5 off 11)` when `r11` is proven dead.
+// local
+func xaBeX64PackNilLoop(xs any, minK any, proSt any, lblM any, noLblR11 any, acc any, chg any) any {
+	if (xs == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		ins := alHead(xs)
+		if alTruthy(xaBeX64NilStoreP(ins)) {
+			run := xaBeX64TakeNilRun(xs, nil, 0)
+			revS := nth(0, run)
+			cnt := nth(1, run)
+			rest := nth(2, run)
+			if ((cnt >= minK) && ((proSt == 1) || alTruthy(xaBeX64R11DeadAfterP(rest, lblM, noLblR11, 32)))) {
+				return xaBeX64PackNilLoop(
+					rest,
+					minK,
+					2,
+					lblM,
+					noLblR11,
+					xaBeX64EmitR11Nils(reverse(revS), alCons([]any{4, 11, 7}, acc)),
+					true,
+				)
+			} else {
+				return xaBeX64PackNilLoop(rest, minK, 2, lblM, noLblR11, xaAppendFast(revS, acc), chg)
+			}
+		} else {
+			return xaBeX64PackNilLoop(
+				alTail(xs),
+				minK,
+				xaBeX64PnProState(proSt, ins),
+				lblM,
+				noLblR11,
+				alCons(ins, acc),
+				chg,
+			)
+		}
+	}
+}
+
+// Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
+// whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
+func xaBeX64PackNilRuns(ir any) any {
+	lblM := xaBeX64PnDefLbls(ir, map[any]any{})
+	noLblR11 := (!(alTruthy(xaBeX64AnyLblReadsR11P(ir, lblM, true))))
+	r := xaBeX64PackNilLoop(ir, 2, 0, lblM, noLblR11, nil, nil)
+	if (r == nil) {
+		return ir
+	} else {
+		return r
+	}
+}
+
+// True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
+// local
+func xaBeX64ZeroArgTrapP(tgt any) any {
+	return (stringp(tgt) &&
+		(alEqual(tgt, "rt_err_type") ||
+			alEqual(tgt, "rt_err_pair") ||
+			alEqual(tgt, "rt_err_not_num") ||
+			alEqual(tgt, "rt_err_not_str") ||
+			alEqual(tgt, "rt_err_not_vec") ||
+			alEqual(tgt, "rt_err_notfn") ||
+			alEqual(tgt, "rt_prim_oob") ||
+			alEqual(tgt, "rt_div_zero") ||
+			alEqual(tgt, "rt_err_arity") ||
+			alEqual(tgt, "rt_err_i64raw_ovf") ||
+			alEqual(tgt, "rt_sb_cap_err") ||
+			alEqual(tgt, "rt_sb_stack_err") ||
+			alEqual(tgt, "rt_sandbox_fuel_err") ||
+			alEqual(tgt, "rt_gc_oom")))
+}
+
+// Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
+// `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`), and `br-m` holds labels targeted by branches/jumps (`5..8`).
+// local
+func xaBeX64DtsRefs(xs any, addrM any, brM any) any {
+	if (xs == nil) {
+		return alCons(addrM, brM)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 5) || (op == 6)) {
+			return xaBeX64DtsRefs(alTail(xs), addrM, alPut(brM, nth(2, ins), true))
+		} else if ((op == 7) || (op == 8)) {
+			return xaBeX64DtsRefs(alTail(xs), addrM, alPut(brM, nth(1, ins), true))
+		} else if ((op == 9) || (op == 17) || (op == 47)) {
+			return xaBeX64DtsRefs(alTail(xs), alPut(addrM, nth(1, ins), true), brM)
+		} else if ((op == 15) || (op == 16) || (op == 180)) {
+			return xaBeX64DtsRefs(alTail(xs), alPut(addrM, nth(2, ins), true), brM)
+		} else {
+			return xaBeX64DtsRefs(alTail(xs), addrM, brM)
+		}
+	}
+}
+
+// Scan `xs` for duplicate non-fallthrough zero-arg cold trap stubs `(0 L) [(18 5) (1 5 4)] (9 trap) (75)`.
+// local
+func xaBeX64DtsScan(xs any, prevNf any, addrM any, brM any, seen any, redir any) any {
+	if (xs == nil) {
+		return redir
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (alTruthy(prevNf) &&
+			(op == 0) &&
+			alTruthy(xaBeX64PeepLocalLblP(nth(1, ins))) &&
+			alHas(brM, nth(1, ins)) &&
+			(!(alHas(addrM, nth(1, ins))))) {
+			lbl := nth(1, ins)
+			r1 := alTail(xs)
+			hit := func() any {
+				if (pairp(r1) &&
+					pairp(alTail(r1)) &&
+					(alHead(alHead(r1)) == 9) &&
+					alTruthy(xaBeX64ZeroArgTrapP(nth(1, alHead(r1)))) &&
+					alEqual(alHead(alTail(r1)), []any{75})) {
+					return alCons(alCat("t:", nth(1, alHead(r1))), alTail(alTail(r1)))
+				} else if (pairp(r1) &&
+					alEqual(alHead(r1), []any{18, 5}) &&
+					pairp(alTail(r1)) &&
+					alEqual(alHead(alTail(r1)), []any{1, 5, 4}) &&
+					pairp(alTail(alTail(r1))) &&
+					pairp(alTail(alTail(alTail(r1)))) &&
+					(alHead(alHead(alTail(alTail(r1)))) == 9) &&
+					alTruthy(xaBeX64ZeroArgTrapP(nth(1, alHead(alTail(alTail(r1)))))) &&
+					alEqual(alHead(alTail(alTail(alTail(r1)))), []any{75})) {
+					return alCons(alCat("ft:", nth(1, alHead(alTail(alTail(r1))))), alTail(alTail(alTail(alTail(r1)))))
+				} else {
+					return nil
+				}
+			}()
+			if (hit == nil) {
+				return xaBeX64DtsScan(r1, nil, addrM, brM, seen, redir)
+			} else {
+				c := alGet(seen, alHead(hit))
+				if (c == nil) {
+					return xaBeX64DtsScan(alTail(hit), true, addrM, brM, alPut(seen, alHead(hit), lbl), redir)
+				} else {
+					return xaBeX64DtsScan(alTail(hit), true, addrM, brM, seen, alPut(redir, lbl, c))
+				}
+			}
+		} else {
+			return xaBeX64DtsScan(
+				alTail(xs),
+				((op == 7) || (op == 8) || (op == 21) || (op == 60)),
+				addrM,
+				brM,
+				seen,
+				redir,
+			)
+		}
+	}
+}
+
+// Rewrite branch/jump targets via `redir` and drop duplicate cold trap stubs from `xs` (widening `6->5`, `8->7`).
+// local
+func xaBeX64DtsApply(xs any, redir any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) && alHas(redir, nth(1, ins))) {
+			r1 := alTail(xs)
+			if (pairp(r1) && alEqual(alHead(r1), []any{18, 5})) {
+				return xaBeX64DtsApply(alTail(alTail(alTail(alTail(r1)))), redir, acc)
+			} else {
+				return xaBeX64DtsApply(alTail(alTail(r1)), redir, acc)
+			}
+		} else if (((op == 5) || (op == 6)) && alHas(redir, nth(2, ins))) {
+			return xaBeX64DtsApply(
+				alTail(xs),
+				redir,
+				alCons([]any{5, nth(1, ins), alGet(redir, nth(2, ins))}, acc),
+			)
+		} else if (((op == 7) || (op == 8)) && alHas(redir, nth(1, ins))) {
+			return xaBeX64DtsApply(alTail(xs), redir, alCons([]any{7, alGet(redir, nth(1, ins))}, acc))
+		} else {
+			return xaBeX64DtsApply(alTail(xs), redir, alCons(ins, acc))
+		}
+	}
+}
+
+// Deduplicate identical zero-arg cold trap stubs (such as repeated `rt_div_zero` from `l.sdiv`/`l.srem`)
+// before `xa-be-x64-gcd` so running-count GC analysis sees the merged CFG.
+func xaBeX64DedupTrapStubs(ir any) any {
+	if (ir == nil) {
+		return ir
+	} else {
+		refs := xaBeX64DtsRefs(ir, map[any]any{}, map[any]any{})
+		redir := xaBeX64DtsScan(ir, nil, alHead(refs), alTail(refs), map[any]any{}, map[any]any{})
+		if (alLen(redir) == 0) {
+			return ir
+		} else {
+			return xaBeX64DtsApply(ir, redir, nil)
 		}
 	}
 }

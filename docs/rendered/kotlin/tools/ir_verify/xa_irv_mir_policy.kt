@@ -1953,7 +1953,8 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
         }
         118L -> {
             when {
-                (nm == "rt_b_vec_ref" ||
+                (nm == "rt_b_vec2" ||
+                    nm == "rt_b_vec_ref" ||
                     nm == "rt_b_vec_make" ||
                     nm == "rt_b_vecx_append" ||
                     nm == "rt_b_vecx_push" ||
@@ -3057,7 +3058,7 @@ private fun xavAmirRtValArgN(tgt: String): Long {
                         (tgt == "rt_b_vecp" || tgt == "rt_b_vec_len") -> {
                             return 1L
                         }
-                        (tgt == "rt_b_vec_ref" || tgt == "rt_b_vec_make") -> {
+                        (tgt == "rt_b_vec2" || tgt == "rt_b_vec_ref" || tgt == "rt_b_vec_make") -> {
                             return 2L
                         }
                         tgt == "rt_b_vec_set" -> {

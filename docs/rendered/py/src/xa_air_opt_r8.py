@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5294,4 +5294,182 @@ def xa_air_rt_s_while_nonzero_trip(wh, if_st, entry_fs, fs2):
                     f3 = xa_air_rt_s_sum_revive(xa_air_rt_s_atoms(f2, None), f2)
                     efs1 = xa_air_rt_s_fact_add(entry_fs, c, bnd, -1)
                     return xa_air_rt_s_sum3_after_while(nth(1, wh), tail(tail(wh)), assigned, efs1, f3)
+
+# True when any instruction in `is[i..n)` is a region, catch, or `h.case` op (disables trap dedup).
+# local
+def xa_air_dt_unsafe_insts_p(is_, i: int, n: int):
+    if (i >= n):
+        return None
+    else:
+        op = str(xa_air_inst_op(al_vec_ref(is_, i)))
+        if (al_equal(op, "h.arena.enter") or
+            al_equal(op, "h.arena.exit") or
+            al_equal(op, "h.catch.enter") or
+            al_equal(op, "h.catch.exit") or
+            al_equal(op, "h.case")):
+            return True
+        else:
+            return xa_air_dt_unsafe_insts_p(is_, al_wrap((i + 1)), n)
+
+# True when function blocks `blks[bi..nb)` contain handlers, regions, or `h.case` (disables trap block dedup).
+def xa_air_dt_unsafe_p(blks, bi: int, nb: int):
+    if (bi >= nb):
+        return None
+    else:
+        b = al_vec_ref(blks, bi)
+        is_ = xa_air_blk_insts(b)
+        if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")) or
+            (vecp(is_) and al_truthy(xa_air_dt_unsafe_insts_p(is_, 0, al_len(is_))))):
+            return True
+        else:
+            return xa_air_dt_unsafe_p(blks, al_wrap((bi + 1)), nb)
+
+# Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+# local
+def xa_air_dt_blk_key(b):
+    ps = xa_air_blk_params(b)
+    is_ = xa_air_blk_insts(b)
+    ni = (al_len(is_) if vecp(is_) else 0)
+    tm = xa_air_blk_term(b)
+    if (tm is None):
+        return None
+    else:
+        top = str(xa_air_term_op(tm))
+        ta = xa_air_term_args(tm)
+        if (ps is None):
+            if (al_num_eq(ni, 0) and al_equal(top, "unreachable")):
+                return "unr"
+            elif (al_num_eq(ni, 0) and
+                al_equal(top, "trap") and
+                al_num_eq(xa_list_len(ta), 1) and
+                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym"))):
+                return ("t0:" + str(xa_air_v_op_arg1(head(ta))))
+            elif (al_num_eq(ni, 0) and
+                al_equal(top, "trap") and
+                al_num_eq(xa_list_len(ta), 2) and
+                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) and
+                al_equal(str(xa_air_v_op_arg1(head(ta))), "user") and
+                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("imm-data"))):
+                return ("u1:" + str(xa_air_v_op_arg1(nth(1, ta))))
+            elif (al_num_eq(ni, 1) and
+                al_equal(top, "trap") and
+                al_num_eq(xa_list_len(ta), 2) and
+                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) and
+                al_equal(str(xa_air_v_op_arg1(head(ta))), "user") and
+                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var"))):
+                i0 = is_[0]
+                ds = xa_air_inst_dsts(i0)
+                ia = xa_air_inst_args(i0)
+                if (al_equal(str(xa_air_inst_op(i0)), "h.const") and
+                    pairp(ds) and
+                    (tail(ds) is None) and
+                    al_equal(nth(0, head(ds)), xa_air_v_op_arg1(nth(1, ta))) and
+                    al_num_eq(xa_list_len(ia), 1) and
+                    al_eq(xa_air_v_op_tag(head(ia)), sym("imm-data"))):
+                    return ("u1:" + str(xa_air_v_op_arg1(head(ia))))
+                else:
+                    return None
+            else:
+                return None
+        elif (pairp(ps) and
+            (tail(ps) is None) and
+            al_equal(str(nth(1, head(ps))), "val") and
+            (xa_air_v_param_facts(head(ps)) is None) and
+            al_num_eq(ni, 0) and
+            al_equal(top, "trap") and
+            al_num_eq(xa_list_len(ta), 2) and
+            al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) and
+            al_equal(str(xa_air_v_op_arg1(head(ta))), "i64") and
+            al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var")) and
+            al_equal(xa_air_v_op_arg1(nth(1, ta)), nth(0, head(ps)))):
+            return "i64p"
+        else:
+            return None
+
+# Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
+# local
+def xa_air_dt_scan(blks, bi: int, seen, redir):
+    if (bi <= 0):
+        return redir
+    else:
+        b = al_vec_ref(blks, bi)
+        k = xa_air_dt_blk_key(b)
+        if (k is None):
+            return xa_air_dt_scan(blks, al_wrap((bi - 1)), seen, redir)
+        else:
+            bn = xa_air_blk_name(b)
+            c = seen.get(k)
+            if (c is None):
+                return xa_air_dt_scan(blks, al_wrap((bi - 1)), map_put(seen, k, bn), redir)
+            else:
+                return xa_air_dt_scan(blks, al_wrap((bi - 1)), seen, map_put(redir, bn, c))
+
+# Rewrite `'blk-ref` and `'sw-arm` targets inside terminator operand list `ops` via `redir`.
+# local
+def xa_air_dt_rw_ops(ops, redir, acc, chg):
+    if (ops is None):
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return None
+    else:
+        o = head(ops)
+        tg = (head(o) if pairp(o) else None)
+        if al_eq(tg, sym("blk-ref")):
+            nt = redir.get(nth(1, o))
+            if (nt is None):
+                return xa_air_dt_rw_ops(tail(ops), redir, cons(o, acc), chg)
+            else:
+                return xa_air_dt_rw_ops(tail(ops), redir, cons([sym("blk-ref"), nt, nth(2, o)], acc), True)
+        elif al_eq(tg, sym("sw-arm")):
+            br = nth(2, o)
+            nt = redir.get(nth(1, br))
+            if (nt is None):
+                return xa_air_dt_rw_ops(tail(ops), redir, cons(o, acc), chg)
+            else:
+                return xa_air_dt_rw_ops(tail(ops), redir, cons([sym("sw-arm"), nth(1, o), [sym("blk-ref"), nt, nth(2, br)]], acc), True)
+        else:
+            return xa_air_dt_rw_ops(tail(ops), redir, cons(o, acc), chg)
+
+# Drop redirected trap blocks and rewrite remaining terminator targets across `blks[bi..nb)`.
+# local
+def xa_air_dt_apply(blks, bi: int, nb: int, redir, acc):
+    if (bi >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        b = al_vec_ref(blks, bi)
+        bn = xa_air_blk_name(b)
+        if (bn in redir):
+            return xa_air_dt_apply(blks, al_wrap((bi + 1)), nb, redir, acc)
+        else:
+            tm = xa_air_blk_term(b)
+            na = (None if (tm is None) else xa_air_dt_rw_ops(xa_air_term_args(tm), redir, None, None))
+            nb1 = (
+                b
+                if (na is None)
+                else xa_air_mk_blk(
+                    xa_air_blk_id(b),
+                    bn,
+                    xa_air_blk_params(b),
+                    xa_air_blk_insts(b),
+                    xa_air_mk_term(xa_air_term_op(tm), na, xa_air_term_src(tm), xa_air_term_attrs(tm)),
+                    xa_air_blk_attrs(b)
+                )
+            )
+            return xa_air_dt_apply(blks, al_wrap((bi + 1)), nb, redir, cons(nb1, acc))
+
+# Deduplicate identical cold trap blocks (zero-arg traps, const-message user errors, parameterized i64 traps)
+# in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
+# Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
+def xa_air_opt_dedup_traps_fn(fn):
+    blks = xa_air_fn_blocks(fn)
+    nb = (al_len(blks) if vecp(blks) else 0)
+    if ((nb <= 2) or al_truthy(xa_air_dt_unsafe_p(blks, 0, nb))):
+        return fn
+    else:
+        redir = xa_air_dt_scan(blks, al_wrap((nb - 1)), {}, {})
+        if al_num_eq(al_len(redir), 0):
+            return fn
+        else:
+            return xa_air_opt_rebuild_fn(fn, xa_air_dt_apply(blks, 0, nb, redir, None))
 

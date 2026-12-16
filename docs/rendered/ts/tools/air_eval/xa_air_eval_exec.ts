@@ -229,6 +229,11 @@ export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeState): un
       {
         return xaireReqArity(2n, rname, vals, [true, [xaireWrapArena(cons(nth(0n, vals), nth(1n, vals)), astk)]]);
       }
+      case "rt_vec2_slow":
+      case "rt_b_vec2":
+      {
+        return xaireReqArity(2n, rname, vals, [true, [xaireWrapArena([nth(0n, vals), nth(1n, vals)], astk)]]);
+      }
       case "rt_f64_box":
       {
         return xaireReqArity(

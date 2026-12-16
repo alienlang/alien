@@ -1715,6 +1715,7 @@ fn xav_a64_csp_rt_val_ret_p(sym_2: Val) -> bool {
             "rt_b_uring_ring_pread_u8",
             "rt_b_uring_ring_pwrite_sync",
             "rt_b_vec",
+            "rt_b_vec2",
             "rt_b_vec_len",
             "rt_b_vec_make",
             "rt_b_vec_ref",

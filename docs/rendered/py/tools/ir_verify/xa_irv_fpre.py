@@ -2476,7 +2476,10 @@ def xav_fp_rtsv_p(nm: str) -> bool:
                 al_equal(nm, "rt_b_string_length") or
                 (
                     al_equal(nm, "rt_b_cons") or
-                    (al_equal(nm, "rt_b_vec") or al_equal(nm, "rt_b_number_to_string"))
+                    (
+                        al_equal(nm, "rt_b_vec2") or
+                        (al_equal(nm, "rt_b_vec") or al_equal(nm, "rt_b_number_to_string"))
+                    )
                 )
             )
         )

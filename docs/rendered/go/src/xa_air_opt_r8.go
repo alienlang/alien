@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6780,6 +6780,218 @@ func xaAirRtSWhileNonzeroTrip(wh any, ifSt any, entryFs any, fs2 any) any {
 					return xaAirRtSSum3AfterWhile(nth(1, wh), alTail(alTail(wh)), assigned, efs1, f3)
 				}
 			}
+		}
+	}
+}
+
+// True when any instruction in `is[i..n)` is a region, catch, or `h.case` op (disables trap dedup).
+// local
+func xaAirDtUnsafeInstsP(is any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		op := alStr(xaAirInstOp(alVecRef(is, i)))
+		if (alEqual(op, "h.arena.enter") ||
+			alEqual(op, "h.arena.exit") ||
+			alEqual(op, "h.catch.enter") ||
+			alEqual(op, "h.catch.exit") ||
+			alEqual(op, "h.case")) {
+			return true
+		} else {
+			return xaAirDtUnsafeInstsP(is, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when function blocks `blks[bi..nb)` contain handlers, regions, or `h.case` (disables trap block dedup).
+func xaAirDtUnsafeP(blks any, bi int64, nb int64) any {
+	if (bi >= nb) {
+		return nil
+	} else {
+		b := alVecRef(blks, bi)
+		is := xaAirBlkInsts(b)
+		if (alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")) ||
+			(vecp(is) && alTruthy(xaAirDtUnsafeInstsP(is, 0, alLen(is))))) {
+			return true
+		} else {
+			return xaAirDtUnsafeP(blks, alWrap((bi + 1)), nb)
+		}
+	}
+}
+
+// Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+// local
+func xaAirDtBlkKey(b any) any {
+	ps := xaAirBlkParams(b)
+	is := xaAirBlkInsts(b)
+	ni := func() any { if vecp(is) { return alLen(is) }; return 0 }()
+	tm := xaAirBlkTerm(b)
+	if (tm == nil) {
+		return nil
+	} else {
+		top := alStr(xaAirTermOp(tm))
+		ta := xaAirTermArgs(tm)
+		if (ps == nil) {
+			if ((ni == 0) && alEqual(top, "unreachable")) {
+				return "unr"
+			} else if ((ni == 0) &&
+				alEqual(top, "trap") &&
+				(xaListLen(ta) == 1) &&
+				alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym"))) {
+				return alCat("t0:", alStr(xaAirVOpArg1(alHead(ta))))
+			} else if ((ni == 0) &&
+				alEqual(top, "trap") &&
+				(xaListLen(ta) == 2) &&
+				alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")) &&
+				alEqual(alStr(xaAirVOpArg1(alHead(ta))), "user") &&
+				alEq(xaAirVOpTag(nth(1, ta)), alSym("imm-data"))) {
+				return alCat("u1:", alStr(xaAirVOpArg1(nth(1, ta))))
+			} else if ((ni == 1) &&
+				alEqual(top, "trap") &&
+				(xaListLen(ta) == 2) &&
+				alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")) &&
+				alEqual(alStr(xaAirVOpArg1(alHead(ta))), "user") &&
+				alEq(xaAirVOpTag(nth(1, ta)), alSym("var"))) {
+				i0 := alVecRef(is, 0)
+				ds := xaAirInstDsts(i0)
+				ia := xaAirInstArgs(i0)
+				if (alEqual(alStr(xaAirInstOp(i0)), "h.const") &&
+					pairp(ds) &&
+					(alTail(ds) == nil) &&
+					alEqual(nth(0, alHead(ds)), xaAirVOpArg1(nth(1, ta))) &&
+					(xaListLen(ia) == 1) &&
+					alEq(xaAirVOpTag(alHead(ia)), alSym("imm-data"))) {
+					return alCat("u1:", alStr(xaAirVOpArg1(alHead(ia))))
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else if (pairp(ps) &&
+			(alTail(ps) == nil) &&
+			alEqual(alStr(nth(1, alHead(ps))), "val") &&
+			(xaAirVParamFacts(alHead(ps)) == nil) &&
+			(ni == 0) &&
+			alEqual(top, "trap") &&
+			(xaListLen(ta) == 2) &&
+			alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")) &&
+			alEqual(alStr(xaAirVOpArg1(alHead(ta))), "i64") &&
+			alEq(xaAirVOpTag(nth(1, ta)), alSym("var")) &&
+			alEqual(xaAirVOpArg1(nth(1, ta)), nth(0, alHead(ps)))) {
+			return "i64p"
+		} else {
+			return nil
+		}
+	}
+}
+
+// Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
+// local
+func xaAirDtScan(blks any, bi int64, seen any, redir any) any {
+	if (bi <= 0) {
+		return redir
+	} else {
+		b := alVecRef(blks, bi)
+		k := xaAirDtBlkKey(b)
+		if (k == nil) {
+			return xaAirDtScan(blks, alWrap((bi - 1)), seen, redir)
+		} else {
+			bn := xaAirBlkName(b)
+			c := alGet(seen, k)
+			if (c == nil) {
+				return xaAirDtScan(blks, alWrap((bi - 1)), alPut(seen, k, bn), redir)
+			} else {
+				return xaAirDtScan(blks, alWrap((bi - 1)), seen, alPut(redir, bn, c))
+			}
+		}
+	}
+}
+
+// Rewrite `'blk-ref` and `'sw-arm` targets inside terminator operand list `ops` via `redir`.
+// local
+func xaAirDtRwOps(ops any, redir any, acc any, chg any) any {
+	if (ops == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		o := alHead(ops)
+		tg := func() any { if pairp(o) { return alHead(o) }; return nil }()
+		if alEq(tg, alSym("blk-ref")) {
+			nt := alGet(redir, nth(1, o))
+			if (nt == nil) {
+				return xaAirDtRwOps(alTail(ops), redir, alCons(o, acc), chg)
+			} else {
+				return xaAirDtRwOps(alTail(ops), redir, alCons([]any{alSym("blk-ref"), nt, nth(2, o)}, acc), true)
+			}
+		} else if alEq(tg, alSym("sw-arm")) {
+			br := nth(2, o)
+			nt := alGet(redir, nth(1, br))
+			if (nt == nil) {
+				return xaAirDtRwOps(alTail(ops), redir, alCons(o, acc), chg)
+			} else {
+				return xaAirDtRwOps(
+					alTail(ops),
+					redir,
+					alCons([]any{alSym("sw-arm"), nth(1, o), []any{alSym("blk-ref"), nt, nth(2, br)}}, acc),
+					true,
+				)
+			}
+		} else {
+			return xaAirDtRwOps(alTail(ops), redir, alCons(o, acc), chg)
+		}
+	}
+}
+
+// Drop redirected trap blocks and rewrite remaining terminator targets across `blks[bi..nb)`.
+// local
+func xaAirDtApply(blks any, bi int64, nb int64, redir any, acc any) any {
+	if (bi >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		b := alVecRef(blks, bi)
+		bn := xaAirBlkName(b)
+		if alHas(redir, bn) {
+			return xaAirDtApply(blks, alWrap((bi + 1)), nb, redir, acc)
+		} else {
+			tm := xaAirBlkTerm(b)
+			na := func() any { if (tm == nil) { return nil }; return xaAirDtRwOps(xaAirTermArgs(tm), redir, nil, nil) }()
+			nb1 := func() any {
+				if (na == nil) {
+					return b
+				} else {
+					return xaAirMkBlk(
+						xaAirBlkId(b),
+						bn,
+						xaAirBlkParams(b),
+						xaAirBlkInsts(b),
+						xaAirMkTerm(xaAirTermOp(tm), na, xaAirTermSrc(tm), xaAirTermAttrs(tm)),
+						xaAirBlkAttrs(b),
+					)
+				}
+			}()
+			return xaAirDtApply(blks, alWrap((bi + 1)), nb, redir, alCons(nb1, acc))
+		}
+	}
+}
+
+// Deduplicate identical cold trap blocks (zero-arg traps, const-message user errors, parameterized i64 traps)
+// in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
+// Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
+func xaAirOptDedupTrapsFn(fn any) any {
+	blks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blks) { return alLen(blks) }; return 0 }()
+	if ((nb <= 2) || alTruthy(xaAirDtUnsafeP(blks, 0, nb))) {
+		return fn
+	} else {
+		redir := xaAirDtScan(blks, alWrap((nb - 1)), map[any]any{}, map[any]any{})
+		if (alLen(redir) == 0) {
+			return fn
+		} else {
+			return xaAirOptRebuildFn(fn, xaAirDtApply(blks, 0, nb, redir, nil))
 		}
 	}
 }

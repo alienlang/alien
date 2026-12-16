@@ -1609,16 +1609,19 @@ def xav_rt_nonfx_ret_p(tgt):
         (
             al_equal(tgt, "rt_b_cons") or
             (
-                al_equal(tgt, "rt_alloc_clo") or
+                al_equal(tgt, "rt_b_vec2") or
                 (
-                    al_equal(tgt, "rt_make_clo") or
+                    al_equal(tgt, "rt_alloc_clo") or
                     (
-                        al_equal(tgt, "rt_b_vec") or
+                        al_equal(tgt, "rt_make_clo") or
                         (
-                            al_equal(tgt, "rt_b_cat") or
+                            al_equal(tgt, "rt_b_vec") or
                             (
-                                al_equal(tgt, "rt_b_str") or
-                                (al_equal(tgt, "rt_b_list") or (al_equal(tgt, "rt_b_map") or al_equal(tgt, "rt_b_f64_box")))
+                                al_equal(tgt, "rt_b_cat") or
+                                (
+                                    al_equal(tgt, "rt_b_str") or
+                                    (al_equal(tgt, "rt_b_list") or (al_equal(tgt, "rt_b_map") or al_equal(tgt, "rt_b_f64_box")))
+                                )
                             )
                         )
                     )

@@ -314,6 +314,7 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                             return 1L
                         }
                         (rtName == "rt_b_cons" ||
+                            rtName == "rt_b_vec2" ||
                             rtName == "rt_b_fxor" ||
                             rtName == "rt_b_pmap" ||
                             rtName == "rt_b_send") -> {

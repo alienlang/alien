@@ -2579,7 +2579,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
     case int64_t{118}:
     {
-      if (al_equal(nm, "rt_b_vec_ref") ||
+      if (al_equal(nm, "rt_b_vec2") ||
+        al_equal(nm, "rt_b_vec_ref") ||
         al_equal(nm, "rt_b_vec_make") ||
         al_equal(nm, "rt_b_vecx_append") ||
         al_equal(nm, "rt_b_vecx_push") ||
@@ -3576,7 +3577,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           if (al_equal(tgt, "rt_b_vecp") || al_equal(tgt, "rt_b_vec_len")) {
             return int64_t{1};
-          } else if (al_equal(tgt, "rt_b_vec_ref") || al_equal(tgt, "rt_b_vec_make")) {
+          } else if (al_equal(tgt, "rt_b_vec2") ||
+            al_equal(tgt, "rt_b_vec_ref") ||
+            al_equal(tgt, "rt_b_vec_make")) {
             return int64_t{2};
           } else if (al_equal(tgt, "rt_b_vec_set")) {
             return int64_t{3};

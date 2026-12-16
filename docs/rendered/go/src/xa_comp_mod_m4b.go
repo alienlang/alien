@@ -5899,10 +5899,12 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 		q1 := func() any { if ((!alTruthy(loopP)) || alEq(q1a, q0)) { return q1a }; return xaAirOptLDemandedMaskFn(xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(q1a))) }()
 		if (!alTruthy(loopP)) {
 			q5 := xaAirOptBrSelectFn(xaAirOptSbBatchFn(q1))
-			if (xaAirWproofCallsOf(q5) == nil) {
-				return q5
+			q5b := func() any { if (xaAirWproofCallsOf(q5) == nil) { return q5 }; return xaAirWproofLCheck(q5) }()
+			fa := xaAirFnAttrs(q5b)
+			if (alTruthy(xaAirVHasAttrP(fa, "opt-size")) || alTruthy(xaAirVHasAttrP(fa, "tgt-wasm"))) {
+				return xaAirOptDedupTrapsFn(q5b)
 			} else {
-				return xaAirWproofLCheck(q5)
+				return q5b
 			}
 		} else {
 			q6 := xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(q1))))
@@ -5934,7 +5936,13 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 				}
 			}()
 			q18 := xaAirOptR1SinkColdFn(q17b)
-			return xaBeWasmSpecStrFn(func() any { if (xaAirWproofCallsOf(q18) == nil) { return q18 }; return xaAirWproofLCheck(q18) }())
+			q19 := xaBeWasmSpecStrFn(func() any { if (xaAirWproofCallsOf(q18) == nil) { return q18 }; return xaAirWproofLCheck(q18) }())
+			fa19 := xaAirFnAttrs(q19)
+			if (alTruthy(xaAirVHasAttrP(fa19, "opt-size")) || alTruthy(xaAirVHasAttrP(fa19, "tgt-wasm"))) {
+				return xaAirOptDedupTrapsFn(q19)
+			} else {
+				return q19
+			}
 		}
 	}
 }

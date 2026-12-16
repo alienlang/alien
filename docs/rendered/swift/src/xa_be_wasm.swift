@@ -1959,7 +1959,7 @@ func xaBeWasmFidx(_ nm: Any?, _ mc: Any?) -> Any? {
 
 /// Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 func xaBeWasmLd64Specs() -> Any? {
-    return xaBeWasmParseStubsStr("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ")
+    return xaBeWasmParseStubsStr("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_22:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld64_35:6:6 __wasm_ld64_43:6:6 __wasm_ld64_51:6:6 __wasm_ld64_59:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ")
 }
 
 /// Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
@@ -2513,8 +2513,13 @@ func xaBeWasmCompactStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
         "__wasm_ld64_15"(xaBeWasmLd64KBody(15, mc)),
         "__wasm_ld64_16"(xaBeWasmLd64KBody(16, mc)),
         "__wasm_ld64_19"(xaBeWasmLd64KBody(19, mc)),
+        "__wasm_ld64_22"(xaBeWasmLd64KBody(22, mc)),
         "__wasm_ld64_24"(xaBeWasmLd64KBody(24, mc)),
         "__wasm_ld64_27"(xaBeWasmLd64KBody(27, mc)),
+        "__wasm_ld64_35"(xaBeWasmLd64KBody(35, mc)),
+        "__wasm_ld64_43"(xaBeWasmLd64KBody(43, mc)),
+        "__wasm_ld64_51"(xaBeWasmLd64KBody(51, mc)),
+        "__wasm_ld64_59"(xaBeWasmLd64KBody(59, mc)),
         "__wasm_ld8"(xaBeWasmLdKBody(0, 1, 48, 0, mc)),
         "__wasm_ld8_o"(xaBeWasmLdOBody(1, 48, 0, mc)),
         "__wasm_st8"(xaBeWasmStKBody(0, 1, 60, 0, mc)),

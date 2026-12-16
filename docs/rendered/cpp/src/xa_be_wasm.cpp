@@ -3520,7 +3520,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Hot-offset 64-bit load helper specs (single i64 base arg -> i64) for common Alien object/struct offsets.
 [[nodiscard]] AlVal xa_be_wasm_ld64_specs() {
-  return xa_be_wasm_parse_stubs_str("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ");
+  return xa_be_wasm_parse_stubs_str("__wasm_ld64:6:6 __wasm_ld64_o:66:6 __wasm_ld64_m5:6:6 __wasm_ld64_3:6:6 __wasm_ld64_6:6:6 __wasm_ld64_7:6:6 __wasm_ld64_8:6:6 __wasm_ld64_11:6:6 __wasm_ld64_14:6:6 __wasm_ld64_15:6:6 __wasm_ld64_16:6:6 __wasm_ld64_19:6:6 __wasm_ld64_22:6:6 __wasm_ld64_24:6:6 __wasm_ld64_27:6:6 __wasm_ld64_35:6:6 __wasm_ld64_43:6:6 __wasm_ld64_51:6:6 __wasm_ld64_59:6:6 __wasm_ld8:6:6 __wasm_ld8_o:66:6 __wasm_st8:66:- __wasm_st8_o:666:- ");
 }
 
 /// Outlined bounds-checked store, address-check, shadow-frame, and bump-alloc helper specs (placed at low indices < 128).
@@ -4143,8 +4143,13 @@ inline std::string al_string_downcase(std::string s) {
     "__wasm_ld64_15"(xa_be_wasm_ld64_k_body(int64_t{15}, mc)),
     "__wasm_ld64_16"(xa_be_wasm_ld64_k_body(int64_t{16}, mc)),
     "__wasm_ld64_19"(xa_be_wasm_ld64_k_body(int64_t{19}, mc)),
+    "__wasm_ld64_22"(xa_be_wasm_ld64_k_body(int64_t{22}, mc)),
     "__wasm_ld64_24"(xa_be_wasm_ld64_k_body(int64_t{24}, mc)),
     "__wasm_ld64_27"(xa_be_wasm_ld64_k_body(int64_t{27}, mc)),
+    "__wasm_ld64_35"(xa_be_wasm_ld64_k_body(int64_t{35}, mc)),
+    "__wasm_ld64_43"(xa_be_wasm_ld64_k_body(int64_t{43}, mc)),
+    "__wasm_ld64_51"(xa_be_wasm_ld64_k_body(int64_t{51}, mc)),
+    "__wasm_ld64_59"(xa_be_wasm_ld64_k_body(int64_t{59}, mc)),
     "__wasm_ld8"(xa_be_wasm_ld_k_body(int64_t{0}, int64_t{1}, int64_t{48}, int64_t{0}, mc)),
     "__wasm_ld8_o"(xa_be_wasm_ld_o_body(int64_t{1}, int64_t{48}, int64_t{0}, mc)),
     "__wasm_st8"(xa_be_wasm_st_k_body(int64_t{0}, int64_t{1}, int64_t{60}, int64_t{0}, mc)),

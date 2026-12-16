@@ -1722,13 +1722,13 @@ func xaBeLeafUbR12ShrReadP(ref any, os any) any {
 }
 
 // R12 passes to a fixpoint (at most fuel passes), each over the candidates of the current ref; an R12g pass starts with
-// an explicit `R12w` analysis refresh (a script step, so the replay refreshes at the same point), because R12g's
-// distributions keep the cached analysis within a pass, and a g fixpoint that ends with an R12g step after its last
-// `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes with one more `R12w`, budget or not, so the
-// later rules never read an analysis older than the last R12g step.
+// an explicit `R12w` analysis refresh when a prior `R12g` step has not yet been refreshed (a script step, so the replay
+// refreshes at the same point), because R12g's distributions keep the cached analysis within a pass, and a g fixpoint
+// that ends with an R12g step after its last `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes
+// with one more `R12w`, budget or not, so the later rules never read an analysis older than the last R12g step.
 func xaBeLeafUbR12Fix(s any, rnd any, fuel any, g any) any {
 	cs := func() any { if (nth(3, s) <= 0) { return nil }; return xaBeLeafUbR12Cands(nth(0, s), alGet(nth(0, s), "order"), nil, g) }()
-	s0 := func() any { if (alTruthy(g) && alTruthy(cs)) { return xaBeLeafUbTry([]any{nth(0, s), nth(1, s), nil, nth(3, s)}, []any{rnd, alSym("r12w")}) }; return []any{nth(0, s), nth(1, s), nil, nth(3, s)} }()
+	s0 := func() any { if (alTruthy(g) && alTruthy(cs) && alTruthy(xaBeLeafUbR12wPendingP(nth(1, s)))) { return xaBeLeafUbTry([]any{nth(0, s), nth(1, s), nil, nth(3, s)}, []any{rnd, alSym("r12w")}) }; return []any{nth(0, s), nth(1, s), nil, nth(3, s)} }()
 	s1 := func() any {
 		if (cs == nil) {
 			return s0

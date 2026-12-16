@@ -2349,6 +2349,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
             return (al_equal(lbl, "rt_b_vec_ref") ||
               al_equal(lbl, "rt_b_at") ||
               al_equal(lbl, "rt_b_cons") ||
+              al_equal(lbl, "rt_b_vec2") ||
               al_equal(lbl, "rt_b_equal") ||
               al_equal(lbl, "rt_b_str_eq") ||
               al_equal(lbl, "rt_b_bytes_skip_ws") ||

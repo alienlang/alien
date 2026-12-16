@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 198 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1008,7 +1008,10 @@ def xa_be_x64_steady_peep(ir, fr, has_fp_get_p, call_arity_m, safe_min, cmod_out
 def xa_be_x64_tco_rt_ok_p(lbl):
     return (
         stringp(lbl) and
-        (al_equal(lbl, "rt_alloc") or (al_equal(lbl, "rt_alloc_slow") or al_equal(lbl, "rt_b_cons")))
+        (
+            al_equal(lbl, "rt_alloc") or
+            (al_equal(lbl, "rt_alloc_slow") or (al_equal(lbl, "rt_b_cons") or al_equal(lbl, "rt_b_vec2")))
+        )
     )
 
 # True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
@@ -2052,6 +2055,7 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         else xa_be_x64_collect_fn_arities(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, {})
     )
     isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+    sz_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size")
     leaf_cabi_p = al_bool((not (xa_be_leaf_ctx_of(data_map) is None)))
     mv_ret_p = al_bool((xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2))
     ir_peep = (
@@ -2075,10 +2079,17 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         if (al_truthy(isr_p) or al_truthy(leaf_cabi_p))
         else xa_be_x64_remap_callee_saved_ex(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m, mv_ret_p)
     )
-    ir_gcd = (
+    ir_dts = (
         xa_be_x64_trim_frame(ir_rcs, fr)
+        if (al_truthy(isr_p) or
+            al_truthy(leaf_cabi_p) or
+            al_truthy(xa_air_dt_unsafe_p(blks, 0, xa_air_v_nblks(blks))))
+        else xa_be_x64_dedup_trap_stubs(xa_be_x64_trim_frame(ir_rcs, fr))
+    )
+    ir_gcd = (
+        ir_dts
         if al_truthy(isr_p)
-        else xa_be_x64_gcd(xa_be_x64_trim_frame(ir_rcs, fr), fr, cmod1, nth(2, st3), gcd_cold_m)
+        else xa_be_x64_gcd_opts(ir_dts, fr, cmod1, nth(2, st3), gcd_cold_m, sz_p)
     )
     ccw_res = (
         cons(ir_gcd, nth(2, st3))
@@ -2187,7 +2198,10 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         )(al_bool((not al_truthy(xa_air_ra_blocks_have_handler_p(blks, 0, xa_air_v_nblks(blks))))))
     )
     return xa_dws_x64_finish_fn(
-        xa_be_x64_guard_sink(ir_clean, tail(fx_res)),
+        (
+            lambda ir_fin:
+                (ir_fin if (al_truthy(isr_p) or al_truthy(leaf_cabi_p)) else xa_be_x64_pack_nil_runs(ir_fin))
+        )(xa_be_x64_guard_sink(ir_clean, tail(fx_res))),
         dbg_m,
         fn_lbl,
         air_l_fn,
@@ -2453,10 +2467,10 @@ def xa_be_x64_gcd_filter_plan(plan, fl2, clear_m, acc):
         else:
             return xa_be_x64_gcd_filter_plan(tail(plan), fl2, clear_m, cons([nth(0, p), (nth(1, p) & clear_m), cnt], acc))
 
-# Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+# Running GC slot counts for a counted -O2/-Os frame (see xa-gcd-run): the prologue pushes the saved-root count instead
 # of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
-# safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
-def xa_be_x64_gcd(ir, fr, cmod_in, cmod_out, cold_first):
+# safepoints that need them. Declines under `-Os` (`sz-p`) whenever keeping 2-byte `push $7` is smaller or equal.
+def xa_be_x64_gcd_opts(ir, fr, cmod_in, cmod_out, cold_first, sz_p):
     if ((not al_truthy(xa_be_x64_fr_counted_p(fr))) or
         al_truthy(xa_be_x64_fr_frameless_p(fr)) or
         (not al_truthy(xa_cmod_o2_p(cmod_out)))):
@@ -2502,7 +2516,15 @@ def xa_be_x64_gcd(ir, fr, cmod_in, cmod_out, cold_first):
                 sub = al_wrap((al_wrap((8 * al_wrap((n_tot - k)))) + nth(1, sp)))
                 pre = xa_be_x64_gcd_set_count(nth(0, sp), k, fl, None)
                 acc = (cons([12, 4, sub], pre) if (sub > 0) else pre)
-                return reverse(xa_gcd_rewrite(nth(2, sp), None, 0, plan, xa_gcd_emit_fills(initm, 0, acc)))
+                cand = reverse(xa_gcd_rewrite(nth(2, sp), None, 0, plan, xa_gcd_emit_fills(initm, 0, acc)))
+                if (al_truthy(sz_p) and (not al_truthy(xa_be_x64_gcd_cand_smaller_p(ir, cand)))):
+                    return ir
+                else:
+                    return cand
+
+# Default `-O2` entry point for `xa-be-x64-gcd-opts` (speed mode, `sz-p = nil`).
+def xa_be_x64_gcd(ir, fr, cmod_in, cmod_out, cold_first):
+    return xa_be_x64_gcd_opts(ir, fr, cmod_in, cmod_out, cold_first, None)
 
 # Index in XS of the first label instruction matching COLD-SPEC (a single `(0 lbl)` instruction or a map of cold
 # label names -> t) that starts the out-of-line cold code, or a huge index when absent.

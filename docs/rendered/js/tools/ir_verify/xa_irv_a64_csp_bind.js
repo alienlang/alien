@@ -1849,6 +1849,7 @@ function xavA64CspRtValRetP(sym_2) {
       "rt_b_uring_ring_pread_u8",
       "rt_b_uring_ring_pwrite_sync",
       "rt_b_vec",
+      "rt_b_vec2",
       "rt_b_vec_len",
       "rt_b_vec_make",
       "rt_b_vec_ref",

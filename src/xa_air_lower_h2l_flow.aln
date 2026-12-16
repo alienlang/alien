@@ -2874,7 +2874,10 @@
          (elide-m (if (null (nth 1 finfo)) em0 (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel))))
          (fattrs (xa-air-fn-attrs fn))
          (sz-p (or (xa-air-v-has-attr-p fattrs "opt-size") (xa-air-v-has-attr-p fattrs "wasm-compact")))
-         (o2-p (cond (sz-p 'size) ((xa-air-v-has-attr-p fattrs "loop-opt") t) (t nil)))
+         (o2-p (cond ((and sz-p (xa-air-v-has-attr-p fattrs "tgt-wasm")) 'size-wasm)
+                     (sz-p 'size)
+                     ((xa-air-v-has-attr-p fattrs "loop-opt") t)
+                     (t nil)))
          (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
          (st0a (xa-air-h2l-st-set-o2
                  (xa-air-h2l-st-set-elidebox
@@ -2932,6 +2935,28 @@
          (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "privileged"))
          (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
     (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns (xa-air-mod-attrs hmod)))))
+
+;; True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+(def xa-air-h2l-st-sz-wasm-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-wasm))
+
+;; Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
+;; followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
+(def xa-air-h2l-emit-subtag-vec (hdrv jblk src st)
+  (let* ((m1r (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var hdrv) (list 'imm-i 232)) st))
+         (c1r (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car m1r)) (list 'imm-i 104)) (cdr m1r)))
+         (brn (xa-air-h2l-fresh-blk (cdr c1r)))
+         (st1 (->> (cdr brn)
+                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c1r) jblk (list (car c1r)) (car brn) nil src))
+                (xa-air-h2l-open-blk (car brn) nil nil)))
+         (m2r (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var hdrv) (list 'imm-i 248)) st1))
+         (c2r (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car m2r)) (list 'imm-i 152)) (cdr m2r))))
+    (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car c2r)) src) (cdr c2r))))
+
+;; Size-compact direct `call.rt` lowering for unproven generic numeric comparisons (`rt_b_lt`/`le`/`gt`/`ge`/`num_eq`).
+(def xa-air-h2l-emit-gen-cmp-rt (rt-lbl a-op b-op dst st)
+  (let* ((srr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rt-lbl) a-op b-op) st))
+         (swr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list (list 'var (car srr))) (cdr srr))))
+    (xa-air-h2l-emit-dst dst "b1" "l.ne" (list (list 'var (car swr)) (list 'imm-i 7)) nil (cdr swr))))
 
 ;; Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.
 (def xa-air-lower-to-l-mod-forms (mod-name forms top-fn-name)

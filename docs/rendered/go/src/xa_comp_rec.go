@@ -5783,7 +5783,7 @@ func xaAirFnsX64TgtP(fns any) any {
 // Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 func xaAirOptLFnPostRo(fn any, roFns any) any {
 	f0 := xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
-	return xaBeWasmSpecStrFn(
+	f8 := xaBeWasmSpecStrFn(
 		func() any {
 			if ((!alTruthy(xaAirOptLoopEnabledP(f0))) || alTruthy(xaAirPtwColdWrapP(f0))) {
 				return xaAirWproofLCheck(f0)
@@ -5808,6 +5808,12 @@ func xaAirOptLFnPostRo(fn any, roFns any) any {
 			}
 		}(),
 	)
+	fa8 := xaAirFnAttrs(f8)
+	if (alTruthy(xaAirVHasAttrP(fa8, "opt-size")) || alTruthy(xaAirVHasAttrP(fa8, "tgt-wasm"))) {
+		return xaAirOptDedupTrapsFn(f8)
+	} else {
+		return f8
+	}
 }
 
 func xaAirOptLFnPost(fn any) any {

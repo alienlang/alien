@@ -2531,17 +2531,26 @@ xa_be_wasm_alloc_pro(Nm, Mc, Acc) ->
             _Th5_1 = xa_obj_wasm_local_get(1, _Th4_1),
             _Th6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_cons_slow", Mc), Mc, _Th5_1),
             xa_obj_wasm_end(_Th6);
-            false -> case (Nm =:= "rt_alloc_slow") of
+            false -> case (Nm =:= "rt_b_vec2") of
                 true -> _Th1_2 = Acc,
                 _Th2_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), _Th1_2),
                 _Th3_2 = xa_obj_wasm_if(64, _Th2_2),
-                _Th4_2 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_gc_entry", Mc), _Th3_2),
-                _Th5_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress_count(), _Th4_2),
-                _Th6_1 = xa_obj_wasm_i64_const(1, _Th5_2),
-                _Th7 = xa_obj_wasm_op(124, _Th6_1),
-                _Th8 = xa_obj_wasm_global_set(xa_be_wasm_g_gc_stress_count(), _Th7),
-                xa_obj_wasm_end(_Th8);
-                false -> Acc
+                _Th4_2 = xa_obj_wasm_local_get(0, _Th3_2),
+                _Th5_2 = xa_obj_wasm_local_get(1, _Th4_2),
+                _Th6_1 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_vec2_slow", Mc), Mc, _Th5_2),
+                xa_obj_wasm_end(_Th6_1);
+                false -> case (Nm =:= "rt_alloc_slow") of
+                    true -> _Th1_3 = Acc,
+                    _Th2_3 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), _Th1_3),
+                    _Th3_3 = xa_obj_wasm_if(64, _Th2_3),
+                    _Th4_3 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_gc_entry", Mc), _Th3_3),
+                    _Th5_3 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress_count(), _Th4_3),
+                    _Th6_2 = xa_obj_wasm_i64_const(1, _Th5_3),
+                    _Th7 = xa_obj_wasm_op(124, _Th6_2),
+                    _Th8 = xa_obj_wasm_global_set(xa_be_wasm_g_gc_stress_count(), _Th7),
+                    xa_obj_wasm_end(_Th8);
+                    false -> Acc
+                end
             end
         end
     end.

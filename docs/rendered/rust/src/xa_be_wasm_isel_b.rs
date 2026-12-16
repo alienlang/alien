@@ -2124,6 +2124,14 @@ pub fn xa_be_wasm_alloc_pro(nm: Val, mc: Val, acc: Val) -> Val {
         let __th_5 = xa_obj_wasm_local_get(1, __th_4);
         let __th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_cons_slow", mc), mc, __th_5);
         xa_obj_wasm_end(__th_6)
+    } else if (nm == "rt_b_vec2") {
+        let __th_1 = acc;
+        let __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_1);
+        let __th_3 = xa_obj_wasm_if(64, __th_2);
+        let __th_4 = xa_obj_wasm_local_get(0, __th_3);
+        let __th_5 = xa_obj_wasm_local_get(1, __th_4);
+        let __th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_vec2_slow", mc), mc, __th_5);
+        xa_obj_wasm_end(__th_6)
     } else if (nm == "rt_alloc_slow") {
         let __th_1 = acc;
         let __th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), __th_1);

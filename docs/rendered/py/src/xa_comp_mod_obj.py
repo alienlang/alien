@@ -2803,7 +2803,7 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
         xa_cmod_xcmdata(cmod0)
     )
     cmod0b = xa_cmod_upd(cmod0, _data, lam_dacc)
-    cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b)
+    cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b)
     return [cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
 
 # Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32

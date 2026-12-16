@@ -447,6 +447,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_b_vecp")) {
                     1
                 } else if ((rt_name == "rt_b_cons") ||
+                    (rt_name == "rt_b_vec2") ||
                     (rt_name == "rt_b_fxor") ||
                     (rt_name == "rt_b_pmap") ||
                     (rt_name == "rt_b_send")) {

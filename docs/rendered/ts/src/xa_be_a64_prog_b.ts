@@ -1405,7 +1405,7 @@ export function xaBeA64BuildElfFromCmodTgt(cmod0: unknown, prof: unknown): unkno
     const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0n);
     const lamDacc = xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
     const cmod0b = xaBeA64CmodSetData(cmod0, lamDacc);
-    const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
+    const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b);
     const lfuncs = (
       (profReal === null)
         ? lfuncs0

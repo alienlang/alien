@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5629,7 +5629,9 @@ func xaAirH2lFnCore(fn any, fnBase any, dataMap any) any {
 		},
 	)
 	o2P := func() any {
-		if alTruthy(szP) {
+		if (alTruthy(szP) && alTruthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) {
+			return alSym("size-wasm")
+		} else if alTruthy(szP) {
 			return alSym("size")
 		} else if alTruthy(xaAirVHasAttrP(fattrs, "loop-opt")) {
 			return true
@@ -5739,6 +5741,64 @@ func xaAirH2lMod(hmod any) any {
 	privP := xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged")
 	fns := xaAirLFixEffectsOpts(fns1, privP)
 	return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)))
+}
+
+// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+func xaAirH2lStSzWasmP(st any) any {
+	return alEq(alVecRef(alVecRef(st, 5), 14), alSym("size-wasm"))
+}
+
+// Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
+// followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
+func xaAirH2lEmitSubtagVec(hdrv any, jblk any, src any, st any) any {
+	m1r := xaAirH2lEmitFresh(
+		"i64",
+		"l.and",
+		[]any{[]any{alSym("var"), hdrv}, []any{alSym("imm-i"), 232}},
+		st,
+	)
+	c1r := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(m1r)}, []any{alSym("imm-i"), 104}},
+		alTail(m1r),
+	)
+	brn := xaAirH2lFreshBlk(alTail(c1r))
+	st1 := func() any {
+		__th_1 := alTail(brn)
+		__th_2 := xaAirH2lCloseBlk(
+			xaAirH2lBrTerm(alHead(c1r), jblk, []any{alHead(c1r)}, alHead(brn), nil, src),
+			__th_1,
+		)
+		return xaAirH2lOpenBlk(alHead(brn), nil, nil, __th_2)
+	}()
+	m2r := xaAirH2lEmitFresh(
+		"i64",
+		"l.and",
+		[]any{[]any{alSym("var"), hdrv}, []any{alSym("imm-i"), 248}},
+		st1,
+	)
+	c2r := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(m2r)}, []any{alSym("imm-i"), 152}},
+		alTail(m2r),
+	)
+	return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(c2r)}, src), alTail(c2r))
+}
+
+// Size-compact direct `call.rt` lowering for unproven generic numeric comparisons (`rt_b_lt`/`le`/`gt`/`ge`/`num_eq`).
+func xaAirH2lEmitGenCmpRt(rtLbl any, aOp any, bOp any, dst any, st any) any {
+	srr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), rtLbl}, aOp, bOp}, st)
+	swr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{[]any{alSym("var"), alHead(srr)}}, alTail(srr))
+	return xaAirH2lEmitDst(
+		dst,
+		"b1",
+		"l.ne",
+		[]any{[]any{alSym("var"), alHead(swr)}, []any{alSym("imm-i"), 7}},
+		nil,
+		alTail(swr),
+	)
 }
 
 // Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.

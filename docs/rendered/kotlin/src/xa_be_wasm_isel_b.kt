@@ -2086,6 +2086,15 @@ fun xaBeWasmAllocPro(nm: Any?, mc: Any?, acc: Any?): Any? {
             val __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_cons_slow", mc), mc, __th_5)
             return xaObjWasmEnd(__th_6)
         }
+        nm == "rt_b_vec2" -> {
+            val __th_1 = acc
+            val __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1)
+            val __th_3 = xaObjWasmIf(64L, __th_2)
+            val __th_4 = xaObjWasmLocalGet(0L, __th_3)
+            val __th_5 = xaObjWasmLocalGet(1L, __th_4)
+            val __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_vec2_slow", mc), mc, __th_5)
+            return xaObjWasmEnd(__th_6)
+        }
         nm == "rt_alloc_slow" -> {
             val __th_1 = acc
             val __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1)
