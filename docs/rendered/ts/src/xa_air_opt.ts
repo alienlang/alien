@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 203 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3930,35 +3930,109 @@ export function xaAirPwfRoRtOkP(rtn: unknown): unknown {
           () => al_or(
             stringEqAt(rtn, 0n, "rt_w1d_err_"),
             () => (
-              al_equal(rtn, "rt_sb_stack_err") ||
-              (
-                al_equal(rtn, "rt_b_u8_vec_ref") ||
-                (
-                  al_equal(rtn, "rt_b_i32_vec_ref") ||
-                  (
-                    al_equal(rtn, "rt_b_u8_vec_u16_at") ||
-                    (
-                      al_equal(rtn, "rt_b_u8_vec_u32_at") ||
-                      (
-                        al_equal(rtn, "rt_b_u8_vec_u56_at") ||
-                        (
-                          al_equal(rtn, "rt_b_u8_vec_len") ||
-                          (
-                            al_equal(rtn, "rt_b_i32_vec_len") ||
-                            (
-                              al_equal(rtn, "rt_b_i64_vec_len") ||
-                              (al_equal(rtn, "rt_b_f64_vec_len") || al_equal(rtn, "rt_b_f32_vec_len"))
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
+              al_equal(rtn, "rt_sb_stack_err")
+                ? true
+                : xaSetHas(
+                  rtn,
+                  " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
                 )
-              )
             )
           )
         )
+      )
+      : null
+  );
+}
+
+/** True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain). */
+// local
+function xaAirOptLIcHasMulP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const o = xaAirInstOp(al_vec_ref(insts, i));
+    return al_equal((stringp(o) ? o : al_str(o)), "l.mul");
+  })())) {
+    return true;
+  } else {
+    return xaAirOptLIcHasMulP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when `op` is an ordered comparison (threshold/monotonic guard rather than equality). */
+// local
+function xaAirOptLIcOrdCmpP(op: unknown): unknown {
+  return xaSetHas(op, " l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ");
+}
+
+/** Find the single-destination instruction in `insts[i..n)` defining SSA name `nm`, else nil. */
+// local
+function xaAirOptLIcFindDef(insts: unknown, i: unknown, n: unknown, nm: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    if ((pairp(ds) && (tail(ds) === null) && al_equal(xaAirVDstName(head(ds)), nm))) {
+      return ins;
+    } else {
+      return xaAirOptLIcFindDef(insts, al_wrap((i + 1n)), n, nm);
+    }
+  }
+}
+
+/** True when any `(var v)` in `bypass-args` is tested by `cmp-args` and consumed inside `arm-insts`. */
+// local
+function xaAirOptLIcSelfGuardP(bypassArgs: unknown, cmpArgs: unknown, armInsts: unknown, na: unknown): unknown {
+  if ((bypassArgs === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(bypassArgs)), sym("var")) &&
+    al_truthy((() => {
+      const vn = xaAirVOpArg1(head(bypassArgs));
+      return (
+        al_truthy(xaAirW13bFlatOpsHasVarP(cmpArgs, vn))
+          ? xaAirOptLIcVecUsesP(armInsts, 0n, na, vn)
+          : null
+      );
+    })()))) {
+    return true;
+  } else {
+    return xaAirOptLIcSelfGuardP(tail(bypassArgs), cmpArgs, armInsts, na);
+  }
+}
+
+/**
+ * Refuse triangle if-conversion on a threshold-guarded multiplicative recurrence (`if (v <= MAX) v = f_mul(v, ...)`)
+ * where `cmov` adds a cycle to the serial loop-carried critical path and speculatively runs the multiply.
+ */
+export function xaAirOptLIcMulGuardP(blk: unknown, armInsts: unknown, cName: unknown, bypassArgs: unknown): unknown {
+  const na = al_len(armInsts);
+  return (
+    (na > 0n)
+      ? (
+        al_truthy(xaAirOptLIcHasMulP(armInsts, 0n, na))
+          ? (() => {
+            const pi = xaAirBlkInsts(blk);
+            const ci = xaAirOptLIcFindDef(pi, 0n, al_len(pi), cName);
+            const co = (
+              (ci === null)
+                ? ""
+                : (() => {
+                  const o = xaAirInstOp(ci);
+                  if (stringp(o)) {
+                    return o;
+                  } else {
+                    return al_str(o);
+                  }
+                })()
+            );
+            return (
+              al_truthy(xaAirOptLIcOrdCmpP(co))
+                ? xaAirOptLIcSelfGuardP(bypassArgs, xaAirInstArgs(ci), armInsts, na)
+                : null
+            );
+          })()
+          : null
       )
       : null
   );

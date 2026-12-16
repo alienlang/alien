@@ -2496,7 +2496,12 @@ xa_air_opt_gvn_filter_store(Av, Op, Args, Valtbl) ->
 
 % local
 xa_air_ptw_kind_ok_p(K) ->
-    ((K =:= i64) orelse (K =:= f64) orelse (K =:= i32) orelse (K =:= f32) orelse (K =:= u8)).
+    ((K =:= i64) orelse
+        (K =:= f64) orelse
+        (K =:= i32) orelse
+        (K =:= f32) orelse
+        (K =:= u8) orelse
+        (K =:= strbuf)).
 
 % local
 xa_air_ptw_kind_str(K) ->
@@ -2510,7 +2515,10 @@ xa_air_ptw_kind_str(K) ->
                     true -> "f32-vec";
                     false -> case (K =:= u8) of
                         true -> "u8-vec";
-                        false -> nil
+                        false -> case (K =:= strbuf) of
+                            true -> "strbuf";
+                            false -> nil
+                        end
                     end
                 end
             end
@@ -2546,16 +2554,10 @@ xa_air_ptw_trap_rt_p(Rtn) ->
 %% structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 % local
 xa_air_ptw_ro_rt_p(Rtn) ->
-    (is_list(Rtn) andalso
-        ((Rtn =:= "rt_b_u8_vec_ref") orelse
-            (Rtn =:= "rt_b_i32_vec_ref") orelse
-            (Rtn =:= "rt_b_u8_vec_u16_at") orelse
-            (Rtn =:= "rt_b_u8_vec_u32_at") orelse
-            (Rtn =:= "rt_b_u8_vec_u56_at") orelse
-            (Rtn =:= "rt_b_char_code_at") orelse
-            (Rtn =:= "rt_b_u8_vec_eq_range") orelse
-            (Rtn =:= "rt_b_car") orelse
-            (Rtn =:= "rt_b_cdr"))).
+    xa_set_has(
+        Rtn,
+        " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
+    ).
 
 % local
 xa_air_ptw_fbip_rt_p(Rtn) ->
@@ -3123,11 +3125,15 @@ xa_air_ptw_xfer_insts(Insts, I, N, St, Cands, RoFns, Retp) ->
                                 true -> al_cons(nil, St);
                                 false ->
                                     Rk = maps:get(Cn, Retp, nil),
+                                    BaseSt = case al_truthy(xa_air_ptw_sk_has_sb_p(al_at(Cr, 3))) of
+                                        true -> #{};
+                                        false -> St
+                                    end,
                                     St1_2 = case (Dst =:= nil orelse Dst =:= []) of
-                                        true -> St;
+                                        true -> BaseSt;
                                         false -> case (Rk =:= nil orelse Rk =:= []) of
-                                            true -> xa_air_pwf_kill(St, Dst);
-                                            false -> al_put(St, Dst, [Rk])
+                                            true -> xa_air_pwf_kill(BaseSt, Dst);
+                                            false -> al_put(BaseSt, Dst, [Rk])
                                         end
                                     end,
                                     xa_air_ptw_xfer_insts(Insts, al_wrap((I + 1)), N, St1_2, Cands, RoFns, Retp)
@@ -3159,9 +3165,13 @@ xa_air_ptw_xfer_insts(Insts, I, N, St, Cands, RoFns, Retp) ->
                             case (not al_truthy(Ok)) of
                                 true -> al_cons(nil, St);
                                 false ->
+                                    BaseSt_1 = case (Fk =:= strbuf) of
+                                        true -> #{};
+                                        false -> St
+                                    end,
                                     St1_3 = case (Dst =:= nil orelse Dst =:= []) of
-                                        true -> St;
-                                        false -> al_put(St, Dst, Ve)
+                                        true -> BaseSt_1;
+                                        false -> al_put(BaseSt_1, Dst, Ve)
                                     end,
                                     xa_air_ptw_xfer_insts(Insts, al_wrap((I + 1)), N, St1_3, Cands, RoFns, Retp)
                             end;
@@ -3579,13 +3589,24 @@ xa_air_ptw_select_twins(Ks, Cands, Called, Acc) ->
             R = maps:get(Nm, Cands, nil),
             Fn = al_at(R, 0),
             Blks = xa_air_fn_blocks(Fn),
-            Worth = case maps:is_key(Nm, Called) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case al_pairp(al_at(R, 5)) of
+            HasLp = xa_air_ptw_has_loop_p(Blks, 0, al_len(Blks)),
+            Nsites = xa_list_len(al_at(R, 4)),
+            Worth = case al_truthy(xa_air_ptw_sk_has_sb_p(al_at(R, 3))) of
+                true ->
+                    case case al_truthy(HasLp) of true -> (Nsites >= 3); false -> nil end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            (Nsites >= 6)
+                    end;
+                false ->
+                    case maps:is_key(Nm, Called) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            xa_air_ptw_has_loop_p(Blks, 0, al_len(Blks))
+                            case al_pairp(al_at(R, 5)) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    HasLp
+                            end
                     end
             end,
             xa_air_ptw_select_twins(
@@ -5230,7 +5251,7 @@ xa_air_ptw_mod_pass(Fns, ModData) ->
         false -> xa_air_ptw_ext_tc_set(Conv, RoFns, #{}, 16)
     end,
     Renv = [Twins, RoFns, Retp, ExtTc],
-    Roots = xa_air_ptw_root_collect(Fns, AllNames, Renv, #{}),
+    Roots = xa_air_ptw_root_collect(Fns, AllNames, Renv, Conv, #{}),
     F1 = case (al_len(Twins) =:= 0) of
         true -> Fns;
         false -> xa_air_ptw_apply_fns(Fns, Twins, Conv, RoFns, Retp, nil, nil)

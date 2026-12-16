@@ -4191,7 +4191,8 @@ xa_air_pwf_ptw_elig_p(Fn) ->
         false -> nil
     end.
 
-%% Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+%% Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+%% Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 % local
 xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs) ->
     case (I >= N) of
@@ -4202,17 +4203,17 @@ xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs) ->
             Args = xa_air_inst_args(Ins),
             case (Op =:= "call.rt") of
                 true -> K = xa_air_pwf_rt_kind(xa_air_v_callee_name(Args)),
-                xa_air_pwf_ptw_scan_insts(
-                    Insts,
-                    al_wrap((I + 1)),
-                    N,
-                    case Fb of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            ((not (K =:= nil orelse K =:= [])) andalso (not (K =:= strbuf)))
-                    end,
-                    Cs
-                );
+                Fb1 = case (Fb < 0) of
+                    true -> Fb;
+                    false -> case (K =:= nil orelse K =:= []) of
+                        true -> Fb;
+                        false -> case (K =:= strbuf) of
+                            true -> al_wrap((Fb + 1));
+                            false -> -1
+                        end
+                    end
+                end,
+                xa_air_pwf_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Fb1, Cs);
                 false -> case (al_truthy(xa_air_v_call_op_p(Op)) orelse (Op =:= "h.clo.new")) of
                     true -> Cn = xa_air_v_callee_name(Args),
                     xa_air_pwf_ptw_scan_insts(
@@ -4230,7 +4231,7 @@ xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs) ->
             end
     end.
 
-%% Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+%% Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 % local
 xa_air_pwf_ptw_scan_blks(Blks, B, Nb, Fb, Cs) ->
     case (B >= Nb) of
@@ -4288,12 +4289,22 @@ xa_air_pwf_ptw_scan_all(Fns, AllM, Rev, Seeds) ->
                 true -> xa_air_pwf_ptw_scan_all(al_cdr(Fns), Am, Rev, Seeds);
                 false ->
                     Bs = xa_air_fn_blocks(Fn),
-                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, al_len(Bs), nil, nil),
+                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, al_len(Bs), 0, nil),
+                    Fb = al_car(Sr),
+                    IsSeed = case (Fb < 0) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (Fb >= 6) of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    case (Fb >= 3) of true -> xa_air_ptw_has_loop_p(Bs, 0, al_len(Bs)); false -> nil end
+                            end
+                    end,
                     xa_air_pwf_ptw_scan_all(
                         al_cdr(Fns),
                         Am,
                         xa_air_pwf_ptw_add_rev(al_cdr(Sr), Nm, Rev),
-                        case al_truthy(al_car(Sr)) of
+                        case al_truthy(IsSeed) of
                             true -> al_cons(Nm, Seeds);
                             false -> Seeds
                         end
@@ -4342,13 +4353,7 @@ xa_air_pwf_pu_pvec_p(Pu) ->
         true -> nil;
         false ->
             X = al_car(Pu),
-            case (is_list(X) andalso
-                ((X =:= "i64-vec") orelse
-                    (X =:= "f64-vec") orelse
-                    (X =:= "i32-vec") orelse
-                    (X =:= "f32-vec") orelse
-                    (X =:= "u8-vec") orelse
-                    (X =:= "!any"))) of
+            case (is_list(X) andalso al_truthy(xa_set_has(X, " i64-vec f64-vec i32-vec f32-vec u8-vec !any "))) of
                 true -> true;
                 false -> xa_air_pwf_pu_pvec_p(al_cdr(Pu))
             end
@@ -4431,7 +4436,7 @@ xa_air_pwf_ptw_chained(Fns, Twm, Acc) ->
                         end
                     );
                 false ->
-                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, Nb, nil, nil),
+                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, Nb, 0, nil),
                     xa_air_pwf_ptw_chained(al_cdr(Fns), Twm, xa_air_pwf_ptw_mark_cs(al_cdr(Sr), Nm, Twm, Acc))
             end
     end.

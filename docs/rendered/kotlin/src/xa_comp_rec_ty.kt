@@ -1938,7 +1938,7 @@ private fun xaAirPtwLocalXfer(insts: Any?, i: Any?, n: Any?, st: Any?): Any? {
                 val fk = xaAirPwfRtKind(xaAirVCalleeName(args))
                 val v = if (pairp(args) && pairp(args.second)) xaAirPwfVar(nth(1L, args)) else null
                 val ve = if (v == null) null else st[v]
-                val st1 = if (v != null && xaAirPtwVk(ve) == fk && dst != null) (st + (dst to ve)) else xaAirPtwKillDsts(xaAirInstDsts(ins), st)
+                val st1 = if (v != null && xaAirPtwVk(ve) == fk && dst != null) ((if (fk == "strbuf") emptyMap() else st) + (dst to ve)) else if (fk == "strbuf") emptyMap() else xaAirPtwKillDsts(xaAirInstDsts(ins), st)
                 return xaAirPtwLocalXfer(insts, i + 1L, n, st1)
             }
             else -> {

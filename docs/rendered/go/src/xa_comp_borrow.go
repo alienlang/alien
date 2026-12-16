@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1017,6 +1017,29 @@ func xaAirPtwSkUniform(sk any) any {
 		}
 	} else if mapp(sk) {
 		return xaAirPtwKmapUniform(mapKeys(sk), sk, nil)
+	} else {
+		return nil
+	}
+}
+
+// True when any entry of `kmap` over keys `ks` has kind `'strbuf`.
+// local
+func xaAirPtwKmapHasSbP(ks any, kmap any) any {
+	if (ks == nil) {
+		return nil
+	} else if alEq(alGet(kmap, alHead(ks)), alSym("strbuf")) {
+		return true
+	} else {
+		return xaAirPtwKmapHasSbP(alTail(ks), kmap)
+	}
+}
+
+// True when PTW kind descriptor `sk` includes `'strbuf` (whose cold push slow path may reallocate and trigger GC).
+func xaAirPtwSkHasSbP(sk any) any {
+	if alEq(sk, alSym("strbuf")) {
+		return true
+	} else if mapp(sk) {
+		return xaAirPtwKmapHasSbP(mapKeys(sk), sk)
 	} else {
 		return nil
 	}
@@ -3345,7 +3368,17 @@ func xaAirOptLoopWbcePtwInstsP(insts any, i int64, n int64, coldP any, uses any)
 				return alOr(
 					xaAirPtwTrapRtP(rtn),
 					func() any {
-						return alOr(xaAirPtwFbipRtP(rtn), func() any { return xaAirPtwRoRtP(rtn) })
+						return alOr(
+							alAnd(
+								xaAirPtwFbipRtP(rtn),
+								func() any {
+									return (!(alEq(xaAirPwfRtKind(rtn), alSym("strbuf"))))
+								},
+							),
+							func() any {
+								return xaAirPtwRoRtP(rtn)
+							},
+						)
 					},
 				)
 			}())) {
@@ -3633,9 +3666,11 @@ func xaAirPtwRootProvInsts(insts any, i int64, n int64, coldOk any, st any, env 
 				valtbl,
 			)
 		} else if (alEqual(op, "call.rt") && alTruthy(xaAirPtwFbipRtP(xaAirVCalleeName(args)))) {
+			fk := xaAirPwfRtKind(xaAirVCalleeName(args))
 			v := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirPwfVar(nth(1, args)) }; return nil }()
 			ve := func() any { if (v == nil) { return nil }; return alGet(st, v) }()
 			expOk := alAnd(coldOk, func() any { return (!(xaAirPtwMatchFbip1At(insts, i, valtbl) == nil)) })
+			baseSt := func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return st }()
 			if (ve == nil) {
 				return map[any]any{}
 			} else {
@@ -3644,7 +3679,7 @@ func xaAirPtwRootProvInsts(insts any, i int64, n int64, coldOk any, st any, env 
 					alWrap((i + 1)),
 					n,
 					expOk,
-					func() any { if (dst == nil) { return st }; return alPut(st, dst, ve) }(),
+					func() any { if (dst == nil) { return baseSt }; return alPut(baseSt, dst, ve) }(),
 					env,
 					uses,
 					valtbl,
@@ -3679,13 +3714,14 @@ func xaAirPtwRootProvInsts(insts any, i int64, n int64, coldOk any, st any, env 
 				c0 := func() any { if ((!(rk == nil)) && pairp(cpl) && (alTail(cpl) == nil)) { return nth(alHead(alHead(cpl)), alTail(args)) }; return nil }()
 				cv := func() any { if (c0 == nil) { return nil }; return xaAirPwfVar(c0) }()
 				ve := func() any { if (cv == nil) { return nil }; return alGet(st, cv) }()
+				baseSt := func() any { if alTruthy(xaAirPtwSkHasSbP(alVecRef(cr, 3))) { return map[any]any{} }; return st }()
 				st1 := func() any {
 					if (dst == nil) {
-						return st
+						return baseSt
 					} else if (!(ve == nil)) {
-						return alPut(st, dst, ve)
+						return alPut(baseSt, dst, ve)
 					} else {
-						return xaAirPwfKill(st, dst)
+						return xaAirPwfKill(baseSt, dst)
 					}
 				}()
 				return xaAirPtwRootProvInsts(insts, alWrap((i + 1)), n, nil, st1, env, uses, valtbl)
@@ -3883,7 +3919,8 @@ func xaAirPtwRootXfer(insts any, i int64, n int64, coldOk any, st any, env any, 
 					return alAnd(ok, func() any { return (!(xaAirPtwMatchFbip1At(insts, i, valtbl) == nil)) })
 				},
 			)
-			st1 := func() any { if alTruthy(ok) { return func() any { if (dst == nil) { return st }; return alPut(st, dst, ve) }() }; return map[any]any{} }()
+			baseSt := func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return st }()
+			st1 := func() any { if alTruthy(ok) { return func() any { if (dst == nil) { return baseSt }; return alPut(baseSt, dst, ve) }() }; return map[any]any{} }()
 			return xaAirPtwRootXfer(
 				insts,
 				alWrap((i + 1)),
@@ -3929,15 +3966,16 @@ func xaAirPtwRootXfer(insts any, i int64, n int64, coldOk any, st any, env any, 
 			)
 			if alTruthy(ok) {
 				rk := alGet(retp, cn)
+				baseSt := func() any { if alTruthy(xaAirPtwSkHasSbP(alVecRef(cr, 3))) { return map[any]any{} }; return st }()
 				st1 := func() any {
 					if alHas(extTc, cn) {
 						return map[any]any{}
 					} else if (dst == nil) {
-						return st
+						return baseSt
 					} else if (rk == nil) {
-						return xaAirPwfKill(st, dst)
+						return xaAirPwfKill(baseSt, dst)
 					} else {
-						return alPut(st, dst, alCons(rk, nil))
+						return alPut(baseSt, dst, alCons(rk, nil))
 					}
 				}()
 				nins := func() any {
@@ -4208,6 +4246,18 @@ func xaAirPtwRootUnexpFboxP(blocks any, b int64, nb int64, nent any, uses any, v
 	}
 }
 
+// True when any site in `sites` has kind `'strbuf`.
+// local
+func xaAirPtwSitesHasSbP(sites any) any {
+	if (sites == nil) {
+		return nil
+	} else if alEq(nth(5, alHead(sites)), alSym("strbuf")) {
+		return true
+	} else {
+		return xaAirPtwSitesHasSbP(alTail(sites))
+	}
+}
+
 // Analyze one non-`twins` function as a root (exit-allocating) PTW candidate; returns `(rec psites exits nent)` or nil.
 // local
 func xaAirPtwRootAnalyze(fn any, allNames any, env any) any {
@@ -4311,6 +4361,7 @@ func xaAirPtwRootAnalyze(fn any, allNames any, env any) any {
 			uses := xaAirPwfUses(blocks, 0, nb, map[any]any{})
 			sites := xaAirPwfSites(blocks, 0, nb, preds, defs, uses, blkidx, nil)
 			if ((!alTruthy(xaAirPtwSitesKindOkP(sites))) ||
+				(alTruthy(xaAirPtwSitesHasSbP(sites)) && (xaListLen(sites) < 4)) ||
 				((xaListLen(sites) < 2) && (!(alTruthy(xaAirPtwRootHasTwinCallP(blocks, 0, nb, twins)))))) {
 				return nil
 			} else {
@@ -4332,7 +4383,8 @@ func xaAirPtwRootAnalyze(fn any, allNames any, env any) any {
 						return nil
 					} else {
 						psites := xaAirPtwRootProvenSites(sites, alHead(vp), nil)
-						if ((xaListLen(psites) < 2) && (alTail(vp) < 1)) {
+						if (((xaListLen(psites) < 2) && (alTail(vp) < 1)) ||
+							(alTruthy(xaAirPtwSkHasSbP(km0)) && (xaListLen(psites) < 4))) {
 							return nil
 						} else {
 							nent := xaAirPtwNameEntries(blocks, 0, nb, preds, alHead(vp), est, map[any]any{}, map[any]any{})
@@ -4408,18 +4460,19 @@ func xaAirPtwBuildRootTwin(rinfo any, env any) any {
 	}
 }
 
-// Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` (`env = (twins ro-fns retp ext-tc)`).
-func xaAirPtwRootCollect(fns any, allNames any, env any, acc any) any {
+// Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` or `skip-m` (`env = (twins ro-fns retp ext-tc)`).
+func xaAirPtwRootCollect(fns any, allNames any, env any, skipM any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
 		fn := alHead(fns)
 		nm := xaAirFnName(fn)
-		ri := func() any { if alHas(nth(0, env), nm) { return nil }; return xaAirPtwRootAnalyze(fn, allNames, env) }()
+		ri := func() any { if (alHas(nth(0, env), nm) || alHas(skipM, nm)) { return nil }; return xaAirPtwRootAnalyze(fn, allNames, env) }()
 		return xaAirPtwRootCollect(
 			alTail(fns),
 			allNames,
 			env,
+			skipM,
 			func() any { if (ri == nil) { return acc }; return alPut(acc, nm, ri) }(),
 		)
 	}
@@ -4488,6 +4541,11 @@ func xaAirPtwCwRtSub(nm any) any {
 		alEqual(nm, "rt_fbip_u8_vec_set") ||
 		alEqual(nm, "rt_w1d_u8v_copy")) {
 		return 248
+	} else if alTruthy(xaSetHas(
+		nm,
+		" rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 ",
+	)) {
+		return 208
 	} else {
 		return 0
 	}
@@ -4503,6 +4561,11 @@ func xaAirPtwCwPass0Sub(nm any) any {
 		alEqual(nm, "rt_b_u8_vec_fill") ||
 		alEqual(nm, "rt_fbip_u8_vec_fill")) {
 		return 248
+	} else if alTruthy(xaSetHas(
+		nm,
+		" rt_fbip_strbuf_clear rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_str rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_backref rt_b_strbuf_push_str rt_b_strbuf_push_slice rt_b_strbuf_push_backref ",
+	)) {
+		return 208
 	} else {
 		return 0
 	}
@@ -4914,7 +4977,7 @@ func xaAirPtwCwMatchCand(fn any, fnM any, expM any, topFn any) any {
 				pwfPidx := func() any { if (alTruthy(pnm) && pairp(t4a)) { return xaAirPtwCwArgVarIdx(alTail(t4a), pnm, 0) }; return -1 }()
 				if ((pidx >= 0) &&
 					(pwfPidx >= 0) &&
-					((sub == 56) || (sub == 88) || (sub == 136) || (sub == 184) || (sub == 248)) &&
+					((sub == 56) || (sub == 88) || (sub == 136) || (sub == 184) || (sub == 248) || (sub == 208)) &&
 					(xaListLen(t3a) >= 2) &&
 					alEq(alHead(nth(1, t3a)), alSym("blk-ref")) &&
 					alEqual(alStr(nth(1, nth(1, t3a))), "ptw_go") &&

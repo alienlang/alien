@@ -4271,11 +4271,11 @@ func xaAirPwfPtwParPrep(hfuncs any, dataKinds any, modData any, flm0 any) any {
 			}()
 			mid := xaAirPtwModPassSafe(pre, modData)
 			if alEq(mid, pre) {
-				return []any{hfuncs, nil, nil}
+				return []any{alTail(pt), xaAirIpaSvnmPromoteX64(pre), nil}
 			} else {
 				keep := xaAirPwfPtwChained(mid, xaAirPwfPtwTwinSet(mid, allM, map[any]any{}), map[any]any{})
 				if (alLen(keep) == 0) {
-					return []any{hfuncs, nil, nil}
+					return []any{alTail(pt), xaAirIpaSvnmPromoteX64(pre), nil}
 				} else {
 					mk := xaAirPwfPtwFilterMark(mid, allM, keep, xaAirWproofFnMapAdd(pre, map[any]any{}), nil, nil)
 					lfns1 := xaAirIpaSvnmPromoteX64(alHead(mk))

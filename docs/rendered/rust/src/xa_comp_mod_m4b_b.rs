@@ -3964,11 +3964,11 @@ pub fn xa_air_pwf_ptw_par_prep(hfuncs: Val, data_kinds: Val, mod_data: Val, flm0
             };
             let mid = xa_air_ptw_mod_pass_safe(pre, mod_data);
             if al_eq(mid, pre) {
-                vec![hfuncs, None, None]
+                vec![tail(pt), xa_air_ipa_svnm_promote_x64(pre), None]
             } else {
                 let keep = xa_air_pwf_ptw_chained(mid, xa_air_pwf_ptw_twin_set(mid, all_m, HashMap::new()), HashMap::new());
                 if (keep.len() == 0) {
-                    vec![hfuncs, None, None]
+                    vec![tail(pt), xa_air_ipa_svnm_promote_x64(pre), None]
                 } else {
                     let mk = xa_air_pwf_ptw_filter_mark(
                         mid,

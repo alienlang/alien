@@ -1,0 +1,142 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Soundness and negative controls for PWF read-only safe helpers (including BigInt/f64 GC-allocating exclusions),
+;; strbuf PTW cloning (multi-site loops, root exit-allocating loops, multi-container GC kill, CoW, with-arena),
+;; and threshold-guarded multiplicative recurrences (non-if-converted branch parity).
+
+;; Build a deterministic byte string of length `n`.
+(def- mk-bytes ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (mk-bytes (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) 17) 255)) (fx+ i 1) n)))
+
+;; Build a deterministic u8-vec of length `n`.
+(def- mk-u8 ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (mk-u8 (u8-vec-set v i (fxand (fx+ (fx* i 13) 7) 255)) (fx+ i 1) n)))
+
+;; Positive control for PWF zero-alloc read-only helpers inside a packed-vector mutation loop.
+(def- ro-mix-u8 ((dst !u8-vec) (src &u8-vec) (bs str) (pair list) (sb &strbuf) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let* ((a (u8-vec-u16-at src i))
+           (b (u8-vec-u32-at src i))
+           (c (bytes-u16-at bs i))
+           (d (bytes-u32be-at bs i))
+           (e (char-code-at bs i))
+           (k (fx+ (strbuf-len sb) (fx+ (string-length bs) (fx+ (car pair) (cdr pair)))))
+           (val (fxand (fxxor a (fxxor b (fxxor c (fxxor d (fx+ e k))))) 255)))
+      (ro-mix-u8 (u8-vec-set dst i val) src bs pair sb (fx+ i 1) n))))
+
+;; Fill an i64-vec with alternating fixnum and >= 2^60 BigInt-triggering values.
+(def- mk-big-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    v
+    (let ((x (if (fx= (fxand i 1) 0) 4611686018427387904 (fx+ i 19))))
+      (mk-big-i64 (i64-vec-set v i x) (fx+ i 1) n))))
+
+;; Negative control: reading i64-vec-ref with >= 2^60 values allocates BigInts and can trigger GC mid-loop.
+(def- big-i64-loop ((dst !i64-vec) (src &i64-vec) (i i64) (n i64) (acc i64)) -> list
+  (if (fx>= i n)
+    (list (i64-vec-ref dst 0) (i64-vec-ref dst (fx- n 1)) acc)
+    (let* ((b (i64-vec-ref src i))
+           (lo (if (= b 4611686018427387904) 7 (fxand (fx+ i 3) 255))))
+      (big-i64-loop (i64-vec-set dst i (fx+ lo i)) src (fx+ i 1) n (fx+ acc lo)))))
+
+;; Negative control: reading f64-vec-ref boxes f64 on the heap and can trigger GC mid-loop.
+(def- box-f64-loop ((dst !i32-vec) (fv &f64-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let* ((x (f64-vec-ref fv i))
+           (iv (if (f64> x 0.5) (fx+ i 1) (fx+ i 2))))
+      (box-f64-loop (i32-vec-set dst i iv) fv (fx+ i 1) n))))
+
+;; Multi-site strbuf PTW loop (>= 4 push sites) that grows far past initial capacity under GC pressure.
+(def- sb-multi-grow ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 65 (fxand i 15))))
+           ((s2 !strbuf) (strbuf-push-u32! s1 (fx+ 1094795585 (fxand i 7))))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fx+ 97 (fxand i 15))))
+           ((s4 !strbuf) (strbuf-push-str! s3 "xy")))
+      (sb-multi-grow s4 (fx+ i 1) n))))
+
+;; Exit-allocating root strbuf PTW loop (>= 4 push sites, allocates fresh strbuf on error exit like dec32-fast-core).
+(def- sb-root-dec ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((c (byte s i)))
+      (if (fx= c 0)
+        (strbuf-new 0)
+        (let* (((s1 !strbuf) (strbuf-push-byte! sb c))
+               ((s2 !strbuf) (strbuf-push-byte! s1 (fxxor c 1)))
+               ((s3 !strbuf) (strbuf-push-byte! s2 (fxxor c 2)))
+               ((s4 !strbuf) (strbuf-push-byte! s3 (fxxor c 3))))
+          (sb-root-dec s4 s (fx+ i 1) n))))))
+
+;; Multi-container negative control: strbuf reallocations precede u8-vec writes inside with-arena.
+(def- sb-then-u8 ((sb !strbuf) (v !u8-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list (strbuf-len sb) (u8-vec-ref v 0) (u8-vec-ref v (fx- (u8-vec-len v) 1)))
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "0123456789abcdef"))
+           ((s2 !strbuf) (strbuf-push-str! s1 "fedcba9876543210"))
+           ((s3 !strbuf) (strbuf-push-u32! s2 16909060))
+           ((s4 !strbuf) (strbuf-push-byte! s3 (fxand i 255)))
+           (idx (fxand i 63))
+           ((v1 !u8-vec) (u8-vec-set v idx (fxand (fx+ (u8-vec-ref v idx) i) 255))))
+      (sb-then-u8 s4 v1 (fx+ i 1) n))))
+
+;; Non-unique shared strbuf caller verifying CoW preserves the caller's snapshot unchanged.
+(def- sb-shared-grow ((sb strbuf) (i i64) (n i64)) -> strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((s1 (strbuf-push-byte! sb 65))
+           (s2 (strbuf-push-byte! s1 66))
+           (s3 (strbuf-push-byte! s2 67))
+           (s4 (strbuf-push-byte! s3 68)))
+      (sb-shared-grow s4 (fx+ i 1) n))))
+
+;; Threshold-guarded multiplicative recurrence matching decimal exponent scanning.
+(def- scan-exp-digits ((s str) (i i64) (n i64) (val i64)) -> i64
+  (if (fx>= i n)
+    val
+    (let ((d (fx- (byte s i) 48)))
+      (if (or (fx< d 0) (fx> d 9))
+        val
+        (let ((nv (if (fx<= val 100000000000000) (fx+ (fx* val 10) d) val)))
+          (scan-exp-digits s (fx+ i 1) n nv))))))
+
+;; Sum all bytes of a u8-vec.
+(def- sum-u8 ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-u8 v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+;; Sum all lanes of an i32-vec.
+(def- sum-i32 ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i32 v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+;; Run all positive and negative controls and return deterministic summary values.
+(def main () -> list
+  (let* ((bs (mk-bytes (strbuf-new 64) 0 64))
+         ((u0 !u8-vec) (mk-u8 (u8-vec-make 64 0) 0 64))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 16) "seed"))
+         ((u1 !u8-vec) (ro-mix-u8 (u8-vec-make 64 0) u0 bs (cons 11 23) sb0 0 60))
+         (ro-sum (sum-u8 u1 0 60 0))
+         ((bigv !i64-vec) (mk-big-i64 (i64-vec-make 2000 0) 0 2000))
+         (big-res (with-arena (big-i64-loop (i64-vec-make 2000 0) bigv 0 2000 0)))
+         ((fv !f64-vec) (f64-vec-make 2000 1.25))
+         (f32-res (with-arena (sum-i32 (box-f64-loop (i32-vec-make 2000 0) fv 0 2000) 0 2000 0)))
+         (grown (strbuf-to-str (sb-multi-grow (strbuf-new 8) 0 1200)))
+         (root-ok (strbuf-to-str (sb-root-dec (strbuf-new 8) "ABCD1234" 0 8)))
+         (root-err (strbuf-to-str (sb-root-dec (strbuf-new 8) (cat "AB" (bytes-byte 0) "CD") 0 5)))
+         ((pre-u8 !u8-vec) (mk-u8 (u8-vec-make 64 0) 0 64))
+         (multi-res (with-arena (sb-then-u8 (strbuf-new 8) pre-u8 0 600)))
+         (snap (strbuf-push-str! (strbuf-new 8) "KEEP"))
+         (cow-out (strbuf-to-str (sb-shared-grow snap 0 50)))
+         (snap-after (strbuf-to-str snap))
+         ((pre-sb !strbuf) (strbuf-push-str! (strbuf-new 8) "PRE"))
+         (arena-sb (with-arena (strbuf-to-str (sb-multi-grow pre-sb 0 40))))
+         (e1 (scan-exp-digits "12345" 0 5 0))
+         (e2 (scan-exp-digits "99999999999999999999" 0 20 0))
+         (e3 (scan-exp-digits "42x99" 0 5 0)))
+    (list ro-sum big-res f32-res
+          (len grown) (byte grown 0) (byte grown (fx- (len grown) 1))
+          (len root-ok) (len root-err)
+          multi-res
+          (len cow-out) snap-after (len arena-sb) (byte arena-sb 0) (byte arena-sb 2)
+          e1 e2 e3)))

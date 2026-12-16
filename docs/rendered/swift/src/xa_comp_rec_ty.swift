@@ -1595,7 +1595,7 @@ private func xaAirPtwLocalXfer(_ insts: Any?, _ i: Any?, _ n: Any?, _ st: Any?) 
             let fk = xaAirPwfRtKind(xaAirVCalleeName(args))
             let v = ((pairp(args) && pairp(args.1)) ? xaAirPwfVar(nth(1, args)) : nil)
             let ve = (v == nil ? nil : st[v])
-            let st1 = ((v != nil && xaAirPtwVk(ve) == fk && dst != nil) ? st.merging([dst: ve]) { _, new in new } : xaAirPtwKillDsts(xaAirInstDsts(ins), st))
+            let st1 = ((v != nil && xaAirPtwVk(ve) == fk && dst != nil) ? (fk == "strbuf" ? [:] : st).merging([dst: ve]) { _, new in new } : (fk == "strbuf" ? [:] : xaAirPtwKillDsts(xaAirInstDsts(ins), st)))
             return xaAirPtwLocalXfer(insts, i + 1, n, st1)
         } else {
             return xaAirPtwLocalXfer(insts, i + 1, n, xaAirPtwKillDsts(xaAirInstDsts(ins), st))

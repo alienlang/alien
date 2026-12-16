@@ -2037,7 +2037,7 @@ func xaAirPtwLocalXfer(insts any, i any, n any, st any) any {
 			fk := xaAirPwfRtKind(xaAirVCalleeName(args))
 			v := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirPwfVar(nth(1, args)) }; return nil }()
 			ve := func() any { if (v == nil) { return nil }; return alGet(st, v) }()
-			st1 := func() any { if ((!(v == nil)) && alEq(xaAirPtwVk(ve), fk) && (!(dst == nil))) { return alPut(st, dst, ve) }; return xaAirPtwKillDsts(xaAirInstDsts(ins), st) }()
+			st1 := func() any { if ((!(v == nil)) && alEq(xaAirPtwVk(ve), fk) && (!(dst == nil))) { return alPut(func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return st }(), dst, ve) }; return func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return xaAirPtwKillDsts(xaAirInstDsts(ins), st) }() }()
 			return xaAirPtwLocalXfer(insts, alWrap((i + 1)), n, st1)
 		} else {
 			return xaAirPtwLocalXfer(insts, alWrap((i + 1)), n, xaAirPtwKillDsts(xaAirInstDsts(ins), st))

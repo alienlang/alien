@@ -2855,8 +2855,7 @@ fn xa_air_opt_l_ic_strip_inst(ins: Val) -> Val {
 }
 
 /// True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-// local
-fn xa_air_opt_l_ic_vec_uses_p(insts: Val, i: Val, n: Val, nm: Val) -> Val {
+pub fn xa_air_opt_l_ic_vec_uses_p(insts: Val, i: Val, n: Val, nm: Val) -> Val {
     if (i >= n) {
         None
     } else if al_truthy(&(xa_air_w13b_flat_ops_has_var_p(xa_air_inst_args(al_vec_ref(insts, i)), nm))) {
@@ -3363,7 +3362,9 @@ fn xa_air_opt_l_ic_try_blk(blk: Val, b: Val, blocks: Val, blkidx: Val, valtbl: V
                 let bj = be;
                 let jps = xa_air_blk_params(bj);
                 let ti = xa_air_blk_insts(bt);
-                if (pairp(jps) && (xa_list_len(jps) <= 2)) {
+                if (pairp(jps) &&
+                    (xa_list_len(jps) <= 2) &&
+                    (!(al_truthy(&(xa_air_opt_l_ic_mul_guard_p(blk, ti, c_name, e_ea)))))) {
                     let tm1 = xa_air_opt_l_ic_arm_types(ti, 0, ti.len(), HashMap::new());
                     let fm1 = xa_air_opt_l_ic_arm_fix(ti, 0, ti.len(), valtbl, HashMap::new());
                     let sr = xa_air_opt_l_ic_build_sels(c_op, jps, tail(tj), e_ea, src, valtbl, blkidx, tm1, fm1, n, used, None, None);
@@ -3393,7 +3394,9 @@ fn xa_air_opt_l_ic_try_blk(blk: Val, b: Val, blocks: Val, blkidx: Val, valtbl: V
                 let bj = bt;
                 let jps = xa_air_blk_params(bj);
                 let ei = xa_air_blk_insts(be);
-                if (pairp(jps) && (xa_list_len(jps) <= 2)) {
+                if (pairp(jps) &&
+                    (xa_list_len(jps) <= 2) &&
+                    (!(al_truthy(&(xa_air_opt_l_ic_mul_guard_p(blk, ei, c_name, t_ea)))))) {
                     let tm1 = xa_air_opt_l_ic_arm_types(ei, 0, ei.len(), HashMap::new());
                     let fm1 = xa_air_opt_l_ic_arm_fix(ei, 0, ei.len(), valtbl, HashMap::new());
                     let sr = xa_air_opt_l_ic_build_sels(c_op, jps, t_ea, tail(ej), src, valtbl, blkidx, tm1, fm1, n, used, None, None);
