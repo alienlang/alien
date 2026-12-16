@@ -369,8 +369,8 @@
   ;; Stroke gray level.
   (def set-stroke-gray ((g f64) (w Writer)) -> Writer (emit-1f (unit g) "G\n" w))
 
-  ;; Line width in points.
-  (def set-line-width ((lw f64) (w Writer)) -> Writer (emit-1f lw "w\n" w))
+  ;; Line width in points (clamped to non-negative finite values per ISO 32000-1 Table 57).
+  (def set-line-width ((lw f64) (w Writer)) -> Writer (emit-1f (if (f64> lw 0.0) lw 0.0) "w\n" w))
 
   ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap
   ;; records the limit error before its text is joined.
@@ -477,16 +477,24 @@
   ;; A rectangle with corner radius rad, drawn with four quarter-circle Bezier arcs in one chunk.
   (def rounded-rect ((x f64) (y f64) (rw f64) (rh f64) (rad f64) (style sym) (w Writer)) -> Writer
     (if (not (ok? w)) w
-      (let* ((rr (f64min rad (f64min (f64/ rw 2.0) (f64/ rh 2.0)))) (k (f64* rr (kappa))) (x2 (f64+ x rw)) (y2 (f64+ y rh))
-             ((s0 !strbuf) (sb-xy-op (strbuf-new 256) (f64+ x rr) y "m\n"))
-             ((s1 !strbuf) (sb-xy-op s0 (f64- x2 rr) y "l\n"))
-             ((s2 !strbuf) (sb-6-op s1 (f64+ (f64- x2 rr) k) y x2 (f64- (f64+ y rr) k) x2 (f64+ y rr) "c\n"))
+      (let* ((xe (f64+ x rw)) (ye (f64+ y rh))
+             (x0 (if (f64< rw 0.0) xe x)) (x2 (if (f64< rw 0.0) x xe))
+             (y0 (if (f64< rh 0.0) ye y)) (y2 (if (f64< rh 0.0) y ye))
+             (aw (if (f64< rw 0.0) (f64- 0.0 rw) rw))
+             (ah (if (f64< rh 0.0) (f64- 0.0 rh) rh))
+             (rmax (f64min (f64/ aw 2.0) (f64/ ah 2.0)))
+             (r0 (if (f64> rad 0.0) rad 0.0))
+             (rr (if (f64> r0 rmax) rmax r0))
+             (k (f64* rr (kappa)))
+             ((s0 !strbuf) (sb-xy-op (strbuf-new 256) (f64+ x0 rr) y0 "m\n"))
+             ((s1 !strbuf) (sb-xy-op s0 (f64- x2 rr) y0 "l\n"))
+             ((s2 !strbuf) (sb-6-op s1 (f64+ (f64- x2 rr) k) y0 x2 (f64- (f64+ y0 rr) k) x2 (f64+ y0 rr) "c\n"))
              ((s3 !strbuf) (sb-xy-op s2 x2 (f64- y2 rr) "l\n"))
              ((s4 !strbuf) (sb-6-op s3 x2 (f64+ (f64- y2 rr) k) (f64+ (f64- x2 rr) k) y2 (f64- x2 rr) y2 "c\n"))
-             ((s5 !strbuf) (sb-xy-op s4 (f64+ x rr) y2 "l\n"))
-             ((s6 !strbuf) (sb-6-op s5 (f64- (f64+ x rr) k) y2 x (f64+ (f64- y2 rr) k) x (f64- y2 rr) "c\n"))
-             ((s7 !strbuf) (sb-xy-op s6 x (f64+ y rr) "l\n"))
-             ((s8 !strbuf) (sb-6-op s7 x (f64- (f64+ y rr) k) (f64- (f64+ x rr) k) y (f64+ x rr) y "c\n")))
+             ((s5 !strbuf) (sb-xy-op s4 (f64+ x0 rr) y2 "l\n"))
+             ((s6 !strbuf) (sb-6-op s5 (f64- (f64+ x0 rr) k) y2 x0 (f64+ (f64- y2 rr) k) x0 (f64- y2 rr) "c\n"))
+             ((s7 !strbuf) (sb-xy-op s6 x0 (f64+ y0 rr) "l\n"))
+             ((s8 !strbuf) (sb-6-op s7 x0 (f64- (f64+ y0 rr) k) (f64- (f64+ x0 rr) k) y0 (f64+ x0 rr) y0 "c\n")))
         (emit (strbuf-to-str (strbuf-push-str! (strbuf-push-str! s8 "h\n") (paint-op style))) w))))
 
   ;; Minimum of two reals.
