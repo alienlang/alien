@@ -778,23 +778,30 @@
   (def- pslide-bwd ((ids i32-vec) (na i64) (x0 i64) (x i64) (y0 i64) (y i64)) -> i64
     (if (and (fx> x x0) (fx> y y0) (tok-eq ids na (fx- x 1) (fx- y 1))) (pslide-bwd ids na x0 (fx- x 1) y0 (fx- y 1)) x))
 
-  ;; Position of each id in ids[off+i..off+e), or -2 for an id seen twice.
-  (def- uniq-map ((ids i32-vec) (off i64) (i i64) (e i64) (m (!map i64 i64))) -> (map i64 i64)
+  ;; Records unique positions in ids[off+i..off+e) into stamp-tagged tab (4 lanes per token id), or -2 on repeat.
+  (def- pat-uniq-fill ((ids i32-vec) (off i64) (i i64) (e i64) (side i64) (st i64) (tab !i32-vec)) -> !i32-vec
     (if (fx>= i e)
-      m
-      (let ((id (i32-vec-ref ids (fx+ off i))))
-        (uniq-map ids off (fx+ i 1) e (put m id (if (has m id) -2 i))))))
+      tab
+      (let* ((id (i32-vec-ref ids (fx+ off i)))
+             (slot (fx+ (fxshl id 2) side)))
+        (if (fx= (i32-vec-ref tab slot) st)
+          (pat-uniq-fill ids off (fx+ i 1) e side st (i32-vec-set tab (fx+ slot 1) -2))
+          (pat-uniq-fill ids off (fx+ i 1) e side st
+                         (i32-vec-set (i32-vec-set tab slot st) (fx+ slot 1) i))))))
 
-  ;; Anchor candidates (x, y) in increasing x: tokens unique in a[x..x1) and in b's range, as reversed lists.
-  (def- pat-cands ((ids i32-vec) (ma (map i64 i64)) (mb (map i64 i64)) (x i64) (x1 i64) (cx (list i64))
+  ;; Anchor candidates (x, y) in increasing x: tokens unique in a[x..x1) and in b's range at stamp st, as reversed lists.
+  (def- pat-cands ((ids i32-vec) (tab &i32-vec) (st i64) (x i64) (x1 i64) (cx (list i64))
                    (cy (list i64))) -> (values (list i64) (list i64))
     (if (fx>= x x1)
       (values cx cy)
       (let* ((id (i32-vec-ref ids x))
-             (y (get-or mb id -1)))
-        (if (and (fx= (get-or ma id -1) x) (fx>= y 0))
-          (pat-cands ids ma mb (fx+ x 1) x1 (cons x cx) (cons y cy))
-          (pat-cands ids ma mb (fx+ x 1) x1 cx cy)))))
+             (base (fxshl id 2)))
+        (if (and (fx= (i32-vec-ref tab base) st)
+                 (fx= (i32-vec-ref tab (fx+ base 1)) x)
+                 (fx= (i32-vec-ref tab (fx+ base 2)) st)
+                 (fx>= (i32-vec-ref tab (fx+ base 3)) 0))
+          (pat-cands ids tab st (fx+ x 1) x1 (cons x cx) (cons (i32-vec-ref tab (fx+ base 3)) cy))
+          (pat-cands ids tab st (fx+ x 1) x1 cx cy)))))
 
   ;; Patience sorting over ys[0..k): pile tops at [0, k), predecessors at [k, 2k), pile count at 2k.
   (def- lis-loop ((ys i32-vec) (k i64) (v !i32-vec) (idx i64) (lo i64) (hi i64)) -> !i32-vec
@@ -827,9 +834,9 @@
         (pat-gaps xs ys (cdr chain) (fx+ ax 1) (fx+ ay 1) x1 y1
                   (if (and (fx= px ax) (fx= py ay)) todo (cons (make-dbox px ax py ay) todo))))))
 
-  ;; Patience phase: trims each range and splits at the LIS of unique common tokens.
-  (def- pat-run ((ids i32-vec) (na i64) (todo (list DBox)) (out (list DBox)) (w i64) (maxw i64))
-                -> (res/Result (list DBox) str)
+  ;; Patience phase: trims each range and splits at the LIS of unique common tokens using reusable stamp-tagged tab.
+  (def- pat-run ((ids i32-vec) (na i64) (todo (list DBox)) (out (list DBox)) (w i64) (maxw i64)
+                 (tab !i32-vec) (st i64)) -> (res/Result (list DBox) str)
     (cond
       ((null todo) (res/Ok out))
       ((fx> w maxw) (res/Err "diff: search exceeds max-work"))
@@ -845,20 +852,22 @@
               (y1 (fx- by1 (fx- bx1 x1)))
               (w2 (fx+ w (fx+ 1 (fx+ (fx- bx1 bx0) (fx- by1 by0))))))
          (cond
-           ((and (fx= x0 x1) (fx= y0 y1)) (pat-run ids na (cdr todo) out w2 maxw))
-           ((or (fx= x0 x1) (fx= y0 y1)) (pat-run ids na (cdr todo) (cons (make-dbox x0 x1 y0 y1) out) w2 maxw))
+           ((and (fx= x0 x1) (fx= y0 y1)) (pat-run ids na (cdr todo) out w2 maxw tab st))
+           ((or (fx= x0 x1) (fx= y0 y1)) (pat-run ids na (cdr todo) (cons (make-dbox x0 x1 y0 y1) out) w2 maxw tab st))
            (t
-            (bind ((cx (list i64)) (cy (list i64)))
-                  (pat-cands ids (uniq-map ids 0 x0 x1 (map)) (uniq-map ids na y0 y1 (map)) x0 x1 nil nil)
-              (if (null cx)
-                (pat-run ids na (cdr todo) (cons (make-dbox x0 x1 y0 y1) out) w2 maxw)
-                (let* ((xs (i32-vec-from-list (reverse cx)))
-                       (ys (i32-vec-from-list (reverse cy)))
-                       (k (len xs))
-                       (v (lis-loop ys k (i32-vec-make (fx+ (fx* 2 k) 1) 0) 0 0 0))
-                       (top (i32-vec-ref v (fx- (i32-vec-ref v (fx* 2 k)) 1))))
-                  (pat-run ids na (pat-gaps xs ys (lis-chain v k top nil) x0 y0 x1 y1 (cdr todo)) out
-                           (fx+ w2 (fx* 2 k)) maxw))))))))))
+            (let* (((t1 !i32-vec) (pat-uniq-fill ids 0 x0 x1 0 st tab))
+                   ((t2 !i32-vec) (pat-uniq-fill ids na y0 y1 2 st t1)))
+              (bind ((cx (list i64)) (cy (list i64)))
+                    (pat-cands ids t2 st x0 x1 nil nil)
+                (if (null cx)
+                  (pat-run ids na (cdr todo) (cons (make-dbox x0 x1 y0 y1) out) w2 maxw t2 (fx+ st 1))
+                  (let* ((xs (i32-vec-from-list (reverse cx)))
+                         (ys (i32-vec-from-list (reverse cy)))
+                         (k (len xs))
+                         (v (lis-loop ys k (i32-vec-make (fx+ (fx* 2 k) 1) 0) 0 0 0))
+                         (top (i32-vec-ref v (fx- (i32-vec-ref v (fx* 2 k)) 1))))
+                    (pat-run ids na (pat-gaps xs ys (lis-chain v k top nil) x0 y0 x1 y1 (cdr todo)) out
+                             (fx+ w2 (fx* 2 k)) maxw t2 (fx+ st 1))))))))))))
 
   ;; Marks the ids occurring in a[x..x1) with stamp st on side 0 of seen.
   (def- pat-stamp-a ((ids i32-vec) (st i64) (x i64) (x1 i64) (seen !i32-vec)) -> !i32-vec
@@ -925,13 +934,13 @@
   (def patience-marks ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64)) -> !u8-vec
     (if (not (valid-marks-args? ids na nb))
       (mm-fail (u8-vec-make 5 0) 1)
-      (let ((n (fx+ na nb)))
-        (match (pat-run ids na (list (make-dbox 0 na 0 nb)) nil 0 maxw)
+      (let* ((n (fx+ na nb))
+             (k (i32-vec-ref ids n)))
+        (match (pat-run ids na (list (make-dbox 0 na 0 nb)) nil 0 maxw (i32-vec-make (fxshl k 2) 0) 1)
           ((res/Err _e) (mm-fail (u8-vec-make (fx+ n 5) 0) 1))
           ((res/Ok boxes)
-           (let ((k (i32-vec-ref ids n)))
-             (pat-pack maxd maxw ids na nb boxes 1 0 0 0 0 0 (i32-vec-make (fx+ (fx* 2 k) 2) 0)
-                       (i32-vec-make n 0) (i32-vec-make n 0) 0 0 0 0 nil (u8-vec-make (fx+ n 5) 0))))))))
+           (pat-pack maxd maxw ids na nb boxes 1 0 0 0 0 0 (i32-vec-make (fx+ (fx* 2 k) 2) 0)
+                     (i32-vec-make n 0) (i32-vec-make n 0) 0 0 0 0 nil (u8-vec-make (fx+ n 5) 0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; GNU diff compatibility (used by diff-lines-gnu-with and merge3)

@@ -30,11 +30,52 @@
   (def- sort-props-i32-loop ((rxs (list ui/PropI32)) (acc (list ui/PropI32))) -> (list ui/PropI32)
     (if (null rxs) acc (sort-props-i32-loop (cdr rxs) (insert-prop-i32-acc (car rxs) acc nil))))
 
-  ;; Return sorted copy of PropI32 list (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; Return true iff PropI32 list has more than rem elements without walking the entire tail.
+  (def- longer-than-i32? ((xs (list ui/PropI32)) (rem i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx<= rem 0) t)
+      (t (longer-than-i32? (cdr xs) (fx- rem 1)))))
+
+  ;; Wrap each PropI32 into a singleton run in original left-to-right input order.
+  (def- singletons-i32 ((xs (list ui/PropI32)) (acc (list (list ui/PropI32)))) -> (list (list ui/PropI32))
+    (if (null xs) (reverse acc) (singletons-i32 (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two strictly ascending PropI32 runs, keeping earlier (left) element on duplicate prop-id.
+  (def- merge-i32 ((a (list ui/PropI32)) (b (list ui/PropI32)) (acc (list ui/PropI32))) -> (list ui/PropI32)
+    (cond
+      ((null a) (rev-append-i32 acc b))
+      ((null b) (rev-append-i32 acc a))
+      (t
+       (let* ((xa (car a)) (xb (car b))
+              (ka (ui/propi32-prop-id xa)) (kb (ui/propi32-prop-id xb)))
+         (cond
+           ((fx< ka kb) (merge-i32 (cdr a) b (cons xa acc)))
+           ((fx> ka kb) (merge-i32 a (cdr b) (cons xb acc)))
+           (t (merge-i32 (cdr a) (cdr b) (cons xa acc))))))))
+
+  ;; Merge adjacent PropI32 runs pairwise while preserving left-to-right run order for tie-breaking.
+  (def- merge-pairs-i32 ((runs (list (list ui/PropI32)))
+                         (acc (list (list ui/PropI32)))) -> (list (list ui/PropI32))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pairs-i32 (cdr (cdr runs))
+                          (cons (merge-i32 (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up tail-recursive O(N log N) merge sort over PropI32 runs (O(1) stack on Wasm32).
+  (def- merge-runs-i32 ((runs (list (list ui/PropI32)))) -> (list ui/PropI32)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-i32 (merge-pairs-i32 runs nil)))))
+
+  ;; Return sorted copy of PropI32 list with insertion-sort fast path for N <= 16 and stable merge sort above.
   (def sort-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (sort-props-i32-loop (reverse xs) nil)))
+    (cond
+      ((or (null xs) (null (cdr xs))) xs)
+      ((longer-than-i32? xs 16) (merge-runs-i32 (singletons-i32 xs nil)))
+      (t (sort-props-i32-loop (reverse xs) nil))))
 
   ;; Tail-recursive filter for keep-props-i32.
   (def- keep-props-i32-loop ((xs (list ui/PropI32)) (acc (list ui/PropI32))) -> (list ui/PropI32)
@@ -69,11 +110,52 @@
   (def- sort-props-str-loop ((rxs (list ui/PropStr)) (acc (list ui/PropStr))) -> (list ui/PropStr)
     (if (null rxs) acc (sort-props-str-loop (cdr rxs) (insert-prop-str-acc (car rxs) acc nil))))
 
-  ;; Return sorted copy of PropStr list (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; Return true iff PropStr list has more than rem elements without walking the entire tail.
+  (def- longer-than-str? ((xs (list ui/PropStr)) (rem i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx<= rem 0) t)
+      (t (longer-than-str? (cdr xs) (fx- rem 1)))))
+
+  ;; Wrap each PropStr into a singleton run in original left-to-right input order.
+  (def- singletons-str ((xs (list ui/PropStr)) (acc (list (list ui/PropStr)))) -> (list (list ui/PropStr))
+    (if (null xs) (reverse acc) (singletons-str (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge two strictly ascending PropStr runs, keeping earlier (left) element on duplicate prop-id.
+  (def- merge-str ((a (list ui/PropStr)) (b (list ui/PropStr)) (acc (list ui/PropStr))) -> (list ui/PropStr)
+    (cond
+      ((null a) (rev-append-str acc b))
+      ((null b) (rev-append-str acc a))
+      (t
+       (let* ((xa (car a)) (xb (car b))
+              (ka (ui/propstr-prop-id xa)) (kb (ui/propstr-prop-id xb)))
+         (cond
+           ((fx< ka kb) (merge-str (cdr a) b (cons xa acc)))
+           ((fx> ka kb) (merge-str a (cdr b) (cons xb acc)))
+           (t (merge-str (cdr a) (cdr b) (cons xa acc))))))))
+
+  ;; Merge adjacent PropStr runs pairwise while preserving left-to-right run order for tie-breaking.
+  (def- merge-pairs-str ((runs (list (list ui/PropStr)))
+                         (acc (list (list ui/PropStr)))) -> (list (list ui/PropStr))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pairs-str (cdr (cdr runs))
+                          (cons (merge-str (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up tail-recursive O(N log N) merge sort over PropStr runs (O(1) stack on Wasm32).
+  (def- merge-runs-str ((runs (list (list ui/PropStr)))) -> (list ui/PropStr)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-str (merge-pairs-str runs nil)))))
+
+  ;; Return sorted copy of PropStr list with insertion-sort fast path for N <= 16 and stable merge sort above.
   (def sort-props-str ((xs (list ui/PropStr))) -> (list ui/PropStr)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (sort-props-str-loop (reverse xs) nil)))
+    (cond
+      ((or (null xs) (null (cdr xs))) xs)
+      ((longer-than-str? xs 16) (merge-runs-str (singletons-str xs nil)))
+      (t (sort-props-str-loop (reverse xs) nil))))
 
   ;; Tail-recursive filter for keep-props-str.
   (def- keep-props-str-loop ((xs (list ui/PropStr)) (is-field bool) (acc (list ui/PropStr))) -> (list ui/PropStr)
@@ -123,10 +205,56 @@
       ((= (ui/eventbind-handler-id (car rxs)) 0) (sort-binds-loop (cdr rxs) acc))
       (t (sort-binds-loop (cdr rxs) (insert-bind-acc (car rxs) acc nil)))))
 
-  ;; Return sorted copy of EventBind list without its handler-0 entries: am_rt_mk_vnode drops those, so they never
-  ;; reach the snapshot or emit OP_BIND_EVENT.
+  ;; Filter out handler-0 EventBinds while counting retained entries, returning (reversed-kept . count).
+  (def- filter-binds ((xs (list ui/EventBind)) (acc (list ui/EventBind)) (n i64)) -> (pair (list ui/EventBind) i64)
+    (cond
+      ((null xs) (cons acc n))
+      ((fx= (ui/eventbind-handler-id (car xs)) 0) (filter-binds (cdr xs) acc n))
+      (t (filter-binds (cdr xs) (cons (car xs) acc) (fx+ n 1)))))
+
+  ;; Wrap a reversed EventBind list into singleton runs in original left-to-right order without extra reverse.
+  (def- singletons-bind-rev ((rxs (list ui/EventBind)) (acc (list (list ui/EventBind)))) -> (list (list ui/EventBind))
+    (if (null rxs) acc (singletons-bind-rev (cdr rxs) (cons (list (car rxs)) acc))))
+
+  ;; Merge two strictly ascending EventBind runs, keeping earlier (left) element on duplicate ev-kind.
+  (def- merge-bind ((a (list ui/EventBind)) (b (list ui/EventBind)) (acc (list ui/EventBind))) -> (list ui/EventBind)
+    (cond
+      ((null a) (rev-append-bind acc b))
+      ((null b) (rev-append-bind acc a))
+      (t
+       (let* ((xa (car a)) (xb (car b))
+              (ka (ui/eventbind-ev-kind xa)) (kb (ui/eventbind-ev-kind xb)))
+         (cond
+           ((fx< ka kb) (merge-bind (cdr a) b (cons xa acc)))
+           ((fx> ka kb) (merge-bind a (cdr b) (cons xb acc)))
+           (t (merge-bind (cdr a) (cdr b) (cons xa acc))))))))
+
+  ;; Merge adjacent EventBind runs pairwise while preserving left-to-right run order for tie-breaking.
+  (def- merge-pairs-bind ((runs (list (list ui/EventBind)))
+                          (acc (list (list ui/EventBind)))) -> (list (list ui/EventBind))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pairs-bind (cdr (cdr runs))
+                           (cons (merge-bind (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up tail-recursive O(N log N) merge sort over EventBind runs (O(1) stack on Wasm32).
+  (def- merge-runs-bind ((runs (list (list ui/EventBind)))) -> (list ui/EventBind)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-bind (merge-pairs-bind runs nil)))))
+
+  ;; Return sorted copy of EventBind list without its handler-0 entries (insertion sort for N <= 16, merge sort above):
+  ;; am_rt_mk_vnode drops handler-0 entries so they never reach the snapshot or emit OP_BIND_EVENT.
   (def sort-binds ((xs (list ui/EventBind))) -> (list ui/EventBind)
-    (sort-binds-loop (reverse xs) nil))
+    (let* ((f (filter-binds xs nil 0))
+           (rxs (car f))
+           (n (cdr f)))
+      (cond
+        ((fx<= n 1) rxs)
+        ((fx<= n 16) (sort-binds-loop rxs nil))
+        (t (merge-runs-bind (singletons-bind-rev rxs nil))))))
 
   ;; Comparable value of a scalar prop: RGBA and FIELD_ID carry raw u32 bits so respelling never emits SET_PROP_I32.
   (def- prop-i32-bits ((pid i64) (v i64)) -> i64

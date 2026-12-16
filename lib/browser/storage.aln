@@ -151,7 +151,7 @@
 
   ;; Count active storage partitions.
   (def storage-partition-count ((st BrowserStorage)) -> i64
-    (len (map-keys (browserstorage-partitions st))))
+    (len (browserstorage-partitions st)))
 
   (def- clamp-ts ((ts i64)) -> i64
     (cond ((fx< ts -1) -1) ((fx> ts (MAX-SAFE-TS)) (MAX-SAFE-TS)) (t ts)))
@@ -233,14 +233,14 @@
           (cat scheme "://" (registrable-host host))))))
 
   ;; Compute (cons site-part-count site-used-bytes) across all existing partitions belonging to `site-key`.
-  (def- site-usage-go ((parts (map str OriginStore)) (pks (list str)) (site-key str) (cnt i64) (used i64))
-      -> (pair i64 i64)
-    (if (null pks)
-      (cons cnt used)
-      (let* ((pk (car pks))
-             (match? (equal (origin-str-to-site pk) site-key))
-             (ub (if match? (originstore-used-bytes (get parts pk)) 0)))
-        (site-usage-go parts (cdr pks) site-key (if match? (fx+ cnt 1) cnt) (fx+ used ub)))))
+  (def- site-usage ((parts (map str OriginStore)) (site-key str)) -> (pair i64 i64)
+    (map-fold
+      (lambda ((acc (pair i64 i64)) (pk str) (os OriginStore)) -> (pair i64 i64)
+        (if (equal (origin-str-to-site pk) site-key)
+          (cons (fx+ (car acc) 1) (fx+ (cdr acc) (originstore-used-bytes os)))
+          acc))
+      (cons 0 0)
+      parts))
 
   ;; Set key=val in (top-site, frame-origin) partition, enforcing CAP_STORAGE, per-registrable-site partition
   ;; cap (<= 16) & byte cap (<= 1 MiB), 8 B/pair framing overhead, and global 4 MiB ceiling!
@@ -261,17 +261,16 @@
          ((res/Err e) (res/Err e))
          ((res/Ok pk)
           (let* ((parts (browserstorage-partitions st))
-                 (pkeys (map-keys parts))
                  (exists? (has parts pk))
                  (q (if (fx> quota-bytes (MAX-QUOTA-BYTES)) (MAX-QUOTA-BYTES) quota-bytes))
                  (site-key (origin-str-to-site pk))
-                 (su (site-usage-go parts pkeys site-key 0 0))
+                 (su (site-usage parts site-key))
                  (site-cnt (car su))
                  (site-used (cdr su)))
             (cond
               ((fx> (len pk) (MAX-PART-KEY-BYTES))
                (res/Err "ERR_STORAGE_ORIGIN: partition key exceeds 1024 bytes"))
-              ((and (not exists?) (fx>= (len pkeys) (MAX-PARTITIONS)))
+              ((and (not exists?) (fx>= (len parts) (MAX-PARTITIONS)))
                (res/Err "ERR_STORAGE_LIMIT: maximum storage partitions exceeded"))
               ((and (not exists?) (fx>= site-cnt (MAX-PARTITIONS-PER-SITE)))
                (res/Err "ERR_STORAGE_LIMIT: per-site partition cap (16) exceeded"))
@@ -286,7 +285,7 @@
                       (next-used (fx+ (fx- (originstore-used-bytes os) old-bytes) new-bytes))
                       (next-site-used (fx+ (fx- site-used old-bytes) new-bytes))
                       (next-total (fx+ (fx- (browserstorage-total-bytes st) old-bytes) new-bytes))
-                      (next-keys (if had-key? (len (map-keys kv)) (fx+ (len (map-keys kv)) 1))))
+                      (next-keys (if had-key? (len kv) (fx+ (len kv) 1))))
                  (cond
                    ((fx> next-keys (originstore-max-keys os))
                     (res/Err "ERR_STORAGE_QUOTA: partition key count quota exceeded"))
@@ -783,7 +782,7 @@
                                          (p1 (vec-ref kvres 2))
                                          (tot1 (fx+ tot used))
                                          (site-key (origin-str-to-site pk))
-                                         (su (site-usage-go parts (map-keys parts) site-key 0 0)))
+                                         (su (site-usage parts site-key)))
                                     (cond
                                       ((fx>= (car su) (MAX-PARTITIONS-PER-SITE))
                                        (res/Err "ERR_STORAGE_SNAP: per-site partition cap exceeded"))
@@ -1051,14 +1050,13 @@
        (res/Err "ERR_WAL_IMPORT: KV value exceeds ceiling in WAL"))
       (t
        (let* ((parts (browserstorage-partitions st))
-              (pkeys (map-keys parts))
               (exists? (has parts pk))
               (site-key (origin-str-to-site pk))
-              (su (site-usage-go parts pkeys site-key 0 0))
+              (su (site-usage parts site-key))
               (site-cnt (car su))
               (site-used (cdr su)))
          (cond
-           ((and (not exists?) (fx>= (len pkeys) (MAX-PARTITIONS)))
+           ((and (not exists?) (fx>= (len parts) (MAX-PARTITIONS)))
             (res/Err "ERR_WAL_IMPORT: maximum storage partitions exceeded"))
            ((and (not exists?) (fx>= site-cnt (MAX-PARTITIONS-PER-SITE)))
             (res/Err "ERR_WAL_IMPORT: per-site partition cap exceeded"))
@@ -1072,7 +1070,7 @@
                    (next-u (fx+ (fx- (originstore-used-bytes os) old-b) new-b))
                    (next-su (fx+ (fx- site-used old-b) new-b))
                    (next-tot (fx+ (fx- (browserstorage-total-bytes st) old-b) new-b))
-                   (next-kc (if had-key? (len (map-keys kv)) (fx+ (len (map-keys kv)) 1))))
+                   (next-kc (if had-key? (len kv) (fx+ (len kv) 1))))
               (cond
                 ((fx> next-kc (originstore-max-keys os))
                  (res/Err "ERR_WAL_IMPORT: partition key count quota exceeded"))

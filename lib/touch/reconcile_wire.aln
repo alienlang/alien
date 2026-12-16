@@ -5,7 +5,6 @@
 ;;; i64-vec / !i64-vec FBIP buffers, and map i64 i64 position tables.
 
 (module touch.reconcile_wire
-  (import result :as res)
   (export
     int-in-list? index-of-int remove-int insert-int-at max2
     ht-pow2 ht-nz-put ht-nz-get ht-gen-put
@@ -203,22 +202,48 @@
                  (plan-moves-bit-vec mb id-base in-lis bit2 (fx- idx 1) k
                                      active-r end-cnt (cons (cons u tidx) acc))))))))))
 
-  ;; Preserve the public helper's list-splice semantics for non-permutations
-  ;; and non-monotonic anchors, which the tree reconciler never produces.
-  (def plan-moves-rtl ((rev-target (list i64)) (cur (list i64)) (right-anchor i64)
-                       (lis-ids (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  ;; Exact list-splice fallback for non-permutations, non-monotonic anchors, or right-anchor != -1.
+  (def- plan-moves-rtl-slow ((rev-target (list i64)) (cur (list i64)) (right-anchor i64)
+                             (lis-ids (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null rev-target)
       (reverse acc)
       (let ((u (car rev-target)))
         (if (int-in-list? u lis-ids)
-          (plan-moves-rtl (cdr rev-target) cur u lis-ids acc)
+          (plan-moves-rtl-slow (cdr rev-target) cur u lis-ids acc)
           (let* ((cur1 (remove-int u cur nil))
                  (tidx (if (= right-anchor -1)
                          (len cur1)
                          (index-of-int right-anchor cur1 0)))
                  (cur2 (insert-int-at u tidx cur1 nil)))
-            (plan-moves-rtl (cdr rev-target) cur2 u lis-ids
-                            (cons (cons u tidx) acc)))))))
+            (plan-moves-rtl-slow (cdr rev-target) cur2 u lis-ids
+                                 (cons (cons u tidx) acc)))))))
+
+  ;; Plan exact right-to-left move sequence in O(N log N) via Fenwick-tree plan-moves-bit-vec
+  ;; for permutations with monotonic LIS anchors, falling back to exact list-splice semantics otherwise.
+  (def plan-moves-rtl ((rev-target (list i64)) (cur (list i64)) (right-anchor i64)
+                       (lis-ids (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev-target)
+      (reverse acc)
+      (let ((k (len cur)))
+        (if (or (not (fx= right-anchor -1)) (fx<= k 1) (not (fx= k (len rev-target))))
+          (plan-moves-rtl-slow rev-target cur right-anchor lis-ids acc)
+          (let* ((cap (ht-pow2 4 (fxshl k 1)))
+                 (mask (fx- cap 1))
+                 (status-slot (fxshl cap 1))
+                 (pos-ht (build-id-pos-ht cur 0 mask status-slot
+                                          (i64-vec-make (fx+ status-slot 1) -1))))
+            ;; The original planner reserves -1 for end-of-list and falls back on duplicates.
+            (if (fx= (i64-vec-ref pos-ht status-slot) 1)
+              (plan-moves-rtl-slow rev-target cur right-anchor lis-ids acc)
+              (let* ((in-lis (mark-lis-from-ids lis-ids pos-ht mask (i64-vec-make k 0)))
+                     (mb (prep-rev-target-mb rev-target pos-ht mask in-lis
+                                             (i64-vec-make k 0) (fx- k 1) k k
+                                             (i64-vec-make (fx+ (fxshl k 1) 1) 0))))
+                (if (fx= (i64-vec-ref mb (fxshl k 1)) 1)
+                  (plan-moves-rtl-slow rev-target cur right-anchor lis-ids acc)
+                  (plan-moves-bit-vec mb k in-lis
+                                      (bit-init (i64-vec-make (fx+ k 1) 0) 1 k)
+                                      (fx- k 1) k -1 0 acc)))))))))
 
   ;; Next power of two >= min-cap (always >= 4) for 50%-load open-addressed i64-vec tables (bounded at 2^59, no 61-bit shift wrap).
   (def ht-pow2 ((cap i64) (min-cap i64)) -> i64
@@ -335,38 +360,29 @@
           (mark-lis-from-ids (cdr lis-ids) pos-ht mask (i64-vec-set marks p 1))
           (mark-lis-from-ids (cdr lis-ids) pos-ht mask marks)))))
 
-  ;; Translate target IDs to positions, checking uniqueness and ordered anchors.
-  (def- prep-target-pos ((tids (list i64)) (pos-ht i64-vec) (mask i64) (in-lis i64-vec)
-                         (seen !i64-vec) (prev-lis i64) (rev-pos (list i64))) -> (res/Option (list i64))
-    (if (null tids)
-      (res/Some rev-pos)
-      (let ((pos (ht-get pos-ht mask (car tids))))
-        (if (or (< pos 0) (= (i64-vec-ref seen pos) 1))
-          (res/None)
-          (let ((anchor (= (i64-vec-ref in-lis pos) 1)))
-            (if (and anchor (<= pos prev-lis))
-              (res/None)
-              (prep-target-pos (cdr tids) pos-ht mask in-lis (i64-vec-set seen pos 1)
-                               (if anchor pos prev-lis) (cons pos rev-pos))))))))
+  ;; Fill mb[0..k-1] with cur positions and mb[k..2k-1] with node IDs from rev-target in O(k),
+  ;; setting mb[2k]=1 if rev-target is not a valid permutation or violates monotonic LIS anchors.
+  (def- prep-rev-target-mb ((rids (list i64)) (pos-ht i64-vec) (mask i64) (in-lis i64-vec)
+                            (seen !i64-vec) (idx i64) (k i64) (prev-lis i64)
+                            (mb !i64-vec)) -> !i64-vec
+    (cond
+      ((null rids) (if (fx= idx -1) mb (i64-vec-set mb (fxshl k 1) 1)))
+      ((fx< idx 0) (i64-vec-set mb (fxshl k 1) 1))
+      (t
+       (let* ((u (car rids))
+              (pos (ht-get pos-ht mask u)))
+         (if (or (fx< pos 0) (fx= (i64-vec-ref seen pos) 1))
+           (i64-vec-set mb (fxshl k 1) 1)
+           (let ((anchor (fx= (i64-vec-ref in-lis pos) 1)))
+             (if (and anchor (fx>= pos prev-lis))
+               (i64-vec-set mb (fxshl k 1) 1)
+               (let* (((seen1 !i64-vec) (i64-vec-set seen pos 1))
+                      ((mb1 !i64-vec) (i64-vec-set mb idx pos))
+                      ((mb2 !i64-vec) (i64-vec-set mb1 (fx+ k idx) u)))
+                 (prep-rev-target-mb (cdr rids) pos-ht mask in-lis seen1
+                                     (fx- idx 1) k (if anchor pos prev-lis) mb2)))))))))
 
   ;; Plan exact right-to-left neighbor-anchor OP_MOVE_CHILD sequence for retained children.
   (def plan-child-moves ((cur-ids (list i64)) (target-ids (list i64))
                          (lis-ids (list i64))) -> (list (pair i64 i64))
-    (let ((k (len cur-ids))
-          (rev-target (reverse target-ids)))
-      (if (or (<= k 1) (not (= k (len target-ids))))
-        (plan-moves-rtl rev-target cur-ids -1 lis-ids nil)
-        (let* ((cap (ht-pow2 4 (fxshl k 1)))
-               (mask (fx- cap 1))
-               (status-slot (fxshl cap 1))
-               (pos-ht (build-id-pos-ht cur-ids 0 mask status-slot
-                                        (i64-vec-make (fx+ status-slot 1) -1))))
-          ;; The original planner reserves -1 for end-of-list and falls back on duplicates.
-          (if (= (i64-vec-ref pos-ht status-slot) 1)
-            (plan-moves-rtl rev-target cur-ids -1 lis-ids nil)
-            (let ((in-lis (mark-lis-from-ids lis-ids pos-ht mask (i64-vec-make k 0))))
-              (match (prep-target-pos target-ids pos-ht mask in-lis (i64-vec-make k 0) -1 nil)
-                ((res/None) (plan-moves-rtl rev-target cur-ids -1 lis-ids nil))
-                ((res/Some rev-pos)
-                 (plan-moves-bit rev-target rev-pos in-lis
-                                 (bit-init (i64-vec-make (fx+ k 1) 0) 1 k) k -1 0 nil))))))))))
+    (plan-moves-rtl (reverse target-ids) cur-ids -1 lis-ids nil)))

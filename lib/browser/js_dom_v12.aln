@@ -49,35 +49,17 @@
   (def webstorage-opaque? ((origin-key str)) -> bool
     (or (fx= (len origin-key) 0) (equal origin-key "null")))
 
-  ;; Sum key + value byte lengths across a WebStorage map.
-  (def- ws-bytes-go ((m (map str str)) (ks (list str)) (acc i64)) -> i64
-    (if (null ks)
-      acc
-      (let ((k (car ks)))
-        (ws-bytes-go m (cdr ks) (fx+ acc (fx+ (len k) (len (get m k))))))))
-
-  ;; Total key + value bytes stored in WebStorage map `m`.
+  ;; Total key + value bytes stored in WebStorage map `m` (zero-alloc unordered fold).
   (def webstorage-total-bytes ((m (map str str))) -> i64
-    (ws-bytes-go m (map-keys m) 0))
+    (map-fold (lambda ((acc i64) (k str) (v str)) -> i64 (fx+ acc (fx+ (len k) (len v)))) 0 m))
 
   ;; Number of keys stored in WebStorage map `m`.
   (def webstorage-length ((m (map str str))) -> i64
-    (len (map-keys m)))
+    (len m))
 
   ;; Retrieve value for key `k` from WebStorage map `m`, or `nil` if absent.
   (def webstorage-get ((m (map str str)) (k str)) -> (? str)
     (if (has m k) (get m k) nil))
-
-  ;; Insert `s` into ascending lexicographic order (for deterministic `Storage.key(i)`).
-  (def- insert-str-sorted ((s str) (xs (list str))) -> (list str)
-    (cond
-      ((null xs) (list s))
-      ((let ((c (d11/str-cmp-op "<" s (car xs)))) (and (not (null c)) c)) (cons s xs))
-      (t (cons (car xs) (insert-str-sorted s (cdr xs))))))
-
-  ;; Sort key list lexicographically (bounded <= 128 keys).
-  (def- sort-str-list ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (sort-str-list (cdr xs) (insert-str-sorted (car xs) acc))))
 
   ;; Return the `idx`-th element of `xs`, or `nil` if out of range.
   (def- nth-str ((xs (list str)) (idx i64)) -> (? str)
@@ -85,15 +67,15 @@
           ((fx= idx 0) (car xs))
           (t (nth-str (cdr xs) (fx- idx 1)))))
 
-  ;; Deterministic `Storage.key(idx)` lookup (returns `nil` when `idx` is out of bounds).
+  ;; Deterministic `Storage.key(idx)` lookup using canonical bytewise-sorted `map-keys` (nil when out of bounds).
   (def webstorage-key ((m (map str str)) (idx i64)) -> (? str)
-    (if (fx< idx 0) nil (nth-str (sort-str-list (map-keys m) nil) idx)))
+    (if (or (fx< idx 0) (fx>= idx (len m))) nil (nth-str (map-keys m) idx)))
 
   ;; Strict fail-closed `Storage.setItem(k, v)` enforcing 128-key, 256 B key, 16 KiB val, and 256 KiB origin quotas
   ;; backed by Lean-verified `vs/sec-webstorage-quota-ok`.
   (def webstorage-set ((m (map str str)) (k str) (v str)) -> (res/Result (map str str) str)
     (let* ((kl (len k)) (vl (len v)) (ex? (has m k))
-           (cnt (len (map-keys m)))
+           (cnt (len m))
            (next-cnt (if ex? cnt (fx+ cnt 1)))
            (old-b (if ex? (fx+ kl (len (get m k))) 0))
            (base-b (fx- (webstorage-total-bytes m) old-b))

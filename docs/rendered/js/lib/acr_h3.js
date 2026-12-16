@@ -2929,7 +2929,7 @@ function acr_h3__untrack(active, p) {
 // local
 /** @param {q.Quicconn} c @param {ReadonlyMap<Pid<AcrH3__H3WkCmd>, bigint>} active @param {bigint} deadline @param {AcrH3__H3Budget} bud @caps (!io !actors) @returns {boolean} */
 function acr_h3__connDrain(c, active, deadline, bud) {
-  if (((al_len(mapKeys(active)) === 0n) || (sysTimeNs() >= deadline))) {
+  if (((al_len(active) === 0n) || (sysTimeNs() >= deadline))) {
     return q.quicClose(c, 256n, "server shutdown");
   } else {
     const __xar_msg = recvTimeout(50n); // recv-match

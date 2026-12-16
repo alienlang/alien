@@ -509,7 +509,7 @@
                (cond
                  ((or (null ver) (null seq) (null w) (null h) (null bg) (null mh)
                       (not (vecp cs)) (fx> (len cs) (DISPLAY-COMPACT-MAX-CMDS))
-                      (not (fx= (len (map-keys obj)) 7)))
+                      (not (fx= (len obj) 7)))
                   (res/Err "ERR_COMPOSITOR: compact frame header invalid or exceeds 48 cmds"))
                  ((not (blim/budget-pixel-ok? w h (blim/browserlimits-max-viewport-pixels l)))
                   (res/Err "ERR_LIMIT: viewport exceeds max_viewport_pixels"))

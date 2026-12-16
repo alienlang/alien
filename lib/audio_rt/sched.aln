@@ -1200,8 +1200,8 @@
       (make-schedstate nil 0 (ev/slab-of k) 0 0 0 (vec-make cap zero-ev) (map) (map) (map) (map)
                        (vec-make (STAT-COUNT) 0) (map))))
 
-  ;; Write a list of values into a vector from index 0.
-  (def- vec-from-list ((vs (list ev/Val)) (v (vec ev/Val)) (i i64)) -> (vec ev/Val)
+  ;; Write a list of values into a vector from index 0 in place.
+  (def- vec-from-list ((vs (list ev/Val)) (v (!vec ev/Val)) (i i64)) -> (vec ev/Val)
     (if (null vs) v (vec-from-list (cdr vs) (vec-set v i (car vs)) (fx+ i 1))))
 
   ;; Apply all ResetInit entries to a slab.
@@ -1209,14 +1209,16 @@
     (if (null rs) sl
       (let* ((ri (car rs)) (cur (ev/slab-get sl (resetinit-region ri))))
         (if (null cur) (apply-resets (cdr rs) sl)
-          (apply-resets (cdr rs) (ev/slab-put sl (resetinit-region ri) (vec-from-list (resetinit-values ri) cur 0)))))))
+          (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
+            (apply-resets (cdr rs) (ev/slab-put sl (resetinit-region ri) (vec-from-list (resetinit-values ri) v0 0))))))))
 
   ;; Apply all ConstInit entries to a slab.
   (def- apply-consts ((cs (list ConstInit)) (sl ev/Slab)) -> ev/Slab
     (if (null cs) sl
       (let* ((ci (car cs)) (cur (ev/slab-get sl (constinit-region ci))))
         (if (null cur) (apply-consts (cdr cs) sl)
-          (apply-consts (cdr cs) (ev/slab-put sl (constinit-region ci) (vec-from-list (constinit-values ci) cur 0)))))))
+          (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
+            (apply-consts (cdr cs) (ev/slab-put sl (constinit-region ci) (vec-from-list (constinit-values ci) v0 0))))))))
 
   ;; Write default values of every parameter into the slab.
   (def- init-params ((ps (list ParamSpec)) (sl ev/Slab)) -> ev/Slab
@@ -1237,25 +1239,28 @@
   (def- write-table-data ((sl ev/Slab) (tb TableSpec) (data (list f64))) -> ev/Slab
     (let ((cur (ev/slab-get sl (tablespec-region tb))))
       (if (null cur) sl
-        (let* ((v1 (write-f32-list cur data 0))
+        (let* (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur)))
+               ((v1 (!vec ev/Val)) (write-f32-list v0 data 0))
                (v2 (mirror-f32 v1 0 (tablespec-length tb) (tablespec-mirror tb))))
           (ev/slab-put sl (tablespec-region tb) v2)))))
 
-  ;; Write f32-rounded values from `xs` starting at index `i`.
-  (def- write-f32-list ((v (vec ev/Val)) (xs (list f64)) (i i64)) -> (vec ev/Val)
+  ;; Write f32-rounded values from `xs` starting at index `i` in place.
+  (def- write-f32-list ((v (!vec ev/Val)) (xs (list f64)) (i i64)) -> (!vec ev/Val)
     (if (null xs) v (write-f32-list (vec-set v i (ev/VF (fe/f32-round (car xs)))) (cdr xs) (fx+ i 1))))
 
-  ;; Mirror elements `0 .. m - 1` onto `len .. len + m - 1`.
-  (def- mirror-f32 ((v (vec ev/Val)) (k i64) (base i64) (m i64)) -> (vec ev/Val)
+  ;; Mirror elements `0 .. m - 1` onto `len .. len + m - 1` in place.
+  (def- mirror-f32 ((v (!vec ev/Val)) (k i64) (base i64) (m i64)) -> (vec ev/Val)
     (if (fx>= k m) v (mirror-f32 (vec-set v (fx+ base k) (vec-ref v k)) (fx+ k 1) base m)))
 
   ;; Write logical-order coefficients into a bank region using `log-to-phys`.
   (def- write-bank-phys ((sl ev/Slab) (rn str) (l2p (list i64)) (vals (list f64))) -> ev/Slab
     (let ((cur (ev/slab-get sl rn)))
-      (if (null cur) sl (ev/slab-put sl rn (write-bank-phys-loop cur l2p vals)))))
+      (if (null cur) sl
+        (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
+          (ev/slab-put sl rn (write-bank-phys-loop v0 l2p vals))))))
 
-  ;; Loop writing logical values at their physical indices.
-  (def- write-bank-phys-loop ((v (vec ev/Val)) (l2p (list i64)) (vals (list f64))) -> (vec ev/Val)
+  ;; Loop writing logical values at their physical indices in place.
+  (def- write-bank-phys-loop ((v (!vec ev/Val)) (l2p (list i64)) (vals (list f64))) -> (vec ev/Val)
     (if (null l2p) v
       (write-bank-phys-loop (vec-set v (car l2p) (ev/VF (fe/f32-round (car vals)))) (cdr l2p) (cdr vals))))
 
@@ -1305,57 +1310,79 @@
            (s2 (sync-sched-region p st s1)))
       s2))
 
+  ;; Copy stats counters into an owned `_adsp_stats` buffer in place.
+  (def- sync-stats-loop ((v (!vec ev/Val)) (sv (vec int)) (i i64) (n i64)) -> (vec ev/Val)
+    (if (fx>= i n) v
+      (sync-stats-loop (vec-set v i (ev/VI (vec-ref sv i))) sv (fx+ i 1) n)))
+
   ;; Copy stats counters into `_adsp_stats`.
   (def- sync-stats-vec ((sl ev/Slab) (rn str) (sv (vec int)) (i i64)) -> ev/Slab
     (let ((cur (ev/slab-get sl rn)))
-      (if (or (null cur) (fx>= i (STAT-COUNT))) sl
-        (sync-stats-vec (ev/slab-put sl rn (vec-set cur i (ev/VI (vec-ref sv i)))) rn sv (fx+ i 1)))))
+      (if (null cur) sl
+        (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
+          (ev/slab-put sl rn (sync-stats-loop v0 sv i (STAT-COUNT)))))))
+
+  ;; Count SKBlock steps in `sts` to locate control counter slots in `_adsp_sched`.
+  (def- count-block-steps ((sts (list ir/Step)) (acc i64)) -> i64
+    (if (null sts) acc
+      (match (ir/step-kind (car sts))
+        ((ir/SKBlock _) (count-block-steps (cdr sts) (fx+ acc 1)))
+        (_ (count-block-steps (cdr sts) acc)))))
+
+  ;; Count SKControl steps in `sts` to locate bank runtime slots in `_adsp_sched`.
+  (def- count-ctrl-steps ((sts (list ir/Step)) (acc i64)) -> i64
+    (if (null sts) acc
+      (match (ir/step-kind (car sts))
+        ((ir/SKControl _) (count-ctrl-steps (cdr sts) (fx+ acc 1)))
+        (_ (count-ctrl-steps (cdr sts) acc)))))
 
   ;; Write scheduler words into `_adsp_sched` (sample_rate, delay cursors, block ctrs, ctrl ctrs, bank rt).
   (def- sync-sched-region ((p Program) (st SchedState) (sl ev/Slab)) -> ev/Slab
     (let ((cur (ev/slab-get sl (program-sched p))))
       (if (null cur) sl
-        (let* ((v0 (vec-set cur 0 (ev/VI (ev/wrap32 (schedstate-rate st)))))
-               (p1 (write-delay-words v0 (program-delays p) (schedstate-cursors st) 1))
-               (p2 (write-block-words (car p1) (ir/kernel-steps (program-kernel p)) 0 (schedstate-block-ctrs st) (cdr p1)))
-               (p3 (write-ctrl-words (car p2) (ir/kernel-steps (program-kernel p)) 0 (schedstate-ctrl-ctrs st) (cdr p2)))
-               (v4 (write-bank-words (car p3) (program-banks p) (schedstate-banks st) (cdr p3))))
+        (let* ((ds (program-delays p))
+               (sts (ir/kernel-steps (program-kernel p)))
+               (i1 (fx+ 1 (len ds)))
+               (i2 (fx+ i1 (count-block-steps sts 0)))
+               (i3 (fx+ i2 (count-ctrl-steps sts 0)))
+               ((v0 (!vec ev/Val)) (vec-set (vec-sub cur 0 (len cur)) 0 (ev/VI (ev/wrap32 (schedstate-rate st)))))
+               ((v1 (!vec ev/Val)) (write-delay-words v0 ds (schedstate-cursors st) 1))
+               ((v2 (!vec ev/Val)) (write-block-words v1 sts 0 (schedstate-block-ctrs st) i1))
+               ((v3 (!vec ev/Val)) (write-ctrl-words v2 sts 0 (schedstate-ctrl-ctrs st) i2))
+               (v4 (write-bank-words v3 (program-banks p) (schedstate-banks st) i3)))
           (ev/slab-put sl (program-sched p) v4)))))
 
-  ;; Write delay cursors into `_adsp_sched`.
-  (def- write-delay-words ((v (vec ev/Val)) (ds (list DelaySpec)) (cs (map str i64)) (i i64)) -> (pair (vec ev/Val) i64)
-    (if (null ds) (cons v i)
+  ;; Write delay cursors into `_adsp_sched` in place.
+  (def- write-delay-words ((v (!vec ev/Val)) (ds (list DelaySpec)) (cs (map str i64)) (i i64)) -> (!vec ev/Val)
+    (if (null ds) v
       (let ((c (or (map-get cs (delayspec-region (car ds))) 0)))
         (write-delay-words (vec-set v i (ev/VI c)) (cdr ds) cs (fx+ i 1)))))
 
-  ;; Write block fill counters into `_adsp_sched`.
-  (def- write-block-words ((v (vec ev/Val)) (sts (list ir/Step)) (si i64) (bc (map i64 i64)) (i i64))
-      -> (pair (vec ev/Val) i64)
-    (if (null sts) (cons v i)
+  ;; Write block fill counters into `_adsp_sched` in place.
+  (def- write-block-words ((v (!vec ev/Val)) (sts (list ir/Step)) (si i64) (bc (map i64 i64)) (i i64)) -> (!vec ev/Val)
+    (if (null sts) v
       (match (ir/step-kind (car sts))
         ((ir/SKBlock _)
          (write-block-words (vec-set v i (ev/VI (or (map-get bc si) 0))) (cdr sts) (fx+ si 1) bc (fx+ i 1)))
         (_ (write-block-words v (cdr sts) (fx+ si 1) bc i)))))
 
-  ;; Write control phase counters into `_adsp_sched`.
-  (def- write-ctrl-words ((v (vec ev/Val)) (sts (list ir/Step)) (si i64) (cc (map i64 i64)) (i i64))
-      -> (pair (vec ev/Val) i64)
-    (if (null sts) (cons v i)
+  ;; Write control phase counters into `_adsp_sched` in place.
+  (def- write-ctrl-words ((v (!vec ev/Val)) (sts (list ir/Step)) (si i64) (cc (map i64 i64)) (i i64)) -> (!vec ev/Val)
+    (if (null sts) v
       (match (ir/step-kind (car sts))
         ((ir/SKControl _)
          (write-ctrl-words (vec-set v i (ev/VI (or (map-get cc si) 0))) (cdr sts) (fx+ si 1) cc (fx+ i 1)))
         (_ (write-ctrl-words v (cdr sts) (fx+ si 1) cc i)))))
 
-  ;; Write bank runtime words into `_adsp_sched`.
-  (def- write-bank-words ((v (vec ev/Val)) (bs (list BankSpec)) (bm (map i64 BankRt)) (i i64)) -> (vec ev/Val)
+  ;; Write bank runtime words into `_adsp_sched` in place.
+  (def- write-bank-words ((v (!vec ev/Val)) (bs (list BankSpec)) (bm (map i64 BankRt)) (i i64)) -> (vec ev/Val)
     (if (null bs) v
-      (let ((br (or (map-get bm (bankspec-id (car bs))) (make-bankrt 0 nil 0 nil))))
-        (write-bank-words
-          (vec-set (vec-set (vec-set (vec-set v i (ev/VI (bankrt-active br)))
-                                     (fx+ i 1) (ev/VI (if (bankrt-fading br) 1 0)))
-                            (fx+ i 2) (ev/VI (bankrt-prog br)))
-                   (fx+ i 3) (ev/VI (if (bankrt-has-pending br) 1 0)))
-          (cdr bs) bm (fx+ i 4)))))
+      (let* ((br (or (map-get bm (bankspec-id (car bs))) (make-bankrt 0 nil 0 nil)))
+             ((v1 (!vec ev/Val)) (vec-set v i (ev/VI (bankrt-active br))))
+             ((v2 (!vec ev/Val)) (vec-set v1 (fx+ i 1) (ev/VI (if (bankrt-fading br) 1 0))))
+             ((v3 (!vec ev/Val)) (vec-set v2 (fx+ i 2) (ev/VI (bankrt-prog br))))
+             ((v4 (!vec ev/Val)) (vec-set v3 (fx+ i 3) (ev/VI (if (bankrt-has-pending br) 1 0)))))
+        (write-bank-words v4 (cdr bs) bm (fx+ i 4)))))
 
   ;; `<p>_init(slab, sample_rate)`: validates `sample_rate`, zeros and resets every region, and sets `init = true`.
   ;; On a rejected rate, returns `prev` unchanged (matching section 5.6 zero-write on rejection).
@@ -1407,7 +1434,9 @@
              (r (ir/kernel-find-region (program-kernel p) rn))
              (ri (find-reset (program-resets p) rn)))
         (if (null r) (reset-named-states p (cdr ns) sl)
-          (let ((nv (if (null ri) (ev/region-zero r) (vec-from-list (resetinit-values ri) (ev/region-zero r) 0))))
+          (let ((nv (if (null ri) (ev/region-zero r)
+                      (let* ((z (ev/region-zero r)) ((v0 (!vec ev/Val)) (vec-sub z 0 (len z))))
+                        (vec-from-list (resetinit-values ri) v0 0)))))
             (reset-named-states p (cdr ns) (ev/slab-put sl rn nv)))))))
 
   ;; Find ResetInit for region `rn`, or nil.
