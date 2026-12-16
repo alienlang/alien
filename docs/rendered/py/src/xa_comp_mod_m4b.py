@@ -3792,24 +3792,10 @@ def xa_air_m4b_o1_trapfree_insts_p(insts, i, n, vt):
         ins = al_vec_ref(insts, i)
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        ok = (True if (al_equal(op, "h.const") or
-            al_equal(op, "h.f64.box") or
-            al_equal(op, "h.null?") or
-            al_equal(op, "h.truthy?") or
-            al_equal(op, "h.eq") or
-            al_equal(op, "h.fx.add") or
-            al_equal(op, "h.fx.sub") or
-            al_equal(op, "h.fx.mul") or
-            al_equal(op, "h.fx.and") or
-            al_equal(op, "h.fx.or") or
-            al_equal(op, "h.fx.xor") or
-            al_equal(op, "h.fx.shl") or
-            al_equal(op, "h.fx.shr") or
-            al_equal(op, "h.fx.lt") or
-            al_equal(op, "h.fx.le") or
-            al_equal(op, "h.fx.gt") or
-            al_equal(op, "h.fx.ge") or
-            al_equal(op, "h.fx.eq")) else ((
+        ok = (True if al_truthy(xa_set_has(
+            op,
+            " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+        )) else ((
             lambda v:
                 (
                     lambda ve:
@@ -3829,40 +3815,10 @@ def xa_air_m4b_o1_trapfree_insts_p(insts, i, n, vt):
         )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.f64.unbox") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (True if (al_equal(op, "l.load") and
             al_num_eq(xa_list_len(args), 3) and
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
-            al_equal(xa_air_v_op_arg1(nth(1, args)), "__xa_sv")) else ((
-            lambda rtn:
-                (
-                    al_equal(rtn, "rt_b_f64_add") or
-                    (
-                        al_equal(rtn, "rt_b_f64_sub") or
-                        (
-                            al_equal(rtn, "rt_b_f64_mul") or
-                            (
-                                al_equal(rtn, "rt_b_f64_div") or
-                                (
-                                    al_equal(rtn, "rt_b_f64_sqrt") or
-                                    (
-                                        al_equal(rtn, "rt_b_f64_floor") or
-                                        (
-                                            al_equal(rtn, "rt_b_f64_ceil") or
-                                            (
-                                                al_equal(rtn, "rt_b_f64_trunc") or
-                                                (
-                                                    al_equal(rtn, "rt_b_f64_lt") or
-                                                    (
-                                                        al_equal(rtn, "rt_b_f64_gt") or
-                                                        (al_equal(rtn, "rt_b_f64_eq") or (al_equal(rtn, "rt_b_null") or al_equal(rtn, "rt_b_eq")))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-        )(str(xa_air_v_op_arg1(head(args)))) if (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else None))))
+            al_equal(xa_air_v_op_arg1(nth(1, args)), "__xa_sv")) else (xa_set_has(
+            str(xa_air_v_op_arg1(head(args))),
+            " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+        ) if (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) else None))))
         if al_truthy(ok):
             return xa_air_m4b_o1_trapfree_insts_p(insts, al_wrap((i + 1)), n, vt)
         else:

@@ -2055,99 +2055,9 @@ function xaAirLLetBindName(b) {
 
 /** Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps. */
 function xaAirLSpecialFormP(hn) {
-  return (
-    al_equal(hn, "quote") ||
-    (
-      al_equal(hn, "__xa_vec_lit") ||
-      (
-        al_equal(hn, "__xa_uniq") ||
-        (
-          al_equal(hn, "__xa_while") ||
-          (
-            al_equal(hn, "__xa_setq") ||
-            (
-              al_equal(hn, "__xa_raw_f64_struct") ||
-              (
-                al_equal(hn, "__xa_raw_f64_ref") ||
-                (
-                  al_equal(hn, "__xa_raw_i64_struct") ||
-                  (
-                    al_equal(hn, "__xa_raw_i64_ref") ||
-                    (
-                      al_equal(hn, "__xa_plain_vec_p") ||
-                      (
-                        al_equal(hn, "__xa_raw_f64_struct_p") ||
-                        (
-                          al_equal(hn, "__xa_raw_i64_struct_p") ||
-                          (
-                            al_equal(hn, "__xa_lam_ret") ||
-                            (
-                              al_equal(hn, "lambda") ||
-                              (
-                                al_equal(hn, "->>") ||
-                                (
-                                  al_equal(hn, "progn") ||
-                                  (
-                                    al_equal(hn, "let") ||
-                                    (
-                                      al_equal(hn, "let*") ||
-                                      (
-                                        al_equal(hn, "if") ||
-                                        (
-                                          al_equal(hn, "cond") ||
-                                          (
-                                            al_equal(hn, "case") ||
-                                            (
-                                              al_equal(hn, "and") ||
-                                              (
-                                                al_equal(hn, "or") ||
-                                                (
-                                                  al_equal(hn, "values") ||
-                                                  (
-                                                    al_equal(hn, "mv-let") ||
-                                                    (
-                                                      al_equal(hn, "bind") ||
-                                                      (
-                                                        al_equal(hn, "with-arena") ||
-                                                        (
-                                                          al_equal(hn, "catch-return") ||
-                                                          (
-                                                            al_equal(hn, "return-val") ||
-                                                            (
-                                                              al_equal(hn, "def") ||
-                                                              (
-                                                                al_equal(hn, "def-") ||
-                                                                (al_equal(hn, "defun") || (al_equal(hn, "defun-local") || al_equal(hn, "export")))
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    hn,
+    " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "
   );
 }
 
@@ -3169,20 +3079,10 @@ function xaAirLExactMvLoop(stk, n, fnRetMap, sigs, exactM) {
     } else {
       const hn = symbolToString(head(e));
       const args = tail(e);
-      if ((al_equal(hn, "quote") ||
-        al_equal(hn, "lambda") ||
-        al_equal(hn, "values") ||
-        al_equal(hn, "__xa_vec_lit") ||
-        al_equal(hn, "__xa_while") ||
-        al_equal(hn, "__xa_setq") ||
-        al_equal(hn, "__xa_raw_f64_struct") ||
-        al_equal(hn, "__xa_raw_f64_ref") ||
-        al_equal(hn, "__xa_raw_i64_struct") ||
-        al_equal(hn, "__xa_raw_i64_ref") ||
-        al_equal(hn, "__xa_plain_vec_p") ||
-        al_equal(hn, "__xa_raw_f64_struct_p") ||
-        al_equal(hn, "__xa_raw_i64_struct_p") ||
-        al_equal(hn, "__xa_lam_ret"))) {
+      if (al_truthy(xaSetHas(
+        hn,
+        " quote lambda values __xa_vec_lit __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret "
+      ))) {
         return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM);
       } else if (al_equal(hn, "__xa_uniq")) {
         return xaAirLExactMvLoop((pairp(tail(args)) ? cons([sym("tail"), nth(1n, args), env, null], rem) : rem), n, fnRetMap, sigs, exactM);

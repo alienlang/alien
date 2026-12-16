@@ -651,19 +651,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Non-safepoint non-call ops that only need their own operand deps flushed (everything else flushes all pending defs).
 // local
 [[nodiscard]] AlVal xa_air_r2ss_no_barrier_p(auto op) {
-  return (al_equal(op, "l.storex") ||
-    al_equal(op, "l.store") ||
-    al_equal(op, "l.loadx") ||
-    al_equal(op, "l.load") ||
-    al_equal(op, "l.trunc") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.sar"));
+  return xa_set_has(
+    op,
+    " l.storex l.store l.loadx l.load l.trunc l.sext l.zext l.mul l.and l.or l.xor l.shl l.sar "
+  );
 }
 
 /// Sink pure `i64`/`b1` defs right before their first use in the same block; flush all pending defs at any call/safepoint.
@@ -6576,38 +6567,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True for strictly non-trapping, non-writing, non-calling AIR-L ops allowed along trap-int paths.
 [[nodiscard]] AlVal xa_air_r2u64_pure_op_p(auto op) {
-  return (al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.neg") ||
-    al_equal(op, "l.not") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.select") ||
-    al_equal(op, "l.copy") ||
-    al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.fix.word") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.trunc") ||
-    al_equal(op, "h.const") ||
-    al_equal(op, "l.load") ||
-    al_equal(op, "l.loadx") ||
-    al_equal(op, "l.mul.ovf"));
+  return xa_set_has(
+    op,
+    " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.val.bits l.fix.word l.sext l.zext l.trunc h.const l.load l.loadx l.mul.ovf "
+  );
 }
 
 /// True for pure non-load ops allowed inside a cold `rt_b_i64_vec_ref` block before/after the call.

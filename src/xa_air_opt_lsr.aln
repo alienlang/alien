@@ -955,20 +955,13 @@
 ;; ============================================================================
 
 (def- xa-air-r19ve-seed-op-p ((op str)) -> bool
-  (or (equal op "l.sar") (equal op "l.shl") (equal op "l.add") (equal op "l.sub")
-      (equal op "l.mul") (equal op "l.cvt.f64.i64") (equal op "l.fadd") (equal op "l.fsub")
-      (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.bitcast") (equal op "h.const")
-      (equal op "l.val.bits")))
+  (xa-set-has op " l.sar l.shl l.add l.sub l.mul l.cvt.f64.i64 l.fadd l.fsub l.fmul l.fdiv l.bitcast h.const l.val.bits "))
 
 (def- xa-air-r19ve-in-op-p ((op str)) -> bool
   (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.bitcast")))
 
 (def- xa-air-r19ve-post-op-p ((op str)) -> bool
-  (or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "l.add") (equal op "l.sub")
-      (equal op "l.mul") (equal op "l.shl") (equal op "l.sar") (equal op "l.shr")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.eq")
-      (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt")
-      (equal op "l.ge") (equal op "l.select") (equal op "h.const")))
+  (xa-set-has op " l.val.bits l.fix.word l.add l.sub l.mul l.shl l.sar l.shr l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.select h.const "))
 
 (def- xa-air-r19ve-iv-ok-p ((iv vec) (i i64) (n i64) kind) -> bool
   (if (fx>= i n) t
@@ -1704,12 +1697,7 @@
 ;; ============================================================================
 
 (def- xa-air-r20dd-pure-ld-p ((op str)) -> bool
-  (or (equal op "l.load") (equal op "l.loadx") (equal op "l.val.bits") (equal op "l.fix.word")
-      (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.sar") (equal op "l.shl")
-      (equal op "l.shr") (equal op "l.lshr") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.eq") (equal op "l.ne")
-      (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.select")))
+  (xa-set-has op " l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "))
 
 (def- xa-air-r20dd-iv-info ((iv vec) (i i64) (n i64) has-ld has-st)
   (if (fx>= i n) (cons has-ld has-st)

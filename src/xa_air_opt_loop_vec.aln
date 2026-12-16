@@ -2560,20 +2560,23 @@
                                    (xa-air-opt-lv-emit-u8-sdot fn fx lp iv s4)
                                    (xa-air-opt-lv-emit-i32-sumdot fn fx lp iv s4))))
                          (cond ((not (null r4)) r4) (no-map nil) (t (xa-air-opt-lv-s-try fn fx lp iv))))
-                       (let ((s5 (if closed-trap (xa-air-opt-lv-match-int-mm lp iv fx) nil)))
-                         (if (not (null s5))
-                           (xa-air-opt-lv-emit-int-mm fn fx lp iv s5)
-                           (let ((s6 (if closed (xa-air-opt-lv-match-flt-mm lp iv fx) nil)))
-                             (if (not (null s6))
-                               (xa-air-opt-lv-emit-flt-mm fn fx lp iv s6)
-                               (let ((s6b (if closed (xa-air-opt-lv-try-f64-red fn fx lp iv) nil)))
-                                 (if (not (null s6b))
-                                   s6b
-                                   (let ((s7 (if (and closed (not no-map)) (xa-air-opt-lv-match-map lp iv fx) nil)))
-                                     (cond
-                                       ((not (null s7)) (xa-air-opt-lv-emit-map fn fx lp iv s7))
-                                       (no-map nil)
-                                       (t (xa-air-opt-lv-s-try fn fx lp iv))))))))))))))))))))))
+                       (let ((s4b (if closed (xa-air-opt-lv-try-u8-mred fn fx lp iv) nil)))
+                         (if (not (null s4b))
+                           s4b
+                           (let ((s5 (if closed-trap (xa-air-opt-lv-match-int-mm lp iv fx) nil)))
+                             (if (not (null s5))
+                               (xa-air-opt-lv-emit-int-mm fn fx lp iv s5)
+                               (let ((s6 (if closed (xa-air-opt-lv-match-flt-mm lp iv fx) nil)))
+                                 (if (not (null s6))
+                                   (xa-air-opt-lv-emit-flt-mm fn fx lp iv s6)
+                                   (let ((s6b (if closed (xa-air-opt-lv-try-f64-red fn fx lp iv) nil)))
+                                     (if (not (null s6b))
+                                       s6b
+                                       (let ((s7 (if (and closed (not no-map)) (xa-air-opt-lv-match-map lp iv fx) nil)))
+                                         (cond
+                                           ((not (null s7)) (xa-air-opt-lv-emit-map fn fx lp iv s7))
+                                           (no-map nil)
+                                           (t (xa-air-opt-lv-s-try fn fx lp iv))))))))))))))))))))))))
 
 ;; Tries vectorization on the headers `hdrs` (inner loops first): returns `(fn done real-p)` or nil.
 (def xa-air-opt-lv-try-hdrs (hdrs fn fx done)

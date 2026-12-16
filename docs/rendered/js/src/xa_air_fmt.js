@@ -734,81 +734,18 @@ function xaAirParseOpListLoop(xs, acc) {
 
 /** Identifies memory and atomic ops whose first argument is a type token rather than a regular operand. */
 function xaAirOpTakesType0P(op) {
-  return (
-    al_equal(op, "l.load") ||
-    (
-      al_equal(op, "l.load.imm") ||
-      (
-        al_equal(op, "l.load.vol") ||
-        (
-          al_equal(op, "l.store") ||
-          (
-            al_equal(op, "l.store.vol") ||
-            (
-              al_equal(op, "l.loadx") ||
-              (
-                al_equal(op, "l.storex") ||
-                (
-                  al_equal(op, "l.load.acq") ||
-                  (
-                    al_equal(op, "l.load.sc") ||
-                    (
-                      al_equal(op, "l.store.rel") ||
-                      (
-                        al_equal(op, "l.store.sc") ||
-                        (
-                          al_equal(op, "l.cas") ||
-                          (
-                            al_equal(op, "l.xchg") ||
-                            (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    op,
+    " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store "
   );
 }
 
 /** Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name. */
 // local
 function xaAirOpTakesSym0P(op) {
-  return (
-    al_equal(op, "call") ||
-    (
-      al_equal(op, "call.u") ||
-      (
-        al_equal(op, "call.rt") ||
-        (
-          al_equal(op, "call.ext") ||
-          (
-            al_equal(op, "call.ext.raw") ||
-            (
-              al_equal(op, "tailcall") ||
-              (
-                al_equal(op, "tailcall.u") ||
-                (
-                  al_equal(op, "tailcall.rt") ||
-                  (
-                    al_equal(op, "h.clo.new") ||
-                    (
-                      al_equal(op, "l.cpu.has") ||
-                      (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    op,
+    " call call.u call.rt call.ext call.ext.raw tailcall tailcall.u tailcall.rt h.clo.new l.cpu.has l.sys l.sym.addr trap "
   );
 }
 
@@ -3245,72 +3182,9 @@ function xaAirWproofFmtEntry(es, acc) {
 /** @returns {boolean} */
 function xaAirVFcmpPredOkP(pred) {
   const p = stringDowncase(al_str(pred));
-  return (
-    al_equal(p, "eq") ||
-    (
-      al_equal(p, "ne") ||
-      (
-        al_equal(p, "lt") ||
-        (
-          al_equal(p, "le") ||
-          (
-            al_equal(p, "gt") ||
-            (
-              al_equal(p, "ge") ||
-              (
-                al_equal(p, "oeq") ||
-                (
-                  al_equal(p, "one") ||
-                  (
-                    al_equal(p, "olt") ||
-                    (
-                      al_equal(p, "ole") ||
-                      (
-                        al_equal(p, "ogt") ||
-                        (
-                          al_equal(p, "oge") ||
-                          (
-                            al_equal(p, "ueq") ||
-                            (
-                              al_equal(p, "une") ||
-                              (
-                                al_equal(p, "ult") ||
-                                (
-                                  al_equal(p, "ule") ||
-                                  (
-                                    al_equal(p, "ugt") ||
-                                    (
-                                      al_equal(p, "uge") ||
-                                      (
-                                        al_equal(p, "ord") ||
-                                        (
-                                          al_equal(p, "uno") ||
-                                          (
-                                            al_equal(p, "==") ||
-                                            (
-                                              al_equal(p, "!=") ||
-                                              (al_equal(p, "<") || (al_equal(p, "<=") || (al_equal(p, ">") || al_equal(p, ">="))))
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    p,
+    " eq ne lt le gt ge oeq one olt ole ogt oge ueq une ult ule ugt uge ord uno == != < <= > >= "
   );
 }
 
@@ -4000,48 +3874,10 @@ function xaAirR2mFwdInsts(insts, i, n, vt, ents, subM, acc, chg) {
         );
         return xaAirR2mFwdInsts(insts, al_wrap((i + 1n)), n, vt, e1, subM, cons(ins, acc), chg);
       }
-    } else if ((al_equal(op, "l.loadx") ||
-      al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.fix.word") ||
-      al_equal(op, "l.bitcast") ||
-      al_equal(op, "l.fadd") ||
-      al_equal(op, "l.fsub") ||
-      al_equal(op, "l.fmul") ||
-      al_equal(op, "l.fdiv") ||
-      al_equal(op, "l.fsqrt") ||
-      al_equal(op, "l.ffloor") ||
-      al_equal(op, "l.fceil") ||
-      al_equal(op, "l.ftrunc") ||
-      al_equal(op, "v.add") ||
-      al_equal(op, "v.sub") ||
-      al_equal(op, "v.mul") ||
-      al_equal(op, "v.div") ||
-      al_equal(op, "v.sqrt") ||
-      al_equal(op, "v.broadcast") ||
-      al_equal(op, "v.pack") ||
-      al_equal(op, "v.packh") ||
-      al_equal(op, "v.extract") ||
-      al_equal(op, "l.add") ||
-      al_equal(op, "l.sub") ||
-      al_equal(op, "l.mul") ||
-      al_equal(op, "l.sar") ||
-      al_equal(op, "l.shl") ||
-      al_equal(op, "l.sext") ||
-      al_equal(op, "l.zext") ||
-      al_equal(op, "l.trunc") ||
-      al_equal(op, "l.and") ||
-      al_equal(op, "l.or") ||
-      al_equal(op, "l.xor") ||
-      al_equal(op, "l.eq") ||
-      al_equal(op, "l.ne") ||
-      al_equal(op, "l.lt") ||
-      al_equal(op, "l.le") ||
-      al_equal(op, "l.gt") ||
-      al_equal(op, "l.ge") ||
-      al_equal(op, "l.ult") ||
-      al_equal(op, "l.ule") ||
-      al_equal(op, "l.select") ||
-      al_equal(op, "h.const"))) {
+    } else if (al_truthy(xaSetHas(
+      op,
+      " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+    ))) {
       return xaAirR2mFwdInsts(insts, al_wrap((i + 1n)), n, vt, ents, subM, cons(ins, acc), chg);
     } else {
       return xaAirR2mFwdInsts(insts, al_wrap((i + 1n)), n, vt, null, subM, cons(ins, acc), chg);
@@ -4091,47 +3927,10 @@ function xaAirR2mDseInsts(insts, i, liveSt, acc, chg) {
       const base = xaAirVOpArg1(nth(1n, as));
       const d = xaAirVOpArg1(nth(2n, as));
       return xaAirR2mDseInsts(insts, al_wrap((i - 1n)), ((sz > 0n) ? xaAirR2mKill(liveSt, base, d, sz, null) : null), cons(ins, acc), chg);
-    } else if ((al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.fix.word") ||
-      al_equal(op, "l.bitcast") ||
-      al_equal(op, "l.fadd") ||
-      al_equal(op, "l.fsub") ||
-      al_equal(op, "l.fmul") ||
-      al_equal(op, "l.fdiv") ||
-      al_equal(op, "l.fsqrt") ||
-      al_equal(op, "l.ffloor") ||
-      al_equal(op, "l.fceil") ||
-      al_equal(op, "l.ftrunc") ||
-      al_equal(op, "v.add") ||
-      al_equal(op, "v.sub") ||
-      al_equal(op, "v.mul") ||
-      al_equal(op, "v.div") ||
-      al_equal(op, "v.sqrt") ||
-      al_equal(op, "v.broadcast") ||
-      al_equal(op, "v.pack") ||
-      al_equal(op, "v.packh") ||
-      al_equal(op, "v.extract") ||
-      al_equal(op, "l.add") ||
-      al_equal(op, "l.sub") ||
-      al_equal(op, "l.mul") ||
-      al_equal(op, "l.sar") ||
-      al_equal(op, "l.shl") ||
-      al_equal(op, "l.sext") ||
-      al_equal(op, "l.zext") ||
-      al_equal(op, "l.trunc") ||
-      al_equal(op, "l.and") ||
-      al_equal(op, "l.or") ||
-      al_equal(op, "l.xor") ||
-      al_equal(op, "l.eq") ||
-      al_equal(op, "l.ne") ||
-      al_equal(op, "l.lt") ||
-      al_equal(op, "l.le") ||
-      al_equal(op, "l.gt") ||
-      al_equal(op, "l.ge") ||
-      al_equal(op, "l.ult") ||
-      al_equal(op, "l.ule") ||
-      al_equal(op, "l.select") ||
-      al_equal(op, "h.const"))) {
+    } else if (al_truthy(xaSetHas(
+      op,
+      " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+    ))) {
       return xaAirR2mDseInsts(insts, al_wrap((i - 1n)), liveSt, cons(ins, acc), chg);
     } else {
       return xaAirR2mDseInsts(insts, al_wrap((i - 1n)), null, cons(ins, acc), chg);

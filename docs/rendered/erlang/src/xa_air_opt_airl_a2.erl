@@ -988,119 +988,24 @@ xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
 
 %% Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
 xa_air_opt_l_sbpos_safe_op_p(Op) ->
-    case (al_len(Op) < 3) of
-        true -> nil;
-        false ->
-            C0 = al_at(Op, 0),
-            C2 = al_at(Op, 2),
-            case (C0 =:= 104) of
-                true -> ((Op =:= "h.const") orelse
-                    (Op =:= "h.refine") orelse
-                    (Op =:= "h.check") orelse
-                    (Op =:= "h.is") orelse
-                    (Op =:= "h.copy"));
-                false -> case (not (C0 =:= 108)) of
-                    true -> nil;
-                    false -> case (C2 =:= 97) of
-                        true -> ((Op =:= "l.add") orelse (Op =:= "l.add.ovf") orelse (Op =:= "l.and") orelse (Op =:= "l.alloc"));
-                        false -> case (C2 =:= 98) of
-                            true -> ((Op =:= "l.bits.f64") orelse (Op =:= "l.bitcast") orelse (Op =:= "l.bswap"));
-                            false -> case (C2 =:= 99) of
-                                true -> ((Op =:= "l.copy") orelse
-                                    (Op =:= "l.clz") orelse
-                                    (Op =:= "l.ctz") orelse
-                                    (Op =:= "l.cvt.f64.f32") orelse
-                                    (Op =:= "l.cvt.f32.f64") orelse
-                                    (Op =:= "l.cvt.f64.i64") orelse
-                                    (Op =:= "l.cvt.i64.f64"));
-                                false -> case (C2 =:= 101) of
-                                    true -> (Op =:= "l.eq");
-                                    false -> case (C2 =:= 102) of
-                                        true -> ((Op =:= "l.fix.word") orelse
-                                            (Op =:= "l.fadd") orelse
-                                            (Op =:= "l.fsub") orelse
-                                            (Op =:= "l.fmul") orelse
-                                            (Op =:= "l.fdiv") orelse
-                                            (Op =:= "l.feq") orelse
-                                            (Op =:= "l.flt") orelse
-                                            (Op =:= "l.fle") orelse
-                                            (Op =:= "l.fgt") orelse
-                                            (Op =:= "l.fge") orelse
-                                            (Op =:= "l.fne") orelse
-                                            (Op =:= "l.f64.to.i64") orelse
-                                            (Op =:= "l.f64.bits") orelse
-                                            (Op =:= "l.fmin") orelse
-                                            (Op =:= "l.fmax") orelse
-                                            (Op =:= "l.fcmp") orelse
-                                            (Op =:= "l.fsqrt") orelse
-                                            (Op =:= "l.ffloor") orelse
-                                            (Op =:= "l.fceil") orelse
-                                            (Op =:= "l.ftrunc") orelse
-                                            (Op =:= "l.fma") orelse
-                                            (Op =:= "l.fmsub"));
-                                        false -> case (C2 =:= 103) of
-                                            true -> ((Op =:= "l.gt") orelse (Op =:= "l.ge"));
-                                            false -> case (C2 =:= 105) of
-                                                true -> ((Op =:= "l.i64.to.ptr") orelse (Op =:= "l.i64.to.f64"));
-                                                false -> case (C2 =:= 108) of
-                                                    true -> ((Op =:= "l.load") orelse
-                                                        (Op =:= "l.loadx") orelse
-                                                        (Op =:= "l.load.imm") orelse
-                                                        (Op =:= "l.lt") orelse
-                                                        (Op =:= "l.le"));
-                                                    false -> case (C2 =:= 109) of
-                                                        true -> ((Op =:= "l.mul") orelse (Op =:= "l.mul.ovf") orelse (Op =:= "l.memcpy"));
-                                                        false -> case (C2 =:= 110) of
-                                                            true -> ((Op =:= "l.ne") orelse (Op =:= "l.neg") orelse (Op =:= "l.not") orelse (Op =:= "l.nop"));
-                                                            false -> case (C2 =:= 111) of
-                                                                true -> (Op =:= "l.or");
-                                                                false -> case (C2 =:= 112) of
-                                                                    true -> ((Op =:= "l.ptr.to.i64") orelse (Op =:= "l.popcnt"));
-                                                                    false -> case (C2 =:= 115) of
-                                                                        true -> ((Op =:= "l.sub") orelse
-                                                                            (Op =:= "l.sub.ovf") orelse
-                                                                            (Op =:= "l.shl") orelse
-                                                                            (Op =:= "l.shr") orelse
-                                                                            (Op =:= "l.sar") orelse
-                                                                            (Op =:= "l.select") orelse
-                                                                            (Op =:= "l.sext") orelse
-                                                                            (Op =:= "l.store") orelse
-                                                                            (Op =:= "l.storex"));
-                                                                        false -> case (C2 =:= 116) of
-                                                                            true -> ((Op =:= "l.tag") orelse (Op =:= "l.tc.load") orelse (Op =:= "l.trunc"));
-                                                                            false -> case (C2 =:= 117) of
-                                                                                true -> ((Op =:= "l.untag") orelse
-                                                                                    (Op =:= "l.ult") orelse
-                                                                                    (Op =:= "l.ule") orelse
-                                                                                    (Op =:= "l.ugt") orelse
-                                                                                    (Op =:= "l.uge"));
-                                                                                false -> case (C2 =:= 118) of
-                                                                                    true -> (Op =:= "l.val.bits");
-                                                                                    false -> case (C2 =:= 120) of
-                                                                                        true -> (Op =:= "l.xor");
-                                                                                        false -> case (C2 =:= 122) of
-                                                                                            true -> (Op =:= "l.zext");
-                                                                                            false -> nil
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+    case is_list(Op) of
+        true ->
+            case (al_len(Op) >= 3) of
+                true ->
+                    case al_truthy(begin
+                        C0 = al_at(Op, 0),
+                        ((C0 =:= 108) orelse (C0 =:= 104))
+                    end) of
+                        true ->
+                            xa_set_has(
+                                Op,
+                                " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.

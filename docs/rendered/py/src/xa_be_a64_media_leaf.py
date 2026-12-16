@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 75 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -507,20 +507,25 @@ def xa_r4a_macc_load(acc):
     __th_35 = cons(xa_r4a_r2(1289699328, 16, 9), __th_34)
     return cons([sym("lbl"), ".Lr4m_ld"], __th_35)
 
-# Emit `rt_r4_macc_u8_hw(x0=dst, x1=ptrs, x2=spec, x3=cnt16, x4=mode) -> x0=0`.
-# Unified 32-bit NEON `mla.4s` handling all |c_k| <= 65535 and all st_k in {0,1,2,3,4,-2,-4} at 16 B/iter.
+# Accumulate one 16-byte channel `src-v` multiplied by broadcasted `i32` coeff `c-v` into `v0..v3` using scratch `v21..v22,v26..v29`.
 # local
-def xa_r4a_macc_u8_ir(lbl):
-    a0 = xa_be_a64_emit_imm64_onto(
-        6,
-        1012760212052510728,
-        xa_be_a64_emit_imm64_onto(
-            5,
-            434038829347897344,
-            cons([sym("sub-i"), 31, 31, 48], [[sym("lbl"), lbl]])
-        )
-    )
-    a1 = (
+def xa_r4a_macc_acc_ch(acc, src_v, c_v):
+    __th_1 = acc
+    __th_2 = cons(xa_r4a_r2(789095424, 21, src_v), __th_1)
+    __th_3 = cons(xa_r4a_r2(1862837248, 22, src_v), __th_2)
+    __th_4 = cons(xa_r4a_r2(789619712, 26, 21), __th_3)
+    __th_5 = cons([sym("v-mla"), sym("s4"), 0, 26, c_v], __th_4)
+    __th_6 = cons(xa_r4a_r2(1863361536, 27, 21), __th_5)
+    __th_7 = cons([sym("v-mla"), sym("s4"), 1, 27, c_v], __th_6)
+    __th_8 = cons(xa_r4a_r2(789619712, 28, 22), __th_7)
+    __th_9 = cons([sym("v-mla"), sym("s4"), 2, 28, c_v], __th_8)
+    __th_10 = cons(xa_r4a_r2(1863361536, 29, 22), __th_9)
+    return cons([sym("v-mla"), sym("s4"), 3, 29, c_v], __th_10)
+
+# Emit single-pass packed RGB24 (`ld3`) & RGBA (`ld4`) 3-lane NEON fast path for `rt_r4_macc_u8_hw` (all |c_k| <= 65535).
+# local
+def xa_r4a_macc_rgb_fast(acc):
+    a0 = (
         lambda __th_1:
             (
                 lambda __th_2:
@@ -580,24 +585,219 @@ def xa_r4a_macc_u8_ir(lbl):
                                                                                                                                                                                                                                         lambda __th_29:
                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                 lambda __th_30:
-                                                                                                                                                                                                                                                    cons([sym("ldr-x"), 10, 15, 48], __th_30)
-                                                                                                                                                                                                                                            )(cons([sym("add-r"), 15, 2, 13], __th_29))
-                                                                                                                                                                                                                                    )(cons([sym("ldr-x"), 9, 14, 0], __th_28))
-                                                                                                                                                                                                                            )(cons([sym("add-r"), 14, 17, 13], __th_27))
-                                                                                                                                                                                                                    )(cons([sym("ubfm"), 13, 8, 61, 60], __th_26))
-                                                                                                                                                                                                            )(cons([sym("lbl"), ".Lr4m_in"], __th_25))
-                                                                                                                                                                                                    )(cons([sym("movz"), 8, 0, 0], __th_24))
-                                                                                                                                                                                            )(cons([sym("v-mov"), 3, 5], __th_23))
-                                                                                                                                                                                    )(cons([sym("v-mov"), 2, 5], __th_22))
-                                                                                                                                                                            )(cons([sym("v-mov"), 1, 5], __th_21))
-                                                                                                                                                                    )(cons([sym("v-mov"), 0, 5], __th_20))
-                                                                                                                                                            )(cons([sym("lbl"), ".Lr4m_out"], __th_19))
-                                                                                                                                                    )(cons([sym("ldr-x"), 12, 2, 0], __th_18))
-                                                                                                                                            )(cons(xa_r4a_r2(1308888064, 6, 6), __th_17))
-                                                                                                                                    )(cons([sym("sub-r"), 6, 31, 6], __th_16))
-                                                                                                                            )(cons([sym("ldr-x"), 6, 2, 88], __th_15))
-                                                                                                                    )(cons(xa_r4a_r2(1308888064, 5, 5), __th_14))
-                                                                                                            )(cons([sym("ldr-x"), 5, 2, 80], __th_13))
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        lambda __th_31:
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                lambda __th_32:
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        lambda __th_33:
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                lambda __th_34:
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        lambda __th_35:
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                lambda __th_36:
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        lambda __th_37:
+                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                lambda __th_38:
+                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                        lambda __th_39:
+                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                lambda __th_40:
+                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                        lambda __th_41:
+                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                lambda __th_42:
+                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                        lambda __th_43:
+                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                lambda __th_44:
+                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                        lambda __th_45:
+                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                lambda __th_46:
+                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_47:
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_48:
+                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_49:
+                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_50:
+                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_51:
+                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_52:
+                                                                                                                                                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                                                                                                                                                        lambda __th_53:
+                                                                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                lambda __th_54:
+                                                                                                                                                                                                                                                                                                                                                                                                                                                    cons([sym("lbl"), ".Lr4m_racc"], __th_54)
+                                                                                                                                                                                                                                                                                                                                                                                                                                            )(cons(xa_r4a_r2(1289682944, 16, 9), __th_53))
+                                                                                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("lbl"), ".Lr4m_rld4"], __th_52))
+                                                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("b"), ".Lr4m_racc"], __th_51))
+                                                                                                                                                                                                                                                                                                                                                                                                                    )(cons(xa_r4a_r2(1289699328, 16, 9), __th_50))
+                                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("bcond"), "eq", ".Lr4m_rld4"], __th_49))
+                                                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("cmp-i"), 10, 4], __th_48))
+                                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("v-mov"), 3, 5], __th_47))
+                                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("v-mov"), 2, 5], __th_46))
+                                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("v-mov"), 1, 5], __th_45))
+                                                                                                                                                                                                                                                                                                                                                                    )(cons([sym("v-mov"), 0, 5], __th_44))
+                                                                                                                                                                                                                                                                                                                                                            )(cons([sym("lbl"), ".Lr4m_rlp"], __th_43))
+                                                                                                                                                                                                                                                                                                                                                    )(cons(xa_r4a_r2(1308888064, 25, 14), __th_42))
+                                                                                                                                                                                                                                                                                                                                            )(cons(xa_r4a_r2(1308888064, 24, 13), __th_41))
+                                                                                                                                                                                                                                                                                                                                    )(cons(xa_r4a_r2(1308888064, 23, 11), __th_40))
+                                                                                                                                                                                                                                                                                                                            )(cons([sym("lbl"), ".Lr4m_rgo"], __th_39))
+                                                                                                                                                                                                                                                                                                                    )(cons([sym("ldr-x"), 14, 2, 16], __th_38))
+                                                                                                                                                                                                                                                                                                            )(cons([sym("ldr-x"), 13, 2, 24], __th_37))
+                                                                                                                                                                                                                                                                                                    )(cons([sym("ldr-x"), 11, 2, 32], __th_36))
+                                                                                                                                                                                                                                                                                            )(cons([sym("mov-rr"), 9, 14], __th_35))
+                                                                                                                                                                                                                                                                                    )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_34))
+                                                                                                                                                                                                                                                                            )(cons([sym("cmp-r"), 9, 11], __th_33))
+                                                                                                                                                                                                                                                                    )(cons([sym("add-i"), 11, 14, 2], __th_32))
+                                                                                                                                                                                                                                                            )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_31))
+                                                                                                                                                                                                                                                    )(cons([sym("cmp-r"), 13, 11], __th_30))
+                                                                                                                                                                                                                                            )(cons([sym("add-i"), 11, 14, 1], __th_29))
+                                                                                                                                                                                                                                    )(cons([sym("lbl"), ".Lr4m_bgr"], __th_28))
+                                                                                                                                                                                                                            )(cons([sym("b"), ".Lr4m_rgo"], __th_27))
+                                                                                                                                                                                                                    )(cons([sym("ldr-x"), 14, 2, 32], __th_26))
+                                                                                                                                                                                                            )(cons([sym("ldr-x"), 13, 2, 24], __th_25))
+                                                                                                                                                                                                    )(cons([sym("ldr-x"), 11, 2, 16], __th_24))
+                                                                                                                                                                                            )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_23))
+                                                                                                                                                                                    )(cons([sym("cmp-r"), 14, 11], __th_22))
+                                                                                                                                                                            )(cons([sym("add-i"), 11, 9, 2], __th_21))
+                                                                                                                                                                    )(cons([sym("bcond"), "ne", ".Lr4m_bgr"], __th_20))
+                                                                                                                                                            )(cons([sym("cmp-r"), 13, 11], __th_19))
+                                                                                                                                                    )(cons([sym("add-i"), 11, 9, 1], __th_18))
+                                                                                                                                            )(cons([sym("ldr-x"), 14, 1, 16], __th_17))
+                                                                                                                                    )(cons([sym("ldr-x"), 13, 1, 8], __th_16))
+                                                                                                                            )(cons([sym("ldr-x"), 9, 1, 0], __th_15))
+                                                                                                                    )(cons([sym("lbl"), ".Lr4m_rchk"], __th_14))
+                                                                                                            )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_13))
+                                                                                                    )(cons([sym("cmp-i"), 10, 4], __th_12))
+                                                                                            )(cons([sym("bcond"), "eq", ".Lr4m_rchk"], __th_11))
+                                                                                    )(cons([sym("cmp-i"), 10, 3], __th_10))
+                                                                            )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_9))
+                                                                    )(cons([sym("cmp-r"), 10, 11], __th_8))
+                                                            )(cons([sym("ldr-x"), 11, 2, 64], __th_7))
+                                                    )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_6))
+                                            )(cons([sym("cmp-r"), 10, 11], __th_5))
+                                    )(cons([sym("ldr-x"), 11, 2, 56], __th_4))
+                            )(cons([sym("ldr-x"), 10, 2, 48], __th_3))
+                    )(cons([sym("bcond"), "ne", ".Lr4m_gen"], __th_2))
+            )(cons([sym("cmp-i"), 12, 3], __th_1))
+    )(acc)
+    a1 = xa_r4a_macc_acc_ch(xa_r4a_macc_acc_ch(xa_r4a_macc_acc_ch(a0, 16, 23), 17, 24), 18, 25)
+    __th_1 = a1
+    __th_2 = cons(xa_r4a_r3(1319126016, 0, 0, 6), __th_1)
+    __th_3 = cons(xa_r4a_r3(1319126016, 1, 1, 6), __th_2)
+    __th_4 = cons(xa_r4a_r3(1319126016, 2, 2, 6), __th_3)
+    __th_5 = cons(xa_r4a_r3(1319126016, 3, 3, 6), __th_4)
+    __th_6 = cons(xa_r4a_r2(241256448, 0, 0), __th_5)
+    __th_7 = cons(xa_r4a_r2(1314998272, 0, 1), __th_6)
+    __th_8 = cons(xa_r4a_r2(241256448, 2, 2), __th_7)
+    __th_9 = cons(xa_r4a_r2(1314998272, 2, 3), __th_8)
+    __th_10 = cons(xa_r4a_r2(773924864, 0, 0), __th_9)
+    __th_11 = cons(xa_r4a_r2(1847666688, 0, 2), __th_10)
+    __th_12 = cons(xa_r4a_r2(1015088128, 0, 0), __th_11)
+    __th_13 = cons([sym("sub-i"), 3, 3, 16], __th_12)
+    __th_14 = cons([sym("cbnz"), 3, ".Lr4m_rlp"], __th_13)
+    __th_15 = cons([sym("b"), ".Lr4m_done"], __th_14)
+    return cons([sym("lbl"), ".Lr4m_gen"], __th_15)
+
+# Emit `rt_r4_macc_u8_hw(x0=dst, x1=ptrs, x2=spec, x3=cnt16, x4=mode) -> x0=0`.
+# Unified 32-bit NEON `mla.4s` handling all |c_k| <= 65535 and all st_k in {0,1,2,3,4,-2,-4} at 16 B/iter,
+# with a single-pass `ld3`/`ld4` fast path for packed 3-channel RGB24/BGR24/RGBA/BGRA.
+# local
+def xa_r4a_macc_u8_ir(lbl):
+    a0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            cons([sym("ldr-x"), 12, 2, 0], __th_7)
+                                                    )(cons(xa_r4a_r2(1308888064, 6, 6), __th_6))
+                                            )(cons([sym("sub-r"), 6, 31, 6], __th_5))
+                                    )(cons([sym("ldr-x"), 6, 2, 88], __th_4))
+                            )(cons(xa_r4a_r2(1308888064, 5, 5), __th_3))
+                    )(cons([sym("ldr-x"), 5, 2, 80], __th_2))
+            )(cons([sym("sub-i"), 31, 31, 48], __th_1))
+    )([[sym("lbl"), lbl]])
+    a0b = xa_be_a64_emit_imm64_onto(
+        6,
+        1012760212052510728,
+        xa_be_a64_emit_imm64_onto(5, 434038829347897344, xa_r4a_macc_rgb_fast(a0))
+    )
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    (
+                                                                                                                        lambda __th_15:
+                                                                                                                            (
+                                                                                                                                lambda __th_16:
+                                                                                                                                    (
+                                                                                                                                        lambda __th_17:
+                                                                                                                                            (
+                                                                                                                                                lambda __th_18:
+                                                                                                                                                    (
+                                                                                                                                                        lambda __th_19:
+                                                                                                                                                            (
+                                                                                                                                                                lambda __th_20:
+                                                                                                                                                                    (
+                                                                                                                                                                        lambda __th_21:
+                                                                                                                                                                            (
+                                                                                                                                                                                lambda __th_22:
+                                                                                                                                                                                    (
+                                                                                                                                                                                        lambda __th_23:
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda __th_24:
+                                                                                                                                                                                                    cons([sym("ldr-x"), 10, 15, 48], __th_24)
+                                                                                                                                                                                            )(cons([sym("add-r"), 15, 2, 13], __th_23))
+                                                                                                                                                                                    )(cons([sym("ldr-x"), 9, 14, 0], __th_22))
+                                                                                                                                                                            )(cons([sym("add-r"), 14, 17, 13], __th_21))
+                                                                                                                                                                    )(cons([sym("ubfm"), 13, 8, 61, 60], __th_20))
+                                                                                                                                                            )(cons([sym("lbl"), ".Lr4m_in"], __th_19))
+                                                                                                                                                    )(cons([sym("movz"), 8, 0, 0], __th_18))
+                                                                                                                                            )(cons([sym("v-mov"), 3, 5], __th_17))
+                                                                                                                                    )(cons([sym("v-mov"), 2, 5], __th_16))
+                                                                                                                            )(cons([sym("v-mov"), 1, 5], __th_15))
+                                                                                                                    )(cons([sym("v-mov"), 0, 5], __th_14))
+                                                                                                            )(cons([sym("lbl"), ".Lr4m_out"], __th_13))
                                                                                                     )(cons([sym("str-x"), 5, 31, 24], __th_12))
                                                                                             )(cons([sym("ldr-x"), 5, 1, 24], __th_11))
                                                                                     )(cons([sym("str-x"), 5, 31, 16], __th_10))
@@ -610,7 +810,7 @@ def xa_r4a_macc_u8_ir(lbl):
                             )(cons([sym("str-x"), 6, 31, 40], __th_3))
                     )(cons([sym("str-x"), 5, 31, 32], __th_2))
             )(cons([sym("add-i"), 17, 31, 0], __th_1))
-    )(a0)
+    )(a0b)
     a2 = xa_r4a_macc_load(a1)
     return reverse((
         lambda __th_1:
@@ -676,9 +876,12 @@ def xa_r4a_macc_u8_ir(lbl):
                                                                                                                                                                                                                                                         lambda __th_31:
                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                 lambda __th_32:
-                                                                                                                                                                                                                                                                    (lambda __th_33: cons([sym("ret")], __th_33))(cons([sym("str-x"), 31, 28, 224], __th_32))
-                                                                                                                                                                                                                                                            )(cons([sym("movz"), 0, 0, 0], __th_31))
-                                                                                                                                                                                                                                                    )(cons([sym("add-i"), 31, 31, 48], __th_30))
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        lambda __th_33:
+                                                                                                                                                                                                                                                                            (lambda __th_34: cons([sym("ret")], __th_34))(cons([sym("str-x"), 31, 28, 224], __th_33))
+                                                                                                                                                                                                                                                                    )(cons([sym("movz"), 0, 0, 0], __th_32))
+                                                                                                                                                                                                                                                            )(cons([sym("add-i"), 31, 31, 48], __th_31))
+                                                                                                                                                                                                                                                    )(cons([sym("lbl"), ".Lr4m_done"], __th_30))
                                                                                                                                                                                                                                             )(cons([sym("cbnz"), 3, ".Lr4m_out"], __th_29))
                                                                                                                                                                                                                                     )(cons([sym("sub-i"), 3, 3, 16], __th_28))
                                                                                                                                                                                                                             )(cons(xa_r4a_r2(1015088128, 0, 0), __th_27))

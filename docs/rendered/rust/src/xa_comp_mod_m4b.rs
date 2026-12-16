@@ -4223,24 +4223,10 @@ fn xa_air_m4b_o1_trapfree_insts_p(insts: Val, i: Val, n: Val, vt: Val) -> Val {
         let ins = al_vec_ref(insts, i);
         let op = xa_air_inst_op(ins).to_string();
         let args = xa_air_inst_args(ins);
-        let ok = (if ((op == "h.const") ||
-            (op == "h.f64.box") ||
-            (op == "h.null?") ||
-            (op == "h.truthy?") ||
-            (op == "h.eq") ||
-            (op == "h.fx.add") ||
-            (op == "h.fx.sub") ||
-            (op == "h.fx.mul") ||
-            (op == "h.fx.and") ||
-            (op == "h.fx.or") ||
-            (op == "h.fx.xor") ||
-            (op == "h.fx.shl") ||
-            (op == "h.fx.shr") ||
-            (op == "h.fx.lt") ||
-            (op == "h.fx.le") ||
-            (op == "h.fx.gt") ||
-            (op == "h.fx.ge") ||
-            (op == "h.fx.eq")) { true } else { (if ((op == "h.f64.unbox") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { {
+        let ok = (if al_truthy(&(xa_set_has(
+            op,
+            " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+        ))) { true } else { (if ((op == "h.f64.unbox") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) { {
             let v = xa_air_v_op_arg1(head(args));
             let ve = vt.get(v);
             let dop = (if ve.is_none() { "" } else { nth(5, ve) });
@@ -4256,40 +4242,10 @@ fn xa_air_m4b_o1_trapfree_insts_p(insts: Val, i: Val, n: Val, vt: Val) -> Val {
         } } else { (if ((op == "l.load") &&
             (xa_list_len(args) == 3) &&
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
-            (xa_air_v_op_arg1(nth(1, args)) == "__xa_sv")) { true } else { (if ((op == "call.rt") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) { {
-            let rtn = xa_air_v_op_arg1(head(args)).to_string();
-            (
-                (rtn == "rt_b_f64_add") ||
-                (
-                    (rtn == "rt_b_f64_sub") ||
-                    (
-                        (rtn == "rt_b_f64_mul") ||
-                        (
-                            (rtn == "rt_b_f64_div") ||
-                            (
-                                (rtn == "rt_b_f64_sqrt") ||
-                                (
-                                    (rtn == "rt_b_f64_floor") ||
-                                    (
-                                        (rtn == "rt_b_f64_ceil") ||
-                                        (
-                                            (rtn == "rt_b_f64_trunc") ||
-                                            (
-                                                (rtn == "rt_b_f64_lt") ||
-                                                (
-                                                    (rtn == "rt_b_f64_gt") ||
-                                                    ((rtn == "rt_b_f64_eq") || ((rtn == "rt_b_null") || (rtn == "rt_b_eq")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        } } else { None }) }) }) });
+            (xa_air_v_op_arg1(nth(1, args)) == "__xa_sv")) { true } else { (if ((op == "call.rt") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) { xa_set_has(
+            xa_air_v_op_arg1(head(args)).to_string(),
+            " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+        ) } else { None }) }) }) });
         if al_truthy(&(ok)) {
             xa_air_m4b_o1_trapfree_insts_p(insts, al_wrap((i + 1)), n, vt)
         } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -26,8 +26,7 @@ function xaR4xRaw(acc: unknown, bs: unknown): unknown {
 }
 
 /** Store a list of 32-bit words to `[rsp + off]` using scratch GPR `tmp`. */
-// local
-function xaR4xSt32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+export function xaR4xSt32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
   if ((ws === null)) {
     return acc;
   } else {
@@ -42,16 +41,14 @@ function xaR4xLd128(acc: unknown, xmm: unknown, tmp: unknown, off: unknown, ws: 
 }
 
 /** Emit legacy `66 [REX] 0F opc dst, src`. */
-// local
-function xaR4xSse2(acc: unknown, opc: unknown, dst: unknown, src: unknown): unknown {
+export function xaR4xSse2(acc: unknown, opc: unknown, dst: unknown, src: unknown): unknown {
   const rex = xaMdRex(dst, src);
   const m = xaMdModrm(dst, src);
   return xaR4xRaw(acc, ((rex === 0n) ? [102n, 15n, opc, m] : [102n, rex, 15n, opc, m]));
 }
 
 /** Emit legacy `66 [REX] 0F 38 opc dst, src` (e.g. pshufb = 0). */
-// local
-function xaR4xSse38(acc: unknown, opc: unknown, dst: unknown, src: unknown): unknown {
+export function xaR4xSse38(acc: unknown, opc: unknown, dst: unknown, src: unknown): unknown {
   const rex = xaMdRex(dst, src);
   const m = xaMdModrm(dst, src);
   return xaR4xRaw(acc, ((rex === 0n) ? [102n, 15n, 56n, opc, m] : [102n, rex, 15n, 56n, opc, m]));
@@ -66,8 +63,7 @@ function xaR4xSseImm(acc: unknown, opc: unknown, ext: unknown, dst: unknown, imm
 }
 
 /** Emit 3-byte VEX reg-reg instruction (`pp=66` by default; `imm < 0` omits imm8). */
-// local
-function xaR4xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
+export function xaR4xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
   const rInv = ((reg >= 8n) ? 0n : 128n);
   const bInv = ((rm >= 8n) ? 0n : 32n);
   const b1 = (rInv + 64n + bInv + mmmmm);
@@ -76,9 +72,8 @@ function xaR4xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: un
   return xaR4xRaw(acc, ((imm < 0n) ? [196n, b1, b2, opc, m] : [196n, b1, b2, opc, m, imm]));
 }
 
-/** Emit 3-byte VEX `vmovdqu` load/store for XMM (`L=0, pp=F3(2)`) at `[base + disp8]` (base != rsp/r12). */
-// local
-function xaR4xVxmmMem(acc: unknown, storeP: unknown, xmm: unknown, base: unknown, disp: unknown): unknown {
+/** Emit 3-byte VEX `vmovdqu` load/store for XMM (`L=0, pp=F3(2)`) at `[base + disp8]` (signed disp8 in [-128,127]; uses SIB 0x24 for rsp/r12). */
+export function xaR4xVxmmMem(acc: unknown, storeP: unknown, xmm: unknown, base: unknown, disp: unknown): unknown {
   const rInv = ((xmm >= 8n) ? 0n : 128n);
   const bInv = ((base >= 8n) ? 0n : 32n);
   const b1 = (rInv + 64n + bInv + 1n);
@@ -102,8 +97,7 @@ function xaR4xVmovdXm(acc: unknown, xmm: unknown, base: unknown): unknown {
 }
 
 /** Emit VEX `vmovq xmm, [base]` (F3 0F 7E, L=0, W=0, base != rsp/rbp/r12/r13). */
-// local
-function xaR4xVmovqXm(acc: unknown, xmm: unknown, base: unknown): unknown {
+export function xaR4xVmovqXm(acc: unknown, xmm: unknown, base: unknown): unknown {
   const rInv = ((xmm >= 8n) ? 0n : 128n);
   const bInv = ((base >= 8n) ? 0n : 32n);
   const b1 = (rInv + 64n + bInv + 1n);
@@ -111,14 +105,12 @@ function xaR4xVmovqXm(acc: unknown, xmm: unknown, base: unknown): unknown {
 }
 
 /** Emit VEX `vmovq xmm, r64` (`66 W=1 0F 6E`). */
-// local
-function xaR4xVmovqXr(acc: unknown, xmm: unknown, r64: unknown): unknown {
+export function xaR4xVmovqXr(acc: unknown, xmm: unknown, r64: unknown): unknown {
   return xaR4xVex(acc, 1n, 1n, 0n, 0n, 110n, xmm, r64, -1n);
 }
 
 /** Emit legacy `movq [base], xmm` (`66 [REX] 0F D6`, base != rsp/rbp/r12/r13). */
-// local
-function xaR4xMovqMx(acc: unknown, base: unknown, xmm: unknown): unknown {
+export function xaR4xMovqMx(acc: unknown, base: unknown, xmm: unknown): unknown {
   const rex = xaMdRex(xmm, base);
   const m = ((al_mod(xmm, 8n) * 8n) + al_mod(base, 8n));
   return xaR4xRaw(acc, ((rex === 0n) ? [102n, 15n, 214n, m] : [102n, rex, 15n, 214n, m]));
@@ -485,299 +477,6 @@ function xaR4xInterleaveIr(): unknown {
     jcc("ne", 7n)
   );
   return reverse(xaAsm(a9, label(9n), xorRr(0n, 0n), ret()));
-}
-
-/**
- * Emit VEX lane-loader for `rt_r4_macc_u8_hw` AVX2 path: loads 16 u8s from `[r11]` with stride `r10` into `xmm2`,
- * using masks in `xmm6` (even), `xmm7` (dup-even), `xmm8` (stride-4) and clobbering `rax, xmm3, xmm4, xmm5`.
- */
-// local
-function xaR4xMaccLoadAvx(acc: unknown): unknown {
-  const a0 = xaAsm(
-    acc,
-    cmpRi(10n, 1n),
-    jcc("e", 11n),
-    cmpRi(10n, -4n),
-    jcc("e", 12n),
-    cmpRi(10n, -2n),
-    jcc("e", 13n),
-    cmpRi(10n, 0n),
-    jcc("e", 14n),
-    cmpRi(10n, 2n),
-    jcc("e", 15n),
-    cmpRi(10n, 4n),
-    jcc("e", 16n),
-    jmp(17n)
-  );
-  const a1 = xaAsm(xaR4xVxmmMem(xaAsm(a0, label(11n)), null, 2n, 11n, 0n), addRi(11n, 16n), jmp(18n));
-  const a2 = xaAsm(
-    xaR4xVex(xaR4xVxmmMem(xaAsm(a1, label(12n)), null, 2n, 11n, 0n), 2n, 0n, 0n, 2n, 0n, 2n, 7n, -1n),
-    addRi(11n, 16n),
-    jmp(18n)
-  );
-  const a3 = xaAsm(
-    xaR4xVex(xaR4xVmovqXm(xaAsm(a2, label(13n)), 2n, 11n), 1n, 0n, 0n, 2n, 96n, 2n, 2n, -1n),
-    addRi(11n, 8n),
-    jmp(18n)
-  );
-  const a4 = xaAsm(
-    xaR4xVex(xaR4xVmovqXr(xaAsm(a3, label(14n), movzxRm8(0n, 11n, 0n)), 2n, 0n), 2n, 0n, 0n, 0n, 120n, 2n, 2n, -1n),
-    jmp(18n)
-  );
-  const a5 = xaR4xVex(xaR4xVex(xaR4xVxmmMem(xaR4xVxmmMem(xaAsm(a4, label(15n)), null, 2n, 11n, 0n), null, 3n, 11n, 16n), 2n, 0n, 0n, 2n, 0n, 2n, 6n, -1n), 2n, 0n, 0n, 3n, 0n, 3n, 6n, -1n);
-  const a6 = xaAsm(xaR4xVex(a5, 1n, 0n, 0n, 2n, 108n, 2n, 3n, -1n), addRi(11n, 32n), jmp(18n));
-  const a7 = xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(xaAsm(a6, label(16n)), null, 2n, 11n, 0n), null, 3n, 11n, 16n), null, 4n, 11n, 32n), null, 5n, 11n, 48n);
-  const a8 = xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(a7, 2n, 0n, 0n, 2n, 0n, 2n, 8n, -1n), 2n, 0n, 0n, 3n, 0n, 3n, 8n, -1n), 2n, 0n, 0n, 4n, 0n, 4n, 8n, -1n), 2n, 0n, 0n, 5n, 0n, 5n, 8n, -1n);
-  const a9 = xaAsm(
-    xaR4xVex(xaR4xVex(xaR4xVex(a8, 1n, 0n, 0n, 2n, 98n, 2n, 3n, -1n), 1n, 0n, 0n, 4n, 98n, 4n, 5n, -1n), 1n, 0n, 0n, 2n, 108n, 2n, 4n, -1n),
-    addRi(11n, 64n),
-    jmp(18n)
-  );
-  const aa = xaAsm(
-    a9,
-    label(17n),
-    xorRr(0n, 0n),
-    label(19n),
-    movzxRm8(3n, 11n, 0n),
-    movMr8(4n, 64n, 3n),
-    addRi(4n, 1n),
-    addRi(11n, 3n),
-    addRi(0n, 1n),
-    cmpRi(0n, 16n),
-    jcc("b", 19n),
-    subRi(4n, 16n)
-  );
-  return xaAsm(xaR4xVxmmMem(aa, null, 2n, 4n, 64n), label(18n));
-}
-
-/** Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm). */
-// local
-function xaR4xMaccSt1Lane(acc: unknown, preg: unknown, cymm: unknown): unknown {
-  const a0 = xaAsm(xaR4xVxmmMem(acc, null, 2n, preg, 0n), addRi(preg, 16n));
-  const a1 = xaR4xVex(xaR4xVex(xaR4xVex(a0, 2n, 0n, 1n, 0n, 49n, 3n, 2n, -1n), 2n, 0n, 1n, 3n, 64n, 3n, cymm, -1n), 1n, 0n, 1n, 0n, 254n, 0n, 3n, -1n);
-  return xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(a1, 1n, 0n, 0n, 4n, 115n, 3n, 2n, 8n), 2n, 0n, 1n, 0n, 49n, 4n, 4n, -1n), 2n, 0n, 1n, 4n, 64n, 4n, cymm, -1n), 1n, 0n, 1n, 1n, 254n, 1n, 4n, -1n);
-}
-
-/**
- * Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
- * Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
- */
-// local
-function xaR4xMaccAvxSt1(acc: unknown): unknown {
-  const a0 = xaAsm(
-    acc,
-    movRm(3n, 2n, 0n),
-    cmpRi(3n, 2n),
-    jcc("b", 34n),
-    cmpRi(3n, 4n),
-    jcc("a", 34n),
-    movRm(0n, 2n, 48n),
-    cmpRi(0n, 1n),
-    jcc("ne", 34n),
-    movRm(0n, 2n, 56n),
-    cmpRi(0n, 1n),
-    jcc("ne", 34n),
-    cmpRi(3n, 3n),
-    jcc("b", 35n),
-    movRm(0n, 2n, 64n),
-    cmpRi(0n, 1n),
-    jcc("ne", 34n),
-    cmpRi(3n, 4n),
-    jcc("b", 35n),
-    movRm(0n, 2n, 72n),
-    cmpRi(0n, 1n),
-    jcc("ne", 34n),
-    label(35n),
-    movRm(8n, 6n, 0n),
-    movRm(9n, 6n, 8n)
-  );
-  const a1 = xaR4xVex(xaR4xVmovqXr(xaAsm(a0, movRm(0n, 2n, 16n)), 11n, 0n), 2n, 0n, 1n, 0n, 88n, 11n, 11n, -1n);
-  const a2 = xaR4xVex(xaR4xVmovqXr(xaAsm(a1, movRm(0n, 2n, 24n)), 12n, 0n), 2n, 0n, 1n, 0n, 88n, 12n, 12n, -1n);
-  const a3 = xaR4xVex(xaR4xVmovqXr(xaAsm(a2, cmpRi(3n, 3n), jcc("b", 31n), movRm(10n, 6n, 16n), movRm(0n, 2n, 32n)), 13n, 0n), 2n, 0n, 1n, 0n, 88n, 13n, 13n, -1n);
-  const a4 = xaR4xVex(xaR4xVmovqXr(xaAsm(a3, cmpRi(3n, 4n), jcc("b", 31n), movRm(11n, 6n, 24n), movRm(0n, 2n, 40n)), 14n, 0n), 2n, 0n, 1n, 0n, 88n, 14n, 14n, -1n);
-  const a5 = xaR4xVex(xaR4xVex(xaAsm(a4, label(31n)), 1n, 0n, 1n, 0n, 111n, 0n, 9n, -1n), 1n, 0n, 1n, 0n, 111n, 1n, 9n, -1n);
-  const a6 = xaR4xMaccSt1Lane(xaR4xMaccSt1Lane(a5, 8n, 11n), 9n, 12n);
-  const a7 = xaR4xMaccSt1Lane(xaAsm(a6, cmpRi(3n, 2n), jcc("e", 33n)), 10n, 13n);
-  const a8 = xaR4xMaccSt1Lane(xaAsm(a7, cmpRi(3n, 3n), jcc("e", 33n)), 11n, 14n);
-  const a9 = xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaAsm(a8, label(33n)), 1n, 0n, 1n, 0n, 226n, 0n, 10n, -1n), 1n, 0n, 1n, 1n, 226n, 1n, 10n, -1n), 1n, 0n, 1n, 0n, 107n, 0n, 1n, -1n), 3n, 1n, 1n, 0n, 0n, 0n, 0n, 216n), 1n, 0n, 1n, 0n, 103n, 0n, 0n, -1n), 3n, 1n, 1n, 0n, 0n, 0n, 0n, 216n);
-  return xaAsm(
-    xaR4xVxmmMem(a9, true, 0n, 7n, 0n),
-    addRi(7n, 16n),
-    subRi(1n, 16n),
-    jcc("ne", 31n),
-    vzeroupper(),
-    jmp(29n),
-    label(34n)
-  );
-}
-
-/**
- * Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
- * AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
- * SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
- */
-// local
-function xaR4xMaccAvxBody(acc: unknown): unknown {
-  const a3 = xaR4xVmovqXr(xaAsm(
-    xaR4xVex(xaR4xVmovqXr(xaAsm(acc, movRm(0n, 2n, 80n)), 9n, 0n), 2n, 0n, 1n, 0n, 88n, 9n, 9n, -1n),
-    movRm(0n, 2n, 88n)
-  ), 10n, 0n);
-  const as = xaR4xMaccAvxSt1(a3);
-  const a0 = xaR4xSt32s(xaR4xSt32s(xaR4xSt32s(as, 0n, 0n, [100925952n, 235670024n, -2139062144n, -2139062144n]), 0n, 16n, [33685504n, 101057540n, 168429576n, 235801612n]), 0n, 32n, [201851904n, -2139062144n, -2139062144n, -2139062144n]);
-  const a1 = xaR4xVxmmMem(xaR4xVxmmMem(xaR4xVxmmMem(a0, null, 6n, 4n, 0n), null, 7n, 4n, 16n), null, 8n, 4n, 32n);
-  const a4 = xaAsm(
-    xaR4xVex(xaR4xVex(xaAsm(
-      a1,
-      movRm(0n, 6n, 0n),
-      movMr(4n, 80n, 0n),
-      movRm(0n, 6n, 8n),
-      movMr(4n, 88n, 0n),
-      movRm(0n, 6n, 16n),
-      movMr(4n, 96n, 0n),
-      movRm(0n, 6n, 24n),
-      movMr(4n, 104n, 0n),
-      label(1n)
-    ), 1n, 0n, 1n, 0n, 111n, 0n, 9n, -1n), 1n, 0n, 1n, 0n, 111n, 1n, 9n, -1n),
-    xorRr(9n, 9n),
-    label(2n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 4n),
-    movRm(11n, 0n, 80n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 2n),
-    movRm(10n, 0n, 48n)
-  );
-  const a5 = xaR4xMaccLoadAvx(a4);
-  const a6 = xaAsm(
-    a5,
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 4n),
-    movMr(0n, 80n, 11n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 2n),
-    movRm(0n, 0n, 16n)
-  );
-  const a7 = xaR4xVex(xaR4xVmovqXr(a6, 5n, 0n), 2n, 0n, 1n, 0n, 88n, 5n, 5n, -1n);
-  const a8 = xaR4xVex(xaR4xVex(xaR4xVex(a7, 2n, 0n, 1n, 0n, 49n, 3n, 2n, -1n), 2n, 0n, 1n, 3n, 64n, 3n, 5n, -1n), 1n, 0n, 1n, 0n, 254n, 0n, 3n, -1n);
-  const a9 = xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(a8, 1n, 0n, 0n, 4n, 115n, 3n, 2n, 8n), 2n, 0n, 1n, 0n, 49n, 4n, 4n, -1n), 2n, 0n, 1n, 4n, 64n, 4n, 5n, -1n), 1n, 0n, 1n, 1n, 254n, 1n, 4n, -1n);
-  const aa = xaAsm(a9, addRi(9n, 1n), movRm(0n, 2n, 0n), cmpRr(9n, 0n), jcc("b", 2n));
-  const ab = xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(xaR4xVex(aa, 1n, 0n, 1n, 0n, 226n, 0n, 10n, -1n), 1n, 0n, 1n, 1n, 226n, 1n, 10n, -1n), 1n, 0n, 1n, 0n, 107n, 0n, 1n, -1n), 3n, 1n, 1n, 0n, 0n, 0n, 0n, 216n), 1n, 0n, 1n, 0n, 103n, 0n, 0n, -1n), 3n, 1n, 1n, 0n, 0n, 0n, 0n, 216n);
-  return xaAsm(
-    xaR4xVxmmMem(ab, true, 0n, 7n, 0n),
-    addRi(7n, 16n),
-    subRi(1n, 16n),
-    jcc("ne", 1n),
-    vzeroupper(),
-    jmp(29n)
-  );
-}
-
-/** Emit SSSE3 narrow-coeff body for `rt_r4_macc_u8_hw` (mode==1, |c_k| <= 32767, 16 B/iter via 2x8B pmaddwd). */
-// local
-function xaR4xMaccSseBody(acc: unknown): unknown {
-  const a0 = xaAsm(
-    acc,
-    label(20n),
-    movRm(0n, 6n, 0n),
-    movMr(4n, 80n, 0n),
-    movRm(0n, 6n, 8n),
-    movMr(4n, 88n, 0n),
-    movRm(0n, 6n, 16n),
-    movMr(4n, 96n, 0n),
-    movRm(0n, 6n, 24n),
-    movMr(4n, 104n, 0n),
-    movRm(0n, 2n, 80n),
-    movqXr(9n, 0n),
-    pshufdXxi(9n, 9n, 0n),
-    movRm(0n, 2n, 88n),
-    movqXr(10n, 0n),
-    pxorXx(11n, 11n),
-    label(21n),
-    movdqaXx(0n, 9n),
-    movdqaXx(1n, 9n),
-    xorRr(9n, 9n),
-    label(22n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 4n),
-    movRm(11n, 0n, 80n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 2n),
-    movRm(10n, 0n, 48n),
-    xorRr(0n, 0n),
-    label(23n),
-    cmpRi(10n, 0n),
-    jcc("e", 24n),
-    cmpRi(10n, 0n),
-    jcc("g", 25n),
-    movRr(3n, 0n),
-    shrRi(3n, 1n),
-    cmpRi(10n, -4n),
-    jcc("ne", 26n),
-    addRr(3n, 3n),
-    jmp(26n),
-    label(24n),
-    xorRr(3n, 3n),
-    jmp(26n),
-    label(25n),
-    movRr(3n, 0n),
-    imulRr(3n, 10n),
-    label(26n),
-    addRr(3n, 11n),
-    movzxRm8(3n, 3n, 0n),
-    movMr8(4n, 64n, 3n),
-    addRi(4n, 1n),
-    addRi(0n, 1n),
-    cmpRi(0n, 8n),
-    jcc("b", 23n),
-    subRi(4n, 8n),
-    cmpRi(10n, 0n),
-    jcc("e", 27n),
-    cmpRi(10n, 0n),
-    jcc("g", 28n),
-    movRi(3n, 4n),
-    cmpRi(10n, -4n),
-    jcc("ne", 30n),
-    movRi(3n, 8n),
-    label(30n),
-    addRr(11n, 3n),
-    jmp(27n),
-    label(28n),
-    movRr(3n, 10n),
-    shlRi(3n, 3n),
-    addRr(11n, 3n),
-    label(27n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 4n),
-    movMr(0n, 80n, 11n),
-    movRr(0n, 9n),
-    shlRi(0n, 3n),
-    addRr(0n, 2n),
-    movRm(0n, 0n, 16n),
-    andRi(0n, 65535n),
-    movqXr(5n, 0n),
-    pshufdXxi(5n, 5n, 0n)
-  );
-  const a2 = xaR4xSse2(xaAsm(a0, movdquXm(2n, 4n, 64n)), 96n, 2n, 11n);
-  const a3 = xaR4xSse2(xaR4xSse2(xaR4xSse2(xaAsm(a2, movdqaXx(3n, 2n)), 97n, 3n, 11n), 245n, 3n, 5n), 254n, 0n, 3n);
-  const a4 = xaR4xSse2(xaR4xSse2(xaR4xSse2(a3, 105n, 2n, 11n), 245n, 2n, 5n), 254n, 1n, 2n);
-  const a5 = xaAsm(a4, addRi(9n, 1n), movRm(0n, 2n, 0n), cmpRr(9n, 0n), jcc("b", 22n));
-  const a6 = xaR4xSse2(xaR4xSse2(xaR4xSse2(xaR4xSse2(a5, 226n, 0n, 10n), 226n, 1n, 10n), 107n, 0n, 1n), 103n, 0n, 0n);
-  return xaAsm(xaR4xMovqMx(a6, 7n, 0n), addRi(7n, 8n), subRi(1n, 8n), jcc("ne", 21n));
-}
-
-/** Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`. */
-// local
-function xaR4xMaccU8Ir(): unknown {
-  const a0 = xaAsm(null, label("rt_r4_macc_u8_hw"), push(3n), subRi(4n, 120n), cmpRi(8n, 2n), jcc("ne", 20n));
-  const a1 = xaR4xMaccSseBody(xaR4xMaccAvxBody(a0));
-  return reverse(xaAsm(a1, label(29n), xorRr(0n, 0n), addRi(4n, 120n), pop(3n), ret()));
 }
 
 /**

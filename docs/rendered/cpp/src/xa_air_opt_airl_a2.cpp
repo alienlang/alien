@@ -1579,108 +1579,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_safe_op_p(auto op) {
-  if (al_len(op) < int64_t{3}) {
-    return nullptr;
-  } else {
-    const auto c0 = al_at_c<0>(op);
-    const auto c2 = al_at_c<2>(op);
-    if (c0 == int64_t{104}) {
-      return (al_equal(op, "h.const") ||
-        al_equal(op, "h.refine") ||
-        al_equal(op, "h.check") ||
-        al_equal(op, "h.is") ||
-        al_equal(op, "h.copy"));
-    } else if (!(c0 == int64_t{108})) {
-      return nullptr;
-    } else if (c2 == int64_t{97}) {
-      return (al_equal(op, "l.add") ||
-        al_equal(op, "l.add.ovf") ||
-        al_equal(op, "l.and") ||
-        al_equal(op, "l.alloc"));
-    } else if (c2 == int64_t{98}) {
-      return (al_equal(op, "l.bits.f64") || al_equal(op, "l.bitcast") || al_equal(op, "l.bswap"));
-    } else if (c2 == int64_t{99}) {
-      return (al_equal(op, "l.copy") ||
-        al_equal(op, "l.clz") ||
-        al_equal(op, "l.ctz") ||
-        al_equal(op, "l.cvt.f64.f32") ||
-        al_equal(op, "l.cvt.f32.f64") ||
-        al_equal(op, "l.cvt.f64.i64") ||
-        al_equal(op, "l.cvt.i64.f64"));
-    } else if (c2 == int64_t{101}) {
-      return al_equal(op, "l.eq");
-    } else if (c2 == int64_t{102}) {
-      return (al_equal(op, "l.fix.word") ||
-        al_equal(op, "l.fadd") ||
-        al_equal(op, "l.fsub") ||
-        al_equal(op, "l.fmul") ||
-        al_equal(op, "l.fdiv") ||
-        al_equal(op, "l.feq") ||
-        al_equal(op, "l.flt") ||
-        al_equal(op, "l.fle") ||
-        al_equal(op, "l.fgt") ||
-        al_equal(op, "l.fge") ||
-        al_equal(op, "l.fne") ||
-        al_equal(op, "l.f64.to.i64") ||
-        al_equal(op, "l.f64.bits") ||
-        al_equal(op, "l.fmin") ||
-        al_equal(op, "l.fmax") ||
-        al_equal(op, "l.fcmp") ||
-        al_equal(op, "l.fsqrt") ||
-        al_equal(op, "l.ffloor") ||
-        al_equal(op, "l.fceil") ||
-        al_equal(op, "l.ftrunc") ||
-        al_equal(op, "l.fma") ||
-        al_equal(op, "l.fmsub"));
-    } else if (c2 == int64_t{103}) {
-      return (al_equal(op, "l.gt") || al_equal(op, "l.ge"));
-    } else if (c2 == int64_t{105}) {
-      return (al_equal(op, "l.i64.to.ptr") || al_equal(op, "l.i64.to.f64"));
-    } else if (c2 == int64_t{108}) {
-      return (al_equal(op, "l.load") ||
-        al_equal(op, "l.loadx") ||
-        al_equal(op, "l.load.imm") ||
-        al_equal(op, "l.lt") ||
-        al_equal(op, "l.le"));
-    } else if (c2 == int64_t{109}) {
-      return (al_equal(op, "l.mul") || al_equal(op, "l.mul.ovf") || al_equal(op, "l.memcpy"));
-    } else if (c2 == int64_t{110}) {
-      return (al_equal(op, "l.ne") ||
-        al_equal(op, "l.neg") ||
-        al_equal(op, "l.not") ||
-        al_equal(op, "l.nop"));
-    } else if (c2 == int64_t{111}) {
-      return al_equal(op, "l.or");
-    } else if (c2 == int64_t{112}) {
-      return (al_equal(op, "l.ptr.to.i64") || al_equal(op, "l.popcnt"));
-    } else if (c2 == int64_t{115}) {
-      return (al_equal(op, "l.sub") ||
-        al_equal(op, "l.sub.ovf") ||
-        al_equal(op, "l.shl") ||
-        al_equal(op, "l.shr") ||
-        al_equal(op, "l.sar") ||
-        al_equal(op, "l.select") ||
-        al_equal(op, "l.sext") ||
-        al_equal(op, "l.store") ||
-        al_equal(op, "l.storex"));
-    } else if (c2 == int64_t{116}) {
-      return (al_equal(op, "l.tag") || al_equal(op, "l.tc.load") || al_equal(op, "l.trunc"));
-    } else if (c2 == int64_t{117}) {
-      return (al_equal(op, "l.untag") ||
-        al_equal(op, "l.ult") ||
-        al_equal(op, "l.ule") ||
-        al_equal(op, "l.ugt") ||
-        al_equal(op, "l.uge"));
-    } else if (c2 == int64_t{118}) {
-      return al_equal(op, "l.val.bits");
-    } else if (c2 == int64_t{120}) {
-      return al_equal(op, "l.xor");
-    } else if (c2 == int64_t{122}) {
-      return al_equal(op, "l.zext");
-    } else {
-      return nullptr;
+  return al_and(
+    al_is_str(op),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(op) >= int64_t{3}),
+        [&]() -> AlVal {
+          return al_and(
+            [&]() -> AlVal {
+              const auto c0 = al_at_c<0>(op);
+              return ((c0 == int64_t{108}) || (c0 == int64_t{104}));
+            }(),
+            [&]() -> AlVal {
+              return xa_set_has(
+                op,
+                " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
+              );
+            }
+          );
+        }
+      );
     }
-  }
+  );
 }
 
 /// True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.

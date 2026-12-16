@@ -5945,37 +5945,45 @@ xa_air_opt_lv_try_loop(Fn, Fx, Lp, Iv) ->
                                                     end
                                                 end;
                                             false ->
-                                                S5 = case al_truthy(ClosedTrap) of
-                                                    true -> xa_air_opt_lv_match_int_mm(Lp, Iv, Fx);
+                                                S4b = case al_truthy(Closed) of
+                                                    true -> xa_air_opt_lv_try_u8_mred(Fn, Fx, Lp, Iv);
                                                     false -> nil
                                                 end,
-                                                case (not (S5 =:= nil orelse S5 =:= [])) of
-                                                    true -> xa_air_opt_lv_emit_int_mm(Fn, Fx, Lp, Iv, S5);
+                                                case (not (S4b =:= nil orelse S4b =:= [])) of
+                                                    true -> S4b;
                                                     false ->
-                                                        S6 = case al_truthy(Closed) of
-                                                            true -> xa_air_opt_lv_match_flt_mm(Lp, Iv, Fx);
+                                                        S5 = case al_truthy(ClosedTrap) of
+                                                            true -> xa_air_opt_lv_match_int_mm(Lp, Iv, Fx);
                                                             false -> nil
                                                         end,
-                                                        case (not (S6 =:= nil orelse S6 =:= [])) of
-                                                            true -> xa_air_opt_lv_emit_flt_mm(Fn, Fx, Lp, Iv, S6);
+                                                        case (not (S5 =:= nil orelse S5 =:= [])) of
+                                                            true -> xa_air_opt_lv_emit_int_mm(Fn, Fx, Lp, Iv, S5);
                                                             false ->
-                                                                S6b = case al_truthy(Closed) of
-                                                                    true -> xa_air_opt_lv_try_f64_red(Fn, Fx, Lp, Iv);
+                                                                S6 = case al_truthy(Closed) of
+                                                                    true -> xa_air_opt_lv_match_flt_mm(Lp, Iv, Fx);
                                                                     false -> nil
                                                                 end,
-                                                                case (not (S6b =:= nil orelse S6b =:= [])) of
-                                                                    true -> S6b;
+                                                                case (not (S6 =:= nil orelse S6 =:= [])) of
+                                                                    true -> xa_air_opt_lv_emit_flt_mm(Fn, Fx, Lp, Iv, S6);
                                                                     false ->
-                                                                        S7 = case (al_truthy(Closed) andalso (not al_truthy(NoMap))) of
-                                                                            true -> xa_air_opt_lv_match_map(Lp, Iv, Fx);
+                                                                        S6b = case al_truthy(Closed) of
+                                                                            true -> xa_air_opt_lv_try_f64_red(Fn, Fx, Lp, Iv);
                                                                             false -> nil
                                                                         end,
-                                                                        case (not (S7 =:= nil orelse S7 =:= [])) of
-                                                                            true -> xa_air_opt_lv_emit_map(Fn, Fx, Lp, Iv, S7);
-                                                                            false -> case al_truthy(NoMap) of
-                                                                                true -> nil;
-                                                                                false -> xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv)
-                                                                            end
+                                                                        case (not (S6b =:= nil orelse S6b =:= [])) of
+                                                                            true -> S6b;
+                                                                            false ->
+                                                                                S7 = case (al_truthy(Closed) andalso (not al_truthy(NoMap))) of
+                                                                                    true -> xa_air_opt_lv_match_map(Lp, Iv, Fx);
+                                                                                    false -> nil
+                                                                                end,
+                                                                                case (not (S7 =:= nil orelse S7 =:= [])) of
+                                                                                    true -> xa_air_opt_lv_emit_map(Fn, Fx, Lp, Iv, S7);
+                                                                                    false -> case al_truthy(NoMap) of
+                                                                                        true -> nil;
+                                                                                        false -> xa_air_opt_lv_s_try(Fn, Fx, Lp, Iv)
+                                                                                    end
+                                                                                end
                                                                         end
                                                                 end
                                                         end

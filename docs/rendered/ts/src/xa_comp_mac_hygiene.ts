@@ -1830,96 +1830,9 @@ function xaModAllProperPairsP(xs: unknown): unknown {
  */
 // local
 function xaMflConsumeP(hn: unknown): unknown {
-  return (
-    al_equal(hn, "equal") ||
-    (
-      al_equal(hn, "eq") ||
-      (
-        al_equal(hn, "null") ||
-        (
-          al_equal(hn, "not") ||
-          (
-            al_equal(hn, "pairp") ||
-            (
-              al_equal(hn, "symbolp") ||
-              (
-                al_equal(hn, "numberp") ||
-                (
-                  al_equal(hn, "stringp") ||
-                  (
-                    al_equal(hn, "atom") ||
-                    (
-                      al_equal(hn, "length") ||
-                      (
-                        al_equal(hn, "len") ||
-                        (
-                          al_equal(hn, "has") ||
-                          (
-                            al_equal(hn, "map-has") ||
-                            (
-                              al_equal(hn, "str") ||
-                              (
-                                al_equal(hn, "cat") ||
-                                (
-                                  al_equal(hn, "format-sexp") ||
-                                  (
-                                    al_equal(hn, "error") ||
-                                    (
-                                      al_equal(hn, "=") ||
-                                      (
-                                        al_equal(hn, "<") ||
-                                        (
-                                          al_equal(hn, ">") ||
-                                          (
-                                            al_equal(hn, "<=") ||
-                                            (
-                                              al_equal(hn, ">=") ||
-                                              (
-                                                al_equal(hn, "+") ||
-                                                (
-                                                  al_equal(hn, "-") ||
-                                                  (
-                                                    al_equal(hn, "*") ||
-                                                    (
-                                                      al_equal(hn, "/") ||
-                                                      (
-                                                        al_equal(hn, "mod") ||
-                                                        (
-                                                          al_equal(hn, "fx=") ||
-                                                          (
-                                                            al_equal(hn, "fx<") ||
-                                                            (
-                                                              al_equal(hn, "fx>") ||
-                                                              (al_equal(hn, "fx<=") || (al_equal(hn, "fx>=") || (al_equal(hn, "fx+") || al_equal(hn, "fx-"))))
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    hn,
+    " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "
   );
 }
 
@@ -3313,18 +3226,10 @@ function xaMtpExprTp(f: unknown, sc: unknown, mlex: unknown, env: unknown, tpset
     return xaMtpList(f, sc, mlex, env, tpset);
   } else {
     const hn = stringDowncase(al_str(head(f)));
-    if ((al_equal(hn, "quote") ||
-      al_equal(hn, "__xa_vec_lit") ||
-      al_equal(hn, "quasiquote") ||
-      al_equal(hn, "unquote") ||
-      al_equal(hn, "unquote-splicing") ||
-      al_equal(hn, "struct") ||
-      al_equal(hn, "defstruct") ||
-      al_equal(hn, "data") ||
-      al_equal(hn, "type") ||
-      al_equal(hn, "module") ||
-      al_equal(hn, "import") ||
-      al_equal(hn, "export"))) {
+    if (al_truthy(xaSetHas(
+      hn,
+      " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export "
+    ))) {
       return xaMtpOpaque(f, mlex, env);
     } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
       return xaMtpLet(f, sc, mlex, env, tpset);
@@ -3607,27 +3512,10 @@ function xaModRwExprEval(expr: unknown, lex: unknown, env: unknown, kstk: unknow
         return xaModRwExprEval(head(args), lex, env, cons([6n, hd, tail(args), lex], kstk));
       } else if ((al_equal(hn, "recv-match") && al_truthy(xaModAllProperPairsP(args)))) {
         return xaModRwExprMatchcls(args, true, lex, env, cons([1n, [hd]], kstk));
-      } else if ((al_equal(hn, "if") ||
-        al_equal(hn, "and") ||
-        al_equal(hn, "or") ||
-        al_equal(hn, "progn") ||
-        al_equal(hn, "__xa_while") ||
-        al_equal(hn, "catch-return") ||
-        al_equal(hn, "return-val") ||
-        al_equal(hn, "values") ||
-        al_equal(hn, "with-arena") ||
-        al_equal(hn, "let") ||
-        al_equal(hn, "let*") ||
-        al_equal(hn, "par-let") ||
-        al_equal(hn, "mv-let") ||
-        al_equal(hn, "bind") ||
-        al_equal(hn, "lambda") ||
-        al_equal(hn, "case") ||
-        al_equal(hn, "cond") ||
-        al_equal(hn, "match") ||
-        al_equal(hn, "recv-match") ||
-        al_equal(hn, "future") ||
-        al_equal(hn, "->>"))) {
+      } else if (al_truthy(xaSetHas(
+        hn,
+        " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> "
+      ))) {
         return xaModRwExprList(args, lex, env, cons([1n, [hd]], kstk));
       } else if ((al_equal(hn, "pack-dyn") && pairp(args))) {
         return xaModRwExprList(tail(args), lex, env, cons([1n, [hd, xaModRwDynSpec(head(args), xaNthSafe(11n, env), env)]], kstk));

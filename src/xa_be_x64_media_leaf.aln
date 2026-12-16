@@ -9,7 +9,7 @@
   (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
 
 ;; Store a list of 32-bit words to `[rsp + off]` using scratch GPR `tmp`.
-(def- xa-r4x-st32s (acc tmp off ws)
+(def xa-r4x-st32s (acc tmp off ws)
   (if (null ws)
     acc
     (xa-r4x-st32s (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp)) tmp (+ off 4) (cdr ws))))
@@ -19,12 +19,12 @@
   (xa-asm (xa-r4x-st32s acc tmp off ws) (movdqu-xm xmm 4 off)))
 
 ;; Emit legacy `66 [REX] 0F opc dst, src`.
-(def- xa-r4x-sse2 (acc opc dst src)
+(def xa-r4x-sse2 (acc opc dst src)
   (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
     (xa-r4x-raw acc (if (= rex 0) (list 102 15 opc m) (list 102 rex 15 opc m)))))
 
 ;; Emit legacy `66 [REX] 0F 38 opc dst, src` (e.g. pshufb = 0).
-(def- xa-r4x-sse38 (acc opc dst src)
+(def xa-r4x-sse38 (acc opc dst src)
   (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
     (xa-r4x-raw acc (if (= rex 0) (list 102 15 56 opc m) (list 102 rex 15 56 opc m)))))
 
@@ -34,7 +34,7 @@
     (xa-r4x-raw acc (if (= rex 0) (list 102 15 opc m imm) (list 102 rex 15 opc m imm)))))
 
 ;; Emit 3-byte VEX reg-reg instruction (`pp=66` by default; `imm < 0` omits imm8).
-(def- xa-r4x-vex (acc mmmmm w l vvvv opc reg rm imm)
+(def xa-r4x-vex (acc mmmmm w l vvvv opc reg rm imm)
   (let* ((r-inv (if (>= reg 8) 0 128))
          (b-inv (if (>= rm 8) 0 32))
          (b1 (+ r-inv 64 b-inv mmmmm))
@@ -42,8 +42,8 @@
          (m (xa-md-modrm reg rm)))
     (xa-r4x-raw acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
 
-;; Emit 3-byte VEX `vmovdqu` load/store for XMM (`L=0, pp=F3(2)`) at `[base + disp8]` (base != rsp/r12).
-(def- xa-r4x-vxmm-mem (acc store-p xmm base disp)
+;; Emit 3-byte VEX `vmovdqu` load/store for XMM (`L=0, pp=F3(2)`) at `[base + disp8]` (signed disp8 in [-128,127]; uses SIB 0x24 for rsp/r12).
+(def xa-r4x-vxmm-mem (acc store-p xmm base disp)
   (let* ((r-inv (if (>= xmm 8) 0 128))
          (b-inv (if (>= base 8) 0 32))
          (b1 (+ r-inv 64 b-inv 1))
@@ -62,18 +62,18 @@
     (xa-r4x-raw acc (list 196 b1 121 110 (+ (* (mod xmm 8) 8) (mod base 8))))))
 
 ;; Emit VEX `vmovq xmm, [base]` (F3 0F 7E, L=0, W=0, base != rsp/rbp/r12/r13).
-(def- xa-r4x-vmovq-xm (acc xmm base)
+(def xa-r4x-vmovq-xm (acc xmm base)
   (let* ((r-inv (if (>= xmm 8) 0 128))
          (b-inv (if (>= base 8) 0 32))
          (b1 (+ r-inv 64 b-inv 1)))
     (xa-r4x-raw acc (list 196 b1 122 126 (+ (* (mod xmm 8) 8) (mod base 8))))))
 
 ;; Emit VEX `vmovq xmm, r64` (`66 W=1 0F 6E`).
-(def- xa-r4x-vmovq-xr (acc xmm r64)
+(def xa-r4x-vmovq-xr (acc xmm r64)
   (xa-r4x-vex acc 1 1 0 0 110 xmm r64 -1))
 
 ;; Emit legacy `movq [base], xmm` (`66 [REX] 0F D6`, base != rsp/rbp/r12/r13).
-(def- xa-r4x-movq-mx (acc base xmm)
+(def xa-r4x-movq-mx (acc base xmm)
   (let ((rex (xa-md-rex xmm base)) (m (+ (* (mod xmm 8) 8) (mod base 8))))
     (xa-r4x-raw acc (if (= rex 0) (list 102 15 214 m) (list 102 rex 15 214 m)))))
 
@@ -233,142 +233,7 @@
                (sub-ri 8 16) (jcc "ne" 7))))
     (reverse (xa-asm a9 (label 9) (xor-rr 0 0) (ret)))))
 
-;; Emit VEX lane-loader for `rt_r4_macc_u8_hw` AVX2 path: loads 16 u8s from `[r11]` with stride `r10` into `xmm2`,
-;; using masks in `xmm6` (even), `xmm7` (dup-even), `xmm8` (stride-4) and clobbering `rax, xmm3, xmm4, xmm5`.
-(def- xa-r4x-macc-load-avx (acc)
-  (let* ((a0 (xa-asm acc
-               (cmp-ri 10 1) (jcc "e" 11) (cmp-ri 10 -4) (jcc "e" 12)
-               (cmp-ri 10 -2) (jcc "e" 13) (cmp-ri 10 0) (jcc "e" 14)
-               (cmp-ri 10 2) (jcc "e" 15) (cmp-ri 10 4) (jcc "e" 16) (jmp 17)))
-         ;; st == 1: contiguous 16B.
-         (a1 (xa-asm (xa-r4x-vxmm-mem (xa-asm a0 (label 11)) nil 2 11 0) (add-ri 11 16) (jmp 18)))
-         ;; st == -4: 16B -> pshufb dup-even [0,0,2,2,...,14,14].
-         (a2 (xa-asm (xa-r4x-vex (xa-r4x-vxmm-mem (xa-asm a1 (label 12)) nil 2 11 0) 2 0 0 2 0 2 7 -1)
-               (add-ri 11 16) (jmp 18)))
-         ;; st == -2: 8B -> punpcklbw dup.
-         (a3 (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xm (xa-asm a2 (label 13)) 2 11) 1 0 0 2 96 2 2 -1)
-               (add-ri 11 8) (jmp 18)))
-         ;; st == 0: broadcast 1 byte.
-         (a4 (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a3 (label 14) (movzx-rm8 0 11 0)) 2 0) 2 0 0 0 120 2 2 -1)
-               (jmp 18)))
-         ;; st == 2: 32B -> even bytes of lo + hi.
-         (a5 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-asm a4 (label 15)) nil 2 11 0) nil 3 11 16)
-               2 0 0 2 0 2 6 -1) 2 0 0 3 0 3 6 -1))
-         (a6 (xa-asm (xa-r4x-vex a5 1 0 0 2 108 2 3 -1) (add-ri 11 32) (jmp 18)))
-         ;; st == 4: 64B -> every 4th byte via pshufb + punpckldq + punpcklqdq.
-         (a7 (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-asm a6 (label 16))
-               nil 2 11 0) nil 3 11 16) nil 4 11 32) nil 5 11 48))
-         (a8 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a7 2 0 0 2 0 2 8 -1) 2 0 0 3 0 3 8 -1)
-               2 0 0 4 0 4 8 -1) 2 0 0 5 0 5 8 -1))
-         (a9 (xa-asm (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a8 1 0 0 2 98 2 3 -1) 1 0 0 4 98 4 5 -1)
-               1 0 0 2 108 2 4 -1) (add-ri 11 64) (jmp 18)))
-         ;; st == 3: gather 16 bytes at stride 3 onto [rsp+64..79] and load into xmm2.
-         (aa (xa-asm a9 (label 17) (xor-rr 0 0) (label 19)
-               (movzx-rm8 3 11 0) (mov-mr8 4 64 3) (add-ri 4 1) (add-ri 11 3)
-               (add-ri 0 1) (cmp-ri 0 16) (jcc "b" 19) (sub-ri 4 16))))
-    (xa-asm (xa-r4x-vxmm-mem aa nil 2 4 64) (label 18))))
-
-;; Emit one contiguous stride-1 lane accumulation for `rt_r4_macc_u8_hw` AVX2 fast path (16 u8s from [preg] * cymm).
-(def- xa-r4x-macc-st1-lane (acc preg cymm)
-  (let* ((a0 (xa-asm (xa-r4x-vxmm-mem acc nil 2 preg 0) (add-ri preg 16)))
-         (a1 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a0 2 0 1 0 49 3 2 -1) 2 0 1 3 64 3 cymm -1) 1 0 1 0 254 0 3 -1)))
-    (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a1 1 0 0 4 115 3 2 8)
-          2 0 1 0 49 4 4 -1) 2 0 1 4 64 4 cymm -1) 1 0 1 1 254 1 4 -1)))
-
-;; Emit register-resident all-stride-1 AVX2 fast path for `rt_r4_macc_u8_hw` (nl in 2..4, zero stack/branch loop).
-;; Guards ptrs[2..3]/spec[32..40] loads behind nl>=3 and nl==4 so callers need only provide active lane slots.
-(def- xa-r4x-macc-avx-st1 (acc)
-  (let* ((a0 (xa-asm acc (mov-rm 3 2 0) (cmp-ri 3 2) (jcc "b" 34) (cmp-ri 3 4) (jcc "a" 34)
-               (mov-rm 0 2 48) (cmp-ri 0 1) (jcc "ne" 34)
-               (mov-rm 0 2 56) (cmp-ri 0 1) (jcc "ne" 34)
-               (cmp-ri 3 3) (jcc "b" 35) (mov-rm 0 2 64) (cmp-ri 0 1) (jcc "ne" 34)
-               (cmp-ri 3 4) (jcc "b" 35) (mov-rm 0 2 72) (cmp-ri 0 1) (jcc "ne" 34)
-               (label 35) (mov-rm 8 6 0) (mov-rm 9 6 8)))
-         (a1 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a0 (mov-rm 0 2 16)) 11 0) 2 0 1 0 88 11 11 -1))
-         (a2 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a1 (mov-rm 0 2 24)) 12 0) 2 0 1 0 88 12 12 -1))
-         (a3 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a2 (cmp-ri 3 3) (jcc "b" 31)
-               (mov-rm 10 6 16) (mov-rm 0 2 32)) 13 0) 2 0 1 0 88 13 13 -1))
-         (a4 (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm a3 (cmp-ri 3 4) (jcc "b" 31)
-               (mov-rm 11 6 24) (mov-rm 0 2 40)) 14 0) 2 0 1 0 88 14 14 -1))
-         (a5 (xa-r4x-vex (xa-r4x-vex (xa-asm a4 (label 31)) 1 0 1 0 111 0 9 -1) 1 0 1 0 111 1 9 -1))
-         (a6 (xa-r4x-macc-st1-lane (xa-r4x-macc-st1-lane a5 8 11) 9 12))
-         (a7 (xa-r4x-macc-st1-lane (xa-asm a6 (cmp-ri 3 2) (jcc "e" 33)) 10 13))
-         (a8 (xa-r4x-macc-st1-lane (xa-asm a7 (cmp-ri 3 3) (jcc "e" 33)) 11 14))
-         (a9 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-asm a8 (label 33))
-               1 0 1 0 226 0 10 -1) 1 0 1 1 226 1 10 -1) 1 0 1 0 107 0 1 -1)
-               3 1 1 0 0 0 0 216) 1 0 1 0 103 0 0 -1) 3 1 1 0 0 0 0 216)))
-    (xa-asm (xa-r4x-vxmm-mem a9 t 0 7 0) (add-ri 7 16) (sub-ri 1 16) (jcc "ne" 31) (vzeroupper) (jmp 29)
-            (label 34))))
-
-;; Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-;; AVX2 (mode==2): unified 32-bit `vpmulld` handling all |c_k| <= 65535 at 16 B/iter (plus stride-1 fast path).
-;; SSSE3 (mode==1): narrow |c_k| <= 32767 via 16-bit `pmaddwd` at 8 B/iter (looped 2x = 16 B/iter).
-(def- xa-r4x-macc-avx-body (acc)
-  (let* ((a3 (xa-r4x-vmovq-xr (xa-asm (xa-r4x-vex (xa-r4x-vmovq-xr (xa-asm acc (mov-rm 0 2 80)) 9 0) 2 0 1 0 88 9 9 -1)
-               (mov-rm 0 2 88)) 10 0))
-         (as (xa-r4x-macc-avx-st1 a3))
-         (a0 (xa-r4x-st32s (xa-r4x-st32s (xa-r4x-st32s as 0 0 '(100925952 235670024 -2139062144 -2139062144))
-               0 16 '(33685504 101057540 168429576 235801612))
-               0 32 '(201851904 -2139062144 -2139062144 -2139062144)))
-         (a1 (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem (xa-r4x-vxmm-mem a0 nil 6 4 0) nil 7 4 16) nil 8 4 32))
-         (a4 (xa-asm (xa-r4x-vex (xa-r4x-vex (xa-asm a1
-               (mov-rm 0 6 0) (mov-mr 4 80 0) (mov-rm 0 6 8) (mov-mr 4 88 0)
-               (mov-rm 0 6 16) (mov-mr 4 96 0) (mov-rm 0 6 24) (mov-mr 4 104 0)
-               (label 1)) 1 0 1 0 111 0 9 -1) 1 0 1 0 111 1 9 -1)
-               (xor-rr 9 9) (label 2)
-               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-rm 11 0 80)
-               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 10 0 48)))
-         (a5 (xa-r4x-macc-load-avx a4))
-         (a6 (xa-asm a5 (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-mr 0 80 11)
-               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 0 0 16)))
-         (a7 (xa-r4x-vex (xa-r4x-vmovq-xr a6 5 0) 2 0 1 0 88 5 5 -1))
-         (a8 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a7 2 0 1 0 49 3 2 -1) 2 0 1 3 64 3 5 -1) 1 0 1 0 254 0 3 -1))
-         (a9 (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex a8 1 0 0 4 115 3 2 8)
-               2 0 1 0 49 4 4 -1) 2 0 1 4 64 4 5 -1) 1 0 1 1 254 1 4 -1))
-         (aa (xa-asm a9 (add-ri 9 1) (mov-rm 0 2 0) (cmp-rr 9 0) (jcc "b" 2)))
-         (ab (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex (xa-r4x-vex aa
-               1 0 1 0 226 0 10 -1) 1 0 1 1 226 1 10 -1) 1 0 1 0 107 0 1 -1)
-               3 1 1 0 0 0 0 216) 1 0 1 0 103 0 0 -1) 3 1 1 0 0 0 0 216)))
-    (xa-asm (xa-r4x-vxmm-mem ab t 0 7 0) (add-ri 7 16) (sub-ri 1 16) (jcc "ne" 1) (vzeroupper) (jmp 29))))
-
-;; Emit SSSE3 narrow-coeff body for `rt_r4_macc_u8_hw` (mode==1, |c_k| <= 32767, 16 B/iter via 2x8B pmaddwd).
-(def- xa-r4x-macc-sse-body (acc)
-  (let* ((a0 (xa-asm acc (label 20)
-               (mov-rm 0 6 0) (mov-mr 4 80 0) (mov-rm 0 6 8) (mov-mr 4 88 0)
-               (mov-rm 0 6 16) (mov-mr 4 96 0) (mov-rm 0 6 24) (mov-mr 4 104 0)
-               (mov-rm 0 2 80) (movq-xr 9 0) (pshufd-xxi 9 9 0)
-               (mov-rm 0 2 88) (movq-xr 10 0) (pxor-xx 11 11)
-               (label 21) (movdqa-xx 0 9) (movdqa-xx 1 9) (xor-rr 9 9) (label 22)
-               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-rm 11 0 80)
-               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 10 0 48)
-               ;; Gather 8 bytes for lane k onto [rsp+64..71] (works for every st_k in {0,1,2,3,4,-2,-4}).
-               (xor-rr 0 0) (label 23)
-               (cmp-ri 10 0) (jcc "e" 24) (cmp-ri 10 0) (jcc "g" 25)
-               (mov-rr 3 0) (shr-ri 3 1) (cmp-ri 10 -4) (jcc "ne" 26) (add-rr 3 3) (jmp 26)
-               (label 24) (xor-rr 3 3) (jmp 26)
-               (label 25) (mov-rr 3 0) (imul-rr 3 10)
-               (label 26) (add-rr 3 11) (movzx-rm8 3 3 0) (mov-mr8 4 64 3)
-               (add-ri 4 1) (add-ri 0 1) (cmp-ri 0 8) (jcc "b" 23) (sub-ri 4 8)
-               ;; Advance lane pointer by 8 elements.
-               (cmp-ri 10 0) (jcc "e" 27) (cmp-ri 10 0) (jcc "g" 28)
-               (mov-ri 3 4) (cmp-ri 10 -4) (jcc "ne" 30) (mov-ri 3 8) (label 30) (add-rr 11 3) (jmp 27)
-               (label 28) (mov-rr 3 10) (shl-ri 3 3) (add-rr 11 3)
-               (label 27) (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 4) (mov-mr 0 80 11)
-               (mov-rr 0 9) (shl-ri 0 3) (add-rr 0 2) (mov-rm 0 0 16) (and-ri 0 65535)
-               (movq-xr 5 0) (pshufd-xxi 5 5 0)))
-         (a2 (xa-r4x-sse2 (xa-asm a0 (movdqu-xm 2 4 64)) 96 2 11))
-         (a3 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 (xa-asm a2 (movdqa-xx 3 2)) 97 3 11) 245 3 5) 254 0 3))
-         (a4 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 a3 105 2 11) 245 2 5) 254 1 2))
-         (a5 (xa-asm a4 (add-ri 9 1) (mov-rm 0 2 0) (cmp-rr 9 0) (jcc "b" 22)))
-         (a6 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 (xa-r4x-sse2 a5 226 0 10) 226 1 10) 107 0 1) 103 0 0)))
-    (xa-asm (xa-r4x-movq-mx a6 7 0) (add-ri 7 8) (sub-ri 1 8) (jcc "ne" 21))))
-
-;; Emit `rt_r4_macc_u8_hw(rdi=dst, rsi=ptrs, rdx=spec, rcx=cnt16, r8=mode) -> rax=0`.
-(def- xa-r4x-macc-u8-ir ()
-  (let* ((a0 (xa-asm nil (label "rt_r4_macc_u8_hw") (push 3) (sub-ri 4 120)
-               (cmp-ri 8 2) (jcc "ne" 20)))
-         (a1 (xa-r4x-macc-sse-body (xa-r4x-macc-avx-body a0))))
-    (reverse (xa-asm a1 (label 29) (xor-rr 0 0) (add-ri 4 120) (pop 3) (ret)))))
+;; `xa-r4x-macc-u8-ir` lives in `src/xa_be_x64_isel_c.aln` to keep `xa_be_x64_media_leaf.aln` below 3,000 LOC.
 
 ;; Emit `rt_r4_resample_h_hw(rdi=dst16, rsi=src, rdx=tidx, rcx=tw, r8=toff, r9=params) -> rax=0`.
 ;; AVX2 ch==4 horizontal resampler with exact 64-bit `vpmuldq`/`vpaddq` accumulators + deterministic clamp_i32.

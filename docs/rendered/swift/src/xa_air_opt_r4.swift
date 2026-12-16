@@ -1600,32 +1600,10 @@ private func xaAirR4spReducibleP(_ bids: Any?, _ hbid: Int64, _ lset: Any?, _ pr
 
 /// Strict allowlist of pure non-memory ops allowed inside a scalar-promoted natural loop.
 private func xaAirR4spPureOpP(_ op: String) -> Any? {
-    return (op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "h.const")
+    return xaSetHas(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.val.bits l.fix.word h.const "
+    )
 }
 
 private func xaAirR4spBackedgeStep(_ bes: Any?, _ hbid: Int64, _ hnm: Any?, _ pos: Int64, _ iv: Any?, _ blocks: [Any], _ defM: Any?, _ step: Any?) -> Any? {
@@ -4220,37 +4198,10 @@ private func xaAirR4scSafeVbUseP(_ ins: Any?) -> Any? {
 /// Strict fail-closed allowlist of pure non-writing AIR-L ops for R4-8 Rule 2 (`l.store` is separately constrained
 /// by `all-init-stores-p` to fresh `uc[p]==3` cons initialization stores only!).
 private func xaAirR4scPureOpP(_ op: String) -> Any? {
-    return (op == "l.alloc" ||
-        op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.tag" ||
-        op == "l.untag" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "h.const" ||
-        op == "l.select" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge")
+    return xaSetHas(
+        op,
+        " l.alloc l.load l.loadx l.tag l.untag l.val.bits l.fix.word h.const l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+    )
 }
 
 private func xaAirR4scScanIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ b: Int64, _ ucM: Any?, _ stM: Any?, _ impure: Any?, _ cm: Any?, _ escV: Any?, _ vbOf: Any?, _ escVb: Any?) -> Any? {

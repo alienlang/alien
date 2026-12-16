@@ -4469,24 +4469,10 @@ private fun xaAirM4bO1TrapfreeInstsP(insts: Any?, i: Any?, n: Any?, vt: Any?): A
         val args = xaAirInstArgs(ins)
         val ok = run {
             when {
-                (op == "h.const" ||
-                    op == "h.f64.box" ||
-                    op == "h.null?" ||
-                    op == "h.truthy?" ||
-                    op == "h.eq" ||
-                    op == "h.fx.add" ||
-                    op == "h.fx.sub" ||
-                    op == "h.fx.mul" ||
-                    op == "h.fx.and" ||
-                    op == "h.fx.or" ||
-                    op == "h.fx.xor" ||
-                    op == "h.fx.shl" ||
-                    op == "h.fx.shr" ||
-                    op == "h.fx.lt" ||
-                    op == "h.fx.le" ||
-                    op == "h.fx.gt" ||
-                    op == "h.fx.ge" ||
-                    op == "h.fx.eq") -> {
+                (xaSetHas(
+                    op,
+                    " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+                )) != null -> {
                     true
                 }
                 (op == "h.f64.unbox" && pairp(args) && xaAirVOpTag(args.first) == "var") -> {
@@ -4504,20 +4490,10 @@ private fun xaAirM4bO1TrapfreeInstsP(insts: Any?, i: Any?, n: Any?, vt: Any?): A
                     true
                 }
                 (op == "call.rt" && pairp(args) && xaAirVOpTag(args.first) == "imm-sym") -> {
-                    val rtn = xaAirVOpArg1(args.first).toString()
-                    (rtn == "rt_b_f64_add" ||
-                        rtn == "rt_b_f64_sub" ||
-                        rtn == "rt_b_f64_mul" ||
-                        rtn == "rt_b_f64_div" ||
-                        rtn == "rt_b_f64_sqrt" ||
-                        rtn == "rt_b_f64_floor" ||
-                        rtn == "rt_b_f64_ceil" ||
-                        rtn == "rt_b_f64_trunc" ||
-                        rtn == "rt_b_f64_lt" ||
-                        rtn == "rt_b_f64_gt" ||
-                        rtn == "rt_b_f64_eq" ||
-                        rtn == "rt_b_null" ||
-                        rtn == "rt_b_eq")
+                    xaSetHas(
+                        xaAirVOpArg1(args.first).toString(),
+                        " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+                    )
                 }
                 else -> {
                     null

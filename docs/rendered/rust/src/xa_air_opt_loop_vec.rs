@@ -5300,29 +5300,34 @@ pub fn xa_air_opt_lv_try_loop(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
                             xa_air_opt_lv_s_try(fn_, fx, lp, iv)
                         }
                     } else {
-                        let s5 = (if al_truthy(&(closed_trap)) { xa_air_opt_lv_match_int_mm(lp, iv, fx) } else { None });
-                        if (!s5.is_none()) {
-                            xa_air_opt_lv_emit_int_mm(fn_, fx, lp, iv, s5)
+                        let s4b = (if al_truthy(&(closed)) { xa_air_opt_lv_try_u8_mred(fn_, fx, lp, iv) } else { None });
+                        if (!s4b.is_none()) {
+                            s4b
                         } else {
-                            let s6 = (if al_truthy(&(closed)) { xa_air_opt_lv_match_flt_mm(lp, iv, fx) } else { None });
-                            if (!s6.is_none()) {
-                                xa_air_opt_lv_emit_flt_mm(fn_, fx, lp, iv, s6)
+                            let s5 = (if al_truthy(&(closed_trap)) { xa_air_opt_lv_match_int_mm(lp, iv, fx) } else { None });
+                            if (!s5.is_none()) {
+                                xa_air_opt_lv_emit_int_mm(fn_, fx, lp, iv, s5)
                             } else {
-                                let s6b = (if al_truthy(&(closed)) { xa_air_opt_lv_try_f64_red(fn_, fx, lp, iv) } else { None });
-                                if (!s6b.is_none()) {
-                                    s6b
+                                let s6 = (if al_truthy(&(closed)) { xa_air_opt_lv_match_flt_mm(lp, iv, fx) } else { None });
+                                if (!s6.is_none()) {
+                                    xa_air_opt_lv_emit_flt_mm(fn_, fx, lp, iv, s6)
                                 } else {
-                                    let s7 = if (al_truthy(&(closed)) && (!al_truthy(&(no_map)))) {
-                                        xa_air_opt_lv_match_map(lp, iv, fx)
+                                    let s6b = (if al_truthy(&(closed)) { xa_air_opt_lv_try_f64_red(fn_, fx, lp, iv) } else { None });
+                                    if (!s6b.is_none()) {
+                                        s6b
                                     } else {
-                                        None
-                                    };
-                                    if (!s7.is_none()) {
-                                        xa_air_opt_lv_emit_map(fn_, fx, lp, iv, s7)
-                                    } else if al_truthy(&(no_map)) {
-                                        None
-                                    } else {
-                                        xa_air_opt_lv_s_try(fn_, fx, lp, iv)
+                                        let s7 = if (al_truthy(&(closed)) && (!al_truthy(&(no_map)))) {
+                                            xa_air_opt_lv_match_map(lp, iv, fx)
+                                        } else {
+                                            None
+                                        };
+                                        if (!s7.is_none()) {
+                                            xa_air_opt_lv_emit_map(fn_, fx, lp, iv, s7)
+                                        } else if al_truthy(&(no_map)) {
+                                            None
+                                        } else {
+                                            xa_air_opt_lv_s_try(fn_, fx, lp, iv)
+                                        }
                                     }
                                 }
                             }

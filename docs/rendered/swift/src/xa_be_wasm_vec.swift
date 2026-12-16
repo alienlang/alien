@@ -295,7 +295,17 @@ func xaBeWasmInitHeapPages(_ mc: Any?) -> Any? {
     let hB = (useH != nil ? (numberp(nb) ? nb : 4194304) : 0)
     let sB = (useS != nil ? ((xaBeWasmO(mc, "embedded")) != nil ? 4096 : 135168) : 0)
     let cm = mc["cmod"]
-    let syms = (!(useS != nil) ? nil : ((mc.index(forKey: "live-syms") != nil) ? mc["live-syms"] : (cm == nil ? nil : xaCmodXcmsymord(cm))))
+    let syms = ({
+        if !(useS != nil) {
+            return nil
+        } else if (mc.index(forKey: "live-syms") != nil) {
+            return mc["live-syms"]
+        } else if cm == nil {
+            return nil
+        } else {
+            return xaCmodXcmsymord(cm)
+        }
+    }())
     let slabB = (useS != nil ? xaBeWasmInitSymSlabBytes(syms, 0) : 0)
     let nurP = (hB <= 0 ? 0 : (hB + 65535) / 65536)
     let symP = (sB <= 0 ? 0 : (sB + 65535) / 65536)
@@ -1284,47 +1294,14 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
         let m12b = ((nm == "rt_b_spawn" || nm == "rt_b_self" || nm == "rt_b_make_pid") ? m12.merging(["has-pid": true]) { _, new in new } : m12)
         let m13 = ((xaBeWasmStrHasP(nm, "wire_dec")) != nil ? xaBeWasmCapsAllSubtypes(m12b) : m12b)
         if ((xaBeWasmStrHasP(nm, "big")) != nil ||
-            nm == "rt_cstr_to_num" ||
-            nm == "rt_i64_to_val" ||
-            nm == "rt_u64_to_val" ||
-            nm == "rt_w1d_u64_to_val" ||
-            nm == "rt_w1d_i64_to_val" ||
-            nm == "rt_w1d_i128_to_val" ||
             (xaBeWasmStrHasP(nm, "rt_b_u64")) != nil ||
-            nm == "rt_w1d_raws_at" ||
-            nm == "rt_add2" ||
-            nm == "rt_sub2" ||
-            nm == "rt_mul2" ||
-            nm == "rt_div2" ||
-            nm == "rt_mod2" ||
-            nm == "rt_add2_fold" ||
-            nm == "rt_sub2_fold" ||
-            nm == "rt_mul2_fold" ||
-            nm == "rt_neg" ||
-            nm == "rt_b_add" ||
-            nm == "rt_b_sub" ||
-            nm == "rt_b_mul" ||
-            nm == "rt_b_int" ||
-            nm == "rt_b_string_to_number" ||
-            nm == "rt_b_f64_to_int" ||
-            nm == "rt_b_f64_to_bits" ||
-            nm == "rt_b_sys_time_ns" ||
-            nm == "rt_b_bytes_u64_at" ||
-            nm == "rt_b_bytes_i64_at" ||
-            nm == "rt_b_bytes_xxh64" ||
-            nm == "rt_b_i32_vec_sum" ||
-            nm == "rt_b_i32_vec_dot" ||
-            nm == "rt_vref_i64s" ||
-            nm == "rt_ext_bytes_u64_at" ||
-            nm == "rt_ext_bytes_i64_at" ||
             (xaBeWasmStrHasP(nm, "parse_lisp")) != nil ||
             (xaBeWasmStrHasP(nm, "wire_dec")) != nil ||
-            nm == "rt_ffi_i64_to_val" ||
-            nm == "rt_ffi_u64_to_val" ||
-            nm == "rt_ffi_read_i64" ||
-            nm == "rt_ffi_read_u64" ||
-            nm == "rt_ffi_read_u64_be" ||
-            (xaBeWasmStrHasP(nm, "i64_vec")) != nil) {
+            (xaBeWasmStrHasP(nm, "i64_vec")) != nil ||
+            (xaSetHas(
+                nm,
+                " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "
+            )) != nil) {
             return m13.merging(["has-big": true]) { _, new in new }
         } else {
             return m13

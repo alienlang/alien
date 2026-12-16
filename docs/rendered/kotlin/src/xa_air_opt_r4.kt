@@ -1739,32 +1739,10 @@ private fun xaAirR4spReducibleP(bids: Any?, hbid: Long, lset: Any?, predsM: Any?
 
 // Strict allowlist of pure non-memory ops allowed inside a scalar-promoted natural loop.
 private fun xaAirR4spPureOpP(op: String): Any? {
-    return (op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "h.const")
+    return xaSetHas(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.val.bits l.fix.word h.const "
+    )
 }
 
 private fun xaAirR4spBackedgeStep(bes: Any?, hbid: Long, hnm: Any?, pos: Long, iv: Any?, blocks: List<Any?>, defM: Any?, step: Any?): Any? {
@@ -4590,37 +4568,10 @@ private fun xaAirR4scSafeVbUseP(ins: Any?): Any? {
 // Strict fail-closed allowlist of pure non-writing AIR-L ops for R4-8 Rule 2 (`l.store` is separately constrained
 // by `all-init-stores-p` to fresh `uc[p]==3` cons initialization stores only!).
 private fun xaAirR4scPureOpP(op: String): Any? {
-    return (op == "l.alloc" ||
-        op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.tag" ||
-        op == "l.untag" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "h.const" ||
-        op == "l.select" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge")
+    return xaSetHas(
+        op,
+        " l.alloc l.load l.loadx l.tag l.untag l.val.bits l.fix.word h.const l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
+    )
 }
 
 private fun xaAirR4scScanIv(iv: List<Any?>, i: Long, n: Long, b: Long, ucM: Any?, stM: Any?, impure: Any?, cm: Any?, escV: Any?, vbOf: Any?, escVb: Any?): Any? {

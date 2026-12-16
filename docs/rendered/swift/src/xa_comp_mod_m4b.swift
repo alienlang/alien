@@ -4215,24 +4215,10 @@ private func xaAirM4bO1TrapfreeInstsP(_ insts: Any?, _ i: Any?, _ n: Any?, _ vt:
         let op = String(xaAirInstOp(ins))
         let args = xaAirInstArgs(ins)
         let ok = ({
-            if (op == "h.const" ||
-                op == "h.f64.box" ||
-                op == "h.null?" ||
-                op == "h.truthy?" ||
-                op == "h.eq" ||
-                op == "h.fx.add" ||
-                op == "h.fx.sub" ||
-                op == "h.fx.mul" ||
-                op == "h.fx.and" ||
-                op == "h.fx.or" ||
-                op == "h.fx.xor" ||
-                op == "h.fx.shl" ||
-                op == "h.fx.shr" ||
-                op == "h.fx.lt" ||
-                op == "h.fx.le" ||
-                op == "h.fx.gt" ||
-                op == "h.fx.ge" ||
-                op == "h.fx.eq") {
+            if (xaSetHas(
+                op,
+                " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+            )) != nil {
                 return true
             } else if (op == "h.f64.unbox" && pairp(args) && xaAirVOpTag(args.0) == "var") {
                 let v = xaAirVOpArg1(args.0)
@@ -4247,20 +4233,10 @@ private func xaAirM4bO1TrapfreeInstsP(_ insts: Any?, _ i: Any?, _ n: Any?, _ vt:
                 xaAirVOpArg1(nth(1, args)) == "__xa_sv") {
                 return true
             } else if (op == "call.rt" && pairp(args) && xaAirVOpTag(args.0) == "imm-sym") {
-                let rtn = String(xaAirVOpArg1(args.0))
-                return (rtn == "rt_b_f64_add" ||
-                    rtn == "rt_b_f64_sub" ||
-                    rtn == "rt_b_f64_mul" ||
-                    rtn == "rt_b_f64_div" ||
-                    rtn == "rt_b_f64_sqrt" ||
-                    rtn == "rt_b_f64_floor" ||
-                    rtn == "rt_b_f64_ceil" ||
-                    rtn == "rt_b_f64_trunc" ||
-                    rtn == "rt_b_f64_lt" ||
-                    rtn == "rt_b_f64_gt" ||
-                    rtn == "rt_b_f64_eq" ||
-                    rtn == "rt_b_null" ||
-                    rtn == "rt_b_eq")
+                return xaSetHas(
+                    String(xaAirVOpArg1(args.0)),
+                    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+                )
             } else {
                 return nil
             }

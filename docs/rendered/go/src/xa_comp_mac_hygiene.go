@@ -2085,40 +2085,10 @@ func xaModAllProperPairsP(xs any) any {
 // macro-template flow.
 // local
 func xaMflConsumeP(hn any) any {
-	return (alEqual(hn, "equal") ||
-		alEqual(hn, "eq") ||
-		alEqual(hn, "null") ||
-		alEqual(hn, "not") ||
-		alEqual(hn, "pairp") ||
-		alEqual(hn, "symbolp") ||
-		alEqual(hn, "numberp") ||
-		alEqual(hn, "stringp") ||
-		alEqual(hn, "atom") ||
-		alEqual(hn, "length") ||
-		alEqual(hn, "len") ||
-		alEqual(hn, "has") ||
-		alEqual(hn, "map-has") ||
-		alEqual(hn, "str") ||
-		alEqual(hn, "cat") ||
-		alEqual(hn, "format-sexp") ||
-		alEqual(hn, "error") ||
-		alEqual(hn, "=") ||
-		alEqual(hn, "<") ||
-		alEqual(hn, ">") ||
-		alEqual(hn, "<=") ||
-		alEqual(hn, ">=") ||
-		alEqual(hn, "+") ||
-		alEqual(hn, "-") ||
-		alEqual(hn, "*") ||
-		alEqual(hn, "/") ||
-		alEqual(hn, "mod") ||
-		alEqual(hn, "fx=") ||
-		alEqual(hn, "fx<") ||
-		alEqual(hn, "fx>") ||
-		alEqual(hn, "fx<=") ||
-		alEqual(hn, "fx>=") ||
-		alEqual(hn, "fx+") ||
-		alEqual(hn, "fx-"))
+	return xaSetHas(
+		hn,
+		" equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- ",
+	)
 }
 
 // results are (parts of) their arguments: the arguments flow when the call's value does
@@ -3577,18 +3547,10 @@ func xaMtpExprTp(f any, sc any, mlex any, env any, tpset any) any {
 		return xaMtpList(f, sc, mlex, env, tpset)
 	} else {
 		hn := stringDowncase(alStr(alHead(f)))
-		if (alEqual(hn, "quote") ||
-			alEqual(hn, "__xa_vec_lit") ||
-			alEqual(hn, "quasiquote") ||
-			alEqual(hn, "unquote") ||
-			alEqual(hn, "unquote-splicing") ||
-			alEqual(hn, "struct") ||
-			alEqual(hn, "defstruct") ||
-			alEqual(hn, "data") ||
-			alEqual(hn, "type") ||
-			alEqual(hn, "module") ||
-			alEqual(hn, "import") ||
-			alEqual(hn, "export")) {
+		if alTruthy(xaSetHas(
+			hn,
+			" quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export ",
+		)) {
 			return xaMtpOpaque(f, mlex, env)
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) {
 			return xaMtpLet(f, sc, mlex, env, tpset)
@@ -3865,27 +3827,10 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 				return xaModRwExprEval(alHead(args), lex, env, alCons([]any{6, hd, alTail(args), lex}, kstk))
 			} else if (alEqual(hn, "recv-match") && alTruthy(xaModAllProperPairsP(args))) {
 				return xaModRwExprMatchcls(args, true, lex, env, alCons([]any{1, []any{hd}}, kstk))
-			} else if (alEqual(hn, "if") ||
-				alEqual(hn, "and") ||
-				alEqual(hn, "or") ||
-				alEqual(hn, "progn") ||
-				alEqual(hn, "__xa_while") ||
-				alEqual(hn, "catch-return") ||
-				alEqual(hn, "return-val") ||
-				alEqual(hn, "values") ||
-				alEqual(hn, "with-arena") ||
-				alEqual(hn, "let") ||
-				alEqual(hn, "let*") ||
-				alEqual(hn, "par-let") ||
-				alEqual(hn, "mv-let") ||
-				alEqual(hn, "bind") ||
-				alEqual(hn, "lambda") ||
-				alEqual(hn, "case") ||
-				alEqual(hn, "cond") ||
-				alEqual(hn, "match") ||
-				alEqual(hn, "recv-match") ||
-				alEqual(hn, "future") ||
-				alEqual(hn, "->>")) {
+			} else if alTruthy(xaSetHas(
+				hn,
+				" if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> ",
+			)) {
 				return xaModRwExprList(args, lex, env, alCons([]any{1, []any{hd}}, kstk))
 			} else if (alEqual(hn, "pack-dyn") && pairp(args)) {
 				return xaModRwExprList(

@@ -1736,75 +1736,9 @@ function xaAirR4spReducibleP(bids, hbid, lset, predsM, idom, nb) {
 // local
 /** @param {string} op */
 function xaAirR4spPureOpP(op) {
-  return (
-    al_equal(op, "l.add") ||
-    (
-      al_equal(op, "l.sub") ||
-      (
-        al_equal(op, "l.mul") ||
-        (
-          al_equal(op, "l.and") ||
-          (
-            al_equal(op, "l.or") ||
-            (
-              al_equal(op, "l.xor") ||
-              (
-                al_equal(op, "l.shl") ||
-                (
-                  al_equal(op, "l.shr") ||
-                  (
-                    al_equal(op, "l.sar") ||
-                    (
-                      al_equal(op, "l.sext") ||
-                      (
-                        al_equal(op, "l.zext") ||
-                        (
-                          al_equal(op, "l.trunc") ||
-                          (
-                            al_equal(op, "l.eq") ||
-                            (
-                              al_equal(op, "l.ne") ||
-                              (
-                                al_equal(op, "l.lt") ||
-                                (
-                                  al_equal(op, "l.le") ||
-                                  (
-                                    al_equal(op, "l.gt") ||
-                                    (
-                                      al_equal(op, "l.ge") ||
-                                      (
-                                        al_equal(op, "l.ult") ||
-                                        (
-                                          al_equal(op, "l.ule") ||
-                                          (
-                                            al_equal(op, "l.ugt") ||
-                                            (
-                                              al_equal(op, "l.uge") ||
-                                              (
-                                                al_equal(op, "l.select") ||
-                                                (al_equal(op, "l.val.bits") || (al_equal(op, "l.fix.word") || al_equal(op, "h.const")))
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    op,
+    " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.val.bits l.fix.word h.const "
   );
 }
 
@@ -4203,90 +4137,9 @@ function xaAirR4scSafeVbUseP(ins) {
 // local
 /** @param {string} op */
 function xaAirR4scPureOpP(op) {
-  return (
-    al_equal(op, "l.alloc") ||
-    (
-      al_equal(op, "l.load") ||
-      (
-        al_equal(op, "l.loadx") ||
-        (
-          al_equal(op, "l.tag") ||
-          (
-            al_equal(op, "l.untag") ||
-            (
-              al_equal(op, "l.val.bits") ||
-              (
-                al_equal(op, "l.fix.word") ||
-                (
-                  al_equal(op, "h.const") ||
-                  (
-                    al_equal(op, "l.select") ||
-                    (
-                      al_equal(op, "l.add") ||
-                      (
-                        al_equal(op, "l.sub") ||
-                        (
-                          al_equal(op, "l.mul") ||
-                          (
-                            al_equal(op, "l.and") ||
-                            (
-                              al_equal(op, "l.or") ||
-                              (
-                                al_equal(op, "l.xor") ||
-                                (
-                                  al_equal(op, "l.shl") ||
-                                  (
-                                    al_equal(op, "l.shr") ||
-                                    (
-                                      al_equal(op, "l.sar") ||
-                                      (
-                                        al_equal(op, "l.sext") ||
-                                        (
-                                          al_equal(op, "l.zext") ||
-                                          (
-                                            al_equal(op, "l.trunc") ||
-                                            (
-                                              al_equal(op, "l.eq") ||
-                                              (
-                                                al_equal(op, "l.ne") ||
-                                                (
-                                                  al_equal(op, "l.lt") ||
-                                                  (
-                                                    al_equal(op, "l.le") ||
-                                                    (
-                                                      al_equal(op, "l.gt") ||
-                                                      (
-                                                        al_equal(op, "l.ge") ||
-                                                        (
-                                                          al_equal(op, "l.ult") ||
-                                                          (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    op,
+    " l.alloc l.load l.loadx l.tag l.untag l.val.bits l.fix.word h.const l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "
   );
 }
 

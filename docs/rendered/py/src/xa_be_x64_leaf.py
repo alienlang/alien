@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5033,6 +5033,22 @@ def xa_be_x64_sdot_i8_half(unpack, a, b, st):
     __th_5 = xa_be_x64_emit([220, b, 8], __th_4)
     return xa_be_x64_emit([217, a, b], __th_5)
 
+# Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
+# local
+def xa_be_x64_sdot_i8_sq(a, hi_a, tmp, st):
+    __th_1 = st
+    __th_2 = xa_be_x64_emit([152, hi_a, a], __th_1)
+    __th_3 = xa_be_x64_emit([218, a, a], __th_2)
+    __th_4 = xa_be_x64_emit([220, a, 8], __th_3)
+    __th_5 = xa_be_x64_emit([217, a, a], __th_4)
+    __th_6 = xa_be_x64_emit([219, hi_a, hi_a], __th_5)
+    __th_7 = xa_be_x64_emit([220, hi_a, 8], __th_6)
+    __th_8 = xa_be_x64_emit([217, hi_a, hi_a], __th_7)
+    __th_9 = xa_be_x64_emit([152, tmp, a], __th_8)
+    __th_10 = xa_be_x64_emit([221, tmp, hi_a, 136], __th_9)
+    __th_11 = xa_be_x64_emit([221, a, hi_a, 221], __th_10)
+    return xa_be_x64_emit([154, a, tmp], __th_11)
+
 # Regroup four signed-byte products per output lane using two cross-register shuffles.
 # local
 def xa_be_x64_sdot_i8(a, b, hi_a, hi_b, st):
@@ -5119,15 +5135,16 @@ def xa_be_x64_emit_vsdot(dst, args, valtbl, lm, vm, fr, dm, st):
         else 65535
     )
     pool = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    sq_p = (al_equal(a, b) if al_truthy(i8_p) else None)
     ra = xa_be_x64_sdot_pick(pool, avoid, used)
     rb = xa_be_x64_sdot_pick(pool, cons(ra, avoid), used)
     ha = (xa_be_x64_sdot_pick(pool, cons(rb, cons(ra, avoid)), used) if al_truthy(i8_p) else None)
     hb = (
         xa_be_x64_sdot_pick(pool, cons(ha, cons(rb, cons(ra, avoid))), used)
-        if al_truthy(i8_p)
+        if (al_truthy(i8_p) and (not al_truthy(sq_p)))
         else None
     )
-    temps = ([ra, rb, ha, hb] if al_truthy(i8_p) else [ra, rb])
+    temps = ([ra, rb, ha] if al_truthy(sq_p) else ([ra, rb, ha, hb] if al_truthy(i8_p) else [ra, rb]))
     saves = xa_be_x64_sdot_saves(temps, free15, used, None)
     nb = al_wrap((xa_list_len(saves) * 16))
     s00 = (
@@ -5142,17 +5159,17 @@ def xa_be_x64_emit_vsdot(dst, args, valtbl, lm, vm, fr, dm, st):
         else st
     )
     s0 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_2)
-            )(xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_1))
-    )(s00)
-    s1 = (
-        xa_be_x64_sdot_i8(ra, rb, ha, hb, s0)
-        if al_truthy(i8_p)
-        else xa_be_x64_emit([217, ra, rb], s0)
+        xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, s00)
+        if al_truthy(sq_p)
+        else (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_2)
+                )(xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_1))
+        )(s00)
     )
+    s1 = (xa_be_x64_sdot_i8_sq(ra, ha, rb, s0) if al_truthy(sq_p) else (xa_be_x64_sdot_i8(ra, rb, ha, hb, s0) if al_truthy(i8_p) else xa_be_x64_emit([217, ra, rb], s0)))
     s2 = (
         lambda __th_1:
             (

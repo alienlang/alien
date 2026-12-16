@@ -485,7 +485,17 @@ func xaBeWasmInitHeapPages(mc any) any {
 	hB := func() any { if alTruthy(useH) { return func() any { if numberp(nb) { return nb }; return 4194304 }() }; return 0 }()
 	sB := func() any { if alTruthy(useS) { return func() any { if alTruthy(xaBeWasmO(mc, "embedded")) { return 4096 }; return 135168 }() }; return 0 }()
 	cm := alGet(mc, "cmod")
-	syms := func() any { if (!alTruthy(useS)) { return nil }; return func() any { if alHas(mc, "live-syms") { return alGet(mc, "live-syms") }; return func() any { if (cm == nil) { return nil }; return xaCmodXcmsymord(cm) }() }() }()
+	syms := func() any {
+		if (!alTruthy(useS)) {
+			return nil
+		} else if alHas(mc, "live-syms") {
+			return alGet(mc, "live-syms")
+		} else if (cm == nil) {
+			return nil
+		} else {
+			return xaCmodXcmsymord(cm)
+		}
+	}()
 	slabB := func() any { if alTruthy(useS) { return xaBeWasmInitSymSlabBytes(syms, 0) }; return 0 }()
 	nurP := func() any { if (hB <= 0) { return 0 }; return alDiv(alWrap((hB + 65535)), 65536) }()
 	symP := func() any { if (sB <= 0) { return 0 }; return alDiv(alWrap((sB + 65535)), 65536) }()
@@ -1573,47 +1583,14 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 		m12b := func() any { if (alEqual(nm, "rt_b_spawn") || alEqual(nm, "rt_b_self") || alEqual(nm, "rt_b_make_pid")) { return alPut(m12, "has-pid", true) }; return m12 }()
 		m13 := func() any { if alTruthy(xaBeWasmStrHasP(nm, "wire_dec")) { return xaBeWasmCapsAllSubtypes(m12b) }; return m12b }()
 		if (alTruthy(xaBeWasmStrHasP(nm, "big")) ||
-			alEqual(nm, "rt_cstr_to_num") ||
-			alEqual(nm, "rt_i64_to_val") ||
-			alEqual(nm, "rt_u64_to_val") ||
-			alEqual(nm, "rt_w1d_u64_to_val") ||
-			alEqual(nm, "rt_w1d_i64_to_val") ||
-			alEqual(nm, "rt_w1d_i128_to_val") ||
 			alTruthy(xaBeWasmStrHasP(nm, "rt_b_u64")) ||
-			alEqual(nm, "rt_w1d_raws_at") ||
-			alEqual(nm, "rt_add2") ||
-			alEqual(nm, "rt_sub2") ||
-			alEqual(nm, "rt_mul2") ||
-			alEqual(nm, "rt_div2") ||
-			alEqual(nm, "rt_mod2") ||
-			alEqual(nm, "rt_add2_fold") ||
-			alEqual(nm, "rt_sub2_fold") ||
-			alEqual(nm, "rt_mul2_fold") ||
-			alEqual(nm, "rt_neg") ||
-			alEqual(nm, "rt_b_add") ||
-			alEqual(nm, "rt_b_sub") ||
-			alEqual(nm, "rt_b_mul") ||
-			alEqual(nm, "rt_b_int") ||
-			alEqual(nm, "rt_b_string_to_number") ||
-			alEqual(nm, "rt_b_f64_to_int") ||
-			alEqual(nm, "rt_b_f64_to_bits") ||
-			alEqual(nm, "rt_b_sys_time_ns") ||
-			alEqual(nm, "rt_b_bytes_u64_at") ||
-			alEqual(nm, "rt_b_bytes_i64_at") ||
-			alEqual(nm, "rt_b_bytes_xxh64") ||
-			alEqual(nm, "rt_b_i32_vec_sum") ||
-			alEqual(nm, "rt_b_i32_vec_dot") ||
-			alEqual(nm, "rt_vref_i64s") ||
-			alEqual(nm, "rt_ext_bytes_u64_at") ||
-			alEqual(nm, "rt_ext_bytes_i64_at") ||
 			alTruthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
 			alTruthy(xaBeWasmStrHasP(nm, "wire_dec")) ||
-			alEqual(nm, "rt_ffi_i64_to_val") ||
-			alEqual(nm, "rt_ffi_u64_to_val") ||
-			alEqual(nm, "rt_ffi_read_i64") ||
-			alEqual(nm, "rt_ffi_read_u64") ||
-			alEqual(nm, "rt_ffi_read_u64_be") ||
-			alTruthy(xaBeWasmStrHasP(nm, "i64_vec"))) {
+			alTruthy(xaBeWasmStrHasP(nm, "i64_vec")) ||
+			alTruthy(xaSetHas(
+				nm,
+				" rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be ",
+			))) {
 			return alPut(m13, "has-big", true)
 		} else {
 			return m13

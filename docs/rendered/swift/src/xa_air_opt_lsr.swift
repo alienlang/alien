@@ -1903,19 +1903,10 @@ func xaAirOptR19SentinelBceFn(_ fn: Any?) -> Any? {
 }
 
 private func xaAirR19veSeedOpP(_ op: String) -> Bool {
-    return (op == "l.sar" ||
-        op == "l.shl" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.cvt.f64.i64" ||
-        op == "l.fadd" ||
-        op == "l.fsub" ||
-        op == "l.fmul" ||
-        op == "l.fdiv" ||
-        op == "l.bitcast" ||
-        op == "h.const" ||
-        op == "l.val.bits")
+    return xaSetHas(
+        op,
+        " l.sar l.shl l.add l.sub l.mul l.cvt.f64.i64 l.fadd l.fsub l.fmul l.fdiv l.bitcast h.const l.val.bits "
+    )
 }
 
 private func xaAirR19veInOpP(_ op: String) -> Bool {
@@ -1923,25 +1914,10 @@ private func xaAirR19veInOpP(_ op: String) -> Bool {
 }
 
 private func xaAirR19vePostOpP(_ op: String) -> Bool {
-    return (op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.shl" ||
-        op == "l.sar" ||
-        op == "l.shr" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.select" ||
-        op == "h.const")
+    return xaSetHas(
+        op,
+        " l.val.bits l.fix.word l.add l.sub l.mul l.shl l.sar l.shr l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.select h.const "
+    )
 }
 
 private func xaAirR19veIvOkP(_ iv: [Any], _ i: Int64, _ n: Int64, _ kind: Any?) -> Bool {
@@ -3757,34 +3733,10 @@ func xaAirR20AddNnInboundsP(_ idx: String, _ xo: Int64, _ b: Int64, _ endB: Int6
 }
 
 private func xaAirR20ddPureLdP(_ op: String) -> Bool {
-    return (op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.sar" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.lshr" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select")
+    return xaSetHas(
+        op,
+        " l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
+    )
 }
 
 private func xaAirR20ddIvInfo(_ iv: [Any], _ i: Int64, _ n: Int64, _ hasLd: Any?, _ hasSt: Any?) -> Any? {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6266,6 +6266,23 @@ func xaBeX64SdotI8Half(unpack any, a any, b any, st any) any {
 	return xaBeX64Emit([]any{217, a, b}, __th_5)
 }
 
+// Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
+// local
+func xaBeX64SdotI8Sq(a any, hiA any, tmp any, st any) any {
+	__th_1 := st
+	__th_2 := xaBeX64Emit([]any{152, hiA, a}, __th_1)
+	__th_3 := xaBeX64Emit([]any{218, a, a}, __th_2)
+	__th_4 := xaBeX64Emit([]any{220, a, 8}, __th_3)
+	__th_5 := xaBeX64Emit([]any{217, a, a}, __th_4)
+	__th_6 := xaBeX64Emit([]any{219, hiA, hiA}, __th_5)
+	__th_7 := xaBeX64Emit([]any{220, hiA, 8}, __th_6)
+	__th_8 := xaBeX64Emit([]any{217, hiA, hiA}, __th_7)
+	__th_9 := xaBeX64Emit([]any{152, tmp, a}, __th_8)
+	__th_10 := xaBeX64Emit([]any{221, tmp, hiA, 136}, __th_9)
+	__th_11 := xaBeX64Emit([]any{221, a, hiA, 221}, __th_10)
+	return xaBeX64Emit([]any{154, a, tmp}, __th_11)
+}
+
 // Regroup four signed-byte products per output lane using two cross-register shuffles.
 // local
 func xaBeX64SdotI8(a any, b any, hiA any, hiB any, st any) any {
@@ -6368,11 +6385,20 @@ func xaBeX64EmitVsdot(dst any, args any, valtbl any, lm any, vm any, fr any, dm 
 	xm := alAt(fr, 25)
 	used := func() any { if alTruthy(free15) { return xaBeX64SdotUsedXmms(xm, 0, func() any { if vecp(xm) { return alLen(xm) }; return 0 }(), 0) }; return 65535 }()
 	pool := []any{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0}
+	sqP := alAnd(i8P, func() any { return alEqual(a, b) })
 	ra := xaBeX64SdotPick(pool, avoid, used)
 	rb := xaBeX64SdotPick(pool, alCons(ra, avoid), used)
 	ha := func() any { if alTruthy(i8P) { return xaBeX64SdotPick(pool, alCons(rb, alCons(ra, avoid)), used) }; return nil }()
-	hb := func() any { if alTruthy(i8P) { return xaBeX64SdotPick(pool, alCons(ha, alCons(rb, alCons(ra, avoid))), used) }; return nil }()
-	temps := func() any { if alTruthy(i8P) { return []any{ra, rb, ha, hb} }; return []any{ra, rb} }()
+	hb := func() any { if (alTruthy(i8P) && (!alTruthy(sqP))) { return xaBeX64SdotPick(pool, alCons(ha, alCons(rb, alCons(ra, avoid))), used) }; return nil }()
+	temps := func() any {
+		if alTruthy(sqP) {
+			return []any{ra, rb, ha}
+		} else if alTruthy(i8P) {
+			return []any{ra, rb, ha, hb}
+		} else {
+			return []any{ra, rb}
+		}
+	}()
 	saves := xaBeX64SdotSaves(temps, free15, used, nil)
 	nb := alWrap((xaListLen(saves) * 16))
 	s00 := func() any {
@@ -6385,11 +6411,23 @@ func xaBeX64EmitVsdot(dst any, args any, valtbl any, lm any, vm any, fr any, dm 
 		}
 	}()
 	s0 := func() any {
-		__th_1 := s00
-		__th_2 := xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_1)
-		return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_2)
+		if alTruthy(sqP) {
+			return xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, s00)
+		} else {
+			__th_1 := s00
+			__th_2 := xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_1)
+			return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_2)
+		}
 	}()
-	s1 := func() any { if alTruthy(i8P) { return xaBeX64SdotI8(ra, rb, ha, hb, s0) }; return xaBeX64Emit([]any{217, ra, rb}, s0) }()
+	s1 := func() any {
+		if alTruthy(sqP) {
+			return xaBeX64SdotI8Sq(ra, ha, rb, s0)
+		} else if alTruthy(i8P) {
+			return xaBeX64SdotI8(ra, rb, ha, hb, s0)
+		} else {
+			return xaBeX64Emit([]any{217, ra, rb}, s0)
+		}
+	}()
 	s2 := func() any {
 		__th_1 := s1
 		__th_2 := xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1)

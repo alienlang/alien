@@ -1882,30 +1882,10 @@ xa_air_opt_l_sl_mod_sweep(Fns, Cands, Acc, Chg) ->
 %% True when AIR-L opcode string `op` is a safe `nogc` memory/FP/ALU op allowed inside spliced loops.
 % local
 xa_air_opt_l_sl_mem_op_p(Op) ->
-    ((Op =:= "l.load") orelse
-        (Op =:= "l.loadx") orelse
-        (Op =:= "l.store") orelse
-        (Op =:= "l.storex") orelse
-        (Op =:= "l.fadd") orelse
-        (Op =:= "l.fsub") orelse
-        (Op =:= "l.fmul") orelse
-        (Op =:= "l.fdiv") orelse
-        (Op =:= "l.fsqrt") orelse
-        (Op =:= "l.ffloor") orelse
-        (Op =:= "l.fceil") orelse
-        (Op =:= "l.ftrunc") orelse
-        (Op =:= "l.fma") orelse
-        (Op =:= "l.fmsub") orelse
-        (Op =:= "l.fmin") orelse
-        (Op =:= "l.fmax") orelse
-        (Op =:= "l.fcmp") orelse
-        (Op =:= "l.bitcast") orelse
-        (Op =:= "l.cvt.f64.i64") orelse
-        (Op =:= "l.cvt.i64.f64") orelse
-        (Op =:= "l.add.ovf") orelse
-        (Op =:= "l.sub.ovf") orelse
-        (Op =:= "l.umulh") orelse
-        (Op =:= "l.mulh")).
+    xa_set_has(
+        Op,
+        " l.load l.loadx l.store l.storex l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.i64 l.cvt.i64.f64 l.add.ovf l.sub.ovf l.umulh l.mulh "
+    ).
 
 %% Build unique-predecessor map `tid -> pred-bid` (or `-1` if multi-pred) for dominating-guard range tightening.
 %% Sound because callers with handlers or catch/arena regions are rejected by `xa-air-opt-l-sl-tail-loop-fn`.
@@ -3083,34 +3063,10 @@ xa_air_opt_l_inline_straight_mod(Fns) ->
 %% Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 % local
 xa_air_opt_l_ic_op_ok_p(Op) ->
-    ((Op =:= "h.const") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.trunc")).
+    xa_set_has(
+        Op,
+        " h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "
+    ).
 
 %% Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.
 % local
