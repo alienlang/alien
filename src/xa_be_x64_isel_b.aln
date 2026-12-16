@@ -295,6 +295,36 @@
                      (if (null slocs) acc (put acc dst-bid slocs))))))
       (xa-be-x64-scrub-lh-fill (cdr lhs) ivs loc-map vmap nonimm-m k-roots n-gc acc1))))
 
+;; True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+;; that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+(def- xa-be-x64-any-dead-gc-wr-p (ivs (lo i64) (hi i64) loc-map live-m (k-roots i64) (n-gc i64)) -> bool
+  (if (null ivs)
+    nil
+    (let* ((iv (car ivs))
+           (s (vec-ref iv 2)))
+      (if (and (fx> s lo) (fx<= s hi))
+        (let ((loc (get loc-map (vec-ref iv 0))))
+          (if (and (xa-air-ra-gc-slot-p loc)
+                   (let ((k (nth 1 loc)))
+                     (and (fx>= k k-roots) (fx< k n-gc) (not (has live-m k)))))
+            t
+            (xa-be-x64-any-dead-gc-wr-p (cdr ivs) lo hi loc-map live-m k-roots n-gc)))
+        (xa-be-x64-any-dead-gc-wr-p (cdr ivs) lo hi loc-map live-m k-roots n-gc)))))
+
+;; True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+(def- xa-be-x64-scrub-lhs-need-imm-p (lhs ivs loc-map vmap (k-roots i64) (n-gc i64)) -> bool
+  (if (null lhs)
+    nil
+    (let* ((ent (car lhs))
+           (t-pos (nth 1 ent))
+           (loop-end (nth 2 ent))
+           (dblk (nth 3 ent))
+           (live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+           (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0)))
+      (if (xa-be-x64-any-dead-gc-wr-p ivs t-pos loop-end loc-map live1 k-roots n-gc)
+        t
+        (xa-be-x64-scrub-lhs-need-imm-p (cdr lhs) ivs loc-map vmap k-roots n-gc)))))
+
 ;; Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 (def xa-be-x64-backedge-scrub-map (air-fn ctx)
   (let* ((fr (at ctx 4))
@@ -316,10 +346,12 @@
               (map)
               (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
                      (loc-map (at ctx 2))
-                     (vmap (at ctx 3))
-                     (imm-m (xa-be-x64-imm-vid-map air-fn vmap))
-                     (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
-                (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))
+                     (vmap (at ctx 3)))
+                (if (not (xa-be-x64-scrub-lhs-need-imm-p lhs ivs loc-map vmap k-roots n-gc))
+                  (map)
+                  (let* ((imm-m (xa-be-x64-imm-vid-map air-fn vmap))
+                         (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
+                    (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))))
 
 ;; Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
 ;; ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
