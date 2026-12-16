@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -2982,15 +2982,41 @@ func xaAirWproofPeerDrop(fn any) any {
 
 // True for a parameter fact the peer drop removes.
 func xaAirWproofPdFactP(f any, vt any) any {
-	return alOr(
-		xaAirWproofClaimP(f),
-		func() any {
-			return (pairp(f) &&
-				alEqual(alStr(alHead(f)), "len-of") &&
-				pairp(alTail(f)) &&
-				(xaAirVValEntry(alStr(nth(1, f)), vt) == nil))
-		},
-	)
+	if (!pairp(f)) {
+		return nil
+	} else {
+		c0 := alHead(f)
+		h := func() any { if stringp(c0) { return c0 }; return alStr(c0) }()
+		return alOr(
+			alEqual(h, "len-lin"),
+			func() any {
+				return alOr(
+					alEqual(h, "shape"),
+					func() any {
+						return alOr(
+							alEqual(h, "cert"),
+							func() any {
+								return alAnd(
+									alEqual(h, "len-of"),
+									func() any {
+										return alAnd(
+											pairp(alTail(f)),
+											func() any {
+												return func() any {
+													x := nth(1, f)
+													return (xaAirVValEntry(func() any { if stringp(x) { return x }; return alStr(x) }(), vt) == nil)
+												}()
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
 }
 
 // True when a parameter of `ps` carries a fact the peer drop removes.
@@ -3878,6 +3904,78 @@ func xaAirR2uKeepBlks(blocks []any, b int64, nb int64, preBid int64, npblk any, 
 
 // Constant-offset `v.load`/`v.store` & `l.load`/`l.store` forwarding + self-store DSE.
 // Caps store->load forwarding distance at `<= 160` insts on large blocks (`> 64` insts) to avoid extending live ranges across hundreds of FP ops and causing XMM stack spills.
+// Mixed-width forwarding helper for `xa-air-r2m-fwd-insts`:
+// - `v.load (v f64 2)` from two adjacent `f64` entries at `d` and `d+8` -> `v.pack`
+// - `l.load f64` from an enclosing `(v f64 2)` entry at `d` (lane 0) or `d-8` (lane 1) -> `v.extract`
+// local
+func xaAirR2mDistOkP(ent any, i int64, n int64) any {
+	return alAnd(
+		(!(ent == nil)),
+		func() any {
+			return alOr(
+				(n <= 64),
+				func() any {
+					return func() any {
+						hp := nth(6, ent)
+						return (numberp(hp) && (alWrap((i - hp)) <= 160))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Forward a mixed-width f64/(v f64 2) load from a dominating store when byte ranges align.
+// local
+func xaAirR2mTryMixFwd(op any, ds any, ty0 any, tk any, base any, d int64, i int64, n int64, vt any, ents any, subM any) any {
+	if (alEqual(op, "v.load") && alEqual(tk, "v:f64:2")) {
+		h0 := xaAirR2mFind(ents, base, "f64", d)
+		h1 := xaAirR2mFind(ents, base, "f64", alWrap((d + 8)))
+		if (alTruthy(xaAirR2mDistOkP(h0, i, n)) &&
+			alTruthy(xaAirR2mDistOkP(h1, i, n)) &&
+			alTruthy(xaAirTypeEqP(xaAirVOpType(nth(4, h0), vt), "f64")) &&
+			alTruthy(xaAirTypeEqP(xaAirVOpType(nth(4, h1), vt), "f64"))) {
+			ops := func() any { if (alLen(subM) == 0) { return []any{nth(4, h0), nth(4, h1)} }; return xaAirOptSubstOps([]any{nth(4, h0), nth(4, h1)}, subM, nil) }()
+			return xaAirMkInst(ds, "v.pack", alCons([]any{alSym("imm-type"), ty0}, ops), nil, nil, nil)
+		} else {
+			return nil
+		}
+	} else if (alEqual(op, "l.load") && alEqual(tk, "f64")) {
+		h0 := xaAirR2mFind(ents, base, "v:f64:2", d)
+		h1 := func() any { if ((h0 == nil) && (d >= 8)) { return xaAirR2mFind(ents, base, "v:f64:2", alWrap((d - 8))) }; return nil }()
+		hv := func() any { if (!(h0 == nil)) { return h0 }; return h1 }()
+		lane := func() any { if (!(h0 == nil)) { return 0 }; return 1 }()
+		if (alTruthy(xaAirR2mDistOkP(hv, i, n)) &&
+			alEqual(xaAirR2mTyKey(xaAirVOpType(nth(4, hv), vt)), "v:f64:2")) {
+			vop := func() any { if (alLen(subM) == 0) { return nth(4, hv) }; return alHead(xaAirOptSubstOps([]any{nth(4, hv)}, subM, nil)) }()
+			return xaAirMkInst(
+				ds,
+				"v.extract",
+				[]any{[]any{alSym("imm-type"), "f64"}, vop, []any{alSym("imm-i"), lane}},
+				nil,
+				nil,
+				nil,
+			)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when a store `(base, tk, d)` is completely overwritten by a later store in `live-st` (exact or mixed f64/(v f64 2)).
+// local
+func xaAirR2mDseDeadP(liveSt any, base any, tk any, d int64) any {
+	return ((!(xaAirR2mFind(liveSt, base, tk, d) == nil)) ||
+		(alEqual(tk, "f64") &&
+			((!(xaAirR2mFind(liveSt, base, "v:f64:2", d) == nil)) ||
+				((d >= 8) && (!(xaAirR2mFind(liveSt, base, "v:f64:2", alWrap((d - 8))) == nil))))) ||
+		(alEqual(tk, "v:f64:2") &&
+			(!(xaAirR2mFind(liveSt, base, "f64", d) == nil)) &&
+			(!(xaAirR2mFind(liveSt, base, "f64", alWrap((d + 8))) == nil))))
+}
+
 // local
 func xaAirR2mFwdInsts(insts []any, i int64, n int64, vt any, ents any, subM any, acc any, chg any) any {
 	if (i >= n) {
@@ -3922,20 +4020,7 @@ func xaAirR2mFwdInsts(insts []any, i int64, n int64, vt any, ents any, subM any,
 			base := xaAirVOpArg1(nth(1, as))
 			d := xaAirVOpArg1(nth(2, as))
 			hit := func() any { if (sz > 0) { return xaAirR2mFind(ents, base, tk, d) }; return nil }()
-			distOk := alAnd(
-				(!(hit == nil)),
-				func() any {
-					return alOr(
-						(n <= 64),
-						func() any {
-							return func() any {
-								hp := nth(6, hit)
-								return (numberp(hp) && (alWrap((i - hp)) <= 160))
-							}()
-						},
-					)
-				},
-			)
+			distOk := xaAirR2mDistOkP(hit, i, n)
 			hitOk := alAnd(
 				distOk,
 				func() any {
@@ -3952,6 +4037,7 @@ func xaAirR2mFwdInsts(insts []any, i int64, n int64, vt any, ents any, subM any,
 					)
 				},
 			)
+			mix := func() any { if (alTruthy(hitOk) || (sz <= 0)) { return nil }; return xaAirR2mTryMixFwd(op, ds, ty0, tk, base, d, i, n, vt, ents, subM) }()
 			if alTruthy(hitOk) {
 				return xaAirR2mFwdInsts(
 					insts,
@@ -3963,6 +4049,9 @@ func xaAirR2mFwdInsts(insts []any, i int64, n int64, vt any, ents any, subM any,
 					acc,
 					true,
 				)
+			} else if (!(mix == nil)) {
+				e1 := alCons([]any{base, tk, d, sz, []any{alSym("var"), xaAirVDstName(alHead(ds))}, alSym("ld"), i}, ents)
+				return xaAirR2mFwdInsts(insts, alWrap((i + 1)), n, vt, e1, subM, alCons(mix, acc), true)
 			} else {
 				e1 := func() any { if ((n <= 40) && (sz > 0)) { return alCons([]any{base, tk, d, sz, []any{alSym("var"), xaAirVDstName(alHead(ds))}, alSym("ld"), i}, ents) }; return ents }()
 				return xaAirR2mFwdInsts(insts, alWrap((i + 1)), n, vt, e1, subM, alCons(ins, acc), chg)
@@ -4064,7 +4153,7 @@ func xaAirR2mDseInsts(insts []any, i int64, liveSt any, acc any, chg any) any {
 			d := xaAirVOpArg1(nth(2, as))
 			if (sz <= 0) {
 				return xaAirR2mDseInsts(insts, alWrap((i - 1)), nil, alCons(ins, acc), chg)
-			} else if (!(xaAirR2mFind(liveSt, base, tk, d) == nil)) {
+			} else if alTruthy(xaAirR2mDseDeadP(liveSt, base, tk, d)) {
 				return xaAirR2mDseInsts(insts, alWrap((i - 1)), liveSt, acc, true)
 			} else {
 				return xaAirR2mDseInsts(

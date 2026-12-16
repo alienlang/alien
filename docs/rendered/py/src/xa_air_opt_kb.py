@@ -2011,7 +2011,7 @@ def xa_air_opt_kb_cmp_op_p(opstr, c2: int):
 # bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 # decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 def xa_air_opt_kb_scan_insts(insts: list[Any], i: int, n: int, valtbl, blocks, flags: int) -> int:
-    if (i >= n):
+    if ((i >= n) or al_num_eq(flags, 3)):
         return flags
     else:
         ins = al_vec_ref(insts, i)
@@ -2029,7 +2029,7 @@ def xa_air_opt_kb_scan_insts(insts: list[Any], i: int, n: int, valtbl, blocks, f
                 ((al_num_eq(c2, 97) or al_num_eq(c2, 115)) and
                     al_truthy(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins))) and
                     al_truthy(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins)))) or
-                al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks)) or
+                (al_num_eq(c2, 109) and al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks))) or
                 (al_truthy(xa_air_opt_kb_cmp_op_p(opstr, c2)) and
                     al_truthy(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks))))):
             return xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, (flags | 1))
@@ -2038,7 +2038,7 @@ def xa_air_opt_kb_scan_insts(insts: list[Any], i: int, n: int, valtbl, blocks, f
 
 # xa-air-opt-kb-scan-insts over blocks[b..nb).
 def xa_air_opt_kb_scan(blocks: list[Any], b: int, nb: int, valtbl, flags: int) -> int:
-    if (b >= nb):
+    if ((b >= nb) or al_num_eq(flags, 3)):
         return flags
     else:
         insts = xa_air_blk_insts(al_vec_ref(blocks, b))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1566,6 +1566,20 @@ func xaAirM4bAnyFullRtUntilP(cur any, stop any) any {
 // Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 // collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
 // optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
+// Run AIR-L optimization (plus `-O2` `lpres` length-root CSE and fused `r2` mixed-f64 pass) in a separate frame so
+// intermediate `afn2`/`afn3a` trees never stay pinned in the streaming worker loop's GC spill slots during x64 codegen.
+// local
+func xaAirM4bOptLFnFused(ptwP any, afn2 any, kdCtx any) any {
+	loopP := xaAirOptLoopEnabledP(afn2)
+	lp := func() any { if ((kdCtx == nil) || (!alTruthy(loopP))) { return nil }; return alGet(alHead(kdCtx), alSym("__lpres__")) }()
+	afn3a := func() any { if alTruthy(ptwP) { return xaAirM4bOptLFnPostRoLp(afn2, nil, lp) }; return xaAirM4bOptLFnLp(afn2, lp) }()
+	if alTruthy(loopP) {
+		return xaAirM4bFusedR2F64Fn(afn3a, nil)
+	} else {
+		return afn3a
+	}
+}
+
 // local
 func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any, meta any, acc any) any {
 	if (hfuncs == nil) {
@@ -1574,7 +1588,7 @@ func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any,
 		it := alHead(hfuncs)
 		afn2 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptKdApplyOne(alTail(it), kdCtx) }; return xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx) }()
 		meta1 := func() any { if (meta == nil) { return nil }; return xaAirM4bHrelMetaPush(afn2, kdCtx, meta) }()
-		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirM4bOptLFnPostRo(afn2, nil) }; return xaAirM4bOptLFn(afn2) }()
+		afn3 := xaAirM4bOptLFnFused(alEq(alHead(it), alSym("ptw-l")), afn2, kdCtx)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
@@ -1662,6 +1676,30 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 	}
 }
 
+// Lower + KD-apply + AIR-L optimize one function for `xa-air-m4b-par-fused-stream-jit-loop` in its own stack frame so
+// intermediate `l0`/`afn2`/`afn3a` IR trees are never pinned in the streaming loop's GC spill slots during x64 codegen.
+// local
+func xaAirM4bLowerOptJitOne(it any, dataKinds any, kdCtx any) any {
+	ptwP := alEq(alHead(it), alSym("ptw-l"))
+	afn2 := func() any {
+		if alTruthy(ptwP) {
+			if (kdCtx == nil) {
+				return alTail(it)
+			} else {
+				return xaAirOptKdApplyOne(alTail(it), kdCtx)
+			}
+		} else {
+			l0 := xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds)
+			if (kdCtx == nil) {
+				return l0
+			} else {
+				return xaAirOptKdApplyOne(l0, kdCtx)
+			}
+		}
+	}()
+	return xaAirM4bOptLFnFused(ptwP, afn2, kdCtx)
+}
+
 // Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 // runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 // local
@@ -1669,24 +1707,7 @@ func xaAirM4bParFusedStreamJitLoop(hfuncs any, dataKinds any, fnLblMap any, data
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc, nil}
 	} else {
-		it := alHead(hfuncs)
-		afn2 := func() any {
-			if alEq(alHead(it), alSym("ptw-l")) {
-				if (kdCtx == nil) {
-					return alTail(it)
-				} else {
-					return xaAirOptKdApplyOne(alTail(it), kdCtx)
-				}
-			} else {
-				l0 := xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds)
-				if (kdCtx == nil) {
-					return l0
-				} else {
-					return xaAirOptKdApplyOne(l0, kdCtx)
-				}
-			}
-		}()
-		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirM4bOptLFnPostRo(afn2, nil) }; return xaAirM4bOptLFn(afn2) }()
+		afn3 := xaAirM4bLowerOptJitOne(alHead(hfuncs), dataKinds, kdCtx)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		res := xaBeX64CompileFnWithFactsNhr(
 			afn4,
@@ -1760,7 +1781,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 		it := alHead(hfuncs)
 		afn2 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptKdApplyOne(alTail(it), kdCtx) }; return xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx) }()
 		meta1 := func() any { if (meta == nil) { return nil }; return xaAirM4bHrelMetaPush(afn2, kdCtx, meta) }()
-		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirM4bOptLFnPostRo(afn2, nil) }; return xaAirM4bOptLFn(afn2) }()
+		afn3 := xaAirM4bOptLFnFused(alEq(alHead(it), alSym("ptw-l")), afn2, kdCtx)
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
@@ -5680,9 +5701,11 @@ func xaAirM4bInstsAbnP(insts []any, i int64, n int64) any {
 	if (i >= n) {
 		return nil
 	} else {
-		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		if (alEqual(op, "h.case") || alEqual(op, "h.catch.enter")) {
+		op0 := xaAirInstOp(alVecRef(insts, i))
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		if ((alLen(op) >= 6) &&
+			(alAt(op, 0) == 104) &&
+			(alEqual(op, "h.case") || alEqual(op, "h.catch.enter"))) {
 			return true
 		} else {
 			return xaAirM4bInstsAbnP(insts, alWrap((i + 1)), n)
@@ -5755,65 +5778,87 @@ func xaAirM4bLOpMaskInsts(insts []any, i int64, n int64, m int64) int64 {
 	if ((i >= n) || ((m & 508) == 508)) {
 		return m
 	} else {
-		op := alStr(xaAirInstOp(alVecRef(insts, i)))
-		c0 := func() any { if (alLen(op) >= 4) { return alAt(op, 0) }; return 0 }()
-		c2 := func() any { if (alLen(op) >= 4) { return alAt(op, 2) }; return 0 }()
+		op0 := xaAirInstOp(alVecRef(insts, i))
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		ln := alLen(op)
+		c0 := func() any { if (ln >= 4) { return alAt(op, 0) }; return 0 }()
 		bit := func() any {
-			if (c0 == 104) {
-				if ((c2 == 102) && (alEqual(op, "h.f64.box") || alEqual(op, "h.f64.unbox"))) {
-					return 32
+			if ((c0 == 108) && (alAt(op, 1) == 46)) {
+				c2 := alAt(op, 2)
+				if (c2 == 108) {
+					if alEqual(op, "l.load") {
+						return 128
+					} else if alEqual(op, "l.loadx") {
+						return 16
+					} else {
+						return 0
+					}
+				} else if (c2 == 115) {
+					if alEqual(op, "l.sar") {
+						return 4
+					} else if alEqual(op, "l.sdiv") {
+						return 64
+					} else {
+						return 0
+					}
+				} else if (c2 == 117) {
+					if alEqual(op, "l.ult") {
+						return 8
+					} else if alEqual(op, "l.udiv") {
+						return 64
+					} else {
+						return 0
+					}
+				} else if (c2 == 111) {
+					if alEqual(op, "l.or") {
+						return 256
+					} else {
+						return 0
+					}
+				} else if (c2 == 120) {
+					if alEqual(op, "l.xor") {
+						return 256
+					} else {
+						return 0
+					}
+				} else if (c2 == 116) {
+					if alEqual(op, "l.trunc") {
+						return 256
+					} else {
+						return 0
+					}
+				} else if (c2 == 98) {
+					if alEqual(op, "l.bswap") {
+						return 256
+					} else {
+						return 0
+					}
+				} else if (c2 == 102) {
+					if (alEqual(op, "l.fcmp") ||
+						alEqual(op, "l.fmin") ||
+						alEqual(op, "l.fmax") ||
+						alEqual(op, "l.fsub") ||
+						alEqual(op, "l.fneg") ||
+						alEqual(op, "l.fabs") ||
+						alEqual(op, "l.fadd") ||
+						alEqual(op, "l.fmul") ||
+						alEqual(op, "l.fdiv") ||
+						alEqual(op, "l.fsqrt") ||
+						alEqual(op, "l.ffloor") ||
+						alEqual(op, "l.fceil") ||
+						alEqual(op, "l.ftrunc")) {
+						return 32
+					} else {
+						return 0
+					}
 				} else {
 					return 0
 				}
-			} else if (!(c0 == 108)) {
-				return 0
-			} else if (c2 == 115) {
-				if alEqual(op, "l.sar") {
-					return 4
-				} else if alEqual(op, "l.sdiv") {
-					return 64
-				} else {
-					return 0
-				}
-			} else if (c2 == 117) {
-				if alEqual(op, "l.ult") {
-					return 8
-				} else if alEqual(op, "l.udiv") {
-					return 64
-				} else {
-					return 0
-				}
-			} else if (c2 == 108) {
-				if alEqual(op, "l.load") {
-					return 128
-				} else if alEqual(op, "l.loadx") {
-					return 16
-				} else {
-					return 0
-				}
-			} else if (c2 == 102) {
-				if (alEqual(op, "l.fcmp") ||
-					alEqual(op, "l.fmin") ||
-					alEqual(op, "l.fmax") ||
-					alEqual(op, "l.fsub") ||
-					alEqual(op, "l.fneg") ||
-					alEqual(op, "l.fabs") ||
-					alEqual(op, "l.fadd") ||
-					alEqual(op, "l.fmul") ||
-					alEqual(op, "l.fdiv") ||
-					alEqual(op, "l.fsqrt") ||
-					alEqual(op, "l.ffloor") ||
-					alEqual(op, "l.fceil") ||
-					alEqual(op, "l.ftrunc")) {
-					return 32
-				} else {
-					return 0
-				}
-			} else if (((c2 == 111) && alEqual(op, "l.or")) ||
-				((c2 == 120) && alEqual(op, "l.xor")) ||
-				((c2 == 116) && alEqual(op, "l.trunc")) ||
-				((c2 == 98) && alEqual(op, "l.bswap"))) {
-				return 256
+			} else if ((c0 == 104) &&
+				(ln >= 9) &&
+				(alAt(op, 2) == 102) &&
+				(alEqual(op, "h.f64.box") || alEqual(op, "h.f64.unbox"))) {
+				return 32
 			} else {
 				return 0
 			}
@@ -5896,12 +5941,12 @@ func xaAirM4bOptLFnPre(fn0 any) any {
 	}
 }
 
-// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
-// (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
-func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
-	nm := alStr(xaAirFnName(fn))
+// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro` with optional `lpres` map for length-root CSE.
+func xaAirM4bOptLFnPostRoLp(fn any, roFns any, lpres any) any {
+	nm0 := xaAirFnName(fn)
+	nm := func() any { if stringp(nm0) { return nm0 }; return alStr(nm0) }()
 	bnm := xaAirM4bBaseNm(nm)
-	if (!(alEqual(nm, bnm))) {
+	if (!(alEq(nm, bnm))) {
 		return xaAirOptLFnPostRo(fn, roFns)
 	} else {
 		loopP := xaAirOptLoopEnabledP(fn)
@@ -5950,7 +5995,7 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 			q11 := func() any { if (alEq(q10, q6) && ((qm & 8) == 0)) { return q10 }; return xaAirOptR1BceWinFn(q10) }()
 			q12 := func() any { if (alEq(q11, q6) && ((qm & 4) == 0)) { return q11 }; return xaAirOptR1UntagUseFn(q11) }()
 			q13 := func() any { if (alTruthy(s3f2) && alEq(q11, q10) && alEq(q12, q11)) { return q12 }; return xaAirOptR1Sar3Fn(q12) }()
-			q14 := xaAirOptR2PostDomFn(q13)
+			q14 := xaAirKdPostSeedFnLp(xaAirOptR2PostDomFn(q13), lpres)
 			q15 := xaAirOptR1SinkBrFn(q14)
 			q16 := func() any { if (alEq(q15, q6) && ((qm & 16) == 0)) { return q15 }; return xaAirOptR1Load2WinFn(q15) }()
 			q17 := xaAirOptKbLo32Fn(func() any { if (alEq(q15, q14) && alEq(q16, q15)) { return q16 }; return xaAirOptR1SinkBrFn(q16) }())
@@ -5976,8 +6021,18 @@ func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
 	}
 }
 
+// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`.
+func xaAirM4bOptLFnPostRo(fn any, roFns any) any {
+	return xaAirM4bOptLFnPostRoLp(fn, roFns, nil)
+}
+
+// Prescanned bit-identical M4b twin of `xa-air-opt-l-fn` with optional `lpres`.
+func xaAirM4bOptLFnLp(fn0 any, lpres any) any {
+	return xaAirM4bOptLFnPostRoLp(xaAirM4bOptLFnPre(fn0), nil, lpres)
+}
+
 // Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 func xaAirM4bOptLFn(fn0 any) any {
-	return xaAirM4bOptLFnPostRo(xaAirM4bOptLFnPre(fn0), nil)
+	return xaAirM4bOptLFnPostRoLp(xaAirM4bOptLFnPre(fn0), nil, nil)
 }
 

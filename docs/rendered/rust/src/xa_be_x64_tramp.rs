@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3703,7 +3703,11 @@ fn xa_be_x64_lc_rw_body(xs: Val, hdr: Val, k1: i64, k2: i64, lm: Val, sm: Val, p
         {
             let ex_l = nth(1, head(after_be));
             xa_append_fast(
-                vec![vec![0, l2], vec![4, k1, 4611686018427387904]],
+                if (k2 == 10) {
+                    vec![vec![0, l2], vec![4, 10, 0], vec![4, k1, 4611686018427387904]]
+                } else {
+                    vec![vec![0, l2], vec![4, k1, 4611686018427387904]]
+                },
                 xa_append_fast(
                     (if (shk > 0) { vec![vec![34, rw, shk]] } else { None }),
                     vec![st_rv, nth(0, bt0), nth(1, bt0), vec![5, nth(1, b20), hdr], vec![7, ex_l]]
@@ -3751,6 +3755,16 @@ fn xa_be_x64_lc_rw_body(xs: Val, hdr: Val, k1: i64, k2: i64, lm: Val, sm: Val, p
     ]
 }
 
+/// Push sentinel init for `k1` (plus zero-init for `k2` when `k2 == 10`, preventing MIR closure-env false-read on `r10`).
+// local
+fn xa_be_x64_lc_push_init(k1: i64, k2: i64, sent: Val, acc: Val) -> Val {
+    if (k2 == 10) {
+        cons(vec![4, k1, sent], cons(vec![4, 10, 0], acc))
+    } else {
+        cons(vec![4, k1, sent], acc)
+    }
+}
+
 /// Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body.
 // local
 fn xa_be_x64_lc_rw_fn(xs: Val, hdr: Val, k1: i64, k2: i64, lm: Val, sm: Val, pfx: Val, hdr_tail: Val, pfx_exits: Val, lp: String, in_hdr: bool, done: bool, prev_op: i64, sid: i64, lt_m: Val, no_mv_ret_p: Val, lv_ctx: Val, acc: Val, stubs: Val) -> Val {
@@ -3780,27 +3794,34 @@ fn xa_be_x64_lc_rw_fn(xs: Val, hdr: Val, k1: i64, k2: i64, lm: Val, sm: Val, pfx
                         let pp = head(head(tail(acc)));
                         ((pp == 7) || ((pp == 8) || ((pp == 21) || (pp == 60))))
                     })))));
-            let acc1 = (if (!al_truthy(&(fall_p))) { cons(ins, acc) } else { (if al_truthy(&(has_aln)) { cons(ins, cons(head(acc), cons(vec![4, k1, sent], tail(acc)))) } else { cons(ins, cons(vec![4, k1, sent], acc)) }) });
+            let acc1 = (if (!al_truthy(&(fall_p))) { cons(ins, acc) } else { (if al_truthy(&(has_aln)) { cons(ins, cons(head(acc), xa_be_x64_lc_push_init(k1, k2, sent, tail(acc)))) } else { cons(ins, xa_be_x64_lc_push_init(k1, k2, sent, acc)) }) });
             xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, (!al_truthy(&(done))), done, 0, sid, lt_m, no_mv_ret_p, lv_ctx, acc1, stubs)
         } else if (((op == 7) || (op == 8)) && (nth(1, ins) == hdr)) {
-            xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, None, done, 7, sid, lt_m, no_mv_ret_p, lv_ctx, cons(vec![7, hdr], cons(vec![4, k1, sent], acc)), stubs)
+            xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, None, done, 7, sid, lt_m, no_mv_ret_p, lv_ctx, cons(vec![7, hdr], xa_be_x64_lc_push_init(k1, k2, sent, acc)), stubs)
         } else if (((op == 5) || (op == 6)) && (nth(2, ins) == hdr)) {
-            if al_truthy(&(xa_be_x64_pp_sld_dead_p(k1, r1, lt_m, no_mv_ret_p, lv_ctx))) {
+            if (al_truthy(&(xa_be_x64_pp_sld_dead_p(k1, r1, lt_m, no_mv_ret_p, lv_ctx))) &&
+                ((!(k2 == 10)) || al_truthy(&(xa_be_x64_pp_sld_dead_p(10, r1, lt_m, no_mv_ret_p, lv_ctx))))) {
                 let p0 = (if pairp(acc) { head(acc) } else { None });
                 let po = (if p0.is_none() { -1 } else { head(p0) });
                 let fuse_p = (
-                    (((po == 22) || (po == 28)) && ((!(nth(1, p0) == k1)) && (!(nth(2, p0) == k1)))) ||
-                    ((po == 10) && (!(nth(1, p0) == k1)))
+                    (
+                        ((po == 22) || (po == 28)) &&
+                        (
+                            (!(nth(1, p0) == k1)) &&
+                            ((!(nth(2, p0) == k1)) && ((!(k2 == 10)) || ((!(nth(1, p0) == 10)) && (!(nth(2, p0) == 10)))))
+                        )
+                    ) ||
+                    ((po == 10) && ((!(nth(1, p0) == k1)) && ((!(k2 == 10)) || (!(nth(1, p0) == 10)))))
                 );
                 let acc1 = if al_truthy(&(fuse_p)) {
-                    cons(vec![5, nth(1, ins), hdr], cons(p0, cons(vec![4, k1, sent], tail(acc))))
+                    cons(vec![5, nth(1, ins), hdr], cons(p0, xa_be_x64_lc_push_init(k1, k2, sent, tail(acc))))
                 } else {
-                    cons(vec![5, nth(1, ins), hdr], cons(vec![4, k1, sent], acc))
+                    cons(vec![5, nth(1, ins), hdr], xa_be_x64_lc_push_init(k1, k2, sent, acc))
                 };
                 xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, sid, lt_m, no_mv_ret_p, lv_ctx, acc1, stubs)
             } else {
                 let rl = concat(lp, "r_", sid.to_string());
-                xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, al_wrap((sid + 1)), lt_m, no_mv_ret_p, lv_ctx, cons(vec![5, nth(1, ins), rl], acc), cons(vec![7, hdr], cons(vec![4, k1, sent], cons(vec![0, rl], stubs))))
+                xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, al_wrap((sid + 1)), lt_m, no_mv_ret_p, lv_ctx, cons(vec![5, nth(1, ins), rl], acc), cons(vec![7, hdr], xa_be_x64_lc_push_init(k1, k2, sent, cons(vec![0, rl], stubs))))
             }
         } else if (op == 6) {
             xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, sid, lt_m, no_mv_ret_p, lv_ctx, cons(vec![5, nth(1, ins), nth(2, ins)], acc), stubs)
@@ -4535,7 +4556,7 @@ pub fn xa_be_x64_pp_lc_stlf(ir: Val, no_mv_ret_p: Val, lv_ctx: Val) -> Val {
                 if ctx.is_none() {
                     ir
                 } else {
-                    let cands = xa_append_fast(vec![11, 10, 9, 8, 6, 2, 1, 0], xa_be_x64_lc_pro_saved(ir, 20, None));
+                    let cands = xa_append_fast(vec![11, 9, 8, 6, 2, 1, 0, 10], xa_be_x64_lc_pro_saved(ir, 20, None));
                     let hit = xa_be_x64_lc_find(ir, bm, cands, lt_m, ref_m, no_mv_ret_p, ctx);
                     if hit.is_none() {
                         ir

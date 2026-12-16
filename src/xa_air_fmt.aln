@@ -1797,8 +1797,11 @@
 
 ;; True for a parameter fact the peer drop removes.
 (def xa-air-wproof-pd-fact-p (f vt)
-  (or (xa-air-wproof-claim-p f)
-      (and (pairp f) (equal (str (car f)) "len-of") (pairp (cdr f)) (null (xa-air-v-val-entry (str (nth 1 f)) vt)))))
+  (if (not (pairp f)) nil
+    (let* ((c0 (car f)) (h (if (stringp c0) c0 (str c0))))
+      (or (equal h "len-lin") (equal h "shape") (equal h "cert")
+          (and (equal h "len-of") (pairp (cdr f))
+               (let ((x (nth 1 f))) (null (xa-air-v-val-entry (if (stringp x) x (str x)) vt))))))))
 
 ;; True when a parameter of `ps` carries a fact the peer drop removes.
 (def xa-air-wproof-pd-ps-p (ps vt)
@@ -2196,6 +2199,50 @@
 
 ;; Constant-offset `v.load`/`v.store` & `l.load`/`l.store` forwarding + self-store DSE.
 ;; Caps store->load forwarding distance at `<= 160` insts on large blocks (`> 64` insts) to avoid extending live ranges across hundreds of FP ops and causing XMM stack spills.
+;; Mixed-width forwarding helper for `xa-air-r2m-fwd-insts`:
+;; - `v.load (v f64 2)` from two adjacent `f64` entries at `d` and `d+8` -> `v.pack`
+;; - `l.load f64` from an enclosing `(v f64 2)` entry at `d` (lane 0) or `d-8` (lane 1) -> `v.extract`
+(def- xa-air-r2m-dist-ok-p (ent (i i64) (n i64))
+  (and (not (null ent))
+       (or (fx<= n 64)
+           (let ((hp (nth 6 ent))) (and (numberp hp) (fx<= (fx- i hp) 160))))))
+
+;; Forward a mixed-width f64/(v f64 2) load from a dominating store when byte ranges align.
+(def- xa-air-r2m-try-mix-fwd (op ds ty0 tk base (d i64) (i i64) (n i64) vt ents sub-m)
+  (cond
+    ((and (equal op "v.load") (equal tk "v:f64:2"))
+     (let ((h0 (xa-air-r2m-find ents base "f64" d))
+           (h1 (xa-air-r2m-find ents base "f64" (fx+ d 8))))
+       (if (and (xa-air-r2m-dist-ok-p h0 i n) (xa-air-r2m-dist-ok-p h1 i n)
+                (xa-air-type-eq-p (xa-air-v-op-type (nth 4 h0) vt) "f64")
+                (xa-air-type-eq-p (xa-air-v-op-type (nth 4 h1) vt) "f64"))
+         (let ((ops (if (fx= (map-len sub-m) 0) (list (nth 4 h0) (nth 4 h1))
+                      (xa-air-opt-subst-ops (list (nth 4 h0) (nth 4 h1)) sub-m nil))))
+           (xa-air-mk-inst ds "v.pack" (cons (list 'imm-type ty0) ops) nil nil nil))
+         nil)))
+    ((and (equal op "l.load") (equal tk "f64"))
+     (let* ((h0 (xa-air-r2m-find ents base "v:f64:2" d))
+            (h1 (if (and (null h0) (fx>= d 8)) (xa-air-r2m-find ents base "v:f64:2" (fx- d 8)) nil))
+            (hv (if (not (null h0)) h0 h1))
+            (lane (if (not (null h0)) 0 1)))
+       (if (and (xa-air-r2m-dist-ok-p hv i n)
+                (equal (xa-air-r2m-ty-key (xa-air-v-op-type (nth 4 hv) vt)) "v:f64:2"))
+         (let ((vop (if (fx= (map-len sub-m) 0) (nth 4 hv)
+                      (car (xa-air-opt-subst-ops (list (nth 4 hv)) sub-m nil)))))
+           (xa-air-mk-inst ds "v.extract" (list (list 'imm-type "f64") vop (list 'imm-i lane)) nil nil nil))
+         nil)))
+    (t nil)))
+
+;; True when a store `(base, tk, d)` is completely overwritten by a later store in `live-st` (exact or mixed f64/(v f64 2)).
+(def- xa-air-r2m-dse-dead-p (live-st base tk (d i64))
+  (or (not (null (xa-air-r2m-find live-st base tk d)))
+      (and (equal tk "f64")
+           (or (not (null (xa-air-r2m-find live-st base "v:f64:2" d)))
+               (and (fx>= d 8) (not (null (xa-air-r2m-find live-st base "v:f64:2" (fx- d 8)))))))
+      (and (equal tk "v:f64:2")
+           (not (null (xa-air-r2m-find live-st base "f64" d)))
+           (not (null (xa-air-r2m-find live-st base "f64" (fx+ d 8)))))))
+
 (def- xa-air-r2m-fwd-insts ((insts vec) (i i64) (n i64) vt ents sub-m acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) sub-m chg)
     (let* ((ins0 (vec-ref insts i))
@@ -2213,18 +2260,23 @@
          (let* ((ty0 (xa-air-v-op-arg1 (nth 0 as))) (tk (xa-air-r2m-ty-key ty0)) (sz (xa-air-r2m-ty-sz ty0))
                 (base (xa-air-v-op-arg1 (nth 1 as))) (d (xa-air-v-op-arg1 (nth 2 as)))
                 (hit (if (fx> sz 0) (xa-air-r2m-find ents base tk d) nil))
-                (dist-ok (and (not (null hit))
-                              (or (fx<= n 64)
-                                  (let ((hp (nth 6 hit))) (and (numberp hp) (fx<= (fx- i hp) 160))))))
+                (dist-ok (xa-air-r2m-dist-ok-p hit i n))
                 (hit-ok (and dist-ok
                              (or (eq (nth 5 hit) 'ld)
                                  (and (or (fx= sz 8) (fx= sz 16))
-                                      (xa-air-type-eq-p (xa-air-v-op-type (nth 4 hit) vt) (xa-air-v-param-type (car ds))))))))
-           (if hit-ok
-             (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt ents (put sub-m (xa-air-v-dst-name (car ds)) (nth 4 hit)) acc t)
-             (let ((e1 (if (and (fx<= n 40) (fx> sz 0))
-                         (cons (list base tk d sz (list 'var (xa-air-v-dst-name (car ds))) 'ld i) ents) ents)))
-               (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt e1 sub-m (cons ins acc) chg)))))
+                                      (xa-air-type-eq-p (xa-air-v-op-type (nth 4 hit) vt) (xa-air-v-param-type (car ds)))))))
+                (mix (if (or hit-ok (fx<= sz 0)) nil
+                       (xa-air-r2m-try-mix-fwd op ds ty0 tk base d i n vt ents sub-m))))
+           (cond
+             (hit-ok
+              (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt ents (put sub-m (xa-air-v-dst-name (car ds)) (nth 4 hit)) acc t))
+             ((not (null mix))
+              (let ((e1 (cons (list base tk d sz (list 'var (xa-air-v-dst-name (car ds))) 'ld i) ents)))
+                (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt e1 sub-m (cons mix acc) t)))
+             (t
+              (let ((e1 (if (and (fx<= n 40) (fx> sz 0))
+                          (cons (list base tk d sz (list 'var (xa-air-v-dst-name (car ds))) 'ld i) ents) ents)))
+                (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt e1 sub-m (cons ins acc) chg))))))
         ((and (or (equal op "l.store") (equal op "v.store")) (fx= (xa-list-len as) 4)
               (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins))
               (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
@@ -2266,7 +2318,7 @@
                 (base (xa-air-v-op-arg1 (nth 1 as))) (d (xa-air-v-op-arg1 (nth 2 as))))
            (cond
              ((fx<= sz 0) (xa-air-r2m-dse-insts insts (fx- i 1) nil (cons ins acc) chg))
-             ((not (null (xa-air-r2m-find live-st base tk d)))
+             ((xa-air-r2m-dse-dead-p live-st base tk d)
               (xa-air-r2m-dse-insts insts (fx- i 1) live-st acc t))
              (t (xa-air-r2m-dse-insts insts (fx- i 1)
                   (cons (list base tk d sz t) (xa-air-r2m-kill live-st base d sz nil)) (cons ins acc) chg)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3904,7 +3904,11 @@ function xaBeX64LcRwBody(xs: unknown, hdr: unknown, k1: bigint, k2: bigint, lm: 
       : (() => {
         const exL = nth(1n, head(afterBe));
         return xaAppendFast(
-          [[0n, l2], [4n, k1, 4611686018427387904n]],
+          (
+            (k2 === 10n)
+              ? [[0n, l2], [4n, 10n, 0n], [4n, k1, 4611686018427387904n]]
+              : [[0n, l2], [4n, k1, 4611686018427387904n]]
+          ),
           xaAppendFast(
             ((shk > 0n) ? [[34n, rw, shk]] : null),
             [stRv, nth(0n, bt0), nth(1n, bt0), [5n, nth(1n, b20), hdr], [7n, exL]]
@@ -3945,6 +3949,16 @@ function xaBeX64LcRwBody(xs: unknown, hdr: unknown, k1: bigint, k2: bigint, lm: 
   return [afterBe, xaRevPrepend(hotSeq, acc), xaRevPrepend(zcStubs, xaRevPrepend(missBlk, stubs1))];
 }
 
+/** Push sentinel init for `k1` (plus zero-init for `k2` when `k2 == 10`, preventing MIR closure-env false-read on `r10`). */
+// local
+function xaBeX64LcPushInit(k1: bigint, k2: bigint, sent: unknown, acc: unknown): unknown {
+  if ((k2 === 10n)) {
+    return cons([4n, k1, sent], cons([4n, 10n, 0n], acc));
+  } else {
+    return cons([4n, k1, sent], acc);
+  }
+}
+
 /** Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body. */
 // local
 function xaBeX64LcRwFn(xs: unknown, hdr: unknown, k1: bigint, k2: bigint, lm: unknown, sm: unknown, pfx: unknown, hdrTail: unknown, pfxExits: unknown, lp: string, inHdr: boolean, done: boolean, prevOp: bigint, sid: bigint, ltM: unknown, noMvRetP: unknown, lvCtx: unknown, acc: unknown, stubs: unknown): unknown {
@@ -3980,30 +3994,46 @@ function xaBeX64LcRwFn(xs: unknown, hdr: unknown, k1: bigint, k2: bigint, lm: un
               (al_bool((pp === 8n)) || (al_bool((pp === 21n)) || al_bool((pp === 60n))))
             );
           })())))));
-      const acc1 = ((!al_truthy(fallP)) ? cons(ins, acc) : (al_truthy(hasAln) ? cons(ins, cons(head(acc), cons([4n, k1, sent], tail(acc)))) : cons(ins, cons([4n, k1, sent], acc))));
+      const acc1 = ((!al_truthy(fallP)) ? cons(ins, acc) : (al_truthy(hasAln) ? cons(ins, cons(head(acc), xaBeX64LcPushInit(k1, k2, sent, tail(acc)))) : cons(ins, xaBeX64LcPushInit(k1, k2, sent, acc))));
       return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, al_bool((!al_truthy(done))), done, 0n, sid, ltM, noMvRetP, lvCtx, acc1, stubs);
     } else if ((((op === 7n) || (op === 8n)) && al_equal(nth(1n, ins), hdr))) {
-      return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, null, done, 7n, sid, ltM, noMvRetP, lvCtx, cons([7n, hdr], cons([4n, k1, sent], acc)), stubs);
+      return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, null, done, 7n, sid, ltM, noMvRetP, lvCtx, cons([7n, hdr], xaBeX64LcPushInit(k1, k2, sent, acc)), stubs);
     } else if ((((op === 5n) || (op === 6n)) && al_equal(nth(2n, ins), hdr))) {
-      if (al_truthy(xaBeX64PpSldDeadP(k1, r1, ltM, noMvRetP, lvCtx))) {
+      if ((al_truthy(xaBeX64PpSldDeadP(k1, r1, ltM, noMvRetP, lvCtx)) &&
+        ((!(k2 === 10n)) || al_truthy(xaBeX64PpSldDeadP(10n, r1, ltM, noMvRetP, lvCtx))))) {
         const p0 = (pairp(acc) ? head(acc) : null);
         const po = ((p0 === null) ? -1n : head(p0));
         const fuseP = (
           (
             (al_bool((po === 22n)) || al_bool((po === 28n))) &&
-            (al_bool((!(nth(1n, p0) === k1))) && al_bool((!(nth(2n, p0) === k1))))
+            (
+              al_bool((!(nth(1n, p0) === k1))) &&
+              (
+                al_bool((!(nth(2n, p0) === k1))) &&
+                (
+                  al_bool((!(k2 === 10n))) ||
+                  (al_bool((!(nth(1n, p0) === 10n))) && al_bool((!(nth(2n, p0) === 10n))))
+                )
+              )
+            )
           ) ||
-          (al_bool((po === 10n)) && al_bool((!(nth(1n, p0) === k1))))
+          (
+            al_bool((po === 10n)) &&
+            (
+              al_bool((!(nth(1n, p0) === k1))) &&
+              (al_bool((!(k2 === 10n))) || al_bool((!(nth(1n, p0) === 10n))))
+            )
+          )
         );
         const acc1 = (
           al_truthy(fuseP)
-            ? cons([5n, nth(1n, ins), hdr], cons(p0, cons([4n, k1, sent], tail(acc))))
-            : cons([5n, nth(1n, ins), hdr], cons([4n, k1, sent], acc))
+            ? cons([5n, nth(1n, ins), hdr], cons(p0, xaBeX64LcPushInit(k1, k2, sent, tail(acc))))
+            : cons([5n, nth(1n, ins), hdr], xaBeX64LcPushInit(k1, k2, sent, acc))
         );
         return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, inHdr, done, 5n, sid, ltM, noMvRetP, lvCtx, acc1, stubs);
       } else {
         const rl = (lp + "r_" + al_str(sid));
-        return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, inHdr, done, 5n, al_wrap((sid + 1n)), ltM, noMvRetP, lvCtx, cons([5n, nth(1n, ins), rl], acc), cons([7n, hdr], cons([4n, k1, sent], cons([0n, rl], stubs))));
+        return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, inHdr, done, 5n, al_wrap((sid + 1n)), ltM, noMvRetP, lvCtx, cons([5n, nth(1n, ins), rl], acc), cons([7n, hdr], xaBeX64LcPushInit(k1, k2, sent, cons([0n, rl], stubs))));
       }
     } else if ((op === 6n)) {
       return xaBeX64LcRwFn(r1, hdr, k1, k2, lm, sm, pfx, hdrTail, pfxExits, lp, inHdr, done, 5n, sid, ltM, noMvRetP, lvCtx, cons([5n, nth(1n, ins), nth(2n, ins)], acc), stubs);
@@ -4741,7 +4771,7 @@ export function xaBeX64PpLcStlf(ir: unknown, noMvRetP: unknown, lvCtx: unknown):
         if ((ctx === null)) {
           return ir;
         } else {
-          const cands = xaAppendFast([11n, 10n, 9n, 8n, 6n, 2n, 1n, 0n], xaBeX64LcProSaved(ir, 20n, null));
+          const cands = xaAppendFast([11n, 9n, 8n, 6n, 2n, 1n, 0n, 10n], xaBeX64LcProSaved(ir, 20n, null));
           const hit = xaBeX64LcFind(ir, bm, cands, ltM, refM, noMvRetP, ctx);
           if ((hit === null)) {
             return ir;

@@ -1,0 +1,212 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Length-root CSE (`xa-air-r8-len-root-cse-fn`) may treat a direct self call as arg-0 length-preserving only when the
+;; function itself is in `lpres`: `s219l-big` returns a vector 3 longer than `v` from its base case, so the length of
+;; the non-tail self-call result `w` must not be replaced by the hoisted length of `v`. The 64 dispatch arms make the
+;; function large enough (>= 128 blocks) for the post-seed path, the 60 pad defs give >= 64 module functions so
+;; `par-fused-p` passes `__lpres__`, `opaque` keeps input vector lengths runtime-unknown, `(fxand c 4096)` gives LICM a
+;; preheader, and `s219l-set` makes the module's `lpres` set non-empty.
+
+;; Runtime-opaque identity preventing compile-time length folding of test vectors.
+(def opaque (x) x)
+
+;; Arg-0 length-preserving helper (`lpres`).
+(def- s219l-set (v i x) (f64-vec-set v i x))
+
+;; Pad defs so the module has >= 64 functions and enters `par-fused-p` (`__lpres__`).
+(def s219l-pad-0 ((x i64)) -> i64 (fx+ x 1))
+;; Pad function 1 for module function count >= 64.
+(def s219l-pad-1 ((x i64)) -> i64 (fx+ x 2))
+;; Pad function 2 for module function count >= 64.
+(def s219l-pad-2 ((x i64)) -> i64 (fx+ x 3))
+;; Pad function 3 for module function count >= 64.
+(def s219l-pad-3 ((x i64)) -> i64 (fx+ x 4))
+;; Pad function 4 for module function count >= 64.
+(def s219l-pad-4 ((x i64)) -> i64 (fx+ x 5))
+;; Pad function 5 for module function count >= 64.
+(def s219l-pad-5 ((x i64)) -> i64 (fx+ x 6))
+;; Pad function 6 for module function count >= 64.
+(def s219l-pad-6 ((x i64)) -> i64 (fx+ x 7))
+;; Pad function 7 for module function count >= 64.
+(def s219l-pad-7 ((x i64)) -> i64 (fx+ x 8))
+;; Pad function 8 for module function count >= 64.
+(def s219l-pad-8 ((x i64)) -> i64 (fx+ x 9))
+;; Pad function 9 for module function count >= 64.
+(def s219l-pad-9 ((x i64)) -> i64 (fx+ x 10))
+;; Pad function 10 for module function count >= 64.
+(def s219l-pad-10 ((x i64)) -> i64 (fx+ x 11))
+;; Pad function 11 for module function count >= 64.
+(def s219l-pad-11 ((x i64)) -> i64 (fx+ x 12))
+;; Pad function 12 for module function count >= 64.
+(def s219l-pad-12 ((x i64)) -> i64 (fx+ x 13))
+;; Pad function 13 for module function count >= 64.
+(def s219l-pad-13 ((x i64)) -> i64 (fx+ x 14))
+;; Pad function 14 for module function count >= 64.
+(def s219l-pad-14 ((x i64)) -> i64 (fx+ x 15))
+;; Pad function 15 for module function count >= 64.
+(def s219l-pad-15 ((x i64)) -> i64 (fx+ x 16))
+;; Pad function 16 for module function count >= 64.
+(def s219l-pad-16 ((x i64)) -> i64 (fx+ x 17))
+;; Pad function 17 for module function count >= 64.
+(def s219l-pad-17 ((x i64)) -> i64 (fx+ x 18))
+;; Pad function 18 for module function count >= 64.
+(def s219l-pad-18 ((x i64)) -> i64 (fx+ x 19))
+;; Pad function 19 for module function count >= 64.
+(def s219l-pad-19 ((x i64)) -> i64 (fx+ x 20))
+;; Pad function 20 for module function count >= 64.
+(def s219l-pad-20 ((x i64)) -> i64 (fx+ x 21))
+;; Pad function 21 for module function count >= 64.
+(def s219l-pad-21 ((x i64)) -> i64 (fx+ x 22))
+;; Pad function 22 for module function count >= 64.
+(def s219l-pad-22 ((x i64)) -> i64 (fx+ x 23))
+;; Pad function 23 for module function count >= 64.
+(def s219l-pad-23 ((x i64)) -> i64 (fx+ x 24))
+;; Pad function 24 for module function count >= 64.
+(def s219l-pad-24 ((x i64)) -> i64 (fx+ x 25))
+;; Pad function 25 for module function count >= 64.
+(def s219l-pad-25 ((x i64)) -> i64 (fx+ x 26))
+;; Pad function 26 for module function count >= 64.
+(def s219l-pad-26 ((x i64)) -> i64 (fx+ x 27))
+;; Pad function 27 for module function count >= 64.
+(def s219l-pad-27 ((x i64)) -> i64 (fx+ x 28))
+;; Pad function 28 for module function count >= 64.
+(def s219l-pad-28 ((x i64)) -> i64 (fx+ x 29))
+;; Pad function 29 for module function count >= 64.
+(def s219l-pad-29 ((x i64)) -> i64 (fx+ x 30))
+;; Pad function 30 for module function count >= 64.
+(def s219l-pad-30 ((x i64)) -> i64 (fx+ x 31))
+;; Pad function 31 for module function count >= 64.
+(def s219l-pad-31 ((x i64)) -> i64 (fx+ x 32))
+;; Pad function 32 for module function count >= 64.
+(def s219l-pad-32 ((x i64)) -> i64 (fx+ x 33))
+;; Pad function 33 for module function count >= 64.
+(def s219l-pad-33 ((x i64)) -> i64 (fx+ x 34))
+;; Pad function 34 for module function count >= 64.
+(def s219l-pad-34 ((x i64)) -> i64 (fx+ x 35))
+;; Pad function 35 for module function count >= 64.
+(def s219l-pad-35 ((x i64)) -> i64 (fx+ x 36))
+;; Pad function 36 for module function count >= 64.
+(def s219l-pad-36 ((x i64)) -> i64 (fx+ x 37))
+;; Pad function 37 for module function count >= 64.
+(def s219l-pad-37 ((x i64)) -> i64 (fx+ x 38))
+;; Pad function 38 for module function count >= 64.
+(def s219l-pad-38 ((x i64)) -> i64 (fx+ x 39))
+;; Pad function 39 for module function count >= 64.
+(def s219l-pad-39 ((x i64)) -> i64 (fx+ x 40))
+;; Pad function 40 for module function count >= 64.
+(def s219l-pad-40 ((x i64)) -> i64 (fx+ x 41))
+;; Pad function 41 for module function count >= 64.
+(def s219l-pad-41 ((x i64)) -> i64 (fx+ x 42))
+;; Pad function 42 for module function count >= 64.
+(def s219l-pad-42 ((x i64)) -> i64 (fx+ x 43))
+;; Pad function 43 for module function count >= 64.
+(def s219l-pad-43 ((x i64)) -> i64 (fx+ x 44))
+;; Pad function 44 for module function count >= 64.
+(def s219l-pad-44 ((x i64)) -> i64 (fx+ x 45))
+;; Pad function 45 for module function count >= 64.
+(def s219l-pad-45 ((x i64)) -> i64 (fx+ x 46))
+;; Pad function 46 for module function count >= 64.
+(def s219l-pad-46 ((x i64)) -> i64 (fx+ x 47))
+;; Pad function 47 for module function count >= 64.
+(def s219l-pad-47 ((x i64)) -> i64 (fx+ x 48))
+;; Pad function 48 for module function count >= 64.
+(def s219l-pad-48 ((x i64)) -> i64 (fx+ x 49))
+;; Pad function 49 for module function count >= 64.
+(def s219l-pad-49 ((x i64)) -> i64 (fx+ x 50))
+;; Pad function 50 for module function count >= 64.
+(def s219l-pad-50 ((x i64)) -> i64 (fx+ x 51))
+;; Pad function 51 for module function count >= 64.
+(def s219l-pad-51 ((x i64)) -> i64 (fx+ x 52))
+;; Pad function 52 for module function count >= 64.
+(def s219l-pad-52 ((x i64)) -> i64 (fx+ x 53))
+;; Pad function 53 for module function count >= 64.
+(def s219l-pad-53 ((x i64)) -> i64 (fx+ x 54))
+;; Pad function 54 for module function count >= 64.
+(def s219l-pad-54 ((x i64)) -> i64 (fx+ x 55))
+;; Pad function 55 for module function count >= 64.
+(def s219l-pad-55 ((x i64)) -> i64 (fx+ x 56))
+;; Pad function 56 for module function count >= 64.
+(def s219l-pad-56 ((x i64)) -> i64 (fx+ x 57))
+;; Pad function 57 for module function count >= 64.
+(def s219l-pad-57 ((x i64)) -> i64 (fx+ x 58))
+;; Pad function 58 for module function count >= 64.
+(def s219l-pad-58 ((x i64)) -> i64 (fx+ x 59))
+;; Pad function 59 for module function count >= 64.
+(def s219l-pad-59 ((x i64)) -> i64 (fx+ x 60))
+
+;; Returns a vector 3 longer than `v`; the `t` arm measures a non-tail self-call result.
+(def- s219l-big ((v f64-vec) (k i64) (s i64) (c i64)) -> f64-vec
+  (cond
+    ((fx<= k 0) (f64-vec-make (fx+ (f64-vec-len v) 3) 0.0))
+    ((fx= (fxand s 127) 0) (s219l-big v (fx- k 1) (fx+ s (fx+ 1 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 1) (s219l-big v (fx- k 1) (fx+ s (fx+ 2 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 2) (s219l-big v (fx- k 1) (fx+ s (fx+ 3 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 3) (s219l-big v (fx- k 1) (fx+ s (fx+ 4 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 4) (s219l-big v (fx- k 1) (fx+ s (fx+ 5 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 5) (s219l-big v (fx- k 1) (fx+ s (fx+ 6 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 6) (s219l-big v (fx- k 1) (fx+ s (fx+ 7 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 7) (s219l-big v (fx- k 1) (fx+ s (fx+ 8 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 8) (s219l-big v (fx- k 1) (fx+ s (fx+ 9 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 9) (s219l-big v (fx- k 1) (fx+ s (fx+ 10 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 10) (s219l-big v (fx- k 1) (fx+ s (fx+ 11 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 11) (s219l-big v (fx- k 1) (fx+ s (fx+ 12 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 12) (s219l-big v (fx- k 1) (fx+ s (fx+ 13 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 13) (s219l-big v (fx- k 1) (fx+ s (fx+ 14 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 14) (s219l-big v (fx- k 1) (fx+ s (fx+ 15 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 15) (s219l-big v (fx- k 1) (fx+ s (fx+ 16 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 16) (s219l-big v (fx- k 1) (fx+ s (fx+ 17 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 17) (s219l-big v (fx- k 1) (fx+ s (fx+ 18 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 18) (s219l-big v (fx- k 1) (fx+ s (fx+ 19 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 19) (s219l-big v (fx- k 1) (fx+ s (fx+ 20 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 20) (s219l-big v (fx- k 1) (fx+ s (fx+ 21 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 21) (s219l-big v (fx- k 1) (fx+ s (fx+ 22 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 22) (s219l-big v (fx- k 1) (fx+ s (fx+ 23 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 23) (s219l-big v (fx- k 1) (fx+ s (fx+ 24 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 24) (s219l-big v (fx- k 1) (fx+ s (fx+ 25 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 25) (s219l-big v (fx- k 1) (fx+ s (fx+ 26 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 26) (s219l-big v (fx- k 1) (fx+ s (fx+ 27 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 27) (s219l-big v (fx- k 1) (fx+ s (fx+ 28 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 28) (s219l-big v (fx- k 1) (fx+ s (fx+ 29 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 29) (s219l-big v (fx- k 1) (fx+ s (fx+ 30 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 30) (s219l-big v (fx- k 1) (fx+ s (fx+ 31 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 31) (s219l-big v (fx- k 1) (fx+ s (fx+ 32 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 32) (s219l-big v (fx- k 1) (fx+ s (fx+ 33 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 33) (s219l-big v (fx- k 1) (fx+ s (fx+ 34 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 34) (s219l-big v (fx- k 1) (fx+ s (fx+ 35 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 35) (s219l-big v (fx- k 1) (fx+ s (fx+ 36 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 36) (s219l-big v (fx- k 1) (fx+ s (fx+ 37 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 37) (s219l-big v (fx- k 1) (fx+ s (fx+ 38 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 38) (s219l-big v (fx- k 1) (fx+ s (fx+ 39 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 39) (s219l-big v (fx- k 1) (fx+ s (fx+ 40 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 40) (s219l-big v (fx- k 1) (fx+ s (fx+ 41 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 41) (s219l-big v (fx- k 1) (fx+ s (fx+ 42 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 42) (s219l-big v (fx- k 1) (fx+ s (fx+ 43 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 43) (s219l-big v (fx- k 1) (fx+ s (fx+ 44 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 44) (s219l-big v (fx- k 1) (fx+ s (fx+ 45 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 45) (s219l-big v (fx- k 1) (fx+ s (fx+ 46 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 46) (s219l-big v (fx- k 1) (fx+ s (fx+ 47 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 47) (s219l-big v (fx- k 1) (fx+ s (fx+ 48 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 48) (s219l-big v (fx- k 1) (fx+ s (fx+ 49 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 49) (s219l-big v (fx- k 1) (fx+ s (fx+ 50 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 50) (s219l-big v (fx- k 1) (fx+ s (fx+ 51 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 51) (s219l-big v (fx- k 1) (fx+ s (fx+ 52 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 52) (s219l-big v (fx- k 1) (fx+ s (fx+ 53 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 53) (s219l-big v (fx- k 1) (fx+ s (fx+ 54 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 54) (s219l-big v (fx- k 1) (fx+ s (fx+ 55 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 55) (s219l-big v (fx- k 1) (fx+ s (fx+ 56 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 56) (s219l-big v (fx- k 1) (fx+ s (fx+ 57 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 57) (s219l-big v (fx- k 1) (fx+ s (fx+ 58 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 58) (s219l-big v (fx- k 1) (fx+ s (fx+ 59 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 59) (s219l-big v (fx- k 1) (fx+ s (fx+ 60 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 60) (s219l-big v (fx- k 1) (fx+ s (fx+ 61 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 61) (s219l-big v (fx- k 1) (fx+ s (fx+ 62 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 62) (s219l-big v (fx- k 1) (fx+ s (fx+ 63 (fxand c 4096))) c))
+    ((fx= (fxand s 127) 63) (s219l-big v (fx- k 1) (fx+ s (fx+ 64 (fxand c 4096))) c))
+    (t (let ((w (s219l-big v (fx- k 1) (fx+ s 1) c)))
+         (s219l-set w 0 (f64+ (f64 (f64-vec-len w)) (f64 (fxand c 255))))))))
+
+;; Expected: len(v)+3 plus (c & 255) in slot 0, and the base-case length.
+(def main ()
+  (let ((v (f64-vec-make (opaque 5) 1.0)) (u (f64-vec-make (opaque 9) 2.0)))
+    (list (int (f64-vec-ref (s219l-big v 3 90 1000) 0))
+          (int (f64-vec-ref (s219l-big u 2 92 1001) 0))
+          (f64-vec-len (s219l-big v 1 128 1002)))))

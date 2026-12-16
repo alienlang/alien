@@ -4340,7 +4340,7 @@ def xa_air_opt_l_fn_post_ro(fn, ro_fns):
                                                                                 )(xa_air_fn_attrs(f6)))
                                                                     )(xa_air_opt_kb_lo32_fn((f5 if al_eq(f5, f4) else xa_air_opt_r1_sink_br_fn(f5))))
                                                             )(xa_air_opt_r1_load2_win_fn(f4))
-                                                    )(xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b)))
+                                                    )(xa_air_opt_r1_sink_br_fn(xa_air_kd_post_seed_fn(xa_air_opt_r2_post_dom_fn(f3b))))
                                             )((f3 if al_eq(f3, f2b) else xa_air_opt_r1_sar3_fn(f3)))
                                     )(xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(f2b)))
                             )((f2 if al_eq(f2, f1) else xa_air_opt_r1_sar3_fn(f2)))

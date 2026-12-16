@@ -3280,11 +3280,11 @@ fun xaBeX64CompactRawFrameEx(ir: Any?, airFn: Any?, fr: Any?, noguardP: Any?, ha
     val res = run {
         if (ir1 == null ||
             hasFpGetP != null ||
-            xaBeX64FrTier2OutBytes(fr) > 0L ||
-            xaBeX64Tier2InP(airFn) != null ||
             xaBeX64FrCountedP(fr) != null ||
             xaBeX64FrFramelessP(fr) != null ||
-            (isRtFn != null && !(rawOk != null))) {
+            xaBeX64FrTier2OutBytes(fr) > 0L ||
+            (isRtFn != null && !(rawOk != null)) ||
+            xaBeX64Tier2InP(airFn) != null) {
             ir1
         } else {
             val sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, emptyMap()), null, null, null, null, 0L)
@@ -6658,7 +6658,8 @@ private fun xaBeX64AvxRewriteIr(xs: Any?, irAll: Any?, prevLblP: Any?, blks: Any
 fun xaBeX64Avx2VecWrap(pair: Any?, airFn: Any?, fr: Any?): Any? {
     val ir = pair.first
     val cmod = pair.second
-    if (!((xaBeX64AvxFnOkP(ir, airFn, fr, cmod)) != null)) {
+    if (!((xaBeX64AvxFnOkP(ir, airFn, fr, cmod)) != null) ||
+        !((xaBeX64AvxHasSblkLoopP(ir, null, 0L, null)) != null)) {
         return pair
     } else {
         val refM = xaBeX64CollectRefLbls(ir, emptyMap())

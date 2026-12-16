@@ -6597,7 +6597,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         const auto f2b = al_if(al_eq(f2, f1), [&]() { return f2; }, [&]() { return xa_air_opt_r1_sar3_fn(f2); });
         const auto f3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(f2b));
         const auto f3b = al_if(al_eq(f3, f2b), [&]() { return f3; }, [&]() { return xa_air_opt_r1_sar3_fn(f3); });
-        const auto f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
+        const auto f4 = xa_air_opt_r1_sink_br_fn(xa_air_kd_post_seed_fn(xa_air_opt_r2_post_dom_fn(f3b)));
         const auto f5 = xa_air_opt_r1_load2_win_fn(f4);
         const auto f6 = xa_air_opt_kb_lo32_fn(al_if(al_eq(f5, f4), [&]() { return f5; }, [&]() { return xa_air_opt_r1_sink_br_fn(f5); }));
         const auto f7 = [&]() -> AlVal {

@@ -2951,11 +2951,11 @@ pub fn xa_be_x64_compact_raw_frame_ex(ir: Val, air_fn: Val, fr: Val, noguard_p: 
     };
     let res = if (ir1.is_none() ||
             al_truthy(&(has_fp_get_p)) ||
-            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
-            al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
             al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
             al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
-            (al_truthy(&(is_rt_fn)) && (!al_truthy(&(raw_ok))))) {
+            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
+            (al_truthy(&(is_rt_fn)) && (!al_truthy(&(raw_ok)))) ||
+            al_truthy(&(xa_be_x64_tier2_in_p(air_fn)))) {
         ir1
     } else {
         {
@@ -5976,7 +5976,8 @@ fn xa_be_x64_avx_rewrite_ir(xs: Val, ir_all: Val, prev_lbl_p: Val, blks: Val, nb
 pub fn xa_be_x64_avx2_vec_wrap(pair: Val, air_fn: Val, fr: Val) -> Val {
     let ir = head(pair);
     let cmod = tail(pair);
-    if (!(al_truthy(&(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod))))) {
+    if ((!(al_truthy(&(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod))))) ||
+        (!(al_truthy(&(xa_be_x64_avx_has_sblk_loop_p(ir, None, 0, None)))))) {
         pair
     } else {
         let ref_m = xa_be_x64_collect_ref_lbls(ir, HashMap::new());
