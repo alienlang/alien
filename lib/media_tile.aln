@@ -157,28 +157,6 @@
         ((fx> n mi) (err-r "tile: input exceeds max-input-bytes"))
         (t (res/Ok n)))))
 
-  ;; Computes one CRC-32 lookup table entry for byte i via 8 polynomial shifts (0xEDB88320).
-  (def- crc32-entry ((c i64) (b i64)) -> i64
-    (if (fx>= b 8)
-      c
-      (let ((c1 (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))))
-        (crc32-entry c1 (fx+ b 1)))))
-
-  ;; Builds the 256-entry IEEE 802.3 CRC-32 lookup table.
-  (def- make-crc32-tab ((v !i64-vec) (i i64)) -> i64-vec
-    (if (fx>= i 256) v (make-crc32-tab (i64-vec-set v i (crc32-entry i 0)) (fx+ i 1))))
-
-  ;; Updates running CRC-32 state across s[pos..end) using precomputed 256-entry table.
-  (def- crc32-range ((tab i64-vec) (s str) (pos i64) (end i64) (c i64)) -> i64
-    (if (fx>= pos end)
-      c
-      (let ((idx (fxand (fxxor c (byte s pos)) 255)))
-        (crc32-range tab s (fx+ pos 1) end (fxxor (fxshr c 8) (i64-vec-ref tab idx))))))
-
-  ;; Computes IEEE 802.3 CRC-32 over s[start..end).
-  (def- crc32-slice ((tab i64-vec) (s str) (start i64) (end i64)) -> i64
-    (fxxor (crc32-range tab s start end 4294967295) 4294967295))
-
   ;; True iff s begins with the 8-byte PNG signature.
   (def- png-sig? ((s str)) -> bool
     (and (fx>= (len s) 8)
@@ -481,9 +459,9 @@
     (if (fx>= i n) (freeze-u8 dst) (copy-str-u8 s off n (u8-vec-set dst i (byte s (fx+ off i))) (fx+ i 1))))
 
   ;; Verifies chunk CRC-32 over data[pos+4 .. pos+8+clen) against stored CRC at data[pos+8+clen..+4).
-  (def- png-crc-ok? ((ctab i64-vec) (data str) (pos i64) (clen i64)) -> bool
+  (def- png-crc-ok? ((data str) (pos i64) (clen i64)) -> bool
     (let ((want (be32 data (fx+ (fx+ pos 8) clen)))
-          (got (crc32-slice ctab data (fx+ pos 4) (fx+ (fx+ pos 8) clen))))
+          (got (crc32-ieee-str 0 data (fx+ pos 4) (fx+ clen 4))))
       (fx= want got)))
 
   ;; Copies hdr with updated PLTE/tRNS/IDAT/rem-work fields (centralizes 15-field constructor).
@@ -494,7 +472,7 @@
                      obpp ofmt has-plte plte plte-n saw-trns has-trns trns idats cnt rw))
 
   ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while pre-admitting memory and work.
-  (def- png-scan-chunks ((ctab i64-vec) (data str) (n i64) (pos i64) (hdr PngTileHdr) (val-tail bool)
+  (def- png-scan-chunks ((data str) (n i64) (pos i64) (hdr PngTileHdr) (val-tail bool)
                          (mwb i64) (idat-st i64) (rev-idats (list (pair i64 i64))) (cnt i64)
                          (rw i64)) -> (res/Result PngTileHdr str)
     (cond
@@ -512,7 +490,7 @@
              ((string-eq-at data (fx+ pos 4) "IEND")
               (cond
                 ((not (fx= clen 0)) (err-r "tile: invalid PNG IEND length"))
-                ((and val-tail (not (png-crc-ok? ctab data pos clen))) (err-r "tile: invalid PNG IEND CRC"))
+                ((and val-tail (not (png-crc-ok? data pos clen))) (err-r "tile: invalid PNG IEND CRC"))
                 ((and val-tail (not (fx= nxt n))) (err-r "tile: trailing bytes after PNG IEND"))
                 ((fx<= cnt 0) (err-r "tile: PNG missing IDAT chunk"))
                 ((and (fx= (pngtilehdr-ct hdr) 3) (not (pngtilehdr-has-plte hdr)))
@@ -528,9 +506,9 @@
                 ((not (mtg/tile-png-work-mem-ok? (pngtilehdr-w hdr) (pngtilehdr-store-bpp hdr) (fx+ cnt 1) mwb))
                  (err-r "tile: working memory budget exceeded"))
                 ((and val-tail (fx< rw1 clen)) (err-r "tile: work budget exceeded"))
-                ((and val-tail (not (png-crc-ok? ctab data pos clen))) (err-r "tile: invalid PNG IDAT CRC"))
+                ((and val-tail (not (png-crc-ok? data pos clen))) (err-r "tile: invalid PNG IDAT CRC"))
                 (t (let ((rw2 (if val-tail (fx- rw1 clen) rw1)))
-                     (png-scan-chunks ctab data n nxt hdr val-tail mwb 1
+                     (png-scan-chunks data n nxt hdr val-tail mwb 1
                                       (cons (cons off end) rev-idats) (fx+ cnt 1) rw2)))))
              ((string-eq-at data (fx+ pos 4) "PLTE")
               (cond
@@ -540,13 +518,13 @@
                 ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
                  (err-r "tile: invalid PNG PLTE length"))
                 ((fx< rw1 clen) (err-r "tile: work budget exceeded"))
-                ((not (png-crc-ok? ctab data pos clen)) (err-r "tile: invalid PNG PLTE CRC"))
+                ((not (png-crc-ok? data pos clen)) (err-r "tile: invalid PNG PLTE CRC"))
                 (t (let* ((pv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
                           (h1 (hdr-update hdr (pngtilehdr-out-bpp hdr) (pngtilehdr-out-fmt hdr)
                                           t pv (fx/ clen 3)
                                           (pngtilehdr-saw-trns hdr) (pngtilehdr-has-trns hdr) (pngtilehdr-trns hdr)
                                           (pngtilehdr-idats hdr) (pngtilehdr-idat-cnt hdr) (pngtilehdr-rem-work hdr))))
-                     (png-scan-chunks ctab data n nxt h1 val-tail mwb idat-st rev-idats cnt (fx- rw1 clen))))))
+                     (png-scan-chunks data n nxt h1 val-tail mwb idat-st rev-idats cnt (fx- rw1 clen))))))
              ((string-eq-at data (fx+ pos 4) "tRNS")
               (let ((ct (pngtilehdr-ct hdr)))
                 (cond
@@ -556,7 +534,7 @@
                   ((not (pngtilehdr-has-plte hdr)) (err-r "tile: PNG tRNS before PLTE"))
                   ((fx> clen (pngtilehdr-plte-n hdr)) (err-r "tile: PNG tRNS exceeds PLTE entries"))
                   ((fx< rw1 clen) (err-r "tile: work budget exceeded"))
-                  ((not (png-crc-ok? ctab data pos clen)) (err-r "tile: invalid PNG tRNS CRC"))
+                  ((not (png-crc-ok? data pos clen)) (err-r "tile: invalid PNG tRNS CRC"))
                   (t (let* ((nz (fx> clen 0))
                             (tv (if nz (copy-str-u8 data off clen (u8-vec-make clen 0) 0) (pngtilehdr-trns hdr)))
                             (h1 (hdr-update hdr (if nz 4 (pngtilehdr-out-bpp hdr))
@@ -564,20 +542,19 @@
                                             (pngtilehdr-has-plte hdr) (pngtilehdr-plte hdr) (pngtilehdr-plte-n hdr)
                                             t nz tv
                                             (pngtilehdr-idats hdr) (pngtilehdr-idat-cnt hdr) (pngtilehdr-rem-work hdr))))
-                       (png-scan-chunks ctab data n nxt h1 val-tail mwb idat-st rev-idats cnt
+                       (png-scan-chunks data n nxt h1 val-tail mwb idat-st rev-idats cnt
                                         (if nz (fx- rw1 clen) rw1)))))))
              (t (let ((nst (if (fx= idat-st 1) 2 idat-st)))
-                  (png-scan-chunks ctab data n nxt hdr val-tail mwb nst rev-idats cnt rw1))))))))
+                  (png-scan-chunks data n nxt hdr val-tail mwb nst rev-idats cnt rw1))))))))
 
   ;; Parses PNG header and validates streaming matrix (non-interlaced 8-bit Gray/RGB/Pal8/RGBA).
   (def- png-parse-tile-hdr ((data str) (n i64) (lim TileLimits)) -> (res/Result PngTileHdr str)
-    (let ((ctab (make-crc32-tab (i64-vec-make 256 0) 0))
-          (rw0 (tilelimits-max-work lim)))
+    (let ((rw0 (tilelimits-max-work lim)))
       (cond
         ((or (fx< n 33) (not (string-eq-at data 12 "IHDR")) (not (fx= (be32 data 8) 13)))
          (err-r "tile: invalid PNG IHDR header"))
         ((fx< rw0 33) (err-r "tile: work budget exceeded"))
-        ((not (png-crc-ok? ctab data 8 13)) (err-r "tile: invalid PNG IHDR CRC"))
+        ((not (png-crc-ok? data 8 13)) (err-r "tile: invalid PNG IHDR CRC"))
         (t (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
                  (ct (byte data 25)) (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
              (cond
@@ -593,7 +570,7 @@
                          (ofmt (cond ((fx= ct 0) 'gray8) ((fx= ct 2) 'rgb8) ((fx= ct 3) 'rgb8) (t 'rgba8)))
                          (h0 (make-pngtilehdr w h ct sbpp obpp ofmt nil (u8-vec-make 0 0) 0 nil nil
                                               (u8-vec-make 0 0) nil 0 (fx- rw0 33))))
-                    (png-scan-chunks ctab data n 33 h0 (tilelimits-validate-tail lim)
+                    (png-scan-chunks data n 33 h0 (tilelimits-validate-tail lim)
                                      (tilelimits-max-working-bytes lim) 0 nil 0 (fx- rw0 33))))))))))
 
   ;; Validates every palette index in scanline buf[base..base+iw) is < plte-n.
