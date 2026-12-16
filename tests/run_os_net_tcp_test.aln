@@ -98,6 +98,15 @@
       ((tcp/TcpDeliverRx _ _ _ _) "")
       ((tcp/TcpNotifyState _ _ _ _) ""))))
 
+;; Extract ack number from first TcpEmitSeg (or -1).
+(def- emit-ack ((cmd (? tcp/TcpOutCmd))) -> i64
+  (if (null cmd)
+    -1
+    (match cmd
+      ((tcp/TcpEmitSeg _ _ _ _ ack _ _ _ _ _) ack)
+      ((tcp/TcpEmitTwAck _ _ _ _ _ _ _ _ ack _) ack)
+      (_ -1))))
+
 ;; Count TcpEmitSeg and TcpEmitTwAck commands in a list.
 (def- count-emits ((cmds (list tcp/TcpOutCmd)) (n i64)) -> i64
   (if (null cmds)
@@ -978,6 +987,83 @@
                   "G9.4: all TCP timers and TIME-WAIT deadlines saturate at 61-bit FIXNUM_MAX" ok)))
     ok))
 
+;; Group 10: RFC 5681 Sec 4.2 immediate duplicate ACK on out-of-order FIN-only segments.
+(def- test-ooo-fin-only-dup-ack () -> bool !io
+  (let* ((ok t)
+         (fl-af (fxor (tcp/TCP-FLAG-ACK) (tcp/TCP-FLAG-FIN)))
+         ;; ESTABLISHED (normal + u32 wraparound): OOO FIN-only emits 1 dup ACK with ack = rcv_nxt.
+         (pr-est (open-to-est nil 1000 5000 4096 1460))
+         (r-est (tcp/os-net-tcp-on-segment (car pr-est) (cdr pr-est)
+                                           (mk-seg 5011 1001 fl-af 4096 -1 "") 1020 0 100))
+         (ok (chk (and (fx= (tcp/tcpconn-state (tcp/tcpstepout-conn r-est)) (ta/TCP-ESTABLISHED))
+                       (not (tcp/tcpconn-peer-fin (tcp/tcpstepout-conn r-est)))
+                       (fx= (tcp/tcpconn-rcv-nxt (tcp/tcpstepout-conn r-est)) 5001)
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-est) 0) 1)
+                       (fx= (emit-flags (first-emit (tcp/tcpstepout-cmds r-est))) (tcp/TCP-FLAG-ACK))
+                       (fx= (emit-ack (first-emit (tcp/tcpstepout-cmds r-est))) 5001))
+                  "G10.1: ESTABLISHED OOO FIN-only emits immediate dup ACK with ack = rcv_nxt" ok))
+         (pr-wrap (open-to-est nil 4294967290 4294967294 4096 1460))
+         (r-wrap (tcp/os-net-tcp-on-segment (car pr-wrap) (cdr pr-wrap)
+                                            (mk-seg 5 4294967291 fl-af 4096 -1 "") 1020 0 100))
+         (ok (chk (and (fx= (tcp/tcpconn-rcv-nxt (tcp/tcpstepout-conn r-wrap)) 4294967295)
+                       (not (tcp/tcpconn-peer-fin (tcp/tcpstepout-conn r-wrap)))
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-wrap) 0) 1)
+                       (fx= (emit-ack (first-emit (tcp/tcpstepout-cmds r-wrap))) 4294967295))
+                  "G10.2: u32-wrapped ESTABLISHED OOO FIN-only emits dup ACK at 2^32-1" ok))
+         ;; FIN_WAIT_1 (fin-acked=nil and fin-acked=t) and FIN_WAIT_2: OOO FIN-only emits 1 dup ACK.
+         (pr-fw1a (open-to-est nil 1000 5000 4096 1460))
+         (lc-fw1a (tcp/os-net-tcp-local-close (car pr-fw1a) (cdr pr-fw1a) 1020))
+         (r-fw1a (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn lc-fw1a) (tcp/tcpstepout-tw-table lc-fw1a)
+                                            (mk-seg 5020 1001 fl-af 4096 -1 "") 1030 0 100))
+         (r-fw1b (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn lc-fw1a) (tcp/tcpstepout-tw-table lc-fw1a)
+                                            (mk-seg 5020 1002 fl-af 4096 -1 "") 1030 0 100))
+         (r-fw2 (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn r-fw1b) (tcp/tcpstepout-tw-table r-fw1b)
+                                           (mk-seg 5030 1002 fl-af 4096 -1 "") 1040 0 100))
+         (ok (chk (and (fx= (tcp/tcpconn-state (tcp/tcpstepout-conn r-fw1a)) (ta/TCP-FIN-WAIT-1))
+                       (not (tcp/tcpconn-peer-fin (tcp/tcpstepout-conn r-fw1a)))
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-fw1a) 0) 1)
+                       (fx= (emit-ack (first-emit (tcp/tcpstepout-cmds r-fw1a))) 5001)
+                       (fx= (tcp/tcpconn-state (tcp/tcpstepout-conn r-fw1b)) (ta/TCP-FIN-WAIT-2))
+                       (not (tcp/tcpconn-peer-fin (tcp/tcpstepout-conn r-fw1b)))
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-fw1b) 0) 1)
+                       (fx= (emit-ack (first-emit (tcp/tcpstepout-cmds r-fw1b))) 5001)
+                       (fx= (tcp/tcpconn-state (tcp/tcpstepout-conn r-fw2)) (ta/TCP-FIN-WAIT-2))
+                       (not (tcp/tcpconn-peer-fin (tcp/tcpstepout-conn r-fw2)))
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-fw2) 0) 1)
+                       (fx= (emit-ack (first-emit (tcp/tcpstepout-cmds r-fw2))) 5001))
+                  "G10.3: FIN_WAIT_1 (unacked & acked FIN) and FIN_WAIT_2 OOO FIN-only emit dup ACK" ok))
+         ;; Negative controls: ctrl-budget=0, post-FIN states (CLOSE_WAIT/CLOSING/LAST_ACK/TLS pending), in-seq FIN=1 ACK.
+         (r-nobud (tcp/os-net-tcp-on-segment (car pr-est) (cdr pr-est)
+                                             (mk-seg 5011 1001 fl-af 4096 -1 "") 1020 0 0))
+         (cw-st (tcp/os-net-tcp-on-segment (car pr-est) (cdr pr-est)
+                                           (mk-seg 5001 1001 fl-af 4096 -1 "") 1020 0 100))
+         (r-cw-dup (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn cw-st) (tcp/tcpstepout-tw-table cw-st)
+                                              (mk-seg 5011 1001 fl-af 4096 -1 "") 1030 0 100))
+         (cl-st (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn lc-fw1a) (tcp/tcpstepout-tw-table lc-fw1a)
+                                           (mk-seg 5001 1001 fl-af 4096 -1 "") 1030 0 100))
+         (r-cl-dup (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn cl-st) (tcp/tcpstepout-tw-table cl-st)
+                                              (mk-seg 5011 1001 fl-af 4096 -1 "") 1040 0 100))
+         (la-st (tcp/os-net-tcp-local-close (tcp/tcpstepout-conn cw-st) (tcp/tcpstepout-tw-table cw-st) 1030))
+         (r-la-dup (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn la-st) (tcp/tcpstepout-tw-table la-st)
+                                              (mk-seg 5011 1001 fl-af 4096 -1 "") 1040 0 100))
+         (pr-tls (open-to-est t 1000 5000 4096 1460))
+         (c-tls (match (tcp/os-net-tcp-mark-tls-ready (car pr-tls)) ((res/Ok x) x) ((res/Err _) (car pr-tls))))
+         (tf-st (tcp/os-net-tcp-on-segment c-tls (cdr pr-tls) (mk-seg 5001 1001 fl-af 4096 -1 "") 1020 0 100))
+         (r-tf-dup (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn tf-st) (tcp/tcpstepout-tw-table tf-st)
+                                              (mk-seg 5011 1001 fl-af 4096 -1 "") 1030 0 100))
+         (r-fw2-inseq (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn r-fw1b) (tcp/tcpstepout-tw-table r-fw1b)
+                                                 (mk-seg 5001 1002 fl-af 4096 -1 "") 1050 0 100))
+         (ok (chk (and (fx= (count-emits (tcp/tcpstepout-cmds r-nobud) 0) 0)
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-cw-dup) 0) 0)
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-cl-dup) 0) 0)
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-la-dup) 0) 0)
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-tf-dup) 0) 0)
+                       (fx= (count-emits (tcp/tcpstepout-cmds cw-st) 0) 1)
+                       (fx= (count-emits (tcp/tcpstepout-cmds cl-st) 0) 1)
+                       (fx= (count-emits (tcp/tcpstepout-cmds r-fw2-inseq) 0) 1))
+                  "G10.4: ctrl-budget=0 & post-FIN states emit 0 ACKs; in-seq FIN still emits exactly 1 ACK" ok)))
+    ok))
+
 ;; CLI entry point running all AlienNet v2 native TCP & v2 entropy tests.
 (def xa-cli-main () -> i64 !io
   (let* ((ok t)
@@ -989,10 +1075,11 @@
          (ok (and (test-differential-harness) ok))
          (ok (and (test-protocol-regressions) ok))
          (ok (and (test-wire-segment-parse-hardening) ok))
-         (ok (and (test-data-fin-ack-and-timer-saturation) ok)))
+         (ok (and (test-data-fin-ack-and-timer-saturation) ok))
+         (ok (and (test-ooo-fin-only-dup-ack) ok)))
     (if ok
       (progn
-        (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (9 groups, 1024 diff iters)")
+        (print "[PASS] run_os_net_tcp_test: all AlienNet v2 native TCP & entropy tests passed (10 groups, 1024 diff iters)")
         0)
       (progn
         (print-err "[FAIL] run_os_net_tcp_test: one or more tests failed")
