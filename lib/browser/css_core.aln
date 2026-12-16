@@ -1167,6 +1167,21 @@
           ((fx= b 41) (if (fx= d 0) i (match-var-rparen s (fx+ i 1) n (fx- d 1))))
           (t (match-var-rparen s (fx+ i 1) n d))))))
 
+  ;; Collect var() references (including fallbacks) from s[i, n) and test whether target reaches itself within 256 steps.
+  (def- collect-var-refs ((s str) (i i64) (n i64) (vars (map str str)) (vis (list str)) (acc (list str)) (tgt str) (cap i64)) -> (list str)
+    (let* ((vp (find-var-call s i n)) (rp (if (or (fx< vp 0) (fx<= cap 0)) -1 (match-var-rparen s (fx+ vp 4) n 0))))
+      (cond ((fx< vp 0) acc) ((fx<= cap 0) (cons tgt acc)) ((fx< rp 0) acc)
+            (t (let* ((in (fast-trim (sub s (fx+ vp 4) rp))) (c (bytes-find-byte in 0 44)) (vn (if (fx< c 0) in (fast-trim (sub in 0 c)))))
+                 (if (equal vn tgt) (cons tgt acc)
+                   (collect-var-refs s (fx+ vp 4) n vars vis (if (and (has vars vn) (null (member vn vis)) (null (member vn acc))) (cons vn acc) acc) tgt (fx- cap 1))))))))
+  (def- var-reach? ((tgt str) (work (list str)) (vars (map str str)) (vis (list str)) (steps i64)) -> bool
+    (cond ((null work) nil) ((fx<= steps 0) t) ((equal (car work) tgt) t)
+          ((not (null (member (car work) vis))) (var-reach? tgt (cdr work) vars vis (fx- steps 1)))
+          (t (let* ((u (car work)) (sv (get vars u)) (v1 (cons u vis)))
+               (var-reach? tgt (if (or (fx< (len sv) 6) (not (var-candidate? sv 0))) (cdr work) (collect-var-refs sv 0 (len sv) vars v1 (cdr work) tgt steps)) vars v1 (fx- steps 1))))))
+  (def- var-cyclic? ((tgt str) (vars (map str str))) -> bool
+    (let ((sv (get vars tgt))) (and (fx>= (len sv) 6) (var-candidate? sv 0) (var-reach? tgt (collect-var-refs sv 0 (len sv) vars nil nil tgt 256) vars nil 256))))
+
   ;; Resolve one `var(inner)` body (inside `(` and `)`), charging 1 + len(val)/64 against bud and tracking seen for defined vars.
   (def- resolve-one-var ((s str) (a i64) (b i64) (vars (map str str)) (depth i64)
                          (bud i64) (seen (list str))) -> (pair str i64)
@@ -1176,12 +1191,10 @@
            (fb (if (fx< comma 0) "" (fast-trim (sub inner (fx+ comma 1) (len inner)))))
            (has-v (has vars vname)))
       (cond
-        ((not has-v)
+        ((or (not has-v) (var-cyclic? vname vars))
          (if (fx= (len fb) 0) (cons "" (fx- bud 1))
            (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
-        ((not (null (member vname seen)))
-         (if (fx= (len fb) 0) (cons "" (fx- bud 1))
-           (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
+        ((not (null (member vname seen))) (cons "" (fx- bud 1)))
         (t
          (let* ((sv (get vars vname))
                 (r (resolve-css-var-b sv vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len sv) 6))) (cons vname seen))))
