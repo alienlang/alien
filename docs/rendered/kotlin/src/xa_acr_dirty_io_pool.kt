@@ -859,7 +859,7 @@ private fun xaAcrDioPoolBuffers(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_memcpy",
-            listOf(listOf("dst", "i64"), listOf("src", "i64"), listOf("n", "i64")),
+            listOf(listOf("\$x7", "dst", "src", "n")),
             "->",
             null,
             listOf("attrs", "noguard"),
@@ -868,7 +868,7 @@ private fun xaAcrDioPoolBuffers(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_detach_cstr",
-            listOf(listOf("src", "i64"), listOf("slen", "i64"), listOf("stack_buf", "i64")),
+            listOf(listOf("\$x7", "src", "slen", "stack_buf")),
             "->",
             listOf("i64", "i64"),
             listOf("attrs", "noguard"),
@@ -878,11 +878,7 @@ private fun xaAcrDioPoolBuffers(): Any? {
                 listOf(
                     "while",
                     listOf("<", "k", "slen"),
-                    listOf(
-                        "if",
-                        listOf("==", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "src"), "k")), 0L),
-                        listOf("ret", 0L, 0L)
-                    ),
+                    listOf("\$x13", listOf("\$x5", listOf("i64->ptr", "src"), "k"), listOf("ret", 0L, 0L)),
                     listOf("set!", "k", listOf("+", "k", 1L))
                 )
             ),
@@ -892,14 +888,16 @@ private fun xaAcrDioPoolBuffers(): Any? {
                 listOf(
                     "progn",
                     listOf("call-void", "rt_acr_dio_memcpy", "stack_buf", "src", "slen"),
-                    listOf("store", "i8", listOf("i64->ptr", "stack_buf"), "slen", listOf("trunc", "i8", 0L)),
+                    listOf("\$x4", listOf("i64->ptr", "stack_buf"), "slen", 0L),
                     listOf("ret", "stack_buf", 0L)
                 ),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("cap", "i64", listOf("and", listOf("+", listOf("+", "slen", 1L), 4095L), -4096L)),
-                        listOf("buf", "i64", listOf("sys", "mmap", 0L, "cap", 3L, 34L, -1L, 0L))
+                        "cap",
+                        listOf("and", listOf("+", listOf("+", "slen", 1L), 4095L), -4096L),
+                        "buf",
+                        listOf("sys", "mmap", 0L, "cap", 3L, 34L, -1L, 0L)
                     ),
                     listOf(
                         "if",
@@ -907,7 +905,7 @@ private fun xaAcrDioPoolBuffers(): Any? {
                         listOf("ret", 0L, 0L)
                     ),
                     listOf("call-void", "rt_acr_dio_memcpy", "buf", "src", "slen"),
-                    listOf("store", "i8", listOf("i64->ptr", "buf"), "slen", listOf("trunc", "i8", 0L)),
+                    listOf("\$x4", listOf("i64->ptr", "buf"), "slen", 0L),
                     listOf("ret", "buf", "cap")
                 )
             )
@@ -915,7 +913,7 @@ private fun xaAcrDioPoolBuffers(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_detach_bytes",
-            listOf(listOf("src", "i64"), listOf("dlen", "i64"), listOf("stack_buf", "i64")),
+            listOf(listOf("\$x7", "src", "dlen", "stack_buf")),
             "->",
             listOf("i64", "i64"),
             listOf("attrs", "noguard"),
@@ -928,10 +926,12 @@ private fun xaAcrDioPoolBuffers(): Any? {
                     listOf("ret", "stack_buf", 0L)
                 ),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("cap", "i64", listOf("and", listOf("+", "dlen", 4095L), -4096L)),
-                        listOf("buf", "i64", listOf("sys", "mmap", 0L, "cap", 3L, 34L, -1L, 0L))
+                        "cap",
+                        listOf("and", listOf("+", "dlen", 4095L), -4096L),
+                        "buf",
+                        listOf("sys", "mmap", 0L, "cap", 3L, 34L, -1L, 0L)
                     ),
                     listOf(
                         "if",
@@ -946,7 +946,7 @@ private fun xaAcrDioPoolBuffers(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_free_buf",
-            listOf(listOf("buf", "i64"), listOf("cap", "i64")),
+            listOf(listOf("\$x7", "buf", "cap")),
             "->",
             null,
             listOf("attrs", "noguard"),
@@ -1127,24 +1127,22 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
             "->",
             listOf("i64", "i64"),
             listOf(
-                "if",
+                "\$x11",
                 listOf("!=", listOf("and", listOf("val->i64", "argv"), 7L), 1L),
-                listOf("progn", listOf("call-void", "rt_err_pair"), listOf("ret", 0L, 0L))
+                listOf("call-void", "rt_err_pair"),
+                listOf("ret", 0L, 0L)
             ),
             listOf(
                 "let",
-                listOf(listOf("cur", "val", "argv"), listOf("argc", "i64", 0L), listOf("str_tot", "i64", 0L)),
+                listOf(listOf("cur", "val", "argv"), listOf("\$x2", "argc", 0L, "str_tot", 0L)),
                 listOf(
                     "while",
                     listOf("==", listOf("and", listOf("val->i64", "cur"), 7L), 1L),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf(">=", "argc", 1048576L),
-                        listOf(
-                            "progn",
-                            listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_dio_argv_big")),
-                            listOf("ret", 0L, 0L)
-                        )
+                        listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_dio_argv_big")),
+                        listOf("ret", 0L, 0L)
                     ),
                     listOf(
                         "let",
@@ -1157,28 +1155,23 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
                         ),
                         listOf("call-void", "rt_w1s_str_check_no_nul", "elem"),
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf(
-                                    "slen",
-                                    "i64",
-                                    listOf("load", "i64", listOf("i64->ptr", listOf("-", listOf("val->i64", "elem"), 2L)), 8L)
-                                )
+                                "slen",
+                                listOf("load", "i64", listOf("i64->ptr", listOf("-", listOf("val->i64", "elem"), 2L)), 8L)
                             ),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf("and", listOf("==", "argc", 0L), listOf(">=", "slen", 480L)),
-                                listOf("progn", listOf("call-void", "rt_prim_oob"), listOf("ret", 0L, 0L))
+                                listOf("call-void", "rt_prim_oob"),
+                                listOf("ret", 0L, 0L)
                             ),
-                            listOf("set!", "str_tot", listOf("+", listOf("+", "str_tot", "slen"), 1L)),
+                            listOf("set!", "str_tot", listOf("\$x40", "str_tot", "slen", 1L)),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf(">", "str_tot", 16777216L),
-                                listOf(
-                                    "progn",
-                                    listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_dio_argv_bytes")),
-                                    listOf("ret", 0L, 0L)
-                                )
+                                listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_dio_argv_bytes")),
+                                listOf("ret", 0L, 0L)
                             ),
                             listOf("set!", "argc", listOf("+", "argc", 1L)),
                             listOf(
@@ -1190,17 +1183,22 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
                     )
                 ),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("!=", listOf("val->i64", "cur"), 7L),
-                    listOf("progn", listOf("call-void", "rt_err_pair"), listOf("ret", 0L, 0L))
+                    listOf("call-void", "rt_err_pair"),
+                    listOf("ret", 0L, 0L)
                 ),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("hdr_bytes", "i64", listOf("shl", listOf("+", "argc", 1L), 3L)),
-                        listOf("need", "i64", listOf("+", "hdr_bytes", "str_tot")),
-                        listOf("buf", "i64", 0L),
-                        listOf("cap", "i64", 0L)
+                        "hdr_bytes",
+                        listOf("shl", listOf("+", "argc", 1L), 3L),
+                        "need",
+                        listOf("+", "hdr_bytes", "str_tot"),
+                        "buf",
+                        0L,
+                        "cap",
+                        0L
                     ),
                     listOf(
                         "if",
@@ -1208,8 +1206,13 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
                         listOf("set!", "buf", "stack_buf"),
                         listOf(
                             "progn",
-                            listOf("set!", "cap", listOf("and", listOf("+", "need", 4095L), -4096L)),
-                            listOf("set!", "buf", listOf("sys", "mmap", 0L, "cap", 3L, 34L, -1L, 0L)),
+                            listOf(
+                                "\$x10",
+                                "cap",
+                                listOf("and", listOf("+", "need", 4095L), -4096L),
+                                "buf",
+                                listOf("sys", "mmap", 0L, "cap", 3L, 34L, -1L, 0L)
+                            ),
                             listOf(
                                 "if",
                                 listOf("or", listOf("<=", "buf", 0L), listOf("u>", "buf", -4096L)),
@@ -1219,7 +1222,7 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
                     ),
                     listOf(
                         "let",
-                        listOf(listOf("c2", "val", "argv"), listOf("idx", "i64", 0L), listOf("off", "i64", "hdr_bytes")),
+                        listOf(listOf("c2", "val", "argv"), listOf("\$x2", "idx", 0L, "off", "hdr_bytes")),
                         listOf(
                             "while",
                             listOf("<", "idx", "argc"),
@@ -1231,14 +1234,20 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
                                         "val",
                                         listOf("load", "val", listOf("i64->ptr", listOf("-", listOf("val->i64", "c2"), 1L)), 8L)
                                     ),
-                                    listOf("eo", "i64", listOf("-", listOf("val->i64", "el"), 2L)),
-                                    listOf("slen", "i64", listOf("load", "i64", listOf("i64->ptr", "eo"), 8L)),
-                                    listOf("dst", "i64", listOf("+", "buf", "off"))
+                                    listOf(
+                                        "\$x2",
+                                        "eo",
+                                        listOf("-", listOf("val->i64", "el"), 2L),
+                                        "slen",
+                                        listOf("\$x6", "eo", 8L),
+                                        "dst",
+                                        listOf("+", "buf", "off")
+                                    )
                                 ),
                                 listOf("call-void", "rt_acr_dio_memcpy", "dst", listOf("+", "eo", 16L), "slen"),
-                                listOf("store", "i8", listOf("i64->ptr", "dst"), "slen", listOf("trunc", "i8", 0L)),
+                                listOf("\$x4", listOf("i64->ptr", "dst"), "slen", 0L),
                                 listOf("storex", "i64", listOf("i64->ptr", "buf"), "idx", 8L, 0L, "dst"),
-                                listOf("set!", "off", listOf("+", listOf("+", "off", "slen"), 1L)),
+                                listOf("set!", "off", listOf("\$x40", "off", "slen", 1L)),
                                 listOf("set!", "idx", listOf("+", "idx", 1L)),
                                 listOf(
                                     "set!",
@@ -1256,16 +1265,8 @@ private fun xaAcrDioPoolExecBuffers(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_grow_buf",
-            listOf(
-                listOf("old_p", "i64"),
-                listOf("used", "i64"),
-                listOf("cap", "i64"),
-                listOf("other_cap", "i64"),
-                listOf("sb_rem", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "old_p", "used", "cap", "other_cap", "sb_rem")),
+            "i64",
             listOf(
                 "let",
                 listOf(listOf("ncap", "i64", listOf("shl", "cap", 1L))),
@@ -1311,18 +1312,21 @@ private fun xaAcrDioPoolLineReadiness(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_wait_fd",
-            listOf(listOf("fd", "i64"), listOf("events", "i64"), listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "events", "job")),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("pfd", "i64", listOf("ptr->i64", listOf("alloca", 8L))),
-                    listOf("ts", "i64", listOf("ptr->i64", listOf("alloca", 16L))),
-                    listOf("scnt", "i64", listOf("sym-addr", "acr_dio_slow")),
-                    listOf("blocked", "i64", 0L),
-                    listOf("rc", "i64", 1L)
+                    "pfd",
+                    listOf("ptr->i64", listOf("alloca", 8L)),
+                    "ts",
+                    listOf("ptr->i64", listOf("alloca", 16L)),
+                    "scnt",
+                    listOf("sym-addr", "acr_dio_slow"),
+                    "blocked",
+                    0L,
+                    "rc",
+                    1L
                 ),
                 listOf(
                     "while",
@@ -1335,21 +1339,20 @@ private fun xaAcrDioPoolLineReadiness(): Any? {
                     listOf("store", "i32", listOf("i64->ptr", "pfd"), 0L, listOf("trunc", "i32", "fd")),
                     listOf("store", "i16", listOf("i64->ptr", "pfd"), 4L, listOf("trunc", "i16", "events")),
                     listOf("store", "i16", listOf("i64->ptr", "pfd"), 6L, listOf("trunc", "i16", 0L)),
-                    listOf("store", "i64", listOf("i64->ptr", "ts"), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", "ts"), 8L, 20000000L),
+                    listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 20000000L),
                     listOf(
                         "let",
                         listOf(listOf("prc", "i64", listOf("sys", "ppoll", "pfd", 1L, "ts", 0L, 8L))),
                         listOf("if", listOf(">", "prc", 0L), listOf("break")),
                         listOf("if", listOf("and", listOf("<", "prc", 0L), listOf("!=", "prc", -4L)), listOf("break")),
                         listOf(
-                            "if",
-                            listOf("==", "prc", 0L),
+                            "\$x13",
+                            "prc",
                             listOf(
                                 "progn",
                                 listOf(
-                                    "if",
-                                    listOf("==", "blocked", 0L),
+                                    "\$x13",
+                                    "blocked",
                                     listOf(
                                         "progn",
                                         listOf("set!", "blocked", 1L),
@@ -1361,58 +1364,39 @@ private fun xaAcrDioPoolLineReadiness(): Any? {
                         )
                     )
                 ),
-                listOf(
-                    "if",
-                    listOf("!=", "blocked", 0L),
-                    listOf("xadd", "i64", listOf("i64->ptr", "scnt"), 0L, -1L)
-                ),
+                listOf("\$x12", "blocked", listOf("xadd", "i64", listOf("i64->ptr", "scnt"), 0L, -1L)),
                 listOf("ret", "rc")
             )
         ),
         listOf(
             "routine",
             "rt_acr_dio_rl_lookahead",
-            listOf(listOf("fd", "i64"), listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "job")),
+            "i64",
             listOf(
-                "let",
-                listOf(
-                    listOf("bp", "i64", listOf("ptr->i64", listOf("alloca", 8L))),
-                    listOf("seen_cr", "i64", 0L)
-                ),
+                "\$x9",
+                listOf("bp", listOf("ptr->i64", listOf("alloca", 8L)), "seen_cr", 0L),
                 listOf(
                     "while",
                     listOf("==", 1L, 1L),
                     listOf(
-                        "let",
+                        "\$x9",
                         listOf(
+                            "rc",
                             listOf(
-                                "rc",
-                                "i64",
-                                listOf(
-                                    "if",
-                                    listOf("==", "fd", 0L),
-                                    listOf("call", "rt_acr_dio_stdin_read1", "bp", "job"),
-                                    listOf("sys", "read", "fd", "bp", 1L)
-                                )
+                                "if",
+                                listOf("==", "fd", 0L),
+                                listOf("call", "rt_acr_dio_stdin_read1", "bp", "job"),
+                                listOf("sys", "read", "fd", "bp", 1L)
                             )
                         ),
                         listOf("if", listOf("==", "rc", -2L), listOf("ret", 4L)),
                         listOf("if", listOf("==", "rc", -4L), listOf("continue")),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("==", "rc", -11L),
-                            listOf(
-                                "progn",
-                                listOf(
-                                    "if",
-                                    listOf("==", listOf("call", "rt_acr_dio_wait_fd", "fd", 1L, "job"), 0L),
-                                    listOf("ret", 4L)
-                                ),
-                                listOf("continue")
-                            )
+                            listOf("\$x13", listOf("call", "rt_acr_dio_wait_fd", "fd", 1L, "job"), listOf("ret", 4L)),
+                            listOf("continue")
                         ),
                         listOf(
                             "if",
@@ -1444,78 +1428,71 @@ private fun xaAcrDioPoolLineReadiness(): Any? {
             "routine",
             "rt_acr_dio_stdin_mode",
             null,
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("cell", "i64", listOf("sym-addr", "acr_dio_stdin_mode")),
-                    listOf("lk", "i64", listOf("sym-addr", "acr_dio_init_lock")),
-                    listOf("m", "i64", 0L)
+                    "cell",
+                    listOf("sym-addr", "acr_dio_stdin_mode"),
+                    "lk",
+                    listOf("sym-addr", "acr_dio_init_lock"),
+                    "m",
+                    0L
                 ),
                 listOf("set!", "m", listOf("load-acq", "i64", listOf("i64->ptr", "cell"), 0L)),
                 listOf("if", listOf("!=", "m", 0L), listOf("ret", "m")),
                 listOf("call-void", "rt_spin_lock", "lk"),
                 listOf("set!", "m", listOf("load-acq", "i64", listOf("i64->ptr", "cell"), 0L)),
                 listOf(
-                    "if",
-                    listOf("==", "m", 0L),
+                    "\$x13",
+                    "m",
                     listOf(
-                        "let*",
+                        "\$x8",
                         listOf(
-                            listOf("st_i", "i64", listOf("ptr->i64", listOf("alloca", 48L))),
-                            listOf("src", "i64", listOf("call", "rt_acr_dio_stat_fd", 0L, "st_i")),
+                            "st_i",
+                            listOf("ptr->i64", listOf("alloca", 48L)),
+                            "src",
+                            listOf("call", "rt_acr_dio_stat_fd", 0L, "st_i"),
+                            "fmt",
                             listOf(
-                                "fmt",
-                                "i64",
-                                listOf(
-                                    "if",
-                                    listOf("<", "src", 0L),
-                                    -1L,
-                                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "st_i"), 0L), 61440L)
-                                )
+                                "if",
+                                listOf("<", "src", 0L),
+                                -1L,
+                                listOf("and", listOf("load", "i64", listOf("i64->ptr", "st_i"), 0L), 61440L)
                             )
                         ),
                         listOf("set!", "m", 4L),
-                        listOf("if", listOf("==", "fmt", 49152L), listOf("set!", "m", 3L)),
+                        listOf("\$x15", listOf("==", "fmt", 49152L), "m", 3L),
                         listOf(
                             "if",
                             listOf("or", listOf("==", "fmt", 4096L), listOf("==", "fmt", 8192L)),
                             listOf(
-                                "let",
-                                listOf(listOf("fl", "i64", listOf("sys", "fcntl", 0L, 3L, 0L))),
+                                "\$x9",
+                                listOf("fl", listOf("sys", "fcntl", 0L, 3L, 0L)),
                                 listOf(
                                     "if",
                                     listOf("and", listOf(">=", "fl", 0L), listOf("!=", listOf("and", "fl", 2048L), 0L)),
                                     listOf("set!", "m", 2L),
                                     listOf(
-                                        "let",
+                                        "\$x9",
                                         listOf(
+                                            "nfd",
                                             listOf(
-                                                "nfd",
-                                                "i64",
-                                                listOf(
-                                                    "sys",
-                                                    "openat",
-                                                    -100L,
-                                                    listOf("val->i64", listOf("data", "acr_d_dio_stdin_path")),
-                                                    526592L,
-                                                    0L
-                                                )
+                                                "sys",
+                                                "openat",
+                                                -100L,
+                                                listOf("val->i64", listOf("data", "acr_d_dio_stdin_path")),
+                                                526592L,
+                                                0L
                                             )
                                         ),
-                                        listOf(
-                                            "if",
-                                            listOf(">", "nfd", 0L),
-                                            listOf("set!", "m", listOf("or", listOf("shl", "nfd", 8L), 2L))
-                                        )
+                                        listOf("\$x15", listOf(">", "nfd", 0L), "m", listOf("\$x28", "nfd", 8L, 2L))
                                     )
                                 )
                             )
                         ),
                         listOf(
-                            "if",
+                            "\$x15",
                             listOf(
                                 "and",
                                 listOf(">=", "fmt", 0L),
@@ -1523,7 +1500,8 @@ private fun xaAcrDioPoolLineReadiness(): Any? {
                                 listOf("!=", "fmt", 4096L),
                                 listOf("!=", "fmt", 8192L)
                             ),
-                            listOf("set!", "m", 1L)
+                            "m",
+                            1L
                         ),
                         listOf("store-rel", "i64", listOf("i64->ptr", "cell"), 0L, "m")
                     )
@@ -1541,59 +1519,43 @@ private fun xaAcrDioPoolLines(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_stdin_read1",
-            listOf(listOf("bp", "i64"), listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "bp", "job")),
+            "i64",
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("m", "i64", listOf("call", "rt_acr_dio_stdin_mode")),
-                    listOf("kind", "i64", listOf("and", "m", 255L)),
-                    listOf("fd", "i64", listOf("shr", "m", 8L))
+                    "m",
+                    listOf("call", "rt_acr_dio_stdin_mode"),
+                    "kind",
+                    listOf("and", "m", 255L),
+                    "fd",
+                    listOf("shr", "m", 8L)
                 ),
                 listOf(
                     "while",
                     listOf("==", 1L, 1L),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf("==", "kind", 4L),
-                        listOf(
-                            "progn",
-                            listOf(
-                                "if",
-                                listOf("==", listOf("call", "rt_acr_dio_wait_fd", 0L, 1L, "job"), 0L),
-                                listOf("ret", -2L)
-                            )
-                        )
+                        listOf("\$x13", listOf("call", "rt_acr_dio_wait_fd", 0L, 1L, "job"), listOf("ret", -2L))
                     ),
                     listOf(
-                        "let",
+                        "\$x9",
                         listOf(
+                            "rc",
                             listOf(
-                                "rc",
-                                "i64",
-                                listOf(
-                                    "if",
-                                    listOf("==", "kind", 3L),
-                                    listOf("sys", "recvfrom", "fd", "bp", 1L, 64L, 0L, 0L),
-                                    listOf("sys", "read", "fd", "bp", 1L)
-                                )
+                                "if",
+                                listOf("==", "kind", 3L),
+                                listOf("sys", "recvfrom", "fd", "bp", 1L, 64L, 0L, 0L),
+                                listOf("sys", "read", "fd", "bp", 1L)
                             )
                         ),
                         listOf("if", listOf("==", "rc", -4L), listOf("continue")),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("==", "rc", -11L),
-                            listOf(
-                                "progn",
-                                listOf(
-                                    "if",
-                                    listOf("==", listOf("call", "rt_acr_dio_wait_fd", "fd", 1L, "job"), 0L),
-                                    listOf("ret", -2L)
-                                ),
-                                listOf("continue")
-                            )
+                            listOf("\$x13", listOf("call", "rt_acr_dio_wait_fd", "fd", 1L, "job"), listOf("ret", -2L)),
+                            listOf("continue")
                         ),
                         listOf("if", listOf(">", "rc", 0L), listOf("ret", 1L)),
                         listOf("if", listOf("==", "rc", 0L), listOf("ret", 0L)),
@@ -1647,79 +1609,63 @@ private fun xaAcrDioPoolLines(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_fd_read_line",
-            listOf(listOf("fd", "i64"), listOf("ctx", "i64"), listOf("sb_rem", "i64"), listOf("job", "i64")),
+            listOf(listOf("\$x7", "fd", "ctx", "sb_rem", "job")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "if",
+                "\$x11",
                 listOf("and", listOf(">=", "sb_rem", 0L), listOf("u>", 65536L, "sb_rem")),
-                listOf("progn", listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 2L), listOf("ret"))
+                listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 2L),
+                listOf("ret")
             ),
             listOf(
                 "let",
                 listOf(listOf("buf", "i64", listOf("call", "rt_w1s_mmap_anon", 65536L, 0L))),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("<=", "buf", 0L),
-                    listOf("progn", listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L), listOf("ret"))
+                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                    listOf("ret")
                 ),
                 listOf(
-                    "let",
-                    listOf(
-                        listOf("cap", "i64", 65536L),
-                        listOf("n", "i64", 0L),
-                        listOf("got", "i64", 0L),
-                        listOf("lim", "i64", 0L)
-                    ),
+                    "\$x9",
+                    listOf("cap", 65536L, "n", 0L, "got", 0L, "lim", 0L),
                     listOf(
                         "while",
                         listOf("==", 1L, 1L),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("==", "n", "cap"),
                             listOf(
-                                "progn",
+                                "\$x11",
+                                listOf("u>=", "cap", 16777216L),
+                                listOf("set!", "lim", listOf("call", "rt_acr_dio_rl_lookahead", "fd", "job")),
+                                listOf("break")
+                            ),
+                            listOf(
+                                "let",
+                                listOf(listOf("ncap", "i64", listOf("shl", "cap", 1L))),
                                 listOf(
-                                    "if",
-                                    listOf("u>=", "cap", 16777216L),
-                                    listOf(
-                                        "progn",
-                                        listOf("set!", "lim", listOf("call", "rt_acr_dio_rl_lookahead", "fd", "job")),
-                                        listOf("break")
-                                    )
+                                    "\$x11",
+                                    listOf("and", listOf(">=", "sb_rem", 0L), listOf("u>", listOf("+", "cap", "ncap"), "sb_rem")),
+                                    listOf("sys-void", "munmap", "buf", "cap"),
+                                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 2L),
+                                    listOf("ret")
                                 ),
                                 listOf(
                                     "let",
-                                    listOf(listOf("ncap", "i64", listOf("shl", "cap", 1L))),
+                                    listOf(listOf("nbuf", "i64", listOf("call", "rt_w1s_mmap_anon", "ncap", 0L))),
                                     listOf(
-                                        "if",
-                                        listOf("and", listOf(">=", "sb_rem", 0L), listOf("u>", listOf("+", "cap", "ncap"), "sb_rem")),
-                                        listOf(
-                                            "progn",
-                                            listOf("sys-void", "munmap", "buf", "cap"),
-                                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 2L),
-                                            listOf("ret")
-                                        )
-                                    ),
-                                    listOf(
-                                        "let",
-                                        listOf(listOf("nbuf", "i64", listOf("call", "rt_w1s_mmap_anon", "ncap", 0L))),
-                                        listOf(
-                                            "if",
-                                            listOf("<=", "nbuf", 0L),
-                                            listOf(
-                                                "progn",
-                                                listOf("sys-void", "munmap", "buf", "cap"),
-                                                listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
-                                                listOf("ret")
-                                            )
-                                        ),
-                                        listOf("call-void", "rt_acr_dio_memcpy", "nbuf", "buf", "n"),
+                                        "\$x11",
+                                        listOf("<=", "nbuf", 0L),
                                         listOf("sys-void", "munmap", "buf", "cap"),
-                                        listOf("set!", "buf", "nbuf"),
-                                        listOf("set!", "cap", "ncap")
-                                    )
+                                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                                        listOf("ret")
+                                    ),
+                                    listOf("call-void", "rt_acr_dio_memcpy", "nbuf", "buf", "n"),
+                                    listOf("sys-void", "munmap", "buf", "cap"),
+                                    listOf("\$x10", "buf", "nbuf", "cap", "ncap")
                                 )
                             )
                         ),
@@ -1733,17 +1679,14 @@ private fun xaAcrDioPoolLines(): Any? {
                             listOf("progn", listOf("set!", "got", 0L), listOf("break"))
                         ),
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
+                                "rc",
                                 listOf(
-                                    "rc",
-                                    "i64",
-                                    listOf(
-                                        "if",
-                                        listOf("==", "ctx", 0L),
-                                        listOf("call", "rt_acr_dio_stdin_read1", listOf("+", "buf", "n"), "job"),
-                                        listOf("sys", "read", "fd", listOf("+", "buf", "n"), 1L)
-                                    )
+                                    "if",
+                                    listOf("==", "ctx", 0L),
+                                    listOf("call", "rt_acr_dio_stdin_read1", listOf("+", "buf", "n"), "job"),
+                                    listOf("sys", "read", "fd", listOf("+", "buf", "n"), 1L)
                                 )
                             ),
                             listOf(
@@ -1753,17 +1696,14 @@ private fun xaAcrDioPoolLines(): Any? {
                             ),
                             listOf("if", listOf("==", "rc", -4L), listOf("continue")),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf("==", "rc", -11L),
                                 listOf(
-                                    "progn",
-                                    listOf(
-                                        "if",
-                                        listOf("==", listOf("call", "rt_acr_dio_wait_fd", "fd", 1L, "job"), 0L),
-                                        listOf("progn", listOf("set!", "got", 0L), listOf("break"))
-                                    ),
-                                    listOf("continue")
-                                )
+                                    "\$x13",
+                                    listOf("call", "rt_acr_dio_wait_fd", "fd", 1L, "job"),
+                                    listOf("progn", listOf("set!", "got", 0L), listOf("break"))
+                                ),
+                                listOf("continue")
                             ),
                             listOf("if", listOf("==", "rc", 0L), listOf("break")),
                             listOf("if", listOf("<", "rc", 0L), listOf("progn", listOf("set!", "got", 0L), listOf("break"))),
@@ -1777,15 +1717,12 @@ private fun xaAcrDioPoolLines(): Any? {
                         )
                     ),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf("==", "lim", 3L),
-                        listOf(
-                            "progn",
-                            listOf("sys-void", "munmap", "buf", "cap"),
-                            listOf("call-void", "rt_acr_dio_rl_poison", "ctx"),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 3L),
-                            listOf("ret")
-                        )
+                        listOf("sys-void", "munmap", "buf", "cap"),
+                        listOf("call-void", "rt_acr_dio_rl_poison", "ctx"),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 3L),
+                        listOf("ret")
                     ),
                     listOf("if", listOf("==", "lim", 4L), listOf("set!", "got", 0L)),
                     listOf(
@@ -1794,11 +1731,7 @@ private fun xaAcrDioPoolLines(): Any? {
                         listOf(
                             "progn",
                             listOf("sys-void", "munmap", "buf", "cap"),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 56L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 64L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 72L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 80L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 0L),
+                            listOf("\$x3", listOf("i64->ptr", "job"), 56L, 0L, 64L, 0L, 72L, 0L, 80L, 0L, 88L, 0L),
                             listOf("ret")
                         )
                     ),
@@ -1819,11 +1752,7 @@ private fun xaAcrDioPoolLines(): Any? {
                         ),
                         listOf("set!", "n", listOf("-", "n", 1L))
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 56L, "buf"),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 64L, "n"),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 72L, "cap"),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 80L, 1L),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 0L)
+                    listOf("\$x3", listOf("i64->ptr", "job"), 56L, "buf", 64L, "n", 72L, "cap", 80L, 1L, 88L, 0L)
                 )
             )
         )
@@ -2124,16 +2053,7 @@ private fun xaAcrDioPoolExecFailure(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_exec_fail_job",
-            listOf(
-                listOf("job", "i64"),
-                listOf("cmd0", "i64"),
-                listOf("in_rd", "i64"),
-                listOf("in_wr", "i64"),
-                listOf("out_rd", "i64"),
-                listOf("out_wr", "i64"),
-                listOf("err_rd", "i64"),
-                listOf("err_wr", "i64")
-            ),
+            listOf(listOf("\$x7", "job", "cmd0", "in_rd", "in_wr", "out_rd", "out_wr", "err_rd", "err_wr")),
             "->",
             null,
             listOf("attrs", "noguard"),
@@ -2144,21 +2064,20 @@ private fun xaAcrDioPoolExecFailure(): Any? {
             listOf("sys-void", "close", "err_rd"),
             listOf("sys-void", "close", "err_wr"),
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("ob", "i64", listOf("call", "rt_w1s_mmap_anon", 65536L, 0L)),
-                    listOf("eb", "i64", listOf("call", "rt_w1s_mmap_anon", 65536L, 0L))
+                    "ob",
+                    listOf("call", "rt_w1s_mmap_anon", 65536L, 0L),
+                    "eb",
+                    listOf("call", "rt_w1s_mmap_anon", 65536L, 0L)
                 ),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("or", listOf("<=", "ob", 0L), listOf("<=", "eb", 0L)),
-                    listOf(
-                        "progn",
-                        listOf("if", listOf(">", "ob", 0L), listOf("sys-void", "munmap", "ob", 65536L)),
-                        listOf("if", listOf(">", "eb", 0L), listOf("sys-void", "munmap", "eb", 65536L)),
-                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
-                        listOf("ret")
-                    )
+                    listOf("if", listOf(">", "ob", 0L), listOf("sys-void", "munmap", "ob", 65536L)),
+                    listOf("if", listOf(">", "eb", 0L), listOf("sys-void", "munmap", "eb", 65536L)),
+                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                    listOf("ret")
                 ),
                 listOf(
                     "let",
@@ -2166,14 +2085,10 @@ private fun xaAcrDioPoolExecFailure(): Any? {
                         listOf("el", "i64", listOf("call", "rt_w1s_exec_fail_text", "eb", 65536L, "cmd0")),
                         listOf("jp", "ptr", listOf("i64->ptr", "job"))
                     ),
-                    listOf("store", "i64", "jp", 56L, 127L),
-                    listOf("store", "i64", "jp", 64L, "ob"),
-                    listOf("store", "i64", "jp", 72L, 0L),
-                    listOf("store", "i64", "jp", 80L, 65536L),
-                    listOf("store", "i64", "jp", 96L, "eb"),
-                    listOf("store", "i64", "jp", 104L, "el"),
-                    listOf("store", "i64", "jp", 112L, 65536L),
-                    listOf("store", "i64", "jp", 88L, 0L)
+                    listOf(
+                        "\$x3", "jp", 56L, 127L, 64L, "ob", 72L, 0L, 80L, 65536L, 96L, "eb", 104L,
+                        "el", 112L, 65536L, 88L, 0L
+                    )
                 )
             )
         )
@@ -2627,23 +2542,25 @@ private fun xaAcrDioPoolChildState(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_publish_child",
-            listOf(listOf("job", "i64"), listOf("pid", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "job", "pid")),
+            "i64",
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 8L)),
-                    listOf("mlk", "i64", listOf("+", "act", 64L)),
-                    listOf("marked", "i64", 0L)
+                    "act",
+                    listOf("load", "i64", listOf("i64->ptr", "job"), 8L),
+                    "mlk",
+                    listOf("+", "act", 64L),
+                    "marked",
+                    0L
                 ),
                 listOf("call-void", "rt_spin_lock", "mlk"),
                 listOf("store-rel", "i64", listOf("i64->ptr", "job"), 120L, "pid"),
                 listOf(
-                    "if",
+                    "\$x15",
                     listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 192L), 2L),
-                    listOf("set!", "marked", 1L)
+                    "marked",
+                    1L
                 ),
                 listOf("call-void", "rt_spin_unlock", "mlk"),
                 listOf("if", listOf("!=", "marked", 0L), listOf("sys-void", "kill", "pid", 9L)),
@@ -2654,12 +2571,10 @@ private fun xaAcrDioPoolChildState(): Any? {
             "routine",
             "rt_acr_dio_cancelled",
             listOf(listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let",
-                listOf(listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 8L))),
+                "\$x9",
+                listOf("act", listOf("load", "i64", listOf("i64->ptr", "job"), 8L)),
                 listOf("if", listOf("==", "act", 0L), listOf("ret", 0L)),
                 listOf(
                     "ret",
@@ -2681,8 +2596,8 @@ private fun xaAcrDioPoolChildState(): Any? {
             listOf("attrs", "noguard"),
             listOf("store-rel", "i64", listOf("i64->ptr", "job"), 120L, -1L),
             listOf(
-                "let",
-                listOf(listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 8L))),
+                "\$x9",
+                listOf("act", listOf("load", "i64", listOf("i64->ptr", "job"), 8L)),
                 listOf(
                     "if",
                     listOf("!=", "act", 0L),
@@ -2698,16 +2613,11 @@ private fun xaAcrDioPoolChildState(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_reap_child",
-            listOf(listOf("job", "i64"), listOf("pid", "i64"), listOf("wst", "i64"), listOf("slot", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "job", "pid", "wst", "slot")),
+            "i64",
             listOf(
-                "let",
-                listOf(
-                    listOf("si", "i64", listOf("ptr->i64", listOf("alloca", 128L))),
-                    listOf("wrc", "i64", 0L)
-                ),
+                "\$x9",
+                listOf("si", listOf("ptr->i64", listOf("alloca", 128L)), "wrc", 0L),
                 listOf(
                     "impl",
                     listOf(
@@ -2715,8 +2625,8 @@ private fun xaAcrDioPoolChildState(): Any? {
                         listOf("store", "i32", listOf("i64->ptr", "si"), 0L, listOf("trunc", "i32", 0L)),
                         listOf("store", "i32", listOf("i64->ptr", "si"), 12L, listOf("trunc", "i32", 0L)),
                         listOf(
-                            "let",
-                            listOf(listOf("nh", "i64", listOf("call", "rt_pal_waitid_exited_nowait_nohang", "pid", "si"))),
+                            "\$x9",
+                            listOf("nh", listOf("call", "rt_pal_waitid_exited_nowait_nohang", "pid", "si")),
                             listOf(
                                 "if",
                                 listOf(
@@ -2729,8 +2639,8 @@ private fun xaAcrDioPoolChildState(): Any? {
                                     )
                                 ),
                                 listOf(
-                                    "let",
-                                    listOf(listOf("scnt", "i64", listOf("sym-addr", "acr_dio_slow"))),
+                                    "\$x9",
+                                    listOf("scnt", listOf("sym-addr", "acr_dio_slow")),
                                     listOf("xadd", "i64", listOf("i64->ptr", "scnt"), 0L, 1L),
                                     listOf("call-void", "rt_acr_dio_blocked_maybe_grow"),
                                     listOf(
@@ -2747,8 +2657,8 @@ private fun xaAcrDioPoolChildState(): Any? {
                         "portable",
                         listOf("store", "i32", listOf("i64->ptr", "si"), 0L, listOf("trunc", "i32", 0L)),
                         listOf(
-                            "let",
-                            listOf(listOf("nh", "i64", listOf("sys", "waitid", 1L, "pid", "si", 16777221L, 0L))),
+                            "\$x9",
+                            listOf("nh", listOf("sys", "waitid", 1L, "pid", "si", 16777221L, 0L)),
                             listOf(
                                 "if",
                                 listOf(
@@ -2761,8 +2671,8 @@ private fun xaAcrDioPoolChildState(): Any? {
                                     )
                                 ),
                                 listOf(
-                                    "let",
-                                    listOf(listOf("scnt", "i64", listOf("sym-addr", "acr_dio_slow"))),
+                                    "\$x9",
+                                    listOf("scnt", listOf("sym-addr", "acr_dio_slow")),
                                     listOf("xadd", "i64", listOf("i64->ptr", "scnt"), 0L, 1L),
                                     listOf("call-void", "rt_acr_dio_blocked_maybe_grow"),
                                     listOf(
@@ -2781,17 +2691,14 @@ private fun xaAcrDioPoolChildState(): Any? {
                     "if",
                     listOf(">=", "slot", 0L),
                     listOf(
-                        "let",
+                        "\$x9",
                         listOf(
-                            listOf(
-                                "ref_addr",
-                                "i64",
-                                listOf("+", listOf("sym-addr", "acr_dio_proc_refs"), listOf("shl", "slot", 3L))
-                            ),
-                            listOf("ts", "i64", listOf("ptr->i64", listOf("alloca", 16L)))
+                            "ref_addr",
+                            listOf("+", listOf("sym-addr", "acr_dio_proc_refs"), listOf("shl", "slot", 3L)),
+                            "ts",
+                            listOf("ptr->i64", listOf("alloca", 16L))
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", "ts"), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", "ts"), 8L, 1000000L),
+                        listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, 1000000L),
                         listOf(
                             "while",
                             listOf(">", listOf("load-acq", "i64", listOf("i64->ptr", "ref_addr"), 0L), 0L),
@@ -3102,80 +3009,67 @@ private fun xaAcrDioPoolProcPipes(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("hi", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 24L)),
-                    listOf("dbuf", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 32L)),
-                    listOf("dlen", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 40L)),
-                    listOf("slot", "i64", listOf("and", "hi", 63L)),
-                    listOf("sp_i", "i64", listOf("+", listOf("sym-addr", "rt_proc_tab"), listOf("shl", "slot", 5L)))
+                    "hi",
+                    listOf("\$x6", "job", 24L),
+                    "dbuf",
+                    listOf("load", "i64", listOf("i64->ptr", "job"), 32L),
+                    "dlen",
+                    listOf("load", "i64", listOf("i64->ptr", "job"), 40L),
+                    "slot",
+                    listOf("and", "hi", 63L),
+                    "sp_i",
+                    listOf("+", listOf("sym-addr", "rt_proc_tab"), listOf("shl", "slot", 5L))
                 ),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("<", "dlen", 0L),
+                    listOf("call-void", "rt_w1s_proc_lock"),
                     listOf(
-                        "progn",
-                        listOf("call-void", "rt_w1s_proc_lock"),
-                        listOf(
-                            "if",
-                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 0L), "hi"),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_w1s_proc_unlock"),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
-                                listOf("ret")
-                            )
-                        ),
-                        listOf(
-                            "let",
-                            listOf(listOf("old_fd", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 16L))),
-                            listOf("store", "i64", listOf("i64->ptr", "sp_i"), 16L, -1L),
-                            listOf("call-void", "rt_w1s_proc_unlock"),
-                            listOf("if", listOf(">=", "old_fd", 0L), listOf("sys-void", "close", "old_fd")),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 0L),
-                            listOf("ret")
-                        )
+                        "\$x11",
+                        listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 0L), "hi"),
+                        listOf("call-void", "rt_w1s_proc_unlock"),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
+                        listOf("ret")
+                    ),
+                    listOf(
+                        "\$x9",
+                        listOf("old_fd", listOf("\$x6", "sp_i", 16L)),
+                        listOf("store", "i64", listOf("i64->ptr", "sp_i"), 16L, -1L),
+                        listOf("call-void", "rt_w1s_proc_unlock"),
+                        listOf("if", listOf(">=", "old_fd", 0L), listOf("sys-void", "close", "old_fd")),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 0L),
+                        listOf("ret")
                     )
                 ),
                 listOf("call-void", "rt_w1s_proc_lock"),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 0L), "hi"),
-                    listOf(
-                        "progn",
-                        listOf("call-void", "rt_w1s_proc_unlock"),
-                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
-                        listOf("ret")
-                    )
+                    listOf("call-void", "rt_w1s_proc_unlock"),
+                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
+                    listOf("ret")
                 ),
                 listOf(
-                    "let",
+                    "\$x9",
+                    listOf("fd", listOf("\$x6", "sp_i", 16L), "pid", listOf("\$x6", "sp_i", 8L)),
                     listOf(
-                        listOf("fd", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 16L)),
-                        listOf("pid", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 8L))
-                    ),
-                    listOf(
-                        "if",
+                        "\$x11",
                         listOf("<", "fd", 0L),
-                        listOf(
-                            "progn",
-                            listOf("call-void", "rt_w1s_proc_unlock"),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
-                            listOf("ret")
-                        )
+                        listOf("call-void", "rt_w1s_proc_unlock"),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                        listOf("ret")
                     ),
                     listOf(
                         "let",
                         listOf(listOf("dupfd", "i64", listOf("sys", "fcntl", "fd", 1030L, 0L))),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("<", "dupfd", 0L),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_w1s_proc_unlock"),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
-                                listOf("ret")
-                            )
+                            listOf("call-void", "rt_w1s_proc_unlock"),
+                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                            listOf("ret")
                         ),
                         listOf(
                             "xadd",
@@ -3190,8 +3084,8 @@ private fun xaAcrDioPoolProcPipes(): Any? {
                         listOf("call-void", "rt_w1s_proc_unlock"),
                         listOf("call", "rt_acr_dio_publish_child", "job", "pid"),
                         listOf(
-                            "let",
-                            listOf(listOf("rc", "i64", listOf("call", "rt_acr_dio_write_all", "dupfd", "dbuf", "dlen", "job"))),
+                            "\$x9",
+                            listOf("rc", listOf("call", "rt_acr_dio_write_all", "dupfd", "dbuf", "dlen", "job")),
                             listOf("sys-void", "close", "dupfd"),
                             listOf("call-void", "rt_acr_dio_unpublish_child", "job"),
                             listOf(
@@ -3212,14 +3106,10 @@ private fun xaAcrDioPoolProcPipes(): Any? {
                                 listOf("if", listOf("<", "rc", 0L), 1L, 0L)
                             ),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf("!=", listOf("call", "rt_acr_dio_cancelled", "job"), 0L),
-                                listOf(
-                                    "progn",
-                                    listOf("call-void", "rt_acr_dio_cancel_proc", "job", "hi"),
-                                    listOf("store", "i64", listOf("i64->ptr", "job"), 56L, 0L),
-                                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 6L)
-                                )
+                                listOf("call-void", "rt_acr_dio_cancel_proc", "job", "hi"),
+                                listOf("\$x3", listOf("i64->ptr", "job"), 56L, 0L, 88L, 6L)
                             )
                         )
                     )
@@ -3234,62 +3124,51 @@ private fun xaAcrDioPoolProcPipes(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("hi", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 24L)),
-                    listOf("sb_rem", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 32L)),
-                    listOf("slot", "i64", listOf("and", "hi", 63L)),
-                    listOf("sp_i", "i64", listOf("+", listOf("sym-addr", "rt_proc_tab"), listOf("shl", "slot", 5L)))
+                    "hi",
+                    listOf("\$x6", "job", 24L),
+                    "sb_rem",
+                    listOf("load", "i64", listOf("i64->ptr", "job"), 32L),
+                    "slot",
+                    listOf("and", "hi", 63L),
+                    "sp_i",
+                    listOf("+", listOf("sym-addr", "rt_proc_tab"), listOf("shl", "slot", 5L))
                 ),
                 listOf("call-void", "rt_w1s_proc_lock"),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 0L), "hi"),
-                    listOf(
-                        "progn",
-                        listOf("call-void", "rt_w1s_proc_unlock"),
-                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
-                        listOf("ret")
-                    )
+                    listOf("call-void", "rt_w1s_proc_unlock"),
+                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
+                    listOf("ret")
                 ),
                 listOf(
-                    "let",
+                    "\$x9",
+                    listOf("fd", listOf("\$x6", "sp_i", 24L), "pid", listOf("\$x6", "sp_i", 8L)),
                     listOf(
-                        listOf("fd", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 24L)),
-                        listOf("pid", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 8L))
-                    ),
-                    listOf(
-                        "if",
+                        "\$x11",
                         listOf("<", "fd", 0L),
-                        listOf(
-                            "progn",
-                            listOf("call-void", "rt_w1s_proc_unlock"),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
-                            listOf("ret")
-                        )
+                        listOf("call-void", "rt_w1s_proc_unlock"),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                        listOf("ret")
                     ),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf("!=", listOf("shr", "fd", 32L), 0L),
-                        listOf(
-                            "progn",
-                            listOf("call-void", "rt_w1s_proc_unlock"),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 3L),
-                            listOf("ret")
-                        )
+                        listOf("call-void", "rt_w1s_proc_unlock"),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 3L),
+                        listOf("ret")
                     ),
                     listOf(
                         "let",
                         listOf(listOf("dupfd", "i64", listOf("sys", "fcntl", "fd", 1030L, 0L))),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("<", "dupfd", 0L),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_w1s_proc_unlock"),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
-                                listOf("ret")
-                            )
+                            listOf("call-void", "rt_w1s_proc_unlock"),
+                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                            listOf("ret")
                         ),
                         listOf(
                             "xadd",
@@ -3325,10 +3204,12 @@ private fun xaAcrDioPoolProcPipes(): Any? {
                                     "if",
                                     listOf("==", listOf("load", "i64", listOf("i64->ptr", "job"), 88L), 0L),
                                     listOf(
-                                        "let",
+                                        "\$x9",
                                         listOf(
-                                            listOf("rbuf", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 56L)),
-                                            listOf("rcap", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 72L))
+                                            "rbuf",
+                                            listOf("load", "i64", listOf("i64->ptr", "job"), 56L),
+                                            "rcap",
+                                            listOf("load", "i64", listOf("i64->ptr", "job"), 72L)
                                         ),
                                         listOf(
                                             "if",
@@ -3337,10 +3218,7 @@ private fun xaAcrDioPoolProcPipes(): Any? {
                                         )
                                     )
                                 ),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 56L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 64L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 72L, 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "job"), 80L, 0L),
+                                listOf("\$x3", listOf("i64->ptr", "job"), 56L, 0L, 64L, 0L, 72L, 0L, 80L, 0L),
                                 listOf("call-void", "rt_acr_dio_cancel_proc", "job", "hi"),
                                 listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 6L)
                             )
@@ -3358,7 +3236,7 @@ private fun xaAcrDioPoolProcWait(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_write_nonblock",
-            listOf(listOf("fd", "i64"), listOf("buf", "i64"), listOf("n", "i64")),
+            listOf(listOf("\$x7", "fd", "buf", "n")),
             "->",
             listOf("i64", "i64"),
             listOf("attrs", "noguard"),
@@ -3389,10 +3267,8 @@ private fun xaAcrDioPoolProcWait(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_write_all",
-            listOf(listOf("fd", "i64"), listOf("buf", "i64"), listOf("n", "i64"), listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "buf", "n", "job")),
+            "i64",
             listOf(
                 "let",
                 listOf(listOf("off", "i64", 0L)),
@@ -3415,17 +3291,10 @@ private fun xaAcrDioPoolProcWait(): Any? {
                         ),
                         listOf("if", listOf("==", "rc", -4L), listOf("continue")),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("==", "rc", -11L),
-                            listOf(
-                                "progn",
-                                listOf(
-                                    "if",
-                                    listOf("==", listOf("call", "rt_acr_dio_wait_fd", "fd", 4L, "job"), 0L),
-                                    listOf("ret", -1L)
-                                ),
-                                listOf("continue")
-                            )
+                            listOf("\$x13", listOf("call", "rt_acr_dio_wait_fd", "fd", 4L, "job"), listOf("ret", -1L)),
+                            listOf("continue")
                         ),
                         listOf("if", listOf("<=", "rc", 0L), listOf("ret", -1L)),
                         listOf("set!", "off", listOf("+", "off", "rc"))
@@ -3437,22 +3306,23 @@ private fun xaAcrDioPoolProcWait(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_cancel_proc",
-            listOf(listOf("job", "i64"), listOf("hi", "i64")),
+            listOf(listOf("\$x7", "job", "hi")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("a0", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 24L)),
-                    listOf("r0", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 56L)),
-                    listOf("e0", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 88L))
+                    "a0",
+                    listOf("\$x6", "job", 24L),
+                    "r0",
+                    listOf("load", "i64", listOf("i64->ptr", "job"), 56L),
+                    "e0",
+                    listOf("load", "i64", listOf("i64->ptr", "job"), 88L)
                 ),
                 listOf("store", "i64", listOf("i64->ptr", "job"), 24L, "hi"),
                 listOf("call-void", "rt_acr_dio_exec_proc_wait", "job"),
-                listOf("store", "i64", listOf("i64->ptr", "job"), 24L, "a0"),
-                listOf("store", "i64", listOf("i64->ptr", "job"), 56L, "r0"),
-                listOf("store", "i64", listOf("i64->ptr", "job"), 88L, "e0")
+                listOf("\$x3", listOf("i64->ptr", "job"), 24L, "a0", 56L, "r0", 88L, "e0")
             )
         ),
         listOf(
@@ -3463,39 +3333,36 @@ private fun xaAcrDioPoolProcWait(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("hi", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 24L)),
-                    listOf("slot", "i64", listOf("and", "hi", 63L)),
-                    listOf("sp_i", "i64", listOf("+", listOf("sym-addr", "rt_proc_tab"), listOf("shl", "slot", 5L)))
+                    "hi",
+                    listOf("\$x6", "job", 24L),
+                    "slot",
+                    listOf("and", "hi", 63L),
+                    "sp_i",
+                    listOf("+", listOf("sym-addr", "rt_proc_tab"), listOf("shl", "slot", 5L))
                 ),
                 listOf("call-void", "rt_w1s_proc_lock"),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("!=", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 0L), "hi"),
-                    listOf(
-                        "progn",
-                        listOf("call-void", "rt_w1s_proc_unlock"),
-                        listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
-                        listOf("ret")
-                    )
+                    listOf("call-void", "rt_w1s_proc_unlock"),
+                    listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 5L),
+                    listOf("ret")
                 ),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("pid", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 8L)),
-                        listOf("in_w", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 16L)),
-                        listOf("out_raw", "i64", listOf("load", "i64", listOf("i64->ptr", "sp_i"), 24L)),
-                        listOf(
-                            "out_r",
-                            "i64",
-                            listOf("if", listOf("<", "out_raw", 0L), -1L, listOf("and", "out_raw", 2147483647L))
-                        )
+                        "pid",
+                        listOf("\$x6", "sp_i", 8L),
+                        "in_w",
+                        listOf("\$x6", "sp_i", 16L),
+                        "out_raw",
+                        listOf("\$x6", "sp_i", 24L),
+                        "out_r",
+                        listOf("if", listOf("<", "out_raw", 0L), -1L, listOf("and", "out_raw", 2147483647L))
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", "sp_i"), 0L, -1L),
-                    listOf("store", "i64", listOf("i64->ptr", "sp_i"), 8L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", "sp_i"), 16L, -1L),
-                    listOf("store", "i64", listOf("i64->ptr", "sp_i"), 24L, -1L),
+                    listOf("\$x3", listOf("i64->ptr", "sp_i"), 0L, -1L, 8L, 0L, 16L, -1L, 24L, -1L),
                     listOf("call-void", "rt_w1s_proc_unlock"),
                     listOf("call", "rt_acr_dio_publish_child", "job", "pid"),
                     listOf("if", listOf(">=", "in_w", 0L), listOf("sys-void", "close", "in_w")),
@@ -3514,17 +3381,10 @@ private fun xaAcrDioPoolProcWait(): Any? {
                                     listOf(listOf("rc", "i64", listOf("sys", "read", "out_r", "dbuf", 2048L))),
                                     listOf("if", listOf("==", "rc", -4L), listOf("continue")),
                                     listOf(
-                                        "if",
+                                        "\$x11",
                                         listOf("==", "rc", -11L),
-                                        listOf(
-                                            "progn",
-                                            listOf(
-                                                "if",
-                                                listOf("==", listOf("call", "rt_acr_dio_wait_fd", "out_r", 1L, "job"), 0L),
-                                                listOf("break")
-                                            ),
-                                            listOf("continue")
-                                        )
+                                        listOf("\$x13", listOf("call", "rt_acr_dio_wait_fd", "out_r", 1L, "job"), listOf("break")),
+                                        listOf("continue")
                                     ),
                                     listOf("if", listOf("<=", "rc", 0L), listOf("break"))
                                 )
@@ -3532,8 +3392,8 @@ private fun xaAcrDioPoolProcWait(): Any? {
                         )
                     ),
                     listOf(
-                        "let",
-                        listOf(listOf("wst", "i64", listOf("ptr->i64", listOf("alloca", 8L))), listOf("wrc", "i64", 0L)),
+                        "\$x9",
+                        listOf("wst", listOf("ptr->i64", listOf("alloca", 8L)), "wrc", 0L),
                         listOf("store", "i64", listOf("i64->ptr", "wst"), 0L, 0L),
                         listOf("set!", "wrc", listOf("call", "rt_acr_dio_reap_child", "job", "pid", "wst", "slot")),
                         listOf("if", listOf(">=", "out_r", 0L), listOf("sys-void", "close", "out_r")),
@@ -3541,36 +3401,31 @@ private fun xaAcrDioPoolProcWait(): Any? {
                         listOf("store", "i64", listOf("i64->ptr", "sp_i"), 0L, 0L),
                         listOf("call-void", "rt_w1s_proc_unlock"),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("<", "wrc", 0L),
-                            listOf("progn", listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L), listOf("ret"))
+                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 1L),
+                            listOf("ret")
                         ),
                         listOf(
-                            "let*",
+                            "\$x8",
                             listOf(
+                                "status",
                                 listOf(
-                                    "status",
-                                    "i64",
-                                    listOf(
-                                        "and",
-                                        listOf("sext", "i64", listOf("load", "i32", listOf("i64->ptr", "wst"), 0L)),
-                                        65535L
-                                    )
+                                    "and",
+                                    listOf("sext", "i64", listOf("load", "i32", listOf("i64->ptr", "wst"), 0L)),
+                                    65535L
                                 ),
-                                listOf("sig", "i64", listOf("and", "status", 127L)),
+                                "sig",
+                                listOf("and", "status", 127L),
+                                "code",
                                 listOf(
-                                    "code",
-                                    "i64",
-                                    listOf(
-                                        "if",
-                                        listOf("==", "sig", 0L),
-                                        listOf("and", listOf("shr", "status", 8L), 255L),
-                                        listOf("+", 128L, "sig")
-                                    )
+                                    "if",
+                                    listOf("==", "sig", 0L),
+                                    listOf("and", listOf("shr", "status", 8L), 255L),
+                                    listOf("+", 128L, "sig")
                                 )
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 56L, "code"),
-                            listOf("store", "i64", listOf("i64->ptr", "job"), 88L, 0L)
+                            listOf("\$x3", listOf("i64->ptr", "job"), 56L, "code", 88L, 0L)
                         )
                     )
                 )
@@ -4153,10 +4008,8 @@ private fun xaAcrDioPoolFd(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_flock_identity",
-            listOf(listOf("job", "i64"), listOf("fd", "i64"), listOf("capture", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "job", "fd", "capture")),
+            "i64",
             listOf(
                 "impl",
                 listOf("apple", listOf("ret", -9L)),
@@ -4165,25 +4018,14 @@ private fun xaAcrDioPoolFd(): Any? {
                     listOf(
                         "let",
                         listOf(listOf("st", "ptr", listOf("alloca", 144L))),
+                        listOf("\$x12", listOf("sys", "fstat", "fd", listOf("ptr->i64", "st")), listOf("ret", -9L)),
                         listOf(
-                            "if",
-                            listOf("!=", listOf("sys", "fstat", "fd", listOf("ptr->i64", "st")), 0L),
-                            listOf("ret", -9L)
-                        ),
-                        listOf(
-                            "let",
+                            "\$x9",
+                            listOf("dev", listOf("load", "i64", "st", 0L), "ino", listOf("load", "i64", "st", 8L)),
                             listOf(
-                                listOf("dev", "i64", listOf("load", "i64", "st", 0L)),
-                                listOf("ino", "i64", listOf("load", "i64", "st", 8L))
-                            ),
-                            listOf(
-                                "if",
-                                listOf("!=", "capture", 0L),
-                                listOf(
-                                    "progn",
-                                    listOf("store", "i64", listOf("i64->ptr", "job"), 40L, "dev"),
-                                    listOf("store", "i64", listOf("i64->ptr", "job"), 48L, "ino")
-                                ),
+                                "\$x12",
+                                "capture",
+                                listOf("progn", listOf("\$x3", listOf("i64->ptr", "job"), 40L, "dev", 48L, "ino")),
                                 listOf(
                                     "if",
                                     listOf(
@@ -4203,39 +4045,33 @@ private fun xaAcrDioPoolFd(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_flock_wait",
-            listOf(listOf("job", "i64"), listOf("fd", "i64"), listOf("op", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "job", "fd", "op")),
+            "i64",
             listOf(
                 "let",
                 listOf(listOf("rc", "i64", -4L)),
                 listOf(
                     "while",
                     listOf("==", "rc", -4L),
-                    listOf(
-                        "if",
-                        listOf("!=", listOf("call", "rt_acr_dio_cancelled", "job"), 0L),
-                        listOf("ret", -125L)
-                    ),
+                    listOf("\$x14", listOf("!=", listOf("call", "rt_acr_dio_cancelled", "job"), 0L), -125L),
                     listOf(
                         "impl",
                         listOf(
                             "acr-lib",
                             listOf(
-                                "if",
+                                "\$x14",
                                 listOf(
                                     "!=",
                                     listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_stopping")), 0L),
                                     0L
                                 ),
-                                listOf("ret", -125L)
+                                -125L
                             )
                         )
                     ),
                     listOf(
-                        "if",
-                        listOf("!=", listOf("call", "rt_acr_dio_flock_identity", "job", "fd", 0L), 0L),
+                        "\$x12",
+                        listOf("call", "rt_acr_dio_flock_identity", "job", "fd", 0L),
                         listOf("ret", -9L)
                     ),
                     listOf("set!", "rc", listOf("sys", "flock", "fd", "op"))
@@ -4247,15 +4083,16 @@ private fun xaAcrDioPoolFd(): Any? {
             "routine",
             "rt_acr_dio_sync_dir",
             listOf(listOf("cpath", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("flags", "i64", listOf("if", listOf("==", listOf("arch-id"), 0L), 589824L, 540672L)),
-                    listOf("fd", "i64", -4L),
-                    listOf("rc", "i64", -4L)
+                    "flags",
+                    listOf("if", listOf("==", listOf("arch-id"), 0L), 589824L, 540672L),
+                    "fd",
+                    -4L,
+                    "rc",
+                    -4L
                 ),
                 listOf(
                     "while",
@@ -4271,7 +4108,7 @@ private fun xaAcrDioPoolFd(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_exec_fd",
-            listOf(listOf("job", "i64"), listOf("op", "i64"), listOf("arg0", "i64"), listOf("arg1", "i64")),
+            listOf(listOf("\$x7", "job", "op", "arg0", "arg1")),
             "->",
             null,
             listOf("attrs", "noguard"),
@@ -4608,14 +4445,14 @@ private fun xaAcrDioPoolQueues(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_append_locked",
-            listOf(listOf("job", "i64"), listOf("head", "i64"), listOf("tail", "i64")),
+            listOf(listOf("\$x7", "job", "head", "tail")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf("store", "i64", listOf("i64->ptr", "job"), 0L, 0L),
             listOf(
-                "let",
-                listOf(listOf("prev", "i64", listOf("load", "i64", listOf("i64->ptr", "tail"), 0L))),
+                "\$x9",
+                listOf("prev", listOf("\$x6", "tail", 0L)),
                 listOf(
                     "if",
                     listOf("==", "prev", 0L),
@@ -4628,18 +4465,13 @@ private fun xaAcrDioPoolQueues(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_unlink_locked",
-            listOf(
-                listOf("job", "i64"),
-                listOf("prev", "i64"),
-                listOf("head", "i64"),
-                listOf("tail", "i64")
-            ),
+            listOf(listOf("\$x7", "job", "prev", "head", "tail")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(listOf("next", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 0L))),
+                "\$x9",
+                listOf("next", listOf("\$x6", "job", 0L)),
                 listOf("store", "i64", listOf("i64->ptr", "job"), 0L, 0L),
                 listOf(
                     "store",
@@ -4663,12 +4495,16 @@ private fun xaAcrDioPoolQueues(): Any? {
             listOf("i64", "i64", "i64"),
             listOf("attrs", "noguard"),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("short_head", "i64", listOf("sym-addr", "acr_dio_d_head")),
-                    listOf("long_head", "i64", listOf("sym-addr", "acr_dio_d_backoff_head")),
-                    listOf("short_job", "i64", listOf("load", "i64", listOf("i64->ptr", "short_head"), 0L)),
-                    listOf("long_job", "i64", listOf("load", "i64", listOf("i64->ptr", "long_head"), 0L))
+                    "short_head",
+                    listOf("sym-addr", "acr_dio_d_head"),
+                    "long_head",
+                    listOf("sym-addr", "acr_dio_d_backoff_head"),
+                    "short_job",
+                    listOf("\$x6", "short_head", 0L),
+                    "long_job",
+                    listOf("\$x6", "long_head", 0L)
                 ),
                 listOf(
                     "if",
@@ -4678,11 +4514,7 @@ private fun xaAcrDioPoolQueues(): Any? {
                         listOf(
                             "and",
                             listOf("!=", "short_job", 0L),
-                            listOf(
-                                "<=",
-                                listOf("load", "i64", listOf("i64->ptr", "short_job"), 96L),
-                                listOf("load", "i64", listOf("i64->ptr", "long_job"), 96L)
-                            )
+                            listOf("<=", listOf("\$x6", "short_job", 96L), listOf("\$x6", "long_job", 96L))
                         )
                     ),
                     listOf("ret", "short_job", "short_head", listOf("sym-addr", "acr_dio_d_tail"))
@@ -4694,14 +4526,14 @@ private fun xaAcrDioPoolQueues(): Any? {
             "routine",
             "rt_acr_dio_defer_flock",
             listOf(listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("qlk", "i64", listOf("sym-addr", "acr_dio_q_lock")),
-                    listOf("dcnt", "i64", listOf("sym-addr", "acr_dio_deferred"))
+                    "qlk",
+                    listOf("sym-addr", "acr_dio_q_lock"),
+                    "dcnt",
+                    listOf("sym-addr", "acr_dio_deferred")
                 ),
                 listOf("call-void", "rt_spin_lock", "qlk"),
                 listOf(
@@ -4711,10 +4543,12 @@ private fun xaAcrDioPoolQueues(): Any? {
                         "if",
                         listOf(">=", "now", 0L),
                         listOf(
-                            "let*",
+                            "\$x8",
                             listOf(
-                                listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "dcnt"), 0L)),
-                                listOf("step", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 104L))
+                                "n",
+                                listOf("\$x6", "dcnt", 0L),
+                                "step",
+                                listOf("load", "i64", listOf("i64->ptr", "job"), 104L)
                             ),
                             listOf(
                                 "if",
@@ -4760,319 +4594,276 @@ private fun xaAcrDioPoolQueues(): Any? {
 
 // Emit the shared worker loop, including the slow lane's exclusive retry role.
 private fun xaAcrDioPoolWorker(): Any? {
-    return listOf(listOf("routine", "rt_acr_dio_worker_loop", listOf(listOf("lane", "i64"), listOf("wid", "i64")), "->", null, listOf("attrs", "noguard"), listOf("let", listOf(
+    return listOf(listOf("routine", "rt_acr_dio_worker_loop", listOf(listOf("\$x7", "lane", "wid")), "->", null, listOf("attrs", "noguard"), listOf("\$x9", listOf(
+        "qlk",
         listOf(
-            "qlk",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_q_lock"),
-                listOf("sym-addr", "acr_dio_q_lock")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_q_lock"),
+            listOf("sym-addr", "acr_dio_q_lock")
         ),
+        "qhd",
         listOf(
-            "qhd",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_q_head"),
-                listOf("sym-addr", "acr_dio_q_head")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_q_head"),
+            listOf("sym-addr", "acr_dio_q_head")
         ),
+        "qtl",
         listOf(
-            "qtl",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_q_tail"),
-                listOf("sym-addr", "acr_dio_q_tail")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_q_tail"),
+            listOf("sym-addr", "acr_dio_q_tail")
         ),
+        "qft",
         listOf(
-            "qft",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_q_futex"),
-                listOf("sym-addr", "acr_dio_q_futex")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_q_futex"),
+            listOf("sym-addr", "acr_dio_q_futex")
         ),
+        "qcnt",
         listOf(
-            "qcnt",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_queued"),
-                listOf("sym-addr", "acr_dio_queued")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_queued"),
+            listOf("sym-addr", "acr_dio_queued")
         ),
+        "rcnt",
         listOf(
-            "rcnt",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_running"),
-                listOf("sym-addr", "acr_dio_running")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_running"),
+            listOf("sym-addr", "acr_dio_running")
         ),
+        "bcnt",
         listOf(
-            "bcnt",
-            "i64",
-            listOf(
-                "if",
-                listOf("!=", "lane", 0L),
-                listOf("sym-addr", "acr_dio_fast_readers"),
-                listOf("sym-addr", "acr_dio_readers")
-            )
+            "\$x12",
+            "lane",
+            listOf("sym-addr", "acr_dio_fast_readers"),
+            listOf("sym-addr", "acr_dio_readers")
         ),
-        listOf("bcap", "i64", listOf("if", listOf("!=", "lane", 0L), 24L, 56L)),
-        listOf("dcnt", "i64", listOf("sym-addr", "acr_dio_deferred")),
-        listOf("owner", "i64", listOf("sym-addr", "acr_dio_retry_owner")),
-        listOf("ts", "i64", listOf("ptr->i64", listOf("alloca", 16L))),
-        listOf("token", "i64", listOf("+", "wid", 1L)),
-        listOf("last_ready", "i64", 0L)
-    ), listOf("while", listOf("==", 1L, 1L), listOf(
-        "let",
+        "bcap",
+        listOf("\$x12", "lane", 24L, 56L),
+        "dcnt",
+        listOf("sym-addr", "acr_dio_deferred"),
+        "owner",
+        listOf("sym-addr", "acr_dio_retry_owner"),
+        "ts",
+        listOf("ptr->i64", listOf("alloca", 16L)),
+        "token",
+        listOf("+", "wid", 1L),
+        "last_ready",
+        0L
+    ), listOf(
+        "while",
+        listOf("==", 1L, 1L),
         listOf(
-            listOf("job", "i64", 0L),
-            listOf("first", "i64", 0L),
-            listOf("dhead", "i64", 0L),
-            listOf("dtail", "i64", 0L),
-            listOf("flock_ns", "i64", 0L),
-            listOf("prev", "i64", 0L),
-            listOf("blk", "i64", 0L),
-            listOf("can_cancel", "i64", 0L),
-            listOf("wait_ns", "i64", 0L),
-            listOf("wake_retry", "i64", 0L),
-            listOf("stopping", "i64", 0L),
-            listOf("seq", "i64", 0L),
-            listOf("picked_cnt", "i64", "qcnt")
-        ),
-        listOf("call-void", "rt_spin_lock", "qlk"),
-        listOf(
-            "if",
-            listOf("==", "lane", 0L),
+            "\$x9",
             listOf(
-                "let",
-                listOf(listOf("who", "i64", listOf("load", "i64", listOf("i64->ptr", "owner"), 0L))),
+                "job", 0L, "first", 0L, "dhead", 0L, "dtail", 0L, "flock_ns", 0L, "prev",
+                0L, "blk", 0L, "can_cancel", 0L, "wait_ns", 0L, "wake_retry", 0L,
+                "stopping", 0L, "seq", 0L, "picked_cnt", "qcnt"
+            ),
+            listOf("call-void", "rt_spin_lock", "qlk"),
+            listOf(
+                "\$x13",
+                "lane",
                 listOf(
-                    "if",
-                    listOf(
-                        "or",
-                        listOf("==", "who", 0L),
-                        listOf("==", "who", "token"),
-                        listOf("==", "who", listOf("-", 0L, "token"))
-                    ),
+                    "\$x9",
+                    listOf("who", listOf("\$x6", "owner", 0L)),
                     listOf(
                         "if",
-                        listOf("==", listOf("load", "i64", listOf("i64->ptr", "dcnt"), 0L), 0L),
                         listOf(
-                            "if",
-                            listOf("!=", "who", 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, 0L)
+                            "or",
+                            listOf("==", "who", 0L),
+                            listOf("==", "who", "token"),
+                            listOf("==", "who", listOf("-", 0L, "token"))
                         ),
                         listOf(
-                            "let-mv",
-                            listOf(listOf("head_job", "i64"), listOf("head_cell", "i64"), listOf("tail_cell", "i64")),
-                            listOf("call", "rt_acr_dio_retry_head_locked"),
-                            listOf("set!", "first", "head_job"),
-                            listOf("set!", "dhead", "head_cell"),
-                            listOf("set!", "dtail", "tail_cell"),
+                            "\$x13",
+                            listOf("\$x6", "dcnt", 0L),
+                            listOf("\$x12", "who", listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, 0L)),
                             listOf(
-                                "let",
-                                listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
+                                "let-mv",
+                                listOf(listOf("head_job", "i64"), listOf("head_cell", "i64"), listOf("tail_cell", "i64")),
+                                listOf("call", "rt_acr_dio_retry_head_locked"),
+                                listOf("\$x10", "first", "head_job", "dhead", "head_cell", "dtail", "tail_cell"),
                                 listOf(
-                                    "if",
-                                    listOf(">=", "now", 0L),
+                                    "let",
+                                    listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
                                     listOf(
-                                        "set!",
+                                        "\$x15",
+                                        listOf(">=", "now", 0L),
                                         "flock_ns",
-                                        listOf("-", listOf("load", "i64", listOf("i64->ptr", "first"), 96L), "now")
+                                        listOf("-", listOf("\$x6", "first", 96L), "now")
                                     )
                                 )
                             )
                         )
                     )
                 )
-            )
-        ),
-        listOf(
-            "if",
-            listOf(
-                "or",
-                listOf("==", "last_ready", 0L),
-                listOf("==", "first", 0L),
-                listOf(">", "flock_ns", 0L)
             ),
             listOf(
-                "progn",
-                listOf("set!", "job", listOf("load", "i64", listOf("i64->ptr", "qhd"), 0L)),
+                "\$x11",
+                listOf(
+                    "or",
+                    listOf("==", "last_ready", 0L),
+                    listOf("==", "first", 0L),
+                    listOf(">", "flock_ns", 0L)
+                ),
+                listOf("set!", "job", listOf("\$x6", "qhd", 0L)),
                 listOf(
                     "while",
                     listOf("!=", "job", 0L),
                     listOf("set!", "blk", listOf("call", "rt_acr_dio_job_blocking", "job")),
                     listOf("if", listOf("==", "blk", 0L), listOf("break")),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf("!=", listOf("call", "rt_acr_dio_cancelled", "job"), 0L),
-                        listOf("progn", listOf("set!", "can_cancel", 1L), listOf("break"))
+                        listOf("set!", "can_cancel", 1L),
+                        listOf("break")
                     ),
                     listOf(
                         "if",
                         listOf("<", listOf("load-acq", "i64", listOf("i64->ptr", "bcnt"), 0L), "bcap"),
                         listOf("break")
                     ),
-                    listOf("set!", "prev", "job"),
-                    listOf("set!", "job", listOf("load", "i64", listOf("i64->ptr", "job"), 0L))
+                    listOf("\$x10", "prev", "job", "job", listOf("\$x6", "job", 0L))
                 )
-            )
-        ),
-        listOf(
-            "if",
-            listOf("!=", "job", 0L),
+            ),
             listOf(
-                "progn",
-                listOf("set!", "last_ready", 1L),
-                listOf("call-void", "rt_acr_dio_unlink_locked", "job", "prev", "qhd", "qtl"),
+                "\$x12",
+                "job",
                 listOf(
-                    "if",
-                    listOf("!=", "first", 0L),
+                    "progn",
+                    listOf("set!", "last_ready", 1L),
+                    listOf("call-void", "rt_acr_dio_unlink_locked", "job", "prev", "qhd", "qtl"),
                     listOf(
-                        "progn",
+                        "\$x11",
+                        listOf("!=", "first", 0L),
                         listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, 0L),
                         listOf("set!", "wake_retry", 1L),
                         listOf("xadd", "i64", listOf("i64->ptr", "qft"), 0L, 1L)
                     )
+                ),
+                listOf(
+                    "progn",
+                    listOf("set!", "seq", listOf("load-acq", "i64", listOf("i64->ptr", "qft"), 0L)),
+                    listOf(
+                        "impl",
+                        listOf(
+                            "acr-lib",
+                            listOf(
+                                "set!",
+                                "stopping",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_stopping")), 0L)
+                            )
+                        )
+                    ),
+                    listOf(
+                        "\$x13",
+                        "first",
+                        listOf("\$x15", listOf("!=", "prev", 0L), "wait_ns", 20000000L),
+                        listOf(
+                            "if",
+                            listOf("or", listOf("!=", "stopping", 0L), listOf("<=", "flock_ns", 0L)),
+                            listOf(
+                                "progn",
+                                listOf("\$x10", "job", "first", "blk", 0L, "last_ready", 0L),
+                                listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, "token"),
+                                listOf("set!", "picked_cnt", "dcnt"),
+                                listOf("call-void", "rt_acr_dio_unlink_locked", "job", 0L, "dhead", "dtail")
+                            ),
+                            listOf(
+                                "progn",
+                                listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, listOf("-", 0L, "token")),
+                                listOf("set!", "wait_ns", listOf("if", listOf(">", "flock_ns", 5000000L), 5000000L, "flock_ns"))
+                            )
+                        )
+                    )
                 )
             ),
             listOf(
-                "progn",
-                listOf("set!", "seq", listOf("load-acq", "i64", listOf("i64->ptr", "qft"), 0L)),
+                "\$x12",
+                "job",
                 listOf(
-                    "impl",
+                    "progn",
                     listOf(
-                        "acr-lib",
-                        listOf(
-                            "set!",
-                            "stopping",
-                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_stopping")), 0L)
-                        )
-                    )
-                ),
-                listOf(
-                    "if",
-                    listOf("==", "first", 0L),
-                    listOf("if", listOf("!=", "prev", 0L), listOf("set!", "wait_ns", 20000000L)),
+                        "store-rel",
+                        "i64",
+                        listOf("i64->ptr", "picked_cnt"),
+                        0L,
+                        listOf("-", listOf("\$x6", "picked_cnt", 0L), 1L)
+                    ),
+                    listOf("xadd", "i64", listOf("i64->ptr", "rcnt"), 0L, 1L),
                     listOf(
                         "if",
-                        listOf("or", listOf("!=", "stopping", 0L), listOf("<=", "flock_ns", 0L)),
-                        listOf(
-                            "progn",
-                            listOf("set!", "job", "first"),
-                            listOf("set!", "blk", 0L),
-                            listOf("set!", "last_ready", 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, "token"),
-                            listOf("set!", "picked_cnt", "dcnt"),
-                            listOf("call-void", "rt_acr_dio_unlink_locked", "job", 0L, "dhead", "dtail")
-                        ),
-                        listOf(
-                            "progn",
-                            listOf("store", "i64", listOf("i64->ptr", "owner"), 0L, listOf("-", 0L, "token")),
-                            listOf("set!", "wait_ns", listOf("if", listOf(">", "flock_ns", 5000000L), 5000000L, "flock_ns"))
-                        )
+                        listOf("and", listOf("!=", "blk", 0L), listOf("==", "can_cancel", 0L)),
+                        listOf("xadd", "i64", listOf("i64->ptr", "bcnt"), 0L, 1L)
                     )
                 )
-            )
-        ),
-        listOf(
-            "if",
-            listOf("!=", "job", 0L),
+            ),
+            listOf("call-void", "rt_spin_unlock", "qlk"),
+            listOf("\$x12", "wake_retry", listOf("sys-void", "futex", "qft", 129L, 1L, 0L, 0L, 0L)),
             listOf(
-                "progn",
+                "\$x13",
+                "job",
                 listOf(
-                    "store-rel",
-                    "i64",
-                    listOf("i64->ptr", "picked_cnt"),
-                    0L,
-                    listOf("-", listOf("load", "i64", listOf("i64->ptr", "picked_cnt"), 0L), 1L)
+                    "progn",
+                    listOf("\$x12", "stopping", listOf("break")),
+                    listOf(
+                        "if",
+                        listOf(">", "wait_ns", 0L),
+                        listOf(
+                            "progn",
+                            listOf("\$x3", listOf("i64->ptr", "ts"), 0L, 0L, 8L, "wait_ns"),
+                            listOf("sys-void", "futex", "qft", 128L, "seq", "ts", 0L, 0L)
+                        ),
+                        listOf("sys-void", "futex", "qft", 128L, "seq", 0L, 0L, 0L)
+                    ),
+                    listOf("continue")
+                )
+            ),
+            listOf(
+                "\$x9",
+                listOf("act", listOf("load", "i64", listOf("i64->ptr", "job"), 8L)),
+                listOf("store-rel", "i64", listOf("i64->ptr", "job"), 120L, -1L),
+                listOf(
+                    "\$x12",
+                    "can_cancel",
+                    listOf("call-void", "rt_acr_dio_cancel_job", "job"),
+                    listOf("call-void", "rt_acr_dio_exec_job", "job")
                 ),
-                listOf("xadd", "i64", listOf("i64->ptr", "rcnt"), 0L, 1L),
+                listOf("xadd", "i64", listOf("i64->ptr", "rcnt"), 0L, -1L),
                 listOf(
                     "if",
                     listOf("and", listOf("!=", "blk", 0L), listOf("==", "can_cancel", 0L)),
-                    listOf("xadd", "i64", listOf("i64->ptr", "bcnt"), 0L, 1L)
-                )
-            )
-        ),
-        listOf("call-void", "rt_spin_unlock", "qlk"),
-        listOf(
-            "if",
-            listOf("!=", "wake_retry", 0L),
-            listOf("sys-void", "futex", "qft", 129L, 1L, 0L, 0L, 0L)
-        ),
-        listOf(
-            "if",
-            listOf("==", "job", 0L),
-            listOf(
-                "progn",
-                listOf("if", listOf("!=", "stopping", 0L), listOf("break")),
+                    listOf("xadd", "i64", listOf("i64->ptr", "bcnt"), 0L, -1L)
+                ),
                 listOf(
                     "if",
-                    listOf(">", "wait_ns", 0L),
                     listOf(
-                        "progn",
-                        listOf("store", "i64", listOf("i64->ptr", "ts"), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", "ts"), 8L, "wait_ns"),
-                        listOf("sys-void", "futex", "qft", 128L, "seq", "ts", 0L, 0L)
+                        "and",
+                        listOf("==", "lane", 0L),
+                        listOf("==", listOf("\$x6", "job", 16L), 23L),
+                        listOf("==", listOf("load", "i64", listOf("i64->ptr", "job"), 56L), -11L)
                     ),
-                    listOf("sys-void", "futex", "qft", 128L, "seq", 0L, 0L, 0L)
+                    listOf(
+                        "\$x9",
+                        listOf("rc", listOf("call", "rt_acr_dio_defer_flock", "job")),
+                        listOf("if", listOf("==", "rc", 0L), listOf("continue")),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 56L, "rc")
+                    )
                 ),
-                listOf("continue")
+                listOf("xadd", "i64", listOf("i64->ptr", "act"), 208L, 1L),
+                listOf("store-rel", "i64", listOf("i64->ptr", "job"), 120L, 1L),
+                listOf("call-void", "rt_acr_wake_from_io", "act"),
+                listOf("call-void", "rt_acr_desc_release", "act")
             )
-        ),
-        listOf(
-            "let",
-            listOf(listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 8L))),
-            listOf("store-rel", "i64", listOf("i64->ptr", "job"), 120L, -1L),
-            listOf(
-                "if",
-                listOf("!=", "can_cancel", 0L),
-                listOf("call-void", "rt_acr_dio_cancel_job", "job"),
-                listOf("call-void", "rt_acr_dio_exec_job", "job")
-            ),
-            listOf("xadd", "i64", listOf("i64->ptr", "rcnt"), 0L, -1L),
-            listOf(
-                "if",
-                listOf("and", listOf("!=", "blk", 0L), listOf("==", "can_cancel", 0L)),
-                listOf("xadd", "i64", listOf("i64->ptr", "bcnt"), 0L, -1L)
-            ),
-            listOf(
-                "if",
-                listOf(
-                    "and",
-                    listOf("==", "lane", 0L),
-                    listOf("==", listOf("load", "i64", listOf("i64->ptr", "job"), 16L), 23L),
-                    listOf("==", listOf("load", "i64", listOf("i64->ptr", "job"), 56L), -11L)
-                ),
-                listOf(
-                    "let",
-                    listOf(listOf("rc", "i64", listOf("call", "rt_acr_dio_defer_flock", "job"))),
-                    listOf("if", listOf("==", "rc", 0L), listOf("continue")),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 56L, "rc")
-                )
-            ),
-            listOf("xadd", "i64", listOf("i64->ptr", "act"), 208L, 1L),
-            listOf("store-rel", "i64", listOf("i64->ptr", "job"), 120L, 1L),
-            listOf("call-void", "rt_acr_wake_from_io", "act"),
-            listOf("call-void", "rt_acr_desc_release", "act")
         )
-    )))))
+    ))))
 }
 
 // Emit the native entrypoints for the two dirty lanes.
@@ -5113,62 +4904,47 @@ private fun xaAcrDioPoolSubmit(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_enqueue",
-            listOf(listOf("job", "i64"), listOf("fast", "i64")),
+            listOf(listOf("\$x7", "job", "fast")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
+                "\$x9",
                 listOf(
+                    "qlk",
                     listOf(
-                        "qlk",
-                        "i64",
-                        listOf(
-                            "if",
-                            listOf("!=", "fast", 0L),
-                            listOf("sym-addr", "acr_dio_fast_q_lock"),
-                            listOf("sym-addr", "acr_dio_q_lock")
-                        )
+                        "if",
+                        listOf("!=", "fast", 0L),
+                        listOf("sym-addr", "acr_dio_fast_q_lock"),
+                        listOf("sym-addr", "acr_dio_q_lock")
                     ),
+                    "qhd",
                     listOf(
-                        "qhd",
-                        "i64",
-                        listOf(
-                            "if",
-                            listOf("!=", "fast", 0L),
-                            listOf("sym-addr", "acr_dio_fast_q_head"),
-                            listOf("sym-addr", "acr_dio_q_head")
-                        )
+                        "if",
+                        listOf("!=", "fast", 0L),
+                        listOf("sym-addr", "acr_dio_fast_q_head"),
+                        listOf("sym-addr", "acr_dio_q_head")
                     ),
+                    "qtl",
                     listOf(
-                        "qtl",
-                        "i64",
-                        listOf(
-                            "if",
-                            listOf("!=", "fast", 0L),
-                            listOf("sym-addr", "acr_dio_fast_q_tail"),
-                            listOf("sym-addr", "acr_dio_q_tail")
-                        )
+                        "if",
+                        listOf("!=", "fast", 0L),
+                        listOf("sym-addr", "acr_dio_fast_q_tail"),
+                        listOf("sym-addr", "acr_dio_q_tail")
                     ),
+                    "qft",
                     listOf(
-                        "qft",
-                        "i64",
-                        listOf(
-                            "if",
-                            listOf("!=", "fast", 0L),
-                            listOf("sym-addr", "acr_dio_fast_q_futex"),
-                            listOf("sym-addr", "acr_dio_q_futex")
-                        )
+                        "if",
+                        listOf("!=", "fast", 0L),
+                        listOf("sym-addr", "acr_dio_fast_q_futex"),
+                        listOf("sym-addr", "acr_dio_q_futex")
                     ),
+                    "qcnt",
                     listOf(
-                        "qcnt",
-                        "i64",
-                        listOf(
-                            "if",
-                            listOf("!=", "fast", 0L),
-                            listOf("sym-addr", "acr_dio_fast_queued"),
-                            listOf("sym-addr", "acr_dio_queued")
-                        )
+                        "if",
+                        listOf("!=", "fast", 0L),
+                        listOf("sym-addr", "acr_dio_fast_queued"),
+                        listOf("sym-addr", "acr_dio_queued")
                     )
                 ),
                 listOf("call-void", "rt_spin_lock", "qlk"),
@@ -5178,7 +4954,7 @@ private fun xaAcrDioPoolSubmit(): Any? {
                     "i64",
                     listOf("i64->ptr", "qcnt"),
                     0L,
-                    listOf("+", listOf("load", "i64", listOf("i64->ptr", "qcnt"), 0L), 1L)
+                    listOf("+", listOf("\$x6", "qcnt", 0L), 1L)
                 ),
                 listOf("xadd", "i64", listOf("i64->ptr", "qft"), 0L, 1L),
                 listOf("call-void", "rt_spin_unlock", "qlk"),
@@ -5188,31 +4964,24 @@ private fun xaAcrDioPoolSubmit(): Any? {
         listOf(
             "routine",
             "rt_acr_dio_submit_and_wait",
-            listOf(listOf("act", "i64"), listOf("job", "i64")),
+            listOf(listOf("\$x7", "act", "job")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(
-                    listOf(
-                        "fast",
-                        "i64",
-                        listOf("call", "rt_acr_dio_op_is_fast", listOf("load", "i64", listOf("i64->ptr", "job"), 16L))
-                    )
-                ),
+                "\$x9",
+                listOf("fast", listOf("call", "rt_acr_dio_op_is_fast", listOf("\$x6", "job", 16L))),
                 listOf(
                     "if",
                     listOf("!=", "fast", 0L),
                     listOf("call-void", "rt_acr_dio_fast_ensure"),
                     listOf("call-void", "rt_acr_dio_ensure")
                 ),
-                listOf("store", "i64", listOf("i64->ptr", "job"), 8L, "act"),
-                listOf("store", "i64", listOf("i64->ptr", "job"), 120L, 0L),
+                listOf("\$x3", listOf("i64->ptr", "job"), 8L, "act", 120L, 0L),
                 listOf("store-rel", "i64", listOf("i64->ptr", "act"), 216L, 0L),
                 listOf(
-                    "let",
-                    listOf(listOf("mlk", "i64", listOf("+", "act", 64L)), listOf("tc", "i64", 0L)),
+                    "\$x9",
+                    listOf("mlk", listOf("+", "act", 64L), "tc", 0L),
                     listOf("call-void", "rt_spin_lock", "mlk"),
                     listOf("set!", "tc", listOf("load", "i64", listOf("i64->ptr", "act"), 32L)),
                     listOf(
@@ -5235,8 +5004,8 @@ private fun xaAcrDioPoolSubmit(): Any? {
                     listOf("call-void", "rt_acr_park_wait_io", "act")
                 ),
                 listOf(
-                    "let",
-                    listOf(listOf("mlk", "i64", listOf("+", "act", 64L)), listOf("tc", "i64", 0L)),
+                    "\$x9",
+                    listOf("mlk", listOf("+", "act", 64L), "tc", 0L),
                     listOf("call-void", "rt_spin_lock", "mlk"),
                     listOf("set!", "tc", listOf("load", "i64", listOf("i64->ptr", "act"), 32L)),
                     listOf(
@@ -5261,65 +5030,70 @@ private fun xaAcrDioPoolSubmit(): Any? {
 
 // Collect detached-buffer, job, and worker routines in declaration order.
 fun xaAcrDioPoolRoutines(): Any? {
-    return xaAirRtTmplSubst(
-        listOf(
-            listOf("\$@", "\$__0"),
-            listOf("\$@", "\$__1"),
-            listOf("\$@", "\$__2"),
-            listOf("\$@", "\$__3"),
-            listOf("\$@", "\$__4"),
-            listOf("\$@", "\$__5"),
-            listOf("\$@", "\$__6"),
-            listOf("\$@", "\$__7"),
-            listOf("\$@", "\$__8"),
-            listOf("\$@", "\$__9"),
-            listOf("\$@", "\$__10"),
-            listOf("\$@", "\$__11"),
-            listOf("\$@", "\$__12"),
-            listOf("\$@", "\$__13"),
-            listOf("\$@", "\$__14"),
-            listOf("\$@", "\$__15"),
-            listOf("\$@", "\$__16"),
-            listOf("\$@", "\$__17"),
-            listOf("\$@", "\$__18"),
-            listOf("\$@", "\$__19"),
-            listOf("\$@", "\$__20"),
-            listOf("\$@", "\$__21"),
-            listOf("\$@", "\$__22"),
-            listOf("\$@", "\$__23")
+    return xaAirRtW1nExpandList(
+        xaAirRtTmplSubst(
+            listOf(
+                listOf("\$@", "\$__0"),
+                listOf("\$@", "\$__1"),
+                listOf("\$@", "\$__2"),
+                listOf("\$@", "\$__3"),
+                listOf("\$@", "\$__4"),
+                listOf("\$@", "\$__5"),
+                listOf("\$@", "\$__6"),
+                listOf("\$@", "\$__7"),
+                listOf("\$@", "\$__8"),
+                listOf("\$@", "\$__9"),
+                listOf("\$@", "\$__10"),
+                listOf("\$@", "\$__11"),
+                listOf("\$@", "\$__12"),
+                listOf("\$@", "\$__13"),
+                listOf("\$@", "\$__14"),
+                listOf("\$@", "\$__15"),
+                listOf("\$@", "\$__16"),
+                listOf("\$@", "\$__17"),
+                listOf("\$@", "\$__18"),
+                listOf("\$@", "\$__19"),
+                listOf("\$@", "\$__20"),
+                listOf("\$@", "\$__21"),
+                listOf("\$@", "\$__22"),
+                listOf("\$@", "\$__23")
+            ),
+            listOf(
+                "\$__0", "\$__1", "\$__2", "\$__3", "\$__4", "\$__5", "\$__6", "\$__7",
+                "\$__8", "\$__9", "\$__10", "\$__11", "\$__12", "\$__13", "\$__14",
+                "\$__15", "\$__16", "\$__17", "\$__18", "\$__19", "\$__20", "\$__21",
+                "\$__22", "\$__23"
+            ),
+            listOf(
+                xaAcrDioPoolBuffers(),
+                xaAcrDioPoolStreams(),
+                xaAcrDioPoolStat(),
+                xaAcrDioPoolExecBuffers(),
+                xaAcrDioPoolLineReadiness(),
+                xaAcrDioPoolLines(),
+                xaAcrDioPoolReaddir(),
+                xaAcrDioPoolExecFailure(),
+                xaAcrDioPoolExec(),
+                xaAcrDioPoolChildState(),
+                xaAcrDioPoolProcSpawn(),
+                xaAcrDioPoolProcPipes(),
+                xaAcrDioPoolProcWait(),
+                xaAcrDioPoolWriteSlow(),
+                xaAcrDioPoolFd(),
+                xaAcrDioPoolDispatch(),
+                xaAcrDioPoolSpawn(),
+                xaAcrDioPoolGrow(),
+                xaAcrDioPoolCancel(),
+                xaAcrDioPoolQueues(),
+                xaAcrDioPoolWorker(),
+                xaAcrDioPoolWorkerEntries(),
+                xaAcrDioPoolInit(),
+                xaAcrDioPoolSubmit()
+            )
         ),
-        listOf(
-            "\$__0", "\$__1", "\$__2", "\$__3", "\$__4", "\$__5", "\$__6", "\$__7",
-            "\$__8", "\$__9", "\$__10", "\$__11", "\$__12", "\$__13", "\$__14",
-            "\$__15", "\$__16", "\$__17", "\$__18", "\$__19", "\$__20", "\$__21",
-            "\$__22", "\$__23"
-        ),
-        listOf(
-            xaAcrDioPoolBuffers(),
-            xaAcrDioPoolStreams(),
-            xaAcrDioPoolStat(),
-            xaAcrDioPoolExecBuffers(),
-            xaAcrDioPoolLineReadiness(),
-            xaAcrDioPoolLines(),
-            xaAcrDioPoolReaddir(),
-            xaAcrDioPoolExecFailure(),
-            xaAcrDioPoolExec(),
-            xaAcrDioPoolChildState(),
-            xaAcrDioPoolProcSpawn(),
-            xaAcrDioPoolProcPipes(),
-            xaAcrDioPoolProcWait(),
-            xaAcrDioPoolWriteSlow(),
-            xaAcrDioPoolFd(),
-            xaAcrDioPoolDispatch(),
-            xaAcrDioPoolSpawn(),
-            xaAcrDioPoolGrow(),
-            xaAcrDioPoolCancel(),
-            xaAcrDioPoolQueues(),
-            xaAcrDioPoolWorker(),
-            xaAcrDioPoolWorkerEntries(),
-            xaAcrDioPoolInit(),
-            xaAcrDioPoolSubmit()
-        )
+        null,
+        xaAirRtW1nStmpl(),
+        null
     )
 }
 
