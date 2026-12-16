@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 196 fns, 0 structs | 12 effectful]
+// [Alien pure view (ts) | 210 fns, 0 structs | 14 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1288,12 +1288,46 @@ export function xaeBBytesAes128CcmStarOpen(args: unknown, genv: unknown): unknow
   return bytesAes128CcmStarOpen(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args), nth(4n, args));
 }
 
+/** Builtin handler for RFC 8452 bytes-aes256-gcm-siv-seal(key, nonce, aad, pt). */
+export function xaeBBytesAes256GcmSivSeal(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 4n))) {
+    xaeRaise("bytes-aes256-gcm-siv-seal expects 4 arguments");
+  }
+  return bytesAes256GcmSivSeal(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args));
+}
+
+/** Builtin handler for RFC 8452 bytes-aes256-gcm-siv-open(key, nonce, aad, ct). */
+export function xaeBBytesAes256GcmSivOpen(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 4n))) {
+    xaeRaise("bytes-aes256-gcm-siv-open expects 4 arguments");
+  }
+  return bytesAes256GcmSivOpen(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args));
+}
+
 /** Builtin handler for secret-slot-from-bytes(bytes). */
 export function xaeBSecretSlotFromBytes(args: unknown, genv: unknown): unknown {
   if ((!(al_len(args) === 1n))) {
     xaeRaise("secret-slot-from-bytes expects 1 argument");
   }
   return secretSlotFromBytes(nth(0n, args));
+}
+
+/** Builtin handler for sys-random-bytes(n) returning n CSPRNG bytes as a string. */
+/** @caps !fs-ro */
+export function xaeBSysRandomBytes(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 1n))) {
+    xaeRaise("sys-random-bytes expects 1 argument");
+  }
+  return sysRandomBytes(nth(0n, args));
+}
+
+/** Builtin handler for secret-slot-random(n) allocating n CSPRNG bytes in an off-heap secret slot. */
+/** @caps !fs-ro */
+export function xaeBSecretSlotRandom(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 1n))) {
+    xaeRaise("secret-slot-random expects 1 argument");
+  }
+  return secretSlotRandom(nth(0n, args));
 }
 
 /** Builtin handler for secret-slot-len(slot). */
@@ -1312,12 +1346,92 @@ export function xaeBSecretSlotLiveP(args: unknown, genv: unknown): unknown {
   return secretSlotLiveP(nth(0n, args));
 }
 
+/** Builtin handler for secret-slot-slice(slot, off, len). */
+export function xaeBSecretSlotSlice(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 3n))) {
+    xaeRaise("secret-slot-slice expects 3 arguments");
+  }
+  return secretSlotSlice(nth(0n, args), nth(1n, args), nth(2n, args));
+}
+
+/** Builtin handler for secret-slot-concat(slot1, slot2). */
+export function xaeBSecretSlotConcat(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 2n))) {
+    xaeRaise("secret-slot-concat expects 2 arguments");
+  }
+  return secretSlotConcat(nth(0n, args), nth(1n, args));
+}
+
 /** Builtin handler for secret-slot-wipe!(slot). */
 export function xaeBSecretSlotWipe(args: unknown, genv: unknown): unknown {
   if ((!(al_len(args) === 1n))) {
     xaeRaise("secret-slot-wipe! expects 1 argument");
   }
   return secretSlotWipeBang(nth(0n, args));
+}
+
+/** Builtin handler for secret-slot-aead-seal(alg, slot, nonce, aad, pt). */
+export function xaeBSecretSlotAeadSeal(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 5n))) {
+    xaeRaise("secret-slot-aead-seal expects 5 arguments");
+  }
+  return secretSlotAeadSeal(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args), nth(4n, args));
+}
+
+/** Builtin handler for secret-slot-aead-open(alg, slot, nonce, aad, ct). */
+export function xaeBSecretSlotAeadOpen(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 5n))) {
+    xaeRaise("secret-slot-aead-open expects 5 arguments");
+  }
+  return secretSlotAeadOpen(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args), nth(4n, args));
+}
+
+/** Builtin handler for secret-slot-tls13-seal(suite, slot, seq, inner-ct, body). */
+export function xaeBSecretSlotTls13Seal(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 5n))) {
+    xaeRaise("secret-slot-tls13-seal expects 5 arguments");
+  }
+  return secretSlotTls13Seal(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args), nth(4n, args));
+}
+
+/** Builtin handler for secret-slot-tls13-open(suite, slot, seq, rec). */
+export function xaeBSecretSlotTls13Open(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 4n))) {
+    xaeRaise("secret-slot-tls13-open expects 4 arguments");
+  }
+  return secretSlotTls13Open(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args));
+}
+
+/** Builtin handler for secret-slot-hmac-into(alg, slot, msg). */
+export function xaeBSecretSlotHmacInto(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 3n))) {
+    xaeRaise("secret-slot-hmac-into expects 3 arguments");
+  }
+  return secretSlotHmacInto(nth(0n, args), nth(1n, args), nth(2n, args));
+}
+
+/** Builtin handler for secret-slot-hkdf-expand(alg, slot, info, out-len). */
+export function xaeBSecretSlotHkdfExpand(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 4n))) {
+    xaeRaise("secret-slot-hkdf-expand expects 4 arguments");
+  }
+  return secretSlotHkdfExpand(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args));
+}
+
+/** Builtin handler for secret-slot-hkdf-iv12(alg, slot, info). */
+export function xaeBSecretSlotHkdfIv12(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 3n))) {
+    xaeRaise("secret-slot-hkdf-iv12 expects 3 arguments");
+  }
+  return secretSlotHkdfIv12(nth(0n, args), nth(1n, args), nth(2n, args));
+}
+
+/** Builtin handler for secret-slot-ct-eq(slot1, slot2). */
+export function xaeBSecretSlotCtEq(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 2n))) {
+    xaeRaise("secret-slot-ct-eq expects 2 arguments");
+  }
+  return secretSlotCtEq(nth(0n, args), nth(1n, args));
 }
 
 /** Builtin handler for secret-slot-aes128-ecb(slot, blk16). */

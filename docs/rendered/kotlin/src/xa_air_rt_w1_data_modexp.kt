@@ -2844,6 +2844,32 @@ private fun xaAirRtW1dEccDispatch(): Any? {
             )
         ),
         listOf(
+            "if",
+            listOf("==", "op", 28L),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf("==", "f", 0L),
+                    listOf("u<=", listOf("+", "d", 60L), "n"),
+                    listOf("u<=", listOf("+", "a", 8L), "n")
+                ),
+                listOf(
+                    "progn",
+                    listOf(
+                        "call-void",
+                        "rt_w1d_ecc_x25519_ladder",
+                        listOf("+", "sb", listOf("shl", "d", 3L)),
+                        listOf("+", "sb", listOf("shl", "a", 3L)),
+                        "hw",
+                        listOf("+", "cx", 32L)
+                    ),
+                    listOf("ret", 1L)
+                ),
+                listOf("ret", 0L)
+            )
+        ),
+        listOf(
             "let*",
             listOf(
                 listOf(
@@ -3097,7 +3123,7 @@ private fun xaAirRtW1dEccVmRun(): Any? {
                             "or",
                             listOf("<", "u_lo", 0L),
                             listOf("<", "u_hi", 0L),
-                            listOf(">=", "u_hi", 8192L),
+                            listOf(">=", "u_hi", 16384L),
                             listOf(">", "u_lo", "r_hi"),
                             listOf(
                                 "u>",
@@ -3158,7 +3184,11 @@ private fun xaAirRtW1dEccVmEntry(): Any? {
                                 )
                             )
                         ),
-                        listOf("call-void", "rt_w1d_ecc_scrub_stack"),
+                        listOf(
+                            "if",
+                            listOf("or", listOf("==", listOf("and", "u_hi", 8192L), 0L), listOf("==", "ok", 0L)),
+                            listOf("call-void", "rt_w1d_ecc_scrub_stack")
+                        ),
                         listOf(
                             "if",
                             listOf("==", "ok", 0L),
@@ -3249,6 +3279,7 @@ private fun xaAirRtW1dEccVmEntry(): Any? {
                         ),
                         listOf("if", listOf("==", "op", 26L), listOf("set!", "cost", listOf("+", "cost", 24576L))),
                         listOf("if", listOf("==", "op", 27L), listOf("set!", "cost", listOf("+", "cost", 1120L))),
+                        listOf("if", listOf("==", "op", 28L), listOf("set!", "cost", listOf("+", "cost", 20480L))),
                         listOf(
                             "if",
                             listOf(

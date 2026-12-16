@@ -6,15 +6,63 @@
 (def- dyn ((x any)) -> any x)
 
 ;; Assert that a thunk raises a runtime error via xa-try whose formatted message contains needle.
-(def- assert-fails ((label str) (needle str) (thunk (fn () str))) -> bool !try
+(def- assert-fails ((label str) (needle str) (thunk (fn () str))) -> bool (!try !dyn)
   (let* ((r (xa-try thunk))
          (txt (format-sexp r)))
     (if (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find txt needle 0) 0))
       t
       (error (cat label ": expected error containing " needle ", got " txt)))))
 
-;; Verify all 8 wrong-type runtime traps via first-class `apply` and direct dynamic calls.
-(def main () -> str !try
+;; Assert boolean condition ok with diagnostic label.
+(def- assert-true ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "first-class crypto check failed: " label))))
+
+;; Verify first-class closure (`funcall` + `apply`) support for all 18 newly wired @crypto builtins plus `sys-random-bytes`.
+(def- test-crypto-first-class-18 () -> bool (!fs-ro !dyn)
+  (let* ((f-siv-seal bytes-aes256-gcm-siv-seal) (f-siv-open bytes-aes256-gcm-siv-open)
+         (f-from secret-slot-from-bytes) (f-rand secret-slot-random) (f-len secret-slot-len)
+         (f-live secret-slot-live-p) (f-slice secret-slot-slice) (f-cat secret-slot-concat)
+         (f-wipe secret-slot-wipe!) (f-aseal secret-slot-aead-seal) (f-aopen secret-slot-aead-open)
+         (f-tseal secret-slot-tls13-seal) (f-topen secret-slot-tls13-open)
+         (f-hmac secret-slot-hmac-into) (f-hkdf secret-slot-hkdf-expand) (f-iv12 secret-slot-hkdf-iv12)
+         (f-ecb secret-slot-aes128-ecb) (f-eq secret-slot-ct-eq) (f-sysrnd sys-random-bytes)
+         (k16 "0123456789abcdef") (k32 "0123456789abcdef0123456789abcdef")
+         (iv "0123456789ab") (aad "aad") (pt "first-class-crypto-18-ok")
+         (siv-ct (funcall f-siv-seal k32 iv aad pt))
+         (siv-pt (apply f-siv-open (list k32 iv aad siv-ct)))
+         (s16 (funcall f-from k16)) (s32 (apply f-from (list k32))) (srnd (funcall f-rand 16))
+         (rb (funcall f-sysrnd 16))
+         (scat (funcall f-cat s16 s32)) (ssl (apply f-slice (list scat 16 32)))
+         (eq-t (funcall f-eq ssl s32)) (eq-f (apply f-eq (list s16 s32)))
+         (a-ct (funcall f-aseal 1 s16 iv aad pt))
+         (a-pt (apply f-aopen (list 1 s16 iv aad a-ct)))
+         (tpair (funcall f-cat s32 s32))
+         (trec (funcall f-tseal 1 tpair 0 23 pt))
+         (top (apply f-topen (list 1 tpair 0 trec)))
+         (hm (funcall f-hmac 1 s32 "msg"))
+         (hk (apply f-hkdf (list 1 s32 "info" 32)))
+         (ivd (funcall f-iv12 1 s32 "iv"))
+         (ecb (apply f-ecb (list s16 "0011223344556677")))
+         (live-before (and (funcall f-live s16) (funcall f-live srnd)))
+         (lens-ok (and (fx= (funcall f-len s16) 16) (fx= (apply f-len (list srnd)) 16) (fx= (len rb) 16)
+                       (fx= (funcall f-len scat) 48) (fx= (funcall f-len hm) 32)
+                       (fx= (funcall f-len hk) 32) (fx= (len ivd) 12) (fx= (len ecb) 16)))
+         (parity-ok (and (equal siv-ct (bytes-aes256-gcm-siv-seal k32 iv aad pt))
+                         (equal siv-pt pt) (equal a-pt pt) eq-t (not eq-f)
+                         (pairp top) (fx= (car top) 23) (equal (cdr top) pt)
+                         (equal ivd (secret-slot-hkdf-iv12 1 s32 "iv"))
+                         (equal ecb (secret-slot-aes128-ecb s16 "0011223344556677"))))
+         (_w (progn (funcall f-wipe s16) (apply f-wipe (list s32)) (funcall f-wipe srnd)
+                    (funcall f-wipe scat) (funcall f-wipe ssl) (funcall f-wipe tpair)
+                    (funcall f-wipe hm) (funcall f-wipe hk)))
+         (live-after (or (funcall f-live s16) (apply f-live (list srnd)))))
+    (assert-true "live-before" live-before)
+    (assert-true "lens-ok" lens-ok)
+    (assert-true "parity-ok" parity-ok)
+    (assert-true "wiped" (not live-after))))
+
+;; Verify all 8 wrong-type runtime traps via first-class `apply` and direct dynamic calls plus all 18 first-class closures.
+(def main () -> str (!try !fs-ro !dyn)
   (let ((st (bytes-hmac-sha256-init "key"))
         (m3 (bytes-byte 3)))
     (assert-fails "sha1-not-str" "Expected string"
@@ -49,6 +97,10 @@
       (lambda () -> str (bytes-modexp-ct (dyn 42) "a" m3)))
     (assert-fails "direct-mod-not-str" "Expected string"
       (lambda () -> str (bytes-modexp-ct "a" "b" (dyn 42))))
-    "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps"))
+    (test-crypto-first-class-18)
+    "PASS CRYPTO-BUILTIN-GUARDS: 8 apply + 8 direct dynamic wrong-type traps + 18 first-class @crypto closures"))
 
-(print (main))
+;; Entry point printing the verification banner when invoked as a standalone binary.
+(def xa-cli-main () -> i64 (!io !try !fs-ro !dyn)
+  (print (main))
+  0)

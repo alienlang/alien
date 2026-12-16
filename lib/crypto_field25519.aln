@@ -154,9 +154,6 @@
   (def fp-inv ((z Field)) -> Field
     (let ((chain (fp-chain250 z))) (fp-mul (fp-squares (car chain) 5) (cdr chain))))
 
-  ;; Read a scalar bit with a byte address determined only by the public loop index.
-  (def scalar-bit ((s str) (i i64)) -> i64 (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
-
   ;; Inline store of five bounded limbs into st[off..off+4] with a 52-bit identity mask (zero call overhead).
   (defmacro fp5-put! (st off v0 v1 v2 v3 v4)
     `(let* ((_o ,off)
@@ -195,41 +192,34 @@
             (w0 'mul ia it i50) (w0 'sqr it ia 100) (w0 'mul ia it ia) (w0 'sqr it ia 50) (w0 'mul ia it i50)
             (w0 'sqr it ia k) (w0 'mul out it m))))
 
-  ;; X25519 programs: init (u from the limb lanes, x2 = 1, x3 = u, z3 = 1), one RFC 7748 ladder step after the
-  ;; masked swap on lane sw, and the final swap, inversion and x2 / z2 into the limb lanes.
-  ;; Data blocks: slot 0 = one (1), slot 1 = a24 (121665).
+  ;; Single-call X25519 program: pack u, initialize (x2=1, x3=u, z3=1, k24=121665), run fused 255-step
+  ;; Montgomery ladder (op 28) on scalar lanes 92..99, invert z2, multiply x2 * z2^-1, unpack to 100..104,
+  ;; and wipe all 100 secret coordinate/temp/scalar lanes 0..99 in place before exiting.
+  ;; Data blocks: slot 0 = one (1), slot 1 = a24 (121665), slots 2..5 = 4 zero wipe slots (16 lanes).
   (def- x25519-progs () -> (list (pair sym (list int)))
-    (let ((u 0) (x2 4) (z2 8) (x3 12) (z3 16) (ta 20) (aa 24) (tb 28) (bb 32) (te 36) (tc 40)
-          (td 44) (da 48) (cb 52) (k24 56) (sw 92) (lim 93))
-      (list (cons 'init (list (w0 'pack u lim 0) (w0 'ldc x2 0 0) (w0 'copy x3 u 0) (w0 'ldc z3 0 0) (w0 'ldc k24 1 0)))
-            (cons 'step (list (vm/ecc-w 0 'cswap sw x2 x3 2 0) (w0 'add ta x2 z2) (w0 'sub tb x2 z2)
-                              (w0 'add tc x3 z3) (w0 'sub td x3 z3) (w0 'sqr aa ta 1) (w0 'sqr bb tb 1)
-                              (w0 'mul da td ta) (w0 'mul cb tc tb) (w0 'add x3 da cb) (w0 'sub z3 da cb)
-                              (w0 'sqr x3 x3 1) (w0 'sqr z3 z3 1) (w0 'mul z3 z3 u) (w0 'mul x2 aa bb)
-                              (w0 'sub te aa bb) (w0 'mul ta te k24) (w0 'add ta ta aa) (w0 'mul z2 te ta)))
-            (cons 'fin (append (list (vm/ecc-w 0 'cswap sw x2 x3 2 0))
-                               (append (fe-chain-prog 60 z2 ta 5 68)
-                                       (list (w0 'mul ta ta x2) (w0 'unpack lim ta 0))))))))
+    (let ((u 0) (x2 4) (z2 8) (x3 12) (z3 16) (ta 20) (k24 56) (sc 92) (lim 100))
+      (list (cons 'x25519
+              (append (list (w0 'pack u lim 0) (w0 'ldc x2 0 0) (w0 'copy x3 u 0) (w0 'ldc z3 0 0)
+                            (w0 'ldc k24 1 0) (vm/ecc-w 0 'x25519-ladder 0 sc 0 0 0))
+                      (append (fe-chain-prog 60 z2 ta 5 68)
+                              (list (w0 'mul ta ta x2) (w0 'unpack lim ta 0)
+                                    (vm/ecc-w 0 'ldc 0 2 0 4 0) (vm/ecc-w 0 'ldc 16 2 0 4 0)
+                                    (vm/ecc-w 0 'ldc 32 2 0 4 0) (vm/ecc-w 0 'ldc 48 2 0 4 0)
+                                    (vm/ecc-w 0 'ldc 64 2 0 4 0) (vm/ecc-w 0 'ldc 80 2 0 4 0)
+                                    (vm/ecc-w 0 'ldc 96 2 0 1 0))))))))
 
-  ;; The X25519 program string (with the constants 1 and 121665) as one static constant.
-  (defmacro x25519-code () (vm/ecc-assemble (x25519-progs) (list (cons 'one '(1)) (cons 'a24 '(121665)))))
+  ;; The X25519 program string (with constants 1, 121665, and 4 zero wipe slots) as one static constant.
+  (defmacro x25519-code ()
+    (vm/ecc-assemble (x25519-progs) (list (cons 'one '(1)) (cons 'a24 '(121665)) (cons 'zeros '(0 0 0 0)))))
   (def- x25519-code-str () -> str (x25519-code))
 
-  ;; Run X25519 program name on st.
+  ;; Run X25519 program name in place on st (wiping secrets and scrubbing dead stack once at exit).
   (defmacro x25519-run (st name)
     `(i64-vec-ecc ,st (x25519-code-str) ,(vm/ecc-range (x25519-progs) name 0) ,(vm/ecc-range (x25519-progs) name 1)))
 
-  ;; Run X25519 program name on st and sanitize all lanes to 52-bit fixnum range (bit 4096 on hi).
-  (defmacro x25519-run-san (st name)
-    `(i64-vec-ecc ,st (x25519-code-str) ,(vm/ecc-range (x25519-progs) name 0) ,(+ 4096 (vm/ecc-range (x25519-progs) name 1))))
-
-  ;; Advance the RFC 7748 Montgomery ladder from bit i down to 0 with masked swaps in the field VM, then encode u.
-  (def- x25519-ladder ((scalar str) (st !i64-vec) (i i64) (swap i64)) -> str
-    (if (fx< i 0)
-      (let (((st !i64-vec) (x25519-run-san (put st 92 swap) fin)))
-        (fp5-to-bytes (at st 93) (at st 94) (at st 95) (at st 96) (at st 97)))
-      (let ((bit (scalar-bit scalar i)))
-        (x25519-ladder scalar (x25519-run (put st 92 (fxxor swap bit)) step) (fx- i 1) bit))))
+  ;; Sanitize an already-wiped X25519 state into a fresh 52-bit-bounded i64-vec (empty range: zero VM run/scrub).
+  (defmacro x25519-san (st)
+    `(i64-vec-ecc ,st (x25519-code-str) 0 4096))
 
   ;; Copy 32 scalar bytes into sb with RFC 7748 clamping on bytes 0 and 31 (public loop indices only).
   (def- x25519-clamp-loop ((k str) (i i64) (sb !strbuf)) -> str
@@ -242,15 +232,27 @@
   (def x25519-clamp-scalar ((k str)) -> str
     (x25519-clamp-loop k 0 (strbuf-new 32)))
 
-  ;; Compute the raw RFC 7748 value on two 32-byte strings. The caller owns length and all-zero checks.
+  ;; Compute the raw RFC 7748 value on two 32-byte strings in a single field VM call. The caller owns length and
+  ;; all-zero checks. Clamps k inline into 8 u32 lanes, runs the fused ladder + inversion + in-place lane wipe,
+  ;; scrubs dead stack frames once, and sanitizes the wiped output vector for CT fixnum safety.
   (def x25519-raw ((k str) (u str)) -> str
     (let* ((u0 (fxand (bytes-u56-at u 0) 2251799813685247))
            (u1 (fxand (fxshr (bytes-u56-at u 6) 3) 2251799813685247))
            (u2 (fxor (fxshr (bytes-u56-at u 12) 6) (fxshl (fxand (byte u 19) 1) 50)))
            (u3 (fxand (fxshr (bytes-u56-at u 19) 1) 2251799813685247))
            (u4 (fxand (fxshr (bytes-u56-at u 25) 4) 2251799813685247))
-           ((st !i64-vec) (fp5-put! (i64-vec-make 98 0) 93 u0 u1 u2 u3 u4)))
-      (x25519-ladder (x25519-clamp-scalar k) (x25519-run st init) 254 0)))
+           ((st !i64-vec) (fp5-put! (i64-vec-make 105 0) 100 u0 u1 u2 u3 u4))
+           ((st !i64-vec) (put (put (put (put st 92 (fxand (bytes-u32-at k 0) 4294967288))
+                                         93 (bytes-u32-at k 4))
+                                    94 (bytes-u32-at k 8))
+                               95 (bytes-u32-at k 12)))
+           ((st !i64-vec) (put (put (put (put st 96 (bytes-u32-at k 16))
+                                         97 (bytes-u32-at k 20))
+                                    98 (bytes-u32-at k 24))
+                               99 (fxor (fxand (bytes-u32-at k 28) 2147483647) 1073741824)))
+           ((st !i64-vec) (x25519-run st x25519))
+           ((out i64-vec) (x25519-san st)))
+      (fp5-to-bytes (at out 100) (at out 101) (at out 102) (at out 103) (at out 104))))
 
   ;; Fused extended Edwards doubling of (x=0, y=4, z=8, tt=12) repeated n times (plus T = E H when want-t).
   (def- ed-dbl-prog ((n int) (want-t bool)) -> (list int)
@@ -367,6 +369,12 @@
   (defmacro ed-run (st name)
     `(i64-vec-ecc ,st ,(ed-str-of name) ,(vm/ecc-range (ed-progs-of name) name 0) ,(vm/ecc-range (ed-progs-of name) name 1)))
 
+  ;; Run Ed25519 program name on st without dead-stack scrub (bit 8192 on hi; strictly for public-key
+  ;; point decoding and small-order checks, never for secret-bearing or message-digest-dependent inputs).
+  (defmacro ed-run-noscrub (st name)
+    `(i64-vec-ecc ,st ,(ed-str-of name) ,(vm/ecc-range (ed-progs-of name) name 0)
+                  ,(+ 8192 (vm/ecc-range (ed-progs-of name) name 1))))
+
   ;; Run Ed25519 program name on st and sanitize all lanes to 52-bit fixnum range (bit 4096 on hi).
   (defmacro ed-run-san (st name)
     `(i64-vec-ecc ,st ,(ed-str-of name) ,(vm/ecc-range (ed-progs-of name) name 0)
@@ -398,7 +406,8 @@
   (def- ct-eq-mask ((a i64) (b i64)) -> i64
     (fx- 0 (fxand (fxshr (fx- (fxxor a b) 1) 8) 1)))
 
-  ;; Constant-time fixed-base [s]B for a 32-byte scalar below 2^255 as a field VM state (single VM call).
+  ;; Constant-time fixed-base [s]B for a 32-byte scalar below 2^255 as a field VM state (single VM call;
+  ;; scrubs dead stack on exit because s is secret).
   (def- ed-comb-mul ((s str)) -> !i64-vec
     (if (not (fx= (len s) 32))
       (error "Ed25519 comb scalar must be 32 bytes")
@@ -458,18 +467,18 @@
            (x-sign (fxshr (fxand (byte s 31) 128) 7)))
       (if (and (fx= y4 m) (fx= y3 m) (fx= y2 m) (fx= y1 m) (fx>= y0 2251799813685229))
         nil
-        (let* (((st i64-vec) (ed-run (fp5-put! (i64-vec-make 310 0) 67 y0 y1 y2 y3 y4) dec))
+        (let* (((st i64-vec) (ed-run-noscrub (fp5-put! (i64-vec-make 310 0) 67 y0 y1 y2 y3 y4) dec))
                (ok (ed-lanes-eq st 62 67))
-               ((st (? i64-vec)) (cond (ok (ed-run st decx)) ((ed-lanes-eq st 62 304) (ed-run st decsq)) (t nil))))
+               ((st (? i64-vec)) (cond (ok (ed-run-noscrub st decx)) ((ed-lanes-eq st 62 304) (ed-run-noscrub st decsq)) (t nil))))
           (cond
             ((null st) nil)
             ((and (ed-lanes-zero st 62) (fx= x-sign 1)) nil)
-            (t (let (((st i64-vec) (if (fx= (fxand (at st 62) 1) x-sign) st (ed-run st decneg))))
+            (t (let (((st i64-vec) (if (fx= (fxand (at st 62) 1) x-sign) st (ed-run-noscrub st decneg))))
                  (cons st (fp5-put! (ed-copy5 (i64-vec-make 10 0) 0 st 62) 5 y0 y1 y2 y3 y4)))))))))
 
   ;; True iff [8]P is the neutral element for the decoded point (rx, ry) already live in VM state st.
   (def- ed-small-order-st ((st i64-vec)) -> bool
-    (let (((q i64-vec) (ed-run st so)))
+    (let (((q i64-vec) (ed-run-noscrub st so)))
       (and (ed-lanes-zero q 62) (ed-lanes-zero q 67))))
 
   ;; Classify a public 32-byte RFC 8032 point encoding as 'invalid, 'small-order, or 'valid.

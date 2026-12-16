@@ -698,7 +698,8 @@ fun xaeBiCapName(nm: String): Any? {
             nm == "sys-lstat" ||
             nm == "sys-readlink" ||
             nm == "sys-getcwd" ||
-            nm == "sys-random-bytes") -> {
+            nm == "sys-random-bytes" ||
+            nm == "secret-slot-random") -> {
             return "fs-ro"
         }
         (nm == "write-file" ||
@@ -757,10 +758,11 @@ fun xaeBiCapName2(nm: String): Any? {
         (nm == "sys-fd-read-ptr" || nm == "sys-fd-read-exact-ptr" || nm == "sys-fd-write-ptr") -> {
             return "io+ffi"
         }
-        ((xaeStrPfxP(nm, "ffi-")) != null &&
-            !(nm == "ffi-null-ptr") &&
-            !(nm == "ffi-ptr-null?") &&
-            !(nm == "ffi-callback")) -> {
+        (nm == "secret-slot-from-ffi" ||
+            ((xaeStrPfxP(nm, "ffi-")) != null &&
+                !(nm == "ffi-null-ptr") &&
+                !(nm == "ffi-ptr-null?") &&
+                !(nm == "ffi-callback"))) -> {
             return "ffi"
         }
         (nm == "fd-pread" ||
