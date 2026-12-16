@@ -2271,6 +2271,92 @@ inline std::string al_string_downcase(std::string s) {
       sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
       sexp(al_sym("call-void"), "rt_wasm_stack_trap"),
       sexp(al_sym("ret"))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_sb_charge",
+      sexp(sexp(al_sym("cost"), al_sym("i64"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_s2n_ws_fuel",
+      sexp(sexp(al_sym("buf"), al_sym("i64")), sexp(al_sym("n"), al_sym("i64"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_fatal_sb_mem",
+      nullptr,
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
+      sexp(al_sym("call-void"), "rt_err_type"),
+      sexp(al_sym("ret"))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_s2n_sb",
+      sexp(
+        sexp(al_sym("s"), al_sym("val")),
+        sexp(al_sym("i0"), al_sym("i64")),
+        sexp(al_sym("slen"), al_sym("i64")),
+        sexp(al_sym("neg"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), sexp(nullptr))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_mul_gen",
+      sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), sexp(nullptr))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_sub_sb",
+      sexp(sexp(al_sym("a"), al_sym("val")), sexp(al_sym("b"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), sexp(nullptr))
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_cmp_sb",
+      sexp(
+        sexp(al_sym("a"), al_sym("val")),
+        sexp(al_sym("b"), al_sym("val")),
+        sexp(al_sym("sa"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), int64_t{0})
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_w1n_fmt_big_sb",
+      sexp(
+        sexp(al_sym("n"), al_sym("val")),
+        sexp(al_sym("nl"), al_sym("i64")),
+        sexp(al_sym("sign"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), sexp(nullptr))
     )
   );
 }

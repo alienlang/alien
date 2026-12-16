@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -434,6 +434,180 @@ fn xa_air_rt_refs_use_big_p(refs: Val) -> Val {
     }
 }
 
+/// True when every compile-time BigInt literal in `bigord` has fewer than `lim` decimal digits.
+// local
+fn xa_air_rt_bigs_all_small_p(bigord: Val, lim: Val) -> Val {
+    if bigord.is_none() {
+        true
+    } else if (tail(head(bigord)).len() >= lim) {
+        None
+    } else {
+        xa_air_rt_bigs_all_small_p(tail(bigord), lim)
+    }
+}
+
+/// True when any string symbol in `refs` appears in space-delimited `set`.
+// local
+fn xa_air_rt_refs_in_p(refs: Val, set_2: Val) -> Val {
+    if refs.is_none() {
+        None
+    } else if (stringp(head(refs)) && al_truthy(&(xa_set_has(head(refs), set_2)))) {
+        true
+    } else {
+        xa_air_rt_refs_in_p(tail(refs), set_2)
+    }
+}
+
+/// True when compiler-module type code `rt` may hold an arbitrary-precision BigInt (not strictly scalar/SIMD).
+// local
+fn xa_air_rt_rt_may_big_p(rt: Val) -> Val {
+    if (rt.is_none() || (rt == 0)) {
+        true
+    } else if ((rt == 1) ||
+        (!stringp(rt)) ||
+        al_truthy(&(xa_set_has(rt, " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec ")))) {
+        None
+    } else {
+        al_or(
+            xa_air_rt_diet_has_sub_p(rt, "int"),
+            || al_or(
+                xa_air_rt_diet_has_sub_p(rt, "num"),
+                || al_or(
+                    xa_air_rt_diet_has_sub_p(rt, "i64b"),
+                    || al_or(
+                        xa_air_rt_diet_has_sub_p(rt, "any"),
+                        || al_or(
+                            xa_air_rt_diet_has_sub_p(rt, "list"),
+                            || al_or(
+                                xa_air_rt_diet_has_sub_p(rt, "pair"),
+                                || al_or(
+                                    xa_air_rt_diet_has_sub_p(rt, "map"),
+                                    || al_or(
+                                        xa_air_rt_diet_has_sub_p(rt, "struct:"),
+                                        || al_or(
+                                            xa_air_rt_diet_has_sub_p(rt, "adt:"),
+                                            || al_or(xa_air_rt_diet_has_sub_p(rt, "pvec"), || xa_air_rt_diet_has_sub_p(rt, "rec:"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    }
+}
+
+/// Push every `(var init)` binding init expression from `bs` onto `stk` for `xa-air-rt-trivial-work-p`.
+// local
+fn xa_air_rt_push_let_inits(bs: Val, stk: Val) -> Val {
+    if bs.is_none() {
+        stk
+    } else {
+        let b = head(bs);
+        xa_air_rt_push_let_inits(tail(bs), (if (pairp(b) && pairp(tail(b))) { cons(head(tail(b)), stk) } else { stk }))
+    }
+}
+
+/// True when every S-expression in `stk` is a pure constructor/accessor/predicate that cannot synthesize a BigInt.
+// local
+fn xa_air_rt_trivial_work_p(stk: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let e = head(stk);
+        if (e.is_none() || symbolp(e) || numberp(e) || stringp(e)) {
+            xa_air_rt_trivial_work_p(tail(stk))
+        } else if (pairp(e) && symbolp(head(e))) {
+            let s0 = head(e).to_string();
+            let s = if ((s0.len() >= 7) &&
+                    ((&s0[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_b_")) {
+                (&s0[7..s0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                s0
+            };
+            if (s == "quote") {
+                xa_air_rt_trivial_work_p(tail(stk))
+            } else if (((s == "let") || (s == "let*")) && pairp(tail(e))) {
+                xa_air_rt_trivial_work_p(xa_air_rt_push_let_inits(head(tail(e)), xa_append_fast(tail(tail(e)), tail(stk))))
+            } else if al_truthy(&(xa_set_has(
+                s,
+                " vec vec-ref vec-set vec-len vecp eq fx= fx>= fx< fx<= fx> and or not if progn error null pairp __xa_vec_lit __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_raw_f64_struct __xa_raw_i64_struct __xa_raw_f64_ref __xa_raw_i64_ref "
+            ))) {
+                xa_air_rt_trivial_work_p(xa_append_fast(tail(e), tail(stk)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when any exported function in `cmod` has a BigInt-capable return type and a non-trivial body.
+// local
+fn xa_air_rt_exports_compute_big_loop(names: Val, cmod: Val, funs: Val, ftypes: Val) -> Val {
+    if names.is_none() {
+        None
+    } else {
+        let nm = head(names);
+        if ((!(al_truthy(&(xa_air_m4b_export_p(cmod, nm))))) ||
+            al_truthy(&(xa_set_has(nm, " vec-get-or pvec-get-or map-get-or get-or list-head-or ")))) {
+            xa_air_rt_exports_compute_big_loop(tail(names), cmod, funs, ftypes)
+        } else {
+            let rec = xa_sb_get_val(nm, funs);
+            let thit = xa_sb_get(nm, ftypes);
+            let rt = (if (pairp(thit) && pairp(tail(thit))) { tail(tail(thit)) } else { 0 });
+            if (al_truthy(&(xa_air_rt_rt_may_big_p(rt))) &&
+                (!(al_truthy(&(xa_air_rt_trivial_work_p((if pairp(rec) { nth(3, rec) } else { None }))))))) {
+                true
+            } else {
+                xa_air_rt_exports_compute_big_loop(tail(names), cmod, funs, ftypes)
+            }
+        }
+    }
+}
+
+/// Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports.
+// local
+fn xa_air_rt_append_dc_alts(par_p: Val, cmod: Val, r1: Val, r2: Val, req_no_quos: Val, lib_p: Val, acc: Val) -> Val {
+    if (al_truthy(&(par_p)) ||
+        cmod.is_none() ||
+        (al_truthy(&(req_no_quos)) && (!xa_cmod_xcmquos(cmod).is_none()))) {
+        acc
+    } else {
+        let bigs = xa_cmod_xcmbigord(cmod);
+        let s2n_set = " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ";
+        let fmt_set = " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ";
+        let a1 = if (al_truthy(&(xa_air_rt_bigs_all_small_p(bigs, 4000))) &&
+                (!(al_truthy(&(xa_air_rt_refs_in_p(r1, s2n_set))))) &&
+                (!(al_truthy(&(xa_air_rt_refs_in_p(r2, s2n_set)))))) {
+            cons(cons("rt_w1n_s2n_dc", "rt_w1n_s2n_big_loop"), acc)
+        } else {
+            acc
+        };
+        let tt = xa_cmod_typtbl(cmod);
+        let ft = (if pairp(tt) { head(tt) } else { None });
+        let no_exp = if al_truthy(&(lib_p)) {
+            lib_p
+        } else {
+            (
+                (!ft.is_none()) &&
+                (!(al_truthy(&(xa_air_rt_exports_compute_big_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), ft)))))
+            )
+        };
+        if (al_truthy(&(no_exp)) &&
+            al_truthy(&(xa_air_rt_bigs_all_small_p(bigs, 2300))) &&
+            (!(al_truthy(&(xa_air_rt_refs_in_p(r1, fmt_set))))) &&
+            (!(al_truthy(&(xa_air_rt_refs_in_p(r2, fmt_set)))))) {
+            cons(cons("rt_w1n_fmt_big_dc", "rt_w1n_fmt_big_quad"), a1)
+        } else {
+            a1
+        }
+    }
+}
+
 /// Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 // local
 fn xa_air_rt_append_cli_zero_alts(u_all: Val, cmod: Val, cli_main_p: Val, all_zero_p: Val, has_repl_p: Val, scalar_p: Val, cli_args_p: Val, ubits: Val, acc: Val) -> Val {
@@ -732,7 +906,8 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
         } else {
             a5
         };
-        let a6 = xa_air_rt_append_sub_elf_alts(bits, a5b);
+        let a5d = xa_air_rt_append_dc_alts(par_p, cmod, u_both, None, None, None, a5b);
+        let a6 = xa_air_rt_append_sub_elf_alts(bits, a5d);
         if ((!al_truthy(&(arena_p))) &&
             (!al_truthy(&(par_p))) &&
             (!al_truthy(&(try_p))) &&
@@ -1114,16 +1289,17 @@ pub fn xa_air_rt_compact_obj_alts_ext_btbl(u_refs: Val, extra_roots: Val, lib_p:
                 )
             );
             let a4a = (if al_truthy(&(no_big_p)) { cons(cons("rt_w1n_fmt_big", "rt_err_type"), a4) } else { a4 });
+            let a4a3 = xa_air_rt_append_dc_alts(par_p, cmod, u_refs, extra_roots, true, lib_p, a4a);
             let a4b = if ((bits & 508) == 0) {
                 cons(
                     cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
                     cons(
                         cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
-                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a)
+                        cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a3)
                     )
                 )
             } else {
-                a4a
+                a4a3
             };
             xa_air_rt_append_sub_obj_alts(bits, a4b)
         }

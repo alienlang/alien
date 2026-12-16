@@ -1263,6 +1263,79 @@ fun xaBeWasmRtOverrideRoutines(): Any? {
             listOf("attrs", "noguard", "noreturn"),
             listOf("call-void", "rt_wasm_stack_trap"),
             listOf("ret")
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_sb_charge",
+            listOf(listOf("cost", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard"),
+            listOf("ret")
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_s2n_ws_fuel",
+            listOf(listOf("buf", "i64"), listOf("n", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard"),
+            listOf("ret")
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_fatal_sb_mem",
+            null,
+            "->",
+            null,
+            listOf("attrs", "noguard", "noreturn"),
+            listOf("call-void", "rt_err_type"),
+            listOf("ret")
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_s2n_sb",
+            listOf(listOf("s", "val"), listOf("i0", "i64"), listOf("slen", "i64"), listOf("neg", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("ret", listOf(null))
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_mul_gen",
+            listOf(listOf("a", "val"), listOf("b", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("ret", listOf(null))
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_sub_sb",
+            listOf(listOf("a", "val"), listOf("b", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("ret", listOf(null))
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_cmp_sb",
+            listOf(listOf("a", "val"), listOf("b", "val"), listOf("sa", "i64")),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf("ret", 0L)
+        ),
+        listOf(
+            "routine",
+            "rt_w1n_fmt_big_sb",
+            listOf(listOf("n", "val"), listOf("nl", "i64"), listOf("sign", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("ret", listOf(null))
         )
     )
 }
