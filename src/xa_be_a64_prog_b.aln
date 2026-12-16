@@ -1690,14 +1690,24 @@
         (->> a0
           (cons '(movn 16 0 0))
           (cons '(ldaddal-x 16 31 17))
+          (cons '(adr-lbl 17 "rt_lib_leaf_gate"))
+          (cons '(movn 16 3 0))
+          (cons '(ldaddal-x 16 31 17))
           (cons (list 'lbl done)))
-        (->> a0
-          (cons (list 'lbl retry))
-          (cons '(ldaxr-x 16 17))
-          (cons '(sub-i 16 16 1))
-          (cons '(stlxr-x 9 16 17))
-          (cons (list 'cbnz 9 retry))
-          (cons (list 'lbl done)))))))
+        (let ((retry2 (cat retry "_g")))
+          (->> a0
+            (cons (list 'lbl retry))
+            (cons '(ldaxr-x 16 17))
+            (cons '(sub-i 16 16 1))
+            (cons '(stlxr-x 9 16 17))
+            (cons (list 'cbnz 9 retry))
+            (cons '(adr-lbl 17 "rt_lib_leaf_gate"))
+            (cons (list 'lbl retry2))
+            (cons '(ldaxr-x 16 17))
+            (cons '(sub-i 16 16 4))
+            (cons '(stlxr-x 9 16 17))
+            (cons (list 'cbnz 9 retry2))
+            (cons (list 'lbl done))))))))
 
 ;; Collect bitmasks `(gmask . fmask)` of incoming GPR (`x0..x7`) and FPR (`d0..d7`) register lanes used by `cls-list`.
 (def- xa-be-a64-tramp-lane-masks (cls-list gm fm)

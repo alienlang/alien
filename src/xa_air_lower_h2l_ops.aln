@@ -2749,7 +2749,7 @@
             (kx (if (xa-air-h2l-tvec-float-p ek)
                   (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "f64")
                   (xa-air-h2l-arg-fix-p 3 nil orig-args args kmap valtbl blocks))))
-       (if (xa-air-h2l-st-sz-p st0)
+       (if (and (xa-air-h2l-st-sz-p st0) (or (xa-air-h2l-st-sz-wasm-p st0) (not (and (xa-air-h2l-tvec-float-p ek) (xa-air-h2l-st-sz-loop-p st0)))))
          (xa-air-h2l-emit-packed-set-direct ek args dst st0)
          (xa-air-h2l-emit-packed-set ek args kv ki kx dst st0))))
     ((xa-air-h2l-word-u8mut-p cname args valtbl dst st0)

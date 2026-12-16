@@ -3,7 +3,7 @@
 ;;; export-c entry of x86-64 Linux --lib objects (src/xa_be_x64.aln section 9b).
 ;;; Regression (default): runs the compiler's built-in proof self-test on hostile IR (U1), compiles an x86-64 --lib
 ;;; object holding 16 leaf-eligible exports and 9 general-trampoline controls, then checks
-;;;   D1 objdump: every leaf export starts with the rt_lib_init_state guard and reaches `ret` with no call, push, pop,
+;;;   D1 objdump: every leaf export starts with the rt_lib_leaf_gate guard and reaches `ret` with no call, push, pop,
 ;;;      gs: access or rsp/rbp/rbx/r12-r15 operand; every control starts with the general prologue (push %rbx);
 ;;;   L1 a live C host (gcc) whose asm probe fills the stack below the call with a canary and seeds rbx/rbp/r12-r15 per
 ;;;      call, so each call proves which path ran and that the C ABI held: lazy init before alien_lib_init, 61-bit
@@ -54,7 +54,7 @@
 
 ;; Exports that must get the TC-free leaf entry (including Tier-1 f64 pure leaf `gen_fadd`).
 (def lfp-leaf-syms () -> (list str)
-  (list "leaf_add1" "leaf_fma" "leaf_bitops" "leaf_id" "leaf_u64_id" "leaf_i32" "leaf_u32" "leaf_bool" "leaf_not"
+  (list "leaf_add1" "leaf_add1_oe" "leaf_fma" "leaf_bitops" "leaf_id" "leaf_u64_id" "leaf_i32" "leaf_u32" "leaf_bool" "leaf_not"
     "leaf_lt" "leaf_pick" "leaf_abs" "leaf_loop" "leaf_six" "leaf_shl" "leaf_void" "gen_fadd"))
 
 ;; Exports that must keep the general trampoline (non-fixnum return, f32, error, allocation, extern-c call).
@@ -116,12 +116,16 @@
     ((s/contains line (car ns)) t)
     (t (lfp-line-has-any-p line (cdr ns)))))
 
+;; True when a line loads a RIP-relative global into `%r11` (GNU `(%rip),%r11` or LLVM `(%rip), %r11`).
+(def- lfp-rip-r11-p ((ln str)) -> bool
+  (or (s/contains ln "(%rip),%r11") (s/contains ln "(%rip), %r11")))
+
 ;; Check that sym's code begins with the leaf guard and reaches ret touching only scratch registers.
 (def lfp-leaf-dis-ok-p ((lines (list str)) (sym str)) -> bool
   (let* ((ls (lfp-sym-lines lines sym nil nil))
          (pre (lfp-fast-prefix ls 96 nil)))
     (and (pairp ls) (pairp pre)
-         (s/contains (car ls) "(%rip),%r11")
+         (lfp-rip-r11-p (car ls))
          (not (lfp-any-mnemonic-p pre (list "call" "callq" "push" "pushq" "pop" "popq" "syscall" "int3")))
          (not (lfp-any-contains-p pre (list "%gs" "%rsp" "%rbp" "%rbx" "%r12" "%r13" "%r14" "%r15"))))))
 
@@ -135,7 +139,7 @@
 (def lfp-t2-dis-ok-p ((lines (list str)) (sym str)) -> bool
   (let* ((g (lfp-sym-lines-only lines sym nil nil))
          (f (lfp-sym-lines-only lines (cat "xa_lf_fast_" sym) nil nil)))
-    (and (pairp g) (pairp f) (s/contains (car g) "(%rip),%r11")
+    (and (pairp g) (pairp f) (lfp-rip-r11-p (car g))
          (lfp-mnemonic-in-p (car f) (list "push" "pushq")) (s/contains (car f) "%rbp")
          (lfp-any-contains-p f (list (cat "<xa_lf_slow_" sym ">")))
          (lfp-any-mnemonic-p f (list "ret" "retq"))
@@ -155,7 +159,7 @@
 (def lfp-stk-dis-ok-p ((lines (list str)) (sym str)) -> bool
   (let* ((g (lfp-sym-lines-only lines sym nil nil))
          (f (lfp-sym-lines-only lines (cat "xa_lf_fast_" sym) nil nil)))
-    (and (pairp g) (pairp f) (s/contains (car g) "(%rip),%r11")
+    (and (pairp g) (pairp f) (lfp-rip-r11-p (car g))
          (lfp-any-contains-p g (list "0x8(%rsp)"))
          (lfp-mnemonic-in-p (car f) (list "push" "pushq")) (s/contains (car f) "%rbp")
          (lfp-any-contains-p f (list "0x10(%rbp)"))
@@ -196,10 +200,15 @@
     st
     (lfp-marker-checks (lfp-check st (cat tag (car names)) (s/contains out (cat (car names) "_OK"))) out (cdr names) tag)))
 
-;; Scenario markers of the C host.
-(def lfp-scenarios () -> (list str)
+;; Scenario markers of the C host (excluding S10 when objcopy is unavailable).
+(def lfp-scenarios-base () -> (list str)
   (list "S0_UNINIT_LAZY_INIT" "S1_FAST_VALUES" "S2_RANGE_FALLBACK" "S3_DIRTY_BITS_AND_FAST_EQ_SLOW" "S4_DIRTY_LAST_ERROR"
     "S5_REENTRANT" "S6_GENERAL_PATH_CONTROLS" "S7_THREADS" "S8_FRESH_THREAD_NO_TC" "S9_AFTER_SHUTDOWN"))
+
+;; Scenario markers of the C host (including live S10 init-error clear/reopen probe).
+(def lfp-scenarios () -> (list str)
+  (list "S0_UNINIT_LAZY_INIT" "S1_FAST_VALUES" "S2_RANGE_FALLBACK" "S3_DIRTY_BITS_AND_FAST_EQ_SLOW" "S4_DIRTY_LAST_ERROR"
+    "S5_REENTRANT" "S6_GENERAL_PATH_CONTROLS" "S7_THREADS" "S10_INIT_ERR_CLEAR_PROBE" "S8_FRESH_THREAD_NO_TC" "S9_AFTER_SHUTDOWN"))
 
 ;; Compile the library for one non-leaf target and report whether every export kept the general trampoline (x86-64
 ;; ELF objects) or merely compiled (other formats).
@@ -217,42 +226,748 @@
         (lfp-check st1 (cat "T1-no-leaf-entry-" target (if lib-p "-lib" "-standalone"))
           (and (fx= (nth 0 d) 0) (lfp-no-leaf-p (s/split-lines (nth 1 d)) (lfp-leaf-syms))))))))
 
+;; Extract disassembly lines of symbol `sym` from `objdump -d` output.
+(def lfp-fn-body ((lines (list str)) (sym str) (in-fn bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((and (not in-fn) (s/contains ln (cat "<" sym ">:")))
+         (lfp-fn-body (cdr lines) sym t nil))
+        ((and in-fn (s/contains ln ">:"))
+         (reverse acc))
+        (in-fn (lfp-fn-body (cdr lines) sym t (cons ln acc)))
+        (t (lfp-fn-body (cdr lines) sym nil acc))))))
+
+;; Normalize a lowercase hex address token (strip optional `:` suffix, `0x` prefix, and leading zeros).
+(def- lfp-norm-hex0 ((s str)) -> str
+  (if (and (fx> (len s) 1) (s/starts-with s "0")) (lfp-norm-hex0 (sub s 1 (len s))) s))
+
+(def- lfp-norm-hex ((tok str)) -> str
+  (let* ((s0 (s/trim tok))
+         (s1 (if (s/ends-with s0 ":") (sub s0 0 (fx- (len s0) 1)) s0))
+         (s2 (if (s/starts-with s1 "0x") (sub s1 2 (len s1)) s1)))
+    (lfp-norm-hex0 s2)))
+
+;; Strip `# ...` comments from an x86-64 disassembly line.
+(def- lfp-strip-hash ((s str)) -> str
+  (let ((i (s/index-of s "#")))
+    (if (fx< i 0) s (sub s 0 i))))
+
+;; Split an x86-64 AT&T operand string on commas outside parentheses.
+(def- lfp-att-split-top ((s str) (i i64) (n i64) (dep i64) (st i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (let ((tail (s/trim (sub s st n))))
+      (reverse (if (fx> (len tail) 0) (cons tail acc) acc)))
+    (let ((ch (sub s i (fx+ i 1))))
+      (cond
+        ((equal ch "(") (lfp-att-split-top s (fx+ i 1) n (fx+ dep 1) st acc))
+        ((equal ch ")") (lfp-att-split-top s (fx+ i 1) n (fx- dep 1) st acc))
+        ((and (equal ch ",") (fx= dep 0))
+         (let ((part (s/trim (sub s st i))))
+           (lfp-att-split-top s (fx+ i 1) n 0 (fx+ i 1) (if (fx> (len part) 0) (cons part acc) acc))))
+        (t (lfp-att-split-top s (fx+ i 1) n dep st acc))))))
+
+;; Return the last element of a non-empty string list, or empty string.
+(def- lfp-last-str ((xs (list str))) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (lfp-last-str (cdr xs)))))
+
+;; Strip x86-64 instruction prefixes (`lock`, `rep*`, `data16`, `rex*`).
+(def- lfp-x64-strip-pfx ((toks (list str))) -> (list str)
+  (if (and (pairp toks)
+           (not (null (member (car toks) (list "lock" "rep" "repz" "repe" "repnz" "repne" "data16" "rex" "rex.W")))))
+    (lfp-x64-strip-pfx (cdr toks))
+    toks))
+
+;; Map any x86-64 GPR alias (64/32/16/8-bit) to its index `0..15`, or `-1`.
+(def- lfp-x64-gpr-id ((r str)) -> i64
+  (cond
+    ((or (equal r "%rax") (equal r "%eax") (equal r "%ax") (equal r "%al") (equal r "%ah")) 0)
+    ((or (equal r "%rcx") (equal r "%ecx") (equal r "%cx") (equal r "%cl") (equal r "%ch")) 1)
+    ((or (equal r "%rdx") (equal r "%edx") (equal r "%dx") (equal r "%dl") (equal r "%dh")) 2)
+    ((or (equal r "%rbx") (equal r "%ebx") (equal r "%bx") (equal r "%bl") (equal r "%bh")) 3)
+    ((or (equal r "%rsp") (equal r "%esp") (equal r "%sp") (equal r "%spl")) 4)
+    ((or (equal r "%rbp") (equal r "%ebp") (equal r "%bp") (equal r "%bpl")) 5)
+    ((or (equal r "%rsi") (equal r "%esi") (equal r "%si") (equal r "%sil")) 6)
+    ((or (equal r "%rdi") (equal r "%edi") (equal r "%di") (equal r "%dil")) 7)
+    ((or (equal r "%r8") (equal r "%r8d") (equal r "%r8w") (equal r "%r8b")) 8)
+    ((or (equal r "%r9") (equal r "%r9d") (equal r "%r9w") (equal r "%r9b")) 9)
+    ((or (equal r "%r10") (equal r "%r10d") (equal r "%r10w") (equal r "%r10b")) 10)
+    ((or (equal r "%r11") (equal r "%r11d") (equal r "%r11w") (equal r "%r11b")) 11)
+    ((or (equal r "%r12") (equal r "%r12d") (equal r "%r12w") (equal r "%r12b")) 12)
+    ((or (equal r "%r13") (equal r "%r13d") (equal r "%r13w") (equal r "%r13b")) 13)
+    ((or (equal r "%r14") (equal r "%r14d") (equal r "%r14w") (equal r "%r14b")) 14)
+    ((or (equal r "%r15") (equal r "%r15d") (equal r "%r15w") (equal r "%r15b")) 15)
+    (t -1)))
+
+;; True when `r` is an 8-bit x86-64 byte GPR.
+(def- lfp-x64-byte-reg-p ((r str)) -> bool
+  (not (null (member r (list "%al" "%bl" "%cl" "%dl" "%ah" "%bh" "%ch" "%dh" "%sil" "%dil" "%spl" "%bpl"
+                             "%r8b" "%r9b" "%r10b" "%r11b" "%r12b" "%r13b" "%r14b" "%r15b")))))
+
+;; True when `r` is a 32-bit or 64-bit x86-64 GPR (writes clear upper bits of the full 64-bit register).
+(def- lfp-x64-wide-reg-p ((r str)) -> bool
+  (not (null (member r (list "%rax" "%eax" "%rcx" "%ecx" "%rdx" "%edx" "%rbx" "%ebx" "%rsp" "%esp" "%rbp" "%ebp"
+                             "%rsi" "%esi" "%rdi" "%edi" "%r8" "%r8d" "%r9" "%r9d" "%r10" "%r10d" "%r11" "%r11d"
+                             "%r12" "%r12d" "%r13" "%r13d" "%r14" "%r14d" "%r15" "%r15d")))))
+
+;; True when `r` is a full 64-bit x86-64 GPR (excludes 32/16/8-bit subregisters that truncate/zero-extend pointers).
+(def- lfp-x64-reg64-p ((r str)) -> bool
+  (not (null (member r (list "%rax" "%rcx" "%rdx" "%rbx" "%rsp" "%rbp" "%rsi" "%rdi"
+                             "%r8" "%r9" "%r10" "%r11" "%r12" "%r13" "%r14" "%r15")))))
+
+;; Map GPR index `0..15` to its 32-bit x86-64 subregister spelling (`%eax`..`%r15d`).
+(def- lfp-x64-reg32-name ((id i64)) -> str
+  (nth id (list "%eax" "%ecx" "%edx" "%ebx" "%esp" "%ebp" "%esi" "%edi"
+                "%r8d" "%r9d" "%r10d" "%r11d" "%r12d" "%r13d" "%r14d" "%r15d")))
+
+;; Return the register destination operand (empty string for memory destinations ending in `)`).
+(def- lfp-att-dst ((ops (list str))) -> str
+  (let ((d (lfp-last-str ops)))
+    (if (s/ends-with d ")") "" d)))
+
+;; Parse a lowercase hex string (without `0x`) into i64, or -1 on invalid input.
+(def- lfp-hex-to-i64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (byte s i))
+           (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (lfp-hex-to-i64-loop s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+(def- lfp-hex-to-i64 ((s str)) -> i64
+  (let ((h (lfp-norm-hex s)))
+    (if (fx= (len h) 0) -1 (lfp-hex-to-i64-loop h 0 (len h) 0))))
+
+;; Format a non-negative i64 as lowercase hex (without `0x` prefix).
+(def- lfp-i64-to-hex-loop ((n i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (let ((d (fxand n 15)))
+      (lfp-i64-to-hex-loop (fxshr n 4) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+(def- lfp-i64-to-hex ((n i64)) -> str
+  (if (fx= n 0) "0" (lfp-i64-to-hex-loop n "")))
+
+;; Find the symbol table row ending with ` sym` and return accepted x86-64 PC32 relocation targets for `sym`.
+(def- lfp-find-sym-row ((rows (list str)) (sym str)) -> (? str)
+  (cond
+    ((null rows) nil)
+    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car rows))
+    (t (lfp-find-sym-row (cdr rows) sym))))
+
+(def- lfp-x64-sym-relocs ((table (list str)) (sym str)) -> (list str)
+  (let* ((row (lfp-find-sym-row table sym))
+         (base (cat sym "-0x4")))
+    (if (null row)
+      (list base)
+      (let* ((off (lfp-hex-to-i64 (car (s/split-ws (s/trim row)))))
+             (sec (cond ((s/contains row " .bss") ".bss") ((s/contains row " .data") ".data") (t nil))))
+        (if (and (stringp sec) (fx>= off 4))
+          (let ((adj (fx- off 4)))
+            (if (fx= adj 0)
+              (list base sec (cat sec "+0x0"))
+              (list base (cat sec "+0x" (lfp-i64-to-hex adj)))))
+          (list base))))))
+
+;; True when `op` is a pure non-writing compare mnemonic (excludes `cmpxchg*` which writes memory).
+(def- lfp-x64-cmp-only-p ((op str)) -> bool
+  (not (null (member op (list "cmp" "cmpb" "cmpw" "cmpl" "cmpq")))))
+
+;; True when an x86-64 mnemonic does NOT write to a memory destination operand (excludes `cmpxchg*` and `bt[src]*`).
+(def- lfp-x64-nonwrite-mem-op-p ((op str)) -> bool
+  (or (s/starts-with op "nop") (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "prefetch")
+      (s/starts-with op "clflush") (s/starts-with op "j") (s/starts-with op "call") (s/starts-with op "push")
+      (not (null (member op (list "bt" "btw" "btl" "btq"))))
+      (s/starts-with op "ucomi") (s/starts-with op "comi") (s/starts-with op "vtest")
+      (equal op "ptest") (equal op "ldmxcsr") (s/starts-with op "fxrstor") (s/starts-with op "xrstor")
+      (s/starts-with op "lea")))
+
+;; True when `opnd` is a memory operand that does NOT reference the stack frame (`%rsp`/`%rbp`).
+(def- lfp-x64-nonstack-mem-p ((opnd str)) -> bool
+  (and (s/ends-with opnd ")") (not (s/contains opnd "%rsp")) (not (s/contains opnd "%rbp"))))
+
+;; Extract the base GPR id (`0..15`) of an offset-0 single-base non-stack/non-rip memory operand (`(%reg)` / `0(%reg)` /
+;; `0x0(%reg)`), or `-1` otherwise.
+(def- lfp-x64-offset0-base-reg ((opnd str)) -> i64
+  (let ((lp (s/index-of opnd "(")))
+    (if (or (fx< lp 0) (not (s/ends-with opnd ")")))
+      -1
+      (let ((disp (sub opnd 0 lp))
+            (inner (sub opnd (fx+ lp 1) (fx- (len opnd) 1))))
+        (if (and (or (equal disp "") (equal disp "0") (equal disp "0x0"))
+                 (not (s/contains inner ","))
+                 (not (equal inner "%rip"))
+                 (not (equal inner "%rsp"))
+                 (not (equal inner "%rbp")))
+          (lfp-x64-gpr-id inner)
+          -1)))))
+
+;; Classify ANY x86-64 non-stack memory store regardless of width:
+;; `(list "" -1 -1)` = not a non-stack store;
+;; `(list "st-nul0-imm" -1 base)` = exact `movb $0x0, 0(%base)`;
+;; `(list "st-byte0-reg" r base)` = 1-byte store of byte-reg `r` to `0(%base)`;
+;; `(list "st-any" -1 -1)` = any other non-stack memory store (wide/SIMD/`stos*`/`cmpxchg*`/`bt[src]*`/non-zero-offset).
+(def- lfp-x64-store-info ((op str) (ops (list str))) -> (list any)
+  (cond
+    ((not (null (member op (list "stosb" "stosw" "stosl" "stosq" "movsb" "movsw" "movsl" "movsq"))))
+     (list "st-any" -1 -1))
+    ((or (null ops) (lfp-x64-nonwrite-mem-op-p op)) (list "" -1 -1))
+    (t
+     (let ((dst (lfp-last-str ops)))
+       (if (not (lfp-x64-nonstack-mem-p dst))
+         (list "" -1 -1)
+         (let* ((src (car ops))
+                (two-p (and (pairp (cdr ops)) (null (cdr (cdr ops)))))
+                (is-imm0 (or (equal src "$0x0") (equal src "$0")))
+                (is-breg (lfp-x64-byte-reg-p src))
+                (is-1b (and two-p (or (equal op "movb") (and (equal op "mov") is-breg))))
+                (base (lfp-x64-offset0-base-reg dst)))
+           (cond
+             ((and is-1b is-imm0 (fx>= base 0)) (list "st-nul0-imm" -1 base))
+             ((and is-1b is-breg (fx>= base 0)) (list "st-byte0-reg" (lfp-x64-gpr-id src) base))
+             (t (list "st-any" -1 -1)))))))))
+
+;; Set or clear bit `r` (`0..15`) in a 16-bit register mask.
+(def- lfp-mask-set ((m i64) (r i64)) -> i64
+  (if (or (fx< r 0) (fx>= r 16)) m (fxor m (fxshl 1 r))))
+
+(def- lfp-mask-clr ((m i64) (r i64)) -> i64
+  (if (or (fx< r 0) (fx>= r 16)) m (fxand m (fx- 65535 (fxshl 1 r)))))
+
+(def- lfp-mask-has ((m i64) (r i64)) -> bool
+  (and (fx>= r 0) (fx< r 16) (not (fx= (fxand m (fxshl 1 r)) 0))))
+
+;; Callee-saved GPR mask on x86-64 SysV: rbx(3), rsp(4), rbp(5), r12(12), r13(13), r14(14), r15(15) = 0xf038 = 61496.
+(def- lfp-x64-callee-saved-mask () -> i64 61496)
+
+;; True when `op` is a 1-byte load into a GPR (`movzb*`, `movsb*`, or `mov`/`movb` from memory into a byte reg).
+(def- lfp-x64-load-byte-p ((op str) (ops (list str))) -> bool
+  (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))
+       (s/ends-with (car ops) ")")
+       (or (equal op "movzbq") (equal op "movzbl") (equal op "movzbw")
+           (equal op "movsbq") (equal op "movsbl")
+           (and (or (equal op "movb") (equal op "mov")) (lfp-x64-byte-reg-p (nth 1 ops))))))
+
+;; Update known-zero GPR bitmask `zmask` across one x86-64 instruction (with input-class `ic` and `srcm`).
+(def- lfp-x64-zmask-upd ((zm i64) (op str) (ops (list str)) (srcm i64) (ic str)) -> i64
+  (let* ((dst (lfp-att-dst ops))
+         (dr (lfp-x64-gpr-id dst))
+         (two-p (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))))
+         (src (if (pairp ops) (car ops) ""))
+         (sr (lfp-x64-gpr-id src))
+         (is-mov (or (equal op "mov") (equal op "movq") (equal op "movl")))
+         (is-zero-op (or (equal op "xor") (equal op "xorl") (equal op "xorq")
+                         (equal op "sub") (equal op "subl") (equal op "subq"))))
+    (cond
+      ((or (equal op "call") (equal op "callq")) 0)
+      ((or (equal dst "") (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "j")
+           (s/starts-with op "ret") (s/starts-with op "nop") (s/starts-with op "push"))
+       zm)
+      ((and (lfp-x64-load-byte-p op ops) (lfp-mask-has srcm (lfp-x64-offset0-base-reg src)))
+       (if (equal ic "empty") (lfp-mask-set zm dr) (lfp-mask-clr zm dr)))
+      ((and two-p is-zero-op (equal src dst) (lfp-x64-wide-reg-p dst)) (lfp-mask-set zm dr))
+      ((and two-p is-mov (or (equal src "$0x0") (equal src "$0")) (lfp-x64-wide-reg-p dst)) (lfp-mask-set zm dr))
+      ((and two-p is-mov (lfp-x64-wide-reg-p src) (lfp-x64-wide-reg-p dst))
+       (if (lfp-mask-has zm sr) (lfp-mask-set zm dr) (lfp-mask-clr zm dr)))
+      ((fx>= dr 0) (lfp-mask-clr zm dr))
+      (t zm))))
+
+;; Update known-nonzero GPR bitmask `nzmask` across one x86-64 instruction (with input-class `ic` and `srcm`).
+(def- lfp-x64-nzmask-upd ((nzm i64) (op str) (ops (list str)) (srcm i64) (ic str) (is-eb-lea bool)) -> i64
+  (let* ((dst (lfp-att-dst ops))
+         (dr (lfp-x64-gpr-id dst))
+         (two-p (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))))
+         (src (if (pairp ops) (car ops) ""))
+         (sr (lfp-x64-gpr-id src))
+         (is-mov (or (equal op "mov") (equal op "movq") (equal op "movl"))))
+    (cond
+      ((or (equal op "call") (equal op "callq")) 0)
+      ((or (equal dst "") (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "j")
+           (s/starts-with op "ret") (s/starts-with op "nop") (s/starts-with op "push"))
+       nzm)
+      (is-eb-lea (lfp-mask-set nzm dr))
+      ((and (lfp-x64-load-byte-p op ops) (lfp-mask-has srcm (lfp-x64-offset0-base-reg src)))
+       (if (equal ic "nonempty") (lfp-mask-set nzm dr) (lfp-mask-clr nzm dr)))
+      ((and two-p is-mov (lfp-x64-wide-reg-p src) (lfp-x64-wide-reg-p dst))
+       (if (lfp-mask-has nzm sr) (lfp-mask-set nzm dr) (lfp-mask-clr nzm dr)))
+      ((fx>= dr 0) (lfp-mask-clr nzm dr))
+      (t nzm))))
+
+;; Update `&rt_lib_init_errbuf` GPR bitmask `ebm` across one x86-64 instruction.
+;; Only full 64-bit register copies (`mov`/`movq` with `%r*` src and dst) preserve 64-bit pointer provenance;
+;; any 32/16/8-bit subregister write (e.g. `mov %r14d,%r14d`) truncates/zero-extends and clears `dst` from `ebm`.
+(def- lfp-x64-ebmask-upd ((ebm i64) (op str) (ops (list str)) (is-eb-lea bool)) -> i64
+  (let* ((dst (lfp-att-dst ops))
+         (dr (lfp-x64-gpr-id dst))
+         (two-p (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))))
+         (src (if (pairp ops) (car ops) ""))
+         (sr (lfp-x64-gpr-id src))
+         (is-mov64 (or (equal op "mov") (equal op "movq"))))
+    (cond
+      ((or (equal op "call") (equal op "callq")) (fxand ebm (lfp-x64-callee-saved-mask)))
+      ((or (equal dst "") (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "j")
+           (s/starts-with op "ret") (s/starts-with op "nop") (s/starts-with op "push"))
+       ebm)
+      ((and is-eb-lea (lfp-x64-reg64-p dst)) (lfp-mask-set ebm dr))
+      ((and two-p is-mov64 (lfp-x64-reg64-p src) (lfp-x64-reg64-p dst))
+       (if (lfp-mask-has ebm sr) (lfp-mask-set ebm dr) (lfp-mask-clr ebm dr)))
+      ((fx>= dr 0) (lfp-mask-clr ebm dr))
+      (t ebm))))
+
+;; Update `src_i` pointer GPR bitmask `srcm` across one x86-64 instruction (full 64-bit copies only).
+(def- lfp-x64-srcmask-upd ((srcm i64) (op str) (ops (list str))) -> i64
+  (let* ((dst (lfp-att-dst ops))
+         (dr (lfp-x64-gpr-id dst))
+         (two-p (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))))
+         (src (if (pairp ops) (car ops) ""))
+         (sr (lfp-x64-gpr-id src))
+         (is-mov64 (or (equal op "mov") (equal op "movq"))))
+    (cond
+      ((or (equal op "call") (equal op "callq")) (fxand srcm (lfp-x64-callee-saved-mask)))
+      ((or (equal dst "") (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "j")
+           (s/starts-with op "ret") (s/starts-with op "nop") (s/starts-with op "push"))
+       srcm)
+      ((and two-p is-mov64 (lfp-x64-reg64-p src) (lfp-x64-reg64-p dst))
+       (if (lfp-mask-has srcm sr) (lfp-mask-set srcm dr) (lfp-mask-clr srcm dr)))
+      ((fx>= dr 0) (lfp-mask-clr srcm dr))
+      (t srcm))))
+
+;; Update known-constant GPR bitmask across one x86-64 instruction for immediate set `imms`.
+(def- lfp-x64-cmask-upd ((cm i64) (op str) (ops (list str)) (imms (list str))) -> i64
+  (let* ((dst (lfp-att-dst ops))
+         (dr (lfp-x64-gpr-id dst))
+         (two-p (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))))
+         (src (if (pairp ops) (car ops) ""))
+         (sr (lfp-x64-gpr-id src))
+         (is-mov (or (equal op "mov") (equal op "movq") (equal op "movl") (equal op "movabs") (equal op "movabsq"))))
+    (cond
+      ((or (equal op "call") (equal op "callq")) 0)
+      ((or (equal dst "") (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "j")
+           (s/starts-with op "ret") (s/starts-with op "nop") (s/starts-with op "push"))
+       cm)
+      ((and two-p is-mov (not (null (member src imms))) (lfp-x64-wide-reg-p dst)) (lfp-mask-set cm dr))
+      ((and two-p is-mov (lfp-x64-wide-reg-p src) (lfp-x64-wide-reg-p dst))
+       (if (lfp-mask-has cm sr) (lfp-mask-set cm dr) (lfp-mask-clr cm dr)))
+      ((fx>= dr 0) (lfp-mask-clr cm dr))
+      (t cm))))
+
+;; Track which GPR was just tested against zero (`0..15`), or `-2` for `cmpb $0, (%src)`, or `-1` otherwise.
+(def- lfp-x64-zcmp-upd ((cur i64) (op str) (ops (list str)) (srcm i64)) -> i64
+  (let* ((two-p (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))))
+         (s0 (if (pairp ops) (car ops) ""))
+         (s1 (if two-p (nth 1 ops) "")))
+    (cond
+      ((s/starts-with op "j") cur)
+      ((and two-p (or (equal op "test") (equal op "testq") (equal op "testl") (equal op "testb"))
+            (equal s0 s1) (fx>= (lfp-x64-gpr-id s0) 0))
+       (lfp-x64-gpr-id s0))
+      ((and two-p (lfp-x64-cmp-only-p op) (or (equal s0 "$0x0") (equal s0 "$0")) (fx>= (lfp-x64-gpr-id s1) 0))
+       (lfp-x64-gpr-id s1))
+      ((and two-p (or (equal op "cmpb") (equal op "cmp")) (or (equal s0 "$0x0") (equal s0 "$0"))
+            (lfp-mask-has srcm (lfp-x64-offset0-base-reg s1)))
+       -2)
+      (t -1))))
+
+;; True when `op` is an x86-64 conditional jump mnemonic.
+(def- lfp-x64-cbr-p ((op str)) -> bool
+  (not (null (member op (list "je" "jne" "jz" "jnz" "jl" "jle" "jg" "jge" "jb" "jbe" "ja" "jae" "js" "jns" "jo" "jno" "jp" "jnp")))))
+
+;; Compute effect of an x86-64 AT&T instruction on `%rdi` (arg0) or `%rsi` (arg1), GNU + LLVM objdump agnostic.
+(def- lfp-x64-reg-act ((op str) (ops (list str)) (ops-ns str) (is-rsi bool)) -> str
+  (let* ((dst (lfp-att-dst ops))
+         (is-mov (or (equal op "mov") (equal op "movq") (equal op "movl") (equal op "movabs") (equal op "movabsq")))
+         (is-xor (or (equal op "xor") (equal op "xorl") (equal op "xorq") (equal op "sub") (equal op "subl") (equal op "subq")))
+         (mine (if is-rsi
+                 (or (equal dst "%rsi") (equal dst "%esi") (equal dst "%si") (equal dst "%sil"))
+                 (or (equal dst "%rdi") (equal dst "%edi") (equal dst "%di") (equal dst "%dil")))))
+    (cond
+      ((or (equal op "call") (equal op "callq")) "unk")
+      ((or (lfp-x64-cmp-only-p op) (s/starts-with op "test") (s/starts-with op "j")
+           (s/starts-with op "ret") (s/starts-with op "nop") (s/starts-with op "push"))
+       "keep")
+      ((and (not is-rsi) is-mov
+            (or (equal ops-ns "$-0x3,%rdi") (equal ops-ns "$0xfffffffffffffffd,%rdi") (equal ops-ns "$-3,%rdi")))
+       "m3")
+      ((and (not is-rsi) is-mov
+            (or (equal ops-ns "$-0x2,%rdi") (equal ops-ns "$0xfffffffffffffffe,%rdi") (equal ops-ns "$-2,%rdi")))
+       "m2")
+      ((and (not is-rsi) is-mov
+            (or (equal ops-ns "$-0x1,%rdi") (equal ops-ns "$0xffffffffffffffff,%rdi") (equal ops-ns "$-1,%rdi")))
+       "m1")
+      ((and is-rsi
+            (or (and is-xor (or (equal ops-ns "%esi,%esi") (equal ops-ns "%rsi,%rsi")))
+                (and is-mov (or (equal ops-ns "$0x0,%esi") (equal ops-ns "$0x0,%rsi") (equal ops-ns "$0,%esi") (equal ops-ns "$0,%rsi")))))
+       "z0")
+      ((and is-rsi is-mov
+            (or (equal ops-ns "$0x1,%esi") (equal ops-ns "$0x1,%rsi") (equal ops-ns "$1,%esi") (equal ops-ns "$1,%rsi")))
+       "c1")
+      ((and is-rsi is-mov
+            (or (equal ops-ns "$0x2,%esi") (equal ops-ns "$0x2,%rsi") (equal ops-ns "$2,%esi") (equal ops-ns "$2,%rsi")))
+       "c2")
+      (mine "unk")
+      (t "keep"))))
+
+;; Apply a register action (`keep`/`m3`/`m2`/`m1`/`z0`/`c1`/`c2`/`unk`) to an abstract arg value.
+(def- lfp-apply-act ((cur str) (act str)) -> str
+  (if (equal act "keep") cur act))
+
+;; Join list of strings with no separator.
+(def- lfp-concat-all ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (lfp-concat-all (cdr xs) (cat acc (car xs)))))
+
+;; Extract relocation target token from an `objdump -dr` relocation row, or "".
+(def- lfp-x64-reloc-tgt ((ln str)) -> str
+  (let ((ts (s/split-ws (s/trim ln))))
+    (if (fx>= (len ts) 3) (nth 2 ts) "")))
+
+;; Attach relocation string `rtgt` onto instruction `idx - 1` in `insm`.
+(def- lfp-attach-reloc ((insm (map i64 any)) (idx i64) (rtgt str)) -> (map i64 any)
+  (if (or (fx<= idx 0) (equal rtgt ""))
+    insm
+    (let* ((pi (fx- idx 1))
+           (ins (get insm pi)))
+      (if (null ins) insm
+        (put insm pi (list (nth 0 ins) (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins)
+                           (nth 5 ins) (nth 6 ins) (nth 7 ins) (nth 8 ins) rtgt))))))
+
+;; Parse x86-64 `objdump -dr` rows into `(list ins-map n pc-map u-cnt entry-cbr-ok)`.
+;; Each parsed instruction entry is `(list pc kind tgt a0 a1 op ops st-reg st-base reloc)`.
+(def- lfp-parse-x64-fn ((rows (list str)) (idx i64) (insm (map i64 any)) (pcm (map str i64))
+                        (u-cnt i64) (seen-cbr bool) (pre-cbr-bad bool)) -> (list any)
+  (if (null rows)
+    (list insm idx pcm u-cnt (and seen-cbr (not pre-cbr-bad)))
+    (let* ((ln (car rows))
+           (cidx (s/index-of ln ":")))
+      (cond
+        ((or (s/contains ln "R_X86_64_") (s/contains ln "IMAGE_REL_AMD64_"))
+         (lfp-parse-x64-fn (cdr rows) idx (lfp-attach-reloc insm idx (lfp-x64-reloc-tgt ln)) pcm u-cnt seen-cbr pre-cbr-bad))
+        ((fx< cidx 0)
+         (lfp-parse-x64-fn (cdr rows) idx insm pcm u-cnt seen-cbr pre-cbr-bad))
+        (t
+         (let* ((pc (lfp-norm-hex (sub ln 0 cidx)))
+                (rhs (s/trim (lfp-strip-hash (sub ln (fx+ cidx 1) (len ln)))))
+                (toks (lfp-x64-strip-pfx (s/split-ws rhs))))
+           (if (null toks)
+             (lfp-parse-x64-fn (cdr rows) idx insm pcm u-cnt seen-cbr pre-cbr-bad)
+             (let* ((op (car toks))
+                    (args (cdr toks))
+                    (ops-ns (lfp-concat-all args ""))
+                    (ops (lfp-att-split-top ops-ns 0 (len ops-ns) 0 0 nil))
+                    (sti (lfp-x64-store-info op ops))
+                    (stk (nth 0 sti))
+                    (st-r (nth 1 sti))
+                    (st-b (nth 2 sti))
+                    (is-st (fx> (len stk) 0))
+                    (is-call (or (equal op "call") (equal op "callq")))
+                    (is-u (and (or is-call (equal op "jmp") (equal op "jmpq"))
+                               (s/contains ln "<rt_lib_leaf_gate_upd>")))
+                    (is-rel (and is-call (s/contains ln "<rt_lib_lock_release>")))
+                    (is-cbr (lfp-x64-cbr-p op))
+                    (is-ubr (and (or (equal op "jmp") (equal op "jmpq")) (not is-u)))
+                    (is-ret (or (equal op "ret") (equal op "retq")))
+                    (kind (cond (is-u "upd") (is-rel "rel") (is-call "call") (is-st stk)
+                                (is-cbr "cbr") (is-ubr "ubr") (is-ret "ret") (t "other")))
+                    (tgt (if (and (or is-cbr is-ubr) (pairp args)) (lfp-norm-hex (car args)) ""))
+                    (a0 (lfp-x64-reg-act op ops ops-ns nil))
+                    (a1 (lfp-x64-reg-act op ops ops-ns t))
+                    (u2 (if is-u (fx+ u-cnt 1) u-cnt))
+                    (sc2 (or seen-cbr is-cbr))
+                    (pb2 (or pre-cbr-bad (and (not seen-cbr) (or is-st is-u is-ret is-ubr)))))
+               (lfp-parse-x64-fn (cdr rows) (fx+ idx 1)
+                 (put insm idx (list pc kind tgt a0 a1 op ops st-r st-b "")) (put pcm pc idx) u2 sc2 pb2)))))))))
+
+;; True when `ins` is a RIP-relative `lea`/`leaq` whose relocation matches `eb-relocs` (`&rt_lib_init_errbuf`).
+(def- lfp-x64-is-eb-lea-p ((op str) (ops (list str)) (reloc str) (eb-relocs (list str))) -> bool
+  (and (or (equal op "lea") (equal op "leaq"))
+       (pairp ops) (s/contains (car ops) "%rip")
+       (not (null (member reloc eb-relocs)))))
+
+;; True when `ins` dereferences any register in `srcm` (used to reject null-pointer dereference under `ic = "null"`).
+(def- lfp-x64-reads-src-p ((ops (list str)) (srcm i64)) -> bool
+  (cond
+    ((null ops) nil)
+    ((lfp-mask-has srcm (lfp-x64-offset0-base-reg (car ops))) t)
+    (t (lfp-x64-reads-src-p (cdr ops) srcm))))
+
+;; CFG-path-aware abstract interpreter over x86-64 `rt_lib_set_init_err` for a specific input class `ic`
+;; (`"null"`, `"empty"`, or `"nonempty"`):
+;; - Proves the empty-path offset-0 NUL store targets a register proven to hold `&rt_lib_init_errbuf` (`ebm`).
+;; - Proves exact input-condition branch polarity: `"null"` and `"empty"` MUST reach clear-and-reopen and NEVER
+;;   reach close-and-copy; `"nonempty"` MUST reach close-and-copy (>= 2 distinct store PCs) and NEVER clear-and-reopen.
+(def- lfp-cfg-init-err ((wl (list any)) (insns (map i64 any)) (n i64) (pcm (map str i64)) (vis (map str bool))
+                        (eb-relocs (list str)) (ic str)
+                        (reopen bool) (close bool) (eret bool) (nret bool) (pst (map i64 bool))) -> bool
+  (if (null wl)
+    (if (equal ic "nonempty")
+      (and close nret (not reopen) (not eret) (fx>= (map-len pst) 2))
+      (and reopen eret (not close) (not nret)))
+    (let* ((st (car wl)) (rest (cdr wl))
+           (idx (nth 0 st)) (ph (nth 1 st)) (a0 (nth 2 st)) (a1 (nth 3 st))
+           (zm (nth 4 st)) (nzm (nth 5 st)) (ebm (nth 6 st)) (srcm (nth 7 st)) (zc (nth 8 st))
+           (key (cat (str idx) "|" ph "|" a0 "|" a1 "|" (str zm) "|" (str nzm) "|" (str ebm) "|" (str srcm) "|" (str zc))))
+      (cond
+        ((has vis key) (lfp-cfg-init-err rest insns n pcm vis eb-relocs ic reopen close eret nret pst))
+        ((or (fx< idx 0) (fx>= idx n)) nil)
+        (t
+         (let* ((vis2 (put vis key t))
+                (ins (get insns idx))
+                (kind (nth 1 ins)) (tgt (nth 2 ins))
+                (na0 (lfp-apply-act a0 (nth 3 ins)))
+                (na1 (lfp-apply-act a1 (nth 4 ins)))
+                (op (nth 5 ins)) (ops (nth 6 ins)) (st-r (nth 7 ins)) (st-b (nth 8 ins)) (reloc (nth 9 ins))
+                (is-eb-lea (lfp-x64-is-eb-lea-p op ops reloc eb-relocs))
+                (null-deref (and (equal ic "null") (not (s/starts-with op "lea")) (lfp-x64-reads-src-p ops srcm)))
+                (nzm2 (lfp-x64-zmask-upd zm op ops srcm ic))
+                (nnzm (lfp-x64-nzmask-upd nzm op ops srcm ic is-eb-lea))
+                (nebm (lfp-x64-ebmask-upd ebm op ops is-eb-lea))
+                (nsrcm (lfp-x64-srcmask-upd srcm op ops))
+                (nzc (lfp-x64-zcmp-upd zc op ops srcm))
+                (is-nul0 (and (lfp-mask-has ebm st-b)
+                              (or (equal kind "st-nul0-imm")
+                                  (and (equal kind "st-byte0-reg") (lfp-mask-has zm st-r)))))
+                (is-st (or (equal kind "st-nul0-imm") (equal kind "st-byte0-reg") (equal kind "st-any"))))
+           (cond
+             (null-deref nil)
+             (is-st
+              (cond
+                ((and (equal ph "init") (not (equal ic "nonempty")) is-nul0)
+                 (lfp-cfg-init-err (cons (list (fx+ idx 1) "empty-nul0" na0 na1 nzm2 nnzm nebm nsrcm nzc) rest)
+                   insns n pcm vis2 eb-relocs ic reopen close eret nret pst))
+                ((or (equal ph "nonempty-gate") (equal ph "nonempty-st"))
+                 (lfp-cfg-init-err (cons (list (fx+ idx 1) "nonempty-st" na0 na1 nzm2 nnzm nebm nsrcm nzc) rest)
+                   insns n pcm vis2 eb-relocs ic reopen close eret nret (put pst idx t)))
+                (t nil)))
+             ((equal kind "upd")
+              (cond
+                ((and (equal a0 "m3") (equal a1 "z0") (equal ph "empty-nul0") (not (equal ic "nonempty")))
+                 (lfp-cfg-init-err (cons (list (fx+ idx 1) "empty-done" "unk" "unk" 0 0 nebm nsrcm -1) rest)
+                   insns n pcm vis2 eb-relocs ic t close eret nret pst))
+                ((and (equal a0 "m1") (equal a1 "c2") (equal ph "init") (equal ic "nonempty"))
+                 (lfp-cfg-init-err (cons (list (fx+ idx 1) "nonempty-gate" "unk" "unk" 0 0 nebm nsrcm -1) rest)
+                   insns n pcm vis2 eb-relocs ic reopen t eret nret pst))
+                (t nil)))
+             ((equal kind "cbr")
+              (let ((tidx (get pcm tgt)))
+                (if (null tidx)
+                  nil
+                  (let* ((is-je (or (equal op "je") (equal op "jz")))
+                         (is-jne (or (equal op "jne") (equal op "jnz")))
+                         (kn-z (cond ((fx>= zc 0) (lfp-mask-has zm zc)) ((fx= zc -2) (equal ic "empty")) (t nil)))
+                         (kn-nz (cond ((fx>= zc 0) (lfp-mask-has nzm zc)) ((fx= zc -2) (equal ic "nonempty")) (t nil)))
+                         (take-t (cond ((and is-je kn-nz) nil) ((and is-jne kn-z) nil) (t t)))
+                         (take-f (cond ((and is-je kn-z) nil) ((and is-jne kn-nz) nil) (t t)))
+                         (zm-t (if (and is-je (fx>= zc 0)) (lfp-mask-set nzm2 zc) nzm2))
+                         (nzm-t (if (and is-jne (fx>= zc 0)) (lfp-mask-set nnzm zc) nnzm))
+                         (zm-f (if (and is-jne (fx>= zc 0)) (lfp-mask-set nzm2 zc) nzm2))
+                         (nzm-f (if (and is-je (fx>= zc 0)) (lfp-mask-set nnzm zc) nnzm))
+                         (wl1 (if take-t (cons (list tidx ph na0 na1 zm-t nzm-t nebm nsrcm -1) rest) rest))
+                         (wl2 (if take-f (cons (list (fx+ idx 1) ph na0 na1 zm-f nzm-f nebm nsrcm -1) wl1) wl1)))
+                    (lfp-cfg-init-err wl2 insns n pcm vis2 eb-relocs ic reopen close eret nret pst)))))
+             ((equal kind "ubr")
+              (let ((tidx (get pcm tgt)))
+                (if (null tidx)
+                  (cond
+                    ((equal ph "empty-done") (lfp-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close t nret pst))
+                    ((equal ph "nonempty-st") (lfp-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close eret t pst))
+                    (t nil))
+                  (lfp-cfg-init-err (cons (list tidx ph na0 na1 nzm2 nnzm nebm nsrcm nzc) rest)
+                    insns n pcm vis2 eb-relocs ic reopen close eret nret pst))))
+             ((equal kind "ret")
+              (cond
+                ((equal ph "empty-done") (lfp-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close t nret pst))
+                ((equal ph "nonempty-st") (lfp-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close eret t pst))
+                (t nil)))
+             (t (lfp-cfg-init-err (cons (list (fx+ idx 1) ph na0 na1 nzm2 nnzm nebm nsrcm nzc) rest)
+                  insns n pcm vis2 eb-relocs ic reopen close eret nret pst)))))))))
+
+;; Insert a synthetic 32-bit self-move (`mov %r14d,%r14d` or matching 32-bit subreg of the NUL-store base)
+;; immediately before the empty-path offset-0 NUL store in `rows`, returning `(cons injected-p mutated-rows)`.
+(def- lfp-inject-x64-trunc32 ((rows (list str)) (done bool) (acc (list str))) -> (pair bool (list str))
+  (if (null rows)
+    (cons done (reverse acc))
+    (let* ((ln (car rows))
+           (cidx (if done -1 (s/index-of ln ":"))))
+      (if (or done (fx< cidx 0) (s/contains ln "R_X86_64_") (s/contains ln "IMAGE_REL_AMD64_"))
+        (lfp-inject-x64-trunc32 (cdr rows) done (cons ln acc))
+        (let* ((pc (lfp-norm-hex (sub ln 0 cidx)))
+               (rhs (s/trim (lfp-strip-hash (sub ln (fx+ cidx 1) (len ln)))))
+               (toks (lfp-x64-strip-pfx (s/split-ws rhs)))
+               (op (if (pairp toks) (car toks) ""))
+               (ops-ns (if (pairp toks) (lfp-concat-all (cdr toks) "") ""))
+               (ops (lfp-att-split-top ops-ns 0 (len ops-ns) 0 0 nil))
+               (sti (lfp-x64-store-info op ops))
+               (stk (nth 0 sti))
+               (st-b (nth 2 sti)))
+          (if (and (or (equal stk "st-nul0-imm") (equal stk "st-byte0-reg")) (fx>= st-b 0) (fx< st-b 16))
+            (let* ((r32 (lfp-x64-reg32-name st-b))
+                   (trunc-ln (cat "    " pc ":\tmov\t" r32 "," r32))
+                   (st-ln (cat "    ffff:\t" rhs)))
+              (lfp-inject-x64-trunc32 (cdr rows) t (cons st-ln (cons trunc-ln acc))))
+            (lfp-inject-x64-trunc32 (cdr rows) nil (cons ln acc))))))))
+
+;; Verify `rt_lib_set_init_err` control-flow structure, entry guard, `&rt_lib_init_errbuf` destination provenance,
+;; input-condition branch polarity (NULL / "" / non-empty), gate masks, and store ordering (GNU + LLVM objdump).
+(def lfp-init-err-order-p ((rows (list str)) (eb-relocs (list str))) -> bool
+  (let* ((pr (lfp-parse-x64-fn rows 0 (map) (map) 0 nil nil))
+         (insns (nth 0 pr)) (n (nth 1 pr)) (pcm (nth 2 pr))
+         (u-cnt (nth 3 pr)) (cbr-ok (nth 4 pr))
+         (rdi-bit (fxshl 1 7)))
+    (and (fx> n 0) (fx= u-cnt 2) cbr-ok
+         (lfp-cfg-init-err (list (list 0 "init" "unk" "unk" rdi-bit 0 0 rdi-bit -1))
+           insns n pcm (map) eb-relocs "null" nil nil nil nil (map))
+         (lfp-cfg-init-err (list (list 0 "init" "unk" "unk" 0 rdi-bit 0 rdi-bit -1))
+           insns n pcm (map) eb-relocs "empty" nil nil nil nil (map))
+         (lfp-cfg-init-err (list (list 0 "init" "unk" "unk" 0 rdi-bit 0 rdi-bit -1))
+           insns n pcm (map) eb-relocs "nonempty" nil nil nil nil (map)))))
+
+;; True when an x86-64 instruction stores a constant in `imms` (or a register in `cm`) to non-stack memory.
+(def- lfp-x64-store-const-p ((op str) (ops (list str)) (imms (list str)) (cm i64)) -> bool
+  (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))
+       (or (equal op "mov") (equal op "movq") (equal op "movl"))
+       (lfp-x64-nonstack-mem-p (nth 1 ops))
+       (let ((src (car ops)))
+         (or (not (null (member src imms)))
+             (lfp-mask-has cm (lfp-x64-gpr-id src))))))
+
+;; CFG-path-aware verifier for `rt_lib_shutdown` / `rt_acr_lib_shutdown`:
+;; requires that EVERY path reaching a checked non-stack state store (`3` if `chk-st3`, `-2` if `chk-stm2`) has first
+;; executed `rt_lib_leaf_gate_upd(-2, 0)` (closing bit 0) in the same lock-held critical section without an intervening
+;; reopen or `rt_lib_lock_release`, and that at least `min-st` distinct verified state-store PCs are reachable.
+(def- lfp-cfg-shutdown ((wl (list any)) (insns (map i64 any)) (n i64) (pcm (map str i64)) (vis (map str bool))
+                        (chk-st3 bool) (chk-stm2 bool) (min-st i64) (st-pcs (map i64 bool))) -> bool
+  (if (null wl)
+    (fx>= (map-len st-pcs) min-st)
+    (let* ((st (car wl)) (rest (cdr wl))
+           (idx (nth 0 st)) (closed (nth 1 st)) (a0 (nth 2 st)) (a1 (nth 3 st)) (c3m (nth 4 st)) (cm2m (nth 5 st))
+           (key (cat (str idx) "|" (if closed "1" "0") "|" a0 "|" a1 "|" (str c3m) "|" (str cm2m))))
+      (cond
+        ((has vis key) (lfp-cfg-shutdown rest insns n pcm vis chk-st3 chk-stm2 min-st st-pcs))
+        ((or (fx< idx 0) (fx>= idx n)) nil)
+        (t
+         (let* ((vis2 (put vis key t))
+                (ins (get insns idx))
+                (kind (nth 1 ins)) (tgt (nth 2 ins))
+                (na0 (lfp-apply-act a0 (nth 3 ins)))
+                (na1 (lfp-apply-act a1 (nth 4 ins)))
+                (op (nth 5 ins)) (ops (nth 6 ins))
+                (imms3 (list "$0x3" "$3"))
+                (immsm2 (list "$-0x2" "$-2" "$0xfffffffffffffffe"))
+                (nc3 (lfp-x64-cmask-upd c3m op ops imms3))
+                (ncm2 (lfp-x64-cmask-upd cm2m op ops immsm2))
+                (is-st3 (and chk-st3 (lfp-x64-store-const-p op ops imms3 c3m)))
+                (is-stm2 (and chk-stm2 (lfp-x64-store-const-p op ops immsm2 cm2m))))
+           (cond
+             ((equal kind "upd")
+              (let ((c2 (and (equal a0 "m2") (equal a1 "z0"))))
+                (lfp-cfg-shutdown (cons (list (fx+ idx 1) c2 "unk" "unk" 0 0) rest) insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs)))
+             ((equal kind "rel")
+              (lfp-cfg-shutdown (cons (list (fx+ idx 1) nil "unk" "unk" 0 0) rest) insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs))
+             ((equal kind "call")
+              (lfp-cfg-shutdown (cons (list (fx+ idx 1) closed "unk" "unk" 0 0) rest) insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs))
+             ((or is-st3 is-stm2)
+              (if (not closed)
+                nil
+                (lfp-cfg-shutdown (cons (list (fx+ idx 1) closed na0 na1 nc3 ncm2) rest)
+                  insns n pcm vis2 chk-st3 chk-stm2 min-st (put st-pcs idx t))))
+             ((equal kind "cbr")
+              (let ((tidx (get pcm tgt)))
+                (if (null tidx)
+                  nil
+                  (lfp-cfg-shutdown
+                    (cons (list (fx+ idx 1) closed na0 na1 nc3 ncm2) (cons (list tidx closed na0 na1 nc3 ncm2) rest))
+                    insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs))))
+             ((equal kind "ubr")
+              (let ((tidx (get pcm tgt)))
+                (if (null tidx)
+                  (lfp-cfg-shutdown rest insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs)
+                  (lfp-cfg-shutdown (cons (list tidx closed na0 na1 nc3 ncm2) rest) insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs))))
+             ((equal kind "ret") (lfp-cfg-shutdown rest insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs))
+             (t (lfp-cfg-shutdown (cons (list (fx+ idx 1) closed na0 na1 nc3 ncm2) rest) insns n pcm vis2 chk-st3 chk-stm2 min-st st-pcs)))))))))
+
+;; Verify shutdown closes `rt_lib_leaf_gate` bit 0 (`-2, 0`) BEFORE publishing checked state transitions (`3` / `-2`).
+(def lfp-shutdown-gate-before-st-p ((rows (list str)) (chk-st3 bool) (chk-stm2 bool) (min-st i64)) -> bool
+  (let* ((pr (lfp-parse-x64-fn rows 0 (map) (map) 0 nil nil))
+         (insns (nth 0 pr)) (n (nth 1 pr)) (pcm (nth 2 pr)))
+    (and (fx> n 0)
+         (lfp-cfg-shutdown (list (list 0 nil "unk" "unk" 0 0)) insns n pcm (map) chk-st3 chk-stm2 min-st (map)))))
+
 ;; Run the regression checks D1, L1, L2 and T1 in tmp, returning the final counters.
 (def lfp-regression ((alien str) (tmp str)) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((src (cat tmp "/lfp_lib.aln"))
          (obj (cat tmp "/lfp_x64.o"))
+         (acr-obj (cat tmp "/lfp_acr_x64.o"))
          (_w (write-file src (lfp-lib-src)))
          (gcc (sh/which "gcc"))
-         (objdump (sh/which "objdump"))
+         (objdump (let ((v (sh/getenv "OBJDUMP")))
+                    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v (sh/which "objdump"))))
+         (objcopy (let ((lo (sh/which "llvm-objcopy"))) (if (null lo) (sh/which "objcopy") lo)))
          (u1 (lfp-run "leaf proof selftest" (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-leaf-selftest")))
          (stu (lfp-check (cons 0 0) "U1-leaf-proof-selftest-hostile-ir" (and (fx= (nth 0 u1) 0) (s/contains (nth 1 u1) "OK"))))
          (r0 (lfp-run "compile x86-64 --lib" (list alien "--target" "x86-64-linux" "--out-obj" obj "--lib" "--file" src)))
          (st0 (lfp-check stu "C0-x86-64-lib-obj-compiles" (fx= (nth 0 r0) 0)))
          (st1 (if (null objdump)
                 (lfp-skip st0 "D1-disassembly" "objdump")
-                (let* ((d (lfp-run "objdump" (list objdump "-d" "--no-show-raw-insn" obj)))
-                       (ls (s/split-lines (nth 1 d))))
-                  (lfp-stk-checks (lfp-t2-checks (lfp-dis-checks (lfp-dis-checks st0 ls (lfp-leaf-syms) t "D1-leaf-entry-") ls (lfp-gen-syms) nil
-                    "D1-general-trampoline-") ls (lfp-t2-syms)) ls (lfp-stk-syms)))))
+                (let* ((d (lfp-run "objdump" (list objdump "-d" "-r" "--no-show-raw-insn" obj)))
+                       (dt (lfp-run "objdump -t" (list objdump "-t" obj)))
+                       (ls (s/split-lines (nth 1 d)))
+                       (eb-relocs (lfp-x64-sym-relocs (s/split-lines (nth 1 dt)) "rt_lib_init_errbuf"))
+                       (ie-body (lfp-fn-body ls "rt_lib_set_init_err" nil nil))
+                       (ie-ok (lfp-init-err-order-p ie-body eb-relocs))
+                       (ie-mut (lfp-inject-x64-trunc32 ie-body nil nil))
+                       (ie-trunc-rej (and (car ie-mut) (not (lfp-init-err-order-p (cdr ie-mut) eb-relocs))))
+                       (sd-ok (lfp-shutdown-gate-before-st-p (lfp-fn-body ls "rt_lib_shutdown" nil nil) t nil 1))
+                       (s1a0 (lfp-check
+                               (lfp-stk-checks (lfp-t2-checks (lfp-dis-checks (lfp-dis-checks st0 ls (lfp-leaf-syms) t "D1-leaf-entry-") ls (lfp-gen-syms) nil
+                                 "D1-general-trampoline-") ls (lfp-t2-syms)) ls (lfp-stk-syms))
+                               "D1-rt-lib-set-init-err-gate-before-write" ie-ok))
+                       (s1a (lfp-check s1a0 "D1-rt-lib-set-init-err-rejects-32bit-trunc" ie-trunc-rej))
+                       (s1b (lfp-check s1a "D1-rt-lib-shutdown-gate-before-state3" sd-ok))
+                       (ra (lfp-run "compile x86-64 --acr --lib" (list alien "--target" "x86-64-linux" "--acr" "--out-obj" acr-obj "--lib" "--file" src)))
+                       (s1c (lfp-check s1b "D1-acr-lib-obj-compiles" (fx= (nth 0 ra) 0))))
+                  (if (not (fx= (nth 0 ra) 0))
+                    s1c
+                    (let* ((da (lfp-run "objdump acr" (list objdump "-d" "-r" "--no-show-raw-insn" acr-obj)))
+                           (lsa (s/split-lines (nth 1 da)))
+                           (acr-sd-ok (lfp-shutdown-gate-before-st-p (lfp-fn-body lsa "rt_acr_lib_shutdown" nil nil) t t 2)))
+                      (lfp-check s1c "D1-acr-rt-lib-shutdown-gate-before-state3-and-m2" acr-sd-ok))))))
          (st2 (if (null gcc)
                 (lfp-skip st1 "L1/L2-live-c-host" "gcc")
                 (let* ((host-c (cat tmp "/lfp_host.c"))
+                       (probe-obj (cat tmp "/lfp_x64_probe.o"))
                        (exe (cat tmp "/lfp_host"))
                        (exe-sem (cat tmp "/lfp_host_sem"))
                        (_c (write-file host-c (lfp-host-c)))
-                       (rg (lfp-run "gcc host" (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe host-c obj "-lm" "-pthread")))
-                       (rs (lfp-run "gcc host sem" (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-DLFP_SEM_ONLY" "-o" exe-sem host-c obj
-                                                      "-lm" "-pthread")))
-                       (s0 (lfp-check st1 "L0-c-host-builds" (and (fx= (nth 0 rg) 0) (fx= (nth 0 rs) 0))))
-                       (rr (if (fx= (nth 0 rg) 0) (lfp-run "run host" (list "timeout" "120" exe)) rg))
-                       (s1 (lfp-marker-checks s0 (nth 1 rr) (lfp-scenarios) "L1-"))
-                       (s2 (lfp-check s1 "L1-all-ok-exit-0" (and (fx= (nth 0 rr) 0) (s/contains (nth 1 rr) "ALL_OK"))))
-                       (rm (if (fx= (nth 0 rs) 0) (lfp-run "run host sem" (list "timeout" "120" exe-sem)) rs)))
-                  (lfp-check s2 "L2-semantics-only-all-ok" (and (fx= (nth 0 rm) 0) (s/contains (nth 1 rm) "ALL_OK"))))))
+                       (oc-rc (if (null objcopy)
+                                -1
+                                (nth 0 (lfp-run "objcopy globalize"
+                                         (list objcopy "--globalize-symbol=rt_lib_set_init_err" obj probe-obj))))))
+                  (if (and (not (null objcopy)) (not (fx= oc-rc 0)))
+                    (lfp-check st1 "L0-objcopy-globalize-rt-lib-set-init-err" nil)
+                    (let* ((oc-ok (and (not (null objcopy)) (fx= oc-rc 0)))
+                           (link-obj (if oc-ok probe-obj obj))
+                           (pflag (if oc-ok (list "-DLFP_HAS_INIT_ERR_PROBE") nil))
+                           (rg (lfp-run "gcc host" (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra") (append pflag (list "-o" exe host-c link-obj "-lm" "-pthread")))))
+                           (rs (lfp-run "gcc host sem" (append (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-DLFP_SEM_ONLY") (append pflag (list "-o" exe-sem host-c link-obj "-lm" "-pthread")))))
+                           (s0 (lfp-check st1 "L0-c-host-builds" (and (fx= (nth 0 rg) 0) (fx= (nth 0 rs) 0))))
+                           (rr (if (fx= (nth 0 rg) 0) (lfp-run "run host" (list "timeout" "120" exe)) rg))
+                           (s1a (lfp-marker-checks s0 (nth 1 rr) (if oc-ok (lfp-scenarios) (lfp-scenarios-base)) "L1-"))
+                           (s1 (if oc-ok s1a (lfp-skip s1a "L1-S10_INIT_ERR_CLEAR_PROBE" "llvm-objcopy/objcopy")))
+                           (s2 (lfp-check s1 "L1-all-ok-exit-0" (and (fx= (nth 0 rr) 0) (s/contains (nth 1 rr) "ALL_OK"))))
+                           (rm (if (fx= (nth 0 rs) 0) (lfp-run "run host sem" (list "timeout" "120" exe-sem)) rs)))
+                      (lfp-check s2 "L2-semantics-only-all-ok" (and (fx= (nth 0 rm) 0) (s/contains (nth 1 rm) "ALL_OK"))))))))
          (st3 (lfp-other-target st2 alien tmp src "aarch64-linux" t nil objdump))
          (st4 (lfp-other-target st3 alien tmp src "x86-64-linux-android" t nil objdump))
-         (st5 (lfp-other-target st4 alien tmp src "x86-64-pc-windows-msvc" t nil objdump)))
-    (lfp-other-target st5 alien tmp src "x86-64-linux" nil t objdump)))
+         (st5 (lfp-other-target st4 alien tmp src "x86-64-pc-windows-msvc" t nil objdump))
+         (st5b (if (null objdump)
+                 st5
+                 (let* ((wobj (cat tmp "/lfp_x86-64-pc-windows-msvc_lib.o"))
+                        (dw (lfp-run "objdump win64" (list objdump "-d" "-r" "--no-show-raw-insn" wobj)))
+                        (lsw (s/split-lines (nth 1 dw)))
+                        (wsd-ok (and (fx= (nth 0 dw) 0)
+                                     (lfp-shutdown-gate-before-st-p (lfp-fn-body lsw "rt_lib_shutdown" nil nil) nil t 2))))
+                   (lfp-check st5 "D1-win64-rt-lib-shutdown-gate-before-state-m2" wsd-ok)))))
+    (lfp-other-target st5b alien tmp src "x86-64-linux" nil t objdump)))
 
 ;; Parse `BENCH <name> <ps>` lines of one bench run into acc (name -> list of picoseconds), keeping CHECKSUM last.
 (def lfp-parse-bench ((lines (list str)) (acc (map str any))) -> (map str any)
@@ -390,6 +1105,7 @@
     "(def gen-seven ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64\n"
     "  (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) g)))\n"
     "(export-c \"leaf_add1\" leaf-add1 ((x i64)) -> i64)\n"
+    "(export-c \"leaf_add1_oe\" leaf-add1 ((x i64)) -> i64 :on-error -777)\n"
     "(export-c \"leaf_fma\" leaf-fma ((a i64) (b i64) (c i64)) -> i64)\n"
     "(export-c \"leaf_bitops\" leaf-bitops ((a i64) (b i64)) -> i64)\n"
     "(export-c \"leaf_id\" leaf-id ((x i64)) -> i64)\n"
@@ -431,7 +1147,11 @@
     "int32_t alien_lib_shutdown(void);\n"
     "int32_t alien_lib_thread_detach(void);\n"
     "const char *alien_last_error(void);\n"
+    "#ifdef LFP_HAS_INIT_ERR_PROBE\n"
+    "void rt_lib_set_init_err(const char *);\n"
+    "#endif\n"
     "int64_t leaf_add1(int64_t);\n"
+    "int64_t leaf_add1_oe(int64_t);\n"
     "int64_t leaf_fma(int64_t, int64_t, int64_t);\n"
     "int64_t leaf_bitops(int64_t, int64_t);\n"
     "int64_t leaf_id(int64_t);\n"
@@ -662,6 +1382,7 @@
     "  CHECK(P1(leaf_bool, 0) == 0 && FAST());\n"
     "  CHECK(P1(leaf_not, 0) == 1 && FAST());\n"
     "  CHECK(P1(leaf_not, 1) == 0 && FAST());\n"
+    "  CHECK((int64_t)P1(leaf_add1_oe, 5) == 6 && FAST());\n"
     "  CHECK(alien_last_error() == NULL);\n"
     "  SCEN(\"S1_FAST_VALUES\");\n"
     "  /* === S2: out-of-range scalars fall back to the general path with unchanged semantics; err_active stays exact === */\n"
@@ -769,6 +1490,27 @@
     "    CHECK(P1(leaf_add1, 11) == 12 && FAST());\n"
     "  }\n"
     "  SCEN(\"S7_THREADS\");\n"
+    "  /* === S10: live rt_lib_set_init_err clear/reopen probe (kills redirected-clear and inverted-predicate mutants) === */\n"
+    "#ifdef LFP_HAS_INIT_ERR_PROBE\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  CHECK(P1(leaf_add1, 41) == 42 && FAST());\n"
+    "  rt_lib_set_init_err(\"previous error\");\n"
+    "  { const char *e = alien_last_error(); CHECK(e != NULL && strcmp(e, \"previous error\") == 0); }\n"
+    "  CHECK(P1(leaf_add1, 41) == 42 && SLOW());\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  rt_lib_set_init_err(NULL);\n"
+    "  CHECK(alien_last_error() == NULL);\n"
+    "  CHECK(P1(leaf_add1, 41) == 42 && FAST());\n"
+    "  rt_lib_set_init_err(\"second error\");\n"
+    "  { const char *e = alien_last_error(); CHECK(e != NULL && strcmp(e, \"second error\") == 0); }\n"
+    "  CHECK(P1(leaf_add1, 41) == 42 && SLOW());\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  rt_lib_set_init_err(\"\");\n"
+    "  CHECK(alien_last_error() == NULL);\n"
+    "  CHECK(P1(leaf_add1, 41) == 42 && FAST());\n"
+    "  CHECK(P1(gen_alloc, 1) == 1 && SLOW());\n"
+    "  SCEN(\"S10_INIT_ERR_CLEAR_PROBE\");\n"
+    "#endif\n"
     "  /* === S8: a fresh pthread only takes the leaf entry (never attaches a TC), so shutdown succeeds with it alive === */\n"
     "  {\n"
     "    pthread_t w;\n"
@@ -789,17 +1531,21 @@
     "    pthread_cond_broadcast(&cv);\n"
     "    pthread_mutex_unlock(&mu);\n"
     "    CHECK(pthread_join(w, NULL) == 0);\n"
+    "    if (shut_rc != 0) shut_rc = alien_lib_shutdown();\n"
+    "    CHECK(shut_rc == 0);\n"
     "  }\n"))
 
 ;; Part 5 of 5 of lfp-host-c.
 (def- lfp-host-c-5 () -> str
   (cat
     "  SCEN(\"S8_FRESH_THREAD_NO_TC\");\n"
-    "  /* === S9: after alien_lib_shutdown() the guard fails closed to the general path, which reports the shutdown === */\n"
-    "  if (shut_rc == 0) {\n"
-    "    CHECK(P1(leaf_add1, 5) == 0 && SLOW());\n"
-    "    CHECK(alien_last_error() != NULL);\n"
-    "  }\n"
+    "  /* === S9: after alien_lib_thread_detach() + alien_lib_shutdown() the leaf gate fails closed to the slow path,\n"
+    "     returning :on-error and setting alien_last_error() (kills any mutant removing rt_lib_leaf_gate_upd(-2, 0)) === */\n"
+    "  CHECK(shut_rc == 0);\n"
+    "  CHECK(P1(leaf_add1, 5) == 0 && SLOW());\n"
+    "  CHECK(alien_last_error() != NULL);\n"
+    "  CHECK((int64_t)P1(leaf_add1_oe, 5) == -777 && SLOW());\n"
+    "  CHECK(alien_last_error() != NULL);\n"
     "  SCEN(\"S9_AFTER_SHUTDOWN\");\n"
     "  if (fails == 0) printf(\"ALL_OK\\n\");\n"
     "  return fails == 0 ? 0 : 1;\n"
