@@ -1252,7 +1252,9 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             return -1
         }
     case 101:
-        if (nm == "rt_b_eq" || nm == "rt_b_equal" || nm == "rt_b_elt") {
+        if nm == "rt_b_error_str" {
+            return 1
+        } else if (nm == "rt_b_eq" || nm == "rt_b_equal" || nm == "rt_b_elt") {
             return 2
         } else if nm == "rt_b_ext_bytes_f32_beam_search" {
             return 4

@@ -1540,22 +1540,37 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 		ins := alVecRef(insts, i)
 		op0 := xaAirInstOp(ins)
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
-		c0 := func() any { if (alLen(op) > 2) { return alAt(op, 0) }; return 0 }()
-		c2 := func() any { if (alLen(op) > 2) { return alAt(op, 2) }; return 0 }()
-		if (!(((c0 == 104) && (c2 == 99)) ||
-			((c0 == 108) &&
-				((c2 == 118) ||
-					(c2 == 97) ||
-					(c2 == 101) ||
-					(c2 == 110) ||
-					(c2 == 103) ||
-					(c2 == 108) ||
-					(c2 == 116))))) {
+		olen := alLen(op)
+		c0 := func() any { if (olen >= 4) { return alAt(op, 0) }; return 0 }()
+		i1 := alWrap((i + 1))
+		if ((c0 == 104) && (olen == 7) && alEqual(op, "h.const")) {
+			dsts := xaAirInstDsts(ins)
+			args := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirInstArgs(ins) }; return nil }()
+			zh := (pairp(args) &&
+				(alTail(args) == nil) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")) &&
+				alEqual(xaAirVOpArg1(alHead(args)), 0))
 			return xaAirOptLSbposPrescanU(
 				rpo,
 				blocks,
 				insts,
-				alWrap((i + 1)),
+				i1,
+				ni,
+				hasCand,
+				hasSb,
+				func() any { if alTruthy(zh) { return alPut(zeroM, xaAirVDstName(alHead(dsts)), true) }; return zeroM }(),
+				vbM,
+				a7M,
+				fixM,
+				nfixM,
+				gt0M,
+			)
+		} else if (!(c0 == 108)) {
+			return xaAirOptLSbposPrescanU(
+				rpo,
+				blocks,
+				insts,
+				i1,
 				ni,
 				hasCand,
 				hasSb,
@@ -1567,58 +1582,141 @@ func xaAirOptLSbposPrescanU(rpo any, blocks []any, insts any, i int64, ni int64,
 				gt0M,
 			)
 		} else {
-			dsts := xaAirInstDsts(ins)
-			d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
-			args := xaAirInstArgs(ins)
-			zHit := ((!(d0 == nil)) &&
-				(c0 == 104) &&
-				alEqual(op, "h.const") &&
-				pairp(args) &&
-				(alTail(args) == nil) &&
-				alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")) &&
-				alEqual(xaAirVOpArg1(alHead(args)), 0))
-			vbHit := ((!(d0 == nil)) &&
-				(c2 == 118) &&
-				alEqual(op, "l.val.bits") &&
-				pairp(args) &&
-				(alTail(args) == nil) &&
-				alEq(xaAirVOpTag(alHead(args)), alSym("var")))
-			var vb1 map[any]any = func() any { if alTruthy(vbHit) { return alPut(vbM, d0, xaAirVOpArg1(alHead(args))) }; return vbM }() // !unique
-			a7v := func() any { if ((!(d0 == nil)) && (c2 == 97) && alEqual(op, "l.and")) { return xaAirOptLSbposVarImm(args, 7) }; return nil }()
-			var a71 map[any]any = func() any { if ((!(a7v == nil)) && alHas(vb1, a7v)) { return alPut(a7M, d0, alGet(vb1, a7v)) }; return a7M }() // !unique
-			eq0v := func() any { if ((!(d0 == nil)) && (c2 == 101) && alEqual(op, "l.eq")) { return xaAirOptLSbposVarImm(args, 0) }; return nil }()
-			fixVal := func() any { if (!(eq0v == nil)) { return alGet(a71, eq0v) }; return nil }()
-			fixHit := (!(fixVal == nil))
-			ne0v := func() any { if ((!(d0 == nil)) && (c2 == 110) && alEqual(op, "l.ne")) { return xaAirOptLSbposVarImm(args, 0) }; return nil }()
-			nfixVal := func() any { if (!(ne0v == nil)) { return alGet(a71, ne0v) }; return nil }()
-			nfixHit := (!(nfixVal == nil))
-			gtv := func() any { if (((c2 == 103) || (c2 == 108)) && (!(d0 == nil))) { return xaAirOptLSbposGt0Var(op, args) }; return nil }()
-			sbHit := alAnd((c2 == 116), func() any { return xaAirOptLSbposTcSbP(op, args, xaAirInstAttrs(ins)) })
-			return xaAirOptLSbposPrescanU(
-				rpo,
-				blocks,
-				insts,
-				alWrap((i + 1)),
-				ni,
-				alOr(
+			__xar_case_k := alAt(op, 2)
+			switch __xar_case_k {
+			case 118:
+				dsts := func() any { if ((olen == 10) && alEqual(op, "l.val.bits")) { return xaAirInstDsts(ins) }; return nil }()
+				args := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirInstArgs(ins) }; return nil }()
+				vh := (pairp(args) && (alTail(args) == nil) && alEq(xaAirVOpTag(alHead(args)), alSym("var")))
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
 					hasCand,
+					hasSb,
+					zeroM,
+					func() any { if alTruthy(vh) { return alPut(vbM, xaAirVDstName(alHead(dsts)), xaAirVOpArg1(alHead(args))) }; return vbM }(),
+					a7M,
+					fixM,
+					nfixM,
+					gt0M,
+				)
+			case 97:
+				dsts := func() any { if ((olen == 5) && (alLen(vbM) > 0) && alEqual(op, "l.and")) { return xaAirInstDsts(ins) }; return nil }()
+				a7v := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirOptLSbposVarImm(xaAirInstArgs(ins), 7) }; return nil }()
+				vbv := func() any { if (a7v == nil) { return nil }; return alGet(vbM, a7v) }()
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
+					hasCand,
+					hasSb,
+					zeroM,
+					vbM,
+					func() any { if (vbv == nil) { return a7M }; return alPut(a7M, xaAirVDstName(alHead(dsts)), vbv) }(),
+					fixM,
+					nfixM,
+					gt0M,
+				)
+			case 101:
+				dsts := func() any { if ((olen == 4) && (alLen(a7M) > 0) && alEqual(op, "l.eq")) { return xaAirInstDsts(ins) }; return nil }()
+				ev := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0) }; return nil }()
+				fv := func() any { if (ev == nil) { return nil }; return alGet(a7M, ev) }()
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
+					alOr(hasCand, func() any { return (!(fv == nil)) }),
+					hasSb,
+					zeroM,
+					vbM,
+					a7M,
+					func() any { if (fv == nil) { return fixM }; return alPut(fixM, xaAirVDstName(alHead(dsts)), fv) }(),
+					nfixM,
+					gt0M,
+				)
+			case 110:
+				dsts := func() any { if ((olen == 4) && (alLen(a7M) > 0) && alEqual(op, "l.ne")) { return xaAirInstDsts(ins) }; return nil }()
+				nv := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0) }; return nil }()
+				nfv := func() any { if (nv == nil) { return nil }; return alGet(a7M, nv) }()
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
+					alOr(hasCand, func() any { return (!(nfv == nil)) }),
+					hasSb,
+					zeroM,
+					vbM,
+					a7M,
+					fixM,
+					func() any { if (nfv == nil) { return nfixM }; return alPut(nfixM, xaAirVDstName(alHead(dsts)), nfv) }(),
+					gt0M,
+				)
+			case 103, 108:
+				dsts := func() any { if (olen == 4) { return xaAirInstDsts(ins) }; return nil }()
+				gv := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirOptLSbposGt0Var(op, xaAirInstArgs(ins)) }; return nil }()
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
+					alOr(hasCand, func() any { return (!(gv == nil)) }),
+					hasSb,
+					zeroM,
+					vbM,
+					a7M,
+					fixM,
+					nfixM,
+					func() any { if (gv == nil) { return gt0M }; return alPut(gt0M, xaAirVDstName(alHead(dsts)), gv) }(),
+				)
+			case 116:
+				sh := alAnd(
+					(olen == 9),
 					func() any {
-						return alOr(
-							sbHit,
-							func() any {
-								return alOr((!(gtv == nil)), func() any { return alOr(fixHit, func() any { return nfixHit }) })
-							},
-						)
+						return xaAirOptLSbposTcSbP(op, xaAirInstArgs(ins), xaAirInstAttrs(ins))
 					},
-				),
-				alOr(hasSb, func() any { return sbHit }),
-				func() any { if alTruthy(zHit) { return alPut(zeroM, d0, true) }; return zeroM }(),
-				vb1,
-				a71,
-				func() any { if alTruthy(fixHit) { return alPut(fixM, d0, fixVal) }; return fixM }(),
-				func() any { if alTruthy(nfixHit) { return alPut(nfixM, d0, nfixVal) }; return nfixM }(),
-				func() any { if (!(gtv == nil)) { return alPut(gt0M, d0, gtv) }; return gt0M }(),
-			)
+				)
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
+					alOr(hasCand, func() any { return sh }),
+					alOr(hasSb, func() any { return sh }),
+					zeroM,
+					vbM,
+					a7M,
+					fixM,
+					nfixM,
+					gt0M,
+				)
+			default:
+				return xaAirOptLSbposPrescanU(
+					rpo,
+					blocks,
+					insts,
+					i1,
+					ni,
+					hasCand,
+					hasSb,
+					zeroM,
+					vbM,
+					a7M,
+					fixM,
+					nfixM,
+					gt0M,
+				)
+			}
 		}
 	} else if (rpo == nil) {
 		return []any{hasCand, zeroM, vbM, fixM, nfixM, gt0M, hasSb}
@@ -3118,17 +3216,7 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 	} else {
 		rr := func() any { if (rrOpt == nil) { return xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) }; return rrOpt }()
 		rpo := alHead(rr)
-		info := xaAirOptLSbposPrescanRpo(
-			rpo,
-			blocks,
-			nil,
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-		)
+		info := xaAirOptLSbposPrescanRpo(rpo, blocks, nil, nil, nil, nil, nil, nil, nil)
 		if (!(alTruthy(nth(0, info)))) {
 			return alCons(blocks, nil)
 		} else {
@@ -6720,7 +6808,7 @@ func xaAirIpaSvnmRtSetFlat(s any, i int64, n int64, m any) any {
 }
 
 func xaAirIpaSvnmX64RtMap() any {
-	s := "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "
+	s := "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "
 	return xaAirIpaSvnmRtSetFlat(s, 0, alLen(s), map[any]any{})
 }
 

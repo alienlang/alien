@@ -710,6 +710,14 @@ fn xa_air_rt_core_io_err_part_1b() -> Val {
         vec![sym("ret")]
     ], vec![
         sym("routine"),
+        "rt_ret_neg1",
+        None,
+        sym("->"),
+        vec![sym("i64")],
+        vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+        vec![sym("ret"), -1]
+    ], vec![
+        sym("routine"),
         "rt_cli_noop_id",
         vec![vec![sym("x"), sym("val")]],
         sym("val"),

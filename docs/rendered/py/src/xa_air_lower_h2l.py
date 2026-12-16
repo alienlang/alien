@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -210,7 +210,13 @@ def xa_air_h2l_st_set_elideu64(st, m):
 
 # Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 def xa_air_h2l_st_o2_p(st):
-    return al_eq(st[5][14], True)
+    v = st[5][14]
+    return (al_eq(v, True) or al_eq(v, sym("o2-wasm")))
+
+# Read whether H->L lowering targets Wasm32 in size or `-O2` mode (`'size-wasm` or `'o2-wasm`).
+def xa_air_h2l_st_wasm_p(st):
+    v = st[5][14]
+    return (al_eq(v, sym("size-wasm")) or al_eq(v, sym("o2-wasm")))
 
 # Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 def xa_air_h2l_st_sz_p(st):

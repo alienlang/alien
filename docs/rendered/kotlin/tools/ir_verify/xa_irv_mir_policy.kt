@@ -1480,6 +1480,9 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
         }
         101L -> {
             when {
+                nm == "rt_b_error_str" -> {
+                    return 1L
+                }
                 (nm == "rt_b_eq" || nm == "rt_b_equal" || nm == "rt_b_elt") -> {
                     return 2L
                 }

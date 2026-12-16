@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 245 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -826,7 +826,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 [[nodiscard]] AlVal xa_air_h2l_st_o2_p(auto st) {
-  return al_eq(al_at_c<14>(al_at_c<5>(st)), true);
+  const auto v = al_at_c<14>(al_at_c<5>(st));
+  return (al_eq(v, true) || al_eq(v, al_sym("o2-wasm")));
+}
+
+/// Read whether H->L lowering targets Wasm32 in size or `-O2` mode (`'size-wasm` or `'o2-wasm`).
+[[nodiscard]] AlVal xa_air_h2l_st_wasm_p(auto st) {
+  const auto v = al_at_c<14>(al_at_c<5>(st));
+  return (al_eq(v, al_sym("size-wasm")) || al_eq(v, al_sym("o2-wasm")));
 }
 
 /// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.

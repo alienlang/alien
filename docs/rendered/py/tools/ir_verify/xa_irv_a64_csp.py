@@ -344,7 +344,10 @@ def xav_a64_csp_noreturn_p(lbl: Any) -> bool:
                                     al_equal(lbl, "rt_sandbox_fuel_err") or
                                     (
                                         al_equal(lbl, "rt_sb_cap_err") or
-                                        (al_equal(lbl, "rt_gc_oom") or al_equal(lbl, "rt_fatal_str"))
+                                        (
+                                            al_equal(lbl, "rt_gc_oom") or
+                                            (al_equal(lbl, "rt_fatal_str") or al_equal(lbl, "rt_b_error_str"))
+                                        )
                                     )
                                 )
                             )
@@ -1152,6 +1155,7 @@ def xav_a64_csp_rt_nhr_excl_p(c: str) -> bool:
                 "rt_b_print",
                 "rt_b_apply",
                 "rt_b_error",
+                "rt_b_error_str",
                 "rt_b_append",
                 "rt_b_funcall",
                 "rt_b_map_new",

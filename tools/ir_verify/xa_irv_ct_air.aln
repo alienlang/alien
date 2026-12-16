@@ -922,7 +922,7 @@
 (def xct-rt-abort-p ((name str)) -> bool
   (and (fx>= (len name) 9) (string-eq-at name 0 "rt_")
        (or (equal name "rt_prim_oob") (equal name "rt_prim_oob_val")
-           (equal name "rt_div_zero") (equal name "rt_b_error")
+           (equal name "rt_div_zero") (equal name "rt_b_error") (equal name "rt_b_error_str")
            (equal name "rt_sb_stack_err") (equal name "rt_sb_cap_err")
            (equal name "rt_sandbox_fuel_err") (equal name "rt_sandbox_stack_err") (equal name "rt_sandbox_mem_err")
            (equal name "rt_gc_oom") (equal name "rt_fatal_str") (equal name "rt_fatal_str_plain")

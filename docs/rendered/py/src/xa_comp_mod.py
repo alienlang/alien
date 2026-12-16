@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2530,14 +2530,9 @@ def xa_m4b_filter_ord(ord, pfx, cmod, live_m, q_m, acc):
             else acc
         ))
 
-# Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
-# compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
-def xa_air_m4b_shake_cmod_lits(cmod, sst, top_cres):
-    m0 = xa_air_m4b_collect_udata_lbls(
-        xa_cmod_xcmdata(cmod),
-        xa_air_m4b_collect_codeacc_lbls(nth(2, sst), {})
-    )
-    live_m = (m0 if (top_cres is None) else xa_m4b_lit_rels(nth(3, top_cres), m0))
+# Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
+# `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
+def xa_obj_shake_cmod_lits_from_refs(cmod, live_m):
     quos0 = xa_cmod_xcmquos(cmod)
     quos1 = xa_m4b_filter_quos(quos0, cmod, live_m, None)
     qs = xa_m4b_scan_qvals(xa_m4b_quos_vals(quos1, None), {}, {}, {})
@@ -2551,4 +2546,14 @@ def xa_air_m4b_shake_cmod_lits(cmod, sst, top_cres):
         strs1 = xa_m4b_filter_ord(xa_cmod_xcmstrord(cmod), "xstr_", cmod, live_m, nth(1, qs), None)
         bigs1 = xa_m4b_filter_ord(xa_cmod_xcmbigord(cmod), "xbig_", cmod, live_m, nth(2, qs), None)
         return xa_cmod_upd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1)
+
+# Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+# compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+def xa_air_m4b_shake_cmod_lits(cmod, sst, top_cres):
+    m0 = xa_air_m4b_collect_udata_lbls(
+        xa_cmod_xcmdata(cmod),
+        xa_air_m4b_collect_codeacc_lbls(nth(2, sst), {})
+    )
+    live_m = (m0 if (top_cres is None) else xa_m4b_lit_rels(nth(3, top_cres), m0))
+    return xa_obj_shake_cmod_lits_from_refs(cmod, live_m)
 

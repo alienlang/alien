@@ -1756,7 +1756,9 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
             }
         }
         101 => {
-            if ((nm == "rt_b_eq") || (nm == "rt_b_equal") || (nm == "rt_b_elt")) {
+            if (nm == "rt_b_error_str") {
+                1
+            } else if ((nm == "rt_b_eq") || (nm == "rt_b_equal") || (nm == "rt_b_elt")) {
                 2
             } else if (nm == "rt_b_ext_bytes_f32_beam_search") {
                 4

@@ -3728,6 +3728,7 @@ func xavAirRtReturnsValP(_ cn: String?, _ sigm: [String: Any]) -> Bool {
 private func xavAirRtTaggedValNameP(_ cn: String?) -> Bool {
     return (stringp(cn) &&
         !(cn == "rt_b_error") &&
+        !(cn == "rt_b_error_str") &&
         (cn == "rt_call_clo" ||
             cn == "rt_call_clo_vec" ||
             (Int64(cn.count) >= 5 && sub(cn, 0, 5) == "rt_b_")))

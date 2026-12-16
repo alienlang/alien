@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1937,6 +1937,37 @@ fn xa_obj_a64_prewarm_init_ir(entry_ir: Val, aead_p: Val, sha_p: Val, in_init: V
     }
 }
 
+/// Collect all string label refs across x86-64 bundle IRs (`entry-ir`..`u-irs`, `init-ir`, `bclo-refs`) onto `seed-m`.
+// local
+fn xa_obj_x64_add_bundle_refs(entry_ir: Val, cb_enter_ir: Val, exp_ir: Val, cb_ir: Val, init_ir: Val, rt_irs: Val, u_irs: Val, bclo_refs: Val, bclo_tbl: Val, seed_m: Val) -> Val {
+    let __th_1 = seed_m;
+    let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+    let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
+    let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
+    let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
+    let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
+    let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
+    let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
+    xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+}
+
+/// Shake dead `xq_*`/`xsym_*`/`xstr_*`/`xbig_*` literals out of x86-64 `cmod` using all refs from `entry-ir`..`rt-irs` and live `xcmdata`.
+// local
+fn xa_obj_x64_shake_lits(cmod: Val, kept_flbls: Val, entry_ir: Val, cb_enter_ir: Val, exp_ir: Val, cb_ir: Val, u_irs: Val, rt_irs: Val, seed_m: Val) -> Val {
+    xa_obj_shake_cmod_lits_from_refs(
+        cmod,
+        {
+            let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(cmod), kept_flbls), seed_m);
+            let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
+            let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
+            let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
+            let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
+            let __th_6 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_5);
+            xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_6)
+        }
+    )
+}
+
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
@@ -1959,21 +1990,24 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let rt_pos = nth(4, hyb);
     let rt_sdefs = nth(5, hyb);
     let rt_cacc = nth(6, hyb);
-    let ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, None);
-    let modf = head(ipr);
-    let init_ir = tail(ipr);
-    let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
     let tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, HashMap::new());
-    let code_refs = {
-        let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), tmpl_refs);
+    let pre_init_refs = {
+        let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(cmod3), kept_flbls), tmpl_refs);
         let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1);
         let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
         let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
         let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
-        let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
-        let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-        let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
-        xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+        let __th_6 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_5);
+        xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_6)
+    };
+    let ipr = xa_obj_x64_init_program_ir_opts(xa_obj_shake_cmod_lits_from_refs(cmod3, pre_init_refs), top_fn, None);
+    let modf = head(ipr);
+    let init_ir = tail(ipr);
+    let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
+    let code_refs = {
+        let __th_1 = pre_init_refs;
+        let __th_2 = xa_obj_x64_collect_ref_lbls(init_ir, __th_1);
+        xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_2)
     };
     let udata0 = xa_build_user_data_shaken_fns_opts(modf, code_refs, kept_fns, kept_flbls, btbl_p);
     let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
@@ -2195,22 +2229,29 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         };
         let eb_roots = (if al_truthy(&(eb_p)) { xa_ffi_eb_rt_roots() } else { None });
         let qs_p = (if al_truthy(&(coff_p)) { (!al_truthy(&(xa_cmod_sandbox_p(cmod2_2)))) } else { None });
+        let cmod2_lits = if (al_truthy(&(uses_jit_p)) || al_truthy(&(qs_p))) {
+            cmod2_2
+        } else {
+            xa_obj_x64_shake_lits(cmod2_2, kept_flbls, entry_ir, cb_enter_ir, exp_ir, cb_ir, u_irs_2, None, HashMap::new())
+        };
         let extra_roots = xa_append_fast(
             eb_roots,
-            xa_obj_rt_roots_for_opts_qs(cmod2_2, lib_p, has_ffi, exact_p, None, qs_p, ir_refs, bclo_flbls)
+            xa_obj_rt_roots_for_opts_qs(cmod2_lits, lib_p, has_ffi, exact_p, None, qs_p, ir_refs, bclo_flbls)
         );
         let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
+        let btbl_p = xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc);
         let obj_alts = if al_truthy(&(uses_jit_p)) {
             None
         } else {
-            xa_air_rt_compact_obj_alts_ext(
+            xa_air_rt_compact_obj_alts_ext_btbl(
                 u_refs0,
                 extra_roots,
                 lib_p,
                 has_ffi,
                 head(ffi_fl),
                 tail(ffi_fl),
-                cmod2_2
+                cmod2_lits,
+                btbl_p
             )
         };
         let link_mode = if al_truthy(&(uses_jit_p)) {
@@ -2223,7 +2264,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             (!al_truthy(&(uses_jit_p))) &&
             (tgt_desc.is_none() || (xa_tgt_name(tgt_desc) == "x86-64-linux")) &&
             al_truthy(&(xa_air_m4b_tmpl_have_p()))) {
-            xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs_2, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
+            xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs_2, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, btbl_p)
         } else {
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode);
             let rt_mod = head(rt_pr);
@@ -2235,11 +2276,16 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             let rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2_2, ra_tgt, tgt_desc);
             let cmod3 = head(rr);
             let rt_irs = tail(rr);
+            let cmod3s = if (al_truthy(&(uses_jit_p)) || al_truthy(&(qs_p))) {
+                cmod3
+            } else {
+                xa_obj_x64_shake_lits(cmod3, kept_flbls, entry_ir, cb_enter_ir, exp_ir, cb_ir, u_irs_2, rt_irs, HashMap::new())
+            };
             let ipr = if ((!tgt_desc.is_none()) && al_truthy(&(xa_tgt_coff_p(tgt_desc)))) {
-                xa_obj_coff_init_program_ir_qs(cmod3, top_fn, tc_r15_p)
+                xa_obj_coff_init_program_ir_qs(cmod3s, top_fn, tc_r15_p)
             } else {
                 {
-                    let p = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p);
+                    let p = xa_obj_x64_init_program_ir_opts(cmod3s, top_fn, tc_r15_p);
                     vec![head(p), tail(p), None]
                 }
             };
@@ -2254,43 +2300,17 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             };
             let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
             let code_refs_nt = if (qs_data.is_none() && (!kept_fns.is_none())) {
-                {
-                    let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), HashMap::new());
-                    let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1);
-                    let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
-                    let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
-                    let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
-                    let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
-                    let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-                    let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs_2, __th_7);
-                    xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
-                }
+                xa_obj_x64_add_bundle_refs(entry_ir_2, cb_enter_ir, exp_ir, cb_ir, init_ir, rt_irs, u_irs_2, bclo_refs, bclo_tbl, xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), HashMap::new()))
             } else {
                 None
             };
             let udata0 = if (!code_refs_nt.is_none()) {
-                xa_build_user_data_shaken_fns_opts(
-                    modf,
-                    code_refs_nt,
-                    kept_fns,
-                    kept_flbls,
-                    xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc)
-                )
+                xa_build_user_data_shaken_fns_opts(modf, code_refs_nt, kept_fns, kept_flbls, btbl_p)
             } else {
                 xa_air_m4b_user_data_qs(modf, qs_data)
             };
             let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
-            let pre_refs = {
-                let __th_1 = xa_obj_x64_collect_ref_lbls(udata, HashMap::new());
-                let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir_2, __th_1);
-                let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
-                let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
-                let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
-                let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
-                let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-                let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs_2, __th_7);
-                xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
-            };
+            let pre_refs = xa_obj_x64_add_bundle_refs(entry_ir_2, cb_enter_ir, exp_ir, cb_ir, init_ir, rt_irs, u_irs_2, bclo_refs, bclo_tbl, xa_obj_x64_collect_ref_lbls(udata, HashMap::new()));
             let tramp_base = xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), uses_jit_p, xa_obj_a64_has_fn_p(rt_fns, "rt_gc_run"), xa_rt_ffi_bmi2_needed_p_fns(rt_fns), pre_refs, tail(pswap));
             let pthr_ir = xa_obj_x64_pthr_ir(win64_p, tc_r15_p, uses_jit_p, pre_refs, sa_p);
             let stub_refs = if al_truthy(&(uses_jit_p)) {
@@ -2645,7 +2665,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         let cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0));
         let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
         let main_ir0 = (if al_truthy(&(lib_p)) { None } else { (if al_truthy(&(apple_p)) { xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) } else { xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes) }) });
-        let u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod1), None);
+        let u_refs0 = xa_air_rt_shake_scan_mod_fns_nofpx(xa_air_mod_funcs(lmod1), None);
         let eb_p = if al_truthy(&(lib_p)) {
             if al_truthy(&(xa_ffi_tgt_has_eb_host_p(tgt_desc))) {
                 if (!al_truthy(&(xa_obj_lmod_opt_size_p(lmod1)))) {
@@ -2666,23 +2686,33 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         } else {
             xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs_2))), HashMap::new(), None)
         };
+        let cmod2_lits = if al_truthy(&(uses_jit_p)) {
+            cmod2_2
+        } else {
+            xa_obj_shake_cmod_lits_from_refs(
+                cmod2_2,
+                xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(cmod2_2), kept_flbls), xa_obj_a64_irs_collect_ref_lbls(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs_2))), HashMap::new()))
+            )
+        };
         let eb_roots = (if al_truthy(&(eb_p)) { xa_ffi_eb_rt_roots() } else { None });
         let extra_roots = xa_append_fast(
             eb_roots,
-            xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2_2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
+            xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2_lits, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
         );
         let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
+        let btbl_p = xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc);
         let obj_alts = if al_truthy(&(uses_jit_p)) {
             None
         } else {
-            xa_air_rt_compact_obj_alts_ext(
+            xa_air_rt_compact_obj_alts_ext_btbl(
                 u_refs0,
                 extra_roots,
                 lib_p,
                 has_ffi,
                 head(ffi_fl),
                 tail(ffi_fl),
-                cmod2_2
+                cmod2_lits,
+                btbl_p
             )
         };
         let link_mode = if al_truthy(&(uses_jit_p)) {
@@ -2707,14 +2737,32 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         let rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt, ((!al_truthy(&(uses_jit_p))) && xa_cmod_sandbox_p(cmod2p).is_none()));
         let cmod3 = head(rr);
         let rt_irs = tail(rr);
-        let ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map);
-        let modf = head(ipr);
-        let init_ir = tail(ipr);
         let t_refs = if al_truthy(&(uses_jit_p)) {
             None
         } else {
             xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs_2, HashMap::new()))
         };
+        let pre_init_refs = if al_truthy(&(uses_jit_p)) {
+            None
+        } else {
+            {
+                let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(cmod3), kept_flbls), t_refs);
+                let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir_2, __th_1);
+                let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
+                xa_obj_a64_collect_ref_lbls(cb_ir, __th_3)
+            }
+        };
+        let ipr = xa_be_a64_init_program_ir(
+            if al_truthy(&(uses_jit_p)) {
+                cmod3
+            } else {
+                xa_obj_shake_cmod_lits_from_refs(cmod3, pre_init_refs)
+            },
+            top_fn,
+            fn_lbl_map
+        );
+        let modf = head(ipr);
+        let init_ir = tail(ipr);
         let bclo_refs = if al_truthy(&(uses_jit_p)) {
             map_keys(bclo_tbl)
         } else {
@@ -2730,22 +2778,13 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             None
         } else {
             {
-                let __th_1 = xa_obj_x64_collect_ref_lbls(xa_filter_xcmdata_live(xa_cmod_xcmdata(modf), kept_flbls), t_refs);
-                let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir_2, __th_1);
-                let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
-                let __th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, __th_3);
-                let __th_5 = xa_obj_a64_collect_ref_lbls(init_ir, __th_4);
-                xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_5)
+                let __th_1 = pre_init_refs;
+                let __th_2 = xa_obj_a64_collect_ref_lbls(init_ir, __th_1);
+                xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_2)
             }
         };
         let udata0 = xa_be_a64_x86data_to_a64_loop(
-            xa_build_user_data_shaken_fns_opts(
-                modf,
-                code_refs,
-                kept_fns,
-                kept_flbls,
-                xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc)
-            ),
+            xa_build_user_data_shaken_fns_opts(modf, code_refs, kept_fns, kept_flbls, btbl_p),
             None
         );
         let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });

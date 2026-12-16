@@ -1857,7 +1857,9 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
     }
     case 101n:
     {
-      if ((al_equal(nm, "rt_b_eq") || al_equal(nm, "rt_b_equal") || al_equal(nm, "rt_b_elt"))) {
+      if (al_equal(nm, "rt_b_error_str")) {
+        return 1n;
+      } else if ((al_equal(nm, "rt_b_eq") || al_equal(nm, "rt_b_equal") || al_equal(nm, "rt_b_elt"))) {
         return 2n;
       } else if (al_equal(nm, "rt_b_ext_bytes_f32_beam_search")) {
         return 4n;

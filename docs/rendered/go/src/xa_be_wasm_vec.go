@@ -1315,7 +1315,7 @@ func xaObjShakeUserLmodPair(lmod any, cmod any, topFn any, fnLblMap any, libP an
 	ufnSet := alTail(idx)
 	lblRev := xaBeWasmUfnLblRev(fnLblMap, mapKeys(fnLblMap), map[any]any{})
 	r0 := xaAirIpaFwdNames(cbs, xaBeWasmExpTargets(exps, nil))
-	r1 := func() any { if (stringp(topFn) && (!(alGet(ufnSet, topFn) == nil))) { return alCons(topFn, r0) }; return r0 }()
+	r1 := func() any { if ((!(xaCmodXcmtops(cmod) == nil)) && stringp(topFn) && (!(alGet(ufnSet, topFn) == nil))) { return alCons(topFn, r0) }; return r0 }()
 	r2 := func() any {
 		if alTruthy(libP) {
 			return r1

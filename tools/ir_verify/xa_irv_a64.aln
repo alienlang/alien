@@ -419,7 +419,7 @@
            (equal lbl "rt_fatal_str")
            (equal lbl "rt_bad_ret")
            (equal lbl "rt_error")
-           (equal lbl "rt_b_error")
+           (equal lbl "rt_b_error") (equal lbl "rt_b_error_str")
            (equal lbl "rt_unwind_return"))))
 
 ;; Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally

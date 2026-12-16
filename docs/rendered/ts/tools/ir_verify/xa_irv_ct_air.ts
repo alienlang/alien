@@ -1830,33 +1830,37 @@ export function xctRtAbortP(name: string): boolean {
                         al_equal(name, "rt_b_error")
                           ? true
                           : (
-                            al_equal(name, "rt_sb_stack_err")
+                            al_equal(name, "rt_b_error_str")
                               ? true
                               : (
-                                al_equal(name, "rt_sb_cap_err")
+                                al_equal(name, "rt_sb_stack_err")
                                   ? true
                                   : (
-                                    al_equal(name, "rt_sandbox_fuel_err")
+                                    al_equal(name, "rt_sb_cap_err")
                                       ? true
                                       : (
-                                        al_equal(name, "rt_sandbox_stack_err")
+                                        al_equal(name, "rt_sandbox_fuel_err")
                                           ? true
                                           : (
-                                            al_equal(name, "rt_sandbox_mem_err")
+                                            al_equal(name, "rt_sandbox_stack_err")
                                               ? true
                                               : (
-                                                al_equal(name, "rt_gc_oom")
+                                                al_equal(name, "rt_sandbox_mem_err")
                                                   ? true
                                                   : (
-                                                    al_equal(name, "rt_fatal_str")
+                                                    al_equal(name, "rt_gc_oom")
                                                       ? true
                                                       : (
-                                                        al_equal(name, "rt_fatal_str_plain")
+                                                        al_equal(name, "rt_fatal_str")
                                                           ? true
                                                           : (
-                                                            al_equal(name, "rt_bad_ret")
+                                                            al_equal(name, "rt_fatal_str_plain")
                                                               ? true
-                                                              : (al_equal(name, "rt_bytes_notstr") ? true : xctRtErrAbortP(name))
+                                                              : (
+                                                                al_equal(name, "rt_bad_ret")
+                                                                  ? true
+                                                                  : (al_equal(name, "rt_bytes_notstr") ? true : xctRtErrAbortP(name))
+                                                              )
                                                           )
                                                       )
                                                   )

@@ -1348,88 +1348,89 @@ fn xa_air_opt_l_sbpos_prescan_u(rpo: Val, blocks: Vec<Val>, insts: Val, i: i64, 
         let ins = al_vec_ref(insts, i);
         let op0 = xa_air_inst_op(ins);
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
-        let c0 = (if (op.len() > 2) { al_at(op, 0) } else { 0 });
-        let c2 = (if (op.len() > 2) { al_at(op, 2) } else { 0 });
-        if (!(((c0 == 104) && (c2 == 99)) ||
-            ((c0 == 108) &&
-                ((c2 == 118) ||
-                    (c2 == 97) ||
-                    (c2 == 101) ||
-                    (c2 == 110) ||
-                    (c2 == 103) ||
-                    (c2 == 108) ||
-                    (c2 == 116))))) {
-            xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, al_wrap((i + 1)), ni, has_cand, has_sb, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
-        } else {
+        let olen = op.len();
+        let c0 = (if (olen >= 4) { al_at(op, 0) } else { 0 });
+        let i1 = al_wrap((i + 1));
+        if ((c0 == 104) && (olen == 7) && (op == "h.const")) {
             let dsts = xa_air_inst_dsts(ins);
-            let d0 = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_v_dst_name(head(dsts)) } else { None });
-            let args = xa_air_inst_args(ins);
-            let z_hit = (
-                (!d0.is_none()) &&
+            let args = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_inst_args(ins) } else { None });
+            let zh = (
+                pairp(args) &&
                 (
-                    (c0 == 104) &&
-                    (
-                        (op == "h.const") &&
-                        (
-                            pairp(args) &&
-                            (
-                                tail(args).is_none() &&
-                                (al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) && (xa_air_v_op_arg1(head(args)) == 0))
-                            )
-                        )
-                    )
+                    tail(args).is_none() &&
+                    (al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) && (xa_air_v_op_arg1(head(args)) == 0))
                 )
             );
-            let vb_hit = (
-                (!d0.is_none()) &&
-                (
-                    (c2 == 118) &&
-                    (
-                        (op == "l.val.bits") &&
-                        (pairp(args) && (tail(args).is_none() && al_eq(xa_air_v_op_tag(head(args)), sym("var"))))
-                    )
-                )
-            );
-            let vb1: HashMap<Val, Val> = (if al_truthy(&(vb_hit)) { map_put(vb_m, d0, xa_air_v_op_arg1(head(args))) } else { vb_m }); // !unique
-            let a7v = if ((!d0.is_none()) && (c2 == 97) && (op == "l.and")) {
-                xa_air_opt_l_sbpos_var_imm(args, 7)
-            } else {
-                None
-            };
-            let a71: HashMap<Val, Val> = if ((!a7v.is_none()) && vb1.contains_key(a7v)) {
-                map_put(a7_m, d0, vb1.get(a7v))
-            } else {
-                a7_m
-            }; // !unique
-            let eq0v = if ((!d0.is_none()) && (c2 == 101) && (op == "l.eq")) {
-                xa_air_opt_l_sbpos_var_imm(args, 0)
-            } else {
-                None
-            };
-            let fix_val = (if (!eq0v.is_none()) { a71.get(eq0v) } else { None });
-            let fix_hit = (!fix_val.is_none());
-            let ne0v = if ((!d0.is_none()) && (c2 == 110) && (op == "l.ne")) {
-                xa_air_opt_l_sbpos_var_imm(args, 0)
-            } else {
-                None
-            };
-            let nfix_val = (if (!ne0v.is_none()) { a71.get(ne0v) } else { None });
-            let nfix_hit = (!nfix_val.is_none());
-            let gtv = if (((c2 == 103) || (c2 == 108)) && (!d0.is_none())) {
-                xa_air_opt_l_sbpos_gt0_var(op, args)
-            } else {
-                None
-            };
-            let sb_hit = (if (c2 == 116) { xa_air_opt_l_sbpos_tc_sb_p(op, args, xa_air_inst_attrs(ins)) } else { None });
-            xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, al_wrap((i + 1)), ni, if al_truthy(&(has_cand)) {
-                has_cand
-            } else {
-                if al_truthy(&(sb_hit)) {
-                    sb_hit
-                } else {
-                    (if (!gtv.is_none()) { true } else { (if al_truthy(&(fix_hit)) { fix_hit } else { nfix_hit }) })
+            xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, has_cand, has_sb, (if al_truthy(&(zh)) { map_put(zero_m, xa_air_v_dst_name(head(dsts)), true) } else { zero_m }), vb_m, a7_m, fix_m, nfix_m, gt0_m)
+        } else if (!(c0 == 108)) {
+            xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, has_cand, has_sb, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
+        } else {
+            match al_at(op, 2) {
+                118 => {
+                    let dsts = (if ((olen == 10) && (op == "l.val.bits")) { xa_air_inst_dsts(ins) } else { None });
+                    let args = (if (pairp(dsts) && tail(dsts).is_none()) { xa_air_inst_args(ins) } else { None });
+                    let vh = (pairp(args) && (tail(args).is_none() && al_eq(xa_air_v_op_tag(head(args)), sym("var"))));
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, has_cand, has_sb, zero_m, if al_truthy(&(vh)) {
+                        map_put(vb_m, xa_air_v_dst_name(head(dsts)), xa_air_v_op_arg1(head(args)))
+                    } else {
+                        vb_m
+                    }, a7_m, fix_m, nfix_m, gt0_m)
                 }
-            }, (if al_truthy(&(has_sb)) { has_sb } else { sb_hit }), (if al_truthy(&(z_hit)) { map_put(zero_m, d0, true) } else { zero_m }), vb1, a71, (if al_truthy(&(fix_hit)) { map_put(fix_m, d0, fix_val) } else { fix_m }), (if al_truthy(&(nfix_hit)) { map_put(nfix_m, d0, nfix_val) } else { nfix_m }), (if (!gtv.is_none()) { map_put(gt0_m, d0, gtv) } else { gt0_m }))
+                97 => {
+                    let dsts = if ((olen == 5) && (vb_m.len() > 0) && (op == "l.and")) {
+                        xa_air_inst_dsts(ins)
+                    } else {
+                        None
+                    };
+                    let a7v = if (pairp(dsts) && tail(dsts).is_none()) {
+                        xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(ins), 7)
+                    } else {
+                        None
+                    };
+                    let vbv = (if a7v.is_none() { None } else { vb_m.get(a7v) });
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, has_cand, has_sb, zero_m, vb_m, (if vbv.is_none() { a7_m } else { map_put(a7_m, xa_air_v_dst_name(head(dsts)), vbv) }), fix_m, nfix_m, gt0_m)
+                }
+                101 => {
+                    let dsts = (if ((olen == 4) && (a7_m.len() > 0) && (op == "l.eq")) { xa_air_inst_dsts(ins) } else { None });
+                    let ev = if (pairp(dsts) && tail(dsts).is_none()) {
+                        xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(ins), 0)
+                    } else {
+                        None
+                    };
+                    let fv = (if ev.is_none() { None } else { a7_m.get(ev) });
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, (if al_truthy(&(has_cand)) { has_cand } else { (!fv.is_none()) }), has_sb, zero_m, vb_m, a7_m, (if fv.is_none() { fix_m } else { map_put(fix_m, xa_air_v_dst_name(head(dsts)), fv) }), nfix_m, gt0_m)
+                }
+                110 => {
+                    let dsts = (if ((olen == 4) && (a7_m.len() > 0) && (op == "l.ne")) { xa_air_inst_dsts(ins) } else { None });
+                    let nv = if (pairp(dsts) && tail(dsts).is_none()) {
+                        xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(ins), 0)
+                    } else {
+                        None
+                    };
+                    let nfv = (if nv.is_none() { None } else { a7_m.get(nv) });
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, (if al_truthy(&(has_cand)) { has_cand } else { (!nfv.is_none()) }), has_sb, zero_m, vb_m, a7_m, fix_m, (if nfv.is_none() { nfix_m } else { map_put(nfix_m, xa_air_v_dst_name(head(dsts)), nfv) }), gt0_m)
+                }
+                103 | 108 => {
+                    let dsts = (if (olen == 4) { xa_air_inst_dsts(ins) } else { None });
+                    let gv = if (pairp(dsts) && tail(dsts).is_none()) {
+                        xa_air_opt_l_sbpos_gt0_var(op, xa_air_inst_args(ins))
+                    } else {
+                        None
+                    };
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, (if al_truthy(&(has_cand)) { has_cand } else { (!gv.is_none()) }), has_sb, zero_m, vb_m, a7_m, fix_m, nfix_m, (if gv.is_none() { gt0_m } else { map_put(gt0_m, xa_air_v_dst_name(head(dsts)), gv) }))
+                }
+                116 => {
+                    let sh = if (olen == 9) {
+                        xa_air_opt_l_sbpos_tc_sb_p(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins))
+                    } else {
+                        None
+                    };
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, (if al_truthy(&(has_cand)) { has_cand } else { sh }), (if al_truthy(&(has_sb)) { has_sb } else { sh }), zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
+                }
+                _ => {
+                    xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, i1, ni, has_cand, has_sb, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
+                }
+            }
         }
     } else if rpo.is_none() {
         vec![has_cand, zero_m, vb_m, fix_m, nfix_m, gt0_m, has_sb]
@@ -2531,7 +2532,7 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
     } else {
         let rr = (if rr_opt.is_none() { xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd) } else { rr_opt });
         let rpo = head(rr);
-        let info = xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let info = xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, None, None, None, None, None, None, None);
         if (!(al_truthy(&(nth(0, info))))) {
             cons(blocks, None)
         } else {
@@ -5139,7 +5140,7 @@ fn xa_air_ipa_svnm_rt_set_flat(s: Val, i: i64, n: i64, m: Val) -> Val {
 }
 
 pub fn xa_air_ipa_svnm_x64_rt_map() -> Val {
-    let s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string ";
+    let s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string ";
     xa_air_ipa_svnm_rt_set_flat(s, 0, s.len(), Map::new())
 }
 

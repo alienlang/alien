@@ -1039,7 +1039,13 @@ function xaObjShakeUserLmodPair(lmod, cmod, topFn, fnLblMap, libP, exps, cbs) {
   const ufnSet = tail(idx);
   const lblRev = xaBeWasmUfnLblRev(fnLblMap, mapKeys(fnLblMap), new Map());
   const r0 = xaAirIpaFwdNames(cbs, xaBeWasmExpTargets(exps, null));
-  const r1 = ((stringp(topFn) && (!((ufnSet.get(topFn) ?? null) === null))) ? cons(topFn, r0) : r0);
+  const r1 = (
+    ((!(xaCmodXcmtops(cmod) === null)) &&
+      stringp(topFn) &&
+      (!((ufnSet.get(topFn) ?? null) === null)))
+      ? cons(topFn, r0)
+      : r0
+  );
   const r2 = (
     al_truthy(libP)
       ? r1

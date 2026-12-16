@@ -1231,7 +1231,7 @@
 (def xav-amir-ipra-noreturn-p ((tgt str)) -> bool
   (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
       (equal tgt "rt_div_zero") (equal tgt "rt_gc_oom")
-      (equal tgt "rt_fatal") (equal tgt "rt_fatal_str")
+      (equal tgt "rt_fatal") (equal tgt "rt_fatal_str") (equal tgt "rt_b_error_str")
       (equal tgt "rt_err_pair") (equal tgt "rt_err_pair_val")
       (equal tgt "rt_err_not_num") (equal tgt "rt_err_not_num_val")
       (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_str_val")
@@ -1533,7 +1533,7 @@
                        (t nil))))
        (if (or (fx= op 71) (fx= op 150)
                (and (stringp tgt)
-                    (or (equal tgt "rt_unwind_return") (equal tgt "rt_b_error") (equal tgt "rt_b_error_sb")
+                    (or (equal tgt "rt_unwind_return") (equal tgt "rt_b_error") (equal tgt "rt_b_error_str") (equal tgt "rt_b_error_sb")
                         (string-eq-at tgt 0 "rt_sb_") (string-eq-at tgt 0 "rt_sandbox_")
                         (string-eq-at tgt 0 "rt_b_xa_jit_sandbox"))))
          nil

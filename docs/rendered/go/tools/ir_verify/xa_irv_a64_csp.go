@@ -523,7 +523,8 @@ func xavA64CspNoreturnP(lbl any) bool {
 			alEqual(lbl, "rt_sandbox_fuel_err") ||
 			alEqual(lbl, "rt_sb_cap_err") ||
 			alEqual(lbl, "rt_gc_oom") ||
-			alEqual(lbl, "rt_fatal_str")))
+			alEqual(lbl, "rt_fatal_str") ||
+			alEqual(lbl, "rt_b_error_str")))
 }
 
 // GPR read mask of `ins`: value sources plus the base (and index) register of every memory access.
@@ -1422,6 +1423,7 @@ func xavA64CspRtNhrExclP(c string) bool {
 				"rt_b_print",
 				"rt_b_apply",
 				"rt_b_error",
+				"rt_b_error_str",
 				"rt_b_append",
 				"rt_b_funcall",
 				"rt_b_map_new",

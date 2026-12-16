@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -211,7 +211,7 @@ func xaAirRtCliMinURefOkP(nm any) any {
 		func() any {
 			return xaSetHas(
 				nm,
-				" rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr ",
+				" rt_b_print_str rt_b_print_err_str rt_b_error_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr ",
 			)
 		},
 	)
@@ -281,6 +281,9 @@ func xaAirRtRefsUseSymP(refs any) any {
 				alEqual(nm, "rt_str_range_to_sym") ||
 				alEqual(nm, "rt_b_parse_lisp") ||
 				alEqual(nm, "rt_clo_parse_lisp") ||
+				alEqual(nm, "rt_parse_lisp") ||
+				alEqual(nm, "rt_b_format_program") ||
+				alEqual(nm, "rt_clo_format_program") ||
 				alEqual(nm, "rt_cli_aln_file_arg") ||
 				alEqual(nm, "rt_cli_aln_manifest")))
 	}()) {
@@ -290,7 +293,7 @@ func xaAirRtRefsUseSymP(refs any) any {
 	}
 }
 
-// True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+// True when any symbol in `refs` interns symbols on user hot paths or runtime helpers after init.
 // local
 func xaAirRtRefsUseHotSymP(refs any) any {
 	if (refs == nil) {
@@ -306,7 +309,12 @@ func xaAirRtRefsUseHotSymP(refs any) any {
 				alEqual(nm, "rt_clo_slice_to_symbol") ||
 				alEqual(nm, "rt_str_range_to_sym") ||
 				alEqual(nm, "rt_b_parse_lisp") ||
-				alEqual(nm, "rt_clo_parse_lisp")))
+				alEqual(nm, "rt_clo_parse_lisp") ||
+				alEqual(nm, "rt_parse_lisp") ||
+				alEqual(nm, "rt_b_format_program") ||
+				alEqual(nm, "rt_clo_format_program") ||
+				alEqual(nm, "rt_cli_aln_file_arg") ||
+				alEqual(nm, "rt_cli_aln_manifest")))
 	}()) {
 		return true
 	} else {
@@ -314,7 +322,7 @@ func xaAirRtRefsUseHotSymP(refs any) any {
 	}
 }
 
-// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle (including host-registered `--lib` views).
 // local
 func xaAirRtRefsUseEbP(refs any) any {
 	if (refs == nil) {
@@ -327,11 +335,168 @@ func xaAirRtRefsUseEbP(refs any) any {
 				alEqual(nm, "rt_ffi_ext_bytes_wrap") ||
 				alEqual(nm, "rt_clo_ffi_ext_bytes_wrap") ||
 				alEqual(nm, "rt_ffi_cmutbytes_to_val") ||
-				alEqual(nm, "rt_b_ext_bytes_from_str")))
+				alEqual(nm, "rt_b_ext_bytes_from_str") ||
+				alEqual(nm, "rt_lib_ext_bytes_register")))
 	}()) {
 		return true
 	} else {
 		return xaAirRtRefsUseEbP(alTail(refs))
+	}
+}
+
+// Conservative predicate: true when runtime symbol `nm` can produce a tag-6 BigInt value.
+// local
+func xaAirRtRefUsesBigP(nm any) any {
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alOr(
+				xaAirRtDietHasSubP(nm, "big"),
+				func() any {
+					return alOr(
+						xaAirRtDietHasSubP(nm, "i64_to_val"),
+						func() any {
+							return alOr(
+								xaAirRtDietHasSubP(nm, "u64_to_val"),
+								func() any {
+									return alOr(
+										xaAirRtDietHasSubP(nm, "u64"),
+										func() any {
+											return alOr(
+												xaAirRtDietHasSubP(nm, "i64_at"),
+												func() any {
+													return alOr(
+														xaAirRtDietHasSubP(nm, "cstr_to_num"),
+														func() any {
+															return alOr(
+																xaAirRtDietHasSubP(nm, "string_to_number"),
+																func() any {
+																	return alOr(
+																		xaAirRtDietHasSubP(nm, "parse_lisp"),
+																		func() any {
+																			return alOr(
+																				xaAirRtDietHasSubP(nm, "f64_to_int"),
+																				func() any {
+																					return alOr(
+																						xaAirRtDietHasSubP(nm, "f64_to_bits"),
+																						func() any {
+																							return alOr(
+																								xaAirRtDietHasSubP(nm, "read_i64"),
+																								func() any {
+																									return alOr(
+																										xaAirRtDietHasSubP(nm, "ptr_add"),
+																										func() any {
+																											return alOr(
+																												xaAirRtDietHasSubP(nm, "alloc_buf"),
+																												func() any {
+																													return alOr(
+																														xaAirRtDietHasSubP(nm, "secret_alloc"),
+																														func() any {
+																															return alOr(
+																																xaAirRtDietHasSubP(nm, "sys_time"),
+																																func() any {
+																																	return alOr(
+																																		xaAirRtDietHasSubP(nm, "sys_wall"),
+																																		func() any {
+																																			return alOr(
+																																				xaAirRtDietHasSubP(nm, "sys_stat"),
+																																				func() any {
+																																					return alOr(
+																																						xaAirRtDietHasSubP(nm, "sys_lstat"),
+																																						func() any {
+																																							return alOr(
+																																								xaAirRtDietHasSubP(nm, "fd_size"),
+																																								func() any {
+																																									return alOr(
+																																										xaAirRtDietHasSubP(nm, "fd_mmap"),
+																																										func() any {
+																																											return alOr(
+																																												xaAirRtDietHasSubP(nm, "fd_write"),
+																																												func() any {
+																																													return alOr(
+																																														xaAirRtDietHasSubP(nm, "uring"),
+																																														func() any {
+																																															return alOr(
+																																																xaAirRtDietHasSubP(nm, "proc_spawn"),
+																																																func() any {
+																																																	return alOr(
+																																																		xaAirRtDietHasSubP(nm, "shm_ring"),
+																																																		func() any {
+																																																			return alOr(
+																																																				xaAirRtDietHasSubP(nm, "xxh64"),
+																																																				func() any {
+																																																					return alOr(
+																																																						xaAirRtDietHasSubP(nm, "i128"),
+																																																						func() any {
+																																																							return xaSetHas(
+																																																								nm,
+																																																								" rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_variadic_add rt_variadic_mul rt_b_add rt_b_sub rt_b_mul rt_b_int rt_clo_add rt_clo_sub rt_clo_mul rt_clo_div rt_clo_mod rt_clo_int rt_b_i32_vec_dot rt_clo_i32_vec_dot rt_b_i32_vec_sum rt_clo_i32_vec_sum rt_vref_i64s rt_b_pfold rt_clo_pfold ",
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when any symbol in `refs` can construct a tag-6 BigInt value.
+// local
+func xaAirRtRefsUseBigP(refs any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(xaAirRtRefUsesBigP(alHead(refs))) {
+		return true
+	} else {
+		return xaAirRtRefsUseBigP(alTail(refs))
 	}
 }
 
@@ -637,8 +802,8 @@ func xaAirRtRefsUseArenaP(refs any) any {
 	}
 }
 
-// Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module context.
-func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, allValP any, ffiFltP any, cmod any) any {
+// Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
+func xaAirRtCompactObjAltsExtBtbl(uRefs any, extraRoots any, libP any, hasFfi any, allValP any, ffiFltP any, cmod any, btblP any) any {
 	parP := alOr(xaAirRtRefsUseParP(uRefs), func() any { return xaAirRtRefsUseParP(extraRoots) })
 	tryP := alOr(
 		parP,
@@ -721,7 +886,7 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 			return alCons(alCons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0))
 		}
 	}()
-	a1 := func() any {
+	a1c := func() any {
 		if (!alTruthy(libP)) {
 			return a1b
 		} else {
@@ -729,11 +894,14 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 				[]any{
 					alCons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
 					alCons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w1s_env_max_heap", "rt_ret_neg1"),
+					alCons("rt_w1s_promote_init_prefix", "rt_lib_stop_threads_nopar"),
 				},
 				a1b,
 			)
 		}
 	}()
+	a1 := func() any { if (alTruthy(libP) && (!alTruthy(btblP))) { return alCons(alCons("rt_print_backtrace", "rt_lib_stop_threads_nopar"), a1c) }; return a1c }()
 	i64ErrP := alOr(
 		xaAirRtInListP("rt_err_i64_val", uRefs),
 		func() any {
@@ -758,6 +926,8 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 		}
 	}()
 	a2c := func() any { if (alTruthy(libP) || alTruthy(hasFfi) || alTruthy(parP) || alTruthy(tryP)) { return a2b }; return alCons(alCons("rt_fatal_str", "rt_fatal_str_plain"), a2b) }()
+	bits0 := xaAirRtDietScanBits(extraRoots, xaAirRtDietScanBits(uRefs, 0))
+	bits := func() any { if alTruthy(ffiFltP) { return (bits0 | 1) }; return bits0 }()
 	noConsts := ((!(cmod == nil)) &&
 		(xaCmodXcmsymord(cmod) == nil) &&
 		(xaCmodXcmbigord(cmod) == nil) &&
@@ -769,9 +939,21 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 		(xaCmodXcmsymord(cmod) == nil) &&
 		(!alTruthy(xaAirRtRefsUseSymP(uRefs))) &&
 		(!alTruthy(xaAirRtRefsUseSymP(extraRoots))))
-	a2d := func() any { if alTruthy(noSymP) { return alCons(alCons("rt_intern_buf", "rt_intern_t_only"), alCons(alCons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c)) }; return a2c }()
-	bits0 := xaAirRtDietScanBits(extraRoots, xaAirRtDietScanBits(uRefs, 0))
-	bits := func() any { if alTruthy(ffiFltP) { return (bits0 | 1) }; return bits0 }()
+	stSymP := ((!alTruthy(noSymP)) &&
+		(!alTruthy(parP)) &&
+		((bits & 16384) == 0) &&
+		(!(alTruthy(libP) && (alTruthy(tryP) || alTruthy(allValP)))) &&
+		(!alTruthy(xaAirRtRefsUseHotSymP(uRefs))) &&
+		(!alTruthy(xaAirRtRefsUseHotSymP(extraRoots))))
+	a2d := func() any {
+		if alTruthy(noSymP) {
+			return alCons(alCons("rt_intern_buf", "rt_intern_t_only"), alCons(alCons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c))
+		} else if alTruthy(stSymP) {
+			return alCons(alCons("rt_intern_buf", "rt_st_intern_buf_ptr"), alCons(alCons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"), alCons(alCons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a2c)))
+		} else {
+			return a2c
+		}
+	}()
 	noAllocP := alAnd(
 		noConsts,
 		func() any {
@@ -829,25 +1011,40 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 			return a2d
 		} else if alTruthy(noAllocP) {
 			return alCons(alCons("rt_freeze_const_globals", "rt_freeze_noop"), alCons(alCons("rt_lib_exit_maybe_trim", "rt_freeze_noop"), a2d))
+		} else if alTruthy(libP) {
+			return alCons(alCons("rt_freeze_const_globals", "rt_freeze_noop"), a2d)
 		} else {
 			return alCons(alCons("rt_freeze_const_globals", "rt_freeze_soft_init"), a2d)
 		}
 	}()
+	ebP := alOr(xaAirRtRefsUseEbP(uRefs), func() any { return xaAirRtRefsUseEbP(extraRoots) })
+	a2f := func() any { if (alTruthy(libP) && (!alTruthy(ebP))) { return alCons(alCons("rt_lib_eb_revoke_slot", "rt_lib_stop_threads_nopar"), a2e) }; return a2e }()
 	if (!((bits & 16384) == 0)) {
-		return a2e
+		return a2f
 	} else {
-		a3 := func() any { if ((bits & 2) == 0) { return xaAppendFast(xaAirRtNoFutElfAlts(), a2e) }; return a2e }()
+		a3 := func() any { if ((bits & 2) == 0) { return xaAppendFast(xaAirRtNoFutElfAlts(), a2f) }; return a2f }()
 		if alTruthy(allValP) {
 			return a3
 		} else {
-			ebP := alOr(xaAirRtRefsUseEbP(uRefs), func() any { return xaAirRtRefsUseEbP(extraRoots) })
 			a3b := func() any { if alTruthy(ebP) { return a3 }; return alCons(alCons("rt_ext_bytes_prescan_no_host", "rt_aot_jit_unwind"), alCons(alCons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3)) }()
 			a3c := func() any { if ((!alTruthy(parP)) && (!alTruthy(ebP)) && ((bits & 258) == 0)) { return alCons(alCons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3b) }; return a3b }()
 			a4 := func() any { if ((bits & 1) == 0) { return xaAppendFast(xaAirRtNoFltElfAlts(), a3c) }; return a3c }()
-			a4b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4))) }; return a4 }()
+			noBigP := ((!alTruthy(parP)) &&
+				((bits & 16656) == 0) &&
+				(!(cmod == nil)) &&
+				(xaCmodXcmbigord(cmod) == nil) &&
+				(!alTruthy(xaAirRtRefsUseBigP(uRefs))) &&
+				(!alTruthy(xaAirRtRefsUseBigP(extraRoots))))
+			a4a := func() any { if alTruthy(noBigP) { return alCons(alCons("rt_w1n_fmt_big", "rt_err_type"), a4) }; return a4 }()
+			a4b := func() any { if ((bits & 508) == 0) { return alCons(alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a))) }; return a4a }()
 			return xaAirRtAppendSubObjAlts(bits, a4b)
 		}
 	}
+}
+
+// Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live).
+func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, allValP any, ffiFltP any, cmod any) any {
+	return xaAirRtCompactObjAltsExtBtbl(uRefs, extraRoots, libP, hasFfi, allValP, ffiFltP, cmod, true)
 }
 
 // True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.

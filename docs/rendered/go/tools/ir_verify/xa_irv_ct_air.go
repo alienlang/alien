@@ -1888,6 +1888,7 @@ func xctRtAbortP(name string) bool {
 			alEqual(name, "rt_prim_oob_val") ||
 			alEqual(name, "rt_div_zero") ||
 			alEqual(name, "rt_b_error") ||
+			alEqual(name, "rt_b_error_str") ||
 			alEqual(name, "rt_sb_stack_err") ||
 			alEqual(name, "rt_sb_cap_err") ||
 			alEqual(name, "rt_sandbox_fuel_err") ||

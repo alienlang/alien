@@ -1542,7 +1542,9 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
         else:
             return -1
     elif al_equal(__xar_case_k, 101):
-        if (al_equal(nm, "rt_b_eq") or al_equal(nm, "rt_b_equal") or al_equal(nm, "rt_b_elt")):
+        if al_equal(nm, "rt_b_error_str"):
+            return 1
+        elif (al_equal(nm, "rt_b_eq") or al_equal(nm, "rt_b_equal") or al_equal(nm, "rt_b_elt")):
             return 2
         elif al_equal(nm, "rt_b_ext_bytes_f32_beam_search"):
             return 4
