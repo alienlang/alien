@@ -298,22 +298,22 @@
         (filter-candidates-loop (cdr cs) dim rank-creq consent-lookup erased-lookup
                                 (if ok (cons c acc) acc)))))
 
-  ;; Copy one candidate's d float features into flat f32-vec at offset base.
-  (def- copy-feat-loop ((src f32-vec) (j i64) (d i64) (base i64) (dst f32-vec)) -> f32-vec
+  ;; Copy one candidate's d float features into unique flat !f32-vec at offset base in place.
+  (def- copy-feat-loop ((src f32-vec) (j i64) (d i64) (base i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d)
       dst
       (copy-feat-loop src (fx+ j 1) d base (f32-vec-set dst (fx+ base j) (f32-vec-ref src j)))))
 
-  ;; Pack surviving MlCandidates into aligned (i64-vec ids, i32-vec cats, f32-vec flat).
+  ;; Pack surviving MlCandidates into aligned unique (i64-vec ids, i32-vec cats, f32-vec flat) with zero COW.
   (def- pack-cands-loop ((cs (list MlCandidate)) (idx i64) (d i64)
-                         (ids i64-vec) (cats i32-vec) (flat f32-vec))
+                         (ids !i64-vec) (cats !i32-vec) (flat !f32-vec))
       -> (tuple i64-vec i32-vec f32-vec)
     (if (null cs)
       (vec ids cats flat)
       (let* ((c (car cs))
-             (ids1 (i64-vec-set ids idx (mlcandidate-id c)))
-             (cats1 (i32-vec-set cats idx (mlcandidate-category c)))
-             (flat1 (copy-feat-loop (mlcandidate-features c) 0 d (fx* idx d) flat)))
+             ((ids1 !i64-vec) (i64-vec-set ids idx (mlcandidate-id c)))
+             ((cats1 !i32-vec) (i32-vec-set cats idx (mlcandidate-category c)))
+             ((flat1 !f32-vec) (copy-feat-loop (mlcandidate-features c) 0 d (fx* idx d) flat)))
         (pack-cands-loop (cdr cs) (fx+ idx 1) d ids1 cats1 flat1))))
 
   ;; Unpack ranked (list (pair i64 f64)) into aligned ((list i64) . (list f64)).

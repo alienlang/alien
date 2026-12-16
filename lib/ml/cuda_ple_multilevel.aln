@@ -774,105 +774,118 @@
   ;; Maps local expert index e in [0, seg0_len + seg1_len) to global expert index.
   (def- cpu-exp-idx ((e i64) (s0s i64) (s0l i64) (s1s i64)) -> i64
     (if (fx< e s0l) (fx+ s0s e) (fx+ s1s (fx- e s0l))))
-  ;; Exact FP64 selective gate-combine forward: returns (out . probs) as f64-vecs.
+  ;; Exact FP64 selective gate-combine forward: returns (out . probs) as f64-vecs (zero COW).
   (def ple-sel-gate-fwd-cpu ((expv f64-vec) (gl f64-vec) (bb i64) (dd i64) (etot i64)
                              (s0s i64) (s0l i64) (s1s i64) (s1l i64)) -> (pair f64-vec f64-vec)
-    (let* ((esel (fx+ s0l s1l)) (out (f64-vec-make (fx* bb dd) 0.0)) (pr (f64-vec-make (fx* bb esel) 0.0)))
+    (let* ((esel (fx+ s0l s1l))
+           ((out !f64-vec) (f64-vec-make (fx* bb dd) 0.0))
+           ((pr !f64-vec) (f64-vec-make (fx* bb esel) 0.0)))
       (cpu-sg-fwd-b expv gl out pr 0 bb dd etot s0s s0l s1s esel)))
-  ;; Sample loop for ple-sel-gate-fwd-cpu.
-  (def- cpu-sg-fwd-b ((expv f64-vec) (gl f64-vec) (out f64-vec) (pr f64-vec) (b i64) (bb i64)
+  ;; Sample loop for ple-sel-gate-fwd-cpu threading unique out and pr in place.
+  (def- cpu-sg-fwd-b ((expv f64-vec) (gl f64-vec) (out !f64-vec) (pr !f64-vec) (b i64) (bb i64)
                        (dd i64) (etot i64) (s0s i64) (s0l i64) (s1s i64) (esel i64)) -> (pair f64-vec f64-vec)
     (if (fx>= b bb) (cons out pr)
       (let* ((off (fx* b esel)) (mx (cpu-row-max gl off 0 esel -1.0e308))
-             (es (cpu-row-exp-sum gl pr off 0 esel mx 0.0))
-             (pr1 (cpu-row-norm (car es) off 0 esel (cdr es)))
-             (out1 (cpu-sg-combine expv pr1 out b dd etot s0s s0l s1s esel 0)))
+             ((pr1 !f64-vec) (cpu-row-exp-norm gl pr off 0 esel mx 0.0))
+             ((out1 !f64-vec) (cpu-sg-combine expv pr1 out b dd etot s0s s0l s1s esel 0)))
         (cpu-sg-fwd-b expv gl out1 pr1 (fx+ b 1) bb dd etot s0s s0l s1s esel))))
   ;; Returns max element in v[off..off+n-1].
   (def- cpu-row-max ((v f64-vec) (off i64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (let ((x (at v (fx+ off i)))) (cpu-row-max v off (fx+ i 1) n (if (f64> x acc) x acc)))))
-  ;; Writes exp(gl - mx) into pr and returns (pr . sum).
-  (def- cpu-row-exp-sum ((gl f64-vec) (pr f64-vec) (off i64) (i i64) (n i64) (mx f64) (acc f64)) -> (pair f64-vec f64)
-    (if (fx>= i n) (cons pr acc)
+  ;; Writes exp(gl - mx) into unique pr and normalizes by row sum in place.
+  (def- cpu-row-exp-norm ((gl f64-vec) (pr !f64-vec) (off i64) (i i64) (n i64) (mx f64) (acc f64)) -> !f64-vec
+    (if (fx>= i n) (cpu-row-norm pr off 0 n acc)
       (let ((e (exp (f64- (at gl (fx+ off i)) mx))))
-        (cpu-row-exp-sum gl (put pr (fx+ off i) e) off (fx+ i 1) n mx (f64+ acc e)))))
-  ;; Normalizes pr[off..off+n-1] by sm, returning updated pr.
-  (def- cpu-row-norm ((pr f64-vec) (off i64) (i i64) (n i64) (sm f64)) -> f64-vec
-    (if (fx>= i n) pr (cpu-row-norm (put pr (fx+ off i) (f64/ (at pr (fx+ off i)) sm)) off (fx+ i 1) n sm)))
-  ;; Weighted sum over selected experts for sample b across d in [0, dd), returning updated out.
-  (def- cpu-sg-combine ((expv f64-vec) (pr f64-vec) (out f64-vec) (b i64) (dd i64) (etot i64)
-                        (s0s i64) (s0l i64) (s1s i64) (esel i64) (d i64)) -> f64-vec
+        (cpu-row-exp-norm gl (f64-vec-set pr (fx+ off i) e) off (fx+ i 1) n mx (f64+ acc e)))))
+  ;; Normalizes unique pr[off..off+n-1] by sm in place.
+  (def- cpu-row-norm ((pr !f64-vec) (off i64) (i i64) (n i64) (sm f64)) -> !f64-vec
+    (if (fx>= i n) pr (cpu-row-norm (f64-vec-set pr (fx+ off i) (f64/ (at pr (fx+ off i)) sm)) off (fx+ i 1) n sm)))
+  ;; Weighted sum over selected experts for sample b across d in [0, dd), updating unique out in place.
+  (def- cpu-sg-combine ((expv f64-vec) (pr &f64-vec) (out !f64-vec) (b i64) (dd i64) (etot i64)
+                        (s0s i64) (s0l i64) (s1s i64) (esel i64) (d i64)) -> !f64-vec
     (if (fx>= d dd) out
-      (cpu-sg-combine expv pr (put out (fx+ (fx* b dd) d) (cpu-sg-dot expv pr b d dd etot s0s s0l s1s esel 0 0.0))
+      (cpu-sg-combine expv pr (f64-vec-set out (fx+ (fx* b dd) d) (cpu-sg-dot expv pr b d dd etot s0s s0l s1s esel 0 0.0))
                       b dd etot s0s s0l s1s esel (fx+ d 1))))
-  ;; Dot product sum_e pr[b, e] * expv[b, exp_idx(e), d].
-  (def- cpu-sg-dot ((expv f64-vec) (pr f64-vec) (b i64) (d i64) (dd i64) (etot i64)
+  ;; Dot product sum_e pr[b, e] * expv[b, exp_idx(e), d] borrowing pr.
+  (def- cpu-sg-dot ((expv f64-vec) (pr &f64-vec) (b i64) (d i64) (dd i64) (etot i64)
                     (s0s i64) (s0l i64) (s1s i64) (esel i64) (e i64) (acc f64)) -> f64
     (if (fx>= e esel) acc
       (let* ((ei (cpu-exp-idx e s0s s0l s1s)) (p (at pr (fx+ (fx* b esel) e)))
              (v (at expv (fx+ (fx* (fx+ (fx* b etot) ei) dd) d))))
         (cpu-sg-dot expv pr b d dd etot s0s s0l s1s esel (fx+ e 1) (f64+ acc (f64* p v))))))
-  ;; Exact FP64 selective gate-combine backward: returns (dgl . dexp).
+  ;; Copies src[i..n) into fresh unique !f64-vec dst in place.
+  (def- copy-f64-u ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-u src (f64-vec-set dst i (at src i)) (fx+ i 1) n)))
+  ;; Exact FP64 selective gate-combine backward: returns (dgl . dexp) with zero COW.
   (def ple-sel-gate-bwd-cpu ((dout f64-vec) (expv f64-vec) (pr f64-vec) (dexp f64-vec)
                              (bb i64) (dd i64) (etot i64) (s0s i64) (s0l i64) (s1s i64) (s1l i64)
                              (accum-mode i64)) -> (pair f64-vec f64-vec)
-    (let* ((esel (fx+ s0l s1l)) (dgl (f64-vec-make (fx* bb esel) 0.0)))
-      (cpu-sg-bwd-b dout expv pr dgl dexp 0 bb dd etot s0s s0l s1s esel accum-mode)))
-  ;; Sample loop for ple-sel-gate-bwd-cpu.
-  (def- cpu-sg-bwd-b ((dout f64-vec) (expv f64-vec) (pr f64-vec) (dgl f64-vec) (dexp f64-vec)
-                       (b i64) (bb i64) (dd i64) (etot i64) (s0s i64) (s0l i64) (s1s i64)
-                       (esel i64) (am i64)) -> (pair f64-vec f64-vec)
-    (if (fx>= b bb) (cons dgl dexp)
-      (let* ((er (cpu-sg-bwd-e dout expv pr dexp (f64-vec-make esel 0.0) b dd etot s0s s0l s1s esel am 0 0.0))
-             (dexp1 (car er)) (dp (car (cdr er))) (pdot (car (cdr (cdr er))))
-             (dgl1 (cpu-sg-bwd-jac pr dp dgl (fx* b esel) 0 esel pdot)))
-        (cpu-sg-bwd-b dout expv pr dgl1 dexp1 (fx+ b 1) bb dd etot s0s s0l s1s esel am))))
-  ;; Expert loop for ple-sel-gate-bwd-cpu; returns (list dexp dp pdot).
-  (def- cpu-sg-bwd-e ((dout f64-vec) (expv f64-vec) (pr f64-vec) (dexp f64-vec) (dp f64-vec)
-                       (b i64) (dd i64) (etot i64) (s0s i64) (s0l i64) (s1s i64) (esel i64)
-                       (am i64) (e i64) (pdot f64)) -> (list any)
-    (if (fx>= e esel) (list dexp dp pdot)
-      (let* ((ei (cpu-exp-idx e s0s s0l s1s)) (pe (at pr (fx+ (fx* b esel) e)))
-             (do-acc (or (fx= am 1) (and (fx= am 2) (fx>= e s0l))))
-             (dr (cpu-sg-bwd-d dout expv dexp (fx* b dd) (fx* (fx+ (fx* b etot) ei) dd) pe do-acc 0 dd 0.0)))
-        (cpu-sg-bwd-e dout expv pr (car dr) (put dp e (cdr dr)) b dd etot s0s s0l s1s esel am
-                      (fx+ e 1) (f64+ pdot (f64* pe (cdr dr)))))))
-  ;; Feature loop for ple-sel-gate-bwd-cpu: returns (dexp . dp_e).
-  (def- cpu-sg-bwd-d ((dout f64-vec) (expv f64-vec) (dexp f64-vec) (boff i64) (eoff i64)
-                       (pe f64) (do-acc bool) (d i64) (dd i64) (acc f64)) -> (pair f64-vec f64)
-    (if (fx>= d dd) (cons dexp acc)
-      (let* ((dv (at dout (fx+ boff d))) (ev (at expv (fx+ eoff d)))
+    (let* ((esel (fx+ s0l s1l))
+           ((dgl !f64-vec) (f64-vec-make (fx* bb esel) 0.0))
+           (nd (len dexp))
+           ((dexp-u !f64-vec) (copy-f64-u dexp (f64-vec-make nd 0.0) 0 nd))
+           ((dp !f64-vec) (f64-vec-make esel 0.0)))
+      (cpu-sg-bwd-go dout expv pr dgl dexp-u dp 0 0 0.0 bb dd etot s0s s0l s1s esel accum-mode)))
+  ;; Computes dp_e = sum_d dout[boff+d] * expv[eoff+d] for sample b and expert e.
+  (def- cpu-sg-bwd-dot ((dout f64-vec) (expv f64-vec) (boff i64) (eoff i64)
+                        (d i64) (dd i64) (acc f64)) -> f64
+    (if (fx>= d dd) acc
+      (cpu-sg-bwd-dot dout expv boff eoff (fx+ d 1) dd
+                      (f64+ acc (f64* (at dout (fx+ boff d)) (at expv (fx+ eoff d)))))))
+  ;; Updates unique dexp[eoff..eoff+dd) in place with pe * dout[boff+d] (overwrite or accumulate).
+  (def- cpu-sg-bwd-upd ((dout f64-vec) (dexp !f64-vec) (boff i64) (eoff i64)
+                        (pe f64) (do-acc bool) (d i64) (dd i64)) -> !f64-vec
+    (if (fx>= d dd) dexp
+      (let* ((dv (at dout (fx+ boff d)))
              (prev (if do-acc (at dexp (fx+ eoff d)) 0.0)))
-        (cpu-sg-bwd-d dout expv (put dexp (fx+ eoff d) (f64+ prev (f64* pe dv)))
-                      boff eoff pe do-acc (fx+ d 1) dd (f64+ acc (f64* dv ev))))))
-  ;; Writes softmax Jacobian d_gate_logits[off + e] = p[e] * (dp[e] - pdot), returning updated dgl.
-  (def- cpu-sg-bwd-jac ((pr f64-vec) (dp f64-vec) (dgl f64-vec) (off i64) (e i64) (esel i64) (pdot f64)) -> f64-vec
+        (cpu-sg-bwd-upd dout (f64-vec-set dexp (fx+ eoff d) (f64+ prev (f64* pe dv)))
+                        boff eoff pe do-acc (fx+ d 1) dd))))
+  ;; Writes softmax Jacobian d_gate_logits[off + e] = p[e] * (dp[e] - pdot) into unique dgl in place.
+  (def- cpu-sg-bwd-jac ((pr f64-vec) (dp &f64-vec) (dgl !f64-vec) (off i64) (e i64) (esel i64) (pdot f64)) -> !f64-vec
     (if (fx>= e esel) dgl
       (let ((pe (at pr (fx+ off e))))
-        (cpu-sg-bwd-jac pr dp (put dgl (fx+ off e) (f64* pe (f64- (at dp e) pdot))) off (fx+ e 1) esel pdot))))
-  ;; FP64 GEMM C[m, n] = op(A) @ op(B).
+        (cpu-sg-bwd-jac pr dp (f64-vec-set dgl (fx+ off e) (f64* pe (f64- (at dp e) pdot))) off (fx+ e 1) esel pdot))))
+  ;; Fused sample/expert backward loop threading unique dgl, dexp, and scratch dp with zero COW.
+  (def- cpu-sg-bwd-go ((dout f64-vec) (expv f64-vec) (pr f64-vec) (dgl !f64-vec) (dexp !f64-vec) (dp !f64-vec)
+                       (b i64) (e i64) (pdot f64) (bb i64) (dd i64) (etot i64)
+                       (s0s i64) (s0l i64) (s1s i64) (esel i64) (am i64)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= b bb) (cons dgl dexp))
+      ((fx>= e esel)
+       (let (((dgl1 !f64-vec) (cpu-sg-bwd-jac pr dp dgl (fx* b esel) 0 esel pdot)))
+         (cpu-sg-bwd-go dout expv pr dgl1 dexp dp (fx+ b 1) 0 0.0 bb dd etot s0s s0l s1s esel am)))
+      (t
+       (let* ((ei (cpu-exp-idx e s0s s0l s1s)) (pe (at pr (fx+ (fx* b esel) e)))
+              (do-acc (or (fx= am 1) (and (fx= am 2) (fx>= e s0l))))
+              (boff (fx* b dd)) (eoff (fx* (fx+ (fx* b etot) ei) dd))
+              (dpe (cpu-sg-bwd-dot dout expv boff eoff 0 dd 0.0))
+              ((dexp1 !f64-vec) (cpu-sg-bwd-upd dout dexp boff eoff pe do-acc 0 dd))
+              ((dp1 !f64-vec) (f64-vec-set dp e dpe)))
+         (cpu-sg-bwd-go dout expv pr dgl dexp1 dp1 b (fx+ e 1) (f64+ pdot (f64* pe dpe))
+                        bb dd etot s0s s0l s1s esel am)))))
+  ;; FP64 GEMM C[m, n] = op(A) @ op(B) writing directly into unique !f64-vec.
   (def- cpu-gemm ((a f64-vec) (b f64-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> f64-vec
     (cpu-gemm-i a b (f64-vec-make (fx* m n) 0.0) 0 m n k ta tb))
-  ;; Outer row loop for cpu-gemm.
-  (def- cpu-gemm-i ((a f64-vec) (b f64-vec) (out f64-vec) (i i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> f64-vec
+  ;; Outer row loop for cpu-gemm threading unique out.
+  (def- cpu-gemm-i ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> f64-vec
     (if (fx>= i m) out (cpu-gemm-i a b (cpu-gemm-j a b out i 0 n m k ta tb) (fx+ i 1) m n k ta tb)))
-  ;; Column loop for cpu-gemm.
-  (def- cpu-gemm-j ((a f64-vec) (b f64-vec) (out f64-vec) (i i64) (j i64) (n i64) (m i64) (k i64) (ta bool) (tb bool)) -> f64-vec
+  ;; Column loop for cpu-gemm writing row i into unique out in place.
+  (def- cpu-gemm-j ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (j i64) (n i64) (m i64) (k i64) (ta bool) (tb bool)) -> !f64-vec
     (if (fx>= j n) out
-      (cpu-gemm-j a b (put out (fx+ (fx* i n) j) (cpu-gemm-k a b i j 0 k m n ta tb 0.0)) i (fx+ j 1) n m k ta tb)))
+      (cpu-gemm-j a b (f64-vec-set out (fx+ (fx* i n) j) (cpu-gemm-k a b i j 0 k m n ta tb 0.0)) i (fx+ j 1) n m k ta tb)))
   ;; Inner dot loop for cpu-gemm.
   (def- cpu-gemm-k ((a f64-vec) (b f64-vec) (i i64) (j i64) (p i64) (k i64) (m i64) (n i64) (ta bool) (tb bool) (acc f64)) -> f64
     (if (fx>= p k) acc
       (let ((av (at a (if ta (fx+ (fx* p m) i) (fx+ (fx* i k) p))))
             (bv (at b (if tb (fx+ (fx* j k) p) (fx+ (fx* p n) j)))))
         (cpu-gemm-k a b i j (fx+ p 1) k m n ta tb (f64+ acc (f64* av bv))))))
-  ;; FP64 elementwise helper: mode 0=relu, 1=relu-bwd(a=dout, b=eout), 2=vadd(a+b).
-  (def- cpu-ew ((mode i64) (a f64-vec) (b f64-vec) (i i64) (n i64) (out f64-vec)) -> f64-vec
+  ;; FP64 elementwise helper: mode 0=relu, 1=relu-bwd(a=dout, b=eout), 2=vadd(a+b) into unique out.
+  (def- cpu-ew ((mode i64) (a f64-vec) (b f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out
       (let* ((va (at a i)) (vb (at b i))
              (v (cond ((fx= mode 0) (if (f64> va 0.0) va 0.0))
                       ((fx= mode 1) (if (f64> vb 0.0) va 0.0)) (t (f64+ va vb)))))
-        (cpu-ew mode a b (fx+ i 1) n (put out i v)))))
+        (cpu-ew mode a b (fx+ i 1) n (f64-vec-set out i v)))))
   ;; Runs task gates 0..T-1 at level l in FP64.
   (def- cpu-fwd-tasks ((c PleMlCfg) (ws (map str f64-vec)) (l i64) (t-idx i64)
                        (eo f64-vec) (st (map str f64-vec))) -> (map str f64-vec)
@@ -889,34 +902,31 @@
   ;; Exact CPU FP64 forward pass for Multi-Level PLE (L=1..4); returns state map with all activations.
   (def ple-ml-fwd-cpu ((c PleMlCfg) (ws (map str f64-vec))) -> (map str f64-vec)
     (let ((_c (chk-cfg! "ple-ml-fwd-cpu" c))) (cpu-fwd-levels c ws 0 (map))))
-  ;; CPU FP64 expert-segment scatter (dir=0: seg -> full) / extract (dir=1: full -> seg).
-  (def- cpu-exp-slice ((full f64-vec) (seg f64-vec) (bb i64) (dd i64) (etot i64)
-                       (eoff i64) (eseg i64) (dir i64)) -> f64-vec
-    (cpu-es-b full seg 0 bb dd etot eoff (fx* eseg dd) dir))
-  ;; Sample loop for cpu-exp-slice.
-  (def- cpu-es-b ((full f64-vec) (seg f64-vec) (b i64) (bb i64) (dd i64) (etot i64)
-                  (eoff i64) (nseg i64) (dir i64)) -> f64-vec
-    (if (fx>= b bb) (if (fx= dir 0) full seg)
-      (let* ((fb (fx* (fx+ (fx* b etot) eoff) dd)) (sb (fx* b nseg))
-             (r (cpu-es-k full seg fb sb 0 nseg dir)))
-        (cpu-es-b (if (fx= dir 0) r full) (if (fx= dir 0) seg r) (fx+ b 1) bb dd etot eoff nseg dir))))
-  ;; Inner copy loop for cpu-exp-slice.
-  (def- cpu-es-k ((full f64-vec) (seg f64-vec) (fb i64) (sb i64) (k i64) (nseg i64) (dir i64)) -> f64-vec
-    (cond
-      ((fx>= k nseg) (if (fx= dir 0) full seg))
-      ((fx= dir 0)
-       (cpu-es-k (put full (fx+ fb k) (at seg (fx+ sb k))) seg fb sb (fx+ k 1) nseg dir))
-      (t
-       (cpu-es-k full (put seg (fx+ sb k) (at full (fx+ fb k))) fb sb (fx+ k 1) nseg dir))))
-  ;; Computes canonical l > 0 task experts in FP64 and scatters into epre.
+  ;; Copies nseg elements from src[sb..] into unique dst[db..] in place.
+  (def- cpu-es-copy ((dst !f64-vec) (src f64-vec) (db i64) (sb i64) (k i64) (nseg i64)) -> !f64-vec
+    (if (fx>= k nseg) dst
+      (cpu-es-copy (f64-vec-set dst (fx+ db k) (at src (fx+ sb k))) src db sb (fx+ k 1) nseg)))
+  ;; Scatters seg[B, eseg, D] into unique full[B, etot, D] at expert offset eoff in place.
+  (def- cpu-exp-scatter ((full !f64-vec) (seg f64-vec) (b i64) (bb i64) (dd i64) (etot i64)
+                         (eoff i64) (nseg i64)) -> !f64-vec
+    (if (fx>= b bb) full
+      (cpu-exp-scatter (cpu-es-copy full seg (fx* (fx+ (fx* b etot) eoff) dd) (fx* b nseg) 0 nseg)
+                       seg (fx+ b 1) bb dd etot eoff nseg)))
+  ;; Extracts full[B, etot, D] at expert offset eoff into unique seg[B, eseg, D] in place.
+  (def- cpu-exp-extract ((full f64-vec) (seg !f64-vec) (b i64) (bb i64) (dd i64) (etot i64)
+                         (eoff i64) (nseg i64)) -> f64-vec
+    (if (fx>= b bb) seg
+      (cpu-exp-extract full (cpu-es-copy seg full (fx* b nseg) (fx* (fx+ (fx* b etot) eoff) dd) 0 nseg)
+                       (fx+ b 1) bb dd etot eoff nseg)))
+  ;; Computes canonical l > 0 task experts in FP64 and scatters into unique epre in place.
   (def- cpu-fwd-exp-tasks ((c PleMlCfg) (ws (map str f64-vec)) (st (map str f64-vec))
-                           (l i64) (t-idx i64) (epre f64-vec)) -> f64-vec
+                           (l i64) (t-idx i64) (epre !f64-vec)) -> !f64-vec
     (if (fx>= t-idx (plemlcfg-n-task c)) epre
       (let* ((bb (plemlcfg-b c)) (dd (plemlcfg-d-dim c)) (et (plemlcfg-n-task-exp c))
              (ht (get st (cat "ht_" (str (fx- l 1)) "_" (str t-idx))))
              (pt (cpu-gemm ht (get ws (cat "w_exp_t_" (str l) "_" (str t-idx))) bb (fx* et dd) dd nil t)))
         (cpu-fwd-exp-tasks c ws st l (fx+ t-idx 1)
-                           (cpu-exp-slice epre pt bb dd (ple-ml-e-tot c) (fx* t-idx et) et 0)))))
+                           (cpu-exp-scatter epre pt 0 bb dd (ple-ml-e-tot c) (fx* t-idx et) (fx* et dd))))))
   ;; Level loop for ple-ml-fwd-cpu (canonical Tang et al. 2020 PLE).
   (def- cpu-fwd-levels ((c PleMlCfg) (ws (map str f64-vec)) (l i64) (st (map str f64-vec))) -> (map str f64-vec)
     (if (fx>= l (plemlcfg-n-levels c)) st
@@ -925,9 +935,9 @@
              (win (if (fx= l 0) (plemlcfg-in-dim c) dd)) (nexp (fx* (fx* bb etot) dd))
              (hin (if (fx= l 0) (get ws "x") (get st (cat "hs_" (str (fx- l 1))))))
              (epre (if (fx= l 0) (cpu-gemm hin (get ws "w_exp_0") bb (fx* etot dd) win nil t)
-                     (let* ((e0 (cpu-fwd-exp-tasks c ws st l 0 (f64-vec-make nexp 0.0)))
+                     (let* (((e0 !f64-vec) (cpu-fwd-exp-tasks c ws st l 0 (f64-vec-make nexp 0.0)))
                             (ps (cpu-gemm hin (get ws (cat "w_exp_s_" (str l))) bb (fx* es dd) dd nil t)))
-                       (cpu-exp-slice e0 ps bb dd etot (fx* tt et) es 0))))
+                       (cpu-exp-scatter e0 ps 0 bb dd etot (fx* tt et) (fx* es dd)))))
              (eo (cpu-ew 0 epre epre 0 nexp (f64-vec-make nexp 0.0)))
              (st1 (cpu-fwd-tasks c ws l 0 eo (put st (cat "eo_" (str l)) eo))))
         (if (fx>= l (fx- (plemlcfg-n-levels c) 1)) (cpu-fwd-levels c ws (fx+ l 1) st1)
@@ -970,8 +980,8 @@
                            (l i64) (t-idx i64) (depre f64-vec) (gs (map str f64-vec))) -> (map str f64-vec)
     (if (fx>= t-idx (plemlcfg-n-task c)) gs
       (let* ((bb (plemlcfg-b c)) (dd (plemlcfg-d-dim c)) (et (plemlcfg-n-task-exp c))
-             (dt-v (cpu-exp-slice depre (f64-vec-make (fx* (fx* bb et) dd) 0.0)
-                                  bb dd (ple-ml-e-tot c) (fx* t-idx et) et 1))
+             (dt-v (cpu-exp-extract depre (f64-vec-make (fx* (fx* bb et) dd) 0.0)
+                                    0 bb dd (ple-ml-e-tot c) (fx* t-idx et) (fx* et dd)))
              (ht (get st (cat "ht_" (str (fx- l 1)) "_" (str t-idx))))
              (wt (get ws (cat "w_exp_t_" (str l) "_" (str t-idx))))
              (dwt (cpu-gemm dt-v ht (fx* et dd) dd bb t nil))
@@ -1008,7 +1018,7 @@
             (put gs3 "d_x" (cpu-sum-dx c 0 dsh gs3)))
           (let* ((tt (plemlcfg-n-task c)) (et (plemlcfg-n-task-exp c)) (es (plemlcfg-n-shared c))
                  (gs1 (cpu-bwd-exp-tasks c ws st l 0 depre (cdr tr)))
-                 (ds-v (cpu-exp-slice depre (f64-vec-make (fx* (fx* bb es) dd) 0.0) bb dd etot (fx* tt et) es 1))
+                 (ds-v (cpu-exp-extract depre (f64-vec-make (fx* (fx* bb es) dd) 0.0) 0 bb dd etot (fx* tt et) (fx* es dd)))
                  (ws-l (get ws (cat "w_exp_s_" (str l))))
                  (dws (cpu-gemm ds-v hin (fx* es dd) dd bb t nil))
                  (dhse (cpu-gemm ds-v ws-l bb dd (fx* es dd) nil nil))
