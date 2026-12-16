@@ -647,7 +647,10 @@
                     "         (s3-hi (xa-jit-sandbox g \"work\" a-s384 \"none\" 8388608 12000))\n"
                     "         (a-m384 (list 6 (rep17 100 \"\") 100))\n"
                     "         (m3-lo (xa-jit-sandbox g \"work\" a-m384 \"none\" 8388608 800))\n"
-                    "         (m3-hi (xa-jit-sandbox g \"work\" a-m384 \"none\" 8388608 2000)))\n"
+                    "         (m3-hi (xa-jit-sandbox g \"work\" a-m384 \"none\" 8388608 2000))\n"
+                    "         (a-x25519 (list 68 (cat (bytes-u32 31457308) (bytes-u32 0)) 1))\n"
+                    "         (xl-lo (xa-jit-sandbox g \"work\" a-x25519 \"none\" 8388608 10000))\n"
+                    "         (xl-hi (xa-jit-sandbox g \"work\" a-x25519 \"none\" 8388608 30000)))\n"
                     "    (if (and (eq (at low 0) 'err) (equal (at low 1) \"Sandbox fuel limit exceeded\")\n"
                     "             (eq (at high 0) 'ok) (= (at high 1) 0)\n"
                     "             (eq (at vm-lo 0) 'err) (equal (at vm-lo 1) \"Sandbox fuel limit exceeded\")\n"
@@ -657,8 +660,10 @@
                     "             (eq (at s3-lo 0) 'err) (equal (at s3-lo 1) \"Sandbox fuel limit exceeded\")\n"
                     "             (eq (at s3-hi 0) 'ok) (= (at s3-hi 1) 0)\n"
                     "             (eq (at m3-lo 0) 'err) (equal (at m3-lo 1) \"Sandbox fuel limit exceeded\")\n"
-                    "             (eq (at m3-hi 0) 'ok) (= (at m3-hi 1) 0))\n"
-                    "      'ecc-fuel-ok (list low high vm-lo vm-hi mp-lo mp-hi s3-lo s3-hi m3-lo m3-hi))))\n")))
+                    "             (eq (at m3-hi 0) 'ok) (= (at m3-hi 1) 0)\n"
+                    "             (eq (at xl-lo 0) 'err) (equal (at xl-lo 1) \"Sandbox fuel limit exceeded\")\n"
+                    "             (eq (at xl-hi 0) 'ok) (= (at xl-hi 1) 0))\n"
+                    "      'ecc-fuel-ok (list low high vm-lo vm-hi mp-lo mp-hi s3-lo s3-hi m3-lo m3-hi xl-lo xl-hi))))\n")))
          (r (run (list compiler "--jit-aln" src "--call" "run"))))
     (cons (chk (and (fx= (cdr r) 0) (str-has (car r) "ecc-fuel-ok")) (cat "ECC sandbox fuel: " (car r)) nil) 1)))
 

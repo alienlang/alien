@@ -704,7 +704,9 @@ fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
         } else if al_truthy(&(xae_lazy_pure_bi_p(sym_2))) {
             xae_make_builtin(sym_2)
         } else if ((!(pairp(al_at(genv, 7)) && al_eq(head(al_at(genv, 7)), sym("pure-env")))) &&
-            al_truthy(&(xae_lazy_ffi_bi_p(sym_2)))) {
+            (al_truthy(&(xae_lazy_ffi_bi_p(sym_2))) ||
+                al_eq(sym_2, sym("secret-slot-random")) ||
+                al_eq(sym_2, sym("sys-random-bytes")))) {
             xae_make_builtin(sym_2)
         } else {
             let spec = xae_xat_spec_lookup(sym_2, genv);

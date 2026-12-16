@@ -858,7 +858,9 @@ function xaeEnvLookup(sym_2, lenv, genv) {
     } else if (al_truthy(xaeLazyPureBiP(sym_2))) {
       return xaeMakeBuiltin(sym_2);
     } else if (((!(pairp(al_at(genv, 7n)) && al_eq(head(al_at(genv, 7n)), sym("pure-env")))) &&
-      al_truthy(xaeLazyFfiBiP(sym_2)))) {
+      (al_truthy(xaeLazyFfiBiP(sym_2)) ||
+        al_eq(sym_2, sym("secret-slot-random")) ||
+        al_eq(sym_2, sym("sys-random-bytes"))))) {
       return xaeMakeBuiltin(sym_2);
     } else {
       const spec = xaeXatSpecLookup(sym_2, genv);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 14 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1014,11 +1014,37 @@ def xae_b_bytes_aes128_ccm_star_open(args, genv):
         xae_raise("bytes-aes128-ccm-star-open expects 5 arguments")
     return bytes_aes128_ccm_star_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
 
+# Builtin handler for RFC 8452 bytes-aes256-gcm-siv-seal(key, nonce, aad, pt).
+def xae_b_bytes_aes256_gcm_siv_seal(args, genv):
+    if (not al_num_eq(al_len(args), 4)):
+        xae_raise("bytes-aes256-gcm-siv-seal expects 4 arguments")
+    return bytes_aes256_gcm_siv_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+
+# Builtin handler for RFC 8452 bytes-aes256-gcm-siv-open(key, nonce, aad, ct).
+def xae_b_bytes_aes256_gcm_siv_open(args, genv):
+    if (not al_num_eq(al_len(args), 4)):
+        xae_raise("bytes-aes256-gcm-siv-open expects 4 arguments")
+    return bytes_aes256_gcm_siv_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+
 # Builtin handler for secret-slot-from-bytes(bytes).
 def xae_b_secret_slot_from_bytes(args, genv):
     if (not al_num_eq(al_len(args), 1)):
         xae_raise("secret-slot-from-bytes expects 1 argument")
     return secret_slot_from_bytes(nth(0, args))
+
+# Builtin handler for sys-random-bytes(n) returning n CSPRNG bytes as a string.
+# !caps: !fs-ro
+def xae_b_sys_random_bytes(args, genv):
+    if (not al_num_eq(al_len(args), 1)):
+        xae_raise("sys-random-bytes expects 1 argument")
+    return sys_random_bytes(nth(0, args))
+
+# Builtin handler for secret-slot-random(n) allocating n CSPRNG bytes in an off-heap secret slot.
+# !caps: !fs-ro
+def xae_b_secret_slot_random(args, genv):
+    if (not al_num_eq(al_len(args), 1)):
+        xae_raise("secret-slot-random expects 1 argument")
+    return secret_slot_random(nth(0, args))
 
 # Builtin handler for secret-slot-len(slot).
 def xae_b_secret_slot_len(args, genv):
@@ -1032,11 +1058,71 @@ def xae_b_secret_slot_live_p(args, genv):
         xae_raise("secret-slot-live-p expects 1 argument")
     return secret_slot_live_p(nth(0, args))
 
+# Builtin handler for secret-slot-slice(slot, off, len).
+def xae_b_secret_slot_slice(args, genv):
+    if (not al_num_eq(al_len(args), 3)):
+        xae_raise("secret-slot-slice expects 3 arguments")
+    return secret_slot_slice(nth(0, args), nth(1, args), nth(2, args))
+
+# Builtin handler for secret-slot-concat(slot1, slot2).
+def xae_b_secret_slot_concat(args, genv):
+    if (not al_num_eq(al_len(args), 2)):
+        xae_raise("secret-slot-concat expects 2 arguments")
+    return secret_slot_concat(nth(0, args), nth(1, args))
+
 # Builtin handler for secret-slot-wipe!(slot).
 def xae_b_secret_slot_wipe(args, genv):
     if (not al_num_eq(al_len(args), 1)):
         xae_raise("secret-slot-wipe! expects 1 argument")
     return secret_slot_wipe_bang(nth(0, args))
+
+# Builtin handler for secret-slot-aead-seal(alg, slot, nonce, aad, pt).
+def xae_b_secret_slot_aead_seal(args, genv):
+    if (not al_num_eq(al_len(args), 5)):
+        xae_raise("secret-slot-aead-seal expects 5 arguments")
+    return secret_slot_aead_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+
+# Builtin handler for secret-slot-aead-open(alg, slot, nonce, aad, ct).
+def xae_b_secret_slot_aead_open(args, genv):
+    if (not al_num_eq(al_len(args), 5)):
+        xae_raise("secret-slot-aead-open expects 5 arguments")
+    return secret_slot_aead_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+
+# Builtin handler for secret-slot-tls13-seal(suite, slot, seq, inner-ct, body).
+def xae_b_secret_slot_tls13_seal(args, genv):
+    if (not al_num_eq(al_len(args), 5)):
+        xae_raise("secret-slot-tls13-seal expects 5 arguments")
+    return secret_slot_tls13_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+
+# Builtin handler for secret-slot-tls13-open(suite, slot, seq, rec).
+def xae_b_secret_slot_tls13_open(args, genv):
+    if (not al_num_eq(al_len(args), 4)):
+        xae_raise("secret-slot-tls13-open expects 4 arguments")
+    return secret_slot_tls13_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+
+# Builtin handler for secret-slot-hmac-into(alg, slot, msg).
+def xae_b_secret_slot_hmac_into(args, genv):
+    if (not al_num_eq(al_len(args), 3)):
+        xae_raise("secret-slot-hmac-into expects 3 arguments")
+    return secret_slot_hmac_into(nth(0, args), nth(1, args), nth(2, args))
+
+# Builtin handler for secret-slot-hkdf-expand(alg, slot, info, out-len).
+def xae_b_secret_slot_hkdf_expand(args, genv):
+    if (not al_num_eq(al_len(args), 4)):
+        xae_raise("secret-slot-hkdf-expand expects 4 arguments")
+    return secret_slot_hkdf_expand(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+
+# Builtin handler for secret-slot-hkdf-iv12(alg, slot, info).
+def xae_b_secret_slot_hkdf_iv12(args, genv):
+    if (not al_num_eq(al_len(args), 3)):
+        xae_raise("secret-slot-hkdf-iv12 expects 3 arguments")
+    return secret_slot_hkdf_iv12(nth(0, args), nth(1, args), nth(2, args))
+
+# Builtin handler for secret-slot-ct-eq(slot1, slot2).
+def xae_b_secret_slot_ct_eq(args, genv):
+    if (not al_num_eq(al_len(args), 2)):
+        xae_raise("secret-slot-ct-eq expects 2 arguments")
+    return secret_slot_ct_eq(nth(0, args), nth(1, args))
 
 # Builtin handler for secret-slot-aes128-ecb(slot, blk16).
 def xae_b_secret_slot_aes128_ecb(args, genv):

@@ -5555,6 +5555,32 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       )
     ),
     sexp(
+      al_sym("if"),
+      sexp(al_sym("=="), al_sym("op"), int64_t{28}),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("and"),
+          sexp(al_sym("=="), al_sym("f"), int64_t{0}),
+          sexp(al_sym("u<="), sexp(al_sym("+"), al_sym("d"), int64_t{60}), al_sym("n")),
+          sexp(al_sym("u<="), sexp(al_sym("+"), al_sym("a"), int64_t{8}), al_sym("n"))
+        ),
+        sexp(
+          al_sym("progn"),
+          sexp(
+            al_sym("call-void"),
+            "rt_w1d_ecc_x25519_ladder",
+            sexp(al_sym("+"), al_sym("sb"), sexp(al_sym("shl"), al_sym("d"), int64_t{3})),
+            sexp(al_sym("+"), al_sym("sb"), sexp(al_sym("shl"), al_sym("a"), int64_t{3})),
+            al_sym("hw"),
+            sexp(al_sym("+"), al_sym("cx"), int64_t{32})
+          ),
+          sexp(al_sym("ret"), int64_t{1})
+        ),
+        sexp(al_sym("ret"), int64_t{0})
+      )
+    ),
+    sexp(
       al_sym("let*"),
       sexp(
         sexp(
@@ -5956,7 +5982,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
             al_sym("or"),
             sexp(al_sym("<"), al_sym("u_lo"), int64_t{0}),
             sexp(al_sym("<"), al_sym("u_hi"), int64_t{0}),
-            sexp(al_sym(">="), al_sym("u_hi"), int64_t{8192}),
+            sexp(al_sym(">="), al_sym("u_hi"), int64_t{16384}),
             sexp(al_sym(">"), al_sym("u_lo"), al_sym("r_hi")),
             sexp(
               al_sym("u>"),
@@ -6052,7 +6078,15 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                 )
               )
             ),
-            sexp(al_sym("call-void"), "rt_w1d_ecc_scrub_stack"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("or"),
+                sexp(al_sym("=="), sexp(al_sym("and"), al_sym("u_hi"), int64_t{8192}), int64_t{0}),
+                sexp(al_sym("=="), al_sym("ok"), int64_t{0})
+              ),
+              sexp(al_sym("call-void"), "rt_w1d_ecc_scrub_stack")
+            ),
             sexp(
               al_sym("if"),
               sexp(al_sym("=="), al_sym("ok"), int64_t{0}),
@@ -6251,6 +6285,11 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               al_sym("if"),
               sexp(al_sym("=="), al_sym("op"), int64_t{27}),
               sexp(al_sym("set!"), al_sym("cost"), sexp(al_sym("+"), al_sym("cost"), int64_t{1120}))
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("op"), int64_t{28}),
+              sexp(al_sym("set!"), al_sym("cost"), sexp(al_sym("+"), al_sym("cost"), int64_t{20480}))
             ),
             sexp(
               al_sym("if"),

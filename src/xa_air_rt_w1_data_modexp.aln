@@ -1024,6 +1024,10 @@
           (if (and (== f 1) (u<= (+ d 4) n) (u<= (+ a 4) n))
             (progn (call-void "rt_w1d_p256_inv" (+ sb (shl d 3)) (+ sb (shl a 3)) hw (+ cx 32)) (ret 1))
             (ret 0)))
+        (if (== op 28)
+          (if (and (== f 0) (u<= (+ d 60) n) (u<= (+ a 8) n))
+            (progn (call-void "rt_w1d_ecc_x25519_ladder" (+ sb (shl d 3)) (+ sb (shl a 3)) hw (+ cx 32)) (ret 1))
+            (ret 0)))
         (let* ((code i64 (select (or (== op 8) (== op 9)) 1 0))
                (ok i64 (call "rt_w1d_ecc_ok" w n cl)))
           (if (!= ok 0)
@@ -1098,8 +1102,9 @@
           (set! i (+ i 1)))))
 
     ;; 1 when st is an i64-vec, code a string and lo, hi fixnums with 0 <= lo <= (hi & 4095) <= len(code) / 8
-    ;; and 0 <= hi < 8192 (bit 12 = 4096 requests 52-bit lane sanitization on exit); else raises and returns 0.
-    ;; Enforces a pre-entry 9 KiB headroom check only when the instruction range is non-empty (`u_lo < r_hi`).
+    ;; and 0 <= hi < 16384 (bit 12 = 4096 requests 52-bit lane sanitization on exit; bit 13 = 8192 skips the
+    ;; dead-stack scrub on normal exit strictly for public-only inputs; error paths ok == 0 always scrub);
+    ;; else raises and returns 0. Enforces a pre-entry 9 KiB headroom check only when `u_lo < r_hi`.
     (routine "rt_w1d_ecc_chk" ((st val) (code val) (lo val) (hi val)) -> (i64)
       (let ((ws i64 (val->i64 st))
             (wc i64 (val->i64 code))
@@ -1112,7 +1117,7 @@
         (let* ((u_lo i64 (sar wl 3))
                (u_hi i64 (sar wh 3))
                (r_hi i64 (and u_hi 4095)))
-          (if (or (< u_lo 0) (< u_hi 0) (>= u_hi 8192) (> u_lo r_hi)
+          (if (or (< u_lo 0) (< u_hi 0) (>= u_hi 16384) (> u_lo r_hi)
                   (u> r_hi (shr (load i64 (i64->ptr (- wc 2)) 8) 3)))
             (progn (call-void "rt_fatal_str" (data "rt_d_ecc_bad")) (ret 0)))
           (if (< u_lo r_hi) (call-void "rt_w1d_crypto_stk_chk" 9216)))
@@ -1131,7 +1136,8 @@
              (r_hi i64 (and u_hi 4095)))
         (if (< u_lo r_hi)
           (let ((ok i64 (call "rt_w1d_ecc_run" (+ ws 11) n (+ wc 14) (load i64 (i64->ptr (- wc 2)) 8) u_lo r_hi)))
-            (call-void "rt_w1d_ecc_scrub_stack")
+            (if (or (== (and u_hi 8192) 0) (== ok 0))
+              (call-void "rt_w1d_ecc_scrub_stack"))
             (if (== ok 0) (call-void "rt_fatal_str" (data "rt_d_ecc_bad")))))
         (if (!= (and u_hi 4096) 0) (call-void "rt_w1d_ecc_san" (+ ws 11) n))))
 
@@ -1157,6 +1163,7 @@
             (if (and (u>= op 17) (u<= op 25)) (set! cost (+ cost (call "rt_w1d_ecc_p384_fuel" w op c))))
             (if (== op 26) (set! cost (+ cost 24576)))
             (if (== op 27) (set! cost (+ cost 1120)))
+            (if (== op 28) (set! cost (+ cost 20480)))
             (if (or (== op 4) (or (== op 5) (or (== op 8) (or (== op 9) (== op 10)))))
               (set! cost (+ cost (shl (* c (select (== op 9) (+ 1 (shr w 56)) 1)) 2)))))
           (set! pc (+ pc 1)))

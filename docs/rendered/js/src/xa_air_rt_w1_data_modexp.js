@@ -3070,6 +3070,32 @@ function xaAirRtW1dEccDispatch() {
       ]
     ],
     [
+      sym("if"),
+      [sym("=="), sym("op"), 28n],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), sym("f"), 0n],
+          [sym("u<="), [sym("+"), sym("d"), 60n], sym("n")],
+          [sym("u<="), [sym("+"), sym("a"), 8n], sym("n")]
+        ],
+        [
+          sym("progn"),
+          [
+            sym("call-void"),
+            "rt_w1d_ecc_x25519_ladder",
+            [sym("+"), sym("sb"), [sym("shl"), sym("d"), 3n]],
+            [sym("+"), sym("sb"), [sym("shl"), sym("a"), 3n]],
+            sym("hw"),
+            [sym("+"), sym("cx"), 32n]
+          ],
+          [sym("ret"), 1n]
+        ],
+        [sym("ret"), 0n]
+      ]
+    ],
+    [
       sym("let*"),
       [
         [
@@ -3333,7 +3359,7 @@ function xaAirRtW1dEccVmRun() {
               sym("or"),
               [sym("<"), sym("u_lo"), 0n],
               [sym("<"), sym("u_hi"), 0n],
-              [sym(">="), sym("u_hi"), 8192n],
+              [sym(">="), sym("u_hi"), 16384n],
               [sym(">"), sym("u_lo"), sym("r_hi")],
               [
                 sym("u>"),
@@ -3400,7 +3426,11 @@ function xaAirRtW1dEccVmEntry() {
                 ]
               ]
             ],
-            [sym("call-void"), "rt_w1d_ecc_scrub_stack"],
+            [
+              sym("if"),
+              [sym("or"), [sym("=="), [sym("and"), sym("u_hi"), 8192n], 0n], [sym("=="), sym("ok"), 0n]],
+              [sym("call-void"), "rt_w1d_ecc_scrub_stack"]
+            ],
             [
               sym("if"),
               [sym("=="), sym("ok"), 0n],
@@ -3513,6 +3543,11 @@ function xaAirRtW1dEccVmEntry() {
               [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 24576n]]
             ],
             [sym("if"), [sym("=="), sym("op"), 27n], [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 1120n]]],
+            [
+              sym("if"),
+              [sym("=="), sym("op"), 28n],
+              [sym("set!"), sym("cost"), [sym("+"), sym("cost"), 20480n]]
+            ],
             [
               sym("if"),
               [
