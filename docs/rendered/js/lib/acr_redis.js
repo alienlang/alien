@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 108 fns, 14 structs | 50 effectful]
+// [Alien pure view (js) | 121 fns, 15 structs | 54 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -50,6 +50,10 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -62,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_redis
 
-// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+// export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolmonstats, rpoolqstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolmonstatsreply, rpoolqstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, redispoolqstats, make-redispoolqstats, redispoolqstats-p, redispoolqstats-wby-pid, redispoolqstats-qlen, redispoolqstats-wdead, redispoolqstats-wlive, redispoolqstats-mons, respscan, respscan-status, respscan-rem, respscan-depth, respscan-stack, respscan-skip, resp-scan-init, resp-scan-chunk, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-mon-stats, redis-pool-qstats, redis-pool-stop
 
 // import acr_net as net
 
@@ -188,11 +192,23 @@ class AcrRedis__RedisPoolStats {
   }
 }
 
+/** Snapshot of internal pool lazy-deletion queue and monitor bookkeeping. */
+class AcrRedis__RedisPoolQStats {
+  constructor(wbyPid, qlen, wdead, wlive, mons) {
+    this.wbyPid = wbyPid;
+    this.qlen = qlen;
+    this.wdead = wdead;
+    this.wlive = wlive;
+    this.mons = mons;
+    Object.freeze(this);
+  }
+}
+
 /**
  * Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
  * only by the pool's own background connector actors.
  */
-/** @typedef {{ tag: "AcrRedis__RPoolCheckout", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolCheckin", conn: AcrRedis__RedisConn } | { tag: "AcrRedis__RPoolDrop", conn: AcrRedis__RedisConn } | { tag: "AcrRedis__RPoolCancel", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolConnected", res: Result<AcrRedis__RedisConn, string> } | { tag: "AcrRedis__RPoolStats", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolStop", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint }} AcrRedis__RedisPoolMsg */
+/** @typedef {{ tag: "AcrRedis__RPoolCheckout", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolCheckin", conn: AcrRedis__RedisConn } | { tag: "AcrRedis__RPoolDrop", conn: AcrRedis__RedisConn } | { tag: "AcrRedis__RPoolCancel", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolConnected", res: Result<AcrRedis__RedisConn, string> } | { tag: "AcrRedis__RPoolStats", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolMonStats", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint, target: Pid<AcrRedis__RedisPoolReply> } | { tag: "AcrRedis__RPoolQStats", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint } | { tag: "AcrRedis__RPoolStop", reply: Pid<AcrRedis__RedisPoolReply>, ref: bigint }} AcrRedis__RedisPoolMsg */
 /** @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @returns {AcrRedis__RedisPoolMsg} */
 function AcrRedis__RPoolCheckout(reply, ref) { return { tag: "AcrRedis__RPoolCheckout", reply, ref }; }
 /** @param {AcrRedis__RedisConn} conn @returns {AcrRedis__RedisPoolMsg} */
@@ -205,17 +221,25 @@ function AcrRedis__RPoolCancel(reply, ref) { return { tag: "AcrRedis__RPoolCance
 function AcrRedis__RPoolConnected(res) { return { tag: "AcrRedis__RPoolConnected", res }; }
 /** @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @returns {AcrRedis__RedisPoolMsg} */
 function AcrRedis__RPoolStats(reply, ref) { return { tag: "AcrRedis__RPoolStats", reply, ref }; }
+/** @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @param {Pid<AcrRedis__RedisPoolReply>} target @returns {AcrRedis__RedisPoolMsg} */
+function AcrRedis__RPoolMonStats(reply, ref, target) { return { tag: "AcrRedis__RPoolMonStats", reply, ref, target }; }
+/** @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @returns {AcrRedis__RedisPoolMsg} */
+function AcrRedis__RPoolQStats(reply, ref) { return { tag: "AcrRedis__RPoolQStats", reply, ref }; }
 /** @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @returns {AcrRedis__RedisPoolMsg} */
 function AcrRedis__RPoolStop(reply, ref) { return { tag: "AcrRedis__RPoolStop", reply, ref }; }
 
 /** Typed response protocol returned by a Redis connection pool manager actor. */
-/** @typedef {{ tag: "AcrRedis__RPoolConnReply", ref: bigint, res: Result<AcrRedis__RedisConn, string> } | { tag: "AcrRedis__RPoolCancelAck", ref: bigint } | { tag: "AcrRedis__RPoolStatsReply", ref: bigint, stats: AcrRedis__RedisPoolStats } | { tag: "AcrRedis__RPoolStopReply", ref: bigint, ok: boolean }} AcrRedis__RedisPoolReply */
+/** @typedef {{ tag: "AcrRedis__RPoolConnReply", ref: bigint, res: Result<AcrRedis__RedisConn, string> } | { tag: "AcrRedis__RPoolCancelAck", ref: bigint } | { tag: "AcrRedis__RPoolStatsReply", ref: bigint, stats: AcrRedis__RedisPoolStats } | { tag: "AcrRedis__RPoolMonStatsReply", ref: bigint, monCount: bigint, targetWaiters: bigint } | { tag: "AcrRedis__RPoolQStatsReply", ref: bigint, stats: AcrRedis__RedisPoolQStats } | { tag: "AcrRedis__RPoolStopReply", ref: bigint, ok: boolean }} AcrRedis__RedisPoolReply */
 /** @param {bigint} ref @param {Result<AcrRedis__RedisConn, string>} res @returns {AcrRedis__RedisPoolReply} */
 function AcrRedis__RPoolConnReply(ref, res) { return { tag: "AcrRedis__RPoolConnReply", ref, res }; }
 /** @param {bigint} ref @returns {AcrRedis__RedisPoolReply} */
 function AcrRedis__RPoolCancelAck(ref) { return { tag: "AcrRedis__RPoolCancelAck", ref }; }
 /** @param {bigint} ref @param {AcrRedis__RedisPoolStats} stats @returns {AcrRedis__RedisPoolReply} */
 function AcrRedis__RPoolStatsReply(ref, stats) { return { tag: "AcrRedis__RPoolStatsReply", ref, stats }; }
+/** @param {bigint} ref @param {bigint} monCount @param {bigint} targetWaiters @returns {AcrRedis__RedisPoolReply} */
+function AcrRedis__RPoolMonStatsReply(ref, monCount, targetWaiters) { return { tag: "AcrRedis__RPoolMonStatsReply", ref, monCount, targetWaiters }; }
+/** @param {bigint} ref @param {AcrRedis__RedisPoolQStats} stats @returns {AcrRedis__RedisPoolReply} */
+function AcrRedis__RPoolQStatsReply(ref, stats) { return { tag: "AcrRedis__RPoolQStatsReply", ref, stats }; }
 /** @param {bigint} ref @param {boolean} ok @returns {AcrRedis__RedisPoolReply} */
 function AcrRedis__RPoolStopReply(ref, ok) { return { tag: "AcrRedis__RPoolStopReply", ref, ok }; }
 
@@ -681,18 +705,24 @@ function acr_redis__validBignumLoop(s, pos, n) {
   }
 }
 
+/** Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing. */
+// local
+/** @param {string} s @param {bigint} lo @param {bigint} hi @returns {boolean} */
+function acr_redis__validBignumRange(s, lo, hi) {
+  if ((lo >= hi)) {
+    return null;
+  } else if (((al_at(s, lo) === 45n) || (al_at(s, lo) === 43n))) {
+    return ((al_wrap((hi - lo)) > 1n) ? acr_redis__validBignumLoop(s, al_wrap((lo + 1n)), hi) : null);
+  } else {
+    return acr_redis__validBignumLoop(s, lo, hi);
+  }
+}
+
 /** Validate a RESP3 BigNumber payload string. */
 // local
 /** @param {string} s @returns {boolean} */
 function acr_redis__validBignumP(s) {
-  const n = al_len(s);
-  if ((n === 0n)) {
-    return null;
-  } else if (((al_at(s, 0n) === 45n) || (al_at(s, 0n) === 43n))) {
-    return ((n > 1n) ? acr_redis__validBignumLoop(s, 1n, n) : null);
-  } else {
-    return acr_redis__validBignumLoop(s, 0n, n);
-  }
+  return acr_redis__validBignumRange(s, 0n, al_len(s));
 }
 
 /** Return the index of the first non-digit byte in s at or after pos (n when all digits). */
@@ -722,20 +752,33 @@ function acr_redis__validDoubleExp(s, pos, n) {
   }
 }
 
-/** Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64. */
+/** Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi). */
 // local
-/** @param {string} s @returns {boolean} */
-function acr_redis__validDoubleP(s) {
-  const n = al_len(s);
-  const p0 = (((n > 0n) && ((al_at(s, 0n) === 45n) || (al_at(s, 0n) === 43n))) ? 1n : 0n);
-  const p1 = acr_redis__skipDigits(s, p0, n);
+/** @param {string} s @param {bigint} lo @param {bigint} hi @returns {boolean} */
+function acr_redis__validFiniteDoubleRange(s, lo, hi) {
+  const p0 = (((lo < hi) && ((al_at(s, lo) === 45n) || (al_at(s, lo) === 43n))) ? al_wrap((lo + 1n)) : lo);
+  const p1 = acr_redis__skipDigits(s, p0, hi);
   if ((p1 === p0)) {
     return null;
-  } else if (((p1 < n) && (al_at(s, p1) === 46n))) {
-    const p2 = acr_redis__skipDigits(s, al_wrap((p1 + 1n)), n);
-    return ((p2 > al_wrap((p1 + 1n))) ? acr_redis__validDoubleExp(s, p2, n) : null);
+  } else if (((p1 < hi) && (al_at(s, p1) === 46n))) {
+    const p2 = acr_redis__skipDigits(s, al_wrap((p1 + 1n)), hi);
+    return ((p2 > al_wrap((p1 + 1n))) ? acr_redis__validDoubleExp(s, p2, hi) : null);
   } else {
-    return acr_redis__validDoubleExp(s, p1, n);
+    return acr_redis__validDoubleExp(s, p1, hi);
+  }
+}
+
+/** Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing. */
+// local
+/** @param {string} s @param {bigint} lo @param {bigint} hi @returns {boolean} */
+function acr_redis__validRespDoubleRange(s, lo, hi) {
+  const n = al_wrap((hi - lo));
+  if (((n === 3n) && (al_truthy(stringEqAt(s, lo, "inf")) || al_truthy(stringEqAt(s, lo, "nan"))))) {
+    return true;
+  } else if (((n === 4n) && (al_truthy(stringEqAt(s, lo, "+inf")) || al_truthy(stringEqAt(s, lo, "-inf"))))) {
+    return true;
+  } else {
+    return acr_redis__validFiniteDoubleRange(s, lo, hi);
   }
 }
 
@@ -749,14 +792,14 @@ function acr_redis__parseRespDouble(s) {
     return ok(f64("-inf"));
   } else if (al_equal(s, "nan")) {
     return ok(f64("nan"));
-  } else if (al_truthy(acr_redis__validDoubleP(s))) {
+  } else if (al_truthy(acr_redis__validFiniteDoubleRange(s, 0n, al_len(s)))) {
     return ok(f64(s));
   } else {
     return err("protocol: invalid RESP3 double literal");
   }
 }
 
-/** Decode a length-prefixed bulk payload starting after the header CRLF. */
+/** Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately. */
 // local
 /** @param {string} buf @param {bigint} n @param {bigint} bodyStart @param {bigint} blen @returns {Result<[string, bigint], string>} */
 function acr_redis__decodeBulkPayload(buf, n, bodyStart, blen) {
@@ -764,14 +807,18 @@ function acr_redis__decodeBulkPayload(buf, n, bodyStart, blen) {
     return err("limit: RESP bulk length exceeds 16 MiB");
   } else if ((blen < 0n)) {
     return err("protocol: invalid negative RESP bulk length");
-  } else if ((al_wrap((al_wrap((bodyStart + blen)) + 2n)) > n)) {
-    return err("incomplete: bulk payload truncated");
   } else {
     const end = al_wrap((bodyStart + blen));
-    if (((al_at(buf, end) === 13n) && (al_at(buf, al_wrap((end + 1n))) === 10n))) {
-      return ok(cons(al_sub(buf, bodyStart, end), al_wrap((end + 2n))));
-    } else {
+    if ((end >= n)) {
+      return err("incomplete: bulk payload truncated");
+    } else if ((!(al_at(buf, end) === 13n))) {
       return err("protocol: missing CRLF after RESP bulk payload");
+    } else if ((al_wrap((end + 1n)) >= n)) {
+      return err("incomplete: bulk payload truncated");
+    } else if ((!(al_at(buf, al_wrap((end + 1n))) === 10n))) {
+      return err("protocol: missing CRLF after RESP bulk payload");
+    } else {
+      return ok(cons(al_sub(buf, bodyStart, end), al_wrap((end + 2n))));
     }
   }
 }
@@ -816,7 +863,7 @@ function acr_redis__withCrlf(crVar, buf, n, lstart, body) {
   ];
 }
 
-/** Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice. */
+/** Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately. */
 // macro
 function acr_redis__decodeBulkSlice(buf, n, bstart, blen) {
   return [
@@ -824,16 +871,21 @@ function acr_redis__decodeBulkSlice(buf, n, bstart, blen) {
     [[sym("__bl"), blen], [sym("__bs"), bstart], [sym("__end"), [sym("fx+"), sym("__bs"), sym("__bl")]]],
     [
       sym("cond"),
+      [[sym("fx>="), sym("__end"), n], [sym("err"), "incomplete: bulk payload truncated"]],
       [
-        [sym("fx>"), [sym("fx+"), sym("__end"), 2n], n],
+        [sym("not"), [sym("fx="), [sym("byte"), buf, sym("__end")], 13n]],
+        [sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+      ],
+      [
+        [sym("fx>="), [sym("fx+"), sym("__end"), 1n], n],
         [sym("err"), "incomplete: bulk payload truncated"]
       ],
       [
-        [
-          sym("and"),
-          [sym("fx="), [sym("byte"), buf, sym("__end")], 13n],
-          [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1n]], 10n]
-        ],
+        [sym("not"), [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1n]], 10n]],
+        [sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+      ],
+      [
+        true,
         [
           sym("ok"),
           [
@@ -842,8 +894,7 @@ function acr_redis__decodeBulkSlice(buf, n, bstart, blen) {
             [sym("fx+"), sym("__end"), 2n]
           ]
         ]
-      ],
-      [true, [sym("err"), "protocol: missing CRLF after RESP bulk payload"]]
+      ]
     ]
   ];
 }
@@ -1029,7 +1080,9 @@ function acr_redis__decodeRespLoop(buf, n, pos, depth, frames) {
   } else {
     const prefix = al_at(buf, pos);
     const lstart = al_wrap((pos + 1n));
-    if ((prefix === 36n)) {
+    if (((prefix === 13n) || (prefix === 10n))) {
+      return err("protocol: bare CR or LF in RESP header line");
+    } else if ((prefix === 36n)) {
       return acr_redis__letOk((p(acr_redis__decodeBulkFast(buf, n, lstart)))(), (() => {
         const [done, v, fs, d1] = acr_redis__deliverRespFrames(head(p), frames, depth);
         if (al_truthy(done)) {
@@ -1153,11 +1206,13 @@ function acr_redis__tcpWriteAll(fd, data, deadline) {
   }
 }
 
-/** Join a newest-first chunk list into one buffer with a single copy. */
+/** Join a newest-first chunk list into one buffer with a single copy (empty list returns ""). */
 // local
 /** @param {readonly string[]} chunks @returns {string} */
 function acr_redis__joinChunks(chunks) {
-  if ((tail(chunks) === null)) {
+  if ((chunks === null)) {
+    return "";
+  } else if ((tail(chunks) === null)) {
     return head(chunks);
   } else {
     return bytesConcat(reverse(chunks));
@@ -1167,30 +1222,92 @@ function acr_redis__joinChunks(chunks) {
 /**
  * Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
  * status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+ * verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
  */
 class AcrRedis__RespScan {
-  constructor(status, rem, skip, lineChunks, lineLen, prevCr) {
+  constructor(status, rem, depth, stack, skip, lineChunks, lineLen, prevCr, verbPos) {
     this.status = status;
     this.rem = rem;
+    this.depth = depth;
+    this.stack = stack;
     this.skip = skip;
     this.lineChunks = lineChunks;
     this.lineLen = lineLen;
     this.prevCr = prevCr;
+    this.verbPos = verbPos;
     Object.freeze(this);
   }
+}
+
+/** Construct an initial RespScan awaiting one root RESP frame at nesting depth 0. */
+/** @returns {AcrRedis__RespScan} */
+function acr_redis__respScanInit() {
+  return acr_redis__makeRespscan(0n, 1n, 0n, [1n], 0n, null, 0n, null, 0n);
 }
 
 /** Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at. */
 // local
 /** @returns {AcrRedis__RespScan} */
 function acr_redis__respScanDone() {
-  return acr_redis__makeRespscan(1n, 0n, 0n, null, 0n, null);
+  return acr_redis__makeRespscan(1n, 0n, 0n, null, 0n, null, 0n, null, 0n);
 }
 
-/** Advance RespScan over one complete CRLF-terminated header line s[lo..hi). */
+/** Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level. */
 // local
-/** @param {string} s @param {bigint} lo @param {bigint} hi @param {bigint} rem @returns {AcrRedis__RespScan} */
-function acr_redis__respScanLineRange(s, lo, hi, rem) {
+/** @param {bigint} rem @param {bigint} depth @param {readonly bigint[]} stk @returns {AcrRedis__RespScan} */
+function acr_redis__respScanUnwind(rem, depth, stk) {
+  if ((stk === null)) {
+    return acr_redis__respScanDone();
+  } else if ((head(stk) <= 0n)) {
+    if ((tail(stk) === null)) {
+      return acr_redis__respScanDone();
+    } else {
+      return acr_redis__respScanUnwind(rem, al_wrap((depth - 1n)), tail(stk));
+    }
+  } else {
+    return acr_redis__makeRespscan(0n, rem, depth, stk, 0n, null, 0n, null, 0n);
+  }
+}
+
+/** Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates. */
+// local
+/** @param {bigint} rem @param {bigint} depth @param {readonly bigint[]} stk @returns {AcrRedis__RespScan} */
+function acr_redis__respScanFinishItem(rem, depth, stk) {
+  const rem1 = al_wrap((rem - 1n));
+  if (((rem1 <= 0n) || (stk === null))) {
+    return acr_redis__respScanDone();
+  } else {
+    return acr_redis__respScanUnwind(rem1, depth, cons(al_wrap((head(stk) - 1n)), tail(stk)));
+  }
+}
+
+/** Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap. */
+// local
+/** @param {bigint} rem @param {bigint} depth @param {readonly bigint[]} stk @param {bigint} childCnt @returns {AcrRedis__RespScan} */
+function acr_redis__respScanOpenAgg(rem, depth, stk, childCnt) {
+  const depth1 = al_wrap((depth + 1n));
+  const rem1 = al_wrap((al_wrap((rem - 1n)) + childCnt));
+  if (((depth1 > 64n) || (rem1 <= 0n) || (rem1 > 16842768n) || (stk === null))) {
+    return acr_redis__respScanDone();
+  } else {
+    return acr_redis__makeRespscan(
+      0n,
+      rem1,
+      depth1,
+      cons(childCnt, cons(al_wrap((head(stk) - 1n)), tail(stk))),
+      0n,
+      null,
+      0n,
+      null,
+      0n
+    );
+  }
+}
+
+/** Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars. */
+// local
+/** @param {string} s @param {bigint} lo @param {bigint} hi @param {bigint} rem @param {bigint} depth @param {readonly bigint[]} stk @returns {AcrRedis__RespScan} */
+function acr_redis__respScanLineRange(s, lo, hi, rem, depth, stk) {
   if ((lo >= hi)) {
     return acr_redis__respScanDone();
   } else {
@@ -1203,16 +1320,21 @@ function acr_redis__respScanLineRange(s, lo, hi, rem) {
       }
       if (false) {
         if (((prefix === 36n) && (blen === -1n))) {
-          const rem1 = al_wrap((rem - 1n));
-          if ((rem1 <= 0n)) {
-            return acr_redis__respScanDone();
-          } else {
-            return acr_redis__makeRespscan(0n, rem1, 0n, null, 0n, null);
-          }
-        } else if (((blen < 0n) || (blen > 16777216n))) {
+          return acr_redis__respScanFinishItem(rem, depth, stk);
+        } else if (((blen < 0n) || (blen > 16777216n) || ((prefix === 61n) && (blen < 4n)))) {
           return acr_redis__respScanDone();
         } else {
-          return acr_redis__makeRespscan(0n, rem, al_wrap((blen + 2n)), null, 0n, null);
+          return acr_redis__makeRespscan(
+            0n,
+            rem,
+            depth,
+            stk,
+            al_wrap((blen + 2n)),
+            null,
+            0n,
+            null,
+            ((prefix === 61n) ? 4n : 0n)
+          );
         }
       }
       return null;
@@ -1222,22 +1344,12 @@ function acr_redis__respScanLineRange(s, lo, hi, rem) {
         return acr_redis__respScanDone();
       }
       if (false) {
-        if (((prefix === 42n) && (cnt === -1n))) {
-          const rem1 = al_wrap((rem - 1n));
-          if ((rem1 <= 0n)) {
-            return acr_redis__respScanDone();
-          } else {
-            return acr_redis__makeRespscan(0n, rem1, 0n, null, 0n, null);
-          }
+        if ((((prefix === 42n) && (cnt === -1n)) || (cnt === 0n))) {
+          return acr_redis__respScanFinishItem(rem, depth, stk);
         } else if (((cnt < 0n) || (cnt > 65536n))) {
           return acr_redis__respScanDone();
         } else {
-          const rem1 = al_wrap((al_wrap((rem - 1n)) + cnt));
-          if (((rem1 <= 0n) || (rem1 > 16842768n))) {
-            return acr_redis__respScanDone();
-          } else {
-            return acr_redis__makeRespscan(0n, rem1, 0n, null, 0n, null);
-          }
+          return acr_redis__respScanOpenAgg(rem, depth, stk, cnt);
         }
       }
       return null;
@@ -1249,28 +1361,48 @@ function acr_redis__respScanLineRange(s, lo, hi, rem) {
       if (false) {
         if (((cnt < 0n) || (cnt > 65536n))) {
           return acr_redis__respScanDone();
+        } else if (((prefix === 37n) && (cnt === 0n))) {
+          return acr_redis__respScanFinishItem(rem, depth, stk);
         } else {
-          const rem1 = al_wrap((((prefix === 37n) ? al_wrap((rem - 1n)) : rem) + al_wrap((cnt << 1n))));
-          if (((rem1 <= 0n) || (rem1 > 16842768n))) {
-            return acr_redis__respScanDone();
-          } else {
-            return acr_redis__makeRespscan(0n, rem1, 0n, null, 0n, null);
-          }
+          return acr_redis__respScanOpenAgg(rem, depth, stk, ((prefix === 37n) ? al_wrap((cnt << 1n)) : al_wrap((al_wrap((cnt << 1n)) + 1n))));
         }
       }
       return null;
-    } else if (((prefix === 43n) ||
-      (prefix === 45n) ||
-      (prefix === 58n) ||
-      (prefix === 95n) ||
-      (prefix === 35n) ||
-      (prefix === 44n) ||
-      (prefix === 40n))) {
-      const rem1 = al_wrap((rem - 1n));
-      if ((rem1 <= 0n)) {
+    } else if (((prefix === 43n) || (prefix === 45n))) {
+      return acr_redis__respScanFinishItem(rem, depth, stk);
+    } else if ((prefix === 58n)) {
+      const __xar_m = acr_redis__parseStrictIntRange(s, lstart, hi);
+      if (false) {
         return acr_redis__respScanDone();
+      }
+      if (false) {
+        return acr_redis__respScanFinishItem(rem, depth, stk);
+      }
+      return null;
+    } else if ((prefix === 95n)) {
+      if ((hi === lstart)) {
+        return acr_redis__respScanFinishItem(rem, depth, stk);
       } else {
-        return acr_redis__makeRespscan(0n, rem1, 0n, null, 0n, null);
+        return acr_redis__respScanDone();
+      }
+    } else if ((prefix === 35n)) {
+      if (((al_wrap((hi - lstart)) === 1n) &&
+        ((al_at(s, lstart) === 116n) || (al_at(s, lstart) === 102n)))) {
+        return acr_redis__respScanFinishItem(rem, depth, stk);
+      } else {
+        return acr_redis__respScanDone();
+      }
+    } else if ((prefix === 44n)) {
+      if (al_truthy(acr_redis__validRespDoubleRange(s, lstart, hi))) {
+        return acr_redis__respScanFinishItem(rem, depth, stk);
+      } else {
+        return acr_redis__respScanDone();
+      }
+    } else if ((prefix === 40n)) {
+      if (al_truthy(acr_redis__validBignumRange(s, lstart, hi))) {
+        return acr_redis__respScanFinishItem(rem, depth, stk);
+      } else {
+        return acr_redis__respScanDone();
       }
     } else {
       return acr_redis__respScanDone();
@@ -1278,8 +1410,11 @@ function acr_redis__respScanLineRange(s, lo, hi, rem) {
   }
 }
 
-/** Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1). */
-// local
+/**
+ * Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+ * while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+ * verbatim errors, and depth > 64.
+ */
 /** @param {AcrRedis__RespScan} sc @param {string} chunk @param {bigint} pos @param {bigint} n @returns {AcrRedis__RespScan} */
 function acr_redis__respScanChunk(sc, chunk, pos, n) {
   if (((!(acr_redis__respscanStatus(sc) === 0n)) || (pos >= n))) {
@@ -1287,64 +1422,73 @@ function acr_redis__respScanChunk(sc, chunk, pos, n) {
   } else if ((acr_redis__respscanSkip(sc) > 0n)) {
     const avail = al_wrap((n - pos));
     const sk = acr_redis__respscanSkip(sc);
-    if ((avail < sk)) {
-      return acr_redis__respscanWithSkip(sc, al_wrap((sk - avail)));
-    } else {
-      const rem1 = al_wrap((acr_redis__respscanRem(sc) - 1n));
-      if ((rem1 <= 0n)) {
-        return acr_redis__respScanDone();
+    if ((sk > 2n)) {
+      const bodyRem = al_wrap((sk - 2n));
+      const k = ((avail < bodyRem) ? avail : bodyRem);
+      const vp = acr_redis__respscanVerbPos(sc);
+      const sc1 = acr_redis__respscanWithSkip(sc, al_wrap((sk - k)));
+      const sc2 = ((vp <= 0n) ? sc1 : ((k < vp) ? acr_redis__respscanWithVerbPos(sc1, al_wrap((vp - k))) : ((al_at(chunk, al_wrap((pos + al_wrap((vp - 1n))))) === 58n) ? acr_redis__respscanWithVerbPos(sc1, 0n) : acr_redis__respscanWithVerbPos(sc1, -1n))));
+      return acr_redis__respScanChunk(sc2, chunk, al_wrap((pos + k)), n);
+    } else if ((sk === 2n)) {
+      if ((al_at(chunk, pos) === 13n)) {
+        return acr_redis__respScanChunk(acr_redis__respscanWithSkip(sc, 1n), chunk, al_wrap((pos + 1n)), n);
       } else {
-        return acr_redis__respScanChunk(acr_redis__makeRespscan(0n, rem1, 0n, null, 0n, null), chunk, al_wrap((pos + sk)), n);
+        return acr_redis__respScanDone();
+      }
+    } else {
+      if (((al_at(chunk, pos) === 10n) && (acr_redis__respscanVerbPos(sc) >= 0n))) {
+        return acr_redis__respScanChunk(acr_redis__respScanFinishItem(acr_redis__respscanRem(sc), acr_redis__respscanDepth(sc), acr_redis__respscanStack(sc)), chunk, al_wrap((pos + 1n)), n);
+      } else {
+        return acr_redis__respScanDone();
       }
     }
-  } else if ((al_truthy(acr_redis__respscanPrevCr(sc)) && (al_at(chunk, pos) === 10n))) {
-    const raw = acr_redis__joinChunks(acr_redis__respscanLineChunks(sc));
-    const rlen = al_len(raw);
-    const sc1 = acr_redis__respScanLineRange(raw, 0n, ((rlen > 0n) ? al_wrap((rlen - 1n)) : 0n), acr_redis__respscanRem(sc));
-    return acr_redis__respScanChunk(sc1, chunk, al_wrap((pos + 1n)), n);
+  } else if (al_truthy(acr_redis__respscanPrevCr(sc))) {
+    if ((al_at(chunk, pos) === 10n)) {
+      const raw = acr_redis__joinChunks(acr_redis__respscanLineChunks(sc));
+      const rlen = al_len(raw);
+      const sc1 = acr_redis__respScanLineRange(raw, 0n, ((rlen > 0n) ? al_wrap((rlen - 1n)) : 0n), acr_redis__respscanRem(sc), acr_redis__respscanDepth(sc), acr_redis__respscanStack(sc));
+      return acr_redis__respScanChunk(sc1, chunk, al_wrap((pos + 1n)), n);
+    } else {
+      return acr_redis__respScanDone();
+    }
   } else {
     const lf = bytesFindByte(chunk, pos, 10n);
     const lcs = acr_redis__respscanLineChunks(sc);
     const llen = acr_redis__respscanLineLen(sc);
     if ((lf < 0n)) {
       const nl = al_wrap((llen + al_wrap((n - pos))));
-      if ((nl > 65538n)) {
+      const cr = bytesFindByte(chunk, pos, 13n);
+      const maxNl = ((cr === al_wrap((n - 1n))) ? 65538n : 65537n);
+      if (((nl > maxNl) || ((cr >= 0n) && ((cr < al_wrap((n - 1n))) || ((llen === 0n) && (cr === pos)))))) {
         return acr_redis__respScanDone();
       } else {
         const seg = ((pos === 0n) ? chunk : al_sub(chunk, pos, n));
         return acr_redis__makeRespscan(
           0n,
           acr_redis__respscanRem(sc),
+          acr_redis__respscanDepth(sc),
+          acr_redis__respscanStack(sc),
           0n,
           cons(seg, lcs),
           nl,
-          al_bool((al_at(chunk, al_wrap((n - 1n))) === 13n))
+          al_bool((cr === al_wrap((n - 1n)))),
+          0n
         );
       }
-    } else if (((lf > pos) && (al_at(chunk, al_wrap((lf - 1n))) === 13n))) {
+    } else if (((lf > pos) &&
+      (bytesFindByteIn(chunk, pos, lf, 13n) === al_wrap((lf - 1n))) &&
+      (al_wrap((llen + al_wrap((al_wrap((lf - 1n)) - pos)))) <= 65537n))) {
       const sc1 = (
         (lcs === null)
-          ? acr_redis__respScanLineRange(chunk, pos, al_wrap((lf - 1n)), acr_redis__respscanRem(sc))
+          ? acr_redis__respScanLineRange(chunk, pos, al_wrap((lf - 1n)), acr_redis__respscanRem(sc), acr_redis__respscanDepth(sc), acr_redis__respscanStack(sc))
           : (() => {
             const line = acr_redis__joinChunks(cons(al_sub(chunk, pos, al_wrap((lf - 1n))), lcs));
-            return acr_redis__respScanLineRange(line, 0n, al_len(line), acr_redis__respscanRem(sc));
+            return acr_redis__respScanLineRange(line, 0n, al_len(line), acr_redis__respscanRem(sc), acr_redis__respscanDepth(sc), acr_redis__respscanStack(sc));
           })()
       );
       return acr_redis__respScanChunk(sc1, chunk, al_wrap((lf + 1n)), n);
     } else {
-      const nl = al_wrap((llen + al_wrap((al_wrap((lf + 1n)) - pos))));
-      if ((nl > 65538n)) {
-        return acr_redis__respScanDone();
-      } else {
-        return acr_redis__respScanChunk(acr_redis__makeRespscan(
-          0n,
-          acr_redis__respscanRem(sc),
-          0n,
-          cons(al_sub(chunk, pos, al_wrap((lf + 1n))), lcs),
-          nl,
-          null
-        ), chunk, al_wrap((lf + 1n)), n);
-      }
+      return acr_redis__respScanDone();
     }
   }
 }
@@ -1411,7 +1555,7 @@ function acr_redis__respFill(fd, chunks, total, sc, deadline, blocking) {
         if ((total >= 16842768n)) {
           return err("limit: RESP frame buffer exceeded 16 MiB");
         } else {
-          const sc2 = acr_redis__respScanChunk(acr_redis__makeRespscan(0n, 1n, 0n, null, 0n, null), joined, 0n, total);
+          const sc2 = acr_redis__respScanChunk(acr_redis__respScanInit(), joined, 0n, total);
           return acr_redis__respFillRead(fd, [joined], total, sc2, deadline, true);
         }
       } else {
@@ -1441,7 +1585,7 @@ function acr_redis__readOneResp(fd, cur, deadline) {
     if (al_truthy(acr_redis__errIncompleteP(e))) {
       const rest = ((pos === 0n) ? buf : al_sub(buf, pos, al_len(buf)));
       const rlen = al_len(rest);
-      const sc0 = acr_redis__respScanChunk(acr_redis__makeRespscan(0n, 1n, 0n, null, 0n, null), rest, 0n, rlen);
+      const sc0 = acr_redis__respScanChunk(acr_redis__respScanInit(), rest, 0n, rlen);
       return acr_redis__respFill(fd, ((rlen === 0n) ? null : [rest]), rlen, sc0, deadline, true);
     } else {
       return err(e);
@@ -1961,12 +2105,21 @@ class AcrRedis__PoolLease {
 
 /**
  * Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
- * waiters are newest-first; mons lists callers already monitored for crash cleanup.
+ * waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+ * amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+ * (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+ * mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+ * removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
  */
 class AcrRedis__PoolSt {
-  constructor(idle, waiters, leases, open, pending, mons, stopping) {
+  constructor(idle, waiters, waitersOut, wseq, wdead, wlive, wbyPid, leases, open, pending, mons, stopping) {
     this.idle = idle;
     this.waiters = waiters;
+    this.waitersOut = waitersOut;
+    this.wseq = wseq;
+    this.wdead = wdead;
+    this.wlive = wlive;
+    this.wbyPid = wbyPid;
     this.leases = leases;
     this.open = open;
     this.pending = pending;
@@ -2022,32 +2175,6 @@ function acr_redis__sameConnP(a, b) {
   return al_equal(acr_redis__redisconnActor(a), acr_redis__redisconnActor(b));
 }
 
-/** Return t iff pid p appears in xs. */
-// local
-/** @param {readonly Pid<AcrRedis__RedisPoolReply>[]} xs @param {Pid<AcrRedis__RedisPoolReply>} p @returns {boolean} */
-function acr_redis__pidMemberP(xs, p) {
-  if ((xs === null)) {
-    return null;
-  } else if (al_equal(head(xs), p)) {
-    return true;
-  } else {
-    return acr_redis__pidMemberP(tail(xs), p);
-  }
-}
-
-/** Remove every occurrence of pid p from xs. */
-// local
-/** @param {readonly Pid<AcrRedis__RedisPoolReply>[]} xs @param {Pid<AcrRedis__RedisPoolReply>} p @param {readonly Pid<AcrRedis__RedisPoolReply>[]} acc @returns {readonly Pid<AcrRedis__RedisPoolReply>[]} */
-function acr_redis__pidRemove(xs, p, acc) {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else if (al_equal(head(xs), p)) {
-    return acr_redis__pidRemove(tail(xs), p, acc);
-  } else {
-    return acr_redis__pidRemove(tail(xs), p, cons(head(xs), acc));
-  }
-}
-
 /** Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return). */
 // local
 /** @param {readonly AcrRedis__PoolLease[]} ls @param {AcrRedis__RedisConn} conn @returns {(AcrRedis__PoolLease | null)} */
@@ -2088,44 +2215,137 @@ function acr_redis__findLeaseRef(ls, holder, ref) {
   }
 }
 
-/** Return t iff a waiter (reply, ref) is queued. */
+/** Record waiter seq under wby-pid[reply][ref] in O(1). */
 // local
-/** @param {readonly AcrRedis__PoolWaiter[]} ws @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @returns {boolean} */
-function acr_redis__waiterMemberP(ws, reply, ref) {
-  if ((ws === null)) {
-    return null;
-  } else if (((acr_redis__poolwaiterRef(head(ws)) === ref) &&
-    al_equal(acr_redis__poolwaiterReply(head(ws)), reply))) {
-    return true;
+/** @param {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>} wbyp @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @param {bigint} seq @returns {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>} */
+function acr_redis__wbyPidAdd(wbyp, reply, ref, seq) {
+  const rmap = al_map_get_or(wbyp, reply, new Map());
+  const smap = al_map_get_or(rmap, ref, new Map());
+  return mapPut(wbyp, reply, mapPut(rmap, ref, mapPut(smap, seq, true)));
+}
+
+/** Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps. */
+// local
+/** @param {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>} wbyp @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @param {bigint} seq @returns {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>} */
+function acr_redis__wbyPidDelSeq(wbyp, reply, ref, seq) {
+  if ((!wbyp.has(reply))) {
+    return wbyp;
   } else {
-    return acr_redis__waiterMemberP(tail(ws), reply, ref);
+    const rmap = (wbyp.get(reply) ?? null);
+    if ((!rmap.has(ref))) {
+      return wbyp;
+    } else {
+      const smap1 = mapDel((rmap.get(ref) ?? null), seq);
+      const rmap1 = ((al_len(smap1) === 0n) ? mapDel(rmap, ref) : mapPut(rmap, ref, smap1));
+      if ((al_len(rmap1) === 0n)) {
+        return mapDel(wbyp, reply);
+      } else {
+        return mapPut(wbyp, reply, rmap1);
+      }
+    }
   }
 }
 
-/** Remove the queued waiter (reply, ref), preserving queue order. */
+/** Delete every seq in seqs from wlive, returning (values wlive1 removed-count). */
 // local
-/** @param {readonly AcrRedis__PoolWaiter[]} ws @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @param {readonly AcrRedis__PoolWaiter[]} acc @returns {readonly AcrRedis__PoolWaiter[]} */
-function acr_redis__waiterRemove(ws, reply, ref, acc) {
-  if ((ws === null)) {
-    return reverse(acc);
-  } else if (((acr_redis__poolwaiterRef(head(ws)) === ref) &&
-    al_equal(acr_redis__poolwaiterReply(head(ws)), reply))) {
-    return acr_redis__waiterRemove(tail(ws), reply, ref, acc);
+/** @param {readonly bigint[]} seqs @param {ReadonlyMap<bigint, AcrRedis__PoolWaiter>} wlive @param {bigint} removed @returns {[ReadonlyMap<bigint, AcrRedis__PoolWaiter>, bigint]} */
+function acr_redis__wliveDelSeqs(seqs, wlive, removed) {
+  if ((seqs === null)) {
+    return [wlive, removed];
   } else {
-    return acr_redis__waiterRemove(tail(ws), reply, ref, cons(head(ws), acc));
+    const s = head(seqs);
+    if (wlive.has(s)) {
+      return acr_redis__wliveDelSeqs(tail(seqs), mapDel(wlive, s), al_wrap((removed + 1n)));
+    } else {
+      return acr_redis__wliveDelSeqs(tail(seqs), wlive, removed);
+    }
   }
 }
 
-/** Remove every queued waiter belonging to caller p (used when p exits). */
+/** Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive. */
 // local
-/** @param {readonly AcrRedis__PoolWaiter[]} ws @param {Pid<AcrRedis__RedisPoolReply>} p @param {readonly AcrRedis__PoolWaiter[]} acc @returns {readonly AcrRedis__PoolWaiter[]} */
-function acr_redis__waitersWithout(ws, p, acc) {
-  if ((ws === null)) {
-    return reverse(acc);
-  } else if (al_equal(acr_redis__poolwaiterReply(head(ws)), p)) {
-    return acr_redis__waitersWithout(tail(ws), p, acc);
+/** @param {readonly bigint[]} refs @param {ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>} rmap @param {ReadonlyMap<bigint, AcrRedis__PoolWaiter>} wlive @param {bigint} removed @returns {[ReadonlyMap<bigint, AcrRedis__PoolWaiter>, bigint]} */
+function acr_redis__wliveDelRmap(refs, rmap, wlive, removed) {
+  if ((refs === null)) {
+    return [wlive, removed];
   } else {
-    return acr_redis__waitersWithout(tail(ws), p, cons(head(ws), acc));
+    const smap = (rmap.get(head(refs)) ?? null);
+    const [wlive1, rem1] = acr_redis__wliveDelSeqs(mapKeys(smap), wlive, removed);
+    return acr_redis__wliveDelRmap(tail(refs), rmap, wlive1, rem1);
+  }
+}
+
+/** Keep only seqs still present in wlive, preserving original list order. */
+// local
+/** @param {readonly bigint[]} xs @param {ReadonlyMap<bigint, AcrRedis__PoolWaiter>} wlive @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_redis__filterLiveSeqs(xs, wlive, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (wlive.has(head(xs))) {
+    return acr_redis__filterLiveSeqs(tail(xs), wlive, cons(head(xs), acc));
+  } else {
+    return acr_redis__filterLiveSeqs(tail(xs), wlive, acc);
+  }
+}
+
+/** Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)). */
+// local
+/** @param {readonly bigint[]} wb @param {readonly bigint[]} wf @param {ReadonlyMap<bigint, AcrRedis__PoolWaiter>} wlive @param {bigint} wdead @returns {[readonly bigint[], readonly bigint[], bigint]} */
+function acr_redis__poolMaybeCompact(wb, wf, wlive, wdead) {
+  const live = al_len(wlive);
+  if ((live === 0n)) {
+    return [null, null, 0n];
+  } else if ((wdead > al_wrap((live + 64n)))) {
+    return [acr_redis__filterLiveSeqs(wb, wlive, null), acr_redis__filterLiveSeqs(wf, wlive, null), 0n];
+  } else {
+    return [wb, wf, wdead];
+  }
+}
+
+/** Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order. */
+// local
+/** @param {readonly bigint[]} wb @param {readonly bigint[]} wf @param {ReadonlyMap<bigint, AcrRedis__PoolWaiter>} wlive @param {bigint} wdead @returns {[([bigint, AcrRedis__PoolWaiter] | null), readonly bigint[], readonly bigint[], bigint]} */
+function acr_redis__poolPopLive(wb, wf, wlive, wdead) {
+  if ((!(wf === null))) {
+    const s = head(wf);
+    const wf1 = tail(wf);
+    if (wlive.has(s)) {
+      return [cons(s, (wlive.get(s) ?? null)), wb, wf1, wdead];
+    } else {
+      return acr_redis__poolPopLive(wb, wf1, wlive, ((wdead > 0n) ? al_wrap((wdead - 1n)) : 0n));
+    }
+  } else if ((!(wb === null))) {
+    return acr_redis__poolPopLive(null, reverse(wb), wlive, wdead);
+  } else {
+    return [null, null, null, 0n];
+  }
+}
+
+/** Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p]. */
+// local
+/** @param {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, bigint>} ms @param {Pid<AcrRedis__RedisPoolReply>} p @param {bigint} delta @caps !actors @returns {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, bigint>} */
+function acr_redis__monsMonitorAdd(ms, p, delta) {
+  if (ms.has(p)) {
+    if ((delta === 0n)) {
+      return ms;
+    } else {
+      return mapPut(ms, p, al_wrap((al_map_get_or(ms, p, 0n) + delta)));
+    }
+  } else {
+    monitor(p);
+    return mapPut(ms, p, delta);
+  }
+}
+
+/** Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN). */
+// local
+/** @param {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, bigint>} ms @param {Pid<AcrRedis__RedisPoolReply>} p @param {bigint} n @returns {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, bigint>} */
+function acr_redis__monsDec(ms, p, n) {
+  const c = al_map_get_or(ms, p, 0n);
+  if ((c <= 0n)) {
+    return ms;
+  } else {
+    return mapPut(ms, p, ((c > n) ? al_wrap((c - n)) : 0n));
   }
 }
 
@@ -2143,36 +2363,28 @@ function acr_redis__reapHolder(ls, p, keep, n) {
   }
 }
 
-/** Notify all queued checkout waiters (oldest first) of failure why. */
+/** Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts. */
 // local
-/** @param {readonly AcrRedis__PoolWaiter[]} ws @param {string} why @caps !actors @returns {boolean} */
-function acr_redis__failWaiters(ws, why) {
-  if ((ws === null)) {
-    return true;
+/** @param {readonly bigint[]} seqs @param {ReadonlyMap<bigint, AcrRedis__PoolWaiter>} wlive @param {string} why @param {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, bigint>} ms @caps !actors @returns {ReadonlyMap<Pid<AcrRedis__RedisPoolReply>, bigint>} */
+function acr_redis__failWaiters(seqs, wlive, why, ms) {
+  if ((seqs === null)) {
+    return ms;
   } else {
-    const w = head(ws);
-    send(acr_redis__poolwaiterReply(w), AcrRedis__RPoolConnReply(acr_redis__poolwaiterRef(w), err(why)));
-    return acr_redis__failWaiters(tail(ws), why);
+    const s = head(seqs);
+    if ((!wlive.has(s))) {
+      return acr_redis__failWaiters(tail(seqs), wlive, why, ms);
+    } else {
+      const w = (wlive.get(s) ?? null);
+      const reply = acr_redis__poolwaiterReply(w);
+      send(reply, AcrRedis__RPoolConnReply(acr_redis__poolwaiterRef(w), err(why)));
+      return acr_redis__failWaiters(tail(seqs), wlive, why, ((al_map_get_or(ms, reply, 0n) > 0n) ? mapPut(ms, reply, 0n) : ms));
+    }
   }
-}
-
-/** Lease conn to waiter w and record the lease. */
-// local
-/** @param {AcrRedis__PoolSt} st @param {AcrRedis__PoolWaiter} w @param {AcrRedis__RedisConn} conn @caps !actors @returns {AcrRedis__PoolSt} */
-function acr_redis__poolGrant(st, w, conn) {
-  send(acr_redis__poolwaiterReply(w), AcrRedis__RPoolConnReply(acr_redis__poolwaiterRef(w), ok(conn)));
-  return acr_redis__poolstWithLeases(
-    st,
-    cons(
-      acr_redis__makePoollease(acr_redis__poolwaiterReply(w), acr_redis__poolwaiterRef(w), conn),
-      acr_redis__poolstLeases(st)
-    )
-  );
 }
 
 /**
  * Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
- * waiter, or park it idle.
+ * live waiter in amortized O(1) FIFO order, or park it idle.
  */
 // local
 /** @param {AcrRedis__PoolSt} st @param {AcrRedis__RedisConn} conn @caps !actors @returns {AcrRedis__PoolSt} */
@@ -2180,11 +2392,49 @@ function acr_redis__poolRelease(st, conn) {
   if (al_truthy(acr_redis__poolstStopping(st))) {
     acr_redis__shutdownConn(conn);
     return acr_redis__poolstWithOpen(st, al_wrap((acr_redis__poolstOpen(st) - 1n)));
-  } else if ((!(acr_redis__poolstWaiters(st) === null))) {
-    const rev = reverse(acr_redis__poolstWaiters(st));
-    return acr_redis__poolGrant(acr_redis__poolstWithWaiters(st, reverse(tail(rev))), head(rev), conn);
-  } else {
+  } else if ((al_len(acr_redis__poolstWlive(st)) <= 0n)) {
     return acr_redis__poolstWithIdle(st, cons(conn, acr_redis__poolstIdle(st)));
+  } else {
+    const [hit, wb1, wf1, wd1] = acr_redis__poolPopLive(acr_redis__poolstWaiters(st), acr_redis__poolstWaitersOut(st), acr_redis__poolstWlive(st), acr_redis__poolstWdead(st));
+    if ((hit === null)) {
+      return acr_redis__makePoolst(
+        cons(conn, acr_redis__poolstIdle(st)),
+        null,
+        null,
+        acr_redis__poolstWseq(st),
+        0n,
+        acr_redis__poolstWlive(st),
+        acr_redis__poolstWbyPid(st),
+        acr_redis__poolstLeases(st),
+        acr_redis__poolstOpen(st),
+        acr_redis__poolstPending(st),
+        acr_redis__poolstMons(st),
+        acr_redis__poolstStopping(st)
+      );
+    } else {
+      const seq = head(hit);
+      const w = tail(hit);
+      const reply = acr_redis__poolwaiterReply(w);
+      const ref_2 = acr_redis__poolwaiterRef(w);
+      const wlive1 = mapDel(acr_redis__poolstWlive(st), seq);
+      const wby1 = acr_redis__wbyPidDelSeq(acr_redis__poolstWbyPid(st), reply, ref_2, seq);
+      send(reply, AcrRedis__RPoolConnReply(ref_2, ok(conn)));
+      const [wb2, wf2, wd2] = acr_redis__poolMaybeCompact(wb1, wf1, wlive1, wd1);
+      return acr_redis__makePoolst(
+        acr_redis__poolstIdle(st),
+        wb2,
+        wf2,
+        acr_redis__poolstWseq(st),
+        wd2,
+        wlive1,
+        wby1,
+        cons(acr_redis__makePoollease(reply, ref_2, conn), acr_redis__poolstLeases(st)),
+        acr_redis__poolstOpen(st),
+        acr_redis__poolstPending(st),
+        acr_redis__monsDec(acr_redis__poolstMons(st), reply, 1n),
+        acr_redis__poolstStopping(st)
+      );
+    }
   }
 }
 
@@ -2196,7 +2446,7 @@ function acr_redis__poolRelease(st, conn) {
 /** @param {AcrRedis__PoolCfg} cfg @param {AcrRedis__PoolSt} st @param {Pid<AcrRedis__RedisPoolMsg>} pself @caps (!io !actors) @returns {AcrRedis__PoolSt} */
 function acr_redis__poolEnsureConnects(cfg, st, pself) {
   if (((!al_truthy(acr_redis__poolstStopping(st))) &&
-    (acr_redis__poolstPending(st) < al_len(acr_redis__poolstWaiters(st))) &&
+    (acr_redis__poolstPending(st) < al_len(acr_redis__poolstWlive(st))) &&
     (acr_redis__poolstOpen(st) < acr_redis__poolcfgSize(cfg)))) {
     const host = acr_redis__poolcfgHost(cfg);
     const port = acr_redis__poolcfgPort(cfg);
@@ -2216,18 +2466,6 @@ function acr_redis__poolEnsureConnects(cfg, st, pself) {
   }
 }
 
-/** Monitor caller p once so its leases and queued waiters are reclaimed if it exits. */
-// local
-/** @param {AcrRedis__PoolSt} st @param {Pid<AcrRedis__RedisPoolReply>} p @caps !actors @returns {AcrRedis__PoolSt} */
-function acr_redis__poolMonitor(st, p) {
-  if (al_truthy(acr_redis__pidMemberP(acr_redis__poolstMons(st), p))) {
-    return st;
-  } else {
-    monitor(p);
-    return acr_redis__poolstWithMons(st, cons(p, acr_redis__poolstMons(st)));
-  }
-}
-
 /** Snapshot pool accounting for redis-pool-stats. */
 // local
 /** @param {AcrRedis__PoolSt} st @returns {AcrRedis__RedisPoolStats} */
@@ -2236,27 +2474,56 @@ function acr_redis__poolStatsOf(st) {
     al_len(acr_redis__poolstIdle(st)),
     al_len(acr_redis__poolstLeases(st)),
     acr_redis__poolstOpen(st),
-    al_len(acr_redis__poolstWaiters(st)),
+    al_len(acr_redis__poolstWlive(st)),
     acr_redis__poolstPending(st),
     acr_redis__poolstStopping(st)
   );
 }
 
-/** Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily. */
+/** Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1). */
 // local
 /** @param {AcrRedis__PoolCfg} cfg @param {AcrRedis__PoolSt} st @param {Pid<AcrRedis__RedisPoolMsg>} pself @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @caps (!io !actors) @returns {AcrRedis__PoolSt} */
 function acr_redis__poolOnCheckout(cfg, st, pself, reply, ref) {
   if (al_truthy(acr_redis__poolstStopping(st))) {
     send(reply, AcrRedis__RPoolConnReply(ref, err("pool: stopped")));
     return st;
+  } else if ((!(acr_redis__poolstIdle(st) === null))) {
+    const ms1 = acr_redis__monsMonitorAdd(acr_redis__poolstMons(st), reply, 0n);
+    const conn = head(acr_redis__poolstIdle(st));
+    send(reply, AcrRedis__RPoolConnReply(ref, ok(conn)));
+    return acr_redis__makePoolst(
+      tail(acr_redis__poolstIdle(st)),
+      acr_redis__poolstWaiters(st),
+      acr_redis__poolstWaitersOut(st),
+      acr_redis__poolstWseq(st),
+      acr_redis__poolstWdead(st),
+      acr_redis__poolstWlive(st),
+      acr_redis__poolstWbyPid(st),
+      cons(acr_redis__makePoollease(reply, ref, conn), acr_redis__poolstLeases(st)),
+      acr_redis__poolstOpen(st),
+      acr_redis__poolstPending(st),
+      ms1,
+      acr_redis__poolstStopping(st)
+    );
   } else {
-    const st1 = acr_redis__poolMonitor(st, reply);
-    const w = acr_redis__makePoolwaiter(reply, ref);
-    if ((!(acr_redis__poolstIdle(st1) === null))) {
-      return acr_redis__poolGrant(acr_redis__poolstWithIdle(st1, tail(acr_redis__poolstIdle(st1))), w, head(acr_redis__poolstIdle(st1)));
-    } else {
-      return acr_redis__poolEnsureConnects(cfg, acr_redis__poolstWithWaiters(st1, cons(w, acr_redis__poolstWaiters(st1))), pself);
-    }
+    const seq = acr_redis__poolstWseq(st);
+    const wlive1 = mapPut(acr_redis__poolstWlive(st), seq, acr_redis__makePoolwaiter(reply, ref));
+    const wby1 = acr_redis__wbyPidAdd(acr_redis__poolstWbyPid(st), reply, ref, seq);
+    const ms1 = acr_redis__monsMonitorAdd(acr_redis__poolstMons(st), reply, 1n);
+    return acr_redis__poolEnsureConnects(cfg, acr_redis__makePoolst(
+      null,
+      cons(seq, acr_redis__poolstWaiters(st)),
+      acr_redis__poolstWaitersOut(st),
+      al_wrap((seq + 1n)),
+      acr_redis__poolstWdead(st),
+      wlive1,
+      wby1,
+      acr_redis__poolstLeases(st),
+      acr_redis__poolstOpen(st),
+      acr_redis__poolstPending(st),
+      ms1,
+      acr_redis__poolstStopping(st)
+    ), pself);
   }
 }
 
@@ -2272,8 +2539,24 @@ function acr_redis__poolOnConnected(cfg, st, pself, res) {
   if (false) {
     const st2 = acr_redis__poolstWithOpen(st1, al_wrap((acr_redis__poolstOpen(st1) - 1n)));
     if (((acr_redis__poolstLeases(st2) === null) && (acr_redis__poolstPending(st2) === 0n))) {
-      acr_redis__failWaiters(reverse(acr_redis__poolstWaiters(st2)), ("pool: reconnect failed: " + e));
-      return acr_redis__poolstWithWaiters(st2, null);
+      const why = ("pool: reconnect failed: " + e);
+      const wl = acr_redis__poolstWlive(st2);
+      const ms1 = acr_redis__failWaiters(acr_redis__poolstWaitersOut(st2), wl, why, acr_redis__poolstMons(st2));
+      const ms2 = acr_redis__failWaiters(reverse(acr_redis__poolstWaiters(st2)), wl, why, ms1);
+      return acr_redis__makePoolst(
+        acr_redis__poolstIdle(st2),
+        null,
+        null,
+        acr_redis__poolstWseq(st2),
+        0n,
+        new Map(),
+        new Map(),
+        acr_redis__poolstLeases(st2),
+        acr_redis__poolstOpen(st2),
+        acr_redis__poolstPending(st2),
+        ms2,
+        acr_redis__poolstStopping(st2)
+      );
     } else {
       return st2;
     }
@@ -2281,44 +2564,109 @@ function acr_redis__poolOnConnected(cfg, st, pself, res) {
   return null;
 }
 
-/** Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity. */
+/**
+ * Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+ * lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+ * conns, delete its monitor entry, and refill capacity.
+ */
 // local
 /** @param {AcrRedis__PoolCfg} cfg @param {AcrRedis__PoolSt} st @param {Pid<AcrRedis__RedisPoolMsg>} pself @param {Pid<AcrRedis__RedisPoolReply>} p @caps (!io !actors) @returns {AcrRedis__PoolSt} */
 function acr_redis__poolOnDown(cfg, st, pself, p) {
   const reaped = acr_redis__reapHolder(acr_redis__poolstLeases(st), p, null, 0n);
-  const st1 = acr_redis__makePoolst(
-    acr_redis__poolstIdle(st),
-    acr_redis__waitersWithout(acr_redis__poolstWaiters(st), p, null),
-    head(reaped),
-    al_wrap((acr_redis__poolstOpen(st) - tail(reaped))),
-    acr_redis__poolstPending(st),
-    acr_redis__pidRemove(acr_redis__poolstMons(st), p, null),
-    acr_redis__poolstStopping(st)
+  const wq = al_map_get_or(acr_redis__poolstMons(st), p, 0n);
+  const mons1 = mapDel(acr_redis__poolstMons(st), p);
+  const st1 = (
+    ((wq === 0n) || (!acr_redis__poolstWbyPid(st).has(p)))
+      ? acr_redis__makePoolst(
+        acr_redis__poolstIdle(st),
+        acr_redis__poolstWaiters(st),
+        acr_redis__poolstWaitersOut(st),
+        acr_redis__poolstWseq(st),
+        acr_redis__poolstWdead(st),
+        acr_redis__poolstWlive(st),
+        acr_redis__poolstWbyPid(st),
+        head(reaped),
+        al_wrap((acr_redis__poolstOpen(st) - tail(reaped))),
+        acr_redis__poolstPending(st),
+        mons1,
+        acr_redis__poolstStopping(st)
+      )
+      : (() => {
+        const rmap = (acr_redis__poolstWbyPid(st).get(p) ?? null);
+        const [wlive1, removed] = acr_redis__wliveDelRmap(mapKeys(rmap), rmap, acr_redis__poolstWlive(st), 0n);
+        const [wb1, wf1, wd1] = acr_redis__poolMaybeCompact(acr_redis__poolstWaiters(st), acr_redis__poolstWaitersOut(st), wlive1, al_wrap((acr_redis__poolstWdead(st) + removed)));
+        return acr_redis__makePoolst(
+          acr_redis__poolstIdle(st),
+          wb1,
+          wf1,
+          acr_redis__poolstWseq(st),
+          wd1,
+          wlive1,
+          mapDel(acr_redis__poolstWbyPid(st), p),
+          head(reaped),
+          al_wrap((acr_redis__poolstOpen(st) - tail(reaped))),
+          acr_redis__poolstPending(st),
+          mons1,
+          acr_redis__poolstStopping(st)
+        );
+      })()
   );
   return acr_redis__poolEnsureConnects(cfg, st1, pself);
 }
 
-/** Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel. */
+/** Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active. */
+// local
+/** @param {AcrRedis__PoolSt} st @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @caps !actors @returns {AcrRedis__PoolSt} */
+function acr_redis__poolCancelLease(st, reply, ref) {
+  const l = acr_redis__findLeaseRef(acr_redis__poolstLeases(st), reply, ref);
+  if ((l === null)) {
+    return st;
+  } else {
+    return acr_redis__poolRelease(acr_redis__poolstWithLeases(
+      st,
+      acr_redis__removeLeaseConn(acr_redis__poolstLeases(st), acr_redis__poolleaseConn(l), null)
+    ), acr_redis__poolleaseConn(l));
+  }
+}
+
+/**
+ * Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+ * with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
+ */
 // local
 /** @param {AcrRedis__PoolSt} st @param {Pid<AcrRedis__RedisPoolReply>} reply @param {bigint} ref @caps !actors @returns {AcrRedis__PoolSt} */
 function acr_redis__poolOnCancel(st, reply, ref) {
+  const wq = al_map_get_or(acr_redis__poolstMons(st), reply, 0n);
+  const wbyp = acr_redis__poolstWbyPid(st);
   const st1 = (
-    al_truthy(acr_redis__waiterMemberP(acr_redis__poolstWaiters(st), reply, ref))
-      ? acr_redis__poolstWithWaiters(
-        st,
-        acr_redis__waiterRemove(acr_redis__poolstWaiters(st), reply, ref, null)
-      )
-      : (() => {
-        const l = acr_redis__findLeaseRef(acr_redis__poolstLeases(st), reply, ref);
-        if ((l === null)) {
-          return st;
+    ((wq > 0n) && wbyp.has(reply))
+      ? (() => {
+        const rmap = (wbyp.get(reply) ?? null);
+        if ((!rmap.has(ref))) {
+          return acr_redis__poolCancelLease(st, reply, ref);
         } else {
-          return acr_redis__poolRelease(acr_redis__poolstWithLeases(
-            st,
-            acr_redis__removeLeaseConn(acr_redis__poolstLeases(st), acr_redis__poolleaseConn(l), null)
-          ), acr_redis__poolleaseConn(l));
+          const smap = (rmap.get(ref) ?? null);
+          const [wlive1, removed] = acr_redis__wliveDelSeqs(mapKeys(smap), acr_redis__poolstWlive(st), 0n);
+          const rmap1 = mapDel(rmap, ref);
+          const wby1 = ((al_len(rmap1) === 0n) ? mapDel(wbyp, reply) : mapPut(wbyp, reply, rmap1));
+          const [wb1, wf1, wd1] = acr_redis__poolMaybeCompact(acr_redis__poolstWaiters(st), acr_redis__poolstWaitersOut(st), wlive1, al_wrap((acr_redis__poolstWdead(st) + removed)));
+          return acr_redis__makePoolst(
+            acr_redis__poolstIdle(st),
+            wb1,
+            wf1,
+            acr_redis__poolstWseq(st),
+            wd1,
+            wlive1,
+            wby1,
+            acr_redis__poolstLeases(st),
+            acr_redis__poolstOpen(st),
+            acr_redis__poolstPending(st),
+            acr_redis__monsDec(acr_redis__poolstMons(st), reply, removed),
+            acr_redis__poolstStopping(st)
+          );
         }
       })()
+      : acr_redis__poolCancelLease(st, reply, ref)
   );
   send(reply, AcrRedis__RPoolCancelAck(ref));
   return st1;
@@ -2369,19 +2717,55 @@ function acr_redis__poolStep(cfg, st, pself) {
     send(reply, AcrRedis__RPoolStatsReply(ref_2, acr_redis__poolStatsOf(st)));
     return st;
   }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRedis__RPoolMonStats")) {
+    const reply = __xar_msg.reply;
+    const ref_2 = __xar_msg.ref;
+    const target = __xar_msg.target;
+    const ms = acr_redis__poolstMons(st);
+    send(
+      reply,
+      AcrRedis__RPoolMonStatsReply(ref_2, al_len(ms), (ms.has(target) ? (ms.get(target) ?? null) : -1n))
+    );
+    return st;
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRedis__RPoolQStats")) {
+    const reply = __xar_msg.reply;
+    const ref_2 = __xar_msg.ref;
+    send(
+      reply,
+      AcrRedis__RPoolQStatsReply(
+        ref_2,
+        acr_redis__makeRedispoolqstats(
+          al_len(acr_redis__poolstWbyPid(st)),
+          al_wrap((al_len(acr_redis__poolstWaiters(st)) + al_len(acr_redis__poolstWaitersOut(st)))),
+          acr_redis__poolstWdead(st),
+          al_len(acr_redis__poolstWlive(st)),
+          al_len(acr_redis__poolstMons(st))
+        )
+      )
+    );
+    return st;
+  }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRedis__RPoolStop")) {
     const reply = __xar_msg.reply;
     const ref_2 = __xar_msg.ref;
     acr_redis__shutdownConnList(acr_redis__poolstIdle(st));
-    acr_redis__failWaiters(reverse(acr_redis__poolstWaiters(st)), "pool: stopped");
+    const wl = acr_redis__poolstWlive(st);
+    const ms1 = acr_redis__failWaiters(acr_redis__poolstWaitersOut(st), wl, "pool: stopped", acr_redis__poolstMons(st));
+    const ms2 = acr_redis__failWaiters(reverse(acr_redis__poolstWaiters(st)), wl, "pool: stopped", ms1);
     send(reply, AcrRedis__RPoolStopReply(ref_2, true));
     return acr_redis__makePoolst(
       null,
       null,
+      null,
+      acr_redis__poolstWseq(st),
+      0n,
+      new Map(),
+      new Map(),
       acr_redis__poolstLeases(st),
       al_wrap((acr_redis__poolstOpen(st) - al_len(acr_redis__poolstIdle(st)))),
       acr_redis__poolstPending(st),
-      acr_redis__poolstMons(st),
+      ms2,
       true
     );
   }
@@ -2420,7 +2804,20 @@ function acr_redis__redisPoolStart(host, port, poolSize, timeoutMs) {
     }
     if (false) {
       const cfg = acr_redis__makePoolcfg(host, port, timeoutMs, poolSize);
-      const st = acr_redis__makePoolst(conns, null, null, poolSize, 0n, null, null);
+      const st = acr_redis__makePoolst(
+        conns,
+        null,
+        null,
+        0n,
+        0n,
+        new Map(),
+        new Map(),
+        null,
+        poolSize,
+        0n,
+        new Map(),
+        null
+      );
       const actor = spawn(
         (() => {
           return acr_redis__redisPoolLoop(cfg, st);
@@ -2453,6 +2850,12 @@ function acr_redis__drainPoolReplies() {
         return true;
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolStatsReply")) {
+        return true;
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolMonStatsReply")) {
+        return true;
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolQStatsReply")) {
         return true;
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolStopReply")) {
@@ -2572,8 +2975,8 @@ function acr_redis__redisPoolCheckout(pool, timeoutMs) {
     const ref_2 = acr_redis__freshRef();
     const me = self();
     send(pactor, AcrRedis__RPoolCheckout(me, ref_2));
-    const __xar_t18_tmp475 = acr_redis__awaitRpoolConn(pactor, ref_2, 25n, timeoutMs);
-    if ((__xar_t18_tmp475 === null)) {
+    const __xar_t18_tmp562 = acr_redis__awaitRpoolConn(pactor, ref_2, 25n, timeoutMs);
+    if ((__xar_t18_tmp562 === null)) {
       if (al_truthy(acr_redis____acr_rt_pid_alive(pactor))) {
         send(pactor, AcrRedis__RPoolCancel(me, ref_2));
         acr_redis__awaitRpoolCancel(pactor, ref_2, 25n, 5000n);
@@ -2585,7 +2988,7 @@ function acr_redis__redisPoolCheckout(pool, timeoutMs) {
         return err("pool: stopped");
       }
     } else {
-      const res = __xar_t18_tmp475;
+      const res = __xar_t18_tmp562;
       return res;
     }
   }
@@ -2754,10 +3157,122 @@ function acr_redis__poolRpc(pool, reqCtor, awaitFn, timeoutMs) {
   ];
 }
 
+/** Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits. */
+// local
+/** @param {Pid<AcrRedis__RedisPoolMsg>} pactor @param {bigint} ref @param {bigint} slice @param {bigint} rem @caps !actors @returns {([bigint, bigint] | null)} */
+function acr_redis__awaitRpoolMonStats(pactor, ref, slice, rem) {
+  const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+  const got = (() => {
+    const __xar_msg = recvTimeout(w); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolMonStatsReply")) {
+        const r = __xar_m.ref;
+        const mc = __xar_m.monCount;
+        const tw = __xar_m.targetWaiters;
+        if ((r === ref)) {
+          return cons(mc, tw);
+        }
+      }
+      return null;
+    }
+  })();
+  if ((!(got === null))) {
+    return got;
+  } else if ((al_wrap((rem - w)) <= 0n)) {
+    return null;
+  } else if (al_truthy(acr_redis____acr_rt_pid_alive(pactor))) {
+    return acr_redis__awaitRpoolMonStats(pactor, ref, ((slice < 250n) ? al_wrap((slice * 2n)) : 250n), al_wrap((rem - w)));
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolMonStatsReply")) {
+        const r = __xar_m.ref;
+        const mc = __xar_m.monCount;
+        const tw = __xar_m.targetWaiters;
+        if ((r === ref)) {
+          return cons(mc, tw);
+        }
+      }
+      return null;
+    }
+  }
+}
+
 /** Query pool accounting, returning nil if the pool does not answer within 5 seconds. */
 /** @param {AcrRedis__RedisPool} pool @caps (!io !actors) @returns {(AcrRedis__RedisPoolStats | null)} */
 function acr_redis__redisPoolStats(pool) {
   return acr_redis__poolRpc(pool, acr_redis__rpoolstats, acr_redis__awaitRpoolStats, 5000n);
+}
+
+/** Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits. */
+// local
+/** @param {Pid<AcrRedis__RedisPoolMsg>} pactor @param {bigint} ref @param {bigint} slice @param {bigint} rem @caps !actors @returns {(AcrRedis__RedisPoolQStats | null)} */
+function acr_redis__awaitRpoolQstats(pactor, ref, slice, rem) {
+  const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+  const got = (() => {
+    const __xar_msg = recvTimeout(w); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolQStatsReply")) {
+        const r = __xar_m.ref;
+        const val = __xar_m.stats;
+        if ((r === ref)) {
+          return val;
+        }
+      }
+      return null;
+    }
+  })();
+  if ((!(got === null))) {
+    return got;
+  } else if ((al_wrap((rem - w)) <= 0n)) {
+    return null;
+  } else if (al_truthy(acr_redis____acr_rt_pid_alive(pactor))) {
+    return acr_redis__awaitRpoolQstats(pactor, ref, ((slice < 250n) ? al_wrap((slice * 2n)) : 250n), al_wrap((rem - w)));
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRedis__RPoolQStatsReply")) {
+        const r = __xar_m.ref;
+        const val = __xar_m.stats;
+        if ((r === ref)) {
+          return val;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1). */
+/** @param {AcrRedis__RedisPool} pool @param {Pid<AcrRedis__RedisPoolReply>} target @caps (!io !actors) @returns {([bigint, bigint] | null)} */
+function acr_redis__redisPoolMonStats(pool, target) {
+  const pactor = acr_redis__redispoolActor(pool);
+  if ((!al_truthy(acr_redis____acr_rt_pid_alive(pactor)))) {
+    return null;
+  } else {
+    acr_redis__drainPoolReplies();
+    const ref_2 = acr_redis__freshRef();
+    send(pactor, AcrRedis__RPoolMonStats(self(), ref_2, target));
+    return acr_redis__awaitRpoolMonStats(pactor, ref_2, 25n, 5000n);
+  }
+}
+
+/** Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped. */
+/** @param {AcrRedis__RedisPool} pool @caps (!io !actors) @returns {(AcrRedis__RedisPoolQStats | null)} */
+function acr_redis__redisPoolQstats(pool) {
+  return acr_redis__poolRpc(pool, acr_redis__rpoolqstats, acr_redis__awaitRpoolQstats, 5000n);
 }
 
 /**

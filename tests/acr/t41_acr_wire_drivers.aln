@@ -478,9 +478,8 @@
       (spawn (lambda () (pool-worker pool parent)) nil)
       (spawn-pool-workers (fx- n 1) pool parent))))
 
-;; Run all Redis RESP3 codec, mock TCP client, pool, and malformed-input tests.
-(def- test-redis () -> bool (!io !actors)
-  ;; 2a. RESP3 & RESP2 codec round-trips
+;; Run RESP3/RESP2 codec round-trip, malformed-input fuzzing, and encoder hardening tests.
+(def- test-redis-codec () -> bool
   (let ((samples
           (list
             (redis/RespSimple "OK")
@@ -501,10 +500,8 @@
             (redis/RespSet (list (redis/RespBulk "x") (redis/RespBulk "y")))
             (redis/RespPush (list (redis/RespSimple "pubsub") (redis/RespBulk "chan"))))))
     (check "resp3 samples" (check-resp-list samples)))
-  ;; RESP2 null bulk ($-1) and null array (*-1)
   (check "resp2 $-1 null" (equal (redis/resp-decode "$-1\r\n") (Ok (redis/RespNull))))
   (check "resp2 *-1 null" (equal (redis/resp-decode "*-1\r\n") (Ok (redis/RespNull))))
-  ;; 2b. Malformed / malicious RESP fuzzing
   (check "resp depth 64 accepted"
     (is-ok (redis/resp-decode (cat (repeat-str "*1\r\n" 64 nil) "+ok\r\n"))))
   (check "fuzz resp depth > 64"
@@ -531,8 +528,6 @@
     (equal (redis/resp-decode "|1\r\n+ttl\r\n:3600\r\n:42\r\n") (Ok (redis/RespInt 42))))
   (check "fuzz resp attribute nesting > 64"
     (is-err (redis/resp-decode (cat (repeat-str "|0\r\n" 70 nil) ":1\r\n"))))
-  ;; Regression (R30): exact 61-bit INT61_MIN/MAX round-trip, reject -0/+ lengths and bare CR/LF,
-  ;; accept optional RESP3 '+' signs on integer/double/bignum.
   (let ((min61 -1152921504606846976)
         (max61 1152921504606846975))
     (check "resp int min61 round-trip"
@@ -553,8 +548,131 @@
   (check "resp +bareLF rejected" (is-err (redis/resp-decode "+hello\nworld\r\n")))
   (check "resp +bareCR rejected" (is-err (redis/resp-decode "+hello\rworld\r\n")))
   (check "resp -bareLF rejected" (is-err (redis/resp-decode "-ERR a\nb\r\n")))
+  (check "resp leading bare CR rejected immediately"
+    (equal (redis/resp-decode "\r") (Err "protocol: bare CR or LF in RESP header line")))
+  (check "resp leading bare LF rejected immediately"
+    (equal (redis/resp-decode "\n") (Err "protocol: bare CR or LF in RESP header line")))
+  (check "resp leading bare CR+body rejected immediately"
+    (equal (redis/resp-decode "\rfoo") (Err "protocol: bare CR or LF in RESP header line")))
+  (check "resp leading bare LF+body rejected immediately"
+    (equal (redis/resp-decode "\nfoo") (Err "protocol: bare CR or LF in RESP header line")))
+  (check "resp bulk 1-byte bad trailer fast-path rejected immediately"
+    (equal (redis/resp-decode "$3\r\nabcX") (Err "protocol: missing CRLF after RESP bulk payload")))
+  (check "resp bulk 1-byte bad trailer slow-path rejected immediately"
+    (equal (redis/resp-decode (cat "$100\r\n" (repeat-str "a" 100 nil) "X"))
+      (Err "protocol: missing CRLF after RESP bulk payload")))
+  (check "resp blob error 1-byte bad trailer rejected immediately"
+    (equal (redis/resp-decode "!3\r\nabcX") (Err "protocol: missing CRLF after RESP bulk payload")))
+  (check "resp verbatim 1-byte bad trailer rejected immediately"
+    (equal (redis/resp-decode "=5\r\ntxt:aX") (Err "protocol: missing CRLF after RESP bulk payload")))
   (test-resp-encoder-hardening)
-  ;; 2c. Live in-process ACR TCP mock Redis server + client + pipeline + pool
+  t)
+
+;; Run live Redis TCP client, pipeline, push-skipping, 1 MiB bulk, timeout, and error-poisoning tests.
+(def- test-redis-client-live ((port i64)) -> bool (!io !actors)
+  (match (redis/redis-connect "127.0.0.1" port 5000)
+    ((Err e) (check (cat "redis-connect: " e) nil))
+    ((Ok conn)
+     (check "redis PING" (equal (redis/redis-cmd conn (list "PING")) (Ok (redis/RespSimple "PONG"))))
+     (match (redis/redis-cmd conn (list "HELLO" "3"))
+       ((Ok (redis/RespMap es)) (check "redis HELLO 3 map" (fx= (len es) 2)))
+       (_ (check "redis HELLO 3" nil)))
+     (check "redis GET miss" (equal (redis/redis-get conn "missing") (Ok nil)))
+     (check "redis SET" (equal (redis/redis-set conn "k1" "val1") (Ok t)))
+     (check "redis GET hit" (equal (redis/redis-get conn "k1") (Ok "val1")))
+     (check "redis INCR 1" (equal (redis/redis-incr conn "cnt") (Ok 1)))
+     (check "redis INCR 2" (equal (redis/redis-incr conn "cnt") (Ok 2)))
+     (check "redis DEL 1" (equal (redis/redis-del conn "k1") (Ok 1)))
+     (check "redis DEL 0" (equal (redis/redis-del conn "k1") (Ok 0)))
+     (check "redis ERRTEST" (equal (redis/redis-cmd conn (list "ERRTEST"))
+                              (Ok (redis/RespError "ERR synthetic server error"))))
+     (match (redis/redis-pipeline conn
+              (list (list "SET" "p1" "alpha")
+                    (list "SET" "p2" "beta")
+                    (list "GET" "p1")
+                    (list "GET" "p2")
+                    (list "INCR" "cnt")))
+       ((Err e) (check (cat "redis-pipeline: " e) nil))
+       ((Ok res)
+        (check "pipeline len=5" (fx= (len res) 5))
+        (check "pipeline vals"
+          (equal res
+            (list (redis/RespSimple "OK")
+                  (redis/RespSimple "OK")
+                  (redis/RespBulk "alpha")
+                  (redis/RespBulk "beta")
+                  (redis/RespInt 3))))))
+     (check "redis PUSHTEST reply skips pushes"
+       (equal (redis/redis-cmd conn (list "PUSHTEST")) (Ok (redis/RespSimple "PUSHED"))))
+     (check "redis after pushes still correlated"
+       (equal (redis/redis-cmd conn (list "PING" "after-push")) (Ok (redis/RespBulk "after-push"))))
+     (match (redis/redis-pipeline conn (list (list "PUSHTEST") (list "PING")))
+       ((Ok res)
+        (check "redis pipeline skips pushes"
+          (equal res (list (redis/RespSimple "PUSHED") (redis/RespSimple "PONG")))))
+       ((Err e) (check (cat "redis pipeline pushes: " e) nil)))
+     (let ((big (repeat-str "0123456789abcdef" 65536 nil)))
+       (check "redis SET 1 MiB" (equal (redis/redis-set conn "bigkey" big) (Ok t)))
+       (check "redis GET 1 MiB" (equal (redis/redis-get conn "bigkey") (Ok big)))
+       (match (redis/redis-pipeline conn (list (list "GET" "bigkey") (list "GET" "bigkey") (list "PING")))
+         ((Ok res)
+          (check "redis pipeline 2x1 MiB"
+            (equal res (list (redis/RespBulk big) (redis/RespBulk big) (redis/RespSimple "PONG")))))
+         ((Err e) (check (cat "redis pipeline big: " e) nil))))
+     (check "redis empty cmd rejected" (is-err (redis/redis-cmd conn nil)))
+     (check "redis empty pipeline cmd rejected"
+       (is-err (redis/redis-pipeline conn (list (list "PING") nil))))
+     (check "redis healthy after empty cmd"
+       (equal (redis/redis-cmd conn (list "PING")) (Ok (redis/RespSimple "PONG"))))
+     (check "redis-close" (redis/redis-close conn))
+     (let ((tc0 (sys-time-ns)))
+       (check "redis post-close cmd -> Err" (is-err (redis/redis-cmd conn (list "PING"))))
+       (check "redis post-close close -> nil" (not (redis/redis-close conn)))
+       (check "redis post-close fast-fail (< 1000 ms)" (fx< (elapsed-ms tc0) 1000)))))
+  (check "redis-connect timeout 0 rejected" (is-err (redis/redis-connect "127.0.0.1" port 0)))
+  (match (redis/redis-connect "127.0.0.1" port 300)
+    ((Err e) (check (cat "redis-connect 300ms: " e) nil))
+    ((Ok sconn)
+     (let ((t0 (sys-time-ns)))
+       (check "redis SLEEP past timeout -> Err" (is-err (redis/redis-cmd sconn (list "SLEEP"))))
+       (check "redis timeout-ms honored (< 1400 ms)" (fx< (elapsed-ms t0) 1400)))
+     (check "redis timed-out conn poisoned" (is-err (redis/redis-cmd sconn (list "PING"))))
+     (redis/redis-close sconn)))
+  (match (redis/redis-connect "127.0.0.1" port 5000)
+    ((Err e) (check (cat "redis-connect 2: " e) nil))
+    ((Ok conn2)
+     (check "redis malformed frame -> Err" (is-err (redis/redis-cmd conn2 (list "BADFRAME"))))
+     (check "redis poisoned conn -> Err" (is-err (redis/redis-cmd conn2 (list "PING"))))
+     (check "redis poisoned pipeline -> Err" (is-err (redis/redis-pipeline conn2 (list (list "PING")))))
+     (check "redis-close 2" (redis/redis-close conn2))))
+  t)
+
+;; Run basic concurrent Redis connection pool, drop-recovery, and post-stop fast-fail tests.
+(def- test-redis-pool-basic ((port i64)) -> bool (!io !actors)
+  (match (redis/redis-pool-start "127.0.0.1" port 3 5000)
+    ((Err e) (check (cat "redis-pool-start: " e) nil))
+    ((Ok pool)
+     (let ((me (self)))
+       (spawn-pool-workers 9 pool me)
+       (check "pool 9 concurrent workers" (await-bools 9 t))
+       (check "pool final counter=9"
+         (equal (redis/redis-pool-cmd pool (list "GET" "pool_counter"))
+           (Ok (redis/RespBulk "9"))))
+       (check "pool BADFRAME -> Err" (is-err (redis/redis-pool-cmd pool (list "BADFRAME"))))
+       (check "pool recovers after drop"
+         (equal (redis/redis-pool-cmd pool (list "PING")) (Ok (redis/RespSimple "PONG"))))
+       (check "redis-pool-stop" (redis/redis-pool-stop pool))
+       (recv-match ((:after 25) t))
+       (let ((tp0 (sys-time-ns)))
+         (check "stopped pool checkout -> Err" (is-err (redis/redis-pool-checkout pool 30000)))
+         (check "stopped pool stats -> nil" (null (redis/redis-pool-stats pool)))
+         (check "stopped pool second stop -> nil" (not (redis/redis-pool-stop pool)))
+         (check "stopped pool fast-fail (< 1000 ms)" (fx< (elapsed-ms tp0) 1000))))))
+  t)
+
+;; Run all Redis RESP3 codec, mock TCP client, pool, scanner, and malformed-input tests.
+(def- test-redis () -> bool (!io !actors)
+  (test-redis-codec)
   (let ((lp (net/acr-tcp-listen-opt 0)))
     (check "redis mock listen" (not (null lp)))
     (if (null lp)
@@ -563,113 +681,15 @@
              (port (cdr lp))
              (kv (spawn (lambda () (mock-kv-loop (map))) nil))
              (srv (spawn (lambda () (mock-redis-accept lfd kv)) nil)))
-        (match (redis/redis-connect "127.0.0.1" port 5000)
-          ((Err e) (check (cat "redis-connect: " e) nil))
-          ((Ok conn)
-           (check "redis PING" (equal (redis/redis-cmd conn (list "PING")) (Ok (redis/RespSimple "PONG"))))
-           (match (redis/redis-cmd conn (list "HELLO" "3"))
-             ((Ok (redis/RespMap es)) (check "redis HELLO 3 map" (fx= (len es) 2)))
-             (_ (check "redis HELLO 3" nil)))
-           (check "redis GET miss" (equal (redis/redis-get conn "missing") (Ok nil)))
-           (check "redis SET" (equal (redis/redis-set conn "k1" "val1") (Ok t)))
-           (check "redis GET hit" (equal (redis/redis-get conn "k1") (Ok "val1")))
-           (check "redis INCR 1" (equal (redis/redis-incr conn "cnt") (Ok 1)))
-           (check "redis INCR 2" (equal (redis/redis-incr conn "cnt") (Ok 2)))
-           (check "redis DEL 1" (equal (redis/redis-del conn "k1") (Ok 1)))
-           (check "redis DEL 0" (equal (redis/redis-del conn "k1") (Ok 0)))
-           (check "redis ERRTEST" (equal (redis/redis-cmd conn (list "ERRTEST"))
-                                    (Ok (redis/RespError "ERR synthetic server error"))))
-           ;; Pipelining
-           (match (redis/redis-pipeline conn
-                    (list (list "SET" "p1" "alpha")
-                          (list "SET" "p2" "beta")
-                          (list "GET" "p1")
-                          (list "GET" "p2")
-                          (list "INCR" "cnt")))
-             ((Err e) (check (cat "redis-pipeline: " e) nil))
-             ((Ok res)
-              (check "pipeline len=5" (fx= (len res) 5))
-              (check "pipeline vals"
-                (equal res
-                  (list (redis/RespSimple "OK")
-                        (redis/RespSimple "OK")
-                        (redis/RespBulk "alpha")
-                        (redis/RespBulk "beta")
-                        (redis/RespInt 3))))))
-           ;; Regression (#14): out-of-band RESP3 pushes are skipped, keeping replies correlated
-           (check "redis PUSHTEST reply skips pushes"
-             (equal (redis/redis-cmd conn (list "PUSHTEST")) (Ok (redis/RespSimple "PUSHED"))))
-           (check "redis after pushes still correlated"
-             (equal (redis/redis-cmd conn (list "PING" "after-push")) (Ok (redis/RespBulk "after-push"))))
-           (match (redis/redis-pipeline conn (list (list "PUSHTEST") (list "PING")))
-             ((Ok res)
-              (check "redis pipeline skips pushes"
-                (equal res (list (redis/RespSimple "PUSHED") (redis/RespSimple "PONG")))))
-             ((Err e) (check (cat "redis pipeline pushes: " e) nil)))
-           ;; Regression (#11): a large multi-chunk bulk value round-trips through chunk accumulation
-           (let ((big (repeat-str "0123456789abcdef" 65536 nil)))
-             (check "redis SET 1 MiB" (equal (redis/redis-set conn "bigkey" big) (Ok t)))
-             (check "redis GET 1 MiB" (equal (redis/redis-get conn "bigkey") (Ok big)))
-             (match (redis/redis-pipeline conn (list (list "GET" "bigkey") (list "GET" "bigkey") (list "PING")))
-               ((Ok res)
-                (check "redis pipeline 2x1 MiB"
-                  (equal res (list (redis/RespBulk big) (redis/RespBulk big) (redis/RespSimple "PONG")))))
-               ((Err e) (check (cat "redis pipeline big: " e) nil))))
-           ;; Regression (R30 + LOW-1): empty commands fail closed locally without poisoning the live connection
-           (check "redis empty cmd rejected" (is-err (redis/redis-cmd conn nil)))
-           (check "redis empty pipeline cmd rejected"
-             (is-err (redis/redis-pipeline conn (list (list "PING") nil))))
-           (check "redis healthy after empty cmd"
-             (equal (redis/redis-cmd conn (list "PING")) (Ok (redis/RespSimple "PONG"))))
-           (check "redis-close" (redis/redis-close conn))
-           ;; Regression: post-close RPCs on exited connection actor fast-fail instead of hanging 2*timeout+1s.
-           (let ((tc0 (sys-time-ns)))
-             (check "redis post-close cmd -> Err" (is-err (redis/redis-cmd conn (list "PING"))))
-             (check "redis post-close close -> nil" (not (redis/redis-close conn)))
-             (check "redis post-close fast-fail (< 1000 ms)" (fx< (elapsed-ms tc0) 1000)))))
-        ;; Regression (#10): the connection timeout-ms bounds each request end to end
-        (check "redis-connect timeout 0 rejected" (is-err (redis/redis-connect "127.0.0.1" port 0)))
-        (match (redis/redis-connect "127.0.0.1" port 300)
-          ((Err e) (check (cat "redis-connect 300ms: " e) nil))
-          ((Ok sconn)
-           (let ((t0 (sys-time-ns)))
-             (check "redis SLEEP past timeout -> Err" (is-err (redis/redis-cmd sconn (list "SLEEP"))))
-             (check "redis timeout-ms honored (< 1400 ms)" (fx< (elapsed-ms t0) 1400)))
-           (check "redis timed-out conn poisoned" (is-err (redis/redis-cmd sconn (list "PING"))))
-           (redis/redis-close sconn)))
-        ;; Malformed server frame fails the request closed and poisons only that connection
-        (match (redis/redis-connect "127.0.0.1" port 5000)
-          ((Err e) (check (cat "redis-connect 2: " e) nil))
-          ((Ok conn2)
-           (check "redis malformed frame -> Err" (is-err (redis/redis-cmd conn2 (list "BADFRAME"))))
-           (check "redis poisoned conn -> Err" (is-err (redis/redis-cmd conn2 (list "PING"))))
-           (check "redis poisoned pipeline -> Err" (is-err (redis/redis-pipeline conn2 (list (list "PING")))))
-           (check "redis-close 2" (redis/redis-close conn2))))
-        ;; Connection pool with 3 sockets and 9 concurrent workers
-        (match (redis/redis-pool-start "127.0.0.1" port 3 5000)
-          ((Err e) (check (cat "redis-pool-start: " e) nil))
-          ((Ok pool)
-           (let ((me (self)))
-             (spawn-pool-workers 9 pool me)
-             (check "pool 9 concurrent workers" (await-bools 9 t))
-             (check "pool final counter=9"
-               (equal (redis/redis-pool-cmd pool (list "GET" "pool_counter"))
-                 (Ok (redis/RespBulk "9"))))
-             (check "pool BADFRAME -> Err" (is-err (redis/redis-pool-cmd pool (list "BADFRAME"))))
-             (check "pool recovers after drop"
-               (equal (redis/redis-pool-cmd pool (list "PING")) (Ok (redis/RespSimple "PONG"))))
-             (check "redis-pool-stop" (redis/redis-pool-stop pool))
-             ;; Wait briefly for pool actor reap, then verify operations on the dead pool fast-fail (< 1 s).
-             (recv-match ((:after 25) t))
-             (let ((tp0 (sys-time-ns)))
-               (check "stopped pool checkout -> Err" (is-err (redis/redis-pool-checkout pool 30000)))
-               (check "stopped pool stats -> nil" (null (redis/redis-pool-stats pool)))
-               (check "stopped pool second stop -> nil" (not (redis/redis-pool-stop pool)))
-               (check "stopped pool fast-fail (< 1000 ms)" (fx< (elapsed-ms tp0) 1000))))))
+        (test-redis-client-live port)
+        (test-redis-pool-basic port)
         (test-redis-pool-lifecycle port)
         (test-redis-pool-reconnect kv)
         (test-redis-16m-pipeline)
         (test-redis-large-outbound-cmd)
+        (test-redis-stream-eof-and-failfast port)
+        (test-redis-scanner-accounting)
+        (test-redis-waiters-out-paths port kv)
         (send srv (MockSrvStop))
         (send kv (KvStop))
         t))))
@@ -945,6 +965,879 @@
              (equal (redis/redis-cmd conn (list "SET" "big" m17)) (Ok (redis/RespSimple "OK"))))
            (redis/redis-close conn)))
         t))))
+
+;; Send a list of TCP chunks with inter-chunk delay-ms pauses, then optionally hold the socket open for hold-ms.
+(def- send-timed-chunks ((cfd i64) (chunks (list str)) (delay-ms i64) (hold-ms i64)) -> bool (!io !actors)
+  (if (null chunks)
+    (progn
+      (if (fx> hold-ms 0) (sleep-ms hold-ms) nil)
+      t)
+    (progn
+      (srv-write-all cfd (car chunks) 10000)
+      (if (and (not (null (cdr chunks))) (fx> delay-ms 0)) (sleep-ms delay-ms) nil)
+      (send-timed-chunks cfd (cdr chunks) delay-ms hold-ms))))
+
+;; Accept one client, read its command, send chunks with optional delay/hold, and close both sockets.
+(def- scripted-redis-server ((lfd i64) (chunks (list str)) (delay-ms i64) (hold-ms i64)) -> sym (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null cfd)
+      (progn (net/acr-tcp-close lfd) 'no-accept)
+      (progn
+        (net/acr-tcp-read-opt cfd 4096 1000)
+        (send-timed-chunks cfd chunks delay-ms hold-ms)
+        (net/acr-tcp-close cfd)
+        (net/acr-tcp-close lfd)
+        'done))))
+
+;; Run one scripted TCP server case and verify exact error message, fast-fail latency, and post-error actor health.
+(def- check-redis-failfast ((label str) (chunks (list str)) (delay-ms i64) (hold-ms i64)
+                            (tmo-ms i64) (max-ms i64) (want-err str)) -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check (cat label " listen") (not (null lp)))
+    (if (null lp)
+      nil
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (spawn (lambda () (scripted-redis-server lfd chunks delay-ms hold-ms)) nil)
+        (match (redis/redis-connect "127.0.0.1" port tmo-ms)
+          ((Err e) (check (cat label " connect: " e) nil))
+          ((Ok conn)
+           (let* ((t0 (sys-time-ns))
+                  (r (redis/redis-cmd conn (list "PING")))
+                  (ms (elapsed-ms t0)))
+             (check (cat label " exact err") (equal r (Err want-err)))
+             (check (cat label " fast-fail latency") (fx< ms max-ms))
+             ;; Actor must remain alive (closed=t) rather than crashing and leaking fd.
+             (check (cat label " clean redis-close returns t") (redis/redis-close conn)))))
+        t))))
+
+;; Run one scripted TCP server case and verify exact decoded RespVal on streamed chunks.
+(def- check-redis-stream-ok ((label str) (chunks (list str)) (delay-ms i64)
+                             (want redis/RespVal)) -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check (cat label " listen") (not (null lp)))
+    (if (null lp)
+      nil
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (spawn (lambda () (scripted-redis-server lfd chunks delay-ms 0)) nil)
+        (match (redis/redis-connect "127.0.0.1" port 2000)
+          ((Err e) (check (cat label " connect: " e) nil))
+          ((Ok conn)
+           (check (cat label " decoded value") (equal (redis/redis-cmd conn (list "PING")) (Ok want)))
+           (redis/redis-close conn)))
+        t))))
+
+;; Pool FIFO waiter actor: checks out one connection, reports its id to parent, then returns it.
+(def- fifo-waiter ((pool redis/RedisPool) (id i64) (parent (pid i64))) -> bool (!io !actors)
+  (match (redis/redis-pool-checkout pool 5000)
+    ((Err _) (send parent -1) nil)
+    ((Ok conn)
+     (send parent id)
+     (redis/redis-pool-checkin pool conn)
+     t)))
+
+;; Collect n integer tokens from children in arrival order.
+(def- collect-ints ((n i64) (acc (list i64))) -> (list i64) !actors
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((v (recv-match (x x) ((:after 5000) -2))))
+      (collect-ints (fx- n 1) (cons v acc)))))
+
+;; Spawn queued FIFO pool waiters 1..n sequentially so they enqueue in deterministic order.
+(def- spawn-fifo-waiters ((pool redis/RedisPool) (i i64) (n i64) (parent (pid i64))) -> bool (!io !actors)
+  (if (fx> i n)
+    t
+    (progn
+      (spawn (lambda () (fifo-waiter pool i parent)) nil)
+      (sleep-ms 15)
+      (spawn-fifo-waiters pool (fx+ i 1) n parent))))
+
+;; Verify 64 KiB RESP header line limit across chunk splits and exact 65536/65537 byte boundaries.
+(def- test-redis-header-limit-splits () -> bool (!io !actors)
+  (let ((z70k (repeat-str "0" 70000 nil))
+        (pad64k (repeat-str "0123456789abcdef" 4096 nil)))
+    (check-redis-failfast "redis split * + 70K zeros fail-fast"
+      (list "*" z70k) 10 1500 1200 500 "limit: RESP header line exceeds 64 KiB")
+    (check-redis-failfast "redis split *2 + 70K + CRLF fail-fast"
+      (list "*2\r\n+" (cat z70k "\r\n")) 10 1500 1200 500 "limit: RESP header line exceeds 64 KiB")
+    (check-redis-failfast "redis exact 65537 no-CR boundary fail-fast"
+      (list "+" pad64k "a") 10 1500 1200 500 "limit: RESP header line exceeds 64 KiB")
+    (check-redis-failfast "redis exact 65537 split+CRLF in array fail-fast"
+      (list "*2\r\n+" pad64k "a\r\n") 10 1500 1200 500 "limit: RESP header line exceeds 64 KiB")
+    (check-redis-failfast "redis exact 65537 single-chunk in array fail-fast"
+      (list (cat "*2\r\n+" pad64k "a\r\n")) 0 1500 1200 500 "limit: RESP header line exceeds 64 KiB")
+    (check-redis-stream-ok "redis exact 65536 split 4-chunk ok"
+      (list "+" pad64k "\r" "\n") 10 (redis/RespSimple pad64k))
+    (check-redis-stream-ok "redis exact 65536 split+CRLF ok"
+      (list "+" pad64k "\r\n") 10 (redis/RespSimple pad64k))
+    t))
+
+;; Verify malformed RESP leaf elements inside aggregates fail fast over live TCP and in RespScan.
+(def- test-redis-leaf-failfast () -> bool (!io !actors)
+  (check-redis-failfast "redis array bad int fail-fast" (list "*2\r\n:abc\r\n") 0 1500 1200 500
+    "protocol: invalid integer digit in RESP frame")
+  (check-redis-failfast "redis array overflow int fail-fast" (list "*2\r\n:99999999999999999999\r\n") 0 1500 1200 500
+    "limit: RESP integer overflows 61-bit i64")
+  (check-redis-failfast "redis array bad bool fail-fast" (list "*2\r\n#x\r\n") 0 1500 1200 500
+    "protocol: invalid RESP3 boolean (expected t or f)")
+  (check-redis-failfast "redis map non-empty null fail-fast" (list "%1\r\n_x\r\n") 0 1500 1200 500
+    "protocol: non-empty RESP3 null frame")
+  (check-redis-failfast "redis array bad double fail-fast" (list "*2\r\n,bad\r\n") 0 1500 1200 500
+    "protocol: invalid RESP3 double literal")
+  (check-redis-failfast "redis array bad bignum fail-fast" (list "*2\r\n(12a\r\n") 0 1500 1200 500
+    "protocol: invalid RESP3 bignum")
+  (check-redis-failfast "redis array unknown prefix fail-fast" (list "*2\r\nXbad\r\n") 0 1500 1200 500
+    "protocol: unknown RESP prefix byte")
+  (check-redis-failfast "redis array verbatim missing ':' split fail-fast"
+    (list "*2\r\n=5\r\ntx" "tX" "1\r\n") 10 1500 1200 500
+    "protocol: RESP3 verbatim missing ':' separator")
+  ;; Deterministic RespScan parity on valid vs malformed leaves inside an aggregate.
+  (let* ((s0 (scan-feed (redis/resp-scan-init) "*12\r\n:42\r\n:-1152921504606846976\r\n#t\r\n#f\r\n_\r\n"))
+         (s1 (scan-feed s0 ",inf\r\n,+inf\r\n,-inf\r\n,nan\r\n,-1.5e-2\r\n(-99999999999999999999999\r\n"))
+         (s2 (scan-feed (scan-feed (scan-feed s1 "=5\r\ntx") "t:") "1\r\n")))
+    (check-scan-state "scan valid scalar leaves pt1" s0 0 7 1 (list 7 0) 0)
+    (check-scan-state "scan valid scalar leaves pt2" s1 0 1 1 (list 1 0) 0)
+    (check "scan valid split verbatim completes aggregate" (fx= (redis/respscan-status s2) 1)))
+  (let ((v0 (scan-feed (redis/resp-scan-init) "*2\r\n=5\r\ntxtX")))
+    (check "scan truncated bad verbatim stays open until CRLF" (fx= (redis/respscan-status v0) 0))
+    (check "scan bad verbatim fails fast on final LF" (fx= (redis/respscan-status (scan-feed v0 "1\r\n")) 1)))
+  t)
+
+;; Verify clean EOF without actor crash/fd leak, fail-fast framing/depth errors, streamed splits, and pool FIFO.
+(def- test-redis-stream-eof-and-failfast ((port i64)) -> bool (!io !actors)
+  (test-redis-header-limit-splits)
+  (test-redis-leaf-failfast)
+  (let ((b64k (cat "*2\r\n$65536\r\n" (repeat-str "0123456789abcdef" 4096 nil) "\r\n"))
+        (b100 (cat "$100\r\n" (repeat-str "a" 100 nil) "X")))
+    (check-redis-failfast "redis clean EOF empty buf" nil 0 0 1000 500 "io: unexpected EOF from Redis server")
+    (check-redis-failfast "redis bare LF fail-fast" (list "+OK\n") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis inline bare CR fail-fast" (list "+OK\rX") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis split bare CR fail-fast" (list "+OK\r" "X") 15 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis array elem bare CR before CRLF fail-fast" (list "*2\r\n+a\rb\r\n") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis leading bare CR fail-fast" (list "\r") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis leading bare CR+body fail-fast" (list "\rfoo") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis leading bare LF fail-fast" (list "\n") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis leading bare LF+body fail-fast" (list "\nfoo") 0 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis bulk+split bare CR trickle fail-fast" (list b64k "\r" "a" "b" "c") 10 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis bulk+split bare LF trickle fail-fast" (list b64k "\n" "a" "b" "c") 10 1500 1200 500
+      "protocol: bare CR or LF in RESP header line")
+    (check-redis-failfast "redis bulk bad CR valid LF fail-fast" (list "*2\r\n$3\r\nabcX\n") 0 1500 1200 500
+      "protocol: missing CRLF after RESP bulk payload")
+    (check-redis-failfast "redis bulk split bad LF fail-fast" (list "*2\r\n$3\r\nabc\r" "X") 15 1500 1200 500
+      "protocol: missing CRLF after RESP bulk payload")
+    (check-redis-failfast "redis bulk 1-byte bad trailer fast-path fail-fast" (list "$3\r\nabcX") 0 1500 1200 500
+      "protocol: missing CRLF after RESP bulk payload")
+    (check-redis-failfast "redis bulk 1-byte bad trailer slow-path fail-fast" (list b100) 0 1500 1200 500
+      "protocol: missing CRLF after RESP bulk payload")
+    (check-redis-failfast "redis bulk split 1-byte bad trailer fail-fast" (list "*2\r\n$3\r\nabc" "X") 15 1500 1200 500
+      "protocol: missing CRLF after RESP bulk payload")
+    (check-redis-failfast "redis verbatim len<4 fail-fast" (list "*2\r\n=2\r\nab\r\n") 0 1500 1200 500
+      "protocol: RESP3 verbatim length < 4")
+    (check-redis-failfast "redis depth 65 array fail-fast" (list (repeat-str "*1\r\n" 65 nil)) 0 1500 1200 500
+      "limit: RESP nesting depth exceeds 64")
+    (check-redis-failfast "redis depth 65 attr fail-fast" (list (repeat-str "|0\r\n" 65 nil)) 0 1500 1200 500
+      "limit: RESP nesting depth exceeds 64")
+    (check-redis-stream-ok "redis streamed split CRLF+attr+bulk"
+      (list "|1\r" "\n+k\r\n+v\r\n*2\r\n$3\r\nabc\r" "\n$0\r\n\r" "\n") 10
+      (redis/RespArray (list (redis/RespBulk "abc") (redis/RespBulk ""))))
+    (check-redis-stream-ok "redis streamed depth 64 exact"
+      (list (repeat-str "*1\r\n" 64 nil) ":7\r\n") 10
+      (nest-arrays 64 (redis/RespInt 7)))
+    (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+      ((Err e) (check (cat "fifo pool start: " e) nil))
+      ((Ok pool)
+       (match (redis/redis-pool-checkout pool 2000)
+         ((Err e) (check (cat "fifo pool hold: " e) nil))
+         ((Ok held)
+          (let ((me (self)))
+            (spawn-fifo-waiters pool 1 5 me)
+            (redis/redis-pool-checkin pool held)
+            (check "pool FIFO wakeup order" (equal (collect-ints 5 nil) (list 1 2 3 4 5)))
+            (let ((st (redis/redis-pool-stats pool)))
+              (check "pool FIFO drained waiters=0"
+                (and (not (null st)) (fx= (redis/redispoolstats-waiters st) 0)
+                     (fx= (redis/redispoolstats-idle st) 1))))
+            (redis/redis-pool-stop pool))))))
+    t))
+
+;; Build n copies of a 10-element mixed RESP3 wire group (nested arrays, maps, attrs, sets, empties, nulls, bulks).
+(def- build-mixed-wire-chunks ((n i64) (acc (list str))) -> (list str)
+  (let ((grp "*1\r\n:1\r\n*1\r\n*1\r\n:2\r\n%1\r\n+k\r\n:3\r\n|1\r\n+a\r\n+b\r\n:4\r\n~1\r\n+s\r\n*0\r\n%0\r\n$-1\r\n*-1\r\n$4\r\nbulk\r\n"))
+    (if (fx<= n 0) acc (build-mixed-wire-chunks (fx- n 1) (cons grp acc)))))
+
+;; Build the matching expected RespVal list for n copies of the 10-element mixed RESP3 group.
+(def- build-mixed-vals ((n i64) (acc (list redis/RespVal))) -> (list redis/RespVal)
+  (if (fx<= n 0)
+    acc
+    (build-mixed-vals (fx- n 1)
+      (cons (redis/RespArray (list (redis/RespInt 1)))
+        (cons (redis/RespArray (list (redis/RespArray (list (redis/RespInt 2)))))
+          (cons (redis/RespMap (list (cons (redis/RespSimple "k") (redis/RespInt 3))))
+            (cons (redis/RespInt 4)
+              (cons (redis/RespSet (list (redis/RespSimple "s")))
+                (cons (redis/RespArray nil)
+                  (cons (redis/RespMap nil)
+                    (cons (redis/RespNull)
+                      (cons (redis/RespNull)
+                        (cons (redis/RespBulk "bulk") acc)))))))))))))
+
+;; Feed one whole string chunk into RespScan.
+(def- scan-feed ((sc redis/RespScan) (chunk str)) -> redis/RespScan
+  (redis/resp-scan-chunk sc chunk 0 (len chunk)))
+
+;; Assert exact RespScan state (status, rem, depth, stack, skip) deterministically without timing ratios.
+(def- check-scan-state ((label str) (sc redis/RespScan) (status i64) (rem i64) (depth i64)
+                        (stk (list i64)) (skip i64)) -> bool
+  (check (cat label " status") (fx= (redis/respscan-status sc) status))
+  (check (cat label " rem") (fx= (redis/respscan-rem sc) rem))
+  (check (cat label " depth") (fx= (redis/respscan-depth sc) depth))
+  (check (cat label " stack") (equal (redis/respscan-stack sc) stk))
+  (check (cat label " skip") (fx= (redis/respscan-skip sc) skip))
+  t)
+
+;; Verify deterministic RespScan state transitions across nested aggregates, 300-elem + 9.5 MiB chunks, and 64 KiB limits.
+(def- test-redis-scanner-accounting () -> bool (!io !actors)
+  ;; 1. 300-element multi-chunk mixed aggregate over TCP with server holding socket open.
+  (let* ((chunks (cons "*300\r\n" (build-mixed-wire-chunks 30 nil)))
+         (want (redis/RespArray (build-mixed-vals 30 nil)))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (check "redis 300-elem mixed listen" (not (null lp)))
+    (if (not (null lp))
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (spawn (lambda () (scripted-redis-server lfd chunks 2 1500)) nil)
+        (match (redis/redis-connect "127.0.0.1" port 1200)
+          ((Err e) (check (cat "redis 300-elem mixed connect: " e) nil))
+          ((Ok conn)
+           (let* ((t0 (sys-time-ns))
+                  (r (redis/redis-cmd conn (list "PING")))
+                  (ms (elapsed-ms t0)))
+             (check "redis 300-elem mixed exact decode" (equal r (Ok want)))
+             (check "redis 300-elem mixed returns before server hold/timeout" (fx< ms 700))
+             (redis/redis-close conn)))))
+      nil))
+  ;; 2. Depth 65 fail-fast after unwinding a 2-level nested sibling: kills depth-underflow mutants.
+  (check-redis-failfast "redis depth 65 after 2-level unwind fail-fast"
+    (list (cat "*2\r\n*1\r\n*1\r\n:1\r\n" (repeat-str "*1\r\n" 64 nil))) 0 1500 1200 500
+    "limit: RESP nesting depth exceeds 64")
+  ;; 3. Mid-aggregate deterministic RespScan state: pins map 2*cnt, attr 2*cnt+1, unwind depth, and bulk skip.
+  (let* ((s0 (redis/resp-scan-init))
+         (s1 (scan-feed s0 "*2\r\n%2\r\n+a\r\n"))
+         (s2 (scan-feed s1 ":1\r\n+b\r\n:2\r\n|1\r\n+k\r\n"))
+         (s3 (scan-feed s2 "+v\r\n$3\r\nab"))
+         (s4 (scan-feed s3 "c\r\n")))
+    (check-scan-state "scan mid-map" s1 0 4 2 (list 3 1 0) 0)
+    (check-scan-state "scan mid-attr after unwind" s2 0 2 2 (list 2 0 0) 0)
+    (check-scan-state "scan mid-bulk skip" s3 0 1 2 (list 1 0 0) 3)
+    (check "scan mid-agg completes on final LF" (fx= (redis/respscan-status s4) 1)))
+  ;; 4. Deterministic 300-element unwound + 9.5 MiB RespScan state progression (zero wall-clock ratio flake).
+  (let* ((k88 (repeat-str "0123456789abcdef" 5632 nil))
+         (m1 (repeat-str "0123456789abcdef" 65536 nil))
+         (m4 (repeat-str m1 4 nil))
+         (b88 (cat "$90112\r\n" k88 "\r\n"))
+         (sibs65 (repeat-str "*1\r\n*1\r\n|1\r\n+a\r\n+b\r\n:1\r\n" 65 nil))
+         (zarr65 (repeat-str "*0\r\n" 65 nil))
+         (zmap65 (repeat-str "%0\r\n" 65 nil))
+         (maps40 (repeat-str "%4\r\n+a\r\n:1\r\n+b\r\n:2\r\n+c\r\n:3\r\n+d\r\n:4\r\n" 40 nil))
+         (sc1 (scan-feed (redis/resp-scan-init) (cat "*300\r\n" sibs65 zarr65 zmap65 maps40)))
+         (sc2 (scan-feed sc1 (cat "$4194304\r\n" (sub m4 0 1000))))
+         (sc3 (scan-feed sc2 (cat (sub m4 1000 4194304) "\r\n")))
+         (sc4 (scan-feed sc3 (repeat-str b88 63 nil)))
+         (sc5 (scan-feed sc4 (sub b88 0 (fx- (len b88) 1))))
+         (sc6 (scan-feed sc5 "\n")))
+    (check-scan-state "scan 300-elem after 235 unwound/empty/map items" sc1 0 65 1 (list 65 0) 0)
+    (check-scan-state "scan 300-elem mid 4MiB bulk" sc2 0 65 1 (list 65 0) 4193306)
+    (check-scan-state "scan 300-elem after 4MiB bulk" sc3 0 64 1 (list 64 0) 0)
+    (check-scan-state "scan 300-elem after 63x88KiB bulks" sc4 0 1 1 (list 1 0) 0)
+    (check-scan-state "scan 300-elem 1 byte before final LF" sc5 0 1 1 (list 1 0) 1)
+    (check "scan 300-elem completes on exact final LF" (fx= (redis/respscan-status sc6) 1)))
+  ;; 5. Deterministic 64 KiB header boundary in RespScan across chunk splits.
+  (let* ((pad64k (repeat-str "0123456789abcdef" 4096 nil))
+         (h0 (scan-feed (scan-feed (redis/resp-scan-init) "+") pad64k))
+         (h-over (scan-feed h0 "a"))
+         (h-cr (scan-feed h0 "\r"))
+         (h-ok (scan-feed h-cr "\n"))
+         (a0 (scan-feed (scan-feed (redis/resp-scan-init) "*2\r\n+") pad64k))
+         (a-over (scan-feed a0 "a\r\n"))
+         (a-ok (scan-feed a0 "\r\n")))
+    (check "scan 64KiB exact body stays open" (fx= (redis/respscan-status h0) 0))
+    (check "scan 64KiB+1 no-CR fails fast" (fx= (redis/respscan-status h-over) 1))
+    (check "scan 64KiB+CR stays open" (fx= (redis/respscan-status h-cr) 0))
+    (check "scan 64KiB+CRLF completes" (fx= (redis/respscan-status h-ok) 1))
+    (check "scan array 64KiB exact stays open" (fx= (redis/respscan-status a0) 0))
+    (check "scan array 64KiB+1+CRLF fails fast" (fx= (redis/respscan-status a-over) 1))
+    (check-scan-state "scan array 64KiB+CRLF advances to item 2" a-ok 0 1 1 (list 1 0) 0))
+  t)
+
+;; Control messages for deterministic waiters-out pool test helper actors.
+(data GateCtl (GateRelease) (GateDrop) (GateDie))
+
+;; Tagged event messages reported by waiters-out pool test helper actors.
+(data PoolTestEv
+  (PtHolder (p (pid GateCtl)))
+  (PtHolderPid (ctl (pid GateCtl)) (rp (pid redis/RedisPoolReply)))
+  (PtDying (p (pid GateCtl)))
+  (PtDyingPid (ctl (pid GateCtl)) (rp (pid redis/RedisPoolReply)))
+  (PtErr (res (Result str str))))
+
+;; Pool holder actor that reports its control pid once granted, then checks in or drops on GateCtl.
+(def- gated-pool-holder ((pool redis/RedisPool) (parent (pid PoolTestEv))) -> sym (!io !actors)
+  (match (redis/redis-pool-checkout pool 5000)
+    ((Err e) (send parent (PtErr (Err e))) 'err)
+    ((Ok conn)
+     (send parent (PtHolder (self)))
+     (recv-match
+       ((GateRelease) (redis/redis-pool-checkin pool conn) 'released)
+       ((GateDrop) (redis/redis-pool-drop pool conn) 'dropped)
+       ((:after 5000) (redis/redis-pool-checkin pool conn) 'timeout)))))
+
+;; Raw waiter actor that enqueues directly on pool actor, reports its control pid, and exits on GateDie.
+(def- raw-dying-waiter ((pool redis/RedisPool) (ref i64) (parent (pid PoolTestEv))) -> sym !actors
+  (send (redis/redispool-actor pool) (redis/RPoolCheckout (self) ref))
+  (send parent (PtDying (self)))
+  (recv-match
+    ((GateDie) 'died)
+    ((:after 5000) 'timeout)))
+
+;; Pool waiter actor that reports checkout success or exact Err message to parent.
+(def- err-reporting-waiter ((pool redis/RedisPool) (tmo-ms i64) (parent (pid PoolTestEv))) -> sym (!io !actors)
+  (match (redis/redis-pool-checkout pool tmo-ms)
+    ((Err e) (send parent (PtErr (Err e))) 'err)
+    ((Ok conn)
+     (redis/redis-pool-checkin pool conn)
+     (send parent (PtErr (Ok "got-conn")))
+     'ok)))
+
+;; Assert exact pool lazy-deletion bookkeeping (wby-pid, qlen, wdead, wlive).
+(def- pool-qstats-are ((pool redis/RedisPool) (wbyp i64) (qlen i64) (wdead i64) (wlive i64)) -> bool (!io !actors)
+  (let ((qs (redis/redis-pool-qstats pool)))
+    (and (not (null qs))
+         (fx= (redis/redispoolqstats-wby-pid qs) wbyp)
+         (fx= (redis/redispoolqstats-qlen qs) qlen)
+         (fx= (redis/redispoolqstats-wdead qs) wdead)
+         (fx= (redis/redispoolqstats-wlive qs) wlive))))
+
+;; Poll pool stats every 10 ms until waiters count equals want.
+(def- wait-pool-waiters ((pool redis/RedisPool) (want i64) (tries i64)) -> bool (!io !actors)
+  (let ((s (redis/redis-pool-stats pool)))
+    (cond
+      ((and (not (null s)) (fx= (redis/redispoolstats-waiters s) want)) t)
+      ((fx<= tries 0) nil)
+      (t
+       (sleep-ms 10)
+       (wait-pool-waiters pool want (fx- tries 1))))))
+
+;; Await a PtHolder event carrying the gated holder's control pid.
+(def- await-pt-holder () -> (? (pid GateCtl)) !actors
+  (recv-match ((PtHolder p) p) ((:after 5000) nil)))
+
+;; Await a PtDying event carrying the raw dying waiter's control pid.
+(def- await-pt-dying () -> (? (pid GateCtl)) !actors
+  (recv-match ((PtDying p) p) ((:after 5000) nil)))
+
+;; Collect n PtErr events and verify every single one is an Err starting with prefix.
+(def- await-pt-errs ((n i64) (prefix str) (ok bool)) -> bool !actors
+  (if (fx<= n 0)
+    ok
+    (let ((v (recv-match
+               ((PtErr r)
+                (match r
+                  ((Err e) (string-eq-at e 0 prefix))
+                  ((Ok _) nil)))
+               ((:after 3000) nil))))
+      (await-pt-errs (fx- n 1) prefix (and ok v)))))
+
+;; Verify cancel of a waiter sitting in waiters-out dequeues cleanly with zero leaked leases or hung callers.
+(def- test-redis-waiters-out-cancel ((port i64)) -> bool (!io !actors)
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "wo-cancel start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "wo-cancel hold: " e) nil))
+       ((Ok held)
+        (let ((me-ev (self))
+              (me-id (self)))
+          (spawn (lambda () (gated-pool-holder pool me-ev)) nil)
+          (check "wo-cancel W1 queued" (wait-pool-waiters pool 1 100))
+          (spawn (lambda () (err-reporting-waiter pool 180 me-ev)) nil)
+          (check "wo-cancel W2 queued" (wait-pool-waiters pool 2 100))
+          (spawn (lambda () (fifo-waiter pool 3 me-id)) nil)
+          (check "wo-cancel W3 queued" (wait-pool-waiters pool 3 100))
+          (redis/redis-pool-checkin pool held)
+          (if-some (w1 (await-pt-holder))
+            (progn
+              (check "wo-cancel W2 timed out in waiters-out" (await-pt-errs 1 "pool: checkout timeout" t))
+              (check "wo-cancel W2 dequeued (waiters=1)" (pool-stats-are pool 0 1 1 1))
+              (send w1 (GateRelease))
+              (check "wo-cancel W3 served after W2 cancel" (equal (collect-ints 1 nil) (list 3)))
+              (check "wo-cancel conn returned idle" (wait-pool pool 0 1 40))
+              (check "wo-cancel stats clean" (pool-stats-are pool 1 0 1 0))
+              (check "wo-cancel pool healthy"
+                (equal (redis/redis-pool-cmd pool (list "PING")) (Ok (redis/RespSimple "PONG")))))
+            (check "wo-cancel W1 acquired" nil)))
+        (redis/redis-pool-stop pool)))))
+  t)
+
+;; Verify caller DOWN/exit while sitting in waiters-out reaps the dead waiter without leaking leases.
+(def- test-redis-waiters-out-down ((port i64)) -> bool (!io !actors)
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "wo-down start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "wo-down hold: " e) nil))
+       ((Ok held)
+        (let ((me-ev (self))
+              (me-id (self)))
+          (spawn (lambda () (gated-pool-holder pool me-ev)) nil)
+          (check "wo-down W1 queued" (wait-pool-waiters pool 1 100))
+          (spawn (lambda () (raw-dying-waiter pool 777 me-ev)) nil)
+          (if-some (w2 (await-pt-dying))
+            (progn
+              (check "wo-down W2 queued" (wait-pool-waiters pool 2 100))
+              (spawn (lambda () (fifo-waiter pool 3 me-id)) nil)
+              (check "wo-down W3 queued" (wait-pool-waiters pool 3 100))
+              (redis/redis-pool-checkin pool held)
+              (if-some (w1 (await-pt-holder))
+                (progn
+                  (send w2 (GateDie))
+                  (check "wo-down W2 reaped from waiters-out (waiters=1)" (wait-pool-waiters pool 1 100))
+                  (check "wo-down tombstone bookkeeping (1/2/1/1)" (pool-qstats-are pool 1 2 1 1))
+                  (send w1 (GateRelease))
+                  (check "wo-down W3 served (no leaked lease)" (equal (collect-ints 1 nil) (list 3)))
+                  (check "wo-down conn returned idle" (wait-pool pool 0 1 40))
+                  (check "wo-down stats clean" (pool-stats-are pool 1 0 1 0)))
+                (check "wo-down W1 acquired" nil)))
+            (check "wo-down W2 spawned" nil)))
+        (redis/redis-pool-stop pool)))))
+  t)
+
+;; Verify RPoolStop fails waiters in both waiters-out and waiters promptly, and duplicate (caller, ref) cancel keeps wcount exact.
+(def- test-redis-waiters-out-stop-and-dup ((port i64)) -> bool (!io !actors)
+  ;; Part 1: RPoolStop fails waiters in waiters-out (W2, W3) and waiters (W4) promptly.
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "wo-stop start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "wo-stop hold: " e) nil))
+       ((Ok held)
+        (let ((me-ev (self))
+              (pa (redis/redispool-actor pool)))
+          (spawn (lambda () (gated-pool-holder pool me-ev)) nil)
+          (check "wo-stop W1 queued" (wait-pool-waiters pool 1 100))
+          (spawn (lambda () (err-reporting-waiter pool 5000 me-ev)) nil)
+          (spawn (lambda () (err-reporting-waiter pool 5000 me-ev)) nil)
+          (check "wo-stop W2+W3 queued" (wait-pool-waiters pool 3 100))
+          (redis/redis-pool-checkin pool held)
+          (if-some (w1 (await-pt-holder))
+            (progn
+              (spawn (lambda () (err-reporting-waiter pool 5000 me-ev)) nil)
+              (check "wo-stop W4 queued in back list" (wait-pool-waiters pool 3 100))
+              (monitor pa)
+              (let ((t0 (sys-time-ns)))
+                (check "wo-stop returns t" (redis/redis-pool-stop pool))
+                (check "wo-stop all 3 waiters failed with stopped" (await-pt-errs 3 "pool: stopped" t))
+                (check "wo-stop waiters failed promptly (< 1000 ms)" (fx< (elapsed-ms t0) 1000)))
+              (send w1 (GateRelease))
+              (check "wo-stop pool exits after lease returns"
+                (recv-match ((list 'down p _) :when (equal p pa) t) ((:after 5000) nil))))
+            (check "wo-stop W1 acquired" nil)))))))
+  ;; Part 2: Duplicate raw (caller, ref) cancel in waiters AND split across waiters-out + waiters keeps wcount=0.
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "dup-cancel start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "dup-cancel hold: " e) nil))
+       ((Ok held)
+        (let ((pa (redis/redispool-actor pool))
+              (me (self))
+              (me-ev (self)))
+          (send pa (redis/RPoolCheckout me 9901))
+          (send pa (redis/RPoolCheckout me 9901))
+          (check "dup-cancel back list wcount=2" (pool-stats-are pool 0 1 1 2))
+          (send pa (redis/RPoolCancel me 9901))
+          (check "dup-cancel ack 9901" (recv-match ((redis/RPoolCancelAck r) :when (fx= r 9901) t) ((:after 2000) nil)))
+          (check "dup-cancel back list wcount=0" (pool-stats-are pool 0 1 1 0))
+          (check "dup-cancel back bookkeeping clean (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+          (let ((ms1 (redis/redis-pool-mon-stats pool me)))
+            (check "dup-cancel back mons[me]=0" (and (not (null ms1)) (fx= (cdr ms1) 0))))
+          (spawn (lambda () (gated-pool-holder pool me-ev)) nil)
+          (check "dup-cancel W1 queued" (wait-pool-waiters pool 1 100))
+          (send pa (redis/RPoolCheckout me 9902))
+          (check "dup-cancel first 9902 queued" (wait-pool-waiters pool 2 100))
+          (redis/redis-pool-checkin pool held)
+          (if-some (w1 (await-pt-holder))
+            (progn
+              (send pa (redis/RPoolCheckout me 9902))
+              (check "dup-cancel split waiters-out+waiters wcount=2" (pool-stats-are pool 0 1 1 2))
+              (send pa (redis/RPoolCancel me 9902))
+              (check "dup-cancel ack 9902"
+                (recv-match ((redis/RPoolCancelAck r) :when (fx= r 9902) t) ((:after 2000) nil)))
+              (check "dup-cancel split wcount=0" (pool-stats-are pool 0 1 1 0))
+              (check "dup-cancel split bookkeeping clean (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+              (let ((ms2 (redis/redis-pool-mon-stats pool me)))
+                (check "dup-cancel split mons[me]=0" (and (not (null ms2)) (fx= (cdr ms2) 0))))
+              (send w1 (GateRelease))
+              (check "dup-cancel conn returns idle (no ghost waiter)" (wait-pool pool 0 1 40))
+              (check "dup-cancel idle=1 waiters=0" (pool-stats-are pool 1 0 1 0)))
+            (check "dup-cancel W1 acquired" nil)))
+        (redis/redis-pool-stop pool)))))
+  t)
+
+;; Verify failed lazy reconnect notifies and clears waiters in both waiters-out and waiters with zero hung callers.
+(def- test-redis-waiters-out-reconnect ((kv (pid MockKvMsg))) -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check "wo-reconn listen" (not (null lp)))
+    (if (null lp)
+      nil
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (srv (spawn (lambda () (mock-redis-accept lfd kv)) nil)))
+        (match (redis/redis-pool-start "127.0.0.1" port 1 1000)
+          ((Err e) (check (cat "wo-reconn start: " e) nil))
+          ((Ok pool)
+           (match (redis/redis-pool-checkout pool 2000)
+             ((Err e) (check (cat "wo-reconn hold: " e) nil))
+             ((Ok held)
+              (let ((me (self))
+                    (me-ev (self))
+                    (pa (redis/redispool-actor pool)))
+                (spawn (lambda () (gated-pool-holder pool me-ev)) nil)
+                (check "wo-reconn W1 queued" (wait-pool-waiters pool 1 100))
+                (spawn (lambda () (err-reporting-waiter pool 5000 me-ev)) nil)
+                (spawn (lambda () (err-reporting-waiter pool 5000 me-ev)) nil)
+                (check "wo-reconn W2+W3 queued" (wait-pool-waiters pool 3 100))
+                (redis/redis-pool-checkin pool held)
+                (if-some (w1 (await-pt-holder))
+                  (progn
+                    (spawn (lambda () (err-reporting-waiter pool 5000 me-ev)) nil)
+                    (send pa (redis/RPoolCheckout me 9801))
+                    (check "wo-reconn W4+raw queued in back list" (wait-pool-waiters pool 4 100))
+                    (send srv (MockSrvStop))
+                    (sleep-ms 200)
+                    (let ((t0 (sys-time-ns)))
+                      (send w1 (GateDrop))
+                      (check "wo-reconn all 3 waiters failed with reconnect err"
+                        (await-pt-errs 3 "pool: reconnect failed:" t))
+                      (check "wo-reconn raw waiter failed with reconnect err"
+                        (recv-match
+                          ((redis/RPoolConnReply r (Err e))
+                           (and (fx= r 9801) (string-eq-at e 0 "pool: reconnect failed:")))
+                          ((:after 3000) nil)))
+                      (check "wo-reconn failed promptly (< 2500 ms)" (fx< (elapsed-ms t0) 2500)))
+                    (check "wo-reconn stats drained (0/0/0/0)" (pool-stats-are pool 0 0 0 0))
+                    (check "wo-reconn bookkeeping cleared (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+                    (let ((ms (redis/redis-pool-mon-stats pool me)))
+                      (check "wo-reconn mons[me]=0 after fail-waiters" (and (not (null ms)) (fx= (cdr ms) 0)))))
+                  (check "wo-reconn W1 acquired" nil)))))
+           (redis/redis-pool-stop pool)))
+        t))))
+
+;; Pool holder actor reporting both GateCtl and RedisPoolReply pids for monitor-accounting verification.
+(def- tracked-pool-holder ((pool redis/RedisPool) (parent (pid PoolTestEv))) -> sym (!io !actors)
+  (send parent (PtDyingPid (self) (self)))
+  (match (redis/redis-pool-checkout pool 5000)
+    ((Err e) (send parent (PtErr (Err e))) 'err)
+    ((Ok conn)
+     (send parent (PtHolderPid (self) (self)))
+     (recv-match
+       ((GateRelease) (redis/redis-pool-checkin pool conn) 'released)
+       ((GateDrop) (redis/redis-pool-drop pool conn) 'dropped)
+       ((:after 5000) (redis/redis-pool-checkin pool conn) 'timeout)))))
+
+;; Actor that optionally acquires an immediate lease first, queues two waiters (ref1, ref2), cancels ref1, then waits for GateDie.
+(def- two-waiter-caller ((pool redis/RedisPool) (pre-lease bool) (ref1 i64) (ref2 i64)
+                          (parent (pid PoolTestEv))) -> sym (!io !actors)
+  (if pre-lease
+    (match (redis/redis-pool-checkout pool 2000)
+      ((Ok c) (redis/redis-pool-checkin pool c) t)
+      ((Err _) nil))
+    nil)
+  (send parent (PtDyingPid (self) (self)))
+  (recv-match
+    ((GateRelease)
+     (let ((pa (redis/redispool-actor pool)))
+       (send pa (redis/RPoolCheckout (self) ref1))
+       (send pa (redis/RPoolCheckout (self) ref2))
+       (send parent (PtHolderPid (self) (self)))
+       (recv-match
+         ((GateDrop)
+          (send pa (redis/RPoolCancel (self) ref1))
+          (recv-match ((redis/RPoolCancelAck r) :when (fx= r ref1) t) ((:after 2000) nil))
+          (send parent (PtHolderPid (self) (self)))
+          (recv-match ((GateDie) 'died) ((:after 5000) 'timeout)))
+         ((:after 5000) 'timeout))))
+    ((:after 5000) 'timeout)))
+
+;; Poll pool monitor stats until mon-count equals want-mc and target-waiters equals want-tw.
+(def- wait-mon-stats ((pool redis/RedisPool) (target (pid redis/RedisPoolReply))
+                      (want-mc i64) (want-tw i64) (tries i64)) -> bool (!io !actors)
+  (let ((ms (redis/redis-pool-mon-stats pool target)))
+    (cond
+      ((and (not (null ms)) (fx= (car ms) want-mc) (fx= (cdr ms) want-tw)) t)
+      ((fx<= tries 0) nil)
+      (t
+       (sleep-ms 10)
+       (wait-mon-stats pool target want-mc want-tw (fx- tries 1))))))
+
+;; Await a PtDyingPid event returning (cons ctl-pid reply-pid).
+(def- await-pt-dying-pid () -> (? (pair (pid GateCtl) (pid redis/RedisPoolReply))) !actors
+  (recv-match ((PtDyingPid c r) (cons c r)) ((:after 5000) nil)))
+
+;; Await a PtHolderPid event returning (cons ctl-pid reply-pid).
+(def- await-pt-holder-pid () -> (? (pair (pid GateCtl) (pid redis/RedisPoolReply))) !actors
+  (recv-match ((PtHolderPid c r) (cons c r)) ((:after 5000) nil)))
+
+;; Spawn n short-lived callers sequentially that each checkout, checkin, and exit to test M4 mons cleanup.
+(def- churn-pool-callers ((pool redis/RedisPool) (n i64)) -> (? (pid redis/RedisPoolReply)) (!io !actors)
+  (let ((me (self)))
+    (if (fx<= n 0)
+      nil
+      (let ((p (spawn (lambda () -> sym
+                        (match (redis/redis-pool-checkout pool 2000)
+                          ((Ok c) (redis/redis-pool-checkin pool c) (send me t) 'ok)
+                          ((Err _) (send me nil) 'err)))
+                      nil)))
+        (check "m4 churn caller ok" (await-bool))
+        (if (fx= n 1) p (churn-pool-callers pool (fx- n 1)))))))
+
+;; Verify M1 pin: caller enqueues 2 waiters, cancels 1, then exits -> exact mons/waiters count & zero leaked lease.
+(def- test-redis-pool-m1-pin ((port i64) (pre-lease bool)) -> bool (!io !actors)
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "m1 start: " e) nil))
+    ((Ok pool)
+     (let ((me-ev (self)))
+       (spawn (lambda () (two-waiter-caller pool pre-lease 9101 9102 me-ev)) nil)
+       (if-some (c0 (await-pt-dying-pid))
+         (match (redis/redis-pool-checkout pool 2000)
+           ((Err e) (check (cat "m1 hold: " e) nil))
+           ((Ok held)
+            (send (car c0) (GateRelease))
+            (if-some (_c1 (await-pt-holder-pid))
+              (progn
+                (check "m1 2 waiters queued" (wait-pool-waiters pool 2 100))
+                (let ((ms2 (redis/redis-pool-mon-stats pool (cdr c0))))
+                  (check "m1 mons[caller]=2 after 2 checkouts" (and (not (null ms2)) (fx= (cdr ms2) 2))))
+                (send (car c0) (GateDrop))
+                (if-some (_c2 (await-pt-holder-pid))
+                  (progn
+                    (check "m1 1 waiter remains after cancel" (pool-stats-are pool 0 1 1 1))
+                    (let ((ms1 (redis/redis-pool-mon-stats pool (cdr c0))))
+                      (check "m1 mons[caller]=1 after 1 cancel" (and (not (null ms1)) (fx= (cdr ms1) 1))))
+                    (send (car c0) (GateDie))
+                    (check "m1 2nd waiter reaped on DOWN (waiters=0)" (wait-pool-waiters pool 0 100))
+                    (check "m1 caller removed from mons on DOWN" (wait-mon-stats pool (cdr c0) 1 -1 100))
+                    (redis/redis-pool-checkin pool held)
+                    (check "m1 conn returns idle (zero leaked lease)" (wait-pool pool 0 1 40))
+                    (check "m1 clean idle=1 waiters=0" (pool-stats-are pool 1 0 1 0)))
+                  (check "m1 cancel acked" nil)))
+              (check "m1 waiters enqueued" nil))))
+         (check "m1 caller spawned" nil))
+       (redis/redis-pool-stop pool))))
+  t)
+
+;; Verify W6 pin (waiters-out served by lazy reconnect when waiters-in is empty), M3 pin (mons dec on serve),
+;; M4 pin (mons entry deleted on DOWN across caller churn), and lazy-delete compaction FIFO parity.
+(def- test-redis-pool-accounting-pins ((port i64)) -> bool (!io !actors)
+  (test-redis-pool-m1-pin port nil)
+  (test-redis-pool-m1-pin port t)
+  ;; W6 pin: W2+W3 sit in waiters-out with waiters-in empty when W1 drops conn while server is UP -> reconnect serves W2, W3 in FIFO!
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "w6 start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "w6 hold: " e) nil))
+       ((Ok held)
+        (let ((me-ev (self))
+              (me-id (self)))
+          (spawn (lambda () (gated-pool-holder pool me-ev)) nil)
+          (check "w6 W1 queued" (wait-pool-waiters pool 1 100))
+          (spawn (lambda () (fifo-waiter pool 2 me-id)) nil)
+          (check "w6 W2 queued" (wait-pool-waiters pool 2 100))
+          (spawn (lambda () (fifo-waiter pool 3 me-id)) nil)
+          (check "w6 W3 queued" (wait-pool-waiters pool 3 100))
+          (redis/redis-pool-checkin pool held)
+          (if-some (w1 (await-pt-holder))
+            (progn
+              (check "w6 waiters-out has 2 waiters, waiters-in empty" (pool-stats-are pool 0 1 1 2))
+              (send w1 (GateDrop))
+              (check "w6 reconnect serves waiters-out W2, W3 in exact FIFO"
+                (equal (collect-ints 2 nil) (list 2 3)))
+              (check "w6 conn back idle after W2+W3" (wait-pool pool 0 1 40))
+              (check "w6 stats clean" (pool-stats-are pool 1 0 1 0)))
+            (check "w6 W1 acquired" nil)))
+        (redis/redis-pool-stop pool)))))
+  ;; M3 pin: granting a queued waiter decrements mons[W1] from 1 -> 0 before W1 exits, then DOWN removes W1 from mons.
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "m3 start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "m3 hold: " e) nil))
+       ((Ok held)
+        (let ((me-ev (self)))
+          (spawn (lambda () (tracked-pool-holder pool me-ev)) nil)
+          (if-some (w0 (await-pt-dying-pid))
+            (progn
+              (check "m3 W1 queued" (wait-pool-waiters pool 1 100))
+              (let ((ms-q (redis/redis-pool-mon-stats pool (cdr w0))))
+                (check "m3 mons[W1]=1 while queued" (and (not (null ms-q)) (fx= (cdr ms-q) 1))))
+              (redis/redis-pool-checkin pool held)
+              (if-some (w1 (await-pt-holder-pid))
+                (progn
+                  (let ((ms-g (redis/redis-pool-mon-stats pool (cdr w1))))
+                    (check "m3 mons[W1]=0 immediately after serve" (and (not (null ms-g)) (fx= (cdr ms-g) 0))))
+                  (check "m3 grant prunes wby-pid and queue (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+                  (send (car w1) (GateRelease))
+                  (check "m3 W1 deleted from mons after DOWN" (wait-mon-stats pool (cdr w1) 1 -1 100)))
+                (check "m3 W1 granted" nil)))
+            (check "m3 W1 spawned" nil)))
+        (redis/redis-pool-stop pool)))))
+  ;; M4 pin: 20 short-lived callers checkout/checkin/exit -> mons map shrinks back to 0 (zero unbounded growth).
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "m4 start: " e) nil))
+    ((Ok pool)
+     (if-some (last-p (churn-pool-callers pool 20))
+       (check "m4 mons empty (0) after 20 callers exit" (wait-mon-stats pool last-p 0 -1 100))
+       (check "m4 churn produced pid" nil))
+     (redis/redis-pool-stop pool)))
+  t)
+
+;; Enqueue refs start..end-1 directly onto pa for caller me.
+(def- enqueue-raw-range ((pa (pid redis/RedisPoolMsg)) (me (pid redis/RedisPoolReply)) (i i64) (end i64)) -> bool !actors
+  (if (fx>= i end)
+    t
+    (progn
+      (send pa (redis/RPoolCheckout me i))
+      (enqueue-raw-range pa me (fx+ i 1) end))))
+
+;; Cancel refs start..end-1 directly on pa for caller me and await all acks.
+(def- cancel-raw-range ((pa (pid redis/RedisPoolMsg)) (me (pid redis/RedisPoolReply)) (i i64) (end i64)) -> bool !actors
+  (if (fx>= i end)
+    t
+    (progn
+      (send pa (redis/RPoolCancel me i))
+      (recv-match ((redis/RPoolCancelAck r) :when (fx= r i) t) ((:after 2000) nil))
+      (cancel-raw-range pa me (fx+ i 1) end))))
+
+;; Verify tombstone-skipping pop decrements wdead (8810..8814) and inner cancel reclaims lease (8820 -> 8821).
+(def- test-redis-pool-pop-and-reclaim ((pool redis/RedisPool)) -> bool (!io !actors)
+  (let ((pa (redis/redispool-actor pool))
+        (me (self)))
+    ;; Pop-skip sequence: refs 8810..8814 with 8811 and 8812 cancelled -> 1/5/2/3, then after popping past tombstones -> 1/1/0/1.
+    (match (redis/redis-pool-checkout pool 2000)
+      ((Err e) (check (cat "pop-skip hold: " e) nil))
+      ((Ok h1)
+       (enqueue-raw-range pa me 8810 8815)
+       (cancel-raw-range pa me 8811 8813)
+       (check "pop-skip before drain (1/5/2/3)" (pool-qstats-are pool 1 5 2 3))
+       (redis/redis-pool-checkin pool h1)
+       (let ((c8810 (recv-match ((redis/RPoolConnReply r (Ok c)) :when (fx= r 8810) c) ((:after 2000) nil))))
+         (check "pop-skip got 8810" (not (null c8810)))
+         (if (not (null c8810)) (redis/redis-pool-checkin pool c8810) nil))
+       (let ((c8813 (recv-match ((redis/RPoolConnReply r (Ok c)) :when (fx= r 8813) c) ((:after 2000) nil))))
+         (check "pop-skip skipped 8811+8812 to 8813" (not (null c8813)))
+         (check "pop-skip wdead decremented to 0 (1/1/0/1)" (pool-qstats-are pool 1 1 0 1))
+         (if (not (null c8813)) (redis/redis-pool-checkin pool c8813) nil))
+       (let ((c8814 (recv-match ((redis/RPoolConnReply r (Ok c)) :when (fx= r 8814) c) ((:after 2000) nil))))
+         (check "pop-skip got 8814" (not (null c8814)))
+         (check "pop-skip drained clean (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+         (if (not (null c8814)) (redis/redis-pool-checkin pool c8814) nil))
+       (check "pop-skip back to idle=1" (pool-stats-are pool 1 0 1 0))))
+    ;; Inner cancel-lease reclaim: caller holds lease 8820 while also queuing 8821; cancelling 8820 regrants to 8821.
+    (send pa (redis/RPoolCheckout me 8820))
+    (check "inner-reclaim got lease 8820"
+      (recv-match ((redis/RPoolConnReply r (Ok _)) :when (fx= r 8820) t) ((:after 2000) nil)))
+    (send pa (redis/RPoolCheckout me 8821))
+    (check "inner-reclaim 8821 queued (1/1/0/1)" (pool-qstats-are pool 1 1 0 1))
+    (send pa (redis/RPoolCancel me 8820))
+    (let ((c8821 (recv-match ((redis/RPoolConnReply r (Ok c)) :when (fx= r 8821) c) ((:after 2000) nil))))
+      (check "inner-reclaim ack 8820"
+        (recv-match ((redis/RPoolCancelAck r) :when (fx= r 8820) t) ((:after 2000) nil)))
+      (check "inner-reclaim 8820 regranted to queued 8821" (not (null c8821)))
+      (check "inner-reclaim bookkeeping clean (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+      (check "inner-reclaim leased=1 waiters=0" (pool-stats-are pool 0 1 1 0))
+      (if (not (null c8821)) (redis/redis-pool-checkin pool c8821) nil))
+    (check "inner-reclaim back to idle=1" (pool-stats-are pool 1 0 1 0)))
+  t)
+
+;; Verify lazy-delete tombstone skipping + compaction (wdead > live + 64) preserves exact FIFO order and counts.
+(def- test-redis-pool-lazy-compaction ((port i64)) -> bool (!io !actors)
+  (match (redis/redis-pool-start "127.0.0.1" port 1 5000)
+    ((Err e) (check (cat "compact start: " e) nil))
+    ((Ok pool)
+     (match (redis/redis-pool-checkout pool 2000)
+       ((Err e) (check (cat "compact hold: " e) nil))
+       ((Ok held)
+        (let ((pa (redis/redispool-actor pool))
+              (me (self))
+              (me-id (self)))
+          (spawn (lambda () (fifo-waiter pool 1 me-id)) nil)
+          (check "compact W1 queued" (wait-pool-waiters pool 1 100))
+          (enqueue-raw-range pa me 5000 5120)
+          (check "compact 121 waiters queued" (wait-pool-waiters pool 121 100))
+          (spawn (lambda () (fifo-waiter pool 2 me-id)) nil)
+          (check "compact W2 queued after 120 raw" (wait-pool-waiters pool 122 100))
+          (cancel-raw-range pa me 5000 5120)
+          (check "compact 120 raw canceled -> 2 live remain" (pool-stats-are pool 0 1 1 2))
+          (check "compact bookkeeping after 120 cancels (2/28/26/2)" (pool-qstats-are pool 2 28 26 2))
+          (redis/redis-pool-checkin pool held)
+          (check "compact remaining waiters served in exact FIFO" (equal (collect-ints 2 nil) (list 1 2)))
+          (check "compact conn returns idle" (wait-pool pool 0 1 40))
+          (check "compact clean stats" (pool-stats-are pool 1 0 1 0))
+          (check "compact bookkeeping clean (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+          ;; Cancel-lease race: RPoolCancel matching an active lease reclaims it to idle.
+          (send pa (redis/RPoolCheckout me 8801))
+          (check "cancel-lease got conn"
+            (recv-match ((redis/RPoolConnReply r (Ok _)) :when (fx= r 8801) t) ((:after 2000) nil)))
+          (check "cancel-lease active leased=1" (pool-stats-are pool 0 1 1 0))
+          (send pa (redis/RPoolCancel me 8801))
+          (check "cancel-lease ack 8801"
+            (recv-match ((redis/RPoolCancelAck r) :when (fx= r 8801) t) ((:after 2000) nil)))
+          (check "cancel-lease reclaimed idle=1 leased=0" (pool-stats-are pool 1 0 1 0))
+          (test-redis-pool-pop-and-reclaim pool)
+          ;; Tombstone-before-stop: canceled tombstone + live waiter both in queue when RPoolStop runs.
+          (match (redis/redis-pool-checkout pool 2000)
+            ((Err e) (check (cat "tomb-stop hold: " e) nil))
+            ((Ok h2)
+             (send pa (redis/RPoolCheckout me 8802))
+             (send pa (redis/RPoolCheckout me 8803))
+             (check "tomb-stop 2 waiters queued" (pool-stats-are pool 0 1 1 2))
+             (send pa (redis/RPoolCancel me 8802))
+             (check "tomb-stop ack 8802"
+               (recv-match ((redis/RPoolCancelAck r) :when (fx= r 8802) t) ((:after 2000) nil)))
+             (check "tomb-stop 1 live + 1 tombstone" (pool-stats-are pool 0 1 1 1))
+             (check "tomb-stop pool stop ok" (redis/redis-pool-stop pool))
+             (check "tomb-stop only live 8803 receives Err stopped"
+               (recv-match
+                 ((redis/RPoolConnReply r (Err e))
+                  (and (fx= r 8803) (equal e "pool: stopped")))
+                 ((:after 2000) nil)))
+             (check "tomb-stop tombstoned 8802 gets no reply"
+               (recv-match ((redis/RPoolConnReply _ _) nil) ((:after 30) t)))
+             (check "tomb-stop bookkeeping cleared (0/0/0/0)" (pool-qstats-are pool 0 0 0 0))
+             (let ((ms (redis/redis-pool-mon-stats pool me)))
+               (check "tomb-stop mons[me]=0 after stop fails waiter" (and (not (null ms)) (fx= (cdr ms) 0))))
+             (redis/redis-pool-checkin pool h2))))))))
+  t)
+
+;; Run all waiters-out pool queue regression tests (cancel, caller DOWN, stop, dup cancel, failed reconnect, M1/W6/M3/M4, compaction).
+(def- test-redis-waiters-out-paths ((port i64) (kv (pid MockKvMsg))) -> bool (!io !actors)
+  (test-redis-waiters-out-cancel port)
+  (test-redis-waiters-out-down port)
+  (test-redis-waiters-out-stop-and-dup port)
+  (test-redis-waiters-out-reconnect kv)
+  (test-redis-pool-accounting-pins port)
+  (test-redis-pool-lazy-compaction port)
+  t)
 
 ;; ============================================================================
 ;; Phase 3: PostgreSQL v3.0 Wire Protocol + MD5 + In-Process ACR Mock Server
