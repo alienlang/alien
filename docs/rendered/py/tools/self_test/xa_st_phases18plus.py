@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 68 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 68 effectful]
 # effects: sys-exec=29, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1578,18 +1578,37 @@ def xat_p19_collect_names(txt, pos, lim, acc):
         nm = al_sub(txt, s, q)
         return xat_p19_collect_names(txt, al_wrap((q + 1)), lim, (acc if ((al_len(nm) >= 2) and al_equal(al_sub(nm, 0, 2), "__")) else cons(nm, acc)))
 
-# Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
+# Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`.
+def xat_p19_sym_end(txt, i, n):
+    if (i >= n):
+        return i
+    else:
+        c = al_at(txt, i)
+        if (al_num_eq(c, 32) or
+            al_num_eq(c, 40) or
+            al_num_eq(c, 41) or
+            al_num_eq(c, 9) or
+            al_num_eq(c, 10) or
+            al_num_eq(c, 13) or
+            al_num_eq(c, 59)):
+            return i
+        else:
+            return xat_p19_sym_end(txt, al_wrap((i + 1)), n)
+
+# Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified).
 def xat_p19_collect_std(txt, pos, acc):
-    p = string_find(txt, "`defun ", pos)
+    p = string_find(txt, "(defun ", pos)
     if (p < 0):
         return reverse(acc)
     else:
         s = al_wrap((p + 7))
-        q = string_find(txt, " ", s)
+        q = xat_p19_sym_end(txt, s, al_len(txt))
         nm = al_sub(txt, s, q)
         return xat_p19_collect_std(txt, q, (
             acc
-            if ((string_find(nm, "\"", 0) >= 0) or ((al_len(nm) >= 3) and al_equal(al_sub(nm, 0, 3), "xa-")))
+            if (al_num_eq(al_len(nm), 0) or
+                (string_find(nm, "\"", 0) >= 0) or
+                ((al_len(nm) >= 3) and al_equal(al_sub(nm, 0, 3), "xa-")))
             else cons(nm, acc)
         ))
 
@@ -1660,9 +1679,10 @@ def xat_p19_builtin_parity(cfg, cli_bin, comp, td):
     emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"))
     a = string_find(anal, "(def xa-builtin-info-a", 0)
     z = string_find(anal, "(def xa-builtin-arity-range", 0)
+    std_names = xat_p19_collect_std(emb, 0, None)
     names = xat_p19_drop_ffi(append(
         xat_p19_collect_names(anal, a, z, None),
-        append(xat_p19_collect_tbls(anal, a, z, None), xat_p19_collect_std(emb, 0, None))
+        append(xat_p19_collect_tbls(anal, a, z, None), std_names)
     ), None)
     n = al_len(names)
     sbnames = xat_p19_drop_jit(names, None)
@@ -1683,8 +1703,8 @@ def xat_p19_builtin_parity(cfg, cli_bin, comp, td):
         ),
         "\n"
     )
-    if ((a < 0) or (z < a) or (n < 150)):
-        return ("Phase19 builtin-name scan failed (found " + str(n) + " names)")
+    if ((a < 0) or (z < a) or (n < 150) or (al_len(std_names) < 10)):
+        return ("Phase19 builtin-name scan failed (found " + str(n) + " names, " + str(al_len(std_names)) + " stdlib)")
     else:
         write_file(lp, src)
         write_file(lps, srcs)
