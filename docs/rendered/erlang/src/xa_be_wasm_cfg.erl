@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 183 fns, 0 structs | 2 effectful]
 % effects: sys-exec=2
 -module(alien_mod).
--export([xa_be_wasm_scfg_emit_inlif/6, xa_be_wasm_scfg_plan/3, xa_be_wasm_scfg_depth/4, xa_be_wasm_scfg_open_blks/3, xa_be_wasm_scfg_close_loops/4, xa_be_wasm_scfg_emit_body/3, xa_be_wasm_may_grow_p/2, xa_be_wasm_lh_add_params/2, xa_be_wasm_lh_param_idx/3, xa_be_wasm_lh_find_def/4, xa_be_wasm_lh_sar3_zero/3, xa_be_wasm_lh_keep_inv/3, xa_be_wasm_lh_inv_p/4, xa_be_wasm_lh_match_idx/6, xa_be_wasm_lh_collect_chain/14, xa_be_wasm_lh_collect_insts/14, xa_be_wasm_lh_bidx/4, xa_be_wasm_lhoist_scale/3, xa_be_wasm_lhoist_push_ivmax/7, xa_be_wasm_mchk_plan/7, xa_be_wasm_inline_mem_p/3, xa_be_wasm_chk_limit_fx/3, xa_be_wasm_addr_inline/6, xa_be_wasm_addrx_inline/8, xa_be_wasm_emit_load_opt/6, xa_be_wasm_emit_store_opt/6, xa_be_wasm_emit_loadx_opt/6, xa_be_wasm_emit_storex_opt/6, xa_be_wasm_emit_call_inline/5, xa_be_wasm_q_vec_fill/4, xa_be_wasm_q_check_cap/2, xa_be_wasm_q_need_slots/1, xa_be_wasm_qs_push_cell/3, xa_be_wasm_qs_wide_items/2, xa_be_wasm_qs_root_items/3, xa_be_wasm_qs_build/2, xa_be_wasm_qs_unpack_body/0, xa_be_wasm_detect_darwin_cpus/0, xa_be_wasm_read_par_workers/0, xa_be_wasm_par_compile_chunk/1, xa_be_wasm_compile_fns_par/5, xa_be_wasm_peep_opt/2, xa_be_wasm_finish_chunk/1, xa_be_wasm_finish_funcs_live_par/6]).
+-export([xa_be_wasm_scfg_emit_inlif/6, xa_be_wasm_scfg_plan/3, xa_be_wasm_scfg_depth/4, xa_be_wasm_scfg_open_blks/3, xa_be_wasm_scfg_close_loops/4, xa_be_wasm_scfg_emit_body/3, xa_be_wasm_may_grow_p/2, xa_be_wasm_lh_add_params/2, xa_be_wasm_lh_param_idx/3, xa_be_wasm_lh_find_def/4, xa_be_wasm_lh_sar3_zero/3, xa_be_wasm_lh_keep_inv/3, xa_be_wasm_lh_inv_p/4, xa_be_wasm_lh_match_idx/6, xa_be_wasm_lh_collect_chain/14, xa_be_wasm_lh_collect_insts/14, xa_be_wasm_lh_bidx/4, xa_be_wasm_lhoist_scale/3, xa_be_wasm_lhoist_push_ivmax/7, xa_be_wasm_mchk_plan/7, xa_be_wasm_inline_mem_p/3, xa_be_wasm_chk_limit_fx/3, xa_be_wasm_addr_inline/6, xa_be_wasm_addrx_inline/8, xa_be_wasm_emit_load_opt/6, xa_be_wasm_emit_store_opt/6, xa_be_wasm_emit_loadx_opt/6, xa_be_wasm_emit_storex_opt/6, xa_be_wasm_emit_call_inline/6, xa_be_wasm_q_vec_fill/4, xa_be_wasm_q_check_cap/2, xa_be_wasm_q_need_slots/1, xa_be_wasm_qs_push_cell/3, xa_be_wasm_qs_wide_items/2, xa_be_wasm_qs_root_items/3, xa_be_wasm_qs_build/2, xa_be_wasm_qs_unpack_body/0, xa_be_wasm_detect_darwin_cpus/0, xa_be_wasm_read_par_workers/0, xa_be_wasm_par_compile_chunk/1, xa_be_wasm_compile_fns_par/5, xa_be_wasm_peep_opt/2, xa_be_wasm_finish_chunk/1, xa_be_wasm_finish_funcs_live_par/6]).
 
 %% Append unique elements of `xs` onto `acc` (preserving order of first appearance).
 % local
@@ -1062,9 +1062,8 @@ xa_be_wasm_scfg_emit_blks(Blks, Bi, Nb, Lend, Nlbl, Stgts, Inlif, Iskip, Lstack,
                 true -> maps:get("mchk-span", Fx, nil);
                 false -> nil
             end,
-            Gh = case (al_truthy(IsLp) andalso
-                (not (Sp =:= nil orelse Sp =:= [])) andalso
-                (not al_truthy(xa_be_wasm_o(Mc, "compact")))) of
+            FastP = (not al_truthy(maps:get("fn-compact", Fx, nil))),
+            Gh = case (al_truthy(IsLp) andalso (not (Sp =:= nil orelse Sp =:= [])) andalso al_truthy(FastP)) of
                 true ->
                     Gm = maps:get("ghoist", Sp, nil),
                     case (Gm =:= nil orelse Gm =:= []) of
@@ -1085,7 +1084,7 @@ xa_be_wasm_scfg_emit_blks(Blks, Bi, Nb, Lend, Nlbl, Stgts, Inlif, Iskip, Lstack,
             Ve = case (al_truthy(IsLp) andalso
                 (Gh =:= nil orelse Gh =:= []) andalso
                 (Hlst =:= nil orelse Hlst =:= []) andalso
-                (not al_truthy(xa_be_wasm_o(Mc, "compact"))) andalso
+                al_truthy(FastP) andalso
                 (not (Sp =:= nil orelse Sp =:= [])) andalso
                 al_null(maps:get(Bi, Inlif, nil)) andalso
                 al_null(maps:get(al_wrap((Bi + 1)), Inlif, nil)) andalso
@@ -2964,7 +2963,7 @@ xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, Ng, Valtbl, VpPos) ->
 
 %% True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 xa_be_wasm_inline_mem_p(Bi, Fx, Mc) ->
-    case (not al_truthy(xa_be_wasm_o(Mc, "compact"))) of
+    case (not al_truthy(maps:get("fn-compact", Fx, nil))) of
         true ->
             case (not al_truthy(maps:get("rt-p", Fx, nil))) of
                 true ->
@@ -2974,12 +2973,16 @@ xa_be_wasm_inline_mem_p(Bi, Fx, Mc) ->
                     end of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            case al_truthy(maps:get("use-tlim8", Fx, nil)) of
+                            case (not al_truthy(xa_be_wasm_o(Mc, "compact"))) of
                                 true ->
-                                    begin
-                                        Scfg = maps:get("scfg", Fx, nil),
-                                        ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
-                                            (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
+                                    case al_truthy(maps:get("use-tlim8", Fx, nil)) of
+                                        true ->
+                                            begin
+                                                Scfg = maps:get("scfg", Fx, nil),
+                                                ((not (Scfg =:= nil orelse Scfg =:= [])) andalso
+                                                    (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(al_nth(0, Scfg), Bi)), "cold"))))
+                                            end;
+                                        false -> nil
                                     end;
                                 false -> nil
                             end
@@ -3290,7 +3293,7 @@ xa_be_wasm_emit_store_opt(Ins, Bi, Ii, Fx, Mc, Acc) ->
     Skip = maps:get("mchk-skip", Fx, nil),
     case ((not (Skip =:= nil orelse Skip =:= [])) andalso
         (not al_null(maps:get(Key, Skip, nil))) andalso
-        (not (al_truthy(xa_be_wasm_o(Mc, "compact")) andalso
+        (not (al_truthy(maps:get("fn-compact", Fx, nil)) andalso
             (xa_be_wasm_mem_vt(Mty) =:= 126) andalso
             (xa_be_wasm_mem_width(Mty) =:= 8) andalso
             (not al_null(xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(Off))))))) of
@@ -3425,9 +3428,9 @@ xa_be_wasm_emit_storex_opt(Ins, Bi, Ii, Fx, Mc, Acc) ->
         end
     end.
 
-%% Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-%% Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-xa_be_wasm_emit_call_inline(Ins, Bi, Fx, Mc, Acc) ->
+%% Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+%% Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+xa_be_wasm_emit_call_inline(Ins, Bi, Ii, Fx, Mc, Acc) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
     Nm = xa_air_v_callee_name(Args),
@@ -3439,66 +3442,108 @@ xa_be_wasm_emit_call_inline(Ins, Bi, Fx, Mc, Acc) ->
         (xa_list_len(Args) =:= 2) andalso
         (is_list(Ds) andalso Ds =/= []) andalso
         al_null(al_cdr(Ds)) andalso
-        (not al_truthy(xa_be_wasm_o(Mc, "compact"))) andalso
+        (not al_truthy(maps:get("fn-compact", Fx, nil))) andalso
         (not al_truthy(maps:get("rt-p", Fx, nil)))) of
-        true ->
-            Ta = maps:get("ta", Fx, nil),
-            Tb = maps:get("tb", Fx, nil),
-            B0 = xa_be_wasm_tc_base(),
-            Ns = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-start"))),
-            Ab = (B0 + al_nth(0, xa_air_tc_slot_info("arena-base"))),
-            Ne = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-end"))),
-            Ad = (B0 + al_nth(0, xa_air_tc_slot_info("arena-depth"))),
-            Os = (B0 + al_nth(0, xa_air_tc_slot_info("old-start"))),
-            Ob = (B0 + al_nth(0, xa_air_tc_slot_info("old-bump"))),
-            R0 = xa_be_wasm_op(al_nth(1, Args), 126, nil, Fx, Mc, Acc),
-            ANur = xa_be_wasm_asm(
-                al_car(R0),
-                ltee(Ta),
-                i32(Ns),
-                mem(41, 3, 0),
-                Op(90),
-                lget(Ta),
-                i32(Ab),
-                mem(41, 3, 0),
-                ltee(Tb),
-                Op(90),
-                Op(113),
-                lget(Ta),
-                i32(Ne),
-                mem(41, 3, 0),
-                Op(84),
-                Op(113)
-            ),
-            ARes = case al_truthy(InP) of
-                true -> xa_obj_wasm_op(173, ANur);
-                false ->
-                    xa_be_wasm_asm(
-                        ANur,
-                        nil,
-                        i64(1),
-                        else_(),
-                        lget(Tb),
-                        i32(Ad),
-                        mem(41, 3, 0),
-                        Op(132),
-                        Op(80),
-                        lget(Ta),
-                        i32(Os),
-                        mem(41, 3, 0),
-                        Op(90),
-                        Op(113),
-                        lget(Ta),
-                        i32(Ob),
-                        mem(41, 3, 0),
-                        Op(84),
-                        Op(113),
-                        Op(173),
-                        end_()
-                    )
-            end,
-            al_cons(xa_be_wasm_set(xa_air_v_dst_name(al_car(Ds)), 126, Fx, ARes), al_cdr(R0));
-        false -> nil
+        true -> Ta = maps:get("ta", Fx, nil),
+        Tb = maps:get("tb", Fx, nil),
+        B0 = xa_be_wasm_tc_base(),
+        Caps = maps:get("caps", Mc, nil),
+        NoAr = ((not (Caps =:= nil orelse Caps =:= [])) andalso al_null(maps:get("uses-arena", Caps, nil))),
+        Ns = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-start"))),
+        Ab = (B0 + al_nth(0, xa_air_tc_slot_info("arena-base"))),
+        Ne = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-end"))),
+        Ad = (B0 + al_nth(0, xa_air_tc_slot_info("arena-depth"))),
+        Os = (B0 + al_nth(0, xa_air_tc_slot_info("old-start"))),
+        Ob = (B0 + al_nth(0, xa_air_tc_slot_info("old-bump"))),
+        R0 = xa_be_wasm_op(al_nth(1, Args), 126, nil, Fx, Mc, Acc),
+        ANur = case al_truthy(NoAr) of
+            true ->
+                xa_be_wasm_asm(
+                    al_car(R0),
+                    ltee(Ta),
+                    i32(Ns),
+                    mem(41, 3, 0),
+                    Op(90),
+                    lget(Ta),
+                    i32(Ne),
+                    mem(41, 3, 0),
+                    Op(84),
+                    Op(113)
+                );
+            false ->
+                xa_be_wasm_asm(
+                    al_car(R0),
+                    ltee(Ta),
+                    i32(Ns),
+                    mem(41, 3, 0),
+                    Op(90),
+                    lget(Ta),
+                    i32(Ab),
+                    mem(41, 3, 0),
+                    ltee(Tb),
+                    Op(90),
+                    Op(113),
+                    lget(Ta),
+                    i32(Ne),
+                    mem(41, 3, 0),
+                    Op(84),
+                    Op(113)
+                )
+        end,
+        ARes = case al_truthy(InP) of
+            true -> xa_obj_wasm_op(173, ANur);
+            false -> case al_truthy(NoAr) of
+                true -> xa_be_wasm_asm(
+                    ANur,
+                    nil,
+                    i64(1),
+                    else_(),
+                    lget(Ta),
+                    i32(Os),
+                    mem(41, 3, 0),
+                    Op(90),
+                    lget(Ta),
+                    i32(Ob),
+                    mem(41, 3, 0),
+                    Op(84),
+                    Op(113),
+                    Op(173),
+                    end_()
+                );
+                false -> xa_be_wasm_asm(
+                    ANur,
+                    nil,
+                    i64(1),
+                    else_(),
+                    lget(Tb),
+                    i32(Ad),
+                    mem(41, 3, 0),
+                    Op(132),
+                    Op(80),
+                    lget(Ta),
+                    i32(Os),
+                    mem(41, 3, 0),
+                    Op(90),
+                    Op(113),
+                    lget(Ta),
+                    i32(Ob),
+                    mem(41, 3, 0),
+                    Op(84),
+                    Op(113),
+                    Op(173),
+                    end_()
+                )
+            end
+        end,
+        al_cons(xa_be_wasm_set(xa_air_v_dst_name(al_car(Ds)), 126, Fx, ARes), al_cdr(R0));
+        false -> case (Op =:= "call.rt") of
+            true -> Fi = xa_be_wasm_emit_ffi_inline(Nm, Args, Ds, Bi, Ii, Fx, Mc, Acc),
+            case (not (Fi =:= nil orelse Fi =:= [])) of
+                true -> Fi;
+                false -> xa_be_wasm_emit_tvec_inline(Nm, Args, Ds, Bi, Ii, Fx, Mc, Acc)
+            end;
+            false -> nil
+        end
     end.
 
 %% Push `(cons (fx+ d 1) elem)` onto `stk` for each element of a quoted list spine `xs`.

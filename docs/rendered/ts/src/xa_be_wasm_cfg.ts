@@ -912,8 +912,9 @@ function xaBeWasmScfgEmitBlks(blks: unknown, bi: unknown, nb: unknown, lend: unk
     const a1 = (al_truthy(closeB) ? xaObjWasmEnd(acc) : acc);
     const isLp = al_bool((!((lend.get(bi) ?? null) === null)));
     const sp = (al_truthy(isLp) ? (fx_2.get("mchk-span") ?? null) : null);
+    const fastP = al_bool((!(al_truthy((fx_2.get("fn-compact") ?? null)))));
     const gh = (
-      (al_truthy(isLp) && (!(sp === null)) && (!(al_truthy(xaBeWasmO(mc, "compact")))))
+      (al_truthy(isLp) && (!(sp === null)) && al_truthy(fastP))
         ? (() => {
           const gm = (sp.get("ghoist") ?? null);
           if ((gm === null)) {
@@ -940,7 +941,7 @@ function xaBeWasmScfgEmitBlks(blks: unknown, bi: unknown, nb: unknown, lend: unk
       (al_truthy(isLp) &&
         (gh === null) &&
         (hlst === null) &&
-        (!(al_truthy(xaBeWasmO(mc, "compact")))) &&
+        al_truthy(fastP) &&
         (!(sp === null)) &&
         ((inlif.get(bi) ?? null) === null) &&
         ((inlif.get(al_wrap((bi + 1n))) ?? null) === null) &&
@@ -2356,7 +2357,7 @@ export function xaBeWasmMchkPlan(blks: unknown, infos: unknown, nb: unknown, scf
 /** True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls. */
 export function xaBeWasmInlineMemP(bi: unknown, fx_2: unknown, mc: unknown): unknown {
   return (
-    (!(al_truthy(xaBeWasmO(mc, "compact"))))
+    (!(al_truthy((fx_2.get("fn-compact") ?? null))))
       ? (
         (!(al_truthy((fx_2.get("rt-p") ?? null))))
           ? al_or(
@@ -2365,14 +2366,18 @@ export function xaBeWasmInlineMemP(bi: unknown, fx_2: unknown, mc: unknown): unk
               return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
             })(),
             () => (
-              al_truthy((fx_2.get("use-tlim8") ?? null))
-                ? (() => {
-                  const scfg = (fx_2.get("scfg") ?? null);
-                  return (
-                    al_bool((!(scfg === null))) &&
-                    al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
-                  );
-                })()
+              (!(al_truthy(xaBeWasmO(mc, "compact"))))
+                ? (
+                  al_truthy((fx_2.get("use-tlim8") ?? null))
+                    ? (() => {
+                      const scfg = (fx_2.get("scfg") ?? null);
+                      return (
+                        al_bool((!(scfg === null))) &&
+                        al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
+                      );
+                    })()
+                    : null
+                )
                 : null
             )
           )
@@ -2639,7 +2644,7 @@ export function xaBeWasmEmitStoreOpt(ins: unknown, bi: unknown, ii: unknown, fx_
   const skip = (fx_2.get("mchk-skip") ?? null);
   if (((!(skip === null)) &&
     (!((skip.get(key) ?? null) === null)) &&
-    (!(al_truthy(xaBeWasmO(mc, "compact")) &&
+    (!(al_truthy((fx_2.get("fn-compact") ?? null)) &&
       (xaBeWasmMemVt(mty) === 126n) &&
       (xaBeWasmMemWidth(mty) === 8n) &&
       (!(xaBeWasmSt64OffStub(xaAirVOpArg1(off)) === null)))))) {
@@ -2724,10 +2729,10 @@ export function xaBeWasmEmitStorexOpt(ins: unknown, bi: unknown, ii: unknown, fx
 }
 
 /**
- * Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
- * Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+ * Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+ * Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
  */
-export function xaBeWasmEmitCallInline(ins: unknown, bi: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+export function xaBeWasmEmitCallInline(ins: unknown, bi: unknown, ii: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   const nm = xaAirVCalleeName(args);
@@ -2739,11 +2744,13 @@ export function xaBeWasmEmitCallInline(ins: unknown, bi: unknown, fx_2: unknown,
     (xaListLen(args) === 2n) &&
     pairp(ds) &&
     (tail(ds) === null) &&
-    (!(al_truthy(xaBeWasmO(mc, "compact")))) &&
+    (!(al_truthy((fx_2.get("fn-compact") ?? null)))) &&
     (!(al_truthy((fx_2.get("rt-p") ?? null)))))) {
     const ta = (fx_2.get("ta") ?? null);
     const tb = (fx_2.get("tb") ?? null);
     const b0 = xaBeWasmTcBase();
+    const caps = (mc.get("caps") ?? null);
+    const noAr = (al_bool((!(caps === null))) && al_bool(((caps.get("uses-arena") ?? null) === null)));
     const ns = (b0 + nth(0n, xaAirTcSlotInfo("nursery-start")));
     const ab = (b0 + nth(0n, xaAirTcSlotInfo("arena-base")));
     const ne = (b0 + nth(0n, xaAirTcSlotInfo("nursery-end")));
@@ -2751,52 +2758,86 @@ export function xaBeWasmEmitCallInline(ins: unknown, bi: unknown, fx_2: unknown,
     const os = (b0 + nth(0n, xaAirTcSlotInfo("old-start")));
     const ob = (b0 + nth(0n, xaAirTcSlotInfo("old-bump")));
     const r0 = xaBeWasmOp(nth(1n, args), 126n, null, fx_2, mc, acc);
-    const aNur = xaBeWasmAsm(
-      head(r0),
-      ltee(ta),
-      i32(ns),
-      mem(41n, 3n, 0n),
-      op(90n),
-      lget(ta),
-      i32(ab),
-      mem(41n, 3n, 0n),
-      ltee(tb),
-      op(90n),
-      op(113n),
-      lget(ta),
-      i32(ne),
-      mem(41n, 3n, 0n),
-      op(84n),
-      op(113n)
-    );
-    const aRes = (
-      al_truthy(inP)
-        ? xaObjWasmOp(173n, aNur)
-        : xaBeWasmAsm(
-          aNur,
-          if_(126n),
-          i64(1n),
-          else_(),
-          lget(tb),
-          i32(ad),
+    const aNur = (
+      al_truthy(noAr)
+        ? xaBeWasmAsm(
+          head(r0),
+          ltee(ta),
+          i32(ns),
           mem(41n, 3n, 0n),
-          op(132n),
-          op(80n),
+          op(90n),
           lget(ta),
-          i32(os),
+          i32(ne),
           mem(41n, 3n, 0n),
+          op(84n),
+          op(113n)
+        )
+        : xaBeWasmAsm(
+          head(r0),
+          ltee(ta),
+          i32(ns),
+          mem(41n, 3n, 0n),
+          op(90n),
+          lget(ta),
+          i32(ab),
+          mem(41n, 3n, 0n),
+          ltee(tb),
           op(90n),
           op(113n),
           lget(ta),
-          i32(ob),
+          i32(ne),
           mem(41n, 3n, 0n),
           op(84n),
-          op(113n),
-          op(173n),
-          end()
+          op(113n)
         )
     );
+    const aRes = (al_truthy(inP) ? xaObjWasmOp(173n, aNur) : (al_truthy(noAr) ? xaBeWasmAsm(
+      aNur,
+      if_(126n),
+      i64(1n),
+      else_(),
+      lget(ta),
+      i32(os),
+      mem(41n, 3n, 0n),
+      op(90n),
+      lget(ta),
+      i32(ob),
+      mem(41n, 3n, 0n),
+      op(84n),
+      op(113n),
+      op(173n),
+      end()
+    ) : xaBeWasmAsm(
+      aNur,
+      if_(126n),
+      i64(1n),
+      else_(),
+      lget(tb),
+      i32(ad),
+      mem(41n, 3n, 0n),
+      op(132n),
+      op(80n),
+      lget(ta),
+      i32(os),
+      mem(41n, 3n, 0n),
+      op(90n),
+      op(113n),
+      lget(ta),
+      i32(ob),
+      mem(41n, 3n, 0n),
+      op(84n),
+      op(113n),
+      op(173n),
+      end()
+    )));
     return cons(xaBeWasmSet(xaAirVDstName(head(ds)), 126n, fx_2, aRes), tail(r0));
+  } else if (al_equal(op, "call.rt")) {
+    const fi = xaBeWasmEmitFfiInline(nm, args, ds, bi, ii, fx_2, mc, acc);
+    if ((!(fi === null))) {
+      return fi;
+    } else {
+      return xaBeWasmEmitTvecInline(nm, args, ds, bi, ii, fx_2, mc, acc);
+    }
   } else {
     return null;
   }

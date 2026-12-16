@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 206 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 214 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3144,7 +3144,11 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
     let hmod0 = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
     let hmod1 = (if al_truthy(&(xa_obj_wasm_no_simd_p(td))) { xa_obj_no_loop_vec_mod(hmod0) } else { hmod0 });
     let hmod2 = if al_truthy(&(xa_obj_wasm_compact_p(td))) {
-        xa_obj_add_fn_attr_mod(hmod1, "wasm-compact")
+        if al_eq(o2_real, true) {
+            xa_obj_wasm_compact_o2_mod(hmod1)
+        } else {
+            xa_obj_add_fn_attr_mod(hmod1, "wasm-compact")
+        }
     } else {
         hmod1
     };
@@ -3186,6 +3190,192 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
     let cmod0b = xa_cmod_upd(cmod0, _data, lam_dacc);
     let cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b);
     vec![cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
+}
+
+/// True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+// local
+fn xa_obj_wc_app_call_p(cn: Val) -> Val {
+    if stringp(cn) {
+        al_or(
+            string_eq_at(cn, 0, "rt_b_map_"),
+            || al_or(
+                string_eq_at(cn, 0, "rt_b_str"),
+                || al_or(
+                    string_eq_at(cn, 0, "rt_b_format"),
+                    || al_or(
+                        string_eq_at(cn, 0, "rt_b_parse_"),
+                        || al_or(
+                            string_eq_at(cn, 0, "rt_b_pvec_"),
+                            || al_or(
+                                string_eq_at(cn, 0, "rt_b_bytes_"),
+                                || al_or(
+                                    string_eq_at(cn, 0, "rt_b_print"),
+                                    || al_or(
+                                        string_eq_at(cn, 0, "rt_b_hash_"),
+                                        || al_or(
+                                            string_eq_at(cn, 0, "rt_b_sort"),
+                                            || al_or(
+                                                string_eq_at(cn, 0, "rt_b_read_"),
+                                                || al_or(
+                                                    string_eq_at(cn, 0, "rt_b_write_"),
+                                                    || al_or(
+                                                        string_eq_at(cn, 0, "rt_b_file_"),
+                                                        || al_or(string_eq_at(cn, 0, "rt_b_json_"), || string_eq_at(cn, 0, "rt_strbuf_"))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+// local
+fn xa_obj_wc_scan_insts(insts: Val, i: Val, n: Val, fnm: Val, rec_p: Val, app_p: Val) -> Val {
+    if (i >= n) {
+        cons(rec_p, app_p)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let cn = if ((op == "call") || (op == "call.u") || (op == "call.rt") || (op == "h.call")) {
+            xa_air_v_callee_name(args)
+        } else {
+            None
+        };
+        xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, (if al_truthy(&(rec_p)) { rec_p } else { (stringp(cn) && (cn == fnm)) }), (if al_truthy(&(app_p)) { app_p } else { xa_obj_wc_app_call_p(cn) }))
+    }
+}
+
+/// True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+// local
+fn xa_obj_wc_back_edge_p(xs: Val, bi: Val, blkidx: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (pairp(head(xs)) &&
+        al_eq(xa_air_v_op_tag(head(xs)), sym("lbl")) &&
+        al_truthy(&({
+            let ti = blkidx.get(xa_air_v_op_arg1(head(xs)));
+            (numberp(ti) && (ti <= bi))
+        }))) {
+        true
+    } else {
+        xa_obj_wc_back_edge_p(tail(xs), bi, blkidx)
+    }
+}
+
+/// Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+// local
+fn xa_obj_wc_scan_blks(blks: Val, bi: Val, nb: Val, fnm: Val, blkidx: Val, ninst: Val, lr_p: Val, app_p: Val) -> Val {
+    if (bi >= nb) {
+        vec![ninst, lr_p, app_p]
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let is = xa_air_blk_insts(b);
+        let ni = xa_air_v_ninsts(is);
+        let ir = xa_obj_wc_scan_insts(is, 0, ni, fnm, lr_p, app_p);
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let ta = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let tcn = if ((top == "tailcall") || (top == "tailcall.u") || (top == "tailcall.rt")) {
+            xa_air_v_callee_name(ta)
+        } else {
+            None
+        };
+        let lr1 = al_or(
+            head(ir),
+            || (if (stringp(tcn) && (tcn == fnm)) { true } else { xa_obj_wc_back_edge_p(ta, bi, blkidx) })
+        );
+        let ap1 = al_or(tail(ir), || xa_obj_wc_app_call_p(tcn));
+        xa_obj_wc_scan_blks(blks, al_wrap((bi + 1)), nb, fnm, blkidx, al_wrap((ninst + ni)), lr1, ap1)
+    }
+}
+
+/// Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
+// local
+fn xa_obj_wc_count_blks(blks: Val, bi: Val, nb: Val, acc: Val) -> Val {
+    if (bi >= nb) {
+        acc
+    } else {
+        xa_obj_wc_count_blks(blks, al_wrap((bi + 1)), nb, al_wrap((acc + xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, bi))))))
+    }
+}
+
+/// Count total AIR-H instructions across `fns`, stopping early once `acc > lim`.
+// local
+fn xa_obj_wc_mod_insts(fns: Val, lim: Val, acc: Val) -> Val {
+    if (fns.is_none() || (acc > lim)) {
+        acc
+    } else {
+        let blks = xa_air_fn_blocks(head(fns));
+        xa_obj_wc_mod_insts(tail(fns), lim, xa_obj_wc_count_blks(blks, 0, xa_air_v_nblks(blks), acc))
+    }
+}
+
+/// Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
+/// `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+// local
+fn xa_obj_wc_cold_optsize_fns(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = xa_air_v_nblks(blks);
+        let at = xa_air_fn_attrs(fn_);
+        let st = if (nb > 0) {
+            xa_obj_wc_scan_blks(blks, 0, nb, xa_air_fn_name(fn_).to_string(), xa_air_fn_blkidx(fn_), 0, None, None)
+        } else {
+            vec![0, None, None]
+        };
+        let cold_big = (
+            (nth(0, st) > 100) &&
+            ((!(al_truthy(&(nth(1, st))))) && (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size"))))))
+        );
+        let nfn = if al_truthy(&(cold_big)) {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                blks,
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                cons("opt-size", at)
+            )
+        } else {
+            fn_
+        };
+        xa_obj_wc_cold_optsize_fns(tail(fns), cons(nfn, acc))
+    }
+}
+
+/// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
+/// `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
+/// applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+pub fn xa_obj_wasm_compact_o2_mod(mod_: Val) -> Val {
+    let fns = xa_air_mod_funcs(mod_);
+    if (xa_obj_wc_mod_insts(fns, 2500, 0) > 2500) {
+        xa_obj_add_fn_attr_mod(mod_, "wasm-compact")
+    } else {
+        xa_air_mk_mod(
+            xa_air_mod_name(mod_),
+            xa_air_mod_data(mod_),
+            xa_obj_wc_cold_optsize_fns(fns, None),
+            xa_air_mod_attrs(mod_)
+        )
+    }
 }
 
 /// Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
@@ -3752,14 +3942,14 @@ pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
         let n = xa_obj_cli_wasm_stack_kib(raw, a);
         xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "stack-kib", n)))
     } else if (k == "embedded") {
-        xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", {
+        xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", {
             let n = wo.get("min-pages");
             if n.is_none() {
                 1
             } else {
                 n
             }
-        }), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)))
+        }), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true), "embedded", true)))
     } else if ((k == "no-eh") ||
         (k == "no-simd") ||
         (k == "no-tail-call") ||
@@ -3964,10 +4154,20 @@ pub fn xa_compile_air_obj_cli_opts(opts: Val) -> Val {
     } else {
         None
     };
-    let wo1 = if wdbg.is_none() {
-        wo
+    let wo0a = if ((!wo.is_none()) && al_truthy(&(xa_tgt_wasm_p(td0b))) && al_eq(opts.get("o2"), true)) {
+        map_put(wo, "o2", true)
     } else {
-        map_put((if wo.is_none() { HashMap::new() } else { wo }), "dbg", wdbg)
+        wo
+    };
+    let wo0 = if ((!wo0a.is_none()) && (!opts.get("gc-size").is_none())) {
+        map_put(wo0a, "gc-explicit", true)
+    } else {
+        wo0a
+    };
+    let wo1 = if wdbg.is_none() {
+        wo0
+    } else {
+        map_put((if wo0.is_none() { HashMap::new() } else { wo0 }), "dbg", wdbg)
     };
     let td = (if (!wo1.is_none()) { xa_append_fast(td0b, vec![wo1]) } else { (if (!adbg.is_none()) { xa_obj_leaf_twin_td(xa_append_fast(td0b, vec![adbg]), opts) } else { xa_obj_leaf_twin_td(td0b, opts) }) });
     let _fchk = if ((!al_truthy(&(fs_p))) ||
@@ -3988,12 +4188,17 @@ pub fn xa_compile_air_obj_cli_opts(opts: Val) -> Val {
     let o2 = (if al_truthy(&(fs_p)) { cons(sym("fs"), opts.get("o2")) } else { opts.get("o2") });
     let contracts = (!opts.get("contracts").is_none());
     let tc_mode = opts.get("tc");
+    let emb_def_nur = if opts.get("gc-size").is_none() {
+        (if (!wo.is_none()) { wo.get("embedded") } else { None })
+    } else {
+        None
+    };
     let gcsz = if (opts.get("gc-size").is_none() && (!wo.is_none()) && al_truthy(&(wo.get("compact")))) {
         "65536"
     } else {
         opts.get("gc-size")
     };
-    let nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
+    let nursery_bytes = (if al_truthy(&(emb_def_nur)) { 16384 } else { xa_obj_main_nursery_bytes_td(gcsz, td) });
     let mc_dir = opts.get("mod-cache");
     let mc_fp = opts.get("mod-cache-comp-fp");
     let forms = if (stringp(mc_dir) &&

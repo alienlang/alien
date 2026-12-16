@@ -83,7 +83,7 @@ export function xaBeWasmEpi(fx: unknown, mc: unknown, acc: unknown): unknown {
   } else if (al_truthy((fx.get("ssp-only") ?? null))) {
     const nat = (fx.get("nat") ?? null);
     const f384 = (fx.get("ssp384") ?? null);
-    const cmp = xaBeWasmO(mc, "compact");
+    const cmp = (fx.get("fn-compact") ?? null);
     const useOut = (al_truthy(cmp) ? cmp : al_bool(((fx.get("nb") ?? null) > 8n)));
     const e384 = ((al_truthy(useOut) && al_truthy(f384)) ? xaBeWasmFnInfo("__wasm_epi_ssp384", mc) : null);
     const es = ((al_truthy(cmp) && (e384 === null)) ? xaBeWasmFnInfo("__wasm_epi_ssp", mc) : null);
@@ -1701,14 +1701,19 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const across = xaBeWasmAcrossAll(blks, infos, livein, 0n, nb, lvtbl, (mc.get("nogc") ?? null), new Map());
   const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
   const bparams = xaBeWasmBparams(blks, 0n, nb, new Map());
-  const ssync0 = xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, head(sl));
+  const fnCmp = (
+    al_truthy(xaBeWasmO(mc, "compact"))
+      ? (al_truthy(rtP) ? rtP : xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact"))
+      : null
+  );
+  const ssync0 = xaBeWasmSsyncSkipMode(blks, infos, nb, across, bparams, head(sl), fnCmp);
   const rskip0 = (al_truthy(hasHnd) ? new Map() : xaBeWasmRskipPlan(blks, nb, across, ssync0));
   const ilb = ((scfg === null) ? null : nth(4n, scfg));
-  const srm = xaBeWasmSlotResMapOpt(head(sl), across, rskip0, uses, blks, ilb, xaBeWasmO(mc, "compact"));
+  const srm = xaBeWasmSlotResMapOpt(head(sl), across, rskip0, uses, blks, ilb, fnCmp);
   const vpair = xaBeWasmVpairPlan(blks, nb, nth(1n, al), valtbl, uses, srm, head(sl));
   const mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, xaBeWasmMcNogrow(mc), valtbl, head(vpair));
   const useTlim8 = (
-    al_bool((!(al_truthy(xaBeWasmO(mc, "compact"))))) &&
+    al_bool((!al_truthy(fnCmp))) &&
     (al_bool((!al_truthy(rtP))) && (al_bool((!(ilb === null))) && al_bool((al_len(ilb) > 0n))))
   );
   const k = tail(sl);
@@ -1917,67 +1922,68 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const __th_10 = xaBeWasmMput("scfg", scfg, __th_9);
   const __th_11 = xaBeWasmMput("in-loop-blks", ilb, __th_10);
   const __th_12 = xaBeWasmMput("use-tlim8", useTlim8, __th_11);
-  const __th_13 = xaBeWasmMput("mchk-skip", head(mchk), __th_12);
-  const __th_14 = xaBeWasmMput("mchk-span", tail(mchk), __th_13);
-  const __th_15 = xaBeWasmMput("lvtbl", lvtbl, __th_14);
-  const __th_16 = xaBeWasmMput("loc", nth(0n, al), __th_15);
-  const __th_17 = xaBeWasmMput("lvt", nth(1n, al), __th_16);
-  const __th_18 = xaBeWasmMput("ltypes", xaObjWasmBs(temps, nth(3n, al)), __th_17);
-  const __th_19 = xaBeWasmMput("ta", next, __th_18);
-  const __th_20 = xaBeWasmMput("tb", al_wrap((next + 1n)), __th_19);
-  const __th_21 = xaBeWasmMput("tc", al_wrap((next + 2n)), __th_20);
-  const __th_22 = xaBeWasmMput("tf", al_wrap((next + 3n)), __th_21);
-  const __th_23 = xaBeWasmMput("tf2", al_wrap((next + 4n)), __th_22);
-  const __th_24 = xaBeWasmMput("tg", al_wrap((next + 5n)), __th_23);
-  const __th_25 = xaBeWasmMput("tg2", al_wrap((next + 6n)), __th_24);
-  const __th_26 = xaBeWasmMput("ti", al_wrap((next + 7n)), __th_25);
-  const __th_27 = xaBeWasmMput("ti2", al_wrap((next + 8n)), __th_26);
-  const __th_28 = xaBeWasmMput("tpc", al_wrap((next + 9n)), __th_27);
-  const __th_29 = xaBeWasmMput("tsb", al_wrap((next + 10n)), __th_28);
-  const __th_30 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_29);
-  const __th_31 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_30);
-  const __th_32 = xaBeWasmMput("tlim8", al_wrap((next + 13n)), __th_31);
-  const __th_33 = xaBeWasmMput("tb32a", al_wrap((next + 14n)), __th_32);
-  const __th_34 = xaBeWasmMput("tb32b", al_wrap((next + 15n)), __th_33);
-  const __th_35 = xaBeWasmMput("tiv32", al_wrap((next + 16n)), __th_34);
-  const __th_36 = xaBeWasmMput("tv0", (al_truthy(hasV128) ? al_wrap((next + 17n)) : null), __th_35);
-  const __th_37 = xaBeWasmMput("tv1", (al_truthy(hasV128) ? al_wrap((next + 18n)) : null), __th_36);
-  const __th_38 = xaBeWasmMput("tv2", (al_truthy(hasV128) ? al_wrap((next + 19n)) : null), __th_37);
-  const __th_39 = xaBeWasmMput("tv3", (al_truthy(hasV128) ? al_wrap((next + 20n)) : null), __th_38);
-  const __th_40 = xaBeWasmMput("slots", head(sl), __th_39);
-  const __th_41 = xaBeWasmMput("slot-res", srm1, __th_40);
-  const __th_42 = xaBeWasmMput("K", k, __th_41);
-  const __th_43 = xaBeWasmMput("S", s, __th_42);
-  const __th_44 = xaBeWasmMput("N", al_wrap((k + s)), __th_43);
-  const __th_45 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_44);
-  const __th_46 = xaBeWasmMput("nat", nat, __th_45);
-  const __th_47 = xaBeWasmMput("rb-alloca", xaBeWasmAlign(r, 16n), __th_46);
-  const __th_48 = xaBeWasmMput("alloca", nth(2n, scan), __th_47);
-  const __th_49 = xaBeWasmMput("framed", framed, __th_48);
-  const __th_50 = xaBeWasmMput("ssp-only", sspOnly, __th_49);
-  const __th_51 = xaBeWasmMput("ssp384", ssp384, __th_50);
-  const __th_52 = xaBeWasmMput("mvn-obs", mvnObs, __th_51);
-  const __th_53 = xaBeWasmMput("cold-wrap", coldWrap, __th_52);
-  const __th_54 = xaBeWasmMput("has-hnd", hasHnd, __th_53);
-  const __th_55 = xaBeWasmMput("noguard", ng, __th_54);
-  const __th_56 = xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_55);
-  const __th_57 = xaBeWasmMput("across", across, __th_56);
-  const __th_58 = xaBeWasmMput("ssync", (al_truthy(coldWrap) ? new Map() : ssync0), __th_57);
-  const __th_59 = xaBeWasmMput("rskip", (al_truthy(coldWrap) ? new Map() : rskip0), __th_58);
-  const __th_60 = xaBeWasmMput("bidx", nth(1n, cfg), __th_59);
-  const __th_61 = xaBeWasmMput("bparams", bparams, __th_60);
-  const __th_62 = xaBeWasmMput("nb", nb, __th_61);
-  const __th_63 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_62);
-  const __th_64 = xaBeWasmMput("dispatch", head(dispatch), __th_63);
-  const __th_65 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_64);
-  const __th_66 = xaBeWasmMput("label-levels", levels, __th_65);
-  const __th_67 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_66);
-  const __th_68 = xaBeWasmMput("res", fnRes, __th_67);
-  const __th_69 = xaBeWasmMput("rets", rets, __th_68);
-  const __th_70 = xaBeWasmMput("dm", dm, __th_69);
-  const __th_71 = xaBeWasmMput("flm", flm, __th_70);
-  const __th_72 = xaBeWasmMput("rt-p", rtP, __th_71);
-  const __th_73 = xaBeWasmMput(
+  const __th_13 = xaBeWasmMput("fn-compact", fnCmp, __th_12);
+  const __th_14 = xaBeWasmMput("mchk-skip", head(mchk), __th_13);
+  const __th_15 = xaBeWasmMput("mchk-span", tail(mchk), __th_14);
+  const __th_16 = xaBeWasmMput("lvtbl", lvtbl, __th_15);
+  const __th_17 = xaBeWasmMput("loc", nth(0n, al), __th_16);
+  const __th_18 = xaBeWasmMput("lvt", nth(1n, al), __th_17);
+  const __th_19 = xaBeWasmMput("ltypes", xaObjWasmBs(temps, nth(3n, al)), __th_18);
+  const __th_20 = xaBeWasmMput("ta", next, __th_19);
+  const __th_21 = xaBeWasmMput("tb", al_wrap((next + 1n)), __th_20);
+  const __th_22 = xaBeWasmMput("tc", al_wrap((next + 2n)), __th_21);
+  const __th_23 = xaBeWasmMput("tf", al_wrap((next + 3n)), __th_22);
+  const __th_24 = xaBeWasmMput("tf2", al_wrap((next + 4n)), __th_23);
+  const __th_25 = xaBeWasmMput("tg", al_wrap((next + 5n)), __th_24);
+  const __th_26 = xaBeWasmMput("tg2", al_wrap((next + 6n)), __th_25);
+  const __th_27 = xaBeWasmMput("ti", al_wrap((next + 7n)), __th_26);
+  const __th_28 = xaBeWasmMput("ti2", al_wrap((next + 8n)), __th_27);
+  const __th_29 = xaBeWasmMput("tpc", al_wrap((next + 9n)), __th_28);
+  const __th_30 = xaBeWasmMput("tsb", al_wrap((next + 10n)), __th_29);
+  const __th_31 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_30);
+  const __th_32 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_31);
+  const __th_33 = xaBeWasmMput("tlim8", al_wrap((next + 13n)), __th_32);
+  const __th_34 = xaBeWasmMput("tb32a", al_wrap((next + 14n)), __th_33);
+  const __th_35 = xaBeWasmMput("tb32b", al_wrap((next + 15n)), __th_34);
+  const __th_36 = xaBeWasmMput("tiv32", al_wrap((next + 16n)), __th_35);
+  const __th_37 = xaBeWasmMput("tv0", (al_truthy(hasV128) ? al_wrap((next + 17n)) : null), __th_36);
+  const __th_38 = xaBeWasmMput("tv1", (al_truthy(hasV128) ? al_wrap((next + 18n)) : null), __th_37);
+  const __th_39 = xaBeWasmMput("tv2", (al_truthy(hasV128) ? al_wrap((next + 19n)) : null), __th_38);
+  const __th_40 = xaBeWasmMput("tv3", (al_truthy(hasV128) ? al_wrap((next + 20n)) : null), __th_39);
+  const __th_41 = xaBeWasmMput("slots", head(sl), __th_40);
+  const __th_42 = xaBeWasmMput("slot-res", srm1, __th_41);
+  const __th_43 = xaBeWasmMput("K", k, __th_42);
+  const __th_44 = xaBeWasmMput("S", s, __th_43);
+  const __th_45 = xaBeWasmMput("N", al_wrap((k + s)), __th_44);
+  const __th_46 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_45);
+  const __th_47 = xaBeWasmMput("nat", nat, __th_46);
+  const __th_48 = xaBeWasmMput("rb-alloca", xaBeWasmAlign(r, 16n), __th_47);
+  const __th_49 = xaBeWasmMput("alloca", nth(2n, scan), __th_48);
+  const __th_50 = xaBeWasmMput("framed", framed, __th_49);
+  const __th_51 = xaBeWasmMput("ssp-only", sspOnly, __th_50);
+  const __th_52 = xaBeWasmMput("ssp384", ssp384, __th_51);
+  const __th_53 = xaBeWasmMput("mvn-obs", mvnObs, __th_52);
+  const __th_54 = xaBeWasmMput("cold-wrap", coldWrap, __th_53);
+  const __th_55 = xaBeWasmMput("has-hnd", hasHnd, __th_54);
+  const __th_56 = xaBeWasmMput("noguard", ng, __th_55);
+  const __th_57 = xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_56);
+  const __th_58 = xaBeWasmMput("across", across, __th_57);
+  const __th_59 = xaBeWasmMput("ssync", (al_truthy(coldWrap) ? new Map() : ssync0), __th_58);
+  const __th_60 = xaBeWasmMput("rskip", (al_truthy(coldWrap) ? new Map() : rskip0), __th_59);
+  const __th_61 = xaBeWasmMput("bidx", nth(1n, cfg), __th_60);
+  const __th_62 = xaBeWasmMput("bparams", bparams, __th_61);
+  const __th_63 = xaBeWasmMput("nb", nb, __th_62);
+  const __th_64 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_63);
+  const __th_65 = xaBeWasmMput("dispatch", head(dispatch), __th_64);
+  const __th_66 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_65);
+  const __th_67 = xaBeWasmMput("label-levels", levels, __th_66);
+  const __th_68 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_67);
+  const __th_69 = xaBeWasmMput("res", fnRes, __th_68);
+  const __th_70 = xaBeWasmMput("rets", rets, __th_69);
+  const __th_71 = xaBeWasmMput("dm", dm, __th_70);
+  const __th_72 = xaBeWasmMput("flm", flm, __th_71);
+  const __th_73 = xaBeWasmMput("rt-p", rtP, __th_72);
+  const __th_74 = xaBeWasmMput(
     "rslot-m",
     (() => {
       const ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard");
@@ -1993,7 +1999,7 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
         return null;
       }
     })(),
-    __th_72
+    __th_73
   );
   return xaBeWasmMput(
     "wslot-m",
@@ -2011,7 +2017,7 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
         return null;
       }
     })(),
-    __th_73
+    __th_74
   );
 }
 
@@ -3831,7 +3837,7 @@ export function xaBeWasmNatPatchSpec(fx: unknown, mc: unknown): unknown {
   } else if (al_truthy((fx.get("ssp-only") ?? null))) {
     const pf = nth(0n, xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_nat_ng" : "__wasm_pro_nat"), mc));
     const ef = (
-      al_truthy(xaBeWasmO(mc, "compact"))
+      al_truthy((fx.get("fn-compact") ?? null))
         ? (() => {
           const ei = xaBeWasmFnInfo("__wasm_epi_ssp", mc);
           if ((ei === null)) {
@@ -4550,7 +4556,10 @@ function xaBeWasmRskipUncondP(ins: unknown): unknown {
   const args = xaAirInstArgs(ins);
   return (
     al_bool((!(al_equal(op, "l.alloc") && pairp(args) && al_truthy(xaBeWasmAllocImmP(head(args)))))) &&
-    al_bool((!(al_equal(op, "h.clo.new") && pairp(args) && (tail(args) === null))))
+    (
+      al_bool((!(al_truthy(xaBeWasmColdSpillCallP(ins, null))))) &&
+      al_bool((!(al_equal(op, "h.clo.new") && pairp(args) && (tail(args) === null))))
+    )
   );
 }
 
@@ -4729,14 +4738,13 @@ function xaBeWasmSlotResOptLoop(names: unknown, slots: unknown, mult: unknown, a
       ((mult.get(sl) ?? null) === 1n)
         ? (
           (s >= 1n)
-            ? (
-              al_truthy(compactP)
-                ? (al_bool((sl < 16n)) || al_bool((al_wrap((3n * u)) <= al_wrap((7n * s)))))
-                : (
-                  (al_bool((!al_truthy(inLp))) || al_bool((u <= 4n))) &&
-                  al_bool((al_wrap((3n * u)) <= al_wrap((7n * s))))
-                )
-            )
+            ? (al_eq(compactP, sym("o2-cmp")) ? (
+              (al_bool((!al_truthy(inLp))) || al_bool((u <= 4n))) &&
+              (al_bool((sl < 16n)) || al_bool((al_wrap((3n * u)) <= al_wrap((7n * s)))))
+            ) : (al_truthy(compactP) ? (al_bool((sl < 16n)) || al_bool((al_wrap((3n * u)) <= al_wrap((7n * s))))) : (
+              (al_bool((!al_truthy(inLp))) || al_bool((u <= 4n))) &&
+              al_bool((al_wrap((3n * u)) <= al_wrap((7n * s))))
+            )))
             : null
         )
         : null
