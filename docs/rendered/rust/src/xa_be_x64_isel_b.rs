@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -547,6 +547,52 @@ fn xa_be_x64_scrub_lh_fill(lhs: Val, ivs: Val, loc_map: Val, vmap: Val, nonimm_m
     }
 }
 
+/// True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+/// that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+// local
+fn xa_be_x64_any_dead_gc_wr_p(ivs: Val, lo: i64, hi: i64, loc_map: Val, live_m: Val, k_roots: i64, n_gc: i64) -> bool {
+    if ivs.is_none() {
+        None
+    } else {
+        let iv = head(ivs);
+        let s = iv[2];
+        if ((s > lo) && (s <= hi)) {
+            let loc = loc_map.get(iv[0]);
+            if (al_truthy(&(xa_air_ra_gc_slot_p(loc))) &&
+                al_truthy(&({
+                    let k = nth(1, loc);
+                    ((k >= k_roots) && ((k < n_gc) && (!live_m.contains_key(k))))
+                }))) {
+                true
+            } else {
+                xa_be_x64_any_dead_gc_wr_p(tail(ivs), lo, hi, loc_map, live_m, k_roots, n_gc)
+            }
+        } else {
+            xa_be_x64_any_dead_gc_wr_p(tail(ivs), lo, hi, loc_map, live_m, k_roots, n_gc)
+        }
+    }
+}
+
+/// True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+// local
+fn xa_be_x64_scrub_lhs_need_imm_p(lhs: Val, ivs: Val, loc_map: Val, vmap: Val, k_roots: i64, n_gc: i64) -> bool {
+    if lhs.is_none() {
+        None
+    } else {
+        let ent = head(lhs);
+        let t_pos = nth(1, ent);
+        let loop_end = nth(2, ent);
+        let dblk = nth(3, ent);
+        let live0 = xa_be_x64_live_gc_at_ivs(ivs, t_pos, loc_map, HashMap::new());
+        let live1 = xa_be_x64_live_gc_bparams(xa_air_blk_params(dblk), vmap, loc_map, live0);
+        if al_truthy(&(xa_be_x64_any_dead_gc_wr_p(ivs, t_pos, loop_end, loc_map, live1, k_roots, n_gc))) {
+            true
+        } else {
+            xa_be_x64_scrub_lhs_need_imm_p(tail(lhs), ivs, loc_map, vmap, k_roots, n_gc)
+        }
+    }
+}
+
 /// Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 pub fn xa_be_x64_backedge_scrub_map(air_fn: Val, ctx: Val) -> Val {
     let fr = al_at(ctx, 4);
@@ -573,9 +619,13 @@ pub fn xa_be_x64_backedge_scrub_map(air_fn: Val, ctx: Val) -> Val {
                 let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
                 let loc_map = al_at(ctx, 2);
                 let vmap = al_at(ctx, 3);
-                let imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
-                let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
-                xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, HashMap::new())
+                if (!(al_truthy(&(xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots, n_gc))))) {
+                    HashMap::new()
+                } else {
+                    let imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
+                    let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
+                    xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, HashMap::new())
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-;;; Multinomial dynamic HMC with Stan-style trajectory doubling and metric windows.
+;;; Multinomial dynamic HMC with Stan-style iterative trajectory doubling and metric windows.
 (module bayes_nuts
   (import bayes_limits :as b)
   (import bayes_diagnostics :as d)
@@ -12,7 +12,7 @@
   ;; Narrows an erased reader value only after validating its representation.
   (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
-  ;; Inline finite test; calling the exported b/finite? would box its f64 argument on every lane.
+  ;; Inline finite test; calling exported b/finite? would box its f64 argument on every lane.
   (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
   ;; Inline non-strict comparison that is false on NaN, mirroring b/ge? without a boxed call.
@@ -21,23 +21,91 @@
   ;; Inline clamp of a finite value to [lo, hi], mirroring b/clamp without boxing.
   (defmacro clamp (x lo hi) `(let ((x# ,x) (lo# ,lo) (hi# ,hi)) (cond ((f64< x# lo#) lo#) ((f64> x# hi#) hi#) (t x#))))
 
-  ;; Narrow an already-bounded u64 shift result (< 2^60) to i64 without boxing.
+  ;; Narrow an already-bounded u64 result (< 2^60) to i64 without boxing.
   (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
-  ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l) via native u64 ALU.
-  (defmacro sm-mix60-m (h l)
-    `(let* ((z0# (u64-or (u64-shl ,h 32) ,l))
-            (z1# (u64* (u64-xor z0# (u64-shr z0# 30)) 13787848793156543929))
-            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931))
-            (z3# (u64-xor z2# (u64-shr z2# 31))))
-       (u64-fix (u64-shr z3# 4))))
+  ;; Encodes an unsigned integer (< 2^52) into 2^52 + u (exact IEEE-754 mantissa, zero u64 box, 100% __pwf safe).
+  (defmacro u32->f64 (u) `(f64+ 4503599627370496.0 (f64 ,u)))
+
+  ;; Decodes an unsigned 32-bit integer stored by u32->f64 in one bitmask (zero f64->int, 100% __pwf safe).
+  (defmacro f64->u32 (x) `(u64-fix (u64-and (f64->bits ,x) 4294967295)))
+
+  ;; Decodes an unsigned integer (< 2^52) stored by u32->f64 in one bitmask (zero f64->int, 100% __pwf safe).
+  (defmacro f64->u52 (x) `(u64-fix (u64-and (f64->bits ,x) 4503599627370495)))
+
+  ;; Inline Stafford-13 finalizer on an already-unpacked raw u64 word.
+  (defmacro sm-mix60-u64 (z)
+    `(let* ((z1# (u64* (u64-xor ,z (u64-shr ,z 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931)))
+       (u64-fix (u64-shr (u64-xor z2# (u64-shr z2# 31)) 4))))
 
   ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits (exact multiply by 2^-53).
   (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
-  ;; True when every lane of v[i..n) is finite; uses a BCE-friendly exit.
+  ;; 4-level Estrin evaluation of the degree-11 Taylor exp(r) on [-ln2/2, ln2/2] (truncation <= 6.3e-15 relative).
+  (defmacro exp-poly (r)
+    `(let* ((r# ,r) (r2# (f64* r# r#)) (r4# (f64* r2# r2#)) (r8# (f64* r4# r4#))
+            (p01# (f64+ 1.0 r#))
+            (p23# (f64+ 0.5 (f64* r# 0.16666666666666666)))
+            (p45# (f64+ 0.041666666666666664 (f64* r# 0.008333333333333333)))
+            (p67# (f64+ 0.001388888888888889 (f64* r# 0.0001984126984126984)))
+            (p89# (f64+ 2.48015873015873e-05 (f64* r# 2.7557319223985893e-06)))
+            (pab# (f64+ 2.755731922398589e-07 (f64* r# 2.505210838544172e-08)))
+            (q0# (f64+ p01# (f64* r2# p23#)))
+            (q1# (f64+ p45# (f64* r2# p67#)))
+            (q2# (f64+ p89# (f64* r2# pab#))))
+       (f64+ (f64+ q0# (f64* r4# q1#)) (f64* r8# q2#))))
+
+  ;; Core zero-table Estrin exp(y) for y in [-708, 0] (ro-fn, zero if-phi boxing, <= 57 ULP, ~6.3e-15 relative).
+  (def- exp-core ((y f64)) -> f64
+    (let* ((s (f64+ (f64* y 1.4426950408889634) 6755399441056767.0))
+           (k (f64- s 6755399441056767.0))
+           (r (f64- (f64- y (f64* k 0.6931471803691238)) (f64* k 1.9082149292705877e-10)))
+           (sc (bits->f64 (u64-shl (u64-and (f64->bits s) 2047) 52))))
+      (f64* (exp-poly r) sc)))
+
+  ;; Zero-table branchless ro-fn exp(x) for x <= 0 (zero if-phi boxing, 100% __pwf safe, <= 57 ULP; e^-512 rescale below -708).
+  (def- exp-neg-strict ((x f64)) -> f64
+    (cond
+      ((f64< x -746.0) 0.0)
+      ((f64< x -708.0) (f64* (exp-core (f64+ x 512.0)) 4.377491037053051e-223))
+      (t (exp-core x))))
+
+  ;; Clamped min(1.0, exp(x)) for Metropolis acceptance probability (100% ro-fn / __pwf safe).
+  (defmacro exp-accept (x) `(let ((x# ,x)) (if (ge? x# 0.0) 1.0 (exp-neg-strict x#))))
+
+  ;; Stan's no-turn test over all three dot-product pairs: > 0 rejects NaN/-Inf/<=0, and one finite sum rejects +Inf.
+  (defmacro turn3-ok? (a1 b1 a2 b2 a3 b3)
+    `(and (f64> ,a1 0.0) (f64> ,b1 0.0) (f64> ,a2 0.0) (f64> ,b2 0.0) (f64> ,a3 0.0) (f64> ,b3 0.0)
+       (f64= (f64+ (f64+ (f64+ (f64- ,a1 ,a1) (f64- ,b1 ,b1)) (f64+ (f64- ,a2 ,a2) (f64- ,b2 ,b2)))
+               (f64+ (f64- ,a3 ,a3) (f64- ,b3 ,b3))) 0.0)))
+
+  ;; Writes the 6-field metadata tuple for slot ms into ws (param-0 __pwf, compact -O1 CFG, inlined at -O2).
+  (def- write-meta! ((ws !f64-vec) (ms i64) (peak f64) (mass f64) (alpha f64) (pick-lp f64) (steps f64) (flags f64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws ms peak) (fx+ ms 1) mass) (fx+ ms 2) alpha)))
+      (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ ms 3) pick-lp) (fx+ ms 4) steps) (fx+ ms 5) flags)))
+
+  ;; Writes updated RNG limbs and merged metadata into ws[gb+4..5] and ws[mo..mo+4] (param-0 __pwf, compact -O1 CFG).
+  (def- write-merge-meta! ((ws !f64-vec) (gb i64) (mo i64) (nh i64) (nl i64)
+                           (peak f64) (mass f64) (alpha f64) (plp f64) (steps f64)) -> !f64-vec
+    (let* (((w0a !f64-vec) (f64-vec-set (f64-vec-set ws (fx+ gb 4) (u32->f64 nh)) (fx+ gb 5) (u32->f64 nl)))
+           ((w0b !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w0a mo peak) (fx+ mo 1) mass) (fx+ mo 2) alpha)))
+      (f64-vec-set (f64-vec-set w0b (fx+ mo 3) plp) (fx+ mo 4) steps)))
+
+  ;; True when every lane of v[i..n) is finite (branchless 8-lane fast path for n = 8, step-1 BCE fallback).
+  (def- fin-vec-loop? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((x (f64-vec-ref v i)))
+        (if (f64= (f64- x x) 0.0) (fin-vec-loop? v (fx+ i 1) n) nil))))
+
+  ;; Fast finiteness test on v[i..n) with zero-loop 8-lane path when i == 0 and n == 8.
   (def- fin-vec? ((v &f64-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n)) (t nil)))
+    (if (and (fx= i 0) (fx= n 8))
+      (let* ((a0 (f64-vec-ref v 0)) (a1 (f64-vec-ref v 1)) (a2 (f64-vec-ref v 2)) (a3 (f64-vec-ref v 3))
+             (a4 (f64-vec-ref v 4)) (a5 (f64-vec-ref v 5)) (a6 (f64-vec-ref v 6)) (a7 (f64-vec-ref v 7)))
+        (f64= (f64+ (f64+ (f64+ (f64- a0 a0) (f64- a1 a1)) (f64+ (f64- a2 a2) (f64- a3 a3)))
+                    (f64+ (f64+ (f64- a4 a4) (f64- a5 a5)) (f64+ (f64- a6 a6) (f64- a7 a7)))) 0.0))
+      (fin-vec-loop? v i n)))
 
   ;; Constructs a bounded shared inference budget.
   (def bayes-limits ((cells int) (work int)) -> (r/Result BayesLimits str) (b/bayes-limits cells work))
@@ -53,19 +121,13 @@
   (struct NutsOptions (warmup int) (draws int) (step-size f64) (target-accept f64) (max-tree-depth int))
   ;; Draws are time-major; counts report warmup divergences, retained divergences and depth hits.
   (type NutsChain (tuple f64-vec f64-vec f64 int int int))
-  ;; Caches the gradient and potential energy at each trajectory endpoint.
+  ;; Caches the gradient and potential energy at an endpoint for public bayes-leapfrog.
   (struct Phase (q f64-vec) (p f64-vec) (logp f64) (grad f64-vec))
-  ;; Summarizes a contiguous binary subtree in geometric, not integration, order.
-  (struct Tree (lo Phase) (hi Phase) (pick Phase) (rho f64-vec) (peak f64) (mass f64)
-    (alpha f64) (steps i64) (diverged bool) (valid bool))
-  ;; Holds the fixed pieces of the Hamiltonian and its initial reference energy.
-  (struct Orbit (target b/GaussianTarget) (metric f64-vec) (logp f64) (kinetic f64))
-  ;; Stores per-transition statistics, not just the selected position.
-  (struct Move (pick Phase) (accept f64) (diverged bool) (depth-hit bool))
-  ;; Tracks the Nesterov running discrepancy and smoothed log step size.
-  (struct Average (center f64) (error f64) (log-step f64) (n i64))
   ;; Associates each chain with an index-derived stream independent of scheduling.
   (struct Job (start f64-vec) (id i64))
+  ;; Holds immutable chain geometry and workspace offsets to keep hot kernels within 6 GPR arguments.
+  (struct ChainCfg (target b/GaussianTarget) (n i64) (depth i64) (mbase i64) (gbase i64)
+                   (warm i64) (end i64) (wstop i64) (ta f64))
 
   ;; Checks numerical ranges without deriving sizes from untrusted integers.
   (def- options-fields? ((warm int) (draws int) (eps f64) (target f64) (depth int)) -> bool
@@ -88,52 +150,34 @@
                   (options-fields? (nutsoptions-warmup o) (nutsoptions-draws o) (nutsoptions-step-size o)
                                    (nutsoptions-target-accept o) (nutsoptions-max-tree-depth o)))))))
 
-  ;; Accounts for all chains, worst-case tree expansion, and live depth-dependent workspace.
+  ;; Accounts for all chains, worst-case tree expansion, and live depth-dependent flat workspace.
   (def- bounds? ((n i64) (k i64) (o NutsOptions) (l b/BayesLimits)) -> bool
     (let* ((w (b/as-fix (nutsoptions-warmup o))) (s (b/as-fix (nutsoptions-draws o)))
            (d (b/as-fix (nutsoptions-max-tree-depth o))) (cap (b/cell-cap l)) (work (b/work-cap l)))
       (and (fx> n 0) (fx> k 0) (b/fits? n k cap)
            (let ((nk (fx* n k)))
              (and (b/fits? nk s cap) (b/fits? nk (fx+ 8 (fx* 6 d)) cap)
+                  (fx<= (fx+ (fx* n (fx+ 9 (fx* 5 d))) (fx+ 12 (fx* 6 d))) 33554432)
                   (b/fits? nk (fx+ w s) work)
                   (b/fits? (fx* nk (fx+ w s)) (fx- (fxshl 1 d) 1) work))))))
 
-  ;; Validates a user gradient before the integrator treats it as a packed increment.
+  ;; Validates a user gradient for public bayes-leapfrog.
   (def- evaluate ((target b/GaussianTarget) (q f64-vec) (p f64-vec)) -> (r/Option Phase)
     (if (not (and (fin-vec? q 0 (len q)) (fin-vec? p 0 (len p)))) (r/None)
       (let* ((y (funcall target q)) (lp (car y)) (g (cdr y)))
         (if (and (fin? lp) (fx= (len q) (len g)) (fin-vec? g 0 (len g)))
           (r/Some (make-Phase q p lp g)) (r/None)))))
 
-  ;; First half kick p + half * g into a fresh momentum vector for public bayes-leapfrog.
-  (def- half-kick! ((p f64-vec) (g f64-vec) (half f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (half-kick! p g half (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref p i) (f64* half (f64-vec-ref g i)))))))
-
-  ;; Drift q + eps * (metric * v) into fresh next, returning empty f64-vec sentinel on nonfinite lane (zero values boxing).
-  (def- drift-ok! ((q f64-vec) (v &f64-vec) (metric f64-vec) (eps f64) (i i64) (n i64)
-                   (z f64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) (if (f64= z 0.0) out (f64-vec-make 0 0.0))
-      (let ((qi (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) (f64-vec-ref v i))))))
-        (drift-ok! q v metric eps (fx+ i 1) n (f64+ z (f64- qi qi)) (f64-vec-set out i qi)))))
-
-  ;; Second half kick v + half * g in place for public bayes-leapfrog (empty sentinel on nonfinite, zero values boxing).
-  (def- kick-in! ((v !f64-vec) (g f64-vec) (half f64) (i i64) (n i64) (z f64)) -> f64-vec
-    (if (fx>= i n) (if (f64= z 0.0) v (f64-vec-make 0 0.0))
-      (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref g i)) (x (f64+ a (f64* half b))))
-        (kick-in! (f64-vec-set v i x) g half (fx+ i 1) n
-          (f64+ z (f64+ (f64+ (f64- a a) (f64- b b)) (f64- x x)))))))
-
-  ;; Takes a signed, symmetric kick-drift-kick step for public bayes-leapfrog.
+  ;; Takes a signed, symmetric kick-drift-kick step for public bayes-leapfrog using compact builtin vector ops.
   (def- integrate ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64)) -> (r/Option Phase)
     (let* ((h (f64* 0.5 eps)) (q (phase-q x)) (n (f64-vec-len q))
-           ((v !f64-vec) (half-kick! (phase-p x) (phase-grad x) h 0 n (f64-vec-make n 0.0)))
-           (next (drift-ok! q v metric eps 0 n 0.0 (f64-vec-make n 0.0))))
-      (if (fx= (f64-vec-len next) 0) (r/None)
+           (v (b/axpy (phase-p x) (phase-grad x) h))
+           (next (b/axpy q (f64-vec-mul metric v) eps)))
+      (if (not (and (fin-vec? v 0 n) (fin-vec? next 0 n))) (r/None)
         (let* ((y (funcall target next)) (lp (car y)) (g (cdr y)))
-          (if (not (and (fin? lp) (fx= n (f64-vec-len g)))) (r/None)
-            (let ((w (kick-in! v g h 0 n 0.0)))
-              (if (fx> (f64-vec-len w) 0) (r/Some (make-Phase next w lp g)) (r/None))))))))
+          (if (not (and (fin? lp) (fx= n (f64-vec-len g)) (fin-vec? g 0 n))) (r/None)
+            (let ((w (b/axpy v g h)))
+              (if (fin-vec? w 0 n) (r/Some (make-Phase next w lp g)) (r/None))))))))
 
   ;; Rejects nonpositive inverse masses without taking square roots or reciprocals.
   (def- metric? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -173,389 +217,356 @@
           (if (and (b/finite? a) (b/finite? z)) (r/Ok (or (f64< a 0.0) (f64< z 0.0)))
             (r/Err "nuts: endpoint arithmetic overflow"))))))
 
-  ;; Stan's no-turn test over all three dot-product pairs: > 0 rejects NaN/-Inf/<=0, and one finite sum rejects +Inf.
-  (defmacro turn3-ok? (a1 b1 a2 b2 a3 b3)
-    `(and (f64> ,a1 0.0) (f64> ,b1 0.0) (f64> ,a2 0.0) (f64> ,b2 0.0) (f64> ,a3 0.0) (f64> ,b3 0.0)
-       (f64= (f64+ (f64+ (f64+ (f64- ,a1 ,a1) (f64- ,b1 ,b1)) (f64+ (f64- ,a2 ,a2) (f64- ,b2 ,b2)))
-               (f64+ (f64- ,a3 ,a3) (f64- ,b3 ,b3))) 0.0)))
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-spill, zero-recursion, zero-rt_fbip, live-edge flat-workspace NUTS engine
+  ;; Layout of ws (len = (5*D + 9)*n + 6*(D + 1) + 6):
+  ;;   0*n: metric, 1*n: smet (sqrt(metric)), 2*n: wmean, 3*n: wm2, 4*n: lo_q, 5*n: lo_g, 6*n: hi_q, 7*n: hi_g
+  ;;   slot s (0..D-1) at (8 + 5*s)*n: [lo_p(n), hi_p(n), rho(n), pick_q(n), pick_g(n)]
+  ;;   slot D          at (8 + 5*D)*n: [lo_p(n)]
+  ;;   meta s (0..D)   at mbase + 6*s: [peak, mass, alpha, pick_lp, steps, u32(flags: valid+2*div+4*leaf)]
+  ;;   globals         at gbase = len(ws) - 6: [orbit_logp, orbit_kin, lo_lp, hi_lp, u32(rh), u32(rl)]
+  ;; ---------------------------------------------------------------------------
 
-  ;; PWF-eligible 8-lane vector writer (zero rt_fbip_f64_vec_set in leaf8 and rho-turn1-8!).
-  (def- fill8! ((out !f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
-                (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> !f64-vec
-    (let (((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 a0) 1 a1) 2 a2) 3 a3)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 4 a4) 5 a5) 6 a6) 7 a7)))
-
-  ;; Register-only n=8 fast leaf-leaf merge (zero loop/preheader overhead, zero rt_fbip_f64_vec_set).
-  (def- rho-turn1-8! ((out !f64-vec) (rl f64-vec) (rr f64-vec) (v f64-vec)) -> f64-vec
-    (let* ((w0 (f64-vec-ref v 0)) (l0 (f64-vec-ref rl 0)) (r0 (f64-vec-ref rr 0)) (z0 (f64+ l0 r0))
-           (w1 (f64-vec-ref v 1)) (l1 (f64-vec-ref rl 1)) (r1 (f64-vec-ref rr 1)) (z1 (f64+ l1 r1))
-           (w2 (f64-vec-ref v 2)) (l2 (f64-vec-ref rl 2)) (r2 (f64-vec-ref rr 2)) (z2 (f64+ l2 r2))
-           (w3 (f64-vec-ref v 3)) (l3 (f64-vec-ref rl 3)) (r3 (f64-vec-ref rr 3)) (z3 (f64+ l3 r3))
-           (a0 (f64+ (f64+ (f64+ (f64* z0 (f64* l0 w0)) (f64* z1 (f64* l1 w1))) (f64* z2 (f64* l2 w2))) (f64* z3 (f64* l3 w3))))
-           (b0 (f64+ (f64+ (f64+ (f64* z0 (f64* r0 w0)) (f64* z1 (f64* r1 w1))) (f64* z2 (f64* r2 w2))) (f64* z3 (f64* r3 w3))))
-           (w4 (f64-vec-ref v 4)) (l4 (f64-vec-ref rl 4)) (r4 (f64-vec-ref rr 4)) (z4 (f64+ l4 r4))
-           (w5 (f64-vec-ref v 5)) (l5 (f64-vec-ref rl 5)) (r5 (f64-vec-ref rr 5)) (z5 (f64+ l5 r5))
-           (w6 (f64-vec-ref v 6)) (l6 (f64-vec-ref rl 6)) (r6 (f64-vec-ref rr 6)) (z6 (f64+ l6 r6))
-           (w7 (f64-vec-ref v 7)) (l7 (f64-vec-ref rl 7)) (r7 (f64-vec-ref rr 7)) (z7 (f64+ l7 r7))
-           (a1 (f64+ (f64+ (f64+ (f64+ a0 (f64* z4 (f64* l4 w4))) (f64* z5 (f64* l5 w5))) (f64* z6 (f64* l6 w6))) (f64* z7 (f64* l7 w7))))
-           (b1 (f64+ (f64+ (f64+ (f64+ b0 (f64* z4 (f64* r4 w4))) (f64* z5 (f64* r5 w5))) (f64* z6 (f64* r6 w6))) (f64* z7 (f64* r7 w7)))))
-      (if (and (f64> a1 0.0) (f64> b1 0.0) (f64= (f64+ (f64- a1 a1) (f64- b1 b1)) 0.0))
-        (fill8! out z0 z1 z2 z3 z4 z5 z6 z7)
-        (f64-vec-make 0 0.0))))
-
-  ;; Fast leaf-leaf merge (50% of all NUTS merges, out param-0 __pwf): all three turn tests coincide identically.
-  (def- rho-turn1! ((out !f64-vec) (rl f64-vec) (rr f64-vec) (v f64-vec) (i i64) (n i64)
-                    (a1 f64) (b1 f64)) -> f64-vec
+  ;; 4x-unrolled __pwf intra-ws copy avoiding loop-vec's overlap preheader on short 2n=16 copies (0 rt_fbip).
+  (def- copy-ws! ((ws !f64-vec) (dst i64) (src i64) (i i64) (cnt i64)) -> !f64-vec
     (cond
-      ((and (fx= i 0) (fx= n 8)) (rho-turn1-8! out rl rr v))
-      ((fx>= i n)
-       (if (and (f64> a1 0.0) (f64> b1 0.0) (f64= (f64+ (f64- a1 a1) (f64- b1 b1)) 0.0)) out (f64-vec-make 0 0.0)))
-      (t
-       (let* ((w (f64-vec-ref v i)) (rli (f64-vec-ref rl i)) (rri (f64-vec-ref rr i)) (z1 (f64+ rli rri)))
-         (rho-turn1! (f64-vec-set out i z1) rl rr v (fx+ i 1) n
-           (f64+ a1 (f64* z1 (f64* rli w))) (f64+ b1 (f64* z1 (f64* rri w))))))))
+      ((fx<= (fx+ i 4) cnt)
+       (let* ((s0 (fx+ src i)) (d0 (fx+ dst i))
+              (v0 (f64-vec-ref ws s0)) (v1 (f64-vec-ref ws (fx+ s0 1)))
+              (v2 (f64-vec-ref ws (fx+ s0 2))) (v3 (f64-vec-ref ws (fx+ s0 3)))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws d0 v0) (fx+ d0 1) v1))
+              ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ d0 2) v2) (fx+ d0 3) v3)))
+         (copy-ws! w2 dst src (fx+ i 4) cnt)))
+      ((fx< i cnt)
+       (copy-ws! (f64-vec-set ws (fx+ dst i) (f64-vec-ref ws (fx+ src i))) dst src (fx+ i 1) cnt))
+      (t ws)))
 
-  ;; Fuses rho = rl + rr with all three Stan no-turn tests (out param-0 __pwf); empty f64-vec sentinel on U-turn.
-  (def- rho-turn3! ((out !f64-vec) (rl f64-vec) (rr f64-vec) (lm f64-vec) (lp f64-vec) (rm f64-vec) (rp f64-vec)
-                    (v f64-vec) (i i64) (n i64)
-                    (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> f64-vec
+  ;; Copies n doubles from immutable f64-vec v into ws[dst..dst+n) (disjoint -> 256-bit AVX2 + __pwf).
+  (def- copy-from-vec! ((ws !f64-vec) (v f64-vec) (dst i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) ws
+      (copy-from-vec! (f64-vec-set ws (fx+ dst i) (f64-vec-ref v i)) v dst (fx+ i 1) n)))
+
+  ;; Copies n doubles from ws[src..src+n) into out[dst..dst+n) (disjoint -> 256-bit AVX2 + __pwf).
+  (def- copy-to-out! ((out !f64-vec) (ws &f64-vec) (dst i64) (src i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (copy-to-out! (f64-vec-set out (fx+ dst i) (f64-vec-ref ws (fx+ src i))) ws dst src (fx+ i 1) n)))
+
+  ;; Fills ws[off..off+n) with constant c (param-0 __pwf + 256-bit AVX2).
+  (def- fill-ws! ((ws !f64-vec) (off i64) (c f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) ws (fill-ws! (f64-vec-set ws (fx+ off i) c) off c (fx+ i 1) n)))
+
+  ;; Folds diagnostics of invalid slot ms (and all pending parent slots down to mb) into slot 0 inside __pwf (0 rt_fbip).
+  (def- reject-to-root! ((ws !f64-vec) (ms i64) (mb i64) (div-f f64) (acc-a f64) (acc-st f64)) -> !f64-vec
+    (if (fx<= ms mb)
+      (let* ((a0 (f64+ (f64-vec-ref ws (fx+ mb 2)) acc-a))
+             (s0 (f64+ (f64-vec-ref ws (fx+ mb 4)) acc-st)))
+        (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ mb 2) a0) (fx+ mb 4) s0) (fx+ mb 5) div-f))
+      (let ((na (f64+ acc-a (f64-vec-ref ws (fx+ ms 2))))
+            (ns (f64+ acc-st (f64-vec-ref ws (fx+ ms 4)))))
+        (reject-to-root! ws (fx- ms 6) mb div-f na ns))))
+
+  ;; Lean 5-GPR + 2-XMM __pwf leaf-leaf forward rho+turn kernel (writes only rho, hi_p, and valid bit at mo+5).
+  (def- rho1-fwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64) (a1 f64) (b1 f64)) -> !f64-vec
     (if (fx>= i n)
-      (if (turn3-ok? a1 b1 a2 b2 a3 b3) out (f64-vec-make 0 0.0))
-      (let* ((w (f64-vec-ref v i))
-             (lpi (f64-vec-ref lp i)) (rmi (f64-vec-ref rm i))
-             (vlm (f64* (f64-vec-ref lm i) w)) (vlp (f64* lpi w))
-             (vrm (f64* rmi w)) (vrp (f64* (f64-vec-ref rp i) w))
-             (rli (f64-vec-ref rl i)) (rri (f64-vec-ref rr i))
-             (z1 (f64+ rli rri)) (z2 (f64+ rli rmi)) (z3 (f64+ lpi rri)))
-        (rho-turn3! (f64-vec-set out i z1) rl rr lm lp rm rp v (fx+ i 1) n
+      (f64-vec-set ws (fx+ mo 5)
+        (if (and (f64> a1 0.0) (f64> b1 0.0) (f64= (f64+ (f64- a1 a1) (f64- b1 b1)) 0.0))
+          4503599627370497.0 4503599627370496.0))
+      (let* ((nb (fx+ ob (fx* 5 n))) (w (f64-vec-ref ws i))
+             (ol (f64-vec-ref ws (fx+ ob i))) (nw (f64-vec-ref ws (fx+ nb i))) (z1 (f64+ ol nw))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws (fx+ (fx+ ob (fxshl n 1)) i) z1) (fx+ (fx+ ob n) i) nw)))
+        (rho1-fwd! w1 ob mo (fx+ i 1) n (f64+ a1 (f64* z1 (f64* ol w))) (f64+ b1 (f64* z1 (f64* nw w)))))))
+
+  ;; Lean 5-GPR + 2-XMM __pwf leaf-leaf backward rho+turn kernel (writes only rho, lo_p/hi_p, and valid bit at mo+5).
+  (def- rho1-bwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64) (a1 f64) (b1 f64)) -> !f64-vec
+    (if (fx>= i n)
+      (f64-vec-set ws (fx+ mo 5)
+        (if (and (f64> a1 0.0) (f64> b1 0.0) (f64= (f64+ (f64- a1 a1) (f64- b1 b1)) 0.0))
+          4503599627370497.0 4503599627370496.0))
+      (let* ((nb (fx+ ob (fx* 5 n))) (w (f64-vec-ref ws i))
+             (ol (f64-vec-ref ws (fx+ ob i))) (nw (f64-vec-ref ws (fx+ nb i))) (z1 (f64+ ol nw))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ (fx+ ob (fxshl n 1)) i) z1)
+                                           (fx+ (fx+ ob n) i) ol) (fx+ ob i) nw)))
+        (rho1-bwd! w1 ob mo (fx+ i 1) n (f64+ a1 (f64* z1 (f64* ol w))) (f64+ b1 (f64* z1 (f64* nw w)))))))
+
+  ;; Lean 5-GPR + 6-XMM __pwf forward 3-turn rho+turn kernel (0 TLS spills, 0 rt_fbip).
+  (def- rho3-fwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64)
+                   (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> !f64-vec
+    (if (fx>= i n)
+      (f64-vec-set ws (fx+ mo 5) (if (turn3-ok? a1 b1 a2 b2 a3 b3) 4503599627370497.0 4503599627370496.0))
+      (let* ((nb (fx+ ob (fx* 5 n))) (n2 (fxshl n 1)) (w (f64-vec-ref ws i))
+             (ob-hi (fx+ (fx+ ob n) i)) (ob-rho (fx+ (fx+ ob n2) i))
+             (lmi (f64-vec-ref ws (fx+ ob i))) (lpi (f64-vec-ref ws ob-hi)) (rli (f64-vec-ref ws ob-rho))
+             (rmi (f64-vec-ref ws (fx+ nb i))) (rpi (f64-vec-ref ws (fx+ (fx+ nb n) i)))
+             (rri (f64-vec-ref ws (fx+ (fx+ nb n2) i)))
+             (vlm (f64* lmi w)) (vlp (f64* lpi w)) (vrm (f64* rmi w)) (vrp (f64* rpi w))
+             (z1 (f64+ rli rri)) (z2 (f64+ rli rmi)) (z3 (f64+ lpi rri))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws ob-rho z1) ob-hi rpi)))
+        (rho3-fwd! w1 ob mo (fx+ i 1) n
           (f64+ a1 (f64* z1 vlm)) (f64+ b1 (f64* z1 vrp))
           (f64+ a2 (f64* z2 vlm)) (f64+ b2 (f64* z2 vrm))
           (f64+ a3 (f64* z3 vlp)) (f64+ b3 (f64* z3 vrp))))))
 
-  ;; Records a divergence once per transition while keeping all visited acceptance contributions.
-  (def- invalid-leaf ((x Phase)) -> Tree (make-Tree x x x (phase-p x) 0.0 0.0 0.0 1 t nil))
-
-  ;; PWF-eligible param-0 !f64-vec opening half-kick: v[i] = p[i] + h * g[i] (256-bit AVX2, zero rt_fbip_f64_vec_set).
-  (def- leaf-half-v! ((v !f64-vec) (p f64-vec) (g f64-vec) (h f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (leaf-half-v! (f64-vec-set v i (f64+ (f64-vec-ref p i) (f64* h (f64-vec-ref g i)))) p g h (fx+ i 1) n)))
-
-  ;; PWF-eligible param-0 !f64-vec drift: next[i] = q[i] + eps * metric[i] * v[i] (empty sentinel on nonfinite).
-  (def- leaf-drift-q! ((next !f64-vec) (q f64-vec) (v &f64-vec) (metric f64-vec) (eps f64) (i i64) (n i64) (z f64)) -> f64-vec
-    (if (fx>= i n) (if (f64= z 0.0) next (f64-vec-make 0 0.0))
-      (let ((qi (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) (f64-vec-ref v i))))))
-        (leaf-drift-q! (f64-vec-set next i qi) q v metric eps (fx+ i 1) n (f64+ z (f64- qi qi))))))
-
-  ;; PWF-eligible param-0 !f64-vec closing half-kick: v[i] += h * g[i] (256-bit AVX2, zero rt_fbip_f64_vec_set).
-  (def- leaf-close-v! ((v !f64-vec) (g f64-vec) (h f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (leaf-close-v! (f64-vec-set v i (f64+ (f64-vec-ref v i) (f64* h (f64-vec-ref g i)))) g h (fx+ i 1) n)))
-
-  ;; Computes kinetic energy sum_i metric[i] * v[i]^2 (exact left-to-right IEEE-754 order).
-  (def- leaf-kin-dot ((v &f64-vec) (metric f64-vec) (i i64) (n i64) (kin f64)) -> f64
-    (if (fx>= i n) kin
-      (let ((vi (f64-vec-ref v i)))
-        (leaf-kin-dot v metric (fx+ i 1) n (f64+ kin (f64* vi (f64* vi (f64-vec-ref metric i))))))))
-
-  ;; Fused finiteness check on closing momentum v and gradient g (exact match to parent leaf-kk-go! z check).
-  (def- leaf-vf-fin? ((v &f64-vec) (g f64-vec) (i i64) (n i64) (z f64)) -> bool
-    (if (fx>= i n) (f64= z 0.0)
-      (let ((vi (f64-vec-ref v i)) (gi (f64-vec-ref g i)))
-        (leaf-vf-fin? v g (fx+ i 1) n (f64+ z (f64+ (f64- vi vi) (f64- gi gi)))))))
-
-  ;; Register-only n=8 single-pass leaf leapfrog using PWF fill8! (zero rt_fbip_f64_vec_set, exact IEEE-754 order).
-  (def- leaf8 ((x Phase) (o Orbit) (eps f64)) -> Tree
-    (let* ((q (phase-q x)) (p (phase-p x)) (g0 (phase-grad x)) (m (orbit-metric o)) (h (f64* 0.5 eps))
-           (v0 (f64+ (f64-vec-ref p 0) (f64* h (f64-vec-ref g0 0))))
-           (v1 (f64+ (f64-vec-ref p 1) (f64* h (f64-vec-ref g0 1))))
-           (v2 (f64+ (f64-vec-ref p 2) (f64* h (f64-vec-ref g0 2))))
-           (v3 (f64+ (f64-vec-ref p 3) (f64* h (f64-vec-ref g0 3))))
-           (v4 (f64+ (f64-vec-ref p 4) (f64* h (f64-vec-ref g0 4))))
-           (v5 (f64+ (f64-vec-ref p 5) (f64* h (f64-vec-ref g0 5))))
-           (v6 (f64+ (f64-vec-ref p 6) (f64* h (f64-vec-ref g0 6))))
-           (v7 (f64+ (f64-vec-ref p 7) (f64* h (f64-vec-ref g0 7))))
-           (q0 (f64+ (f64-vec-ref q 0) (f64* eps (f64* (f64-vec-ref m 0) v0))))
-           (q1 (f64+ (f64-vec-ref q 1) (f64* eps (f64* (f64-vec-ref m 1) v1))))
-           (q2 (f64+ (f64-vec-ref q 2) (f64* eps (f64* (f64-vec-ref m 2) v2))))
-           (q3 (f64+ (f64-vec-ref q 3) (f64* eps (f64* (f64-vec-ref m 3) v3))))
-           (q4 (f64+ (f64-vec-ref q 4) (f64* eps (f64* (f64-vec-ref m 4) v4))))
-           (q5 (f64+ (f64-vec-ref q 5) (f64* eps (f64* (f64-vec-ref m 5) v5))))
-           (q6 (f64+ (f64-vec-ref q 6) (f64* eps (f64* (f64-vec-ref m 6) v6))))
-           (q7 (f64+ (f64-vec-ref q 7) (f64* eps (f64* (f64-vec-ref m 7) v7))))
-           (zf (f64+ (f64+ (f64+ (f64- q0 q0) (f64- q1 q1)) (f64+ (f64- q2 q2) (f64- q3 q3)))
-                     (f64+ (f64+ (f64- q4 q4) (f64- q5 q5)) (f64+ (f64- q6 q6) (f64- q7 q7))))))
-      (if (not (f64= zf 0.0)) (invalid-leaf x)
-        (let* ((next (fill8! (f64-vec-make 8 0.0) q0 q1 q2 q3 q4 q5 q6 q7))
-               (y (funcall (orbit-target o) next)) (lp (f64+ 0.0 (car y))) (g (cdr y)))
-          (if (not (and (fin? lp) (fx= 8 (f64-vec-len g)))) (invalid-leaf x)
-            (let* ((g00 (f64-vec-ref g 0)) (g01 (f64-vec-ref g 1)) (g02 (f64-vec-ref g 2)) (g03 (f64-vec-ref g 3))
-                   (g04 (f64-vec-ref g 4)) (g05 (f64-vec-ref g 5)) (g06 (f64-vec-ref g 6)) (g07 (f64-vec-ref g 7))
-                   (w0 (f64+ v0 (f64* h g00))) (w1 (f64+ v1 (f64* h g01)))
-                   (w2 (f64+ v2 (f64* h g02))) (w3 (f64+ v3 (f64* h g03)))
-                   (w4 (f64+ v4 (f64* h g04))) (w5 (f64+ v5 (f64* h g05)))
-                   (w6 (f64+ v6 (f64* h g06))) (w7 (f64+ v7 (f64* h g07)))
-                   (z1 (f64+ (f64+ (f64+ (f64+ (f64- g00 g00) (f64- g01 g01)) (f64+ (f64- g02 g02) (f64- g03 g03)))
-                                   (f64+ (f64+ (f64- g04 g04) (f64- g05 g05)) (f64+ (f64- g06 g06) (f64- g07 g07))))
-                             (f64+ (f64+ (f64+ (f64- w0 w0) (f64- w1 w1)) (f64+ (f64- w2 w2) (f64- w3 w3)))
-                                   (f64+ (f64+ (f64- w4 w4) (f64- w5 w5)) (f64+ (f64- w6 w6) (f64- w7 w7)))))))
-              (if (not (f64= z1 0.0)) (invalid-leaf x)
-                (let* ((kin (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64* w0 (f64* w0 (f64-vec-ref m 0)))
-                                                                      (f64* w1 (f64* w1 (f64-vec-ref m 1))))
-                                                                (f64* w2 (f64* w2 (f64-vec-ref m 2))))
-                                                          (f64* w3 (f64* w3 (f64-vec-ref m 3))))
-                                                    (f64* w4 (f64* w4 (f64-vec-ref m 4))))
-                                              (f64* w5 (f64* w5 (f64-vec-ref m 5))))
-                                        (f64* w6 (f64* w6 (f64-vec-ref m 6))))
-                                  (f64* w7 (f64* w7 (f64-vec-ref m 7)))))
-                       (vf (fill8! (f64-vec-make 8 0.0) w0 w1 w2 w3 w4 w5 w6 w7))
-                       (ph (make-Phase next vf lp g))
-                       (w (f64+ (f64- lp (orbit-logp o)) (f64- (orbit-kinetic o) (f64* 0.5 kin)))))
-                  (if (not (fin? w)) (invalid-leaf ph)
-                    (let ((a (cond ((ge? w 0.0) 1.0) ((f64< w -746.0) 0.0) (t (m/exp w)))))
-                      (make-Tree ph ph ph vf w 1.0 a 1 (f64< w -1000.0) (ge? w -1000.0))))))))))))
-
-  ;; Fused single-pass PWF leaf integration (dispatches n=8 to register-only leaf8, zero loop overhead).
-  (def- leaf ((x Phase) (o Orbit) (eps f64)) -> Tree
-    (let ((q (phase-q x)))
-      (if (fx= (f64-vec-len q) 8) (leaf8 x o eps)
-        (let* ((n (f64-vec-len q)) (h (f64* 0.5 eps)) (metric (orbit-metric o))
-               ((v !f64-vec) (leaf-half-v! (f64-vec-make n 0.0) (phase-p x) (phase-grad x) h 0 n))
-               (next (leaf-drift-q! (f64-vec-make n 0.0) q v metric eps 0 n 0.0)))
-          (if (fx= (f64-vec-len next) 0) (invalid-leaf x)
-            (let* ((y (funcall (orbit-target o) next)) (lp (f64+ 0.0 (car y))) (g (cdr y)))
-              (if (not (and (fin? lp) (fx= n (f64-vec-len g)))) (invalid-leaf x)
-                (let (((vf f64-vec) (leaf-close-v! v g h 0 n)))
-                  (if (not (leaf-vf-fin? vf g 0 n 0.0)) (invalid-leaf x)
-                    (let* ((kin (leaf-kin-dot vf metric 0 n 0.0))
-                           (ph (make-Phase next vf lp g))
-                           (w (f64+ (f64- lp (orbit-logp o)) (f64- (orbit-kinetic o) (f64* 0.5 kin)))))
-                      (if (not (fin? w)) (invalid-leaf ph)
-                        (let ((a (cond ((ge? w 0.0) 1.0) ((f64< w -746.0) 0.0) (t (m/exp w)))))
-                          (make-Tree ph ph ph vf w 1.0 a 1 (f64< w -1000.0) (ge? w -1000.0))))))))))))))
-
-  ;; Finishes merging two subtrees with unboxed (peak, u, w) in XMM registers (zero f64 if-join boxing).
-  (def- merge-tree-k ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
-                      (rh i64) (rl i64) (outer bool) (peak f64) (u f64) (w f64)) -> (values Tree i64 i64)
-    (let* ((mass (f64+ u w))
-           (den (if outer u mass))
-           (lo1 (fx+ rl 2135587861))
-           (nh (fxand (fx+ (fx+ rh 2654435769) (fxshr lo1 32)) 4294967295))
-           (nl (fxand lo1 4294967295))
-           (pick (if (or (ge? w den) (f64< (f64* (bits-unif-m (sm-mix60-m nh nl)) den) w))
-                   (tree-pick new) (tree-pick old)))
-           (n (f64-vec-len v))
-           (rlo (tree-rho left))
-           (rhi (tree-rho right))
-           (lm (phase-p (tree-lo left)))
-           (lp (phase-p (tree-hi left)))
-           (rm (phase-p (tree-lo right)))
-           (rp (phase-p (tree-hi right)))
-           (rho (if (and (eq lm rlo) (eq lp rlo) (eq rm rhi) (eq rp rhi))
-                  (rho-turn1! (f64-vec-make n 0.0) rlo rhi v 0 n 0.0 0.0)
-                  (rho-turn3! (f64-vec-make n 0.0) rlo rhi lm lp rm rp v 0 n 0.0 0.0 0.0 0.0 0.0 0.0))))
-      (values (make-Tree (tree-lo left) (tree-hi right) pick rho peak mass
-                (f64+ (tree-alpha old) (tree-alpha new)) (fx+ (tree-steps old) (tree-steps new))
-                nil (fx> (f64-vec-len rho) 0))
-        nh nl)))
-
-  ;; Combines subtree masses relative to the larger log peak, fusing rho sum and Stan's three no-turn tests.
-  (def- merge-tree ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
-                    (rh i64) (rl i64) (outer bool)) -> (values Tree i64 i64)
-    (let* ((a (tree-peak old)) (z (tree-peak new)) (mo (tree-mass old)) (mn (tree-mass new)))
-      (cond
-        ((f64> a z) (merge-tree-k old new left right v rh rl outer a mo (f64* mn (m/exp (f64- z a)))))
-        ((f64= a z) (merge-tree-k old new left right v rh rl outer z mo mn))
-        (t (merge-tree-k old new left right v rh rl outer z (f64* mo (m/exp (f64- a z))) mn)))))
-
-  ;; Discards a rejected subtree from proposal selection, never from diagnostics.
-  (def- reject-tree ((old Tree) (new Tree)) -> Tree
-    (make-Tree (tree-lo old) (tree-hi old) (tree-pick old) (tree-rho old) (tree-peak old) (tree-mass old)
-      (f64+ (tree-alpha old) (tree-alpha new)) (fx+ (tree-steps old) (tree-steps new)) (tree-diverged new) nil))
-
-  ;; Expands a balanced subtree recursively with unboxed SplitMix64 state (zero PropRng or cons allocations).
-  (def- build-tree ((x Phase) (o Orbit) (eps f64) (depth i64) (rh i64) (rl i64) (back bool)) -> (values Tree i64 i64)
-    (if (fx= depth 0) (values (leaf x o eps) rh rl)
-      (let ((h (fx- depth 1)))
-        (bind ((old Tree) (rh1 i64) (rl1 i64)) (build-tree x o eps h rh rl back)
-          (if (not (tree-valid old)) (values old rh1 rl1)
-            (bind ((new Tree) (rh2 i64) (rl2 i64))
-              (build-tree (if back (tree-lo old) (tree-hi old)) o eps h rh1 rl1 back)
-              (if (not (tree-valid new)) (values (reject-tree old new) rh2 rl2)
-                (merge-tree old new (if back new old) (if back old new) (orbit-metric o) rh2 rl2 nil))))))))
-
-  ;; Grows a trajectory by a binary subtree with Stan's biased progressive outer selection.
-  (def- double ((old Tree) (o Orbit) (eps f64) (i i64) (cap i64) (rh i64) (rl i64)) -> (values Move i64 i64)
-    (if (or (fx>= i cap) (not (tree-valid old)))
-      (values (make-Move (tree-pick old) (f64/ (tree-alpha old) (f64 (tree-steps old)))
-                (tree-diverged old) (and (fx= i cap) (tree-valid old))) rh rl)
-      (let* ((lo1 (fx+ rl 2135587861))
-             (rh1 (fxand (fx+ (fx+ rh 2654435769) (fxshr lo1 32)) 4294967295))
-             (rl1 (fxand lo1 4294967295))
-             (back (f64< (bits-unif-m (sm-mix60-m rh1 rl1)) 0.5))
-             (start (if back (tree-lo old) (tree-hi old))))
-        (bind ((new Tree) (rh2 i64) (rl2 i64))
-          (build-tree start o (if back (f64- 0.0 eps) eps) i rh1 rl1 back)
-          (if (not (tree-valid new)) (double (reject-tree old new) o eps (fx+ i 1) cap rh2 rl2)
-            (bind ((merged Tree) (rh3 i64) (rl3 i64))
-              (merge-tree old new (if back new old) (if back old new) (orbit-metric o) rh2 rl2 t)
-              (double merged o eps (fx+ i 1) cap rh3 rl3)))))))
-
-  ;; Precomputes sqrt(metric[i]) once per metric window (eliminates per-draw sqrtsd, 100% bit-identical f64/ z sqrt_vi).
-  (def- sqrt-vec! ((metric f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (sqrt-vec! metric (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64-vec-ref metric i))))))
-
-  ;; Draws N(0, M) momentum using precomputed sqrt-metric and inline cos2pi-m (out param-0 __pwf), tail-calling double.
-  (def- draw-move! ((out !f64-vec) (target b/GaussianTarget) (x Phase) (metric f64-vec) (smet f64-vec) (eps f64) (depth i64)
-                    (rh i64) (rl i64) (i i64) (n i64) (kin f64)) -> (values Move i64 i64)
+  ;; Lean 5-GPR + 6-XMM __pwf backward 3-turn rho+turn kernel (0 TLS spills, 0 rt_fbip).
+  (def- rho3-bwd! ((ws !f64-vec) (ob i64) (mo i64) (i i64) (n i64)
+                   (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> !f64-vec
     (if (fx>= i n)
-      (let* (((p f64-vec) out) (start (make-Phase (phase-q x) p (phase-logp x) (phase-grad x))))
-        (double (make-Tree start start start p 0.0 1.0 0.0 0 nil t)
-          (make-Orbit target metric (phase-logp x) (f64* 0.5 kin)) eps 0 depth rh rl))
-      (let* ((lo1 (fx+ rl 2135587861))
-             (h1 (fxand (fx+ (fx+ rh 2654435769) (fxshr lo1 32)) 4294967295))
-             (l1 (fxand lo1 4294967295))
-             (lo2 (fx+ l1 2135587861))
-             (h2 (fxand (fx+ (fx+ h1 2654435769) (fxshr lo2 32)) 4294967295))
-             (l2 (fxand lo2 4294967295))
-             (z (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2))))))
-             (vi (f64-vec-ref metric i)) (pi (f64/ z (f64-vec-ref smet i))))
-        (draw-move! (f64-vec-set out i pi) target x metric smet eps depth h2 l2 (fx+ i 1) n (f64+ kin (f64* pi (f64* pi vi)))))))
+      (f64-vec-set ws (fx+ mo 5) (if (turn3-ok? a1 b1 a2 b2 a3 b3) 4503599627370497.0 4503599627370496.0))
+      (let* ((nb (fx+ ob (fx* 5 n))) (n2 (fxshl n 1)) (w (f64-vec-ref ws i))
+             (ob-lo (fx+ ob i)) (ob-rho (fx+ (fx+ ob n2) i))
+             (lmi (f64-vec-ref ws (fx+ nb i))) (lpi (f64-vec-ref ws (fx+ (fx+ nb n) i)))
+             (rli (f64-vec-ref ws (fx+ (fx+ nb n2) i)))
+             (rmi (f64-vec-ref ws ob-lo)) (rpi (f64-vec-ref ws (fx+ (fx+ ob n) i))) (rri (f64-vec-ref ws ob-rho))
+             (vlm (f64* lmi w)) (vlp (f64* lpi w)) (vrm (f64* rmi w)) (vrp (f64* rpi w))
+             (z1 (f64+ rli rri)) (z2 (f64+ rli rmi)) (z3 (f64+ lpi rri))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws ob-rho z1) ob-lo lmi)))
+        (rho3-bwd! w1 ob mo (fx+ i 1) n
+          (f64+ a1 (f64* z1 vlm)) (f64+ b1 (f64* z1 vrp))
+          (f64+ a2 (f64* z2 vlm)) (f64+ b2 (f64* z2 vrm))
+          (f64+ a3 (f64* z3 vlp)) (f64+ b3 (f64* z3 vrp))))))
 
-  ;; Starts a trajectory at its initial state with unit relative probability mass (runs inside chunk arena).
-  (def- move ((target b/GaussianTarget) (x Phase) (metric f64-vec) (smet f64-vec) (eps f64) (depth i64)
-              (rh i64) (rl i64)) -> (values Move i64 i64)
-    (let ((n (f64-vec-len metric)))
-      (draw-move! (f64-vec-make n 0.0) target x metric smet eps depth rh rl 0 n 0.0)))
+  ;; Cascading __pwf merge loop (0 ptw_ow on merges, single a-vs-z compare, 0 rt_fbip, 6 GPRs).
+  ;; mp = (rem << 1) | back-bit.
+  (def- merge-chain! ((ws !f64-vec) (ob i64) (mo i64) (mb i64) (n i64) (mp i64)) -> !f64-vec
+    (let ((rem (fxshr mp 1)))
+      (if (fx<= rem 0)
+        ws
+        (let* ((mn (fx+ mo 6))
+               (gb (fx- (f64-vec-len ws) 6))
+               (a (f64-vec-ref ws mo))
+               (z (f64-vec-ref ws mn))
+               (u0 (f64-vec-ref ws (fx+ mo 1)))
+               (w0 (f64-vec-ref ws (fx+ mn 1)))
+               (rh (f64->u32 (f64-vec-ref ws (fx+ gb 4))))
+               (rl (f64->u32 (f64-vec-ref ws (fx+ gb 5))))
+               (z1 (u64+ (u64-or (u64-shl rh 32) rl) 11400714819323198485))
+               (nh (u64-fix (u64-shr z1 32)))
+               (nl (u64-fix (u64-and z1 4294967295)))
+               (alpha (f64+ (f64-vec-ref ws (fx+ mo 2)) (f64-vec-ref ws (fx+ mn 2))))
+               (steps (f64+ (f64-vec-ref ws (fx+ mo 4)) (f64-vec-ref ws (fx+ mn 4))))
+               (o-fl (f64->u32 (f64-vec-ref ws (fx+ mo 5))))
+               (n-fl (f64->u32 (f64-vec-ref ws (fx+ mo 11))))
+               (w-eff (if (f64> a z) (f64* w0 (exp-neg-strict (f64- z a))) w0))
+               (u-eff (if (f64< a z) (f64* u0 (exp-neg-strict (f64- a z))) u0))
+               (peak (if (f64> a z) a z))
+               (mass (f64+ u-eff w-eff))
+               (den (if (fx= mo mb) u-eff mass))
+               (take-n (if (or (ge? w-eff den) (f64< (f64* (bits-unif-m (sm-mix60-u64 z1)) den) w-eff)) 1 0))
+               (plp (if (fx= take-n 1) (f64-vec-ref ws (fx+ mn 3)) (f64-vec-ref ws (fx+ mo 3))))
+               ((w0c !f64-vec) (write-merge-meta! ws gb mo nh nl peak mass alpha plp steps))
+               ((w0d !f64-vec)
+                (if (fx= take-n 1)
+                  (let ((src-q (if (fx= (fxand n-fl 4) 4)
+                                 (if (fx= (fxand mp 1) 1) (fxshl n 2) (fx* 6 n))
+                                 (fx+ ob (fxshl n 3)))))
+                    (copy-ws! w0c (fx+ ob (fx* 3 n)) src-q 0 (fxshl n 1)))
+                  w0c))
+               ((w1 !f64-vec)
+                 (cond
+                   ((fx= (fxand o-fl 4) 4)
+                    (if (fx= (fxand mp 1) 1) (rho1-bwd! w0d ob mo 0 n 0.0 0.0) (rho1-fwd! w0d ob mo 0 n 0.0 0.0)))
+                   ((fx= (fxand mp 1) 1)
+                    (rho3-bwd! w0d ob mo 0 n 0.0 0.0 0.0 0.0 0.0 0.0))
+                   (t (rho3-fwd! w0d ob mo 0 n 0.0 0.0 0.0 0.0 0.0 0.0)))))
+          (if (fx= (fxand (f64->u32 (f64-vec-ref w1 (fx+ mo 5))) 1) 0)
+            (if (fx= mo mb) w1 (reject-to-root! w1 mo mb 4503599627370496.0 0.0 0.0))
+            (merge-chain! w1 (fx- ob (fx* 5 n)) (fx- mo 6) mb n (fxor (fxshl (fx- rem 1) 1) (fxand mp 1))))))))
 
-  ;; Restarts dual averaging after an inverse-mass change.
-  (def- average-start ((eps f64)) -> Average
-    (let ((v (clamp (m/log eps) -20.0 8.0))) (make-Average (f64+ v 2.302585092994046) 0.0 v 0)))
+  ;; Fused opening half-kick + drift into fresh nursery qnext (6 GPRs + 2 XMMs, zero writes to ws, 256-bit AVX2 + __pwf).
+  (def- leaf-drift-q! ((qnext !f64-vec) (ws &f64-vec) (src-p i64) (eq-off i64)
+                       (eps f64) (h f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) qnext
+      (let* ((vi (f64+ (f64-vec-ref ws (fx+ src-p i)) (f64* h (f64-vec-ref ws (fx+ (fx+ eq-off n) i)))))
+             (qi (f64+ (f64-vec-ref ws (fx+ eq-off i)) (f64* eps (f64* (f64-vec-ref ws i) vi)))))
+        (leaf-drift-q! (f64-vec-set qnext i qi) ws src-p eq-off eps h (fx+ i 1) n))))
 
-  ;; New log epsilon of one dual-averaging update, returned as a raw f64 so no (values ...) box is needed when the
-  ;; update is not inlined: the clamped center minus the scaled running error.
-  (def- adapt-log ((a Average) (alpha f64) (target f64)) -> f64
-    (let* ((n (f64 (fx+ 1 (average-n a)))) (eta (f64/ 1.0 (f64+ n 10.0)))
-           (err (f64+ (f64* (f64- 1.0 eta) (average-error a)) (f64* eta (f64- target alpha)))))
-      (clamp (f64- (average-center a) (f64* (f64/ (f64sqrt n) 0.05) err)) -20.0 8.0)))
+  ;; Unified leaf exit (100% __pwf safe, 0 rt_fbip, pure i64 pk): on mcnt == 0 copies pick_q/g; else tail-calls merge-chain!.
+  ;; pk = (mb << 11) | (src4 << 10) | (mcnt << 5) | s.
+  (defmacro leaf-exit! (ws dst-p n pk lp kin eq-off back-bit)
+    `(let* ((gb# (fx- (f64-vec-len ,ws) 6))
+            (s# (fxand ,pk 31))
+            (mcnt# (fxand (fxshr ,pk 5) 31))
+            (mb# (fxshr ,pk 11))
+            (ms# (fx+ mb# (fx* 6 s#)))
+            (w# (f64+ (f64- ,lp (f64-vec-ref ,ws gb#)) (f64- (f64-vec-ref ,ws (fx+ gb# 1)) (f64* 0.5 ,kin)))))
+       (if (not (fin? w#))
+         (reject-to-root! ,ws (fx- ms# 6) mb# 4503599627370498.0 0.0 1.0)
+         (let ((a# (exp-accept w#)))
+           (if (not (ge? w# -1000.0))
+             (reject-to-root! ,ws (fx- ms# 6) mb# 4503599627370498.0 a# 1.0)
+             (let (((w1# !f64-vec) (write-meta! ,ws ms# w# 1.0 a# ,lp 1.0 4503599627370501.0)))
+               (if (fx= mcnt# 0)
+                 (copy-ws! w1# (fx+ ,dst-p (fx* 3 ,n)) ,eq-off 0 (fxshl ,n 1))
+                 (merge-chain! w1# (fx- ,dst-p (fx* 5 ,n)) (fx- ms# 6) mb# ,n (fxor (fxshl mcnt# 1) ,back-bit)))))))))
 
-  ;; Dual-averaging state after the update with new log epsilon v: the running error (the same expression as
-  ;; adapt-log) and the t^-0.75 running average.
-  (def- adapt-next ((a Average) (alpha f64) (target f64) (v f64)) -> Average
-    (let* ((i (fx+ 1 (average-n a))) (n (f64 i)) (eta (f64/ 1.0 (f64+ n 10.0)))
-           (err (f64+ (f64* (f64- 1.0 eta) (average-error a)) (f64* eta (f64- target alpha))))
-           (w (f64/ 1.0 (f64sqrt (f64* n (f64sqrt n)))))
-           (avg (f64+ (f64* w v) (f64* (f64- 1.0 w) (average-log-step a)))))
-      (make-Average (average-center a) err avg i)))
+  ;; Zero-spill 6-GPR + 3-XMM __pwf forward leaf finisher (pure i64 pk, zero f64->bits on params, 0 rt_fbip!).
+  (def- leaf-fwd! ((ws !f64-vec) (qnext f64-vec) (g f64-vec) (pk i64) (src-p i64) (i i64)
+                   (h f64) (lp f64) (kin f64)) -> !f64-vec
+    (let* ((n (f64-vec-len qnext))
+           (dst-p (fx* (fx+ 8 (fx* 5 (fxand pk 31))) n)))
+      (if (fx>= i n) (leaf-exit! ws dst-p n pk lp kin (fx* 6 n) 0)
+        (let* ((eq (fx* 6 n)) (eg (fx* 7 n)) (gi (f64-vec-ref g i))
+               (pi (f64+ (f64+ (f64-vec-ref ws (fx+ src-p i)) (f64* h (f64-vec-ref ws (fx+ eg i)))) (f64* h gi)))
+               (wi (f64-vec-ref ws i))
+               ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst-p i) pi)
+                                             (fx+ eq i) (f64-vec-ref qnext i)) (fx+ eg i) gi)))
+          (leaf-fwd! w1 qnext g pk src-p (fx+ i 1) h lp (f64+ kin (f64* pi (f64* pi wi))))))))
 
-  ;; Updates Welford running mean and centered sum of squares in place inside wbuf[0..2n).
-  (def- welford-in! ((q f64-vec) (wbuf !f64-vec) (i i64) (n i64) (cnt f64)) -> !f64-vec
-    (if (fx>= i n) wbuf
-      (let* ((x (f64-vec-ref q i)) (a (f64-vec-ref wbuf i)) (delta (f64- x a))
+  ;; Zero-spill 6-GPR + 3-XMM __pwf backward leaf finisher (pure i64 pk, zero f64->bits on params, 0 rt_fbip!).
+  (def- leaf-bwd! ((ws !f64-vec) (qnext f64-vec) (g f64-vec) (pk i64) (src-p i64) (i i64)
+                   (h f64) (lp f64) (kin f64)) -> !f64-vec
+    (let* ((n (f64-vec-len qnext))
+           (dst-p (fx* (fx+ 8 (fx* 5 (fxand pk 31))) n)))
+      (if (fx>= i n) (leaf-exit! ws dst-p n pk lp kin (fxshl n 2) 1)
+        (let* ((eq (fxshl n 2)) (eg (fx* 5 n)) (gi (f64-vec-ref g i))
+               (pi (f64+ (f64+ (f64-vec-ref ws (fx+ src-p i)) (f64* h (f64-vec-ref ws (fx+ eg i)))) (f64* h gi)))
+               (wi (f64-vec-ref ws i))
+               ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst-p i) pi)
+                                             (fx+ eq i) (f64-vec-ref qnext i)) (fx+ eg i) gi)))
+          (leaf-bwd! w1 qnext g pk src-p (fx+ i 1) h lp (f64+ kin (f64* pi (f64* pi wi))))))))
+
+  ;; Unified iterative post-order subtree loop (ZERO recursion, O(1) stack on Wasm32, tracks s = 1 + popcnt(k) in ks!).
+  ;; ks = (k << 5) | s (starts at 1 for k=0, s=1); lk = (lim << 1) | back-bit.
+  (def- sub-loop! ((target b/GaussianTarget) (ws !f64-vec) (n i64) (mb i64) (ks i64) (lk i64)
+                   (seps f64) (h f64)) -> !f64-vec
+    (let ((lim (fxshr lk 1)) (k (fxshr ks 5)) (s (fxand ks 31)))
+      (if (or (fx>= k lim) (fx= (fxand (f64->u32 (f64-vec-ref ws (fx+ mb 5))) 1) 0))
+        ws
+        (let* ((ob (fx* (fx+ 8 (fx* 5 s)) n))
+               (src-p (if (or (fx= (fxand lk 1) 1) (fx= (fxand k 1) 1) (and (fx= k 0) (fx= lim 1)))
+                        (fx- ob (fx* 5 n)) (fx- ob (fxshl n 2))))
+               (eq-off (if (fx= (fxand lk 1) 1) (fxshl n 2) (fx* 6 n)))
+               (qnext (leaf-drift-q! (f64-vec-make n 0.0) ws src-p eq-off seps h 0 n)))
+          (if (not (fin-vec? qnext 0 n))
+            (reject-to-root! ws (fx+ mb (fx* 6 (fx- s 1))) mb 4503599627370498.0 0.0 1.0)
+            (let* ((y (funcall target qnext))
+                   (lp (car y))
+                   (g (cdr y)))
+              (if (not (and (fin? lp) (fx= n (f64-vec-len g)) (or (not (f64= h 0.0)) (fin-vec? g 0 n))))
+                (reject-to-root! ws (fx+ mb (fx* 6 (fx- s 1))) mb 4503599627370498.0 0.0 1.0)
+                (let* ((k1 (fx+ k 1))
+                       (mcnt
+                         (cond
+                           ((and (fx> lim 1) (fx= (fxand k 1) 0)) 0)
+                           ((fx= k1 lim) s)
+                           (t (i64-ctz k1))))
+                       (pk (fxor (fxshl mb 11) (fxor (fxshl mcnt 5) s)))
+                       ((w1 !f64-vec)
+                        (if (fx= (fxand lk 1) 1)
+                          (leaf-bwd! ws qnext g pk src-p 0 h lp 0.0)
+                          (leaf-fwd! ws qnext g pk src-p 0 h lp 0.0))))
+                  (sub-loop! target w1 n mb (fxor (fxshl k1 5) (fx- (fx+ s 1) mcnt)) lk seps h)))))))))
+
+  ;; Self-tail-recursive trajectory doubling loop driving unified sub-loop! (O(1) stack on Wasm32).
+  (def- double! ((cfg ChainCfg) (ws !f64-vec) (eps f64) (i i64)) -> !f64-vec
+    (let ((mb (chaincfg-mbase cfg)))
+      (if (or (fx>= i (chaincfg-depth cfg)) (fx= (fxand (f64->u32 (f64-vec-ref ws (fx+ mb 5))) 1) 0)) ws
+        (let* ((gb (chaincfg-gbase cfg)) (n (chaincfg-n cfg)) (target (chaincfg-target cfg))
+               (rh (f64->u32 (f64-vec-ref ws (fx+ gb 4)))) (rl (f64->u32 (f64-vec-ref ws (fx+ gb 5))))
+               (z1 (u64+ (u64-or (u64-shl rh 32) rl) 11400714819323198485))
+               (nh (u64-fix (u64-shr z1 32))) (nl (u64-fix (u64-and z1 4294967295)))
+               ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws (fx+ gb 4) (u32->f64 nh)) (fx+ gb 5) (u32->f64 nl)))
+               (back (if (fx> (fxshr (sm-mix60-u64 z1) 7) 4503599627370496) 1 0))
+               (seps (if (fx= back 1) (f64- 0.0 eps) eps))
+               ((w2 !f64-vec) (sub-loop! target w1 n mb 1 (fxor (fxshl (fxshl 1 i) 1) back) seps (f64* 0.5 seps))))
+          (double! cfg w2 eps (fx+ i 1))))))
+
+  ;; Updates Welford mean (2n) and M2 (3n) in place inside ws from slot 0.pick_q (11n) (param-0 __pwf).
+  (def- welford-ws! ((ws !f64-vec) (i i64) (n i64) (cnt f64)) -> !f64-vec
+    (if (fx>= i n) ws
+      (let* ((m-idx (fx+ (fxshl n 1) i)) (m2-idx (fx+ m-idx n))
+             (x (f64-vec-ref ws (fx+ (fx* 11 n) i)))
+             (a (f64-vec-ref ws m-idx)) (delta (f64- x a))
              (next (f64+ a (f64/ delta cnt)))
-             (m2p (fx+ n i)) (sum (f64+ (f64-vec-ref wbuf m2p) (f64* delta (f64- x next)))))
-        (welford-in! q (f64-vec-set (f64-vec-set wbuf i next) m2p sum) (fx+ i 1) n cnt))))
+             (sum (f64+ (f64-vec-ref ws m2-idx) (f64* delta (f64- x next)))))
+        (welford-ws! (f64-vec-set (f64-vec-set ws m-idx next) m2-idx sum) (fx+ i 1) n cnt))))
 
-  ;; Builds regularized diagonal inverse mass from wbuf[n..2n) while borrowing wbuf.
-  (def- estimate-in! ((wbuf &f64-vec) (old f64-vec) (c f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out
-      (let* ((den (f64+ c 5.0)) (var (f64/ (f64-vec-ref wbuf (fx+ n i)) (f64- c 1.0)))
+  ;; Updates metric (0) and smet = sqrt(metric) (n) in place from Welford M2 (3n) and zeroes wmean/wm2 (__pwf).
+  (def- update-metric-ws! ((ws !f64-vec) (i i64) (n i64) (c f64)) -> !f64-vec
+    (if (fx>= i n) ws
+      (let* ((den (f64+ c 5.0)) (m-idx (fx+ (fxshl n 1) i)) (m2-idx (fx+ m-idx n))
+             (var (f64/ (f64-vec-ref ws m2-idx) (f64- c 1.0)))
              (v (f64+ (f64* (f64/ c den) var) (f64/ 0.005 den)))
-             (nv (if (and (fin? v) (f64> v 0.0)) (clamp v 1e-8 1e8) (f64-vec-ref old i))))
-        (estimate-in! wbuf old c (fx+ i 1) n (f64-vec-set out i nv)))))
+             (nv (if (and (fin? v) (f64> v 0.0)) (clamp v 1e-8 1e8) (f64-vec-ref ws i)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws i nv) (fx+ n i) (f64sqrt nv)))
+             ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 m-idx 0.0) m2-idx 0.0)))
+        (update-metric-ws! w2 (fx+ i 1) n c))))
 
-  ;; Zeroes wbuf[0..2n) in place when advancing to the next slow metric window.
-  (def- zero-buf! ((wbuf !f64-vec) (i i64) (end i64)) -> !f64-vec
-    (if (fx>= i end) wbuf (zero-buf! (f64-vec-set wbuf i 0.0) (fx+ i 1) end)))
+  ;; Single self-tail-recursive NUTS chain driver over flat !f64-vec ws (ZERO with-arena, ZERO per-draw structs!).
+  (def- sample-loop! ((cfg ChainCfg) (ws !f64-vec) (out !f64-vec) (i i64) (eps f64)
+                      (ac f64) (ae f64) (al f64) (an i64)
+                      (wlo i64) (whi i64) (wcnt i64) (badw i64) (bad i64) (hits i64)) -> NutsChain
+    (if (fx>= i (chaincfg-end cfg))
+      (let* ((n (chaincfg-n cfg)) (met (copy-to-out! (f64-vec-make n 0.0) ws 0 0 0 n)))
+        (vec out met eps badw bad hits))
+      (let* ((n (chaincfg-n cfg)) (mb (chaincfg-mbase cfg)) (gb (chaincfg-gbase cfg))
+             (rh (f64->u32 (f64-vec-ref ws (fx+ gb 4)))) (rl (f64->u32 (f64-vec-ref ws (fx+ gb 5))))
+             ((w1 !f64-vec) (b/nuts-init-ws! ws mb n rh rl))
+             ((w2 !f64-vec) (double! cfg w1 eps 0))
+             (alpha (f64/ (f64-vec-ref w2 (fx+ mb 2)) (f64-vec-ref w2 (fx+ mb 4))))
+             (flags (f64->u32 (f64-vec-ref w2 (fx+ mb 5))))
+             (div (if (fx= (fxand flags 2) 2) 1 0))
+             (dhit (if (fx= (fxand flags 1) 1) 1 0))
+             (j (fx+ i 1)) (warm (chaincfg-warm cfg)))
+        (if (fx< i warm)
+          (let* ((an1 (fx+ an 1)) (fn (f64 an1)) (eta (f64/ 1.0 (f64+ fn 10.0)))
+                 (err1 (f64+ (f64* (f64- 1.0 eta) ae) (f64* eta (f64- (chaincfg-ta cfg) alpha))))
+                 (v (clamp (f64- ac (f64* (f64/ (f64sqrt fn) 0.05) err1)) -20.0 8.0))
+                 (wt (f64/ 1.0 (f64sqrt (f64* fn (f64sqrt fn)))))
+                 (al1 (f64+ (f64* wt v) (f64* (f64- 1.0 wt) al)))
+                 (eps1 (if (fx= j warm) (m/exp al1) (m/exp v))))
+            (if (not (and (fx>= i wlo) (fx< i whi)))
+              (sample-loop! cfg w2 out j eps1 ac err1 al1 an1 wlo whi wcnt (fx+ badw div) bad hits)
+              (let* ((c1 (fx+ wcnt 1)) ((w3 !f64-vec) (welford-ws! w2 0 n (f64 c1))))
+                (if (fx< j whi)
+                  (sample-loop! cfg w3 out j eps1 ac err1 al1 an1 wlo whi c1 (fx+ badw div) bad hits)
+                  (let* ((restart (m/exp al1))
+                         (lv (clamp (m/log restart) -20.0 8.0))
+                         ((w4 !f64-vec) (update-metric-ws! w3 0 n (f64 c1)))
+                         (span (fx* 2 (fx- whi wlo))) (wstop (chaincfg-wstop cfg))
+                         (nhi (if (fx> (fx+ whi (fx* 3 span)) wstop) wstop (fx+ whi span))))
+                    (sample-loop! cfg w4 out j restart (f64+ lv 2.302585092994046) 0.0 lv 0 whi nhi 0
+                      (fx+ badw div) bad hits))))))
+          (let (((out1 !f64-vec) (copy-to-out! out w2 (fx* (fx- i warm) n) (fx* 11 n) 0 n)))
+            (sample-loop! cfg w2 out1 j eps ac ae al an wlo whi wcnt badw (fx+ bad div) (fx+ hits dhit)))))))
 
-  ;; Carries chain state across 64-draw arena chunks so all temporary Tree/Phase/rho/v/next buffers free in O(1).
-  (struct ChunkState (cur Phase) (eps f64) (metric f64-vec) (smet f64-vec) (avg Average)
-                     (wlo i64) (whi i64) (wcnt i64) (wbuf f64-vec) (rh i64) (rl i64)
-                     (i i64) (badw i64) (bad i64) (hits i64))
+  ;; Preserves any bounded non-negative fixnum (< 2^32) via 16-bit limbs + plain mul (proves non-pointer to AArch64 -O1 MIR).
+  (def- clean-u32 ((x i64)) -> i64
+    (let ((lo (fxand x 65535))
+          (hi (fxand (fxshr x 16) 65535)))
+      (fx+ lo (fx- (fx* hi 65547) (fx* hi 11)))))
 
-  ;; Packs chunk exit state into a 5-tuple so h.arena.exit promotes all surviving buffers cleanly without IPA-ret splitting.
-  (def- save-nuts-chunk ((cur Phase) (eps f64) (metric f64-vec) (smet f64-vec) (avg Average)
-                         (wlo i64) (whi i64) (wcnt i64) (wbuf f64-vec) (rh i64) (rl i64)
-                         (i i64) (badw i64) (bad i64) (hits i64) (out f64-vec))
-      -> (tuple ChunkState f64-vec i64 i64 i64)
-    (vec (make-ChunkState cur eps metric smet avg wlo whi wcnt wbuf rh rl i badw bad hits)
-         out i badw bad))
+  ;; Allocates and seeds the flat per-chain workspace ws (keeps run's AArch64 -O1 CFG compact and free of f64-vec-set).
+  (def- init-ws! ((start f64-vec) (g f64-vec) (lp f64) (seed b/BayesRng)
+                  (n0 i64) (m0 i64) (g0 i64)) -> !f64-vec
+    (let* ((n (clean-u32 n0)) (mbase (clean-u32 m0)) (gbase (clean-u32 g0))
+           ((ws0 !f64-vec) (fill-ws! (f64-vec-make (fx+ gbase 6) 0.0) 0 1.0 0 (fxshl n 1)))
+           ((ws1 !f64-vec) (copy-from-vec! (copy-from-vec! ws0 start (clean-u32 (fx* 11 n)) 0 n)
+                             g (clean-u32 (fx* 12 n)) 0 n)))
+      (f64-vec-set (f64-vec-set (f64-vec-set ws1 (clean-u32 (fx+ mbase 3)) lp)
+                     (clean-u32 (fx+ gbase 4)) (u32->f64 (b/bayesrng-hi seed)))
+        (clean-u32 (fx+ gbase 5)) (u32->f64 (b/bayesrng-lo seed)))))
 
-  ;; Runs up to `stop` draws inside one thread-local arena, writing post-warmup draws into chunk-local out.
-  (def- sample-chunk! ((target b/GaussianTarget) (cur Phase) (eps f64) (metric f64-vec) (smet f64-vec) (avg Average)
-                       (wlo i64) (whi i64) (wstop i64) (wcnt i64) (wbuf !f64-vec)
-                       (rh i64) (rl i64) (i i64) (stop i64) (warm i64) (base-d i64) (depth i64) (ta f64)
-                       (badw i64) (bad i64) (hits i64) (out !f64-vec)) -> (tuple ChunkState f64-vec i64 i64 i64)
-    (if (fx>= i stop)
-      (save-nuts-chunk cur eps metric smet avg wlo whi wcnt wbuf rh rl i badw bad hits out)
-      (bind ((mv Move) (rh1 i64) (rl1 i64))
-        (move target cur metric smet eps depth rh rl)
-        (let* ((p (move-pick mv)) (div (if (move-diverged mv) 1 0)) (j (fx+ i 1)) (n (f64-vec-len metric)))
-          (if (fx< i warm)
-            (let* ((v (adapt-log avg (move-accept mv) ta))
-                   (a (adapt-next avg (move-accept mv) ta v))
-                   (eps1 (if (fx= j warm) (m/exp (average-log-step a)) (m/exp v))))
-              (if (not (and (fx>= i wlo) (fx< i whi)))
-                (sample-chunk! target p eps1 metric smet a wlo whi wstop wcnt wbuf rh1 rl1 j stop warm base-d depth ta
-                  (fx+ badw div) bad hits out)
-                (let* ((c1 (fx+ wcnt 1)) ((wb1 !f64-vec) (welford-in! (phase-q p) wbuf 0 n (f64 c1))))
-                  (if (fx< j whi)
-                    (sample-chunk! target p eps1 metric smet a wlo whi wstop c1 wb1 rh1 rl1 j stop warm base-d depth ta
-                      (fx+ badw div) bad hits out)
-                    (let* ((restart (m/exp (average-log-step a)))
-                           (met1 (estimate-in! wb1 metric (f64 c1) 0 n (f64-vec-make n 0.0)))
-                           (smet1 (sqrt-vec! met1 0 n (f64-vec-make n 0.0)))
-                           ((wb2 !f64-vec) (zero-buf! wb1 0 (fx* 2 n)))
-                           (span (fx* 2 (fx- whi wlo)))
-                           (nhi (if (fx> (fx+ whi (fx* 3 span)) wstop) wstop (fx+ whi span))))
-                      (sample-chunk! target p restart met1 smet1 (average-start restart) whi nhi wstop 0 wb2
-                        rh1 rl1 j stop warm base-d depth ta (fx+ badw div) bad hits out))))))
-            (sample-chunk! target p eps metric smet avg wlo whi wstop wcnt wbuf rh1 rl1 j stop warm base-d depth ta
-              badw (fx+ bad div) (fx+ hits (if (move-depth-hit mv) 1 0))
-              (b/store! (phase-q p) (fx* (fx- i base-d) n) out)))))))
-
-  ;; Outer arena-chunked NUTS driver: 64 draws per thread-local arena (zero GC, minimal arena-exit overhead).
-  (def- sample! ((target b/GaussianTarget) (st ChunkState) (wstop i64) (warm i64) (end i64) (depth i64) (ta f64)
-                 (out !f64-vec)) -> NutsChain
-    (let ((i (chunkstate-i st)))
-      (if (fx>= i end)
-        (vec out (chunkstate-metric st) (chunkstate-eps st) (chunkstate-badw st) (chunkstate-bad st) (chunkstate-hits st))
-        (let* ((stop0 (fx+ i 64)) (stop (if (fx> stop0 end) end stop0))
-               (base-d (if (fx> i warm) i warm))
-               (n (f64-vec-len (chunkstate-metric st)))
-               (nd (if (fx> stop base-d) (fx- stop base-d) 0))
-               (cur0 (chunkstate-cur st)) (eps0 (chunkstate-eps st)) (met0 (chunkstate-metric st))
-               (smet0 (chunkstate-smet st)) (avg0 (chunkstate-avg st)) (wlo0 (chunkstate-wlo st))
-               (whi0 (chunkstate-whi st)) (wcnt0 (chunkstate-wcnt st)) (wbuf0 (chunkstate-wbuf st))
-               (rh0 (chunkstate-rh st)) (rl0 (chunkstate-rl st))
-               (badw0 (chunkstate-badw st)) (bad0 (chunkstate-bad st)) (hits0 (chunkstate-hits st))
-               (res (if (fx> (fx- stop i) 8)
-                      (with-arena
-                        (sample-chunk! target cur0 eps0 met0 smet0 avg0 wlo0 whi0
-                          wstop wcnt0 (f64-vec-scale wbuf0 1.0) rh0 rl0 i stop warm base-d depth ta
-                          badw0 bad0 hits0 (f64-vec-make (fx* n nd) 0.0)))
-                      (sample-chunk! target cur0 eps0 met0 smet0 avg0 wlo0 whi0
-                        wstop wcnt0 (f64-vec-scale wbuf0 1.0) rh0 rl0 i stop warm base-d depth ta
-                        badw0 bad0 hits0 (f64-vec-make (fx* n nd) 0.0))))
-               (st1 (at res 0)) (draws (at res 1))
-               ((out1 !f64-vec) (if (fx= nd 0) out (b/store! draws (fx* (fx- base-d warm) n) out))))
-          (sample! target st1 wstop warm end depth ta out1)))))
-
-  ;; Begins from a finite gradient and an identity mass matrix.
+  ;; Begins from a finite gradient and an identity mass matrix inside one flat pre-allocated workspace.
   (def- run ((target b/GaussianTarget) (start f64-vec) (o NutsOptions) (seed b/BayesRng)) -> (r/Result NutsChain str)
-    (let* ((n (f64-vec-len start)) (w (b/as-fix (nutsoptions-warmup o))) (d (b/as-fix (nutsoptions-draws o)))
-           (depth (b/as-fix (nutsoptions-max-tree-depth o))) (eps (nutsoptions-step-size o)))
-      (match (evaluate target start (f64-vec-make n 0.0))
-        ((r/None) (r/Err "nuts: nonfinite start or invalid gradient"))
-        ((r/Some x)
-         (let* ((wlo (cond ((fx< w 20) w) ((fx>= w 150) 75) (t (fx/ (fx* 15 w) 100))))
-                (wstop (cond ((fx< w 20) w) ((fx>= w 150) (fx- w 50)) (t (fx- w (fx/ w 10)))))
-                (whi (cond ((fx< w 20) w) ((fx>= w 150) (if (fx< wstop 150) wstop 100)) (t wstop)))
-                (ones (f64-vec-make n 1.0))
-                (st0 (make-ChunkState x eps ones ones (average-start eps) wlo whi 0
-                       (f64-vec-make (fx* 2 n) 0.0) (b/bayesrng-hi seed) (b/bayesrng-lo seed) 0 0 0 0)))
-           (r/Ok (sample! target st0 wstop w (fx+ w d) depth (nutsoptions-target-accept o)
-                   (f64-vec-make (fx* n d) 0.0))))))))
+    (let ((n (clean-u32 (f64-vec-len start))))
+      (if (not (fin-vec? start 0 n)) (r/Err "nuts: nonfinite start or invalid gradient")
+        (let* ((y (funcall target start)) (lp (car y)) (g (cdr y)))
+          (if (not (and (fin? lp) (fx= n (f64-vec-len g)) (fin-vec? g 0 n)))
+            (r/Err "nuts: nonfinite start or invalid gradient")
+            (let* ((w (clean-u32 (b/as-fix (nutsoptions-warmup o))))
+                   (d (clean-u32 (b/as-fix (nutsoptions-draws o))))
+                   (depth (fxand (b/as-fix (nutsoptions-max-tree-depth o)) 31))
+                   (eps (nutsoptions-step-size o))
+                   (wlo (cond ((fx< w 20) w) ((fx>= w 150) 75) (t (fx/ (fx* 15 w) 100))))
+                   (wstop (cond ((fx< w 20) w) ((fx>= w 150) (fx- w 50)) (t (fx- w (fx/ w 10)))))
+                   (whi (cond ((fx< w 20) w) ((fx>= w 150) (if (fx< wstop 150) wstop 100)) (t wstop)))
+                   (mbase (fx* n (fx+ 9 (fx* 5 depth))))
+                   (gbase (fx+ mbase (fx* 6 (fx+ depth 1))))
+                   (cfg (make-ChainCfg target n depth mbase gbase w (fx+ w d) wstop (nutsoptions-target-accept o)))
+                   ((ws2 !f64-vec) (init-ws! start g lp seed n mbase gbase))
+                   (lv (clamp (m/log eps) -20.0 8.0)))
+              (r/Ok (sample-loop! cfg ws2 (f64-vec-make (fx* n d) 0.0) 0 eps
+                      (f64+ lv 2.302585092994046) 0.0 lv 0 wlo whi 0 0 0 0))))))))
 
   ;; Runs one chain, using the same index-based seed mapping as the batch API.
   (def (bayes-nuts-sample a c) ((target b/GaussianTarget) (start f64-vec) (opts a) (seed int) (id int)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6506,6 +6506,86 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     return al_cat("l.ule:", al_sub(key, int64_t{6}, n));
   } else {
     return nullptr;
+  }
+}
+
+/// Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+/// 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+// local
+[[nodiscard]] AlVal xa_air_brs_arm_hop(auto bref, auto bnm, auto blocks, auto blkidx) {
+  const auto tgt = al_nth(int64_t{1}, bref);
+  const auto args = al_nth(int64_t{2}, bref);
+  const auto bid = al_if((al_is_null(args) && (!(al_equal(tgt, bnm)))), [&]() { return al_get(blkidx, tgt); }, [&]() { return nullptr; });
+  if (al_is_null(bid)) {
+    return nullptr;
+  } else {
+    const auto b = al_vec_ref(blocks, bid);
+    const auto tm = xa_air_blk_term(b);
+    const auto tas = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
+    if (al_is_null(xa_air_blk_params(b)) &&
+      (!(al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(b), "handler")))) &&
+      (!al_is_null(tm)) &&
+      al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "jump") &&
+      al_is_pair(tas) &&
+      al_is_null(al_tail(tas)) &&
+      al_is_pair(al_head(tas)) &&
+      al_eq(al_head(al_head(tas)), al_sym("blk-ref")) &&
+      (!(al_equal(al_nth(int64_t{1}, al_head(tas)), tgt))) &&
+      (!(al_equal(al_nth(int64_t{1}, al_head(tas)), bnm)))) {
+      const auto ni = xa_air_v_ninsts(xa_air_blk_insts(b));
+      if ((ni == int64_t{0}) ||
+        ((ni == int64_t{1}) &&
+          al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(b), int64_t{0}))), "h.const"))) {
+        return al_nth(int64_t{1}, al_head(tas));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+/// possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+/// `xa-air-brs-rewrite-blks`.
+[[nodiscard]] bool xa_air_brs_has_cand_p(auto blocks, auto blkidx, int64_t i, int64_t nb) {
+  if (i >= nb) {
+    return false;
+  } else {
+    const auto blk = al_vec_ref(blocks, i);
+    const auto tm = xa_air_blk_term(blk);
+    const auto targs = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
+    const auto hit = [&]() -> AlVal {
+      if ((!al_is_null(tm)) &&
+        al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br") &&
+        (xa_list_len(targs) == int64_t{3}) &&
+        al_truthy(xa_air_opt_licm_var_p(al_nth(int64_t{0}, targs))) &&
+        al_is_pair(al_nth(int64_t{1}, targs)) &&
+        al_eq(al_head(al_nth(int64_t{1}, targs)), al_sym("blk-ref")) &&
+        al_is_pair(al_nth(int64_t{2}, targs)) &&
+        al_eq(al_head(al_nth(int64_t{2}, targs)), al_sym("blk-ref"))) {
+        const auto bnm = xa_air_blk_name(blk);
+        const auto t1 = al_nth(int64_t{1}, al_nth(int64_t{1}, targs));
+        const auto t2 = al_nth(int64_t{1}, al_nth(int64_t{2}, targs));
+        if (al_equal(t1, t2) && (!(al_equal(t1, bnm)))) {
+          return true;
+        } else {
+          const auto j1 = xa_air_brs_arm_hop(al_nth(int64_t{1}, targs), bnm, blocks, blkidx);
+          const auto j2 = xa_air_brs_arm_hop(al_nth(int64_t{2}, targs), bnm, blocks, blkidx);
+          return (((!al_is_null(j1)) && al_equal(j1, t2) && (!(al_equal(j1, bnm)))) ||
+            ((!al_is_null(j2)) && al_equal(t1, j2) && (!(al_equal(j2, bnm)))) ||
+            ((!al_is_null(j1)) && (!al_is_null(j2)) && al_equal(j1, j2) && (!(al_equal(j1, bnm)))));
+        }
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_truthy(hit)) {
+      return true;
+    } else {
+      return xa_air_brs_has_cand_p(blocks, blkidx, al_fx_add(i, int64_t{1}), nb);
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 244 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 243 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_gtrec_name_p/1, xa_gtrec_term_p/1, xa_gtrec_rigid/0, xa_gtrec_lit/0, xa_gtrec_shape_loop/2, xa_gtrec_req_tag/1, xa_gtrec_shape/2, xa_gtrec_field_types/2, xa_gtrec_mk/4, xa_gtrec_shape_fields/3, xa_gtrec_zip/3, xa_gtrec_view/1, xa_gtrec_row_name/1, xa_gtrec_merge_one/4, xa_gtrec_merge_fields/3, xa_gtrec_flat_loop/6, xa_gtrec_flat/2, xa_gtrec_f_fields/1, xa_gtrec_f_open/1, xa_gtrec_f_row/1, xa_gtrec_f_rigid_p/1, xa_gtrec_of_flat/1, xa_gtrec_resolved_fix/1, xa_gtrec_field_put/5, xa_gtrec_field_del/3, xa_gtrec_raw_row/3, xa_gtrec_raw_start/4, xa_gtrec_raw_cont/5, xa_gtrec_zip_types/3, xa_gtrec_from_code/1, xa_gtrec_cmp/6, xa_gtrec_all_opt_p/1, xa_gtrec_row_occurs_p/3, xa_gtrec_unify_rr/5, xa_gtrec_neg_claim_p/2, xa_gtrec_common_type/3, xa_gtrec_push_to_one/3, xa_gtrec_open_or_any_p/1, xa_gtrec_unify_rm/5, xa_gtrec_empty_builder_p/2, xa_gtrec_unify_mr/5, xa_gtrec_unify/5, xa_gtrec_claim_pairs/3, xa_gtrec_inv_eq_push/4, xa_gtrec_req_eq_p/2, xa_gtrec_cast_bad_loop/3, xa_gtrec_row_var_p/1, xa_gtrec_cast_bad_p/2, xa_gtrec_top_rec_p/2, xa_gtrec_top_any_p/4, xa_gtrec_map_boundary_p/3, xa_gtrec_uncheck_actual_p/2, xa_gtrec_chk_binder_cast/4, xa_gtrec_join_closed/5, xa_gtrec_join_common/5, xa_gtrec_join_rr/4, xa_gtrec_join/4, xa_gtrec_op_name/1, xa_gtrec_op_arity/1, xa_gtrec_key_lit/2, xa_gtrec_empty_map_expr_p/1, xa_gtrec_op_site_p/6, xa_gtrec_err/2, xa_gtrec_no_key/3, xa_gtrec_read_type/1, xa_gtrec_join_all/4, xa_gtrec_key_union/2, xa_gtrec_lit_names/2, xa_gtrec_get_union/5, xa_gtrec_op_get/4, xa_gtrec_fits/3, xa_gtrec_op_get_or/5, xa_gtrec_bad_val/5, xa_gtrec_put_rigid_keys/5, xa_gtrec_widen_map/5, xa_gtrec_op_put/6, xa_gtrec_op_del/5, xa_gtrec_key_types/2, xa_gtrec_op_keys/2, xa_gtrec_merge_closed/4, xa_gtrec_opt_in_fields_p/2, xa_gtrec_op_merge/4, xa_gtrec_merge_widen/4, xa_gtrec_bind_widen/2, xa_gtrec_op/5, xa_gtrec_narrow_has/3, xa_gtrec_fmt_fields/3, xa_gtrec_fmt/2, xa_gtrec_why_pairs/3, xa_gtrec_why_missing/2, xa_gtrec_why_optreq/2, xa_gtrec_why_rr/3, xa_gtrec_why_neg_extra/2, xa_gtrec_why/3, xa_gtrec_raise_why/4, xa_gtrec_narrow_has_env/4, xa_air_ptw_pick_params/4, xa_air_ptw_vk/1, xa_air_ptw_vroot/1, xa_air_ptw_meet_val/2, xa_air_ptw_param_kind/2, xa_air_ptw_seed_est/3, xa_air_ptw_local_sites_ok_p/7, xa_air_ptw_wrap_checks/7, xa_air_ptw_ext_tc_set/4, xa_air_opt_br_select_fn/1, xa_air_s3_fixnum_p/1, xa_air_opt_unbox_sar_fn/1, xa_air_sbb_no_escape_p/5, xa_air_sbb_insts_uses_any_p/4, xa_air_opt_licm_cnt_opt_dconst/3, xa_air_opt_licm_drop_opt_dconst/4, xa_air_s3_try_op/5, xa_air_s3_emit_r/5, xa_air_s3_try_cmp/10, xa_air_bp_objlen_def_blk/5, xa_air_bp_apply_ins/2, xa_air_opt_bce_pair_fn/1, xa_air_r1_dom_p/4, xa_air_r1_op_sw/2, xa_air_r1_scan_blks/7, xa_air_r1_prop_blks/6, xa_air_r1_collect_in/5, xa_air_r1_prop_bparams/5, xa_air_r1_ucnt_blks/5, xa_air_r1_shl3_var/3, xa_air_opt_r1_sar3_fn_ex/2, xa_air_opt_r1_sar3_fn/1]).
 
@@ -1934,16 +1934,14 @@ xa_air_ptw_local_xfer(Insts, I, N, St) ->
                         St1_2 = case ((not (V_1 =:= nil orelse V_1 =:= [])) andalso
                             (xa_air_ptw_vk(Ve) =:= Fk) andalso
                             (not (Dst =:= nil orelse Dst =:= []))) of
-                            true ->
-                                al_put(case (Fk =:= strbuf) of
+                            true -> al_put(case (Fk =:= strbuf) of
     true -> #{};
     false -> St
 end, Dst, Ve);
-                            false ->
-                                case (Fk =:= strbuf) of
-                                    true -> #{};
-                                    false -> xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St)
-                                end
+                            false -> case (Fk =:= strbuf) of
+                                true -> #{};
+                                false -> xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St)
+                            end
                         end,
                         xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, St1_2);
                         false -> xa_air_ptw_local_xfer(Insts, al_wrap((I + 1)), N, xa_air_ptw_kill_dsts(xa_air_inst_dsts(Ins), St))
@@ -2676,28 +2674,15 @@ xa_air_brs_rewrite_blks(Blocks, I, Nb, Bmap, UsesM, K, Taken, Acc, Changed) ->
             end
     end.
 
-%% Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-% local
-% -spec xa_air_brs_has_br_p(any(), integer(), integer()) -> boolean().
-xa_air_brs_has_br_p(Blocks, I, Nb) ->
-    case (I >= Nb) of
-        true -> nil;
-        false ->
-            Tm = xa_air_blk_term(al_at(Blocks, I)),
-            case ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                (xa_air_opt_licm_opstr(xa_air_term_op(Tm)) =:= "br")) of
-                true -> true;
-                false -> xa_air_brs_has_br_p(Blocks, al_wrap((I + 1)), Nb)
-            end
-    end.
-
 %% Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 % local
 % -spec xa_air_opt_br_select_loop(any(), integer(), any()) -> any().
 xa_air_opt_br_select_loop(Fn, Rem, AnyChg) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
-    case ((Rem =< 0) orelse (Nb < 2) orelse (not al_truthy(xa_air_brs_has_br_p(Blocks, 0, Nb)))) of
+    case ((Rem =< 0) orelse
+        (Nb < 2) orelse
+        (not al_truthy(xa_air_brs_has_cand_p(Blocks, xa_air_fn_blkidx(Fn), 0, Nb)))) of
         true -> al_cons(AnyChg, Fn);
         false ->
             Bmap = xa_air_brs_blk_map(Blocks, 0, Nb, #{}),
