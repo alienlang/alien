@@ -347,6 +347,60 @@
          (r/err-p (z4/block-decompress-range blk 0 (fx- (len blk) 1) (len p)))
          (match (z4/block-decompress-range blk 0 (len blk) (len p)) ((r/Ok y) (equal y p)) (_ nil)))))
 
+;; Runs n calls of a 1-byte LZ4_RAW bomb on block-decompress-to-u8-cap to verify upfront 255x rejection.
+(def- lz4-bomb-u8-loop ((bad str) (n i64)) -> bool
+  (or (fx<= n 0)
+      (and (fx= (len (z4/block-decompress-to-u8-cap bad 0 1 16777216 16777216)) 0)
+           (lz4-bomb-u8-loop bad (fx- n 1)))))
+
+;; Runs n calls of a 1-byte LZ4_RAW bomb on block-decompress-range to verify upfront 255x rejection.
+(def- lz4-bomb-range-loop ((bad str) (n i64)) -> bool
+  (or (fx<= n 0)
+      (and (r/err-p (z4/block-decompress-range bad 0 1 16777216))
+           (lz4-bomb-range-loop bad (fx- n 1)))))
+
+;; Pins raw-block empty-input parity (accept only 1-byte NUL token at raw==0, reject "", "\x00\x00", "\x01", "\x0f")
+;; and timing-bounded 255x expansion-ratio bomb guards on both block-decompress-to-u8-cap and block-decompress-range.
+(def- lz4-raw-block-empty-and-bomb? () -> bool !io
+  (let* ((nul (bytes-byte 0))
+         (nul2 (cat nul nul))
+         (one (bytes-byte 1))
+         (f15 (bytes-byte 15))
+         (bad (bytes-byte 255))
+         (sub-nul (cat "xx" nul "yy"))
+         (zeros (bytes-from-tvec (u8-vec-make 65536 0) 0 65536))
+         (zblk (z4/fast-block zeros))
+         (zu (z4/block-decompress-to-u8-cap zblk 0 (len zblk) 65536 65536))
+         (small-blk (z4/fast-block "hello"))
+         (t0 (sys-time-ns))
+         (u8-bomb-ok (lz4-bomb-u8-loop bad 4096))
+         (dt-u8 (fx- (sys-time-ns) t0))
+         (t1 (sys-time-ns))
+         (rng-bomb-ok (lz4-bomb-range-loop bad 4096))
+         (dt-rng (fx- (sys-time-ns) t1)))
+    (and (r/err-p (z4/block-decompress-range "" 0 0 0))
+         (r/err-p (z4/block-decompress-range nul2 0 2 0))
+         (r/err-p (z4/block-decompress-range one 0 1 0))
+         (r/err-p (z4/block-decompress-range f15 0 1 0))
+         (match (z4/block-decompress-range nul 0 1 0) ((r/Ok y) (equal y "")) (_ nil))
+         (match (z4/block-decompress-range sub-nul 2 3 0) ((r/Ok y) (equal y "")) (_ nil))
+         (fx= (len (z4/block-decompress-to-u8-cap "" 0 0 0 10)) 0)
+         (fx= (len (z4/block-decompress-to-u8-cap "" 0 0 0 0)) 0)
+         (fx= (len (z4/block-decompress-to-u8-cap nul2 0 2 0 10)) 0)
+         (fx= (len (z4/block-decompress-to-u8-cap nul 0 1 0 0)) 48)
+         (fx= (len (z4/block-decompress-to-u8-cap nul 0 1 0 10)) 58)
+         (fx= (len (z4/block-decompress-to-u8-cap sub-nul 2 3 0 8)) 56)
+         (fx= (len (z4/block-decompress-to-u8-cap one 0 1 0 10)) 0)
+         (fx= (len (z4/block-decompress-to-u8-cap f15 0 1 0 10)) 0)
+         (fx= (len zu) (fx+ 65536 48))
+         (equal (bytes-from-tvec zu 0 65536) zeros)
+         (match (z4/block-decompress-range zblk 0 (len zblk) 65536) ((r/Ok y) (equal y zeros)) (_ nil))
+         u8-bomb-ok
+         (fx< dt-u8 250000000)
+         rng-bomb-ok
+         (fx< dt-rng 250000000)
+         (match (z4/block-decompress-range small-blk 0 (len small-blk) 16777216) ((r/Ok y) (equal y "hello")) (_ nil)))))
+
 ;; Runs every check (fixtures are read with fs-ro; io prints the name of a failing case).
 (def main () -> str (!io !fs-ro)
   (cond
@@ -363,4 +417,5 @@
     ((not (lz4?)) "FAIL: LZ4 encoder")
     ((not (lz4-raw-frame-and-stride?)) "FAIL: LZ4 zero-copy raw frame and stride-8 decode")
     ((not (lz4-raw-frame-negatives?)) "FAIL: LZ4 zero-copy raw frame guards and LZ4_RAW decode status")
+    ((not (lz4-raw-block-empty-and-bomb?)) "FAIL: LZ4_RAW empty-block parity and 255x bomb guard")
     (t "ALL_TESTS_PASSED")))
