@@ -5796,56 +5796,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
 // local
 [[nodiscard]] AlVal xa_air_h2l_rt_num_ret_p(auto rtn) {
-  return (al_equal(rtn, "rt_add2") ||
-    al_equal(rtn, "rt_sub2") ||
-    al_equal(rtn, "rt_mul2") ||
-    al_equal(rtn, "rt_div2") ||
-    al_equal(rtn, "rt_mod2") ||
-    al_equal(rtn, "rt_neg") ||
-    al_equal(rtn, "rt_i64_to_val") ||
-    al_equal(rtn, "rt_u64_to_val") ||
-    al_equal(rtn, "rt_w1d_i64_to_val") ||
-    al_equal(rtn, "rt_w1d_u64_to_val") ||
-    al_equal(rtn, "rt_b_i64_vec_ref") ||
-    al_equal(rtn, "rt_b_i32_vec_ref") ||
-    al_equal(rtn, "rt_b_u8_vec_ref") ||
-    al_equal(rtn, "rt_b_f64_vec_ref") ||
-    al_equal(rtn, "rt_b_f32_vec_ref") ||
-    al_equal(rtn, "rt_b_int") ||
-    al_equal(rtn, "rt_b_f64_to_int") ||
-    al_equal(rtn, "rt_b_f64") ||
-    al_equal(rtn, "rt_b_f64_i64") ||
-    al_equal(rtn, "rt_b_f64_add") ||
-    al_equal(rtn, "rt_b_f64_sub") ||
-    al_equal(rtn, "rt_b_f64_mul") ||
-    al_equal(rtn, "rt_b_f64_div") ||
-    al_equal(rtn, "rt_b_f64_sqrt") ||
-    al_equal(rtn, "rt_b_f64_floor") ||
-    al_equal(rtn, "rt_b_f64_ceil") ||
-    al_equal(rtn, "rt_b_f64_trunc") ||
-    al_equal(rtn, "rt_b_f64_vec_sum") ||
-    al_equal(rtn, "rt_b_f64_vec_dot") ||
-    al_equal(rtn, "rt_b_i64_vec_sum") ||
-    al_equal(rtn, "rt_b_i32_vec_sum") ||
-    al_equal(rtn, "rt_b_u8_vec_sum") ||
-    al_equal(rtn, "rt_b_bytes_u16_at") ||
-    al_equal(rtn, "rt_b_bytes_u32_at") ||
-    al_equal(rtn, "rt_b_bytes_u56_at") ||
-    al_equal(rtn, "rt_b_bytes_u64_at") ||
-    al_equal(rtn, "rt_b_bytes_i64_at") ||
-    al_equal(rtn, "rt_b_length") ||
-    al_equal(rtn, "rt_b_len") ||
-    al_equal(rtn, "rt_b_string_length") ||
-    al_equal(rtn, "rt_b_vec_len") ||
-    al_equal(rtn, "rt_b_map_len") ||
-    al_equal(rtn, "rt_b_slice_len") ||
-    al_equal(rtn, "rt_b_char_code") ||
-    al_equal(rtn, "rt_b_char_code_at") ||
-    al_equal(rtn, "rt_b_i64_popcnt") ||
-    al_equal(rtn, "rt_b_i64_ctz") ||
-    al_equal(rtn, "rt_b_i64_clz") ||
-    al_string_eq_at(rtn, int64_t{0}, "rt_b_fx") ||
-    al_string_eq_at(rtn, int64_t{0}, "rt_b_u64"));
+  return al_or(
+    xa_set_has(
+      rtn,
+      " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_i64_to_val rt_u64_to_val rt_w1d_i64_to_val rt_w1d_u64_to_val rt_b_i64_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_int rt_b_f64_to_int rt_b_f64 rt_b_f64_i64 rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_i64_vec_sum rt_b_i32_vec_sum rt_b_u8_vec_sum rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_length rt_b_len rt_b_string_length rt_b_vec_len rt_b_map_len rt_b_slice_len rt_b_char_code rt_b_char_code_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "
+    ),
+    [&]() -> AlVal {
+      return (al_string_eq_at(rtn, int64_t{0}, "rt_b_fx") ||
+        al_string_eq_at(rtn, int64_t{0}, "rt_b_u64"));
+    }
+  );
 }
 
 /// Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).

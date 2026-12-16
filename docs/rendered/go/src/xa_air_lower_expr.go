@@ -59,6 +59,7 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1082,52 +1083,12 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 // gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
 // diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 func xaAirLRoUpdIdx(bn any, argc any) any {
-	if ((argc == 8) && alEqual(bn, "f32-vec-dot-batch")) {
-		return 7
-	} else if ((argc == 9) && alEqual(bn, "ext-bytes-f32-dot-batch")) {
-		return 8
-	} else if ((argc == 4) && alEqual(bn, "ext-bytes-f32-beam-search")) {
-		return 3
-	} else if ((argc == 9) && alEqual(bn, "u8-vec-png-unfilter-row")) {
-		return 2
-	} else if (((argc == 8) && alEqual(bn, "u8-vec-byte-op")) ||
-		((argc == 6) && (alEqual(bn, "i32-vec-vp8l-xform") || alEqual(bn, "u8-vec-vp8-lpf"))) ||
-		((argc == 5) && alEqual(bn, "i32-vec-simd-batch"))) {
-		return 1
-	} else if (((argc == 8) &&
-			(alEqual(bn, "u8-vec-blit-2d") ||
-				alEqual(bn, "u8-vec-macc-u8") ||
-				alEqual(bn, "u8-vec-resample-h") ||
-				alEqual(bn, "u8-vec-resample-v16") ||
-				alEqual(bn, "secret-slot-quic-1rtt-seal-into"))) ||
-		((argc == 7) &&
-			(alEqual(bn, "u8-vec-deinterleave") ||
-				alEqual(bn, "u8-vec-interleave") ||
-				alEqual(bn, "secret-slot-aead-seal-into") ||
-				alEqual(bn, "secret-slot-aead-open-into") ||
-				alEqual(bn, "secret-slot-quic-1rtt-open-into") ||
-				alEqual(bn, "i32-vec-argon2-fill-block") ||
-				alEqual(bn, "i64-vec-jpeg-fdct8x8"))) ||
-		((argc == 6) && (alEqual(bn, "u8-vec-lut256") || alEqual(bn, "u8-vec-swizzle4"))) ||
-		((argc == 5) &&
-			(alEqual(bn, "u8-vec-copy") ||
-				alEqual(bn, "i32-vec-jpeg-idct8x8") ||
-				alEqual(bn, "i32-vec-cms3-add")))) {
-		return 0
-	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
-		return 6
-	} else if ((argc == 6) && (alEqual(bn, "u8-vec-hamming-rows") || alEqual(bn, "u8-vec-adc-rows"))) {
-		return 5
-	} else if (((argc == 4) && alEqual(bn, "f64-beam-reset")) ||
-		((argc == 7) && alEqual(bn, "f64-beam-merge")) ||
-		((argc == 2) && alEqual(bn, "f64-beam-pop")) ||
-		((argc == 3) && alEqual(bn, "f64-beam-sort")) ||
-		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
-		((argc == 10) && alEqual(bn, "f32-beam-step")) ||
-		((argc == 10) && alEqual(bn, "f32-beam-search")) ||
-		((argc == 4) &&
-			(alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul") || alEqual(bn, "i64-vec-ecc")))) {
-		return 0
+	code := xaKvUint(
+		bn,
+		" f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 ",
+	)
+	if ((code >= 0) && (argc == alShr(code, 4))) {
+		return (code & 15)
 	} else {
 		return -1
 	}

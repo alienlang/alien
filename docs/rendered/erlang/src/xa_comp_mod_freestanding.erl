@@ -805,51 +805,10 @@ xa_fs_check_air_tys(Ps, FnNm, Ctx) ->
 %% True when `op` is in the strict positive freestanding AIR-L ALU/bit/cmp/ptr/mem/atomic/fence allowlist.
 % local
 xa_fs_air_op_base_p(Op) ->
-    ((Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.umulh") orelse
-        (Op =:= "l.mulh") orelse
-        (Op =:= "l.neg") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.not") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.ctz") orelse
-        (Op =:= "l.clz") orelse
-        (Op =:= "l.bswap") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "l.i64.to.ptr") orelse
-        (Op =:= "l.ptr.to.i64") orelse
-        (Op =:= "l.ptr.add") orelse
-        (Op =:= "l.load") orelse
-        (Op =:= "l.load.imm") orelse
-        (Op =:= "l.loadx") orelse
-        (Op =:= "l.store") orelse
-        (Op =:= "l.storex") orelse
-        (Op =:= "l.load.vol") orelse
-        (Op =:= "l.store.vol") orelse
-        (Op =:= "l.load.acq") orelse
-        (Op =:= "l.store.rel") orelse
-        (Op =:= "l.cas") orelse
-        (Op =:= "l.xadd") orelse
-        (Op =:= "l.fence")).
+    xa_set_has(
+        Op,
+        " l.add l.sub l.mul l.umulh l.mulh l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.store.rel l.cas l.xadd l.fence "
+    ).
 
 %% Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
 % local
@@ -3668,206 +3627,17 @@ xa_fs_build_elf(IsX64, CodeBytes, Layout, OobOff, LeafAlign, Base, Phys, EntryOf
 %% True when `s` is a C99 or C++20 reserved keyword.
 % local
 xa_fs_c_keyword_p(S) ->
-    xa_air_dual_str_mem_p(
+    xa_set_has(
         S,
-        [
-            "alignas",
-            "alignof",
-            "and",
-            "and_eq",
-            "asm",
-            "auto",
-            "bitand",
-            "bitor",
-            "bool",
-            "break",
-            "case",
-            "catch",
-            "char",
-            "char8_t",
-            "char16_t",
-            "char32_t",
-            "class",
-            "compl",
-            "concept",
-            "const",
-            "consteval",
-            "constexpr",
-            "constinit",
-            "const_cast",
-            "continue",
-            "co_await",
-            "co_return",
-            "co_yield",
-            "decltype",
-            "default",
-            "delete",
-            "do",
-            "double",
-            "dynamic_cast",
-            "else",
-            "enum",
-            "explicit",
-            "export",
-            "extern",
-            "false",
-            "float",
-            "for",
-            "friend",
-            "goto",
-            "if",
-            "inline",
-            "int",
-            "long",
-            "mutable",
-            "namespace",
-            "new",
-            "noexcept",
-            "not",
-            "not_eq",
-            "nullptr",
-            "operator",
-            "or",
-            "or_eq",
-            "private",
-            "protected",
-            "public",
-            "register",
-            "reinterpret_cast",
-            "requires",
-            "restrict",
-            "return",
-            "short",
-            "signed",
-            "sizeof",
-            "static",
-            "static_assert",
-            "static_cast",
-            "struct",
-            "switch",
-            "template",
-            "this",
-            "thread_local",
-            "throw",
-            "true",
-            "try",
-            "typedef",
-            "typeid",
-            "typename",
-            "union",
-            "unsigned",
-            "using",
-            "virtual",
-            "void",
-            "volatile",
-            "wchar_t",
-            "while",
-            "xor",
-            "xor_eq",
-            "typeof",
-            "typeof_unqual",
-            "_Bool",
-            "_Complex",
-            "_Imaginary"
-        ]
+        " alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual _Bool _Complex _Imaginary "
     ).
 
 %% True when `s` collides with a standard `<stdint.h>` typedef or macro name.
 % local
 xa_fs_stdint_ident_p(S) ->
-    xa_air_dual_str_mem_p(
+    xa_set_has(
         S,
-        [
-            "int8_t",
-            "int16_t",
-            "int32_t",
-            "int64_t",
-            "uint8_t",
-            "uint16_t",
-            "uint32_t",
-            "uint64_t",
-            "intptr_t",
-            "uintptr_t",
-            "intmax_t",
-            "uintmax_t",
-            "int_least8_t",
-            "int_least16_t",
-            "int_least32_t",
-            "int_least64_t",
-            "uint_least8_t",
-            "uint_least16_t",
-            "uint_least32_t",
-            "uint_least64_t",
-            "int_fast8_t",
-            "int_fast16_t",
-            "int_fast32_t",
-            "int_fast64_t",
-            "uint_fast8_t",
-            "uint_fast16_t",
-            "uint_fast32_t",
-            "uint_fast64_t",
-            "INT8_MIN",
-            "INT16_MIN",
-            "INT32_MIN",
-            "INT64_MIN",
-            "INT8_MAX",
-            "INT16_MAX",
-            "INT32_MAX",
-            "INT64_MAX",
-            "UINT8_MAX",
-            "UINT16_MAX",
-            "UINT32_MAX",
-            "UINT64_MAX",
-            "INT_LEAST8_MIN",
-            "INT_LEAST16_MIN",
-            "INT_LEAST32_MIN",
-            "INT_LEAST64_MIN",
-            "INT_LEAST8_MAX",
-            "INT_LEAST16_MAX",
-            "INT_LEAST32_MAX",
-            "INT_LEAST64_MAX",
-            "UINT_LEAST8_MAX",
-            "UINT_LEAST16_MAX",
-            "UINT_LEAST32_MAX",
-            "UINT_LEAST64_MAX",
-            "INT_FAST8_MIN",
-            "INT_FAST16_MIN",
-            "INT_FAST32_MIN",
-            "INT_FAST64_MIN",
-            "INT_FAST8_MAX",
-            "INT_FAST16_MAX",
-            "INT_FAST32_MAX",
-            "INT_FAST64_MAX",
-            "UINT_FAST8_MAX",
-            "UINT_FAST16_MAX",
-            "UINT_FAST32_MAX",
-            "UINT_FAST64_MAX",
-            "INTPTR_MIN",
-            "INTPTR_MAX",
-            "UINTPTR_MAX",
-            "INTMAX_MIN",
-            "INTMAX_MAX",
-            "UINTMAX_MAX",
-            "PTRDIFF_MIN",
-            "PTRDIFF_MAX",
-            "SIZE_MAX",
-            "WCHAR_MIN",
-            "WCHAR_MAX",
-            "WINT_MIN",
-            "WINT_MAX",
-            "SIG_ATOMIC_MIN",
-            "SIG_ATOMIC_MAX",
-            "INT8_C",
-            "INT16_C",
-            "INT32_C",
-            "INT64_C",
-            "UINT8_C",
-            "UINT16_C",
-            "UINT32_C",
-            "UINT64_C",
-            "INTMAX_C",
-            "UINTMAX_C"
-        ]
+        " int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C "
     ).
 
 %% Convert ASCII lowercase letters in `s` to uppercase for case-insensitive macro/header collision checks.

@@ -818,49 +818,12 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
 /// gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
 /// diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
-    if ((argc == 8) && (bn == "f32-vec-dot-batch")) {
-        7
-    } else if ((argc == 9) && (bn == "ext-bytes-f32-dot-batch")) {
-        8
-    } else if ((argc == 4) && (bn == "ext-bytes-f32-beam-search")) {
-        3
-    } else if ((argc == 9) && (bn == "u8-vec-png-unfilter-row")) {
-        2
-    } else if (((argc == 8) && (bn == "u8-vec-byte-op")) ||
-        ((argc == 6) && ((bn == "i32-vec-vp8l-xform") || (bn == "u8-vec-vp8-lpf"))) ||
-        ((argc == 5) && (bn == "i32-vec-simd-batch"))) {
-        1
-    } else if (((argc == 8) &&
-            ((bn == "u8-vec-blit-2d") ||
-                (bn == "u8-vec-macc-u8") ||
-                (bn == "u8-vec-resample-h") ||
-                (bn == "u8-vec-resample-v16") ||
-                (bn == "secret-slot-quic-1rtt-seal-into"))) ||
-        ((argc == 7) &&
-            ((bn == "u8-vec-deinterleave") ||
-                (bn == "u8-vec-interleave") ||
-                (bn == "secret-slot-aead-seal-into") ||
-                (bn == "secret-slot-aead-open-into") ||
-                (bn == "secret-slot-quic-1rtt-open-into") ||
-                (bn == "i32-vec-argon2-fill-block") ||
-                (bn == "i64-vec-jpeg-fdct8x8"))) ||
-        ((argc == 6) && ((bn == "u8-vec-lut256") || (bn == "u8-vec-swizzle4"))) ||
-        ((argc == 5) &&
-            ((bn == "u8-vec-copy") || (bn == "i32-vec-jpeg-idct8x8") || (bn == "i32-vec-cms3-add")))) {
-        0
-    } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
-        6
-    } else if ((argc == 6) && ((bn == "u8-vec-hamming-rows") || (bn == "u8-vec-adc-rows"))) {
-        5
-    } else if (((argc == 4) && (bn == "f64-beam-reset")) ||
-        ((argc == 7) && (bn == "f64-beam-merge")) ||
-        ((argc == 2) && (bn == "f64-beam-pop")) ||
-        ((argc == 3) && (bn == "f64-beam-sort")) ||
-        ((argc == 10) && (bn == "f32-vec-rng-select")) ||
-        ((argc == 10) && (bn == "f32-beam-step")) ||
-        ((argc == 10) && (bn == "f32-beam-search")) ||
-        ((argc == 4) && ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")))) {
-        0
+    let code = xa_kv_uint(
+        bn,
+        " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 "
+    );
+    if ((code >= 0) && (argc == (code >> 4))) {
+        (code & 15)
     } else {
         -1
     }

@@ -72,44 +72,14 @@ xa_air_rt_diet_scan_bits(Refs, Bits) ->
 %% Allowlist of user runtime calls proven not to allocate compound values or need generic formatting/symbol interning.
 % local
 xa_air_rt_cli_min_u_ref_ok_p(Nm) ->
-    ((not is_list(Nm)) orelse
-        (Nm =:= "rt_b_print_str") orelse
-        (Nm =:= "rt_b_print_err_str") orelse
-        (Nm =:= "rt_b_write_stdout") orelse
-        (Nm =:= "rt_b_null") orelse
-        (Nm =:= "rt_b_not") orelse
-        (Nm =:= "rt_b_eq") orelse
-        (Nm =:= "rt_div_zero") orelse
-        (Nm =:= "rt_prim_oob") orelse
-        (Nm =:= "rt_sb_stack_err") orelse
-        (Nm =:= "rt_err_type") orelse
-        (Nm =:= "rt_err_i64_val") orelse
-        (Nm =:= "rt_err_not_num") orelse
-        (Nm =:= "rt_err_pair") orelse
-        (Nm =:= "rt_err_arity") orelse
-        (Nm =:= "rt_err_notfn") orelse
-        (Nm =:= "rt_b_fx_add") orelse
-        (Nm =:= "rt_b_fx_sub") orelse
-        (Nm =:= "rt_b_fx_mul") orelse
-        (Nm =:= "rt_b_fx_div") orelse
-        (Nm =:= "rt_b_fx_mod") orelse
-        (Nm =:= "rt_b_fx_lt") orelse
-        (Nm =:= "rt_b_fx_gt") orelse
-        (Nm =:= "rt_b_fx_le") orelse
-        (Nm =:= "rt_b_fx_ge") orelse
-        (Nm =:= "rt_b_fx_eq") orelse
-        (Nm =:= "rt_b_fxand") orelse
-        (Nm =:= "rt_b_fxor") orelse
-        (Nm =:= "rt_b_fxxor") orelse
-        (Nm =:= "rt_b_fxshl") orelse
-        (Nm =:= "rt_b_fxshr") orelse
-        (Nm =:= "rt_b_string_length") orelse
-        (Nm =:= "rt_b_char_code_at") orelse
-        (Nm =:= "rt_b_string_eq_at") orelse
-        (Nm =:= "rt_b_str_eq") orelse
-        (Nm =:= "rt_b_string_find") orelse
-        (Nm =:= "rt_write_all") orelse
-        (Nm =:= "rt_write_cstr")).
+    case (not is_list(Nm)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_set_has(
+                Nm,
+                " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
+            )
+    end.
 
 %% True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist.
 % local

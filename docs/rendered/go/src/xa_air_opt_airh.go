@@ -2480,49 +2480,20 @@ func xaAirOptHInlineDataOkP(args any, dataKinds any) any {
 // closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 // leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 func xaAirOptHInlineLeafRtP(rtName any) any {
-	if (!stringp(rtName)) {
-		return nil
-	} else {
-		return (alEqual(rtName, "rt_ffi_find_json_special") ||
-			alEqual(rtName, "rt_ffi_skip_json_ws") ||
-			alEqual(rtName, "rt_ffi_span_eq") ||
-			alEqual(rtName, "rt_ffi_memeq") ||
-			alEqual(rtName, "rt_ffi_copy_at") ||
-			alEqual(rtName, "rt_ffi_memcpy") ||
-			alEqual(rtName, "rt_ffi_memset") ||
-			alEqual(rtName, "rt_ffi_read_u8") ||
-			alEqual(rtName, "rt_ffi_write_u8") ||
-			alEqual(rtName, "rt_ffi_read_i64_fx") ||
-			alEqual(rtName, "rt_ffi_read_i32") ||
-			alEqual(rtName, "rt_ffi_read_u32") ||
-			alEqual(rtName, "rt_ffi_write_i32") ||
-			alEqual(rtName, "rt_ffi_read_u32_be") ||
-			alEqual(rtName, "rt_ffi_write_u32_be") ||
-			alEqual(rtName, "rt_ffi_read_u64_be") ||
-			alEqual(rtName, "rt_ffi_write_u64_be") ||
-			alEqual(rtName, "rt_ffi_write_i64") ||
-			alEqual(rtName, "rt_ffi_read_f64") ||
-			alEqual(rtName, "rt_ffi_write_f64") ||
-			alEqual(rtName, "rt_ffi_read_f32") ||
-			alEqual(rtName, "rt_ffi_write_f32") ||
-			alEqual(rtName, "rt_ffi_f64_dot_ptr") ||
-			alEqual(rtName, "rt_ffi_scan_copy_json_str") ||
-			alEqual(rtName, "rt_ffi_parse_i64_to") ||
-			alEqual(rtName, "rt_ffi_read_leb128_to") ||
-			alEqual(rtName, "rt_ffi_read_zigzag_to") ||
-			alEqual(rtName, "rt_ffi_read_zigzag_array") ||
-			alEqual(rtName, "rt_ffi_parse_f64_to") ||
-			alEqual(rtName, "rt_ffi_write_leb128") ||
-			alEqual(rtName, "rt_ffi_write_zigzag") ||
-			alEqual(rtName, "rt_ffi_write_zigzag_from") ||
-			alEqual(rtName, "rt_ffi_write_zigzag_array") ||
-			alEqual(rtName, "rt_ffi_write_bytes") ||
-			alEqual(rtName, "rt_ffi_write_i64_dec") ||
-			alEqual(rtName, "rt_ffi_crc32c") ||
-			alEqual(rtName, "rt_ffi_xxh64") ||
-			alEqual(rtName, "rt_ffi_find_byte") ||
-			alEqual(rtName, "rt_ffi_write_i32_vec"))
-	}
+	return alAnd(
+		stringp(rtName),
+		func() any {
+			return alAnd(
+				stringEqAt(rtName, 0, "rt_ffi_"),
+				func() any {
+					return xaSetHas(
+						rtName,
+						" rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ",
+					)
+				},
+			)
+		},
+	)
 }
 
 // True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
