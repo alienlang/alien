@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -469,7 +469,11 @@ export function xaAirRtCompactElfAltsExt(uRefs: unknown, uAll: unknown, extraRoo
   const parP = al_or(xaAirRtRefsUseParP(uBoth), () => xaAirRtRefsUseParP(extraRoots));
   const tryP = (al_truthy(parP) ? parP : xaAirRtRefsUseTryP(uBoth));
   const cloP = (al_truthy(parP) ? parP : (al_truthy(tryP) ? tryP : xaAirRtRefsUseCloP(uBoth)));
-  const arenaP = (al_truthy(parP) ? parP : xaAirRtRefsUseArenaP(uBoth));
+  const arenaP = (
+    al_truthy(parP)
+      ? parP
+      : al_or(xaAirRtRefsUseArenaP(uBoth), () => xaAirRtRefsUseArenaP(extraRoots))
+  );
   const cliArgsP = al_or(xaAirRtInListP("rt_b_cli_args", uBoth), () => xaAirRtInListP("rt_clo_cli_args", uBoth));
   const allZeroEff = (
     al_truthy(allZeroP)
@@ -520,19 +524,7 @@ export function xaAirRtCompactElfAltsExt(uRefs: unknown, uAll: unknown, extraRoo
       ? a3c
       : cons(cons("rt_err_i64_msg", "rt_err_type"), a3c)
   );
-  const a3c2 = (
-    al_truthy(arenaP)
-      ? a3c1
-      : xaAppendFast(
-        [
-          cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
-          cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
-          cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
-          cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
-        ],
-        a3c1
-      )
-  );
+  const a3c2 = (al_truthy(arenaP) ? a3c1 : xaAppendFast(xaAirRtNoArenaElfAlts(), a3c1));
   const a3d = (al_truthy(tryP) ? a3c2 : cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a3c2));
   const ubits = xaAirRtDietScanBits(uBoth, 0n);
   const noConsts = (
@@ -1839,8 +1831,12 @@ export function xaAirRtMergeRoutineGroupsIndexed(groups: unknown): unknown {
   return xaAirRtEmitRoutineGroups(tail(indexed), head(indexed), null);
 }
 
-/** Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness. */
-export function xaAirRtRawWorklistIndexed(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown): unknown {
+/**
+ * Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
+ * Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
+ */
+// local
+function xaAirRtRawWorklistIndexedLoop(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown, cache: unknown): unknown {
   if ((wl === null)) {
     return visited;
   } else {
@@ -1849,25 +1845,32 @@ export function xaAirRtRawWorklistIndexed(wl: unknown, visited: unknown, aliasM:
     const canon = (stringp(sym_2) ? xaSbGetVal(sym_2, aliasM) : null);
     const key = ((canon === null) ? sym_2 : canon);
     if (((!stringp(key)) || al_truthy(xaSbHasP(key, visited)))) {
-      return xaAirRtRawWorklistIndexed(rest, visited, aliasM, bodyM, target, bcloTbl, index);
+      return xaAirRtRawWorklistIndexedLoop(rest, visited, aliasM, bodyM, target, bcloTbl, index, cache);
     } else {
       const visited1 = xaSbPut(key, true, visited);
       const deps = ((canon === null) ? null : xaAirM4bTmplDeps(index, canon, rest));
-      const next = ((canon === null) ? (() => {
+      if ((canon === null)) {
         const clo = (
           ((al_len(key) >= 7n) && al_equal(al_sub(key, 0n, 7n), "rt_clo_"))
             ? xaSbGetVal(key, bcloTbl)
             : null
         );
-        if ((clo === null)) {
-          return xaAirRtTrampDeps(key, rest);
-        } else {
-          return cons(head(clo), rest);
-        }
-      })() : (al_truthy(deps) ? tail(deps) : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(xaSbGetVal(canon, bodyM)), target, bcloTbl, rest)));
-      return xaAirRtRawWorklistIndexed(next, visited1, aliasM, bodyM, target, bcloTbl, index);
+        const next = ((clo === null) ? xaAirRtTrampDeps(key, rest) : cons(head(clo), rest));
+        return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, cache);
+      } else if (al_truthy(deps)) {
+        return xaAirRtRawWorklistIndexedLoop(tail(deps), visited1, aliasM, bodyM, target, bcloTbl, index, cache);
+      } else {
+        const bc = xaAirRtW1nExpandLazyBodyCached(xaSbGetVal(canon, bodyM), cache);
+        const next = xaAirRtRawScanBody(head(bc), target, bcloTbl, rest);
+        return xaAirRtRawWorklistIndexedLoop(next, visited1, aliasM, bodyM, target, bcloTbl, index, tail(bc));
+      }
     }
   }
+}
+
+/** Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise. */
+export function xaAirRtRawWorklistIndexed(wl: unknown, visited: unknown, aliasM: unknown, bodyM: unknown, target: unknown, bcloTbl: unknown, index: unknown): unknown {
+  return xaAirRtRawWorklistIndexedLoop(wl, visited, aliasM, bodyM, target, bcloTbl, index, null);
 }
 
 /** Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF. */
@@ -1965,12 +1968,12 @@ export function xaAirRtBcloRefsFromLists(fnLists: unknown, dataLists: unknown): 
   return reverse(tail(r1));
 }
 
-/** Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through. */
+/** Map routine names (a template-selected runtime carries names) back to their merged lazy forms; forms pass through. */
 export function xaAirRtNamedForms(rforms: unknown): unknown {
   if (((rforms === null) || (!stringp(head(rforms))))) {
     return rforms;
   } else {
-    return xaAirRtNamesToForms(rforms, xaAirRtIndexFormsByName(xaAirRtFullMergedForms(), new Map()), null);
+    return xaAirRtNamesToForms(rforms, xaAirRtIndexFormsByName(xaAirRtFullMergedFormsLazy(), new Map()), null);
   }
 }
 
