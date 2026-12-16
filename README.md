@@ -1039,9 +1039,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - **1,932** negative MIR exploit tests (`1,058` x86-64 + `874` AArch64)
   - **200k-step** differential fuzzer
 
-![AlienOS Bare-Metal /dev/kvm Boot & Hardware Desktop Capture](docs/assets/alien-os-metal-boot-showcase.gif)
+![AlienOS vs. Linux: 1:1 Real-Time Bare-Metal /dev/kvm Boot Comparison](docs/assets/alien-os-metal-boot-showcase.gif)
 
-*Live bare-metal `/dev/kvm` capture (`640x400`, [`render_metal_boot_gif.aln`](examples/alien_os/desktop_hw/render_metal_boot_gif.aln)): Xen PVH / Multiboot2 cold boot (**2.54 ms** cold, **0.28 ms** warm dirty-page reset = **5.38x** Linux `unshare`), `COM1` Ring-3 ELF64 W^X & VirtIO-Blk shell, and live `1280x800` VirtIO-GPU hardware scanout (`AlienPic` Ring-3 CR3 isolation, Ring-0 Secure Consent, TPM 2.0 CRB NV anti-rollback, SAK lock blanking, and rogue `#PF` quarantine).*
+*1:1 real-time bare-metal `/dev/kvm` side-by-side comparison (`800x440`, [`render_metal_boot_gif.aln`](examples/alien_os/desktop_hw/render_metal_boot_gif.aln)) on the same AMD EPYC Genoa CPU: AlienOS boots to its Ring-3 shell in **2.54 ms** (**0.28 ms** warm reset) and brings up its live `1280x800` VirtIO-GPU hardware desktop + TPM 2.0 CRB + Ring-0 Consent + SAK Lock (`174 ms`, `8/8` scenarios) while a minimal `3.9 MB` Linux `7.1` kernel (`quiet`, `pci=off`, `acpi=off`, CMOS RTC emulated, `9.5 KB` `/init`) is still decompressing and takes **1,257 ms** (**495x** slower; **330 ms** / **130x** slower post-decompression init alone) to reach text-only `/init`.**2.54 ms** cold, **0.28 ms** warm dirty-page reset = **5.38x** Linux `unshare`), `COM1` Ring-3 ELF64 W^X & VirtIO-Blk shell, and live `1280x800` VirtIO-GPU hardware scanout (`AlienPic` Ring-3 CR3 isolation, Ring-0 Secure Consent, TPM 2.0 CRB NV anti-rollback, SAK lock blanking, and rogue `#PF` quarantine).*
 
 ![AlienOS Desktop Shell: Interactive T3-Wasm Capture](docs/assets/alien-os-desktop-showcase.gif)
 
