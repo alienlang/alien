@@ -397,35 +397,52 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 #### Alien-ML Quantized Inference, Radix Prefix Cache & CoW Fork (`llama`, 2L / `d=128`)
 
 - **FP32:**
-  - **Metric:** 0.14 ms TTFT / 0.03 ms TPOT (29,215 tok/s)
-  - **Storage / Speedup:** 1,152 KiB (1.00x)
+  - **TTFT:** 0.15 ms
+  - **TPOT:** 0.04 ms
+  - **Decode:** 28,384 tok/s
+  - **Weights:** 1,152 KiB
+  - **Compression:** 1.00x
   - **Notes:** Baseline weights
 - **Q8_0:**
-  - **Metric:** 0.16 ms TTFT / 0.03 ms TPOT (36,326 tok/s)
-  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **TTFT:** 0.14 ms
+  - **TPOT:** 0.03 ms
+  - **Decode:** 35,792 tok/s
+  - **Weights:** 296 KiB
+  - **Compression:** 3.89x
   - **Notes:** 74% smaller linear weights
 - **Q8_VNNI:**
-  - **Metric:** 0.11 ms TTFT / 0.02 ms TPOT (**45,320 tok/s**)
-  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **TTFT:** 0.12 ms
+  - **TPOT:** 0.02 ms
+  - **Decode:** **42,551 tok/s**
+  - **Weights:** 296 KiB
+  - **Compression:** 3.89x
   - **Notes:** AVX-512 VNNI int8 path
 - **Q4_G32:**
-  - **Metric:** 0.15 ms TTFT / 0.03 ms TPOT (33,845 tok/s)
-  - **Storage / Speedup:** **180 KiB (6.40x)**
+  - **TTFT:** 0.15 ms
+  - **TPOT:** 0.03 ms
+  - **Decode:** 32,540 tok/s
+  - **Weights:** **180 KiB**
+  - **Compression:** **6.40x**
   - **Notes:** 84% smaller linear weights
 - **Radix Prefix Cache (32-tok prefix):**
-  - **Metric:** 0.62 ms cold -> **0.08 ms** warm TTFT
-  - **Storage / Speedup:** **8.12x faster**
-  - **Notes:** 88% lower warm TTFT
+  - **Cold TTFT:** 0.60 ms
+  - **Warm TTFT:** **0.08 ms**
+  - **Speedup:** **7.43x faster**
+  - **Notes:** 87% lower warm TTFT
 - **CoW Fork Rollouts (4x8 tok, 23 shared):**
-  - **Metric:** 1.51 ms indep -> **1.08 ms** fork
-  - **Storage / Speedup:** **1.39x faster**
+  - **Independent:** 1.43 ms
+  - **Fork:** **1.08 ms**
+  - **Speedup:** **1.33x faster**
   - **Notes:** Copy-on-write KV sharing
 - **Speculative Decode (Q4 draft `k=4` -> FP32):**
-  - **Metric:** 1.27 ms vs **0.76 ms** FP32 ref (12 tok)
-  - **Storage / Speedup:** 0.60x
-  - **Notes:** Exact speculative-decode parity verified
+  - **Speculative:** 0.74 ms (12 tok)
+  - **FP32 ref:** **0.55 ms**
+  - **Speedup:** 0.75x
+  - **Notes:** Exact speculative-decode parity verified (Active WIP)
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `6c67009c2`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+- **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results.json`)
+- **Peak inference tensor pool:** `6.94 MiB`
+- **Active handles after all benchmarks:** `0` (0 leaks)
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 </details>
@@ -436,7 +453,11 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **8.12x** with radix prefix caching (`0.08` vs `0.62 ms`), and speeds up CoW fork rollouts by **1.39x** (`1.08` vs `1.51 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` trials, fork median of `5` trials; radix/spec rows are single-trial, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML:
+
+- shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`).
+- accelerates warm TTFT by **7.43x** with radix prefix caching (`0.08` vs `0.60 ms`).
+- speeds up CoW fork rollouts by **1.33x** (`1.08` vs `1.43 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
@@ -555,6 +576,50 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 
 - **Overall 144-cell same-precision scorecard**: **140 / 144 Alien wins (`97.2%`)** against PyTorch oneDNN and `torch.compile`.
 - **100% clean sweeps**: All `BF16` cells (`40/40`), all `Q8_VNNI` cells (`24/24`), all `Q4_G32` cells (`16/16`), and all `B=4` continuous-batching cells (`32/32`).
+- **GGUF `Q8_0`/`Q4_0` CPU Inference vs. `llama.cpp`** (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, 5 interleaved reps; exact per-rep fractional `loadavg`, `reproduce_command`, and provenance in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json)):
+  - `Q8_0` decode `1T`: **1.49x** (`27.3` vs `18.4 tok/s`).
+  - `Q8_0` decode `8T`: **1.32x** (`121.6` vs `92.1 tok/s`).
+  - `Q8_0` decode `16T`: **1.15x** (`165.3` vs `143.1 tok/s`).
+  - `Q8_0` prefill `16T`: **3.05x** (`2,455.5` vs `805.9 tok/s`).
+  - `Q8_0` prefill range (`1T-16T`): **3.05x-3.97x**.
+  - `Q8_0` load `16T`: `153.6 ms`.
+  - `Q8_0` load `8T`: `162.6 ms`.
+  - `Q8_0` RSS `16T`: `1,321.0` vs `1,345.5 MiB` (`~same`).
+  - `Q4_0` decode `1T`: **1.76x** (`46.3` vs `26.2 tok/s`).
+  - `Q4_0` decode `8T`: **1.34x** (`203.9` vs `151.8 tok/s`).
+  - `Q4_0` decode `16T`: **1.06x** (`208.8` vs `196.5 tok/s`).
+  - `Q4_0` prefill `16T`: **1.86x** (`2,521.4` vs `1,354.3 tok/s`).
+  - `Q4_0` prefill range (`1T-16T`): **1.86x-2.05x**.
+  - `Q4_0` load `16T`: `99.6 ms`.
+  - `Q4_0` load `8T`: `113.5 ms`.
+  - `Q4_0` RSS `16T`: `732.5` vs `1,420.5 MiB` (`~half`).
+- **Lossless CPU speculative decoding on synthetic Llama-3.2-shaped weights (`k=4`, `exact_parity=true`, cold KV reset, 5 steady-state warmups, median of 5 interleaved reps vs shared single-call persistent-pool FP32 ref `k_draft=0`)**:
+  - `1B 16T ggml_q8_0 -> fp32`:
+    - Speedup: **1.17x** (`242.8` vs `283.2 ms`).
+    - Acceptance: `11/13` draft tokens.
+  - `1B 8T ggml_q8_0 -> fp32`:
+    - Speedup: **1.05x** (`369.7` vs `388.7 ms`).
+    - Acceptance: `11/13` draft tokens.
+  - `3B 16T ggml_q8_0 -> fp32` (Active WIP):
+    - Speedup: `0.96x` (`767.3` vs `738.2 ms`).
+    - Acceptance: `8/16` draft tokens.
+  - `3B 8T ggml_q8_0 -> fp32` (Active WIP):
+    - Speedup: `0.80x` (`1,234.9` vs `992.9 ms`).
+    - Acceptance: `8/16` draft tokens.
+  - `1B 16T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.71x` (`401.1` vs `283.2 ms`).
+    - Acceptance: `4/14` draft tokens.
+  - `1B 8T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.68x` (`567.5` vs `388.7 ms`).
+    - Acceptance: `4/14` draft tokens.
+  - `3B 16T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.79x` (`939.8` vs `738.2 ms`).
+    - Acceptance: `0/7` draft tokens.
+  - `3B 8T q4_g32 -> fp32` (Active WIP):
+    - Speedup: `0.73x` (`1,358.6` vs `992.9 ms`).
+    - Acceptance: `0/7` draft tokens.
+- **Compact 2-layer speculative decode smoke ([`bench/ml/results.json`](../bench/ml/results.json), single timed trial)**:
+  - `q4_g32 -> fp32`: `0.75x` (`0.74` vs `0.55 ms`, `exact_parity=true`, Active WIP).
 
 <details>
 <summary>Full 192-vCPU AMD EPYC-Genoa scale LLM inference table</summary>
@@ -590,12 +655,12 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 
 </details>
 
-*Honest accounting of the 4 remaining losses out of 144 cells (`q8_0` is scored against same-precision PyTorch `int8`):*
+*Honest accounting of the 4 remaining losses out of 144 cells (`q8_0` is scored against same-precision PyTorch `int8`; all 4 are Active WIP, optimization in progress):*
 
-- **`3B 8T B=1 q8_0` (FP32-activation) TTFT**: `167.48` vs `139.94 ms` PyTorch `int8` (`+19.7%`); Alien `q8_vnni` runs `64.28 ms` (**2.18x** faster than PyTorch `int8` and **1.57x** faster than `int8_onednn_head`).
-- **`3B 16T B=1 fp32` TPOT**: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`).
-- **`3B 16T` continuous-batch `B=1 fp32` step**: `76.36` vs `72.17 ms` (`+5.8%`).
-- **`1B 16T` continuous-batch `B=1 fp32` step**: `32.57` vs `28.87 ms` (`+12.8%` step latency / `-11.3%` throughput).
+- **`3B 8T B=1 q8_0` (FP32-activation) TTFT**: `167.48` vs `139.94 ms` PyTorch `int8` (`+19.7%`, Active WIP).
+- **`3B 16T B=1 fp32` TPOT**: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`, Active WIP).
+- **`3B 16T` continuous-batch `B=1 fp32` step**: `76.36` vs `72.17 ms` (`+5.8%`, Active WIP).
+- **`1B 16T` continuous-batch `B=1 fp32` step**: `32.57` vs `28.87 ms` (`+12.8%` step latency, Active WIP).
 
 ### 5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload
 

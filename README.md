@@ -301,7 +301,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 318 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 319 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving (A100, 2xH100 & 4xB300 Blackwell, full numerical parity):**
   - **Single-GPU A100:** **1.05x-4.32x** faster Llama-3 than PyTorch `gpt-fast` (60 wins, 0 losses), **1.69x** faster `Gemma-4-31B` NVFP4 (`1.95x` less VRAM), and **2.06x** faster `GPT-OSS-120B` MXFP4 ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
@@ -321,7 +321,13 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **GPU GBDT:** **3.05x-218.2x** faster training (`48.2 ms/tree` at 5M rows) and **11.6x-73.6x** faster 100-tree inference than CatBoost, LightGBM, and XGBoost ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **Multimodal ([results](bench/ml/results_a100_multimodal_oss.json)):** **11.8x-22.2x** faster Whisper Large v3, **1.13x-1.82x** faster Qwen3-VL ViT, and **1.07x-1.29x** faster Flux.1-Schnell than PyTorch
 - **CPU Inference & Training:**
-  - **1.08x-4.27x** faster GGUF inference than `llama.cpp` at roughly half the RAM, and **1.07x-2.70x** faster Llama-3 serving than PyTorch (`70.0 tok/s` `Q4_G32`)
+  - GGUF `Q8_0` vs `llama.cpp` decode: **1.15x-1.49x** faster (`1T-16T`)
+  - GGUF `Q8_0` vs `llama.cpp` prefill: **3.05x-3.97x** faster
+  - GGUF `Q8_0` vs `llama.cpp` memory: `~same` RSS (`1,321.0` vs `1,345.5 MiB` at `16T`)
+  - GGUF `Q4_0` vs `llama.cpp` decode: **1.06x-1.76x** faster (`1T-16T`)
+  - GGUF `Q4_0` vs `llama.cpp` prefill: **1.86x-2.05x** faster
+  - GGUF `Q4_0` vs `llama.cpp` memory: `~half` RSS (`732.5` vs `1,420.5 MiB` at `16T`)
+  - Llama-3 vs PyTorch: **1.07x-2.70x** faster serving (`70.0 tok/s` `Q4_G32`)
   - **3.01x** faster MiniGPT training and **2.79x** faster GPT-2 decode on CPU than PyTorch
 - **Direct GPU Backends & Machine-Checked Safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
