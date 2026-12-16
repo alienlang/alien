@@ -1340,6 +1340,7 @@ func xavRtI64UnboxP(_ tgt: Any?) -> Any? {
         tgt == "rt_ffi_set_last_err" ||
         tgt == "rt_ffi_clear_last_err" ||
         tgt == "rt_ffi_set_last_err_val" ||
+        tgt == "rt_ffi_set_last_err_val_h" ||
         (stringp(tgt) && (stringEqAt(tgt, 0, "rt_ffi_val_to_")) != nil) ||
         xavAmirVecScratchSize(tgt) > 0)
 }

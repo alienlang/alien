@@ -1518,10 +1518,14 @@ pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
                                                                                                                                                                         if (tgt == "rt_ffi_set_last_err_val") {
                                                                                                                                                                             true
                                                                                                                                                                         } else {
-                                                                                                                                                                            al_or(
-                                                                                                                                                                                (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
-                                                                                                                                                                                || (xav_amir_vec_scratch_size(tgt) > 0)
-                                                                                                                                                                            )
+                                                                                                                                                                            if (tgt == "rt_ffi_set_last_err_val_h") {
+                                                                                                                                                                                true
+                                                                                                                                                                            } else {
+                                                                                                                                                                                al_or(
+                                                                                                                                                                                    (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
+                                                                                                                                                                                    || (xav_amir_vec_scratch_size(tgt) > 0)
+                                                                                                                                                                                )
+                                                                                                                                                                            }
                                                                                                                                                                         }
                                                                                                                                                                     }
                                                                                                                                                                 }

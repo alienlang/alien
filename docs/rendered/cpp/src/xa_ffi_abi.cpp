@@ -1168,7 +1168,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ((!al_truthy(xa_tgt_wasm_p(tgt_desc))) && (!al_truthy(xa_tgt_win64_abi_p(tgt_desc)))));
 }
 
-/// Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+/// Return the 19 logical C lifecycle export names (6 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
 [[nodiscard]] AlVal xa_ffi_lifecycle_names(auto lib_pfx) {
   return xa_append_fast(
     xa_ffi_lifecycle_names_core(lib_pfx),
@@ -1190,7 +1190,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+/// Target-aware lifecycle export list: 19 names on POSIX native targets, 6 core names on Win64 and Wasm32.
 [[nodiscard]] AlVal xa_ffi_lifecycle_names_for_tgt(auto lib_pfx, auto tgt_desc) {
   if (al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc))) {
     return xa_ffi_lifecycle_names(lib_pfx);
@@ -3157,7 +3157,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_ffi_emit_header_for_tgt(exports, externs, lib_pfx, nullptr);
 }
 
-/// Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+/// Emit a deterministic, C99/C++-compatible header declaring the 6 lifecycle exports and every `(export-c ...)` entry.
 [[nodiscard]] AlVal xa_ffi_emit_header(auto exports, auto lib_pfx) {
   return xa_ffi_emit_header_ext(exports, nullptr, lib_pfx);
 }

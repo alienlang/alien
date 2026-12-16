@@ -2335,10 +2335,17 @@ private func xaAirRtPalFfiHandlesRw() -> Any? {
                                     ["load", "i64", ["i64->ptr", "sb"], 8]
                                 ],
                                 [
-                                    "$x9",
-                                    ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
-                                    ["$x50", "sb", 0, [nil]],
-                                    ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                    "impl",
+                                    ["wasm32", ["$x50", "sb", 0, [nil]]],
+                                    [
+                                        "portable",
+                                        [
+                                            "$x9",
+                                            ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
+                                            ["$x50", "sb", 0, [nil]],
+                                            ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                        ]
+                                    ]
                                 ],
                                 ["$x45", "sb", 8, ["or", ["and", "meta", -5], 2]],
                                 ["set!", "lm", ["and", "lm", ["xor", ["shl", 1, "i"], -1]]]
@@ -2543,10 +2550,17 @@ private func xaAirRtPalFfiHandlesRw() -> Any? {
                                 ]
                             ],
                             [
-                                "$x9",
-                                ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
-                                ["$x50", "sb", 0, "v"],
-                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", ["val->i64", "v"]]
+                                "impl",
+                                ["wasm32", ["$x50", "sb", 0, "v"]],
+                                [
+                                    "portable",
+                                    [
+                                        "$x9",
+                                        ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
+                                        ["$x50", "sb", 0, "v"],
+                                        ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", ["val->i64", "v"]]
+                                    ]
+                                ]
                             ],
                             ["ret", ["fix-word", 8]]
                         ]
@@ -2677,10 +2691,17 @@ private func xaAirRtPalFfiHandlesCtl() -> Any? {
                                 ]
                             ],
                             [
-                                "$x9",
-                                ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
-                                ["$x50", "sb", 0, "v"],
-                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", ["val->i64", "v"]]
+                                "impl",
+                                ["wasm32", ["$x50", "sb", 0, "v"]],
+                                [
+                                    "portable",
+                                    [
+                                        "$x9",
+                                        ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
+                                        ["$x50", "sb", 0, "v"],
+                                        ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", ["val->i64", "v"]]
+                                    ]
+                                ]
                             ],
                             ["$x45", "sb", 8, ["and", "meta", -5]],
                             [
@@ -2739,10 +2760,17 @@ private func xaAirRtPalFfiHandlesCtl() -> Any? {
                                 ["fix-word", 0]
                             ],
                             [
-                                "$x9",
-                                ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
-                                ["$x50", "sb", 0, [nil]],
-                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                "impl",
+                                ["wasm32", ["$x50", "sb", 0, [nil]]],
+                                [
+                                    "portable",
+                                    [
+                                        "$x9",
+                                        ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
+                                        ["$x50", "sb", 0, [nil]],
+                                        ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                    ]
+                                ]
                             ],
                             ["$x45", "sb", 8, ["or", ["and", "meta", -5], 2]],
                             [
@@ -2812,10 +2840,17 @@ private func xaAirRtPalFfiHandlesCtl() -> Any? {
                                 ["fix-word", 0]
                             ],
                             [
-                                "$x9",
-                                ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
-                                ["$x50", "sb", 0, [nil]],
-                                ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                "impl",
+                                ["wasm32", ["$x50", "sb", 0, [nil]]],
+                                [
+                                    "portable",
+                                    [
+                                        "$x9",
+                                        ["prev", ["load", "i64", ["i64->ptr", "sb"], 0]],
+                                        ["$x50", "sb", 0, [nil]],
+                                        ["call-void", "rt_lib_drop_idle_if_ten", "tc", "prev", 7]
+                                    ]
+                                ]
                             ],
                             ["$x45", "sb", 8, ["and", "meta", -8]],
                             [

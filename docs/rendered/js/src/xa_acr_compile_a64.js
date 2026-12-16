@@ -1453,11 +1453,15 @@ function xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nursery
       const exps = (pairp(ffi) ? tail(ffi) : null);
       const cbs = xaFfiCollectCallbacks(cmod0b);
       const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
+      const htakeP = xaObjRefsUseHtakeP(uRefs, bcloFlbls);
       const ebRoots = (al_truthy(libP1) ? xaFfiEbRtRoots() : null);
       const extraRoots = xaObjA64DarwinMainRoots(
         appleP,
         libP1,
-        xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
+        xaAppendFast(
+          (al_truthy(htakeP) ? ["rt_ffi_set_last_err_val_h"] : null),
+          xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
+        )
       );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);
@@ -1484,11 +1488,20 @@ function xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nursery
         xaAcrA64GcRunGate(xaObjA64RtTramps(pthreadP, (al_truthy(libP1) ? libP1 : hasFfi)), null, null),
         tail(pswap)
       );
-      const expIr = xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null);
-      const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b));
+      const expIr = xaObjA64UseErrH(
+        htakeP,
+        xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null)
+      );
+      const cbIr = xaObjA64UseErrH(
+        htakeP,
+        xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
+      );
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
       const mainIr0 = (al_truthy(libP1) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
-      const entryIr = (al_truthy(libP1) ? xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
+      const entryIr = xaObjA64UseErrH(
+        htakeP,
+        (al_truthy(libP1) ? xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), null) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0))
+      );
       const codeAll = xaObjFlattenIrsRev(
         [
           entryIr,

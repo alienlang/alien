@@ -3343,9 +3343,9 @@ xal_ext_ensure_obj(Target, TopoIdxs, Fvec, OrdHashes, SrcMap, Compiler, TcMode, 
 % -spec xal_ext_link_plan_json(string(), string(), string(), integer(), integer(), boolean(), boolean()) -> string().
 xal_ext_link_plan_json(Target, OutPath, ObjPath, ParseHits, ParseMisses, ObjHit, DbgP) ->
     Cmd = case (Target =:= "aarch64-apple-ios") of
-        true -> ["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", OutPath];
+        true -> ["clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", OutPath];
         false -> case (Target =:= "aarch64-apple-ios-sim") of
-            true -> ["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", OutPath];
+            true -> ["clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", OutPath];
             false -> case al_truthy(DbgP) of
                 true -> [
                     "lld-link",

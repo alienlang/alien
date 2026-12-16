@@ -3060,10 +3060,17 @@ fn xa_air_rt_pal_ffi_handles_rw() -> Val {
                                     vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 8]
                                 ],
                                 vec![
-                                    sym("$x9"),
-                                    vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
-                                    vec![sym("$x50"), sym("sb"), 0, vec![None]],
-                                    vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                    sym("impl"),
+                                    vec![sym("wasm32"), vec![sym("$x50"), sym("sb"), 0, vec![None]]],
+                                    vec![
+                                        sym("portable"),
+                                        vec![
+                                            sym("$x9"),
+                                            vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
+                                            vec![sym("$x50"), sym("sb"), 0, vec![None]],
+                                            vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                        ]
+                                    ]
                                 ],
                                 vec![sym("$x45"), sym("sb"), 8, vec![sym("or"), vec![sym("and"), sym("meta"), -5], 2]],
                                 vec![
@@ -3370,15 +3377,22 @@ fn xa_air_rt_pal_ffi_handles_rw() -> Val {
                                 ]
                             ],
                             vec![
-                                sym("$x9"),
-                                vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
-                                vec![sym("$x50"), sym("sb"), 0, sym("v")],
+                                sym("impl"),
+                                vec![sym("wasm32"), vec![sym("$x50"), sym("sb"), 0, sym("v")]],
                                 vec![
-                                    sym("call-void"),
-                                    "rt_lib_drop_idle_if_ten",
-                                    sym("tc"),
-                                    sym("prev"),
-                                    vec![sym("val->i64"), sym("v")]
+                                    sym("portable"),
+                                    vec![
+                                        sym("$x9"),
+                                        vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
+                                        vec![sym("$x50"), sym("sb"), 0, sym("v")],
+                                        vec![
+                                            sym("call-void"),
+                                            "rt_lib_drop_idle_if_ten",
+                                            sym("tc"),
+                                            sym("prev"),
+                                            vec![sym("val->i64"), sym("v")]
+                                        ]
+                                    ]
                                 ]
                             ],
                             vec![sym("ret"), vec![sym("fix-word"), 8]]
@@ -3575,15 +3589,22 @@ fn xa_air_rt_pal_ffi_handles_ctl() -> Val {
                                 ]
                             ],
                             vec![
-                                sym("$x9"),
-                                vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
-                                vec![sym("$x50"), sym("sb"), 0, sym("v")],
+                                sym("impl"),
+                                vec![sym("wasm32"), vec![sym("$x50"), sym("sb"), 0, sym("v")]],
                                 vec![
-                                    sym("call-void"),
-                                    "rt_lib_drop_idle_if_ten",
-                                    sym("tc"),
-                                    sym("prev"),
-                                    vec![sym("val->i64"), sym("v")]
+                                    sym("portable"),
+                                    vec![
+                                        sym("$x9"),
+                                        vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
+                                        vec![sym("$x50"), sym("sb"), 0, sym("v")],
+                                        vec![
+                                            sym("call-void"),
+                                            "rt_lib_drop_idle_if_ten",
+                                            sym("tc"),
+                                            sym("prev"),
+                                            vec![sym("val->i64"), sym("v")]
+                                        ]
+                                    ]
                                 ]
                             ],
                             vec![sym("$x45"), sym("sb"), 8, vec![sym("and"), sym("meta"), -5]],
@@ -3676,10 +3697,17 @@ fn xa_air_rt_pal_ffi_handles_ctl() -> Val {
                                 vec![sym("fix-word"), 0]
                             ],
                             vec![
-                                sym("$x9"),
-                                vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
-                                vec![sym("$x50"), sym("sb"), 0, vec![None]],
-                                vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                sym("impl"),
+                                vec![sym("wasm32"), vec![sym("$x50"), sym("sb"), 0, vec![None]]],
+                                vec![
+                                    sym("portable"),
+                                    vec![
+                                        sym("$x9"),
+                                        vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
+                                        vec![sym("$x50"), sym("sb"), 0, vec![None]],
+                                        vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                    ]
+                                ]
                             ],
                             vec![sym("$x45"), sym("sb"), 8, vec![sym("or"), vec![sym("and"), sym("meta"), -5], 2]],
                             vec![
@@ -3782,10 +3810,17 @@ fn xa_air_rt_pal_ffi_handles_ctl() -> Val {
                                 vec![sym("fix-word"), 0]
                             ],
                             vec![
-                                sym("$x9"),
-                                vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
-                                vec![sym("$x50"), sym("sb"), 0, vec![None]],
-                                vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                sym("impl"),
+                                vec![sym("wasm32"), vec![sym("$x50"), sym("sb"), 0, vec![None]]],
+                                vec![
+                                    sym("portable"),
+                                    vec![
+                                        sym("$x9"),
+                                        vec![sym("prev"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 0]],
+                                        vec![sym("$x50"), sym("sb"), 0, vec![None]],
+                                        vec![sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                    ]
+                                ]
                             ],
                             vec![sym("$x45"), sym("sb"), 8, vec![sym("and"), sym("meta"), -8]],
                             vec![

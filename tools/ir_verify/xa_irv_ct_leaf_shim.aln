@@ -653,7 +653,7 @@
          (cond
            ((eq sub 'entry) nil)
            ((and (equal tnm "__xa_a64_tramp_tc_rest") (or (eq sub 'exit) (eq sub 'catch-r))) 'tc-rest)
-           ((and (equal tnm "rt_ffi_set_last_err_val") (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-err)
+           ((and (or (equal tnm "rt_ffi_set_last_err_val") (equal tnm "rt_ffi_set_last_err_val_h")) (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-err)
            ((and (equal tnm "rt_arena_unwind_to_depth") (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-arena)
            ((equal tnm "rt_ffi_cleanup_unwind") 'cleanup-unw)
            ((and (equal tnm "rt_lib_exit_maybe_trim") (eq sub 'exit)) 'cleanup-trim)
@@ -670,7 +670,7 @@
       ((equal tnm "rt_ffi_val_to_i64") 'ffi-unbox)
       ((and (not (null row)) (equal tnm (nth 2 row)))
        (if (or (xav-str-ends-with-p tnm "-open") (xav-str-ends-with-p tnm "-open-noclobb")) 'export-open 'export))
-      ((equal tnm "rt_ffi_set_last_err_val") 'cleanup-err)
+      ((or (equal tnm "rt_ffi_set_last_err_val") (equal tnm "rt_ffi_set_last_err_val_h")) 'cleanup-err)
       ((equal tnm "rt_arena_unwind_to_depth") 'cleanup-arena)
       ((equal tnm "rt_ffi_cleanup_unwind") 'cleanup-unw)
       (t nil))))

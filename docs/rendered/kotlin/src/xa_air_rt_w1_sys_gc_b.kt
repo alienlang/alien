@@ -1726,11 +1726,31 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
                 listOf("tc-store", "gc-bytes-live", "live_o"),
                 alUnquoteSplice(xaAirRtGcForm(3L, null, null)),
                 listOf(
-                    "if",
-                    listOf("u<", "live_t", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L)),
-                    listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L, "live_t")
-                ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73832L)), 0L, 0L)
+                    "let*",
+                    listOf(
+                        listOf("ir", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L)),
+                        listOf("im", "i64", listOf("and", "ir", 281474976710655L)),
+                        listOf(
+                            "lt",
+                            "i64",
+                            listOf("if", listOf("u>", "live_t", 281474976710655L), 281474976710655L, "live_t")
+                        ),
+                        listOf(
+                            "nv",
+                            "i64",
+                            listOf(
+                                "or",
+                                listOf("if", listOf("u<", "lt", "im"), "lt", "im"),
+                                listOf("and", "ir", -9223372036854775808L)
+                            )
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", "ir", "nv"),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L, "nv")
+                    )
+                )
             )
         ),
         listOf("tc-store", "remset-count", 0L),

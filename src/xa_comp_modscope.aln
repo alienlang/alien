@@ -1001,7 +1001,7 @@
       ((= v 0) (cons (list 21) (cons (list 27 0 0) acc)))
       (t (cons (list 21) (cons (list 4 0 v) acc))))))
 
-;; Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+;; Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 (def- xa-obj-fs-x64-lifecycle (lib-pfx)
   (let ((pfx (if (stringp lib-pfx) lib-pfx "")))
     (list
@@ -1553,7 +1553,7 @@
        (cons '(ret) (cons '(fmov-dx 0 0) (cons '(movz 0 0 0) acc))))
       (t (cons '(ret) (xa-be-a64-emit-imm64-onto 0 v acc))))))
 
-;; Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+;; Emit the 6 core AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 (def- xa-obj-fs-a64-lifecycle (lib-pfx)
   (let ((pfx (if (stringp lib-pfx) lib-pfx "")))
     (list (list 'lbl (cat pfx "alien_abi_version")) '(movz 0 1 0) '(ret)

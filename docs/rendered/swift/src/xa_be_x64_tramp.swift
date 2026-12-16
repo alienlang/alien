@@ -307,7 +307,7 @@ func xaBeX64EmitEbLifecycleWrappers(_ pfx: Any?) -> Any? {
     ]
 }
 
-/// Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
+/// Emit the 6 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`.
 func xaBeX64EmitLibLifecycleWrappersOpt(_ libPfx: Any?, _ ebP: Any?) -> Any? {
     let pfx = (stringp(libPfx) ? libPfx : "")
     return xaAppendFast(
@@ -572,7 +572,7 @@ private func xaBeX64EmitGsRunTrimGc() -> Any? {
     ]
 }
 
-/// Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+/// Compatibility wrapper emitting all 19 x86-64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 func xaBeX64EmitLibLifecycleWrappers(_ libPfx: Any?) -> Any? {
     return xaBeX64EmitLibLifecycleWrappersOpt(libPfx, true)
 }

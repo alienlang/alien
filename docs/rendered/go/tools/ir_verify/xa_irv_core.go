@@ -1644,9 +1644,14 @@ func xavRtI64UnboxP(tgt any) any {
 																																																																																				alEqual(tgt, "rt_ffi_set_last_err_val"),
 																																																																																				func() any {
 																																																																																					return alOr(
-																																																																																						alAnd(stringp(tgt), func() any { return stringEqAt(tgt, 0, "rt_ffi_val_to_") }),
+																																																																																						alEqual(tgt, "rt_ffi_set_last_err_val_h"),
 																																																																																						func() any {
-																																																																																							return (xavAmirVecScratchSize(tgt) > 0)
+																																																																																							return alOr(
+																																																																																								alAnd(stringp(tgt), func() any { return stringEqAt(tgt, 0, "rt_ffi_val_to_") }),
+																																																																																								func() any {
+																																																																																									return (xavAmirVecScratchSize(tgt) > 0)
+																																																																																								},
+																																																																																							)
 																																																																																						},
 																																																																																					)
 																																																																																				},

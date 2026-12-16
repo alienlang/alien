@@ -2750,10 +2750,17 @@ def xa_air_rt_pal_ffi_handles_rw():
                                     [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8]
                                 ],
                                 [
-                                    sym("$x9"),
-                                    [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
-                                    [sym("$x50"), sym("sb"), 0, [None]],
-                                    [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                    sym("impl"),
+                                    [sym("wasm32"), [sym("$x50"), sym("sb"), 0, [None]]],
+                                    [
+                                        sym("portable"),
+                                        [
+                                            sym("$x9"),
+                                            [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
+                                            [sym("$x50"), sym("sb"), 0, [None]],
+                                            [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                        ]
+                                    ]
                                 ],
                                 [sym("$x45"), sym("sb"), 8, [sym("or"), [sym("and"), sym("meta"), -5], 2]],
                                 [sym("set!"), sym("lm"), [sym("and"), sym("lm"), [sym("xor"), [sym("shl"), 1, sym("i")], -1]]]
@@ -3031,10 +3038,17 @@ def xa_air_rt_pal_ffi_handles_rw():
                                 ]
                             ],
                             [
-                                sym("$x9"),
-                                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
-                                [sym("$x50"), sym("sb"), 0, sym("v")],
-                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                                sym("impl"),
+                                [sym("wasm32"), [sym("$x50"), sym("sb"), 0, sym("v")]],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("$x9"),
+                                        [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
+                                        [sym("$x50"), sym("sb"), 0, sym("v")],
+                                        [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                                    ]
+                                ]
                             ],
                             [sym("ret"), [sym("fix-word"), 8]]
                         ]
@@ -3217,10 +3231,17 @@ def xa_air_rt_pal_ffi_handles_ctl():
                                 ]
                             ],
                             [
-                                sym("$x9"),
-                                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
-                                [sym("$x50"), sym("sb"), 0, sym("v")],
-                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                                sym("impl"),
+                                [sym("wasm32"), [sym("$x50"), sym("sb"), 0, sym("v")]],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("$x9"),
+                                        [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
+                                        [sym("$x50"), sym("sb"), 0, sym("v")],
+                                        [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                                    ]
+                                ]
                             ],
                             [sym("$x45"), sym("sb"), 8, [sym("and"), sym("meta"), -5]],
                             [
@@ -3304,10 +3325,17 @@ def xa_air_rt_pal_ffi_handles_ctl():
                                 [sym("fix-word"), 0]
                             ],
                             [
-                                sym("$x9"),
-                                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
-                                [sym("$x50"), sym("sb"), 0, [None]],
-                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                sym("impl"),
+                                [sym("wasm32"), [sym("$x50"), sym("sb"), 0, [None]]],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("$x9"),
+                                        [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
+                                        [sym("$x50"), sym("sb"), 0, [None]],
+                                        [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                    ]
+                                ]
                             ],
                             [sym("$x45"), sym("sb"), 8, [sym("or"), [sym("and"), sym("meta"), -5], 2]],
                             [
@@ -3402,10 +3430,17 @@ def xa_air_rt_pal_ffi_handles_ctl():
                                 [sym("fix-word"), 0]
                             ],
                             [
-                                sym("$x9"),
-                                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
-                                [sym("$x50"), sym("sb"), 0, [None]],
-                                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                sym("impl"),
+                                [sym("wasm32"), [sym("$x50"), sym("sb"), 0, [None]]],
+                                [
+                                    sym("portable"),
+                                    [
+                                        sym("$x9"),
+                                        [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0]],
+                                        [sym("$x50"), sym("sb"), 0, [None]],
+                                        [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7]
+                                    ]
+                                ]
                             ],
                             [sym("$x45"), sym("sb"), 8, [sym("and"), sym("meta"), -8]],
                             [

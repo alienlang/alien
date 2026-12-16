@@ -1082,8 +1082,11 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
                             (
                                 (lbl == "rt_ffi_set_last_err_val") ||
                                 (
-                                    (lbl == "rt_ffi_skip_json_ws") ||
-                                    ((lbl == "rt_ffi_span_eq") || ((lbl == "rt_ffi_state_get") || (lbl == "rt_ffi_state_set")))
+                                    (lbl == "rt_ffi_set_last_err_val_h") ||
+                                    (
+                                        (lbl == "rt_ffi_skip_json_ws") ||
+                                        ((lbl == "rt_ffi_span_eq") || ((lbl == "rt_ffi_state_get") || (lbl == "rt_ffi_state_set")))
+                                    )
                                 )
                             )
                         )
@@ -2409,6 +2412,7 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
                     0
                 } else if ((nm == "rt_ffi_secret_alloc") ||
                     (nm == "rt_ffi_set_last_err_val") ||
+                    (nm == "rt_ffi_set_last_err_val_h") ||
                     (nm == "rt_ffi_state_set")) {
                     1
                 } else if (nm == "rt_ffi_set_last_err") {

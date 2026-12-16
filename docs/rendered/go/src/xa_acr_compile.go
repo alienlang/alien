@@ -3162,11 +3162,15 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
 			cbs := xaFfiCollectCallbacks(cmod0b)
 			hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
+			htakeP := xaObjRefsUseHtakeP(uRefs, bcloFlbls)
 			extraRoots := xaAppendFast(
-				func() any { if pairp(exps) { return []any{"rt_lib_exit_maybe_trim"} }; return nil }(),
+				func() any { if alTruthy(htakeP) { return []any{"rt_ffi_set_last_err_val_h"} }; return nil }(),
 				xaAppendFast(
-					func() any { if alTruthy(libP) { return xaFfiEbRtRoots() }; return nil }(),
-					xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls)),
+					func() any { if pairp(exps) { return []any{"rt_lib_exit_maybe_trim"} }; return nil }(),
+					xaAppendFast(
+						func() any { if alTruthy(libP) { return xaFfiEbRtRoots() }; return nil }(),
+						xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls)),
+					),
 				),
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
@@ -3197,20 +3201,29 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 				xaAppendFast(xaAcrCGcRunGateX64(reverse(t3), nil, nil), alTail(pswap)),
 				rtMod,
 			)
-			expIr := xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs)
-			cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap)
+			expIr := xaObjX64UseErrH(
+				htakeP,
+				xaBeX64EmitExportCTrampsTd(exps, pfx, td1, fnLblMap, libP, userLfuncs, uIrs),
+			)
+			cbIr := xaObjX64UseErrH(
+				htakeP,
+				xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), td1, fnLblMap),
+			)
 			saP := xaObjSaAnchorP(libP, exps, cbs)
 			cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(true) }; return nil }()
 			mainIr0 := func() any { if alTruthy(libP) { return nil }; return xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), td1, nurseryBytes) }()
-			entryIr := func() any {
-				if alTruthy(libP) {
-					return xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), nil)
-				} else if alTruthy(saP) {
-					return xaObjX64SaAnchorMain(mainIr0, true)
-				} else {
-					return mainIr0
-				}
-			}()
+			entryIr := xaObjX64UseErrH(
+				htakeP,
+				func() any {
+					if alTruthy(libP) {
+						return xaAcrLibShutdownGateX64(xaBeX64EmitLibLifecycleWrappersTd(pfx, td1), nil)
+					} else if alTruthy(saP) {
+						return xaObjX64SaAnchorMain(mainIr0, true)
+					} else {
+						return mainIr0
+					}
+				}(),
+			)
 			codeAll := xaObjFlattenIrsRev(
 				[]any{
 					entryIr,

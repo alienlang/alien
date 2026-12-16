@@ -1352,7 +1352,7 @@ pub fn xcl_shim_call_kind(arch: String, pol: Val, tnm: Val) -> Val {
             None
         } else if ((tnm == "__xa_a64_tramp_tc_rest") && (al_eq(sub, sym("exit")) || al_eq(sub, sym("catch-r")))) {
             sym("tc-rest")
-        } else if ((tnm == "rt_ffi_set_last_err_val") &&
+        } else if (((tnm == "rt_ffi_set_last_err_val") || (tnm == "rt_ffi_set_last_err_val_h")) &&
             (al_eq(sub, sym("catch-f")) || al_eq(sub, sym("catch-r")))) {
             sym("cleanup-err")
         } else if ((tnm == "rt_arena_unwind_to_depth") &&
@@ -1392,7 +1392,7 @@ pub fn xcl_shim_call_kind(arch: String, pol: Val, tnm: Val) -> Val {
         } else {
             sym("export")
         }
-    } else if (tnm == "rt_ffi_set_last_err_val") {
+    } else if ((tnm == "rt_ffi_set_last_err_val") || (tnm == "rt_ffi_set_last_err_val_h")) {
         sym("cleanup-err")
     } else if (tnm == "rt_arena_unwind_to_depth") {
         sym("cleanup-arena")

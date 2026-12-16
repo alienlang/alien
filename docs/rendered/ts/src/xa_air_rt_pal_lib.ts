@@ -2813,10 +2813,17 @@ function xaAirRtPalFfiHandlesRw(): unknown {
                   [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8n]
                 ],
                 [
-                  sym("$x9"),
-                  [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
-                  [sym("$x50"), sym("sb"), 0n, [null]],
-                  [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                  sym("impl"),
+                  [sym("wasm32"), [sym("$x50"), sym("sb"), 0n, [null]]],
+                  [
+                    sym("portable"),
+                    [
+                      sym("$x9"),
+                      [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
+                      [sym("$x50"), sym("sb"), 0n, [null]],
+                      [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                    ]
+                  ]
                 ],
                 [sym("$x45"), sym("sb"), 8n, [sym("or"), [sym("and"), sym("meta"), -5n], 2n]],
                 [sym("set!"), sym("lm"), [sym("and"), sym("lm"), [sym("xor"), [sym("shl"), 1n, sym("i")], -1n]]]
@@ -3097,10 +3104,17 @@ function xaAirRtPalFfiHandlesRw(): unknown {
                 ]
               ],
               [
-                sym("$x9"),
-                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
-                [sym("$x50"), sym("sb"), 0n, sym("v")],
-                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                sym("impl"),
+                [sym("wasm32"), [sym("$x50"), sym("sb"), 0n, sym("v")]],
+                [
+                  sym("portable"),
+                  [
+                    sym("$x9"),
+                    [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
+                    [sym("$x50"), sym("sb"), 0n, sym("v")],
+                    [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                  ]
+                ]
               ],
               [sym("ret"), [sym("fix-word"), 8n]]
             ]
@@ -3284,10 +3298,17 @@ function xaAirRtPalFfiHandlesCtl(): unknown {
                 ]
               ],
               [
-                sym("$x9"),
-                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
-                [sym("$x50"), sym("sb"), 0n, sym("v")],
-                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                sym("impl"),
+                [sym("wasm32"), [sym("$x50"), sym("sb"), 0n, sym("v")]],
+                [
+                  sym("portable"),
+                  [
+                    sym("$x9"),
+                    [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
+                    [sym("$x50"), sym("sb"), 0n, sym("v")],
+                    [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), [sym("val->i64"), sym("v")]]
+                  ]
+                ]
               ],
               [sym("$x45"), sym("sb"), 8n, [sym("and"), sym("meta"), -5n]],
               [
@@ -3371,10 +3392,17 @@ function xaAirRtPalFfiHandlesCtl(): unknown {
                 [sym("fix-word"), 0n]
               ],
               [
-                sym("$x9"),
-                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
-                [sym("$x50"), sym("sb"), 0n, [null]],
-                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                sym("impl"),
+                [sym("wasm32"), [sym("$x50"), sym("sb"), 0n, [null]]],
+                [
+                  sym("portable"),
+                  [
+                    sym("$x9"),
+                    [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
+                    [sym("$x50"), sym("sb"), 0n, [null]],
+                    [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                  ]
+                ]
               ],
               [sym("$x45"), sym("sb"), 8n, [sym("or"), [sym("and"), sym("meta"), -5n], 2n]],
               [
@@ -3469,10 +3497,17 @@ function xaAirRtPalFfiHandlesCtl(): unknown {
                 [sym("fix-word"), 0n]
               ],
               [
-                sym("$x9"),
-                [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
-                [sym("$x50"), sym("sb"), 0n, [null]],
-                [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                sym("impl"),
+                [sym("wasm32"), [sym("$x50"), sym("sb"), 0n, [null]]],
+                [
+                  sym("portable"),
+                  [
+                    sym("$x9"),
+                    [sym("prev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 0n]],
+                    [sym("$x50"), sym("sb"), 0n, [null]],
+                    [sym("call-void"), "rt_lib_drop_idle_if_ten", sym("tc"), sym("prev"), 7n]
+                  ]
+                ]
               ],
               [sym("$x45"), sym("sb"), 8n, [sym("and"), sym("meta"), -8n]],
               [

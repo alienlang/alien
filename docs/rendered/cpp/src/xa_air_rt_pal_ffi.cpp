@@ -1384,7 +1384,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
-      sexp(al_sym("call-void"), "rt_ffi_handle_poison_busy"),
       sexp(
         al_sym("$x8"),
         sexp(
@@ -1433,6 +1432,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         )
       )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_ffi_set_last_err_val_h",
+      sexp(sexp(al_sym("v"), al_sym("val"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("call-void"), "rt_ffi_handle_poison_busy"),
+      sexp(al_sym("call-void"), "rt_ffi_set_last_err_val", al_sym("v"))
     ),
     sexp(
       al_sym("routine"),
@@ -7784,24 +7793,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
-        al_sym("$x9"),
+        al_sym("impl"),
         sexp(
-          al_sym("prev"),
-          sexp(al_sym("$x6"), sexp(al_sym("sym-addr"), "rt_ffi_state_root"), int64_t{0})
+          al_sym("wasm32"),
+          sexp(
+            al_sym("store"),
+            al_sym("val"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_ffi_state_root")),
+            int64_t{0},
+            al_sym("v")
+          )
         ),
         sexp(
-          al_sym("store"),
-          al_sym("val"),
-          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_ffi_state_root")),
-          int64_t{0},
-          al_sym("v")
-        ),
-        sexp(
-          al_sym("call-void"),
-          "rt_lib_drop_idle_if_ten",
-          sexp(al_sym("tc-load"), al_sym("base")),
-          al_sym("prev"),
-          sexp(al_sym("val->i64"), al_sym("v"))
+          al_sym("portable"),
+          sexp(
+            al_sym("$x9"),
+            sexp(
+              al_sym("prev"),
+              sexp(al_sym("$x6"), sexp(al_sym("sym-addr"), "rt_ffi_state_root"), int64_t{0})
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("val"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_ffi_state_root")),
+              int64_t{0},
+              al_sym("v")
+            ),
+            sexp(
+              al_sym("call-void"),
+              "rt_lib_drop_idle_if_ten",
+              sexp(al_sym("tc-load"), al_sym("base")),
+              al_sym("prev"),
+              sexp(al_sym("val->i64"), al_sym("v"))
+            )
+          )
         )
       ),
       sexp(al_sym("ret"), al_sym("v"))

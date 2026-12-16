@@ -464,7 +464,7 @@
       (and (not (xa-tgt-wasm-p tgt-desc))
            (not (xa-tgt-win64-abi-p tgt-desc)))))
 
-;; Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+;; Return the 19 logical C lifecycle export names (6 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
 (def xa-ffi-lifecycle-names (lib-pfx)
   (xa-append-fast (xa-ffi-lifecycle-names-core lib-pfx)
     (list (cat lib-pfx "alien_ext_bytes_registry_init")
@@ -481,7 +481,7 @@
           (cat lib-pfx "alien_ext_bytes_force_revoke_tag")
           (cat lib-pfx "alien_ext_bytes_force_revoke_thread"))))
 
-;; Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+;; Target-aware lifecycle export list: 19 names on POSIX native targets, 6 core names on Win64 and Wasm32.
 (def xa-ffi-lifecycle-names-for-tgt (lib-pfx tgt-desc)
   (if (xa-ffi-tgt-has-eb-host-p tgt-desc)
     (xa-ffi-lifecycle-names lib-pfx)
@@ -1676,7 +1676,7 @@
 (def xa-ffi-emit-header-ext (exports externs lib-pfx)
   (xa-ffi-emit-header-for-tgt exports externs lib-pfx nil))
 
-;; Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
+;; Emit a deterministic, C99/C++-compatible header declaring the 6 lifecycle exports and every `(export-c ...)` entry.
 (def xa-ffi-emit-header (exports lib-pfx)
   (xa-ffi-emit-header-ext exports nil lib-pfx))
 
