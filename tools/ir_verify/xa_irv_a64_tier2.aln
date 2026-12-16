@@ -681,74 +681,66 @@
 
 ;; Clear volatile register keys and all `"tc:*"` keys across a call, keeping frame spill slots (`"m:*"`),
 ;; call counters (`"cc:*"`/`"rcc:*"`), `"sp"`, `"f64clean"`, and ABI callee-saved registers.
-(def- xav-t2-keep-call-tokens ((arch str) ks tmap acc)
-  (if (not (pairp ks))
-    acc
-    (let ((k (car ks)))
-      (xav-t2-keep-call-tokens arch (cdr ks) tmap
-        (if (and (stringp k)
-                 (or (and (fx>= (len k) 2) (string-eq-at k 0 "m:"))
-                     (xav-t2-cc-key-p k)
-                     (xav-t2-us-key-p k)
-                     (equal k "sp")
-                     (equal k "f64clean")
-                     (xav-t2-callee-saved-key-p arch k)))
-          (put acc k (get tmap k))
-          acc)))))
+(def- xav-t2-keep-call-tokens ((arch str) tmap)
+  (map-fold
+    (lambda (acc k v)
+      (if (and (stringp k)
+               (or (and (fx>= (len k) 2) (string-eq-at k 0 "m:"))
+                   (xav-t2-cc-key-p k)
+                   (xav-t2-us-key-p k)
+                   (equal k "sp")
+                   (equal k "f64clean")
+                   (xav-t2-callee-saved-key-p arch k)))
+        (put acc k v)
+        acc))
+    (map) tmap))
 
 ;; Remove every `<pfx><DISP>` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
-(def- xav-t2-drop-pfx-overlap (ks (pfx str) (plen i64) (lo i64) (hi i64) tmap)
-  (if (not (pairp ks))
+(def- xav-t2-drop-pfx-overlap ((pfx str) (plen i64) (lo i64) (hi i64) tmap)
+  (if (fx= (map-len tmap) 0)
     tmap
-    (let ((k (car ks)))
-      (if (and (stringp k) (fx> (len k) plen) (string-eq-at k 0 pfx))
-        (let ((d (int (sub k plen (len k)))))
-          (if (and (fx< d hi) (fx< lo (fx+ d 8)))
-            (xav-t2-drop-pfx-overlap (cdr ks) pfx plen lo hi (del tmap k))
-            (xav-t2-drop-pfx-overlap (cdr ks) pfx plen lo hi tmap)))
-        (xav-t2-drop-pfx-overlap (cdr ks) pfx plen lo hi tmap)))))
+    (map-fold
+      (lambda (acc k _v)
+        (if (and (stringp k) (fx> (len k) plen) (string-eq-at k 0 pfx))
+          (let ((d (int (sub k plen (len k)))))
+            (if (and (fx< d hi) (fx< lo (fx+ d 8))) (del acc k) acc))
+          acc))
+      tmap tmap)))
 
 ;; Remove every `"m:DISP"` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
-(def- xav-t2-drop-mem-overlap (ks (lo i64) (hi i64) tmap)
-  (xav-t2-drop-pfx-overlap ks "m:" 2 lo hi tmap))
+(def- xav-t2-drop-mem-overlap ((lo i64) (hi i64) tmap)
+  (xav-t2-drop-pfx-overlap "m:" 2 lo hi tmap))
 
 ;; Remove every `"tc:OFF"` key in `tmap` whose 8-byte interval `[OFF, OFF+8)` overlaps `[lo, hi)`.
-(def- xav-t2-drop-tc-overlap (ks (lo i64) (hi i64) tmap)
-  (xav-t2-drop-pfx-overlap ks "tc:" 3 lo hi tmap))
+(def- xav-t2-drop-tc-overlap ((lo i64) (hi i64) tmap)
+  (xav-t2-drop-pfx-overlap "tc:" 3 lo hi tmap))
 
 ;; Remove all `"m:*"` keys from `tmap` when an aliased or unknown-base store may clobber frame spill slots.
-(def- xav-t2-drop-all-mem (ks tmap)
-  (if (not (pairp ks))
+(def- xav-t2-drop-all-mem (tmap)
+  (if (fx= (map-len tmap) 0)
     tmap
-    (let ((k (car ks)))
-      (if (and (stringp k) (fx> (len k) 2) (string-eq-at k 0 "m:"))
-        (xav-t2-drop-all-mem (cdr ks) (del tmap k))
-        (xav-t2-drop-all-mem (cdr ks) tmap)))))
+    (map-fold (lambda (acc k _v) (if (and (stringp k) (fx> (len k) 2) (string-eq-at k 0 "m:")) (del acc k) acc)) tmap tmap)))
 
 ;; Remove all `"tc:*"` keys from `tmap` when a TC-derived store may clobber TC extra-arg slots.
-(def- xav-t2-drop-all-tc (ks tmap)
-  (if (not (pairp ks))
+(def- xav-t2-drop-all-tc (tmap)
+  (if (fx= (map-len tmap) 0)
     tmap
-    (let ((k (car ks)))
-      (if (and (stringp k) (fx> (len k) 3) (string-eq-at k 0 "tc:"))
-        (xav-t2-drop-all-tc (cdr ks) (del tmap k))
-        (xav-t2-drop-all-tc (cdr ks) tmap)))))
+    (map-fold (lambda (acc k _v) (if (and (stringp k) (fx> (len k) 3) (string-eq-at k 0 "tc:")) (del acc k) acc)) tmap tmap)))
 
 ;; Filter `tmap` across a catch-unwind edge: keep only frame spills (`"m:*"`), `"sp"`, `"f64clean"`, and call counters
 ;; (`"cc:*"`/`"rcc:*"`); drop all registers, `"tc:*"`, and `"hclean"` (callee may have mutated the heap before unwinding).
-(def- xav-t2-catch-keep-tokens (ks tmap acc)
-  (if (not (pairp ks))
-    acc
-    (let ((k (car ks)))
-      (xav-t2-catch-keep-tokens (cdr ks) tmap
-        (if (and (stringp k)
-                 (or (and (fx>= (len k) 2) (string-eq-at k 0 "m:"))
-                     (xav-t2-cc-key-p k)
-                     (xav-t2-us-key-p k)
-                     (equal k "sp")
-                     (equal k "f64clean")))
-          (put acc k (get tmap k))
-          acc)))))
+(def- xav-t2-catch-keep-tokens (tmap)
+  (map-fold
+    (lambda (acc k v)
+      (if (and (stringp k)
+               (or (and (fx>= (len k) 2) (string-eq-at k 0 "m:"))
+                   (xav-t2-cc-key-p k)
+                   (xav-t2-us-key-p k)
+                   (equal k "sp")
+                   (equal k "f64clean")))
+        (put acc k v)
+        acc))
+    (map) tmap))
 
 ;; Stringify a label operand safely (handles symbols, strings, and numeric local labels without crashing `cat`).
 (def- xav-t2-lbl-str (x) -> str
@@ -838,7 +830,7 @@
 (def- xav-t2-step-call-tok ((arch str) tgt lbl-to-air (idx i64) tmap)
   (if (and (equal arch "x64") (stringp tgt) (not (has lbl-to-air tgt)) (equal tgt "rt_x64_wr_slow"))
     (put (del tmap "g:11") "g:10" (cat "inst:" (str idx)))
-    (let ((t1 (xav-t2-keep-call-tokens arch (map-keys tmap) tmap (map))))
+    (let ((t1 (xav-t2-keep-call-tokens arch tmap)))
       (cond
         ((not (stringp tgt)) t1)
         ((and (not (has lbl-to-air tgt)) (equal tgt "rt_f64_unbox"))
@@ -873,7 +865,7 @@
                 (put (put (put t1u ck (fx+ k 1)) "f:0" ctok) "g:0" ctok)))
              ((and is-air (equal nu me))
               (let* ((ctok (cat "call:" cname "#0"))
-                     (t1b (xav-t2-drop-tok-sub (map-keys t1u) ctok t1u)))
+                     (t1b (xav-t2-drop-tok-sub ctok t1u)))
                 (put (put (put t1b ck "?") "f:0" ctok) "g:0" ctok)))
              (t
               (let ((itok (cat "inst:" (str idx))))
@@ -1009,15 +1001,12 @@
         (if (stringp tok) (put air-toks pn tok) air-toks)))))
 
 ;; Propagate unanimous incoming `(jump ...)` tokens into all AIR-L block parameters.
-(def- xav-t2-air-prop-bparams (bks bparams jmap air-toks)
-  (if (not (pairp bks))
-    air-toks
-    (let* ((b (car bks))
-           (jlists (get-or jmap b nil)))
-      (xav-t2-air-prop-bparams (cdr bks) bparams jmap
-        (if (pairp jlists)
-          (xav-t2-air-bind-bparams (get bparams b) 0 jlists air-toks)
-          air-toks)))))
+(def- xav-t2-air-prop-bparams (bparams jmap air-toks)
+  (map-fold
+    (lambda (acc b pns)
+      (let ((jlists (get-or jmap b nil)))
+        (if (pairp jlists) (xav-t2-air-bind-bparams pns 0 jlists acc) acc)))
+    air-toks bparams))
 
 ;; Extract successor block names from an AIR-L block terminator (`jump`, `br`, `switch`).
 (def- xav-t2-air-term-succs (term)
@@ -1100,22 +1089,15 @@
       (xav-t2-air-f64-params (cdr ps)
         (if (and (fx> (len pnm) 0) (xav-t2-has-f64-kind-p p)) (put f64v pnm t) f64v)))))
 
-;; Poison any callee key in `m2` that is absent from `m1`.
-(def- xav-t2-air-ccnt-meet2 (ks m1 acc)
-  (if (not (pairp ks))
-    acc
-    (let ((k (car ks)))
-      (xav-t2-air-ccnt-meet2 (cdr ks) m1 (if (has m1 k) acc (put acc k "?"))))))
-
 ;; Meet two AIR per-callee call-ordinal maps: keep equal counters, poison any disagreeing or one-sided callee to `"?"`.
-(def- xav-t2-air-ccnt-meet (ks m1 m2 acc)
-  (if (not (pairp ks))
-    (xav-t2-air-ccnt-meet2 (map-keys m2) m1 acc)
-    (let ((k (car ks)))
-      (xav-t2-air-ccnt-meet (cdr ks) m1 m2
-        (if (and (has m2 k) (equal (get m1 k) (get m2 k)))
-          (put acc k (get m1 k))
-          (put acc k "?"))))))
+(def- xav-t2-air-ccnt-meet (m1 m2)
+  (if (eq m1 m2)
+    m1
+    (let ((a1 (map-fold
+                (lambda (acc k v1)
+                  (put acc k (if (and (has m2 k) (equal v1 (get m2 k))) v1 "?")))
+                (map) m1)))
+      (map-fold (lambda (acc k _v2) (if (has m1 k) acc (put acc k "?"))) a1 m2))))
 
 ;; Extract the body statement list from an AIR-L `(block BNM PARAMS [(attrs ...)] ...)` form.
 (def- xav-t2-air-blk-body (blk)
@@ -1151,7 +1133,7 @@
         ((or (equal op "call") (equal op "call.dir") (equal op "l.call.dir")
              (equal op "call.clo") (equal op "call.ind") (equal op "call.rt"))
          (let* ((ce1 (if (fx> (map-len act) 0)
-                       (xav-t2-push-catch-edges (map-keys act) cc act cedges)
+                       (xav-t2-push-catch-edges cc act cedges)
                        cedges))
                 (cname (if (and (or (equal op "call") (equal op "call.dir") (equal op "l.call.dir")) (fx>= n 2))
                          (xav-t2-air-call-name (nth 1 rhs))
@@ -1169,14 +1151,14 @@
     (values in-m act-m wl)
     (let* ((s (car succs))
            (old-a (get-or act-m s (map)))
-           (new-a (if (fx= (map-len out-act) 0) old-a (xav-t2-set-union (map-keys out-act) out-act old-a)))
+           (new-a (if (fx= (map-len out-act) 0) old-a (xav-t2-set-union out-act old-a)))
            (a-chg (not (fx= (map-len new-a) (map-len old-a))))
            (act-m1 (if a-chg (put act-m s new-a) act-m)))
       (if (not (has in-m s))
         (xav-t2-air-ccnt-meet-succs (cdr succs) out-cc out-act (put in-m s out-cc) act-m1 (cons s wl))
         (let* ((old (get in-m s))
-               (m (xav-t2-air-ccnt-meet (map-keys old) old out-cc (map)))
-               (chg (or a-chg (not (fx= (map-len m) (map-len old))) (not (xav-t2-tmap-eq-p (map-keys m) m old)))))
+               (m (xav-t2-air-ccnt-meet old out-cc))
+               (chg (or a-chg (not (xav-t2-tmap-eq-p m old)))))
           (xav-t2-air-ccnt-meet-succs (cdr succs) out-cc out-act
             (if chg (put in-m s m) in-m) act-m1 (if chg (cons s wl) wl)))))))
 
@@ -1220,7 +1202,7 @@
          (r (xav-t2-air-tok-blks blks hdirty in-ccnt in-pc in-us acc f64v))
          (acc1 (nth 0 r))
          (f64v1 (nth 1 r))
-         (acc2 (xav-t2-air-prop-bparams (map-keys bparams) bparams jmap acc1)))
+         (acc2 (xav-t2-air-prop-bparams bparams jmap acc1)))
     (if (or (fx<= steps 1) (and (fx= (map-len acc2) (map-len acc)) (fx= (map-len f64v1) (map-len f64v))))
       acc2
       (xav-t2-air-tok-fix blks entry bmap bparams jmap hdirty in-ccnt in-us acc2 f64v1 (fx- steps 1)))))
@@ -1498,7 +1480,7 @@
        (let ((so (if (has tmap "sp") (xav-t2-parse-fp-off (get tmap "sp")) nil)))
          (if (fixnump so) (put tmap "sp" (cat "fp:" (str (fx+ so delta)))) tmap)))
       ((fx= dst 5)
-       (xav-t2-drop-all-mem (map-keys tmap) (del (put tmap "g:5" (cat "inst:" (str idx))) "sp")))
+       (xav-t2-drop-all-mem (del (put tmap "g:5" (cat "inst:" (str idx))) "sp")))
       (t
        (let* ((dk (cat "g:" (str dst)))
               (cur (get-or tmap dk nil))
@@ -1517,11 +1499,11 @@
          (boff (if (fx= mkind 7) nil (xav-t2-x64-base-fp-off base tmap)))
          (bt (if (fx= mkind 7) nil (get-or tmap (cat "g:" (str base)) nil)))
          (t1 (cond
-               ((equal bt "tc:catch") (xav-t2-drop-all-tc (map-keys tmap) tmap))
+               ((equal bt "tc:catch") (xav-t2-drop-all-tc tmap))
                ((fixnump boff)
                 (let* ((lo (fx+ boff disp))
                        (hi (fx+ lo (if (fx> width 0) width 8)))
-                       (td (xav-t2-drop-mem-overlap (map-keys tmap) lo hi tmap)))
+                       (td (xav-t2-drop-mem-overlap lo hi tmap)))
                   (cond
                     ((and (equal op 3) (fx= width 8) (fx>= (xav-list-len ins) 4) (fixnump (nth 3 ins)))
                      (let ((sk (cat "g:" (str (nth 3 ins)))))
@@ -1534,12 +1516,12 @@
                      (put td (cat "m:" (str lo)) (cat "imm:" (str (nth 3 ins)))))
                     (t td))))
                ((and (not (fx= mkind 7)) (or (fx= base 4) (fx= base 5)))
-                (xav-t2-drop-all-mem (map-keys tmap) tmap))
+                (xav-t2-drop-all-mem tmap))
                ((and (not (fx= mkind 7)) (xav-t2-heap-base-tok-p bt))
                 (let* ((t0 (xav-t2-drop-hclean tmap))
                        (ov (or (fx<= width 0) (and (fx< disp 11) (fx< 3 (fx+ disp width))))))
                   (if (and ov (not (xav-t2-fresh-alloc-tok-p bt))) (del t0 "f64clean") t0)))
-               (t (xav-t2-drop-all-mem (map-keys tmap) (del (xav-t2-drop-hclean tmap) "f64clean"))))))
+               (t (xav-t2-drop-all-mem (del (xav-t2-drop-hclean tmap) "f64clean"))))))
     (if (fx= mkind 4) (xav-t2-step-tok-x64-default ins idx t1) t1)))
 
 ;; Advance value-token map `tmap` across one x86-64 MIR instruction `ins` at `idx` using exact opcode semantics from
@@ -1555,7 +1537,7 @@
            (xav-t2-step-call-tok "x64" tgt lbl-to-air idx tmap)))
         ;; mov gs:[off], reg / imm (71/150): invalidate overlapping `tc:*` tokens
         ((and (or (equal op 71) (equal op 150)) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)))
-         (xav-t2-drop-tc-overlap (map-keys tmap) (nth 1 ins) (fx+ (nth 1 ins) 8) tmap))
+         (xav-t2-drop-tc-overlap (nth 1 ins) (fx+ (nth 1 ins) 8) tmap))
         ;; mov rbp, rsp (1 5 4) -> establish fp:0 for rsp
         ((equal ins '(1 5 4)) (put (put tmap "sp" "fp:0") "g:5" "fp:0"))
         ;; mov rsp, r (1 4 src)
@@ -1564,7 +1546,7 @@
            (if (fixnump boff) (put tmap "sp" (cat "fp:" (str boff))) (del tmap "sp"))))
         ;; mov rbp, r (1 5 src, src != 4): fp changed -> drop sp & all m:*
         ((and (equal op 1) (fx>= (xav-list-len ins) 3) (equal (nth 1 ins) 5))
-         (xav-t2-drop-all-mem (map-keys tmap) (del (put tmap "g:5" (cat "inst:" (str idx))) "sp")))
+         (xav-t2-drop-all-mem (del (put tmap "g:5" (cat "inst:" (str idx))) "sp")))
         ;; sub/add reg, imm (12/11 dst imm): track rsp fp-offset, fp:D±imm aliases, and TC catch-stack offsets
         ((and (or (equal op 12) (equal op 11)) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (fixnump (nth 2 ins)))
          (xav-t2-x64-step-addsub op (nth 1 ins) (nth 2 ins) idx tmap))
@@ -1573,8 +1555,8 @@
          (let ((so (if (has tmap "sp") (xav-t2-parse-fp-off (get tmap "sp")) nil)))
            (if (fixnump so)
              (let ((ns (fx- so 8)))
-               (put (xav-t2-drop-mem-overlap (map-keys tmap) ns so tmap) "sp" (cat "fp:" (str ns))))
-             (xav-t2-drop-all-mem (map-keys tmap) tmap))))
+               (put (xav-t2-drop-mem-overlap ns so tmap) "sp" (cat "fp:" (str ns))))
+             (xav-t2-drop-all-mem tmap))))
         ;; pop r (19 dst): if dst is rbp (5), frame pointer changed -> drop sp & all m:*
         ((and (equal op 19) (fx>= (xav-list-len ins) 2) (fixnump (nth 1 ins)))
          (let* ((dst (nth 1 ins))
@@ -1582,7 +1564,7 @@
                 (t1
                   (cond
                     ((fx= dst 5)
-                     (xav-t2-drop-all-mem (map-keys tmap) (del tmap "sp")))
+                     (xav-t2-drop-all-mem (del tmap "sp")))
                     ((fixnump so)
                      (put tmap "sp" (cat "fp:" (str (fx+ so 8)))))
                     (t tmap))))
@@ -1590,7 +1572,7 @@
         ;; rep movs/stos (54/55/243/244): arbitrary memory write -> drop m:*/hclean/pc:*/f64clean and invalidate regs
         ((or (equal op 54) (equal op 55) (equal op 243) (equal op 244))
          (xav-t2-step-tok-x64-default ins idx
-           (xav-t2-drop-all-mem (map-keys tmap) (del (xav-t2-drop-hclean tmap) "f64clean"))))
+           (xav-t2-drop-all-mem (del (xav-t2-drop-hclean tmap) "f64clean"))))
         ;; mov r, imm64 (4 dst imm)
         ((and (equal op 4) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (numberp (nth 2 ins)))
          (put tmap (cat "g:" (str (nth 1 ins))) (cat "imm:" (str (nth 2 ins)))))
@@ -1785,12 +1767,12 @@
          (boff (xav-t2-a64-base-fp-off base tmap))
          (bt (get-or tmap (cat "g:" (str base)) nil)))
     (cond
-      ((eq boff 'tc) (xav-t2-drop-tc-overlap (map-keys tmap) lo hi tmap))
-      ((equal bt "tc:catch") (xav-t2-drop-all-tc (map-keys tmap) tmap))
+      ((eq boff 'tc) (xav-t2-drop-tc-overlap lo hi tmap))
+      ((equal bt "tc:catch") (xav-t2-drop-all-tc tmap))
       ((fixnump boff)
        (let* ((elo (fx+ boff lo))
               (ehi (fx+ boff hi))
-              (td (xav-t2-drop-mem-overlap (map-keys tmap) elo ehi tmap)))
+              (td (xav-t2-drop-mem-overlap elo ehi tmap)))
          (cond
            ((and (or (eq op 'str-x) (eq op 'str-d) (eq op 'stur-x) (eq op 'stur-d))
                  (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)))
@@ -1805,11 +1787,11 @@
             (put td "sp" (cat "fp:" (str elo))))
            (t td))))
       ((or (fx= base 29) (fx= base 31))
-       (xav-t2-drop-all-mem (map-keys tmap) tmap))
+       (xav-t2-drop-all-mem tmap))
       ((and (not (fx= base 28)) (xav-t2-heap-base-tok-p bt))
        (let ((t0 (xav-t2-drop-hclean tmap)))
          (if (and (fx< lo 11) (fx< 3 hi) (not (xav-t2-fresh-alloc-tok-p bt))) (del t0 "f64clean") t0)))
-      (t (xav-t2-drop-all-mem (map-keys tmap) (del (xav-t2-drop-hclean tmap) "f64clean"))))))
+      (t (xav-t2-drop-all-mem (del (xav-t2-drop-hclean tmap) "f64clean"))))))
 
 ;; Step AArch64 `sub-i`/`add-i`/`add-i12`: propagate `fp:D±imm` (including `sp` updates) and exact TC catch-stack
 ;; offsets (`tc:off:D` -> `tc:catch` at `>= 8704`).
@@ -1818,7 +1800,7 @@
          (boff (xav-t2-a64-base-fp-off src tmap)))
     (cond
       ((fx= dst 29)
-       (xav-t2-drop-all-mem (map-keys tmap) (del (put tmap "g:29" (cat "inst:" (str idx))) "sp")))
+       (xav-t2-drop-all-mem (del (put tmap "g:29" (cat "inst:" (str idx))) "sp")))
       ((fixnump boff)
        (let ((tok (cat "fp:" (str (fx+ boff delta)))))
          (if (fx= dst 31) (put tmap "sp" tok) (put tmap (cat "g:" (str dst)) tok))))
@@ -1833,7 +1815,7 @@
 (def- xav-t2-a64-step-addsub-r (op (dst i64) (s1 i64) (s2 i64) (idx i64) tmap)
   (cond
     ((fx= dst 29)
-     (xav-t2-drop-all-mem (map-keys tmap) (del (put tmap "g:29" (cat "inst:" (str idx))) "sp")))
+     (xav-t2-drop-all-mem (del (put tmap "g:29" (cat "inst:" (str idx))) "sp")))
     ((fx= dst 31) tmap)
     (t
      (let* ((b1 (if (fx= s1 31) nil (xav-t2-a64-base-fp-off s1 tmap)))
@@ -1966,7 +1948,7 @@
                 (t1 (if (and (fixnump b) (not (fx= b 29)) (not (fx= b 31)) (not (fx= b 28))
                              (xav-t2-heap-base-tok-p bt))
                       (del (xav-t2-drop-hclean tmap) "f64clean")
-                      (xav-t2-drop-all-mem (map-keys tmap) (del (xav-t2-drop-hclean tmap) "f64clean")))))
+                      (xav-t2-drop-all-mem (del (xav-t2-drop-hclean tmap) "f64clean")))))
            (xav-t2-step-tok-a64-default ins idx t1)))
         (t
          (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
@@ -1980,41 +1962,41 @@
        (or (and (fx>= (len k) 3) (string-eq-at k 0 "cc:"))
            (and (fx>= (len k) 4) (string-eq-at k 0 "rcc:")))))
 
-;; Poison any `"cc:C"` key present in `m2` that is absent from `m1`.
-(def- xav-t2-tmap-meet-cc2 (ks m1 acc)
-  (if (not (pairp ks))
-    acc
-    (let ((k (car ks)))
-      (xav-t2-tmap-meet-cc2 (cdr ks) m1
-        (if (and (xav-t2-cc-key-p k) (not (has m1 k))) (put acc k "?") acc)))))
-
 ;; Meet two token maps `m1` and `m2`: keep equal `(k . v)`, join 2-way `(phi A B)` base tokens on value keys (minting
 ;; `"pc:<phi>"` when neither side carried `phi` dirty), join `"us:*"` single-site call maps, and poison `"cc:C"` to `"?"`.
-(def- xav-t2-tmap-meet (ks m1 m2 acc)
-  (if (not (pairp ks))
-    (xav-t2-tmap-meet-us2 (map-keys m2) m1 m2 (xav-t2-tmap-meet-cc2 (map-keys m2) m1 acc))
-    (let ((k (car ks)))
-      (xav-t2-tmap-meet (cdr ks) m1 m2
-        (cond
-          ((and (has m2 k) (equal (get m1 k) (get m2 k))) (put acc k (get m1 k)))
-          ((xav-t2-us-key-p k) (put acc k (if (has m2 k) "!" (get m1 k))))
-          ((and (has m2 k) (xav-t2-val-key-p k))
-           (let ((j (xav-t2-phi-meet (get m1 k) (get m2 k))))
-             (if (stringp j)
-               (let ((a1 (put acc k j)))
-                 (if (and (xav-str-starts-with-p j "(phi ") (xav-t2-phi-can-mint-p m1 m2 j))
-                   (put a1 (cat "pc:" j) "1") a1))
-               acc)))
-          ((xav-t2-cc-key-p k) (put acc k "?"))
-          (t acc))))))
+(def- xav-t2-tmap-meet (m1 m2)
+  (if (eq m1 m2)
+    m1
+    (let ((a1 (map-fold
+                (lambda (acc k v1)
+                  (cond
+                    ((and (has m2 k) (equal v1 (get m2 k))) (put acc k v1))
+                    ((xav-t2-us-key-p k) (put acc k (if (has m2 k) "!" v1)))
+                    ((and (has m2 k) (xav-t2-val-key-p k))
+                     (let ((j (xav-t2-phi-meet v1 (get m2 k))))
+                       (if (stringp j)
+                         (let ((b1 (put acc k j)))
+                           (if (and (xav-str-starts-with-p j "(phi ") (xav-t2-phi-can-mint-p m1 m2 j))
+                             (put b1 (cat "pc:" j) "1") b1))
+                         acc)))
+                    ((xav-t2-cc-key-p k) (put acc k "?"))
+                    (t acc)))
+                (map) m1)))
+      (map-fold
+        (lambda (acc k v2)
+          (cond
+            ((has m1 k) acc)
+            ((xav-t2-cc-key-p k) (put acc k "?"))
+            ((xav-t2-us-key-p k) (put acc k v2))
+            (t acc)))
+        a1 m2))))
 
 ;; True when token maps `m1` and `m2` have identical keys and equal values.
-(def- xav-t2-tmap-eq-p (ks m1 m2) -> bool
+(def- xav-t2-tmap-eq-p (m1 m2) -> bool
   (cond
-    ((not (pairp ks)) t)
-    ((and (has m2 (car ks)) (equal (get m1 (car ks)) (get m2 (car ks))))
-     (xav-t2-tmap-eq-p (cdr ks) m1 m2))
-    (t nil)))
+    ((eq m1 m2) t)
+    ((not (fx= (map-len m1) (map-len m2))) nil)
+    (t (map-fold (lambda ((ok bool) k v1) -> bool (and ok (has m2 k) (equal v1 (get m2 k)))) t m1))))
 
 ;; True when AArch64 opcode `op` terminates a basic block.
 (def- xav-t2-a64-term-p (op) -> bool
@@ -2112,19 +2094,13 @@
          (or (eq (car ins) 'bl) (eq (car ins) 'blr))
          (or (equal (car ins) 9) (equal (car ins) 59)))))
 
-;; Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `hks`.
-(def- xav-t2-push-catch-edges (hks ct act1 acc)
-  (if (not (pairp hks))
-    acc
-    (let ((hb (car hks)))
-      (xav-t2-push-catch-edges (cdr hks) ct act1 (cons (list hb ct (del act1 hb)) acc)))))
+;; Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `act1`.
+(def- xav-t2-push-catch-edges (ct act1 acc)
+  (map-fold (lambda (a hb _v) (cons (list hb ct (del act1 hb)) a)) acc act1))
 
 ;; Union keys of `m1` into `m2`.
-(def- xav-t2-set-union (ks m1 m2)
-  (if (not (pairp ks))
-    m2
-    (let ((k (car ks)))
-      (xav-t2-set-union (cdr ks) m1 (if (has m2 k) m2 (put m2 k t))))))
+(def- xav-t2-set-union (m1 m2)
+  (map-fold (lambda (acc k _v) (if (has acc k) acc (put acc k t))) m2 m1))
 
 ;; Step value tokens through one basic block `[i, end)`, tracking active catch handlers `act`, collecting catch-unwind
 ;; edges `cedges`, and optionally recording pre-instruction snapshots for `want-idxs`.
@@ -2140,10 +2116,9 @@
              (cond
                (snap-p cedges)
                ((fx>= hb 0)
-                (cons (list hb (xav-t2-catch-keep-tokens (map-keys tmap) tmap (map)) (del act1 hb)) cedges))
+                (cons (list hb (xav-t2-catch-keep-tokens tmap) (del act1 hb)) cedges))
                ((and (fx> (map-len act1) 0) (xav-t2-inst-call-p arch ins))
-                (xav-t2-push-catch-edges (map-keys act1)
-                  (xav-t2-catch-keep-tokens (map-keys tmap) tmap (map)) act1 cedges))
+                (xav-t2-push-catch-edges (xav-t2-catch-keep-tokens tmap) act1 cedges))
                (t cedges)))
            (t1
              (cond
@@ -2159,14 +2134,14 @@
     (values in-m act-m wl)
     (let* ((s (car succs))
            (old-a (get-or act-m s (map)))
-           (new-a (if (fx= (map-len out-act) 0) old-a (xav-t2-set-union (map-keys out-act) out-act old-a)))
+           (new-a (if (fx= (map-len out-act) 0) old-a (xav-t2-set-union out-act old-a)))
            (a-chg (not (fx= (map-len new-a) (map-len old-a))))
            (act-m1 (if a-chg (put act-m s new-a) act-m)))
       (if (not (has in-m s))
         (xav-t2-tok-meet-succs (cdr succs) out-t out-act (put in-m s out-t) act-m1 (cons s wl))
         (let* ((old (get in-m s))
-               (j (xav-t2-tmap-meet (map-keys old) old out-t (map)))
-               (t-chg (not (and (fx= (map-len j) (map-len old)) (xav-t2-tmap-eq-p (map-keys j) j old)))))
+               (j (xav-t2-tmap-meet old out-t))
+               (t-chg (not (xav-t2-tmap-eq-p j old))))
           (if (or t-chg a-chg)
             (xav-t2-tok-meet-succs (cdr succs) out-t out-act (if t-chg (put in-m s j) in-m) act-m1 (cons s wl))
             (xav-t2-tok-meet-succs (cdr succs) out-t out-act in-m act-m1 wl)))))))
@@ -2602,11 +2577,10 @@
     (t (xav-t2-x64-entry-gpr-mask (cdr preps) (fx+ gi 1) (fxor acc (fxshl 1 (xav-t2-x64-gpr-arg gi)))))))
 
 ;; Intersect two frame-slot sets (`disp -> t`).
-(def- xav-t2-set-inter (ks a b acc)
-  (if (not (pairp ks))
-    acc
-    (let ((k (car ks)))
-      (xav-t2-set-inter (cdr ks) a b (if (has b k) (put acc k t) acc)))))
+(def- xav-t2-set-inter (a b)
+  (if (or (fx= (map-len a) 0) (fx= (map-len b) 0))
+    (map)
+    (map-fold (lambda (acc k _v) (if (has b k) (put acc k t) acc)) (map) a)))
 
 ;; Update must-defined GPR bitmask `defs` across x86-64 direct call `(9 tgt)` using `cand`, `mvmin`, and `(rax-only . cca-set)`.
 (def- xav-t2-x64-call-defs (tgt (defs i64) cand mvmin rt-p) -> i64
@@ -2705,7 +2679,7 @@
                (od (car old))
                (os (cdr old))
                (nd (fxand od out-defs))
-               (ns (xav-t2-set-inter (map-keys os) os out-slots (map))))
+               (ns (xav-t2-set-inter os out-slots)))
           (if (and (fx= nd od) (fx= (map-len ns) (map-len os)))
             (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots in-m wl)
             (xav-t2-cfg-meet-succs (cdr succs) out-defs out-slots (put in-m s (cons nd ns)) (cons s wl))))))))
@@ -2805,13 +2779,8 @@
       (if chg (xav-t2-mvmin-cfg-fix meta c2 mvmin icache rt-p (fx- steps 1)) c2))))
 
 ;; Merge verified `raw-mv` counts from `cand` into `mvmin` (taking max per function).
-(def- xav-t2-merge-mvmin (ks cand mvmin)
-  (if (not (pairp ks))
-    mvmin
-    (let* ((k (car ks))
-           (nv (get cand k))
-           (cur (get-or mvmin k 0)))
-      (xav-t2-merge-mvmin (cdr ks) cand (if (fx> nv cur) (put mvmin k nv) mvmin)))))
+(def- xav-t2-merge-mvmin (cand mvmin)
+  (map-fold (lambda (acc k nv) (if (fx> nv (get-or acc k 0)) (put acc k nv) acc)) mvmin cand))
 
 ;; Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
 ;; target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
@@ -2902,7 +2871,7 @@
             mvmin
             (let* ((rt-p (cons (xav-rt-rax-only-set) (xav-rt-cca-preserve-set)))
                    (cand1 (xav-t2-mvmin-cfg-fix meta cand0 mvmin icache rt-p (fx+ 2 (map-len cand0))))
-                   (m1 (xav-t2-merge-mvmin (map-keys cand1) cand1 mvmin))
+                   (m1 (xav-t2-merge-mvmin cand1 mvmin))
                    (fset (xav-t2-fn-name-set fents (map)))
                    (edges (xav-t2-collect-tail-edges fents fset icache nil)))
               (if (null edges) m1 (xav-t2-mvmin-fix edges m1 (fx+ 2 (fx* 3 (xav-list-len fents))))))))))))

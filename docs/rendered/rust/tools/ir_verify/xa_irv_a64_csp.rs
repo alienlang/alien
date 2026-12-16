@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -497,16 +497,18 @@ fn xav_a64_csp_xb_drop(r: i64, xb: Val, wm: i64) -> Val {
     if ((wm & xav_bit(r)) == 0) {
         xb
     } else {
-        xav_list_fold(
-            (|acc: Val, e| -> Val {
-                if (head(e) == r) {
-                    acc
-                } else {
-                    append(acc, vec![e])
-                }
-            }),
-            None,
-            xb
+        reverse(
+            xav_list_fold(
+                (|acc: Vec<Val>, e| -> Vec<Val> {
+                    if (head(e) == r) {
+                        acc
+                    } else {
+                        cons(e, acc)
+                    }
+                }),
+                None,
+                xb
+            )
         )
     }
 }
@@ -614,16 +616,18 @@ fn xav_a64_csp_any_fb_p(m: i64, xb: Val) -> bool {
 /// `xb` without the registers of write mask `wm`.
 // local
 fn xav_a64_csp_xb_drop_mask(xb: Val, wm: i64) -> Val {
-    xav_list_fold(
-        (|acc: Val, e| -> Val {
-            if ((wm & xav_bit(head(e))) == 0) {
-                append(acc, vec![e])
-            } else {
-                acc
-            }
-        }),
-        None,
-        xb
+    reverse(
+        xav_list_fold(
+            (|acc: Vec<Val>, e| -> Vec<Val> {
+                if ((wm & xav_bit(head(e))) == 0) {
+                    cons(e, acc)
+                } else {
+                    acc
+                }
+            }),
+            None,
+            xb
+        )
     )
 }
 
@@ -1981,9 +1985,10 @@ pub fn xav_a64_csp_fix_vecs_gc(lmod: Val, mir_fns: Vec<Val>) -> HashMap<Val, Val
     }
 }
 
-/// Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc air-fix fix-vecs)` with
-/// `fns` the parsed AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry label,
-/// and `fix-vecs` the verified-immutable all-fixnum static `(data NAME vec #(...))` map. A nil `lmod` prepares an AIR-free dump.
+/// Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc rpfix fix-vecs apfix clofix)`
+/// with `fns` the parsed AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry
+/// label, `fix-vecs` the verified-immutable all-fixnum static `(data NAME vec #(...))` map, and MIR-verified `(rpfix, apfix, clofix)`
+/// maps (empty by default, fail-closed). A nil `lmod` prepares an AIR-free dump.
 pub fn xav_a64_csp_prep(lmod: Val, mir_fns: Val, rt_tbls: Vec<Val>) -> Vec<Val> {
     let nogc = xav_list_fold(
         (|m: HashMap<Val, Val>, s| -> HashMap<Val, Val> {
@@ -2026,8 +2031,10 @@ pub fn xav_a64_csp_prep(lmod: Val, mir_fns: Val, rt_tbls: Vec<Val>) -> Vec<Val> 
         xav_a64_csp_legacy_p(rt_tbls),
         labels,
         nogc,
-        xav_a64_gc_air_gfp_fixret(lmod),
-        xav_a64_csp_fix_vecs_safe(items, fns, labels, mir_fns, true)
+        HashMap::new(),
+        xav_a64_csp_fix_vecs_safe(items, fns, labels, mir_fns, true),
+        HashMap::new(),
+        HashMap::new()
     ]
 }
 
@@ -2039,6 +2046,11 @@ pub fn xav_a64_csp_prep_form(form: Val, lmod: Val, mir_fns: Val, rt_tbls: Vec<Va
     } else {
         None
     })
+}
+
+/// Like xav-a64-csp-prep-form, attaching MIR-verified inter-procedural `(rpfix, apfix, clofix)` maps to slots 7, 9, 10.
+pub fn xav_a64_csp_prep_form_fix(form: Val, lmod: Val, mir_fns: Val, rt_tbls: Vec<Val>, rpfix: XaiStrIntMap, apfix: HashMap<Val, Val>, clofix: XaiStrIntMap) -> Vec<Val> {
+    map_put(map_put(map_put(xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls), 7, rpfix), 9, apfix), 10, clofix)
 }
 
 /// `rt-tbls` for `--strict-binding`, kept for command-line compatibility: every binding inconsistency is fatal by default.
@@ -2125,73 +2137,48 @@ pub fn xav_a64_csp_air_fn(form: Val) -> Val {
     if (!al_truthy(&(ok_b))) {
         concat("unparsable AIR-L function ", name, ": ", err_b.to_string())
     } else {
-        xav_a64_csp_air_fn_mk(name, blks, bforms, b2i, fparams, (if al_truthy(&(has_a)) { tail(head(body0)) } else { None }), xav_a64_csp_fix_names(form, HashMap::new()))
+        xav_a64_csp_air_fn_mk(name, blks, bforms, b2i, fparams, (if al_truthy(&(has_a)) { tail(head(body0)) } else { None }), xav_a64_csp_bparam_fix((if pairp(bforms) { tail(bforms) } else { None }), HashMap::new()))
     }
 }
 
-/// Set of the value names form `x` (a raw AIR-L function) declares fixnums: a parameter `(NAME val (... fix ...))` and the
-/// single destination of an instruction carrying `(facts ... fix ...)` (the facts the register allocator keeps a value
-/// out of the roots by: a fixnum is no heap pointer).
+/// Collect block-parameter names carrying a `(fix)` annotation in `bforms` (used strictly fail-closed to downgrade
+/// non-`tag0` incoming edges to `gcok` on rename, never to grant `tag0` provenance).
 // local
-fn xav_a64_csp_fix_names(x: Val, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
-    if (!pairp(x)) {
+fn xav_a64_csp_bparam_fix(bforms: Vec<Val>, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (!pairp(bforms)) {
         m
-    } else if ((xav_list_len(x) == 3) &&
-        (symbolp(nth(0, x)) || stringp(nth(0, x))) &&
-        (xav_a64_csp_atom(nth(1, x)) == "val") &&
-        pairp(nth(2, x)) &&
-        al_truthy(&(xav_list_fold(
-            (|a: bool, f| -> bool {
-                (if al_truthy(&(a)) { a } else { (xav_a64_csp_atom(f) == "fix") })
-            }),
-            None,
-            nth(2, x)
-        )))) {
-        map_put(m, xav_a64_csp_atom(nth(0, x)), true)
-    } else if ((xav_a64_csp_head(x) == "=") &&
-        pairp(tail(x)) &&
-        pairp(nth(1, x)) &&
-        (xav_list_len(nth(1, x)) == 2) &&
-        al_truthy(&(xav_list_fold(
-            (|acc: bool, c| -> bool {
-                if al_truthy(&(acc)) {
-                    acc
+    } else {
+        let b = head(bforms);
+        let __th_1 = (if (pairp(b) && (xav_list_len(b) >= 3) && pairp(nth(2, b))) { nth(2, b) } else { None });
+        let __th_2 = xav_list_fold(
+            (|acc: HashMap<Val, Val>, p| -> HashMap<Val, Val> {
+                if (pairp(p) &&
+                    (xav_list_len(p) == 3) &&
+                    (symbolp(nth(0, p)) || stringp(nth(0, p))) &&
+                    (xav_a64_csp_atom(nth(1, p)) == "val") &&
+                    pairp(nth(2, p)) &&
+                    al_truthy(&(xav_list_fold(
+                        (|a: bool, f| -> bool {
+                            (if al_truthy(&(a)) { a } else { (xav_a64_csp_atom(f) == "fix") })
+                        }),
+                        None,
+                        nth(2, p)
+                    )))) {
+                    map_put(acc, xav_a64_csp_atom(nth(0, p)), true)
                 } else {
-                    if pairp(c) {
-                        if (xav_a64_csp_head(c) == "facts") {
-                            xav_list_fold(
-                                (|a: bool, f| -> bool {
-                                    (if al_truthy(&(a)) { a } else { (xav_a64_csp_atom(f) == "fix") })
-                                }),
-                                None,
-                                tail(c)
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    acc
                 }
             }),
-            None,
-            xav_a64_csp_drop(x, 3)
-        )))) {
-        map_put(m, xav_a64_csp_atom(nth(0, nth(1, x))), true)
-    } else {
-        xav_list_fold(
-            (|acc: HashMap<Val, Val>, y| -> HashMap<Val, Val> {
-                xav_a64_csp_fix_names(y, acc)
-            }),
             m,
-            x
-        )
+            __th_1
+        );
+        xav_a64_csp_bparam_fix(tail(bforms), __th_2)
     }
 }
 
 /// Assemble the model of xav-a64-csp-air-fn from its parsed blocks.
 // local
-fn xav_a64_csp_air_fn_mk(name: String, blks: Vec<Val>, bforms: Vec<Val>, b2i: HashMap<Val, Val>, fparams: Vec<Val>, fattrs: Val, fixm: HashMap<Val, Val>) -> Vec<Val> {
+fn xav_a64_csp_air_fn_mk(name: String, blks: Vec<Val>, bforms: Vec<Val>, b2i: HashMap<Val, Val>, fparams: Vec<Val>, fattrs: Vec<Val>, fixp: HashMap<Val, Val>) -> Vec<Val> {
     let bl = xav_a64_csp_blk_models(blks, bforms, None);
     let vt = xav_list_fold(
         (|m: HashMap<Val, Val>, b| -> HashMap<Val, Val> {
@@ -2256,7 +2243,7 @@ fn xav_a64_csp_air_fn_mk(name: String, blks: Vec<Val>, bforms: Vec<Val>, b2i: Ha
         ok,
         hp,
         apply(vec, bl),
-        fixm
+        fixp
     ]
 }
 
@@ -2314,16 +2301,22 @@ fn xav_a64_csp_blk_types(b: Vec<Val>, m: HashMap<Val, Val>) -> HashMap<Val, Val>
 fn xav_a64_csp_succs(bl: Vec<Val>, b2i: HashMap<Val, Val>) -> Vec<Val> {
     apply(vec, xav_a64_csp_rev_fold((|acc: Vec<Val>, b| -> Vec<Val> {
         let (ok, tg, vs, er) = xav_air_term_info(al_at(b, 4));
-        let edges = append(
-            (if al_truthy(&(ok)) { tg } else { None }),
+        let op_edges = reverse(
             xav_list_fold(
                 (|a: Vec<Val>, pi| -> Vec<Val> {
-                    append(a, xav_air_collect_blk_opnds_loop(nth(2, pi), None))
+                    xav_list_fold(
+                        (|r: Vec<Val>, e| -> Vec<Val> {
+                            cons(e, r)
+                        }),
+                        a,
+                        xav_air_collect_blk_opnds_loop(nth(2, pi), None)
+                    )
                 }),
                 None,
                 al_at(b, 3)
             )
         );
+        let edges = (if al_truthy(&(ok)) { xav_append_fast(tg, op_edges) } else { op_edges });
         cons(
             reverse(
                 xav_list_fold(
@@ -2978,7 +2971,7 @@ fn xav_a64_csp_tok_has_p(x: Val, nm: Val) -> bool {
 /// Entry state of a function: registers hold their entry values, x28 the TC base, x29 the frame base, frame unwritten.
 // local
 fn xav_a64_csp_st_entry() -> Vec<Val> {
-    xav_a64_csp_st_fill(0, vec![HashMap::new(), sym("undef"), HashMap::new()], (|r: i64| -> Val {
+    xav_a64_csp_st_fill(0, vec![HashMap::new(), sym("undef"), HashMap::new(), xav_a64_csp_tmap_entry(0, HashMap::new())], (|r: i64| {
         if (r == 29) {
             cons(sym("f"), 0)
         } else if (r == 28) {
@@ -2994,7 +2987,7 @@ fn xav_a64_csp_st_entry() -> Vec<Val> {
 /// State of a block reached only by the unwinder or an address (no CFG predecessor): every token unknown.
 // local
 fn xav_a64_csp_st_unknown() -> Vec<Val> {
-    xav_a64_csp_st_fill(0, vec![HashMap::new(), sym("unk"), HashMap::new()], (|r: i64| -> Val {
+    xav_a64_csp_st_fill(0, vec![HashMap::new(), sym("unk"), HashMap::new(), HashMap::new()], (|r: i64| {
         if (r == 29) {
             cons(sym("f"), 0)
         } else if (r == 28) {
@@ -3005,15 +2998,15 @@ fn xav_a64_csp_st_unknown() -> Vec<Val> {
     }))
 }
 
-/// 67-slot state with register `r < 64` set by `f` and the three trailing slots `tail`, built from index `r`.
+/// 68-slot state with register `r < 64` set by `f` and the four trailing slots `tail`, built from index `r`.
 // local
-fn xav_a64_csp_st_fill(r: i64, tail_2: Vec<Val>, f: impl Fn(i64) -> Val) -> Vec<Val> {
+fn xav_a64_csp_st_fill(r: i64, tail_2: Vec<Val>, f: Val) -> Vec<Val> {
     apply(vec, append(xav_a64_csp_st_regs(63, f, None), tail_2))
 }
 
 /// Register tokens `f(0) .. f(r)` as a list.
 // local
-fn xav_a64_csp_st_regs(r: i64, f: impl Fn(i64) -> Val, acc: Vec<Val>) -> Vec<Val> {
+fn xav_a64_csp_st_regs(r: i64, f: Val, acc: Vec<Val>) -> Vec<Val> {
     if (r < 0) {
         acc
     } else {
@@ -3021,7 +3014,7 @@ fn xav_a64_csp_st_regs(r: i64, f: impl Fn(i64) -> Val, acc: Vec<Val>) -> Vec<Val
     }
 }
 
-/// Join of two states (slot by slot; frame words absent on one side read as its absent-word token; `kmap` intersected).
+/// Join of two states (slot by slot; frame words absent on one side read as its absent-word token; `kmap`/`tmap` intersected).
 // local
 fn xav_a64_csp_st_join(a: Vec<Val>, b: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<Val> {
     let da = al_at(a, 65);
@@ -3030,6 +3023,7 @@ fn xav_a64_csp_st_join(a: Vec<Val>, b: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<
     let fb = al_at(b, 64);
     let ka = al_at(a, 66);
     let kb = al_at(b, 66);
+    let tm = xav_a64_csp_tmap_join(al_at(a, 67), al_at(b, 67));
     let tda = al_map_get_or(fa, 1000000, sym("unk"));
     let tdb = al_map_get_or(fb, 1000000, sym("unk"));
     let fm = (if (al_eq(fa, fb) && (da == db)) { fa } else { al_map_fold((|m: HashMap<Val, Val>, k: i64, t1| -> HashMap<Val, Val> {
@@ -3059,7 +3053,7 @@ fn xav_a64_csp_st_join(a: Vec<Val>, b: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<
             m
         }
     }), HashMap::new(), ka) }) });
-    map_put(map_put(map_put(xav_a64_csp_reg_join(a, b, 0, a, gcs), 64, fm), 65, xav_a64_csp_tjoin(da, db, gcs)), 66, km)
+    map_put(map_put(map_put(map_put(xav_a64_csp_reg_join(a, b, 0, a, gcs), 64, fm), 65, xav_a64_csp_tjoin(da, db, gcs)), 66, km), 67, tm)
 }
 
 /// `acc` with registers [r, 64) joined from `a` and `b`.
@@ -3081,16 +3075,30 @@ fn xav_a64_csp_st_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
         if (al_at(a, 65) == al_at(b, 65)) {
             if ((al_at(a, 64)).len() == (al_at(b, 64)).len()) {
                 if ((al_at(a, 66)).len() == (al_at(b, 66)).len()) {
-                    if al_truthy(&(al_map_fold((|ok: bool, k: i64, t1| -> bool {
-                            (if al_truthy(&(ok)) { (t1 == al_map_get_or(al_at(b, 64), k, sym("none"))) } else { None })
-                        }), true, al_at(a, 64)))) {
-                        al_map_fold((|ok: bool, r: i64, c1| -> bool {
-                            if al_truthy(&(ok)) {
-                                ((al_at(b, 66)).contains_key(r) && (c1 == (al_at(b, 66)).get(r)))
+                    if ((al_at(a, 67)).len() == (al_at(b, 67)).len()) {
+                        if al_truthy(&(al_map_fold((|ok: bool, k: i64, t1| -> bool {
+                                (if al_truthy(&(ok)) { (t1 == al_map_get_or(al_at(b, 64), k, sym("none"))) } else { None })
+                            }), true, al_at(a, 64)))) {
+                            if al_truthy(&(al_map_fold((|ok: bool, r: i64, c1| -> bool {
+                                    if al_truthy(&(ok)) {
+                                        ((al_at(b, 66)).contains_key(r) && (c1 == (al_at(b, 66)).get(r)))
+                                    } else {
+                                        None
+                                    }
+                                }), true, al_at(a, 66)))) {
+                                al_map_fold((|ok: bool, k: i64, v1: i64| -> bool {
+                                    if al_truthy(&(ok)) {
+                                        ((al_at(b, 67)).contains_key(k) && (v1 == (al_at(b, 67)).get(k)))
+                                    } else {
+                                        None
+                                    }
+                                }), true, al_at(a, 67))
                             } else {
                                 None
                             }
-                        }), true, al_at(a, 66))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -3236,7 +3244,15 @@ fn xav_a64_csp_rename(st: Vec<Val>, pairs: Vec<Val>, gcs: HashMap<Val, Val>) -> 
 fn xav_a64_csp_ren_tok(x: Val, gm: HashMap<Val, Val>, tm: HashMap<Val, Val>, tos: HashMap<Val, Val>, gcs: HashMap<Val, Val>) -> Val {
     let ns = xav_a64_csp_tnames(x);
     if (pairp(x) && tm.contains_key(x)) {
-        tm.get(x)
+        let r = tm.get(x);
+        if (pairp(r) &&
+            al_truthy(&(member(head(r), vec![sym("v"), sym("w")]))) &&
+            al_truthy(&(xav_a64_csp_tag0_p(x, gcs))) &&
+            (!(al_truthy(&(xav_a64_csp_tag0_p(r, gcs)))))) {
+            cons(sym("f0"), tail(r))
+        } else {
+            r
+        }
     } else if ns.is_none() {
         x
     } else {
@@ -3270,11 +3286,13 @@ fn xav_a64_csp_ren_tok(x: Val, gm: HashMap<Val, Val>, tm: HashMap<Val, Val>, tos
     }
 }
 
-/// Token `x` with the name `nm` added (a weak token of `nm` when `x` names no value).
+/// Token `x` with the name `nm` added (preserving `f0` for unnamed proven `tag0` / fixnum-constant words, else weak `w`).
 // local
 fn xav_a64_csp_tok_add(x: Val, nm: Val) -> Val {
     if pairp(xav_a64_csp_tnames(x)) {
         xav_a64_csp_tmk(head(x), cons(nm, xav_a64_csp_tnames(x)))
+    } else if (al_eq(x, sym("tag0")) || (pairp(x) && al_eq(head(x), sym("k")) && ((tail(x) & 7) == 0))) {
+        cons(sym("f0"), nm)
     } else {
         cons(sym("w"), nm)
     }
@@ -3386,7 +3404,7 @@ fn xav_a64_csp_tadd(a: Val, k: i64, fresh: Val) -> Val {
         sym("tcu")
     } else if (pairp(a) && al_eq(head(a), sym("k"))) {
         xav_a64_csp_kadd_tok(tail(a), k, None, fresh)
-    } else if (al_eq(a, sym("tag0")) && ((k & 7) == 0)) {
+    } else if ((al_eq(a, sym("tag0")) || (pairp(a) && al_eq(head(a), sym("f0")))) && ((k & 7) == 0)) {
         sym("tag0")
     } else {
         fresh
@@ -3401,11 +3419,16 @@ fn xav_a64_csp_tadd_r(a: Val, b: Val, sub_p: bool, fresh: Val, gcs: HashMap<Val,
         (pairp(x) && al_eq(head(x), sym("k")))
     });
     if (al_truthy(&(kc(b))) && (!al_truthy(&(kc(a))))) {
-        xav_a64_csp_tadd(a, (if al_truthy(&(sub_p)) { al_wrap((0 - tail(b))) } else { tail(b) }), (if al_truthy(&(xav_a64_csp_frame_tok_p(a))) { sym("fpu") } else { (if al_truthy(&(xav_a64_csp_tc_tok_p(a))) { sym("tcu") } else { fresh }) }))
+        xav_a64_csp_tadd(a, (if al_truthy(&(sub_p)) { al_wrap((0 - tail(b))) } else { tail(b) }), (if al_truthy(&(xav_a64_csp_frame_tok_p(a))) { sym("fpu") } else { (if al_truthy(&(xav_a64_csp_tc_tok_p(a))) { sym("tcu") } else { (if (((tail(b) & 7) == 0) && al_truthy(&(xav_a64_csp_tag0_p(a, gcs)))) { sym("tag0") } else { fresh }) }) }))
     } else if (al_truthy(&(kc(a))) &&
         (!al_truthy(&(sub_p))) &&
         (al_truthy(&(xav_a64_csp_frame_tok_p(b))) || al_truthy(&(xav_a64_csp_tc_tok_p(b))))) {
         xav_a64_csp_tadd(b, tail(a), (if al_truthy(&(xav_a64_csp_frame_tok_p(b))) { sym("fpu") } else { sym("tcu") }))
+    } else if (al_truthy(&(kc(a))) &&
+        (!al_truthy(&(kc(b)))) &&
+        ((tail(a) & 7) == 0) &&
+        al_truthy(&(xav_a64_csp_tag0_p(b, gcs)))) {
+        sym("tag0")
     } else if (al_truthy(&(kc(a))) && al_truthy(&(kc(b)))) {
         xav_a64_csp_kadd_tok(tail(a), tail(b), sub_p, fresh)
     } else if (al_truthy(&(xav_a64_csp_frame_tok_p(a))) || al_truthy(&(xav_a64_csp_frame_tok_p(b)))) {
@@ -3814,20 +3837,16 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
             (!(al_truthy(&(xav_a64_csp_ptr_src_p(c, al_at(cx, 2), al_at(cx, 6)))))) &&
             al_truthy(&(fixnump(xav_i3(ins)))) &&
             al_truthy(&(fixnump(xav_i4(ins)))) &&
-            (xav_i3(ins) >= 1) &&
-            (xav_i3(ins) <= 61) &&
             (xav_i4(ins) >= 0) &&
-            (xav_i4(ins) < xav_i3(ins))) {
+            (xav_i4(ins) < xav_i3(ins)) &&
+            (((xav_i3(ins) >= 1) && (xav_i3(ins) <= 61)) ||
+                ((xav_i3(ins) >= 1) && (xav_i3(ins) <= 63) && al_truthy(&(xav_a64_csp_tag0_p(c, al_at(cx, 6))))))) {
             xav_a64_csp_gset(st, d, sym("tag0"))
         } else {
             xav_a64_csp_step_mem(st, ins, j, cx)
         }
     } else if __xar_case_k == sym("csel") {
-        xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(
-            xav_a64_csp_gtok(st, xav_i2(ins), None),
-            xav_a64_csp_gtok(st, xav_i3(ins), None),
-            al_at(cx, 6)
-        ))
+        xav_a64_csp_step_csel(st, ins, d, cx)
     } else if __xar_case_k == sym("csneg") {
         let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
         let b = xav_a64_csp_gtok(st, xav_i3(ins), None);
@@ -3849,8 +3868,6 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
             (!al_truthy(&(xav_a64_csp_frame_tok_p(b)))) &&
             (!al_truthy(&(xav_a64_csp_tc_tok_p(a)))) &&
             (!al_truthy(&(xav_a64_csp_tc_tok_p(b)))) &&
-            (!(al_truthy(&(xav_a64_csp_ptr_src_p(a, al_at(cx, 2), al_at(cx, 6)))))) &&
-            (!(al_truthy(&(xav_a64_csp_ptr_src_p(b, al_at(cx, 2), al_at(cx, 6)))))) &&
             al_truthy(&(fixnump(sh))) &&
             (sh >= 0) &&
             (sh < 64)) {
@@ -3861,8 +3878,17 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
                 al_eq(head(b), sym("k")) &&
                 al_truthy(&(fixnump(xav_a64_csp_lsl_k48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl"))))))) {
                 xav_a64_csp_gset(st, d, cons(sym("k"), xav_a64_csp_lsl_k48(tail(a), tail(b), sh, al_eq(op, sym("sub-r-lsl")))))
-            } else if (((sh >= 3) || al_truthy(&(xav_a64_csp_tag0_p(b, al_at(cx, 6))))) &&
-                (al_eq(op, sym("and-r-lsl")) || al_truthy(&(xav_a64_csp_tag0_p(a, al_at(cx, 6)))))) {
+            } else if ((!(al_truthy(&(xav_a64_csp_ptr_src_p(a, al_at(cx, 2), al_at(cx, 6)))))) &&
+                (!(al_truthy(&(xav_a64_csp_ptr_src_p(b, al_at(cx, 2), al_at(cx, 6)))))) &&
+                al_truthy(&({
+                    let a_t0 = xav_a64_csp_tag0_p(a, al_at(cx, 6));
+                    let b_t0 = (if (sh >= 3) { true } else { xav_a64_csp_tag0_p(b, al_at(cx, 6)) });
+                    if al_eq(op, sym("and-r-lsl")) {
+                        (if al_truthy(&(a_t0)) { a_t0 } else { b_t0 })
+                    } else {
+                        (if al_truthy(&(a_t0)) { b_t0 } else { None })
+                    }
+                }))) {
                 xav_a64_csp_gset(st, d, sym("tag0"))
             } else {
                 xav_a64_csp_step_mem(st, ins, j, cx)
@@ -3962,10 +3988,19 @@ fn xav_a64_csp_step_raw(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Ve
     } else if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") {
         let ci = al_map_get_or(al_at(cx, 1), j, vec![8, 8, true]);
         let s3 = xav_a64_csp_step_call(st, j, nth(0, ci), nth(1, ci), nth(2, ci), al_at(cx, 2), al_at(cx, 3), al_map_get_or(al_at(cx, 5), j, HashMap::new()));
-        if (al_eq(op, sym("bl")) &&
-            stringp(xav_i1(ins)) &&
-            al_truthy(&(xav_a64_gc_rt_fix_ret_p(xav_i1(ins))))) {
-            map_put(s3, 0, sym("tag0"))
+        let rfm = if (al_eq(op, sym("bl")) && stringp(xav_i1(ins))) {
+            (if (al_truthy(&(xav_a64_gc_rt_fix_ret_p(xav_i1(ins)))) ||
+                    ((xav_i1(ins) == "rt_arena_exit") &&
+                        al_truthy(&(xav_a64_csp_tag0_p(al_at(st, 0), al_at(cx, 6)))))) {
+                1
+            } else {
+                0
+            } | (if (cx.len() > 8) { (al_map_get_or(al_at(cx, 8), xav_i1(ins), 0) & 255) } else { 0 }))
+        } else {
+            0
+        };
+        if (rfm > 0) {
+            xav_a64_csp_mark_tag0_lanes(s3, 0, rfm)
         } else if (al_eq(op, sym("bl")) && al_truthy(&(xav_a64_csp_rt_val_ret_p(xav_i1(ins))))) {
             map_put(s3, 0, sym("gcok"))
         } else {
@@ -4061,7 +4096,21 @@ fn xav_a64_csp_step_kmap(st: Vec<Val>, s0: Vec<Val>, ins: Vec<Val>) -> HashMap<V
 
 // local
 fn xav_a64_csp_step(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Vec<Val> {
-    let s0 = xav_a64_csp_step_raw(st, ins, j, cx);
+    let s0a = xav_a64_csp_step_raw(st, ins, j, cx);
+    let sp_p = if al_truthy(&(member(head(ins), vec![sym("bl"), sym("blr")]))) {
+        nth(2, al_map_get_or(al_at(cx, 1), j, vec![8, 8, true]))
+    } else {
+        None
+    };
+    let tm = xav_a64_csp_step_tmap(
+        st,
+        ins,
+        j,
+        sp_p,
+        al_at(cx, 6),
+        (if (cx.len() > 8) { al_at(cx, 8) } else { HashMap::new() })
+    );
+    let s0 = (if al_eq(tm, al_at(s0a, 67)) { s0a } else { map_put(s0a, 67, tm) });
     let nm = al_map_get_or(al_at(cx, 4), j, None);
     let s1 = if nm.is_none() {
         s0
@@ -4289,58 +4338,67 @@ pub fn xav_a64_gc_rt_fix_ret_p(tgt: String) -> bool {
                                                                                         (
                                                                                             (tgt == "rt_b_bytes_find_html_special") ||
                                                                                             (
-                                                                                                (tgt == "rt_b_bytes_skip_ws") ||
+                                                                                                (tgt == "rt_b_bytes_find_non_ascii") ||
                                                                                                 (
-                                                                                                    (tgt == "rt_b_bytes_skip_json_ws") ||
+                                                                                                    (tgt == "rt_b_bytes_skip_ws") ||
                                                                                                     (
-                                                                                                        (tgt == "rt_b_bytes_scan_atom") ||
+                                                                                                        (tgt == "rt_b_bytes_skip_json_ws") ||
                                                                                                         (
-                                                                                                            (tgt == "rt_b_bytes_crc32c") ||
+                                                                                                            (tgt == "rt_b_bytes_scan_atom") ||
                                                                                                             (
-                                                                                                                (tgt == "rt_b_string_find") ||
+                                                                                                                (tgt == "rt_b_bytes_crc32c") ||
                                                                                                                 (
-                                                                                                                    (tgt == "rt_ext_bytes_len") ||
+                                                                                                                    (tgt == "rt_b_bytes_xxh32") ||
                                                                                                                     (
-                                                                                                                        (tgt == "rt_ext_bytes_u8_at") ||
+                                                                                                                        (tgt == "rt_b_bytes_xxh64_low") ||
                                                                                                                         (
-                                                                                                                            (tgt == "rt_ext_bytes_u16_at") ||
+                                                                                                                            (tgt == "rt_b_string_find") ||
                                                                                                                             (
-                                                                                                                                (tgt == "rt_ext_bytes_u32_at") ||
+                                                                                                                                (tgt == "rt_ext_bytes_len") ||
                                                                                                                                 (
-                                                                                                                                    (tgt == "rt_ext_bytes_crc32c") ||
+                                                                                                                                    (tgt == "rt_ext_bytes_u8_at") ||
                                                                                                                                     (
-                                                                                                                                        (tgt == "rt_ext_bytes_cmp_str_range") ||
+                                                                                                                                        (tgt == "rt_ext_bytes_u16_at") ||
                                                                                                                                         (
-                                                                                                                                            (tgt == "rt_mut_bytes_len") ||
+                                                                                                                                            (tgt == "rt_ext_bytes_u32_at") ||
                                                                                                                                             (
-                                                                                                                                                (tgt == "rt_mut_bytes_u8_at") ||
+                                                                                                                                                (tgt == "rt_ext_bytes_crc32c") ||
                                                                                                                                                 (
-                                                                                                                                                    (tgt == "rt_mut_bytes_u16_at") ||
+                                                                                                                                                    (tgt == "rt_ext_bytes_cmp_str_range") ||
                                                                                                                                                     (
-                                                                                                                                                        (tgt == "rt_mut_bytes_u32_at") ||
+                                                                                                                                                        (tgt == "rt_mut_bytes_len") ||
                                                                                                                                                         (
-                                                                                                                                                            (tgt == "rt_b_i64_popcnt") ||
+                                                                                                                                                            (tgt == "rt_mut_bytes_u8_at") ||
                                                                                                                                                             (
-                                                                                                                                                                (tgt == "rt_b_i64_ctz") ||
+                                                                                                                                                                (tgt == "rt_mut_bytes_u16_at") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (tgt == "rt_b_i64_clz") ||
+                                                                                                                                                                    (tgt == "rt_mut_bytes_u32_at") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (tgt == "rt_b_fx_add") ||
+                                                                                                                                                                        (tgt == "rt_b_i64_popcnt") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (tgt == "rt_b_fx_sub") ||
+                                                                                                                                                                            (tgt == "rt_b_i64_ctz") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (tgt == "rt_b_fx_sub_v") ||
+                                                                                                                                                                                (tgt == "rt_b_i64_clz") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (tgt == "rt_b_fx_mul") ||
+                                                                                                                                                                                    (tgt == "rt_b_fx_add") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (tgt == "rt_b_fx_div") ||
+                                                                                                                                                                                        (tgt == "rt_b_fx_sub") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (tgt == "rt_b_fx_mod") ||
+                                                                                                                                                                                            (tgt == "rt_b_fx_sub_v") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (tgt == "rt_ffi_read_i64_fx") ||
+                                                                                                                                                                                                (tgt == "rt_b_fx_mul") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (tgt == "rt_ffi_read_u8") ||
-                                                                                                                                                                                                    ((tgt == "rt_ffi_read_i32") || ((tgt == "rt_ffi_read_u32") || (tgt == "rt_ffi_read_u32_be")))
+                                                                                                                                                                                                    (tgt == "rt_b_fx_div") ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (tgt == "rt_b_fx_mod") ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (tgt == "rt_ffi_read_i64_fx") ||
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (tgt == "rt_ffi_read_u8") ||
+                                                                                                                                                                                                                ((tgt == "rt_ffi_read_i32") || ((tgt == "rt_ffi_read_u32") || (tgt == "rt_ffi_read_u32_be")))
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
                                                                                                                                                                                                 )
                                                                                                                                                                                             )
                                                                                                                                                                                         )
@@ -4737,33 +4795,39 @@ fn xav_a64_bcs_slot_written_p(imap: Vec<Val>, k: i64, lim: i64, off: i64, fm: i6
     }
 }
 
-/// Delete all stack-slot keys `>= 1000` from `m` (conservative invalidation on non-x29 stores).
+/// Delete all stack-slot keys (`k >= 1000`) from `m` (zero `map-keys` sort).
 // local
-fn xav_a64_bcs_del_slots(ks: Vec<Val>, m: XaiIntIntMap) -> XaiIntIntMap {
-    if ks.is_none() {
+fn xav_a64_bcs_del_slots(m: XaiIntIntMap) -> XaiIntIntMap {
+    if (m.len() == 0) {
         m
     } else {
-        let k = head(ks);
-        xav_a64_bcs_del_slots(tail(ks), (if (k >= 1000) { map_del(m, k) } else { m }))
+        al_map_fold((|acc: XaiIntIntMap, k: i64, _v| -> XaiIntIntMap {
+            if (k >= 1000) {
+                map_del(acc, k)
+            } else {
+                acc
+            }
+        }), m, m)
     }
 }
 
 /// Delete stack-slot keys in `m` overlapping `[lo, hi)` (where key `1000 - off` tracks `[x29 + off .. off + 8)`).
 // local
-fn xav_a64_bcs_del_slot_ov(ks: Vec<Val>, m: XaiIntIntMap, lo: i64, hi: i64) -> XaiIntIntMap {
-    if ks.is_none() {
+fn xav_a64_bcs_del_slot_ov(m: XaiIntIntMap, lo: i64, hi: i64) -> XaiIntIntMap {
+    if (m.len() == 0) {
         m
     } else {
-        let k = head(ks);
-        if ((k >= 1000) &&
-            al_truthy(&({
-                let off = al_wrap((1000 - k));
-                ((off < hi) && (al_wrap((off + 8)) > lo))
-            }))) {
-            xav_a64_bcs_del_slot_ov(tail(ks), map_del(m, k), lo, hi)
-        } else {
-            xav_a64_bcs_del_slot_ov(tail(ks), m, lo, hi)
-        }
+        al_map_fold((|acc: XaiIntIntMap, k: i64, _v| -> XaiIntIntMap {
+            if ((k >= 1000) &&
+                al_truthy(&({
+                    let off = al_wrap((1000 - k));
+                    ((off < hi) && (al_wrap((off + 8)) > lo))
+                }))) {
+                map_del(acc, k)
+            } else {
+                acc
+            }
+        }), m, m)
     }
 }
 
@@ -4772,32 +4836,32 @@ fn xav_a64_bcs_del_slot_ov(ks: Vec<Val>, m: XaiIntIntMap, lo: i64, hi: i64) -> X
 fn xav_a64_bcs_kill_store(ins: Vec<Val>, fm: i64, m: XaiIntIntMap) -> XaiIntIntMap {
     let sp = xav_a64_csp_store_span(ins);
     if (pairp(sp) && (head(sp) == 29)) {
-        xav_a64_bcs_del_slot_ov(map_keys(m), m, head(tail(sp)), tail(tail(sp)))
+        xav_a64_bcs_del_slot_ov(m, head(tail(sp)), tail(tail(sp)))
     } else if (pairp(sp) &&
         al_truthy(&(fixnump(head(sp)))) &&
         (head(sp) >= 0) &&
         (head(sp) <= 31) &&
         (!((fm & xav_bit(head(sp))) == 0))) {
-        xav_a64_bcs_del_slots(map_keys(m), m)
+        xav_a64_bcs_del_slots(m)
     } else {
         m
     }
 }
 
-/// Intersect two `sp` or `lm` maps (keeping keys present in both with `min` slack).
+/// Intersect two `sp` or `lm` maps (keeping keys present in both with `min` slack, zero `map-keys` sort).
 // local
-fn xav_a64_bcs_map_inter(ks: Vec<Val>, a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap {
-    if ks.is_none() {
-        acc
+fn xav_a64_bcs_map_inter(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap {
+    if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
     } else {
-        let k = head(ks);
-        if (!b.contains_key(k)) {
-            xav_a64_bcs_map_inter(tail(ks), a, b, acc)
-        } else {
-            let va = a.get(k);
-            let vb = b.get(k);
-            xav_a64_bcs_map_inter(tail(ks), a, b, map_put(acc, k, (if (va < vb) { va } else { vb })))
-        }
+        al_map_fold((|acc: XaiIntIntMap, k: i64, va: i64| -> XaiIntIntMap {
+            if (!b.contains_key(k)) {
+                acc
+            } else {
+                let vb = b.get(k);
+                map_put(acc, k, (if (va < vb) { va } else { vb }))
+            }
+        }), HashMap::new(), a)
     }
 }
 
@@ -4974,8 +5038,8 @@ fn xav_a64_bcs_scan_len(imap: Vec<Val>, k: i64, lim: i64, sp: XaiIntIntMap, lm: 
             let s = xav_i1(ins);
             let o = xav_i3(ins);
             let sk = al_wrap((1000 - o));
-            let sp0 = xav_a64_bcs_del_slot_ov(map_keys(sp), sp, o, al_wrap((o + 8)));
-            let lm0 = xav_a64_bcs_del_slot_ov(map_keys(lm), lm, o, al_wrap((o + 8)));
+            let sp0 = xav_a64_bcs_del_slot_ov(sp, o, al_wrap((o + 8)));
+            let lm0 = xav_a64_bcs_del_slot_ov(lm, o, al_wrap((o + 8)));
             let sp1 = (if (al_truthy(&(keep_slots)) && sp0.contains_key(s)) { map_put(sp0, sk, 1) } else { sp0 });
             let lm1 = if (al_truthy(&(keep_slots)) && lm0.contains_key(s)) {
                 map_put(lm0, sk, lm0.get(s))
@@ -5006,8 +5070,8 @@ fn xav_a64_bcs_scan_len(imap: Vec<Val>, k: i64, lim: i64, sp: XaiIntIntMap, lm: 
             let o0 = al_wrap((8 * xav_i4(ins)));
             let k0 = al_wrap((1000 - o0));
             let k1 = al_wrap((1000 - al_wrap((o0 + 8))));
-            let sp0a = xav_a64_bcs_del_slot_ov(map_keys(sp), sp, o0, al_wrap((o0 + 16)));
-            let lm0a = xav_a64_bcs_del_slot_ov(map_keys(lm), lm, o0, al_wrap((o0 + 16)));
+            let sp0a = xav_a64_bcs_del_slot_ov(sp, o0, al_wrap((o0 + 16)));
+            let lm0a = xav_a64_bcs_del_slot_ov(lm, o0, al_wrap((o0 + 16)));
             let sp0 = (if (al_truthy(&(keep_slots)) && sp0a.contains_key(r0)) { map_put(sp0a, k0, 1) } else { sp0a });
             let sp1 = (if (al_truthy(&(keep_slots)) && sp0a.contains_key(r1)) { map_put(sp0, k1, 1) } else { sp0 });
             let lm0 = if (al_truthy(&(keep_slots)) && lm0a.contains_key(r0)) {
@@ -5842,10 +5906,10 @@ fn xav_a64_sa_vec_len_guard_p(imap: Vec<Val>, k: i64, lo: i64, rb: i64, sub_ok: 
     }
 }
 
-/// Compute tag-7 fixnum-proven mask for `(and-bm rd rn 0 2)`: for in-place `rd == rn`, expand live copies of `rn`
-/// before `rd` is overwritten and clear `rd`'s own bit.
+/// Compute tag-7 fixnum-proven mask for `(and-bm rd rn 0 2)`: expand live copies of `rn` before `rd` is overwritten and
+/// clear `rd`'s own bit.
 pub fn xav_a64_gc_andbm_t7_mask(rd: i64, rn: i64, om: XaiIntIntMap, exp_m: i64) -> i64 {
-    let b = ((if (rd == rn) { exp_m } else { xav_bit(rn) }) | al_map_get_or(om, rn, 0));
+    let b = (exp_m | al_map_get_or(om, rn, 0));
     if ((rd >= 0) && (rd < 31)) {
         (b & (xav_bit(rd) ^ -1))
     } else {
@@ -5854,72 +5918,179 @@ pub fn xav_a64_gc_andbm_t7_mask(rd: i64, rn: i64, om: XaiIntIntMap, exp_m: i64) 
 }
 
 /// Drop or narrow `orr-m` entries affected by GPR write mask `wm` (narrowing `700..780` tag-test bitmasks when only
-/// a subset of tested registers is overwritten, and deleting when the tag/boolean register itself is written).
-pub fn xav_a64_gc_orrm_kill(ks: Vec<Val>, om: XaiIntIntMap, wm: i64) -> XaiIntIntMap {
-    if ks.is_none() {
+/// a subset of tested registers is overwritten, re-anchoring `256..286` copy peers via `om0`, and deleting killed entries).
+pub fn xav_a64_gc_orrm_kill(om0: XaiIntIntMap, wm: i64) -> XaiIntIntMap {
+    if ((om0.len() == 0) || (wm == 0)) {
+        om0
+    } else {
+        al_map_fold((|om: XaiIntIntMap, k: i64, v: i64| -> XaiIntIntMap {
+            if ((k >= 256) && (k < 287)) {
+                let r = al_wrap((k - 256));
+                if (!((wm & xav_bit(r)) == 0)) {
+                    map_del(om, k)
+                } else if (!((wm & xav_bit(v)) == 0)) {
+                    let p = al_map_fold((|b: i64, k2: i64, v2: i64| -> i64 {
+                        if ((k2 >= 256) && (k2 < 287) && (v2 == v)) {
+                            let q = al_wrap((k2 - 256));
+                            if (((wm & xav_bit(q)) == 0) && (q > b)) {
+                                q
+                            } else {
+                                b
+                            }
+                        } else {
+                            b
+                        }
+                    }), -1, om0);
+                    if ((p >= 0) && (!(p == r))) {
+                        map_put(om, k, p)
+                    } else {
+                        map_del(om, k)
+                    }
+                } else {
+                    om
+                }
+            } else if (((k >= 700) && (k < 731)) || ((k >= 750) && (k < 781))) {
+                let r = (if (k >= 750) { al_wrap((k - 750)) } else { al_wrap((k - 700)) });
+                if (!((wm & xav_bit(r)) == 0)) {
+                    map_del(om, k)
+                } else if (!((wm & v) == 0)) {
+                    let nv = (v & (wm ^ -1));
+                    if (nv == 0) {
+                        map_del(om, k)
+                    } else {
+                        map_put(om, k, nv)
+                    }
+                } else {
+                    om
+                }
+            } else if ((k == 134) || (k == 135) || (k == 139)) {
+                let nv = (v & (wm ^ -1));
+                if (nv == 0) {
+                    map_del(om, k)
+                } else {
+                    map_put(om, k, nv)
+                }
+            } else if (k == 862) {
+                if (!((wm & 1) == 0)) {
+                    map_del(om, k)
+                } else if (!((wm & v) == 0)) {
+                    let nv = (v & (wm ^ -1));
+                    if (nv == 0) {
+                        map_del(om, k)
+                    } else {
+                        map_put(om, k, nv)
+                    }
+                } else {
+                    om
+                }
+            } else {
+                let hit = (if ((k >= 600) && (k < 631)) { (
+                    (!((wm & xav_bit(al_wrap((k - 600)))) == 0)) ||
+                    (
+                        ((v >= 10) && ((v <= 40) && (!((wm & xav_bit(al_wrap((v - 10)))) == 0)))) ||
+                        ((v >= 50) && ((v <= 80) && (!((wm & xav_bit(al_wrap((v - 50)))) == 0))))
+                    )
+                ) } else { (if (k == 640) { ((!((wm & xav_bit((v >> 5))) == 0)) || (!((wm & xav_bit((v & 31))) == 0))) } else { (if ((k >= 512) && (k < 543)) { (!((wm & xav_bit(al_wrap((k - 512)))) == 0)) } else { (if ((k >= 800) && (k < 831)) { (!((wm & xav_bit(al_wrap((k - 800)))) == 0)) } else { (if ((k >= 900) && (k < 931)) { (!((wm & xav_bit(al_wrap((k - 900)))) == 0)) } else { (if ((k >= 950) && (k < 981)) { (!((wm & xav_bit(al_wrap((k - 950)))) == 0)) } else { (if ((k >= 64) && (k < 95)) { (!((wm & xav_bit(al_wrap((k - 64)))) == 0)) } else { (if ((k == 129) || (k == 131)) { (!((wm & xav_bit(29)) == 0)) } else { (if ((k == 130) || (k == 132)) { (!((wm & xav_bit(v)) == 0)) } else { (if ((k == 861) || (k == 137) || (k == 138)) { (!((wm & 1) == 0)) } else { (if ((k == 141) || (k == 142) || (k == 143) || (k == 147) || (k == 148) || (k == 152)) { ((v >= 0) && ((v < 31) && (!((wm & xav_bit(v)) == 0)))) } else { (if ((k >= 0) && (k < 31)) { ((!((wm & xav_bit(k)) == 0)) || (!((wm & v) == 0))) } else { None }) }) }) }) }) }) }) }) }) }) }) });
+                if al_truthy(&(hit)) {
+                    map_del(om, k)
+                } else {
+                    om
+                }
+            }
+        }), om0, om0)
+    }
+}
+
+/// Intersect two `orr-m` maps at a CFG join: bitmask-intersect `128`/`133`/`134`/`135`/`139`/`700..780`/`862`/`950..980` proof sets, exact-match all other keys.
+pub fn xav_a64_gc_om_inter(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap {
+    if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
+    } else {
+        al_map_fold((|acc: XaiIntIntMap, k: i64, va: i64| -> XaiIntIntMap {
+            if (!b.contains_key(k)) {
+                acc
+            } else {
+                let vb = b.get(k);
+                if ((k == 128) ||
+                    (k == 133) ||
+                    (k == 134) ||
+                    (k == 135) ||
+                    (k == 139) ||
+                    (k == 862) ||
+                    ((k >= 700) && (k < 731)) ||
+                    ((k >= 750) && (k < 781)) ||
+                    ((k >= 950) && (k < 981))) {
+                    let nv = (va & vb);
+                    if (nv == 0) {
+                        acc
+                    } else {
+                        map_put(acc, k, nv)
+                    }
+                } else if (k == 150) {
+                    map_put(acc, k, (if (va < vb) { va } else { vb }))
+                } else if (va == vb) {
+                    map_put(acc, k, va)
+                } else if ((k >= 256) &&
+                    (k < 287) &&
+                    (vb >= 0) &&
+                    (vb < 31) &&
+                    (al_map_get_or(a, al_wrap((256 + vb)), -1) == va)) {
+                    map_put(acc, k, vb)
+                } else if ((k >= 256) &&
+                    (k < 287) &&
+                    (va >= 0) &&
+                    (va < 31) &&
+                    (al_map_get_or(b, al_wrap((256 + va)), -1) == vb)) {
+                    map_put(acc, k, va)
+                } else {
+                    acc
+                }
+            }
+        }), HashMap::new(), a)
+    }
+}
+
+/// Preserve callee-saved (`x19..x25`, mask `66584576`) `700..780`/`950..980` and entry-`x0` (`135`/`136`/`139`) proof entries across a call.
+pub fn xav_a64_gc_om_call_keep(om: XaiIntIntMap) -> XaiIntIntMap {
+    if (om.len() == 0) {
         om
     } else {
-        let k = head(ks);
-        let v = om.get(k);
-        if (((k >= 700) && (k < 731)) || ((k >= 750) && (k < 781))) {
-            let r = (if (k >= 750) { al_wrap((k - 750)) } else { al_wrap((k - 700)) });
-            if (!((wm & xav_bit(r)) == 0)) {
-                xav_a64_gc_orrm_kill(tail(ks), map_del(om, k), wm)
-            } else if (!((wm & v) == 0)) {
-                let nv = (v & (wm ^ -1));
-                xav_a64_gc_orrm_kill(tail(ks), (if (nv == 0) { map_del(om, k) } else { map_put(om, k, nv) }), wm)
+        al_map_fold((|acc: XaiIntIntMap, k: i64, v: i64| -> XaiIntIntMap {
+            if (k == 134) {
+                let nv = (v & 58720256);
+                if (nv == 0) {
+                    acc
+                } else {
+                    map_put(acc, k, nv)
+                }
+            } else if (((k >= 719) && (k <= 725)) || ((k >= 769) && (k <= 775)) || (k == 135) || (k == 139)) {
+                let nv = (v & 66584576);
+                if (nv == 0) {
+                    acc
+                } else {
+                    map_put(acc, k, nv)
+                }
+            } else if ((k == 136) || ((k >= 969) && (k <= 975))) {
+                map_put(acc, k, v)
+            } else if (((k == 144) || (k == 145) || (k == 146)) &&
+                (al_map_get_or(om, 144, 0) == 1) &&
+                (om.contains_key(145) ||
+                    al_truthy(&({
+                        let v3 = al_map_get_or(om, 143, -1);
+                        ((v3 >= 19) && (v3 <= 25))
+                    }))) &&
+                (om.contains_key(146) ||
+                    al_truthy(&({
+                        let v2 = al_map_get_or(om, 142, -1);
+                        ((v2 >= 19) && (v2 <= 25))
+                    })))) {
+                map_put(acc, k, v)
+            } else if (((k == 142) || (k == 143)) && (al_map_get_or(om, 144, 0) == 1) && (v >= 19) && (v <= 25)) {
+                map_put(acc, k, v)
             } else {
-                xav_a64_gc_orrm_kill(tail(ks), om, wm)
+                acc
             }
-        } else {
-            let hit = (if ((k >= 600) && (k < 631)) { (
-                (!((wm & xav_bit(al_wrap((k - 600)))) == 0)) ||
-                (
-                    ((v >= 10) && ((v <= 40) && (!((wm & xav_bit(al_wrap((v - 10)))) == 0)))) ||
-                    ((v >= 50) && ((v <= 80) && (!((wm & xav_bit(al_wrap((v - 50)))) == 0))))
-                )
-            ) } else { (if (k == 640) { ((!((wm & xav_bit((v >> 5))) == 0)) || (!((wm & xav_bit((v & 31))) == 0))) } else { (if ((k >= 512) && (k < 543)) { (!((wm & xav_bit(al_wrap((k - 512)))) == 0)) } else { (if ((k >= 800) && (k < 831)) { (!((wm & xav_bit(al_wrap((k - 800)))) == 0)) } else { (if ((k >= 900) && (k < 931)) { (!((wm & xav_bit(al_wrap((k - 900)))) == 0)) } else { (if ((k >= 256) && (k < 287)) { ((!((wm & xav_bit(al_wrap((k - 256)))) == 0)) || (!((wm & xav_bit(v)) == 0))) } else { (if ((k >= 64) && (k < 95)) { (!((wm & xav_bit(al_wrap((k - 64)))) == 0)) } else { (if ((k == 130) || (k == 132)) { (!((wm & xav_bit(v)) == 0)) } else { (if ((k >= 0) && (k < 31)) { ((!((wm & xav_bit(k)) == 0)) || (!((wm & v) == 0))) } else { None }) }) }) }) }) }) }) }) });
-            xav_a64_gc_orrm_kill(tail(ks), (if al_truthy(&(hit)) { map_del(om, k) } else { om }), wm)
-        }
-    }
-}
-
-/// Intersect two `orr-m` maps at a CFG join: bitmask-intersect `700..780` tag-proof sets, exact-match all other keys.
-pub fn xav_a64_gc_om_inter(ks: Vec<Val>, a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap {
-    if ks.is_none() {
-        acc
-    } else {
-        let k = head(ks);
-        if (!b.contains_key(k)) {
-            xav_a64_gc_om_inter(tail(ks), a, b, acc)
-        } else {
-            let va = a.get(k);
-            let vb = b.get(k);
-            if (((k >= 700) && (k < 731)) || ((k >= 750) && (k < 781))) {
-                let nv = (va & vb);
-                xav_a64_gc_om_inter(tail(ks), a, b, (if (nv == 0) { acc } else { map_put(acc, k, nv) }))
-            } else if (va == vb) {
-                xav_a64_gc_om_inter(tail(ks), a, b, map_put(acc, k, va))
-            } else {
-                xav_a64_gc_om_inter(tail(ks), a, b, acc)
-            }
-        }
-    }
-}
-
-/// Preserve callee-saved (`x19..x25`, mask `66584576`) `700..780` tag-proof entries across a call (ABI preserves
-/// `x19..x25`, and GC relocation preserves low 3 tag bits of `x19..x22`).
-pub fn xav_a64_gc_om_call_keep(ks: Vec<Val>, om: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap {
-    if ks.is_none() {
-        acc
-    } else {
-        let k = head(ks);
-        if (((k >= 719) && (k <= 725)) || ((k >= 769) && (k <= 775))) {
-            let nv = (om.get(k) & 66584576);
-            xav_a64_gc_om_call_keep(tail(ks), om, (if (nv == 0) { acc } else { map_put(acc, k, nv) }))
-        } else {
-            xav_a64_gc_om_call_keep(tail(ks), om, acc)
-        }
+        }), HashMap::new(), om)
     }
 }
 
@@ -6050,7 +6221,7 @@ pub fn xav_a64_sa_str_pay_ld_k(op: Symbol, ins: Vec<Val>, imap: Vec<Val>, i: i64
 fn xav_a64_bcs_sw_merge(imap: Vec<Val>, ecut: i64, sw_ti: i64, sw_te: i64, sw_fe: i64, fm: i64, sp0: XaiIntIntMap, lm0: XaiIntIntMap) -> (XaiIntIntMap, XaiIntIntMap) {
     let (sp_a, lm_a) = xav_a64_bcs_scan_len(imap, sw_ti, sw_te, sp0, lm0, true, fm);
     let (sp_b, lm_b) = xav_a64_bcs_scan_len(imap, al_wrap((ecut + 1)), sw_fe, sp0, lm0, true, fm);
-    (xav_a64_bcs_map_inter(map_keys(sp_a), sp_a, sp_b, HashMap::new()), xav_a64_bcs_map_inter(map_keys(lm_a), lm_a, lm_b, HashMap::new()))
+    (xav_a64_bcs_map_inter(sp_a, sp_b), xav_a64_bcs_map_inter(lm_a, lm_b))
 }
 
 /// True when function entry label `ek` (`imap[0]`) can be re-entered by any local branch or indirect jump in `imap[k..n)`.

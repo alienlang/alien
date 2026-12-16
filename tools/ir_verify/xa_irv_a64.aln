@@ -663,15 +663,11 @@
     ((and (not (xav-a64-hstk-live-p a)) (not (xav-a64-hstk-live-p b))) (list 'h))
     (t 'unk)))
 
-;; Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
-(def- xav-a64-map-eq-inter-loop ((ks xai-int-list) (a xai-int-int-map) (b xai-int-int-map)
-                                 (acc xai-int-int-map)) -> xai-int-int-map
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (if (and (has b k) (fx= (get a k) (get b k)))
-        (xav-a64-map-eq-inter-loop (cdr ks) a b (put acc k (get a k)))
-        (xav-a64-map-eq-inter-loop (cdr ks) a b acc)))))
+;; Intersect two `int -> int` maps keeping keys present in both with identical values (zero `map-keys` sort).
+(def- xav-a64-map-eq-inter ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (map-fold (lambda ((acc xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+              (if (and (has b k) (fx= va (get b k))) (put acc k va) acc))
+    (map) a))
 
 ;; Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
 ;; value: an unordered map-fold, so no sorted key list is built).
@@ -683,17 +679,17 @@
     (t (map-fold (lambda ((acc bool) (k i64) v) -> bool (and acc (has b k) (fx= v (get b k)))) t a))))
 
 ;; Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
-(def- xav-a64-ubnd-merge-loop ((ks xai-int-list) (u1 xai-int-int-map) (u2 xai-int-int-map)
-                               (acc xai-int-int-map) (am i64)) -> (values xai-int-int-map i64)
-  (if (null ks)
-    (values acc am)
-    (let ((r (car ks)))
-      (if (has u2 r)
-        (let ((v1 (get u1 r)) (v2 (get u2 r)))
-          (if (and (not (fx= v1 v2)) (or (fx>= v1 2147483648) (fx>= v2 2147483648)))
-            (xav-a64-ubnd-merge-loop (cdr ks) u1 u2 acc am)
-            (xav-a64-ubnd-merge-loop (cdr ks) u1 u2 (put acc r (if (fx> v2 v1) v2 v1)) (fxor am (xav-bit r)))))
-        (xav-a64-ubnd-merge-loop (cdr ks) u1 u2 acc am)))))
+(def- xav-a64-ubnd-merge ((u1 xai-int-int-map) (u2 xai-int-int-map)) -> (values xai-int-int-map i64)
+  (let ((r (map-fold
+             (lambda ((st (pair xai-int-int-map i64)) (k i64) (v1 i64)) -> (pair xai-int-int-map i64)
+               (if (has u2 k)
+                 (let ((v2 (get u2 k)))
+                   (if (and (not (fx= v1 v2)) (or (fx>= v1 2147483648) (fx>= v2 2147483648)))
+                     st
+                     (cons (put (car st) k (if (fx> v2 v1) v2 v1)) (fxor (cdr st) (xav-bit k)))))
+                 st))
+             (cons (map) 0) u1)))
+    (values (car r) (cdr r))))
 
 ;; Delete every GPR in 31-bit mask `kill` from an `int -> int` map.
 (def- xav-a64-del-mask-loop ((m xai-int-int-map) (kill i64) (r i64)) -> xai-int-int-map
@@ -756,33 +752,21 @@
            (or (eq (at a 14) (at b 14)) (xav-a64-imap-eq-p (at a 14) (at b 14)))
            (or (eq (at a 15) (at b 15)) (xav-a64-imap-eq-p (at a 15) (at b 15))))))
 
-;; Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
-(def- xav-a64-ptr-only-b-loop ((ks xai-int-list) (other xai-int-int-map) (unk i64)) -> i64
-  (if (null ks)
-    unk
-    (let ((k (car ks)))
-      (xav-a64-ptr-only-b-loop (cdr ks) other (if (has other k) unk (fxor unk (xav-bit k)))))))
-
-;; Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
-;; disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
-(def- xav-a64-ptr-merge-a ((ks xai-int-list) (a xai-int-int-map) (b xai-int-int-map) (crec-keep i64)
-                           (acc xai-int-int-map) (unk i64)) -> (values xai-int-int-map i64)
-  (if (null ks)
-    (values acc unk)
-    (let ((k (car ks)))
-      (cond
-        ((and (has b k) (fx= (get a k) (get b k)))
-         (xav-a64-ptr-merge-a (cdr ks) a b crec-keep (put acc k (get a k)) unk))
-        ((not (fx= (fxand crec-keep (xav-bit k)) 0))
-         (xav-a64-ptr-merge-a (cdr ks) a b crec-keep acc unk))
-        (t (xav-a64-ptr-merge-a (cdr ks) a b crec-keep acc (fxor unk (xav-bit k))))))))
+;; Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION without `map-keys` sorting.
+(def- xav-a64-ptr-merge ((a xai-int-int-map) (b xai-int-int-map) (crec-keep i64) (unk0 i64)) -> (values xai-int-int-map i64)
+  (let* ((r1 (map-fold
+               (lambda ((st (pair xai-int-int-map i64)) (k i64) (va i64)) -> (pair xai-int-int-map i64)
+                 (cond
+                   ((and (has b k) (fx= va (get b k))) (cons (put (car st) k va) (cdr st)))
+                   ((not (fx= (fxand crec-keep (xav-bit k)) 0)) st)
+                   (t (cons (car st) (fxor (cdr st) (xav-bit k))))))
+               (cons (map) unk0) a))
+         (unk2 (map-fold (lambda ((u i64) (k i64) _vb) -> i64 (if (has a k) u (fxor u (xav-bit k)))) (cdr r1) b)))
+    (values (car r1) unk2)))
 
 ;; Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
-(def- xav-a64-tc-crec-mask ((ks xai-int-list) (tc xai-int-int-map) (acc i64)) -> i64
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (xav-a64-tc-crec-mask (cdr ks) tc (if (fx= (get tc k) 8704) (fxor acc (xav-bit k)) acc)))))
+(def- xav-a64-tc-crec-mask ((tc xai-int-int-map)) -> i64
+  (map-fold (lambda ((acc i64) (k i64) (v i64)) -> i64 (if (fx= v 8704) (fxor acc (xav-bit k)) acc)) 0 tc))
 
 ;; Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
 (def- xav-a64-st-merge ((a vec) (b vec) (fn-name str) (blk i64)) -> (values bool vec str)
@@ -801,11 +785,11 @@
      (bind (nu num) (cond
                       ((eq (at a 6) (at b 6)) (values (at a 6) (at a 7)))
                       ((fx= (fxand (at a 7) (at b 7)) 0) (values (map) 0))
-                      (t (xav-a64-ubnd-merge-loop (map-keys (at a 6)) (at a 6) (at b 6) (map) 0)))
+                      (t (xav-a64-ubnd-merge (at a 6) (at b 6))))
        ;; A TC initial-frame pointer only counts as a catch record on an edge where the catch top is proven null (flag 8),
        ;; so a merge never turns a live initial frame into an installable record.
-       (let* ((crec-a (fxor (at a 19) (if (fx= (fxand (at a 20) 8) 0) 0 (xav-a64-tc-crec-mask (map-keys (at a 14)) (at a 14) 0))))
-              (crec-b (fxor (at b 19) (if (fx= (fxand (at b 20) 8) 0) 0 (xav-a64-tc-crec-mask (map-keys (at b 14)) (at b 14) 0))))
+       (let* ((crec-a (fxor (at a 19) (if (fx= (fxand (at a 20) 8) 0) 0 (xav-a64-tc-crec-mask (at a 14)))))
+              (crec-b (fxor (at b 19) (if (fx= (fxand (at b 20) 8) 0) 0 (xav-a64-tc-crec-mask (at b 14)))))
               (ncrec (fxand crec-a crec-b))
               (not-crec (fxxor ncrec 2147483647))
               (diff-bm (fxand (fxor (fxxor (at a 17) (at b 17))
@@ -814,21 +798,20 @@
               (unk0 (fxor (fxand (fxor (at a 16) (at b 16)) not-crec) diff-bm)))
          (bind (ntc unk1b) (if (eq (at a 14) (at b 14))
                              (values (at a 14) (fxand unk0 not-crec))
-                             (bind (ntc0 unk1) (xav-a64-ptr-merge-a (map-keys (at a 14)) (at a 14) (at b 14) ncrec (map) unk0)
-                               (values ntc0 (fxand (xav-a64-ptr-only-b-loop (map-keys (at b 14)) (at a 14) unk1) not-crec))))
+                             (bind (ntc0 unk1) (xav-a64-ptr-merge (at a 14) (at b 14) ncrec unk0)
+                               (values ntc0 (fxand unk1 not-crec))))
            (bind (nstk unk3) (if (eq (at a 15) (at b 15))
                                (values (at a 15) unk1b)
-                               (bind (nstk0 unk2) (xav-a64-ptr-merge-a (map-keys (at a 15)) (at a 15) (at b 15) 0 (map) unk1b)
-                                 (values nstk0 (xav-a64-ptr-only-b-loop (map-keys (at b 15)) (at a 15) unk2))))
+                               (xav-a64-ptr-merge (at a 15) (at b 15) 0 unk1b))
              (let* ((cs-saves (cond
                                 ((eq (at a 5) (at b 5)) (at a 5))
                                 ((or (fx= (map-len (at a 5)) 0) (fx= (map-len (at b 5)) 0)) (map))
-                                (t (xav-a64-map-eq-inter-loop (map-keys (at a 5)) (at a 5) (at b 5) (map)))))
+                                (t (xav-a64-map-eq-inter (at a 5) (at b 5)))))
                     (hp-pre (xav-a64-hp-pre-merge (at a 8) (at b 8)))
                     (consts0 (cond
                                ((eq (at a 13) (at b 13)) (at a 13))
                                ((or (fx= (map-len (at a 13)) 0) (fx= (map-len (at b 13)) 0)) (map))
-                               (t (xav-a64-map-eq-inter-loop (map-keys (at a 13)) (at a 13) (at b 13) (map)))))
+                               (t (xav-a64-map-eq-inter (at a 13) (at b 13)))))
                     (consts (xav-a64-merge-oc-consts (xav-a64-merge-disc-consts consts0 (at a 13) (at b 13) (at a 23) (at b 23) (at a 25) (at b 25)) (at a 13) (at b 13) (at a 25) (at b 25)))
                     (hp-rem (if (fx< (at a 10) (at b 10)) (at a 10) (at b 10)))
                     (same-x9s (and (fx< (at a 21) 0) (fx= (at a 21) (at b 21))))
@@ -1018,16 +1001,13 @@
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape (body in xa_irv_a64_frame.aln).
 
-;; Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
-(def- xav-a64-inval-cs-slots ((ks xai-int-list) (cs xai-int-int-map) (lo i64) (hi i64)
-                              (keep1 i64) (keep2 i64)) -> xai-int-int-map
-  (if (null ks)
+;; Drop callee-saved slot records in `cs` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
+(def- xav-a64-inval-cs-slots ((cs xai-int-int-map) (lo i64) (hi i64) (keep1 i64) (keep2 i64)) -> xai-int-int-map
+  (if (fx= (map-len cs) 0)
     cs
-    (let* ((r (car ks))
-           (off (get cs r)))
-      (if (and (not (fx= r keep1)) (not (fx= r keep2)) (fx< off hi) (fx> (fx+ off 8) lo))
-        (xav-a64-inval-cs-slots (cdr ks) (del cs r) lo hi keep1 keep2)
-        (xav-a64-inval-cs-slots (cdr ks) cs lo hi keep1 keep2)))))
+    (map-fold (lambda ((acc xai-int-int-map) (r i64) (off i64)) -> xai-int-int-map
+                (if (and (not (fx= r keep1)) (not (fx= r keep2)) (fx< off hi) (fx> (fx+ off 8) lo)) (del acc r) acc))
+      cs cs)))
 
 ;; Update callee-saved `(cs-dirty, cs-saves)` across one instruction in unified entry-SP-relative coordinates
 ;; (covering `x29`, `sp`, and derived `stk-ptrs` saves, reloads, and clobbering stores).
@@ -1043,7 +1023,7 @@
            (let* ((rt (xav-i1 ins))
                   (off (fx+ boff (xav-i3 ins)))
                   (is-save (and (fx>= rt 19) (fx<= rt 25) (fx= (fxand dirty (xav-bit (fx- rt 19))) 0)))
-                  (s1 (xav-a64-inval-cs-slots (map-keys saves) saves off (fx+ off 8) (if is-save rt -1) -1)))
+                  (s1 (xav-a64-inval-cs-slots saves off (fx+ off 8) (if is-save rt -1) -1)))
              (values dirty (if is-save (put s1 rt off) s1))))))
       ((eq op 'stp-off)
        (bind (is-stk boff) (xav-a64-stk-base-off (xav-i3 ins) st)
@@ -1054,7 +1034,7 @@
                   (off (fx+ boff (fx* 8 (xav-i4 ins))))
                   (s1-ok (and (fx>= r1 19) (fx<= r1 25) (fx= (fxand dirty (xav-bit (fx- r1 19))) 0)))
                   (s2-ok (and (fx>= r2 19) (fx<= r2 25) (fx= (fxand dirty (xav-bit (fx- r2 19))) 0)))
-                  (s0 (xav-a64-inval-cs-slots (map-keys saves) saves off (fx+ off 16)
+                  (s0 (xav-a64-inval-cs-slots saves off (fx+ off 16)
                         (if s1-ok r1 -1) (if s2-ok r2 -1)))
                   (s1 (if s1-ok (put s0 r1 off) s0))
                   (s2 (if s2-ok (put s1 r2 (fx+ off 8)) s1)))
@@ -1095,7 +1075,7 @@
        (bind (is-st base lo hi) (xav-a64-store-span ins)
          (bind (is-stk boff) (if is-st (xav-a64-stk-base-off base st) (values nil 0))
            (let* ((s1 (if is-stk
-                        (xav-a64-inval-cs-slots (map-keys saves) saves (fx+ boff lo) (fx+ boff hi) -1 -1)
+                        (xav-a64-inval-cs-slots saves (fx+ boff lo) (fx+ boff hi) -1 -1)
                         saves))
                   (cs-w (fxand (fxshr wmask 19) 127)))
              (values (fxor dirty cs-w) s1))))))))
@@ -2405,7 +2385,7 @@
          (values t
            (list (cons (car e)
                    (xav-a64-mk-st hsp t t hfp 32767
-                     (xav-a64-inval-cs-slots (map-keys (at st 5)) (at st 5) -1099511627776 hsp -1 -1)
+                     (xav-a64-inval-cs-slots (at st 5) -1099511627776 hsp -1 -1)
                      (map) 0 (map) 0 0 0 0 (map) (put (map) 28 0) (map)
                      (xav-a64-hdl-unk-m st trap-p) 0 0 0 31744 0 (xav-a64-hdl-elig-m st trap-p)
                      (if (fx= (map-len (at st 23)) 0)
@@ -2919,18 +2899,19 @@
                             (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
                               (let* ((sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m mir-fns lmod))
                                      (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv)))
-                                (bind (ok-m msg-m mf mi)
-                                  (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
-                                    (xav-a64-csp-prep-form form lmod mir-fns rt-tbls))
-                                  (if (not ok-m)
-                                    (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
-                                    (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
-                                      (if (not ok-t2)
-                                        (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
-                                        (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod mir-fns lmod cfgm (xav-rt-strict-noalloc-set))
-                                          (if (not ok-gc)
-                                            (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
-                                            (values t "OK" (fx+ nf-h nf-l) mf mi))))))))))))))))))))))))
+                                (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm (xav-rt-strict-noalloc-set))
+                                  (bind (ok-m msg-m mf mi)
+                                    (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
+                                      (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix))
+                                    (if (not ok-m)
+                                      (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
+                                      (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
+                                        (if (not ok-t2)
+                                          (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
+                                          (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm (xav-rt-strict-noalloc-set) apfix rpfix clofix)
+                                            (if (not ok-gc)
+                                              (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
+                                              (values t "OK" (fx+ nf-h nf-l) mf mi)))))))))))))))))))))))))
 
 ;; Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
 (def xav-a64-verify-air-file-rt ((air-path str) (rt-tbls list)) -> (values bool str i64 i64 i64) (!fs-ro !try)

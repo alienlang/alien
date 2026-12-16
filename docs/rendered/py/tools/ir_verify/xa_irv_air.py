@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
+from collections.abc import Sequence
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -31,6 +32,7 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -650,63 +652,57 @@ def xav_air_add_preds(sids: XaiIntList, from_b: int, preds_m: XaiIntListMap) -> 
         cur = al_map_get_or(preds_m, sb, None)
         return xav_air_add_preds(tail(sids), from_b, map_put(preds_m, sb, cons(from_b, cur)))
 
-# `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
-# zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+# Populate `rnum[b] = idx` in place on `!i64-vec` for each reachable block in `rpo` (unreachable blocks stay `-1`).
 # local
-def xav_air_inter_set(small: XaiIntSet, big: XaiIntSet) -> XaiIntSet:
-    return al_map_fold((lambda acc, k, _v: (acc if (k in big) else map_del(acc, k))), small, small)
-
-# Intersect the smaller dominator set with the larger one without rebuilding it.
-def xav_air_map_inter(a: XaiIntSet, b: XaiIntSet) -> XaiIntSet:
-    if al_eq(a, b):
-        return a
-    elif (al_len(a) <= al_len(b)):
-        return xav_air_inter_set(a, b)
+# !unique: rnum: !i64-vec
+def xav_air_rpo_num_fill(rpo: XaiIntList, idx: int, rnum: list[int]) -> list[int]:
+    if (rpo is None):
+        return rnum
     else:
-        return xav_air_inter_set(b, a)
+        return xav_air_rpo_num_fill(tail(rpo), al_wrap((idx + 1)), i64_vec_set(rnum, head(rpo), idx))
 
-# Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
-def xav_air_init_dom_loop(rblks: XaiIntList, all_reach: XaiIntSet, dom_m: XaiDomMap) -> XaiDomMap:
-    if (rblks is None):
-        return dom_m
+# Cooper-Harvey-Kennedy immediate-dominator intersection of two processed reachable blocks `b1` and `b2`.
+# Borrows `idom` read-only (`&i64-vec`); terminates because `rnum[idom[x]] < rnum[x]` for every non-entry block `x`.
+# local
+def xav_air_chk_inter(b1: int, b2: int, idom: Sequence[int], rnum: list[int]) -> int:
+    if al_num_eq(b1, b2):
+        return b1
+    elif (al_vec_ref(rnum, b1) > al_vec_ref(rnum, b2)):
+        return xav_air_chk_inter(al_vec_ref(idom, b1), b2, idom, rnum)
     else:
-        b = head(rblks)
-        return xav_air_init_dom_loop(tail(rblks), all_reach, map_put(dom_m, b, (map_put({}, 0, True) if al_num_eq(b, 0) else all_reach)))
+        return xav_air_chk_inter(b1, al_vec_ref(idom, b2), idom, rnum)
 
-# Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
-def xav_air_inter_preds(preds: XaiIntList, reach: XaiIntSet, dom_m: XaiDomMap, acc):
+# Compute the new immediate dominator of a reachable non-entry block across its already-processed predecessors.
+# local
+def xav_air_chk_preds(preds: XaiIntList, idom: Sequence[int], rnum: list[int], acc: int) -> int:
     if (preds is None):
         return acc
     else:
         p = head(preds)
-        if (not (p in reach)):
-            return xav_air_inter_preds(tail(preds), reach, dom_m, acc)
+        if (al_vec_ref(idom, p) < 0):
+            return xav_air_chk_preds(tail(preds), idom, rnum, acc)
         else:
-            dp = dom_m.get(p)
-            return xav_air_inter_preds(tail(preds), reach, dom_m, (dp if (acc is None) else xav_air_map_inter(acc, dp)))
+            return xav_air_chk_preds(tail(preds), idom, rnum, (p if (acc < 0) else xav_air_chk_inter(p, acc, idom, rnum)))
 
-# Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
-def xav_air_dom_pass(rblks: XaiIntList, reach: XaiIntSet, preds_m: XaiIntListMap, dom_m: XaiDomMap, changed: bool):
+# Run one Cooper-Harvey-Kennedy pass in place on `!i64-vec` `idom` (slot `nb` stores the changed flag `0`/`1`).
+# local
+# !unique: idom: !i64-vec, -> !i64-vec
+def xav_air_chk_pass(rblks: XaiIntList, preds_m: XaiIntListMap, idom: list[int], rnum: list[int], nb: int) -> list[int]:
     if (rblks is None):
-        return (dom_m, changed)
+        return idom
     else:
         b = head(rblks)
-        if al_num_eq(b, 0):
-            return xav_air_dom_pass(tail(rblks), reach, preds_m, dom_m, changed)
+        nid = xav_air_chk_preds(al_map_get_or(preds_m, b, None), idom, rnum, -1)
+        old = al_vec_ref(idom, b)
+        if ((nid < 0) or al_num_eq(nid, old)):
+            return xav_air_chk_pass(tail(rblks), preds_m, idom, rnum, nb)
         else:
-            inter = xav_air_inter_preds(al_map_get_or(preds_m, b, None), reach, dom_m, None)
-            nd = map_put(({} if (inter is None) else inter), b, True)
-            od = dom_m.get(b)
-            if al_truthy(xav_set_eq_p(od, nd)):
-                return xav_air_dom_pass(tail(rblks), reach, preds_m, dom_m, changed)
-            else:
-                return xav_air_dom_pass(tail(rblks), reach, preds_m, map_put(dom_m, b, nd), True)
+            return xav_air_chk_pass(tail(rblks), preds_m, i64_vec_set(i64_vec_set(idom, b, nid), nb, 1), rnum, nb)
 
 # Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
-# Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
-def xav_air_rpo_loop(stk: list[XaiRpoFrame], succs_m: XaiIntListMap, vis: XaiIntSet, po: XaiIntList):
+def xav_air_rpo_loop(stk: list[XaiRpoFrame], succs_m: XaiIntListMap, vis: XaiIntSet, po: XaiIntList) -> XaiIntList:
     if (stk is None):
-        return (po, vis)
+        return po
     else:
         top = head(stk)
         b = head(top)
@@ -721,16 +717,54 @@ def xav_air_rpo_loop(stk: list[XaiRpoFrame], succs_m: XaiIntListMap, vis: XaiInt
             else:
                 return xav_air_rpo_loop(cons(cons(s, al_map_get_or(succs_m, s, None)), stk1), succs_m, map_put(vis, s, True), po)
 
-# Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
-def xav_air_dom_fixpt(rpo: XaiIntList, reach: XaiIntSet, preds_m: XaiIntListMap, dom_m: XaiDomMap, iters: int, fn_name: str):
-    if (iters <= 0):
-        return (None, dom_m, (fn_name + ": AIR dominator fixed-point did not converge"))
+# Build dominator-tree child lists `ch[idom[b]]` in place on `(!vec any)` for every non-entry reachable block `b`.
+# local
+# !unique: ch: (!vec any)
+def xav_air_dom_children(rblks: XaiIntList, idom: Sequence[int], ch: list[Any]) -> list[Any]:
+    if (rblks is None):
+        return ch
     else:
-        dm2, ch = xav_air_dom_pass(rpo, reach, preds_m, dom_m, None)
-        if (ch is None):
-            return (True, dm2, None)
+        b = head(rblks)
+        p = al_vec_ref(idom, b)
+        return xav_air_dom_children(tail(rblks), idom, (map_put(ch, p, cons(b, al_at(ch, p))) if (p >= 0) else ch))
+
+# Iterative Euler-tour DFS over the dominator tree rooted at 0, filling `!i64-vec` `(tin, tout)` in place for O(1) dominance queries.
+# local
+# !unique: tin: !i64-vec, tout: !i64-vec
+def xav_air_dom_euler(ch: list[Any], stk: list[Any], tin: list[int], tout: list[int], timer: int) -> tuple[list[int], list[int]]:
+    if (stk is None):
+        return (tin, tout)
+    else:
+        top = head(stk)
+        u = head(top)
+        rem = tail(top)
+        if (rem is None):
+            return xav_air_dom_euler(ch, tail(stk), tin, i64_vec_set(tout, u, timer), al_wrap((timer + 1)))
         else:
-            return xav_air_dom_fixpt(rpo, reach, preds_m, dm2, al_wrap((iters - 1)), fn_name)
+            c = head(rem)
+            return xav_air_dom_euler(ch, cons(cons(c, al_at(ch, c)), cons(cons(u, tail(rem)), tail(stk))), i64_vec_set(tin, c, timer), tout, al_wrap((timer + 1)))
+
+# Iterate Cooper-Harvey-Kennedy immediate-dominator passes to convergence and build Euler-tour `(tin, tout)` vectors.
+def xav_air_dom_fixpt(rpo: XaiIntList, nb: int, preds_m: XaiIntListMap, iters: int, fn_name: str):
+    rnum = xav_air_rpo_num_fill(rpo, 0, ([-1] * nb))
+    idom0: list[int] = i64_vec_set(([-1] * (al_wrap((nb + 1)))), 0, 0)  # !unique
+    rest = (tail(rpo) if pairp(rpo) else None)
+    return xav_air_chk_fixpt_loop(rest, nb, preds_m, idom0, rnum, iters, fn_name)
+
+# Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`.
+# local
+# !unique: idom: !i64-vec
+def xav_air_chk_fixpt_loop(rest: XaiIntList, nb: int, preds_m: XaiIntListMap, idom: list[int], rnum: list[int], iters: int, fn_name: str):
+    if (iters <= 0):
+        return (None, None, None, (fn_name + ": AIR dominator fixed-point did not converge"))
+    else:
+        idom2: list[int] = xav_air_chk_pass(rest, preds_m, i64_vec_set(idom, nb, 0), rnum, nb)  # !unique
+        if al_num_eq(al_vec_ref(idom2, nb), 0):
+            ch = xav_air_dom_children(rest, idom2, ([None] * nb))
+            tin, tout = xav_air_dom_euler(ch, [cons(0, al_at(ch, 0))], i64_vec_set(([-1] * nb), 0, 0), ([-1] * nb), 1)
+            return (True, tin, tout, None)
+        else:
+            return xav_air_chk_fixpt_loop(rest, nb, preds_m, idom2, rnum, al_wrap((iters - 1)), fn_name)
 
 # Collect SSA defs across the function & reject duplicate defs.
 # Entry block params may mirror function params (exact same names).
@@ -779,8 +813,8 @@ def xav_air_collect_all_defs(blks: list[Any], fn_params_m: XaiStrSet, def_blk: X
             else:
                 return xav_air_collect_all_defs(tail(blks), fn_params_m, db2, dp2, vt2, fn_name)
 
-# Check strict dominance of every SSA variable use in reachable blocks
-def xav_air_check_uses_list(vars: XaiStrList, bid: int, pos: int, dom_b: XaiIntSet, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: str, bname: str):
+# Check strict dominance of every SSA variable use in reachable blocks via O(1) Euler-tour `(tin, tout)` intervals.
+def xav_air_check_uses_list(vars: XaiStrList, bid: int, pos: int, tb: int, ob: int, tin: list[int], tout: list[int], def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: str, bname: str):
     if (vars is None):
         return None
     else:
@@ -791,49 +825,54 @@ def xav_air_check_uses_list(vars: XaiStrList, bid: int, pos: int, dom_b: XaiIntS
             db = def_blk.get(v)
             dp = def_pos.get(v)
             if (al_num_eq(db, bid) and (dp < pos)):
-                return xav_air_check_uses_list(tail(vars), bid, pos, dom_b, def_blk, def_pos, fn_name, bname)
-            elif ((not al_num_eq(db, bid)) and (db in dom_b)):
-                return xav_air_check_uses_list(tail(vars), bid, pos, dom_b, def_blk, def_pos, fn_name, bname)
+                return xav_air_check_uses_list(tail(vars), bid, pos, tb, ob, tin, tout, def_blk, def_pos, fn_name, bname)
+            elif ((not al_num_eq(db, bid)) and
+                al_truthy((
+                    lambda td:
+                        (al_bool((td >= 0)) and (al_bool((td <= tb)) and al_bool((ob <= al_vec_ref(tout, db)))))
+                )(al_vec_ref(tin, db)))):
+                return xav_air_check_uses_list(tail(vars), bid, pos, tb, ob, tin, tout, def_blk, def_pos, fn_name, bname)
             else:
                 return (fn_name + "/" + bname + ": non-dominating SSA use of '" + v + "' (defined in blk#" + str(db) + ")")
 
 # Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
-def xav_air_check_blk_dom_insts(insts: list[Any], bid: int, idx: int, dom_b: XaiIntSet, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: str, bname: str):
+def xav_air_check_blk_dom_insts(insts: list[Any], bid: int, idx: int, tb: int, ob: int, tin: list[int], tout: list[int], def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: str, bname: str):
     if (insts is None):
         return None
     else:
         ins = head(insts)
         uvs = (None if al_equal(nth(1, ins), "l.fence") else xav_air_opnds_vars_loop(nth(2, ins), None))
-        e1 = xav_air_check_uses_list(uvs, bid, idx, dom_b, def_blk, def_pos, fn_name, bname)
+        e1 = xav_air_check_uses_list(uvs, bid, idx, tb, ob, tin, tout, def_blk, def_pos, fn_name, bname)
         if (not (e1 is None)):
             return e1
         else:
-            return xav_air_check_blk_dom_insts(tail(insts), bid, al_wrap((idx + 1)), dom_b, def_blk, def_pos, fn_name, bname)
+            return xav_air_check_blk_dom_insts(tail(insts), bid, al_wrap((idx + 1)), tb, ob, tin, tout, def_blk, def_pos, fn_name, bname)
 
 # Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
-def xav_air_check_all_dom(blks: list[Any], reach: XaiIntSet, dom_m: XaiDomMap, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: str):
+def xav_air_check_all_dom(blks: list[Any], tin: list[int], tout: list[int], def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: str):
     if (blks is None):
         return None
     else:
         blk = head(blks)
         bid = nth(0, blk)
-        bname = nth(1, blk)
-        insts = nth(3, blk)
-        term = nth(4, blk)
-        if (not (bid in reach)):
-            return xav_air_check_all_dom(tail(blks), reach, dom_m, def_blk, def_pos, fn_name)
+        tb = al_vec_ref(tin, bid)
+        if (tb < 0):
+            return xav_air_check_all_dom(tail(blks), tin, tout, def_blk, def_pos, fn_name)
         else:
-            dom_b = dom_m.get(bid)
-            e1 = xav_air_check_blk_dom_insts(insts, bid, 0, dom_b, def_blk, def_pos, fn_name, bname)
+            ob = al_vec_ref(tout, bid)
+            bname = nth(1, blk)
+            insts = nth(3, blk)
+            term = nth(4, blk)
+            e1 = xav_air_check_blk_dom_insts(insts, bid, 0, tb, ob, tin, tout, def_blk, def_pos, fn_name, bname)
             if (not (e1 is None)):
                 return e1
             else:
                 _ok, _tgts, tvs, _et = xav_air_term_info(term)
-                e2 = xav_air_check_uses_list(tvs, bid, 1000000, dom_b, def_blk, def_pos, fn_name, bname)
+                e2 = xav_air_check_uses_list(tvs, bid, 1000000, tb, ob, tin, tout, def_blk, def_pos, fn_name, bname)
                 if (not (e2 is None)):
                     return e2
                 else:
-                    return xav_air_check_all_dom(tail(blks), reach, dom_m, def_blk, def_pos, fn_name)
+                    return xav_air_check_all_dom(tail(blks), tin, tout, def_blk, def_pos, fn_name)
 
 # These operations safepoint independently of their operands, attributes and callees.
 # local
@@ -4302,14 +4341,14 @@ def xav_air_verify_fn_form(fform, fn_eff_map: XaiStrSet, menv: list[Any]):
                         if (ok_d is None):
                             return (None, err_d)
                         else:
-                            rpo, reach = xav_air_rpo_loop([cons(0, al_map_get_or(succs_m, 0, None))], succs_m, map_put({}, 0, True), None)
-                            dom0 = xav_air_init_dom_loop(rpo, reach, {})
+                            rpo = xav_air_rpo_loop([cons(0, al_map_get_or(succs_m, 0, None))], succs_m, map_put({}, 0, True), None)
+                            nb = xav_list_len(blks)
                             max_it = al_wrap((al_wrap((4 * xav_list_len(rpo))) + 64))
-                            ok_dom, dom_m, dom_conv_err = xav_air_dom_fixpt(rpo, reach, preds_m, dom0, max_it, fn_name)
+                            ok_dom, tin, tout, dom_conv_err = xav_air_dom_fixpt(rpo, nb, preds_m, max_it, fn_name)
                             if (ok_dom is None):
                                 return (None, dom_conv_err)
                             else:
-                                dom_err = xav_air_check_all_dom(blks, reach, dom_m, def_blk, def_pos, fn_name)
+                                dom_err = xav_air_check_all_dom(blks, tin, tout, def_blk, def_pos, fn_name)
                                 frets = xav_air_result_tys(nth(4, fform), None)
                                 fn_attrs = (
                                     tail(head(body0))

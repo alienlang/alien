@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -198,24 +198,30 @@ pub fn xcl_set_args(st: Val, args: Val) -> Val {
     }
 }
 
-/// Pointwise join (widening when w) of frame cells over keys ks.
+/// Pointwise join (widening when w) of frame cell maps `a` and `b` without `map-keys` sorting.
 /// Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
-pub fn xcl_cjoin_keys(ks: Val, acc: Val, a: Val, b: Val, w: bool) -> Val {
-    if ks.is_none() {
-        acc
+// local
+fn xcl_cjoin_maps(a: Val, b: Val, w: bool) -> Val {
+    if al_eq(a, b) {
+        a
     } else {
-        let c = head(ks);
-        let ha = a.contains_key(c);
-        let hb = b.contains_key(c);
-        if (al_truthy(&(ha)) && al_truthy(&(hb))) {
-            let x = a.get(c);
-            let y = b.get(c);
-            xcl_cjoin_keys(tail(ks), map_put(acc, c, (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) })), a, b, w)
-        } else if ((al_truthy(&(ha)) && (a.get(c) == 2)) || (al_truthy(&(hb)) && (b.get(c) == 2))) {
-            xcl_cjoin_keys(tail(ks), map_put(acc, c, 2), a, b, w)
-        } else {
-            xcl_cjoin_keys(tail(ks), acc, a, b, w)
-        }
+        let s1 = al_map_fold((|acc, c: i64, x: i64| {
+            if b.contains_key(c) {
+                let y = b.get(c);
+                map_put(acc, c, (if (x == y) { x } else { (if al_truthy(&(w)) { xcl_widen(x, y) } else { xcl_join(x, y) }) }))
+            } else if (x == 2) {
+                map_put(acc, c, 2)
+            } else {
+                acc
+            }
+        }), HashMap::new(), a);
+        al_map_fold((|acc, c: i64, y: i64| {
+            if (a.contains_key(c) || (!(y == 2))) {
+                acc
+            } else {
+                map_put(acc, c, 2)
+            }
+        }), s1, b)
     }
 }
 
@@ -257,7 +263,7 @@ pub fn xcl_sjoin(a: Val, b: Val, w: bool) -> Val {
     let la = ra[88];
     let lb = rb[88];
     let r6 = i64_vec_set(r5, 88, (if (la == lb) { la } else { -1 }));
-    let cs = xcl_cjoin_keys(map_keys(al_at(b, 1)), xcl_cjoin_keys(map_keys(al_at(a, 1)), HashMap::new(), al_at(a, 1), al_at(b, 1), w), al_at(a, 1), al_at(b, 1), w);
+    let cs = xcl_cjoin_maps(al_at(a, 1), al_at(b, 1), w);
     vec![r6, cs]
 }
 
@@ -272,24 +278,21 @@ pub fn xcl_req(ra: Val, rb: Val, i: i64) -> bool {
     }
 }
 
-/// True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
-pub fn xcl_ceq(ks: Val, a: Val, b: Val) -> bool {
-    if ks.is_none() {
-        true
-    } else if (al_map_get_or(a, head(ks), -1) == al_map_get_or(b, head(ks), -1)) {
-        xcl_ceq(tail(ks), a, b)
-    } else {
-        None
-    }
-}
-
-/// State equality.
+/// State equality without `map-keys` allocation/sorting.
 pub fn xcl_seq(a: Val, b: Val) -> bool {
+    let ma = al_at(a, 1);
+    let mb = al_at(b, 1);
     if al_truthy(&(xcl_req(al_at(a, 0), al_at(b, 0), 0))) {
-        if al_truthy(&(xcl_ceq(map_keys(al_at(a, 1)), al_at(a, 1), al_at(b, 1)))) {
-            xcl_ceq(map_keys(al_at(b, 1)), al_at(b, 1), al_at(a, 1))
+        if al_eq(ma, mb) {
+            true
         } else {
-            None
+            if (ma.len() == mb.len()) {
+                al_map_fold((|ok: bool, k: i64, va: i64| -> bool {
+                    (if al_truthy(&(ok)) { (mb.contains_key(k) && (va == mb.get(k))) } else { None })
+                }), true, ma)
+            } else {
+                None
+            }
         }
     } else {
         None
@@ -531,16 +534,13 @@ pub fn xcl_cstore(st: Val, c: i64, ce: i64, lo: i64, end: i64, v: i64, strong: b
 pub fn xcl_smear(st: Val, sp: i64, v: i64) -> Val {
     let lo = (if (xcl_k(sp) == 5) { xcl_splo(sp) } else { 0 });
     let st1 = xcl_cstore(st, xcl_ckey(lo), al_wrap((xcl_ckey(0) - 1)), lo, 0, v, None);
-    xcl_smear_keys(st1, map_keys(al_at(st1, 1)), v)
-}
-
-/// Join v into every cell of ks.
-pub fn xcl_smear_keys(st: Val, ks: Val, v: i64) -> Val {
-    if ks.is_none() {
-        st
-    } else {
-        xcl_smear_keys(xcl_cput(st, head(ks), xcl_join(xcl_cget(st, head(ks)), v)), tail(ks), v)
-    }
+    let cm = al_at(st1, 1);
+    vec![
+        al_at(st1, 0),
+        al_map_fold((|acc, c: i64, cv: i64| {
+            map_put(acc, c, xcl_join(cv, v))
+        }), cm, cm)
+    ]
 }
 
 /// Store v of width w at address class ea: (pair state error-or-nil).
@@ -793,7 +793,7 @@ pub fn xcl_cmp_slots(st: Val, ins: Val, fk: i64) -> Val {
     let c = al_at(ins, 10);
     if (!c.is_none()) {
         xcl_set(xcl_set(xcl_set(st, 81, al_at(c, 0)), 82, al_at(c, 1)), 83, al_at(c, 2))
-    } else if al_truthy(&(member(fk, al_at(ins, 2)))) {
+    } else if al_truthy(&(xcl_int_in_p(fk, al_at(ins, 2)))) {
         xcl_set(st, 81, -1)
     } else {
         st
@@ -1366,17 +1366,16 @@ pub fn xcl_cond_chk(cx: Val, i: i64, ins: Val, st: Val, prev: Val) -> Val {
         cons(cx, None)
     } else if ((!prev.is_none()) &&
         al_truthy(&(al_at(prev, 7))) &&
-        al_truthy(&(member(key, al_at(prev, 2)))) &&
+        al_truthy(&(xcl_int_in_p(key, al_at(prev, 2)))) &&
         (al_at(cx.get("pol"), 1) > 0) &&
-        al_truthy(&(if (cx.get("arch") == "aarch64") {
-            if al_truthy(&(member(al_at(ins, 9), vec![10, 11]))) {
-                (!cx.get("lead").contains_key(i))
-            } else {
-                None
-            }
-        } else {
-            if al_truthy(&(member(al_at(ins, 9), vec![5, 6]))) {
-                (!cx.get("lead").contains_key(i))
+        al_truthy(&({
+            let cls = al_at(ins, 9);
+            if (!cx.get("lead").contains_key(i)) {
+                if (cx.get("arch") == "aarch64") {
+                    ((cls == 10) || (cls == 11))
+                } else {
+                    ((cls == 5) || (cls == 6))
+                }
             } else {
                 None
             }
@@ -1562,7 +1561,7 @@ pub fn xcl_ret_trap(cx: Val, i: i64, st: Val) -> Val {
     let lim = (if (cx.get("arch") == "aarch64") { 31 } else { 16 });
     let gs = xcl_sec_keys(st, xcl_range(0, lim, vec![80]), None);
     let vs = xcl_sec_keys(st, al_at(av, 2), None);
-    let cs = xcl_sec_keys_c(st, map_keys(al_at(st, 1)), None);
+    let cs = xcl_sec_cells(st);
     let cx1 = if gs.is_none() {
         cx0
     } else {
@@ -1613,7 +1612,7 @@ pub fn xcl_ret_base(cx: Val, i: i64, st: Val) -> Val {
         cx0
     };
     let cx1_2 = xcl_shim_cs_check(xcl_ret_ecc(cx1, i, st), i, st);
-    let vs = xcl_sec_keys(st, append(cx.get("wipe-gprs"), al_at(av, 2)), None);
+    let vs = xcl_sec_keys(st, al_at(av, 2), xcl_sec_keys(st, cx.get("wipe-gprs"), None));
     let cx2 = if vs.is_none() {
         cx1_2
     } else {
@@ -1624,7 +1623,7 @@ pub fn xcl_ret_base(cx: Val, i: i64, st: Val) -> Val {
             ","
         ), " at ret"))
     };
-    let cs = xcl_sec_keys_c(st, map_keys(al_at(st, 1)), None);
+    let cs = xcl_sec_cells(st);
     if cs.is_none() {
         cx2
     } else {
@@ -1684,13 +1683,15 @@ pub fn xcl_ret(cx: Val, i: i64, st: Val) -> Val {
     }
 }
 
-/// Secret frame cells among ks.
-pub fn xcl_sec_keys_c(st: Val, ks: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        xcl_sec_keys_c(st, tail(ks), (if (xcl_cget(st, head(ks)) == 2) { cons(head(ks), acc) } else { acc }))
-    }
+/// Secret frame cells in `st`'s cell map via `map-fold` (zero `map-keys` sort).
+pub fn xcl_sec_cells(st: Val) -> Val {
+    al_map_fold((|acc, c: i64, v: i64| {
+        if (v == 2) {
+            cons(c, acc)
+        } else {
+            acc
+        }
+    }), None, al_at(st, 1))
 }
 
 /// "entry_sp-0x..+0x.." span of cells cs.
@@ -1897,10 +1898,29 @@ pub fn xcl_x64_ecc_leaves() -> Val {
     ]
 }
 
-/// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-/// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
-/// pointer arguments with the ECC register and flag scrub.
-pub fn xcl_policy(arch: String, name: String) -> Val {
+/// Build single-source-of-truth HAMT set directly from `xcl-x64-ecc-leaves` (O(1) membership, zero duplication).
+pub fn xcl_x64_ecc_map() -> XaiStrSet {
+    xav_list_fold(
+        (|m: XaiStrSet, s: String| -> XaiStrSet {
+            map_put(m, s, true)
+        }),
+        HashMap::new(),
+        xcl_x64_ecc_leaves()
+    )
+}
+
+/// True when `name` is in `xcl-x64-ecc-leaves` (O(1) via precomputed `emap` when non-nil, else single-source list scan).
+// local
+fn xcl_x64_ecc_leaf_p(name: String, emap: Val) -> bool {
+    if mapp(emap) {
+        emap.contains_key(name)
+    } else {
+        (!((member(name, xcl_x64_ecc_leaves())).is_none()))
+    }
+}
+
+/// Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols.
+pub fn xcl_policy_with(arch: String, name: String, emap: Val, smap: Val) -> Val {
     let tbl = if (arch == "aarch64") {
         vec![
             vec!["rt_aead_hw_probe", 0, 0],
@@ -1970,16 +1990,23 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
     };
     if ((arch == "x86-64") && ((name == "rt_ecc_hw_probe") || (name == "rt_modexp_hw_probe"))) {
         vec![0, 0]
-    } else if ((arch == "x86-64") && al_truthy(&(member(name, xcl_x64_ecc_leaves())))) {
+    } else if ((arch == "x86-64") && al_truthy(&(xcl_x64_ecc_leaf_p(name, emap)))) {
         vec![3, 0]
     } else {
         let p = xcl_policy_find(tbl, name);
         if p.is_none() {
-            xcl_shim_policy(arch, name)
+            xcl_shim_policy_with(arch, name, smap)
         } else {
             p
         }
     }
+}
+
+/// Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+/// probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+/// pointer arguments with the ECC register and flag scrub.
+pub fn xcl_policy(arch: String, name: String) -> Val {
+    xcl_policy_with(arch, name, None, None)
 }
 
 /// Linear lookup in a policy table.
@@ -2267,7 +2294,7 @@ pub fn xcl_audit_ex(code: String, p: i64, size: i64, addr: i64, arch: String, sy
     } else {
         concat(sym_2, ": no reachable valid return exit (infinite loop or trap-only leaf)")
     } }) }) });
-    let nv = xav_list_len(map_keys(cx_2.get("vd")));
+    let nv = cx_2.get("vd").len();
     let errs0 = xcl_mapl((|e| {
         concat(sym_2, e)
     }), xav_append_fast(
@@ -3083,13 +3110,19 @@ pub fn xcl_same_rr(code: String, q: i64, end: i64) -> bool {
 pub fn xcl_x86_sse(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64, b: i64) -> Val {
     let wq = (if ((rex & 8) == 0) { 4 } else { 8 });
     let rb = ((rex & 4) == al_wrap(((rex & 1) << 2)));
-    if ((pf == 1) &&
-        al_truthy(&(member(b, vec![239]))) &&
-        al_truthy(&(xcl_same_rr(code, q, end))) &&
-        al_truthy(&(rb))) {
+    if ((pf == 1) && (b == 239) && al_truthy(&(xcl_same_rr(code, q, end))) && al_truthy(&(rb))) {
         xcl_pub(al_wrap((al_wrap((q - p0)) + 2)), vec![al_wrap((16 + (((al_at(code, al_wrap((q + 1))) >> 3) & 7) | (if ((rex & 4) == 0) { 0 } else { 8 }))))], 0, "pxor")
     } else if ((pf == 1) &&
-        al_truthy(&(member(b, vec![212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102])))) {
+        al_truthy(&({
+            match b {
+                212 | 219 | 223 | 235 | 239 | 254 | 250 | 251 | 108 | 109 | 98 | 106 | 97 | 105 | 244 | 118 | 102 => {
+                    true
+                }
+                _ => {
+                    None
+                }
+            }
+        }))) {
         xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sse", None, None, None)
     } else if (((pf == 1) || (pf == 4)) && (b == 111)) {
         xcl_xop(code, p0, q, end, rex, 1, 16, 0, "movdqu", None, None, None)
@@ -3137,7 +3170,17 @@ pub fn xcl_x86_0f38(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
         let b = al_at(code, q);
         if ((b == 246) && ((pf == 1) || (pf == 4))) {
             xcl_x86_adx(code, p0, q, end, pf, rex)
-        } else if ((pf == 1) && al_truthy(&(member(b, vec![0, 220, 221, 222, 223, 4, 11, 28, 29, 30])))) {
+        } else if ((pf == 1) &&
+            al_truthy(&({
+                match b {
+                    0 | 220 | 221 | 222 | 223 | 4 | 11 | 28 | 29 | 30 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            }))) {
             xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sse38", None, None, None)
         } else if ((pf == 1) && (b == 219)) {
             xcl_xop(code, p0, q, end, rex, 1, 16, 0, "aesimc", None, None, None)
@@ -3161,7 +3204,17 @@ pub fn xcl_x86_0f3a(code: String, p0: i64, q: i64, end: i64, pf: i64, rex: i64) 
         xcl_bad(0, "truncated")
     } else {
         let b = al_at(code, q);
-        if ((pf == 1) && al_truthy(&(member(b, vec![15, 68, 14])))) {
+        if ((pf == 1) &&
+            al_truthy(&({
+                match b {
+                    15 | 68 | 14 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            }))) {
             xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sse3a", None, None, None)
         } else if ((pf == 1) && (b == 223)) {
             xcl_xop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", None, None, None)
@@ -3206,48 +3259,28 @@ pub fn xcl_vk(n: i64, l: i64) -> Val {
 /// 6 rorx, 7 andn, 8 mulx, 9 vmovd/q xmm <- gpr, 10 vmovd/q gpr <- xmm; 0 unmodeled.
 pub fn xcl_vex_form(mm: i64, pp: i64, o: i64) -> i64 {
     if ((mm == 1) && (pp == 1)) {
-        if al_truthy(&(member(
-            o,
-            vec![
-                212,
-                219,
-                223,
-                235,
-                239,
-                254,
-                250,
-                251,
-                108,
-                109,
-                98,
-                106,
-                97,
-                105,
-                244,
-                118,
-                102,
-                252,
-                213,
-                214
-            ]
-        ))) {
-            if (o == 214) {
-                4
-            } else {
+        match o {
+            212 | 219 | 223 | 235 | 239 | 254 | 250 | 251 | 108 | 109 | 98 | 106 | 97 | 105 | 244 | 118 | 102 | 252 | 213 => {
                 1
             }
-        } else if ((o == 111) || (o == 112)) {
-            2
-        } else if al_truthy(&(member(o, vec![113, 114, 115]))) {
-            3
-        } else if (o == 127) {
-            4
-        } else if (o == 110) {
-            9
-        } else if (o == 126) {
-            10
-        } else {
-            0
+            214 | 127 => {
+                4
+            }
+            111 | 112 => {
+                2
+            }
+            113 | 114 | 115 => {
+                3
+            }
+            110 => {
+                9
+            }
+            126 => {
+                10
+            }
+            _ => {
+                0
+            }
         }
     } else if ((mm == 1) && (pp == 2)) {
         if ((o == 111) || (o == 126)) {
@@ -3268,33 +3301,38 @@ pub fn xcl_vex_form(mm: i64, pp: i64, o: i64) -> i64 {
             0
         }
     } else if ((mm == 2) && (pp == 1)) {
-        if al_truthy(&(member(
-            o,
-            vec![0, 220, 221, 222, 223, 40, 64, 54, 69, 70, 71, 11, 43, 57, 59, 61, 63, 62, 4, 28, 29, 30]
-        ))) {
-            1
-        } else if al_truthy(&(member(o, vec![88, 89, 90, 37, 24, 25, 32, 33, 35, 36]))) {
-            2
-        } else if (o == 23) {
-            5
-        } else {
-            0
+        match o {
+            0 | 220 | 221 | 222 | 223 | 40 | 64 | 54 | 69 | 70 | 71 | 11 | 43 | 57 | 59 | 61 | 63 | 62 | 4 | 28 | 29 | 30 => {
+                1
+            }
+            88 | 89 | 90 | 37 | 24 | 25 | 32 | 33 | 35 | 36 => {
+                2
+            }
+            23 => {
+                5
+            }
+            _ => {
+                0
+            }
         }
     } else if ((mm == 2) && (pp == 0) && (o == 242)) {
         7
     } else if ((mm == 2) && (pp == 3) && (o == 246)) {
         8
     } else if ((mm == 3) && (pp == 1)) {
-        if al_truthy(&(member(o, vec![15, 68, 70, 56, 2, 14, 0, 1]))) {
-            if (o <= 1) {
+        match o {
+            0 | 1 => {
                 2
-            } else {
+            }
+            15 | 68 | 70 | 56 | 2 | 14 => {
                 1
             }
-        } else if (o == 57) {
-            4
-        } else {
-            0
+            57 => {
+                4
+            }
+            _ => {
+                0
+            }
         }
     } else if ((mm == 3) && (pp == 3) && (o == 240)) {
         6
@@ -3424,22 +3462,43 @@ pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64, w: i64) -> (i64, i64) {
     let fv = al_wrap((16 << (ll & 63)));
     let w1 = (!(w == 0));
     if ((mm == 1) && (pp == 1)) {
-        if al_truthy(&(member(o, vec![239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251]))) {
-            cons(1, fv)
-        } else if ((o == 111) || (o == 112)) {
-            cons(2, fv)
-        } else if al_truthy(&(member(o, vec![113, 114, 115]))) {
-            cons(3, fv)
-        } else if (o == 127) {
-            cons(4, fv)
-        } else if ((o == 214) && (ll == 0) && al_truthy(&(w1))) {
-            cons(4, 8)
-        } else if ((o == 110) && (ll == 0)) {
-            cons(9, (if al_truthy(&(w1)) { 8 } else { 4 }))
-        } else if ((o == 126) && (ll == 0)) {
-            cons(10, (if al_truthy(&(w1)) { 8 } else { 4 }))
-        } else {
-            cons(0, 0)
+        match o {
+            239 | 254 | 212 | 219 | 235 | 223 | 108 | 109 | 98 | 106 | 244 | 250 | 251 => {
+                cons(1, fv)
+            }
+            111 | 112 => {
+                cons(2, fv)
+            }
+            113 | 114 | 115 => {
+                cons(3, fv)
+            }
+            127 => {
+                cons(4, fv)
+            }
+            214 => {
+                if ((ll == 0) && al_truthy(&(w1))) {
+                    cons(4, 8)
+                } else {
+                    cons(0, 0)
+                }
+            }
+            110 => {
+                if (ll == 0) {
+                    cons(9, (if al_truthy(&(w1)) { 8 } else { 4 }))
+                } else {
+                    cons(0, 0)
+                }
+            }
+            126 => {
+                if (ll == 0) {
+                    cons(10, (if al_truthy(&(w1)) { 8 } else { 4 }))
+                } else {
+                    cons(0, 0)
+                }
+            }
+            _ => {
+                cons(0, 0)
+            }
         }
     } else if ((mm == 1) && (pp == 2)) {
         if (o == 111) {
@@ -3452,32 +3511,62 @@ pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64, w: i64) -> (i64, i64) {
             cons(0, 0)
         }
     } else if ((mm == 2) && (pp == 1)) {
-        if al_truthy(&(member(o, vec![0, 220, 221, 222, 223, 64, 180, 181]))) {
-            cons(1, fv)
-        } else if ((o == 88) && (!al_truthy(&(w1)))) {
-            cons(2, 4)
-        } else if ((o == 89) && al_truthy(&(w1))) {
-            cons(2, 8)
-        } else if ((o == 90) && (ll > 0)) {
-            cons(2, 16)
-        } else {
-            cons(0, 0)
+        match o {
+            0 | 220 | 221 | 222 | 223 | 64 | 180 | 181 => {
+                cons(1, fv)
+            }
+            88 => {
+                if (!al_truthy(&(w1))) {
+                    cons(2, 4)
+                } else {
+                    cons(0, 0)
+                }
+            }
+            89 => {
+                if al_truthy(&(w1)) {
+                    cons(2, 8)
+                } else {
+                    cons(0, 0)
+                }
+            }
+            90 => {
+                if (ll > 0) {
+                    cons(2, 16)
+                } else {
+                    cons(0, 0)
+                }
+            }
+            _ => {
+                cons(0, 0)
+            }
         }
     } else if ((mm == 3) && (pp == 1)) {
-        if al_truthy(&(member(o, vec![68, 37, 67, 3, 15]))) {
-            cons(1, fv)
-        } else if ((o == 0) && (ll > 0) && al_truthy(&(w1))) {
-            cons(2, fv)
-        } else if (o == 56) {
-            cons(1, 16)
-        } else if (o == 58) {
-            cons(1, 32)
-        } else if (o == 57) {
-            cons(4, 16)
-        } else if (o == 59) {
-            cons(4, 32)
-        } else {
-            cons(0, 0)
+        match o {
+            68 | 37 | 67 | 3 | 15 => {
+                cons(1, fv)
+            }
+            0 => {
+                if ((ll > 0) && al_truthy(&(w1))) {
+                    cons(2, fv)
+                } else {
+                    cons(0, 0)
+                }
+            }
+            56 => {
+                cons(1, 16)
+            }
+            58 => {
+                cons(1, 32)
+            }
+            57 => {
+                cons(4, 16)
+            }
+            59 => {
+                cons(4, 32)
+            }
+            _ => {
+                cons(0, 0)
+            }
         }
     } else {
         cons(0, 0)
@@ -3756,26 +3845,26 @@ pub fn xcl_report(arch: String, sym_2: String, r: Val, size: i64) -> bool {
 }
 
 /// Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-/// transitively) before trusting its summary.
+/// transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
 // local
-fn xcl_check_tc_helpers(s: String, arch: String, syms: Val, relas: Val, et_rel: bool, sym_2: String, hs: Val, acc: Val) -> Val {
+fn xcl_check_tc_helpers(s: String, arch: String, syms: Val, relas: Val, et_rel: bool, sym_2: String, hs: Val, acc: Val, emap: Val, smap: Val, asym_all: Val) -> Val {
     if hs.is_none() {
         reverse(acc)
     } else {
         let hnm = head(hs);
         let he = syms.get(hnm);
-        let hpol = xcl_policy(arch, hnm);
+        let hpol = xcl_policy_with(arch, hnm, emap, smap);
         if (he.is_none() || (!vecp(he)) || hpol.is_none()) {
             xcl_check_tc_helpers(s, arch, syms, relas, et_rel, sym_2, tail(hs), cons(
                 concat(sym_2, ": required helper ", hnm, " missing or invalid in ELF (cannot trust summary)"),
                 acc
-            ))
+            ), emap, smap, asym_all)
         } else {
             let hsh = (if (he.len() > 3) { al_at(he, 3) } else { -1 });
-            let hasym = xcl_addr_sym_map_sec(syms, (if al_truthy(&(et_rel)) { hsh } else { -1 }));
+            let hasym = (if al_truthy(&(et_rel)) { xcl_addr_sym_map_sec(syms, hsh) } else { asym_all });
             let hr = xcl_audit_ex(s, al_at(he, 0), al_at(he, 2), al_at(he, 1), arch, hnm, hpol, hasym, relas, hsh);
             let sub = if (al_truthy(&(al_at(hr, 0))) && (hr.len() > 4) && pairp(al_at(hr, 4))) {
-                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, hnm, al_at(hr, 4), None)
+                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, hnm, al_at(hr, 4), None, emap, smap, asym_all)
             } else {
                 None
             };
@@ -3788,14 +3877,14 @@ fn xcl_check_tc_helpers(s: String, arch: String, syms: Val, relas: Val, et_rel: 
             } else {
                 cons(concat(sym_2, ": called helper ", hnm, " failed helper verification (fail closed)"), acc)
             };
-            xcl_check_tc_helpers(s, arch, syms, relas, et_rel, sym_2, tail(hs), acc1)
+            xcl_check_tc_helpers(s, arch, syms, relas, et_rel, sym_2, tail(hs), acc1, emap, smap, asym_all)
         }
     }
 }
 
 /// Audit each name of names found in syms; missing names fail when required.
 // !caps: !io
-pub fn xcl_run_syms(s: String, arch: String, syms: Val, relas: Val, et_rel: bool, names: Val, req: bool, ok: bool, cnt: i64) -> (bool, i64) {
+pub fn xcl_run_syms(s: String, arch: String, syms: Val, relas: Val, et_rel: bool, names: Val, req: bool, ok: bool, cnt: i64, emap: Val, smap: Val, asym_all: Val) -> (bool, i64) {
     if names.is_none() {
         cons(ok, cnt)
     } else {
@@ -3804,19 +3893,19 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, relas: Val, et_rel: bool
         if e.is_none() {
             if al_truthy(&(req)) {
                 print(concat("CT-LEAF FAIL ", arch, " ", nm, ": symbol not found"));
-                xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, cnt)
+                xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, cnt, emap, smap, asym_all)
             } else {
-                xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, ok, cnt)
+                xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, ok, cnt, emap, smap, asym_all)
             }
         } else if al_eq(e, sym("dup")) {
             print(concat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"));
-            xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)))
+            xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)), emap, smap, asym_all)
         } else if al_eq(e, sym("bad")) {
             print(concat("CT-LEAF FAIL ", arch, " ", nm, ": symbol failed executable PT_LOAD/section validation"));
-            xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)))
+            xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)), emap, smap, asym_all)
         } else {
             let pol = {
-                let p = xcl_policy(arch, nm);
+                let p = xcl_policy_with(arch, nm, emap, smap);
                 if p.is_none() {
                     vec![2, 0]
                 } else {
@@ -3824,10 +3913,10 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, relas: Val, et_rel: bool
                 }
             };
             let shndx = (if (e.len() > 3) { al_at(e, 3) } else { -1 });
-            let asym = xcl_addr_sym_map_sec(syms, (if al_truthy(&(et_rel)) { shndx } else { -1 }));
+            let asym = (if al_truthy(&(et_rel)) { xcl_addr_sym_map_sec(syms, shndx) } else { asym_all });
             let r0 = xcl_audit_ex(s, al_at(e, 0), al_at(e, 2), al_at(e, 1), arch, nm, pol, asym, relas, shndx);
             let herrs = if ((r0.len() > 4) && pairp(al_at(r0, 4))) {
-                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, nm, al_at(r0, 4), None)
+                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, nm, al_at(r0, 4), None, emap, smap, asym_all)
             } else {
                 None
             };
@@ -3836,7 +3925,7 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, relas: Val, et_rel: bool
             } else {
                 vec![None, xav_append_fast(al_at(r0, 1), herrs), al_at(r0, 2), al_at(r0, 3)]
             };
-            xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, (if al_truthy(&(xcl_report(arch, nm, r, al_at(e, 2)))) { ok } else { None }), al_wrap((cnt + 1)))
+            xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, (if al_truthy(&(xcl_report(arch, nm, r, al_at(e, 2)))) { ok } else { None }), al_wrap((cnt + 1)), emap, smap, asym_all)
         }
     }
 }
@@ -3863,10 +3952,13 @@ pub fn xcl_run_elf(path: String, want: Val) -> bool {
             let syms = al_at(pe, 1);
             let relas = al_at(pe, 2);
             let et_rel = (vecp(relas) && (al_at(relas, 0) == 1));
+            let emap = xcl_x64_ecc_map();
+            let smap = xcl_shim_ops_map();
+            let asym_all = (if al_truthy(&(et_rel)) { None } else { xcl_addr_sym_map_sec(syms, -1) });
             let r = if want.is_none() {
-                xcl_run_syms(s, arch, syms, relas, et_rel, xcl_known_leaves(arch), None, true, 0)
+                xcl_run_syms(s, arch, syms, relas, et_rel, xcl_known_leaves(arch), None, true, 0, emap, smap, asym_all)
             } else {
-                xcl_run_syms(s, arch, syms, relas, et_rel, want, true, true, 0)
+                xcl_run_syms(s, arch, syms, relas, et_rel, want, true, true, 0, emap, smap, asym_all)
             };
             print(concat("CT-LEAF SUMMARY ", arch, " ", path, ": ", tail(r).to_string(), " leaves audited, ", (if al_truthy(&(head(r))) { "all pass" } else { "FAIL" })));
             (if al_truthy(&(head(r))) { (tail(r) > 0) } else { None })

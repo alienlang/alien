@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -515,12 +515,12 @@ function xavA64CspArgRen(as, ps, acc, ax, uniq) {
 }
 
 /**
- * Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in
- * `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order (others stay unbound or on the caller stack).
+ * Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7` (marked `f0` only when
+ * MIR-verified in `epfix`), `f64`/`f32` ones in `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order.
  */
 // local
-/** @param {readonly unknown[]} ps @param {bigint} g @param {bigint} f @param {readonly unknown[]} acc @param {ReadonlyMap<unknown, unknown>} eqv @returns {readonly unknown[]} */
-function xavA64CspParamRen(ps, g, f, acc, eqv) {
+/** @param {readonly unknown[]} ps @param {bigint} g @param {bigint} f @param {readonly unknown[]} acc @param {ReadonlyMap<unknown, unknown>} eqv @param {bigint} epfix @returns {readonly unknown[]} */
+function xavA64CspParamRen(ps, g, f, acc, eqv, epfix) {
   if ((ps === null)) {
     return acc;
   } else {
@@ -528,22 +528,22 @@ function xavA64CspParamRen(ps, g, f, acc, eqv) {
     const fpP = member(ty, ["f64", "f32"]);
     const vecP = al_equal(ty, "vec");
     const slot = (al_truthy(vecP) ? -1n : (al_truthy(fpP) ? ((f < 8n) ? al_wrap((32n + f)) : ((f < 16n) ? al_wrap((40n + f)) : -1n)) : ((g < 8n) ? g : -1n)));
+    const kind = (((slot >= 0n) && (slot < 8n) && (!((epfix & xavBit(slot)) === 0n))) ? sym("f0") : sym("v"));
     return xavA64CspParamRen(tail(ps), ((al_truthy(fpP) || al_truthy(vecP)) ? g : al_wrap((g + 1n))), ((al_truthy(fpP) || al_truthy(vecP)) ? al_wrap((f + 1n)) : f), (
       (slot >= 0n)
-        ? cons(cons(cons(sym("e"), slot), cons(sym("v"), xavA64CspRoot(eqv, head(head(ps)), 16n))), acc)
+        ? cons(cons(cons(sym("e"), slot), cons(kind, xavA64CspRoot(eqv, head(head(ps)), 16n))), acc)
         : acc
-    ), eqv);
+    ), eqv, epfix);
   }
 }
 
 /**
  * Thread-context and Tier-2 stack words `(key . token)` of the overflow parameters `ps`: GPR parameters past the eighth
- * travel in `[x28 + 512 + 8 eidx]` (xav-a64-csp-tc-key); `f64`/`f32` parameters past the sixteenth travel on the caller
- * stack at `[x29 + 16 + 8*(f - 16)]`.
+ * travel in `[x28 + 512 + 8 eidx]` (marked `f0` only when MIR-verified in `expfix`); `f64`/`f32` past 16 on caller stack.
  */
 // local
-/** @param {readonly unknown[]} ps @param {bigint} g @param {bigint} f @param {bigint} e @param {readonly unknown[]} acc @param {ReadonlyMap<unknown, unknown>} eqv @returns {readonly unknown[]} */
-function xavA64CspParamTc(ps, g, f, e, acc, eqv) {
+/** @param {readonly unknown[]} ps @param {bigint} g @param {bigint} f @param {bigint} e @param {readonly unknown[]} acc @param {ReadonlyMap<unknown, unknown>} eqv @param {bigint} expfix @returns {readonly unknown[]} */
+function xavA64CspParamTc(ps, g, f, e, acc, eqv, expfix) {
   if ((ps === null)) {
     return acc;
   } else {
@@ -552,9 +552,14 @@ function xavA64CspParamTc(ps, g, f, e, acc, eqv) {
     const vecP = al_equal(ty, "vec");
     const fpv = (al_truthy(fpP) ? fpP : vecP);
     const overTc = (al_truthy(fpP) ? null : (al_truthy(vecP) ? al_bool((f >= 8n)) : al_bool((g >= 8n))));
-    const tk = cons(sym("v"), xavA64CspRoot(eqv, head(head(ps)), 16n));
+    const kind = (
+      (al_truthy(overTc) && (!al_truthy(vecP)) && (e < 52n) && (!((expfix & xavBit(e)) === 0n)))
+        ? sym("f0")
+        : sym("v")
+    );
+    const tk = cons(kind, xavA64CspRoot(eqv, head(head(ps)), 16n));
     const acc1 = ((al_truthy(fpP) && (f >= 16n)) ? cons(cons(al_wrap((16n + al_wrap((8n * al_wrap((f - 16n)))))), tk), acc) : ((al_truthy(overTc) && (!al_truthy(vecP))) ? cons(cons(xavA64CspTcKey(al_wrap((512n + al_wrap((8n * e))))), tk), acc) : acc));
-    return xavA64CspParamTc(tail(ps), (al_truthy(fpv) ? g : al_wrap((g + 1n))), (al_truthy(fpv) ? al_wrap((f + 1n)) : f), (al_truthy(overTc) ? al_wrap((e + (al_truthy(vecP) ? 2n : 1n))) : e), acc1, eqv);
+    return xavA64CspParamTc(tail(ps), (al_truthy(fpv) ? g : al_wrap((g + 1n))), (al_truthy(fpv) ? al_wrap((f + 1n)) : f), (al_truthy(overTc) ? al_wrap((e + (al_truthy(vecP) ? 2n : 1n))) : e), acc1, eqv, expfix);
   }
 }
 
@@ -1038,6 +1043,33 @@ function xavA64CspHeldP(st, name, regs, okW) {
   );
 }
 
+/** True when a register of `regs` or a frame word of `st` holds a non-`f0` token naming `name` (potentially heap-bearing). */
+// local
+/** @param {readonly unknown[]} st @param {string} name @param {readonly unknown[]} regs @returns {boolean} */
+function xavA64CspHeldNonf0P(st, name, regs) {
+  return al_or(
+    xavListFold(
+      ((acc, r) => {
+        const t1 = al_at(st, r);
+        return (
+          al_truthy(acc)
+            ? acc
+            : ((!(pairp(t1) && al_eq(head(t1), sym("f0")))) ? xavA64CspTokHasP(t1, name) : null)
+        );
+      }),
+      null,
+      regs
+    ),
+    () => al_map_fold(((acc, k, t1) => {
+      return (
+        al_truthy(acc)
+          ? acc
+          : ((!(pairp(t1) && al_eq(head(t1), sym("f0")))) ? xavA64CspTokHasP(t1, name) : null)
+      );
+    }), null, al_at(st, 64n))
+  );
+}
+
 /** Register slot lists of xav-a64-csp-held-p: every slot, the root registers, the raw callee-saved ones. */
 // local
 /** @param {bigint} r @param {readonly unknown[]} acc @returns {readonly unknown[]} */
@@ -1051,7 +1083,7 @@ function xavA64CspAllSlots(r, acc) {
 
 /**
  * A-CSP-2/3: diagnostic for the values `L(c)` (`(name . type)`) at a safepoint call `j` (pre-state `st`), or nil: no
- * `ptr` or vector is live across it (P1); every `val` of `L(c)` that some location holds by name is held in a root
+ * `ptr` or vector is live across it (P1); every `val` of `L(c)` held in any non-`f0` location must be held in a root
  * register `x19..x22` or a counted GC slot (never only in a raw callee-saved register, a raw slot or a caller-saved
  * register). The call's token semantics then make every other copy, and every GC-relevant word of unknown name outside
  * the roots (`gcok`), stale, so no later instruction may read them (xav-a64-csp-stale).
@@ -1068,9 +1100,7 @@ function xavA64CspR1Err(st, j, lc, nn, pl, gcs, fp) {
         } else if (al_truthy(member(tail(nt), ["ptr", "vec"]))) {
           return ("@" + al_str(j) + ": " + tail(nt) + " value " + head(nt) + " is live across a cold safepoint");
         } else if ((al_equal(tail(nt), "val") &&
-          (al_truthy(xavA64CspHeldP(st, head(nt), xavA64CspAllSlots(63n, null), ((k) => {
-              return true;
-            }))) ||
+          (al_truthy(xavA64CspHeldNonf0P(st, head(nt), xavA64CspAllSlots(63n, null))) ||
             (fp.has(head(nt)) &&
               (sl >= 19n) &&
               (sl <= 22n) &&
@@ -2244,16 +2274,18 @@ function xavA64CspDefsCheck(af, v, ov, bound, sp, ds0, hm, cm) {
   const prmP = ((d) => {
     return al_equal(nth(1n, d), [[sym("main"), -2n, 0n]]);
   });
-  const ds = xavListFold(
-    ((a, d) => {
-      if (al_truthy(prmP(d))) {
-        return a;
-      } else {
-        return append(a, [d]);
-      }
-    }),
-    null,
-    ds0
+  const ds = reverse(
+    xavListFold(
+      ((a, d) => {
+        if (al_truthy(prmP(d))) {
+          return a;
+        } else {
+          return cons(d, a);
+        }
+      }),
+      null,
+      ds0
+    )
   );
   const pl = xavA64CspParamLocs(af, xavListFold(
     ((a, d) => {
@@ -2813,13 +2845,14 @@ function xavA64CspCheckFull(prep, af, v, cm, sm, b, ds, nn, fent) {
 /**
  * Map `j -> raw roots` over the safepoint calls of `cm` with an AIR owner in `ov`: the identity-class roots (`eqv`)
  * whose members live across the owner's instruction are all raw (an `l.val.bits` copy of a `val`, no `val` member) or
- * whose class is pointer-free anywhere (a `b1` or a fixnum, mapped to `b1` in the GC names `gcs`): the call leaves
- * their words alone (xav-a64-csp-stale).
+ * whose class is proven pointer-free (`b1` or `tag0` in `gcs`), excluding unverified `(fix)`-annotated block params
+ * (`af[11]`, which must arrive proven `tag0`/`f0` to stay unstaled).
  */
 // local
 /** @param {readonly unknown[]} af @param {ReadonlyMap<unknown, unknown>} cm @param {readonly unknown[]} ov @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} gcs @returns {ReadonlyMap<unknown, unknown>} */
 function xavA64CspRawRoots(af, cm, ov, eqv, gcs) {
   const li = xavA64CspLiveIn(af);
+  const bfx = al_at(af, 11n);
   const pf = al_map_fold(((a, nm, ty) => {
     if (al_truthy(member(al_map_get_or(gcs, xavA64CspRoot(eqv, nm, 16n), null), [sym("b1"), sym("tag0")]))) {
       return mapPut(a, nm, true);
@@ -2843,8 +2876,9 @@ function xavA64CspRawRoots(af, cm, ov, eqv, gcs) {
         xavA64CspLiveAcross(af, li, al_at(ow, 0n), al_at(ow, 1n))
       );
       return mapPut(m, j, al_map_fold(((a, rt, t2) => {
-        if ((al_equal(t2, "val") &&
-          (!(al_truthy(member(al_map_get_or(gcs, rt, null), [sym("b1"), sym("tag0")])))))) {
+        if (((al_equal(t2, "val") &&
+            (!(al_truthy(member(al_map_get_or(gcs, rt, null), [sym("b1"), sym("tag0")]))))) ||
+          (bfx.has(rt) && (!(al_truthy(member(al_map_get_or(gcs, rt, null), [sym("b1"), sym("tag0")]))))))) {
           return a;
         } else {
           return mapPut(a, rt, true);
@@ -3081,11 +3115,19 @@ function xavA64CspTokens(prep, af, v, cm, sm, b, bound, dm, nn, fent, sp, al) {
     return mapPut(m, j, xavA64CspCallFact(af, r));
   }), new Map(), cm);
   const eqv = xavA64CspEqv(af, al);
-  const gcs = xavA64CspGcNames(eqv, af, al_at(prep, 7n), ((al_len(prep) >= 9n) ? al_at(prep, 8n) : new Map()));
+  const fvs = ((al_len(prep) >= 9n) ? al_at(prep, 8n) : new Map());
+  const gcs = xavA64CspGcNames(eqv, af, fvs);
   const consts = (vecp(af) ? xavA64CspConsts(af) : new Map());
   const cdm0 = xavA64CspCanonDefs((dm.has(-2n) ? mapDel(dm, -2n) : dm), eqv);
   const cdm = (vecp(af) ? xavA64CspDupValDefs(af, v, ov, eqv, cdm0, 0n, n) : cdm0);
   const smap = (vecp(af) ? xavA64CspLselMap(af, eqv, gcs, consts) : new Map());
+  const rpfix = ((al_len(prep) > 7n) ? al_at(prep, 7n) : new Map());
+  const apfix = ((al_len(prep) >= 10n) ? al_at(prep, 9n) : new Map());
+  const clofix = ((al_len(prep) >= 11n) ? al_at(prep, 10n) : new Map());
+  const ape = (stringp(nth(0n, fent)) ? al_map_get_or(apfix, nth(0n, fent), null) : null);
+  const clom = (stringp(nth(0n, fent)) ? al_map_get_or(clofix, nth(0n, fent), 0n) : 0n);
+  const epg = (pairp(ape) ? head(ape) : 0n);
+  const epe = (pairp(ape) ? tail(ape) : 0n);
   const cx0 = [
     cdm,
     facts,
@@ -3094,18 +3136,20 @@ function xavA64CspTokens(prep, af, v, cm, sm, b, bound, dm, nn, fent, sp, al) {
     new Map(),
     (vecp(af) ? xavA64CspRawRoots(af, cm, ov, eqv, gcs) : new Map()),
     gcs,
-    smap
+    smap,
+    rpfix,
+    clom
   ];
   const li = (vecp(af) ? xavA64CspLiveIn(af) : null);
   const ax = [
     af,
-    (vecp(af) ? xavA64CspParamRen(al_at(af, 4n), 0n, 0n, null, eqv) : null),
+    (vecp(af) ? xavA64CspParamRen(al_at(af, 4n), 0n, 0n, null, eqv, epg) : null),
     ov,
     eqv,
     (vecp(b) ? al_at(b, 1n) : new Map()),
     v,
     al_map_get_or(dm, -2n, new Map()),
-    (vecp(af) ? xavA64CspParamTc(al_at(af, 4n), 0n, 0n, 0n, null, eqv) : null),
+    (vecp(af) ? xavA64CspParamTc(al_at(af, 4n), 0n, 0n, 0n, null, eqv, epe) : null),
     gcs,
     consts,
     li
@@ -3226,19 +3270,140 @@ function xavA64CspStateAt(v, cfg, ins, cx, ax, bstart, j) {
   }
 }
 
-/** Mark `call`/`call.u`/`call.rt` destination lanes `dsts[i]` whose lane `i < 8` is proven fixnum in `air-fix` / `rt-fix` as `tag0`. */
+/** True when AIR operand `op` is proven 8-byte aligned (`(i K)` with `(K & 7) == 0`, or a symbol whose `eqv` root is in `a8`). */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} eqv @param {readonly unknown[]} dsts @param {bigint} i @param {bigint} cm @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
-function xavA64CspCallTag0(eqv, dsts, i, cm, m) {
-  if (((!pairp(dsts)) || (i >= 8n) || (cm === 0n))) {
+/** @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} a8 @returns {boolean} */
+function xavA64CspFvOpA8P(op, eqv, a8) {
+  if ((pairp(op) && al_equal(xavA64CspHead(op), "i") && al_truthy(fixnump(nth(1n, op))))) {
+    return al_bool(((nth(1n, op) & 7n) === 0n));
+  } else if (symbolp(op)) {
+    return al_bool(a8.has(xavA64CspRoot(eqv, al_str(op), 16n)));
+  } else {
+    return null;
+  }
+}
+
+/** True when AIR instruction `pi` syntactically produces an 8-byte-aligned word (zero `(fix)` fact trust). */
+// local
+/** @param {readonly unknown[]} pi @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} a8 @returns {boolean} */
+function xavA64CspFvInstA8P(pi, eqv, a8) {
+  const op = nth(1n, pi);
+  const args = nth(2n, pi);
+  if ((al_equal(op, "h.const") &&
+    (xavListLen(args) === 1n) &&
+    pairp(head(args)) &&
+    al_equal(xavA64CspHead(head(args)), "i") &&
+    al_truthy(fixnump(nth(1n, head(args)))))) {
+    return true;
+  } else if ((al_equal(op, "l.shl") && (xavListLen(args) === 2n))) {
+    const k = xavA64CspFvImm(nth(1n, args));
+    return ((k >= 3n) ? true : ((k >= 0n) ? xavA64CspFvOpA8P(nth(0n, args), eqv, a8) : null));
+  } else if ((al_equal(op, "l.and") && (xavListLen(args) === 2n))) {
+    return al_or(xavA64CspFvOpA8P(nth(0n, args), eqv, a8), () => xavA64CspFvOpA8P(nth(1n, args), eqv, a8));
+  } else if ((al_truthy(member(op, ["l.add", "l.sub", "l.or", "l.xor"])) && (xavListLen(args) === 2n))) {
+    return (
+      al_truthy(xavA64CspFvOpA8P(nth(0n, args), eqv, a8))
+        ? xavA64CspFvOpA8P(nth(1n, args), eqv, a8)
+        : null
+    );
+  } else if ((al_truthy(member(op, ["l.mul", "l.mul.ovf"])) && (xavListLen(args) === 2n))) {
+    return al_or(xavA64CspFvOpA8P(nth(0n, args), eqv, a8), () => xavA64CspFvOpA8P(nth(1n, args), eqv, a8));
+  } else if ((al_truthy(member(op, ["l.fix.word", "l.val.bits", "l.copy", "h.copy"])) &&
+    (xavListLen(args) >= 1n))) {
+    return xavA64CspFvOpA8P(nth(0n, args), eqv, a8);
+  } else {
+    return null;
+  }
+}
+
+/** Bounded least-fixpoint set of syntactically 8-byte-aligned SSA roots in `af` (for `fix-vecs` `sc == 1` `l.loadx`). */
+// local
+/** @param {readonly unknown[]} af @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} inc @param {ReadonlyMap<unknown, unknown>} a8 @param {bigint} rem @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64CspFvAlign8Loop(af, eqv, inc, a8, rem) {
+  if ((rem <= 0n)) {
+    return a8;
+  } else {
+    const a1 = xavListFold(
+      ((m, b) => {
+        return xavListFold(
+          ((m2, pi) => {
+            const ds = nth(0n, pi);
+            if ((pairp(ds) && pairp(head(ds)))) {
+              const dr = xavA64CspRoot(eqv, head(head(ds)), 16n);
+              if (((!m2.has(dr)) && al_truthy(xavA64CspFvInstA8P(pi, eqv, m2)))) {
+                return mapPut(m2, dr, true);
+              } else {
+                return m2;
+              }
+            } else {
+              return m2;
+            }
+          }),
+          m,
+          al_at(b, 3n)
+        );
+      }),
+      a8,
+      al_at(af, 1n)
+    );
+    const a2 = al_map_fold(((m, pr, es) => {
+      if ((m.has(pr) || (es === null))) {
+        return m;
+      } else if (al_truthy(xavListFold(
+        ((ok, op) => {
+          return (al_truthy(ok) ? xavA64CspFvOpA8P(op, eqv, m) : null);
+        }),
+        true,
+        es
+      ))) {
+        return mapPut(m, pr, true);
+      } else {
+        return m;
+      }
+    }), a1, inc);
+    if ((al_len(a2) === al_len(a8))) {
+      return a2;
+    } else {
+      return xavA64CspFvAlign8Loop(af, eqv, inc, a2, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Collect incoming jump argument lists per block-parameter SSA root (`param-root -> list of arg exprs`) for `af`. */
+// local
+/** @param {readonly unknown[]} af @param {ReadonlyMap<unknown, unknown>} eqv @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64CspFvBpInc(af, eqv) {
+  const bps = xavListFold(
+    ((m, b) => {
+      return mapPut(m, al_at(b, 0n), al_at(b, 2n));
+    }),
+    new Map(),
+    al_at(af, 1n)
+  );
+  return xavListFold(
+    ((acc, b) => {
+      return xavListFold(
+        ((m, e) => {
+          return xavA64CspFvZipInc(al_map_get_or(bps, head(e), null), tail(e), eqv, m);
+        }),
+        acc,
+        al_at(al_at(af, 7n), al_at(b, 0n))
+      );
+    }),
+    new Map(),
+    al_at(af, 1n)
+  );
+}
+
+/** Zip block parameters `ps` with edge arguments `as`, appending each arg onto `m[root(p)]`. */
+// local
+/** @param {readonly unknown[]} ps @param {readonly unknown[]} as @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64CspFvZipInc(ps, as, eqv, m) {
+  if (((ps === null) || (as === null))) {
     return m;
   } else {
-    const d = head(dsts);
-    const hit = (
-      pairp(d) &&
-      (stringp(head(d)) && (al_equal(tail(d), "val") && al_bool((!((cm & xavBit(i)) === 0n)))))
-    );
-    return xavA64CspCallTag0(eqv, tail(dsts), al_wrap((i + 1n)), cm, (al_truthy(hit) ? mapPut(m, xavA64CspRoot(eqv, head(d), 16n), sym("tag0")) : m));
+    const pr = xavA64CspRoot(eqv, head(head(ps)), 16n);
+    return xavA64CspFvZipInc(tail(ps), tail(as), eqv, mapPut(m, pr, cons(head(as), al_map_get_or(m, pr, null))));
   }
 }
 
@@ -3420,6 +3585,7 @@ function xavA64CspFvTag0(af, eqv, fixVecs, m) {
         new Map(),
         al_at(af, 1n)
       );
+      const a8 = xavA64CspFvAlign8Loop(af, eqv, xavA64CspFvBpInc(af, eqv), new Map(), 12n);
       const tbr = xavListFold(
         ((acc, b) => {
           const term = al_at(b, 4n);
@@ -3490,7 +3656,7 @@ function xavA64CspFvTag0(af, eqv, fixVecs, m) {
                     (sc === nth(2n, gd)) &&
                     (off >= 11n) &&
                     ((al_wrap((off - 11n)) & 7n) === 0n) &&
-                    ((sc === 8n) || al_eq(al_map_get_or(m2, ir, null), sym("tag0"))) &&
+                    ((sc === 8n) || a8.has(ir)) &&
                     al_truthy(xavA64CspFvIdxMatchP(nth(1n, gd), ir, dlt, eqv, defs)))) {
                     return mapPut(m2, dr, sym("tag0"));
                   } else {
@@ -3514,72 +3680,22 @@ function xavA64CspFvTag0(af, eqv, fixVecs, m) {
 
 /**
  * GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
- * value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
- * `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), a proven fixnum-vector element, or a
- * declared fixnum (xav-a64-csp-fix-names).
+ * value (mapped to `b1`), and proven elements of MIR-verified-immutable all-fixnum static vectors (`fix-vecs`).
+ * General tag-000 provenance is never granted from unverified AIR syntax: only MIR instructions, MIR branch guards,
+ * and MIR-GFP interprocedural fixnum facts produce `'tag0` / `(f0 . names)` tokens.
  */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} airFix @param {ReadonlyMap<unknown, unknown>} fixVecs @returns {ReadonlyMap<unknown, unknown>} */
-function xavA64CspGcNames(eqv, af, airFix, fixVecs) {
+/** @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} fixVecs @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64CspGcNames(eqv, af, fixVecs) {
   if (vecp(af)) {
-    const m0 = xavA64CspTag0Prop(
-      af,
-      eqv,
-      xavA64CspEntryFixNames(
-        af,
-        eqv,
-        0n,
-        16n,
-        xavListFold(
-          ((m, b) => {
-            return xavListFold(
-              ((m2, pi) => {
-                const op = nth(1n, pi);
-                const dsts = nth(0n, pi);
-                if ((pairp(dsts) &&
-                  pairp(head(dsts)) &&
-                  ((al_equal(op, "l.fix.word") && al_truthy(xavAirClausesHasAttrP(nth(3n, pi), "tag0"))) ||
-                    al_truthy(xavA64CspAirTag0P(pi))))) {
-                  return mapPut(m2, xavA64CspRoot(eqv, head(head(dsts)), 16n), sym("tag0"));
-                } else if ((pairp(dsts) && al_truthy(member(op, ["call", "call.u"])))) {
-                  const cm = al_map_get_or(airFix, xavA64CspCallee(nth(2n, pi)), 0n);
-                  if ((cm > 0n)) {
-                    return xavA64CspCallTag0(eqv, dsts, 0n, cm, m2);
-                  } else {
-                    return m2;
-                  }
-                } else if ((pairp(dsts) &&
-                  al_equal(op, "call.rt") &&
-                  al_truthy(xavA64GcRtFixRetP(xavA64CspCallee(nth(2n, pi)))))) {
-                  return xavA64CspCallTag0(eqv, dsts, 0n, 1n, m2);
-                } else {
-                  return m2;
-                }
-              }),
-              m,
-              al_at(b, 3n)
-            );
-          }),
-          al_map_fold(((m, nm, x) => {
-            return mapPut(m, xavA64CspRoot(eqv, nm, 16n), sym("tag0"));
-          }), al_map_fold(((m, nm, ty) => {
-            if (al_equal(ty, "b1")) {
-              return mapPut(m, nm, sym("b1"));
-            } else {
-              return m;
-            }
-          }), xavA64CspValRoots(eqv, al_at(af, 3n)), al_at(af, 3n)), al_at(af, 11n)),
-          al_at(af, 1n)
-        )
-      ),
-      3n
-    );
-    const m1 = xavA64CspFvTag0(af, eqv, fixVecs, m0);
-    if (al_eq(m1, m0)) {
-      return m0;
-    } else {
-      return xavA64CspTag0Prop(af, eqv, m1, 2n);
-    }
+    const m0 = al_map_fold(((m, nm, ty) => {
+      if (al_equal(ty, "b1")) {
+        return mapPut(m, nm, sym("b1"));
+      } else {
+        return m;
+      }
+    }), xavA64CspValRoots(eqv, al_at(af, 3n)), al_at(af, 3n));
+    return xavA64CspFvTag0(af, eqv, fixVecs, m0);
   } else {
     return new Map();
   }
@@ -3783,16 +3899,24 @@ function xavA64XqFpStP(op) {
 // local
 /** @param {readonly unknown[]} jtbls @returns {readonly unknown[]} */
 function xavA64JtblAllLbls(jtbls) {
-  return xavListFold(
-    ((a, jt) => {
-      if ((pairp(jt) && pairp(tail(jt)))) {
-        return append(a, tail(jt));
-      } else {
-        return a;
-      }
-    }),
-    null,
-    jtbls
+  return reverse(
+    xavListFold(
+      ((a, jt) => {
+        if ((pairp(jt) && pairp(tail(jt)))) {
+          return xavListFold(
+            ((r, l) => {
+              return cons(l, r);
+            }),
+            a,
+            tail(jt)
+          );
+        } else {
+          return a;
+        }
+      }),
+      null,
+      jtbls
+    )
   );
 }
 
@@ -5309,14 +5433,10 @@ function xavT2ValKeyP(k) {
 /** True when any value slot in `m` holds token `tok`. */
 // local
 /** @param {string} tok @returns {boolean} */
-function xavT2TmapHasTokP(ks, m, tok) {
-  if ((!pairp(ks))) {
-    return null;
-  } else if ((al_truthy(xavT2ValKeyP(head(ks))) && al_equal((m.get(head(ks)) ?? null), tok))) {
-    return true;
-  } else {
-    return xavT2TmapHasTokP(tail(ks), m, tok);
-  }
+function xavT2TmapHasTokP(m, tok) {
+  return al_map_fold(((found, k, v) => {
+    return (al_truthy(found) ? found : (al_truthy(xavT2ValKeyP(k)) ? al_equal(v, tok) : null));
+  }), null, m);
 }
 
 /** True when neither `m1` nor `m2` already carries `phi` in a heap-dirty state (without `"pc:<phi>"`). */
@@ -5324,41 +5444,40 @@ function xavT2TmapHasTokP(ks, m, tok) {
 function xavT2PhiCanMintP(m1, m2, phi) {
   const pk = ("pc:" + phi);
   return (
-    al_bool((!((!m1.has(pk)) && al_truthy(xavT2TmapHasTokP(mapKeys(m1), m1, phi))))) &&
-    al_bool((!((!m2.has(pk)) && al_truthy(xavT2TmapHasTokP(mapKeys(m2), m2, phi)))))
+    al_bool((!((!m1.has(pk)) && al_truthy(xavT2TmapHasTokP(m1, phi))))) &&
+    al_bool((!((!m2.has(pk)) && al_truthy(xavT2TmapHasTokP(m2, phi)))))
   );
 }
 
 /** Drop any value slot in `tmap` whose token contains `sub` (invalidating prior-iteration copies of a loop call result). */
 /** @param {string} sub */
-function xavT2DropTokSub(ks, sub, tmap) {
-  if ((!pairp(ks))) {
+function xavT2DropTokSub(sub, tmap) {
+  if ((al_len(tmap) === 0n)) {
     return tmap;
   } else {
-    const k = head(ks);
-    if ((al_truthy(xavT2ValKeyP(k)) &&
-      stringp((tmap.get(k) ?? null)) &&
-      (stringFind((tmap.get(k) ?? null), sub, 0n) >= 0n))) {
-      return xavT2DropTokSub(tail(ks), sub, mapDel(tmap, k));
-    } else {
-      return xavT2DropTokSub(tail(ks), sub, tmap);
-    }
+    return al_map_fold(((acc, k, v) => {
+      if ((al_truthy(xavT2ValKeyP(k)) && stringp(v) && (stringFind(v, sub, 0n) >= 0n))) {
+        return mapDel(acc, k);
+      } else {
+        return acc;
+      }
+    }), tmap, tmap);
   }
 }
 
 /** Remove `"hclean"` and all `"pc:*"` per-phi heap-clean epoch markers from `tmap` on any heap write. */
 function xavT2DropHclean(tmap) {
-  return xavT2DropPcLoop(mapKeys(tmap), mapDel(tmap, "hclean"));
-}
-
-/** Tail loop dropping every `"pc:*"` key from `tmap`. */
-// local
-function xavT2DropPcLoop(ks, tmap) {
-  if ((!pairp(ks))) {
-    return tmap;
+  const t1 = mapDel(tmap, "hclean");
+  if ((al_len(t1) === 0n)) {
+    return t1;
   } else {
-    const k = head(ks);
-    return xavT2DropPcLoop(tail(ks), ((stringp(k) && al_truthy(xavStrStartsWithP(k, "pc:"))) ? mapDel(tmap, k) : tmap));
+    return al_map_fold(((acc, k, _v) => {
+      if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "pc:")))) {
+        return mapDel(acc, k);
+      } else {
+        return acc;
+      }
+    }), t1, t1);
   }
 }
 
@@ -5384,13 +5503,15 @@ function xavT2UsMeet(m1, m2) {
 /** True when two `us` maps have identical keys and equal values. */
 // local
 /** @returns {boolean} */
-function xavT2UsEqP(ks, m1, m2) {
-  if ((!pairp(ks))) {
+function xavT2UsEqP(m1, m2) {
+  if (al_eq(m1, m2)) {
     return true;
-  } else if ((m2.has(head(ks)) && al_equal((m1.get(head(ks)) ?? null), (m2.get(head(ks)) ?? null)))) {
-    return xavT2UsEqP(tail(ks), m1, m2);
-  } else {
+  } else if ((!(al_len(m1) === al_len(m2)))) {
     return null;
+  } else {
+    return al_map_fold(((ok, k, v1) => {
+      return (al_truthy(ok) ? (al_bool(m2.has(k)) && al_equal(v1, (m2.get(k) ?? null))) : null);
+    }), true, m1);
   }
 }
 
@@ -5466,7 +5587,7 @@ function xavT2AirUsSuccs(succs, outUs, inM, wl) {
     } else {
       const old = (inM.get(s) ?? null);
       const nv = xavT2UsMeet(old, outUs);
-      if ((!((al_len(nv) === al_len(old)) && al_truthy(xavT2UsEqP(mapKeys(nv), nv, old))))) {
+      if ((!(al_truthy(xavT2UsEqP(nv, old))))) {
         return xavT2AirUsSuccs(tail(succs), outUs, mapPut(inM, s, nv), cons(s, wl));
       } else {
         return xavT2AirUsSuccs(tail(succs), outUs, inM, wl);
@@ -5481,23 +5602,10 @@ function xavT2UsKeyP(k) {
   return (stringp(k) ? xavStrStartsWithP(k, "us:") : null);
 }
 
-/** Copy one-sided `"us:*"` keys from `m2` into `acc` during `xav-t2-tmap-meet`. */
-function xavT2TmapMeetUs2(ks, m1, m2, acc) {
-  if ((!pairp(ks))) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xavT2TmapMeetUs2(tail(ks), m1, m2, ((al_truthy(xavT2UsKeyP(k)) && (!m1.has(k))) ? mapPut(acc, k, (m2.get(k) ?? null)) : acc));
-  }
-}
-
 /** Build per-block seed map (`bnm -> (map phi-tok -> t)`) for blocks defining `(phi ...)` block parameters. */
 // local
-function xavT2AirPcSeeds(bks, bparams, airToks, acc) {
-  if ((!pairp(bks))) {
-    return acc;
-  } else {
-    const b = head(bks);
+function xavT2AirPcSeeds(bparams, airToks) {
+  return al_map_fold(((acc, b, pns) => {
     const s = xavListFold(
       ((m, pn) => {
         const tk = al_map_get_or(airToks, pn, null);
@@ -5508,10 +5616,14 @@ function xavT2AirPcSeeds(bks, bparams, airToks, acc) {
         }
       }),
       new Map(),
-      (bparams.get(b) ?? null)
+      pns
     );
-    return xavT2AirPcSeeds(tail(bks), bparams, airToks, ((al_len(s) > 0n) ? mapPut(acc, b, s) : acc));
-  }
+    if ((al_len(s) > 0n)) {
+      return mapPut(acc, b, s);
+    } else {
+      return acc;
+    }
+  }), new Map(), bparams);
 }
 
 /** Intersect two `phi-tok -> t` sets and union with block seed `sd`. */
@@ -5531,7 +5643,7 @@ function xavT2PcMeetSeed(m1, m2, sd) {
 
 /** Compute per-AIR-block entry clean phi-token set `bnm -> (map phi-tok -> t)` via fixed-point intersection. */
 function xavT2AirPcFix(entry, bmap, bparams, airToks, writesFn, succsFn) {
-  const seeds = xavT2AirPcSeeds(mapKeys(bparams), bparams, airToks, new Map());
+  const seeds = xavT2AirPcSeeds(bparams, airToks);
   if (((entry === null) || (al_len(seeds) === 0n))) {
     return new Map();
   } else {
@@ -5580,177 +5692,6 @@ function xavT2AirPcSuccs(succs, outPc, seeds, inM, wl) {
       } else {
         return xavT2AirPcSuccs(tail(succs), outPc, seeds, inM, wl);
       }
-    }
-  }
-}
-
-/** True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots. */
-// local
-/** @param {readonly unknown[]} insts @param {ReadonlyMap<unknown, unknown>} eqv @param {readonly unknown[]} nogc @param {ReadonlyMap<unknown, unknown>} used @returns {[boolean, ReadonlyMap<unknown, unknown>]} */
-function xavA64CspPtwBlkScan(insts, eqv, nogc, used) {
-  if ((insts === null)) {
-    return [true, used];
-  } else {
-    const pi = head(insts);
-    const op = nth(1n, pi);
-    const ok = (al_truthy(xavAirClausesHasAttrP(nth(3n, pi), "safepoint")) ? null : (al_truthy(member(
-      op,
-      [
-        "call",
-        "call.u",
-        "call.clo",
-        "h.mv.call",
-        "call.ext",
-        "l.alloc",
-        "l.alloc.fill",
-        "h.alloc",
-        "h.catch.enter",
-        "l.catch.enter",
-        "h.catch.exit",
-        "h.arena.exit"
-      ]
-    )) ? null : (al_equal(op, "call.rt") ? al_bool((!(member(xavA64CspCallee(nth(2n, pi)), nogc) === null))) : (al_truthy(xavAirOpAlwaysSpP(op)) ? null : true))));
-    if ((!al_truthy(ok))) {
-      return [null, used];
-    } else {
-      const u1 = xavListFold(
-        ((acc, nm) => {
-          return mapPut(acc, xavA64CspRoot(eqv, nm, 16n), true);
-        }),
-        used,
-        xavA64CspUses(pi, null)
-      );
-      return xavA64CspPtwBlkScan(tail(insts), eqv, nogc, u1);
-    }
-  }
-}
-
-/** True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists). */
-// local
-/** @param {readonly unknown[]} af @param {bigint} target @param {ReadonlyMap<unknown, unknown>} allowed @returns {boolean} */
-function xavA64CspPredsInSetP(af, target, allowed) {
-  const ps = xavA64CspAirPreds(al_at(af, 7n), target, 0n, al_at(af, 6n), null);
-  return (
-    pairp(ps)
-      ? xavListFold(
-        ((ok, p) => {
-          return (al_truthy(ok) ? al_bool(allowed.has(p)) : null);
-        }),
-        true,
-        ps
-      )
-      : null
-  );
-}
-
-/** Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`. */
-// local
-/** @param {readonly unknown[]} af @param {ReadonlyMap<unknown, unknown>} eqv @param {readonly unknown[]} nogc @param {bigint} bid @param {bigint} fb @param {ReadonlyMap<unknown, unknown>} vis @param {ReadonlyMap<unknown, unknown>} used @param {bigint} fuel @returns {[bigint, ReadonlyMap<unknown, unknown>, ReadonlyMap<unknown, unknown>]} */
-function xavA64CspPtwWalk(af, eqv, nogc, bid, fb, vis, used, fuel) {
-  if (((fuel <= 0n) || (bid < 0n) || (bid >= al_at(af, 6n)) || vis.has(bid))) {
-    return [-1n, used, vis];
-  } else {
-    const b = al_at(al_at(af, 10n), bid);
-    const term = al_at(b, 4n);
-    const top = (pairp(term) ? nth(1n, term) : "");
-    const es = al_at(al_at(af, 7n), bid);
-    const vis1 = mapPut(vis, bid, true);
-    const [ok, u1] = xavA64CspPtwBlkScan(al_at(b, 3n), eqv, nogc, used);
-    if ((!al_truthy(ok))) {
-      return [-1n, u1, vis1];
-    } else if ((al_truthy(member(top, ["tailcall", "tailcall.u"])) && (al_at(b, 3n) === null) && (fb >= 0n))) {
-      if (al_truthy(xavA64CspPredsInSetP(af, fb, vis1))) {
-        return [fb, u1, vis1];
-      } else {
-        return [-1n, u1, vis1];
-      }
-    } else if ((al_equal(top, "br") && (xavListLen(es) === 2n))) {
-      const t0 = head(nth(0n, es));
-      const t1 = head(nth(1n, es));
-      if ((t0 === t1)) {
-        return [-1n, u1, vis1];
-      } else if ((fb >= 0n)) {
-        if (((t1 === fb) && al_truthy(xavA64CspPredsInSetP(af, t0, mapPut(new Map(), bid, true))))) {
-          return xavA64CspPtwWalk(af, eqv, nogc, t0, fb, vis1, u1, al_wrap((fuel - 1n)));
-        } else if (((t0 === fb) && al_truthy(xavA64CspPredsInSetP(af, t1, mapPut(new Map(), bid, true))))) {
-          return xavA64CspPtwWalk(af, eqv, nogc, t1, fb, vis1, u1, al_wrap((fuel - 1n)));
-        } else {
-          return [-1n, u1, vis1];
-        }
-      } else {
-        const [r0, u0, v0] = (
-  al_truthy(xavA64CspPredsInSetP(af, t0, mapPut(new Map(), bid, true)))
-    ? xavA64CspPtwWalk(af, eqv, nogc, t0, t1, vis1, u1, al_wrap((fuel - 1n)))
-    : [-1n, u1, vis1]
-);
-        if ((r0 >= 0n)) {
-          return [r0, u0, v0];
-        } else if (al_truthy(xavA64CspPredsInSetP(af, t1, mapPut(new Map(), bid, true)))) {
-          return xavA64CspPtwWalk(af, eqv, nogc, t1, t0, vis1, u1, al_wrap((fuel - 1n)));
-        } else {
-          return [-1n, u1, vis1];
-        }
-      }
-    } else {
-      return [-1n, u1, vis1];
-    }
-  }
-}
-
-/** Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`. */
-/** @param {readonly unknown[]} af @param {ReadonlyMap<unknown, unknown>} eqv @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
-function xavA64CspEntryFixPtw(af, eqv, m) {
-  if ((al_truthy(al_at(af, 9n)) || (al_at(af, 6n) <= 1n))) {
-    return m;
-  } else {
-    const [fb, used, _vis] = xavA64CspPtwWalk(af, eqv, xavA64CspRtNogcNames(), 0n, -1n, new Map(), new Map(), 12n);
-    if ((fb < 0n)) {
-      return m;
-    } else {
-      return xavA64CspEntryFixFilt(af, eqv, fb, 16n, used, m);
-    }
-  }
-}
-
-/** Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`. */
-// local
-/** @param {readonly unknown[]} af @param {ReadonlyMap<unknown, unknown>} eqv @param {bigint} bid @param {bigint} fuel @param {ReadonlyMap<unknown, unknown>} skip @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
-function xavA64CspEntryFixFilt(af, eqv, bid, fuel, skip, m) {
-  if (((fuel <= 0n) || (bid < 0n) || (bid >= al_at(af, 6n)))) {
-    return m;
-  } else {
-    const b = al_at(al_at(af, 10n), bid);
-    const term = al_at(b, 4n);
-    const es = al_at(al_at(af, 7n), bid);
-    if ((pairp(term) &&
-      al_equal(nth(1n, term), "br") &&
-      (xavListLen(es) === 2n) &&
-      pairp(nth(2n, term)) &&
-      symbolp(nth(0n, nth(2n, term))) &&
-      al_truthy((() => {
-        const [ok, _u] = xavA64CspPtwBlkScan(al_at(b, 3n), eqv, xavA64CspRtNogcNames(), new Map());
-        return ok;
-      })()))) {
-      const t0 = head(nth(0n, es));
-      const t1 = head(nth(1n, es));
-      const cn = al_str(nth(0n, nth(2n, term)));
-      if ((al_truthy(xavA64CspTrapBlkP(af, t1)) &&
-        (!(al_truthy(xavA64CspTrapBlkP(af, t0)))) &&
-        al_truthy(xavA64CspPredsInSetP(af, t0, mapPut(new Map(), bid, true))))) {
-        const v = xavA64CspFixGuardVar(b, cn, "l.eq");
-        const rt = (stringp(v) ? xavA64CspRoot(eqv, v, 16n) : "");
-        return xavA64CspEntryFixFilt(af, eqv, t0, al_wrap((fuel - 1n)), skip, ((stringp(v) && (!skip.has(rt))) ? mapPut(m, rt, sym("tag0")) : m));
-      } else if ((al_truthy(xavA64CspTrapBlkP(af, t0)) &&
-        (!(al_truthy(xavA64CspTrapBlkP(af, t1)))) &&
-        al_truthy(xavA64CspPredsInSetP(af, t1, mapPut(new Map(), bid, true))))) {
-        const v = xavA64CspFixGuardVar(b, cn, "l.ne");
-        const rt = (stringp(v) ? xavA64CspRoot(eqv, v, 16n) : "");
-        return xavA64CspEntryFixFilt(af, eqv, t1, al_wrap((fuel - 1n)), skip, ((stringp(v) && (!skip.has(rt))) ? mapPut(m, rt, sym("tag0")) : m));
-      } else {
-        return m;
-      }
-    } else {
-      return m;
     }
   }
 }

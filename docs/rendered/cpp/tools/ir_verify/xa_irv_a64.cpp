@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 134 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -492,14 +492,6 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
-}
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
   using DM = std::decay_t<M>;
@@ -1631,19 +1623,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
+/// Intersect two `int -> int` maps keeping keys present in both with identical values (zero `map-keys` sort).
 // local
-[[nodiscard]] XaiIntIntMap xav_a64_map_eq_inter_loop(XaiIntList ks, XaiIntIntMap a, XaiIntIntMap b, XaiIntIntMap acc) {
-  if (al_is_null(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    if (al_has(b, k) && (al_get(a, k) == al_get(b, k))) {
-      return xav_a64_map_eq_inter_loop(al_tail(ks), a, b, al_put(acc, k, al_get(a, k)));
+[[nodiscard]] XaiIntIntMap xav_a64_map_eq_inter(XaiIntIntMap a, XaiIntIntMap b) {
+  return al_map_fold([=](XaiIntIntMap acc, int64_t k, int64_t va) -> XaiIntIntMap {
+    if (al_has(b, k) && (va == al_get(b, k))) {
+      return al_put(acc, k, va);
     } else {
-      return xav_a64_map_eq_inter_loop(al_tail(ks), a, b, acc);
+      return acc;
     }
-  }
+  }, AlMap{}, a);
 }
 
 /// Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
@@ -1665,29 +1654,20 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
 // local
-[[nodiscard]] std::tuple<XaiIntIntMap, int64_t> xav_a64_ubnd_merge_loop(XaiIntList ks, XaiIntIntMap u1, XaiIntIntMap u2, XaiIntIntMap acc, int64_t am) {
-  if (al_is_null(ks)) {
-    return std::make_tuple(acc, am);
-  } else {
-    const auto r = al_head(ks);
-    if (al_has(u2, r)) {
-      const auto v1 = al_get(u1, r);
-      const auto v2 = al_get(u2, r);
+[[nodiscard]] std::tuple<XaiIntIntMap, int64_t> xav_a64_ubnd_merge(XaiIntIntMap u1, XaiIntIntMap u2) {
+  const auto r = al_map_fold([=](std::pair<XaiIntIntMap, int64_t> st, int64_t k, int64_t v1) -> std::pair<XaiIntIntMap, int64_t> {
+    if (al_has(u2, k)) {
+      const auto v2 = al_get(u2, k);
       if ((!(v1 == v2)) && ((v1 >= int64_t{2147483648LL}) || (v2 >= int64_t{2147483648LL}))) {
-        return xav_a64_ubnd_merge_loop(al_tail(ks), u1, u2, acc, am);
+        return st;
       } else {
-        return xav_a64_ubnd_merge_loop(
-          al_tail(ks),
-          u1,
-          u2,
-          al_put(acc, r, al_if((v2 > v1), [&]() { return v2; }, [&]() { return v1; })),
-          (am | xav_bit(r))
-        );
+        return std::pair<XaiIntIntMap, int64_t>{al_put(al_head(st), k, al_if((v2 > v1), [&]() { return v2; }, [&]() { return v1; })), (al_tail(st) | xav_bit(k))};
       }
     } else {
-      return xav_a64_ubnd_merge_loop(al_tail(ks), u1, u2, acc, am);
+      return st;
     }
-  }
+  }, al_cons(AlMap{}, int64_t{0}), u1);
+  return std::make_tuple(al_head(r), al_tail(r));
 }
 
 /// Delete every GPR in 31-bit mask `kill` from an `int -> int` map.
@@ -1772,52 +1752,38 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (al_eq(al_at_c<15>(a), al_at_c<15>(b)) || xav_a64_imap_eq_p(al_at_c<15>(a), al_at_c<15>(b)))));
 }
 
-/// Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
+/// Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION without `map-keys` sorting.
 // local
-[[nodiscard]] int64_t xav_a64_ptr_only_b_loop(XaiIntList ks, XaiIntIntMap other, int64_t unk) {
-  if (al_is_null(ks)) {
-    return unk;
-  } else {
-    const auto k = al_head(ks);
-    return xav_a64_ptr_only_b_loop(
-      al_tail(ks),
-      other,
-      al_if(al_has(other, k), [&]() { return unk; }, [&]() { return (unk | xav_bit(k)); })
-    );
-  }
-}
-
-/// Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
-/// disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
-// local
-[[nodiscard]] std::tuple<XaiIntIntMap, int64_t> xav_a64_ptr_merge_a(XaiIntList ks, XaiIntIntMap a, XaiIntIntMap b, int64_t crec_keep, XaiIntIntMap acc, int64_t unk) {
-  if (al_is_null(ks)) {
-    return std::make_tuple(acc, unk);
-  } else {
-    const auto k = al_head(ks);
-    if (al_has(b, k) && (al_get(a, k) == al_get(b, k))) {
-      return xav_a64_ptr_merge_a(al_tail(ks), a, b, crec_keep, al_put(acc, k, al_get(a, k)), unk);
+[[nodiscard]] std::tuple<XaiIntIntMap, int64_t> xav_a64_ptr_merge(XaiIntIntMap a, XaiIntIntMap b, int64_t crec_keep, int64_t unk0) {
+  const auto r1 = al_map_fold([=](std::pair<XaiIntIntMap, int64_t> st, int64_t k, int64_t va) -> std::pair<XaiIntIntMap, int64_t> {
+    if (al_has(b, k) && (va == al_get(b, k))) {
+      return std::pair<XaiIntIntMap, int64_t>{al_put(al_head(st), k, va), al_tail(st)};
     } else if (!((crec_keep & xav_bit(k)) == int64_t{0})) {
-      return xav_a64_ptr_merge_a(al_tail(ks), a, b, crec_keep, acc, unk);
+      return st;
     } else {
-      return xav_a64_ptr_merge_a(al_tail(ks), a, b, crec_keep, acc, (unk | xav_bit(k)));
+      return std::pair<XaiIntIntMap, int64_t>{al_head(st), (al_tail(st) | xav_bit(k))};
     }
-  }
+  }, al_cons(AlMap{}, unk0), a);
+  const auto unk2 = al_map_fold([=](int64_t u, int64_t k, [[maybe_unused]] auto _vb) -> int64_t {
+    if (al_has(a, k)) {
+      return u;
+    } else {
+      return (u | xav_bit(k));
+    }
+  }, al_tail(r1), b);
+  return std::make_tuple(al_head(r1), unk2);
 }
 
 /// Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 // local
-[[nodiscard]] int64_t xav_a64_tc_crec_mask(XaiIntList ks, XaiIntIntMap tc, int64_t acc) {
-  if (al_is_null(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
-    return xav_a64_tc_crec_mask(
-      al_tail(ks),
-      tc,
-      al_if((al_get(tc, k) == int64_t{8704}), [&]() { return (acc | xav_bit(k)); }, [&]() { return acc; })
-    );
-  }
+[[nodiscard]] int64_t xav_a64_tc_crec_mask(XaiIntIntMap tc) {
+  return al_map_fold([=](int64_t acc, int64_t k, int64_t v) -> int64_t {
+    if (v == int64_t{8704}) {
+      return (acc | xav_bit(k));
+    } else {
+      return acc;
+    }
+  }, int64_t{0}, tc);
 }
 
 /// Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
@@ -1839,17 +1805,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
       } else if ((al_at_c<7>(a) & al_at_c<7>(b)) == int64_t{0}) {
         return std::make_tuple(AlMap{}, int64_t{0});
       } else {
-        return xav_a64_ubnd_merge_loop(
-          al_map_keys(al_at_c<6>(a)),
-          al_at_c<6>(a),
-          al_at_c<6>(b),
-          AlMap{},
-          int64_t{0}
-        );
+        return xav_a64_ubnd_merge(al_at_c<6>(a), al_at_c<6>(b));
       }
     }();
-    const auto crec_a = (al_at_c<19>(a) | al_if(((al_at_c<20>(a) & int64_t{8}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xav_a64_tc_crec_mask(al_map_keys(al_at_c<14>(a)), al_at_c<14>(a), int64_t{0}); }));
-    const auto crec_b = (al_at_c<19>(b) | al_if(((al_at_c<20>(b) & int64_t{8}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xav_a64_tc_crec_mask(al_map_keys(al_at_c<14>(b)), al_at_c<14>(b), int64_t{0}); }));
+    const auto crec_a = (al_at_c<19>(a) | al_if(((al_at_c<20>(a) & int64_t{8}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xav_a64_tc_crec_mask(al_at_c<14>(a)); }));
+    const auto crec_b = (al_at_c<19>(b) | al_if(((al_at_c<20>(b) & int64_t{8}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return xav_a64_tc_crec_mask(al_at_c<14>(b)); }));
     const auto ncrec = (crec_a & crec_b);
     const auto not_crec = (ncrec ^ int64_t{2147483647});
     const auto diff_bm = (((al_at_c<17>(a) ^ al_at_c<17>(b)) | ((al_at_c<18>(a) ^ al_at_c<18>(b)) | (crec_a ^ crec_b))) & not_crec);
@@ -1858,30 +1818,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
       if (al_eq(al_at_c<14>(a), al_at_c<14>(b))) {
         return std::make_tuple(al_at_c<14>(a), (unk0 & not_crec));
       } else {
-        const auto [ntc0, unk1] = xav_a64_ptr_merge_a(
-          al_map_keys(al_at_c<14>(a)),
-          al_at_c<14>(a),
-          al_at_c<14>(b),
-          ncrec,
-          AlMap{},
-          unk0
-        );
-        return std::make_tuple(ntc0, (xav_a64_ptr_only_b_loop(al_map_keys(al_at_c<14>(b)), al_at_c<14>(a), unk1) & not_crec));
+        const auto [ntc0, unk1] = xav_a64_ptr_merge(al_at_c<14>(a), al_at_c<14>(b), ncrec, unk0);
+        return std::make_tuple(ntc0, (unk1 & not_crec));
       }
     }();
     const auto [nstk, unk3] = [&]() -> std::tuple<AlVal, AlVal> {
       if (al_eq(al_at_c<15>(a), al_at_c<15>(b))) {
         return std::make_tuple(al_at_c<15>(a), unk1b);
       } else {
-        const auto [nstk0, unk2] = xav_a64_ptr_merge_a(
-          al_map_keys(al_at_c<15>(a)),
-          al_at_c<15>(a),
-          al_at_c<15>(b),
-          int64_t{0},
-          AlMap{},
-          unk1b
-        );
-        return std::make_tuple(nstk0, xav_a64_ptr_only_b_loop(al_map_keys(al_at_c<15>(b)), al_at_c<15>(a), unk2));
+        return xav_a64_ptr_merge(al_at_c<15>(a), al_at_c<15>(b), int64_t{0}, unk1b);
       }
     }();
     const auto cs_saves = [&]() -> AlVal {
@@ -1890,12 +1835,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       } else if ((al_len(al_at_c<5>(a)) == int64_t{0}) || (al_len(al_at_c<5>(b)) == int64_t{0})) {
         return AlMap{};
       } else {
-        return xav_a64_map_eq_inter_loop(
-          al_map_keys(al_at_c<5>(a)),
-          al_at_c<5>(a),
-          al_at_c<5>(b),
-          AlMap{}
-        );
+        return xav_a64_map_eq_inter(al_at_c<5>(a), al_at_c<5>(b));
       }
     }();
     const auto hp_pre = xav_a64_hp_pre_merge(al_at_c<8>(a), al_at_c<8>(b));
@@ -1905,12 +1845,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       } else if ((al_len(al_at_c<13>(a)) == int64_t{0}) || (al_len(al_at_c<13>(b)) == int64_t{0})) {
         return AlMap{};
       } else {
-        return xav_a64_map_eq_inter_loop(
-          al_map_keys(al_at_c<13>(a)),
-          al_at_c<13>(a),
-          al_at_c<13>(b),
-          AlMap{}
-        );
+        return xav_a64_map_eq_inter(al_at_c<13>(a), al_at_c<13>(b));
       }
     }();
     const auto consts = xav_a64_merge_oc_consts(
@@ -2242,19 +2177,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
+/// Drop callee-saved slot records in `cs` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
 // local
-[[nodiscard]] XaiIntIntMap xav_a64_inval_cs_slots(XaiIntList ks, XaiIntIntMap cs, int64_t lo, int64_t hi, int64_t keep1, int64_t keep2) {
-  if (al_is_null(ks)) {
+[[nodiscard]] XaiIntIntMap xav_a64_inval_cs_slots(XaiIntIntMap cs, int64_t lo, int64_t hi, int64_t keep1, int64_t keep2) {
+  if (al_len(cs) == int64_t{0}) {
     return cs;
   } else {
-    const auto r = al_head(ks);
-    const auto off = al_get(cs, r);
-    if ((!(r == keep1)) && (!(r == keep2)) && (off < hi) && (al_fx_add(off, int64_t{8}) > lo)) {
-      return xav_a64_inval_cs_slots(al_tail(ks), al_del(cs, r), lo, hi, keep1, keep2);
-    } else {
-      return xav_a64_inval_cs_slots(al_tail(ks), cs, lo, hi, keep1, keep2);
-    }
+    return al_map_fold([=](XaiIntIntMap acc, int64_t r, int64_t off) -> XaiIntIntMap {
+      if ((!(r == keep1)) && (!(r == keep2)) && (off < hi) && (al_fx_add(off, int64_t{8}) > lo)) {
+        return al_del(acc, r);
+      } else {
+        return acc;
+      }
+    }, cs, cs);
   }
 }
 
@@ -2276,7 +2211,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
         (rt <= int64_t{25}) &&
         ((dirty & xav_bit(al_fx_sub(rt, int64_t{19}))) == int64_t{0}));
       const auto s1 = xav_a64_inval_cs_slots(
-        al_map_keys(saves),
         saves,
         off,
         al_fx_add(off, int64_t{8}),
@@ -2300,7 +2234,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
         (r2 <= int64_t{25}) &&
         ((dirty & xav_bit(al_fx_sub(r2, int64_t{19}))) == int64_t{0}));
       const auto s0 = xav_a64_inval_cs_slots(
-        al_map_keys(saves),
         saves,
         off,
         al_fx_add(off, int64_t{16}),
@@ -2387,7 +2320,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto s1 = [&]() -> AlVal {
       if (al_truthy(is_stk)) {
         return xav_a64_inval_cs_slots(
-          al_map_keys(saves),
           saves,
           al_fx_add(boff, lo),
           al_fx_add(boff, hi),
@@ -4901,7 +4833,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
           hfp,
           int64_t{32767},
           xav_a64_inval_cs_slots(
-            al_map_keys(al_at_c<5>(st)),
             al_at_c<5>(st),
             int64_t{-1099511627776LL},
             hsp,
@@ -5928,6 +5859,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
             xav_t2_raw_mv_set(mir_fns, lmod),
             allow_priv,
           };
+          const auto [apfix, rpfix, clofix] = xav_a64_gc_mir_fix_mod(mir_fns, lmod, cfgm, xav_rt_strict_noalloc_set());
           const auto [ok_m, msg_m, mf, mi] = xav_a64_verify_fns_loop(
             mir_fns,
             entries,
@@ -5937,7 +5869,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
             ctx,
             int64_t{0},
             int64_t{0},
-            xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls)
+            xav_a64_csp_prep_form_fix(form, lmod, mir_fns, rt_tbls, rpfix, apfix, clofix)
           );
           if (!al_truthy(ok_m)) {
             return std::make_tuple(false, xav_a64_mir_fail_msg(mir_fns, lmod, v2_p, mode, msg_m), al_fx_add(nf_h, nf_l), mf, mi);
@@ -5946,7 +5878,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
             if (!al_truthy(ok_t2)) {
               return std::make_tuple(false, al_cat("[", mode, " A64-MIR-T2] ", msg_t2), al_fx_add(nf_h, nf_l), mf, mi);
             } else {
-              const auto [ok_gc, msg_gc] = xav_a64_gc_r14_verify_mod(mir_fns, lmod, cfgm, xav_rt_strict_noalloc_set());
+              const auto [ok_gc, msg_gc] = xav_a64_gc_r14_verify_mod_fix(
+                mir_fns,
+                lmod,
+                cfgm,
+                xav_rt_strict_noalloc_set(),
+                apfix,
+                rpfix,
+                clofix
+              );
               if (!al_truthy(ok_gc)) {
                 return std::make_tuple(false, al_cat("[", mode, " A64-MIR-GC] ", msg_gc), al_fx_add(nf_h, nf_l), mf, mi);
               } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -138,10 +138,24 @@ pub fn xct_span_ovr_ok_p(idxs: Vec<Val>, ovr: XctAmap) -> bool {
     ))
 }
 
+/// Build O(1) lookup set of secret parameter indices from `idxs`.
+// local
+fn xct_idx_set(idxs: Vec<Val>) -> XctAmap {
+    xav_list_fold(
+        (|m: XctAmap, j: i64| -> XctAmap {
+            map_put(m, j, true)
+        }),
+        HashMap::new(),
+        idxs
+    )
+}
+
 /// Validate every explicit `('span kind cap)` and `('fspan kind sz)` declaration against parameter `kinds`, `idxs`, and `ovr`.
 /// Returns an explicit spec error string on any out-of-range, duplicate, secret, or non-boxed/non-fixnum binding, or nil.
 pub fn xct_span_bind_err(name: String, kinds: XaiStrList, idxs: Vec<Val>, ovr: XctAmap) -> Option<String> {
-    let n = xav_list_len(kinds);
+    let kv = (if pairp(kinds) { apply(vec, kinds) } else { vec![] });
+    let n = kv.len();
+    let iset = xct_idx_set(idxs);
     head(xav_list_fold(
         (|st: (Option<String>, XctAmap), i: i64| -> (Option<String>, XctAmap) {
             if (!head(st).is_none()) {
@@ -150,7 +164,7 @@ pub fn xct_span_bind_err(name: String, kinds: XaiStrList, idxs: Vec<Val>, ovr: X
                 let oi = ovr.get(i);
                 if (pairp(oi) && al_eq(head(oi), sym("fspan"))) {
                     let sz = nth(2, oi);
-                    let ki = (if ((i >= 0) && (i < n)) { nth(i, kinds) } else { "" });
+                    let ki = (if ((i >= 0) && (i < n)) { al_at(kv, i) } else { "" });
                     let err = (if ((i < 0) || (i >= n)) { concat(name, ": invalid borrowed-span pointer index ", i.to_string(), " out of range (arity ", n.to_string(), ")") } else { (if ((!al_truthy(&(fixnump(sz)))) || (sz <= 0) || (sz > 1073741824)) { concat(name, ": invalid fixed context capacity ", sz.to_string(), " on parameter ", i.to_string()) } else { (if (!((ki == "fix") || (ki == "val"))) { concat(name, ": invalid borrowed-span pointer parameter ", i.to_string(), " (expected boxed fix/val, got ", ki, ")") } else { None }) }) });
                     if err.is_none() {
                         st
@@ -159,15 +173,9 @@ pub fn xct_span_bind_err(name: String, kinds: XaiStrList, idxs: Vec<Val>, ovr: X
                     }
                 } else if (pairp(oi) && al_eq(head(oi), sym("span"))) {
                     let cap = nth(2, oi);
-                    let ki = (if ((i >= 0) && (i < n)) { nth(i, kinds) } else { "" });
-                    let kc = (if ((cap >= 0) && (cap < n)) { nth(cap, kinds) } else { "" });
-                    let err = (if ((i < 0) || (i >= n)) { concat(name, ": invalid borrowed-span pointer index ", i.to_string(), " out of range (arity ", n.to_string(), ")") } else { (if ((cap < 0) || (cap >= n)) { concat(name, ": invalid borrowed-span capacity index ", cap.to_string(), " out of range (arity ", n.to_string(), ")") } else { (if (cap == i) { concat(name, ": invalid borrowed-span self-capacity on parameter ", i.to_string()) } else { (if tail(st).contains_key(cap) { concat(name, ": duplicate borrowed-span capacity parameter ", cap.to_string()) } else { (if (ovr.contains_key(cap) ||
-                        al_truthy(&(xav_list_any_p(
-                            (|j: i64| -> bool {
-                                (j == cap)
-                            }),
-                            idxs
-                        )))) { concat(name, ": invalid borrowed-span capacity parameter ", cap.to_string(), " is secret or overridden") } else { (if (!((ki == "fix") || (ki == "val"))) { concat(name, ": invalid borrowed-span pointer parameter ", i.to_string(), " (expected boxed fix/val, got ", ki, ")") } else { (if (!(kc == "fix")) { concat(name, ": invalid borrowed-span capacity parameter ", cap.to_string(), " (expected boxed fixnum, got ", kc, ")") } else { None }) }) }) }) }) }) });
+                    let ki = (if ((i >= 0) && (i < n)) { al_at(kv, i) } else { "" });
+                    let kc = (if ((cap >= 0) && (cap < n)) { al_at(kv, cap) } else { "" });
+                    let err = (if ((i < 0) || (i >= n)) { concat(name, ": invalid borrowed-span pointer index ", i.to_string(), " out of range (arity ", n.to_string(), ")") } else { (if ((cap < 0) || (cap >= n)) { concat(name, ": invalid borrowed-span capacity index ", cap.to_string(), " out of range (arity ", n.to_string(), ")") } else { (if (cap == i) { concat(name, ": invalid borrowed-span self-capacity on parameter ", i.to_string()) } else { (if tail(st).contains_key(cap) { concat(name, ": duplicate borrowed-span capacity parameter ", cap.to_string()) } else { (if (ovr.contains_key(cap) || iset.contains_key(cap)) { concat(name, ": invalid borrowed-span capacity parameter ", cap.to_string(), " is secret or overridden") } else { (if (!((ki == "fix") || (ki == "val"))) { concat(name, ": invalid borrowed-span pointer parameter ", i.to_string(), " (expected boxed fix/val, got ", ki, ")") } else { (if (!(kc == "fix")) { concat(name, ": invalid borrowed-span capacity parameter ", cap.to_string(), " (expected boxed fixnum, got ", kc, ")") } else { None }) }) }) }) }) }) });
                     if err.is_none() {
                         cons(None, map_put(tail(st), cap, true))
                     } else {
@@ -278,69 +286,508 @@ pub fn xct_hconst_str_p(x: Val, cls: Val) -> bool {
 
 /// Build `(vec ptr-ok cap->pid fspan-ok)` maps from explicit `('span kind cap)` and `('fspan kind sz)` preconditions.
 // local
-fn xct_span_bind_maps(kinds: XaiStrList, idxs: Vec<Val>, ovr: XctAmap) -> Val {
-    let n = xav_list_len(kinds);
-    xav_list_fold(
-        (|st, i: i64| {
-            let oi = ovr.get(i);
-            if (pairp(oi) && al_eq(head(oi), sym("span"))) {
-                let cap = nth(2, oi);
-                let ki = (if ((i >= 0) && (i < n)) { nth(i, kinds) } else { "" });
-                let kc = (if ((cap >= 0) && (cap < n)) { nth(cap, kinds) } else { "" });
-                let ok = (
-                    ((ki == "fix") || (ki == "val")) &&
-                    (
-                        (kc == "fix") &&
-                        (
-                            (!ovr.contains_key(cap)) &&
-                            (!(al_truthy(&(xav_list_any_p(
-                                (|j: i64| -> bool {
-                                    (j == cap)
-                                }),
-                                idxs
-                            )))))
-                        )
-                    )
-                );
-                if al_truthy(&(ok)) {
-                    vec![
-                        map_put(al_at(st, 0), i, true),
-                        map_put(al_at(st, 1), cap, concat("arg", i.to_string())),
-                        al_at(st, 2)
-                    ]
-                } else {
-                    st
-                }
-            } else if (pairp(oi) && al_eq(head(oi), sym("fspan"))) {
-                let sz = nth(2, oi);
-                let ki = (if ((i >= 0) && (i < n)) { nth(i, kinds) } else { "" });
-                if (((ki == "fix") || (ki == "val")) &&
-                    al_truthy(&(fixnump(sz))) &&
-                    (sz > 0) &&
-                    (sz <= 1073741824)) {
-                    vec![al_at(st, 0), al_at(st, 1), map_put(al_at(st, 2), i, sz)]
-                } else {
-                    st
-                }
+fn xct_span_bind_maps(kinds: XaiStrList, iset: XctAmap, ovr: XctAmap) -> Val {
+    let kv = (if pairp(kinds) { apply(vec, kinds) } else { vec![] });
+    let n = kv.len();
+    al_map_fold((|st, i: i64, oi| {
+        if (pairp(oi) && al_eq(head(oi), sym("span"))) {
+            let cap = nth(2, oi);
+            let ki = (if ((i >= 0) && (i < n)) { al_at(kv, i) } else { "" });
+            let kc = (if ((cap >= 0) && (cap < n)) { al_at(kv, cap) } else { "" });
+            let ok = (
+                ((ki == "fix") || (ki == "val")) &&
+                ((kc == "fix") && ((!ovr.contains_key(cap)) && (!iset.contains_key(cap))))
+            );
+            if al_truthy(&(ok)) {
+                vec![
+                    map_put(al_at(st, 0), i, true),
+                    map_put(al_at(st, 1), cap, concat("arg", i.to_string())),
+                    al_at(st, 2)
+                ]
             } else {
                 st
             }
-        }),
-        vec![HashMap::new(), HashMap::new(), HashMap::new()],
-        map_keys(ovr)
+        } else if (pairp(oi) && al_eq(head(oi), sym("fspan"))) {
+            let sz = nth(2, oi);
+            let ki = (if ((i >= 0) && (i < n)) { al_at(kv, i) } else { "" });
+            if (((ki == "fix") || (ki == "val")) &&
+                al_truthy(&(fixnump(sz))) &&
+                (sz > 0) &&
+                (sz <= 1073741824)) {
+                vec![al_at(st, 0), al_at(st, 1), map_put(al_at(st, 2), i, sz)]
+            } else {
+                st
+            }
+        } else {
+            st
+        }
+    }), vec![HashMap::new(), HashMap::new(), HashMap::new()], ovr)
+}
+
+/// Extract concrete AIR parameter fact kind ("fix", or K from `(kind K)`), or "" when absent.
+// local
+fn xct_param_fact_kind(fs: Val) -> String {
+    if (!pairp(fs)) {
+        ""
+    } else if al_truthy(&(xct_facts_has_p(fs, "fix"))) {
+        "fix"
+    } else {
+        xav_list_fold(
+            (|acc: String, f| -> String {
+                if ((acc.len() == 0) && pairp(f) && (xav_air_id(head(f)) == "kind") && pairp(tail(f))) {
+                    let k = xav_air_id(nth(1, f));
+                    if stringp(k) {
+                        k
+                    } else {
+                        ""
+                    }
+                } else {
+                    acc
+                }
+            }),
+            "",
+            fs
+        )
+    }
+}
+
+/// Extract integer immediate `K` from AIR operand `(i K)`, or -1 when absent.
+// local
+fn xct_imm_i_val(op: Val) -> i64 {
+    if (pairp(op) &&
+        (xav_air_id(head(op)) == "i") &&
+        pairp(tail(op)) &&
+        al_truthy(&(fixnump(nth(1, op))))) {
+        nth(1, op)
+    } else {
+        -1
+    }
+}
+
+/// Extract `(var-name . imm-K)` from binary `(op a (i K))` or `(op (i K) a)` operand list, or nil.
+// local
+fn xct_bin_var_imm(args: Val) -> Val {
+    if (!(pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none())) {
+        None
+    } else {
+        let a = nth(0, args);
+        let b = nth(1, args);
+        if (symbolp(a) && (xct_imm_i_val(b) >= 0)) {
+            cons(a.to_string(), xct_imm_i_val(b))
+        } else if (symbolp(b) && (xct_imm_i_val(a) >= 0)) {
+            cons(b.to_string(), xct_imm_i_val(a))
+        } else {
+            None
+        }
+    }
+}
+
+/// Match an entry-dominator tag/header trap condition `cond-nm` against SSA `defs` and param aliases `pals`:
+/// returns `(list param-name tag-or--1 hdr-or--1)` or nil.
+// local
+fn xct_match_guard_cond(cond_nm: String, want_op: String, defs: XctAmap, pals: XctAmap) -> Val {
+    let ci = defs.get(cond_nm);
+    if (!(pairp(ci) && (nth(1, ci) == want_op))) {
+        None
+    } else {
+        let vi = xct_bin_var_imm(nth(2, ci));
+        if vi.is_none() {
+            None
+        } else {
+            let ai = defs.get(head(vi));
+            let k = tail(vi);
+            if (!(pairp(ai) && (nth(1, ai) == "l.and"))) {
+                None
+            } else {
+                let mi = xct_bin_var_imm(nth(2, ai));
+                if mi.is_none() {
+                    None
+                } else if ((tail(mi) == 7) && (k >= 0) && (k <= 7)) {
+                    let bi = defs.get(head(mi));
+                    if (pairp(bi) && (nth(1, bi) == "l.val.bits") && pairp(nth(2, bi)) && symbolp(head(nth(2, bi)))) {
+                        let pn = pals.get((head(nth(2, bi))).to_string());
+                        if stringp(pn) {
+                            vec![pn, k, -1]
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if ((tail(mi) == 248) && (k >= 0) && (k <= 255)) {
+                    let li = defs.get(head(mi));
+                    if (pairp(li) &&
+                        (nth(1, li) == "l.load") &&
+                        (xav_list_len(nth(2, li)) >= 3) &&
+                        symbolp(nth(1, nth(2, li))) &&
+                        (nth(2, nth(2, li)) == vec![sym("i"), -5])) {
+                        let pn = pals.get((nth(1, nth(2, li))).to_string());
+                        if stringp(pn) {
+                            vec![pn, 5, k]
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// True when block `bname` in `bmap` terminates unconditionally in `(trap ...)` or `(unreachable)` (noreturn error block).
+// local
+fn xct_guard_trap_blk_p(bmap: XaiCfgMap, bname: String) -> bool {
+    let b = bmap.get(bname);
+    (
+        (!b.is_none()) &&
+        (
+            pairp(al_at(b, 3)) &&
+            ((nth(1, al_at(b, 3)) == "trap") || (nth(1, al_at(b, 3)) == "unreachable"))
+        )
     )
+}
+
+/// Block target name of a `br`/`jump` arm operand (`blk` or `(blk args...)`).
+// local
+fn xct_guard_arm_name(x: Val) -> String {
+    let s = xav_air_id((if pairp(x) { head(x) } else { x }));
+    if stringp(s) {
+        s
+    } else {
+        ""
+    }
+}
+
+/// Block argument list carried by a `br`/`jump` arm operand (`(blk args...)` -> `args`, bare `blk` -> `nil`).
+// local
+fn xct_guard_arm_args(x: Val) -> Vec<Val> {
+    if pairp(x) {
+        tail(x)
+    } else {
+        None
+    }
+}
+
+/// Bind parallel target block arguments `jargs` onto block `tnm` parameters in `pals` (clearing overwritten non-aliases).
+// local
+fn xct_guard_edge_pals(bmap: XaiCfgMap, tnm: String, jargs: Vec<Val>, pals: XctAmap) -> XctAmap {
+    let tb = bmap.get(tnm);
+    if ((!tb.is_none()) && (xav_list_len(al_at(tb, 1)) == xav_list_len(jargs))) {
+        xct_guard_bind_jargs(al_at(tb, 1), jargs, pals, pals)
+    } else {
+        pals
+    }
+}
+
+/// Walk straight-line entry-dominator trap guards in parsed AIR-L function `pf` (O(|blocks|) bounded by `vis`, no arbitrary cap).
+// local
+fn xct_entry_guards_walk(bmap: XaiCfgMap, bnm: String, defs: XctAmap, pals: XctAmap, vis: XctAmap, eg: XctAmap) -> XctAmap {
+    let b = (if vis.contains_key(bnm) { None } else { bmap.get(bnm) });
+    if b.is_none() {
+        eg
+    } else {
+        let vis1 = map_put(vis, bnm, true);
+        let dp = xav_list_fold(
+            (|st, ins| {
+                let ds = nth(0, ins);
+                let op = nth(1, ins);
+                let as_ = nth(2, ins);
+                let dn = (if (pairp(ds) && pairp(head(ds))) { head(head(ds)) } else { None });
+                let d1 = (if stringp(dn) { map_put(head(st), dn, ins) } else { head(st) });
+                let p1 = if (stringp(dn) &&
+                        pairp(as_) &&
+                        symbolp(head(as_)) &&
+                        ((op == "h.refine") || (op == "l.copy") || (op == "h.copy") || (op == "l.mov"))) {
+                    {
+                        let pn = tail(st).get(head(as_).to_string());
+                        if stringp(pn) {
+                            map_put(tail(st), dn, pn)
+                        } else {
+                            tail(st)
+                        }
+                    }
+                } else {
+                    tail(st)
+                };
+                cons(d1, p1)
+            }),
+            cons(defs, pals),
+            al_at(b, 2)
+        );
+        let d1 = head(dp);
+        let p1 = tail(dp);
+        let tm = al_at(b, 3);
+        let top = nth(1, tm);
+        let tas = nth(2, tm);
+        if ((top == "jump") && pairp(tas)) {
+            let tnm = xct_guard_arm_name(head(tas));
+            let jargs = (if pairp(head(tas)) { tail(head(tas)) } else { tail(tas) });
+            xct_entry_guards_walk(bmap, tnm, d1, xct_guard_edge_pals(bmap, tnm, jargs, p1), vis1, eg)
+        } else if ((top == "br") && (xav_list_len(tas) >= 3) && symbolp(nth(0, tas))) {
+            let cn = (nth(0, tas)).to_string();
+            let t_arm = nth(1, tas);
+            let f_arm = nth(2, tas);
+            let t_nm = xct_guard_arm_name(t_arm);
+            let f_nm = xct_guard_arm_name(f_arm);
+            let t_tr = xct_guard_trap_blk_p(bmap, t_nm);
+            let f_tr = xct_guard_trap_blk_p(bmap, f_nm);
+            if (al_truthy(&(f_tr)) && (!al_truthy(&(t_tr)))) {
+                let g = xct_match_guard_cond(cn, "l.eq", d1, p1);
+                xct_entry_guards_walk(bmap, t_nm, d1, xct_guard_edge_pals(bmap, t_nm, xct_guard_arm_args(t_arm), p1), vis1, xct_guard_rec(eg, g))
+            } else if (al_truthy(&(t_tr)) && (!al_truthy(&(f_tr)))) {
+                let g = xct_match_guard_cond(cn, "l.ne", d1, p1);
+                xct_entry_guards_walk(bmap, f_nm, d1, xct_guard_edge_pals(bmap, f_nm, xct_guard_arm_args(f_arm), p1), vis1, xct_guard_rec(eg, g))
+            } else {
+                eg
+            }
+        } else {
+            eg
+        }
+    }
+}
+
+/// Parallel bind of edge arguments `jargs` onto target block parameter aliases in `acc`, reading original aliases from `p0`.
+pub fn xct_guard_bind_jargs(bps: Vec<Val>, jargs: Vec<Val>, p0: XctAmap, acc: XctAmap) -> XctAmap {
+    if (bps.is_none() || jargs.is_none()) {
+        acc
+    } else {
+        let bp = head(bps);
+        let a = head(jargs);
+        let anm = (if symbolp(a) { a.to_string() } else { None });
+        xct_guard_bind_jargs(tail(bps), tail(jargs), p0, if (stringp(anm) && p0.contains_key(anm)) {
+            map_put(acc, bp, p0.get(anm))
+        } else {
+            map_del(acc, bp)
+        })
+    }
+}
+
+/// Record matched guard `(param-name tag hdr)` into `eg` map `param-name -> (tag . hdr)`.
+// local
+fn xct_guard_rec(eg: XctAmap, g: Val) -> XctAmap {
+    if g.is_none() {
+        eg
+    } else {
+        let pn = nth(0, g);
+        let tg = nth(1, g);
+        let hd = nth(2, g);
+        let old = al_map_get_or(eg, pn, cons(-1, -1));
+        map_put(eg, pn, cons((if (tg >= 0) { tg } else { head(old) }), (if (hd >= 0) { hd } else { tail(old) })))
+    }
+}
+
+/// Extract parameter identifier from either a typed formal `(name ty ...)` or bare symbol `name`.
+// local
+fn xct_formal_name(fp: Val) -> Option<String> {
+    let nm = (if pairp(fp) { xav_air_id(head(fp)) } else { xav_air_id(fp) });
+    if stringp(nm) {
+        nm
+    } else {
+        None
+    }
+}
+
+/// Pass 1 of entry parameter seeding: map every function formal `fn-p[i] -> fn-p[i]` (handling bare-symbol formals).
+// local
+fn xct_guard_seed_fps(fps: Vec<Val>, acc: XctAmap) -> XctAmap {
+    if fps.is_none() {
+        acc
+    } else {
+        let fnm = xct_formal_name(head(fps));
+        xct_guard_seed_fps(tail(fps), (if stringp(fnm) { map_put(acc, fnm, fnm) } else { acc }))
+    }
+}
+
+/// Pass 2 of entry parameter seeding: overlay positional entry-block aliases `blk-p[i] -> fn-p[i]` without swapped-name clobber.
+// local
+fn xct_guard_seed_eps(fps: Vec<Val>, eps: Vec<Val>, acc: XctAmap) -> XctAmap {
+    if (fps.is_none() || eps.is_none()) {
+        acc
+    } else {
+        let fnm = xct_formal_name(head(fps));
+        let ep = head(eps);
+        let enm = (if stringp(ep) { ep } else { xct_formal_name(ep) });
+        xct_guard_seed_eps(tail(fps), tail(eps), (if (stringp(fnm) && stringp(enm)) { map_put(acc, enm, fnm) } else { acc }))
+    }
+}
+
+/// Collect straight-line entry-dominator type guards (`param-name -> (tag . hdr)`) of AIR-L function form `f`.
+pub fn xct_entry_guards(f: Val) -> XctAmap {
+    let pf = xct_parse_func(f);
+    if (stringp(pf) || (al_at(pf, 2)).is_none()) {
+        HashMap::new()
+    } else {
+        let eb = head(al_at(pf, 2));
+        let fps = nth(2, f);
+        let pals = xct_guard_seed_eps(fps, al_at(eb, 1), xct_guard_seed_fps(fps, HashMap::new()));
+        xct_entry_guards_walk(al_at(pf, 3), al_at(eb, 0), HashMap::new(), pals, HashMap::new(), HashMap::new())
+    }
+}
+
+/// Human-readable label of an override spec entry `oi`.
+// local
+fn xct_spec_label(oi: Val) -> String {
+    if (oi == "str") {
+        "s (str)"
+    } else if (oi == "i64vec") {
+        "v (i64-vec)"
+    } else if (oi == "i64fix") {
+        "n (i64-vec fixnum)"
+    } else if (oi == "fix") {
+        "x (fixnum)"
+    } else if (oi == "rawbuf-s") {
+        "p (rawbuf)"
+    } else if (oi == "rawbuf-p") {
+        "P (rawbuf)"
+    } else if (pairp(oi) && al_eq(head(oi), sym("span"))) {
+        concat((if (nth(1, oi) == "rawbuf-s") { "p=" } else { "P=" }), (nth(2, oi)).to_string())
+    } else if (pairp(oi) && al_eq(head(oi), sym("fspan"))) {
+        concat((if (nth(1, oi) == "rawbuf-s") { "p@" } else { "P@" }), (nth(2, oi)).to_string())
+    } else if (pairp(oi) && al_eq(head(oi), sym("c"))) {
+        "c[...] (C struct)"
+    } else if (pairp(oi) && al_eq(head(oi), true)) {
+        "r[...] (raw struct)"
+    } else if pairp(oi) {
+        "[...] (boxed struct)"
+    } else {
+        oi.to_string()
+    }
+}
+
+/// Validate one override entry `oi` on parameter `#i` (`pnm`, AIR type `pty`, fact `fkind`, entry guard `(gtag . ghdr)`).
+// local
+fn xct_spec_one_err(name: String, i: i64, pnm: String, pty: String, fkind: String, gtag: i64, ghdr: i64, oi: Val) -> Option<String> {
+    let pfx = concat(name, ": incompatible --ct-check spec '", xct_spec_label(oi), "' on parameter #", i.to_string(), " (", pnm, "): ");
+    let raw_ptr_p = ((pty == "ptr") || (pty == "i64"));
+    let val_p = (pty == "val");
+    let tvec_fact_p = ((fkind == "i64-vec") || ((fkind == "i32-vec") || (fkind == "u8-vec")));
+    let tvec_hdr_p = ((ghdr == 136) || ((ghdr == 184) || (ghdr == 248)));
+    if (oi == "str") {
+        if (!al_truthy(&(val_p))) {
+            concat(pfx, "unboxed ", pty, " parameter cannot hold a tagged string")
+        } else if ((fkind.len() > 0) && (!(fkind == "string"))) {
+            concat(pfx, "AIR parameter fact is ", fkind, ", not string")
+        } else if ((gtag >= 0) && (!(gtag == 2))) {
+            concat(pfx, "entry guard requires tag ", gtag.to_string(), ", not string (tag 2)")
+        } else {
+            None
+        }
+    } else if ((oi == "i64vec") || (oi == "i64fix")) {
+        if (!al_truthy(&(val_p))) {
+            concat(pfx, "unboxed ", pty, " parameter cannot hold a tagged typed vector")
+        } else if ((fkind.len() > 0) && (!al_truthy(&(tvec_fact_p)))) {
+            concat(pfx, "AIR parameter fact is ", fkind, ", not i64-vec/i32-vec/u8-vec")
+        } else if ((gtag >= 0) && (!(gtag == 5))) {
+            concat(pfx, "entry guard requires tag ", gtag.to_string(), ", not typed vector (tag 5)")
+        } else if ((ghdr >= 0) && (!al_truthy(&(tvec_hdr_p)))) {
+            concat(pfx, "entry guard requires header ", ghdr.to_string(), ", not i64-vec/i32-vec/u8-vec")
+        } else {
+            None
+        }
+    } else if (oi == "fix") {
+        if (!al_truthy(&(val_p))) {
+            concat(pfx, "unboxed ", pty, " parameter cannot use tagged fixnum suffix x (omit suffix for raw scalar)")
+        } else if ((fkind.len() > 0) && (!(fkind == "fix"))) {
+            concat(pfx, "AIR parameter fact is ", fkind, ", not fix")
+        } else if ((gtag >= 0) && (!(gtag == 0))) {
+            concat(pfx, "entry guard requires tag ", gtag.to_string(), ", not fixnum (tag 0)")
+        } else {
+            None
+        }
+    } else if ((oi == "rawbuf-s") ||
+        (oi == "rawbuf-p") ||
+        (pairp(oi) &&
+            (al_eq(head(oi), sym("c")) || al_eq(head(oi), sym("span")) || al_eq(head(oi), sym("fspan"))))) {
+        if ((!al_truthy(&(val_p))) && (!al_truthy(&(raw_ptr_p)))) {
+            concat(pfx, "unboxed ", pty, " parameter cannot hold a raw buffer/C-struct pointer")
+        } else if (al_truthy(&(val_p)) && (fkind.len() > 0) && (!(fkind == "fix"))) {
+            concat(pfx, "AIR parameter fact is ", fkind, ", not fix")
+        } else if (al_truthy(&(val_p)) && (gtag >= 0) && (!(gtag == 0))) {
+            concat(pfx, "entry guard requires tag ", gtag.to_string(), ", not fixnum (tag 0)")
+        } else {
+            None
+        }
+    } else if (pairp(oi) && al_eq(head(oi), true)) {
+        if (!al_truthy(&(val_p))) {
+            concat(pfx, "unboxed ", pty, " parameter cannot hold a raw Alien struct")
+        } else if ((fkind.len() > 0) && (!((fkind == "raw-i64-struct") || (fkind == "vec")))) {
+            concat(pfx, "AIR parameter fact is ", fkind, ", not raw-i64-struct/vec")
+        } else if ((gtag >= 0) && (!(gtag == 5))) {
+            concat(pfx, "entry guard requires tag ", gtag.to_string(), ", not raw struct (tag 5)")
+        } else if ((ghdr >= 0) && (!(ghdr == 152))) {
+            concat(pfx, "entry guard requires header ", ghdr.to_string(), ", not raw-i64-struct (152)")
+        } else {
+            None
+        }
+    } else if pairp(oi) {
+        if (!al_truthy(&(val_p))) {
+            concat(pfx, "unboxed ", pty, " parameter cannot hold a boxed Alien struct")
+        } else if ((fkind.len() > 0) && (!(fkind == "vec"))) {
+            concat(pfx, "AIR parameter fact is ", fkind, ", not vec (boxed struct)")
+        } else if ((gtag >= 0) && (!(gtag == 5))) {
+            concat(pfx, "entry guard requires tag ", gtag.to_string(), ", not boxed struct (tag 5)")
+        } else if ((ghdr >= 0) && (!(ghdr == 104))) {
+            concat(pfx, "entry guard requires header ", ghdr.to_string(), ", not boxed struct (104)")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Fail-closed validation of all explicit parameter kind overrides `ovr` against AIR-L function form `f`
+/// (checking unboxed AIR parameter types, AIR `(fix)`/`(kind K)` facts, and straight-line entry-dominator trap guards).
+/// Iterates `ovr` in sorted parameter-index order so diagnostics are independent of HAMT hash layout.
+pub fn xct_spec_compat_err(name: String, f: Val, ovr: XctAmap) -> Option<String> {
+    if (f.is_none() || (ovr.len() == 0)) {
+        None
+    } else {
+        let ps = nth(2, f);
+        let pv = (if pairp(ps) { apply(vec, ps) } else { vec![] });
+        let n = pv.len();
+        let eg = xct_entry_guards(f);
+        xav_list_fold(
+            (|err: Option<String>, i: i64| -> Option<String> {
+                if (!err.is_none()) {
+                    err
+                } else if ((i < 0) || (i >= n)) {
+                    concat(name, ": secret parameter index ", i.to_string(), " out of range (arity ", n.to_string(), ")")
+                } else {
+                    let p = al_at(pv, i);
+                    let pnm0 = xct_formal_name(p);
+                    let pnm = (if stringp(pnm0) { pnm0 } else { concat("#", i.to_string()) });
+                    let pty = (if (pairp(p) && pairp(tail(p))) { xav_air_type_str(nth(1, p)) } else { "val" });
+                    let fs = (if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) { nth(2, p) } else { None });
+                    let fkind = xct_param_fact_kind(fs);
+                    let g = al_map_get_or(eg, pnm, cons(-1, -1));
+                    xct_spec_one_err(name, i, pnm, pty, fkind, head(g), tail(g), ovr.get(i))
+                }
+            }),
+            None,
+            map_keys(ovr)
+        )
+    }
 }
 
 /// Build entry argument values, stamping `"p:arg<i>"`/`"c:arg<i>"` ONLY for explicit `p=<cap>`/`P=<cap>` preconditions
 /// and `"ctx:arg<i>:<sz>"` ONLY for validated boxed `p@<sz>`/`P@<sz>` fixed-capacity context preconditions.
+/// Records `"kspec" t` whenever any explicit kind override is active so trap-only non-returning runs fail closed.
 pub fn xct_entry_args_zc(c: XaiCfgMap, kinds: XaiStrList, i: i64, idxs: Vec<Val>, ovr: XctAmap, prev_id: Val, acc: Vec<Val>) -> Val {
-    let bm = (if prev_id.is_none() { xct_span_bind_maps(kinds, idxs, ovr) } else { prev_id });
-    xct_entry_args_zc_loop(c, kinds, i, idxs, ovr, al_at(bm, 0), al_at(bm, 1), al_at(bm, 2), acc)
+    let iset = xct_idx_set(idxs);
+    let bm = (if prev_id.is_none() { xct_span_bind_maps(kinds, iset, ovr) } else { prev_id });
+    let c0 = (if (ovr.len() > 0) { map_put(c, "kspec", true) } else { c });
+    xct_entry_args_zc_loop(c0, kinds, i, iset, ovr, al_at(bm, 0), al_at(bm, 1), al_at(bm, 2), acc)
 }
 
-/// Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings.
+/// Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings in O(P).
+/// Guards tagged `"fix"` override against unboxed `"raw"` parameters (defense in depth: never stamp `kz=7` on raw scalars).
 // local
-fn xct_entry_args_zc_loop(c: XaiCfgMap, kinds: XaiStrList, i: i64, idxs: Vec<Val>, ovr: XctAmap, pok: XctAmap, c2p: XctAmap, fpok: XctAmap, acc: Vec<Val>) -> Val {
+fn xct_entry_args_zc_loop(c: XaiCfgMap, kinds: XaiStrList, i: i64, iset: XctAmap, ovr: XctAmap, pok: XctAmap, c2p: XctAmap, fpok: XctAmap, acc: Vec<Val>) -> Val {
     if kinds.is_none() {
         (c, reverse(acc))
     } else {
@@ -348,63 +795,153 @@ fn xct_entry_args_zc_loop(c: XaiCfgMap, kinds: XaiStrList, i: i64, idxs: Vec<Val
         let oi = ovr.get(i);
         let span_p = (pairp(oi) && al_eq(head(oi), sym("span")));
         let fspan_p = (pairp(oi) && al_eq(head(oi), sym("fspan")));
-        let k = (if (al_truthy(&(span_p)) || al_truthy(&(fspan_p))) { nth(1, oi) } else { (if oi.is_none() { ki } else { oi }) });
-        let sec = xav_list_any_p(
-            (|j| -> bool {
-                (j == i)
-            }),
-            idxs
-        );
+        let k = (if (al_truthy(&(span_p)) || al_truthy(&(fspan_p))) { nth(1, oi) } else { (if oi.is_none() { ki } else { (if ((oi == "fix") && (ki == "raw")) { "raw" } else { oi }) }) });
+        let sec = iset.contains_key(i);
         let (c2, av0) = xct_entry_arg(c, k, i, sec);
         let av = (if (al_truthy(&(span_p)) && pok.contains_key(i)) { map_put(av0, 13, concat("p:arg", i.to_string())) } else { (if (al_truthy(&(fspan_p)) && fpok.contains_key(i)) { map_put(av0, 13, concat("ctx:arg", i.to_string(), ":", fpok.get(i).to_string())) } else { (if c2p.contains_key(i) { map_put(av0, 13, concat("c:", c2p.get(i))) } else { av0 }) }) });
-        xct_entry_args_zc_loop(c2, tail(kinds), al_wrap((i + 1)), idxs, ovr, pok, c2p, fpok, cons(av, acc))
+        xct_entry_args_zc_loop(c2, tail(kinds), al_wrap((i + 1)), iset, ovr, pok, c2p, fpok, cons(av, acc))
     }
 }
 
-/// Return the set of functions in call graph `adj` (`fn -> (list callee)`) lying on any directed cycle (`u ->+ u`).
+/// Pop one SCC rooted at `u` from Tarjan stack `tstk`, clearing `onstk` (`arr[2*n + x]`) in place, then tail-resuming `xct-tarjan-run`.
 // local
-fn xct_cg_rec_fns(adj: XctAmap) -> XctAmap {
-    xav_list_fold(
-        (|acc: XctAmap, u: String| -> XctAmap {
-            if al_truthy(&(xct_cg_reaches_p(adj, u, adj.get(u), HashMap::new()))) {
-                map_put(acc, u, true)
-            } else {
-                acc
-            }
-        }),
-        HashMap::new(),
-        map_keys(adj)
-    )
+// !unique: arr: !i64-vec
+fn xct_tarjan_pop(u: i64, i: i64, n: i64, nbrs: Vec<Val>, nmv: Vec<Val>, self_: Vec<i64>, rest: Vec<Val>, arr: Vec<i64>, tmr: i64, tstk: Vec<Val>, rec: XctAmap, comp: Vec<Val>, cnt: i64) -> XctAmap {
+    let x = head(tstk);
+    let ts1 = tail(tstk);
+    let a1: Vec<i64> = i64_vec_set(arr, al_wrap((al_wrap((2 * n)) + x)), 0); // !unique
+    let c1 = cons(x, comp);
+    let n1 = al_wrap((cnt + 1));
+    if (x == u) {
+        let rec1 = if ((n1 > 1) || (al_at(self_, u) == 1)) {
+            xav_list_fold(
+                (|m: XctAmap, id: i64| -> XctAmap {
+                    map_put(m, al_at(nmv, id), true)
+                }),
+                rec,
+                c1
+            )
+        } else {
+            rec
+        };
+        xct_tarjan_run(i, n, nbrs, nmv, self_, rest, a1, tmr, ts1, rec1)
+    } else {
+        xct_tarjan_pop(u, i, n, nbrs, nmv, self_, rest, a1, tmr, ts1, rec, c1, n1)
+    }
 }
 
-/// True when `want` is reachable from worklist `wl` in call graph `adj` (BFS/DFS with visited map `vis`).
+/// Iterative Tarjan SCC over explicit DFS stack `cstk` using one affine `!i64-vec` (`[0..n)=disc`, `[n..2n)=low`, `[2n..3n)=onstk`), strict O(F + E).
 // local
-fn xct_cg_reaches_p(adj: XctAmap, want: String, wl: Vec<Val>, vis: XctAmap) -> bool {
-    if wl.is_none() {
-        None
-    } else {
-        let v = head(wl);
-        if (v == want) {
-            true
-        } else if vis.contains_key(v) {
-            xct_cg_reaches_p(adj, want, tail(wl), vis)
+// !unique: arr: !i64-vec
+fn xct_tarjan_run(i: i64, n: i64, nbrs: Vec<Val>, nmv: Vec<Val>, self_: Vec<i64>, cstk: Vec<Val>, arr: Vec<i64>, tmr: i64, tstk: Vec<Val>, rec: XctAmap) -> XctAmap {
+    if cstk.is_none() {
+        if (i >= n) {
+            rec
+        } else if (al_at(arr, i) >= 0) {
+            xct_tarjan_run(al_wrap((i + 1)), n, nbrs, nmv, self_, None, arr, tmr, tstk, rec)
         } else {
-            xct_cg_reaches_p(adj, want, xav_append_fast(al_map_get_or(adj, v, None), tail(wl)), map_put(vis, v, true))
+            let a1: Vec<i64> = i64_vec_set(arr, i, tmr); // !unique
+            let a2: Vec<i64> = i64_vec_set(a1, al_wrap((n + i)), tmr); // !unique
+            let a3: Vec<i64> = i64_vec_set(a2, al_wrap((al_wrap((2 * n)) + i)), 1); // !unique
+            xct_tarjan_run(al_wrap((i + 1)), n, nbrs, nmv, self_, vec![cons(i, al_at(nbrs, i))], a3, al_wrap((tmr + 1)), cons(i, tstk), rec)
+        }
+    } else {
+        let top = head(cstk);
+        let u = head(top);
+        let rem = tail(top);
+        let rest = tail(cstk);
+        if pairp(rem) {
+            let w = head(rem);
+            let cstk1 = cons(cons(u, tail(rem)), rest);
+            let dw = al_at(arr, w);
+            if (dw < 0) {
+                let a1: Vec<i64> = i64_vec_set(arr, w, tmr); // !unique
+                let a2: Vec<i64> = i64_vec_set(a1, al_wrap((n + w)), tmr); // !unique
+                let a3: Vec<i64> = i64_vec_set(a2, al_wrap((al_wrap((2 * n)) + w)), 1); // !unique
+                xct_tarjan_run(i, n, nbrs, nmv, self_, cons(cons(w, al_at(nbrs, w)), cstk1), a3, al_wrap((tmr + 1)), cons(w, tstk), rec)
+            } else if (al_at(arr, al_wrap((al_wrap((2 * n)) + w))) == 1) {
+                let lu = al_at(arr, al_wrap((n + u)));
+                xct_tarjan_run(i, n, nbrs, nmv, self_, cstk1, (if (dw < lu) { i64_vec_set(arr, al_wrap((n + u)), dw) } else { arr }), tmr, tstk, rec)
+            } else {
+                xct_tarjan_run(i, n, nbrs, nmv, self_, cstk1, arr, tmr, tstk, rec)
+            }
+        } else {
+            let lu = al_at(arr, al_wrap((n + u)));
+            let du = al_at(arr, u);
+            let a1: Vec<i64> = if pairp(rest) {
+                {
+                    let p = head(head(rest));
+                    let lp = al_at(arr, al_wrap((n + p)));
+                    if (lu < lp) {
+                        i64_vec_set(arr, al_wrap((n + p)), lu)
+                    } else {
+                        arr
+                    }
+                }
+            } else {
+                arr
+            }; // !unique
+            if (lu == du) {
+                xct_tarjan_pop(u, i, n, nbrs, nmv, self_, rest, a1, tmr, tstk, rec, None, 0)
+            } else {
+                xct_tarjan_run(i, n, nbrs, nmv, self_, rest, a1, tmr, tstk, rec)
+            }
         }
     }
 }
 
-/// Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` before memoized rounds.
+/// Build dense integer adjacency vector and self-loop flags from call graph `adj` (`fn -> callee-set-map`) in O(F + E).
+// local
+// !unique: nbrs: (!vec any), self_: !i64-vec
+fn xct_cg_build_dense(i: i64, n: i64, nmv: Vec<Val>, id_m: XctAmap, adj: XctAmap, nbrs: Vec<Val>, self_: Vec<i64>) -> (Vec<Val>, Vec<i64>) {
+    if (i >= n) {
+        (nbrs, self_)
+    } else {
+        let cs = adj.get(al_at(nmv, i));
+        let st = if mapp(cs) {
+            al_map_fold((|acc, c: String, _v| {
+                if id_m.contains_key(c) {
+                    let ci = id_m.get(c);
+                    if (ci == i) {
+                        cons(head(acc), true)
+                    } else {
+                        cons(cons(ci, head(acc)), tail(acc))
+                    }
+                } else {
+                    acc
+                }
+            }), cons(None, None), cs)
+        } else {
+            cons(None, None)
+        };
+        xct_cg_build_dense(al_wrap((i + 1)), n, nmv, id_m, adj, vec_set(nbrs, i, head(st)), (if al_truthy(&(tail(st))) { i64_vec_set(self_, i, 1) } else { self_ }))
+    }
+}
+
+/// Return the set of functions in call graph `adj` (`fn -> callee-set-map`) lying on any directed cycle (`u ->+ u`) in O(F + E).
+// local
+fn xct_cg_rec_fns(adj: XctAmap) -> XctAmap {
+    let n = adj.len();
+    if (n == 0) {
+        HashMap::new()
+    } else {
+        let st = al_map_fold((|acc, u: String, _cs| {
+            let k = al_at(acc, 0);
+            vec![al_wrap((k + 1)), map_put(al_at(acc, 1), u, k), cons(u, al_at(acc, 2))]
+        }), vec![0, HashMap::new(), None], adj);
+        let id_m = al_at(st, 1);
+        let nmv = apply(vec, reverse(al_at(st, 2)));
+        let (nbrs, self_) = xct_cg_build_dense(0, n, nmv, id_m, adj, vec![None; (n) as usize], vec![0; (n) as usize]);
+        xct_tarjan_run(0, n, nbrs, nmv, self_, None, vec![-1; (al_wrap((3 * n))) as usize], 0, None, HashMap::new())
+    }
+}
+
+/// Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` in O(F + E).
 pub fn xct_precompute_rec_fns(fns: XaiCfgMap, rt_mode: bool) -> XctAmap {
-    let adj = xav_list_fold(
-        (|acc: XctAmap, fn_: String| -> XctAmap {
-            let f = fns.get(fn_);
-            let bs = (if (pairp(f) && (xav_list_len(f) >= 4)) { tail(tail(tail(f))) } else { None });
-            map_put(acc, fn_, map_keys(xct_air_cg_blks(bs, fns, rt_mode, HashMap::new())))
-        }),
-        HashMap::new(),
-        map_keys(fns)
-    );
+    let adj = al_map_fold((|acc: XctAmap, fn_: String, f| -> XctAmap {
+        let bs = (if (pairp(f) && (xav_list_len(f) >= 4)) { tail(tail(tail(f))) } else { None });
+        map_put(acc, fn_, xct_air_cg_blks(bs, fns, rt_mode, HashMap::new()))
+    }), HashMap::new(), fns);
     xct_cg_rec_fns(adj)
 }
 
@@ -464,17 +1001,12 @@ fn xct_air_cg_forms(forms: Val, fns: XaiCfgMap, rt_mode: bool, seen: XctAmap) ->
     }
 }
 
-/// Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns`.
+/// Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns` in O(F + E).
 pub fn xcb_precompute_rec_fns(mfns: XaiCfgMap, a64_p: bool) -> XctAmap {
-    let adj = xav_list_fold(
-        (|acc: XctAmap, lbl: String| -> XctAmap {
-            let ent = mfns.get(lbl);
-            let insts = (if (pairp(ent) && (xav_list_len(ent) >= 5)) { nth(4, ent) } else { None });
-            map_put(acc, lbl, map_keys(xcb_mir_cg_insts(insts, mfns, a64_p, HashMap::new())))
-        }),
-        HashMap::new(),
-        map_keys(mfns)
-    );
+    let adj = al_map_fold((|acc: XctAmap, lbl: String, ent| -> XctAmap {
+        let insts = (if (pairp(ent) && (xav_list_len(ent) >= 5)) { nth(4, ent) } else { None });
+        map_put(acc, lbl, xcb_mir_cg_insts(insts, mfns, a64_p, HashMap::new()))
+    }), HashMap::new(), mfns);
     xct_cg_rec_fns(adj)
 }
 
@@ -578,17 +1110,106 @@ pub fn xcb_mir_bind_prio(mfns: XaiCfgMap, mnames: XaiCfgMap, l: String, by_air: 
     }
 }
 
-/// Resolve the unique highest-priority MIR label matching AIR name `by-air`: `(values lbl err)`, rejecting ties.
-pub fn xcb_resolve_mir_lbl(mfns: XaiCfgMap, mnames: XaiCfgMap, labels: Vec<Val>, by_air: String, all_in_fns: bool) -> Val {
-    xcb_resolve_mir_lbl_loop(mfns, mnames, labels, by_air, all_in_fns, 0, None, None)
+/// Return the byte index of the last `/` in `fn` in `O(L)` time, or `-1` when `fn` contains no `/`.
+// local
+fn xct_air_last_slash(fn_: String, pos: i64, last: i64) -> i64 {
+    let k = string_find(fn_, "/", pos);
+    if (k < 0) {
+        last
+    } else {
+        xct_air_last_slash(fn_, al_wrap((k + 1)), k)
+    }
 }
 
-/// Pick the unique MIR label for `want`/`by-air`: an AIR request (`by-air` non-nil) requires a priority >= 1 match
-/// from `xcb-resolve-mir-lbl` (never falling back to a priority-0 raw MIR label under an AIR signature; if `want`
-/// carries an explicit conflicting/unresolved `(air-fn ...)` tag, surface its exact tag error with `lbl = nil`).
-pub fn xcb_pick_mir_lbl(fns: XaiCfgMap, mfns: XaiCfgMap, mnames: XaiCfgMap, labels: Vec<Val>, by_air: Val, want: String, exact_p: bool, all_in_fns: bool) -> Val {
+/// Index the bare leaf name after the last `/` of `fn` into `smap` (`leaf -> list of matching full names`) in `O(L)`.
+// local
+fn xct_air_idx_one(fn_: String, smap: XctAmap) -> XctAmap {
+    let k = xct_air_last_slash(fn_, 0, -1);
+    if (k < 0) {
+        smap
+    } else {
+        let leaf = (&fn_[al_wrap((k + 1))..fn_.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        map_put(smap, leaf, cons(fn_, al_map_get_or(smap, leaf, None)))
+    }
+}
+
+/// Build O(1) bare-leaf lookup index `leaf -> list of matching full names` across AIR-L function list `names` in `O(sum L)`.
+pub fn xct_build_air_idx(names: Vec<Val>) -> XctAmap {
+    xav_list_fold(
+        (|m: XctAmap, fn_: String| -> XctAmap {
+            xct_air_idx_one(fn_, m)
+        }),
+        HashMap::new(),
+        names
+    )
+}
+
+/// Resolve requested AIR-L function `want` in O(1) for exact and bare-leaf names via `fns` + `aidx`, falling back to
+/// `xct-resolve-name-ex` only when `want` itself contains `/` (or `aidx` is nil).
+pub fn xct_resolve_name_idx(fns: XaiCfgMap, names: Vec<Val>, aidx: Val, want: String, exact_p: bool) -> Val {
+    if fns.contains_key(want) {
+        (want, None)
+    } else if al_truthy(&(exact_p)) {
+        (None, concat("function not found: ", want))
+    } else if (mapp(aidx) && (string_find(want, "/", 0) < 0)) {
+        let hits = al_map_get_or(aidx, want, None);
+        if hits.is_none() {
+            (None, concat("function not found: ", want))
+        } else if tail(hits).is_none() {
+            (head(hits), None)
+        } else {
+            (None, concat("ambiguous function name ", want, ": ", hits.to_string()))
+        }
+    } else {
+        xct_resolve_name_ex(names, want, None)
+    }
+}
+
+/// Build O(1) MIR label resolution index `by-air -> (vec prio lbl tied)` once per dump in O(F).
+pub fn xcb_build_mir_idx(mfns: XaiCfgMap, mnames: XaiCfgMap, labels: Vec<Val>, all_in_fns: bool) -> XctAmap {
+    xav_list_fold(
+        (|acc: XctAmap, l: String| -> XctAmap {
+            let tag = xcb_mir_air_tag(mfns.get(l));
+            let mn = (if stringp(tag) { tag } else { mnames.get(l) });
+            let p = (if stringp(tag) { 3 } else { (if (stringp(mn) && al_truthy(&(xcb_exact_lbl_ok_p(l, all_in_fns))) && (l == mn)) { 2 } else { (if stringp(mn) { 1 } else { 0 }) }) });
+            if ((p == 0) || (!stringp(mn))) {
+                acc
+            } else {
+                let old = acc.get(mn);
+                if (old.is_none() || (p > al_at(old, 0))) {
+                    map_put(acc, mn, vec![p, l, None])
+                } else if (p == al_at(old, 0)) {
+                    map_put(acc, mn, vec![p, al_at(old, 1), true])
+                } else {
+                    acc
+                }
+            }
+        }),
+        HashMap::new(),
+        labels
+    )
+}
+
+/// Resolve the unique highest-priority MIR label matching AIR name `by-air` using precomputed `midx` (O(1)) or fallback scan.
+pub fn xcb_resolve_mir_lbl(mfns: XaiCfgMap, mnames: XaiCfgMap, labels: Vec<Val>, midx: Val, by_air: String, all_in_fns: bool) -> Val {
+    if mapp(midx) {
+        let e = midx.get(by_air);
+        if e.is_none() {
+            (None, None)
+        } else if al_truthy(&(al_at(e, 2))) {
+            (None, concat("ambiguous MIR binding for AIR function ", by_air))
+        } else {
+            (al_at(e, 1), None)
+        }
+    } else {
+        xcb_resolve_mir_lbl_loop(mfns, mnames, labels, by_air, all_in_fns, 0, None, None)
+    }
+}
+
+/// Pick the unique MIR label for `want`/`by-air` in O(1) via precomputed `midx` (`nil` falls back to scan).
+pub fn xcb_pick_mir_lbl(fns: XaiCfgMap, mfns: XaiCfgMap, mnames: XaiCfgMap, labels: Vec<Val>, midx: Val, by_air: Val, want: String, exact_p: bool, all_in_fns: bool) -> Val {
     if (!by_air.is_none()) {
-        let (rl, re) = xcb_resolve_mir_lbl(mfns, mnames, labels, by_air, all_in_fns);
+        let (rl, re) = xcb_resolve_mir_lbl(mfns, mnames, labels, midx, by_air, all_in_fns);
         if (!re.is_none()) {
             (None, re)
         } else if (!rl.is_none()) {
@@ -886,24 +1507,353 @@ pub fn xct_alloca_access_check(c: XaiCfgMap, ids: XaiStrList, base: Val, indexed
     }
 }
 
+/// Exact set equality for `rs`, `ln`, or definite-init maps (`nil`, `'bot`, or `map -> t`) without `map-keys`.
+pub fn xct_set_eq_p(a: Val, b: Val) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (a.is_none() || b.is_none() || al_eq(a, sym("bot")) || al_eq(b, sym("bot"))) {
+        None
+    } else if (!(a.len() == b.len())) {
+        None
+    } else {
+        al_map_fold((|ok: bool, k, _v| -> bool {
+            (if al_truthy(&(ok)) { b.contains_key(k) } else { None })
+        }), true, a)
+    }
+}
+
+/// Exact structural equality of two abstract values (direct O(1)/O(|rs|+|ln|) zero-alloc check).
+pub fn xct_same_p(a: Val, b: Val) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (a.is_none() || b.is_none()) {
+        None
+    } else {
+        if al_eq((!xct_s(a).is_none()), (!xct_s(b).is_none())) {
+            if (xct_kz(a) == xct_kz(b)) {
+                if (xct_ko(a) == xct_ko(b)) {
+                    if al_eq((!xct_hz(a).is_none()), (!xct_hz(b).is_none())) {
+                        if al_eq((!xct_fx(a).is_none()), (!xct_fx(b).is_none())) {
+                            if al_eq((!xct_nn(a).is_none()), (!xct_nn(b).is_none())) {
+                                if al_eq((!xct_sm(a).is_none()), (!xct_sm(b).is_none())) {
+                                    if (xct_so(a) == xct_so(b)) {
+                                        if (xct_po(a) == xct_po(b)) {
+                                            if (xct_lb(a) == xct_lb(b)) {
+                                                if (xct_uub(a) == xct_uub(b)) {
+                                                    if (xct_zct(a) == xct_zct(b)) {
+                                                        if al_truthy(&(xct_set_eq_p(xct_rs(a), xct_rs(b)))) {
+                                                            xct_set_eq_p(xct_ln(a), xct_ln(b))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Push `,xct-ser(v)` for each abstract argument `v` in `avs` into `!strbuf` `sb` in O(N).
+// local
+// !unique: sb: !strbuf
+fn xct_ser_list_push(avs: Vec<Val>, sb: Strbuf) -> String {
+    if avs.is_none() {
+        strbuf_to_str(sb)
+    } else {
+        xct_ser_list_push(tail(avs), strbuf_push_str_bang(strbuf_push_byte_bang(sb, 44), xct_ser(head(avs))))
+    }
+}
+
+/// Serialize an argument list into a context key suffix in O(N) via affine `!strbuf`.
+pub fn xct_ser_list(avs: Vec<Val>) -> String {
+    if avs.is_none() {
+        ""
+    } else {
+        xct_ser_list_push(avs, strbuf_new(128))
+    }
+}
+
+/// Exact structural equality of two Level B register/slot maps (zero serialization, zero `map-keys` sort).
+pub fn xcb_map_eq_p(a: XctAmap, b: XctAmap) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (!(a.len() == b.len())) {
+        None
+    } else {
+        al_map_fold((|ok: bool, k, va| -> bool {
+            if al_truthy(&(ok)) {
+                if b.contains_key(k) {
+                    if ((k == "di") || (k == "diz")) {
+                        xct_set_eq_p(va, b.get(k))
+                    } else {
+                        xct_same_p(va, b.get(k))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }), true, a)
+    }
+}
+
+/// Exact structural equality of two Level B machine states (matching `xcb-ser` semantics with zero allocation).
+pub fn xcb_st_eq_p(a: Val, b: Val) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (a.is_none() || b.is_none()) {
+        None
+    } else {
+        let fa = al_at(a, 1);
+        let fb = al_at(b, 1);
+        if (al_at(fa, 0) == al_at(fb, 0)) {
+            if (al_at(fa, 1) == al_at(fb, 1)) {
+                if al_truthy(&(xcb_map_eq_p(al_at(a, 0), al_at(b, 0)))) {
+                    xcb_map_eq_p(al_at(a, 2), al_at(b, 2))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Exact structural equality of two GPR equality maps (zero serialization, zero `map-keys` sort).
+pub fn xcb_eq_map_eq_p(a: XctAmap, b: XctAmap) -> bool {
+    if al_eq(a, b) {
+        true
+    } else if (!(a.len() == b.len())) {
+        None
+    } else {
+        al_map_fold((|ok: bool, k, va| -> bool {
+            (if al_truthy(&(ok)) { (b.contains_key(k) && (va == b.get(k))) } else { None })
+        }), true, a)
+    }
+}
+
+/// Prepend region IDs of `v` onto `acc` via `map-fold` (no `map-keys` sort, no `append`).
+pub fn xct_add_base_ids(v: Val, acc: Vec<Val>) -> Vec<Val> {
+    let rs = xct_rs(v);
+    if rs.is_none() {
+        cons("unk", acc)
+    } else {
+        al_map_fold((|a: Vec<Val>, id: String, _v| -> Vec<Val> {
+            cons(id, a)
+        }), acc, rs)
+    }
+}
+
+/// Pre-index one parsed dump once across all specs in `xcb-run-dump-opts` (O(M + S) instead of O(S * M)).
+/// Returns `#(okd lmod mir derr arch okv verr okf fns lnames errf rec-a okl lerr mlbls mfns mnames labels exact-ok rec-b aidx midx n-lnames n-labels)`.
+pub fn xcb_prep_dump(form: Val, level: String, rt_mode: bool) -> Vec<Val> {
+    let (okd, lmod, mir, derr, arch) = xcb_split_dump(form);
+    let (okv, verr, _nfv) = if (al_truthy(&(okd)) && (!lmod.is_none())) {
+    xav_air_verify_mod_ex(lmod, None, rt_mode)
+} else {
+    (true, "OK", 0)
+};
+    if ((!al_truthy(&(okd))) || (!al_truthy(&(okv)))) {
+        vec![
+            okd,
+            lmod,
+            mir,
+            derr,
+            arch,
+            okv,
+            verr,
+            None,
+            HashMap::new(),
+            None,
+            None,
+            HashMap::new(),
+            None,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashMap::new(),
+            None,
+            None,
+            0,
+            0
+        ]
+    } else {
+        let (okf, fns, lnames, errf) = if lmod.is_none() {
+    (None, HashMap::new(), None, None)
+} else {
+    xct_index_funcs((if pairp(lmod) { tail(lmod) } else { None }), HashMap::new(), None)
+};
+        let rec_a = if (al_truthy(&(okf)) && (!(level == "b"))) {
+            xct_precompute_rec_fns(fns, rt_mode)
+        } else {
+            HashMap::new()
+        };
+        let aidx = (if al_truthy(&(okf)) { xct_build_air_idx(lnames) } else { None });
+        let n_ln = (if al_truthy(&(okf)) { xav_list_len(lnames) } else { 0 });
+        if (mir.is_none() || (level == "a")) {
+            vec![
+                okd,
+                lmod,
+                mir,
+                derr,
+                arch,
+                okv,
+                verr,
+                okf,
+                fns,
+                lnames,
+                errf,
+                rec_a,
+                true,
+                None,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                None,
+                HashMap::new(),
+                aidx,
+                None,
+                n_ln,
+                0
+            ]
+        } else {
+            let (okl, lerr, mlbls) = xcb_admit_mir_labels_opts(mir, arch, rt_mode);
+            if okl.is_none() {
+                vec![
+                    okd,
+                    lmod,
+                    mir,
+                    derr,
+                    arch,
+                    okv,
+                    verr,
+                    okf,
+                    fns,
+                    lnames,
+                    errf,
+                    rec_a,
+                    None,
+                    lerr,
+                    mlbls,
+                    HashMap::new(),
+                    HashMap::new(),
+                    None,
+                    None,
+                    HashMap::new(),
+                    aidx,
+                    None,
+                    n_ln,
+                    0
+                ]
+            } else {
+                let pos_ln = if (al_truthy(&(okf)) && al_truthy(&(xcb_mir_pos_order_ok_p(mir, lnames, fns)))) {
+                    lnames
+                } else {
+                    None
+                };
+                let exact_ok = if (!pos_ln.is_none()) {
+                    xcb_mir_all_untagged_in_fns_p(mir, fns)
+                } else {
+                    (!al_truthy(&(xcb_mir_has_untagged_gen_p(mir))))
+                };
+                let (mfns, mnames, labels) = xcb_index_mir(
+    mir,
+    (if al_truthy(&(okf)) { fns } else { HashMap::new() }),
+    pos_ln,
+    exact_ok,
+    HashMap::new(),
+    HashMap::new(),
+    None
+);
+                vec![
+                    okd,
+                    lmod,
+                    mir,
+                    derr,
+                    arch,
+                    okv,
+                    verr,
+                    okf,
+                    fns,
+                    lnames,
+                    errf,
+                    rec_a,
+                    true,
+                    None,
+                    mlbls,
+                    mfns,
+                    mnames,
+                    labels,
+                    exact_ok,
+                    xcb_precompute_rec_fns(mfns, (arch == "a64")),
+                    aidx,
+                    xcb_build_mir_idx(mfns, mnames, labels, exact_ok),
+                    n_ln,
+                    xav_list_len(labels)
+                ]
+            }
+        }
+    }
+}
+
 /// Intersect two definite-init key maps (nil = unreached bottom; empty map = no definitely initialized slots).
 pub fn xct_di_inter(a: Val, b: Val) -> Val {
     if a.is_none() {
         b
     } else if b.is_none() {
         a
+    } else if al_eq(a, b) {
+        a
+    } else if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
     } else {
-        xav_list_fold(
-            (|acc: XctAmap, k: String| -> XctAmap {
-                if b.contains_key(k) {
-                    map_put(acc, k, true)
-                } else {
-                    acc
-                }
-            }),
-            HashMap::new(),
-            map_keys(a)
-        )
+        al_map_fold((|acc: XctAmap, k: String, _v| -> XctAmap {
+            if b.contains_key(k) {
+                map_put(acc, k, true)
+            } else {
+                acc
+            }
+        }), HashMap::new(), a)
     }
 }
 
@@ -913,13 +1863,9 @@ pub fn xct_di_union(dst: Val, src: Val) -> XctAmap {
     if (!mapp(src)) {
         d
     } else {
-        xav_list_fold(
-            (|acc: XctAmap, k: String| -> XctAmap {
-                map_put(acc, k, true)
-            }),
-            d,
-            map_keys(src)
-        )
+        al_map_fold((|acc: XctAmap, k: String, _v| -> XctAmap {
+            map_put(acc, k, true)
+        }), d, src)
     }
 }
 
@@ -928,17 +1874,13 @@ pub fn xct_di_only(fm: Val) -> XctAmap {
     if (!mapp(fm)) {
         HashMap::new()
     } else {
-        xav_list_fold(
-            (|acc: XctAmap, k: String| -> XctAmap {
-                if al_truthy(&(xav_str_starts_with_p(k, "di:"))) {
-                    map_put(acc, k, true)
-                } else {
-                    acc
-                }
-            }),
-            HashMap::new(),
-            map_keys(fm)
-        )
+        al_map_fold((|acc: XctAmap, k: String, _v| -> XctAmap {
+            if al_truthy(&(xav_str_starts_with_p(k, "di:"))) {
+                map_put(acc, k, true)
+            } else {
+                acc
+            }
+        }), HashMap::new(), fm)
     }
 }
 
@@ -1191,8 +2133,66 @@ pub fn xct_fld_load_di(c: XaiCfgMap, ids: XaiStrList, objrel: Val, w: i64, di_m:
     }
 }
 
-/// Join two object positions: equal values stay unchanged, negative lowers widen to nil, distinct exact integers widen
-/// to `(lo)`, and non-negative finite intervals `<= 4096` merge to `(lo . hi)` so streaming loops converge in 1 step.
+/// Largest ladder boundary `<= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` for non-negative `n`.
+// local
+fn xct_po_floor_lad(n: i64) -> i64 {
+    if (n >= 4096) {
+        4096
+    } else if (n >= 2048) {
+        2048
+    } else if (n >= 1024) {
+        1024
+    } else if (n >= 512) {
+        512
+    } else if (n >= 256) {
+        256
+    } else if (n >= 128) {
+        128
+    } else if (n >= 64) {
+        64
+    } else if (n >= 32) {
+        32
+    } else if (n >= 16) {
+        16
+    } else if (n >= 8) {
+        8
+    } else {
+        0
+    }
+}
+
+/// Smallest ladder boundary `>= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`, or `-1` when `n > 4096`.
+// local
+fn xct_po_ceil_lad(n: i64) -> i64 {
+    if (n <= 0) {
+        0
+    } else if (n <= 8) {
+        8
+    } else if (n <= 16) {
+        16
+    } else if (n <= 32) {
+        32
+    } else if (n <= 64) {
+        64
+    } else if (n <= 128) {
+        128
+    } else if (n <= 256) {
+        256
+    } else if (n <= 512) {
+        512
+    } else if (n <= 1024) {
+        1024
+    } else if (n <= 2048) {
+        2048
+    } else if (n <= 4096) {
+        4096
+    } else {
+        -1
+    }
+}
+
+/// Join two object positions as a commutative, associative, idempotent semilattice over intervals `[lo, hi]`
+/// (`lo < 0` widens to `nil`, non-negative finite intervals with `hi <= 4096` merge to `(lo . hi)`, else `(list lo)`).
 pub fn xct_po_join(a: Val, b: Val) -> Val {
     if (a.is_none() || b.is_none()) {
         None
@@ -1204,8 +2204,6 @@ pub fn xct_po_join(a: Val, b: Val) -> Val {
         let ub = xct_po_ub(b);
         if (lo < 0) {
             None
-        } else if (numberp(a) && numberp(b)) {
-            vec![lo]
         } else if (numberp(ua) && numberp(ub)) {
             let hi = (if (ua > ub) { ua } else { ub });
             if (hi <= 4096) {
@@ -1216,6 +2214,85 @@ pub fn xct_po_join(a: Val, b: Val) -> Val {
         } else {
             vec![lo]
         }
+    }
+}
+
+/// Cousot-Cousot widening of object position `old` -> `nw` along `{0, 8, 16, ..., 4096}`: untouched when an endpoint
+/// did not expand, snapping strictly-shrinking `lo` down and strictly-growing `hi` up so loops converge in `<= 12` steps.
+pub fn xct_po_widen(old: Val, nw: Val) -> Val {
+    if (old.is_none() || nw.is_none() || (old == nw)) {
+        nw
+    } else {
+        let lo0 = xct_po_lb(old);
+        let lo1 = xct_po_lb(nw);
+        let hi0 = xct_po_ub(old);
+        let hi1 = xct_po_ub(nw);
+        if (lo1 < 0) {
+            None
+        } else {
+            let lo = (if (lo1 < lo0) { xct_po_floor_lad(lo1) } else { lo1 });
+            if (numberp(hi0) && numberp(hi1)) {
+                if (hi1 > hi0) {
+                    let ch = xct_po_ceil_lad(hi1);
+                    if (ch >= 0) {
+                        cons(lo, ch)
+                    } else {
+                        vec![lo]
+                    }
+                } else if ((!pairp(nw)) && (lo == lo1)) {
+                    nw
+                } else {
+                    cons(lo, hi1)
+                }
+            } else {
+                vec![lo]
+            }
+        }
+    }
+}
+
+/// Widen only the object-position slot of joined abstract value `nv` against prior `old` (no-op when `po` is unchanged).
+pub fn xct_av_widen_po(old: Val, nv: Val) -> Val {
+    if (old.is_none() || nv.is_none()) {
+        nv
+    } else {
+        let p0 = xct_po(old);
+        let p1 = xct_po(nv);
+        if (p0 == p1) {
+            nv
+        } else {
+            xct_with_po(nv, xct_po_widen(p0, p1))
+        }
+    }
+}
+
+/// Pointwise widen object positions across Level B register/slot map `nm` against prior `om`.
+pub fn xcb_widen_po_map(om: XctAmap, nm: XctAmap) -> XctAmap {
+    al_map_fold((|acc: XctAmap, k, nv| -> XctAmap {
+        if ((k == "di") || (k == "diz") || (!om.contains_key(k))) {
+            acc
+        } else {
+            let ov = om.get(k);
+            if (ov.is_none() || nv.is_none() || (xct_po(ov) == xct_po(nv))) {
+                acc
+            } else {
+                map_put(acc, k, xct_av_widen_po(ov, nv))
+            }
+        }
+    }), nm, nm)
+}
+
+/// Pointwise widen object positions on a Level B machine state `nst` against prior `old` on repeated loop-header merges.
+pub fn xcb_widen_po_st(old: Val, nst: Val) -> Val {
+    if (old.is_none() || nst.is_none()) {
+        nst
+    } else {
+        vec![
+            xcb_widen_po_map(al_at(old, 0), al_at(nst, 0)),
+            al_at(nst, 1),
+            xcb_widen_po_map(al_at(old, 2), al_at(nst, 2)),
+            al_at(nst, 3)
+        ]
     }
 }
 
@@ -1317,20 +2394,27 @@ pub fn xct_po_addsub(a: Val, b: Val, sub_p: bool) -> Val {
     }
 }
 
+/// Push `;k` for each sorted key `k` of `ks` into `!strbuf` `sb` in O(N).
+// local
+// !unique: sb: !strbuf
+fn xct_di_ser_push(ks: Vec<Val>, sb: Strbuf) -> String {
+    if ks.is_none() {
+        strbuf_to_str(sb)
+    } else {
+        xct_di_ser_push(tail(ks), strbuf_push_str_bang(strbuf_push_byte_bang(sb, 59), head(ks)))
+    }
+}
+
 /// Canonical string serialization of a definite-init key map (`nil` = unreached, `'bot` = r0!=0 bottom).
 pub fn xct_di_ser(m: Val) -> String {
     if m.is_none() {
         "_"
     } else if al_eq(m, sym("bot")) {
         "!"
+    } else if (m.len() == 0) {
+        ""
     } else {
-        xav_list_fold(
-            (|acc: String, k: String| -> String {
-                concat(acc, ";", k)
-            }),
-            "",
-            map_keys(m)
-        )
+        xct_di_ser_push(map_keys(m), strbuf_new(al_wrap((16 * m.len()))))
     }
 }
 
@@ -1813,8 +2897,8 @@ pub fn xct_zc_rawbuf_ptr_p(c: XaiCfgMap, v: Val) -> bool {
             if xct_so(v).is_none() {
                 if (!rs.is_none()) {
                     if (xct_po(v) == 0) {
-                        xav_list_all_p(
-                            (|id: String| -> bool {
+                        al_map_fold((|ok: bool, id: String, _v| -> bool {
+                            if al_truthy(&(ok)) {
                                 (
                                     (!(id == "unk")) &&
                                     (
@@ -1822,9 +2906,10 @@ pub fn xct_zc_rawbuf_ptr_p(c: XaiCfgMap, v: Val) -> bool {
                                         ((alsz.is_none() || (!alsz.contains_key(id))) && (al_at(xct_rg_get(c, id), 3) == "rawbuf"))
                                     )
                                 )
-                            }),
-                            map_keys(rs)
-                        )
+                            } else {
+                                None
+                            }
+                        }), true, rs)
                     } else {
                         None
                     }
@@ -1863,7 +2948,7 @@ fn xcb_zc_ffi_span_ok_p(c: XaiCfgMap, pv: Val, cv: Val) -> bool {
                                                 let id = (&pz[2..pz.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                                                 (
                                                     ((&cz[2..cz.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == id) &&
-                                                    ((xav_list_len(map_keys(rs)) == 1) && rs.contains_key(id))
+                                                    ((rs.len() == 1) && rs.contains_key(id))
                                                 )
                                             }
                                         } else {
@@ -1941,7 +3026,7 @@ fn xcb_zc_ffi_ctx_ok_p(c: XaiCfgMap, pv: Val, need: i64) -> bool {
                                                 (nd <= 10) &&
                                                 (
                                                     (xct_digits_val(pz, al_wrap((k + 1)), e, 0) >= need) &&
-                                                    ((xav_list_len(map_keys(rs)) == 1) && rs.contains_key(id))
+                                                    ((rs.len() == 1) && rs.contains_key(id))
                                                 )
                                             )
                                         )
@@ -3798,14 +4883,21 @@ pub fn xcb_rt_extra_arg_n(name: String, arch: String) -> i64 {
     }
 }
 
-/// Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc`: `(values c args)`.
-pub fn xcb_rt_load_extra(c: XaiCfgMap, st: Val, i: i64, k: i64, where_: String, acc: Vec<Val>) -> Val {
+/// Accumulate `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`) in reverse, then append onto `base`.
+// local
+fn xcb_rt_load_extra_rev(c: XaiCfgMap, st: Val, i: i64, k: i64, where_: String, rev: Vec<Val>) -> Val {
     if (i >= k) {
-        (c, xav_append_fast(acc, None))
+        (c, reverse(rev))
     } else {
         let (c1, v) = xcb_tc_path_load(c, st, al_wrap((512 + al_wrap((8 * i)))), where_);
-        xcb_rt_load_extra(c1, st, al_wrap((i + 1)), k, where_, xav_append_fast(acc, vec![v]))
+        xcb_rt_load_extra_rev(c1, st, al_wrap((i + 1)), k, where_, cons(v, rev))
     }
+}
+
+/// Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc` in O(k): `(values c args)`.
+pub fn xcb_rt_load_extra(c: XaiCfgMap, st: Val, i: i64, k: i64, where_: String, acc: Vec<Val>) -> Val {
+    let (c1, ex) = xcb_rt_load_extra_rev(c, st, i, k, where_, None);
+    (c1, xav_append_fast(acc, ex))
 }
 
 /// Scan AIR-L function form `f` for all `(l.alloca (i N))` sizes (16-byte aligned), in block/instruction order.

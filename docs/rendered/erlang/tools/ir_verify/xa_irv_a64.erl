@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 135 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/6, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -1020,19 +1020,14 @@ xav_a64_hstk_merge(A, B) ->
         end
     end.
 
-%% Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
+%% Intersect two `int -> int` maps keeping keys present in both with identical values (zero `map-keys` sort).
 % local
-% -spec xav_a64_map_eq_inter_loop(xai_int_list(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map()) -> xai_int_int_map().
-xav_a64_map_eq_inter_loop(Ks, A, B, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            K = al_car(Ks),
-            case (maps:is_key(K, B) andalso (maps:get(K, A, nil) =:= maps:get(K, B, nil))) of
-                true -> xav_a64_map_eq_inter_loop(al_cdr(Ks), A, B, al_put(Acc, K, maps:get(K, A, nil)));
-                false -> xav_a64_map_eq_inter_loop(al_cdr(Ks), A, B, Acc)
-            end
-    end.
+% -spec xav_a64_map_eq_inter(xai_int_int_map(), xai_int_int_map()) -> xai_int_int_map().
+xav_a64_map_eq_inter(A, B) ->
+    al_map_fold(fun(Acc, K, Va) -> case (maps:is_key(K, B) andalso (Va =:= maps:get(K, B, nil))) of
+        true -> al_put(Acc, K, Va);
+        false -> Acc
+    end end, #{}, A).
 
 %% Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
 %% value: an unordered map-fold, so no sorted key list is built).
@@ -1056,33 +1051,22 @@ xav_a64_imap_eq_p(A, B) ->
 
 %% Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
 % local
-% -spec xav_a64_ubnd_merge_loop(xai_int_list(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer()) -> {xai_int_int_map(), integer()}.
-xav_a64_ubnd_merge_loop(Ks, U1, U2, Acc, Am) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> {values, Acc, Am};
-        false ->
-            R = al_car(Ks),
-            case maps:is_key(R, U2) of
-                true ->
-                    V1 = maps:get(R, U1, nil),
-                    V2 = maps:get(R, U2, nil),
-                    case ((not (V1 =:= V2)) andalso ((V1 >= 2147483648) orelse (V2 >= 2147483648))) of
-                        true -> xav_a64_ubnd_merge_loop(al_cdr(Ks), U1, U2, Acc, Am);
-                        false ->
-                            xav_a64_ubnd_merge_loop(
-                                al_cdr(Ks),
-                                U1,
-                                U2,
-                                al_put(Acc, R, case (V2 > V1) of
-                                    true -> V2;
-                                    false -> V1
-                                end),
-                                (Am bor xav_bit(R))
-                            )
-                    end;
-                false -> xav_a64_ubnd_merge_loop(al_cdr(Ks), U1, U2, Acc, Am)
-            end
-    end.
+% -spec xav_a64_ubnd_merge(xai_int_int_map(), xai_int_int_map()) -> {xai_int_int_map(), integer()}.
+xav_a64_ubnd_merge(U1, U2) ->
+    R = al_map_fold(fun(St, K, V1) -> case maps:is_key(K, U2) of
+        true ->
+            V2 = maps:get(K, U2, nil),
+            case ((not (V1 =:= V2)) andalso ((V1 >= 2147483648) orelse (V2 >= 2147483648))) of
+                true -> St;
+                false ->
+                    al_cons(al_put(al_car(St), K, case (V2 > V1) of
+    true -> V2;
+    false -> V1
+end), (al_cdr(St) bor xav_bit(K)))
+            end;
+        false -> St
+    end end, al_cons(#{}, 0), U1),
+    {values, al_car(R), al_cdr(R)}.
 
 %% Delete every GPR in 31-bit mask `kill` from an `int -> int` map.
 % local
@@ -1274,59 +1258,31 @@ xav_a64_st_eq_p(A, B) ->
             end
     end.
 
-%% Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
+%% Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION without `map-keys` sorting.
 % local
-% -spec xav_a64_ptr_only_b_loop(xai_int_list(), xai_int_int_map(), integer()) -> integer().
-xav_a64_ptr_only_b_loop(Ks, Other, Unk) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Unk;
-        false ->
-            K = al_car(Ks),
-            xav_a64_ptr_only_b_loop(
-                al_cdr(Ks),
-                Other,
-                case maps:is_key(K, Other) of
-                    true -> Unk;
-                    false -> (Unk bor xav_bit(K))
-                end
-            )
-    end.
-
-%% Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
-%% disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
-% local
-% -spec xav_a64_ptr_merge_a(xai_int_list(), xai_int_int_map(), xai_int_int_map(), integer(), xai_int_int_map(), integer()) -> {xai_int_int_map(), integer()}.
-xav_a64_ptr_merge_a(Ks, A, B, CrecKeep, Acc, Unk) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> {values, Acc, Unk};
-        false ->
-            K = al_car(Ks),
-            case (maps:is_key(K, B) andalso (maps:get(K, A, nil) =:= maps:get(K, B, nil))) of
-                true -> xav_a64_ptr_merge_a(al_cdr(Ks), A, B, CrecKeep, al_put(Acc, K, maps:get(K, A, nil)), Unk);
-                false -> case (not ((CrecKeep band xav_bit(K)) =:= 0)) of
-                    true -> xav_a64_ptr_merge_a(al_cdr(Ks), A, B, CrecKeep, Acc, Unk);
-                    false -> xav_a64_ptr_merge_a(al_cdr(Ks), A, B, CrecKeep, Acc, (Unk bor xav_bit(K)))
-                end
-            end
-    end.
+% -spec xav_a64_ptr_merge(xai_int_int_map(), xai_int_int_map(), integer(), integer()) -> {xai_int_int_map(), integer()}.
+xav_a64_ptr_merge(A, B, CrecKeep, Unk0) ->
+    R1 = al_map_fold(fun(St, K, Va) -> case (maps:is_key(K, B) andalso (Va =:= maps:get(K, B, nil))) of
+        true -> al_cons(al_put(al_car(St), K, Va), al_cdr(St));
+        false -> case (not ((CrecKeep band xav_bit(K)) =:= 0)) of
+            true -> St;
+            false -> al_cons(al_car(St), (al_cdr(St) bor xav_bit(K)))
+        end
+    end end, al_cons(#{}, Unk0), A),
+    Unk2 = al_map_fold(fun(U, K_1, _Vb) -> case maps:is_key(K_1, A) of
+        true -> U;
+        false -> (U bor xav_bit(K_1))
+    end end, al_cdr(R1), B),
+    {values, al_car(R1), Unk2}.
 
 %% Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 % local
-% -spec xav_a64_tc_crec_mask(xai_int_list(), xai_int_int_map(), integer()) -> integer().
-xav_a64_tc_crec_mask(Ks, Tc, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            K = al_car(Ks),
-            xav_a64_tc_crec_mask(
-                al_cdr(Ks),
-                Tc,
-                case (maps:get(K, Tc, nil) =:= 8704) of
-                    true -> (Acc bor xav_bit(K));
-                    false -> Acc
-                end
-            )
-    end.
+% -spec xav_a64_tc_crec_mask(xai_int_int_map()) -> integer().
+xav_a64_tc_crec_mask(Tc) ->
+    al_map_fold(fun(Acc, K, V) -> case (V =:= 8704) of
+        true -> (Acc bor xav_bit(K));
+        false -> Acc
+    end end, 0, Tc).
 
 %% Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
 % local
@@ -1345,16 +1301,16 @@ xav_a64_st_merge(A, B, FnName, Blk) ->
                     true -> {values, al_at(A, 6), al_at(A, 7)};
                     false -> case ((al_at(A, 7) band al_at(B, 7)) =:= 0) of
                         true -> {values, #{}, 0};
-                        false -> xav_a64_ubnd_merge_loop(maps:keys(al_at(A, 6)), al_at(A, 6), al_at(B, 6), #{}, 0)
+                        false -> xav_a64_ubnd_merge(al_at(A, 6), al_at(B, 6))
                     end
                 end,
                 CrecA = (al_at(A, 19) bor case ((al_at(A, 20) band 8) =:= 0) of
     true -> 0;
-    false -> xav_a64_tc_crec_mask(maps:keys(al_at(A, 14)), al_at(A, 14), 0)
+    false -> xav_a64_tc_crec_mask(al_at(A, 14))
 end),
                 CrecB = (al_at(B, 19) bor case ((al_at(B, 20) band 8) =:= 0) of
     true -> 0;
-    false -> xav_a64_tc_crec_mask(maps:keys(al_at(B, 14)), al_at(B, 14), 0)
+    false -> xav_a64_tc_crec_mask(al_at(B, 14))
 end),
                 Ncrec = (CrecA band CrecB),
                 NotCrec = (Ncrec bxor 2147483647),
@@ -1363,20 +1319,18 @@ end),
                 {values, Ntc, Unk1b} = case (al_at(A, 14) =:= al_at(B, 14)) of
                     true -> {values, al_at(A, 14), (Unk0 band NotCrec)};
                     false ->
-                        {values, Ntc0, Unk1} = xav_a64_ptr_merge_a(maps:keys(al_at(A, 14)), al_at(A, 14), al_at(B, 14), Ncrec, #{}, Unk0),
-                        {values, Ntc0, (xav_a64_ptr_only_b_loop(maps:keys(al_at(B, 14)), al_at(A, 14), Unk1) band NotCrec)}
+                        {values, Ntc0, Unk1} = xav_a64_ptr_merge(al_at(A, 14), al_at(B, 14), Ncrec, Unk0),
+                        {values, Ntc0, (Unk1 band NotCrec)}
                 end,
                 {values, Nstk, Unk3} = case (al_at(A, 15) =:= al_at(B, 15)) of
                     true -> {values, al_at(A, 15), Unk1b};
-                    false ->
-                        {values, Nstk0, Unk2} = xav_a64_ptr_merge_a(maps:keys(al_at(A, 15)), al_at(A, 15), al_at(B, 15), 0, #{}, Unk1b),
-                        {values, Nstk0, xav_a64_ptr_only_b_loop(maps:keys(al_at(B, 15)), al_at(A, 15), Unk2)}
+                    false -> xav_a64_ptr_merge(al_at(A, 15), al_at(B, 15), 0, Unk1b)
                 end,
                 CsSaves = case (al_at(A, 5) =:= al_at(B, 5)) of
                     true -> al_at(A, 5);
                     false -> case ((al_len(al_at(A, 5)) =:= 0) orelse (al_len(al_at(B, 5)) =:= 0)) of
                         true -> #{};
-                        false -> xav_a64_map_eq_inter_loop(maps:keys(al_at(A, 5)), al_at(A, 5), al_at(B, 5), #{})
+                        false -> xav_a64_map_eq_inter(al_at(A, 5), al_at(B, 5))
                     end
                 end,
                 HpPre = xav_a64_hp_pre_merge(al_at(A, 8), al_at(B, 8)),
@@ -1384,7 +1338,7 @@ end),
                     true -> al_at(A, 13);
                     false -> case ((al_len(al_at(A, 13)) =:= 0) orelse (al_len(al_at(B, 13)) =:= 0)) of
                         true -> #{};
-                        false -> xav_a64_map_eq_inter_loop(maps:keys(al_at(A, 13)), al_at(A, 13), al_at(B, 13), #{})
+                        false -> xav_a64_map_eq_inter(al_at(A, 13), al_at(B, 13))
                     end
                 end,
                 Consts = xav_a64_merge_oc_consts(
@@ -1732,22 +1686,20 @@ end));
         _ -> F0
     end.
 
-%% Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
+%% Drop callee-saved slot records in `cs` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
 % local
-% -spec xav_a64_inval_cs_slots(xai_int_list(), xai_int_int_map(), integer(), integer(), integer(), integer()) -> xai_int_int_map().
-xav_a64_inval_cs_slots(Ks, Cs, Lo, Hi, Keep1, Keep2) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec xav_a64_inval_cs_slots(xai_int_int_map(), integer(), integer(), integer(), integer()) -> xai_int_int_map().
+xav_a64_inval_cs_slots(Cs, Lo, Hi, Keep1, Keep2) ->
+    case (al_len(Cs) =:= 0) of
         true -> Cs;
         false ->
-            R = al_car(Ks),
-            Off = maps:get(R, Cs, nil),
-            case ((not (R =:= Keep1)) andalso
-                (not (R =:= Keep2)) andalso
-                (Off < Hi) andalso
-                (al_wrap((Off + 8)) > Lo)) of
-                true -> xav_a64_inval_cs_slots(al_cdr(Ks), maps:remove(R, Cs), Lo, Hi, Keep1, Keep2);
-                false -> xav_a64_inval_cs_slots(al_cdr(Ks), Cs, Lo, Hi, Keep1, Keep2)
-            end
+            al_map_fold(fun(Acc, R, Off) -> case ((not (R =:= Keep1)) andalso
+        (not (R =:= Keep2)) andalso
+        (Off < Hi) andalso
+        (al_wrap((Off + 8)) > Lo)) of
+        true -> maps:remove(R, Acc);
+        false -> Acc
+    end end, Cs, Cs)
     end.
 
 %% Update callee-saved `(cs-dirty, cs-saves)` across one instruction in unified entry-SP-relative coordinates
@@ -1767,7 +1719,6 @@ xav_a64_step_cs(Ins, St, Wmask) ->
                 Off = al_wrap((Boff + xav_i3(Ins))),
                 IsSave = ((Rt >= 19) andalso (Rt =< 25) andalso ((Dirty band xav_bit(al_wrap((Rt - 19)))) =:= 0)),
                 S1 = xav_a64_inval_cs_slots(
-                    maps:keys(Saves),
                     Saves,
                     Off,
                     al_wrap((Off + 8)),
@@ -1793,7 +1744,6 @@ end}
                     S1Ok = ((R1 >= 19) andalso (R1 =< 25) andalso ((Dirty band xav_bit(al_wrap((R1 - 19)))) =:= 0)),
                     S2Ok = ((R2 >= 19) andalso (R2 =< 25) andalso ((Dirty band xav_bit(al_wrap((R2 - 19)))) =:= 0)),
                     S0 = xav_a64_inval_cs_slots(
-                        maps:keys(Saves),
                         Saves,
                         Off_1,
                         al_wrap((Off_1 + 16)),
@@ -1879,15 +1829,7 @@ end}
                             false -> {values, nil, 0}
                         end,
                         S1_2 = case al_truthy(IsStk_4) of
-                            true ->
-                                xav_a64_inval_cs_slots(
-                                    maps:keys(Saves),
-                                    Saves,
-                                    al_wrap((Boff_4 + Lo)),
-                                    al_wrap((Boff_4 + Hi)),
-                                    -1,
-                                    -1
-                                );
+                            true -> xav_a64_inval_cs_slots(Saves, al_wrap((Boff_4 + Lo)), al_wrap((Boff_4 + Hi)), -1, -1);
                             false -> Saves
                         end,
                         CsW = ((Wmask bsr 19) band 127),
@@ -4402,7 +4344,7 @@ xav_a64_unwind_edges(St, H, FnName, Idx, TrapP) ->
         true,
         Hfp,
         32767,
-        xav_a64_inval_cs_slots(maps:keys(al_at(St, 5)), al_at(St, 5), -1099511627776, Hsp, -1, -1),
+        xav_a64_inval_cs_slots(al_at(St, 5), -1099511627776, Hsp, -1, -1),
         #{},
         0,
         #{},
@@ -5368,6 +5310,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                                     xav_t2_raw_mv_set(MirFns, Lmod),
                                                     AllowPriv
                                                 ]),
+                                                {values, Apfix, Rpfix, Clofix} = xav_a64_gc_mir_fix_mod(MirFns, Lmod, Cfgm, xav_rt_strict_noalloc_set()),
                                                 {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
                                                     MirFns,
                                                     Entries,
@@ -5377,7 +5320,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                                     Ctx,
                                                     0,
                                                     0,
-                                                    xav_a64_csp_prep_form(Form, Lmod, MirFns, RtTbls)
+                                                    xav_a64_csp_prep_form_fix(Form, Lmod, MirFns, RtTbls, Rpfix, Apfix, Clofix)
                                                 ),
                                                 case (not al_truthy(OkM)) of
                                                     true -> {values, nil, xav_a64_mir_fail_msg(MirFns, Lmod, V2P, Mode, MsgM), al_wrap((NfH + NfL)), Mf, Mi};
@@ -5386,7 +5329,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                                         case (not al_truthy(OkT2)) of
                                                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR-T2] " ++ MsgT2), al_wrap((NfH + NfL)), Mf, Mi};
                                                             false ->
-                                                                {values, OkGc, MsgGc} = xav_a64_gc_r14_verify_mod(MirFns, Lmod, Cfgm, xav_rt_strict_noalloc_set()),
+                                                                {values, OkGc, MsgGc} = xav_a64_gc_r14_verify_mod_fix(MirFns, Lmod, Cfgm, xav_rt_strict_noalloc_set(), Apfix, Rpfix, Clofix),
                                                                 case (not al_truthy(OkGc)) of
                                                                     true -> {values, nil, ("[" ++ Mode ++ " A64-MIR-GC] " ++ MsgGc), al_wrap((NfH + NfL)), Mf, Mi};
                                                                     false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 73 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,6 +48,13 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -244,16 +251,39 @@ function xclShimOps() {
   ];
 }
 
-/** Look up an entry in `xcl-shim-ops` by base C symbol name, or nil. */
+/** Build single-source-of-truth HAMT map `base-c-sym -> op-row` directly from `xcl-shim-ops` (O(1) per lookup, zero duplication). */
+/** @returns {ReadonlyMap<unknown, unknown>} */
+function xclShimOpsMap() {
+  return xavListFold(
+    ((m, row) => {
+      return mapPut(m, head(row), row);
+    }),
+    new Map(),
+    xclShimOps()
+  );
+}
+
+/** Linear fallback lookup for an entry in `xcl-shim-ops` by base C symbol name. */
 // local
 /** @param {string} base */
-function xclShimOpFind(tbl, base) {
-  if ((tbl === null)) {
+function xclShimOpFindIn(rows, base) {
+  if ((rows === null)) {
     return null;
-  } else if (al_equal(caar(tbl), base)) {
-    return head(tbl);
+  } else if (al_equal(caar(rows), base)) {
+    return head(rows);
   } else {
-    return xclShimOpFind(tail(tbl), base);
+    return xclShimOpFindIn(tail(rows), base);
+  }
+}
+
+/** Resolve `base` against precomputed `xcl-shim-ops-map` `smap` (O(1)) or directly from `xcl-shim-ops` (single source of truth). */
+// local
+/** @param {string} base */
+function xclShimOpLookup(base, smap) {
+  if (mapp(smap)) {
+    return (smap.get(base) ?? null);
+  } else {
+    return xclShimOpFindIn(xclShimOps(), base);
   }
 }
 
@@ -610,7 +640,7 @@ function xclShimTcHelperTrack(stPre, stPost, ins, sym_2) {
     } else {
       return stPost;
     }
-  } else if ((al_truthy(member(16n, dsts)) || al_truthy(member(16n, zd)))) {
+  } else if ((al_truthy(xclIntInP(16n, dsts)) || al_truthy(xclIntInP(16n, zd)))) {
     return xclSet(stPost, 88n, -1n);
   } else {
     return stPost;
@@ -883,7 +913,7 @@ function xclShimP8Track(stPre, stPost, ins, sub) {
     } else {
       return stPost;
     }
-  } else if ((al_truthy(member(16n, dsts)) || al_truthy(member(16n, zd)))) {
+  } else if ((al_truthy(xclIntInP(16n, dsts)) || al_truthy(xclIntInP(16n, zd)))) {
     return xclSet(stPost, 88n, -1n);
   } else {
     return stPost;
@@ -908,9 +938,9 @@ function xclShimHasCallKindP(im, i, n, wantCk) {
   }
 }
 
-/** Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil. */
+/** Resolve shim policy (vec pk 0 op-row) using optional precomputed `smap` (`xcl-shim-ops-map`), or nil. */
 /** @param {string} arch @param {string} name */
-function xclShimPolicy(arch, name) {
+function xclShimPolicyWith(arch, name, smap) {
   if ((al_equal(arch, "aarch64") &&
     (al_equal(name, "__xa_a64_tramp_tc_save") || al_equal(name, "__xa_a64_tramp_tc_rest")))) {
     return [7n, 0n, null];
@@ -923,27 +953,33 @@ function xclShimPolicy(arch, name) {
   } else if ((al_equal(arch, "aarch64") && al_equal(name, "__xa_a64_tramp_catch_r"))) {
     return [8n, 0n, sym("catch-r")];
   } else if (((al_len(name) > 11n) && al_equal(al_sub(name, 0n, 11n), "xa_lf_fast_"))) {
-    const row = xclShimOpFind(xclShimOps(), al_sub(name, 11n, al_len(name)));
+    const row = xclShimOpLookup(al_sub(name, 11n, al_len(name)), smap);
     if ((row === null)) {
       return null;
     } else {
       return [5n, 0n, row];
     }
   } else if (((al_len(name) > 11n) && al_equal(al_sub(name, 0n, 11n), "xa_lf_slow_"))) {
-    const row = xclShimOpFind(xclShimOps(), al_sub(name, 11n, al_len(name)));
+    const row = xclShimOpLookup(al_sub(name, 11n, al_len(name)), smap);
     if ((row === null)) {
       return null;
     } else {
       return [6n, 0n, row];
     }
   } else {
-    const row = xclShimOpFind(xclShimOps(), name);
+    const row = xclShimOpLookup(name, smap);
     if ((row === null)) {
       return null;
     } else {
       return [4n, 0n, row];
     }
   }
+}
+
+/** Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil. */
+/** @param {string} arch @param {string} name */
+function xclShimPolicy(arch, name) {
+  return xclShimPolicyWith(arch, name, null);
 }
 
 /** List of all C-ABI shim symbol names (plus AArch64 TC and outlined trampoline helpers) for default `--ct-leaf` discovery. */
@@ -1002,39 +1038,21 @@ function xclGlobalWithCi(ci) {
  */
 /** @param {bigint} wantShndx */
 function xclAddrSymMapSec(syms, wantShndx) {
-  return xclAddrSymLoop(mapKeys(syms), syms, wantShndx, new Map());
+  return al_map_fold(((acc, nm, e) => {
+    if ((vecp(e) && ((wantShndx < 0n) || ((al_len(e) > 3n) && (al_at(e, 3n) === wantShndx))))) {
+      const a = al_at(e, 1n);
+      const prev = (acc.get(a) ?? null);
+      const nv = ((prev === null) ? nm : (al_equal(prev, nm) ? nm : sym("dup")));
+      return mapPut(acc, a, nv);
+    } else {
+      return acc;
+    }
+  }), new Map(), syms);
 }
 
 /** Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering. */
 function xclAddrSymMap(syms) {
   return xclAddrSymMapSec(syms, -1n);
-}
-
-/** Fold helper for `xcl-addr-sym-map-sec`. */
-// local
-/** @param {bigint} wantShndx */
-function xclAddrSymLoop(ks, syms, wantShndx, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const nm = head(ks);
-    const e = (syms.get(nm) ?? null);
-    const ok = (
-      vecp(e) &&
-      (
-        al_bool((wantShndx < 0n)) ||
-        (al_bool((al_len(e) > 3n)) && al_bool((al_at(e, 3n) === wantShndx)))
-      )
-    );
-    if ((!al_truthy(ok))) {
-      return xclAddrSymLoop(tail(ks), syms, wantShndx, acc);
-    } else {
-      const a = al_at(e, 1n);
-      const prev = (acc.get(a) ?? null);
-      const nv = ((prev === null) ? nm : (al_equal(prev, nm) ? nm : sym("dup")));
-      return xclAddrSymLoop(tail(ks), syms, wantShndx, mapPut(acc, a, nv));
-    }
-  }
 }
 
 /** Find section index matching `name` in ELF section header string table with strict bounds checking, or -1. */
@@ -1181,21 +1199,36 @@ function xclElfRelaLoop(s, roff, rn, soff, sn, i, acc) {
   }
 }
 
-/** Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`), or -1. */
+/** Binary search `im[lo..hi]` (strictly sorted by byte offset `ins[11]`) for instruction containing `rel-off`, or -1. */
 // local
-/** @param {bigint} n @param {bigint} relOff @param {bigint} i @returns {bigint} */
-function xclFindInsAtOff(im, n, relOff, i) {
-  if ((i >= n)) {
+/** @param {bigint} lo @param {bigint} hi @param {bigint} relOff @returns {bigint} */
+function xclFindInsBsearch(im, lo, hi, relOff) {
+  if ((lo > hi)) {
     return -1n;
   } else {
-    const ins = (im.get(i) ?? null);
+    const mid = (al_wrap((lo + hi)) >> 1n);
+    const ins = (im.get(mid) ?? null);
     const ioff = al_at(ins, 11n);
     const ilen = al_at(ins, 0n);
-    if (((relOff >= ioff) && (relOff < al_wrap((ioff + ilen))))) {
-      return i;
+    if ((relOff < ioff)) {
+      return xclFindInsBsearch(im, lo, al_wrap((mid - 1n)), relOff);
+    } else if ((relOff >= al_wrap((ioff + ilen)))) {
+      return xclFindInsBsearch(im, al_wrap((mid + 1n)), hi, relOff);
     } else {
-      return xclFindInsAtOff(im, n, relOff, al_wrap((i + 1n)));
+      return mid;
     }
+  }
+}
+
+/** Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`) in O(1) exact / O(log N) interior, or -1. */
+// local
+/** @param {bigint} n @param {bigint} relOff @returns {bigint} */
+function xclFindInsAtOff(im, om, n, relOff) {
+  const exact = (om.get(relOff) ?? null);
+  if (al_truthy(fixnump(exact))) {
+    return exact;
+  } else {
+    return xclFindInsBsearch(im, 0n, al_wrap((n - 1n)), relOff);
   }
 }
 
@@ -1224,7 +1257,7 @@ function xclShimCheckRelas(relInfo, symShndx, im, om, n, addr, size, arch, pk, a
       } else if (al_eq(relas, sym("rel-bad"))) {
         return [new Map(), null, [": unsupported SHT_REL section targeting shim section (fail closed)"]];
       } else {
-        return xclShimRelaLoop(relas, symShndx, im, om, n, addr, al_wrap((addr + size)), arch, pk, asym, new Map(), null, null);
+        return xclShimRelaLoop(relas, symShndx, im, om, n, addr, al_wrap((addr + size)), arch, pk, asym, new Map(), new Map(), null, null);
       }
     }
   }
@@ -1324,7 +1357,7 @@ function xclShimRelaFieldOkP(a64, rt, stTy, stSh, textIdx, relOff, pwid, ins) {
 /** Fold `SHT_RELA` records whose patch span `[roff, roff+pwid)` overlaps `[addr, end)`, validating each relocation. */
 // local
 /** @param {bigint} textIdx @param {bigint} n @param {bigint} addr @param {bigint} end @param {string} arch @param {bigint} pk */
-function xclShimRelaLoop(relas, textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs) {
+function xclShimRelaLoop(relas, textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs) {
   if ((relas === null)) {
     return [cm, leaders, reverse(errs)];
   } else {
@@ -1338,23 +1371,23 @@ function xclShimRelaLoop(relas, textIdx, im, om, n, addr, end, arch, pk, asym, c
     const pwid = xclRelaPatchWidth(arch, rt);
     const rend = ((roff < 0n) ? -1n : al_wrap((roff + pwid)));
     if ((roff < 0n)) {
-      return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(": malformed SHT_RELA entry (out-of-range offset/sym/addend)", errs));
+      return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(": malformed SHT_RELA entry (out-of-range offset/sym/addend)", errs));
     } else if (((pwid <= 0n) || (roff >= end) || (rend <= addr))) {
-      return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs);
+      return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs);
     } else if (((roff < addr) || (rend > end))) {
-      return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(
+      return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(
         (": SHT_RELA patch span [0x" + xclHex(roff) + "..0x" + xclHex(rend) + ") partially overlaps audited symbol boundary"),
         errs
       ));
     } else {
       const relOff = al_wrap((roff - addr));
-      const ii = xclFindInsAtOff(im, n, relOff, 0n);
+      const ii = xclFindInsAtOff(im, om, n, relOff);
       const ins = ((ii >= 0n) ? (im.get(ii) ?? null) : null);
       const op = ((ins === null) ? -1n : al_at(ins, 1n));
       const a64 = al_equal(arch, "aarch64");
       const kindOk = xclShimRelaFieldOkP(a64, rt, stTy, stSh, textIdx, relOff, pwid, ins);
       if ((!al_truthy(kindOk))) {
-        return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(
+        return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(
           ("+0x" + xclHex(relOff) + ": forbidden or unmodeled SHT_RELA relocation (type " + al_str(rt) + ", sym-type " + al_str(stTy) + ") on op " + al_str(op)),
           errs
         ));
@@ -1364,16 +1397,17 @@ function xclShimRelaLoop(relas, textIdx, im, om, n, addr, end, arch, pk, asym, c
         const inFn = (al_bool((tgt > addr)) && al_bool((tgt < end)));
         const ti = (al_truthy(inFn) ? (om.get(al_wrap((tgt - addr))) ?? null) : null);
         if ((!((pk === 6n) || (pk === 8n)))) {
-          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(("+0x" + xclHex(relOff) + ": .text relocation forbidden outside slow shim"), errs));
+          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(("+0x" + xclHex(relOff) + ": .text relocation forbidden outside slow shim"), errs));
         } else if ((al_truthy(inFn) && (!(ti === null)))) {
-          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, mapPut(cm, ii, ti), (al_truthy(member(ti, leaders)) ? leaders : cons(ti, leaders)), errs);
+          const seenP = al_bool(lset.has(ti));
+          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, mapPut(cm, ii, ti), (al_truthy(seenP) ? lset : mapPut(lset, ti, true)), (al_truthy(seenP) ? leaders : cons(ti, leaders)), errs);
         } else if (al_equal(tnm, "rt_bad_ret")) {
-          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs);
+          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs);
         } else {
-          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(("+0x" + xclHex(relOff) + ": unallowlisted .text relocation target 0x" + xclHex(tgt)), errs));
+          return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(("+0x" + xclHex(relOff) + ": unallowlisted .text relocation target 0x" + xclHex(tgt)), errs));
         }
       } else {
-        return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs);
+        return xclShimRelaLoop(tail(relas), textIdx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs);
       }
     }
   }
@@ -1519,9 +1553,34 @@ function xclShimCallKind(arch, pol, tnm) {
   }
 }
 
+/** Fast integer membership in short register-key list `xs` (zero generic `equal` dispatch). */
+/** @param {bigint} x @returns {boolean} */
+function xclIntInP(x, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if ((head(xs) === x)) {
+    return true;
+  } else {
+    return xclIntInP(x, tail(xs));
+  }
+}
+
+/** True when any element of `xs` equals `a` or `b`. */
+// local
+/** @param {bigint} a @param {bigint} b @returns {boolean} */
+function xclIntIn2P(a, b, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (((head(xs) === a) || (head(xs) === b))) {
+    return true;
+  } else {
+    return xclIntIn2P(a, b, tail(xs));
+  }
+}
+
 /**
  * Check TC-free register discipline on `pk in {4, 5}`: forbid ALL reads, writes, or memory references of
- * `r15` (x86-64) or `x28`/`x18` (AArch64). Invoked centrally in `xcl-walk` for every instruction.
+ * `r15` (x86-64) or `x28`/`x18` (AArch64) with zero temporary list allocation.
  */
 /** @param {string} arch @param {bigint} pk */
 function xclShimTcRegErr(arch, pk, ins) {
@@ -1529,15 +1588,23 @@ function xclShimTcRegErr(arch, pk, ins) {
     return null;
   } else {
     const mem = al_at(ins, 4n);
-    const mregs = ((mem === null) ? null : xclMregs(mem));
-    const all = xavAppendFast(al_at(ins, 2n), xavAppendFast(al_at(ins, 3n), mregs));
+    const ds = al_at(ins, 2n);
+    const ss = al_at(ins, 3n);
     if (al_equal(arch, "aarch64")) {
-      if ((al_truthy(member(28n, all)) || al_truthy(member(18n, all)))) {
+      if ((al_truthy(xclIntIn2P(28n, 18n, ds)) ||
+        al_truthy(xclIntIn2P(28n, 18n, ss)) ||
+        ((!(mem === null)) &&
+          ((al_at(mem, 0n) === 28n) ||
+            (al_at(mem, 0n) === 18n) ||
+            (al_at(mem, 1n) === 28n) ||
+            (al_at(mem, 1n) === 18n))))) {
         return "TC-free shim must not read or write x28/x18";
       } else {
         return null;
       }
-    } else if (al_truthy(member(15n, all))) {
+    } else if ((al_truthy(xclIntInP(15n, ds)) ||
+      al_truthy(xclIntInP(15n, ss)) ||
+      ((!(mem === null)) && ((al_at(mem, 0n) === 15n) || (al_at(mem, 1n) === 15n))))) {
       return "TC-free shim must not read or write r15";
     } else {
       return null;
@@ -1547,31 +1614,62 @@ function xclShimTcRegErr(arch, pk, ins) {
 
 /**
  * Check register-preservation write-set contract on `pk == 7` (`x16/x17/flags`) and `pk == 8` `'entry`
- * (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary).
+ * (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary) with zero list allocation.
  */
 function xclShimTcHelperErr(pol, ins) {
   const pk = al_at(pol, 0n);
   const sub = ((al_len(pol) > 2n) ? al_at(pol, 2n) : null);
-  const ds = xavAppendFast(al_at(ins, 2n), ((al_at(ins, 8n) === null) ? null : al_at(ins, 8n)));
+  const ds = al_at(ins, 2n);
+  const zd = ((al_at(ins, 8n) === null) ? null : al_at(ins, 8n));
   if ((pk === 7n)) {
-    return xclShimDstsIn(ds, [16n, 17n, 80n], "TC save/restore helper must only write x16/x17/flags");
+    if ((al_truthy(xclShimDstsP7Ok(ds)) && al_truthy(xclShimDstsP7Ok(zd)))) {
+      return null;
+    } else {
+      return "TC save/restore helper must only write x16/x17/flags";
+    }
   } else if (((pk === 8n) && al_eq(sub, sym("entry")))) {
-    return xclShimDstsIn(ds, [9n, 10n, 11n, 12n, 16n, 17n, 80n], "outlined tramp entry helper must only write x9..x12/x16/x17/flags");
+    if ((al_truthy(xclShimDstsP8eOk(ds)) && al_truthy(xclShimDstsP8eOk(zd)))) {
+      return null;
+    } else {
+      return "outlined tramp entry helper must only write x9..x12/x16/x17/flags";
+    }
   } else {
     return null;
   }
 }
 
-/** Check every destination key in `ds` lies in `allowed`, else return `msg`. */
+/** True when every destination key in `ds` is in `{16, 17, 80}`. */
 // local
-/** @param {string} msg */
-function xclShimDstsIn(ds, allowed, msg) {
+/** @returns {boolean} */
+function xclShimDstsP7Ok(ds) {
   if ((ds === null)) {
-    return null;
-  } else if (al_truthy(member(head(ds), allowed))) {
-    return xclShimDstsIn(tail(ds), allowed, msg);
+    return true;
+  } else if (al_truthy((() => {
+    const k = head(ds);
+    return (al_bool((k === 16n)) || (al_bool((k === 17n)) || al_bool((k === 80n))));
+  })())) {
+    return xclShimDstsP7Ok(tail(ds));
   } else {
-    return msg;
+    return null;
+  }
+}
+
+/** True when every destination key in `ds` is in `{9, 10, 11, 12, 16, 17, 80}`. */
+// local
+/** @returns {boolean} */
+function xclShimDstsP8eOk(ds) {
+  if ((ds === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const k = head(ds);
+    return (
+      (al_bool((k >= 9n)) && al_bool((k <= 12n))) ||
+      (al_bool((k === 16n)) || (al_bool((k === 17n)) || al_bool((k === 80n))))
+    );
+  })())) {
+    return xclShimDstsP8eOk(tail(ds));
+  } else {
+    return null;
   }
 }
 
@@ -1642,22 +1740,18 @@ function xclShimCallClob(a64) {
 /** @param {boolean} spOk @param {bigint} spOff */
 function xclShimKillBelowSp(st, spOk, spOff) {
   const cm = al_at(st, 1n);
-  const cm1 = xavListFold(
-    ((acc, c) => {
-      if (((c >= 0n) && ((!al_truthy(spOk)) || (xclCoff(c) < spOff)))) {
-        return mapDel(acc, c);
-      } else if (((c === -3n) &&
-        al_truthy((() => {
-          const v = (acc.get(-3n) ?? null);
-          return (al_bool((!al_truthy(spOk))) || (al_bool((xclK(v) === 5n)) && al_bool((xclSplo(v) < spOff))));
-        })()))) {
-        return mapDel(acc, -3n);
-      } else {
-        return acc;
-      }
-    }),
-    cm,
-    mapKeys(cm)
+  const cm1 = (
+    (al_len(cm) === 0n)
+      ? cm
+      : al_map_fold(((acc, c, v) => {
+        if (((c >= 0n) && ((!al_truthy(spOk)) || (xclCoff(c) < spOff)))) {
+          return mapDel(acc, c);
+        } else if (((c === -3n) && ((!al_truthy(spOk)) || ((xclK(v) === 5n) && (xclSplo(v) < spOff))))) {
+          return mapDel(acc, -3n);
+        } else {
+          return acc;
+        }
+      }), cm, cm)
   );
   return [al_at(st, 0n), cm1];
 }
@@ -1751,18 +1845,18 @@ function xclShimTrampExitOk(st, lo) {
           }),
           [16n, 24n, 80n, 96n, 128n]
         ))
-          ? xavListAllP(
-            ((c) => {
-              if ((((c >= xclCkey(lo)) && (c <= xclCkey(al_wrap((lo + 119n))))) ||
-                ((c >= xclCkey(al_wrap((lo + 128n)))) && (c <= xclCkey(al_wrap((lo + 135n))))))) {
-                const v = ((al_at(st, 1n)).get(c) ?? null);
-                return (al_bool((!(v === 2n))) && (al_bool((!(v === 15n))) && al_bool((!al_truthy(xclVerdictP(v))))));
-              } else {
-                return true;
-              }
-            }),
-            mapKeys(al_at(st, 1n))
-          )
+          ? al_map_fold(((ok, c, v) => {
+            return (
+              al_truthy(ok)
+                ? (
+                  (((c >= xclCkey(lo)) && (c <= xclCkey(al_wrap((lo + 119n))))) ||
+                    ((c >= xclCkey(al_wrap((lo + 128n)))) && (c <= xclCkey(al_wrap((lo + 135n))))))
+                    ? (al_bool((!(v === 2n))) && (al_bool((!(v === 15n))) && al_bool((!al_truthy(xclVerdictP(v))))))
+                    : true
+                )
+                : null
+            );
+          }), true, al_at(st, 1n))
           : null
       )
       : null
@@ -1791,7 +1885,7 @@ function xclShimStepCall(st, ins, cx) {
       (al_bool((spOff <= 0n)) && al_bool(((spOff & 15n) === (al_truthy(a64) ? 0n : 8n))))
     )
   );
-  const cs = xclSecKeysC(st, mapKeys(al_at(st, 1n)), null);
+  const cs = xclSecCells(st);
   const vecKs = xclSecKeys(st, al_at((cx.get("av") ?? null), 2n), null);
   const gprKs = xclSecKeys(st, xclRange(0n, (al_truthy(a64) ? 31n : 16n), [80n]), null);
   const e0 = ((!al_truthy(spOk)) ? ["call with untracked, positive, or misaligned stack pointer"] : ((!(cs === null)) ? ["secret left on stack across shim call"] : ((!(vecKs === null)) ? ["secret left in vector register across shim call"] : ((!(gprKs === null)) ? ["secret left in GPR/flags across shim call"] : null))));
@@ -2042,18 +2136,24 @@ function xclShimPropCatch(cx, i, ins, stPost) {
   const ci = xclRv(stPost, 86n);
   const ci2 = xclRv(stPost, 88n);
   if ((!((pk === 6n) &&
-    al_truthy(member(
-      ck,
-      [
-        sym("ffi-box"),
-        sym("ffi-unbox"),
-        sym("export"),
-        sym("export-open"),
-        sym("cleanup-err"),
-        sym("cleanup-arena"),
-        sym("cleanup-unw")
-      ]
-    )) &&
+    al_truthy((() => {
+      switch (ck) {
+        case sym("ffi-box"):
+        case sym("ffi-unbox"):
+        case sym("export"):
+        case sym("export-open"):
+        case sym("cleanup-err"):
+        case sym("cleanup-arena"):
+        case sym("cleanup-unw"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })()) &&
     (ci >= 0n)))) {
     return cx;
   } else {
@@ -2114,7 +2214,7 @@ function xclShimStepSyscall(st, i, cx) {
       )
     )
   );
-  const cs = xclSecKeysC(st, mapKeys(al_at(st, 1n)), null);
+  const cs = xclSecCells(st);
   const vs = xclSecKeys(st, al_at((cx.get("av") ?? null), 2n), null);
   const gs = xclSecKeys(st, xclRange(0n, 16n, [80n]), null);
   const st1 = xclSet(xclShimClobber(st, [0n, 1n, 11n, 80n]), 85n, (al_truthy(seqOk) ? 0n : 2n));

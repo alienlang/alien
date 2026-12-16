@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_fp_decode_one/4, xav_fpre_verify_image_form/4, xav_fpre_verify_image_files/4, xav_fpre_decoder_unit_tests/0]).
 
@@ -3086,8 +3086,8 @@ xav_fp_check_item_insts(Insts, O2i, I, N, It, Iv, Niv, DetSt, DetEn, SseSt, Vbas
 % -spec xav_fp_meet_state(list(), list()) -> list().
 xav_fp_meet_state(A, B) ->
     Gm = (al_at(A, 0) band al_at(B, 0)),
-    Rm = xav_fpx_sm_meet(al_at(A, 1), al_at(B, 1), maps:keys(al_at(A, 1)), #{}),
-    Sm = xav_fpx_sm_meet(al_at(A, 2), al_at(B, 2), maps:keys(al_at(A, 2)), #{}),
+    Rm = xav_fpx_sm_meet(al_at(A, 1), al_at(B, 1)),
+    Sm = xav_fpx_sm_meet(al_at(A, 2), al_at(B, 2)),
     Cc = case (al_at(A, 3) =:= al_at(B, 3)) of
         true -> al_at(A, 3);
         false -> 0
@@ -3096,40 +3096,28 @@ xav_fp_meet_state(A, B) ->
 
 %% Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`.
 % local
-% -spec xav_fp_kill_overlap_slots(map(), list(), integer(), integer(), map()) -> map().
-xav_fp_kill_overlap_slots(Sm, Ks, Wdisp, Wsz, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+% -spec xav_fp_kill_overlap_slots(map(), integer(), integer()) -> map().
+xav_fp_kill_overlap_slots(Sm, Wdisp, Wsz) ->
+    case (al_len(Sm) =:= 0) of
+        true -> Sm;
         false ->
-            D = al_car(Ks),
-            xav_fp_kill_overlap_slots(
-                Sm,
-                al_cdr(Ks),
-                Wdisp,
-                Wsz,
-                case ((D < al_wrap((Wdisp + Wsz))) andalso (al_wrap((D + 8)) > Wdisp)) of
-                    true -> Acc;
-                    false -> al_put(Acc, D, maps:get(D, Sm, nil))
-                end
-            )
+            al_map_fold(fun(Acc, D, _V) -> case ((D < al_wrap((Wdisp + Wsz))) andalso (al_wrap((D + 8)) > Wdisp)) of
+        true -> maps:remove(D, Acc);
+        false -> Acc
+    end end, Sm, Sm)
     end.
 
 %% Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`.
 % local
-% -spec xav_fp_keep_neg_slots(map(), list(), map()) -> map().
-xav_fp_keep_neg_slots(Sm, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+% -spec xav_fp_keep_neg_slots(map()) -> map().
+xav_fp_keep_neg_slots(Sm) ->
+    case (al_len(Sm) =:= 0) of
+        true -> Sm;
         false ->
-            D = al_car(Ks),
-            xav_fp_keep_neg_slots(
-                Sm,
-                al_cdr(Ks),
-                case (D =< -8) of
-                    true -> al_put(Acc, D, maps:get(D, Sm, nil));
-                    false -> Acc
-                end
-            )
+            al_map_fold(fun(Acc, D, V) -> case (D =< -8) of
+        true -> al_put(Acc, D, V);
+        false -> Acc
+    end end, #{}, Sm)
     end.
 
 %% Build `start-va -> t` map for every verified/pinned/re-encoded item in `iv`.
@@ -3208,7 +3196,7 @@ xav_fp_step_state(St, Ins, GFma, GF16, GS41, G512, CallOkM) ->
                             true -> Disp = al_nth(1, Rop),
                             Src_1 = al_nth(2, Rop),
                             V_1 = maps:get(Src_1, Rm, nil),
-                            Sm1_2 = xav_fp_kill_overlap_slots(Sm, maps:keys(Sm), Disp, 8, #{}),
+                            Sm1_2 = xav_fp_kill_overlap_slots(Sm, Disp, 8),
                             al_vec([
                                 Gm,
                                 Rm,
@@ -3280,7 +3268,7 @@ xav_fp_step_state(St, Ins, GFma, GF16, GS41, G512, CallOkM) ->
                                                 end,
                                                 al_vec([Gm, maps:remove(R_2, Rm), Sm1_5, Cc]);
                                                 false -> case (Tag =:= 'kill-slot') of
-                                                    true -> Sm1_6 = xav_fp_kill_overlap_slots(Sm, maps:keys(Sm), al_nth(1, Rop), al_nth(2, Rop), #{}),
+                                                    true -> Sm1_6 = xav_fp_kill_overlap_slots(Sm, al_nth(1, Rop), al_nth(2, Rop)),
                                                     al_vec([
                                                         Gm,
                                                         Rm,
@@ -3308,7 +3296,7 @@ xav_fp_step_state(St, Ins, GFma, GF16, GS41, G512, CallOkM) ->
                                                                     true -> al_vec([Gm, Rm, Sm, 0]);
                                                                     false -> case (Tag =:= 'direct-call') of
                                                                         true -> case maps:is_key(al_nth(1, Rop), CallOkM) of
-                                                                            true -> al_vec([Gm, #{}, xav_fp_keep_neg_slots(Sm, maps:keys(Sm), #{}), 0]);
+                                                                            true -> al_vec([Gm, #{}, xav_fp_keep_neg_slots(Sm), 0]);
                                                                             false -> al_vec([Gm, #{}, #{}, 0])
                                                                         end;
                                                                         false -> al_vec([Gm, #{}, #{}, 0])
@@ -3975,20 +3963,6 @@ xav_fp_imms_have_code_p(Imms, Vbase, TextEnd) ->
         end
     end.
 
-%% Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`.
-% local
-% -spec xav_fp_cptr_union(list(), map(), boolean()) -> {boolean(), map()}.
-xav_fp_cptr_union(Ks, M0, Changed) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> al_cons(Changed, M0);
-        false ->
-            K = al_car(Ks),
-            case maps:is_key(K, M0) of
-                true -> xav_fp_cptr_union(al_cdr(Ks), M0, Changed);
-                false -> xav_fp_cptr_union(al_cdr(Ks), al_put(M0, K, true), true)
-            end
-    end.
-
 %% Propagate code-pointer register set `cm` to successor instruction index `dst`.
 % local
 % -spec xav_fp_cptr_prop(integer(), map(), list(), list()) -> {list(), list()}.
@@ -4000,7 +3974,10 @@ xav_fp_cptr_prop(Dst, Cm, Csts, Wl) ->
             case (Cur =:= nil orelse Cur =:= []) of
                 true -> [vec_set(Csts, Dst, Cm) | al_cons(Dst, Wl)];
                 false ->
-                    U = xav_fp_cptr_union(maps:keys(Cm), Cur, nil),
+                    U = al_map_fold(fun(St, K, _V) -> case maps:is_key(K, al_cdr(St)) of
+        true -> St;
+        false -> al_cons(true, al_put(al_cdr(St), K, true))
+    end end, al_cons(nil, Cur), Cm),
                     case al_truthy(al_car(U)) of
                         true -> [vec_set(Csts, Dst, al_cdr(U)) | al_cons(Dst, Wl)];
                         false -> al_cons(Csts, Wl)
@@ -4027,20 +4004,15 @@ xav_fp_rt_icall_ok_p(Nm) ->
 
 %% Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`.
 % local
-% -spec xav_fp_cptr_keep_mem(list(), map(), map()) -> map().
-xav_fp_cptr_keep_mem(Ks, Cm, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+% -spec xav_fp_cptr_keep_mem(map()) -> map().
+xav_fp_cptr_keep_mem(Cm) ->
+    case (al_len(Cm) =:= 0) of
+        true -> Cm;
         false ->
-            K = al_car(Ks),
-            xav_fp_cptr_keep_mem(
-                al_cdr(Ks),
-                Cm,
-                case (K < 0) of
-                    true -> al_put(Acc, K, true);
-                    false -> Acc
-                end
-            )
+            al_map_fold(fun(Acc, K, _V) -> case (K < 0) of
+        true -> al_put(Acc, K, true);
+        false -> Acc
+    end end, #{}, Cm)
     end.
 
 %% Step code-pointer register map `cm` across instruction `ins`, returning `(err . next-cm)`.
@@ -4141,7 +4113,7 @@ end);
                                                             false -> case ((Tag =:= xchg) andalso (al_len(Cm) > 0)) of
                                                                 true -> al_cons((Nm ++ "@" ++ al_str(Pc) ++ ": code-pointer laundered via xchg"), Cm);
                                                                 false -> case ((Tag =:= 'kill-all') orelse (Tag =:= 'direct-call')) of
-                                                                    true -> al_cons("", xav_fp_cptr_keep_mem(maps:keys(Cm), Cm, #{}));
+                                                                    true -> al_cons("", xav_fp_cptr_keep_mem(Cm));
                                                                     false -> al_cons("", Cm)
                                                                 end
                                                             end
@@ -5452,6 +5424,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

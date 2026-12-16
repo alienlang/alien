@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -169,6 +169,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -3035,41 +3042,41 @@ func xavFpCheckItemInsts(insts []any, o2i map[any]any, i int64, n int64, it []an
 // local
 func xavFpMeetState(a []any, b []any) []any {
 	gm := (alAt(a, 0) & alAt(b, 0))
-	rm := xavFpxSmMeet(alAt(a, 1), alAt(b, 1), mapKeys(alAt(a, 1)), map[any]any{})
-	sm := xavFpxSmMeet(alAt(a, 2), alAt(b, 2), mapKeys(alAt(a, 2)), map[any]any{})
+	rm := xavFpxSmMeet(alAt(a, 1), alAt(b, 1))
+	sm := xavFpxSmMeet(alAt(a, 2), alAt(b, 2))
 	cc := func() any { if alEqual(alAt(a, 3), alAt(b, 3)) { return alAt(a, 3) }; return 0 }()
 	return []any{gm, rm, sm, cc}
 }
 
 // Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`.
 // local
-func xavFpKillOverlapSlots(sm map[any]any, ks []any, wdisp int64, wsz int64, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
+func xavFpKillOverlapSlots(sm map[any]any, wdisp int64, wsz int64) map[any]any {
+	if (alLen(sm) == 0) {
+		return sm
 	} else {
-		d := alHead(ks)
-		return xavFpKillOverlapSlots(
-			sm,
-			alTail(ks),
-			wdisp,
-			wsz,
-			func() any { if ((d < alWrap((wdisp + wsz))) && (alWrap((d + 8)) > wdisp)) { return acc }; return alPut(acc, d, alGet(sm, d)) }(),
-		)
+		return alMapFold(func(acc map[any]any, d int64, _v any) map[any]any {
+			if ((d < alWrap((wdisp + wsz))) && (alWrap((d + 8)) > wdisp)) {
+				return alNarrow[map[any]any](alDel(acc, d))
+			} else {
+				return acc
+			}
+		}, sm, sm)
 	}
 }
 
 // Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`.
 // local
-func xavFpKeepNegSlots(sm map[any]any, ks []any, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
+func xavFpKeepNegSlots(sm map[any]any) map[any]any {
+	if (alLen(sm) == 0) {
+		return sm
 	} else {
-		d := alHead(ks)
-		return xavFpKeepNegSlots(
-			sm,
-			alTail(ks),
-			func() any { if (d <= -8) { return alPut(acc, d, alGet(sm, d)) }; return acc }(),
-		)
+		return alMapFold(func(acc map[any]any, d int64, v any) map[any]any {
+			if (d <= -8) {
+				return alNarrow[map[any]any](alPut(acc, d, v))
+			} else {
+				return acc
+			}
+		}, map[any]any{}, sm)
 	}
 }
 
@@ -3137,7 +3144,7 @@ func xavFpStepState(st []any, ins []any, gFma int64, gF16 int64, gS41 int64, g51
 			disp := nth(1, rop)
 			src := nth(2, rop)
 			v := alGet(rm, src)
-			sm1 := xavFpKillOverlapSlots(sm, mapKeys(sm), disp, 8, map[any]any{})
+			sm1 := xavFpKillOverlapSlots(sm, disp, 8)
 			return []any{gm, rm, func() any { if (v == nil) { return sm1 }; return alPut(sm1, disp, v) }(), cc}
 		} else if alEq(tag, alSym("reload")) {
 			dst := nth(1, rop)
@@ -3181,7 +3188,7 @@ func xavFpStepState(st []any, ins []any, gFma int64, gF16 int64, gS41 int64, g51
 			sm1 := func() any { if ((r == 5) || (r == 4)) { return map[any]any{} }; return sm }()
 			return []any{gm, alDel(rm, r), sm1, cc}
 		} else if alEq(tag, alSym("kill-slot")) {
-			sm1 := xavFpKillOverlapSlots(sm, mapKeys(sm), nth(1, rop), nth(2, rop), map[any]any{})
+			sm1 := xavFpKillOverlapSlots(sm, nth(1, rop), nth(2, rop))
 			return []any{gm, rm, sm1, func() any { if alTruthy(nth(3, rop)) { return cc }; return 0 }()}
 		} else if alEq(tag, alSym("pop-r")) {
 			return []any{gm, alDel(rm, nth(1, rop)), map[any]any{}, cc}
@@ -3193,7 +3200,7 @@ func xavFpStepState(st []any, ins []any, gFma int64, gF16 int64, gS41 int64, g51
 			return []any{gm, rm, sm, 0}
 		} else if alEq(tag, alSym("direct-call")) {
 			if alHas(callOkM, nth(1, rop)) {
-				return []any{gm, map[any]any{}, xavFpKeepNegSlots(sm, mapKeys(sm), map[any]any{}), 0}
+				return []any{gm, map[any]any{}, xavFpKeepNegSlots(sm), 0}
 			} else {
 				return []any{gm, map[any]any{}, map[any]any{}, 0}
 			}
@@ -3810,21 +3817,6 @@ func xavFpImmsHaveCodeP(imms []any, vbase int64, textEnd int64) bool {
 	}
 }
 
-// Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`.
-// local
-func xavFpCptrUnion(ks []any, m0 map[any]any, changed bool) struct{ Head bool; Tail map[any]any } {
-	if (ks == nil) {
-		return struct{ Head bool; Tail map[any]any }{Head: changed, Tail: m0}
-	} else {
-		k := alHead(ks)
-		if alHas(m0, k) {
-			return xavFpCptrUnion(alTail(ks), m0, changed)
-		} else {
-			return xavFpCptrUnion(alTail(ks), alPut(m0, k, true), true)
-		}
-	}
-}
-
 // Propagate code-pointer register set `cm` to successor instruction index `dst`.
 // local
 func xavFpCptrProp(dst int64, cm map[any]any, csts []any, wl []any) struct{ Head []any; Tail []any } {
@@ -3835,7 +3827,13 @@ func xavFpCptrProp(dst int64, cm map[any]any, csts []any, wl []any) struct{ Head
 		if (cur == nil) {
 			return struct{ Head []any; Tail []any }{Head: vecSet(csts, dst, cm), Tail: alCons(dst, wl)}
 		} else {
-			u := xavFpCptrUnion(mapKeys(cm), cur, nil)
+			u := alMapFold(func(st struct{ Head bool; Tail map[any]any }, k any, _v any) struct{ Head bool; Tail map[any]any } {
+				if alHas(alTail(st), k) {
+					return st
+				} else {
+					return struct{ Head bool; Tail map[any]any }{Head: true, Tail: alPut(alTail(st), k, true)}
+				}
+			}, alCons(nil, cur), cm)
 			if alTruthy(alHead(u)) {
 				return struct{ Head []any; Tail []any }{Head: vecSet(csts, dst, alTail(u)), Tail: alCons(dst, wl)}
 			} else {
@@ -3864,16 +3862,17 @@ func xavFpRtIcallOkP(nm string) bool {
 
 // Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`.
 // local
-func xavFpCptrKeepMem(ks []any, cm map[any]any, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
+func xavFpCptrKeepMem(cm map[any]any) map[any]any {
+	if (alLen(cm) == 0) {
+		return cm
 	} else {
-		k := alHead(ks)
-		return xavFpCptrKeepMem(
-			alTail(ks),
-			cm,
-			func() any { if (k < 0) { return alPut(acc, k, true) }; return acc }(),
-		)
+		return alMapFold(func(acc map[any]any, k int64, _v any) map[any]any {
+			if (k < 0) {
+				return alNarrow[map[any]any](alPut(acc, k, true))
+			} else {
+				return acc
+			}
+		}, map[any]any{}, cm)
 	}
 }
 
@@ -3951,7 +3950,7 @@ func xavFpCptrStep(nm string, kdItem any, ins []any, cm map[any]any, vbase int64
 	} else if (alEq(tag, alSym("xchg")) && (alLen(cm) > 0)) {
 		return struct{ Head string; Tail map[any]any }{Head: alCat(nm, "@", alStr(pc), ": code-pointer laundered via xchg"), Tail: cm}
 	} else if (alEq(tag, alSym("kill-all")) || alEq(tag, alSym("direct-call"))) {
-		return struct{ Head string; Tail map[any]any }{Head: "", Tail: xavFpCptrKeepMem(mapKeys(cm), cm, map[any]any{})}
+		return struct{ Head string; Tail map[any]any }{Head: "", Tail: xavFpCptrKeepMem(cm)}
 	} else {
 		return struct{ Head string; Tail map[any]any }{Head: "", Tail: cm}
 	}

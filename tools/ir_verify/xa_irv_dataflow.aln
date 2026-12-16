@@ -728,71 +728,58 @@
   (if (null v) u (xav-us-union-loop (xav-us-add u (car (car v)) (cdr (car v)) nil) (cdr v))))
 
 ;; Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
-(def- xav-fpm-merge-left ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map)) -> xai-fp-map
-  (if (null ks)
-    a
-    (let* ((k (car ks))
-           (va (get a k))
-           (a1 (cond
-                 ((or (fx= k 36) (fx= k 37) (fx= k 39))
-                  (let ((m (fxor va (get-or b k 0))))
-                    (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
-                 ((fx= k 40)
-                  (let ((m (xav-us-union va (get-or b k nil)))) (if (equal m va) a (put a k m))))
-                 ((fx= k 41)
-                  (let ((m (xav-hp-join va (get-or b k nil))))
-                    (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
-                 ((fx= k 42)
-                  (let ((m (fxand va (get-or b 42 0))))
-                    (cond ((fx= m va) a) ((fx= m 0) (del a 42)) (t (put a 42 m)))))
-                 ((and (has b k) (equal va (get b k))) a)
-                 ((fx>= k 32) (del a k))
-                 ((eq va 'raw) a)
-                 (t (put a k 'raw)))))
-      (xav-fpm-merge-left (cdr ks) a1 b))))
+(def- xav-fpm-merge-left ((a0 xai-fp-map) (b xai-fp-map)) -> xai-fp-map
+  (map-fold
+    (lambda ((a xai-fp-map) (k i64) va) -> xai-fp-map
+      (cond
+        ((or (fx= k 36) (fx= k 37) (fx= k 39))
+         (let ((m (fxor va (get-or b k 0))))
+           (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
+        ((fx= k 40)
+         (let ((m (xav-us-union va (get-or b k nil)))) (if (equal m va) a (put a k m))))
+        ((fx= k 41)
+         (let ((m (xav-hp-join va (get-or b k nil))))
+           (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
+        ((fx= k 42)
+         (let ((m (fxand va (get-or b 42 0))))
+           (cond ((fx= m va) a) ((fx= m 0) (del a 42)) (t (put a 42 m)))))
+        ((and (has b k) (equal va (get b k))) a)
+        ((fx>= k 32) (del a k))
+        ((eq va 'raw) a)
+        (t (put a k 'raw))))
+    a0 a0))
 
-;; Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
-(def- xav-fpm-merge-right ((ks xai-int-list) (orig-a xai-fp-map) (b xai-fp-map) (acc xai-fp-map)) -> xai-fp-map
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (if (has orig-a k)
-        (xav-fpm-merge-right (cdr ks) orig-a b acc)
-        (let ((acc1 (cond
-                      ((or (fx= k 36) (fx= k 37) (fx= k 39))
-                       (let ((vb (get b k))) (if (fx= vb 0) acc (put acc k vb))))
-                      ((fx= k 40) (put acc k (get b k)))
-                      ((fx>= k 32) acc)
-                      (t (put acc k 'raw)))))
-          (xav-fpm-merge-right (cdr ks) orig-a b acc1))))))
+;; Add right-only keys of `b` (absent from original `orig-a`) into `acc0` for CFG `fpm` join.
+(def- xav-fpm-merge-right ((orig-a xai-fp-map) (b xai-fp-map) (acc0 xai-fp-map)) -> xai-fp-map
+  (map-fold
+    (lambda ((acc xai-fp-map) (k i64) vb) -> xai-fp-map
+      (cond
+        ((has orig-a k) acc)
+        ((or (fx= k 36) (fx= k 37) (fx= k 39)) (if (fx= vb 0) acc (put acc k vb)))
+        ((fx= k 40) (put acc k vb))
+        ((fx>= k 32) acc)
+        (t (put acc k 'raw))))
+    acc0
+    b))
 
 ;; Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
 (def xav-fpm-merge ((a xai-fp-map) (b xai-fp-map)) -> xai-fp-map
   (cond
     ((eq a b) a)
     ((and (fx= (map-len a) 0) (fx= (map-len b) 0)) a)
-    ((fx= (map-len a) 0) (xav-fpm-merge-right (map-keys b) a b a))
-    ((fx= (map-len b) 0) (xav-fpm-merge-left (map-keys a) a b))
-    (t (xav-fpm-merge-right (map-keys b) a b (xav-fpm-merge-left (map-keys a) a b)))))
+    ((fx= (map-len a) 0) (xav-fpm-merge-right a b a))
+    ((fx= (map-len b) 0) (xav-fpm-merge-left a b))
+    (t (xav-fpm-merge-right a b (xav-fpm-merge-left a b)))))
 
-;; Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans.
-(def- xav-fpm-eq-loop ((ks xai-int-list) (a xai-fp-map) (b xai-fp-map)) -> bool
-  (cond
-    ((null ks) t)
-    ((let ((k (car ks)))
-       (and (has b k)
-            (let ((va (get a k)) (vb (get b k)))
-              (or (eq va vb) (equal va vb)))))
-     (xav-fpm-eq-loop (cdr ks) a b))
-    (t nil)))
-
-;; Fast pointer-first equality for `fp-map` instances.
+;; Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting.
 (def xav-fpm-eq-p ((a xai-fp-map) (b xai-fp-map)) -> bool
   (cond
     ((eq a b) t)
     ((not (fx= (map-len a) (map-len b))) nil)
     ((fx= (map-len a) 0) t)
-    (t (xav-fpm-eq-loop (map-keys a) a b))))
+    (t (map-fold (lambda ((ok bool) (k i64) va) -> bool
+                   (and ok (has b k) (let ((vb (get b k))) (or (eq va vb) (equal va vb)))))
+         t a))))
 
 ;; Set a bit in the abstract state's frame/provenance flags word.
 (def xav-flag-set ((flags i64) (bit i64)) -> i64

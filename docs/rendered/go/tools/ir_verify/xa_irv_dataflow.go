@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1347,90 +1347,74 @@ func xavUsUnionLoop(u any, v any) any {
 
 // Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 // local
-func xavFpmMergeLeft(ks XaiIntList, a XaiFpMap, b XaiFpMap) XaiFpMap {
-	if (ks == nil) {
-		return a
-	} else {
-		k := alHead(ks)
-		va := alGet(a, k)
-		a1 := func() any {
-			if ((k == 36) || (k == 37) || (k == 39)) {
-				m := (va | alMapGetOr(b, k, 0))
-				if (m == va) {
-					return a
-				} else if (m == 0) {
-					return alDel(a, k)
-				} else {
-					return alPut(a, k, m)
-				}
-			} else if (k == 40) {
-				m := xavUsUnion(va, alMapGetOr(b, k, nil))
-				if alEqual(m, va) {
-					return a
-				} else {
-					return alPut(a, k, m)
-				}
-			} else if (k == 41) {
-				m := xavHpJoin(va, alMapGetOr(b, k, nil))
-				if (m == nil) {
-					return alDel(a, k)
-				} else if alEqual(m, va) {
-					return a
-				} else {
-					return alPut(a, k, m)
-				}
-			} else if (k == 42) {
-				m := (va & alMapGetOr(b, 42, 0))
-				if (m == va) {
-					return a
-				} else if (m == 0) {
-					return alDel(a, 42)
-				} else {
-					return alPut(a, 42, m)
-				}
-			} else if (alHas(b, k) && alEqual(va, alGet(b, k))) {
+func xavFpmMergeLeft(a0 XaiFpMap, b XaiFpMap) XaiFpMap {
+	return alMapFold(func(a XaiFpMap, k int64, va any) XaiFpMap {
+		if ((k == 36) || (k == 37) || (k == 39)) {
+			m := (va | alMapGetOr(b, k, 0))
+			if (m == va) {
 				return a
-			} else if (k >= 32) {
-				return alDel(a, k)
-			} else if alEq(va, alSym("raw")) {
+			} else if (m == 0) {
+				return alNarrow[XaiFpMap](alDel(a, k))
+			} else {
+				return alNarrow[XaiFpMap](alPut(a, k, m))
+			}
+		} else if (k == 40) {
+			m := xavUsUnion(va, alMapGetOr(b, k, nil))
+			if alEqual(m, va) {
 				return a
 			} else {
-				return alPut(a, k, alSym("raw"))
+				return alNarrow[XaiFpMap](alPut(a, k, m))
 			}
-		}()
-		return xavFpmMergeLeft(alTail(ks), a1, b)
-	}
+		} else if (k == 41) {
+			m := xavHpJoin(va, alMapGetOr(b, k, nil))
+			if (m == nil) {
+				return alNarrow[XaiFpMap](alDel(a, k))
+			} else if alEqual(m, va) {
+				return a
+			} else {
+				return alNarrow[XaiFpMap](alPut(a, k, m))
+			}
+		} else if (k == 42) {
+			m := (va & alMapGetOr(b, 42, 0))
+			if (m == va) {
+				return a
+			} else if (m == 0) {
+				return alNarrow[XaiFpMap](alDel(a, 42))
+			} else {
+				return alNarrow[XaiFpMap](alPut(a, 42, m))
+			}
+		} else if (alHas(b, k) && alEqual(va, alGet(b, k))) {
+			return a
+		} else if (k >= 32) {
+			return alNarrow[XaiFpMap](alDel(a, k))
+		} else if alEq(va, alSym("raw")) {
+			return a
+		} else {
+			return alNarrow[XaiFpMap](alPut(a, k, alSym("raw")))
+		}
+	}, a0, a0)
 }
 
-// Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
+// Add right-only keys of `b` (absent from original `orig-a`) into `acc0` for CFG `fpm` join.
 // local
-func xavFpmMergeRight(ks XaiIntList, origA XaiFpMap, b XaiFpMap, acc XaiFpMap) XaiFpMap {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
+func xavFpmMergeRight(origA XaiFpMap, b XaiFpMap, acc0 XaiFpMap) XaiFpMap {
+	return alMapFold(func(acc XaiFpMap, k int64, vb any) XaiFpMap {
 		if alHas(origA, k) {
-			return xavFpmMergeRight(alTail(ks), origA, b, acc)
+			return acc
+		} else if ((k == 36) || (k == 37) || (k == 39)) {
+			if (vb == 0) {
+				return acc
+			} else {
+				return alNarrow[XaiFpMap](alPut(acc, k, vb))
+			}
+		} else if (k == 40) {
+			return alNarrow[XaiFpMap](alPut(acc, k, vb))
+		} else if (k >= 32) {
+			return acc
 		} else {
-			acc1 := func() any {
-				if ((k == 36) || (k == 37) || (k == 39)) {
-					vb := alGet(b, k)
-					if (vb == 0) {
-						return acc
-					} else {
-						return alPut(acc, k, vb)
-					}
-				} else if (k == 40) {
-					return alPut(acc, k, alGet(b, k))
-				} else if (k >= 32) {
-					return acc
-				} else {
-					return alPut(acc, k, alSym("raw"))
-				}
-			}()
-			return xavFpmMergeRight(alTail(ks), origA, b, acc1)
+			return alNarrow[XaiFpMap](alPut(acc, k, alSym("raw")))
 		}
-	}
+	}, acc0, b)
 }
 
 // Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
@@ -1440,39 +1424,15 @@ func xavFpmMerge(a XaiFpMap, b XaiFpMap) XaiFpMap {
 	} else if ((alLen(a) == 0) && (alLen(b) == 0)) {
 		return a
 	} else if (alLen(a) == 0) {
-		return xavFpmMergeRight(mapKeys(b), a, b, a)
+		return xavFpmMergeRight(a, b, a)
 	} else if (alLen(b) == 0) {
-		return xavFpmMergeLeft(mapKeys(a), a, b)
+		return xavFpmMergeLeft(a, b)
 	} else {
-		return xavFpmMergeRight(mapKeys(b), a, b, xavFpmMergeLeft(mapKeys(a), a, b))
+		return xavFpmMergeRight(a, b, xavFpmMergeLeft(a, b))
 	}
 }
 
-// Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans.
-// local
-func xavFpmEqLoop(ks XaiIntList, a XaiFpMap, b XaiFpMap) bool {
-	if (ks == nil) {
-		return true
-	} else if alTruthy(func() any {
-		k := alHead(ks)
-		return alAnd(
-			alHas(b, k),
-			func() any {
-				return func() any {
-					va := alGet(a, k)
-					vb := alGet(b, k)
-					return (alEq(va, vb) || alEqual(va, vb))
-				}()
-			},
-		)
-	}()) {
-		return xavFpmEqLoop(alTail(ks), a, b)
-	} else {
-		return nil
-	}
-}
-
-// Fast pointer-first equality for `fp-map` instances.
+// Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting.
 func xavFpmEqP(a XaiFpMap, b XaiFpMap) bool {
 	if alEq(a, b) {
 		return true
@@ -1481,7 +1441,14 @@ func xavFpmEqP(a XaiFpMap, b XaiFpMap) bool {
 	} else if (alLen(a) == 0) {
 		return true
 	} else {
-		return xavFpmEqLoop(mapKeys(a), a, b)
+		return alMapFold(func(ok bool, k int64, va any) bool {
+			return (alTruthy(ok) &&
+				alHas(b, k) &&
+				alTruthy(func() any {
+					vb := alGet(b, k)
+					return (alEq(va, vb) || alEqual(va, vb))
+				}()))
+		}, true, a)
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -364,6 +364,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -401,6 +408,21 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     for (const auto& e : xs) { if (al_equal(x, e)) return true; }
@@ -526,6 +548,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] XaiStrList xav_air_opnds_vars_loop(AlVal xs, XaiStrList acc);
 [[nodiscard]] XaiStrList xav_air_collect_tgts_vars(std::vector<std::pair<std::string, std::vector<AlVal>>> tgts, XaiStrList acc);
 [[nodiscard]] XaiIntListMap xav_air_add_preds(XaiIntList sids, int64_t from_b, XaiIntListMap preds_m);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_air_chk_fixpt_loop(XaiIntList rest, int64_t nb, XaiIntListMap preds_m, std::vector<int64_t> idom, std::vector<int64_t> rnum, int64_t iters, std::string fn_name);
 [[nodiscard]] XaiStrSet xav_air_p1_del_dsts(XaiStrPairList dsts, XaiStrSet pois);
 [[nodiscard]] XaiIntList xav_air_tgts_to_ids(std::vector<std::pair<std::string, std::vector<AlVal>>> tgts, XaiStrIntMap b2i, XaiIntList acc);
 [[nodiscard]] bool xav_air_vec_ty_p(auto ty);
@@ -1296,95 +1319,87 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
   }
 }
 
-/// `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
-/// zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+/// Populate `rnum[b] = idx` in place on `!i64-vec` for each reachable block in `rpo` (unreachable blocks stay `-1`).
 // local
-[[nodiscard]] XaiIntSet xav_air_inter_set(XaiIntSet small, XaiIntSet big) {
-  return al_map_fold([=](XaiIntSet acc, int64_t k, [[maybe_unused]] auto _v) -> XaiIntSet {
-    if (al_has(big, k)) {
-      return acc;
-    } else {
-      return al_del(acc, k);
-    }
-  }, small, small);
-}
-
-/// Intersect the smaller dominator set with the larger one without rebuilding it.
-[[nodiscard]] XaiIntSet xav_air_map_inter(XaiIntSet a, XaiIntSet b) {
-  if (al_eq(a, b)) {
-    return a;
-  } else if (al_len(a) <= al_len(b)) {
-    return xav_air_inter_set(a, b);
+// !unique: rnum: !i64-vec
+[[nodiscard]] std::vector<int64_t> xav_air_rpo_num_fill(XaiIntList rpo, int64_t idx, std::vector<int64_t> rnum) {
+  if (al_is_null(rpo)) {
+    return rnum;
   } else {
-    return xav_air_inter_set(b, a);
-  }
-}
-
-/// Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
-[[nodiscard]] XaiDomMap xav_air_init_dom_loop(XaiIntList rblks, XaiIntSet all_reach, XaiDomMap dom_m) {
-  if (al_is_null(rblks)) {
-    return dom_m;
-  } else {
-    const auto b = al_head(rblks);
-    return xav_air_init_dom_loop(
-      al_tail(rblks),
-      all_reach,
-      al_put(dom_m, b, al_if((b == int64_t{0}), [&]() { return al_put(AlMap{}, int64_t{0}, true); }, [&]() { return all_reach; }))
+    return xav_air_rpo_num_fill(
+      al_tail(rpo),
+      al_fx_add(idx, int64_t{1}),
+      al_vec_set(rnum, al_head(rpo), idx)
     );
   }
 }
 
-/// Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
-[[nodiscard]] AlVal xav_air_inter_preds(XaiIntList preds, XaiIntSet reach, XaiDomMap dom_m, auto acc) {
+/// Cooper-Harvey-Kennedy immediate-dominator intersection of two processed reachable blocks `b1` and `b2`.
+/// Borrows `idom` read-only (`&i64-vec`); terminates because `rnum[idom[x]] < rnum[x]` for every non-entry block `x`.
+// local
+[[nodiscard]] int64_t xav_air_chk_inter(int64_t b1, int64_t b2, const std::vector<int64_t>& idom, std::vector<int64_t> rnum) {
+  if (b1 == b2) {
+    return b1;
+  } else if (al_vec_ref(rnum, b1) > al_vec_ref(rnum, b2)) {
+    return xav_air_chk_inter(al_vec_ref(idom, b1), b2, idom, rnum);
+  } else {
+    return xav_air_chk_inter(b1, al_vec_ref(idom, b2), idom, rnum);
+  }
+}
+
+/// Compute the new immediate dominator of a reachable non-entry block across its already-processed predecessors.
+// local
+[[nodiscard]] int64_t xav_air_chk_preds(XaiIntList preds, const std::vector<int64_t>& idom, std::vector<int64_t> rnum, int64_t acc) {
   if (al_is_null(preds)) {
     return acc;
   } else {
     const auto p = al_head(preds);
-    if (!(al_has(reach, p))) {
-      return xav_air_inter_preds(al_tail(preds), reach, dom_m, acc);
+    if (al_vec_ref(idom, p) < int64_t{0}) {
+      return xav_air_chk_preds(al_tail(preds), idom, rnum, acc);
     } else {
-      const auto dp = al_get(dom_m, p);
-      return xav_air_inter_preds(
+      return xav_air_chk_preds(
         al_tail(preds),
-        reach,
-        dom_m,
-        al_if(al_is_null(acc), [&]() { return dp; }, [&]() { return xav_air_map_inter(al_narrow<XaiIntSet>(acc), dp); })
+        idom,
+        rnum,
+        al_if((acc < int64_t{0}), [&]() { return p; }, [&]() { return xav_air_chk_inter(p, acc, idom, rnum); })
       );
     }
   }
 }
 
-/// Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_air_dom_pass(XaiIntList rblks, XaiIntSet reach, XaiIntListMap preds_m, XaiDomMap dom_m, bool changed) {
+/// Run one Cooper-Harvey-Kennedy pass in place on `!i64-vec` `idom` (slot `nb` stores the changed flag `0`/`1`).
+// local
+// !unique: idom: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xav_air_chk_pass(XaiIntList rblks, XaiIntListMap preds_m, std::vector<int64_t> idom, std::vector<int64_t> rnum, int64_t nb) {
   if (al_is_null(rblks)) {
-    return std::make_tuple(dom_m, changed);
+    return idom;
   } else {
     const auto b = al_head(rblks);
-    if (b == int64_t{0}) {
-      return xav_air_dom_pass(al_tail(rblks), reach, preds_m, dom_m, changed);
+    const auto nid = xav_air_chk_preds(
+      al_narrow<XaiIntList>(al_map_get_or(preds_m, b, nullptr)),
+      idom,
+      rnum,
+      int64_t{-1}
+    );
+    const auto old = al_vec_ref(idom, b);
+    if ((nid < int64_t{0}) || (nid == old)) {
+      return xav_air_chk_pass(al_tail(rblks), preds_m, idom, rnum, nb);
     } else {
-      const auto inter = xav_air_inter_preds(
-        al_narrow<XaiIntList>(al_map_get_or(preds_m, b, nullptr)),
-        reach,
-        dom_m,
-        nullptr
+      return xav_air_chk_pass(
+        al_tail(rblks),
+        preds_m,
+        al_vec_set(al_vec_set(idom, b, nid), nb, int64_t{1}),
+        rnum,
+        nb
       );
-      const auto nd = al_put(al_if(al_is_null(inter), [&]() { return AlMap{}; }, [&]() { return inter; }), b, true);
-      const auto od = al_get(dom_m, b);
-      if (al_truthy(xav_set_eq_p(od, nd))) {
-        return xav_air_dom_pass(al_tail(rblks), reach, preds_m, dom_m, changed);
-      } else {
-        return xav_air_dom_pass(al_tail(rblks), reach, preds_m, al_put(dom_m, b, nd), true);
-      }
     }
   }
 }
 
 /// Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
-/// Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_air_rpo_loop(std::vector<XaiRpoFrame> stk, XaiIntListMap succs_m, XaiIntSet vis, XaiIntList po) {
+[[nodiscard]] XaiIntList xav_air_rpo_loop(std::vector<XaiRpoFrame> stk, XaiIntListMap succs_m, XaiIntSet vis, XaiIntList po) {
   if (al_list_empty(stk)) {
-    return std::make_tuple(po, vis);
+    return po;
   } else {
     const auto top = al_head(stk);
     const auto b = al_head(top);
@@ -1408,16 +1423,90 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
   }
 }
 
-/// Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_air_dom_fixpt(XaiIntList rpo, XaiIntSet reach, XaiIntListMap preds_m, XaiDomMap dom_m, int64_t iters, std::string fn_name) {
-  if (iters <= int64_t{0}) {
-    return std::make_tuple(nullptr, dom_m, al_cat(fn_name, ": AIR dominator fixed-point did not converge"));
+/// Build dominator-tree child lists `ch[idom[b]]` in place on `(!vec any)` for every non-entry reachable block `b`.
+// local
+// !unique: ch: (!vec any)
+[[nodiscard]] std::vector<AlVal> xav_air_dom_children(XaiIntList rblks, const std::vector<int64_t>& idom, std::vector<AlVal> ch) {
+  if (al_is_null(rblks)) {
+    return ch;
   } else {
-    const auto [dm2, ch] = xav_air_dom_pass(rpo, reach, preds_m, dom_m, false);
-    if (al_is_null(ch)) {
-      return std::make_tuple(true, dm2, nullptr);
+    const auto b = al_head(rblks);
+    const auto p = al_vec_ref(idom, b);
+    return xav_air_dom_children(
+      al_tail(rblks),
+      idom,
+      al_if((p >= int64_t{0}), [&]() { return al_put(ch, p, al_cons(b, al_at(ch, p))); }, [&]() { return ch; })
+    );
+  }
+}
+
+/// Iterative Euler-tour DFS over the dominator tree rooted at 0, filling `!i64-vec` `(tin, tout)` in place for O(1) dominance queries.
+// local
+// !unique: tin: !i64-vec, tout: !i64-vec
+[[nodiscard]] std::tuple<std::vector<int64_t>, std::vector<int64_t>> xav_air_dom_euler(std::vector<AlVal> ch, std::vector<AlVal> stk, std::vector<int64_t> tin, std::vector<int64_t> tout, int64_t timer) {
+  if (al_list_empty(stk)) {
+    return std::make_tuple(tin, tout);
+  } else {
+    const auto top = al_head(stk);
+    const auto u = al_head(top);
+    const auto rem = al_tail(top);
+    if (al_is_null(rem)) {
+      return xav_air_dom_euler(
+        ch,
+        al_tail(stk),
+        tin,
+        al_vec_set(tout, u, timer),
+        al_fx_add(timer, int64_t{1})
+      );
     } else {
-      return xav_air_dom_fixpt(rpo, reach, preds_m, dm2, al_fx_sub(iters, int64_t{1}), fn_name);
+      const auto c = al_head(rem);
+      return xav_air_dom_euler(
+        ch,
+        al_cons(al_cons(c, al_at(ch, c)), al_cons(al_cons(u, al_tail(rem)), al_tail(stk))),
+        al_vec_set(tin, c, timer),
+        tout,
+        al_fx_add(timer, int64_t{1})
+      );
+    }
+  }
+}
+
+/// Iterate Cooper-Harvey-Kennedy immediate-dominator passes to convergence and build Euler-tour `(tin, tout)` vectors.
+[[nodiscard]] AlVal xav_air_dom_fixpt(XaiIntList rpo, int64_t nb, XaiIntListMap preds_m, int64_t iters, std::string fn_name) {
+  const auto rnum = xav_air_rpo_num_fill(rpo, int64_t{0}, al_i64_vec_make(nb, int64_t{-1}));
+  const std::vector<int64_t> idom0 = al_vec_set(al_i64_vec_make(al_fx_add(nb, int64_t{1}), int64_t{-1}), int64_t{0}, int64_t{0}); // !unique
+  const auto rest = al_if(al_is_pair(rpo), [&]() { return al_tail(rpo); }, [&]() { return nullptr; });
+  return xav_air_chk_fixpt_loop(rest, nb, preds_m, idom0, rnum, iters, fn_name);
+}
+
+/// Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`.
+// local
+// !unique: idom: !i64-vec
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_air_chk_fixpt_loop(XaiIntList rest, int64_t nb, XaiIntListMap preds_m, std::vector<int64_t> idom, std::vector<int64_t> rnum, int64_t iters, std::string fn_name) {
+  if (iters <= int64_t{0}) {
+    return std::make_tuple(nullptr, nullptr, nullptr, al_cat(fn_name, ": AIR dominator fixed-point did not converge"));
+  } else {
+    const std::vector<int64_t> idom2 = xav_air_chk_pass(rest, preds_m, al_vec_set(idom, nb, int64_t{0}), rnum, nb); // !unique
+    if (al_vec_ref(idom2, nb) == int64_t{0}) {
+      const auto ch = xav_air_dom_children(rest, idom2, al_vec_make(nb, nullptr));
+      const auto [tin, tout] = xav_air_dom_euler(
+        ch,
+        std::vector<AlVal>{al_cons(int64_t{0}, al_at_c<0>(ch))},
+        al_vec_set(al_i64_vec_make(nb, int64_t{-1}), int64_t{0}, int64_t{0}),
+        al_i64_vec_make(nb, int64_t{-1}),
+        int64_t{1}
+      );
+      return std::make_tuple(true, tin, tout, nullptr);
+    } else {
+      return xav_air_chk_fixpt_loop(
+        rest,
+        nb,
+        preds_m,
+        idom2,
+        rnum,
+        al_fx_sub(iters, int64_t{1}),
+        fn_name
+      );
     }
   }
 }
@@ -1505,8 +1594,8 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
   }
 }
 
-/// Check strict dominance of every SSA variable use in reachable blocks
-[[nodiscard]] AlVal xav_air_check_uses_list(XaiStrList vars, int64_t bid, int64_t pos, XaiIntSet dom_b, XaiStrIntMap def_blk, XaiStrIntMap def_pos, std::string fn_name, std::string bname) {
+/// Check strict dominance of every SSA variable use in reachable blocks via O(1) Euler-tour `(tin, tout)` intervals.
+[[nodiscard]] AlVal xav_air_check_uses_list(XaiStrList vars, int64_t bid, int64_t pos, int64_t tb, int64_t ob, std::vector<int64_t> tin, std::vector<int64_t> tout, XaiStrIntMap def_blk, XaiStrIntMap def_pos, std::string fn_name, std::string bname) {
   if (al_is_null(vars)) {
     return nullptr;
   } else {
@@ -1521,18 +1610,28 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
           al_tail(vars),
           bid,
           pos,
-          dom_b,
+          tb,
+          ob,
+          tin,
+          tout,
           def_blk,
           def_pos,
           fn_name,
           bname
         );
-      } else if ((!(db == bid)) && al_has(dom_b, db)) {
+      } else if ((!(db == bid)) &&
+        al_truthy([&]() -> AlVal {
+          const auto td = al_vec_ref(tin, db);
+          return ((td >= int64_t{0}) && (td <= tb) && (ob <= al_vec_ref(tout, db)));
+        }())) {
         return xav_air_check_uses_list(
           al_tail(vars),
           bid,
           pos,
-          dom_b,
+          tb,
+          ob,
+          tin,
+          tout,
           def_blk,
           def_pos,
           fn_name,
@@ -1546,13 +1645,25 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
 }
 
 /// Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
-[[nodiscard]] AlVal xav_air_check_blk_dom_insts(std::vector<AlVal> insts, int64_t bid, int64_t idx, XaiIntSet dom_b, XaiStrIntMap def_blk, XaiStrIntMap def_pos, std::string fn_name, std::string bname) {
+[[nodiscard]] AlVal xav_air_check_blk_dom_insts(std::vector<AlVal> insts, int64_t bid, int64_t idx, int64_t tb, int64_t ob, std::vector<int64_t> tin, std::vector<int64_t> tout, XaiStrIntMap def_blk, XaiStrIntMap def_pos, std::string fn_name, std::string bname) {
   if (al_list_empty(insts)) {
     return nullptr;
   } else {
     const auto ins = al_head(insts);
     const auto uvs = al_if(al_equal(al_nth(int64_t{1}, ins), "l.fence"), [&]() { return nullptr; }, [&]() { return xav_air_opnds_vars_loop(al_nth(int64_t{2}, ins), nullptr); });
-    const auto e1 = xav_air_check_uses_list(uvs, bid, idx, dom_b, def_blk, def_pos, fn_name, bname);
+    const auto e1 = xav_air_check_uses_list(
+      uvs,
+      bid,
+      idx,
+      tb,
+      ob,
+      tin,
+      tout,
+      def_blk,
+      def_pos,
+      fn_name,
+      bname
+    );
     if (!al_is_null(e1)) {
       return e1;
     } else {
@@ -1560,7 +1671,10 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
         al_tail(insts),
         bid,
         al_fx_add(idx, int64_t{1}),
-        dom_b,
+        tb,
+        ob,
+        tin,
+        tout,
         def_blk,
         def_pos,
         fn_name,
@@ -1571,24 +1685,28 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
 }
 
 /// Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
-[[nodiscard]] AlVal xav_air_check_all_dom(std::vector<AlVal> blks, XaiIntSet reach, XaiDomMap dom_m, XaiStrIntMap def_blk, XaiStrIntMap def_pos, std::string fn_name) {
+[[nodiscard]] AlVal xav_air_check_all_dom(std::vector<AlVal> blks, std::vector<int64_t> tin, std::vector<int64_t> tout, XaiStrIntMap def_blk, XaiStrIntMap def_pos, std::string fn_name) {
   if (al_list_empty(blks)) {
     return nullptr;
   } else {
     const auto blk = al_head(blks);
     const auto bid = al_nth(int64_t{0}, blk);
-    const auto bname = al_nth(int64_t{1}, blk);
-    const auto insts = al_nth(int64_t{3}, blk);
-    const auto term = al_nth(int64_t{4}, blk);
-    if (!(al_has(reach, bid))) {
-      return xav_air_check_all_dom(al_tail(blks), reach, dom_m, def_blk, def_pos, fn_name);
+    const auto tb = al_vec_ref(tin, bid);
+    if (tb < int64_t{0}) {
+      return xav_air_check_all_dom(al_tail(blks), tin, tout, def_blk, def_pos, fn_name);
     } else {
-      const auto dom_b = al_get(dom_m, bid);
+      const auto ob = al_vec_ref(tout, bid);
+      const auto bname = al_nth(int64_t{1}, blk);
+      const auto insts = al_nth(int64_t{3}, blk);
+      const auto term = al_nth(int64_t{4}, blk);
       const auto e1 = xav_air_check_blk_dom_insts(
         insts,
         bid,
         int64_t{0},
-        dom_b,
+        tb,
+        ob,
+        tin,
+        tout,
         def_blk,
         def_pos,
         fn_name,
@@ -1602,7 +1720,10 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
           tvs,
           bid,
           int64_t{1000000},
-          dom_b,
+          tb,
+          ob,
+          tin,
+          tout,
           def_blk,
           def_pos,
           fn_name,
@@ -1611,7 +1732,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
         if (!al_is_null(e2)) {
           return e2;
         } else {
-          return xav_air_check_all_dom(al_tail(blks), reach, dom_m, def_blk, def_pos, fn_name);
+          return xav_air_check_all_dom(al_tail(blks), tin, tout, def_blk, def_pos, fn_name);
         }
       }
     }
@@ -5517,19 +5638,19 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
             if (al_is_null(ok_d)) {
               return std::make_tuple(nullptr, err_d);
             } else {
-              const auto [rpo, reach] = xav_air_rpo_loop(
+              const auto rpo = xav_air_rpo_loop(
                 std::vector<XaiRpoFrame>{al_cons(int64_t{0}, al_map_get_or(succs_m, int64_t{0}, nullptr))},
                 succs_m,
                 al_put(AlMap{}, int64_t{0}, true),
                 nullptr
               );
-              const auto dom0 = xav_air_init_dom_loop(rpo, reach, AlMap{});
+              const auto nb = xav_list_len(blks);
               const auto max_it = al_fx_add(al_fx_mul(int64_t{4}, xav_list_len(rpo)), int64_t{64});
-              const auto [ok_dom, dom_m, dom_conv_err] = xav_air_dom_fixpt(rpo, reach, preds_m, dom0, max_it, fn_name);
+              const auto [ok_dom, tin, tout, dom_conv_err] = xav_air_dom_fixpt(rpo, nb, preds_m, max_it, fn_name);
               if (al_is_null(ok_dom)) {
                 return std::make_tuple(nullptr, dom_conv_err);
               } else {
-                const auto dom_err = xav_air_check_all_dom(blks, reach, dom_m, def_blk, def_pos, fn_name);
+                const auto dom_err = xav_air_check_all_dom(blks, tin, tout, def_blk, def_pos, fn_name);
                 const auto frets = xav_air_result_tys(al_nth(int64_t{4}, fform), nullptr);
                 const auto fn_attrs = [&]() -> AlVal {
                   if (al_is_pair(body0) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1365,14 +1365,10 @@ function xavUsUnionLoop(u, v) {
 
 /** Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged. */
 // local
-/** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @returns {XaiFpMap} */
-function xavFpmMergeLeft(ks, a, b) {
-  if ((ks === null)) {
-    return a;
-  } else {
-    const k = head(ks);
-    const va = (a.get(k) ?? null);
-    const a1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
+/** @param {XaiFpMap} a0 @param {XaiFpMap} b @returns {XaiFpMap} */
+function xavFpmMergeLeft(a0, b) {
+  return al_map_fold(((a, k, va) => {
+    if (((k === 36n) || (k === 37n) || (k === 39n))) {
       const m = (va | al_map_get_or(b, k, 0n));
       if ((m === va)) {
         return a;
@@ -1381,14 +1377,14 @@ function xavFpmMergeLeft(ks, a, b) {
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((k === 40n) ? (() => {
+    } else if ((k === 40n)) {
       const m = xavUsUnion(va, al_map_get_or(b, k, null));
       if (al_equal(m, va)) {
         return a;
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((k === 41n) ? (() => {
+    } else if ((k === 41n)) {
       const m = xavHpJoin(va, al_map_get_or(b, k, null));
       if ((m === null)) {
         return mapDel(a, k);
@@ -1397,7 +1393,7 @@ function xavFpmMergeLeft(ks, a, b) {
       } else {
         return mapPut(a, k, m);
       }
-    })() : ((k === 42n) ? (() => {
+    } else if ((k === 42n)) {
       const m = (va & al_map_get_or(b, 42n, 0n));
       if ((m === va)) {
         return a;
@@ -1406,33 +1402,39 @@ function xavFpmMergeLeft(ks, a, b) {
       } else {
         return mapPut(a, 42n, m);
       }
-    })() : ((b.has(k) && al_equal(va, (b.get(k) ?? null))) ? a : ((k >= 32n) ? mapDel(a, k) : (al_eq(va, sym("raw")) ? a : mapPut(a, k, sym("raw")))))))));
-    return xavFpmMergeLeft(tail(ks), a1, b);
-  }
+    } else if ((b.has(k) && al_equal(va, (b.get(k) ?? null)))) {
+      return a;
+    } else if ((k >= 32n)) {
+      return mapDel(a, k);
+    } else if (al_eq(va, sym("raw"))) {
+      return a;
+    } else {
+      return mapPut(a, k, sym("raw"));
+    }
+  }), a0, a0);
 }
 
-/** Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join. */
+/** Add right-only keys of `b` (absent from original `orig-a`) into `acc0` for CFG `fpm` join. */
 // local
-/** @param {XaiIntList} ks @param {XaiFpMap} origA @param {XaiFpMap} b @param {XaiFpMap} acc @returns {XaiFpMap} */
-function xavFpmMergeRight(ks, origA, b, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
+/** @param {XaiFpMap} origA @param {XaiFpMap} b @param {XaiFpMap} acc0 @returns {XaiFpMap} */
+function xavFpmMergeRight(origA, b, acc0) {
+  return al_map_fold(((acc, k, vb) => {
     if (origA.has(k)) {
-      return xavFpmMergeRight(tail(ks), origA, b, acc);
+      return acc;
+    } else if (((k === 36n) || (k === 37n) || (k === 39n))) {
+      if ((vb === 0n)) {
+        return acc;
+      } else {
+        return mapPut(acc, k, vb);
+      }
+    } else if ((k === 40n)) {
+      return mapPut(acc, k, vb);
+    } else if ((k >= 32n)) {
+      return acc;
     } else {
-      const acc1 = (((k === 36n) || (k === 37n) || (k === 39n)) ? (() => {
-        const vb = (b.get(k) ?? null);
-        if ((vb === 0n)) {
-          return acc;
-        } else {
-          return mapPut(acc, k, vb);
-        }
-      })() : ((k === 40n) ? mapPut(acc, k, (b.get(k) ?? null)) : ((k >= 32n) ? acc : mapPut(acc, k, sym("raw")))));
-      return xavFpmMergeRight(tail(ks), origA, b, acc1);
+      return mapPut(acc, k, sym("raw"));
     }
-  }
+  }), acc0, b);
 }
 
 /** Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`. */
@@ -1443,39 +1445,15 @@ function xavFpmMerge(a, b) {
   } else if (((al_len(a) === 0n) && (al_len(b) === 0n))) {
     return a;
   } else if ((al_len(a) === 0n)) {
-    return xavFpmMergeRight(mapKeys(b), a, b, a);
+    return xavFpmMergeRight(a, b, a);
   } else if ((al_len(b) === 0n)) {
-    return xavFpmMergeLeft(mapKeys(a), a, b);
+    return xavFpmMergeLeft(a, b);
   } else {
-    return xavFpmMergeRight(mapKeys(b), a, b, xavFpmMergeLeft(mapKeys(a), a, b));
+    return xavFpmMergeRight(a, b, xavFpmMergeLeft(a, b));
   }
 }
 
-/** Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans. */
-// local
-/** @param {XaiIntList} ks @param {XaiFpMap} a @param {XaiFpMap} b @returns {boolean} */
-function xavFpmEqLoop(ks, a, b) {
-  if ((ks === null)) {
-    return true;
-  } else if (al_truthy((() => {
-    const k = head(ks);
-    return (
-      b.has(k)
-        ? (() => {
-          const va = (a.get(k) ?? null);
-          const vb = (b.get(k) ?? null);
-          return (al_eq(va, vb) || al_equal(va, vb));
-        })()
-        : null
-    );
-  })())) {
-    return xavFpmEqLoop(tail(ks), a, b);
-  } else {
-    return null;
-  }
-}
-
-/** Fast pointer-first equality for `fp-map` instances. */
+/** Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting. */
 /** @param {XaiFpMap} a @param {XaiFpMap} b @returns {boolean} */
 function xavFpmEqP(a, b) {
   if (al_eq(a, b)) {
@@ -1485,7 +1463,20 @@ function xavFpmEqP(a, b) {
   } else if ((al_len(a) === 0n)) {
     return true;
   } else {
-    return xavFpmEqLoop(mapKeys(a), a, b);
+    return al_map_fold(((ok, k, va) => {
+      return (
+        al_truthy(ok)
+          ? (
+            b.has(k)
+              ? (() => {
+                const vb = (b.get(k) ?? null);
+                return (al_eq(va, vb) || al_equal(va, vb));
+              })()
+              : null
+          )
+          : null
+      );
+    }), true, a);
   }
 }
 

@@ -237,13 +237,9 @@ export function xctLnJoin(a: unknown, b: unknown): unknown {
   if (((a === null) || (b === null))) {
     return null;
   } else {
-    const u = xavListFold(
-      ((acc, k) => {
-        return mapPut(acc, k, true);
-      }),
-      a,
-      mapKeys(b)
-    );
+    const u = al_map_fold(((acc, k, _v) => {
+      return mapPut(acc, k, true);
+    }), a, b);
     if ((al_len(u) > 8n)) {
       return null;
     } else {
@@ -548,11 +544,6 @@ export function xctSer(v: unknown): string {
   } else {
     return ((al_truthy(xctS(v)) ? "S" : "P") + al_str(xctKz(v)) + "/" + al_str(xctKo(v)) + (al_truthy(xctHz(v)) ? "h" : "") + (al_truthy(xctFx(v)) ? "f" : "") + xctRsSer(xctRs(v)) + ((xctSo(v) === null) ? "" : ("@" + al_str(xctSo(v)))) + (al_truthy(xctNn(v)) ? "n" : "") + ((xctPo(v) === null) ? "" : ("p" + al_str(xctPo(v)))) + ((xctLn(v) === null) ? "" : ("l" + al_str(mapKeys(xctLn(v))))) + (al_truthy(xctSm(v)) ? "q" : "") + ((xctLb(v) === null) ? "" : ("b" + al_str(xctLb(v)))) + ((xctUub(v) === null) ? "" : ("u" + al_str(xctUub(v)))) + ((xctZct(v) === null) ? "" : ("z" + al_str(xctZct(v)))));
   }
-}
-
-/** True when two abstract values are identical. */
-export function xctSameP(a: unknown, b: unknown): boolean {
-  return al_equal(xctSer(a), xctSer(b));
 }
 
 /** Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset. */
@@ -1085,13 +1076,16 @@ export function xctMetaLoadP(c: XaiCfgMap, base: unknown, objrel: unknown, w: bi
                 ((objrel & 7n) === 0n)
                   ? (
                     (!(xctRs(base) === null))
-                      ? xavListAllP(
-                        ((id: string): boolean => {
-                          const k = al_at(xctRgGet(c, id), 3n);
-                          return (al_truthy(xctMetaKindP(k)) ? al_bool((objrel < xctMetaEnd(k))) : null);
-                        }),
-                        mapKeys(xctRs(base))
-                      )
+                      ? al_map_fold(((ok: boolean, id: string, _v: any): boolean => {
+                        return (
+                          al_truthy(ok)
+                            ? (() => {
+                              const k = al_at(xctRgGet(c, id), 3n);
+                              return (al_truthy(xctMetaKindP(k)) ? al_bool((objrel < xctMetaEnd(k))) : null);
+                            })()
+                            : null
+                        );
+                      }), true, xctRs(base))
                       : null
                   )
                   : null
@@ -1113,13 +1107,9 @@ export function xctMetaAv(v: unknown, objrel: unknown): unknown {
   }
 }
 
-/** Region ids of a base value; a non-pointer base is unattributed. */
+/** Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort). */
 export function xctBaseIds(base: unknown): XaiStrList {
-  if ((xctRs(base) === null)) {
-    return ["unk"];
-  } else {
-    return mapKeys(xctRs(base));
-  }
+  return xctAddBaseIds(base, null);
 }
 
 /**
@@ -1230,7 +1220,10 @@ export function xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s:
     const k = xctCls(al_at(r, 3n), objrel);
     const c1 = (al_truthy(xavStrStartsWithP(id, "hp@")) ? xctRgPut(c, "hp", s, s, fx, "obj") : (al_equal(id, "hp") ? xctHpJoinAll(c, s, fx) : c));
     const c2 = (al_equal(id, "unk") ? (() => {
-      const cu0 = xctRgWriteAll(c1, mapKeys((c1.get("store") ?? null)), s, fx);
+      const cu0 = al_map_fold(((acc: XaiCfgMap, sid: string, _r: any): XaiCfgMap => {
+        const sr = xctRgGet(acc, sid);
+        return xctRgPut(xctFldKill(acc, sid), sid, s, s, fx, al_at(sr, 3n));
+      }), c1, (c1.get("store") ?? null));
       const cu = (
         al_truthy((cu0.get("unkdhdr") ?? null))
           ? cu0
@@ -1249,17 +1242,13 @@ export function xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: unknown, s:
 
 /** Join a store through the heap pointer into every inline bump object region, dropping their field slots. */
 export function xctHpJoinAll(c: XaiCfgMap, s: unknown, fx: unknown): XaiCfgMap {
-  return xavListFold(
-    ((acc: XaiCfgMap, id: string): XaiCfgMap => {
-      if (al_truthy(xavStrStartsWithP(id, "hp@"))) {
-        return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj");
-      } else {
-        return acc;
-      }
-    }),
-    c,
-    mapKeys((c.get("store") ?? null))
-  );
+  return al_map_fold(((acc: XaiCfgMap, id: string, _r: any): XaiCfgMap => {
+    if (al_truthy(xavStrStartsWithP(id, "hp@"))) {
+      return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj");
+    } else {
+      return acc;
+    }
+  }), c, (c.get("store") ?? null));
 }
 
 /** A store through an unattributed pointer may alias every region: join into all of them and drop all field slots. */
@@ -1498,13 +1487,16 @@ export function xctReachSecretP(c: XaiCfgMap, v: unknown): boolean {
   } else if ((xctRs(v) === null)) {
     return null;
   } else {
-    return xavListAnyP(
-      ((id: string): boolean => {
-        const r = xctRgGet(c, id);
-        return (al_bool((!(al_at(r, 0n) === null))) || al_bool((!(al_at(r, 1n) === null))));
-      }),
-      mapKeys(xctRs(v))
-    );
+    return al_map_fold(((hit: boolean, id: string, _v: any): boolean => {
+      return (
+        al_truthy(hit)
+          ? hit
+          : (() => {
+            const r = xctRgGet(c, id);
+            return (al_bool((!(al_at(r, 0n) === null))) || al_bool((!(al_at(r, 1n) === null))));
+          })()
+      );
+    }), null, xctRs(v));
   }
 }
 
@@ -1554,7 +1546,7 @@ export function xctHpRegP(v: unknown): boolean {
     al_bool((!al_truthy(xctS(v)))) &&
     (
       al_bool((!(xctRs(v) === null))) &&
-      (al_bool(xctRs(v).has("hp")) && al_bool((al_len(mapKeys(xctRs(v))) === 1n)))
+      (al_bool(xctRs(v).has("hp")) && al_bool((al_len(xctRs(v)) === 1n)))
     )
   );
 }
@@ -2091,12 +2083,9 @@ export function xctNeedFixnum(c: XaiCfgMap, v: unknown, name: string, where: str
 export function xctBaseMetaP(c: XaiCfgMap, v: unknown): boolean {
   return (
     (!(xctRs(v) === null))
-      ? xavListAllP(
-        ((id: string): boolean => {
-          return xctMetaKindP(al_at(xctRgGet(c, id), 3n));
-        }),
-        mapKeys(xctRs(v))
-      )
+      ? al_map_fold(((ok: boolean, id: string, _v: any): boolean => {
+        return (al_truthy(ok) ? xctMetaKindP(al_at(xctRgGet(c, id), 3n)) : null);
+      }), true, xctRs(v))
       : null
   );
 }
@@ -2105,12 +2094,9 @@ export function xctBaseMetaP(c: XaiCfgMap, v: unknown): boolean {
 export function xctBaseI64vecP(c: XaiCfgMap, v: unknown): boolean {
   return (
     (!(xctRs(v) === null))
-      ? xavListAllP(
-        ((id: string): boolean => {
-          return al_equal(al_at(xctRgGet(c, id), 3n), "i64vec");
-        }),
-        mapKeys(xctRs(v))
-      )
+      ? al_map_fold(((ok: boolean, id: string, _v: any): boolean => {
+        return (al_truthy(ok) ? al_equal(al_at(xctRgGet(c, id), 3n), "i64vec") : null);
+      }), true, xctRs(v))
       : null
   );
 }
@@ -2375,7 +2361,7 @@ export function xctRtStrcopy(c: XaiCfgMap, name: string, args: readonly unknown[
   );
   const ids = xavListFold(
     ((acc: readonly unknown[], v: any): readonly unknown[] => {
-      return append(xctBaseIds(v), acc);
+      return xctAddBaseIds(v, acc);
     }),
     null,
     srcs
@@ -2408,19 +2394,11 @@ export function xctLnSums(a: unknown, b: unknown): unknown {
   if (((a === null) || (b === null))) {
     return null;
   } else {
-    return xavListFold(
-      ((acc, x) => {
-        return xctLnJoin(acc, xavListFold(
-          ((m, y) => {
-            return mapPut(m, al_wrap((x + y)), true);
-          }),
-          new Map(),
-          mapKeys(b)
-        ));
-      }),
-      new Map(),
-      mapKeys(a)
-    );
+    return al_map_fold(((acc: any, x: bigint, _vx: any) => {
+      return xctLnJoin(acc, al_map_fold(((m: any, y: bigint, _vy: any) => {
+        return mapPut(m, al_wrap((x + y)), true);
+      }), new Map(), b));
+    }), new Map(), a);
   }
 }
 
@@ -2438,14 +2416,10 @@ export function xctSubLens(ln: unknown, a1: unknown, a2: unknown): unknown {
   } else {
     const s = (xctKo(a1) >> 3n);
     const e = (xctKo(a2) >> 3n);
-    return xavListFold(
-      ((m: any, n: bigint) => {
-        const d = al_wrap((((e < n) ? e : n) - ((s < n) ? s : n)));
-        return mapPut(m, ((d > 0n) ? d : 0n), true);
-      }),
-      new Map(),
-      mapKeys(ln)
-    );
+    return al_map_fold(((m: any, n: bigint, _v: any) => {
+      const d = al_wrap((((e < n) ? e : n) - ((s < n) ? s : n)));
+      return mapPut(m, ((d > 0n) ? d : 0n), true);
+    }), new Map(), ln);
   }
 }
 
@@ -2486,8 +2460,9 @@ export function xctRtPqmul(c: XaiCfgMap, name: string, args: readonly unknown[],
   const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), a1, ("operand pointer passed to " + name), where);
   const c2 = xctNeedPub(xctNeedPub(c1, a2, ("operand pointer passed to " + name), where), xctArg(args, 3n), ("spec passed to " + name), where);
   const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
-  const [so, ofx] = xctRgReadLoop(c2, append(xctBaseIds(a1), xctBaseIds(a2)), 16n, null, true);
-  const ms = xctRgMetaSecP(c2, append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2))), null);
+  const oIds = xctAddBaseIds(a1, xctBaseIds(a2));
+  const [so, ofx] = xctRgReadLoop(c2, oIds, 16n, null, true);
+  const ms = xctRgMetaSecP(c2, xctAddBaseIds(a0, oIds), null);
   const c3 = (
     al_truthy(ms)
       ? xctViol(c2, (where + ": secret vector length or metadata passed to " + name))
@@ -2515,7 +2490,7 @@ export function xctRtEcc(c: XaiCfgMap, name: string, args: readonly unknown[], s
   const san = (al_truthy(xctKnownP(a3)) ? al_bool((!((xctKo(a3) & 32768n) === 0n))) : null);
   const c1 = xctNeedPub(xctNeedPub(c, a0, ("object pointer passed to " + name), where), a1, ("program pointer passed to " + name), where);
   const c2 = xctNeedPub(xctNeedPub(c1, xctArg(args, 2n), ("range passed to " + name), where), a3, ("range passed to " + name), where);
-  const [ms, mfx] = xctRgReadLoop(c2, append(xctBaseIds(a0), xctBaseIds(a1)), 8n, null, true);
+  const [ms, mfx] = xctRgReadLoop(c2, xctAddBaseIds(a0, xctBaseIds(a1)), 8n, null, true);
   const [ps, pfx] = xctRgReadLoop(c2, xctBaseIds(a1), 16n, null, true);
   const [s, fx] = xctRgReadLoop(c2, xctBaseIds(a0), 16n, null, true);
   const c3 = (
@@ -2633,13 +2608,8 @@ export function xctRtBlake2b(c: XaiCfgMap, name: string, args: readonly unknown[
       ? c1
       : xctNeedPub(xctNeedPub(c1, a3, ("salt pointer passed to " + name), where), a4, ("personal pointer passed to " + name), where)
   );
-  const ids0 = xctBaseIds(a0);
-  const ids2 = xctBaseIds(a2);
-  const ids = (
-    al_truthy(p5)
-      ? append(ids0, append(ids2, append(xctBaseIds(a3), xctBaseIds(a4))))
-      : append(ids0, ids2)
-  );
+  const ids0 = xctAddBaseIds(a0, xctBaseIds(a2));
+  const ids = (al_truthy(p5) ? xctAddBaseIds(a3, xctAddBaseIds(a4, ids0)) : ids0);
   const ln = (
     (al_truthy(xctKnownP(a1)) &&
       ((xctKo(a1) & 7n) === 0n) &&
@@ -2671,15 +2641,11 @@ export function xctRtAead(c: XaiCfgMap, kind: string, name: string, args: readon
   const a3 = ((al_truthy(ecb) || al_truthy(cbc) || al_truthy(ctr)) ? null : xctArg(args, 3n));
   const c1 = xctNeedPub(xctNeedPub(c, a0, ("key pointer passed to " + name), where), a1, ((al_truthy(ecb) ? "block" : "nonce/iv") + " pointer passed to " + name), where);
   const c2 = (al_truthy(ecb) ? c1 : ((al_truthy(cbc) || al_truthy(ctr)) ? xctNeedPub(c1, a2, ("data pointer passed to " + name), where) : xctNeedPub(xctNeedPub(c1, a2, ("aad pointer passed to " + name), where), a3, ((al_truthy(opn) ? "ciphertext" : "plaintext") + " pointer passed to " + name), where)));
-  const ids0 = append(xctBaseIds(a0), xctBaseIds(a1));
-  const ids = (al_truthy(ecb) ? ids0 : ((al_truthy(cbc) || al_truthy(ctr)) ? append(ids0, xctBaseIds(a2)) : append(ids0, append(xctBaseIds(a2), xctBaseIds(a3)))));
-  const ln = ((al_truthy(ecb) || al_truthy(cbc)) ? mapPut(new Map(), 16n, true) : (al_truthy(ctr) ? xctLn(a2) : (((!al_truthy(opn)) && (!(xctLn(a3) === null))) ? xavListFold(
-    ((m: any, n: bigint) => {
-      return mapPut(m, al_wrap((n + 16n)), true);
-    }),
-    new Map(),
-    mapKeys(xctLn(a3))
-  ) : null)));
+  const ids0 = xctAddBaseIds(a0, xctBaseIds(a1));
+  const ids = (al_truthy(ecb) ? ids0 : ((al_truthy(cbc) || al_truthy(ctr)) ? xctAddBaseIds(a2, ids0) : xctAddBaseIds(a2, xctAddBaseIds(a3, ids0))));
+  const ln = ((al_truthy(ecb) || al_truthy(cbc)) ? mapPut(new Map(), 16n, true) : (al_truthy(ctr) ? xctLn(a2) : (((!al_truthy(opn)) && (!(xctLn(a3) === null))) ? al_map_fold(((m: any, n: bigint, _v: any) => {
+    return mapPut(m, al_wrap((n + 16n)), true);
+  }), new Map(), xctLn(a3)) : null)));
   const [ms, mfx] = xctRgReadMeta(c2, ids);
   const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
   const c3 = xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str");
@@ -2711,9 +2677,8 @@ export function xctRtArgon2Fill(c: XaiCfgMap, name: string, args: readonly unkno
   const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("dst pointer passed to " + name), where), a1, ("dst offset passed to " + name), where), a2, ("prev pointer passed to " + name), where);
   const c2 = xctNeedPub(xctNeedPub(xctNeedPub(xctNeedPub(c1, a3, ("prev offset passed to " + name), where), a4, ("ref pointer passed to " + name), where), a5, ("ref offset passed to " + name), where), a6, ("xor flag passed to " + name), where);
   const dids = xctBaseIds(a0);
-  const pids = (al_truthy(xctExactNilP(a2)) ? null : xctBaseIds(a2));
-  const rids = (al_truthy(xctExactNilP(a4)) ? null : xctBaseIds(a4));
-  const ids = append(dids, append(pids, rids));
+  const ids1 = (al_truthy(xctExactNilP(a2)) ? dids : xctAddBaseIds(a2, dids));
+  const ids = (al_truthy(xctExactNilP(a4)) ? ids1 : xctAddBaseIds(a4, ids1));
   const fb = xavStrStartsWithP(name, "rt_fbip_");
   const [s, fx] = xctRgReadLoop(c2, ids, 16n, null, true);
   const ms = xctRgMetaSecP(c2, ids, null);
@@ -2744,7 +2709,7 @@ export function xctRtSslotAeadInto(c: XaiCfgMap, opn: boolean, name: string, arg
   const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("dst pointer passed to " + name), where), a1, ("alg passed to " + name), where), a2, ("secret-slot handle passed to " + name), where);
   const c2 = xctNeedPub(xctNeedPub(xctNeedPub(xctNeedPub(c1, a3, ("nonce pointer passed to " + name), where), a4, ("aad pointer passed to " + name), where), a5, ("src pointer passed to " + name), where), a6, ("src-len passed to " + name), where);
   const dids = xctBaseIds(a0);
-  const ids = append(dids, append(xctBaseIds(a3), append(xctBaseIds(a4), xctBaseIds(a5))));
+  const ids = xctAddBaseIds(a3, xctAddBaseIds(a4, xctAddBaseIds(a5, dids)));
   const fb = xavStrStartsWithP(name, "rt_fbip_");
   const ms = xctRgMetaSecP(c2, ids, null);
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret length or metadata passed to " + name)) : c2);
@@ -2784,8 +2749,7 @@ export function xctRtSslotQuic(c: XaiCfgMap, opn: boolean, name: string, args: r
       : xctNeedPub(xctNeedPub(xctNeedPub(xctNeedPub(xctNeedPub(c1, a3, ("pn passed to " + name), where), a4, ("pn-off passed to " + name), where), a5, ("pn-len passed to " + name), where), a6, ("pt pointer passed to " + name), where), a7, ("pt-len passed to " + name), where)
   );
   const dids = xctBaseIds(a0);
-  const sids = xctBaseIds((al_truthy(opn) ? a5 : a6));
-  const ids = append(dids, sids);
+  const ids = xctAddBaseIds((al_truthy(opn) ? a5 : a6), dids);
   const fb = xavStrStartsWithP(name, "rt_fbip_");
   const ms = xctRgMetaSecP(c2, ids, null);
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret length or metadata passed to " + name)) : c2);
@@ -2853,7 +2817,7 @@ export function xctRtModexp(c: XaiCfgMap, name: string, args: readonly unknown[]
   const a1 = xctArg(args, 1n);
   const a2 = xctArg(args, 2n);
   const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("base pointer passed to " + name), where), a1, ("exponent pointer passed to " + name), where), a2, ("modulus pointer passed to " + name), where);
-  const ids = append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)));
+  const ids = xctAddBaseIds(a0, xctAddBaseIds(a1, xctBaseIds(a2)));
   const [ms, mfx] = xctRgReadMeta(c1, ids);
   const [cs, cfx] = xctRgReadLoop(c1, ids, 16n, null, true);
   return [xctRgPut((al_truthy(ms) ? xctViol(c1, (where + ": secret string length passed to " + name)) : c1), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), xctLn(a2))];
@@ -2926,7 +2890,7 @@ export function xctParseSpec(spec: string): unknown {
   if ((k < 1n)) {
     return [null, null, null, null, ("invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec)];
   } else {
-    const r = xctParseIdxList(al_sub(spec, al_wrap((k + 1n)), al_len(spec)), 0n, 0n, null, null, new Map());
+    const r = xctParseIdxList(al_sub(spec, al_wrap((k + 1n)), al_len(spec)), 0n, 0n, null, null, new Map(), new Map());
     if ((al_eq(r, sym("bad")) || (!(al_truthy(xctSpanOvrOkP(head(r), tail(r))))))) {
       return [null, null, null, null, ("invalid secret parameter index list in --ct-check spec: " + spec)];
     } else {
@@ -2966,20 +2930,12 @@ export function xctSuffixKind(b: bigint): unknown {
 }
 
 /**
- * Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
- * (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
+ * Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+ * (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
  */
-export function xctParseIdxList(s: string, i: bigint, acc: bigint, have: boolean, out: readonly unknown[], ovr: XctAmap): unknown {
-  const inOut = ((k: bigint): boolean => {
-    return xavListAnyP(
-      ((j: bigint): boolean => {
-        return al_bool((j === k));
-      }),
-      out
-    );
-  });
+export function xctParseIdxList(s: string, i: bigint, acc: bigint, have: boolean, out: readonly unknown[], seen: XctAmap, ovr: XctAmap): unknown {
   if ((i >= al_len(s))) {
-    if ((al_truthy(have) && al_truthy(xctSpanEntryP((ovr.get(acc) ?? null))) && al_truthy(inOut(acc)))) {
+    if ((al_truthy(have) && seen.has(acc))) {
       return sym("bad");
     } else if (al_truthy(have)) {
       return cons(reverse(cons(acc, out)), ovr);
@@ -2989,38 +2945,38 @@ export function xctParseIdxList(s: string, i: bigint, acc: bigint, have: boolean
       return sym("bad");
     }
   } else if ((al_at(s, i) === 44n)) {
-    if ((al_truthy(have) &&
-      (!(al_truthy(xctSpanEntryP((ovr.get(acc) ?? null))) && al_truthy(inOut(acc)))))) {
-      return xctParseIdxList(s, al_wrap((i + 1n)), 0n, null, cons(acc, out), ovr);
+    if ((al_truthy(have) && (!seen.has(acc)))) {
+      return xctParseIdxList(s, al_wrap((i + 1n)), 0n, null, cons(acc, out), mapPut(seen, acc, true), ovr);
     } else {
       return sym("bad");
     }
   } else if (((al_at(s, i) >= 48n) && (al_at(s, i) <= 57n) && (acc < 100000n))) {
-    return xctParseIdxList(s, al_wrap((i + 1n)), al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))), true, out, ovr);
+    return xctParseIdxList(s, al_wrap((i + 1n)), al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))), true, out, seen, ovr);
   } else if ((al_truthy(have) &&
     (!(xctSuffixKind(al_at(s, i)) === null)) &&
     ((al_wrap((i + 1n)) === al_len(s)) || (al_at(s, al_wrap((i + 1n))) === 44n)))) {
-    if (al_truthy(xctSpanEntryP((ovr.get(acc) ?? null)))) {
+    if ((ovr.has(acc) || seen.has(acc))) {
       return sym("bad");
     } else {
-      return xctParseIdxList(s, al_wrap((i + 1n)), acc, have, out, mapPut(ovr, acc, xctSuffixKind(al_at(s, i))));
+      return xctParseIdxList(s, al_wrap((i + 1n)), acc, have, out, seen, mapPut(ovr, acc, xctSuffixKind(al_at(s, i))));
     }
   } else if ((al_truthy(have) &&
     ((al_at(s, i) === 112n) || (al_at(s, i) === 80n)) &&
     (al_wrap((i + 1n)) < al_len(s)) &&
     ((al_at(s, al_wrap((i + 1n))) === 61n) || (al_at(s, al_wrap((i + 1n))) === 64n)))) {
     const r = xctParseSpanCap(s, i, acc);
-    if ((pairp(r) && (!ovr.has(acc)) && (!al_truthy(inOut(acc))))) {
-      return xctParseIdxList(s, tail(r), acc, have, out, mapPut(ovr, acc, head(r)));
+    if ((pairp(r) && (!ovr.has(acc)) && (!seen.has(acc)))) {
+      return xctParseIdxList(s, tail(r), acc, have, out, seen, mapPut(ovr, acc, head(r)));
     } else {
       return sym("bad");
     }
   } else if ((al_truthy(have) && al_truthy(xctStructOpenP(s, i)))) {
     const r = xctParseStruct(s, i);
     if ((pairp(r) &&
-      (!(al_truthy(xctSpanEntryP((ovr.get(acc) ?? null))))) &&
+      (!ovr.has(acc)) &&
+      (!seen.has(acc)) &&
       ((tail(r) === al_len(s)) || (al_at(s, tail(r)) === 44n)))) {
-      return xctParseIdxList(s, tail(r), acc, have, out, mapPut(ovr, acc, head(r)));
+      return xctParseIdxList(s, tail(r), acc, have, out, seen, mapPut(ovr, acc, head(r)));
     } else {
       return sym("bad");
     }
@@ -3392,18 +3348,26 @@ export function xctParseBlocksLoop(bs: readonly unknown[], acc: readonly unknown
  * Returns the first error string, or nil.
  */
 export function xctSsaErr(blocks: readonly unknown[]): unknown {
-  return xctSsaNamesErr(xavListFold(
-    ((acc: readonly unknown[], b: any): readonly unknown[] => {
-      return xavListFold(
-        ((l: readonly unknown[], ins: any): readonly unknown[] => {
-          return append(xctCars(nth(0n, ins), null), l);
-        }),
-        append(al_at(b, 1n), acc),
-        al_at(b, 2n)
-      );
-    }),
-    null,
-    blocks
+  return xctSsaNamesErr(reverse(
+    xavListFold(
+      ((acc: readonly unknown[], b: any): readonly unknown[] => {
+        return xavListFold(
+          ((l: readonly unknown[], ins: any): readonly unknown[] => {
+            return xctCarsPush(nth(0n, ins), l);
+          }),
+          xavListFold(
+            ((l: readonly unknown[], p: any): readonly unknown[] => {
+              return cons(p, l);
+            }),
+            acc,
+            al_at(b, 1n)
+          ),
+          al_at(b, 2n)
+        );
+      }),
+      null,
+      blocks
+    )
   ), new Map());
 }
 
@@ -3590,7 +3554,8 @@ export function xctVnLocalP(c: XaiCfgMap, x: unknown): boolean {
 /** Join av into SSA value name, flagging a change. */
 export function xctDef(c: XaiCfgMap, name: string, av: unknown): XaiCfgMap {
   const old = ((c.get("vals") ?? null).get(name) ?? null);
-  const nv = xctJoin(old, av);
+  const nv0 = xctJoin(old, av);
+  const nv = (((!(old === null)) && (al_map_get_or(c, "pass", 0n) >= 6n)) ? xctAvWidenPo(old, nv0) : nv0);
   if (((!(old === null)) && al_truthy(xctSameP(old, nv)))) {
     return c;
   } else {
@@ -3649,13 +3614,18 @@ export function xctOpnds(c: XaiCfgMap, xs: readonly unknown[]): readonly unknown
   );
 }
 
-/** The cars of a list of pairs, in order. */
-export function xctCars(xs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+/** Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds). */
+export function xctCarsPush(xs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
   if ((xs === null)) {
-    return reverse(acc);
+    return acc;
   } else {
-    return xctCars(tail(xs), cons(head(head(xs)), acc));
+    return xctCarsPush(tail(xs), cons(head(head(xs)), acc));
   }
+}
+
+/** The cars of a list of pairs, in order (O(|xs|)). */
+export function xctCars(xs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  return reverse(xctCarsPush(xs, acc));
 }
 
 /** Last element of a list (nil when empty). */
@@ -4724,13 +4694,9 @@ export function xctDoCall(c: XaiCfgMap, op: string, args: readonly unknown[], ds
     ))) {
       return [xctViol(c2, (where + ": call to non-CT-summarized function " + name + " with secret input")), r];
     } else {
-      return [xavListFold(
-        ((acc: XaiCfgMap, id: string): XaiCfgMap => {
-          return xctFldKill(acc, id);
-        }),
-        c2,
-        mapKeys((c2.get("fld") ?? null))
-      ), r];
+      return [al_map_fold(((acc: XaiCfgMap, id: string, _v: any): XaiCfgMap => {
+        return xctFldKill(acc, id);
+      }), c2, (c2.get("fld") ?? null)), r];
     }
   }
 }
@@ -4802,17 +4768,13 @@ export function xctParamNn(c: XaiCfgMap, ps: readonly unknown[], args: readonly 
  * (absent = not yet reached).
  */
 export function xctEdgeFacts(c: XaiCfgMap, bname: string, extra: readonly unknown[], ps: XctAmap): XaiCfgMap {
-  const kept = xavListFold(
-    ((acc: XctAmap, k: string): XctAmap => {
-      if (al_truthy(xctFactRedefP(ps, k))) {
-        return acc;
-      } else {
-        return mapPut(acc, k, true);
-      }
-    }),
-    new Map(),
-    mapKeys((c.get("facts") ?? null))
-  );
+  const kept = al_map_fold(((acc: XctAmap, k: string, _v: any): XctAmap => {
+    if (al_truthy(xctFactRedefP(ps, k))) {
+      return acc;
+    } else {
+      return mapPut(acc, k, true);
+    }
+  }), new Map(), (c.get("facts") ?? null));
   const out = xavListFold(
     ((acc: XctAmap, n: any): XctAmap => {
       return mapPut(acc, n, true);
@@ -4824,19 +4786,15 @@ export function xctEdgeFacts(c: XaiCfgMap, bname: string, extra: readonly unknow
   const nf = (
     (old === null)
       ? out
-      : xavListFold(
-        ((acc: XctAmap, k: any): XctAmap => {
-          if (out.has(k)) {
-            return mapPut(acc, k, true);
-          } else {
-            return acc;
-          }
-        }),
-        new Map(),
-        mapKeys(old)
-      )
+      : al_map_fold(((acc: XctAmap, k: any, _v: any): XctAmap => {
+        if (out.has(k)) {
+          return mapPut(acc, k, true);
+        } else {
+          return acc;
+        }
+      }), new Map(), old)
   );
-  if (((!(old === null)) && (xavListLen(mapKeys(old)) === xavListLen(mapKeys(nf))))) {
+  if (((!(old === null)) && (al_len(old) === al_len(nf)))) {
     return c;
   } else {
     return mapPut(mapPut(c, "bfacts", mapPut((c.get("bfacts") ?? null), bname, nf)), "chg", true);
@@ -5103,8 +5061,8 @@ export function xctAddRet(c: XaiCfgMap, r: unknown): XaiCfgMap {
       (
         al_bool((!(al_truthy(xctSameP(old, nv))))) ||
         (
-          al_bool((!(al_equal(xctDiSer(oldDi), xctDiSer(ndi))))) ||
-          al_bool((!(al_equal(xctDiSer(oldDz), xctDiSer(ndz)))))
+          al_bool((!(al_truthy(xctSetEqP(oldDi, ndi))))) ||
+          al_bool((!(al_truthy(xctSetEqP(oldDz, ndz)))))
         )
       )
     );
@@ -5206,17 +5164,13 @@ export function xctRunBlock(c: XaiCfgMap, b: unknown): XaiCfgMap {
     al_at(b, 2n)
   );
   const inf = al_map_get_or((c.get("bfacts") ?? null), al_at(b, 0n), new Map());
-  const facts = xavListFold(
-    ((acc: XctAmap, k: string): XctAmap => {
-      if (al_truthy(xctFactRedefP(defs, k))) {
-        return acc;
-      } else {
-        return mapPut(acc, k, true);
-      }
-    }),
-    new Map(),
-    mapKeys(inf)
-  );
+  const facts = al_map_fold(((acc: XctAmap, k: string, _v: any): XctAmap => {
+    if (al_truthy(xctFactRedefP(defs, k))) {
+      return acc;
+    } else {
+      return mapPut(acc, k, true);
+    }
+  }), new Map(), inf);
   const c1 = mapPut(mapPut(mapPut(mapPut(c, "blk", al_at(b, 0n)), "bdefs", defs), "facts", facts), "cdefs", new Map());
   return xctEvalTerm(xavListFold(
     ((acc: XaiCfgMap, ins: any): XaiCfgMap => {
@@ -5250,7 +5204,7 @@ export function xctPass(c: XaiCfgMap): XaiCfgMap {
 
 /** Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation). */
 export function xctFixLoop(c: XaiCfgMap, n: bigint): XaiCfgMap {
-  const c1 = xctPass(c);
+  const c1 = xctPass(mapPut(c, "pass", n));
   if ((!(al_truthy((c1.get("chg") ?? null))))) {
     return c1;
   } else if ((n > 400n)) {
@@ -5278,7 +5232,8 @@ export function xctFrameKeys(): XaiStrList {
     "bfacts",
     "facts",
     "bdefs",
-    "cdefs"
+    "cdefs",
+    "pass"
   ];
 }
 
@@ -5336,17 +5291,6 @@ export function xctWiden(v: unknown): unknown {
   return xctWithPo((al_truthy(xctNn(v)) ? xctWithNn(r) : r), ((numberp(p) && (p >= 0n) && (p < 8n)) ? p : null));
 }
 
-/** Serialize an argument list into a context key suffix. */
-export function xctSerList(avs: readonly unknown[]): string {
-  return xavListFold(
-    ((acc: string, v: any): string => {
-      return (acc + "," + xctSer(v));
-    }),
-    "",
-    avs
-  );
-}
-
 /** Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts. */
 export function xctCallFn(c: XaiCfgMap, name: string, avs0: readonly unknown[], dst: string): unknown {
   const c0 = xctRecMark(c, name);
@@ -5383,11 +5327,13 @@ export function xctCallFn(c: XaiCfgMap, name: string, avs0: readonly unknown[], 
             ((old === null) || (sum_2 === null))
               ? (al_bool((old === null)) && al_bool((sum_2 === null)))
               : (
-                al_equal(xctSer(nth(0n, old)), xctSer(nth(0n, sum_2))) &&
-                (
-                  al_equal(xctDiSer(nth(1n, old)), xctDiSer(nth(1n, sum_2))) &&
-                  al_equal(xctDiSer(nth(2n, old)), xctDiSer(nth(2n, sum_2)))
-                )
+                al_truthy(xctSameP(nth(0n, old), nth(0n, sum_2)))
+                  ? (
+                    al_truthy(xctSetEqP(nth(1n, old), nth(1n, sum_2)))
+                      ? xctSetEqP(nth(2n, old), nth(2n, sum_2))
+                      : null
+                  )
+                  : null
               )
           )
           : null
@@ -5417,8 +5363,8 @@ export function xctRounds(c: XaiCfgMap, name: string, avs: readonly unknown[], n
 }
 
 /**
- * A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
- * trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+ * A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+ * that never returns under any explicit spec fails closed instead of passing vacuously.
  */
 export function xctNoretCheck(c: XaiCfgMap, who: string, r: unknown): XaiCfgMap {
   if ((al_truthy((c.get("sspec") ?? null)) && (r === null))) {
@@ -5426,8 +5372,54 @@ export function xctNoretCheck(c: XaiCfgMap, who: string, r: unknown): XaiCfgMap 
       (who + ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)"),
       (c.get("viol") ?? null)
     ));
+  } else if ((al_truthy((c.get("kspec") ?? null)) && (r === null))) {
+    return mapPut(c, "viol", cons(
+      (who + ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)"),
+      (c.get("viol") ?? null)
+    ));
   } else {
     return c;
+  }
+}
+
+/** Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup). */
+export function xctCheckAirPre(fns: XaiCfgMap, names: readonly unknown[], aidx: unknown, recFns: XctAmap, want0: unknown, idxs: readonly unknown[], ovr: XctAmap, declass: readonly unknown[], rtMode: boolean): unknown {
+  const exactP = pairp(want0);
+  const want = (pairp(want0) ? tail(want0) : want0);
+  const [name, rerr] = xctResolveNameIdx(fns, names, aidx, want, exactP);
+  if ((name === null)) {
+    return [null, rerr, null, null];
+  } else {
+    const f = (fns.get(name) ?? null);
+    const kinds = reverse(
+      xavListFold(
+        ((acc: readonly unknown[], p: any): readonly unknown[] => {
+          return cons(xctParamKind(p), acc);
+        }),
+        null,
+        nth(2n, f)
+      )
+    );
+    const arity = xavListLen(kinds);
+    const bad = xavListAnyP(
+      ((i: any): boolean => {
+        return (al_bool((i < 0n)) || al_bool((i >= arity)));
+      }),
+      idxs
+    );
+    const serr = xctSpanBindErr(name, kinds, idxs, ovr);
+    const kerr = ((al_truthy(bad) || (!(serr === null))) ? null : xctSpecCompatErr(name, f, ovr));
+    if (al_truthy(bad)) {
+      return [null, (name + ": secret parameter index out of range (arity " + al_str(arity) + ")"), null, name];
+    } else if ((!(serr === null))) {
+      return [null, serr, null, name];
+    } else if ((!(kerr === null))) {
+      return [null, kerr, null, name];
+    } else {
+      const [c0, avs] = xctEntryArgsLoop(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "rt-mode", rtMode), "fns", fns), "pfs", new Map()), "rec-fns", recFns), kinds, 0n, idxs, ovr, null);
+      const viols = reverse(((xctRounds(c0, name, avs, 0n)).get("viol") ?? null));
+      return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols, name];
+    }
   }
 }
 
@@ -5436,43 +5428,11 @@ export function xctNoretCheck(c: XaiCfgMap, who: string, r: unknown): XaiCfgMap 
  * `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
  */
 export function xctCheckAirOpts(lmod: unknown, want0: unknown, idxs: readonly unknown[], ovr: XctAmap, declass: readonly unknown[], rtMode: boolean): unknown {
-  const exactP = pairp(want0);
-  const want = (pairp(want0) ? tail(want0) : want0);
   const [ok, fns, names, err] = xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null);
   if ((ok === null)) {
     return [null, err, null, null];
   } else {
-    const [name, rerr] = xctResolveNameEx(names, want, exactP);
-    if ((name === null)) {
-      return [null, rerr, null, null];
-    } else {
-      const f = (fns.get(name) ?? null);
-      const kinds = reverse(
-        xavListFold(
-          ((acc: readonly unknown[], p: any): readonly unknown[] => {
-            return cons(xctParamKind(p), acc);
-          }),
-          null,
-          nth(2n, f)
-        )
-      );
-      const bad = xavListAnyP(
-        ((i: any): boolean => {
-          return al_bool((i >= xavListLen(kinds)));
-        }),
-        idxs
-      );
-      const serr = xctSpanBindErr(name, kinds, idxs, ovr);
-      if (al_truthy(bad)) {
-        return [null, (name + ": secret parameter index out of range (arity " + al_str(xavListLen(kinds)) + ")"), null, name];
-      } else if ((!(serr === null))) {
-        return [null, serr, null, name];
-      } else {
-        const [c0, avs] = xctEntryArgsLoop(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "rt-mode", rtMode), "fns", fns), "pfs", new Map()), "rec-fns", xctPrecomputeRecFns(fns, rtMode)), kinds, 0n, idxs, ovr, null);
-        const viols = reverse(((xctRounds(c0, name, avs, 0n)).get("viol") ?? null));
-        return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols, name];
-      }
-    }
+    return xctCheckAirPre(fns, names, xctBuildAirIdx(names), xctPrecomputeRecFns(fns, rtMode), want0, idxs, ovr, declass, rtMode);
   }
 }
 

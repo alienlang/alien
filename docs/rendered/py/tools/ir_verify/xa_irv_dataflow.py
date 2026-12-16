@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1042,39 +1042,25 @@ def xav_us_union_loop(u, v):
 
 # Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 # local
-def xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
-    if (ks is None):
-        return a
-    else:
-        k = head(ks)
-        va = a.get(k)
-        a1 = ((
-            lambda m:
-                (a if al_num_eq(m, va) else (map_del(a, k) if al_num_eq(m, 0) else map_put(a, k, m)))
-        )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else ((
-            lambda m:
-                (a if al_equal(m, va) else map_put(a, k, m))
-        )(xav_us_union(va, al_map_get_or(b, k, None))) if al_num_eq(k, 40) else ((
-            lambda m:
-                (map_del(a, k) if (m is None) else (a if al_equal(m, va) else map_put(a, k, m)))
-        )(xav_hp_join(va, al_map_get_or(b, k, None))) if al_num_eq(k, 41) else ((
-            lambda m:
-                (a if al_num_eq(m, va) else (map_del(a, 42) if al_num_eq(m, 0) else map_put(a, 42, m)))
-        )((va & al_map_get_or(b, 42, 0))) if al_num_eq(k, 42) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw")))))))))
-        return xav_fpm_merge_left(tail(ks), a1, b)
+def xav_fpm_merge_left(a0: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
+    return al_map_fold((lambda a, k, va: ((
+        lambda m:
+            (a if al_num_eq(m, va) else (map_del(a, k) if al_num_eq(m, 0) else map_put(a, k, m)))
+    )((va | al_map_get_or(b, k, 0))) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else ((
+        lambda m:
+            (a if al_equal(m, va) else map_put(a, k, m))
+    )(xav_us_union(va, al_map_get_or(b, k, None))) if al_num_eq(k, 40) else ((
+        lambda m:
+            (map_del(a, k) if (m is None) else (a if al_equal(m, va) else map_put(a, k, m)))
+    )(xav_hp_join(va, al_map_get_or(b, k, None))) if al_num_eq(k, 41) else ((
+        lambda m:
+            (a if al_num_eq(m, va) else (map_del(a, 42) if al_num_eq(m, 0) else map_put(a, 42, m)))
+    )((va & al_map_get_or(b, 42, 0))) if al_num_eq(k, 42) else (a if ((k in b) and al_equal(va, b.get(k))) else (map_del(a, k) if (k >= 32) else (a if al_eq(va, sym("raw")) else map_put(a, k, sym("raw")))))))))), a0, a0)
 
-# Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
+# Add right-only keys of `b` (absent from original `orig-a`) into `acc0` for CFG `fpm` join.
 # local
-def xav_fpm_merge_right(ks: XaiIntList, orig_a: XaiFpMap, b: XaiFpMap, acc: XaiFpMap) -> XaiFpMap:
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        if (k in orig_a):
-            return xav_fpm_merge_right(tail(ks), orig_a, b, acc)
-        else:
-            acc1 = ((lambda vb: (acc if al_num_eq(vb, 0) else map_put(acc, k, vb)))(b.get(k)) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (map_put(acc, k, b.get(k)) if al_num_eq(k, 40) else (acc if (k >= 32) else map_put(acc, k, sym("raw")))))
-            return xav_fpm_merge_right(tail(ks), orig_a, b, acc1)
+def xav_fpm_merge_right(orig_a: XaiFpMap, b: XaiFpMap, acc0: XaiFpMap) -> XaiFpMap:
+    return al_map_fold((lambda acc, k, vb: (acc if (k in orig_a) else ((acc if al_num_eq(vb, 0) else map_put(acc, k, vb)) if (al_num_eq(k, 36) or al_num_eq(k, 37) or al_num_eq(k, 39)) else (map_put(acc, k, vb) if al_num_eq(k, 40) else (acc if (k >= 32) else map_put(acc, k, sym("raw"))))))), acc0, b)
 
 # Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
 def xav_fpm_merge(a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
@@ -1083,26 +1069,13 @@ def xav_fpm_merge(a: XaiFpMap, b: XaiFpMap) -> XaiFpMap:
     elif (al_num_eq(al_len(a), 0) and al_num_eq(al_len(b), 0)):
         return a
     elif al_num_eq(al_len(a), 0):
-        return xav_fpm_merge_right(map_keys(b), a, b, a)
+        return xav_fpm_merge_right(a, b, a)
     elif al_num_eq(al_len(b), 0):
-        return xav_fpm_merge_left(map_keys(a), a, b)
+        return xav_fpm_merge_left(a, b)
     else:
-        return xav_fpm_merge_right(map_keys(b), a, b, xav_fpm_merge_left(map_keys(a), a, b))
+        return xav_fpm_merge_right(a, b, xav_fpm_merge_left(a, b))
 
-# Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans.
-# local
-def xav_fpm_eq_loop(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> bool:
-    if (ks is None):
-        return True
-    elif al_truthy((
-        lambda k:
-            ((lambda va, vb: (al_eq(va, vb) or al_equal(va, vb)))(a.get(k), b.get(k)) if (k in b) else None)
-    )(head(ks))):
-        return xav_fpm_eq_loop(tail(ks), a, b)
-    else:
-        return None
-
-# Fast pointer-first equality for `fp-map` instances.
+# Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting.
 def xav_fpm_eq_p(a: XaiFpMap, b: XaiFpMap) -> bool:
     if al_eq(a, b):
         return True
@@ -1111,7 +1084,11 @@ def xav_fpm_eq_p(a: XaiFpMap, b: XaiFpMap) -> bool:
     elif al_num_eq(al_len(a), 0):
         return True
     else:
-        return xav_fpm_eq_loop(map_keys(a), a, b)
+        return al_map_fold((lambda ok, k, va: (
+            ((lambda vb: (al_eq(va, vb) or al_equal(va, vb)))(b.get(k)) if (k in b) else None)
+            if al_truthy(ok)
+            else None
+        )), True, a)
 
 # Set a bit in the abstract state's frame/provenance flags word.
 def xav_flag_set(flags: int, bit: int) -> int:
