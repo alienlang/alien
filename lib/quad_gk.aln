@@ -15,7 +15,7 @@
           quad-gk15-raw quad-gk21-raw quad-gk15 quad-gk21 quad-qk-error
           quad-wynn-step
           quad-qags quad-qags-panel quad-qagp quad-qagi quad-qagi-both-panel quad-qagi-even-panel
-          quad-qags-emit quad-qags-finalize quad-qags-extrap-div? quad-scale-result
+          quad-qags-emit quad-qags-resum quad-qags-finalize-sum quad-qags-finalize quad-qags-extrap-div? quad-scale-result
           quad-qags-slot-set quad-qags-heap-down quad-qags-heap-push quad-qags-heap-pop
           quad-qags-grow quad-qags-merge-held quad-wynn-step-80 quad-qags-limits-ok?
           quad-tanh-sinh quad-tanh-sinh-dist
@@ -602,8 +602,8 @@
              (v (f64-vec-ref buf (fx+ k 2))) (e (f64-vec-ref buf (fx+ k 3))))
         (merge-held (heap-push buf hsz a b v e) (fx+ hsz 1) (fx- dsz 1) cap))))
 
-  ;; Sums value and error lanes over slots [lo..hi) in buf.
-  (def- resum-range ((buf f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
+  ;; Sums value and error lanes over slots [lo..hi) in borrowed buf without consuming unique ownership.
+  (def- resum-range ((buf &f64-vec) (lo i64) (hi i64) (vs f64) (es f64)) -> (values f64 f64)
     (if (fx>= lo hi) (values vs es)
       (let ((k (fxshl lo 2)))
         (resum-range buf (fx+ lo 1) hi (f64+ vs (f64-vec-ref buf (fx+ k 2))) (f64+ es (f64-vec-ref buf (fx+ k 3)))))))
@@ -636,18 +636,27 @@
            (ne (if (fx= (fxand fl 8) 0) ne0 (fxshl ne0 1))))
       (quad-make-result (f64* sgn val) err ne (i32-vec-ref ib 0) conv status)))
 
-  ;; Selects the best finite result at QAGS termination after re-summing both active and held intervals.
-  (def- qags-finalize ((buf f64-vec) (bcap i64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
-    -> (r/Result QuadResult str)
+  ;; Re-sums value and error totals across both active and held QAGS heap regions.
+  (def- qags-resum ((buf &f64-vec) (bcap i64) (ib (&i32-vec 16))) -> (values f64 f64)
     (bind ((v1 f64) (e1 f64)) (resum-range buf 0 (i32-vec-ref ib 1) 0.0 0.0)
-      (bind ((sum-v f64) (sum-e f64)) (resum-range buf (fx- bcap (i32-vec-ref ib 2)) bcap v1 e1)
-        (let* ((rb (f64-vec-ref wb 62)) (eb (f64-vec-ref wb 63))
-               (csgn (not (fx= (fxand (i32-vec-ref ib 15) 1) 0)))
-               (ext-ok (and (fin rb) (fin eb) (f64< eb sum-e)
-                            (not (and conv (extrap-divergent? rb sum-v sum-e (f64-vec-ref wb 70) csgn)))))
-               (val (if ext-ok rb sum-v))
-               (err (if ext-ok eb sum-e)))
-          (qags-emit val err wb ib conv status)))))
+      (resum-range buf (fx- bcap (i32-vec-ref ib 2)) bcap v1 e1)))
+
+  ;; Selects the best finite QAGS result from already re-summed heap totals (sum-v, sum-e).
+  (def- qags-finalize-sum ((sum-v f64) (sum-e f64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
+    -> (r/Result QuadResult str)
+    (let* ((rb (f64-vec-ref wb 62)) (eb (f64-vec-ref wb 63))
+           (csgn (not (fx= (fxand (i32-vec-ref ib 15) 1) 0)))
+           (ext-ok (and (fin rb) (fin eb) (f64< eb sum-e)
+                        (not (and conv (extrap-divergent? rb sum-v sum-e (f64-vec-ref wb 70) csgn)))))
+           (val (if ext-ok rb sum-v))
+           (err (if ext-ok eb sum-e)))
+      (qags-emit val err wb ib conv status)))
+
+  ;; Selects the best finite result at QAGS termination after re-summing both active and held intervals.
+  (def- qags-finalize ((buf &f64-vec) (bcap i64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
+    -> (r/Result QuadResult str)
+    (bind ((sum-v f64) (sum-e f64)) (qags-resum buf bcap ib)
+      (qags-finalize-sum sum-v sum-e wb ib conv status)))
 
   ;; Copies held slots from old-cap back region into new-cap back region during dynamic heap growth.
   (def- copy-held-hi ((dst !f64-vec) (src f64-vec) (i i64) (dsz i64) (old-cap i64) (new-cap i64)) -> !f64-vec
@@ -740,7 +749,19 @@
                                                 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ,ib 0 n1#)
                                                   1 (fx+ ,hsz 1)) 2 ,dsz1) 3 nev1#) 7 ir1#) 8 ir2#) 9 ir3#) 10 ierro1#)))
                    (cond
-                     ((fle esum1# ebnd#) (qags-finalize buf2# ncap# wb3# ib1# t 'ok))
+                     ((fle esum1# ebnd#)
+                      (bind ((sv# f64) (se# f64)) (qags-resum buf2# ncap# ib1#)
+                        (let ((ebt# (fmax2 (f64-vec-ref wb3# 68)
+                                      (f64* (f64-vec-ref wb3# 69) (if (f64< sv# 0.0) (f64- 0.0 sv#) sv#)))))
+                          (cond
+                            ((fle se# ebt#) (qags-finalize-sum sv# se# wb3# ib1# t 'ok))
+                            ((or (fx>= (fx+ ir1# ir2#) 10) (fx>= ir3# 20)) (qags-finalize-sum sv# se# wb3# ib1# nil 'roundoff))
+                            ((fx>= n1# cap#) (qags-finalize-sum sv# se# wb3# ib1# nil 'max-subdiv))
+                            ((fx> (fx+ nev1# 42) max-ev#) (qags-finalize-sum sv# se# wb3# ib1# nil 'max-evals))
+                            (t (let* ((erl# (if (fx= ,dsz1 0) se# (f64-vec-ref wb3# 64)))
+                                      ((wb4# (!f64-vec 80))
+                                       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set wb3# 60 sv#) 61 se#) 64 erl#) 65 ebt#)))
+                                 (qags-loop ,panel buf2# ncap# wb4# ib1#)))))))
                      ((or (fx>= (fx+ ir1# ir2#) 10) (fx>= ir3# 20)) (qags-finalize buf2# ncap# wb3# ib1# nil 'roundoff))
                      ((fx>= n1# cap#) (qags-finalize buf2# ncap# wb3# ib1# nil 'max-subdiv))
                      ((fx> (fx+ nev1# 42) max-ev#) (qags-finalize buf2# ncap# wb3# ib1# nil 'max-evals))
@@ -891,7 +912,14 @@
   ;; Exported thin wrappers backing direct zero-boxing define-qags / define-qagi-both expansions.
   (def quad-qags-emit ((val f64) (err f64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
     -> (r/Result QuadResult str) (qags-emit val err wb ib conv status))
-  (def quad-qags-finalize ((buf f64-vec) (bcap i64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
+  (def quad-qags-resum ((buf &f64-vec) (bcap i64) (ib (&i32-vec 16))) -> (values f64 f64)
+    (let ((cap (fxshr (f64-vec-len buf) 2)) (hsz (i32-vec-ref ib 1)) (dsz (i32-vec-ref ib 2)))
+      (if (or (fx< bcap 0) (fx> bcap cap) (fx< hsz 0) (fx< dsz 0) (fx> hsz bcap) (fx> dsz (fx- bcap hsz)))
+        (values 0.0 (f64/ 1.0 0.0))
+        (qags-resum buf bcap ib))))
+  (def quad-qags-finalize-sum ((sum-v f64) (sum-e f64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
+    -> (r/Result QuadResult str) (qags-finalize-sum sum-v sum-e wb ib conv status))
+  (def quad-qags-finalize ((buf &f64-vec) (bcap i64) (wb (&f64-vec 80)) (ib (&i32-vec 16)) (conv bool) (status sym))
     -> (r/Result QuadResult str) (qags-finalize buf bcap wb ib conv status))
   (def quad-qags-extrap-div? ((result f64) (area f64) (errsum f64) (defabs f64) (const-sgn bool)) -> bool
     (extrap-divergent? result area errsum defabs const-sgn))
@@ -1148,7 +1176,21 @@
                                                                (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set __qags_ib 0 __qags_n1)
                                                                  1 (fx+ __qags_hsz 1)) 2 __qags_dsz) 3 __qags_nev1) 7 __qags_ir1) 8 __qags_ir2) 9 __qags_ir3) 10 __qags_ier1)))
                             (cond
-                              (,(fle-ex '__qags_es1 '__qags_eb) (quad_gk/quad-qags-finalize __qags_b2 __qags_nc __qags_wb3 __qags_ib1 t 'ok))
+                              (,(fle-ex '__qags_es1 '__qags_eb)
+                               (bind ((__qags_sv f64) (__qags_se f64)) (quad_gk/quad-qags-resum __qags_b2 __qags_nc __qags_ib1)
+                                 (let* ((__qags_rt2 (f64* (f64-vec-ref __qags_wb3 69)
+                                                      (if (f64< __qags_sv 0.0) (f64- 0.0 __qags_sv) __qags_sv)))
+                                        (__qags_ebt (if (f64> __qags_at __qags_rt2) __qags_at __qags_rt2)))
+                                   (cond
+                                     (,(fle-ex '__qags_se '__qags_ebt) (quad_gk/quad-qags-finalize-sum __qags_sv __qags_se __qags_wb3 __qags_ib1 t 'ok))
+                                     ((or (fx>= (fx+ __qags_ir1 __qags_ir2) 10) (fx>= __qags_ir3 20))
+                                      (quad_gk/quad-qags-finalize-sum __qags_sv __qags_se __qags_wb3 __qags_ib1 nil 'roundoff))
+                                     ((fx>= __qags_n1 __qags_cap) (quad_gk/quad-qags-finalize-sum __qags_sv __qags_se __qags_wb3 __qags_ib1 nil 'max-subdiv))
+                                     ((fx> (fx+ __qags_nev1 ,ep2) __qags_mev) (quad_gk/quad-qags-finalize-sum __qags_sv __qags_se __qags_wb3 __qags_ib1 nil 'max-evals))
+                                     (t (let* ((__qags_erl (if (fx= __qags_dsz 0) __qags_se (f64-vec-ref __qags_wb3 64)))
+                                               ((__qags_wb4 (!f64-vec 80))
+                                                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qags_wb3 60 __qags_sv) 61 __qags_se) 64 __qags_erl) 65 __qags_ebt)))
+                                          (,fn-loop ,@fnames __qags_b2 __qags_nc __qags_wb4 __qags_ib1)))))))
                               ((or (fx>= (fx+ __qags_ir1 __qags_ir2) 10) (fx>= __qags_ir3 20)) (quad_gk/quad-qags-finalize __qags_b2 __qags_nc __qags_wb3 __qags_ib1 nil 'roundoff))
                               ((fx>= __qags_n1 __qags_cap) (quad_gk/quad-qags-finalize __qags_b2 __qags_nc __qags_wb3 __qags_ib1 nil 'max-subdiv))
                               ((fx> (fx+ __qags_nev1 ,ep2) __qags_mev) (quad_gk/quad-qags-finalize __qags_b2 __qags_nc __qags_wb3 __qags_ib1 nil 'max-evals))
@@ -1505,42 +1547,59 @@
           (qagp-coarse f kn (fx+ i 1) m (f64-vec-set vs i v) (f64-vec-set es i e)
             (f64+ tot-v v) (f64+ tot-e e))))))
 
-  ;; Refines each breakpoint segment with QAGS using cancellation-aware tolerances and shared budgets.
+  ;; Refines each breakpoint segment with QAGS using cancellation-aware tolerances, strict shared budgets,
+  ;; and bounded re-refinement when the coarse scale overestimated the true integral magnitude.
   (def- qagp-refine ((f QuadFn) (kn f64-vec) (vs f64-vec) (es f64-vec) (i i64) (m i64)
-                     (atol f64) (rtol f64) (scale-v f64) (rem-sub i64) (rem-ev i64) (lim QuadLimits)
-                     (tot-v f64) (tot-e f64) (tot-ev i64) (tot-sub i64) (all-ok bool) (worst-st sym))
+                     (atol f64) (rtol f64) (scale-v f64) (cap i64) (rem-ev i64) (lim QuadLimits)
+                     (tot-v f64) (tot-e f64) (tot-ev i64) (tot-sub i64) (all-ok bool) (worst-st sym) (pass i64))
     -> (r/Result QuadResult str)
     (if (fx>= i m)
-      (let* ((ebnd (fmax2 atol (f64* rtol (ab tot-v))))
-             (ok (and all-ok (fle tot-e ebnd))))
-        (quad-make-result tot-v tot-e tot-ev tot-sub ok (if ok 'ok worst-st)))
+      (let* ((av (ab tot-v))
+             (ebnd (fmax2 atol (f64* rtol av)))
+             (ok (and all-ok (fle tot-e ebnd)))
+             (rem-sub (fx- cap tot-sub))
+             (tighter (or (f64< av scale-v) (and (f64= scale-v 0.0) (f64> av 0.0)))))
+        (if (and (not ok) all-ok tighter (fx< pass 4) (fx>= rem-sub 2) (fx>= rem-ev 63))
+          (qagp-refine f kn vs es 0 m atol rtol av cap rem-ev lim
+            0.0 0.0 tot-ev tot-sub t 'max-subdiv (fx+ pass 1))
+          (let ((st (cond (ok 'ok)
+                          ((not all-ok) worst-st)
+                          ((fx< rem-sub 2) 'max-subdiv)
+                          ((fx< rem-ev 63) 'max-evals)
+                          (t 'max-subdiv))))
+            (quad-make-result tot-v tot-e tot-ev tot-sub ok st))))
       (let* ((a (f64-vec-ref kn i)) (b (f64-vec-ref kn (fx+ i 1)))
              (v0 (f64-vec-ref vs i)) (e0 (f64-vec-ref es i))
              (seg-atol (f64/ (fmax2 atol (f64* (f64* 0.5 rtol) scale-v)) (f64 m)))
-             (seg-tol (fmax2 seg-atol (f64* rtol (fmin2 (ab v0) scale-v)))))
+             (seg-rtol (if (f64> seg-atol 0.0) 0.0 rtol))
+             (seg-tol (if (f64> seg-atol 0.0) seg-atol (f64* rtol (ab v0)))))
         (if (fle e0 seg-tol)
-          (qagp-refine f kn vs es (fx+ i 1) m atol rtol scale-v rem-sub rem-ev lim
-            (f64+ tot-v v0) (f64+ tot-e e0) tot-ev (fx+ tot-sub 1) all-ok worst-st)
-          (let* ((left-segs (fx- m i))
-                 (sub-bud (fx+ 1 (fx- rem-sub left-segs)))
-                 (ev-bud (fx- rem-ev (fx* 21 (fx- left-segs 1)))))
-            (if (or (fx< sub-bud 1) (fx< ev-bud 21))
-              (qagp-refine f kn vs es (fx+ i 1) m atol rtol scale-v rem-sub rem-ev lim
-                (f64+ tot-v v0) (f64+ tot-e e0) tot-ev (fx+ tot-sub 1) nil
-                (if (fx< sub-bud 1) 'max-subdiv 'max-evals))
-              (match (quad-limits sub-bud ev-bud (quad-limits-max-lanes lim))
+          (qagp-refine f kn vs es (fx+ i 1) m atol rtol scale-v cap rem-ev lim
+            (f64+ tot-v v0) (f64+ tot-e e0) tot-ev tot-sub all-ok worst-st pass)
+          (let* ((max-ln (to-fx (quad-limits-max-lanes lim)))
+                 (rem-sub (fx- cap tot-sub))
+                 (sub-raw (if (fx= pass 0) (fx+ 1 rem-sub) rem-sub))
+                 (ln-sub (fx/ max-ln 4))
+                 (sub-bud (if (fx< sub-raw ln-sub) sub-raw ln-sub))
+                 (ev-bud rem-ev))
+            (if (or (fx< sub-bud 2) (fx< ev-bud 63))
+              (qagp-refine f kn vs es (fx+ i 1) m atol rtol scale-v cap rem-ev lim
+                (f64+ tot-v v0) (f64+ tot-e e0) tot-ev tot-sub nil
+                (if (fx< sub-bud 2) 'max-subdiv 'max-evals) pass)
+              (match (quad-limits sub-bud ev-bud max-ln)
                 ((r/Err e) (r/Err e))
                 ((r/Ok sub-lim)
-                 (match (quad-qags f a b seg-atol rtol sub-bud sub-lim)
+                 (match (quad-qags f a b seg-atol seg-rtol sub-bud sub-lim)
                    ((r/Err e) (r/Err e))
                    ((r/Ok qr)
                     (let* ((qv (quad-result-value qr)) (qe (quad-result-abserr qr))
                            (qev (to-fx (quad-result-neval qr))) (qsub (to-fx (quad-result-nsub qr)))
-                           (qok (quad-result-converged? qr)) (qst (quad-result-status qr)))
-                      (qagp-refine f kn vs es (fx+ i 1) m atol rtol scale-v
-                        (fx- rem-sub qsub) (fx- rem-ev qev) lim
-                        (f64+ tot-v qv) (f64+ tot-e qe) (fx+ tot-ev qev) (fx+ tot-sub qsub)
-                        (and all-ok qok) (if qok worst-st qst)))))))))))))
+                           (qok (quad-result-converged? qr)) (qst (quad-result-status qr))
+                           (dsub (if (fx= pass 0) (fx- qsub 1) qsub)))
+                      (qagp-refine f kn (f64-vec-set vs i qv) (f64-vec-set es i qe) (fx+ i 1) m
+                        atol rtol scale-v cap (fx- rem-ev qev) lim
+                        (f64+ tot-v qv) (f64+ tot-e qe) (fx+ tot-ev qev) (fx+ tot-sub dsub)
+                        (and all-ok qok) (if qok worst-st qst) pass))))))))))))
 
   ;; Adaptive quadrature with user-supplied interior breakpoints/singularities (QUADPACK QAGP).
   (def (quad-qagp a) ((f QuadFn) (a f64) (b f64) (points f64-vec) (atol f64) (rtol f64)
@@ -1593,7 +1652,7 @@
                           (quad-make-result (if flip (f64- 0.0 cv) cv) ce (fx* 21 m) m t 'ok)
                           (let (((lim QuadLimits) (narrow raw-lim)))
                             (match (qagp-refine f kn vs es 0 m atol rtol (ab cv) cap (fx- max-ev (fx* 21 m)) lim
-                                     0.0 0.0 (fx* 21 m) 0 t 'max-subdiv)
+                                     0.0 0.0 (fx* 21 m) m t 'max-subdiv 0)
                               ((r/Err e) (r/Err e))
                               ((r/Ok qr)
                                (if flip
