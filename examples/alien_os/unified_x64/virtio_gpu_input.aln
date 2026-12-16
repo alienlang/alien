@@ -7,7 +7,7 @@
   '(;; Submits one VirtIO-GPU 2D controlq command/response chain (2 descriptors: cmd RO, resp RW).
     ;; Returns 0 on success or -1 on out-of-range queue/descriptor parameters.
     (def vgpu_submit_cmd ((q (slice u8 mut)) (cmd_pa i64) (cmd_len i64) (resp_pa i64) (resp_len i64)) -> i64
-      (if (or (< (len q) K-VQ-LEN) (< cmd_pa 0) (< resp_pa 0)) (return -1))
+      (if (or (< (len q) K-VQ-LEN) (<= cmd_pa 0) (<= resp_pa 0)) (return -1))
       (if (or (< cmd_len 24) (> cmd_len 512) (< resp_len 24) (> resp_len 512)) (return -1))
       (let* ((a i64 (call-leaf vq_desc q 0 cmd_pa cmd_len 65537))
              (b i64 (call-leaf vq_desc q 1 resp_pa resp_len 2)))
@@ -38,7 +38,7 @@
 
     ;; Posts one 8-byte VirtIO-Input event buffer descriptor (device-writable) on eventq head 0.
     (def vinp_post_event ((q (slice u8 mut)) (evt_pa i64)) -> i64
-      (if (or (< (len q) K-VQ-LEN) (< evt_pa 0)) (return -1))
+      (if (or (< (len q) K-VQ-LEN) (<= evt_pa 0)) (return -1))
       (let ((d i64 (call-leaf vq_desc q 0 evt_pa 8 2)))
         (if (!= d 0) (return -1))
         (return (call-leaf vq_publish q 0))))

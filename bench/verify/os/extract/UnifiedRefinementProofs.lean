@@ -955,8 +955,12 @@ theorem vgpu_submit_cmd_fail_closed (q : Slice) (cmd_pa cmd_len resp_pa resp_len
   unfold vgpu_submit_cmd
   rcases hbad with h1 | h2 | h3 | h4 | h5 | h6 | h7
   · simp only [h1, Bool.true_or, ↓reduceIte]
-  · simp only [h2, Bool.true_or, Bool.or_true, ↓reduceIte]
-  · simp only [h3, Bool.or_true, ↓reduceIte]
+  · have h2le : BitVec.sle cmd_pa (0 : W) = true := by
+      rw [BitVec.sle_eq_decide]; rw [BitVec.slt_eq_decide] at h2; exact decide_eq_true (Int.le_of_lt (of_decide_eq_true h2))
+    simp only [h2le, Bool.true_or, Bool.or_true, ↓reduceIte]
+  · have h3le : BitVec.sle resp_pa (0 : W) = true := by
+      rw [BitVec.sle_eq_decide]; rw [BitVec.slt_eq_decide] at h3; exact decide_eq_true (Int.le_of_lt (of_decide_eq_true h3))
+    simp only [h3le, Bool.or_true, ↓reduceIte]
   · split
     · rfl
     · simp only [h4, Bool.true_or, ↓reduceIte]
@@ -1474,7 +1478,26 @@ theorem vinp_post_event_fail_closed (q : Slice) (evt_pa : W)
   unfold vinp_post_event
   rcases hbad with h1 | h2
   · simp only [h1, Bool.true_or, ↓reduceIte]
-  · simp only [h2, Bool.or_true, ↓reduceIte]
+  · have h2le : BitVec.sle evt_pa (0 : W) = true := by
+      rw [BitVec.sle_eq_decide]; rw [BitVec.slt_eq_decide] at h2; exact decide_eq_true (Int.le_of_lt (of_decide_eq_true h2))
+    simp only [h2le, Bool.or_true, ↓reduceIte]
+
+/-- `vinp_post_event` fails closed without mutating `q` on a null physical DMA address (`evt_pa = 0`). -/
+theorem vinp_post_event_rejects_null_pa (q : Slice) :
+    vinp_post_event q (0 : W) = some ((-1 : W), q) := by
+  unfold vinp_post_event
+  have h0 : BitVec.sle (0 : W) (0 : W) = true := by decide
+  simp only [h0, Bool.or_true, ↓reduceIte]
+
+/-- `vgpu_submit_cmd` fails closed without mutating `q` on a null command or response physical DMA address. -/
+theorem vgpu_submit_cmd_rejects_null_pa (q : Slice) (cmd_pa cmd_len resp_pa resp_len : W)
+    (hnull : cmd_pa = (0 : W) ∨ resp_pa = (0 : W)) :
+    vgpu_submit_cmd q cmd_pa cmd_len resp_pa resp_len = some ((-1 : W), q) := by
+  unfold vgpu_submit_cmd
+  have h0 : BitVec.sle (0 : W) (0 : W) = true := by decide
+  rcases hnull with rfl | rfl
+  · simp only [h0, Bool.true_or, Bool.or_true, ↓reduceIte]
+  · simp only [h0, Bool.or_true, ↓reduceIte]
 
 /-- `vinp_poll_event` fails closed (`-2`) without mutating `q` on a truncated ring (`q.len < 1024`). -/
 theorem vinp_poll_event_short_ring_fails (q : Slice)
