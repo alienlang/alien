@@ -2301,6 +2301,168 @@
            (xav-a64-csp-strict-tbls rt-a) rt-a 0)
          (if (null okp) errp np))))))
 
+;; Build an A-CSP dump exercising chained `l.select` with CSE-shared `h.const t`/`h.const nil` registers (`mode`: `'ok`,
+;; `'wrong-const`, or `'wrong-outer`).
+(def- xav-a64-csp-lsel-cse-dump ((fname str) (mode sym)) -> list
+  (list 'xa-air-a64-mir-dump-v2 "a64-lsel-cse" nil
+    (list 'air-module 'm
+      (list 'func (string-to-symbol fname) '((a val) (x i64)) '-> '(val) '(attrs)
+        '(block entry ((a val) (x i64))
+          (= (vt1 val) (h.const t))
+          (= (vn1 val) (h.const nil))
+          (= (vz val) (h.const (i 0)))
+          (= (vt2 val) (h.const t))
+          (= (vn2 val) (h.const nil))
+          (= (c1 b1) (l.eq x (i 8)))
+          (= (s1 val) (l.select c1 vt1 vn2))
+          (= (c2 b1) (l.eq x (i 16)))
+          (= (s2 val) (l.select c2 vt2 vn2))
+          (= (c3 b1) (l.eq x (i 24)))
+          (= (s3 val) (l.select c3 s1 s2))
+          (ret s3))))
+    (list (list fname 0 0 nil
+            (list (list 'lbl fname)
+              '(adr-ldr-x 2 "rt_val_t") '(movz 4 7 0) '(movz 5 0 0)
+              '(cmp-i 1 8) (if (eq mode 'wrong-const) '(csel 0 2 5 "eq") '(csel 0 2 4 "eq"))
+              '(cmp-i 1 16) (if (eq mode 'wrong-const) '(csel 3 2 5 "eq") '(csel 3 2 4 "eq"))
+              '(cmp-i 1 24) (if (eq mode 'wrong-outer) '(csel 0 0 2 "eq") '(csel 0 0 3 "eq"))
+              '(cmp-i 0 7) '(ret))
+            nil
+            (list 'ev 1
+              (list 'csp-v1 0 -1
+                (list 'imap (list 'fn fname)
+                  '(0 0 main 1 2) '(0 1 main 2 3) '(0 2 main 3 4) '(0 3 main 4 4) '(0 4 main 4 4)
+                  '(0 5 main 4 5) '(0 6 main 5 6) '(0 7 main 6 7) '(0 8 main 7 8)
+                  '(0 9 main 8 9) '(0 10 main 9 10) '(0 11 main 10 12))
+                '(def ("vt1" ((main 1 0)) "x2") ("vn1" ((main 2 0)) "x4") ("vz" ((main 3 0)) "x5")
+                  ("s1" ((main 5 0)) "x0") ("s2" ((main 7 0)) "x3") ("s3" ((main 9 0)) "x0"))
+                '(use) '(calls))
+              (list 'air-fn fname)
+              '(tier2-v1 (sig (params val i64) (rets val) legacy)
+                (layout (0 val gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))))))
+
+;; Build an A-CSP dump exercising a `dup` anchor on a fused `l.mul.ovf`+`br` terminator (`mode`: `'ok`, `'non-ovf`,
+;; or `'unfused`).
+(def- xav-a64-csp-ovf-dup-dump ((fname str) (mode sym)) -> list
+  (let ((air-op (if (eq mode 'non-ovf) 'l.add 'l.mul.ovf))
+        (unf (eq mode 'unfused))
+        (s0 (if (eq mode 'unfused) 15 12)))
+    (list 'xa-air-a64-mir-dump-v2 "a64-ovf-dup" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol fname) '((a val) (x i64)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val) (x i64))
+            (if (eq mode 'non-ovf)
+              '(= (m i64) (l.add x (i 8)))
+              (list '= '((m i64) (ov b1)) (list air-op 'x '(i 8))))
+            (if (eq mode 'non-ovf) '(jump b2) '(br ov b1 b2)))
+          '(block b1 () (attrs cold) (ret a))
+          '(block b2 () (attrs cold)
+            (= (r val) (call.rt (sym rt_b_cons) a a))
+            (= (sh i64) (l.sub m (i 8)))
+            (= (fv val) (l.fix.word sh) (attr tag0 t))
+            (ret fv))))
+      (list (list fname 2 48 t
+              (list (list 'lbl fname)
+                '(ubfm 16 1 61 60) '(cmp-r-asr 1 16 3) '(mov-rr 8 16)
+                '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                '(b ".Lb2")
+                '(lbl ".Lm")
+                '(ubfm 16 1 61 60) '(cmp-r-asr 1 16 3) '(mov-rr 8 16)
+                '(bcond "ne" ".Lb1")
+                '(lbl ".Lb2")
+                '(stur-x 8 29 -32) '(stur-x 0 29 -24) '(mov-rr 1 0) '(bl "rt_b_cons")
+                '(ldur-x 8 29 -32) '(ldur-x 0 29 -24) '(movz 16 7 0) '(stur-x 16 29 -24)
+                '(sub-i 0 8 8) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                '(lbl ".Lb1") '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+              nil
+              (list 'ev 1
+                (list 'csp-v1 2 10
+                  (append (list 'imap (list 'fn fname))
+                    (if unf '((0 0 (dup 1) 1 3) (0 1 (dup 1) 3 4)) '((0 1 (dup 1) 1 4)))
+                    (list '(-1 -1 (pro) 4 12)
+                      (list 0 0 'main 12 s0) (list 0 1 'main s0 17)
+                      '(2 0 main 17 26) '(2 1 main 26 27) '(2 2 main 27 27) '(2 3 main 27 31)
+                      '(1 0 main 31 36)))
+                  (list 'def (list "m" (list '(dup 3 0 "x8") (list 'main (if unf 13 15) 0)) (if unf "x16" "x8"))
+                    '("r" ((main 21 0)) "x0") '("sh" ((main 26 0)) "x0") '("fv" ((main -1 0)) "=sh"))
+                  '(use) '(calls (21 (air 2 0 main) 1))
+                  '(site 21 (plan ("x0" val -24) ("x8" raw -32))))
+                (list 'air-fn fname)
+                '(tier2-v1 (sig (params val i64) (rets val) legacy)
+                  (layout (0 val gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build an A-CSP dump for fused `l.shl`+`l.add` spilling its result to a raw slot before `l.fix.word (attr tag0 t)`
+;; spills it into a GC slot across a cold call (`good-p` anchors `sum`; `nil` mis-anchors the fused shift `sh`).
+(def- xav-a64-csp-fused-spill-dump ((fname str) (good-p bool)) -> list
+  (list 'xa-air-a64-mir-dump-v2 "a64-fused-spill" nil
+    (list 'air-module 'm
+      (list 'func (string-to-symbol fname) '((x i64)) '-> '(val) '(attrs)
+        '(block entry ((x i64))
+          (= (bv val) (h.const (i 2)))
+          (= (b i64) (l.val.bits bv))
+          (jump b0 (i 0)))
+        '(block b0 ((k i64))
+          (= (sh i64) (l.shl k (i 2)))
+          (= (sum i64) (l.add b sh))
+          (= (k2 i64) (l.add k (i 8)))
+          (= (done b1) (l.eq x (i 0)))
+          (br done b1 (b0 k2)))
+        '(block b1 () (attrs cold)
+          (= (fv val) (l.fix.word sum) (attr tag0 t))
+          (= (r val) (call.rt (sym rt_b_cons) fv fv))
+          (ret fv))))
+    (list (list fname 2 48 t
+            (list (list 'lbl fname)
+              '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+              '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+              '(movz 2 16 0) '(movz 3 0 0)
+              '(lbl ".Lb0") '(add-r-lsl 16 2 3 2) '(stur-x 16 29 -32) '(add-i 3 3 8) '(cbnz 0 ".Lb0")
+              '(lbl ".Lb1")
+              '(ldur-x 1 29 -32) '(stur-x 1 29 -24) '(mov-rr 0 1) '(bl "rt_b_cons")
+              '(ldur-x 1 29 -24) '(movz 16 7 0) '(stur-x 16 29 -24)
+              '(mov-rr 0 1) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+            nil
+            (list 'ev 1
+              (list 'csp-v1 2 7
+                (list 'imap (list 'fn fname)
+                  '(-1 -1 (pro) 1 8)
+                  '(0 0 main 8 9) '(0 1 main 9 9) '(0 2 main 9 10)
+                  '(1 0 main 10 13) '(1 1 main 13 13) '(1 2 main 13 14) '(1 3 main 14 14) '(1 4 main 14 15)
+                  '(2 0 main 15 17) '(2 1 main 17 23) '(2 2 main 23 28))
+                (list 'def '("k" ((main -2 0)) "x3") '("bv" ((main 8 0)) "x2") '("b" ((main -1 0)) "=bv")
+                  (list (if good-p "sum" "sh") '((main 11 0)) "x16") '("k2" ((main 13 0)) "x3")
+                  '("fv" ((main 16 0)) "x1") '("r" ((main 19 0)) "x0"))
+                '(use) '(calls (19 (air 2 1 main) 1))
+                '(site 19 (plan ("x1" val -24))))
+              (list 'air-fn fname)
+              '(tier2-v1 (sig (params i64) (rets val) legacy)
+                (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+
+;; Positive fixtures for CSE-shared `l.select` constant chains, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+(def- xav-a64-csp-pos-lsel-ovf-cases () -> list
+  (list
+    (list "a64-csp-pos-lsel-cse-const-chain" nil (xav-a64-csp-lsel-cse-dump "xfn_lcse_p1" 'ok))
+    (list "a64-csp-pos-ovf-br-dup-anchor" nil (xav-a64-csp-ovf-dup-dump "xfn_ovfd_p1" 'ok))
+    (list "a64-csp-pos-fused-spill-tag0-gc-slot" nil (xav-a64-csp-fused-spill-dump "xfn_fsp_p1" t))))
+
+;; Negative fixtures sealing CSE-shared `l.select` constants, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+(def- xav-a64-csp-neg-lsel-ovf-cases () -> list
+  (list
+    (list "a64-csp-neg-lsel-cse-wrong-const" nil
+      (xav-a64-csp-lsel-cse-dump "xfn_lcse_n1" 'wrong-const) "x0 read after a call clobbered it")
+    (list "a64-csp-neg-lsel-cse-wrong-outer-op" nil
+      (xav-a64-csp-lsel-cse-dump "xfn_lcse_n2" 'wrong-outer) "x0 read after a call clobbered it")
+    (list "a64-csp-neg-non-ovf-term-dup-anchor" nil
+      (xav-a64-csp-ovf-dup-dump "xfn_ovfd_n1" 'non-ovf)
+      "duplicate def anchor of m lies outside the duplicates of its AIR instruction")
+    (list "a64-csp-neg-unfused-ovf-term-dup-anchor" nil
+      (xav-a64-csp-ovf-dup-dump "xfn_ovfd_n2" 'unfused)
+      "duplicate def anchor of m lies outside the duplicates of its AIR instruction")
+    (list "a64-csp-neg-fused-spill-wrong-anchor" nil
+      (xav-a64-csp-fused-spill-dump "xfn_fsp_n1" nil)
+      "stur-x stores the raw i64 value sh into a GC slot")))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -2330,7 +2492,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2341,7 +2503,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (xav-a64-csp-pos-cases)))))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
