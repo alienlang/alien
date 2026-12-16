@@ -4225,14 +4225,31 @@ private fun xaAirRtW2pPoolG14(): Any? {
         "->",
         null,
         listOf(
-            "\$x9",
+            "\$x8",
             listOf(
                 "save_buf",
                 listOf("ptr->i64", listOf("alloca", 3088L)),
                 "jn",
-                listOf("load", "i64", listOf("i64->ptr", "job"), 8L)
+                listOf("load", "i64", listOf("i64->ptr", "job"), 8L),
+                "slim",
+                listOf("tc-load", "stack-limit"),
+                "can_steal",
+                listOf(
+                    "if",
+                    listOf(
+                        "or",
+                        listOf("==", "slim", 0L),
+                        listOf(
+                            "and",
+                            listOf("u<=", "slim", -8193L),
+                            listOf("u>", listOf("fp-get"), listOf("+", "slim", 8192L))
+                        )
+                    ),
+                    1L,
+                    0L
+                )
             ),
-            listOf("call-void", "rt_w2p_pool_enter_steal", "save_buf", 0L),
+            listOf("\$x12", "can_steal", listOf("call-void", "rt_w2p_pool_enter_steal", "save_buf", 0L)),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_done")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_job")), 0L, "job"),
             listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_gen")), 0L, 1L),
@@ -4247,15 +4264,22 @@ private fun xaAirRtW2pPoolG14(): Any? {
                 0L,
                 0L
             ),
-            listOf("call-void", "rt_w2p_pool_grow", listOf("-", "jn", 1L)),
             listOf(
-                "while",
-                listOf("==", 1L, 1L),
+                "\$x12",
+                "can_steal",
                 listOf(
-                    "\$x9",
-                    listOf("idx", listOf("xadd", "i64", listOf("i64->ptr", "job"), 16L, 1L)),
-                    listOf("if", listOf("u>=", "idx", "jn"), listOf("break")),
-                    listOf("call-void", "rt_pool_exec_task", "job", "idx")
+                    "progn",
+                    listOf("call-void", "rt_w2p_pool_grow", listOf("-", "jn", 1L)),
+                    listOf(
+                        "while",
+                        listOf("==", 1L, 1L),
+                        listOf(
+                            "\$x9",
+                            listOf("idx", listOf("xadd", "i64", listOf("i64->ptr", "job"), 16L, 1L)),
+                            listOf("if", listOf("u>=", "idx", "jn"), listOf("break")),
+                            listOf("call-void", "rt_pool_exec_task", "job", "idx")
+                        )
+                    )
                 )
             ),
             listOf(
@@ -4288,7 +4312,7 @@ private fun xaAirRtW2pPoolG14(): Any? {
                 )
             ),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_pool_l0_job")), 0L, 0L),
-            listOf("call-void", "rt_w2p_pool_exit_steal", "save_buf")
+            listOf("\$x12", "can_steal", listOf("call-void", "rt_w2p_pool_exit_steal", "save_buf"))
         )
     ), listOf("routine", "rt_b_pmap", listOf(listOf("fn", "val"), listOf("xs", "val")), "->", listOf("val"), listOf(
         "if",

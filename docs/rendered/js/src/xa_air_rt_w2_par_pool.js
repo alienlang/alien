@@ -4407,14 +4407,31 @@ function xaAirRtW2pPoolG14() {
     sym("->"),
     null,
     [
-      sym("$x9"),
+      sym("$x8"),
       [
         sym("save_buf"),
         [sym("ptr->i64"), [sym("alloca"), 3088n]],
         sym("jn"),
-        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8n]
+        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8n],
+        sym("slim"),
+        [sym("tc-load"), sym("stack-limit")],
+        sym("can_steal"),
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("=="), sym("slim"), 0n],
+            [
+              sym("and"),
+              [sym("u<="), sym("slim"), -8193n],
+              [sym("u>"), [sym("fp-get")], [sym("+"), sym("slim"), 8192n]]
+            ]
+          ],
+          1n,
+          0n
+        ]
       ],
-      [sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0n],
+      [sym("$x12"), sym("can_steal"), [sym("call-void"), "rt_w2p_pool_enter_steal", sym("save_buf"), 0n]],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_done"]], 0n, 0n],
       [
         sym("store-rel"),
@@ -4435,15 +4452,22 @@ function xaAirRtW2pPoolG14() {
         0n,
         0n
       ],
-      [sym("call-void"), "rt_w2p_pool_grow", [sym("-"), sym("jn"), 1n]],
       [
-        sym("while"),
-        [sym("=="), 1n, 1n],
+        sym("$x12"),
+        sym("can_steal"),
         [
-          sym("$x9"),
-          [sym("idx"), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("job")], 16n, 1n]],
-          [sym("if"), [sym("u>="), sym("idx"), sym("jn")], [sym("break")]],
-          [sym("call-void"), "rt_pool_exec_task", sym("job"), sym("idx")]
+          sym("progn"),
+          [sym("call-void"), "rt_w2p_pool_grow", [sym("-"), sym("jn"), 1n]],
+          [
+            sym("while"),
+            [sym("=="), 1n, 1n],
+            [
+              sym("$x9"),
+              [sym("idx"), [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("job")], 16n, 1n]],
+              [sym("if"), [sym("u>="), sym("idx"), sym("jn")], [sym("break")]],
+              [sym("call-void"), "rt_pool_exec_task", sym("job"), sym("idx")]
+            ]
+          ]
         ]
       ],
       [
@@ -4480,7 +4504,7 @@ function xaAirRtW2pPoolG14() {
         ]
       ],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_job"]], 0n, 0n],
-      [sym("call-void"), "rt_w2p_pool_exit_steal", sym("save_buf")]
+      [sym("$x12"), sym("can_steal"), [sym("call-void"), "rt_w2p_pool_exit_steal", sym("save_buf")]]
     ]
   ], [sym("routine"), "rt_b_pmap", [[sym("fn"), sym("val")], [sym("xs"), sym("val")]], sym("->"), [sym("val")], [
     sym("if"),

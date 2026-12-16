@@ -1437,7 +1437,7 @@
         ((equal opstr "h.catch-ret")
          (xa-be-x64-lower-term-catch-ret args loc-map vmap fr data-map st))
         ((equal opstr "trap")
-         (xa-be-x64-lower-term-trap args air-fn loc-map vmap fr data-map st))
+         (xa-be-x64-lower-term-trap bid args air-fn loc-map vmap fr data-map st))
         ((equal opstr "unreachable")
          (xa-be-x64-emit-trap-call "rt_err_type" fr st))
         (t (error (cat "Unknown AIR terminator: " opstr)))))))
@@ -1518,10 +1518,11 @@
                    '(2 11 9 24) '(1 0 7) '(60 11)))))))))
 
 ;; Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-(def xa-be-x64-lower-term-trap (args air-fn loc-map vmap fr data-map st)
+(def xa-be-x64-lower-term-trap (bid args air-fn loc-map vmap fr data-map st)
   (let ((kind (str (xa-air-v-op-arg1 (car args)))))
     (cond
-      ((equal kind "leaf_bail") (xa-be-x64-leaf-bail-lower data-map st))
+      ((equal kind "leaf_bail")
+       (xa-be-x64-leaf-bail-lower data-map (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks air-fn) bid)) st))
       ((equal kind "user")
        (let* ((targs (cdr args))
               (argc (xa-list-len targs))

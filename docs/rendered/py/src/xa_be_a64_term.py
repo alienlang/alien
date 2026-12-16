@@ -1682,12 +1682,12 @@ def xa_be_a64_lower_term(bid, term, next_bid, air_fn, ctx, st):
                     __th_3 = xa_be_a64_emit([sym("movz"), 11, tg, 0], __th_2)
                     return xa_be_a64_emit([sym("b"), "rt_tail_guard"], __th_3)
         else:
-            return xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr)
+            return xa_be_a64_lower_term_g2(st, bid, air_fn, opstr, args, data_map, loc_map, vmap, fr)
 
 # Dispatch group 2 of `xa-be-a64-lower-term` covering the `(equal opstr "h.catch-ret")` through `(equal opstr "unreachable")` arms, split out to
 # respect the function size cap; it also holds the original fallback.
 # local
-def xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr):
+def xa_be_a64_lower_term_g2(st, bid, air_fn, opstr, args, data_map, loc_map, vmap, fr):
     if al_equal(opstr, "h.catch-ret"):
         m = xa_list_len(args)
         if al_num_eq(m, 0):
@@ -1745,7 +1745,11 @@ def xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr):
     elif al_equal(opstr, "trap"):
         kind = xa_be_a64_op_str(xa_air_v_op_arg1(head(args)))
         if al_equal(kind, "leaf_bail"):
-            return xa_be_a64_leaf_bail_lower(data_map, st)
+            return xa_be_a64_leaf_bail_lower(
+                data_map,
+                xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), bid)),
+                st
+            )
         elif al_equal(kind, "user"):
             targs = tail(args)
             argc = xa_list_len(targs)

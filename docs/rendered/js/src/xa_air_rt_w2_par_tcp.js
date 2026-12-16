@@ -444,7 +444,11 @@ function xaAirRtW2pXferG2() {
         ],
         [
           sym("if"),
-          [sym("=="), sym("cap"), 32n],
+          [
+            sym("and"),
+            [sym("=="), sym("cap"), 32n],
+            [sym("!="), [sym("load"), sym("i64"), sym("stp"), 104n], 0n]
+          ],
           [
             sym("progn"),
             [sym("$x10"), sym("ncap"), 512n, sym("nt"), [sym("load"), sym("i64"), sym("stp"), 104n]],
@@ -1782,200 +1786,209 @@ function xaAirRtW2pXferG5() {
 /** Compact Wave 2 parallel transfer routines (part 6). */
 // local
 function xaAirRtW2pXferG6() {
-  return [[sym("routine"), "rt_w2p_xfer_pack_opt", [[sym("v"), sym("val")], [sym("allow_small"), sym("i64")]], sym("->"), [sym("i64"), sym("i64")], [sym("attrs"), sym("noguard")], [
-    sym("if"),
-    [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0n],
-    [sym("ret"), 0n, 4n]
-  ], [
-    sym("$x8"),
-    [
-      sym("vw"),
-      [sym("val->i64"), sym("v")],
-      sym("vtg"),
-      [sym("and"), sym("vw"), 7n],
-      sym("poa"),
-      [sym("if"), [sym("!="), sym("allow_small"), 0n], [sym("call"), "rt_w2p_poa_state"], 0n]
-    ],
+  return [[
+    sym("routine"),
+    "rt_w2p_xfer_pack_opt",
+    [[sym("v"), sym("val")], [sym("allow_small"), sym("i64")]],
+    sym("->"),
+    [sym("i64"), sym("i64")],
+    [sym("attrs"), sym("noguard")],
     [
       sym("if"),
-      [sym("or"), [sym("=="), sym("vtg"), 0n], [sym("=="), [sym("and"), sym("vtg"), 3n], 3n]],
-      [
-        sym("$x9"),
-        [sym("msg0"), [sym("call"), "rt_w2p_xf_small_msg", sym("poa"), sym("allow_small"), 24n]],
-        [sym("$x13"), sym("msg0"), [sym("ret"), 0n, 2n]],
-        [
-          sym("let"),
-          [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("msg0")]]],
-          [sym("$x3"), sym("mp"), 16n, 24n, 24n, sym("vw"), 32n, 0n, 40n, 0n],
-          [sym("ret"), sym("msg0"), 0n]
-        ]
-      ]
+      [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0n],
+      [sym("ret"), 0n, 4n]
     ],
     [
       sym("$x8"),
       [
-        sym("vobj"),
-        [sym("-"), sym("vw"), sym("vtg")],
-        sym("vhdr"),
-        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("vobj")], 0n],
-        sym("vsub"),
-        [sym("and"), sym("vhdr"), 248n],
-        sym("vtotb"),
-        [sym("shr"), sym("vhdr"), 8n]
+        sym("vw"),
+        [sym("val->i64"), sym("v")],
+        sym("vtg"),
+        [sym("and"), sym("vw"), 7n],
+        sym("poa"),
+        [sym("if"), [sym("!="), sym("allow_small"), 0n], [sym("call"), "rt_w2p_poa_state"], 0n]
       ],
       [
         sym("if"),
-        [
-          sym("and"),
-          [sym("=="), [sym("and"), sym("vhdr"), 1799n], 0n],
-          [sym("u>="), sym("vtotb"), 16n],
-          [sym("u<="), sym("vtotb"), 4048n],
-          [
-            sym("or"),
-            [sym("=="), sym("vsub"), 16n],
-            [sym("=="), sym("vsub"), 72n],
-            [sym("=="), sym("vsub"), 216n],
-            [sym("=="), sym("vsub"), 48n],
-            [sym("=="), sym("vsub"), 56n],
-            [sym("=="), sym("vsub"), 88n],
-            [sym("=="), sym("vsub"), 136n],
-            [sym("=="), sym("vsub"), 184n],
-            [sym("=="), sym("vsub"), 248n]
-          ]
-        ],
+        [sym("or"), [sym("=="), sym("vtg"), 0n], [sym("=="), [sym("and"), sym("vtg"), 3n], 3n]],
         [
           sym("$x9"),
-          [
-            sym("msg1"),
-            [sym("call"), "rt_w2p_xf_small_msg", sym("poa"), sym("allow_small"), [sym("+"), 24n, sym("vtotb")]]
-          ],
-          [sym("$x13"), sym("msg1"), [sym("ret"), 0n, 2n]],
+          [sym("msg0"), [sym("call"), "rt_w2p_xf_small_msg", sym("poa"), sym("allow_small"), 24n]],
+          [sym("$x13"), sym("msg0"), [sym("ret"), 0n, 2n]],
           [
             sym("let"),
-            [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("msg1")]]],
-            [
-              sym("memcpy"),
-              [sym("i64->ptr"), [sym("+"), sym("msg1"), 48n]],
-              [sym("i64->ptr"), sym("vobj")],
-              sym("vtotb")
-            ],
-            [
-              sym("$x3"),
-              sym("mp"),
-              16n,
-              [sym("+"), 24n, sym("vtotb")],
-              24n,
-              [sym("or"), sym("vtg"), -9223372036854775808n],
-              32n,
-              sym("vtotb"),
-              40n,
-              0n
-            ],
-            [sym("ret"), sym("msg1"), 0n]
+            [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("msg0")]]],
+            [sym("$x3"), sym("mp"), 16n, 24n, 24n, sym("vw"), 32n, 0n, 40n, 0n],
+            [sym("ret"), sym("msg0"), 0n]
           ]
         ]
       ],
       [
-        sym("$x16"),
+        sym("$x8"),
         [
-          sym("and"),
-          [sym("=="), [sym("and"), sym("vhdr"), 1799n], 0n],
-          [sym("u>"), sym("vtotb"), 4048n],
-          [sym("u<"), sym("vtotb"), 1048576n],
-          [
-            sym("or"),
-            [sym("=="), sym("vsub"), 16n],
-            [sym("=="), sym("vsub"), 56n],
-            [sym("=="), sym("vsub"), 88n],
-            [sym("=="), sym("vsub"), 136n],
-            [sym("=="), sym("vsub"), 184n],
-            [sym("=="), sym("vsub"), 248n]
-          ]
-        ],
-        "rt_w2p_xf_pack_medium",
-        sym("vobj"),
-        sym("vtg"),
-        sym("vtotb"),
-        sym("poa")
-      ],
-      [
-        sym("if"),
-        [
-          sym("and"),
-          [sym("=="), sym("vtg"), 5n],
-          [sym("=="), sym("vsub"), 104n],
-          [sym("=="), [sym("and"), sym("vhdr"), 1799n], 0n],
-          [sym("u>="), sym("vtotb"), 16n],
-          [sym("u<="), sym("vtotb"), 4048n]
+          sym("vobj"),
+          [sym("-"), sym("vw"), sym("vtg")],
+          sym("vhdr"),
+          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("vobj")], 0n],
+          sym("vsub"),
+          [sym("and"), sym("vhdr"), 248n],
+          sym("vtotb"),
+          [sym("shr"), sym("vhdr"), 8n]
         ],
         [
-          sym("$x8"),
+          sym("if"),
           [
-            sym("vlen"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("vobj")], 8n],
-            sym("fe"),
-            [sym("+"), 16n, [sym("shl"), sym("vlen"), 3n]]
+            sym("and"),
+            [sym("=="), [sym("and"), sym("vhdr"), 1799n], 0n],
+            [sym("u>="), sym("vtotb"), 16n],
+            [sym("u<="), sym("vtotb"), 4048n],
+            [
+              sym("or"),
+              [sym("=="), sym("vsub"), 16n],
+              [sym("=="), sym("vsub"), 72n],
+              [sym("=="), sym("vsub"), 216n],
+              [sym("=="), sym("vsub"), 48n],
+              [sym("=="), sym("vsub"), 56n],
+              [sym("=="), sym("vsub"), 88n],
+              [sym("=="), sym("vsub"), 136n],
+              [sym("=="), sym("vsub"), 184n],
+              [sym("=="), sym("vsub"), 248n]
+            ]
           ],
           [
-            sym("if"),
-            [sym("u<="), sym("fe"), sym("vtotb")],
+            sym("$x9"),
             [
-              sym("$x9"),
-              [sym("f"), 16n, sym("all_imm"), 1n],
+              sym("msg1"),
+              [sym("call"), "rt_w2p_xf_small_msg", sym("poa"), sym("allow_small"), [sym("+"), 24n, sym("vtotb")]]
+            ],
+            [sym("$x13"), sym("msg1"), [sym("ret"), 0n, 2n]],
+            [
+              sym("let"),
+              [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("msg1")]]],
               [
-                sym("while"),
-                [sym("u<"), sym("f"), sym("fe")],
-                [
-                  sym("$x9"),
-                  [sym("el"), [sym("$x6"), sym("vobj"), sym("f")]],
-                  [
-                    sym("$x11"),
-                    [
-                      sym("not"),
-                      [
-                        sym("or"),
-                        [sym("=="), [sym("and"), sym("el"), 7n], 0n],
-                        [sym("and"), [sym(">="), sym("el"), 0n], [sym("=="), [sym("and"), sym("el"), 3n], 3n]]
-                      ]
-                    ],
-                    [sym("set!"), sym("all_imm"), 0n],
-                    [sym("break")]
-                  ]
-                ],
-                [sym("$x23"), sym("f"), 8n]
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("msg1"), 48n]],
+                [sym("i64->ptr"), sym("vobj")],
+                sym("vtotb")
               ],
               [
-                sym("$x12"),
-                sym("all_imm"),
+                sym("$x3"),
+                sym("mp"),
+                16n,
+                [sym("+"), 24n, sym("vtotb")],
+                24n,
+                [sym("or"), sym("vtg"), -9223372036854775808n],
+                32n,
+                sym("vtotb"),
+                40n,
+                0n
+              ],
+              [sym("ret"), sym("msg1"), 0n]
+            ]
+          ]
+        ],
+        [
+          sym("$x16"),
+          [
+            sym("and"),
+            [sym("=="), [sym("and"), sym("vhdr"), 1799n], 0n],
+            [sym("u>"), sym("vtotb"), 4048n],
+            [sym("u<"), sym("vtotb"), 1048576n],
+            [
+              sym("or"),
+              [sym("=="), sym("vsub"), 16n],
+              [sym("=="), sym("vsub"), 56n],
+              [sym("=="), sym("vsub"), 88n],
+              [sym("=="), sym("vsub"), 136n],
+              [sym("=="), sym("vsub"), 184n],
+              [sym("=="), sym("vsub"), 248n]
+            ]
+          ],
+          "rt_w2p_xf_pack_medium",
+          sym("vobj"),
+          sym("vtg"),
+          sym("vtotb"),
+          sym("poa")
+        ],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("=="), sym("vtg"), 5n],
+            [sym("=="), sym("vsub"), 104n],
+            [sym("=="), [sym("and"), sym("vhdr"), 1799n], 0n],
+            [sym("u>="), sym("vtotb"), 16n],
+            [sym("u<="), sym("vtotb"), 4048n]
+          ],
+          [
+            sym("$x8"),
+            [
+              sym("vlen"),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), sym("vobj")], 8n],
+              sym("fe"),
+              [sym("+"), 16n, [sym("shl"), sym("vlen"), 3n]]
+            ],
+            [
+              sym("if"),
+              [sym("u<="), sym("fe"), sym("vtotb")],
+              [
+                sym("$x9"),
+                [sym("f"), 16n, sym("all_imm"), 1n],
                 [
-                  sym("$x9"),
+                  sym("while"),
+                  [sym("u<"), sym("f"), sym("fe")],
                   [
-                    sym("msg2"),
-                    [sym("call"), "rt_w2p_xf_small_msg", sym("poa"), sym("allow_small"), [sym("+"), 24n, sym("vtotb")]]
+                    sym("$x9"),
+                    [sym("el"), [sym("$x6"), sym("vobj"), sym("f")]],
+                    [
+                      sym("$x11"),
+                      [
+                        sym("not"),
+                        [
+                          sym("or"),
+                          [sym("=="), [sym("and"), sym("el"), 7n], 0n],
+                          [sym("and"), [sym(">="), sym("el"), 0n], [sym("=="), [sym("and"), sym("el"), 3n], 3n]]
+                        ]
+                      ],
+                      [sym("set!"), sym("all_imm"), 0n],
+                      [sym("break")]
+                    ]
                   ],
-                  [sym("$x13"), sym("msg2"), [sym("ret"), 0n, 2n]],
+                  [sym("$x23"), sym("f"), 8n]
+                ],
+                [
+                  sym("$x12"),
+                  sym("all_imm"),
                   [
-                    sym("let"),
-                    [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("msg2")]]],
+                    sym("$x9"),
                     [
-                      sym("memcpy"),
-                      [sym("i64->ptr"), [sym("+"), sym("msg2"), 48n]],
-                      [sym("i64->ptr"), sym("vobj")],
-                      sym("vtotb")
+                      sym("msg2"),
+                      [sym("call"), "rt_w2p_xf_small_msg", sym("poa"), sym("allow_small"), [sym("+"), 24n, sym("vtotb")]]
                     ],
+                    [sym("$x13"), sym("msg2"), [sym("ret"), 0n, 2n]],
                     [
-                      sym("$x3"),
-                      sym("mp"),
-                      16n,
-                      [sym("+"), 24n, sym("vtotb")],
-                      24n,
-                      [sym("or"), sym("vtg"), -9223372036854775808n],
-                      32n,
-                      sym("vtotb"),
-                      40n,
-                      0n
-                    ],
-                    [sym("ret"), sym("msg2"), 0n]
+                      sym("let"),
+                      [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("msg2")]]],
+                      [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), sym("msg2"), 48n]],
+                        [sym("i64->ptr"), sym("vobj")],
+                        sym("vtotb")
+                      ],
+                      [
+                        sym("$x3"),
+                        sym("mp"),
+                        16n,
+                        [sym("+"), 24n, sym("vtotb")],
+                        24n,
+                        [sym("or"), sym("vtg"), -9223372036854775808n],
+                        32n,
+                        sym("vtotb"),
+                        40n,
+                        0n
+                      ],
+                      [sym("ret"), sym("msg2"), 0n]
+                    ]
                   ]
                 ]
               ]
@@ -1983,61 +1996,159 @@ function xaAirRtW2pXferG6() {
           ]
         ]
       ]
+    ],
+    [
+      sym("let"),
+      [[sym("slim"), sym("i64"), [sym("tc-load"), sym("stack-limit")]]],
+      [
+        sym("if"),
+        [
+          sym("or"),
+          [sym("=="), sym("slim"), 0n],
+          [
+            sym("and"),
+            [sym("u<="), sym("slim"), -20481n],
+            [sym("u>"), [sym("fp-get")], [sym("+"), sym("slim"), 20480n]]
+          ]
+        ],
+        [sym("tailcall"), "rt_w2p_xf_pack_graph_big", sym("v"), sym("allow_small")],
+        [sym("tailcall"), "rt_w2p_xf_pack_graph_small", sym("v"), sym("allow_small")]
+      ]
     ]
   ], [
-    sym("let*"),
+    sym("routine"),
+    "rt_w2p_xf_pack_graph_big",
+    [[sym("v"), sym("val")], [sym("allow_small"), sym("i64")]],
+    sym("->"),
+    [sym("i64"), sym("i64")],
+    [sym("attrs"), sym("noguard")],
     [
+      sym("let*"),
       [
-        sym("$x2"),
-        sym("st"),
-        [sym("ptr->i64"), [sym("alloca"), 120n]],
-        sym("sbuf"),
-        [sym("ptr->i64"), [sym("alloca"), 4096n]],
-        sym("sht0"),
-        [sym("ptr->i64"), [sym("alloca"), 512n]],
-        sym("sht1"),
-        [sym("ptr->i64"), [sym("alloca"), 8192n]],
-        sym("sref"),
-        [sym("ptr->i64"), [sym("alloca"), 256n]]
+        [
+          sym("$x2"),
+          sym("st"),
+          [sym("ptr->i64"), [sym("alloca"), 120n]],
+          sym("sbuf"),
+          [sym("ptr->i64"), [sym("alloca"), 4096n]],
+          sym("sht0"),
+          [sym("ptr->i64"), [sym("alloca"), 512n]],
+          sym("sht1"),
+          [sym("ptr->i64"), [sym("alloca"), 8192n]],
+          sym("sref"),
+          [sym("ptr->i64"), [sym("alloca"), 256n]]
+        ],
+        [sym("stp"), sym("ptr"), [sym("i64->ptr"), sym("st")]]
       ],
-      [sym("stp"), sym("ptr"), [sym("i64->ptr"), sym("st")]],
-      [sym("$x2"), sym("root"), 0n, sym("scan"), 0n]
-    ],
+      [
+        sym("$x3"),
+        sym("stp"),
+        0n,
+        sym("sbuf"),
+        8n,
+        4096n,
+        16n,
+        0n,
+        24n,
+        sym("sht0"),
+        32n,
+        32n,
+        40n,
+        0n,
+        48n,
+        0n,
+        56n,
+        0n,
+        64n,
+        0n,
+        72n,
+        sym("sref"),
+        80n,
+        32n,
+        88n,
+        0n,
+        96n,
+        0n,
+        104n,
+        sym("sht1"),
+        112n,
+        0n
+      ],
+      [
+        sym("let-mv"),
+        [[sym("msg"), sym("i64")], [sym("status"), sym("i64")]],
+        [sym("call"), "rt_w2p_xf_pack_graph_run", sym("v"), sym("allow_small"), sym("st")],
+        [sym("ret"), sym("msg"), sym("status")]
+      ]
+    ]
+  ], [
+    sym("routine"),
+    "rt_w2p_xf_pack_graph_small",
+    [[sym("v"), sym("val")], [sym("allow_small"), sym("i64")]],
+    sym("->"),
+    [sym("i64"), sym("i64")],
+    [sym("attrs"), sym("noguard")],
     [
-      sym("$x3"),
-      sym("stp"),
-      0n,
-      sym("sbuf"),
-      8n,
-      4096n,
-      16n,
-      0n,
-      24n,
-      sym("sht0"),
-      32n,
-      32n,
-      40n,
-      0n,
-      48n,
-      0n,
-      56n,
-      0n,
-      64n,
-      0n,
-      72n,
-      sym("sref"),
-      80n,
-      32n,
-      88n,
-      0n,
-      96n,
-      0n,
-      104n,
-      sym("sht1"),
-      112n,
-      0n
-    ],
-    [sym("call-void"), "rt_w2p_zero_qwords", sym("sht0"), 256n],
+      sym("let*"),
+      [
+        [
+          sym("$x2"),
+          sym("st"),
+          [sym("ptr->i64"), [sym("alloca"), 120n]],
+          sym("sbuf"),
+          [sym("ptr->i64"), [sym("alloca"), 1024n]],
+          sym("sht0"),
+          [sym("ptr->i64"), [sym("alloca"), 512n]],
+          sym("sref"),
+          [sym("ptr->i64"), [sym("alloca"), 256n]]
+        ],
+        [sym("stp"), sym("ptr"), [sym("i64->ptr"), sym("st")]]
+      ],
+      [
+        sym("$x3"),
+        sym("stp"),
+        0n,
+        sym("sbuf"),
+        8n,
+        1024n,
+        16n,
+        0n,
+        24n,
+        sym("sht0"),
+        32n,
+        32n,
+        40n,
+        0n,
+        48n,
+        0n,
+        56n,
+        0n,
+        64n,
+        0n,
+        72n,
+        sym("sref"),
+        80n,
+        32n,
+        88n,
+        0n,
+        96n,
+        0n,
+        104n,
+        0n,
+        112n,
+        0n
+      ],
+      [
+        sym("let-mv"),
+        [[sym("msg"), sym("i64")], [sym("status"), sym("i64")]],
+        [sym("call"), "rt_w2p_xf_pack_graph_run", sym("v"), sym("allow_small"), sym("st")],
+        [sym("ret"), sym("msg"), sym("status")]
+      ]
+    ]
+  ], [sym("routine"), "rt_w2p_xf_pack_graph_run", [[sym("v"), sym("val")], [sym("$x7"), sym("allow_small"), sym("st")]], sym("->"), [sym("i64"), sym("i64")], [sym("attrs"), sym("noguard")], [
+    sym("let*"),
+    [[sym("$x2"), sym("root"), 0n, sym("scan"), 0n]],
+    [sym("call-void"), "rt_w2p_zero_qwords", [sym("$x6"), sym("st"), 24n], 256n],
     [sym("set!"), sym("root"), [sym("call"), "rt_w2p_xf_val", sym("st"), [sym("val->i64"), sym("v")]]],
     [
       sym("while"),

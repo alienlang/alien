@@ -1517,6 +1517,35 @@
       (list "g2w1-r8e-div0-call-declines"          (and (null sdv-call) (null sdv-mix) (null sdv-utr)) t)
       (list "g2w1-del-blk-prunes-ro-err"           (has (get rdel "ro-err-blks") "b_err") nil))))
 
+;; Regression tests for block-name-keyed `R8e` bailout routing (surviving AArch64 `xa-be-a64-hoist-loop-consts`
+;; entry-preheader insertion that shifts every block id by +1, plus x86-64 per-site isolation).
+(def xa-be-leaf-st-g2w1-bname-cases ()
+  (let* ((f-bypass (xa-be-leaf-st-fn
+                     "(air-module m (func f ((p i64) (n i64) (acc i64)) -> (i64) (attrs (effects read trap) (caps ffi) (no-tc) (noguard)) (block entry ((p i64) (n i64) (acc i64)) (= (pr ptr) (l.i64.to.ptr p) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (x1 i64) (l.xor acc (i 114007148193231984))) (= (x2 i64) (l.add x1 v)) (= (x3 i64) (l.xor x2 (i 114007148193231984))) (= (x4 i64) (l.add x3 (i 114007148193231984))) (= (n1 i64) (l.sub n (i 1))) (= (c1 b1) (l.gt n1 (i 0))) (br c1 (entry p n1 x4) b_exit)) (block b_exit () (= (cs b1) (l.eq x4 (i 1))) (br cs b_strict b_chk)) (block b_chk () (= (cr b1) (l.eq x4 (i 2))) (br cr b_ro b_ok)) (block b_strict () (trap (sym leaf_bail))) (block b_ro () (trap (sym leaf_bail))) (block b_ro2 () (trap (sym leaf_bail))) (block b_ok () (ret x4))))"
+                     "f"))
+         (f-valid  (xa-be-leaf-st-fn
+                     "(air-module m (func f ((p i64) (n i64) (acc i64)) -> (i64) (attrs (effects read trap) (caps ffi) (no-tc) (noguard)) (block entry ((p i64) (n i64) (acc i64)) (= (pr ptr) (l.i64.to.ptr p) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (x1 i64) (l.xor acc (i 114007148193231984))) (= (x2 i64) (l.add x1 v)) (= (x3 i64) (l.xor x2 (i 114007148193231984))) (= (x4 i64) (l.add x3 (i 114007148193231984))) (= (n1 i64) (l.sub n (i 1))) (= (c1 b1) (l.gt n1 (i 0))) (br c1 (entry p n1 x4) b_exit)) (block b_exit () (= (cr b1) (l.eq x4 (i 2))) (br cr b_ro b_ok)) (block b_ro () (trap (sym leaf_bail))) (block b_ok () (ret x4))))"
+                     "f"))
+         (rb-b (put (put (map) "b_ro" t) "b_ro2" t))
+         (rb-v (put (map) "b_ro" t))
+         (a64-b (xa-be-a64-leaf-u-clone-checked-ex
+                  (xa-be-a64-leaf-u-compile-plan f-bypass "xa_lf_fast_f" "f" (xa-be-a64-leaf-ra-tgt) (list 'plan-ro nil nil nil rb-b))
+                  "xa_lf_fast_f" "f" nil 3 0 "i64" nil t nil (list (cons 'ro-err rb-b))))
+         (a64-v (xa-be-a64-leaf-u-clone-checked-ex
+                  (xa-be-a64-leaf-u-compile-plan f-valid "xa_lf_fast_f" "f" (xa-be-a64-leaf-ra-tgt) (list 'plan-ro nil nil nil rb-v))
+                  "xa_lf_fast_f" "f" nil 3 0 "i64" nil t nil (list (cons 'ro-err rb-v))))
+         (x64-b (xa-be-x64-leaf-u-clone-checked-ex
+                  (xa-be-x64-leaf-u-compile-plan f-bypass "xa_lf_fast_f" "f" (xa-be-x64-leaf-ra-tgt-sysv) nil (list 'plan-ro nil nil nil rb-b))
+                  "xa_lf_fast_f" "f" nil nil nil t nil (list (cons 'ro-err rb-b))))
+         (x64-v (xa-be-x64-leaf-u-clone-checked-ex
+                  (xa-be-x64-leaf-u-compile-plan f-valid "xa_lf_fast_f" "f" (xa-be-x64-leaf-ra-tgt-sysv) nil (list 'plan-ro nil nil nil rb-v))
+                  "xa_lf_fast_f" "f" nil nil nil t nil (list (cons 'ro-err rb-v)))))
+    (list
+      (list "g2w1-a64-hoist-ro-err-no-bypass"   (null a64-b) t)
+      (list "g2w1-a64-hoist-ro-err-valid-ok"    (not (null a64-v)) t)
+      (list "g2w1-x64-ro-err-bname-no-bypass"   (null x64-b) t)
+      (list "g2w1-x64-ro-err-bname-valid-ok"    (not (null x64-v)) t))))
+
 ;; Part B backend self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-backend-selftest ()
   (let ((n (xa-be-leaf-st-loop "xa-be-leaf-backend-selftest"
@@ -1536,6 +1565,7 @@
                                        (xa-append-fast (xa-be-leaf-st-mc-cases)
                                          (xa-append-fast (xa-be-leaf-st-r15-cases)
                                            (xa-append-fast (xa-be-leaf-st-r15-pipe-cases)
-                                             (xa-append-fast (xa-be-leaf-st-loopraw-cases) (xa-be-leaf-st-g2w1-cases))))))))))))))))))
+                                             (xa-append-fast (xa-be-leaf-st-loopraw-cases)
+                                               (xa-append-fast (xa-be-leaf-st-g2w1-cases) (xa-be-leaf-st-g2w1-bname-cases)))))))))))))))))))
              0)))
     (cat "OK " (str n))))

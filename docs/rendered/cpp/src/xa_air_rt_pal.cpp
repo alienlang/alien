@@ -3735,11 +3735,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("u>="), al_sym("sz"), int64_t{16384}),
                 sexp(al_sym("+"), al_sym("base"), sexp(al_sym("shr"), al_sym("sz"), int64_t{1}))
               )
-            ),
-            sexp(al_sym("ret"), int64_t{-1})
+            )
           )
         ),
-        sexp(al_sym("ret"), sexp(al_sym("-"), al_sym("fp"), int64_t{524288}))
+        sexp(al_sym("ret"), int64_t{-1})
       )
     ),
     sexp(
@@ -6592,6 +6591,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("if"),
         sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
         sexp(al_sym("ret"), int64_t{0})
+      ),
+      sexp(
+        al_sym("impl"),
+        sexp(al_sym("static"), sexp(al_sym("progn"))),
+        sexp(
+          al_sym("portable"),
+          sexp(
+            al_sym("$x9"),
+            sexp(al_sym("slim"), sexp(al_sym("tc-load"), al_sym("stack-limit"))),
+            sexp(
+              al_sym("$x14"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym("!="), al_sym("slim"), int64_t{0}),
+                sexp(
+                  al_sym("or"),
+                  sexp(al_sym("u>"), al_sym("slim"), int64_t{-8193}),
+                  sexp(
+                    al_sym("u<="),
+                    sexp(al_sym("fp-get")),
+                    sexp(al_sym("+"), al_sym("slim"), int64_t{8192})
+                  )
+                )
+              ),
+              int64_t{0}
+            )
+          )
+        )
       ),
       sexp(
         al_sym("let-mv"),
@@ -10983,11 +11010,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
+        al_sym("ad0"),
+        al_sym("b1"),
+        sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("arena-depth")), int64_t{0})
+      ),
+      sexp(
         al_sym("need_gc"),
         al_sym("b1"),
         sexp(
           al_sym("and"),
-          sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("arena-depth")), int64_t{0}),
+          al_sym("ad0"),
           sexp(
             al_sym("or"),
             sexp(al_sym("u>"), al_sym("u_nur"), al_sym("thr")),
@@ -11072,6 +11104,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("b1"),
           sexp(
             al_sym("and"),
+            al_sym("ad0"),
             sexp(
               al_sym("!="),
               al_sym("ep"),
@@ -11105,11 +11138,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
-          al_sym("store"),
-          al_sym("i64"),
-          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70136})),
-          int64_t{0},
-          al_sym("ep")
+          al_sym("if"),
+          al_sym("ad0"),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70136})),
+            int64_t{0},
+            al_sym("ep")
+          )
         ),
         sexp(al_sym("ret"))
       )

@@ -1663,8 +1663,9 @@ private func xaBeX64TrampShEntry(_ tcR15P: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Shared outlined SysV normal-exit helper `__xa_x64_tramp_sysv_exit` (`rdi=&rbp[base-off]`, returns `r10=outer_rsp`).
-/// Inlines the fast trim guard before `rt_lib_exit_maybe_trim` and skips 4-slot TC restoration on outermost host exit;
-/// `%gs:` mode fuses host `%gs:` restoration at the tail. Single stack layout (`push rdi` / `pop rdi`) for exact CFI.
+/// Inlines the fast trim guard before `rt_lib_exit_maybe_trim` (clearing `[rbp-8]=0`, `TC[200]`, and `TC[224]` before
+/// trim and `TC[208]` after so OOM/traps stay caught with zero stale GC roots) and skips 4-slot TC restoration on
+/// outermost host exit; `%gs:` mode fuses host `%gs:` restoration at the tail. Single stack layout (`push rdi`/`pop rdi`).
 private func xaBeX64TrampShExit(_ tcR15P: Any?, _ acc: Any?) -> Any? {
     let a0 = ({
         let __th_1 = acc
@@ -1675,7 +1676,7 @@ private func xaBeX64TrampShExit(_ tcR15P: Any?, _ acc: Any?) -> Any? {
         )
         let __th_4 = xaBeX64TrampClearErrOnto(".Ltramp_sh_cexf", __th_3)
         return xaBeX64TrampEmitConst(
-            "70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 152;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;70 11 16;70 0 24;24 0 11;10 0 8388608;5 a .Ltramp_sh_trm;1 0 12;24 0 11;10 0 4194304;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 4194304;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;142 5 -8 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120",
+            "70 11 69704;15 0 rt_slab_pool;2 0 0 16;25 11 0;5 ne .Ltramp_sh_trm;70 0 152;11 0 1;70 11 70136;22 0 11;5 ne .Ltramp_sh_trm;70 11 16;70 0 24;24 0 11;10 0 8388608;5 a .Ltramp_sh_trm;1 0 12;24 0 11;10 0 4194304;5 a .Ltramp_sh_trm;70 0 56;70 11 40;24 0 11;10 0 4194304;5 be .Ltramp_sh_ntrm;0 .Ltramp_sh_trm;163 0 0;3 5 -8 0;71 200 0;71 224 0;9 rt_lib_exit_maybe_trim;0 .Ltramp_sh_ntrm;163 0 0;71 208 0;71 200 0;71 224 0;71 70016 12;71 70024 13;71 70040 0;19 7;2 10 7 -120",
             __th_4
         )
     }())

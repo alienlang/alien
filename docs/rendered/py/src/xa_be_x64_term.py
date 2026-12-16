@@ -2113,7 +2113,7 @@ def xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st):
         elif al_equal(opstr, "h.catch-ret"):
             return xa_be_x64_lower_term_catch_ret(args, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "trap"):
-            return xa_be_x64_lower_term_trap(args, air_fn, loc_map, vmap, fr, data_map, st)
+            return xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "unreachable"):
             return xa_be_x64_emit_trap_call("rt_err_type", fr, st)
         else:
@@ -2246,10 +2246,14 @@ def xa_be_x64_lower_term_catch_ret(args, loc_map, vmap, fr, data_map, st):
         ], __th_2)
 
 # Lower a `trap` terminator (user `error` w/ argv, typed `i64`-guard trap w/ bad value, or unary rt_err_* trap).
-def xa_be_x64_lower_term_trap(args, air_fn, loc_map, vmap, fr, data_map, st):
+def xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st):
     kind = str(xa_air_v_op_arg1(head(args)))
     if al_equal(kind, "leaf_bail"):
-        return xa_be_x64_leaf_bail_lower(data_map, st)
+        return xa_be_x64_leaf_bail_lower(
+            data_map,
+            xa_air_blk_name(xa_air_v_blk_at(xa_air_fn_blocks(air_fn), bid)),
+            st
+        )
     elif al_equal(kind, "user"):
         targs = tail(args)
         argc = xa_list_len(targs)

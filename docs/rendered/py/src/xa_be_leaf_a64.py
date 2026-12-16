@@ -2143,7 +2143,7 @@ def xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, ra_tgt, plan):
     fm = map_put({}, xa_air_fn_name(lfn), [flbl, ""])
     dm0 = (
         map_put({}, sym("xa-leaf-clone-ctx"), [sym("leaf-ctx"), c_sym, xa_be_leaf_bail_lbl(c_sym), p0, (".Lleaf_bail_ro_" + c_sym), rbl])
-        if pairp(rbl)
+        if (mapp(rbl) and (al_len(rbl) > 0))
         else xa_be_leaf_ctx_data_map(c_sym, p0)
     )
     dm = xa_be_leaf_ro_add_dm(dm0, rns, ro)
@@ -2291,7 +2291,7 @@ def xa_be_a64_leaf_u_try_td_opt_u(d, flbl, idx, td, untag_p, pu):
                                                 (
                                                     lambda ro_names:
                                                         (
-                                                            lambda ro_err_lbls:
+                                                            lambda ro_err_blks:
                                                                 (
                                                                     lambda fplan0:
                                                                         (
@@ -2343,14 +2343,14 @@ def xa_be_a64_leaf_u_try_td_opt_u(d, flbl, idx, td, untag_p, pu):
                                                                                                         else xa_be_a64_leaf_fix_regs(eps, 0, None)
                                                                                                     ))
                                                                                         )(xa_be_leaf_entry_params(ps, tags))
-                                                                                )((fplan if al_truthy(has_stk_p) else ([sym("plan-ro"), None, ro_names, ro, ro_err_lbls] if (pairp(ro_names) or pairp(ro_err_lbls)) else None)))
+                                                                                )((fplan if al_truthy(has_stk_p) else ([sym("plan-ro"), None, ro_names, ro, ro_err_blks] if (pairp(ro_names) or mapp(ro_err_blks)) else None)))
                                                                         )((
-                                                                                [sym("plan-ro"), fplan0, ro_names, ro, ro_err_lbls]
-                                                                                if (pairp(ro_names) or pairp(ro_err_lbls))
+                                                                                [sym("plan-ro"), fplan0, ro_names, ro, ro_err_blks]
+                                                                                if (pairp(ro_names) or mapp(ro_err_blks))
                                                                                 else fplan0
                                                                             ))
                                                                 )([sym("leaf-c-abi"), cls_list, tags, (xa_tgt_lookup("aarch64-linux") if (td is None) else td)])
-                                                        )(xa_be_leaf_ro_err_mir_lbls(lfn, xa_be_leaf_wits_ro_err_blks(wits)))
+                                                        )(xa_be_leaf_wits_ro_err_blks(wits))
                                                 )(xa_be_leaf_fn_ro_lbls(lfn, mdata))
                                         )(xa_be_leaf_md_ro(mdata))
                                 )(xa_be_leaf_idx_mod_data(idx))

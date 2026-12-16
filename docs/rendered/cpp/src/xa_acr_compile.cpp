@@ -7273,8 +7273,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto cbs = xa_ffi_collect_callbacks(cmod0b);
       const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
       const auto extra_roots = xa_append_fast(
-        al_if(al_truthy(lib_p), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; }),
-        xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+        al_if(al_is_pair(exps), [&]() { return al_list("rt_lib_exit_maybe_trim"); }, [&]() { return nullptr; }),
+        xa_append_fast(
+          al_if(al_truthy(lib_p), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; }),
+          xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+        )
       );
       const auto rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, nullptr, extra_roots, nullptr);
       const auto rt_mod = al_head(rt_pr);
