@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1232,9 +1232,9 @@ func xaBeWasmEmitCallCore(nm any, cargs any, fx any, mc any, acc any) any {
 	}
 }
 
-// Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
+// Lower call / call.u / call.rt: inline hot writable/nursery and primitive FFI probes when eligible, else spill, call, receive, reload.
 func xaBeWasmEmitCall(ins any, bi any, ii any, fx any, mc any, acc any) any {
-	inl := xaBeWasmEmitCallInline(ins, bi, fx, mc, acc)
+	inl := xaBeWasmEmitCallInline(ins, bi, ii, fx, mc, acc)
 	if (!(inl == nil)) {
 		return inl
 	} else {
@@ -1940,6 +1940,13 @@ func xaBeWasmEmitTcLoad(ins any, fx any, mc any, acc any) any {
 	if ((!alTruthy(hasIdx)) && alEqual(sn, "base")) {
 		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaObjWasmI64Const(xaBeWasmTcBase(), acc)), mc)
 	} else if ((!alTruthy(hasIdx)) && alEqual(sn, "sandbox")) {
+		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaObjWasmI64Const(0, acc)), mc)
+	} else if ((!alTruthy(hasIdx)) &&
+		(alEqual(sn, "arena-base") || alEqual(sn, "arena-depth")) &&
+		alTruthy(func() any {
+			caps := alGet(mc, "caps")
+			return ((!(caps == nil)) && (alGet(caps, "uses-arena") == nil))
+		}())) {
 		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaObjWasmI64Const(0, acc)), mc)
 	} else {
 		r := xaBeWasmTcAddr(
@@ -2766,7 +2773,7 @@ func xaBeWasmEmitCallExt(ins any, bi any, ii any, fx any, mc any, acc any) any {
 			__th_1 := alHead(r)
 			__th_2 := xaBeWasmHostEnter(fx, mc, __th_1)
 			__th_3 := xaObjWasmCall(nth(0, imp), __th_2)
-			__th_4 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), __th_3)
+			__th_4 := xaBeWasmHostLeave(mc, __th_3)
 			return xaBeWasmHostLeaveTg(fx, mc, __th_4)
 		}()
 		rvt := nth(2, imp)
@@ -2834,12 +2841,39 @@ func xaBeWasmHostLeaveTg(fx any, mc any, acc any) any {
 	}
 }
 
-// Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-// $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-// stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-// rt_wasm_host_return pops the record once the import returns.
+// Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
+// unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+// local
+func xaBeWasmHostLeave(mc any, acc any) any {
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(
+			acc,
+			gget(xaBeWasmGAct()),
+			msize(),
+			gget(xaBeWasmGPages(mc)),
+			op(71),
+			op(114),
+			gget(xaBeWasmGImpRec()),
+			i64(-1),
+			op(82),
+			op(114),
+			if_(64),
+			callFn("rt_wasm_host_return", mc),
+			else_(),
+			i64(0),
+			gset(xaBeWasmGImpRec()),
+			i32(1),
+			gset(xaBeWasmGAct()),
+			end(),
+		)
+	} else {
+		return xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), acc)
+	}
+}
+
+// Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
+// stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
 func xaBeWasmHostEnter(fx any, mc any, acc any) any {
-	ta := alGet(fx, "ta")
 	a0 := func() any {
 		if alTruthy(xaBeWasmHasTgP(mc)) {
 			return xaBeWasmAsm(
@@ -2853,50 +2887,35 @@ func xaBeWasmHostEnter(fx any, mc any, acc any) any {
 			return acc
 		}
 	}()
-	return xaBeWasmAsm(
-		a0,
-		gget(xaBeWasmGSsp()),
-		i64(xaBeWasmHostRecSize()),
-		op(125),
-		ltee(ta),
-		i64(xaBeWasmShadowSoftMc(mc)),
-		op(83),
-		trapIf("rt_sb_stack_err", mc),
-		lget(ta),
-		gset(xaBeWasmGSsp()),
-		lget(ta),
-		op(167),
-		gget(xaBeWasmGImpRec()),
-		mem(55, 3, 0),
-		lget(ta),
-		op(167),
-		gget(xaBeWasmGFp()),
-		mem(55, 3, 8),
-		lget(ta),
-		op(167),
-		i32(xaBeWasmTcArenaDepth()),
-		mem(41, 3, 0),
-		mem(55, 3, 16),
-		lget(ta),
-		op(167),
-		i32(xaBeWasmTcFfiTop()),
-		mem(41, 3, 0),
-		mem(55, 3, 24),
-		lget(ta),
-		op(167),
-		i32(xaBeWasmTcCstrTop()),
-		mem(41, 3, 0),
-		mem(55, 3, 32),
-		lget(ta),
-		op(167),
-		gget(xaBeWasmGAct()),
-		op(173),
-		mem(55, 3, 40),
-		lget(ta),
-		gset(xaBeWasmGImpRec()),
-		i32(0),
-		gset(xaBeWasmGAct()),
-	)
+	caps := alGet(mc, "caps")
+	cm := xaBeWasmCompactMemP(mc)
+	saveAd := func() any { if ((!alTruthy(cm)) && ((caps == nil) || (!(alGet(caps, "uses-arena") == nil)))) { return xaBeWasmAsm(nil, i32(xaBeWasmTcArenaDepth()), mem(41, 3, 0), gset(xaBeWasmGFastAd(mc))) }; return nil }()
+	saveFc := func() any { if ((!alTruthy(cm)) && ((caps == nil) || (!(alGet(caps, "uses-ffi-cleanup") == nil)))) { return xaBeWasmAsm(nil, i32(xaBeWasmTcFfiTop()), mem(41, 3, 0), gset(xaBeWasmGFastFc(mc))) }; return nil }()
+	saveCs := func() any { if (!alTruthy(cm)) { return xaBeWasmAsm(nil, i32(xaBeWasmTcCstrTop()), mem(41, 3, 0), gset(xaBeWasmGFastCs(mc))) }; return nil }()
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(
+			a0,
+			gget(xaBeWasmGImpRec()),
+			op(80),
+			if_(64),
+			gget(xaBeWasmGSsp()),
+			gset(xaBeWasmGFastSsp(mc)),
+			gget(xaBeWasmGFp()),
+			gset(xaBeWasmGFastFp(mc)),
+			xaBeWasmAccAppend(saveAd),
+			xaBeWasmAccAppend(saveFc),
+			xaBeWasmAccAppend(saveCs),
+			i64(-1),
+			gset(xaBeWasmGImpRec()),
+			i32(0),
+			gset(xaBeWasmGAct()),
+			else_(),
+			callFn("__wasm_host_enter_nest", mc),
+			end(),
+		)
+	} else {
+		return xaBeWasmAsm(a0, callFn("__wasm_host_enter_nest", mc))
+	}
 }
 
 // Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.

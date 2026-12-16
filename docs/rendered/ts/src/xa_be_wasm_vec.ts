@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -331,7 +331,7 @@ export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, imports: unk
   const initPages = ((imagePages > minPages) ? imagePages : minPages);
   const heapPages = xaBeWasmInitHeapPages(mc);
   const needPages = al_wrap((imagePages + heapPages));
-  if (al_truthy(((heapPages === 0n) ? al_bool((imagePages > maxPages)) : al_bool((imagePages >= maxPages))))) {
+  if ((imagePages > maxPages)) {
     throw new Error(("xa-be-wasm: static image (" + al_str(imagePages) + " pages) meets or exceeds wasm32 memory maximum (" + al_str(maxPages) + " pages)"));
   } else if ((needPages > maxPages)) {
     throw new Error(("xa-be-wasm: wasm32 memory maximum (" + al_str(maxPages) + " pages) cannot hold the static image (" + al_str(imagePages) + " pages) plus the runtime startup heap; it needs at least " + al_str(needPages) + " pages"));
@@ -342,17 +342,20 @@ export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, imports: unk
 
 /**
  * Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
- * nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
+ * nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
  */
 export function xaBeWasmInitHeapPages(mc: unknown): unknown {
   const caps = (mc.get("caps") ?? null);
-  if (((!(caps === null)) &&
-    ((caps.get("uses-heap") ?? null) === null) &&
-    ((caps.get("uses-syms") ?? null) === null))) {
+  const useH = (al_bool((caps === null)) || al_bool((!((caps.get("uses-heap") ?? null) === null))));
+  const useS = (al_bool((caps === null)) || al_bool((!((caps.get("uses-syms") ?? null) === null))));
+  const nb = xaBeWasmMg(mc, "nursery");
+  const hB = (al_truthy(useH) ? (numberp(nb) ? nb : 4194304n) : 0n);
+  const sB = (al_truthy(useS) ? (al_truthy(xaBeWasmO(mc, "embedded")) ? 4096n : 135168n) : 0n);
+  const tot = al_wrap((hB + sB));
+  if ((tot <= 0n)) {
     return 0n;
   } else {
-    const nb = xaBeWasmMg(mc, "nursery");
-    return al_div(al_wrap((al_wrap(((numberp(nb) ? nb : 4194304n) + 135168n)) + 65535n)), 65536n);
+    return al_div(al_wrap((tot + 65535n)), 65536n);
   }
 }
 
@@ -854,7 +857,7 @@ export function xaBeWasmLayoutDataShaken(preRecs: unknown, nimp: unknown, export
   const rtdata = xaBeWasmFlattenLiveBlks(rtBlks, refFinal, null);
   const rawKept = xaBeWasmFlattenLiveBlks(rawBlks, refFinal, null);
   const ownKept = (
-    al_truthy((mc3b.get("mcu-nogc") ?? null))
+    (al_truthy((mc3b.get("mcu-nogc") ?? null)) || al_truthy(xaBeWasmO(mc3b, "compact")))
       ? xaBeWasmShakeOwnData(owndata, refFinal, pairp((mc3b.get("thunk-ord") ?? null)), null)
       : owndata
   );
@@ -873,11 +876,9 @@ export function xaBeWasmLayoutDataShaken(preRecs: unknown, nimp: unknown, export
   const daliases = tail(dd);
   const base = xaBeWasmDataBase(mc3b);
   const p1 = xaBeWasmDataPass1(dataAll, base, new Map());
-  const ffiBase = xaBeWasmAlign(
-    (al_truthy((mc3b.get("mcu-nogc") ?? null)) ? al_wrap((head(p1) + 4096n)) : head(p1)),
-    65536n
-  );
-  const ffiLimit = (ffiBase + xaBeWasmFfiSize(mc3b));
+  const ffiSz = xaBeWasmFfiSize(mc3b);
+  const ffiBase = (al_truthy((mc3b.get("mcu-nogc") ?? null)) ? xaBeWasmAlign(al_wrap((head(p1) + 4096n)), 65536n) : ((al_truthy((mc3b.get("compact-tc") ?? null)) && (ffiSz === 0n)) ? xaBeWasmAlign(head(p1), 4096n) : xaBeWasmAlign(head(p1), 65536n)));
+  const ffiLimit = (ffiBase + ffiSz);
   const mmapBase = ffiLimit;
   const amap0 = xaBeWasmApplyAliases(mapKeys(daliases), daliases, tail(p1));
   const amap = (() => {
@@ -1527,7 +1528,7 @@ function xaBeWasmCapsExts(exts: unknown, m: unknown): unknown {
 
 /** Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module. */
 export function xaBeWasmAnalyzeCaps(lmod: unknown, dm: unknown, exps: unknown, exts: unknown, bcloFlbls: unknown): unknown {
-  const m0 = (pairp(exts) ? xaBeWasmCapsExts(exts, mapPut(new Map(), "uses-ffi-cleanup", true)) : new Map());
+  const m0 = (pairp(exts) ? xaBeWasmCapsExts(exts, new Map()) : new Map());
   const m1 = xaBeWasmCapsExps(exps, m0);
   const m2 = xaBeWasmCapsFlbls(bcloFlbls, m1);
   const m3 = xaBeWasmCapsFns(xaAirModFuncs(lmod), dm, m2);
@@ -2938,18 +2939,18 @@ export function xaBeWasmMcuCandP(td: unknown, libP: unknown, caps: unknown, exps
   );
 }
 
-/** Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise). */
+/** Context-aware lowest shadow-stack address (8 KiB in compact-TC / 1-page MCU mode, 135168 otherwise). */
 export function xaBeWasmShadowLoMc(mc: unknown): unknown {
-  if (al_truthy((mc.get("mcu-nogc") ?? null))) {
+  if (al_truthy(xaBeWasmCompactMemP(mc))) {
     return 8192n;
   } else {
     return xaBeWasmShadowLo();
   }
 }
 
-/** Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise). */
+/** Context-aware soft shadow-stack limit (12 KiB in compact-TC / 1-page MCU mode, 200704 otherwise). */
 export function xaBeWasmShadowSoftMc(mc: unknown): unknown {
-  if (al_truthy((mc.get("mcu-nogc") ?? null))) {
+  if (al_truthy(xaBeWasmCompactMemP(mc))) {
     return 12288n;
   } else {
     return xaBeWasmShadowSoft();
@@ -4173,9 +4174,9 @@ function xaBeWasmShakeOwnData(xs: unknown, refFinal: unknown, hasThunks: unknown
   }
 }
 
-/** Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode). */
+/** Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`). */
 export function xaBeWasmInitFfiArena(mc: unknown, acc: unknown): unknown {
-  if (al_truthy((mc.get("mcu-nogc") ?? null))) {
+  if ((xaBeWasmFfiSize(mc) <= 0n)) {
     return acc;
   } else {
     return xaBeWasmAsm(
@@ -4196,9 +4197,9 @@ export function xaBeWasmInitFfiArena(mc: unknown, acc: unknown): unknown {
   }
 }
 
-/** Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode). */
+/** Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in compact-TC / MCU mode). */
 export function xaBeWasmSaveState(sv: unknown, mc: unknown, acc: unknown): unknown {
-  if (al_truthy((mc.get("mcu-nogc") ?? null))) {
+  if (al_truthy(xaBeWasmCompactMemP(mc))) {
     return xaBeWasmAsm(
       acc,
       gget(xaBeWasmGSsp()),
@@ -4236,6 +4237,192 @@ export function xaBeWasmSaveState(sv: unknown, mc: unknown, acc: unknown): unkno
   }
 }
 
+/** True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`). */
+// local
+function xaBeWasmCtcSafeCalleeP(cn: unknown): unknown {
+  return (
+    stringp(cn)
+      ? xaSetHas(
+        cn,
+        " rt_w1s_gc_scan_all_roots rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_scan_range_2gen rt_w1s_gc_sweep_syms_2gen rt_w1s_sync_arenas rt_w1s_fut_weak_sweep rt_w1s_sbin_sweep rt_w1s_old_soft_oe rt_w1s_max_heap_cap_tc "
+      )
+      : null
+  );
+}
+
+/** True when any operand in `ops` is a `var` present in TC-base offset map `tcv`. */
+// local
+function xaBeWasmCtcOpsUseTcvP(ops: unknown, tcv: unknown): unknown {
+  if ((ops === null)) {
+    return null;
+  } else if ((pairp(head(ops)) &&
+    al_eq(xaAirVOpTag(head(ops)), sym("var")) &&
+    (!((tcv.get(xaAirVOpArg1(head(ops))) ?? null) === null)))) {
+    return true;
+  } else {
+    return xaBeWasmCtcOpsUseTcvP(tail(ops), tcv);
+  }
+}
+
+/**
+ * Verify instructions `i..n-1` of a block never touch TC offsets >= 4096 (allowing folded arena-base/depth loads when arena-free).
+ * Returns updated `tcv` map (`ssa-name -> tc-byte-offset`), or `nil` on any disallowed or unprovable TC access.
+ */
+// local
+function xaBeWasmCtcInstsOk(insts: unknown, i: unknown, n: unknown, tcv: unknown): unknown {
+  if ((i >= n)) {
+    return tcv;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const ds = xaAirInstDsts(ins);
+    const dn = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+    if (al_equal(op, "l.tc.addr")) {
+      return null;
+    } else if ((al_equal(op, "l.tc.load") || al_equal(op, "l.tc.store"))) {
+      const ty = xaBeWasmImmType(args);
+      const rem = ((ty === null) ? args : tail(args));
+      const sn = (pairp(rem) ? xaAirVTcSlotName(head(rem)) : "");
+      const sinfo = xaAirTcSlotInfo(sn);
+      if ((al_equal(op, "l.tc.load") && al_equal(sn, "base") && (!(dn === null)))) {
+        return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, mapPut(tcv, dn, 0n));
+      } else if ((al_equal(op, "l.tc.load") &&
+        (al_equal(sn, "arena-base") || al_equal(sn, "arena-depth") || al_equal(sn, "sandbox")))) {
+        return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, tcv);
+      } else if ((pairp(sinfo) &&
+        numberp(nth(0n, sinfo)) &&
+        (nth(0n, sinfo) >= 0n) &&
+        (al_wrap((nth(0n, sinfo) + 8n)) <= 4096n))) {
+        return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, tcv);
+      } else {
+        return null;
+      }
+    } else if ((!(al_truthy(xaBeWasmCtcOpsUseTcvP(args, tcv))))) {
+      return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, tcv);
+    } else if (((al_equal(op, "l.copy") ||
+        al_equal(op, "l.i64.to.ptr") ||
+        al_equal(op, "l.ptr.to.i64") ||
+        al_equal(op, "h.refine")) &&
+      pairp(args) &&
+      al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+      (!(dn === null)))) {
+      return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, mapPut(tcv, dn, (tcv.get(xaAirVOpArg1(head(args))) ?? null)));
+    } else if ((al_equal(op, "l.add") && (xaListLen(args) === 2n) && (!(dn === null)))) {
+      const a0 = nth(0n, args);
+      const a1 = nth(1n, args);
+      const v0 = (al_eq(xaAirVOpTag(a0), sym("var")) ? (tcv.get(xaAirVOpArg1(a0)) ?? null) : null);
+      const v1 = (al_eq(xaAirVOpTag(a1), sym("var")) ? (tcv.get(xaAirVOpArg1(a1)) ?? null) : null);
+      const k = (((!(v0 === null)) && al_eq(xaAirVOpTag(a1), sym("imm-i"))) ? al_wrap((v0 + xaAirVOpArg1(a1))) : (((!(v1 === null)) && al_eq(xaAirVOpTag(a0), sym("imm-i"))) ? al_wrap((v1 + xaAirVOpArg1(a0))) : -1n));
+      if (((k >= 0n) && (k <= 4096n))) {
+        return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, mapPut(tcv, dn, k));
+      } else {
+        return null;
+      }
+    } else if (((al_equal(op, "l.load") || al_equal(op, "l.store")) && pairp(args))) {
+      const rem = ((xaBeWasmImmType(args) === null) ? args : tail(args));
+      const bop = (pairp(rem) ? nth(0n, rem) : null);
+      const oop = ((pairp(rem) && pairp(tail(rem))) ? nth(1n, rem) : null);
+      const bv = (
+        ((!(bop === null)) && al_eq(xaAirVOpTag(bop), sym("var")))
+          ? (tcv.get(xaAirVOpArg1(bop)) ?? null)
+          : null
+      );
+      const ov = (((!(oop === null)) && al_eq(xaAirVOpTag(oop), sym("imm-i"))) ? xaAirVOpArg1(oop) : -1n);
+      if (((!(bv === null)) && (ov >= 0n) && (al_wrap((al_wrap((bv + ov)) + 8n)) <= 4096n))) {
+        return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, tcv);
+      } else {
+        return null;
+      }
+    } else if (((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) &&
+      al_truthy(xaBeWasmCtcSafeCalleeP(xaAirVCalleeName(args))))) {
+      return xaBeWasmCtcInstsOk(insts, al_wrap((i + 1n)), n, tcv);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Verify all blocks `bi..nb-1` of one function obey the compact 4 KiB TC invariant. */
+// local
+function xaBeWasmCtcBlksOk(blks: unknown, bi: unknown, nb: unknown, tcv: unknown): unknown {
+  if ((bi >= nb)) {
+    return true;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(b);
+    const tcv1 = xaBeWasmCtcInstsOk(insts, 0n, xaAirVNinsts(insts), tcv);
+    if ((tcv1 === null)) {
+      return null;
+    } else {
+      const tm = xaAirBlkTerm(b);
+      const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+      const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+      const tmOk = (
+        (!(al_truthy(xaBeWasmCtcOpsUseTcvP(targs, tcv1))))
+          ? true
+          : (
+            (al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt"))
+              ? xaBeWasmCtcSafeCalleeP(xaAirVCalleeName(targs))
+              : null
+          )
+      );
+      if (al_truthy(tmOk)) {
+        return xaBeWasmCtcBlksOk(blks, al_wrap((bi + 1n)), nb, tcv1);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized). */
+export function xaBeWasmFnsCompactTcOkP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return true;
+  } else {
+    const f = head(fns);
+    const nm = al_str(xaAirFnName(f));
+    const blks = xaAirFnBlocks(f);
+    if ((al_equal(nm, "rt_w1s_gc_scan_all_roots") ||
+      al_truthy(xaBeWasmCtcBlksOk(blks, 0n, xaAirVNblks(blks), new Map())))) {
+      return xaBeWasmFnsCompactTcOkP(tail(fns));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup. */
+export function xaBeWasmCompactTcCandP(td: unknown, caps: unknown, ufns: unknown): unknown {
+  const wo = nth(8n, td);
+  return (
+    (!(wo === null))
+      ? (
+        (!((wo.get("embedded") ?? null) === null))
+          ? (
+            ((wo.get("stack-kib") ?? null) === null)
+              ? (
+                ((caps.get("uses-arena") ?? null) === null)
+                  ? (
+                    ((caps.get("uses-ffi-cleanup") ?? null) === null)
+                      ? (
+                        ((caps.get("has-ext-bytes") ?? null) === null)
+                          ? (((caps.get("has-mut-bytes") ?? null) === null) ? xaBeWasmFnsCompactTcOkP(ufns) : null)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints. */
 // local
 function xaBeWasmMcuOkP(rtBuilt: unknown, caps: unknown, rfns: unknown, ownFns: unknown): unknown {
@@ -4262,17 +4449,102 @@ function xaBeWasmMcuOkP(rtBuilt: unknown, caps: unknown, rfns: unknown, ownFns: 
   );
 }
 
-/** Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects. */
+/** True when a Wasm module satisfies all compact 4 KiB TC constraints across user and lowered runtime routines. */
+// local
+function xaBeWasmCtcOkP(rtBuilt: unknown, caps: unknown, rfns: unknown, ownFns: unknown, ufns: unknown): unknown {
+  return (
+    al_truthy(nth(8n, rtBuilt))
+      ? (
+        ((caps.get("uses-arena") ?? null) === null)
+          ? (
+            ((caps.get("uses-ffi-cleanup") ?? null) === null)
+              ? (
+                ((caps.get("has-ext-bytes") ?? null) === null)
+                  ? (
+                    ((caps.get("has-mut-bytes") ?? null) === null)
+                      ? (
+                        al_truthy(xaBeWasmFnsCompactTcOkP(ufns))
+                          ? (al_truthy(xaBeWasmFnsCompactTcOkP(rfns)) ? xaBeWasmFnsCompactTcOkP(ownFns) : null)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
+ * Returns `(list rt-built mcu-ok ctc-ok)`.
+ */
 export function xaBeWasmBuildRtChecked(td: unknown, lmod2: unknown, cmod: unknown, dataMap: unknown, bcloFlbls: unknown, bcloRefs0: unknown, exps: unknown, exts: unknown, caps0: unknown, libP: unknown): unknown {
-  const r0 = xaBeWasmBuildRtMode(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0, libP, true);
-  const ok0 = xaBeWasmMcuOkP(r0, nth(5n, r0), nth(0n, r0), nth(1n, r0));
-  if ((al_truthy(nth(7n, r0)) && (!al_truthy(ok0)))) {
-    return cons(
-      xaBeWasmBuildRtMode(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0, libP, null),
-      null
+  const ufns = xaAirModFuncs(lmod2);
+  const r0 = xaBeWasmBuildRtMode(
+    td,
+    lmod2,
+    cmod,
+    dataMap,
+    bcloFlbls,
+    bcloRefs0,
+    exps,
+    exts,
+    caps0,
+    libP,
+    true,
+    true
+  );
+  const okM = xaBeWasmMcuOkP(r0, nth(5n, r0), nth(0n, r0), nth(1n, r0));
+  const okC = (al_truthy(okM) ? okM : xaBeWasmCtcOkP(r0, nth(5n, r0), nth(0n, r0), nth(1n, r0), ufns));
+  const badM = (al_truthy(nth(7n, r0)) ? al_bool((!al_truthy(okM))) : null);
+  const badC = (al_truthy(nth(8n, r0)) ? al_bool((!al_truthy(okC))) : null);
+  if ((al_truthy(badM) || al_truthy(badC))) {
+    const r1 = xaBeWasmBuildRtMode(
+      td,
+      lmod2,
+      cmod,
+      dataMap,
+      bcloFlbls,
+      bcloRefs0,
+      exps,
+      exts,
+      caps0,
+      libP,
+      (al_truthy(nth(7n, r0)) ? al_bool((!al_truthy(badM))) : null),
+      (al_truthy(nth(8n, r0)) ? al_bool((!al_truthy(badC))) : null)
     );
+    const okM1 = xaBeWasmMcuOkP(r1, nth(5n, r1), nth(0n, r1), nth(1n, r1));
+    const okC1 = (al_truthy(okM1) ? okM1 : xaBeWasmCtcOkP(r1, nth(5n, r1), nth(0n, r1), nth(1n, r1), ufns));
+    if (((al_truthy(nth(7n, r1)) && (!al_truthy(okM1))) ||
+      (al_truthy(nth(8n, r1)) && (!al_truthy(okC1))))) {
+      return [
+        xaBeWasmBuildRtMode(
+          td,
+          lmod2,
+          cmod,
+          dataMap,
+          bcloFlbls,
+          bcloRefs0,
+          exps,
+          exts,
+          caps0,
+          libP,
+          null,
+          null
+        ),
+        null,
+        null
+      ];
+    } else {
+      return [r1, okM1, okC1];
+    }
   } else {
-    return cons(r0, ok0);
+    return [r0, okM, okC];
   }
 }
 
