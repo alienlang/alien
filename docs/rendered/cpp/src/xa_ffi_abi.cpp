@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 199 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 201 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -987,6 +987,20 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Return the fail-closed default `:on-error` sentinel under `--strict-c-abi` when `:on-error` is omitted:
+/// `-1` for signed integers (`i32`/`i64`), `UINT32_MAX`/`UINT64_MAX` for unsigned (`u32`/`u64`), `0` (NULL/0.0/false) otherwise.
+[[nodiscard]] AlVal xa_ffi_strict_default_on_error(auto rty) {
+  if (al_equal(rty, "i32") || al_equal(rty, "i64")) {
+    return int64_t{-1};
+  } else if (al_equal(rty, "u32")) {
+    return int64_t{4294967295LL};
+  } else if (al_equal(rty, "u64")) {
+    return al_big_int("18446744073709551615");
+  } else {
+    return int64_t{0};
+  }
+}
+
 /// Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
 [[nodiscard]] AlVal xa_ffi_parse_export_on_error(auto form, auto ctx, auto rty) {
   const auto kw = al_nth(int64_t{6}, form);
@@ -1005,7 +1019,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
-[[nodiscard]] AlVal xa_ffi_parse_export(auto form) {
+/// When `strict-p` is non-nil (`--strict-c-abi`) and `:on-error` is omitted, uses the fail-closed default sentinel.
+[[nodiscard]] AlVal xa_ffi_parse_export_opts(auto form, auto strict_p) {
   const auto flen = al_if(al_is_pair(form), [&]() { return xa_ffi_list_len(form); }, [&]() { return int64_t{-1}; });
   if (!((flen == int64_t{6}) || (flen == int64_t{8}))) {
     throw std::runtime_error(al_str("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])"));
@@ -1037,11 +1052,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
       } else {
-        const auto on_err = al_if((flen == int64_t{8}), [&]() { return xa_ffi_parse_export_on_error(form, ctx, rty); }, [&]() { return int64_t{0}; });
+        const auto on_err = [&]() -> AlVal {
+          if (flen == int64_t{8}) {
+            return xa_ffi_parse_export_on_error(form, ctx, rty);
+          } else if (al_truthy(strict_p)) {
+            return xa_ffi_strict_default_on_error(rty);
+          } else {
+            return int64_t{0};
+          }
+        }();
         return xa_ffi_mk_export_err(c_sym, al_str(afn_sym), params, rty, on_err);
       }
     }
   }
+}
+
+/// Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior.
+[[nodiscard]] AlVal xa_ffi_parse_export(auto form) {
+  return xa_ffi_parse_export_opts(form, nullptr);
 }
 
 /// Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.

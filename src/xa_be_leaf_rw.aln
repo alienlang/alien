@@ -1300,10 +1300,10 @@
 ;; remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
 (def xa-be-leaf-rw-scalar-ffi-fb-p (rs)
   (and (fx> (len rs) 11)
-       (or (equal rs "rt_ffi_read_u8") (equal rs "rt_ffi_read_i32") (equal rs "rt_ffi_read_u32")
-           (equal rs "rt_ffi_read_u32_be") (equal rs "rt_ffi_read_i64") (equal rs "rt_ffi_read_i64_fx")
+       (or (equal rs "rt_ffi_read_u8") (equal rs "rt_ffi_read_u16") (equal rs "rt_ffi_read_i32") (equal rs "rt_ffi_read_u32")
+           (equal rs "rt_ffi_read_u32_be") (equal rs "rt_ffi_read_i64") (equal rs "rt_ffi_read_i64_fx") (equal rs "rt_ffi_read_u64")
            (equal rs "rt_ffi_read_u64_be") (equal rs "rt_ffi_read_f32") (equal rs "rt_ffi_read_f64")
-           (equal rs "rt_ffi_write_u8") (equal rs "rt_ffi_write_i32") (equal rs "rt_ffi_write_u32_be")
+           (equal rs "rt_ffi_write_u8") (equal rs "rt_ffi_write_u16") (equal rs "rt_ffi_write_i32") (equal rs "rt_ffi_write_u32_be")
            (equal rs "rt_ffi_write_i64") (equal rs "rt_ffi_write_u64_be")
            (equal rs "rt_ffi_write_f32") (equal rs "rt_ffi_write_f64") (equal rs "rt_ffi_ptr_add"))))
 ;; True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.

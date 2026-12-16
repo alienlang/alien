@@ -324,6 +324,15 @@
     ((or (equal rty "u64") (equal rty "c-ptr")) (and (>= v 0) (<= v 18446744073709551615)))
     (t nil)))
 
+;; Return the fail-closed default `:on-error` sentinel under `--strict-c-abi` when `:on-error` is omitted:
+;; `-1` for signed integers (`i32`/`i64`), `UINT32_MAX`/`UINT64_MAX` for unsigned (`u32`/`u64`), `0` (NULL/0.0/false) otherwise.
+(def xa-ffi-strict-default-on-error (rty)
+  (cond
+    ((or (equal rty "i32") (equal rty "i64")) -1)
+    ((equal rty "u32") 4294967295)
+    ((equal rty "u64") 18446744073709551615)
+    (t 0)))
+
 ;; Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
 (def xa-ffi-parse-export-on-error (form ctx rty)
   (let ((kw (nth 6 form))
@@ -340,7 +349,8 @@
       (t val))))
 
 ;; Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
-(def xa-ffi-parse-export (form)
+;; When `strict-p` is non-nil (`--strict-c-abi`) and `:on-error` is omitted, uses the fail-closed default sentinel.
+(def xa-ffi-parse-export-opts (form strict-p)
   (let ((flen (if (pairp form) (xa-ffi-list-len form) -1)))
     (if (not (or (fx= flen 6) (fx= flen 8)))
       (error "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
@@ -373,8 +383,14 @@
                ((null (xa-ffi-ret-type-valid-p rty))
                 (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
                (t
-                (let ((on-err (if (fx= flen 8) (xa-ffi-parse-export-on-error form ctx rty) 0)))
+                (let ((on-err (if (fx= flen 8)
+                                (xa-ffi-parse-export-on-error form ctx rty)
+                                (if strict-p (xa-ffi-strict-default-on-error rty) 0))))
                   (xa-ffi-mk-export-err c-sym (str afn-sym) params rty on-err)))))))))))
+
+;; Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior.
+(def xa-ffi-parse-export (form)
+  (xa-ffi-parse-export-opts form nil))
 
 ;; Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
 (def xa-ffi-parse-callback (form)

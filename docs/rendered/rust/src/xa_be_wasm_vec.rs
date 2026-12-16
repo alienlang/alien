@@ -1307,6 +1307,7 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             (nm == "rt_ffi_i64_to_val") ||
             (nm == "rt_ffi_u64_to_val") ||
             (nm == "rt_ffi_read_i64") ||
+            (nm == "rt_ffi_read_u64") ||
             (nm == "rt_ffi_read_u64_be") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "i64_vec")))) {
             map_put(m13, "has-big", true)

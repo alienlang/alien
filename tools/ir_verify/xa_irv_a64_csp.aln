@@ -529,7 +529,7 @@
         "rt_mut_bytes_fill" "rt_mut_bytes_copy_from" "rt_mut_bytes_swizzle4" "rt_mut_bytes_color_conv"
         "rt_mut_bytes_png_unfilter" "rt_mut_bytes_yuv420_to_rgba" "rt_ffi_find_json_special" "rt_ffi_skip_json_ws" "rt_ffi_span_eq"
         "rt_ffi_memeq" "rt_ffi_copy_at" "rt_ffi_memcpy" "rt_ffi_memset" "rt_ffi_read_u8" "rt_ffi_write_u8" "rt_ffi_read_i64_fx"
-        "rt_ffi_read_i32" "rt_ffi_read_u32" "rt_ffi_write_i32" "rt_ffi_write_i64" "rt_ffi_write_f64" "rt_ffi_write_f32"
+        "rt_ffi_read_i32" "rt_ffi_read_u32" "rt_ffi_write_i32" "rt_ffi_read_u16" "rt_ffi_write_u16" "rt_ffi_write_i64" "rt_ffi_write_f64" "rt_ffi_write_f32"
         "rt_ffi_read_u32_be" "rt_ffi_write_u32_be" "rt_ffi_write_u64_be" "rt_ffi_f64_dot_ptr_u" "rt_ffi_scan_copy_json_str"
         "rt_ffi_parse_i64_to" "rt_ffi_parse_f64_to" "rt_ffi_read_leb128_to" "rt_ffi_read_zigzag_to" "rt_ffi_read_zigzag_array"
         "rt_ffi_write_leb128" "rt_ffi_write_zigzag" "rt_ffi_write_zigzag_from" "rt_ffi_write_zigzag_array" "rt_ffi_write_bytes"

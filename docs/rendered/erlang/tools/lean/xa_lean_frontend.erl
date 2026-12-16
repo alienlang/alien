@@ -753,6 +753,9 @@ xal_impure_op_p(Sym) ->
                 (S =:= "ffi-read-i32") orelse
                 (S =:= "ffi-read-u32") orelse
                 (S =:= "ffi-write-i32") orelse
+                (S =:= "ffi-read-u16") orelse
+                (S =:= "ffi-write-u16") orelse
+                (S =:= "ffi-read-u64") orelse
                 (S =:= "ffi-read-f64") orelse
                 (S =:= "ffi-write-f64") orelse
                 (S =:= "ffi-read-f32") orelse

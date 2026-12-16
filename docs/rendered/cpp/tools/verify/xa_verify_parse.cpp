@@ -1693,6 +1693,9 @@ template <typename A = AlVal>
       al_equal(s, "ffi-read-i32") ||
       al_equal(s, "ffi-read-u32") ||
       al_equal(s, "ffi-write-i32") ||
+      al_equal(s, "ffi-read-u16") ||
+      al_equal(s, "ffi-write-u16") ||
+      al_equal(s, "ffi-read-u64") ||
       al_equal(s, "ffi-read-f64") ||
       al_equal(s, "ffi-write-f64") ||
       al_equal(s, "ffi-read-f32") ||

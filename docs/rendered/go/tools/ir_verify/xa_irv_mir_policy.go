@@ -935,8 +935,10 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_read_i64_vec") ||
 				alEqual(lbl, "rt_ffi_read_leb128_to") ||
 				alEqual(lbl, "rt_ffi_read_str") ||
+				alEqual(lbl, "rt_ffi_read_u16") ||
 				alEqual(lbl, "rt_ffi_read_u32") ||
 				alEqual(lbl, "rt_ffi_read_u32_be") ||
+				alEqual(lbl, "rt_ffi_read_u64") ||
 				alEqual(lbl, "rt_ffi_read_u64_be") ||
 				alEqual(lbl, "rt_ffi_read_u8") ||
 				alEqual(lbl, "rt_ffi_read_zigzag_array") ||
@@ -972,6 +974,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_write_i64_dec") ||
 				alEqual(lbl, "rt_ffi_write_i64_vec") ||
 				alEqual(lbl, "rt_ffi_write_leb128") ||
+				alEqual(lbl, "rt_ffi_write_u16") ||
 				alEqual(lbl, "rt_ffi_write_u32_be") ||
 				alEqual(lbl, "rt_ffi_write_u64_be") ||
 				alEqual(lbl, "rt_ffi_write_u8") ||
@@ -2107,8 +2110,10 @@ func xavAmirRtArityFfi(nm string) int64 {
 				alEqual(nm, "rt_ffi_read_i64_fx") ||
 				alEqual(nm, "rt_ffi_read_i64_vec") ||
 				alEqual(nm, "rt_ffi_read_str") ||
+				alEqual(nm, "rt_ffi_read_u16") ||
 				alEqual(nm, "rt_ffi_read_u32") ||
 				alEqual(nm, "rt_ffi_read_u32_be") ||
+				alEqual(nm, "rt_ffi_read_u64") ||
 				alEqual(nm, "rt_ffi_read_u64_be") ||
 				alEqual(nm, "rt_ffi_read_u8")) {
 				return 2
@@ -2167,6 +2172,7 @@ func xavAmirRtArityFfi(nm string) int64 {
 				alEqual(nm, "rt_ffi_write_i32_vec") ||
 				alEqual(nm, "rt_ffi_write_i64") ||
 				alEqual(nm, "rt_ffi_write_i64_vec") ||
+				alEqual(nm, "rt_ffi_write_u16") ||
 				alEqual(nm, "rt_ffi_write_u32_be") ||
 				alEqual(nm, "rt_ffi_write_u64_be") ||
 				alEqual(nm, "rt_ffi_write_u8")) {

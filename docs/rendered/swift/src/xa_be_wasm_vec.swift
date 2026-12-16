@@ -1308,6 +1308,7 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
             nm == "rt_ffi_i64_to_val" ||
             nm == "rt_ffi_u64_to_val" ||
             nm == "rt_ffi_read_i64" ||
+            nm == "rt_ffi_read_u64" ||
             nm == "rt_ffi_read_u64_be" ||
             (xaBeWasmStrHasP(nm, "i64_vec")) != nil) {
             return m13.merging(["has-big": true]) { _, new in new }

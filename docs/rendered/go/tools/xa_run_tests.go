@@ -3189,6 +3189,14 @@ func xrtMtMlJobs(cfg any) any {
 			300,
 		),
 		xrtCmdJob(
+			"ffi-u16-u64-strict-on-error",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/ffi_u16_u64_strict_on_error_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
+		xrtCmdJob(
 			"a64-branch-mulovf-pairing",
 			"",
 			xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),
