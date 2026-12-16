@@ -87,9 +87,9 @@ xa_air_rt_full_data_forms_pal(Pal) ->
         nil
     ).
 
-%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy).
+%% Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
 % local
-xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2sRs, W2pRs) ->
+xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2sRs, W2pRs, PalRs) ->
     Dlist = xa_air_rt_full_data_forms(),
     RoutineLists = [
         xa_air_rt_core_routines(),
@@ -100,7 +100,7 @@ xa_air_rt_full_merged_forms_with(W1nRs, W1dRs, W2sRs, W2pRs) ->
         xa_air_rt_w1u_routines(),
         W2sRs,
         W2pRs,
-        xa_air_rt_pal_routines()
+        PalRs
     ],
     Routines = xa_air_rt_merge_routine_groups(RoutineLists, nil),
     xa_append_fast(Dlist, Routines).
@@ -111,16 +111,18 @@ xa_air_rt_full_merged_forms() ->
         xa_air_rt_w1n_routines(),
         xa_air_rt_w1d_routines(),
         xa_air_rt_w2s_routines(),
-        xa_air_rt_w2p_routines()
+        xa_air_rt_w2p_routines(),
+        xa_air_rt_pal_routines()
     ).
 
-%% Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable.
+%% Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 xa_air_rt_full_merged_forms_lazy() ->
     xa_air_rt_full_merged_forms_with(
         xa_air_rt_w1n_routines_lazy(),
         xa_air_rt_w1d_routines_lazy(),
         xa_air_rt_w2s_routines_lazy(),
-        xa_air_rt_w2p_routines_lazy()
+        xa_air_rt_w2p_routines_lazy(),
+        xa_air_rt_pal_routines_lazy()
     ).
 
 %% Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -204,7 +206,10 @@ xa_air_rt_full_merged_forms_for_opt(Target, LazyP) ->
                 true -> xa_air_rt_w2p_routines_lazy();
                 false -> xa_air_rt_w2p_routines()
             end,
-            xa_air_rt_pal_routines(),
+            case al_truthy(LazyP) of
+                true -> xa_air_rt_pal_routines_lazy();
+                false -> xa_air_rt_pal_routines()
+            end,
             xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
             xa_air_rt_pal_win_routines()
         ],

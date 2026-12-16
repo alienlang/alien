@@ -7429,9 +7429,9 @@ function xaAirRtW1dBeam(): unknown {
   ]);
 }
 
-/** Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy). */
+/** Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy). */
 // local
-function xaAirRtW1dRoutinesWith(bytesRs: unknown): unknown {
+function xaAirRtW1dRoutinesWith(bytesRs: unknown, aeadRs: unknown): unknown {
   const __th_1 = xaAirRtW1dHelperRoutines();
   const __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1);
   const __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2);
@@ -7446,7 +7446,7 @@ function xaAirRtW1dRoutinesWith(bytesRs: unknown): unknown {
   const __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11);
   const __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12);
   const __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13);
-  const __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14);
+  const __th_15 = xaAppendFast(aeadRs, __th_14);
   return xaAppendFast(
     xaAppendFast(
       xaAirRtW1dBlake2bRoutines(),
@@ -7461,11 +7461,11 @@ function xaAirRtW1dRoutinesWith(bytesRs: unknown): unknown {
 
 /** Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering. */
 export function xaAirRtW1dRoutines(): unknown {
-  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines());
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines(), xaAirRtW1dAeadRoutines());
 }
 
-/** Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable. */
+/** Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable. */
 export function xaAirRtW1dRoutinesLazy(): unknown {
-  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy());
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy());
 }
 

@@ -337,126 +337,85 @@
 ;; Portable GHASH helpers and buffer wipe (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_gcm_tag_sw`, `rt_w1d_aead_zero_buf`).
 (def- xa-air-rt-w1d-aead-ghash-sw ()
   '(
-    ;; Portable constant-time GF(2^128) multiply in NIST SP 800-38D big-endian order:
-    ;; `x` (16 B: [hi64, lo64]) *= `h` (16 B: [hi64, lo64]).
-    (routine "rt_w1d_ghash_mul_sw" ((x ptr) (h ptr)) -> ()
+    (routine "rt_w1d_ghash_mul_sw" ((x ptr) (h ptr))
+      ->
+      ()
       (attrs noguard no-tc)
-      (let* ((xh i64 (load i64 x 0))
-             (xl i64 (load i64 x 8))
-             (vh i64 (load i64 h 0))
-             (vl i64 (load i64 h 8))
-             (zh i64 0)
-             (zl i64 0)
-             (i i64 0))
+      ($x8
+        (xh (load i64 x 0) xl (load i64 x 8) vh (load i64 h 0) vl (load i64 h 8) zh 0 zl 0 i 0)
         (while (< i 128)
-          (let* ((bit i64 (if (< i 64)
-                            (and (shr xh (- 63 i)) 1)
-                            (and (shr xl (- 127 i)) 1)))
-                 (mask i64 (- 0 bit)))
-            (set! zh (xor zh (and vh mask)))
-            (set! zl (xor zl (and vl mask)))
-            (let* ((lsb i64 (and vl 1))
-                   (rm i64 (- 0 lsb)))
-              (set! vl (or (shr vl 1) (shl vh 63)))
-              (set! vh (xor (shr vh 1) (and rm -2233785415175766016)))))
+          ($x8
+            (bit (if (< i 64) ($x21 xh (- 63 i) 1) ($x21 xl (- 127 i) 1)) mask (- 0 bit))
+            ($x10 zh (xor zh (and vh mask)) zl (xor zl (and vl mask)))
+            ($x8 (lsb (and vl 1) rm (- 0 lsb))
+              ($x10 vl ($x20 (shr vl 1) vh 63) vh (xor (shr vh 1) (and rm -2233785415175766016)))))
           (set! i (+ i 1)))
-        (store i64 x 0 zh)
-        (store i64 x 8 zl)))
-
-    ;; Update GHASH state `x` ([hi64, lo64] host-order big-endian ints) with `len` bytes from `bp`.
-    (routine "rt_w1d_ghash_update_sw" ((x ptr) (h ptr) (bp i64) (blen i64)) -> ()
+        ($x3 x 0 zh 8 zl)))
+    (routine "rt_w1d_ghash_update_sw" ((x ptr) (h ptr) ($x7 bp blen))
+      ->
+      ()
       (attrs noguard no-tc)
-      (let ((pos i64 0)
-            (tmp ptr (alloca 16)))
+      (let ((pos i64 0) (tmp ptr (alloca 16)))
         (while (<= (+ pos 16) blen)
-          (let* ((p ptr (i64->ptr (+ bp pos)))
-                 (bh i64 (bswap64 (load i64 p 0)))
-                 (bl i64 (bswap64 (load i64 p 8))))
-            (store i64 x 0 (xor (load i64 x 0) bh))
-            (store i64 x 8 (xor (load i64 x 8) bl))
+          (let*
+            ((p ptr (i64->ptr (+ bp pos))) ($x2 bh (bswap64 (load i64 p 0)) bl (bswap64 (load i64 p 8))))
+            ($x3 x 0 (xor (load i64 x 0) bh) 8 (xor (load i64 x 8) bl))
             (call-void "rt_w1d_ghash_mul_sw" x h))
           (set! pos (+ pos 16)))
         (if (< pos blen)
-          (let ((rem i64 (and (- blen pos) 15))
-                (sp ptr (i64->ptr (+ bp pos)))
-                (i i64 0))
-            (store i64 tmp 0 0)
-            (store i64 tmp 8 0)
-            (while (< i rem)
-              (store i8 tmp i (load i8 sp i))
-              (set! i (+ i 1)))
-            (store i64 x 0 (xor (load i64 x 0) (bswap64 (load i64 tmp 0))))
-            (store i64 x 8 (xor (load i64 x 8) (bswap64 (load i64 tmp 8))))
+          (let
+            ((rem i64 (and (- blen pos) 15)) (sp ptr (i64->ptr (+ bp pos))) (i i64 0))
+            ($x3 tmp 0 0 8 0)
+            (while (< i rem) (store i8 tmp i (load i8 sp i)) (set! i (+ i 1)))
+            ($x3 x 0
+              (xor (load i64 x 0) (bswap64 (load i64 tmp 0)))
+              8
+              (xor (load i64 x 8) (bswap64 (load i64 tmp 8))))
             (call-void "rt_w1d_ghash_mul_sw" x h)))))
-
-    ;; Finalize GHASH and mask it with E(K, J0) to produce the 16-byte GCM tag.
-    (routine "rt_w1d_gcm_tag_sw" ((x ptr) (h ptr) (ej0 ptr) (alen i64) (ilen i64) (tp ptr)) -> ()
+    (routine "rt_w1d_gcm_tag_sw"
+      ((x ptr) (h ptr) (ej0 ptr) ($x7 alen ilen) (tp ptr))
+      ->
+      ()
       (attrs noguard no-tc)
-      (store i64 x 0 (xor (load i64 x 0) (shl alen 3)))
-      (store i64 x 8 (xor (load i64 x 8) (shl ilen 3)))
+      ($x3 x 0 (xor (load i64 x 0) (shl alen 3)) 8 (xor (load i64 x 8) (shl ilen 3)))
       (call-void "rt_w1d_ghash_mul_sw" x h)
-      (store i64 tp 0 (xor (bswap64 (load i64 x 0)) (load i64 ej0 0)))
-      (store i64 tp 8 (xor (bswap64 (load i64 x 8)) (load i64 ej0 8))))
-
-    ;; Wipe an 8-byte-aligned stack secret buffer via release stores + fence (prevents dead-store elimination).
-    (routine "rt_w1d_aead_zero_buf" ((p ptr) (n i64)) -> ()
+      ($x3 tp 0 (xor (bswap64 (load i64 x 0)) (load i64 ej0 0)) 8 (xor (bswap64 (load i64 x 8)) (load i64 ej0 8))))
+    (routine "rt_w1d_aead_zero_buf" ((p ptr) (n i64))
+      ->
+      ()
       (attrs noguard no-tc)
-      (let ((base i64 (ptr->i64 p))
-            (i i64 0))
-        (while (< i n)
-          (store-rel i64 (i64->ptr (+ base i)) 0 0)
-          (set! i (+ i 8))))
-      (fence))
-  ))
+      ($x9 (base (ptr->i64 p) i 0) (while (< i n) (store-rel i64 (i64->ptr (+ base i)) 0 0) (set! i (+ i 8))))
+      (fence))))
 
 ;; Portable AES-128/256-GCM fallback (`rt_w1d_aes_gcm_sw`), supporting 12-byte and SP 800-38D §7.1 arbitrary-length IVs.
 (def- xa-air-rt-w1d-aead-gcm-sw ()
   '(
-    ;; Match the HW leaves for `nr` = 10 (AES-128) or 14 (AES-256): seal writes a tag; open verifies the supplied
-    ;; tag before CTR and returns 0 on failure. Wipes stack key buffers before every return (`noinline` for caller scrub).
-    (routine "rt_w1d_aes_gcm_sw_inner" ((ctx ptr) (nr i64)) -> (i64)
+    (routine "rt_w1d_aes_gcm_sw_inner" ((ctx ptr) (nr i64))
+      ->
+      (i64)
       (attrs noguard no-tc noinline)
-      (let* ((kp i64 (load i64 ctx 0))
-             (np i64 (load i64 ctx 8))
-             (ap i64 (load i64 ctx 16))
-             (alen i64 (load i64 ctx 24))
-             (inp i64 (load i64 ctx 32))
-             (ilen i64 (load i64 ctx 40))
-             (outp i64 (load i64 ctx 48))
-             (tagp i64 (load i64 ctx 56))
-             (isdec i64 (load i64 ctx 64))
-             (nlen i64 (load i64 ctx 80))
-             (rk ptr (alloca 240))
-             (hraw ptr (alloca 16))
-             (h ptr (alloca 16))
-             (x ptr (alloca 16))
-             (j0 ptr (alloca 16))
-             (ej0 ptr (alloca 16))
-             (ks ptr (alloca 16)))
+      (let*
+        (($x2 kp (load i64 ctx 0) np (load i64 ctx 8) ap (load i64 ctx 16) alen (load i64 ctx 24) inp (load i64 ctx 32) ilen (load i64 ctx 40) outp (load i64 ctx 48) tagp (load i64 ctx 56) isdec (load i64 ctx 64) nlen (load i64 ctx 80))
+          (rk ptr (alloca 240))
+          (hraw ptr (alloca 16))
+          (h ptr (alloca 16))
+          (x ptr (alloca 16))
+          (j0 ptr (alloca 16))
+          (ej0 ptr (alloca 16))
+          (ks ptr (alloca 16)))
         (if (== nr 14) (call-void "rt_w1d_aes256_expand_sw" kp rk) (call-void "rt_w1d_aes128_expand_sw" kp rk))
-        ;; H = AES(K, 0)
-        (store i64 hraw 0 0)
-        (store i64 hraw 8 0)
+        ($x3 hraw 0 0 8 0)
         (call-void "rt_w1d_aes_enc_sw" rk nr (ptr->i64 hraw) (ptr->i64 hraw))
-        (store i64 h 0 (bswap64 (load i64 hraw 0)))
-        (store i64 h 8 (bswap64 (load i64 hraw 8)))
-        ;; J0 = nonce(12) || 0x00000001 when len(iv) == 12, else GHASH(H, iv || 0^s || 0^64 || [8*len(iv)]_64).
+        ($x3 h 0 (bswap64 (load i64 hraw 0)) 8 (bswap64 (load i64 hraw 8)))
         (if (== nlen 12)
-          (progn
-            (memcpy j0 (i64->ptr np) 12)
-            (store i32 j0 12 (bswap32 (trunc i32 1))))
-          (progn
-            (store i64 x 0 0)
-            (store i64 x 8 0)
+          (progn (memcpy j0 (i64->ptr np) 12) (store i32 j0 12 (bswap32 (trunc i32 1))))
+          (progn ($x3 x 0 0 8 0)
             (call-void "rt_w1d_ghash_update_sw" x h np nlen)
             (store i64 x 8 (xor (load i64 x 8) (shl nlen 3)))
             (call-void "rt_w1d_ghash_mul_sw" x h)
-            (store i64 j0 0 (bswap64 (load i64 x 0)))
-            (store i64 j0 8 (bswap64 (load i64 x 8)))))
+            ($x3 j0 0 (bswap64 (load i64 x 0)) 8 (bswap64 (load i64 x 8)))))
         (call-void "rt_w1d_aes_enc_sw" rk nr (ptr->i64 j0) (ptr->i64 ej0))
-        ;; GHASH(AAD)
-        (store i64 x 0 0)
-        (store i64 x 8 0)
+        ($x3 x 0 0 8 0)
         (call-void "rt_w1d_ghash_update_sw" x h ap alen)
         (let ((ok i64 1))
           (if (!= isdec 0)
@@ -465,33 +424,32 @@
               (call-void "rt_w1d_gcm_tag_sw" x h ej0 alen ilen tag)
               (set! ok (call "rt_w1d_aead_tag_eq" (ptr->i64 tag) tagp))
               (call-void "rt_w1d_aead_zero_buf" tag 16)))
-          ;; AES-CTR starting at inc_32(J0); masked by `(- 0 ok)` so auth-failed open zeroes `outp` branchlessly.
-          (let ((mask i64 (- 0 ok))
-                (ctr i64 (and (+ (zext i64 (bswap32 (load i32 j0 12))) 1) 4294967295))
-                (pos i64 0))
+          ($x9
+            (mask (- 0 ok) ctr (and (+ (zext i64 (bswap32 (load i32 j0 12))) 1) 4294967295) pos 0)
             (while (< pos ilen)
               (store i32 j0 12 (bswap32 (trunc i32 ctr)))
               (set! ctr (and (+ ctr 1) 4294967295))
               (call-void "rt_w1d_aes_enc_sw" rk nr (ptr->i64 j0) (ptr->i64 ks))
-              (let ((rem i64 (- ilen pos)))
+              ($x9 (rem (- ilen pos))
                 (if (>= rem 16)
-                  (let ((ip ptr (i64->ptr (+ inp pos)))
-                        (op ptr (i64->ptr (+ outp pos))))
-                    (store i64 op 0 (and (xor (load i64 ip 0) (load i64 ks 0)) mask))
-                    (store i64 op 8 (and (xor (load i64 ip 8) (load i64 ks 8)) mask))
+                  (let
+                    ((ip ptr (i64->ptr (+ inp pos))) (op ptr (i64->ptr (+ outp pos))))
+                    ($x3 op 0
+                      (and (xor (load i64 ip 0) (load i64 ks 0)) mask)
+                      8
+                      (and (xor (load i64 ip 8) (load i64 ks 8)) mask))
                     (set! pos (+ pos 16)))
                   (let ((k i64 0))
                     (while (< k rem)
-                      (store i8 (i64->ptr (+ outp (+ pos k))) 0
-                        (trunc i8 (and (xor (zext i64 (load i8 (i64->ptr (+ inp (+ pos k))) 0))
-                                            (zext i64 (load i8 ks k))) mask)))
+                      ($x4 (i64->ptr (+ outp (+ pos k)))
+                        0
+                        (and (xor ($x5 (i64->ptr (+ inp (+ pos k))) 0) (zext i64 (load i8 ks k))) mask))
                       (set! k (+ k 1)))
                     (set! pos ilen))))))
           (if (and (!= isdec 0) (> ilen 0)) (fence))
-          (if (== isdec 0)
-            (progn
-              (call-void "rt_w1d_ghash_update_sw" x h outp ilen)
-              (call-void "rt_w1d_gcm_tag_sw" x h ej0 alen ilen (i64->ptr tagp))))
+          ($x11 (== isdec 0)
+            (call-void "rt_w1d_ghash_update_sw" x h outp ilen)
+            (call-void "rt_w1d_gcm_tag_sw" x h ej0 alen ilen (i64->ptr tagp)))
           (call-void "rt_w1d_aead_zero_buf" rk 240)
           (call-void "rt_w1d_aead_zero_buf" hraw 16)
           (call-void "rt_w1d_aead_zero_buf" h 16)
@@ -500,14 +458,11 @@
           (call-void "rt_w1d_aead_zero_buf" ks 16)
           (call-void "rt_w1d_aead_zero_buf" x 16)
           (ret ok))))
-
-    ;; Outer portable AES-GCM entry: runs `rt_w1d_aes_gcm_sw_inner` and scrubs dead callee frames + scratch regs.
-    (routine "rt_w1d_aes_gcm_sw" ((ctx ptr) (nr i64)) -> (i64)
+    (routine "rt_w1d_aes_gcm_sw" ((ctx ptr) (nr i64))
+      ->
+      (i64)
       (attrs noguard no-tc)
-      (let ((ok i64 (call "rt_w1d_aes_gcm_sw_inner" ctx nr)))
-        (call-void "rt_w1d_aes_scrub_stack")
-        (ret ok)))
-  ))
+      ($x9 (ok (call "rt_w1d_aes_gcm_sw_inner" ctx nr)) (call-void "rt_w1d_aes_scrub_stack") (ret ok)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 3. Portable ChaCha20 + Fast 5x26-bit Poly1305 routines
@@ -703,57 +658,50 @@
 ;; CT tag compare, GCM dispatch, and AES-128 ECB builtin entrypoint (`rt_w1d_aead_hw_flags` lives in `xa_air_rt_w1_data_zc_crypto.aln`).
 (def- xa-air-rt-w1d-aead-aes-dispatch ()
   '(
-    ;; Constant-time 16-byte tag equality check: returns 1 if equal, 0 otherwise (branchless select).
-    (routine "rt_w1d_aead_tag_eq" ((a i64) (b i64)) -> (i64)
+    (routine "rt_w1d_aead_tag_eq" (($x7 a b))
+      ->
+      (i64)
       (attrs noguard no-tc)
-      (let* ((pa ptr (i64->ptr a))
-             (pb ptr (i64->ptr b))
-             (d i64 (or (xor (load i64 pa 0) (load i64 pb 0))
-                        (xor (load i64 pa 8) (load i64 pb 8)))))
+      (let*
+        ((pa ptr (i64->ptr a)) (pb ptr (i64->ptr b))
+          (d i64 (or (xor (load i64 pa 0) (load i64 pb 0)) (xor (load i64 pa 8) (load i64 pb 8)))))
         (ret (select (== d 0) 1 0))))
-
-    ;; Dispatch hardware or portable GCM (`nr` = 10 or 14 rounds): HW leaves read flags from ctx word 9 and
-    ;; `nonce_len` from word 10 and leave `outp` untouched on auth failure (while SW open zeroes `outp` via branchless
-    ;; masked stores); the `rt_zc_*` layer zeroes `dst` on failure on both paths.
-    (routine "rt_w1d_aes_gcm_dispatch" ((ctx ptr) (nr i64)) -> (i64)
+    (routine "rt_w1d_aes_gcm_dispatch" ((ctx ptr) (nr i64))
+      ->
+      (i64)
       (attrs noguard no-tc)
       (store i64 ctx 72 (call "rt_w1d_aead_hw_flags"))
-      (if (!= (and (load i64 ctx 72) 2) 0)
+      ($x12 (and (load i64 ctx 72) 2)
         (if (== nr 14)
           (ret (call "rt_aead_aes256_gcm_hw" (ptr->i64 ctx)))
           (ret (call "rt_aead_aes128_gcm_hw" (ptr->i64 ctx)))))
       (ret (call "rt_w1d_aes_gcm_sw" ctx nr)))
-
-    ;; `bytes-aes128-ecb-block(key, block) -> str(16)`.
-    (routine "rt_b_bytes_aes128_ecb_block" ((key val) (blk val)) -> (val)
-      (let ((wk i64 (val->i64 key))
-            (wb i64 (val->i64 blk)))
-        (if (or (!= (and wk 7) 2) (!= (and wb 7) 2))
-          (progn (call-void "rt_err_not_str") (ret (nil))))
+    (routine "rt_b_bytes_aes128_ecb_block" ((key val) (blk val))
+      ->
+      (val)
+      ($x9 (wk (val->i64 key) wb (val->i64 blk))
+        (if (or (!= (and wk 7) 2) (!= (and wb 7) 2)) (progn (call-void "rt_err_not_str") (ret (nil))))
         (if (!= (load i64 (i64->ptr (- wk 2)) 8) 16)
           (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_key")) (ret (nil))))
-        (if (!= (load i64 (i64->ptr (- wb 2)) 8) 16)
-          (progn (call-void "rt_fatal_str" (data "rt_d_aead_bad_blk")) (ret (nil))))
+        ($x11 (!= (load i64 (i64->ptr (- wb 2)) 8) 16)
+          (call-void "rt_fatal_str" (data "rt_d_aead_bad_blk"))
+          (ret (nil)))
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 1))
-        (let* ((out val (call "rt_str_alloc" 16))
-               (kp i64 (+ (- (val->i64 key) 2) 16))
-               (bp i64 (+ (- (val->i64 blk) 2) 16))
-               (op i64 (+ (- (val->i64 out) 2) 16))
-               (fl i64 (call "rt_w1d_aead_hw_flags")))
+        (let*
+          ((out val (call "rt_str_alloc" 16))
+            ($x2 kp (+ (- (val->i64 key) 2) 16)
+              bp
+              (+ (- (val->i64 blk) 2) 16)
+              op
+              (+ (- (val->i64 out) 2) 16)
+              fl
+              (call "rt_w1d_aead_hw_flags")))
           (if (!= (and fl 2) 0)
             (let ((ctx ptr (alloca 40)))
-              (store i64 ctx 0 kp)
-              (store i64 ctx 8 bp)
-              (store i64 ctx 16 op)
-              (store i64 ctx 24 0)
-              (store i64 ctx 32 0)
-              (let ((rc i64 (call "rt_aead_aes128_ecb_hw" (ptr->i64 ctx))))
-                (set! rc rc)))
-            (progn
-              (call-void "rt_w1d_aes_ecb_enc_sw_run" kp 10 bp op)
-              (call-void "rt_w1d_aes_scrub_stack")))
-          (ret out))))
-  ))
+              ($x3 ctx 0 kp 8 bp 16 op 24 0 32 0)
+              ($x9 (rc (call "rt_aead_aes128_ecb_hw" (ptr->i64 ctx))) (set! rc rc)))
+            (progn (call-void "rt_w1d_aes_ecb_enc_sw_run" kp 10 bp op) (call-void "rt_w1d_aes_scrub_stack")))
+          (ret out))))))
 
 ;; Build shared `rt_w1d_aes_gcm_seal_k` (`open-p = nil`) or `rt_w1d_aes_gcm_open_k` (`open-p = t`).
 (def- xa-air-rt-w1d-aead-gcm-k-one (open-p)
@@ -976,294 +924,249 @@
 ;; Keccak sponge helpers: permutation dispatch, absorb with FIPS 202 pad10*1 plus domain byte, and squeeze.
 (def- xa-air-rt-w1d-keccak-sponge-sw ()
   '(
-    ;; Permute the 200-byte state at stp: try AVX-512VL (bit 3) then scalar/AArch64 (bit 2), else portable SW.
-    (routine "rt_w1d_keccak_p" ((stp i64)) -> ()
+    (routine "rt_w1d_keccak_p" ((stp i64))
+      ->
+      ()
       (attrs noguard)
-      (if (== (call "rt_w1d_keccak_p_hw" stp) 0) (call-void "rt_w1d_keccak_f1600_sw" stp)))
-
-    ;; Zero the state at stp, absorb the n bytes at mp in rate-byte blocks, then XOR the domain byte ds after the
-    ;; tail and 0x80 into byte rate - 1 and permute. Loop bounds depend on public lengths only.
-    (routine "rt_w1d_keccak_absorb" ((stp i64) (mp i64) (n i64) (rate i64) (ds i64)) -> ()
+      ($x13 (call "rt_w1d_keccak_p_hw" stp) (call-void "rt_w1d_keccak_f1600_sw" stp)))
+    (routine "rt_w1d_keccak_absorb" (($x7 stp mp n rate ds))
+      ->
+      ()
       (attrs noguard)
-      (let ((st ptr (i64->ptr stp))
-            (i i64 0)
-            (pos i64 0))
-        (while (< i 200)
-          (store i64 st i 0)
-          (set! i (+ i 8)))
+      (let
+        ((st ptr (i64->ptr stp)) ($x2 i 0 pos 0))
+        (while (< i 200) (store i64 st i 0) (set! i (+ i 8)))
         (set! pos (call "rt_w1d_keccak_absorb_hw" stp mp n rate))
         (while (<= (+ pos rate) n)
           (let ((j i64 0))
-            (while (< j rate)
-              (store i64 st j (xor (load i64 st j) (load i64 (i64->ptr (+ mp (+ pos j))) 0)))
-              (set! j (+ j 8))))
+            (while (< j rate) (store i64 st j (xor (load i64 st j) ($x6 (+ mp (+ pos j)) 0))) (set! j (+ j 8))))
           (call-void "rt_w1d_keccak_p" stp)
-          (set! pos (+ pos rate)))
-        (let ((rem i64 (- n pos))
-              (k i64 0))
-          (while (< k rem)
-            (store i8 st k (trunc i8 (xor (zext i64 (load i8 st k)) (zext i64 (load i8 (i64->ptr (+ mp (+ pos k))) 0)))))
-            (set! k (+ k 1)))
-          (store i8 st rem (trunc i8 (xor (zext i64 (load i8 st rem)) ds)))
-          (if (and (== rem (- rate 1)) (!= (and ds 128) 0))
-            (call-void "rt_w1d_keccak_p" stp))
-          (store i8 st (- rate 1) (trunc i8 (xor (zext i64 (load i8 st (- rate 1))) 128))))
+          ($x23 pos rate))
+        ($x9 (rem (- n pos) k 0)
+          (while (< k rem) ($x4 st k (xor ($x5 st k) ($x5 (i64->ptr (+ mp (+ pos k))) 0))) (set! k (+ k 1)))
+          ($x4 st rem (xor ($x5 st rem) ds))
+          (if (and (== rem (- rate 1)) (!= (and ds 128) 0)) (call-void "rt_w1d_keccak_p" stp))
+          ($x4 st (- rate 1) (xor ($x5 st (- rate 1)) 128)))
         (call-void "rt_w1d_keccak_p" stp)))
-
-    ;; Squeeze outlen bytes to op from the absorbed state at stp, permuting only between rate-byte blocks.
-    (routine "rt_w1d_keccak_squeeze" ((stp i64) (op i64) (outlen i64) (rate i64)) -> ()
+    (routine "rt_w1d_keccak_squeeze" (($x7 stp op outlen rate))
+      ->
+      ()
       (attrs noguard)
       (let ((pos i64 0))
         (while (< pos outlen)
-          (let ((k i64 (if (> (- outlen pos) rate) rate (- outlen pos))))
+          ($x9
+            (k (if (> (- outlen pos) rate) rate (- outlen pos)))
             (memcpy (i64->ptr (+ op pos)) (i64->ptr stp) k)
-            (set! pos (+ pos k))
+            ($x23 pos k)
             (if (< pos outlen) (call-void "rt_w1d_keccak_p" stp))))))
-
-    ;; Validate fixnum sponge parameters: 1 when rate is a multiple of 8 in 8..192 and ds is 1..255, else 0.
-    (routine "rt_w1d_keccak_params_ok" ((r i64) (d i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1d_keccak_params_ok" (($x7 r d))
+      i64
       (if (or (u> (- r 8) 184) (!= (and r 7) 0)) (ret 0))
       (if (u> (- d 1) 254) (ret 0))
-      (ret 1))
-  ))
+      (ret 1))))
 
 ;; Keccak builtin entrypoints: `bytes-keccak-f1600`, `bytes-keccak-absorb` and `bytes-keccak-sponge`.
 (def- xa-air-rt-w1d-keccak-builtins ()
   '(
-    ;; `bytes-keccak-f1600(state200) -> str(200)`: a permuted copy of a 200-byte little-endian lane state.
-    (routine "rt_b_bytes_keccak_f1600" ((s val)) -> (val)
+    (routine "rt_b_bytes_keccak_f1600" ((s val))
+      ->
+      (val)
       (let ((ws i64 (val->i64 s)))
-        (if (!= (and ws 7) 2)
-          (progn (call-void "rt_err_not_str") (ret (nil))))
-        (if (!= (load i64 (i64->ptr (- ws 2)) 8) 200)
-          (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
+        (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        ($x11
+          (!= (load i64 (i64->ptr (- ws 2)) 8) 200)
+          (call-void "rt_fatal_str" (data "rt_d_keccak_bad"))
+          (ret (nil)))
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 4))
-        (let* ((out val (call "rt_str_alloc" 200))
-               (op i64 (+ (- (val->i64 out) 2) 16)))
+        (let*
+          ((out val (call "rt_str_alloc" 200)) (op i64 (+ (- (val->i64 out) 2) 16)))
           (memcpy (i64->ptr op) (i64->ptr (+ (- (val->i64 s) 2) 16)) 200)
           (call-void "rt_w1d_keccak_p" op)
           (ret out))))
-
-    ;; `bytes-keccak-absorb(msg, rate, ds) -> str(200)`: the padded, absorbed and permuted sponge state.
-    (routine "rt_b_bytes_keccak_absorb" ((msg val) (rate val) (ds val)) -> (val)
-      (let ((wm i64 (val->i64 msg))
-            (wr i64 (val->i64 rate))
-            (wd i64 (val->i64 ds)))
-        (if (!= (and wm 7) 2)
-          (progn (call-void "rt_err_not_str") (ret (nil))))
-        (if (!= (or (and wr 7) (and wd 7)) 0) (tailcall "rt_w1d_err_not_num_val"))
-        (let ((r i64 (sar wr 3))
-              (d i64 (sar wd 3))
-              (n i64 (load i64 (i64->ptr (- wm 2)) 8)))
-          (if (== (call "rt_w1d_keccak_params_ok" r d) 0)
+    (routine "rt_b_bytes_keccak_absorb" ((msg val) (rate val) (ds val))
+      ->
+      (val)
+      ($x9
+        (wm (val->i64 msg) wr (val->i64 rate) wd (val->i64 ds))
+        (if (!= (and wm 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        ($x12 (or (and wr 7) (and wd 7)) (tailcall "rt_w1d_err_not_num_val"))
+        ($x9
+          (r (sar wr 3) d (sar wd 3) n (load i64 (i64->ptr (- wm 2)) 8))
+          ($x13 (call "rt_w1d_keccak_params_ok" r d)
             (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
           (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (* 4 (+ (udiv n r) 2))))
-          (let* ((out val (call "rt_str_alloc" 200))
-                 (op i64 (+ (- (val->i64 out) 2) 16)))
+          (let*
+            ((out val (call "rt_str_alloc" 200)) (op i64 (+ (- (val->i64 out) 2) 16)))
             (call-void "rt_w1d_keccak_absorb" op (+ (- (val->i64 msg) 2) 16) n r d)
             (ret out)))))
-
-    ;; `bytes-keccak-sponge(msg, rate, ds, outlen) -> str(outlen)`: one-shot FIPS 202 sponge (SHA-3 / SHAKE).
-    (routine "rt_b_bytes_keccak_sponge" ((msg val) (rate val) (ds val) (outlen val)) -> (val)
-      (let ((wm i64 (val->i64 msg))
-            (wr i64 (val->i64 rate))
-            (wd i64 (val->i64 ds))
-            (wo i64 (val->i64 outlen)))
-        (if (!= (and wm 7) 2)
-          (progn (call-void "rt_err_not_str") (ret (nil))))
-        (if (!= (or (and wr 7) (or (and wd 7) (and wo 7))) 0) (tailcall "rt_w1d_err_not_num_val"))
-        (let ((r i64 (sar wr 3))
-              (d i64 (sar wd 3))
-              (o i64 (sar wo 3))
-              (n i64 (load i64 (i64->ptr (- wm 2)) 8)))
-          (if (or (== (call "rt_w1d_keccak_params_ok" r d) 0) (u> o 4294967296))
-            (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (* 4 (+ (+ (udiv n r) 2) (udiv o r)))))
-          (let* ((out val (call "rt_str_alloc" o))
-                 (st ptr (alloca 200)))
+    (routine "rt_b_bytes_keccak_sponge"
+      ((msg val) (rate val) (ds val) (outlen val))
+      ->
+      (val)
+      ($x9
+        (wm (val->i64 msg) wr (val->i64 rate) wd (val->i64 ds) wo (val->i64 outlen))
+        (if (!= (and wm 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        ($x12 (or (and wr 7) (or (and wd 7) (and wo 7))) (tailcall "rt_w1d_err_not_num_val"))
+        ($x9
+          (r (sar wr 3) d (sar wd 3) o (sar wo 3) n (load i64 (i64->ptr (- wm 2)) 8))
+          ($x11
+            (or (== (call "rt_w1d_keccak_params_ok" r d) 0) (u> o 4294967296))
+            (call-void "rt_fatal_str" (data "rt_d_keccak_bad"))
+            (ret (nil)))
+          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (* 4 ($x40 (udiv n r) 2 (udiv o r)))))
+          (let*
+            ((out val (call "rt_str_alloc" o)) (st ptr (alloca 200)))
             (call-void "rt_w1d_keccak_absorb" (ptr->i64 st) (+ (- (val->i64 msg) 2) 16) n r d)
             (call-void "rt_w1d_keccak_squeeze" (ptr->i64 st) (+ (- (val->i64 out) 2) 16) o r)
             (memset st (trunc i8 0) 200)
-            (ret out)))))
-  ))
+            (ret out)))))))
 
 ;; 4-way Keccak core over four interleaved 200-byte states (lane i of state j at byte 32 i + 8 j): the lazily probed
 ;; AVX2 leaf `rt_keccak4x_hw` (x86-64, unless ALIEN_NO_HW_PQC=1), else four portable scalar permutations.
 (def- xa-air-rt-w1d-keccak4-sw ()
   '(
-    ;; Cache the PQC dispatch flags: bit 1 enables polynomial leaves (and x86-64 AVX2 Keccak-4x),
-    ;; bit 2 enables the single-state Keccak leaf.
-    (routine "rt_w1d_pqc_hw_flags" () -> (i64)
-      (attrs noguard)
-      (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_pqc_hw_flags"))))
-             (f i64 (load i64 p 0)))
+    (routine "rt_w1d_pqc_hw_flags" ()
+      i64
+      (let*
+        ((p ptr (i64->ptr (val->i64 (data "rt_d_pqc_hw_flags")))) (f i64 (load i64 p 0)))
         (if (!= f 0) (ret f))
-        (let ((v i64 (call "rt_pqc_hw_probe" 0)))
-          (store i64 p 0 v)
-          (ret v))))
-
-    ;; Permute the four interleaved states at stp in place; the portable path gathers each state into a scratch
-    ;; buffer (wiped afterwards), so both paths give four bit-exact Keccak-f[1600] results.
-    (routine "rt_w1d_keccak_p4" ((stp i64)) -> ()
+        ($x9 (v (call "rt_pqc_hw_probe" 0)) (store i64 p 0 v) (ret v))))
+    (routine "rt_w1d_keccak_p4" ((stp i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((tmp ptr (alloca 200))
-            (st ptr (i64->ptr stp))
-            (done i64 0)
-            (j i64 0))
-        (if (!= (and (call "rt_w1d_pqc_hw_flags") 2) 0)
+      (let
+        ((tmp ptr (alloca 200)) (st ptr (i64->ptr stp)) ($x2 done 0 j 0))
+        ($x12 (and (call "rt_w1d_pqc_hw_flags") 2)
           (set! done (call "rt_keccak4x_hw" stp (val->i64 (data "rt_d_keccak_rc")))))
-        (if (== done 0)
-          (progn
-            (while (< j 4)
-              (let ((i i64 0)
-                    (k i64 0))
-                (while (< i 25)
-                  (store i64 tmp (shl i 3) (load i64 st (+ (shl i 5) (shl j 3))))
-                  (set! i (+ i 1)))
-                (call-void "rt_w1d_keccak_f1600_sw" (ptr->i64 tmp))
-                (while (< k 25)
-                  (store i64 st (+ (shl k 5) (shl j 3)) (load i64 tmp (shl k 3)))
-                  (set! k (+ k 1))))
-              (set! j (+ j 1)))
-            (memset tmp (trunc i8 0) 200)))))
-
-    ;; Zero the 800-byte interleaved state at stp and absorb four n-byte messages (message j at mp + j n) in
-    ;; rate-byte blocks, then pad each with the domain byte ds and 0x80 and permute. Bounds depend on lengths only.
-    (routine "rt_w1d_keccak_absorb4" ((stp i64) (mp i64) (n i64) (rate i64) (ds i64)) -> ()
+        ($x11 (== done 0)
+          (while (< j 4)
+            ($x9 (i 0 k 0)
+              (while (< i 25) (store i64 tmp (shl i 3) (load i64 st (+ (shl i 5) (shl j 3)))) (set! i (+ i 1)))
+              (call-void "rt_w1d_keccak_f1600_sw" (ptr->i64 tmp))
+              (while (< k 25) (store i64 st (+ (shl k 5) (shl j 3)) (load i64 tmp (shl k 3))) (set! k (+ k 1))))
+            (set! j (+ j 1)))
+          (memset tmp (trunc i8 0) 200))))
+    (routine "rt_w1d_keccak_absorb4" (($x7 stp mp n rate ds))
+      ->
+      ()
       (attrs noguard)
-      (let ((st ptr (i64->ptr stp))
-            (i i64 0)
-            (pos i64 0)
-            (rem i64 0)
-            (j i64 0))
-        (while (< i 800)
-          (store i64 st i 0)
-          (set! i (+ i 8)))
+      (let
+        ((st ptr (i64->ptr stp)) ($x2 i 0 pos 0 rem 0 j 0))
+        (while (< i 800) (store i64 st i 0) (set! i (+ i 8)))
         (while (<= (+ pos rate) n)
-          (let ((jb i64 0))
+          ($x9 (jb 0)
             (while (< jb 4)
-              (let ((w i64 0)
-                    (src i64 (+ mp (+ (* jb n) pos))))
+              ($x9 (w 0 src (+ mp ($x22 jb n pos)))
                 (while (< w rate)
-                  (let ((o i64 (+ (shl w 2) (shl jb 3))))
-                    (store i64 st o (xor (load i64 st o) (load i64 (i64->ptr (+ src w)) 0))))
-                  (set! w (+ w 8))))
-              (set! jb (+ jb 1))))
+                  ($x9 (o (+ (shl w 2) (shl jb 3))) (store i64 st o (xor (load i64 st o) ($x6 (+ src w) 0))))
+                  ($x23 w 8)))
+              ($x23 jb 1)))
           (call-void "rt_w1d_keccak_p4" stp)
-          (set! pos (+ pos rate)))
+          ($x23 pos rate))
         (set! rem (- n pos))
         (while (< j 4)
-          (let ((k i64 0)
-                (src i64 (+ mp (+ (* j n) pos)))
-                (o1 i64 (+ (+ (shl (shr rem 3) 5) (shl j 3)) (and rem 7))))
+          ($x9
+            (k 0 src (+ mp ($x22 j n pos)) o1 ($x40 (shl (shr rem 3) 5) (shl j 3) (and rem 7)))
             (while (< k rem)
-              (let ((o i64 (+ (+ (shl (shr k 3) 5) (shl j 3)) (and k 7))))
-                (store i8 st o (trunc i8 (xor (zext i64 (load i8 st o)) (zext i64 (load i8 (i64->ptr (+ src k)) 0))))))
+              ($x9
+                (o ($x40 (shl (shr k 3) 5) (shl j 3) (and k 7)))
+                ($x4 st o (xor ($x5 st o) ($x5 (i64->ptr (+ src k)) 0))))
               (set! k (+ k 1)))
-            (store i8 st o1 (trunc i8 (xor (zext i64 (load i8 st o1)) ds))))
+            ($x4 st o1 (xor ($x5 st o1) ds)))
           (set! j (+ j 1)))
-        (if (and (== rem (- rate 1)) (!= (and ds 128) 0))
-          (call-void "rt_w1d_keccak_p4" stp))
+        (if (and (== rem (- rate 1)) (!= (and ds 128) 0)) (call-void "rt_w1d_keccak_p4" stp))
         (set! j 0)
         (while (< j 4)
-          (let ((o2 i64 (+ (+ (shl (shr (- rate 1) 3) 5) (shl j 3)) 7)))
-            (store i8 st o2 (trunc i8 (xor (zext i64 (load i8 st o2)) 128))))
+          ($x9 (o2 ($x40 (shl (shr (- rate 1) 3) 5) (shl j 3) 7)) ($x4 st o2 (xor ($x5 st o2) 128)))
           (set! j (+ j 1)))
         (call-void "rt_w1d_keccak_p4" stp)))
-
-    ;; Squeeze outlen bytes per stream from the absorbed interleaved state (stream j to op + j outlen), permuting
-    ;; only between rate-byte blocks.
-    (routine "rt_w1d_keccak_squeeze4" ((stp i64) (op i64) (outlen i64) (rate i64)) -> ()
+    (routine "rt_w1d_keccak_squeeze4" (($x7 stp op outlen rate))
+      ->
+      ()
       (attrs noguard)
-      (let ((st ptr (i64->ptr stp))
-            (pos i64 0))
+      (let ((st ptr (i64->ptr stp)) (pos i64 0))
         (while (< pos outlen)
-          (let ((k i64 (if (> (- outlen pos) rate) rate (- outlen pos)))
-                (j i64 0))
+          ($x9
+            (k (if (> (- outlen pos) rate) rate (- outlen pos)) j 0)
             (while (< j 4)
-              (let ((dp i64 (+ op (+ (* j outlen) pos)))
-                    (b i64 0))
+              ($x9 (dp (+ op ($x22 j outlen pos)) b 0)
                 (while (<= (+ b 8) k)
                   (store i64 (i64->ptr (+ dp b)) 0 (load i64 st (+ (shl b 2) (shl j 3))))
-                  (set! b (+ b 8)))
+                  ($x23 b 8))
                 (while (< b k)
-                  (store i8 (i64->ptr (+ dp b)) 0 (load i8 st (+ (+ (shl (shr b 3) 5) (shl j 3)) (and b 7))))
+                  (store i8 (i64->ptr (+ dp b)) 0 (load i8 st ($x40 (shl (shr b 3) 5) (shl j 3) (and b 7))))
                   (set! b (+ b 1))))
               (set! j (+ j 1)))
-            (set! pos (+ pos k))
+            ($x23 pos k)
             (if (< pos outlen) (call-void "rt_w1d_keccak_p4" stp))))))
-
-    ;; Copy four consecutive 200-byte states at src into (dir 0) or out of (dir 1) the interleaved layout at il.
-    (routine "rt_w1d_keccak_il4" ((il i64) (src i64) (dir i64)) -> ()
+    (routine "rt_w1d_keccak_il4" (($x7 il src dir))
+      ->
+      ()
       (attrs noguard)
-      (let ((ip ptr (i64->ptr il))
-            (sp ptr (i64->ptr src))
-            (j i64 0))
+      (let
+        ((ip ptr (i64->ptr il)) (sp ptr (i64->ptr src)) (j i64 0))
         (while (< j 4)
           (let ((l i64 0))
             (while (< l 25)
-              (if (== dir 0)
-                (store i64 ip (+ (shl l 5) (shl j 3)) (load i64 sp (+ (* j 200) (shl l 3))))
-                (store i64 sp (+ (* j 200) (shl l 3)) (load i64 ip (+ (shl l 5) (shl j 3)))))
+              ($x13 dir
+                (store i64 ip (+ (shl l 5) (shl j 3)) (load i64 sp ($x22 j 200 (shl l 3))))
+                (store i64 sp ($x22 j 200 (shl l 3)) (load i64 ip (+ (shl l 5) (shl j 3)))))
               (set! l (+ l 1))))
-          (set! j (+ j 1)))))
-  ))
+          (set! j (+ j 1)))))))
 
 ;; 4-way Keccak builtin entrypoints: `bytes-keccak-f1600-4x` and `bytes-keccak-xof4x`.
 (def- xa-air-rt-w1d-keccak4-builtins ()
   '(
-    ;; `bytes-keccak-f1600-4x(states800) -> str(800)`: the four consecutive 200-byte states each permuted, exactly
-    ;; four `bytes-keccak-f1600` results concatenated.
-    (routine "rt_b_bytes_keccak_f1600_4x" ((s val)) -> (val)
+    (routine "rt_b_bytes_keccak_f1600_4x" ((s val))
+      ->
+      (val)
       (let ((ws i64 (val->i64 s)))
-        (if (!= (and ws 7) 2)
-          (progn (call-void "rt_err_not_str") (ret (nil))))
-        (if (!= (load i64 (i64->ptr (- ws 2)) 8) 800)
+        (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        (if
+          (!= (load i64 (i64->ptr (- ws 2)) 8) 800)
           (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 16))
-        (let* ((out val (call "rt_str_alloc" 800))
-               (st ptr (alloca 800)))
+        (let*
+          ((out val (call "rt_str_alloc" 800)) (st ptr (alloca 800)))
           (call-void "rt_w1d_keccak_il4" (ptr->i64 st) (+ (- (val->i64 s) 2) 16) 0)
           (call-void "rt_w1d_keccak_p4" (ptr->i64 st))
           (call-void "rt_w1d_keccak_il4" (ptr->i64 st) (+ (- (val->i64 out) 2) 16) 1)
           (memset st (trunc i8 0) 800)
           (ret out))))
-
-    ;; `bytes-keccak-xof4x(msgs, rate, ds, outlen) -> str(4 outlen + 800)`: four FIPS 202 sponges over the four equal
-    ;; quarters of msgs. Stream j fills bytes [j outlen, (j + 1) outlen); the final 200-byte sponge state of stream j
-    ;; follows at 4 outlen + 200 j, so a caller can keep squeezing whole rate blocks from it.
-    (routine "rt_b_bytes_keccak_xof4x" ((msg val) (rate val) (ds val) (outlen val)) -> (val)
-      (let ((wm i64 (val->i64 msg))
-            (wr i64 (val->i64 rate))
-            (wd i64 (val->i64 ds))
-            (wo i64 (val->i64 outlen)))
-        (if (!= (and wm 7) 2)
-          (progn (call-void "rt_err_not_str") (ret (nil))))
-        (if (!= (or (and wr 7) (or (and wd 7) (and wo 7))) 0) (tailcall "rt_w1d_err_not_num_val"))
-        (let ((r i64 (sar wr 3))
-              (d i64 (sar wd 3))
-              (o i64 (sar wo 3))
-              (n4 i64 (load i64 (i64->ptr (- wm 2)) 8)))
-          (if (or (== (call "rt_w1d_keccak_params_ok" r d) 0) (or (u> o 1073741824) (!= (and n4 3) 0)))
+    (routine "rt_b_bytes_keccak_xof4x"
+      ((msg val) (rate val) (ds val) (outlen val))
+      ->
+      (val)
+      ($x9
+        (wm (val->i64 msg) wr (val->i64 rate) wd (val->i64 ds) wo (val->i64 outlen))
+        (if (!= (and wm 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+        ($x12 (or (and wr 7) (or (and wd 7) (and wo 7))) (tailcall "rt_w1d_err_not_num_val"))
+        ($x9
+          (r (sar wr 3) d (sar wd 3) o (sar wo 3) n4 (load i64 (i64->ptr (- wm 2)) 8))
+          (if
+            (or (== (call "rt_w1d_keccak_params_ok" r d) 0) (or (u> o 1073741824) (!= (and n4 3) 0)))
             (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
-          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (* 16 (+ (+ (udiv (shr n4 2) r) 2) (udiv o r)))))
-          (let* ((out val (call "rt_str_alloc" (+ (shl o 2) 800)))
-                 (st ptr (alloca 800))
-                 (op i64 (+ (- (val->i64 out) 2) 16)))
+          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (* 16 ($x40 (udiv (shr n4 2) r) 2 (udiv o r)))))
+          (let*
+            ((out val (call "rt_str_alloc" (+ (shl o 2) 800))) (st ptr (alloca 800))
+              (op i64 (+ (- (val->i64 out) 2) 16)))
             (call-void "rt_w1d_keccak_absorb4" (ptr->i64 st) (+ (- (val->i64 msg) 2) 16) (shr n4 2) r d)
             (call-void "rt_w1d_keccak_squeeze4" (ptr->i64 st) op o r)
             (call-void "rt_w1d_keccak_il4" (ptr->i64 st) (+ op (shl o 2)) 1)
             (memset st (trunc i8 0) 800)
-            (ret out)))))
-  ))
+            (ret out)))))))
 
-;; Complete Keccak routine list merged into `xa-air-rt-w1d-aead-routines`.
-(def xa-air-rt-w1d-keccak-routines ()
+;; Raw compact Keccak routine list.
+(def- xa-air-rt-w1d-keccak-raw ()
   (cons (xa-air-rt-w1d-keccak-f1600-routine)
     (xa-append-fast (xa-air-rt-w1d-keccak-sponge-sw)
       (xa-append-fast (xa-air-rt-w1d-keccak-builtins)
         (xa-append-fast (xa-air-rt-w1d-keccak4-sw) (xa-air-rt-w1d-keccak4-builtins))))))
+
+;; Complete Keccak routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
+(def xa-air-rt-w1d-keccak-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-keccak-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 6. ML-DSA / ML-KEM number-theoretic transform builtin (`i64-vec-ntt`)
@@ -1379,134 +1282,130 @@
 ;; crypto_mldsa_ntt / crypto_mlkem_ntt functions, so the results are bit-identical.
 (def- xa-air-rt-w1d-pq-ntt-sw ()
   '(
-    ;; FIPS 204 forward NTT (crypto_mldsa_ntt/ntt-at): Cooley-Tukey layers 128..1, reduce32 on every output.
-    (routine "rt_w1d_mldsa_ntt" ((vp i64)) -> ()
+    (routine "rt_w1d_mldsa_ntt" ((vp i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((p ptr (i64->ptr vp))
-            (zt ptr (i64->ptr (val->i64 (data "rt_d_mldsa_zeta"))))
-            (k i64 1)
-            (step i64 128))
+      (let
+        ((p ptr (i64->ptr vp)) (zt ptr (i64->ptr (val->i64 (data "rt_d_mldsa_zeta")))) ($x2 k 1 step 128))
         (while (> step 0)
-          (let ((start i64 0))
+          ($x9 (start 0)
             (while (< start 256)
-              (let ((z i64 (sext i64 (load i32 zt (shl k 2))))
-                    (j i64 start))
+              ($x9
+                (z (sext i64 (load i32 zt (shl k 2))) j start)
                 (set! k (+ k 1))
                 (while (< j (+ start step))
-                  (let* ((a i64 (load i64 p (shl j 3)))
-                         (x i64 (* z (load i64 p (shl (+ j step) 3))))
-                         (t0 i64 (sext i64 (trunc i32 (* (sext i64 (trunc i32 x)) 58728449))))
-                         (b i64 (sar (- x (* t0 8380417)) 32))
-                         (s i64 (+ a b))
-                         (d i64 (- a b)))
-                    (store i64 p (shl j 3) (- s (* (sar (+ s 4194304) 23) 8380417)))
-                    (store i64 p (shl (+ j step) 3) (- d (* (sar (+ d 4194304) 23) 8380417))))
+                  ($x8
+                    (a (load i64 p (shl j 3))
+                      x
+                      (* z (load i64 p (shl (+ j step) 3)))
+                      t0
+                      (sext i64 (trunc i32 (* (sext i64 (trunc i32 x)) 58728449)))
+                      b
+                      (sar ($x18 x t0 8380417) 32)
+                      s
+                      (+ a b)
+                      d
+                      (- a b))
+                    ($x3 p (shl j 3)
+                      ($x18 s (sar (+ s 4194304) 23) 8380417)
+                      (shl (+ j step) 3)
+                      ($x18 d (sar (+ d 4194304) 23) 8380417)))
                   (set! j (+ j 1))))
-              (set! start (+ start (shl step 1)))))
+              ($x23 start (shl step 1))))
           (set! step (shr step 1)))))
-
-    ;; FIPS 204 inverse NTT (crypto_mldsa_ntt/invntt-at): Gentleman-Sande layers 1..128 with the negated
-    ;; twiddles in reverse order, then the Montgomery scale by 41978.
-    (routine "rt_w1d_mldsa_invntt" ((vp i64)) -> ()
+    (routine "rt_w1d_mldsa_invntt" ((vp i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((p ptr (i64->ptr vp))
-            (zt ptr (i64->ptr (val->i64 (data "rt_d_mldsa_zeta"))))
-            (k0 i64 255)
-            (step i64 1)
-            (i i64 0))
+      (let
+        ((p ptr (i64->ptr vp)) (zt ptr (i64->ptr (val->i64 (data "rt_d_mldsa_zeta")))) ($x2 k0 255 step 1 i 0))
         (while (< step 256)
-          (let ((start i64 0)
-                (k i64 k0))
+          ($x9 (start 0 k k0)
             (while (< start 256)
-              (let ((z i64 (- 0 (sext i64 (load i32 zt (shl k 2)))))
-                    (j i64 start))
+              ($x9
+                (z (- 0 (sext i64 (load i32 zt (shl k 2)))) j start)
                 (set! k (- k 1))
                 (while (< j (+ start step))
-                  (let* ((a i64 (load i64 p (shl j 3)))
-                         (b i64 (load i64 p (shl (+ j step) 3)))
-                         (s i64 (+ a b))
-                         (x i64 (* z (- a b)))
-                         (t0 i64 (sext i64 (trunc i32 (* (sext i64 (trunc i32 x)) 58728449)))))
-                    (store i64 p (shl j 3) (- s (* (sar (+ s 4194304) 23) 8380417)))
-                    (store i64 p (shl (+ j step) 3) (sar (- x (* t0 8380417)) 32)))
+                  ($x8
+                    (a (load i64 p (shl j 3))
+                      b
+                      (load i64 p (shl (+ j step) 3))
+                      s
+                      (+ a b)
+                      x
+                      (* z (- a b))
+                      t0
+                      (sext i64 (trunc i32 (* (sext i64 (trunc i32 x)) 58728449))))
+                    ($x3 p (shl j 3)
+                      ($x18 s (sar (+ s 4194304) 23) 8380417)
+                      (shl (+ j step) 3)
+                      (sar ($x18 x t0 8380417) 32)))
                   (set! j (+ j 1))))
-              (set! start (+ start (shl step 1)))))
-          (set! k0 (shr k0 1))
-          (set! step (shl step 1)))
+              ($x23 start (shl step 1))))
+          ($x10 k0 (shr k0 1) step (shl step 1)))
         (while (< i 256)
-          (let* ((x i64 (* (load i64 p (shl i 3)) 41978))
-                 (t0 i64 (sext i64 (trunc i32 (* (sext i64 (trunc i32 x)) 58728449)))))
-            (store i64 p (shl i 3) (sar (- x (* t0 8380417)) 32)))
+          ($x8
+            (x (* (load i64 p (shl i 3)) 41978) t0 (sext i64 (trunc i32 (* (sext i64 (trunc i32 x)) 58728449))))
+            (store i64 p (shl i 3) (sar ($x18 x t0 8380417) 32)))
           (set! i (+ i 1)))))
-
-    ;; FIPS 203 forward NTT (crypto_mlkem_ntt/ntt-at): Cooley-Tukey layers 128..2 without intermediate
-    ;; reduction, then Barrett on every coefficient.
-    (routine "rt_w1d_mlkem_ntt" ((vp i64)) -> ()
+    (routine "rt_w1d_mlkem_ntt" ((vp i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((p ptr (i64->ptr vp))
-            (zt ptr (i64->ptr (val->i64 (data "rt_d_mlkem_zeta"))))
-            (k i64 1)
-            (step i64 128)
-            (i i64 0))
+      (let
+        ((p ptr (i64->ptr vp)) (zt ptr (i64->ptr (val->i64 (data "rt_d_mlkem_zeta")))) ($x2 k 1 step 128 i 0))
         (while (> step 1)
-          (let ((start i64 0))
+          ($x9 (start 0)
             (while (< start 256)
-              (let ((z i64 (sext i64 (load i32 zt (shl k 2))))
-                    (j i64 start))
+              ($x9
+                (z (sext i64 (load i32 zt (shl k 2))) j start)
                 (set! k (+ k 1))
                 (while (< j (+ start step))
-                  (let* ((a i64 (load i64 p (shl j 3)))
-                         (x i64 (* z (load i64 p (shl (+ j step) 3))))
-                         (tt i64 (sar (- x (* (sext i64 (trunc i16 (* x 62209))) 3329)) 16)))
-                    (store i64 p (shl j 3) (+ a tt))
-                    (store i64 p (shl (+ j step) 3) (- a tt)))
+                  ($x8
+                    (a (load i64 p (shl j 3))
+                      x
+                      (* z (load i64 p (shl (+ j step) 3)))
+                      tt
+                      (sar ($x18 x (sext i64 (trunc i16 (* x 62209))) 3329) 16))
+                    ($x3 p (shl j 3) (+ a tt) (shl (+ j step) 3) (- a tt)))
                   (set! j (+ j 1))))
-              (set! start (+ start (shl step 1)))))
+              ($x23 start (shl step 1))))
           (set! step (shr step 1)))
         (while (< i 256)
-          (let ((x i64 (load i64 p (shl i 3))))
-            (store i64 p (shl i 3) (- x (* (sar (+ (* x 20159) 33554432) 26) 3329))))
+          ($x9 (x (load i64 p (shl i 3))) (store i64 p (shl i 3) ($x18 x (sar ($x22 x 20159 33554432) 26) 3329)))
           (set! i (+ i 1)))))
-
-    ;; FIPS 203 inverse NTT (crypto_mlkem_ntt/invntt-at): Gentleman-Sande layers 2..64 with Barrett on the sums
-    ;; of layers 8 and 32, then layer 128 fused with the Montgomery scale (1441 on sums, 1397 on differences).
-    (routine "rt_w1d_mlkem_invntt" ((vp i64)) -> ()
+    (routine "rt_w1d_mlkem_invntt" ((vp i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((p ptr (i64->ptr vp))
-            (zt ptr (i64->ptr (val->i64 (data "rt_d_mlkem_zeta"))))
-            (k0 i64 127)
-            (step i64 2)
-            (j i64 0))
+      (let
+        ((p ptr (i64->ptr vp)) (zt ptr (i64->ptr (val->i64 (data "rt_d_mlkem_zeta")))) ($x2 k0 127 step 2 j 0))
         (while (< step 128)
-          (let ((start i64 0)
-                (k i64 k0)
-                (red i64 (if (or (== step 8) (== step 32)) 1 0)))
+          ($x9
+            (start 0 k k0 red (if (or (== step 8) (== step 32)) 1 0))
             (while (< start 256)
-              (let ((z i64 (sext i64 (load i32 zt (shl k 2))))
-                    (jj i64 start))
+              ($x9
+                (z (sext i64 (load i32 zt (shl k 2))) jj start)
                 (set! k (- k 1))
                 (while (< jj (+ start step))
-                  (let* ((a i64 (load i64 p (shl jj 3)))
-                         (b i64 (load i64 p (shl (+ jj step) 3)))
-                         (s i64 (+ a b))
-                         (x i64 (* z (- b a))))
-                    (store i64 p (shl jj 3)
-                      (if (== red 0) s (- s (* (sar (+ (* s 20159) 33554432) 26) 3329))))
-                    (store i64 p (shl (+ jj step) 3) (sar (- x (* (sext i64 (trunc i16 (* x 62209))) 3329)) 16)))
-                  (set! jj (+ jj 1))))
-              (set! start (+ start (shl step 1)))))
-          (set! k0 (shr k0 1))
-          (set! step (shl step 1)))
+                  ($x8
+                    (a (load i64 p (shl jj 3)) b (load i64 p (shl (+ jj step) 3)) s (+ a b) x (* z (- b a)))
+                    ($x3 p (shl jj 3)
+                      ($x13 red s ($x18 s (sar ($x22 s 20159 33554432) 26) 3329))
+                      (shl (+ jj step) 3)
+                      (sar ($x18 x (sext i64 (trunc i16 (* x 62209))) 3329) 16)))
+                  ($x23 jj 1)))
+              ($x23 start (shl step 1))))
+          ($x10 k0 (shr k0 1) step (shl step 1)))
         (while (< j 128)
-          (let* ((a i64 (load i64 p (shl j 3)))
-                 (b i64 (load i64 p (shl (+ j 128) 3)))
-                 (x i64 (* 1441 (+ a b)))
-                 (y i64 (* 1397 (- b a))))
-            (store i64 p (shl j 3) (sar (- x (* (sext i64 (trunc i16 (* x 62209))) 3329)) 16))
-            (store i64 p (shl (+ j 128) 3) (sar (- y (* (sext i64 (trunc i16 (* y 62209))) 3329)) 16)))
-          (set! j (+ j 1)))))
-
-  ))
+          ($x8
+            (a (load i64 p (shl j 3)) b (load i64 p (shl (+ j 128) 3)) x (* 1441 (+ a b)) y (* 1397 (- b a)))
+            ($x3 p (shl j 3)
+              (sar ($x18 x (sext i64 (trunc i16 (* x 62209))) 3329) 16)
+              (shl (+ j 128) 3)
+              (sar ($x18 y (sext i64 (trunc i16 (* y 62209))) 3329) 16)))
+          (set! j (+ j 1)))))))
 
 ;; AVX2 NTT dispatch: the leaf's exact 32-bit lane arithmetic matches the scalar routines bit for bit while every input
 ;; lane x satisfies -2^b <= x < 2^b (b = 30, 29, 15, 13 for modes 0..3; valid FIPS 203 / 204 operands always do). The
@@ -1514,87 +1413,79 @@
 ;; otherwise; its outputs are sign-extended in-range lanes, so they need no fixnum normalization.
 (def- xa-air-rt-w1d-pq-ntt-hw ()
   '(
-    ;; Transform n consecutive polynomials starting at raw lane address vp with mode 0..3 (AVX2 leaf when usable, else
-    ;; scalar), sign-extending every scalar output lane from bit 60 so the content always reads back as a fixnum (the
-    ;; identity on every in-range lane).
-    (routine "rt_w1d_pq_ntt_run" ((vp i64) (mode i64) (n i64)) -> ()
+    (routine "rt_w1d_pq_ntt_run" (($x7 vp mode n))
+      ->
+      ()
       (attrs noguard)
-      (let ((i i64 0)
-            (hw i64 (and (call "rt_w1d_pqc_hw_flags") 2)))
+      ($x9
+        (i 0 hw (and (call "rt_w1d_pqc_hw_flags") 2))
         (while (< i n)
-          (let ((q i64 (+ vp (shl i 11)))
-                (done i64 0))
-            (if (!= hw 0) (set! done (call "rt_w1d_pq_ntt_hw" q mode)))
+          ($x9 (q (+ vp (shl i 11)) done 0)
+            ($x15 (!= hw 0) done (call "rt_w1d_pq_ntt_hw" q mode))
             (if (== done 0)
-              (let ((p ptr (i64->ptr q))
-                    (j i64 0))
+              (let ((p ptr (i64->ptr q)) (j i64 0))
                 (if (== mode 0) (call-void "rt_w1d_mldsa_ntt" q))
                 (if (== mode 1) (call-void "rt_w1d_mldsa_invntt" q))
                 (if (== mode 2) (call-void "rt_w1d_mlkem_ntt" q))
                 (if (== mode 3) (call-void "rt_w1d_mlkem_invntt" q))
-                (while (< j 256)
-                  (store i64 p (shl j 3) (sar (shl (load i64 p (shl j 3)) 3) 3))
-                  (set! j (+ j 1))))))
+                (while (< j 256) (store i64 p (shl j 3) (sar (shl (load i64 p (shl j 3)) 3) 3)) (set! j (+ j 1))))))
           (set! i (+ i 1)))))
-
-    ;; Transform the polynomial at q with `rt_ntt_avx2` and return 1, or return 0 for the scalar fallback.
-    (routine "rt_w1d_pq_ntt_hw" ((q i64) (mode i64)) -> (i64)
-      (attrs noguard)
-      (ret (call "rt_ntt_avx2" q mode
-             (if (< mode 2) (val->i64 (data "rt_d_mldsa_zeta")) (val->i64 (data "rt_d_mlkem_zeta")))
-             (val->i64 (data "rt_d_pq_ntt_aux")))))
-  ))
+    (routine "rt_w1d_pq_ntt_hw" (($x7 q mode))
+      i64
+      (ret
+        (call "rt_ntt_avx2" q mode
+          (if (< mode 2) (val->i64 (data "rt_d_mldsa_zeta")) (val->i64 (data "rt_d_mlkem_zeta")))
+          (val->i64 (data "rt_d_pq_ntt_aux")))))))
 
 ;; `i64-vec-ntt` entrypoints: argument checks, the copying `rt_b_` form and the in-place `rt_fbip_` form.
 (def- xa-air-rt-w1d-pq-ntt-builtins ()
   '(
-    ;; 1 when v is an i64-vec, mode a fixnum in 0..3 and o, n non-negative fixnums with o + 256 n <= len(v);
-    ;; otherwise raises and returns 0.
-    (routine "rt_w1d_pq_ntt_chk" ((v val) (mode val) (o val) (n val)) -> (i64)
-      (let ((wv i64 (val->i64 v))
-            (wm i64 (val->i64 mode))
-            (wo i64 (val->i64 o))
-            (wn i64 (val->i64 n)))
-        (if (or (!= (and wv 7) 5) (!= (and (load i64 (i64->ptr wv) -5) 248) 136))
-          (progn (call-void "rt_err_not_i64v" wv) (ret 0)))
-        (if (!= (and (or wm (or wo wn)) 7) 0) (progn (call-void "rt_err_not_num") (ret 0)))
-        (let ((m i64 (sar wm 3))
-              (off i64 (sar wo 3))
-              (cnt i64 (sar wn 3))
-              (len i64 (load i64 (i64->ptr wv) 3)))
-          (if (or (u> m 3) (or (u> off len) (u> cnt (shr (- len off) 8))))
-            (progn (call-void "rt_fatal_str" (data "rt_d_pq_ntt_bad")) (ret 0)))
+    (routine "rt_w1d_pq_ntt_chk" ((v val) (mode val) (o val) (n val))
+      ->
+      (i64)
+      ($x9
+        (wv (val->i64 v) wm (val->i64 mode) wo (val->i64 o) wn (val->i64 n))
+        ($x11
+          (or (!= (and wv 7) 5) (!= (and (load i64 (i64->ptr wv) -5) 248) 136))
+          (call-void "rt_err_not_i64v" wv)
+          (ret 0))
+        ($x12 (and (or wm (or wo wn)) 7) (progn (call-void "rt_err_not_num") (ret 0)))
+        ($x9
+          (m (sar wm 3) off (sar wo 3) cnt (sar wn 3) len (load i64 (i64->ptr wv) 3))
+          ($x11
+            (or (u> m 3) (or (u> off len) (u> cnt (shr (- len off) 8))))
+            (call-void "rt_fatal_str" (data "rt_d_pq_ntt_bad"))
+            (ret 0))
           (ret 1))))
-
-    ;; 1 when the i64-vec v may be updated in place (mutable memory, not the Tier-1 sandbox).
-    (routine "rt_w1d_i64v_inplace" ((v val)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1d_i64v_inplace" ((v val))
+      i64
       (let ((wv i64 (val->i64 v)))
         (if (or (== (tc-load sandbox) 2) (!= (and wv 7) 5) (!= (and (load i64 (i64->ptr wv) -5) 248) 136)) (ret 0))
         (ret (call "rt_w1d_vec_writable" (- wv 5)))))
-
-    ;; `(i64-vec-ntt v mode o n)` -> a copy of v with the n polynomials at o transformed (mode 0 ML-DSA NTT,
-    ;; 1 ML-DSA inverse NTT, 2 ML-KEM NTT, 3 ML-KEM inverse NTT).
-    (routine "rt_b_i64_vec_ntt" ((v val) (mode val) (o val) (n val)) -> (val)
-      (if (== (call "rt_w1d_pq_ntt_chk" v mode o n) 0) (ret (nil)))
+    (routine "rt_b_i64_vec_ntt" ((v val) (mode val) (o val) (n val))
+      ->
+      (val)
+      ($x13 (call "rt_w1d_pq_ntt_chk" v mode o n) (ret (nil)))
       (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shl (sar (val->i64 n) 3) 5))))
-      (let* ((cnt i64 (load i64 (i64->ptr (val->i64 v)) 3))
-             (totb i64 (+ 16 (shl cnt 3)))
-             (pc i64 (call "rt_alloc" totb)))
+      ($x8
+        (cnt (load i64 (i64->ptr (val->i64 v)) 3) totb (+ 16 (shl cnt 3)) pc (call "rt_alloc" totb))
         (memcpy (i64->ptr pc) (i64->ptr (- (val->i64 v) 5)) totb)
         (store i64 (i64->ptr pc) 0 (and (load i64 (i64->ptr (- (val->i64 v) 5)) 0) -5))
-        (call-void "rt_w1d_pq_ntt_run" (+ (+ pc 16) (shl (sar (val->i64 o) 3) 3)) (sar (val->i64 mode) 3)
+        (call-void "rt_w1d_pq_ntt_run"
+          (+ (+ pc 16) (shl (sar (val->i64 o) 3) 3))
+          (sar (val->i64 mode) 3)
           (sar (val->i64 n) 3))
         (ret (i64->val (or pc 5)))))
-
-    ;; In-place `i64-vec-ntt` on a uniquely owned, writable v; otherwise the copying form.
-    (routine "rt_fbip_i64_vec_ntt" ((v val) (mode val) (o val) (n val)) -> (val)
-      (if (== (call "rt_w1d_i64v_inplace" v) 0) (tailcall "rt_b_i64_vec_ntt" v mode o n))
-      (if (== (call "rt_w1d_pq_ntt_chk" v mode o n) 0) (ret (nil)))
-      (call-void "rt_w1d_pq_ntt_run" (+ (+ (val->i64 v) 11) (shl (sar (val->i64 o) 3) 3)) (sar (val->i64 mode) 3)
+    (routine "rt_fbip_i64_vec_ntt" ((v val) (mode val) (o val) (n val))
+      ->
+      (val)
+      ($x13 (call "rt_w1d_i64v_inplace" v) (tailcall "rt_b_i64_vec_ntt" v mode o n))
+      ($x13 (call "rt_w1d_pq_ntt_chk" v mode o n) (ret (nil)))
+      (call-void "rt_w1d_pq_ntt_run"
+        (+ (+ (val->i64 v) 11) (shl (sar (val->i64 o) 3) 3))
+        (sar (val->i64 mode) 3)
         (sar (val->i64 n) 3))
-      (ret v))
-  ))
+      (ret v))))
 
 ;; NTT-domain products (`i64-vec-pqmul`): every i64 product and sum is wrapped to 61 bits (sar (shl x 3) 3) before each
 ;; shift, so the results equal the wrapping fixnum arithmetic of crypto_mldsa_ntt/product-at and the deferred
@@ -1602,145 +1493,181 @@
 ;; are public.
 (def- xa-air-rt-w1d-pqmul-sw ()
   '(
-    ;; ML-DSA pointwise product of the 256 lanes at ap and bp into dp: montgomery-reduce(a b), or with acc != 0
-    ;; reduce32(montgomery-reduce(a b) + d).
-    (routine "rt_w1d_pqmul_dsa" ((dp i64) (ap i64) (bp i64) (acc i64)) -> ()
+    (routine "rt_w1d_pqmul_dsa" (($x7 dp ap bp acc))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (a ptr (i64->ptr ap))
-            (b ptr (i64->ptr bp))
-            (i i64 0))
+      (let
+        ((d ptr (i64->ptr dp)) (a ptr (i64->ptr ap)) (b ptr (i64->ptr bp)) (i i64 0))
         (while (< i 2048)
-          (let* ((p i64 (* (load i64 a i) (load i64 b i)))
-                 (s i64 (- (xor (and p 4294967295) 2147483648) 2147483648))
-                 (t0 i64 (- (xor (and (* s 58728449) 4294967295) 2147483648) 2147483648))
-                 (m i64 (sar (sar (shl (- p (* t0 8380417)) 3) 3) 32)))
-            (if (== acc 0)
-              (store i64 d i m)
-              (let* ((x i64 (+ m (load i64 d i)))
-                     (q i64 (sar (sar (shl (+ x 4194304) 3) 3) 23)))
-                (store i64 d i (sar (shl (- x (* q 8380417)) 3) 3)))))
+          ($x8
+            (p (* (load i64 a i) (load i64 b i))
+              s
+              (- (xor (and p 4294967295) 2147483648) 2147483648)
+              t0
+              (- (xor (and (* s 58728449) 4294967295) 2147483648) 2147483648)
+              m
+              (sar (sar (shl ($x18 p t0 8380417) 3) 3) 32))
+            ($x13 acc (store i64 d i m)
+              ($x8
+                (x (+ m (load i64 d i)) q (sar (sar (shl (+ x 4194304) 3) 3) 23))
+                (store i64 d i (sar (shl ($x18 x q 8380417) 3) 3)))))
           (set! i (+ i 8)))))
-
-    ;; ML-KEM BaseCaseMultiply accumulated over k terms (a term j at ap + j asb bytes, b term j at bp + 2048 j) into
-    ;; the 256 lanes at dp: per coefficient pair 2p with zeta z = +-zt[64 + p/2], r0 = mont(S00 + mont(S11) z) and
-    ;; r1 = mont(S01) over the raw product sums, as the deferred k = 1, 3, 4 kit paths compute them.
-    (routine "rt_w1d_pqmul_kem" ((dp i64) (ap i64) (bp i64) (k i64) (asb i64) (zt i64)) -> ()
+    (routine "rt_w1d_pqmul_kem" (($x7 dp ap bp k asb zt))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (z ptr (i64->ptr zt))
-            (p i64 0))
+      (let
+        ((d ptr (i64->ptr dp)) (z ptr (i64->ptr zt)) (p i64 0))
         (while (< p 128)
-          (let* ((zz i64 (sext i64 (load i32 z (shl (+ 64 (shr p 1)) 2))))
-                 (zv i64 (if (== (and p 1) 0) zz (- 0 zz)))
-                 (off i64 (shl p 4))
-                 (s00 i64 0)
-                 (s11 i64 0)
-                 (s01 i64 0)
-                 (j i64 0))
+          ($x8
+            (zz
+              (sext i64 (load i32 z (shl (+ 64 (shr p 1)) 2)))
+              zv
+              ($x13 (and p 1) zz (- 0 zz))
+              off
+              (shl p 4)
+              s00
+              0
+              s11
+              0
+              s01
+              0
+              j
+              0)
             (while (< j k)
-              (let* ((aj ptr (i64->ptr (+ ap (+ (* j asb) off))))
-                     (bj ptr (i64->ptr (+ bp (+ (shl j 11) off))))
-                     (a0 i64 (load i64 aj 0))
-                     (a1 i64 (load i64 aj 8))
-                     (b0 i64 (load i64 bj 0))
-                     (b1 i64 (load i64 bj 8)))
-                (set! s00 (+ s00 (* a0 b0)))
-                (set! s11 (+ s11 (* a1 b1)))
-                (set! s01 (+ s01 (+ (* a0 b1) (* a1 b0)))))
+              (let*
+                ((aj ptr (i64->ptr (+ ap ($x22 j asb off))))
+                  (bj ptr (i64->ptr (+ bp (+ (shl j 11) off))))
+                  ($x2 a0 (load i64 aj 0) a1 (load i64 aj 8) b0 (load i64 bj 0) b1 (load i64 bj 8)))
+                ($x23 s00 (* a0 b0))
+                ($x23 s11 (* a1 b1))
+                ($x23 s01 ($x22 a0 b1 (* a1 b0))))
               (set! j (+ j 1)))
-            (let* ((x1 i64 (sar (shl s01 3) 3))
-                   (t1 i64 (- (xor (and (* x1 62209) 65535) 32768) 32768))
-                   (y i64 (sar (shl s11 3) 3))
-                   (ty i64 (- (xor (and (* y 62209) 65535) 32768) 32768))
-                   (my i64 (sar (sar (shl (- y (* ty 3329)) 3) 3) 16))
-                   (x0 i64 (sar (shl (+ s00 (* my zv)) 3) 3))
-                   (t0 i64 (- (xor (and (* x0 62209) 65535) 32768) 32768)))
-              (store i64 d off (sar (sar (shl (- x0 (* t0 3329)) 3) 3) 16))
-              (store i64 d (+ off 8) (sar (sar (shl (- x1 (* t1 3329)) 3) 3) 16))))
+            ($x8
+              (x1 (sar (shl s01 3) 3)
+                t1
+                (- (xor (and (* x1 62209) 65535) 32768) 32768)
+                y
+                (sar (shl s11 3) 3)
+                ty
+                (- (xor (and (* y 62209) 65535) 32768) 32768)
+                my
+                (sar (sar (shl ($x18 y ty 3329) 3) 3) 16)
+                x0
+                (sar (shl (+ s00 (* my zv)) 3) 3)
+                t0
+                (- (xor (and (* x0 62209) 65535) 32768) 32768))
+              ($x3 d off
+                (sar (sar (shl ($x18 x0 t0 3329) 3) 3) 16)
+                (+ off 8)
+                (sar (sar (shl ($x18 x1 t1 3329) 3) 3) 16))))
           (set! p (+ p 1)))))
-
-    ;; Run spec (mode bits 0-1, k bits 2-4, polynomial indices o, ao, as, bo in bits 5, 13, 21, 29, 8 bits each) on
-    ;; the raw lane bases dl, al, bl of the destination and operand vectors.
-    ;; The AVX2 leaf `rt_pqmul_avx2` runs first when the PQC flags allow it; it declines (returns 0, d untouched) when
-    ;; an operand lane is outside its exact range, and the scalar routine runs instead.
-    (routine "rt_w1d_pqmul_run" ((dl i64) (al i64) (bl i64) (spec i64)) -> ()
+    (routine "rt_w1d_pqmul_run" (($x7 dl al bl spec))
+      ->
+      ()
       (attrs noguard)
-      (let ((mode i64 (and spec 3))
-            (k i64 (and (shr spec 2) 7))
-            (asb i64 (shl (and (shr spec 21) 255) 11))
-            (dp i64 (+ dl (shl (and (shr spec 5) 255) 11)))
-            (ap i64 (+ al (shl (and (shr spec 13) 255) 11)))
-            (bp i64 (+ bl (shl (and (shr spec 29) 255) 11)))
-            (done i64 0))
-        (if (!= (and (call "rt_w1d_pqc_hw_flags") 2) 0)
-          (set! done (call "rt_pqmul_avx2" dp ap bp (if (< mode 2) mode (or 2 (shl k 2))) asb
-                       (val->i64 (data "rt_d_pq_mul_zeta")))))
+      ($x9
+        (mode (and spec 3)
+          k
+          ($x21 spec 2 7)
+          asb
+          (shl ($x21 spec 21 255) 11)
+          dp
+          (+ dl (shl ($x21 spec 5 255) 11))
+          ap
+          (+ al (shl ($x21 spec 13 255) 11))
+          bp
+          (+ bl (shl ($x21 spec 29 255) 11))
+          done
+          0)
+        ($x12 (and (call "rt_w1d_pqc_hw_flags") 2)
+          (set! done
+            (call "rt_pqmul_avx2" dp ap bp
+              (if (< mode 2) mode (or 2 (shl k 2)))
+              asb
+              (val->i64 (data "rt_d_pq_mul_zeta")))))
         (if (== done 0)
           (if (< mode 2)
             (call-void "rt_w1d_pqmul_dsa" dp ap bp mode)
-            (call-void "rt_w1d_pqmul_kem" dp ap bp k asb (val->i64 (data "rt_d_mlkem_zeta")))))))
-  ))
+            (call-void "rt_w1d_pqmul_kem" dp ap bp k asb (val->i64 (data "rt_d_mlkem_zeta")))))))))
 
 ;; `i64-vec-pqmul` entrypoints: argument checks, the copying `rt_b_` form and the in-place `rt_fbip_` form.
 (def- xa-air-rt-w1d-pqmul-builtins ()
   '(
-    ;; 1 when d, a, b are i64-vecs, spec a fixnum in [0, 2^37) with mode 0..2 (k 1..7 for mode 2) and every
-    ;; addressed polynomial inside its vector; otherwise raises and returns 0.
-    (routine "rt_w1d_pqmul_chk" ((d val) (a val) (b val) (spec val)) -> (i64)
-      (let ((wd i64 (val->i64 d))
-            (wa i64 (val->i64 a))
-            (wb i64 (val->i64 b))
-            (ws i64 (val->i64 spec)))
-        (if (or (!= (and wd 7) 5) (!= (and (load i64 (i64->ptr wd) -5) 248) 136))
-          (progn (call-void "rt_err_not_i64v" wd) (ret 0)))
-        (if (or (!= (and wa 7) 5) (!= (and (load i64 (i64->ptr wa) -5) 248) 136))
-          (progn (call-void "rt_err_not_i64v" wa) (ret 0)))
-        (if (or (!= (and wb 7) 5) (!= (and (load i64 (i64->ptr wb) -5) 248) 136))
-          (progn (call-void "rt_err_not_i64v" wb) (ret 0)))
+    (routine "rt_w1d_pqmul_chk" ((d val) (a val) (b val) (spec val))
+      ->
+      (i64)
+      ($x9
+        (wd (val->i64 d) wa (val->i64 a) wb (val->i64 b) ws (val->i64 spec))
+        ($x11 (or (!= (and wd 7) 5) (!= (and ($x6 wd -5) 248) 136)) (call-void "rt_err_not_i64v" wd) (ret 0))
+        ($x11
+          (or (!= (and wa 7) 5) (!= (and (load i64 (i64->ptr wa) -5) 248) 136))
+          (call-void "rt_err_not_i64v" wa)
+          (ret 0))
+        ($x11
+          (or (!= (and wb 7) 5) (!= (and (load i64 (i64->ptr wb) -5) 248) 136))
+          (call-void "rt_err_not_i64v" wb)
+          (ret 0))
         (if (!= (and ws 7) 0) (progn (call-void "rt_err_not_num") (ret 0)))
-        (let* ((sp i64 (sar ws 3))
-               (mode i64 (and sp 3))
-               (k i64 (if (< mode 2) 1 (and (shr sp 2) 7)))
-               (o i64 (shl (and (shr sp 5) 255) 8))
-               (ao i64 (shl (and (shr sp 13) 255) 8))
-               (as i64 (shl (and (shr sp 21) 255) 8))
-               (bo i64 (shl (and (shr sp 29) 255) 8)))
-          (if (or (u> sp 137438953471) (or (== mode 3) (== k 0)))
-            (progn (call-void "rt_fatal_str" (data "rt_d_pq_mul_bad")) (ret 0)))
-          (if (or (u> (+ o 256) (load i64 (i64->ptr wd) 3))
-                  (or (u> (+ ao (+ (* (- k 1) as) 256)) (load i64 (i64->ptr wa) 3))
-                      (u> (+ bo (shl k 8)) (load i64 (i64->ptr wb) 3))))
-            (progn (call-void "rt_fatal_str" (data "rt_d_pq_mul_bad")) (ret 0)))
+        ($x8
+          (sp (sar ws 3)
+            mode
+            (and sp 3)
+            k
+            (if (< mode 2) 1 ($x21 sp 2 7))
+            o
+            (shl ($x21 sp 5 255) 8)
+            ao
+            (shl ($x21 sp 13 255) 8)
+            as
+            (shl ($x21 sp 21 255) 8)
+            bo
+            (shl ($x21 sp 29 255) 8))
+          ($x11
+            (or (u> sp 137438953471) (or (== mode 3) (== k 0)))
+            (call-void "rt_fatal_str" (data "rt_d_pq_mul_bad"))
+            (ret 0))
+          ($x11
+            (or (u> (+ o 256) ($x6 wd 3))
+              (or
+                (u> (+ ao ($x22 (- k 1) as 256)) (load i64 (i64->ptr wa) 3))
+                (u> (+ bo (shl k 8)) (load i64 (i64->ptr wb) 3))))
+            (call-void "rt_fatal_str" (data "rt_d_pq_mul_bad"))
+            (ret 0))
           (ret 1))))
-
-    ;; `(i64-vec-pqmul d a b spec)` -> a copy of d with its addressed polynomial replaced by the NTT-domain product
-    ;; (spec mode 0 ML-DSA pointwise, 1 ML-DSA pointwise accumulate, 2 ML-KEM BaseCaseMultiply over k terms).
-    (routine "rt_b_i64_vec_pqmul" ((d val) (a val) (b val) (spec val)) -> (val)
-      (if (== (call "rt_w1d_pqmul_chk" d a b spec) 0) (ret (nil)))
+    (routine "rt_b_i64_vec_pqmul" ((d val) (a val) (b val) (spec val))
+      ->
+      (val)
+      ($x13 (call "rt_w1d_pqmul_chk" d a b spec) (ret (nil)))
       (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 64))
-      (let* ((cnt i64 (load i64 (i64->ptr (val->i64 d)) 3))
-             (totb i64 (+ 16 (shl cnt 3)))
-             (pc i64 (call "rt_alloc" totb)))
+      ($x8
+        (cnt ($x6 (val->i64 d) 3) totb (+ 16 (shl cnt 3)) pc (call "rt_alloc" totb))
         (memcpy (i64->ptr pc) (i64->ptr (- (val->i64 d) 5)) totb)
-        (store i64 (i64->ptr pc) 0 (and (load i64 (i64->ptr (- (val->i64 d) 5)) 0) -5))
+        (store i64 (i64->ptr pc) 0 (and ($x6 (- (val->i64 d) 5) 0) -5))
         (call-void "rt_w1d_pqmul_run" (+ pc 16) (+ (val->i64 a) 11) (+ (val->i64 b) 11) (sar (val->i64 spec) 3))
         (ret (i64->val (or pc 5)))))
+    (routine "rt_fbip_i64_vec_pqmul" ((d val) (a val) (b val) (spec val))
+      ->
+      (val)
+      ($x13 (call "rt_w1d_i64v_inplace" d) (tailcall "rt_b_i64_vec_pqmul" d a b spec))
+      ($x13 (call "rt_w1d_pqmul_chk" d a b spec) (ret (nil)))
+      (call-void "rt_w1d_pqmul_run" (+ (val->i64 d) 11)
+        (+ (val->i64 a) 11)
+        (+ (val->i64 b) 11)
+        (sar (val->i64 spec) 3))
+      (ret d))))
 
-    ;; In-place `i64-vec-pqmul` on a uniquely owned, writable d; otherwise the copying form.
-    (routine "rt_fbip_i64_vec_pqmul" ((d val) (a val) (b val) (spec val)) -> (val)
-      (if (== (call "rt_w1d_i64v_inplace" d) 0) (tailcall "rt_b_i64_vec_pqmul" d a b spec))
-      (if (== (call "rt_w1d_pqmul_chk" d a b spec) 0) (ret (nil)))
-      (call-void "rt_w1d_pqmul_run" (+ (val->i64 d) 11) (+ (val->i64 a) 11) (+ (val->i64 b) 11) (sar (val->i64 spec) 3))
-      (ret d))
-  ))
-
-;; Complete NTT and NTT-domain product routine list merged into `xa-air-rt-w1d-aead-routines`.
-(def xa-air-rt-w1d-pq-ntt-routines ()
+;; Raw compact NTT and NTT-domain product routine list.
+(def- xa-air-rt-w1d-pq-ntt-raw ()
   (xa-append-fast (xa-air-rt-w1d-pq-ntt-sw)
     (xa-append-fast (xa-air-rt-w1d-pq-ntt-hw)
       (xa-append-fast (xa-air-rt-w1d-pq-ntt-builtins)
         (xa-append-fast (xa-air-rt-w1d-pqmul-sw) (xa-air-rt-w1d-pqmul-builtins))))))
+
+;; Complete NTT and NTT-domain product routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
+(def xa-air-rt-w1d-pq-ntt-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-pq-ntt-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 6. SHA-512 / SHA-384 builtins (FIPS 180-4)
@@ -1844,79 +1771,63 @@
 ;; SHA-512 multi-block driver, padding/finalization and the `bytes-sha512` / `bytes-sha384` builtin entrypoints.
 (def- xa-air-rt-w1d-sha512-drivers ()
   '(
-    ;; Return the cached SHA-512 HW capability flags (calling `rt_sha512_hw_probe` once): bit 1 = HW compressor.
-    (routine "rt_w1d_sha512_hw_flags" () -> (i64)
-      (attrs noguard)
-      (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_sha512_hw_flags"))))
-             (f i64 (load i64 p 0)))
+    (routine "rt_w1d_sha512_hw_flags" ()
+      i64
+      (let*
+        ((p ptr (i64->ptr (val->i64 (data "rt_d_sha512_hw_flags")))) (f i64 (load i64 p 0)))
         (if (!= f 0) (ret f))
-        (let ((v i64 (call "rt_sha512_hw_probe" 0)))
-          (store i64 p 0 v)
-          (ret v))))
-
-    ;; Compress `n` consecutive 128-byte blocks at `blk` into `st` (AVX-512VL 4-word leaf, else BMI2/A64 HW leaf).
-    (routine "rt_w1d_sha512_blocks" ((st ptr) (blk i64) (n i64)) -> ()
+        ($x9 (v (call "rt_sha512_hw_probe" 0)) (store i64 p 0 v) (ret v))))
+    (routine "rt_w1d_sha512_blocks" ((st ptr) ($x7 blk n))
+      ->
+      ()
       (attrs noguard)
-      (let ((kp ptr (i64->ptr (val->i64 (data "rt_d_sha512_k"))))
-            (fl i64 (call "rt_w1d_sha512_hw_flags"))
-            (i i64 0))
+      (let
+        ((kp ptr (i64->ptr (val->i64 (data "rt_d_sha512_k")))) ($x2 fl (call "rt_w1d_sha512_hw_flags") i 0))
         (if (and (> n 0) (!= (and fl 4) 0))
-          (if (== (call "rt_sha512_blocks_avx512" (ptr->i64 st) blk n (ptr->i64 kp)) 1) (set! i n)))
+          ($x15 (== (call "rt_sha512_blocks_avx512" (ptr->i64 st) blk n (ptr->i64 kp)) 1) i n))
         (if (and (< i n) (!= (and fl 2) 0))
-          (if (== (call "rt_sha512_blocks_hw" (ptr->i64 st) blk n (ptr->i64 kp)) 1) (set! i n)))
-        (while (< i n)
-          (call-void "rt_w1d_sha512_block_sw" st (+ blk (shl i 7)) kp)
-          (set! i (+ i 1)))))
-
-    ;; Hash `mlen` bytes at `mp` and write the first `olen` digest bytes big-endian to `op`: 64 from the SHA-512
-    ;; initial value, 48 from the SHA-384 one. The stack state and padding block are wiped.
-    (routine "rt_w1d_sha512_raw" ((mp i64) (mlen i64) (op i64) (olen i64)) -> ()
+          ($x15 (== (call "rt_sha512_blocks_hw" (ptr->i64 st) blk n (ptr->i64 kp)) 1) i n))
+        (while (< i n) (call-void "rt_w1d_sha512_block_sw" st (+ blk (shl i 7)) kp) (set! i (+ i 1)))))
+    (routine "rt_w1d_sha512_raw" (($x7 mp mlen op olen))
+      ->
+      ()
       (attrs noguard)
-      (let* ((iv ptr (i64->ptr (if (== olen 48) (val->i64 (data "rt_d_sha384_iv")) (val->i64 (data "rt_d_sha512_iv")))))
-             (scr ptr (alloca 320))
-             (st ptr scr)
-             (blk ptr (ptr+ scr 64))
-             (nfull i64 (shr mlen 7))
-             (rem i64 (and mlen 127))
-             (i i64 0))
+      (let*
+        ((iv ptr (i64->ptr (if (== olen 48) (val->i64 (data "rt_d_sha384_iv")) (val->i64 (data "rt_d_sha512_iv")))))
+          (scr ptr (alloca 320))
+          (st ptr scr)
+          (blk ptr (ptr+ scr 64))
+          ($x2 nfull (shr mlen 7) rem (and mlen 127) i 0))
         (memcpy st iv 64)
         (call-void "rt_w1d_sha512_blocks" st mp nfull)
         (memset blk (trunc i8 0) 256)
         (memcpy blk (i64->ptr (+ mp (shl nfull 7))) rem)
         (store i8 blk rem (trunc i8 128))
-        (let ((nb i64 (if (>= rem 112) 2 1)))
-          (store i64 blk (- (shl nb 7) 16) (bswap64 (shr mlen 61)))
-          (store i64 blk (- (shl nb 7) 8) (bswap64 (shl mlen 3)))
+        ($x9 (nb (if (>= rem 112) 2 1))
+          ($x3 blk (- (shl nb 7) 16) (bswap64 (shr mlen 61)) (- (shl nb 7) 8) (bswap64 (shl mlen 3)))
           (call-void "rt_w1d_sha512_blocks" st (ptr->i64 blk) nb))
-        (let ((o ptr (i64->ptr op)))
-          (while (< i olen)
-            (store i64 o i (bswap64 (load i64 st i)))
-            (set! i (+ i 8))))
+        (let ((o ptr (i64->ptr op))) (while (< i olen) (store i64 o i (bswap64 (load i64 st i))) (set! i (+ i 8))))
         (memset scr (trunc i8 0) 320)))
-
-    ;; Shared `bytes-sha512` / `bytes-sha384` body: validate the string, charge the sandbox, allocate and hash.
-    (routine "rt_w1d_sha512_str" ((s val) (olen i64)) -> (val)
+    (routine "rt_w1d_sha512_str" ((s val) (olen i64))
+      ->
+      (val)
       (let ((ws i64 (val->i64 s)))
         (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
-        (if (== (tc-load sandbox) 2)
-          (call-void "rt_w1d_sb_charge" (+ 1 (shr (load i64 (i64->ptr (- ws 2)) 8) 7))))
-        (let* ((out val (call "rt_str_alloc" olen))
-               (os i64 (- (val->i64 s) 2)))
+        (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 1 (shr (load i64 (i64->ptr (- ws 2)) 8) 7))))
+        (let*
+          ((out val (call "rt_str_alloc" olen)) (os i64 (- (val->i64 s) 2)))
           (call-void "rt_w1d_sha512_raw" (+ os 16) (load i64 (i64->ptr os) 8) (+ (- (val->i64 out) 2) 16) olen)
           (ret out))))
+    (routine "rt_b_bytes_sha512" ((s val)) -> (val) (tailcall "rt_w1d_sha512_str" s 64))
+    (routine "rt_b_bytes_sha384" ((s val)) -> (val) (tailcall "rt_w1d_sha512_str" s 48))))
 
-    ;; `bytes-sha512(s) -> str(64)`: FIPS 180-4 SHA-512 digest.
-    (routine "rt_b_bytes_sha512" ((s val)) -> (val)
-      (tailcall "rt_w1d_sha512_str" s 64))
-
-    ;; `bytes-sha384(s) -> str(48)`: FIPS 180-4 SHA-384 digest (SHA-512 with its own IV, truncated).
-    (routine "rt_b_bytes_sha384" ((s val)) -> (val)
-      (tailcall "rt_w1d_sha512_str" s 48))
-  ))
-
-;; Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines`.
-(def xa-air-rt-w1d-sha512-routines ()
+;; Raw compact SHA-512 / SHA-384 routine list.
+(def- xa-air-rt-w1d-sha512-raw ()
   (cons (xa-air-rt-w1d-sha512-block-routine) (xa-air-rt-w1d-sha512-drivers)))
+
+;; Complete SHA-512 / SHA-384 routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
+(def xa-air-rt-w1d-sha512-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-sha512-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 7. Elliptic-curve field VM (`i64-vec-ecc`): GF(2^255 - 19) and Montgomery GF(p256) over 4 x 64-bit slots
@@ -1939,380 +1850,323 @@
 ;; Portable 4 x 64-bit field arithmetic (part 1): 8-word schoolbook product and GF(2^255 - 19) fold/reduce.
 (def- xa-air-rt-w1d-ecc-arith-lo ()
   '(
-    ;; t[0..8) = a * b for the 4-word values at ap and bp (t must not overlap a or b).
-    (routine "rt_w1d_ecc_prod" ((tp i64) (ap i64) (bp i64)) -> ()
+    (routine "rt_w1d_ecc_prod" (($x7 tp ap bp))
+      ->
+      ()
       (attrs noguard)
-      (let ((t ptr (i64->ptr tp))
-            (a ptr (i64->ptr ap))
-            (b ptr (i64->ptr bp))
-            (i i64 0))
-        (store i64 t 0 0) (store i64 t 8 0) (store i64 t 16 0) (store i64 t 24 0)
+      (let
+        ((t ptr (i64->ptr tp)) (a ptr (i64->ptr ap)) (b ptr (i64->ptr bp)) (i i64 0))
+        ($x3 t 0 0 8 0 16 0 24 0)
         (while (< i 32)
-          (let ((bi i64 (load i64 b i))
-                (c i64 0)
-                (j i64 0))
+          ($x9 (bi (load i64 b i) c 0 j 0)
             (while (< j 32)
-              (let* ((aj i64 (load i64 a j))
-                     (x i64 (load i64 t (+ i j)))
-                     (s i64 (+ x (* aj bi)))
-                     (s2 i64 (+ s c)))
+              ($x8
+                (aj (load i64 a j) x (load i64 t (+ i j)) s (+ x (* aj bi)) s2 (+ s c))
                 (store i64 t (+ i j) s2)
                 (set! c (+ (umulh aj bi) (+ (select (u< s x) 1 0) (select (u< s2 s) 1 0)))))
               (set! j (+ j 8)))
             (store i64 t (+ i 32) c))
           (set! i (+ i 8)))))
-
-    ;; d += k with each carry out of 2^256 folded back as 38 (two passes; the second never carries).
-    (routine "rt_w1d_ecc_fold25519" ((dp i64) (k i64)) -> ()
+    (routine "rt_w1d_ecc_fold25519" (($x7 dp k))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (c i64 k)
-            (r i64 0))
+      (let ((d ptr (i64->ptr dp)) ($x2 c k r 0))
         (while (< r 2)
           (let ((i i64 0))
             (while (< i 32)
-              (let ((s i64 (+ (load i64 d i) c)))
-                (store i64 d i s)
-                (set! c (select (u< s c) 1 0)))
+              ($x9 (s (+ (load i64 d i) c)) (store i64 d i s) (set! c (select (u< s c) 1 0)))
               (set! i (+ i 8))))
           (set! c (* c 38))
           (set! r (+ r 1)))))
-
-    ;; d -= k with each borrow out of 2^256 folded back as -38 (two passes; the second never borrows).
-    (routine "rt_w1d_ecc_unfold25519" ((dp i64) (k i64)) -> ()
+    (routine "rt_w1d_ecc_unfold25519" (($x7 dp k))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (c i64 k)
-            (r i64 0))
+      (let ((d ptr (i64->ptr dp)) ($x2 c k r 0))
         (while (< r 2)
           (let ((i i64 0))
             (while (< i 32)
-              (let ((x i64 (load i64 d i)))
-                (store i64 d i (- x c))
-                (set! c (select (u< x c) 1 0)))
+              ($x9 (x (load i64 d i)) (store i64 d i (- x c)) (set! c (select (u< x c) 1 0)))
               (set! i (+ i 8))))
           (set! c (* c 38))
           (set! r (+ r 1)))))
-
-    ;; d = t[0..4) + 38 t[4..8) reduced below 2^256.
-    (routine "rt_w1d_ecc_red25519" ((dp i64) (tp i64)) -> ()
+    (routine "rt_w1d_ecc_red25519" (($x7 dp tp))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (t ptr (i64->ptr tp))
-            (c i64 0)
-            (i i64 0))
+      (let
+        ((d ptr (i64->ptr dp)) (t ptr (i64->ptr tp)) ($x2 c 0 i 0))
         (while (< i 32)
-          (let* ((h i64 (load i64 t (+ i 32)))
-                 (x i64 (load i64 t i))
-                 (s i64 (+ x (* h 38)))
-                 (s2 i64 (+ s c)))
+          ($x8
+            (h (load i64 t (+ i 32)) x (load i64 t i) s (+ x (* h 38)) s2 (+ s c))
             (store i64 d i s2)
             (set! c (+ (umulh h 38) (+ (select (u< s x) 1 0) (select (u< s2 s) 1 0)))))
           (set! i (+ i 8)))
-        (call-void "rt_w1d_ecc_fold25519" dp (* c 38))))
-  ))
+        (call-void "rt_w1d_ecc_fold25519" dp (* c 38))))))
 
 ;; Portable 4 x 64-bit field arithmetic (part 2): P-256 Montgomery reduction (m = t[i] since -p^-1 = 1 mod 2^64)
 ;; and portable add, sub, mul, sqr entrypoints.
 (def- xa-air-rt-w1d-ecc-arith-hi ()
   '(
-    ;; P-256 prime word i (0..3, public index).
-    (routine "rt_w1d_ecc_pw" ((i i64)) -> (i64)
-      (attrs noguard)
+    (routine "rt_w1d_ecc_pw" ((i i64))
+      i64
       (ret (select (== i 0) -1 (select (== i 1) 4294967295 (select (== i 2) 0 -4294967295)))))
-
-    ;; d = (top : s[0..4)) mod p for a 5-word value below 2p (one branch-free conditional subtraction; d may be s).
-    (routine "rt_w1d_ecc_csubp" ((dp i64) (sp i64) (top i64)) -> ()
+    (routine "rt_w1d_ecc_csubp" (($x7 dp sp top))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (s ptr (i64->ptr sp))
-            (u ptr (alloca 32))
-            (w i64 0)
-            (i i64 0))
+      (let
+        ((d ptr (i64->ptr dp)) (s ptr (i64->ptr sp)) (u ptr (alloca 32)) ($x2 w 0 i 0))
         (while (< i 4)
-          (let* ((x i64 (load i64 s (shl i 3)))
-                 (pj i64 (call "rt_w1d_ecc_pw" i))
-                 (y i64 (- x pj)))
+          ($x8
+            (x (load i64 s (shl i 3)) pj (call "rt_w1d_ecc_pw" i) y (- x pj))
             (store i64 u (shl i 3) (- y w))
             (set! w (+ (select (u< x pj) 1 0) (select (u< y w) 1 0))))
           (set! i (+ i 1)))
-        (let ((keep i64 (- 0 (select (u< top w) 1 0)))
-              (j i64 0))
+        ($x9 (keep (- 0 (select (u< top w) 1 0)) j 0)
           (while (< j 32)
-            (let ((x i64 (load i64 s j))
-                  (y i64 (load i64 u j)))
+            (let
+              ((x i64 (load i64 s j)) (y i64 (load i64 u j)))
               (store i64 d j (xor y (and keep (xor x y))))
               (store i64 u j 0))
             (set! j (+ j 8))))))
-
-    ;; d = t * 2^-256 mod p for an 8-word t < p 2^256 (word-serial Montgomery reduction, m = t[i]).
-    (routine "rt_w1d_ecc_redp256" ((dp i64) (tp i64)) -> ()
+    (routine "rt_w1d_ecc_redp256" (($x7 dp tp))
+      ->
+      ()
       (attrs noguard)
-      (let ((t ptr (i64->ptr tp))
-            (top i64 0)
-            (i i64 0))
+      (let ((t ptr (i64->ptr tp)) ($x2 top 0 i 0))
         (while (< i 4)
-          (let ((m i64 (load i64 t (shl i 3)))
-                (c i64 0)
-                (j i64 0))
+          ($x9 (m (load i64 t (shl i 3)) c 0 j 0)
             (while (< j 4)
-              (let* ((pj i64 (call "rt_w1d_ecc_pw" j))
-                     (o i64 (shl (+ i j) 3))
-                     (x i64 (load i64 t o))
-                     (s i64 (+ x (* m pj)))
-                     (s2 i64 (+ s c)))
+              ($x8
+                (pj (call "rt_w1d_ecc_pw" j) o (shl (+ i j) 3) x (load i64 t o) s (+ x (* m pj)) s2 (+ s c))
                 (store i64 t o s2)
                 (set! c (+ (umulh m pj) (+ (select (u< s x) 1 0) (select (u< s2 s) 1 0)))))
               (set! j (+ j 1)))
-            (let ((k i64 (shl (+ i 4) 3)))
+            ($x9 (k (shl (+ i 4) 3))
               (while (< k 64)
-                (let ((s i64 (+ (load i64 t k) c)))
-                  (store i64 t k s)
-                  (set! c (select (u< s c) 1 0)))
+                ($x9 (s (+ (load i64 t k) c)) (store i64 t k s) (set! c (select (u< s c) 1 0)))
                 (set! k (+ k 8))))
-            (set! top (+ top c)))
+            ($x23 top c))
           (set! i (+ i 1)))
         (call-void "rt_w1d_ecc_csubp" dp (+ tp 32) top)))
-
-    ;; d = a + b (f = 0: mod 2^255 - 19 below 2^256; f = 1: canonical mod p).
-    (routine "rt_w1d_ecc_add" ((dp i64) (ap i64) (bp i64) (f i64)) -> ()
+    (routine "rt_w1d_ecc_add" (($x7 dp ap bp f))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (a ptr (i64->ptr ap))
-            (b ptr (i64->ptr bp))
-            (c i64 0)
-            (i i64 0))
+      (let
+        ((d ptr (i64->ptr dp)) (a ptr (i64->ptr ap)) (b ptr (i64->ptr bp)) ($x2 c 0 i 0))
         (while (< i 32)
-          (let* ((x i64 (load i64 a i))
-                 (s i64 (+ x (load i64 b i)))
-                 (s2 i64 (+ s c)))
+          ($x8
+            (x (load i64 a i) s (+ x (load i64 b i)) s2 (+ s c))
             (store i64 d i s2)
             (set! c (+ (select (u< s x) 1 0) (select (u< s2 s) 1 0))))
           (set! i (+ i 8)))
-        (if (== f 0)
-          (call-void "rt_w1d_ecc_fold25519" dp (* c 38))
-          (call-void "rt_w1d_ecc_csubp" dp dp c))))
-
-    ;; d = a - b (f = 0: borrows folded as -38; f = 1: plus p on borrow, canonical).
-    (routine "rt_w1d_ecc_sub" ((dp i64) (ap i64) (bp i64) (f i64)) -> ()
+        (if (== f 0) (call-void "rt_w1d_ecc_fold25519" dp (* c 38)) (call-void "rt_w1d_ecc_csubp" dp dp c))))
+    (routine "rt_w1d_ecc_sub" (($x7 dp ap bp f))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (a ptr (i64->ptr ap))
-            (b ptr (i64->ptr bp))
-            (w i64 0)
-            (i i64 0))
+      (let
+        ((d ptr (i64->ptr dp)) (a ptr (i64->ptr ap)) (b ptr (i64->ptr bp)) ($x2 w 0 i 0))
         (while (< i 32)
-          (let* ((x i64 (load i64 a i))
-                 (y i64 (load i64 b i))
-                 (z i64 (- x y)))
+          ($x8
+            (x (load i64 a i) y (load i64 b i) z (- x y))
             (store i64 d i (- z w))
             (set! w (+ (select (u< x y) 1 0) (select (u< z w) 1 0))))
           (set! i (+ i 8)))
-        (if (== f 0)
+        ($x13 f
           (call-void "rt_w1d_ecc_unfold25519" dp (* w 38))
-          (let ((m i64 (- 0 w))
-                (c i64 0)
-                (j i64 0))
+          ($x9 (m (- 0 w) c 0 j 0)
             (while (< j 4)
-              (let* ((x i64 (load i64 d (shl j 3)))
-                     (s i64 (+ x (and m (call "rt_w1d_ecc_pw" j))))
-                     (s2 i64 (+ s c)))
+              ($x8
+                (x (load i64 d (shl j 3)) s (+ x (and m (call "rt_w1d_ecc_pw" j))) s2 (+ s c))
                 (store i64 d (shl j 3) s2)
                 (set! c (+ (select (u< s x) 1 0) (select (u< s2 s) 1 0))))
               (set! j (+ j 1)))))))
-
-    ;; Portable d = a * b (scratch t: 64 bytes).
-    (routine "rt_w1d_ecc_mul" ((dp i64) (ap i64) (bp i64) (f i64) (tp i64)) -> ()
+    (routine "rt_w1d_ecc_mul" (($x7 dp ap bp f tp))
+      ->
+      ()
       (attrs noguard)
       (call-void "rt_w1d_ecc_prod" tp ap bp)
       (if (== f 0) (call-void "rt_w1d_ecc_red25519" dp tp) (call-void "rt_w1d_ecc_redp256" dp tp)))
-
-    ;; Portable d = a^(2^n) for n >= 1 (n squarings).
-    (routine "rt_w1d_ecc_sqr" ((dp i64) (ap i64) (n i64) (f i64) (tp i64)) -> ()
+    (routine "rt_w1d_ecc_sqr" (($x7 dp ap n f tp))
+      ->
+      ()
       (attrs noguard)
-      (let ((src i64 ap)
-            (k i64 0))
+      ($x9 (src ap k 0)
         (while (< k n)
           (call-void "rt_w1d_ecc_prod" tp src src)
           (if (== f 0) (call-void "rt_w1d_ecc_red25519" dp tp) (call-void "rt_w1d_ecc_redp256" dp tp))
           (set! src dp)
-          (set! k (+ k 1)))))
-  ))
+          (set! k (+ k 1)))))))
 
 ;; Slot moves and conversions of the field VM: masked swap / move / table scan, limb packing and canonical unpacking.
 (def- xa-air-rt-w1d-ecc-moves ()
   '(
-    ;; Swap the n lanes at ap and bp when m = -1 (m = 0 keeps them), branch-free.
-    (routine "rt_w1d_ecc_cswap" ((ap i64) (bp i64) (n i64) (m i64)) -> ()
+    (routine "rt_w1d_ecc_cswap" (($x7 ap bp n m))
+      ->
+      ()
       (attrs noguard)
-      (let ((a ptr (i64->ptr ap))
-            (b ptr (i64->ptr bp))
-            (i i64 0))
-        (while (< i n)
-          (let* ((o i64 (shl i 3))
-                 (x i64 (load i64 a o))
-                 (y i64 (load i64 b o))
-                 (z i64 (and m (xor x y))))
-            (store i64 a o (xor x z))
-            (store i64 b o (xor y z)))
-          (set! i (+ i 1)))))
-
-    ;; Lanes d[0..n) = a[0..n) when m = -1, unchanged when m = 0 (branch-free in m; public addresses dp, ap choose
-    ;; backward vs forward order so overlapping ranges never overwrite unread source lanes).
-    (routine "rt_w1d_ecc_cmov" ((dp i64) (ap i64) (n i64) (m i64)) -> ()
+      (let
+        ((a ptr (i64->ptr ap)) (b ptr (i64->ptr bp)) (i i64 0))
+        (while (< i n) ($x8 (o (shl i 3) x (load i64 a o) y (load i64 b o) z (and m (xor x y))) (store i64 a o (xor x z)) (store i64 b o (xor y z))) (set! i (+ i 1)))))
+    (routine "rt_w1d_ecc_cmov" (($x7 dp ap n m))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (a ptr (i64->ptr ap)))
+      (let
+        ((d ptr (i64->ptr dp)) (a ptr (i64->ptr ap)))
         (if (u> dp ap)
-          (let ((i i64 n))
-            (while (> i 0)
-              (set! i (- i 1))
-              (let* ((o i64 (shl i 3))
-                     (x i64 (load i64 d o)))
-                (store i64 d o (xor x (and m (xor x (load i64 a o))))))))
-          (let ((i i64 0))
-            (while (< i n)
-              (let* ((o i64 (shl i 3))
-                     (x i64 (load i64 d o)))
-                (store i64 d o (xor x (and m (xor x (load i64 a o))))))
-              (set! i (+ i 1)))))))
-
-    ;; d[0..n) = entry k of the e entries of n lanes at tp (zero when k >= e): every entry is read and masked inline.
-    (routine "rt_w1d_ecc_lookup" ((dp i64) (tp i64) (n i64) (e i64) (k i64)) -> ()
+          ($x9 (i n) (while (> i 0) (set! i (- i 1)) ($x8 (o (shl i 3) x (load i64 d o)) (store i64 d o (xor x (and m (xor x (load i64 a o))))))))
+          (let ((i i64 0)) (while (< i n) ($x8 (o (shl i 3) x (load i64 d o)) (store i64 d o (xor x (and m (xor x (load i64 a o)))))) (set! i (+ i 1)))))))
+    (routine "rt_w1d_ecc_lookup" (($x7 dp tp n e k))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (j i64 0))
-        (while (< j n)
-          (store i64 d (shl j 3) 0)
-          (set! j (+ j 1)))
+      (let ((d ptr (i64->ptr dp)) (j i64 0))
+        (while (< j n) (store i64 d (shl j 3) 0) (set! j (+ j 1)))
         (let ((i i64 0))
           (while (< i e)
-            (let* ((x i64 (xor i k))
-                   (m i64 (- (shr (or x (- 0 x)) 63) 1))
-                   (a ptr (i64->ptr (+ tp (shl (* i n) 3))))
-                   (q i64 0))
-              (while (< q n)
-                (let* ((o i64 (shl q 3))
-                       (v i64 (load i64 d o)))
-                  (store i64 d o (xor v (and m (xor v (load i64 a o))))))
-                (set! q (+ q 1)))
+            (let*
+              (($x2 x (xor i k) m (- (shr (or x (- 0 x)) 63) 1)) (a ptr (i64->ptr (+ tp (shl (* i n) 3)))) (q i64 0))
+              (while (< q n) ($x8 (o (shl q 3) v (load i64 d o)) (store i64 d o (xor v (and m (xor v (load i64 a o)))))) ($x23 q 1))
               (set! i (+ i 1)))))))
-
-    ;; Slot d = the five lanes at ap (low 52 bits each, radix 2^r with r = 51 for f = 0, 52 for f = 1) reduced:
-    ;; f = 0 folds bits 255 and up by 19, f = 1 subtracts (bits 256 and up) p and then p once more if needed.
-    (routine "rt_w1d_ecc_pack" ((dp i64) (ap i64) (f i64) (tp i64)) -> ()
+    (routine "rt_w1d_ecc_pack" (($x7 dp ap f tp))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (a ptr (i64->ptr ap))
-            (w ptr (i64->ptr tp))
-            (r i64 (+ 51 f))
-            (i i64 0))
-        (store i64 w 0 0) (store i64 w 8 0) (store i64 w 16 0) (store i64 w 24 0) (store i64 w 32 0)
+      (let
+        ((d ptr (i64->ptr dp)) (a ptr (i64->ptr ap)) (w ptr (i64->ptr tp)) ($x2 r (+ 51 f) i 0))
+        ($x3 w 0 0 8 0 16 0 24 0 32 0)
         (while (< i 5)
-          (let* ((x i64 (and (load i64 a (shl i 3)) 4503599627370495))
-                 (s i64 (* i r))
-                 (o i64 (and s 63))
-                 (k i64 (shl (shr s 6) 3))
-                 (lo i64 (shl x o))
-                 (hi i64 (shr (shr x 1) (- 63 o)))
-                 (y i64 (load i64 w k))
-                 (s1 i64 (+ y lo))
-                 (c i64 (+ hi (select (u< s1 y) 1 0)))
-                 (q i64 (+ k 8)))
+          ($x8
+            (x
+              (and (load i64 a (shl i 3)) 4503599627370495)
+              s
+              (* i r)
+              o
+              (and s 63)
+              k
+              (shl (shr s 6) 3)
+              lo
+              (shl x o)
+              hi
+              (shr (shr x 1) (- 63 o))
+              y
+              (load i64 w k)
+              s1
+              (+ y lo)
+              c
+              (+ hi (select (u< s1 y) 1 0))
+              q
+              (+ k 8))
             (store i64 w k s1)
-            (while (< q 40)
-              (let ((z i64 (+ (load i64 w q) c)))
-                (store i64 w q z)
-                (set! c (select (u< z c) 1 0)))
-              (set! q (+ q 8))))
+            (while (< q 40) ($x9 (z (+ (load i64 w q) c)) (store i64 w q z) (set! c (select (u< z c) 1 0))) (set! q (+ q 8))))
           (set! i (+ i 1)))
-        (if (== f 0)
-          (let ((h i64 (or (shr (load i64 w 24) 63) (shl (load i64 w 32) 1))))
-            (store i64 w 24 (and (load i64 w 24) 9223372036854775807))
-            (call-void "rt_w1d_ecc_fold25519" tp (* h 19)))
-          (let ((h i64 (load i64 w 32))
-                (c i64 0)
-                (j i64 0))
+        ($x13 f
+          ($x9 (h ($x20 (shr (load i64 w 24) 63) (load i64 w 32) 1)) (store i64 w 24 (and (load i64 w 24) 9223372036854775807)) (call-void "rt_w1d_ecc_fold25519" tp (* h 19)))
+          ($x9 (h (load i64 w 32) c 0 j 0)
             (while (< j 4)
-              (let* ((pj i64 (call "rt_w1d_ecc_pw" j))
-                     (x i64 (load i64 w (shl j 3)))
-                     (lo i64 (* h pj))
-                     (y i64 (- x lo)))
+              ($x8
+                (pj (call "rt_w1d_ecc_pw" j) x (load i64 w (shl j 3)) lo (* h pj) y (- x lo))
                 (store i64 w (shl j 3) (- y c))
                 (set! c (+ (umulh h pj) (+ (select (u< x lo) 1 0) (select (u< y c) 1 0)))))
               (set! j (+ j 1)))
             (call-void "rt_w1d_ecc_csubp" tp tp (- h c))))
         (memcpy d w 32)
         (store i64 w 32 0)))
-
-    ;; Lanes d[0..5) = the canonical radix-2^51 (f = 0) or radix-2^52 (f = 1) limbs of slot a (scratch tp: 32 bytes).
-    (routine "rt_w1d_ecc_unpack" ((dp i64) (ap i64) (f i64) (tp i64)) -> ()
+    (routine "rt_w1d_ecc_unpack" (($x7 dp ap f tp))
+      ->
+      ()
       (attrs noguard)
-      (let ((d ptr (i64->ptr dp))
-            (w ptr (i64->ptr tp)))
+      (let
+        ((d ptr (i64->ptr dp)) (w ptr (i64->ptr tp)))
         (memcpy w (i64->ptr ap) 32)
-        (if (== f 0)
-          (let ((h i64 (shr (load i64 w 24) 63)))
+        ($x13 f
+          ($x9 (h (shr (load i64 w 24) 63))
             (store i64 w 24 (and (load i64 w 24) 9223372036854775807))
             (call-void "rt_w1d_ecc_fold25519" tp (* h 19))
-            (let* ((v0 i64 (load i64 w 0)) (v1 i64 (load i64 w 8)) (v2 i64 (load i64 w 16)) (v3 i64 (load i64 w 24))
-                   (s0 i64 (+ v0 19)) (c0 i64 (select (u< s0 v0) 1 0))
-                   (s1 i64 (+ v1 c0)) (c1 i64 (select (u< s1 v1) 1 0))
-                   (s2 i64 (+ v2 c1)) (c2 i64 (select (u< s2 v2) 1 0))
-                   (s3 i64 (+ v3 c2))
-                   (m i64 (- 0 (shr s3 63)))
-                   (x0 i64 (xor v0 (and m (xor v0 s0)))) (x1 i64 (xor v1 (and m (xor v1 s1))))
-                   (x2 i64 (xor v2 (and m (xor v2 s2)))) (x3 i64 (and (xor v3 (and m (xor v3 s3))) 9223372036854775807))
-                   (k i64 2251799813685247))
-              (store i64 d 0 (and x0 k))
-              (store i64 d 8 (and (or (shr x0 51) (shl x1 13)) k))
-              (store i64 d 16 (and (or (shr x1 38) (shl x2 26)) k))
-              (store i64 d 24 (and (or (shr x2 25) (shl x3 39)) k))
-              (store i64 d 32 (shr x3 12))))
-          (let* ((v0 i64 (load i64 w 0)) (v1 i64 (load i64 w 8)) (v2 i64 (load i64 w 16)) (v3 i64 (load i64 w 24))
-                 (k i64 4503599627370495))
-            (store i64 d 0 (and v0 k))
-            (store i64 d 8 (and (or (shr v0 52) (shl v1 12)) k))
-            (store i64 d 16 (and (or (shr v1 40) (shl v2 24)) k))
-            (store i64 d 24 (and (or (shr v2 28) (shl v3 36)) k))
-            (store i64 d 32 (shr v3 16))))))
-  ))
+            ($x8
+              (v0 (load i64 w 0)
+                v1
+                (load i64 w 8)
+                v2
+                (load i64 w 16)
+                v3
+                (load i64 w 24)
+                s0
+                (+ v0 19)
+                c0
+                (select (u< s0 v0) 1 0)
+                s1
+                (+ v1 c0)
+                c1
+                (select (u< s1 v1) 1 0)
+                s2
+                (+ v2 c1)
+                c2
+                (select (u< s2 v2) 1 0)
+                s3
+                (+ v3 c2)
+                m
+                (- 0 (shr s3 63))
+                x0
+                (xor v0 (and m (xor v0 s0)))
+                x1
+                (xor v1 (and m (xor v1 s1)))
+                x2
+                (xor v2 (and m (xor v2 s2)))
+                x3
+                (and (xor v3 (and m (xor v3 s3))) 9223372036854775807)
+                k
+                2251799813685247)
+              ($x3 d 0 (and x0 k) 8 (and ($x20 (shr x0 51) x1 13) k) 16 (and ($x20 (shr x1 38) x2 26) k) 24 (and ($x20 (shr x2 25) x3 39) k) 32 (shr x3 12))))
+          ($x8
+            (v0 (load i64 w 0) v1 (load i64 w 8) v2 (load i64 w 16) v3 (load i64 w 24) k 4503599627370495)
+            ($x3 d 0 (and v0 k) 8 (and ($x20 (shr v0 52) v1 12) k) 16 (and ($x20 (shr v1 40) v2 24) k) 24 (and ($x20 (shr v2 28) v3 36) k) 32 (shr v3 16))))))))
 
 ;; Field VM HW flag cache and non-arithmetic op dispatcher (ops 4..11).
 (def- xa-air-rt-w1d-ecc-vm-ops ()
   '(
-    ;; Return the cached ECC HW flags (calling `rt_ecc_hw_probe` once): bit 1 = BMI2 + ADX multiply leaves.
-    (routine "rt_w1d_ecc_hw_flags" () -> (i64)
-      (attrs noguard)
-      (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_ecc_hw_flags"))))
-             (f i64 (load i64 p 0)))
+    (routine "rt_w1d_ecc_hw_flags" ()
+      i64
+      (let*
+        ((p ptr (i64->ptr (val->i64 (data "rt_d_ecc_hw_flags")))) (f i64 (load i64 p 0)))
         (if (!= f 0) (ret f))
-        (let ((v i64 (call "rt_ecc_hw_probe" 0)))
-          (store i64 p 0 v)
-          (ret v))))
-
-    ;; 1 when op 4..11 word w touches only addresses inside the n lanes and the cl code bytes, else 0 (also for any
-    ;; other op; ops 12..15 are validated and dispatched directly in rt_w1d_ecc_slow). Public data only, no calls.
-    (routine "rt_w1d_ecc_ok" ((w i64) (n i64) (cl i64)) -> (i64)
-      (attrs noguard)
-      (let* ((op i64 (and w 31))
-             (d i64 (and (shr w 6) 8191))
-             (a i64 (and (shr w 19) 65535))
-             (b i64 (and (shr w 35) 8191))
-             (c0 i64 (and (shr w 48) 255))
-             (e i64 (shr w 56))
-             (cn i64 (shl (+ c0 (select (== c0 0) 1 0)) 2))
-             (dn i64 (select (== op 4) 1
-                       (select (== op 7) 5
-                         (select (or (== op 5) (or (== op 8) (or (== op 9) (== op 10)))) cn 4))))
-             (an i64 (select (or (== op 4) (or (== op 5) (== op 10))) cn (select (== op 6) 5 4)))
-             (bn i64 (select (== op 4) cn (select (or (== op 5) (or (== op 9) (== op 11))) 1 0)))
-             (cv i64 (shl (+ a (* (shr cn 2) (select (== op 9) e 1))) 5))
-             (aok i64 (select (or (== op 8) (== op 9)) (select (u<= cv cl) 1 0) (select (u<= (+ a an) n) 1 0))))
-        (ret (and (select (and (u< op 12) (u>= op 4)) 1 0)
-               (and (select (u<= (+ d dn) n) 1 0) (and aok (select (u<= (+ b bn) n) 1 0)))))))
-
-  ))
+        ($x9 (v (call "rt_ecc_hw_probe" 0)) (store i64 p 0 v) (ret v))))
+    (routine "rt_w1d_ecc_ok" (($x7 w n cl))
+      i64
+      ($x8
+        (op (and w 31)
+          d
+          (and (shr w 6) 8191)
+          a
+          (and (shr w 19) 65535)
+          b
+          (and (shr w 35) 8191)
+          c0
+          (and (shr w 48) 255)
+          e
+          (shr w 56)
+          cn
+          (shl (+ c0 (select (== c0 0) 1 0)) 2)
+          dn
+          (select (== op 4)
+            1
+            (select (== op 7) 5 (select (or (== op 5) (or (== op 8) (or (== op 9) (== op 10)))) cn 4)))
+          an
+          (select (or (== op 4) (or (== op 5) (== op 10))) cn (select (== op 6) 5 4))
+          bn
+          (select (== op 4) cn (select (or (== op 5) (or (== op 9) (== op 11))) 1 0))
+          cv
+          (shl (+ a (* (shr cn 2) (select (== op 9) e 1))) 5)
+          aok
+          (select (or (== op 8) (== op 9)) (select (u<= cv cl) 1 0) (select (u<= (+ a an) n) 1 0)))
+        (ret
+          (and (select (and (u< op 12) (u>= op 4)) 1 0)
+            (and (select (u<= (+ d dn) n) 1 0) (and aok (select (u<= (+ b bn) n) 1 0)))))))))
 
 ;; Portable point-doubling and mixed-addition fallbacks for `pdbl` (op 12) and `pmadd` (op 13).
 (def- xa-air-rt-w1d-ecc-pt-sw ()
@@ -2417,92 +2271,107 @@
 ;; Constant-time safegcd scalar inversion mod P-256 group order N (op 14).
 (def- xa-air-rt-w1d-ecc-inv ()
   '(
-    ;; Constant-time Bernstein-Yang safegcd inversion `dp[0..4] = ap[0..4]^-1 mod N` (P-256 group order, 52-bit limbs).
-    (routine "rt_w1d_ecc_inv_n" ((dp i64) (ap i64)) -> ()
+    (routine "rt_w1d_ecc_inv_n" (($x7 dp ap))
+      ->
+      ()
       (attrs noguard)
-      (let* ((st ptr (alloca 400))
-             (fp ptr st) (gp ptr (ptr+ st 80)) (dv ptr (ptr+ st 160)) (ev ptr (ptr+ st 240)) (mp ptr (ptr+ st 320))
-             (src ptr (i64->ptr ap)) (dst ptr (i64->ptr dp))
-             (mask i64 67108863) (delta i64 1) (k i64 0))
+      (let*
+        ((st ptr (alloca 400)) (fp ptr st)
+          (gp ptr (ptr+ st 80))
+          (dv ptr (ptr+ st 160))
+          (ev ptr (ptr+ st 240))
+          (mp ptr (ptr+ st 320))
+          (src ptr (i64->ptr ap))
+          (dst ptr (i64->ptr dp))
+          ($x2 mask 67108863 delta 1 k 0))
         (memset st 0 400)
-        (store i64 mp 0 6497617) (store i64 mp 8 41070783) (store i64 mp 16 32001851) (store i64 mp 24 45522014)
-        (store i64 mp 32 62711546) (store i64 mp 40 mask) (store i64 mp 48 mask) (store i64 mp 56 1023)
-        (store i64 mp 64 67043328) (store i64 mp 72 4194303)
+        ($x3 mp 0 6497617 8 41070783 16 32001851 24 45522014 32 62711546 40 mask 48 mask 56 1023 64 67043328 72 4194303)
         (memcpy fp mp 80)
         (store i64 ev 0 1)
-        (let ((j i64 0))
-          (while (< j 5)
-            (let ((w i64 (load i64 src (shl j 3)))
-                  (o i64 (shl j 4)))
-              (store i64 gp o (and w mask))
-              (store i64 gp (+ o 8) (and (shr w 26) mask)))
-            (set! j (+ j 1))))
+        (let ((j i64 0)) (while (< j 5) ($x9 (w (load i64 src (shl j 3)) o (shl j 4)) ($x3 gp o (and w mask) (+ o 8) ($x21 w 26 mask))) (set! j (+ j 1))))
         (while (< k 23)
-          (let ((f0 i64 (load i64 fp 0)) (g0 i64 (load i64 gp 0))
-                (u i64 1) (v i64 0) (q i64 0) (r i64 1) (i i64 0))
+          ($x9
+            (f0 (load i64 fp 0) g0 (load i64 gp 0) u 1 v 0 q 0 r 1 i 0)
             (while (< i 26)
-              (let* ((x i64 (and (sar (- 0 delta) 63) (- 0 (and g0 1))))
-                     (nf i64 (xor f0 (and x (xor f0 g0))))
-                     (ng i64 (xor g0 (and x (xor g0 (- 0 f0)))))
-                     (nu i64 (xor u (and x (xor u q))))
-                     (nv i64 (xor v (and x (xor v r))))
-                     (nq i64 (xor q (and x (xor q (- 0 u)))))
-                     (nr i64 (xor r (and x (xor r (- 0 v)))))
-                     (c i64 (- 0 (and ng 1))))
-                (set! delta (+ (xor delta (and x (xor delta (- 0 delta)))) 2))
-                (set! f0 nf) (set! g0 (sar (+ ng (and nf c)) 1))
-                (set! u (shl nu 1)) (set! v (shl nv 1))
-                (set! q (+ nq (and nu c))) (set! r (+ nr (and nv c))))
+              ($x8
+                (x
+                  (and (sar (- 0 delta) 63) (- 0 (and g0 1)))
+                  nf
+                  (xor f0 (and x (xor f0 g0)))
+                  ng
+                  (xor g0 (and x (xor g0 (- 0 f0))))
+                  nu
+                  (xor u (and x (xor u q)))
+                  nv
+                  (xor v (and x (xor v r)))
+                  nq
+                  (xor q (and x (xor q (- 0 u))))
+                  nr
+                  (xor r (and x (xor r (- 0 v))))
+                  c
+                  (- 0 (and ng 1)))
+                ($x10 delta (+ (xor delta (and x (xor delta (- 0 delta)))) 2) f0 nf g0 (sar (+ ng (and nf c)) 1) u (shl nu 1) v (shl nv 1) q (+ nq (and nu c)) r (+ nr (and nv c))))
               (set! i (+ i 1)))
-            (let* ((cf i64 (sar (+ (* u (load i64 fp 0)) (* v (load i64 gp 0))) 26))
-                   (cg i64 (sar (+ (* q (load i64 fp 0)) (* r (load i64 gp 0))) 26))
-                   (j i64 0))
+            ($x8
+              (cf (sar ($x22 u (load i64 fp 0) (* v (load i64 gp 0))) 26) cg (sar ($x22 q (load i64 fp 0) (* r (load i64 gp 0))) 26) j 0)
               (while (< j 9)
-                (let* ((o i64 (shl j 3)) (o1 i64 (+ o 8))
-                       (fj i64 (load i64 fp o1)) (gj i64 (load i64 gp o1))
-                       (af i64 (+ (+ (* u fj) (* v gj)) cf))
-                       (ag i64 (+ (+ (* q fj) (* r gj)) cg)))
-                  (store i64 fp o (and af mask)) (store i64 gp o (and ag mask))
-                  (set! cf (sar af 26)) (set! cg (sar ag 26)))
+                ($x8
+                  (o (shl j 3) o1 (+ o 8) fj (load i64 fp o1) gj (load i64 gp o1) af ($x40 (* u fj) (* v gj) cf) ag ($x40 (* q fj) (* r gj) cg))
+                  (store i64 fp o (and af mask))
+                  (store i64 gp o (and ag mask))
+                  ($x10 cf (sar af 26) cg (sar ag 26)))
                 (set! j (+ j 1)))
-              (store i64 fp 72 cf) (store i64 gp 72 cg))
-            (let* ((sd i64 (sar (load i64 dv 72) 63)) (se i64 (sar (load i64 ev 72) 63))
-                   (d0 i64 (load i64 dv 0)) (e0 i64 (load i64 ev 0))
-                   (md0 i64 (+ (and u sd) (and v se))) (me0 i64 (+ (and q sd) (and r se)))
-                   (ud0 i64 (+ (* u d0) (* v e0))) (qd0 i64 (+ (* q d0) (* r e0)))
-                   (md i64 (- md0 (and (+ (* 33506225 (and ud0 mask)) md0) mask)))
-                   (me i64 (- me0 (and (+ (* 33506225 (and qd0 mask)) me0) mask)))
-                   (cd i64 (sar (+ ud0 (* md 6497617)) 26))
-                   (ce i64 (sar (+ qd0 (* me 6497617)) 26))
-                   (j i64 0))
+              (store i64 fp 72 cf)
+              (store i64 gp 72 cg))
+            ($x8
+              (sd (sar (load i64 dv 72) 63)
+                se
+                (sar (load i64 ev 72) 63)
+                d0
+                (load i64 dv 0)
+                e0
+                (load i64 ev 0)
+                md0
+                (+ (and u sd) (and v se))
+                me0
+                (+ (and q sd) (and r se))
+                ud0
+                ($x22 u d0 (* v e0))
+                qd0
+                ($x22 q d0 (* r e0))
+                md
+                (- md0 (and ($x22 33506225 (and ud0 mask) md0) mask))
+                me
+                (- me0 (and ($x22 33506225 (and qd0 mask) me0) mask))
+                cd
+                (sar (+ ud0 (* md 6497617)) 26)
+                ce
+                (sar (+ qd0 (* me 6497617)) 26)
+                j
+                0)
               (while (< j 9)
-                (let* ((o i64 (shl j 3)) (o1 i64 (+ o 8))
-                       (dj i64 (load i64 dv o1)) (ej i64 (load i64 ev o1)) (mj i64 (load i64 mp o1))
-                       (ad i64 (+ (+ (* u dj) (* v ej)) (+ (* md mj) cd)))
-                       (ae i64 (+ (+ (* q dj) (* r ej)) (+ (* me mj) ce))))
-                  (store i64 dv o (and ad mask)) (store i64 ev o (and ae mask))
-                  (set! cd (sar ad 26)) (set! ce (sar ae 26)))
+                ($x8
+                  (o (shl j 3) o1 (+ o 8) dj (load i64 dv o1) ej (load i64 ev o1) mj (load i64 mp o1) ad ($x40 (* u dj) (* v ej) ($x22 md mj cd)) ae ($x40 (* q dj) (* r ej) ($x22 me mj ce)))
+                  (store i64 dv o (and ad mask))
+                  (store i64 ev o (and ae mask))
+                  ($x10 cd (sar ad 26) ce (sar ae 26)))
                 (set! j (+ j 1)))
-              (store i64 dv 72 cd) (store i64 ev 72 ce)))
+              (store i64 dv 72 cd)
+              (store i64 ev 72 ce)))
           (set! k (+ k 1)))
-        (let ((sf i64 (sar (load i64 fp 72) 63)) (pass i64 0))
+        ($x9 (sf (sar (load i64 fp 72) 63) pass 0)
           (while (< pass 3)
-            (let ((m i64 (select (== pass 1) sf (sar (load i64 dv 72) 63)))
-                  (c i64 0) (j i64 0))
+            ($x9
+              (m (select (== pass 1) sf (sar (load i64 dv 72) 63)) c 0 j 0)
               (while (< j 10)
-                (let* ((o i64 (shl j 3)) (dj i64 (load i64 dv o))
-                       (tv i64 (+ c (select (== pass 1) (- (xor dj m) m) (+ dj (and (load i64 mp o) m))))))
+                ($x8
+                  (o (shl j 3) dj (load i64 dv o) tv (+ c (select (== pass 1) (- (xor dj m) m) (+ dj (and (load i64 mp o) m)))))
                   (store i64 dv o (select (== j 9) tv (and tv mask)))
                   (set! c (sar tv 26)))
                 (set! j (+ j 1))))
             (set! pass (+ pass 1))))
-        (let ((j i64 0))
-          (while (< j 5)
-            (let ((o i64 (shl j 4)))
-              (store i64 dst (shl j 3) (or (load i64 dv o) (shl (load i64 dv (+ o 8)) 26))))
-            (set! j (+ j 1))))
-        (memset st 0 400)))
-  ))
+        (let ((j i64 0)) (while (< j 5) ($x9 (o (shl j 4)) (store i64 dst (shl j 3) ($x20 (load i64 dv o) (load i64 dv (+ o 8)) 26))) (set! j (+ j 1))))
+        (memset st 0 400)))))
 
 ;; Public-data binary extended GCD mod P-256 order N (op 14, f = 0; verify only).
 (def- xa-air-rt-w1d-ecc-inv-pub ()
@@ -2588,132 +2457,104 @@
 ;; Public-data P-256 and Ed25519 double-scalar Straus loops (op 15).
 (def- xa-air-rt-w1d-ecc-straus ()
   '(
-    ;; Compute width-w signed NAF of five 52-bit limbs at `lp` into `out[0..256]` (zero division, zero allocation).
-    (routine "rt_w1d_ecc_wnaf52" ((out ptr) (lp ptr) (w i64)) -> ()
+    (routine "rt_w1d_ecc_wnaf52" ((out ptr) (lp ptr) (w i64))
+      ->
+      ()
       (attrs noguard)
-      (let ((l0 i64 (load i64 lp 0)) (l1 i64 (load i64 lp 8)) (l2 i64 (load i64 lp 16))
-            (l3 i64 (load i64 lp 24)) (l4 i64 (load i64 lp 32))
-            (m52 i64 4503599627370495) (full i64 (shl 1 w)) (half i64 (shl 1 (- w 1))) (mask i64 (- (shl 1 w) 1))
-            (i i64 0))
+      ($x9
+        (l0 (load i64 lp 0) l1 (load i64 lp 8) l2 (load i64 lp 16) l3 (load i64 lp 24) l4 (load i64 lp 32) m52 4503599627370495 full (shl 1 w) half (shl 1 (- w 1)) mask (- (shl 1 w) 1) i 0)
         (memset out 0 2064)
-        (while (and (<= i 256) (!= (or (or l0 l1) (or l2 (or l3 l4))) 0))
-          (if (!= (and l0 1) 0)
-            (let ((u i64 (and l0 mask)))
+        (while
+          (and (<= i 256) (!= (or (or l0 l1) (or l2 (or l3 l4))) 0))
+          ($x12 (and l0 1)
+            ($x9 (u (and l0 mask))
               (if (>= u half)
-                (let* ((t0 i64 (+ l0 (- full u))) (c0 i64 (shr t0 52))
-                       (t1 i64 (+ l1 c0)) (c1 i64 (shr t1 52))
-                       (t2 i64 (+ l2 c1)) (c2 i64 (shr t2 52))
-                       (t3 i64 (+ l3 c2)) (c3 i64 (shr t3 52)))
+                ($x8
+                  (t0 (+ l0 (- full u)) c0 (shr t0 52) t1 (+ l1 c0) c1 (shr t1 52) t2 (+ l2 c1) c2 (shr t2 52) t3 (+ l3 c2) c3 (shr t3 52))
                   (store i64 out (shl i 3) (- u full))
-                  (set! l0 (and t0 m52)) (set! l1 (and t1 m52)) (set! l2 (and t2 m52))
-                  (set! l3 (and t3 m52)) (set! l4 (+ l4 c3)))
-                (progn (store i64 out (shl i 3) u) (set! l0 (- l0 u))))))
-          (set! l0 (or (shr l0 1) (shl (and l1 1) 51)))
-          (set! l1 (or (shr l1 1) (shl (and l2 1) 51)))
-          (set! l2 (or (shr l2 1) (shl (and l3 1) 51)))
-          (set! l3 (or (shr l3 1) (shl (and l4 1) 51)))
-          (set! l4 (shr l4 1))
+                  ($x10 l0 (and t0 m52) l1 (and t1 m52) l2 (and t2 m52) l3 (and t3 m52))
+                  ($x23 l4 c3))
+                (progn (store i64 out (shl i 3) u) ($x24 l0 u)))))
+          ($x10 l0 ($x20 (shr l0 1) (and l1 1) 51) l1 ($x20 (shr l1 1) (and l2 1) 51) l2 ($x20 (shr l2 1) (and l3 1) 51) l3 ($x20 (shr l3 1) (and l4 1) 51) l4 (shr l4 1))
           (set! i (+ i 1)))))
-
-    ;; Helper for P-256 Straus: set A = +-qp (affine, Z = c1) in st, using zero32 at z0.
-    (routine "rt_w1d_ecc_p256_set" ((sb i64) (qp i64) (neg i64) (z0 i64) (hw i64)) -> ()
+    (routine "rt_w1d_ecc_p256_set" (($x7 sb qp neg z0 hw))
+      ->
+      ()
       (attrs noguard)
       (memcpy (i64->ptr sb) (i64->ptr qp) 64)
-      (if (!= neg 0)
-        (if (!= hw 0) (call-void "rt_p256_sub_hw" (+ sb 32) z0 (+ sb 32))
-          (call-void "rt_w1d_ecc_sub" (+ sb 32) z0 (+ sb 32) 1)))
+      (if (!= neg 0) (if (!= hw 0) (call-void "rt_p256_sub_hw" (+ sb 32) z0 (+ sb 32)) (call-void "rt_w1d_ecc_sub" (+ sb 32) z0 (+ sb 32) 1)))
       (memcpy (i64->ptr (+ sb 64)) (i64->ptr (+ sb 672)) 32))
-
-    ;; Public-data P-256 Straus loop: computes wNAF-5(u2 at u2p) + wNAF-8(u1 at u1p) on stack and runs i = 256..0.
-    (routine "rt_w1d_ecc_p256_straus" ((sb i64) (gp i64) (u2p i64) (u1p i64) (hw i64)) -> ()
+    (routine "rt_w1d_ecc_p256_straus" (($x7 sb gp u2p u1p hw))
+      ->
+      ()
       (attrs noguard)
-      (let* ((wq ptr (alloca 2064)) (wg ptr (alloca 2064))
-             (z0 ptr (alloca 32)) (z0i i64 (ptr->i64 z0))
-             (stf i64 (+ sb 320)) (inf i64 1) (drun i64 0) (i i64 256))
+      (let*
+        ((wq ptr (alloca 2064)) (wg ptr (alloca 2064)) (z0 ptr (alloca 32)) ($x2 z0i (ptr->i64 z0) stf (+ sb 320) inf 1 drun 0 i 256))
         (call-void "rt_w1d_ecc_wnaf52" wq (i64->ptr u2p) 5)
         (call-void "rt_w1d_ecc_wnaf52" wg (i64->ptr u1p) 8)
         (memset z0 0 32)
         (while (>= i 0)
-          (let ((dq i64 (load i64 wq (shl i 3)))
-                (dg i64 (load i64 wg (shl i 3))))
+          ($x9
+            (dq (load i64 wq (shl i 3)) dg (load i64 wg (shl i 3)))
             (if (and (== dq 0) (== dg 0))
-              (if (== inf 0) (set! drun (+ drun 1)))
+              ($x13 inf ($x23 drun 1))
               (progn
-                (if (== inf 0)
-                  (let ((dn i64 (+ drun 1)))
-                    (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb dn) (call-void "rt_w1d_ecc_p256_dbl_sw" sb dn))))
+                ($x13 inf ($x9 (dn (+ drun 1)) (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb dn) (call-void "rt_w1d_ecc_p256_dbl_sw" sb dn))))
                 (set! drun 0)
-                (if (!= dq 0)
-                  (let* ((neg i64 (select (< dq 0) 1 0))
-                         (idx i64 (and (shr (select (< dq 0) (- 0 dq) dq) 1) 7))
-                         (qp i64 (+ sb (shl (+ 100 (* 12 idx)) 3))))
-                    (if (!= inf 0)
+                ($x12 dq
+                  ($x8
+                    (neg (select (< dq 0) 1 0) idx ($x21 (select (< dq 0) (- 0 dq) dq) 1 7) qp (+ sb (shl (+ 100 (* 12 idx)) 3)))
+                    ($x12 inf
                       (progn (call-void "rt_w1d_ecc_p256_set" sb qp neg z0i hw) (set! inf 0))
                       (progn
-                        (if (!= hw 0) (call-void "rt_p256_madd_hw" sb qp neg stf)
-                          (call-void "rt_w1d_ecc_p256_madd_sw" sb qp neg stf))
-                        (let ((s i64 (load i64 (i64->ptr stf) 0)))
-                          (if (!= (and s 1) 0)
-                            (if (== s 3)
-                              (progn (call-void "rt_w1d_ecc_p256_set" sb qp neg z0i hw)
-                                (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb 1) (call-void "rt_w1d_ecc_p256_dbl_sw" sb 1)))
-                              (set! inf 1))))))))
-                (if (!= dg 0)
-                  (let* ((neg i64 (select (< dg 0) 1 0))
-                         (idx i64 (and (shr (select (< dg 0) (- 0 dg) dg) 1) 63))
-                         (qp i64 (+ gp (shl idx 6))))
-                    (if (!= inf 0)
+                        (if (!= hw 0) (call-void "rt_p256_madd_hw" sb qp neg stf) (call-void "rt_w1d_ecc_p256_madd_sw" sb qp neg stf))
+                        ($x9 (s ($x6 stf 0))
+                        ($x12 (and s 1)
+                        (if (== s 3)
+                        (progn (call-void "rt_w1d_ecc_p256_set" sb qp neg z0i hw) (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb 1) (call-void "rt_w1d_ecc_p256_dbl_sw" sb 1)))
+                        (set! inf 1))))))))
+                ($x12 dg
+                  ($x8
+                    (neg (select (< dg 0) 1 0) idx ($x21 (select (< dg 0) (- 0 dg) dg) 1 63) qp (+ gp (shl idx 6)))
+                    ($x12 inf
                       (progn (call-void "rt_w1d_ecc_p256_set" sb qp neg z0i hw) (set! inf 0))
                       (progn
-                        (if (!= hw 0) (call-void "rt_p256_madd_hw" sb qp neg stf)
-                          (call-void "rt_w1d_ecc_p256_madd_sw" sb qp neg stf))
-                        (let ((s i64 (load i64 (i64->ptr stf) 0)))
-                          (if (!= (and s 1) 0)
-                            (if (== s 3)
-                              (progn (call-void "rt_w1d_ecc_p256_set" sb qp neg z0i hw)
-                                (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb 1) (call-void "rt_w1d_ecc_p256_dbl_sw" sb 1)))
-                              (set! inf 1)))))))))))
+                        (if (!= hw 0) (call-void "rt_p256_madd_hw" sb qp neg stf) (call-void "rt_w1d_ecc_p256_madd_sw" sb qp neg stf))
+                        ($x9 (s ($x6 stf 0))
+                        ($x12 (and s 1)
+                        (if (== s 3)
+                        (progn (call-void "rt_w1d_ecc_p256_set" sb qp neg z0i hw) (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb 1) (call-void "rt_w1d_ecc_p256_dbl_sw" sb 1)))
+                        (set! inf 1)))))))))))
           (set! i (- i 1)))
-        (if (and (== inf 0) (> drun 0))
-          (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb drun) (call-void "rt_w1d_ecc_p256_dbl_sw" sb drun)))
+        (if (and (== inf 0) (> drun 0)) (if (!= hw 0) (call-void "rt_p256_dbl_hw" sb drun) (call-void "rt_w1d_ecc_p256_dbl_sw" sb drun)))
         (store i64 (i64->ptr sb) 2024 inf)))
-
-    ;; Public-data Ed25519 Straus loop: runs wNAF-7 (B at bp) + wNAF-5 (-A at sb+960) over i = 255..0 in one call.
-    (routine "rt_w1d_ecc_ed_straus" ((sb i64) (bp i64) (nsp i64) (nkp i64) (hw i64)) -> ()
+    (routine "rt_w1d_ecc_ed_straus" (($x7 sb bp nsp nkp hw))
+      ->
+      ()
       (attrs noguard)
-      (let ((ns ptr (i64->ptr nsp)) (nk ptr (i64->ptr nkp))
-            (first i64 1) (drun i64 0) (i i64 255))
+      (let
+        ((ns ptr (i64->ptr nsp)) (nk ptr (i64->ptr nkp)) ($x2 first 1 drun 0 i 255))
         (while (>= i 0)
-          (let ((ds i64 (load i64 ns (shl i 3)))
-                (dk i64 (load i64 nk (shl i 3))))
+          ($x9
+            (ds (load i64 ns (shl i 3)) dk (load i64 nk (shl i 3)))
             (if (and (== ds 0) (== dk 0))
-              (if (== first 0) (set! drun (+ drun 1)))
+              ($x13 first ($x23 drun 1))
               (progn
-                (if (== first 0)
-                  (let ((dn i64 (+ drun 1)))
-                    (if (!= hw 0) (call-void "rt_fe25519_ed_dbl_hw" sb dn 1)
-                      (call-void "rt_w1d_ecc_ed_dbl_sw" sb dn 1))))
-                (set! first 0) (set! drun 0)
-                (if (!= ds 0)
-                  (let* ((neg i64 (select (< ds 0) 1 0))
-                         (idx i64 (and (shr (select (< ds 0) (- 0 ds) ds) 1) 31))
-                         (qp i64 (+ bp (* idx 96))))
-                    (if (!= hw 0) (call-void "rt_fe25519_ed_add_hw" sb qp neg 1)
-                      (call-void "rt_w1d_ecc_ed_add_sw" sb qp neg 1))))
-                (if (!= dk 0)
-                  (let* ((neg i64 (select (< dk 0) 1 0))
-                         (idx i64 (and (shr (select (< dk 0) (- 0 dk) dk) 1) 7))
-                         (qp i64 (+ sb (shl (+ 120 (shl idx 4)) 3))))
-                    (if (!= hw 0) (call-void "rt_fe25519_ed_add_hw" sb qp neg 2)
-                      (call-void "rt_w1d_ecc_ed_add_sw" sb qp neg 2)))))))
+                ($x13 first ($x9 (dn (+ drun 1)) (if (!= hw 0) (call-void "rt_fe25519_ed_dbl_hw" sb dn 1) (call-void "rt_w1d_ecc_ed_dbl_sw" sb dn 1))))
+                ($x10 first 0 drun 0)
+                ($x12 ds
+                  ($x8
+                    (neg (select (< ds 0) 1 0) idx ($x21 (select (< ds 0) (- 0 ds) ds) 1 31) qp (+ bp (* idx 96)))
+                    (if (!= hw 0) (call-void "rt_fe25519_ed_add_hw" sb qp neg 1) (call-void "rt_w1d_ecc_ed_add_sw" sb qp neg 1))))
+                ($x12 dk
+                  ($x8
+                    (neg (select (< dk 0) 1 0) idx ($x21 (select (< dk 0) (- 0 dk) dk) 1 7) qp (+ sb (shl (+ 120 (shl idx 4)) 3)))
+                    (if (!= hw 0) (call-void "rt_fe25519_ed_add_hw" sb qp neg 2) (call-void "rt_w1d_ecc_ed_add_sw" sb qp neg 2)))))))
           (set! i (- i 1)))
-        (if (and (== first 0) (> drun 0))
-          (if (!= hw 0) (call-void "rt_fe25519_ed_dbl_hw" sb drun 0)
-            (call-void "rt_w1d_ecc_ed_dbl_sw" sb drun 0)))))
-  ))
+        (if (and (== first 0) (> drun 0)) (if (!= hw 0) (call-void "rt_fe25519_ed_dbl_hw" sb drun 0) (call-void "rt_w1d_ecc_ed_dbl_sw" sb drun 0)))))))
 
-;; Core 256-bit field VM routine list merged into `xa-air-rt-w1d-aead-routines` (VM dispatcher, fuel, and entrypoints live in `xa_air_rt_w1_data_modexp.aln`).
-(def xa-air-rt-w1d-ecc-routines ()
+;; Raw compact 256-bit field VM routine list.
+(def- xa-air-rt-w1d-ecc-raw ()
   (xa-append-fast (xa-air-rt-w1d-ecc-arith-lo)
     (xa-append-fast (xa-air-rt-w1d-ecc-arith-hi)
       (xa-append-fast (xa-air-rt-w1d-ecc-moves)
@@ -2721,6 +2562,10 @@
           (xa-append-fast (xa-air-rt-w1d-ecc-pt-sw)
             (xa-append-fast (xa-air-rt-w1d-ecc-inv)
               (xa-append-fast (xa-air-rt-w1d-ecc-inv-pub) (xa-air-rt-w1d-ecc-straus)))))))))
+
+;; Core 256-bit field VM routine list merged into `xa-air-rt-w1d-aead-routines` (eagerly expanded).
+(def xa-air-rt-w1d-ecc-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-ecc-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Take the first `n` items of `xs` for HW leaf stub parameter lists (Stage-0 safe, zero `sym`).
 (def- xa-air-rt-w1d-stub-take (n xs acc)
@@ -2758,10 +2603,19 @@
 (def xa-air-rt-w1d-aead-a64-stubs () (xa-air-rt-w1d-aead-stubs-for 'a64))
 
 ;; Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.
-(def xa-air-rt-w1d-aead-routines ()
+;; Raw compact AEAD/Keccak/PQ-NTT/SHA-512/ECC routine bundle.
+(def- xa-air-rt-w1d-aead-raw ()
   (xa-append-fast (xa-air-rt-w1d-aead-aes-sw) (xa-append-fast (xa-air-rt-w1d-aead-ghash-sw)
     (xa-append-fast (xa-air-rt-w1d-aead-gcm-sw) (xa-append-fast (xa-air-rt-w1d-aead-chacha-sw)
       (xa-append-fast (xa-air-rt-w1d-aead-poly1305) (xa-append-fast (xa-air-rt-w1d-aead-aes-dispatch)
         (xa-append-fast (xa-air-rt-w1d-aead-aes-builtins) (xa-append-fast (xa-air-rt-w1d-aead-cc-builtins)
-          (xa-append-fast (xa-air-rt-w1d-keccak-routines) (xa-append-fast (xa-air-rt-w1d-pq-ntt-routines)
-            (xa-append-fast (xa-air-rt-w1d-sha512-routines) (xa-air-rt-w1d-ecc-routines)))))))))))))
+          (xa-append-fast (xa-air-rt-w1d-keccak-raw) (xa-append-fast (xa-air-rt-w1d-pq-ntt-raw)
+            (xa-append-fast (xa-air-rt-w1d-sha512-raw) (xa-air-rt-w1d-ecc-raw)))))))))))))
+
+;; Public export returning AEAD/Keccak/PQ-NTT/SHA-512/ECC routines (eagerly expanded).
+(def xa-air-rt-w1d-aead-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-aead-raw) nil (xa-air-rt-w1n-stmpl) nil))
+
+;; Lazy AEAD/Keccak/PQ-NTT/SHA-512/ECC routines expanded on demand only when reachable.
+(def xa-air-rt-w1d-aead-routines-lazy ()
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-aead-raw) 'w2p nil nil))
