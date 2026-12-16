@@ -3986,7 +3986,8 @@ func xalVecKnownLenRange(vexpr any, vt any) any {
 			} else if (((alEq(hd, alSym("i64-vec-set")) ||
 						alEq(hd, alSym("i32-vec-set")) ||
 						alEq(hd, alSym("u8-vec-set")) ||
-						alEq(hd, alSym("f32-vec-set"))) &&
+						alEq(hd, alSym("f32-vec-set")) ||
+						alEq(hd, alSym("put"))) &&
 					(alen == 4)) ||
 				(alEq(hd, alSym("f32-vec-scale")) && (alen == 3))) {
 				return xalVecKnownLenRange(nth(1, vexpr), vt)
@@ -4113,12 +4114,24 @@ func xalVecSameLenP(va any, vb any, vt any) any {
 
 // Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 func xalVtBindI64vecInfoIn(vt any, sym any, valExpr any, evVt any, boundSet any) any {
+	vk := xalT21cAuditVecKind(valExpr, evVt)
+	vt0 := func() any {
+		if (alEq(vk, alSym("i64vec")) ||
+			alEq(vk, alSym("i32vec")) ||
+			alEq(vk, alSym("u8vec")) ||
+			alEq(vk, alSym("f32vec")) ||
+			alEq(vk, alSym("f64vec"))) {
+			return alPut(vt, sym, vk)
+		} else {
+			return vt
+		}
+	}()
 	rg := xalVecKnownLenRange(valExpr, evVt)
 	ml := alHead(rg)
 	ex := alTail(rg)
 	bs := xalVecBaseSym(valExpr, evVt)
 	lsym := xalVecExprLenSym(valExpr, evVt)
-	vt1 := func() any { if (ml > 0) { return xalVtMarkVlenMin(vt, sym, ml) }; return vt }()
+	vt1 := func() any { if (ml > 0) { return xalVtMarkVlenMin(vt0, sym, ml) }; return vt0 }()
 	vt2 := func() any { if (!(ex == nil)) { return xalVtMarkVlenExact(vt1, sym, ex) }; return vt1 }()
 	vt3 := func() any { if ((!(bs == nil)) && (!(alEq(bs, sym))) && ((boundSet == nil) || (!(alHas(boundSet, bs))))) { return xalVtMarkVlenAlias(vt2, sym, bs) }; return vt2 }()
 	vt4 := func() any { if ((!(lsym == nil)) && (!(alEq(lsym, sym))) && ((boundSet == nil) || (!(alHas(boundSet, lsym))))) { return xalVtMarkVlenSym(vt3, sym, lsym) }; return vt3 }()

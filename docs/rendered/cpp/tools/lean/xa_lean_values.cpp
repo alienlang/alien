@@ -4668,7 +4668,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       } else if (((al_eq(hd, al_sym("i64-vec-set")) ||
             al_eq(hd, al_sym("i32-vec-set")) ||
             al_eq(hd, al_sym("u8-vec-set")) ||
-            al_eq(hd, al_sym("f32-vec-set"))) &&
+            al_eq(hd, al_sym("f32-vec-set")) ||
+            al_eq(hd, al_sym("put"))) &&
           (alen == int64_t{4})) ||
         (al_eq(hd, al_sym("f32-vec-scale")) && (alen == int64_t{3}))) {
         return xal_vec_known_len_range(al_nth(int64_t{1}, vexpr), vt);
@@ -4800,12 +4801,24 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 [[nodiscard]] AlVal xal_vt_bind_i64vec_info_in(auto vt, auto sym, auto val_expr, auto ev_vt, auto bound_set) {
+  const auto vk = xal_t21c_audit_vec_kind(val_expr, ev_vt);
+  const auto vt0 = [&]() -> AlVal {
+    if (al_eq(vk, al_sym("i64vec")) ||
+      al_eq(vk, al_sym("i32vec")) ||
+      al_eq(vk, al_sym("u8vec")) ||
+      al_eq(vk, al_sym("f32vec")) ||
+      al_eq(vk, al_sym("f64vec"))) {
+      return al_put(vt, sym, vk);
+    } else {
+      return vt;
+    }
+  }();
   const auto rg = xal_vec_known_len_range(val_expr, ev_vt);
   const auto ml = al_head(rg);
   const auto ex = al_tail(rg);
   const auto bs = xal_vec_base_sym(val_expr, ev_vt);
   const auto lsym = xal_vec_expr_len_sym(val_expr, ev_vt);
-  const auto vt1 = al_if((ml > int64_t{0}), [&]() { return xal_vt_mark_vlen_min(vt, sym, ml); }, [&]() { return vt; });
+  const auto vt1 = al_if((ml > int64_t{0}), [&]() { return xal_vt_mark_vlen_min(vt0, sym, ml); }, [&]() { return vt0; });
   const auto vt2 = al_if((!al_is_null(ex)), [&]() { return xal_vt_mark_vlen_exact(vt1, sym, ex); }, [&]() { return vt1; });
   const auto vt3 = [&]() -> AlVal {
     if ((!al_is_null(bs)) &&

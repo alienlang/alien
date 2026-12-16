@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xan_t21c_max_nodes/0, xan_t21c_max_depth/0, xan_t21c_max_vars/0, xan_t21c_max_lit/0, xan_t21c_max_work/0, xan_t21c_lin_shape_p/1, xan_t21c_c10/2, xan_t21c_parse_lin/2, xan_t21c_lin_slot_p/2, xan_t21c_diagnose_bad_vec_len/2, xan_t21c_type_len_vars/3, xan_t21c_sig_has_compound_p/2, xan_t21c_vlen_sig_facts/6, xan_t21c_vecx_op_p/1, xan_t21c_eval_vecx/7]).
 
@@ -744,27 +744,43 @@ xan_t21c_vecx_op_p(Op) ->
         (Op =:= 'vec-drop') orelse
         (Op =:= 'vec-tail')).
 
-%% Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
-%% Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+%% Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+%% Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+%% the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
 % local
-xan_t21c_vec_fam(K, ExpK, Op) ->
+xan_t21c_vec_fam(Vid, K, St, ExpK, Op, CheckEmpty) ->
     case (K =:= i64vec) of
-        true -> al_cons(true, al_vec([i64vec, xan_i64vec_cap(), i64vec, int, nil]));
+        true -> al_cons(true, al_vec([i64vec, xan_i64vec_cap(), i64vec, int, nil, St]));
         false -> case (K =:= i32vec) of
-            true -> al_cons(true, al_vec([i32vec, xan_i32vec_cap(), i32vec, int, nil]));
+            true -> al_cons(true, al_vec([i32vec, xan_i32vec_cap(), i32vec, int, nil, St]));
             false -> case (K =:= u8vec) of
-                true -> al_cons(true, al_vec([u8vec, xan_u8vec_cap(), u8vec, int, nil]));
+                true -> al_cons(true, al_vec([u8vec, xan_u8vec_cap(), u8vec, int, nil, St]));
                 false -> case (K =:= f32vec) of
-                    true -> al_cons(true, al_vec([f32vec, xan_f32vec_cap(), f32vec, float, nil]));
+                    true -> al_cons(true, al_vec([f32vec, xan_f32vec_cap(), f32vec, float, nil, St]));
                     false -> case (K =:= f64vec) of
                         true -> xan_t21c_c10(al_str(Op), "f64-vec is an unmodelled float lane");
                         false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= vec)) of
-                            true -> al_cons(true, al_vec([vec, 33554432, K, al_cdr(K), xan_t18_ref_container_elem_ref(K)]));
-                            false -> case (al_truthy(xan_tuple_kind_p(K)) andalso al_truthy(xan_all_kinds_equal_p(al_cdr(K)))) of
+                            true -> al_cons(true, al_vec([vec, 33554432, K, al_cdr(K), xan_t18_ref_container_elem_ref(K), St]));
+                            false -> case (al_truthy(xan_tuple_kind_p(K)) andalso
+                                al_pairp(al_cdr(K)) andalso
+                                al_truthy(xan_all_kinds_equal_p(al_cdr(K)))) of
                                 true -> Ek = al_car(al_cdr(K)),
-                                al_cons(true, al_vec([vec, 33554432, al_cons(vec, Ek), Ek, nil]));
+                                al_cons(true, al_vec([vec, 33554432, al_cons(vec, Ek), Ek, nil, St]));
                                 false -> case ((K =:= vec) andalso (is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= vec)) of
-                                    true -> al_cons(true, al_vec([vec, 33554432, ExpK, al_cdr(ExpK), xan_t18_ref_container_elem_ref(ExpK)]));
+                                    true -> case al_truthy(CheckEmpty) of
+                                        true ->
+                                            Lr = xan_st_vlen(St, Vid),
+                                            Pr = xan_vc_prove_le(
+                                                al_cdr(Lr),
+                                                xan_lin_var(al_car(Lr)),
+                                                (al_str(Op) ++ " requires empty vec to promote unparameterized vec")
+                                            ),
+                                            case al_truthy(al_car(Pr)) of
+                                                true -> al_cons(true, al_vec([vec, 33554432, ExpK, al_cdr(ExpK), xan_t18_ref_container_elem_ref(ExpK), al_cdr(Pr)]));
+                                                false -> al_cons(nil, (al_str(Op) ++ " cannot promote non-empty unparameterized vec to " ++ al_str(ExpK)))
+                                            end;
+                                        false -> al_cons(true, al_vec([vec, 33554432, ExpK, al_cdr(ExpK), xan_t18_ref_container_elem_ref(ExpK), St]))
+                                    end;
                                     false -> al_cons(nil, (al_str(Op) ++ " requires a modelled vector family, got " ++ al_str(K)))
                                 end
                             end
@@ -773,6 +789,23 @@ xan_t21c_vec_fam(K, ExpK, Op) ->
                 end
             end
         end
+    end.
+
+%% Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`.
+% local
+xan_t21c_check_unparam_empty_res(Op, Vk, ExpK, St, ResLenLin) ->
+    case (Vk =:= vec) of
+        true ->
+            Pr = xan_vc_prove_le(
+                St,
+                ResLenLin,
+                (al_str(Op) ++ " requires empty result to promote unparameterized vec")
+            ),
+            case al_truthy(al_car(Pr)) of
+                true -> Pr;
+                false -> al_cons(nil, (al_str(Op) ++ " cannot promote non-empty unparameterized vec to " ++ al_str(ExpK)))
+            end;
+        false -> al_cons(true, St)
     end.
 
 %% Intern the vector length of vid, pinning fixed tuple lengths when needed.
@@ -790,14 +823,14 @@ xan_t21c_vlen_of(St, Vid, K) ->
 % local
 xan_t21c_append_one(AId, BId, Ka, Kb, St, ExpK) ->
     xan_let_ok(
-        (fa(xan_t21c_vec_fam(Ka, ExpK, 'vec-append')))(fb(xan_t21c_vec_fam(Kb, ExpK, 'vec-append'))),
+        (fa(xan_t21c_vec_fam(AId, Ka, St, ExpK, 'vec-append', true)))(fb(xan_t21c_vec_fam(BId, Kb, al_at(fa, 5), ExpK, 'vec-append', true))),
         case (not (al_at(fa, 0) =:= al_at(fb, 0))) of
             true -> al_cons(nil, ("vec-append family mismatch: " ++ al_str(al_at(fa, 0)) ++ " vs " ++ al_str(al_at(fb, 0))));
             false -> case ((al_at(fa, 0) =:= vec) andalso (not (al_at(fa, 2) =:= al_at(fb, 2)))) of
                 true -> al_cons(nil, ("vec-append element type mismatch: " ++ al_str(al_at(fa, 3)) ++ " vs " ++ al_str(al_at(fb, 3))));
                 false -> Cap = al_at(fa, 1),
                 Rk = al_at(fa, 2),
-                La = xan_t21c_vlen_of(St, AId, Ka),
+                La = xan_t21c_vlen_of(al_at(fb, 5), AId, Ka),
                 Lb = xan_t21c_vlen_of(al_cdr(La), BId, Kb),
                 SumLe = xan_lin_add(xan_lin_add(xan_lin_var(al_car(La)), xan_lin_var(al_car(Lb))), xan_lin_const((0 - Cap))),
                 xan_let_ok(
@@ -865,14 +898,14 @@ xan_t21c_push_elem_vc(St, Fam, Ek, RefK, XId, Xk, Genv) ->
 % local
 xan_t21c_push_one(VId, XId, Vk, Xk, St, ExpK, Genv) ->
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(Vk, ExpK, 'vec-push')))(),
+        (fv(xan_t21c_vec_fam(VId, Vk, St, ExpK, 'vec-push', true)))(),
         begin
             Fam = al_at(fv, 0),
             Cap = al_at(fv, 1),
             Rk = al_at(fv, 2),
             Ek = al_at(fv, 3),
             RefK = al_at(fv, 4),
-            Lv = xan_t21c_vlen_of(St, VId, Vk),
+            Lv = xan_t21c_vlen_of(al_at(fv, 5), VId, Vk),
             SzLe = xan_lin_add(xan_lin_var(al_car(Lv)), xan_lin_const((1 - Cap))),
             xan_let_ok(
                 (r1(xan_vc_prove_le(al_cdr(Lv), SzLe, ("vec-push result length <= max-len (" ++ al_str(Cap) ++ ")"))))(r2(xan_t21c_push_elem_vc(r1, Fam, Ek, RefK, XId, Xk, Genv))),
@@ -898,21 +931,22 @@ xan_t21c_push_one(VId, XId, Vk, Xk, St, ExpK, Genv) ->
 % local
 xan_t21c_sub_one(VId, LoId, HiId, Vk, Lok, Hik, St, ExpK) ->
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(Vk, ExpK, 'vec-sub')))(),
+        (fv(xan_t21c_vec_fam(VId, Vk, St, ExpK, 'vec-sub', nil)))(),
         case (not (al_truthy(xan_t21c_int_k_p(Lok)) andalso al_truthy(xan_t21c_int_k_p(Hik)))) of
             true -> al_cons(nil, ("vec-sub requires int bounds, got " ++ al_str(Lok) ++ " and " ++ al_str(Hik)));
             false ->
                 Fam = al_at(fv, 0),
                 Rk = al_at(fv, 2),
-                Lv = xan_t21c_vlen_of(St, VId, Vk),
+                Lv = xan_t21c_vlen_of(al_at(fv, 5), VId, Vk),
                 Lid = al_car(Lv),
+                ResLen = xan_lin_diff(HiId, LoId),
                 xan_let_ok(
-                    (r1(xan_vc_prove_le(al_cdr(Lv), xan_lin_var_c(LoId, -1), "vec-sub lo >= 0")))(r2(xan_vc_prove_le(r1, xan_lin_diff(LoId, HiId), "vec-sub lo <= hi")), r3(xan_vc_prove_le(r2, xan_lin_diff(HiId, Lid), "vec-sub hi <= len"))),
+                    (r1(xan_vc_prove_le(al_cdr(Lv), xan_lin_var_c(LoId, -1), "vec-sub lo >= 0")))(r2(xan_vc_prove_le(r1, xan_lin_diff(LoId, HiId), "vec-sub lo <= hi")), r3(xan_vc_prove_le(r2, xan_lin_diff(HiId, Lid), "vec-sub hi <= len")), r4(xan_t21c_check_unparam_empty_res('vec-sub', Vk, ExpK, r3, ResLen))),
                     begin
-                        Ar = xan_st_app(r3, ("vsub:" ++ al_str(Fam)), al_cons(vsub, Fam), [VId, LoId, HiId], Rk),
+                        Ar = xan_st_app(r4, ("vsub:" ++ al_str(Fam)), al_cons(vsub, Fam), [VId, LoId, HiId], Rk),
                         Nid = al_car(Ar),
                         Nlr = xan_st_vlen(al_cdr(Ar), Nid),
-                        S4 = xan_st_add_eq_int(al_cdr(Nlr), xan_lin_sub(xan_lin_var(al_car(Nlr)), xan_lin_diff(HiId, LoId))),
+                        S4 = xan_st_add_eq_int(al_cdr(Nlr), xan_lin_sub(xan_lin_var(al_car(Nlr)), ResLen)),
                         al_cons(true, al_vec([Nid, Rk, S4]))
                     end
                 )
@@ -923,24 +957,24 @@ xan_t21c_sub_one(VId, LoId, HiId, Vk, Lok, Hik, St, ExpK) ->
 % local
 xan_t21c_takedrop_one(Op, VId, KId, Vk, Kk, St, ExpK) ->
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(Vk, ExpK, Op)))(),
+        (fv(xan_t21c_vec_fam(VId, Vk, St, ExpK, Op, nil)))(),
         case (not al_truthy(xan_t21c_int_k_p(Kk))) of
             true -> al_cons(nil, (al_str(Op) ++ " requires int count, got " ++ al_str(Kk)));
             false ->
                 Fam = al_at(fv, 0),
                 Rk = al_at(fv, 2),
-                Lv = xan_t21c_vlen_of(St, VId, Vk),
+                Lv = xan_t21c_vlen_of(al_at(fv, 5), VId, Vk),
                 Lid = al_car(Lv),
+                LenRhs = case (Op =:= 'vec-take') of
+                    true -> xan_lin_var(KId);
+                    false -> xan_lin_diff(Lid, KId)
+                end,
                 xan_let_ok(
-                    (r1(xan_vc_prove_le(al_cdr(Lv), xan_lin_var_c(KId, -1), (al_str(Op) ++ " k >= 0"))))(r2(xan_vc_prove_le(r1, xan_lin_diff(KId, Lid), (al_str(Op) ++ " k <= len")))),
+                    (r1(xan_vc_prove_le(al_cdr(Lv), xan_lin_var_c(KId, -1), (al_str(Op) ++ " k >= 0"))))(r2(xan_vc_prove_le(r1, xan_lin_diff(KId, Lid), (al_str(Op) ++ " k <= len"))), r3(xan_t21c_check_unparam_empty_res(Op, Vk, ExpK, r2, LenRhs))),
                     begin
-                        Ar = xan_st_app(r2, (al_str(Op) ++ ":" ++ al_str(Fam)), al_cons(Op, Fam), [VId, KId], Rk),
+                        Ar = xan_st_app(r3, (al_str(Op) ++ ":" ++ al_str(Fam)), al_cons(Op, Fam), [VId, KId], Rk),
                         Nid = al_car(Ar),
                         Nlr = xan_st_vlen(al_cdr(Ar), Nid),
-                        LenRhs = case (Op =:= 'vec-take') of
-                            true -> xan_lin_var(KId);
-                            false -> xan_lin_diff(Lid, KId)
-                        end,
                         S3 = xan_st_add_eq_int(al_cdr(Nlr), xan_lin_sub(xan_lin_var(al_car(Nlr)), LenRhs)),
                         al_cons(true, al_vec([Nid, Rk, S3]))
                     end
@@ -952,12 +986,13 @@ xan_t21c_takedrop_one(Op, VId, KId, Vk, Kk, St, ExpK) ->
 % local
 xan_t21c_tail_one(VId, Vk, St, ExpK) ->
     xan_let_ok(
-        (fv(xan_t21c_vec_fam(Vk, ExpK, 'vec-tail')))(),
+        (fv(xan_t21c_vec_fam(VId, Vk, St, ExpK, 'vec-tail', nil)))(),
         begin
             Fam = al_at(fv, 0),
             Rk = al_at(fv, 2),
-            Lv = xan_t21c_vlen_of(St, VId, Vk),
+            Lv = xan_t21c_vlen_of(al_at(fv, 5), VId, Vk),
             Lid = al_car(Lv),
+            ResLen = xan_lin_add(xan_lin_var(Lid), xan_lin_const(-1)),
             xan_let_ok(
                 (r1(
                     xan_vc_prove_le(
@@ -965,15 +1000,12 @@ xan_t21c_tail_one(VId, Vk, St, ExpK) ->
                         xan_lin_add(xan_lin_var_c(Lid, -1), xan_lin_const(1)),
                         "vec-tail len >= 1"
                     )
-                ))(),
+                ))(r2(xan_t21c_check_unparam_empty_res('vec-tail', Vk, ExpK, r1, ResLen))),
                 begin
-                    Ar = xan_st_app(r1, ("vtail:" ++ al_str(Fam)), al_cons(vtail, Fam), [VId], Rk),
+                    Ar = xan_st_app(r2, ("vtail:" ++ al_str(Fam)), al_cons(vtail, Fam), [VId], Rk),
                     Nid = al_car(Ar),
                     Nlr = xan_st_vlen(al_cdr(Ar), Nid),
-                    S2 = xan_st_add_eq_int(
-                        al_cdr(Nlr),
-                        xan_lin_sub(xan_lin_var(al_car(Nlr)), xan_lin_add(xan_lin_var(Lid), xan_lin_const(-1)))
-                    ),
+                    S2 = xan_st_add_eq_int(al_cdr(Nlr), xan_lin_sub(xan_lin_var(al_car(Nlr)), ResLen)),
                     al_cons(true, al_vec([Nid, Rk, S2]))
                 end
             )
@@ -1142,6 +1174,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

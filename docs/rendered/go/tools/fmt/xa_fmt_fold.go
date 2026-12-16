@@ -1069,7 +1069,7 @@ func xafCollectScopeDefs(items any, topdefs any, mcnts any) (any, any) {
 				sn := xafTypeHdrName(hdrNd)
 				t2 := func() any { if (sn == nil) { return topdefs }; return xafAddStructFormDefs(sn, hdrNd, alTail(alTail(xs)), topdefs) }()
 				return xafCollectScopeDefs(alTail(items), t2, mcnts)
-			} else if (alEqual(hn, "newtype") && pairp(alTail(xs))) {
+			} else if ((alEqual(hn, "newtype") || alEqual(hn, "macros/newtype")) && pairp(alTail(xs))) {
 				sn := xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
 				t2 := func() any { if (sn == nil) { return topdefs }; return xafT21aAddNewtypeDefs(sn, alTail(alTail(xs)), topdefs) }()
 				return xafCollectScopeDefs(alTail(items), t2, mcnts)

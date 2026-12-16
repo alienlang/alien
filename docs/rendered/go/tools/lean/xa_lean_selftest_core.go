@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 83 fns, 0 structs | 39 effectful]
+// [Alien pure view (go) | 85 fns, 0 structs | 39 effectful]
 // effects: spawn=1
 package alien
 
@@ -1026,7 +1026,7 @@ func xalStPrepHardening(leanBin any, tmpDir any, usePre any) any {
 				hasOpt := xalStrContainsP(leanCode, "inductive OptionVal")
 				hasBoolTrue := xalStrContainsP(leanCode, "| true => 1")
 				hasResBinder := xalStrContainsP(leanCode, "let __xal_result := res_inc_typed __xal_var_result")
-				extraChecks := alCat("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n", "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by model_decide\n", "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by model_decide\n", "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by model_decide\n", "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by model_decide\n", "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by model_decide\n", "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by model_decide\n", "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by model_decide\n", "#print axioms HardTest.hy_contract_spec\n", "#print axioms HardTest.string_identity_spec\n", "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by model_decide\n", "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by model_decide\n", "#print axioms HardTest.else_pat_id_spec\n", "#print axioms HardTest.else_top_spec\n", "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by model_decide\n", "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by model_decide\n", "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by model_decide\n", "#print axioms HardTest.cond_else_spec\n", "#print axioms HardTest.nonrec_inc_spec\n", "#print axioms HardTest.mb_spec\n", "#print axioms HardTest.match_or_spec\n", "#print axioms HardTest.f_kw_spec\n", "#print axioms HardTest.res_inc_spec\n", "#print axioms HardTest.proc_item_spec\n", "#print axioms HardTest.ok_i32_quoted_spec\n", "#print axioms HardTest.ok_u8_quoted_spec\n", "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by model_decide\n")
+				extraChecks := alCat("\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n", "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = HardTest.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 10]) (.int (-2))) := by simp\n", "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by model_decide\n", "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by model_decide\n", "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by model_decide\n", "theorem st_match_or_nested : HardTest.match_or_nested (.pair (.int 2) (.int 42)) = .int 42 ∧ HardTest.match_or_nested (.pair (.int 9) (.int 42)) = .int 0 := by model_decide\n", "theorem st_hy_temp : HardTest.hy_temp_typed 1 = 11 ∧ HardTest.hy_temp (.int 1) = .int 11 := by model_decide\n", "theorem st_hy_local : HardTest.hy_local_typed 7 = 7 ∧ HardTest.hy_local (.int 7) = .int 7 ∧ HardTest.hy_local_int 7 = 7 := by model_decide\n", "#print axioms HardTest.hy_contract_spec\n", "#print axioms HardTest.string_identity_spec\n", "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by model_decide\n", "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by model_decide\n", "#print axioms HardTest.else_pat_id_spec\n", "#print axioms HardTest.else_top_spec\n", "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by model_decide\n", "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by model_decide\n", "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by model_decide\n", "#print axioms HardTest.cond_else_spec\n", "#print axioms HardTest.nonrec_inc_spec\n", "#print axioms HardTest.mb_spec\n", "#print axioms HardTest.match_or_spec\n", "#print axioms HardTest.f_kw_spec\n", "#print axioms HardTest.res_inc_spec\n", "#print axioms HardTest.proc_item_spec\n", "#print axioms HardTest.ok_i32_quoted_spec\n", "#print axioms HardTest.ok_u8_quoted_spec\n", "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by model_decide\n")
 				fullLean := alCat(leanCode, xalStLeanModelScope("HardTest"), extraChecks)
 				noSorrySrc := (!(alTruthy(xalStrContainsP(fullLean, "sorry"))))
 				writeFile(lpath, fullLean)
@@ -2186,7 +2186,237 @@ func xalStSound2Entries() any {
 			".str \"(|Foo|)\"",
 			td,
 		),
+		xalStFidEntry(
+			"u8_at_let_oob",
+			"Fid2.u8atlet",
+			".nil",
+			"(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"u8_at_lets_oob",
+			"Fid2.u8atlets",
+			".nil",
+			"(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"u8_at_cond_oob",
+			"Fid2.u8atcond",
+			".nil",
+			"(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"u8_at_match_oob",
+			"Fid2.u8atmatch",
+			".nil",
+			"(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"u8_at_fn_oob",
+			"Fid2.u8atfn",
+			".nil",
+			"(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"u8_at_untyped_oob",
+			"(Fid2.u8atuntyped (.u8vec [1, 1]))",
+			".nil",
+			"(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"i32_at_oob",
+			"Fid2.i32atoob",
+			".nil",
+			"(Fid2.aUnmodelled \"i32-vec-ref-oob\" (.pair (.i32vec [1, 1]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"u8_put_range",
+			"Fid2.u8putrng",
+			"(.u8vec [0, 1])",
+			"(Fid2.aUnmodelled \"u8-vec-set-range\" (.pair (.u8vec [1, 1]) (.pair (.int 0) (.int 256))))",
+			td,
+		),
+		xalStFidEntry(
+			"i32_put_range",
+			"Fid2.i32putrng",
+			"(.i32vec [-2147483648, 1])",
+			"(Fid2.aUnmodelled \"i32-vec-set-range\" (.pair (.i32vec [1, 1]) (.pair (.int 0) (.int 2147483648))))",
+			td,
+		),
+		xalStFidEntry(
+			"put_add_noncont",
+			"Fid2.putadd",
+			"(.map [(.sym \"a\", .int 1)])",
+			"(Fid2.aUnmodelled \"put-type\" (.pair (.int 3) (.pair (.sym \"a\") (.int 1))))",
+			td,
+		),
+		xalStFidEntry(
+			"put_let_noncont",
+			"Fid2.putlet",
+			"(.map [(.sym \"a\", .int 1)])",
+			"(Fid2.aUnmodelled \"put-type\" (.pair (.int 5) (.pair (.sym \"a\") (.int 1))))",
+			td,
+		),
+		xalStFidEntry(
+			"put_untyped_noncont",
+			"(Fid2.putuntyped (.int 5))",
+			"(.map [(.sym \"a\", .int 1)])",
+			"(Fid2.aUnmodelled \"put-type\" (.pair (.int 5) (.pair (.sym \"a\") (.int 1))))",
+			td,
+		),
+		xalStFidEntry(
+			"put_if_noncont",
+			"(Fid2.putif Fid2.aTrue)",
+			"(.map [(.sym \"a\", .int 1)])",
+			"(Fid2.aUnmodelled \"put-type\" (.pair (.int 1) (.pair (.sym \"a\") (.int 1))))",
+			td,
+		),
+		xalStFidEntry(
+			"put_lam_noncont",
+			"Fid2.putlam",
+			"(.map [(.sym \"a\", .int 1)])",
+			"(Fid2.aPut (Fid2.aUnmodelled \"lambda:(lambda (x) x)\" .nil) (.sym \"a\") (.int 1))",
+			td,
+		),
 	}
+}
+
+// Generic vec OOB/type-confusion and car/cdr non-pair fidelity entries refuted against nil/unchanged-input false theorems.
+// local
+func xalStSound2VecCarEntries(td any) any {
+	return []any{
+		xalStFidEntry(
+			"vec_at_oob_pos",
+			"Fid2.vecatoob",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"vec_at_oob_neg",
+			"Fid2.vecatneg",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int (-3))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecref_oob_pos",
+			"Fid2.vecrefoob",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"vecref_oob_neg",
+			"Fid2.vecrefneg",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int (-3))))",
+			td,
+		),
+		xalStFidEntry(
+			"vec_put_oob",
+			"Fid2.vecputoob",
+			"(.vec [.int 1, .int 2])",
+			"(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecset_oob_pos",
+			"Fid2.vecsetoob",
+			"(.vec [.int 1, .int 2])",
+			"(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecset_oob_neg",
+			"Fid2.vecsetneg",
+			"(.vec [.int 1, .int 2])",
+			"(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int (-3)) (.int 9))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecref_u8vec_type",
+			"Fid2.vecrefu8",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-type\" (.pair (.u8vec [1, 1]) (.int 0)))",
+			td,
+		),
+		xalStFidEntry(
+			"vecset_int_type",
+			"Fid2.vecsetint",
+			"(.int 5)",
+			"(Fid2.aUnmodelled \"vec-set-type\" (.pair (.int 5) (.pair (.int 0) (.int 1))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecset_nil_type",
+			"Fid2.vecsetnil",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-set-type\" (.pair .nil (.pair (.int 0) (.int 1))))",
+			td,
+		),
+		xalStFidEntry(
+			"vec_at_let_oob",
+			"Fid2.vecatlet",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"vec_put_let_oob",
+			"Fid2.vecputlet",
+			"(.vec [.int 1, .int 2])",
+			"(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecref_untyped_oob",
+			"(Fid2.vecrefunt (.vec [.int 1, .int 2]))",
+			".nil",
+			"(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))",
+			td,
+		),
+		xalStFidEntry(
+			"vecset_untyped_oob",
+			"(Fid2.vecsetunt (.vec [.int 1, .int 2]))",
+			"(.vec [.int 1, .int 2])",
+			"(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))",
+			td,
+		),
+		xalStFidEntry(
+			"vecset_untyped_int",
+			"(Fid2.vecsetunt (.int 5))",
+			"(.int 5)",
+			"(Fid2.aUnmodelled \"vec-set-type\" (.pair (.int 5) (.pair (.int 5) (.int 9))))",
+			td,
+		),
+		xalStFidEntry(
+			"car_nonpair_int",
+			"Fid2.carint",
+			".nil",
+			"(Fid2.aUnmodelled \"car-type\" (.int 5))",
+			td,
+		),
+		xalStFidEntry(
+			"cdr_nonpair_str",
+			"Fid2.cdrstr",
+			".nil",
+			"(Fid2.aUnmodelled \"cdr-type\" (.str [97, 98]))",
+			td,
+		),
+	}
+}
+
+// Alien helper definitions exercised by `xal-st-sound2-vec-car-entries` and nil car/cdr positives.
+// local
+func xalStSound2VecCarSrc() string {
+	return alCat("(def vecatoob () (at (vec 1 2) 5))\n", "(def vecatneg () (at (vec 1 2) -3))\n", "(def vecrefoob () (vec-ref (vec 1 2) 5))\n", "(def vecrefneg () (vec-ref (vec 1 2) -3))\n", "(def vecputoob () (put (vec 1 2) 5 9))\n", "(def vecsetoob () (vec-set (vec 1 2) 5 9))\n", "(def vecsetneg () (vec-set (vec 1 2) -3 9))\n", "(def vecrefu8 () (vec-ref (u8-vec-make 2 1) 0))\n", "(def vecsetint () (vec-set 5 0 1))\n", "(def vecsetnil () (vec-set nil 0 1))\n", "(def vecatlet () (let ((v (vec 1 2))) (at v 5)))\n", "(def vecputlet () (let ((v (vec 1 2))) (put v 5 9)))\n", "(def vecrefunt (v) (vec-ref v 5))\n", "(def vecsetunt (v) (vec-set v 5 9))\n", "(def carint () (car 5))\n", "(def cdrstr () (cdr \"ab\"))\n", "(def carnil () (car nil))\n", "(def cdrnil () (cdr nil))\n")
 }
 
 // Positive-only theorems confirming valid ADT equality/matching, in-range i64 values, raw structs, and `_` identifiers.
@@ -2206,6 +2436,8 @@ func xalStSound2Plain() any {
 		[]any{"raw_struct_2p60_ok", "Fid2.praw", ".int 1152921504606846976", td},
 		[]any{"raw_struct_with_i64max_ok", "Fid2.ptwith", ".int 9223372036854775807", td},
 		[]any{"reader_bar_quote", "Fid2.rdr", "Fid2.aTrue", td},
+		[]any{"car_nil_ok", "Fid2.carnil", ".nil", td},
+		[]any{"cdr_nil_ok", "Fid2.cdrnil", ".nil", td},
 	}
 }
 
@@ -2225,7 +2457,7 @@ func xalStPrepSoundness2(leanBin any, tmpDir any, usePre any) any {
 	if (leanBin == nil) {
 		return []any{alSym("skip")}
 	} else {
-		src := alCat("(data Opt (Some (v i64)) None)\n", "(struct pt (x i64) (y i64))\n", "(struct mix (x i64) (s str))\n", "(def f ((x i64)) -> i64 (+ x 1))\n", "(def idf ((x i64)) -> i64 x)\n", "(def g ((x i64)) (+ x 1))\n", "(def dstr () (str (list (Some 5) (None) (make-pt 1 2))))\n", "(def dtag () (vec-ref (Some 5) 0))\n", "(def deq () (equal (Some 5) (Some 5)))\n", "(def dne () (equal (Some 5) (None)))\n", "(def dlen () (list (vec-len (Some 5)) (vec-len (None)) (vecp (Some 5))))\n", "(def dmatch () (match (Some 5) ((Some z) z) ((None) 0)))\n", "(def dmatch2 () (match (None) ((Some z) z) ((None) 0)))\n", "(def fovf () (f 1152921504606846975))\n", "(def fok () (f 5))\n", "(def fmin () (f -1152921504606846976))\n", "(def fnegovf () (idf -1152921504606846977))\n", "(def gnr () (g 1152921504606846975))\n", "(def praw () (pt-x (make-pt 1152921504606846976 1)))\n", "(def prawovf () (pt-x (make-pt 9223372036854775808 1)))\n", "(def mixovf () (mix-x (make-mix 1152921504606846976 \"a\")))\n", "(def mixwith () (mix-x (mix-with-x (make-mix 1 \"a\") 1152921504606846976)))\n", "(def ptwith () (pt-x (pt-with-x (make-pt 1 1) 9223372036854775807)))\n", "(def optovf () (match (Some 1152921504606846976) ((Some z) z) ((None) 0)))\n", "(def rdr () (eq (quote |\"|) (quote |\"|)))\n", "(data a_b (c))\n(data a (b_c))\n", "(def tce () (equal (c) (b_c)))\n(def isc (x) (match x ((c) 1) (_ 0)))\n(def tcm () (isc (b_c)))\n(def tcm2 () (isc (c)))\n", "(def fsl () (equal (fxshl 1 1152921504606846977) 2))\n(def fsl2 () (fxshl 1 1152921504606846977))\n", "(def fsr () (fxshr 8 1152921504606846977))\n(def fsn () (fxshl 1 -1152921504606846977))\n", "(def fsb () (if (fxshl 1 1152921504606846977) 7 8))\n(def fsnull () (null (fxshl 1 1152921504606846977)))\n", "(def _ (x) x)\n(def usc () (_ 7))\n", "(def mfall (x) (if (match x (1 10)) 100 200))\n", "(def mfallnull (x) (null (match x (1 10))))\n", "(def veclit (x) #((+ x 1) 2))\n")
+		src := alCat("(data Opt (Some (v i64)) None)\n", "(struct pt (x i64) (y i64))\n", "(struct mix (x i64) (s str))\n", "(def f ((x i64)) -> i64 (+ x 1))\n", "(def idf ((x i64)) -> i64 x)\n", "(def g ((x i64)) (+ x 1))\n", "(def dstr () (str (list (Some 5) (None) (make-pt 1 2))))\n", "(def dtag () (vec-ref (Some 5) 0))\n", "(def deq () (equal (Some 5) (Some 5)))\n", "(def dne () (equal (Some 5) (None)))\n", "(def dlen () (list (vec-len (Some 5)) (vec-len (None)) (vecp (Some 5))))\n", "(def dmatch () (match (Some 5) ((Some z) z) ((None) 0)))\n", "(def dmatch2 () (match (None) ((Some z) z) ((None) 0)))\n", "(def fovf () (f 1152921504606846975))\n", "(def fok () (f 5))\n", "(def fmin () (f -1152921504606846976))\n", "(def fnegovf () (idf -1152921504606846977))\n", "(def gnr () (g 1152921504606846975))\n", "(def praw () (pt-x (make-pt 1152921504606846976 1)))\n", "(def prawovf () (pt-x (make-pt 9223372036854775808 1)))\n", "(def mixovf () (mix-x (make-mix 1152921504606846976 \"a\")))\n", "(def mixwith () (mix-x (mix-with-x (make-mix 1 \"a\") 1152921504606846976)))\n", "(def ptwith () (pt-x (pt-with-x (make-pt 1 1) 9223372036854775807)))\n", "(def optovf () (match (Some 1152921504606846976) ((Some z) z) ((None) 0)))\n", "(def rdr () (eq (quote |\"|) (quote |\"|)))\n", "(data a_b (c))\n(data a (b_c))\n", "(def tce () (equal (c) (b_c)))\n(def isc (x) (match x ((c) 1) (_ 0)))\n(def tcm () (isc (b_c)))\n(def tcm2 () (isc (c)))\n", "(def fsl () (equal (fxshl 1 1152921504606846977) 2))\n(def fsl2 () (fxshl 1 1152921504606846977))\n", "(def fsr () (fxshr 8 1152921504606846977))\n(def fsn () (fxshl 1 -1152921504606846977))\n", "(def fsb () (if (fxshl 1 1152921504606846977) 7 8))\n(def fsnull () (null (fxshl 1 1152921504606846977)))\n", "(def _ (x) x)\n(def usc () (_ 7))\n", "(def mfall (x) (if (match x (1 10)) 100 200))\n", "(def mfallnull (x) (null (match x (1 10))))\n", "(def veclit (x) #((+ x 1) 2))\n", "(def mku8 () -> u8-vec (u8-vec-make 2 1))\n", "(def u8atlet () (at (let ((v (u8-vec-make 2 1))) v) 5))\n", "(def u8atlets () (at (let* ((v (u8-vec-make 2 1)) (w v)) w) 5))\n", "(def u8atcond () (at (cond (t (u8-vec-make 2 1))) 5))\n", "(def u8atmatch () (at (match 1 (1 (u8-vec-make 2 1)) (_ (u8-vec-make 2 1))) 5))\n", "(def u8atfn () (at (mku8) 5))\n", "(def u8atuntyped (v) (at v 5))\n", "(def i32atoob () (at (i32-vec-make 2 1) 5))\n", "(def u8putrng () (put (u8-vec-make 2 1) 0 256))\n", "(def i32putrng () (put (i32-vec-make 2 1) 0 2147483648))\n", "(def putadd () (put (+ 1 2) 'a 1))\n", "(def putlet () (let ((n 5)) (put n 'a 1)))\n", "(def putuntyped (x) (put x 'a 1))\n", "(def putif (c) (put (if c 1 2) 'a 1))\n", "(def putlam () (put (lambda (x) x) 'a 1))\n", xalStSound2VecCarSrc())
 		pres := xalParseLisp(src)
 		if (alHead(pres) == nil) {
 			return []any{alSym("done"), nil, alTail(pres)}
@@ -2235,7 +2467,7 @@ func xalStPrepSoundness2(leanBin any, tmpDir any, usePre any) any {
 				return []any{alSym("done"), nil, leanCode}
 			} else {
 				scoped := alCat(leanCode, xalStLeanModelScope("Fid2"))
-				tab := xalStSound2Entries()
+				tab := xalAppendFast(xalStSound2Entries(), xalStSound2VecCarEntries(xalStFidTacDecide()))
 				posPath := alCat(tmpDir, "/sound2_pos.lean")
 				posLean := alCat(scoped, "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n", xalJoin(xalStSound2PlainLines(xalStSound2Plain()), "\n"), "\n", xalJoin(xalStFidPosLines(tab), "\n"), "\n", "-- R29: aPrint has no depth-256 vector truncation (length at depth 257 is 772, matching rt_b_format_sexp).\n", "def mkNestR29 : Nat -> Fid2.AVal | 0 => .int 0 | n + 1 => .vec [mkNestR29 n]\n", "theorem pos2_print_nest_len (n : Nat) : (Fid2.aPrint (mkNestR29 n)).utf8ByteSize = 3 * n + 1 := by\n", "  induction n with\n", "  | zero => simp [mkNestR29, Fid2.aPrint]; decide\n", "  | succ k ih =>\n", "    have h1 : \"#(\".utf8ByteSize = 2 := by decide\n", "    have h2 : \")\".utf8ByteSize = 1 := by decide\n", "    simp [mkNestR29, Fid2.aPrint, Fid2.aPrintItems, Fid2.aPrintItemsTail, String.utf8ByteSize_append, ih, h1, h2]; omega\n", "theorem pos2_print_depth_257 : (Fid2.aPrint (mkNestR29 257)).utf8ByteSize = 772 := by\n", "  simpa using pos2_print_nest_len 257\n", "#print axioms pos_data_str\n#print axioms pos_i64_ret_ovf\n#print axioms pos2_data_match\n#print axioms pos2_print_depth_257\n")
 				noSorrySrc := (!(alTruthy(xalStrContainsP(posLean, "sorry"))))

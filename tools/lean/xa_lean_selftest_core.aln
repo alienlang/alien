@@ -883,7 +883,7 @@
                    (extra-checks
                      (cat
                        "\n-- Hardening F1/F2/F5/F6/F7 + W4 checks\n"
-                       "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = .nil := by model_decide\n"
+                       "theorem st_neg_vec_ref : HardTest.aVecRef (.vec [.int 10, .int 20]) (.int (-1)) = .int 20 ∧ HardTest.aVecRef (.vec [.int 10]) (.int (-2)) = HardTest.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 10]) (.int (-2))) := by simp\n"
                        "theorem st_mb_true : HardTest.mb_typed 0 = 1 ∧ HardTest.mb_typed 5 = 0 := by model_decide\n"
                        "theorem st_mb_aval_strict : HardTest.mb_aval (.int 5) = .int 0 ∧ HardTest.mb_aval HardTest.aTrue = .int 1 := by model_decide\n"
                        "theorem st_match_or : HardTest.match_or_typed 1 = 10 ∧ HardTest.match_or_typed 2 = 10 ∧ HardTest.match_or_typed 3 = 0 ∧ HardTest.match_or (.int 2) = .int 10 ∧ HardTest.match_or (.int 3) = .int 0 := by model_decide\n"
@@ -1738,7 +1738,96 @@
         "(Fid2.aBool (Fid2.aIsUnmodelledTag \"data:__data_3:opt:some\" (.vec [.int 402664, .int 5])))" td)
       ;; R29: aSymBadChar bars uppercase ASCII A-Z matching rt_w1d_fmt_sym.
       (xal-st-fid-entry "sym_bar_upper" "(Fid2.aStr (Fid2.aList [.sym \"Foo\"]))" ".str \"(Foo)\""
-        ".str \"(|Foo|)\"" td))))
+        ".str \"(|Foo|)\"" td)
+      ;; Packed-vector OOB at / out-of-range put and non-container put are model-dependent aUnmodelled (never nil or map).
+      (xal-st-fid-entry "u8_at_let_oob" "Fid2.u8atlet" ".nil"
+        "(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "u8_at_lets_oob" "Fid2.u8atlets" ".nil"
+        "(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "u8_at_cond_oob" "Fid2.u8atcond" ".nil"
+        "(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "u8_at_match_oob" "Fid2.u8atmatch" ".nil"
+        "(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "u8_at_fn_oob" "Fid2.u8atfn" ".nil"
+        "(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "u8_at_untyped_oob" "(Fid2.u8atuntyped (.u8vec [1, 1]))" ".nil"
+        "(Fid2.aUnmodelled \"u8-vec-ref-oob\" (.pair (.u8vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "i32_at_oob" "Fid2.i32atoob" ".nil"
+        "(Fid2.aUnmodelled \"i32-vec-ref-oob\" (.pair (.i32vec [1, 1]) (.int 5)))" td)
+      (xal-st-fid-entry "u8_put_range" "Fid2.u8putrng" "(.u8vec [0, 1])"
+        "(Fid2.aUnmodelled \"u8-vec-set-range\" (.pair (.u8vec [1, 1]) (.pair (.int 0) (.int 256))))" td)
+      (xal-st-fid-entry "i32_put_range" "Fid2.i32putrng" "(.i32vec [-2147483648, 1])"
+        "(Fid2.aUnmodelled \"i32-vec-set-range\" (.pair (.i32vec [1, 1]) (.pair (.int 0) (.int 2147483648))))" td)
+      (xal-st-fid-entry "put_add_noncont" "Fid2.putadd" "(.map [(.sym \"a\", .int 1)])"
+        "(Fid2.aUnmodelled \"put-type\" (.pair (.int 3) (.pair (.sym \"a\") (.int 1))))" td)
+      (xal-st-fid-entry "put_let_noncont" "Fid2.putlet" "(.map [(.sym \"a\", .int 1)])"
+        "(Fid2.aUnmodelled \"put-type\" (.pair (.int 5) (.pair (.sym \"a\") (.int 1))))" td)
+      (xal-st-fid-entry "put_untyped_noncont" "(Fid2.putuntyped (.int 5))" "(.map [(.sym \"a\", .int 1)])"
+        "(Fid2.aUnmodelled \"put-type\" (.pair (.int 5) (.pair (.sym \"a\") (.int 1))))" td)
+      (xal-st-fid-entry "put_if_noncont" "(Fid2.putif Fid2.aTrue)" "(.map [(.sym \"a\", .int 1)])"
+        "(Fid2.aUnmodelled \"put-type\" (.pair (.int 1) (.pair (.sym \"a\") (.int 1))))" td)
+      (xal-st-fid-entry "put_lam_noncont" "Fid2.putlam" "(.map [(.sym \"a\", .int 1)])"
+        "(Fid2.aPut (Fid2.aUnmodelled \"lambda:(lambda (x) x)\" .nil) (.sym \"a\") (.int 1))" td))))
+
+;; Generic vec OOB/type-confusion and car/cdr non-pair fidelity entries refuted against nil/unchanged-input false theorems.
+(def- xal-st-sound2-vec-car-entries (td)
+  (list
+    (xal-st-fid-entry "vec_at_oob_pos" "Fid2.vecatoob" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))" td)
+    (xal-st-fid-entry "vec_at_oob_neg" "Fid2.vecatneg" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int (-3))))" td)
+    (xal-st-fid-entry "vecref_oob_pos" "Fid2.vecrefoob" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))" td)
+    (xal-st-fid-entry "vecref_oob_neg" "Fid2.vecrefneg" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int (-3))))" td)
+    (xal-st-fid-entry "vec_put_oob" "Fid2.vecputoob" "(.vec [.int 1, .int 2])"
+      "(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))" td)
+    (xal-st-fid-entry "vecset_oob_pos" "Fid2.vecsetoob" "(.vec [.int 1, .int 2])"
+      "(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))" td)
+    (xal-st-fid-entry "vecset_oob_neg" "Fid2.vecsetneg" "(.vec [.int 1, .int 2])"
+      "(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int (-3)) (.int 9))))" td)
+    (xal-st-fid-entry "vecref_u8vec_type" "Fid2.vecrefu8" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-type\" (.pair (.u8vec [1, 1]) (.int 0)))" td)
+    (xal-st-fid-entry "vecset_int_type" "Fid2.vecsetint" "(.int 5)"
+      "(Fid2.aUnmodelled \"vec-set-type\" (.pair (.int 5) (.pair (.int 0) (.int 1))))" td)
+    (xal-st-fid-entry "vecset_nil_type" "Fid2.vecsetnil" ".nil"
+      "(Fid2.aUnmodelled \"vec-set-type\" (.pair .nil (.pair (.int 0) (.int 1))))" td)
+    (xal-st-fid-entry "vec_at_let_oob" "Fid2.vecatlet" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))" td)
+    (xal-st-fid-entry "vec_put_let_oob" "Fid2.vecputlet" "(.vec [.int 1, .int 2])"
+      "(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))" td)
+    (xal-st-fid-entry "vecref_untyped_oob" "(Fid2.vecrefunt (.vec [.int 1, .int 2]))" ".nil"
+      "(Fid2.aUnmodelled \"vec-ref-oob\" (.pair (.vec [.int 1, .int 2]) (.int 5)))" td)
+    (xal-st-fid-entry "vecset_untyped_oob" "(Fid2.vecsetunt (.vec [.int 1, .int 2]))" "(.vec [.int 1, .int 2])"
+      "(Fid2.aUnmodelled \"vec-set-oob\" (.pair (.vec [.int 1, .int 2]) (.pair (.int 5) (.int 9))))" td)
+    (xal-st-fid-entry "vecset_untyped_int" "(Fid2.vecsetunt (.int 5))" "(.int 5)"
+      "(Fid2.aUnmodelled \"vec-set-type\" (.pair (.int 5) (.pair (.int 5) (.int 9))))" td)
+    (xal-st-fid-entry "car_nonpair_int" "Fid2.carint" ".nil"
+      "(Fid2.aUnmodelled \"car-type\" (.int 5))" td)
+    (xal-st-fid-entry "cdr_nonpair_str" "Fid2.cdrstr" ".nil"
+      "(Fid2.aUnmodelled \"cdr-type\" (.str [97, 98]))" td)))
+
+;; Alien helper definitions exercised by `xal-st-sound2-vec-car-entries` and nil car/cdr positives.
+(def- xal-st-sound2-vec-car-src () -> str
+  (cat
+    "(def vecatoob () (at (vec 1 2) 5))\n"
+    "(def vecatneg () (at (vec 1 2) -3))\n"
+    "(def vecrefoob () (vec-ref (vec 1 2) 5))\n"
+    "(def vecrefneg () (vec-ref (vec 1 2) -3))\n"
+    "(def vecputoob () (put (vec 1 2) 5 9))\n"
+    "(def vecsetoob () (vec-set (vec 1 2) 5 9))\n"
+    "(def vecsetneg () (vec-set (vec 1 2) -3 9))\n"
+    "(def vecrefu8 () (vec-ref (u8-vec-make 2 1) 0))\n"
+    "(def vecsetint () (vec-set 5 0 1))\n"
+    "(def vecsetnil () (vec-set nil 0 1))\n"
+    "(def vecatlet () (let ((v (vec 1 2))) (at v 5)))\n"
+    "(def vecputlet () (let ((v (vec 1 2))) (put v 5 9)))\n"
+    "(def vecrefunt (v) (vec-ref v 5))\n"
+    "(def vecsetunt (v) (vec-set v 5 9))\n"
+    "(def carint () (car 5))\n"
+    "(def cdrstr () (cdr \"ab\"))\n"
+    "(def carnil () (car nil))\n"
+    "(def cdrnil () (cdr nil))\n"))
 
 ;; Positive-only theorems confirming valid ADT equality/matching, in-range i64 values, raw structs, and `_` identifiers.
 (def xal-st-sound2-plain ()
@@ -1756,7 +1845,9 @@
       (vec "no_ret_annot_no_ret_check" "Fid2.gnr" ".int 1152921504606846976" td)
       (vec "raw_struct_2p60_ok" "Fid2.praw" ".int 1152921504606846976" td)
       (vec "raw_struct_with_i64max_ok" "Fid2.ptwith" ".int 9223372036854775807" td)
-      (vec "reader_bar_quote" "Fid2.rdr" "Fid2.aTrue" td))))
+      (vec "reader_bar_quote" "Fid2.rdr" "Fid2.aTrue" td)
+      (vec "car_nil_ok" "Fid2.carnil" ".nil" td)
+      (vec "cdr_nil_ok" "Fid2.cdrnil" ".nil" td))))
 
 ;; Renders `theorem pos2_<name>` lines from the plain soundness2 positive theorem table.
 (def xal-st-sound2-plain-lines (items)
@@ -1808,7 +1899,23 @@
                ;; R5-1 & R5-3: match fallthrough returns nil; vector literals #(...) are quoted data.
                "(def mfall (x) (if (match x (1 10)) 100 200))\n"
                "(def mfallnull (x) (null (match x (1 10))))\n"
-               "(def veclit (x) #((+ x 1) 2))\n"))
+               "(def veclit (x) #((+ x 1) 2))\n"
+               "(def mku8 () -> u8-vec (u8-vec-make 2 1))\n"
+               "(def u8atlet () (at (let ((v (u8-vec-make 2 1))) v) 5))\n"
+               "(def u8atlets () (at (let* ((v (u8-vec-make 2 1)) (w v)) w) 5))\n"
+               "(def u8atcond () (at (cond (t (u8-vec-make 2 1))) 5))\n"
+               "(def u8atmatch () (at (match 1 (1 (u8-vec-make 2 1)) (_ (u8-vec-make 2 1))) 5))\n"
+               "(def u8atfn () (at (mku8) 5))\n"
+               "(def u8atuntyped (v) (at v 5))\n"
+               "(def i32atoob () (at (i32-vec-make 2 1) 5))\n"
+               "(def u8putrng () (put (u8-vec-make 2 1) 0 256))\n"
+               "(def i32putrng () (put (i32-vec-make 2 1) 0 2147483648))\n"
+               "(def putadd () (put (+ 1 2) 'a 1))\n"
+               "(def putlet () (let ((n 5)) (put n 'a 1)))\n"
+               "(def putuntyped (x) (put x 'a 1))\n"
+               "(def putif (c) (put (if c 1 2) 'a 1))\n"
+               "(def putlam () (put (lambda (x) x) 'a 1))\n"
+               (xal-st-sound2-vec-car-src)))
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
@@ -1816,7 +1923,7 @@
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((scoped (cat lean-code (xal-st-lean-model-scope "Fid2")))
-                   (tab (xal-st-sound2-entries))
+                   (tab (xal-append-fast (xal-st-sound2-entries) (xal-st-sound2-vec-car-entries (xal-st-fid-tac-decide))))
                    (pos-path (cat tmp-dir "/sound2_pos.lean"))
                    (pos-lean (cat scoped "\n-- TRUE statements (runtime-observed values), same tactic as the negatives\n"
                                   (xal-join (xal-st-sound2-plain-lines (xal-st-sound2-plain)) "\n") "\n"

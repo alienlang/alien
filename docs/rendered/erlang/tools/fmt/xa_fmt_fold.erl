@@ -878,7 +878,7 @@ xaf_collect_scope_defs(Items, Topdefs, Mcnts) ->
                                         false -> xaf_add_struct_form_defs(Sn, HdrNd, al_cdr(al_cdr(Xs)), Topdefs)
                                     end,
                                     xaf_collect_scope_defs(al_cdr(Items), T2, Mcnts);
-                                    false -> case ((Hn =:= "newtype") andalso al_pairp(al_cdr(Xs))) of
+                                    false -> case (((Hn =:= "newtype") orelse (Hn =:= "macros/newtype")) andalso al_pairp(al_cdr(Xs))) of
                                         true -> Sn_1 = xaf_type_hdr_name(xaf_item_node(al_car(al_cdr(Xs)))),
                                         T2_1 = case (Sn_1 =:= nil orelse Sn_1 =:= []) of
                                             true -> Topdefs;

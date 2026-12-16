@@ -31,7 +31,12 @@ xan_st_t21c_good() ->
         "(def (dbl N) ((a (i64-vec N)) (b (i64-vec (* 2 N)))) -> i64 (ensures (= result (* 2 (i64-vec-len a)))) (i64-vec-len b))",
         "(def c5 ((a (i64-vec (+ 2 3)))) -> i64 (ensures (= result 5)) (i64-vec-len a))",
         "(def (lin2 M N) ((a (i64-vec M)) (b (i64-vec N)) (c (i64-vec (+ (* 2 M) N)))) -> i64 (ensures (= result (+ (* 2 (i64-vec-len a)) (i64-vec-len b)))) (i64-vec-len c))",
-        "(def (my-tail N) ((v (i64-vec N))) -> (i64-vec (- N 1)) (vec-tail v)) (def use-tail ((v (i64-vec 4))) -> i64 (ensures (= result 3)) (i64-vec-len (my-tail v)))"
+        "(def (my-tail N) ((v (i64-vec N))) -> (i64-vec (- N 1)) (vec-tail v)) (def use-tail ((v (i64-vec 4))) -> i64 (ensures (= result 3)) (i64-vec-len (my-tail v)))",
+        (Port ++ " (def take0 ((v vec)) -> (vec Port) (vec-take v 0))"),
+        (Port ++ " (def sub0 ((v vec)) -> (vec Port) (vec-sub v 0 0))"),
+        (Port ++ " (def drop-all ((v vec)) -> (vec Port) (vec-drop v (vec-len v)))"),
+        (Port ++ " (def tail1 ((v vec)) -> (vec Port) (requires (= (vec-len v) 1)) (vec-tail v))"),
+        (Port ++ " (def push0 ((v vec)) -> (vec Port) (requires (= (vec-len v) 0)) (vec-push v 80))")
     ].
 
 %% Negative Pillar C cases asserting rejection on the EXACT intended definedness obligation.
@@ -61,7 +66,15 @@ xan_st_t21c_bad_definedness() ->
         al_cons("(def bad ((v (i64-vec 4)) (k i64)) -> i64 (requires (<= k 4)) (i64-vec-len (vec-drop v k)))", "vec-drop k >= 0"),
         al_cons("(def bad ((v (i64-vec 0))) -> i64 (i64-vec-len (vec-tail v)))", "vec-tail len >= 1"),
         al_cons("(def (my-tail N) ((v (i64-vec N))) -> (i64-vec (- N 1)) (vec-tail v)) (def bad ((v (i64-vec 0))) -> i64 (i64-vec-len (my-tail v)))", "requires"),
-        al_cons("(def (bad N) ((v (i64-vec N))) -> (i64-vec (+ N 2)) (requires (< (i64-vec-len v) 33554432)) (vec-push v 1))", "ensures")
+        al_cons("(def (bad N) ((v (i64-vec N))) -> (i64-vec (+ N 2)) (requires (< (i64-vec-len v) 33554432)) (vec-push v 1))", "ensures"),
+        al_cons((Port ++ " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (vec-tail v))"), "cannot promote non-empty unparameterized vec"),
+        al_cons((Port ++ " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 1)) (vec-take v 1))"), "cannot promote non-empty unparameterized vec"),
+        al_cons((Port ++ " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (vec-drop v 1))"), "cannot promote non-empty unparameterized vec"),
+        al_cons((Port ++ " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (vec-sub v 0 1))"), "cannot promote non-empty unparameterized vec"),
+        al_cons((Port ++ " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (let ((w (vec-tail v))) w))"), "requires a modelled vector family"),
+        al_cons((Port ++ " (def bad ((c bool) (v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (if c (vec-tail v) (vec 80)))"), "cannot promote non-empty unparameterized vec"),
+        al_cons((Port ++ " (def bad ((v vec) (p (vec Port))) -> (vec Port) (requires (<= (+ (vec-len v) (vec-len p)) 100)) (vec-append v p))"), "cannot promote non-empty unparameterized vec"),
+        al_cons("(def bad ((v vec)) -> (vec i64) (requires (< (vec-len v) 10)) (vec-push v 1))", "cannot promote non-empty unparameterized vec")
     ].
 
 %% Negative Pillar C cases asserting fail-closed C10 and grammar/budget C1/C2/C7/C8 diagnostics.
