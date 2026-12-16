@@ -1065,7 +1065,7 @@
         "runtime.leaf_cabi.ps_per_call": 2272,
         "size.app_alienpic_backend_wasm32.gz9": 194992,
         "size.app_alienpic_db_wasm32.gz9": 53648,
-        "size.app_audio_opus_wasm32.gz9": 85848,
+        "size.app_audio_opus_wasm32.gz9": 85661,
         "size.app_browser_full_wasm32.gz9": 1295875,
         "size.app_browser_slim_wasm32.gz9": 200696,
         "size.app_db_offline_wasm32.gz9": 80479,
