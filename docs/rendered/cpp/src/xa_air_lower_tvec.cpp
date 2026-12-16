@@ -1734,7 +1734,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto bx = xa_air_h2l_emit_fresh(
         "val",
         "call.rt",
-        al_list(al_list(al_sym("imm-sym"), "rt_w1d_i64_to_val"), al_list(al_sym("var"), u64_x)),
+        al_list(al_list(al_sym("imm-sym"), "rt_i64_to_val"), al_list(al_sym("var"), u64_x)),
         s9
       );
       return xa_air_h2l_emit_fresh(
