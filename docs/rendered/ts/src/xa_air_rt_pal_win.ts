@@ -1591,6 +1591,7 @@ function xaAirRtPalWinProcessAndThreads(): unknown {
         sym("let"),
         [[sym("lo"), sym("ptr"), [sym("alloca"), 8n]], [sym("hi"), sym("ptr"), [sym("alloca"), 8n]]],
         [sym("store"), sym("i64"), sym("lo"), 0n, 0n],
+        [sym("store"), sym("i64"), sym("hi"), 0n, 0n],
         [
           sym("call-ext-raw-void"),
           "GetCurrentThreadStackLimits",
@@ -1600,8 +1601,26 @@ function xaAirRtPalWinProcessAndThreads(): unknown {
         ],
         [
           sym("let"),
-          [[sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0n]]],
-          [sym("if"), [sym("=="), sym("v"), 0n], [sym("ret"), 0n], [sym("ret"), [sym("+"), sym("v"), 65536n]]]
+          [
+            [sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0n]],
+            [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("hi"), 0n]]
+          ],
+          [sym("if"), [sym("=="), sym("v"), 0n], [sym("ret"), 0n]],
+          [
+            sym("if"),
+            [sym("u>"), sym("h"), sym("v")],
+            [
+              sym("let"),
+              [[sym("sz"), sym("i64"), [sym("-"), sym("h"), sym("v")]]],
+              [sym("if"), [sym("u>="), sym("sz"), 131072n], [sym("ret"), [sym("+"), sym("v"), 65536n]]],
+              [
+                sym("if"),
+                [sym("u>="), sym("sz"), 16384n],
+                [sym("ret"), [sym("+"), sym("v"), [sym("shr"), sym("sz"), 1n]]]
+              ]
+            ]
+          ],
+          [sym("ret"), [sym("-"), [sym("fp-get")], 524288n]]
         ]
       ]
     ],
@@ -1614,8 +1633,13 @@ function xaAirRtPalWinProcessAndThreads(): unknown {
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("let"),
-        [[sym("lo"), sym("ptr"), [sym("alloca"), 8n]], [sym("hi"), sym("ptr"), [sym("alloca"), 8n]]],
+        [
+          [sym("fp"), sym("i64"), [sym("fp-get")]],
+          [sym("lo"), sym("ptr"), [sym("alloca"), 8n]],
+          [sym("hi"), sym("ptr"), [sym("alloca"), 8n]]
+        ],
         [sym("store"), sym("i64"), sym("lo"), 0n, 0n],
+        [sym("store"), sym("i64"), sym("hi"), 0n, 0n],
         [
           sym("call-ext-raw-void"),
           "GetCurrentThreadStackLimits",
@@ -1625,8 +1649,40 @@ function xaAirRtPalWinProcessAndThreads(): unknown {
         ],
         [
           sym("let"),
-          [[sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0n]]],
-          [sym("if"), [sym("=="), sym("v"), 0n], [sym("ret"), 0n], [sym("ret"), [sym("+"), sym("v"), 65536n]]]
+          [
+            [sym("v"), sym("i64"), [sym("load"), sym("i64"), sym("lo"), 0n]],
+            [sym("h"), sym("i64"), [sym("load"), sym("i64"), sym("hi"), 0n]]
+          ],
+          [sym("if"), [sym("=="), sym("v"), 0n], [sym("ret"), 0n]],
+          [
+            sym("if"),
+            [sym("u>"), sym("h"), sym("v")],
+            [
+              sym("let*"),
+              [
+                [sym("sz"), sym("i64"), [sym("-"), sym("h"), sym("v")]],
+                [
+                  sym("top"),
+                  sym("i64"),
+                  [sym("if"), [sym("u<="), sym("h"), -4097n], [sym("+"), sym("h"), 4096n], -1n]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("and"), [sym("u>"), sym("fp"), sym("v")], [sym("u<"), sym("fp"), sym("top")]],
+                [
+                  sym("progn"),
+                  [sym("if"), [sym("u>="), sym("sz"), 131072n], [sym("ret"), [sym("+"), sym("v"), 65536n]]],
+                  [
+                    sym("if"),
+                    [sym("u>="), sym("sz"), 16384n],
+                    [sym("ret"), [sym("+"), sym("v"), [sym("shr"), sym("sz"), 1n]]]
+                  ]
+                ]
+              ]
+            ]
+          ],
+          [sym("ret"), -1n]
         ]
       ]
     ],

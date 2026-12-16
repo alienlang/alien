@@ -3848,7 +3848,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(
               al_sym("and"),
               sexp(al_sym("u>"), al_sym("top"), al_sym("sz")),
-              sexp(al_sym("u>="), al_sym("sz"), int64_t{32768})
+              sexp(al_sym("u>="), al_sym("sz"), int64_t{16384})
             ),
             sexp(
               al_sym("ret"),
@@ -3958,7 +3958,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("u>="), al_sym("sz"), int64_t{32768}),
+                sexp(al_sym("u>="), al_sym("sz"), int64_t{16384}),
                 sexp(
                   al_sym("ret"),
                   sexp(al_sym("+"), al_sym("base"), sexp(al_sym("shr"), al_sym("sz"), int64_t{1}))
@@ -4039,7 +4039,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   al_sym("if"),
                   sexp(
                     al_sym("and"),
-                    sexp(al_sym("u>="), al_sym("slim"), int64_t{32768}),
+                    sexp(al_sym("u>="), al_sym("slim"), int64_t{16384}),
                     sexp(al_sym("u<="), al_sym("slim"), int64_t{67108864})
                   ),
                   sexp(
@@ -4223,7 +4223,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         ),
                         sexp(
                           al_sym("if"),
-                          sexp(al_sym("u>="), al_sym("sz"), int64_t{32768}),
+                          sexp(al_sym("u>="), al_sym("sz"), int64_t{16384}),
                           sexp(
                             al_sym("ret"),
                             sexp(al_sym("+"), al_sym("base"), sexp(al_sym("shr"), al_sym("sz"), int64_t{1}))

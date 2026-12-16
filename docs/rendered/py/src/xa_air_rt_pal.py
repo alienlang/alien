@@ -2171,7 +2171,7 @@ def xa_air_rt_pal_sync_net_stack_and_yield():
                     ],
                     [
                         sym("if"),
-                        [sym("and"), [sym("u>"), sym("top"), sym("sz")], [sym("u>="), sym("sz"), 32768]],
+                        [sym("and"), [sym("u>"), sym("top"), sym("sz")], [sym("u>="), sym("sz"), 16384]],
                         [sym("ret"), [sym("+"), [sym("-"), sym("top"), sym("sz")], [sym("shr"), sym("sz"), 1]]]
                     ],
                     [sym("ret"), [sym("-"), [sym("fp-get")], 524288]]
@@ -2234,7 +2234,7 @@ def xa_air_rt_pal_sync_net_stack_and_yield():
                                 [sym("if"), [sym("u>="), sym("sz"), 131072], [sym("ret"), [sym("+"), sym("base"), 65536]]],
                                 [
                                     sym("if"),
-                                    [sym("u>="), sym("sz"), 32768],
+                                    [sym("u>="), sym("sz"), 16384],
                                     [sym("ret"), [sym("+"), sym("base"), [sym("shr"), sym("sz"), 1]]]
                                 ]
                             ]
@@ -2282,7 +2282,7 @@ def xa_air_rt_pal_sync_net_stack_and_yield():
                                     [[sym("slim"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), sym("rlim"), 0], -4096]]],
                                     [
                                         sym("if"),
-                                        [sym("and"), [sym("u>="), sym("slim"), 32768], [sym("u<="), sym("slim"), 67108864]],
+                                        [sym("and"), [sym("u>="), sym("slim"), 16384], [sym("u<="), sym("slim"), 67108864]],
                                         [
                                             sym("let"),
                                             [
@@ -2392,7 +2392,7 @@ def xa_air_rt_pal_sync_net_stack_and_yield():
                                                     [sym("if"), [sym("u>="), sym("sz"), 131072], [sym("ret"), [sym("+"), sym("base"), 65536]]],
                                                     [
                                                         sym("if"),
-                                                        [sym("u>="), sym("sz"), 32768],
+                                                        [sym("u>="), sym("sz"), 16384],
                                                         [sym("ret"), [sym("+"), sym("base"), [sym("shr"), sym("sz"), 1]]]
                                                     ]
                                                 ]

@@ -1987,6 +1987,7 @@ func xaAirRtPalWinProcessAndThreads() any {
 					[]any{alSym("hi"), alSym("ptr"), []any{alSym("alloca"), 8}},
 				},
 				[]any{alSym("store"), alSym("i64"), alSym("lo"), 0, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("hi"), 0, 0},
 				[]any{
 					alSym("call-ext-raw-void"),
 					"GetCurrentThreadStackLimits",
@@ -1996,13 +1997,30 @@ func xaAirRtPalWinProcessAndThreads() any {
 				},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("lo"), 0}}},
+					[]any{
+						[]any{alSym("v"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("lo"), 0}},
+						[]any{alSym("h"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("hi"), 0}},
+					},
+					[]any{alSym("if"), []any{alSym("=="), alSym("v"), 0}, []any{alSym("ret"), 0}},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), alSym("v"), 0},
-						[]any{alSym("ret"), 0},
-						[]any{alSym("ret"), []any{alSym("+"), alSym("v"), 65536}},
+						[]any{alSym("u>"), alSym("h"), alSym("v")},
+						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("sz"), alSym("i64"), []any{alSym("-"), alSym("h"), alSym("v")}}},
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>="), alSym("sz"), 131072},
+								[]any{alSym("ret"), []any{alSym("+"), alSym("v"), 65536}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("u>="), alSym("sz"), 16384},
+								[]any{alSym("ret"), []any{alSym("+"), alSym("v"), []any{alSym("shr"), alSym("sz"), 1}}},
+							},
+						},
 					},
+					[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 524288}},
 				},
 			},
 		},
@@ -2016,10 +2034,12 @@ func xaAirRtPalWinProcessAndThreads() any {
 			[]any{
 				alSym("let"),
 				[]any{
+					[]any{alSym("fp"), alSym("i64"), []any{alSym("fp-get")}},
 					[]any{alSym("lo"), alSym("ptr"), []any{alSym("alloca"), 8}},
 					[]any{alSym("hi"), alSym("ptr"), []any{alSym("alloca"), 8}},
 				},
 				[]any{alSym("store"), alSym("i64"), alSym("lo"), 0, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("hi"), 0, 0},
 				[]any{
 					alSym("call-ext-raw-void"),
 					"GetCurrentThreadStackLimits",
@@ -2029,13 +2049,53 @@ func xaAirRtPalWinProcessAndThreads() any {
 				},
 				[]any{
 					alSym("let"),
-					[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("lo"), 0}}},
+					[]any{
+						[]any{alSym("v"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("lo"), 0}},
+						[]any{alSym("h"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("hi"), 0}},
+					},
+					[]any{alSym("if"), []any{alSym("=="), alSym("v"), 0}, []any{alSym("ret"), 0}},
 					[]any{
 						alSym("if"),
-						[]any{alSym("=="), alSym("v"), 0},
-						[]any{alSym("ret"), 0},
-						[]any{alSym("ret"), []any{alSym("+"), alSym("v"), 65536}},
+						[]any{alSym("u>"), alSym("h"), alSym("v")},
+						[]any{
+							alSym("let*"),
+							[]any{
+								[]any{alSym("sz"), alSym("i64"), []any{alSym("-"), alSym("h"), alSym("v")}},
+								[]any{
+									alSym("top"),
+									alSym("i64"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("u<="), alSym("h"), -4097},
+										[]any{alSym("+"), alSym("h"), 4096},
+										-1,
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("u>"), alSym("fp"), alSym("v")},
+									[]any{alSym("u<"), alSym("fp"), alSym("top")},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("u>="), alSym("sz"), 131072},
+										[]any{alSym("ret"), []any{alSym("+"), alSym("v"), 65536}},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym("u>="), alSym("sz"), 16384},
+										[]any{alSym("ret"), []any{alSym("+"), alSym("v"), []any{alSym("shr"), alSym("sz"), 1}}},
+									},
+								},
+							},
+						},
 					},
+					[]any{alSym("ret"), -1},
 				},
 			},
 		},
