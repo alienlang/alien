@@ -1821,6 +1821,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         acc,
         true
       );
+    } else if (!(al_is_null(xa_be_a64_peep_post_rw(ins, ins1, rest)))) {
+      return xa_be_a64_peep_post_loop_ex(
+        xa_be_a64_peep_post_rw(ins, ins1, rest),
+        ref_m,
+        flag_m,
+        back_m,
+        x16_ok_p,
+        copy_m,
+        acc,
+        true
+      );
     } else if ((!(al_eq(op, al_sym("movk")))) &&
       al_truthy(xa_be_a64_peep_single_gpr_def_p(op)) &&
       (!(al_is_null(xa_be_a64_peep_try_retarget(ins, rest))))) {

@@ -1085,7 +1085,7 @@
     ((v-smov-s ldrsw-x ldursw-x ldrsw-rx) (cons 'sext 31))
     ((v-umov-b ldr-b ldur-b ldr-rb) (cons 'zext 7))
     ((v-umov-h ldr-h ldur-h ldr-rh) (cons 'zext 15))
-    ((v-umov-s ldr-w ldur-w ldr-rw udiv32) (cons 'zext 31))
+    ((v-umov-s ldr-w ldur-w ldr-rw udiv32 rev32 ror-i32 rorv32) (cons 'zext 31))
     (clz (cons 'zext 6))
     (cset (cons 'zext 0))
     (else nil)))

@@ -2401,7 +2401,7 @@ template <typename V = AlVal>
     return al_cons(al_sym("zext"), int64_t{7});
   } else if (al_equal(xar_case_k, al_sym("v-umov-h")) || al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldr-rh"))) {
     return al_cons(al_sym("zext"), int64_t{15});
-  } else if (al_equal(xar_case_k, al_sym("v-umov-s")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("udiv32"))) {
+  } else if (al_equal(xar_case_k, al_sym("v-umov-s")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("rev32")) || al_equal(xar_case_k, al_sym("ror-i32")) || al_equal(xar_case_k, al_sym("rorv32"))) {
     return al_cons(al_sym("zext"), int64_t{31});
   } else if (al_equal(xar_case_k, al_sym("clz"))) {
     return al_cons(al_sym("zext"), int64_t{6});

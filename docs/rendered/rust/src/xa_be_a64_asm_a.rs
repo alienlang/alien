@@ -1749,7 +1749,7 @@ pub fn xa_be_a64_peep_op_ext(op: Val) -> Val {
         cons(sym("zext"), 7)
     } else if __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") {
         cons(sym("zext"), 15)
-    } else if __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("udiv32") {
+    } else if __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("rev32") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("rorv32") {
         cons(sym("zext"), 31)
     } else if __xar_case_k == sym("clz") {
         cons(sym("zext"), 6)

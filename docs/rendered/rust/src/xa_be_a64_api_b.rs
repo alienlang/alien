@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -91,8 +91,26 @@ fn xa_be_a64_sw_prune_restores(rs: Val, target_xs: Val, acc: Val) -> Val {
     }
 }
 
+/// Reuse or emit one shared `.Lswp_` prologue-and-restore stub `(pro; rm1; b tgt)`, keyed by `(list 'framed tgt rm1)` in `stub-lbl-m`.
+// local
+fn xa_be_a64_sw_pro_stub(tgt: Val, rm1: Val, pro: Val, stub_lbl_m: Val, cmod: Val, stubs_acc: Val) -> Val {
+    let key = vec![sym("framed"), tgt, rm1];
+    if stub_lbl_m.contains_key(key) {
+        vec![stub_lbl_m.get(key), stub_lbl_m, cmod, stubs_acc]
+    } else {
+        let lp = xa_cmod_label(".Lswp_", cmod);
+        let plbl = head(lp);
+        let cmod1 = tail(lp);
+        let st1 = cons(
+            vec![sym("b"), tgt],
+            xa_rev_prepend(rm1, xa_rev_prepend(pro, cons(vec![sym("lbl"), plbl], stubs_acc)))
+        );
+        vec![plbl, map_put(stub_lbl_m, key, plbl), cmod1, st1]
+    }
+}
+
 /// Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
-/// If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+/// Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
 pub fn xa_be_a64_sw_rewrite_pfx(xs: Val, pro: Val, rem_lbl: Val, fall_lbl: Val, fall_restores: Val, full_rest: Val, stub_lbl_m: Val, href_m: Val, cmod: Val, pfx_acc: Val, stubs_acc: Val) -> Val {
     if xs.is_none() {
         vec![reverse(pfx_acc), reverse(stubs_acc), href_m, cmod]
@@ -110,42 +128,33 @@ pub fn xa_be_a64_sw_rewrite_pfx(xs: Val, pro: Val, rem_lbl: Val, fall_lbl: Val, 
                 map_put(href_m, tgt, (if hc.is_none() { 1 } else { al_wrap((hc + 1)) }))
             };
             if al_eq(stag, sym("framed")) {
-                if ((!rem_lbl.is_none()) &&
-                    (!fall_lbl.is_none()) &&
-                    (nth(1, stub) == rem_lbl) &&
-                    (nth(2, stub) == fall_restores)) {
-                    xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, cmod, cons(xa_be_a64_sw_retarget_br(br_ins, fall_lbl), pfx_acc), stubs_acc)
+                let ftgt = nth(1, stub);
+                let rm1 = xa_be_a64_sw_prune_restores(nth(2, stub), xa_be_a64_sw_find_lbl_tail(full_rest, ftgt), None);
+                let ps = if ((!rem_lbl.is_none()) && (!fall_lbl.is_none()) && (ftgt == rem_lbl) && (rm1 == fall_restores)) {
+                    vec![fall_lbl, stub_lbl_m, cmod, stubs_acc]
                 } else {
-                    let lp = xa_cmod_label(".Lswp_", cmod);
-                    let plbl = head(lp);
-                    let cmod1 = tail(lp);
-                    let rm1 = xa_be_a64_sw_prune_restores(nth(2, stub), xa_be_a64_sw_find_lbl_tail(full_rest, nth(1, stub)), None);
-                    let st1 = cons(
-                        vec![sym("b"), nth(1, stub)],
-                        xa_rev_prepend(rm1, xa_rev_prepend(pro, cons(vec![sym("lbl"), plbl], stubs_acc)))
-                    );
-                    xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, cmod1, cons(xa_be_a64_sw_retarget_br(br_ins, plbl), pfx_acc), st1)
-                }
+                    xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod, stubs_acc)
+                };
+                xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, nth(1, ps), href1, nth(2, ps), cons(xa_be_a64_sw_retarget_br(br_ins, nth(0, ps)), pfx_acc), nth(3, ps))
             } else if al_eq(stag, sym("split")) {
                 let lp = xa_cmod_label(".Lsw_", cmod);
                 let slbl = head(lp);
                 let cmod1 = tail(lp);
-                let lp2 = xa_cmod_label(".Lswp_", cmod1);
-                let plbl = head(lp2);
-                let cmod2 = tail(lp2);
-                let rm1 = xa_be_a64_sw_prune_restores(nth(5, stub), xa_be_a64_sw_find_lbl_tail(full_rest, nth(3, stub)), None);
+                let ftgt = nth(3, stub);
+                let rm1 = xa_be_a64_sw_prune_restores(nth(5, stub), xa_be_a64_sw_find_lbl_tail(full_rest, ftgt), None);
+                let ps = if ((!rem_lbl.is_none()) && (!fall_lbl.is_none()) && (ftgt == rem_lbl) && (rm1 == fall_restores)) {
+                    vec![fall_lbl, stub_lbl_m, cmod1, stubs_acc]
+                } else {
+                    xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod1, stubs_acc)
+                };
                 let st1 = xa_rev_prepend(
                     nth(4, stub),
                     cons(
-                        xa_be_a64_sw_retarget_br(nth(2, stub), plbl),
-                        xa_rev_prepend(nth(1, stub), cons(vec![sym("lbl"), slbl], stubs_acc))
+                        xa_be_a64_sw_retarget_br(nth(2, stub), nth(0, ps)),
+                        xa_rev_prepend(nth(1, stub), cons(vec![sym("lbl"), slbl], nth(3, ps)))
                     )
                 );
-                let st2 = cons(
-                    vec![sym("b"), nth(3, stub)],
-                    xa_rev_prepend(rm1, xa_rev_prepend(pro, cons(vec![sym("lbl"), plbl], st1)))
-                );
-                xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, cmod2, cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st2)
+                xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, nth(1, ps), href1, nth(2, ps), cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st1)
             } else if al_eq(stag, sym("exit2")) {
                 let lp = xa_cmod_label(".Lsw_", cmod);
                 let slbl = head(lp);
@@ -165,25 +174,24 @@ pub fn xa_be_a64_sw_rewrite_pfx(xs: Val, pro: Val, rem_lbl: Val, fall_lbl: Val, 
                 let lp = xa_cmod_label(".Lsw_", cmod);
                 let slbl = head(lp);
                 let cmod1 = tail(lp);
-                let lp2 = xa_cmod_label(".Lswp_", cmod1);
-                let plbl = head(lp2);
-                let cmod2 = tail(lp2);
-                let rm1 = xa_be_a64_sw_prune_restores(nth(3, stub), xa_be_a64_sw_find_lbl_tail(full_rest, nth(1, stub)), None);
+                let ftgt = nth(1, stub);
+                let rm1 = xa_be_a64_sw_prune_restores(nth(3, stub), xa_be_a64_sw_find_lbl_tail(full_rest, ftgt), None);
+                let ps = if ((!rem_lbl.is_none()) && (!fall_lbl.is_none()) && (ftgt == rem_lbl) && (rm1 == fall_restores)) {
+                    vec![fall_lbl, stub_lbl_m, cmod1, stubs_acc]
+                } else {
+                    xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod1, stubs_acc)
+                };
                 let em = xa_be_a64_sw_emit_steps(
                     nth(2, stub),
                     pro,
-                    cmod2,
+                    nth(2, ps),
                     HashMap::new(),
                     vec![vec![sym("lbl"), slbl]],
-                    stubs_acc
+                    nth(3, ps)
                 );
-                let st1 = cons(vec![sym("b"), plbl], nth(0, em));
+                let st1 = cons(vec![sym("b"), nth(0, ps)], nth(0, em));
                 let sa1 = xa_append_fast(st1, nth(1, em));
-                let sa2 = cons(
-                    vec![sym("b"), nth(1, stub)],
-                    xa_rev_prepend(rm1, xa_rev_prepend(pro, cons(vec![sym("lbl"), plbl], sa1)))
-                );
-                xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, nth(2, em), cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), sa2)
+                xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, nth(1, ps), href1, nth(2, em), cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), sa1)
             } else {
                 let key = cons(tgt, stub);
                 if stub_lbl_m.contains_key(key) {
@@ -1440,6 +1448,37 @@ pub fn xa_be_a64_ccsw_emit_items(items: Val, fr: Val, pro: Val, any_fp: Val, cs_
     }
 }
 
+/// True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label.
+// local
+fn xa_be_a64_ccsw_has_loop_p(items: Val, seen: Val) -> Val {
+    if items.is_none() {
+        None
+    } else {
+        let it = head(items);
+        let op = head(it);
+        if (al_eq(op, sym("cold")) || al_eq(op, sym("trap"))) {
+            xa_be_a64_ccsw_has_loop_p(tail(items), seen)
+        } else if (al_eq(op, sym("lbl")) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, it))))) {
+            xa_be_a64_ccsw_has_loop_p(tail(items), map_put(seen, nth(1, it), true))
+        } else if al_truthy(&({
+            let __xar_case_k = op;
+            if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") {
+                seen.contains_key(nth(1, it))
+            } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") {
+                seen.contains_key(nth(2, it))
+            } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") {
+                seen.contains_key(nth(3, it))
+            } else {
+                None
+            }
+        })) {
+            true
+        } else {
+            xa_be_a64_ccsw_has_loop_p(tail(items), seen)
+        }
+    }
+}
+
 /// Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
 /// (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 /// stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
@@ -1465,12 +1504,21 @@ pub fn xa_be_a64_cold_call_sw_ex(ir: Val, fr: Val, clo_self_vids: Val, has_fp_ge
             let pro = nth(1, sp);
             let rest = nth(2, sp);
             let part = xa_be_a64_ccsw_partition(rest, None, 0, None, None);
-            let ue1617 = if al_truthy(&(nth(0, part))) {
+            let multi_ok = if al_truthy(&(nth(0, part))) {
+                if (nth(2, part) <= 1) {
+                    true
+                } else {
+                    xa_be_a64_ccsw_has_loop_p(nth(1, part), HashMap::new())
+                }
+            } else {
+                None
+            };
+            let ue1617 = if al_truthy(&(multi_ok)) {
                 al_or(xa_be_a64_peep_reg_ue_p(rest, 16, true), || xa_be_a64_peep_reg_ue_p(rest, 17, true))
             } else {
                 true
             };
-            if (al_truthy(&(ue1617)) || (!(al_truthy(&(nth(0, part)))))) {
+            if (al_truthy(&(ue1617)) || (!al_truthy(&(multi_ok)))) {
                 ir
             } else {
                 let items = nth(1, part);
@@ -1654,17 +1702,24 @@ pub fn xa_be_a64_shrink_wrap(ir: Val, fr: Val, noguard_p: Val, has_fp_get_p: Val
                                 let rem0 = nth(2, cut);
                                 let join_lbl = nth(3, cut);
                                 let join_orig = nth(4, cut);
-                                let rem_lbl = (if (pairp(rem0) && al_eq(head(head(rem0)), sym("lbl"))) { nth(1, head(rem0)) } else { None });
+                                let rem_lbl = (if (pairp(rem0) && al_eq(head(head(rem0)), sym("lbl"))) { nth(1, head(rem0)) } else { (if (pairp(rem0) &&
+                                    al_eq(head(head(rem0)), sym("b")) &&
+                                    al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(rem0)))))) { nth(1, head(rem0)) } else { None }) });
                                 let flp = (if (!rem_lbl.is_none()) { xa_cmod_label(".Lswf_", cmod) } else { cons(None, cmod) });
                                 let fall_lbl = head(flp);
                                 let cmod0 = tail(flp);
-                                let rw = xa_be_a64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem_lbl, fall_lbl, restores, rest, HashMap::new(), HashMap::new(), cmod0, None, None);
+                                let rem_tail = if ((!rem_lbl.is_none()) && pairp(rem0) && al_eq(head(head(rem0)), sym("b"))) {
+                                    xa_be_a64_sw_find_lbl_tail(rest, rem_lbl)
+                                } else {
+                                    rem0
+                                };
+                                let restores1 = xa_be_a64_sw_prune_restores(restores, rem_tail, None);
+                                let rw = xa_be_a64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem_lbl, fall_lbl, restores1, rest, HashMap::new(), HashMap::new(), cmod0, None, None);
                                 let pfx_rw = nth(0, rw);
                                 let stubs = nth(1, rw);
                                 let href_m = nth(2, rw);
                                 let cmod1 = nth(3, rw);
                                 let pro_with_fl = (if fall_lbl.is_none() { pro } else { cons(vec![sym("lbl"), fall_lbl], pro) });
-                                let restores1 = xa_be_a64_sw_prune_restores(restores, rem0, None);
                                 if (!join_lbl.is_none()) {
                                     let lp = xa_cmod_label(".Lswb_", cmod1);
                                     let blbl = head(lp);
