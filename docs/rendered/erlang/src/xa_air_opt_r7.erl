@@ -484,32 +484,10 @@ xa_air_r16ds_pure_or_load_p(Ins) ->
                 true ->
                     begin
                         Op = al_str(xa_air_inst_op(Ins)),
-                        ((Op =:= "l.fadd") orelse
-                            (Op =:= "l.fsub") orelse
-                            (Op =:= "l.fmul") orelse
-                            (Op =:= "l.fdiv") orelse
-                            (Op =:= "l.fsqrt") orelse
-                            (Op =:= "l.fneg") orelse
-                            (Op =:= "l.fabs") orelse
-                            (Op =:= "l.bitcast") orelse
-                            (Op =:= "l.load") orelse
-                            (Op =:= "v.load") orelse
-                            (Op =:= "v.add") orelse
-                            (Op =:= "v.sub") orelse
-                            (Op =:= "v.mul") orelse
-                            (Op =:= "v.div") orelse
-                            (Op =:= "v.sqrt") orelse
-                            (Op =:= "v.broadcast") orelse
-                            (Op =:= "v.pack") orelse
-                            (Op =:= "v.packh") orelse
-                            (Op =:= "v.extract") orelse
-                            (Op =:= "l.add") orelse
-                            (Op =:= "l.sub") orelse
-                            (Op =:= "l.mul") orelse
-                            (Op =:= "l.sext") orelse
-                            (Op =:= "l.zext") orelse
-                            (Op =:= "l.trunc") orelse
-                            (Op =:= "h.const"))
+                        xa_set_has(
+                            Op,
+                            " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.bitcast l.load v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sext l.zext l.trunc h.const "
+                        )
                     end;
                 false -> nil
             end;
@@ -3722,31 +3700,10 @@ xa_air_r17sf_fwd_iv(Iv, I, N, Cur, Vt, NnM, DefM, Idom, Blks, Nb, Ents, SubM, Ac
                             al_cons(Ins, Acc),
                             Chg
                         );
-                        false -> case ((Op =:= "l.load") orelse
-                            (Op =:= "l.val.bits") orelse
-                            (Op =:= "l.fix.word") orelse
-                            (Op =:= "l.bitcast") orelse
-                            (Op =:= "l.add") orelse
-                            (Op =:= "l.sub") orelse
-                            (Op =:= "l.mul") orelse
-                            (Op =:= "l.sar") orelse
-                            (Op =:= "l.shl") orelse
-                            (Op =:= "l.sext") orelse
-                            (Op =:= "l.zext") orelse
-                            (Op =:= "l.trunc") orelse
-                            (Op =:= "l.and") orelse
-                            (Op =:= "l.or") orelse
-                            (Op =:= "l.xor") orelse
-                            (Op =:= "l.eq") orelse
-                            (Op =:= "l.ne") orelse
-                            (Op =:= "l.lt") orelse
-                            (Op =:= "l.le") orelse
-                            (Op =:= "l.gt") orelse
-                            (Op =:= "l.ge") orelse
-                            (Op =:= "l.ult") orelse
-                            (Op =:= "l.ule") orelse
-                            (Op =:= "l.select") orelse
-                            (Op =:= "h.const")) of
+                        false -> case al_truthy(xa_set_has(
+                            Op,
+                            " l.load l.val.bits l.fix.word l.bitcast l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+                        )) of
                             true -> xa_air_r17sf_fwd_iv(
                                 Iv,
                                 al_wrap((I + 1)),

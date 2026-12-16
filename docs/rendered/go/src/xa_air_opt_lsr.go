@@ -2367,19 +2367,10 @@ func xaAirOptR19SentinelBceFn(fn any) any {
 
 // local
 func xaAirR19veSeedOpP(op string) bool {
-	return (alEqual(op, "l.sar") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.cvt.f64.i64") ||
-		alEqual(op, "l.fadd") ||
-		alEqual(op, "l.fsub") ||
-		alEqual(op, "l.fmul") ||
-		alEqual(op, "l.fdiv") ||
-		alEqual(op, "l.bitcast") ||
-		alEqual(op, "h.const") ||
-		alEqual(op, "l.val.bits"))
+	return xaSetHas(
+		op,
+		" l.sar l.shl l.add l.sub l.mul l.cvt.f64.i64 l.fadd l.fsub l.fmul l.fdiv l.bitcast h.const l.val.bits ",
+	)
 }
 
 // local
@@ -2392,25 +2383,10 @@ func xaAirR19veInOpP(op string) bool {
 
 // local
 func xaAirR19vePostOpP(op string) bool {
-	return (alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.fix.word") ||
-		alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.select") ||
-		alEqual(op, "h.const"))
+	return xaSetHas(
+		op,
+		" l.val.bits l.fix.word l.add l.sub l.mul l.shl l.sar l.shr l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.select h.const ",
+	)
 }
 
 // local
@@ -4495,34 +4471,10 @@ func xaAirR20AddNnInboundsP(idx string, xo int64, b int64, endB int64, nnM any, 
 
 // local
 func xaAirR20ddPureLdP(op string) bool {
-	return (alEqual(op, "l.load") ||
-		alEqual(op, "l.loadx") ||
-		alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.fix.word") ||
-		alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.lshr") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.select"))
+	return xaSetHas(
+		op,
+		" l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select ",
+	)
 }
 
 // local

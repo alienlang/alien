@@ -1942,30 +1942,10 @@ func xaAirOptLSlModSweep(fns any, cands any, acc any, chg any) any {
 // True when AIR-L opcode string `op` is a safe `nogc` memory/FP/ALU op allowed inside spliced loops.
 // local
 func xaAirOptLSlMemOpP(op any) any {
-	return (alEqual(op, "l.load") ||
-		alEqual(op, "l.loadx") ||
-		alEqual(op, "l.store") ||
-		alEqual(op, "l.storex") ||
-		alEqual(op, "l.fadd") ||
-		alEqual(op, "l.fsub") ||
-		alEqual(op, "l.fmul") ||
-		alEqual(op, "l.fdiv") ||
-		alEqual(op, "l.fsqrt") ||
-		alEqual(op, "l.ffloor") ||
-		alEqual(op, "l.fceil") ||
-		alEqual(op, "l.ftrunc") ||
-		alEqual(op, "l.fma") ||
-		alEqual(op, "l.fmsub") ||
-		alEqual(op, "l.fmin") ||
-		alEqual(op, "l.fmax") ||
-		alEqual(op, "l.fcmp") ||
-		alEqual(op, "l.bitcast") ||
-		alEqual(op, "l.cvt.f64.i64") ||
-		alEqual(op, "l.cvt.i64.f64") ||
-		alEqual(op, "l.add.ovf") ||
-		alEqual(op, "l.sub.ovf") ||
-		alEqual(op, "l.umulh") ||
-		alEqual(op, "l.mulh"))
+	return xaSetHas(
+		op,
+		" l.load l.loadx l.store l.storex l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.i64 l.cvt.i64.f64 l.add.ovf l.sub.ovf l.umulh l.mulh ",
+	)
 }
 
 // Build unique-predecessor map `tid -> pred-bid` (or `-1` if multi-pred) for dominating-guard range tightening.
@@ -3083,34 +3063,10 @@ func xaAirOptLInlineStraightMod(fns any) any {
 // Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 // local
 func xaAirOptLIcOpOkP(op any) any {
-	return (alEqual(op, "h.const") ||
-		alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.fix.word") ||
-		alEqual(op, "l.select") ||
-		alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.neg") ||
-		alEqual(op, "l.not") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.trunc"))
+	return xaSetHas(
+		op,
+		" h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc ",
+	)
 }
 
 // Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.

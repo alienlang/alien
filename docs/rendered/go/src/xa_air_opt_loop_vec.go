@@ -6162,25 +6162,30 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 							return xaAirOptLvSTry(fn, fx, lp, iv)
 						}
 					} else {
-						s5 := func() any { if alTruthy(closedTrap) { return xaAirOptLvMatchIntMm(lp, iv, fx) }; return nil }()
-						if (!(s5 == nil)) {
-							return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5)
+						s4b := func() any { if alTruthy(closed) { return xaAirOptLvTryU8Mred(fn, fx, lp, iv) }; return nil }()
+						if (!(s4b == nil)) {
+							return s4b
 						} else {
-							s6 := func() any { if alTruthy(closed) { return xaAirOptLvMatchFltMm(lp, iv, fx) }; return nil }()
-							if (!(s6 == nil)) {
-								return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
+							s5 := func() any { if alTruthy(closedTrap) { return xaAirOptLvMatchIntMm(lp, iv, fx) }; return nil }()
+							if (!(s5 == nil)) {
+								return xaAirOptLvEmitIntMm(fn, fx, lp, iv, s5)
 							} else {
-								s6b := func() any { if alTruthy(closed) { return xaAirOptLvTryF64Red(fn, fx, lp, iv) }; return nil }()
-								if (!(s6b == nil)) {
-									return s6b
+								s6 := func() any { if alTruthy(closed) { return xaAirOptLvMatchFltMm(lp, iv, fx) }; return nil }()
+								if (!(s6 == nil)) {
+									return xaAirOptLvEmitFltMm(fn, fx, lp, iv, s6)
 								} else {
-									s7 := func() any { if (alTruthy(closed) && (!alTruthy(noMap))) { return xaAirOptLvMatchMap(lp, iv, fx) }; return nil }()
-									if (!(s7 == nil)) {
-										return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
-									} else if alTruthy(noMap) {
-										return nil
+									s6b := func() any { if alTruthy(closed) { return xaAirOptLvTryF64Red(fn, fx, lp, iv) }; return nil }()
+									if (!(s6b == nil)) {
+										return s6b
 									} else {
-										return xaAirOptLvSTry(fn, fx, lp, iv)
+										s7 := func() any { if (alTruthy(closed) && (!alTruthy(noMap))) { return xaAirOptLvMatchMap(lp, iv, fx) }; return nil }()
+										if (!(s7 == nil)) {
+											return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
+										} else if alTruthy(noMap) {
+											return nil
+										} else {
+											return xaAirOptLvSTry(fn, fx, lp, iv)
+										}
 									}
 								}
 							}

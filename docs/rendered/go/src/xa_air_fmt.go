@@ -864,40 +864,19 @@ func xaAirParseOpListLoop(xs any, acc any) any {
 
 // Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 func xaAirOpTakesType0P(op any) any {
-	return (alEqual(op, "l.load") ||
-		alEqual(op, "l.load.imm") ||
-		alEqual(op, "l.load.vol") ||
-		alEqual(op, "l.store") ||
-		alEqual(op, "l.store.vol") ||
-		alEqual(op, "l.loadx") ||
-		alEqual(op, "l.storex") ||
-		alEqual(op, "l.load.acq") ||
-		alEqual(op, "l.load.sc") ||
-		alEqual(op, "l.store.rel") ||
-		alEqual(op, "l.store.sc") ||
-		alEqual(op, "l.cas") ||
-		alEqual(op, "l.xchg") ||
-		alEqual(op, "l.xadd") ||
-		alEqual(op, "v.load") ||
-		alEqual(op, "v.store"))
+	return xaSetHas(
+		op,
+		" l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store ",
+	)
 }
 
 // Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 // local
 func xaAirOpTakesSym0P(op any) any {
-	return (alEqual(op, "call") ||
-		alEqual(op, "call.u") ||
-		alEqual(op, "call.rt") ||
-		alEqual(op, "call.ext") ||
-		alEqual(op, "call.ext.raw") ||
-		alEqual(op, "tailcall") ||
-		alEqual(op, "tailcall.u") ||
-		alEqual(op, "tailcall.rt") ||
-		alEqual(op, "h.clo.new") ||
-		alEqual(op, "l.cpu.has") ||
-		alEqual(op, "l.sys") ||
-		alEqual(op, "l.sym.addr") ||
-		alEqual(op, "trap"))
+	return xaSetHas(
+		op,
+		" call call.u call.rt call.ext call.ext.raw tailcall tailcall.u tailcall.rt h.clo.new l.cpu.has l.sys l.sym.addr trap ",
+	)
 }
 
 // Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
@@ -3399,32 +3378,10 @@ func xaAirWproofFmtEntry(es any, acc any) any {
 // local
 func xaAirVFcmpPredOkP(pred any) bool {
 	p := stringDowncase(alStr(pred))
-	return (alEqual(p, "eq") ||
-		alEqual(p, "ne") ||
-		alEqual(p, "lt") ||
-		alEqual(p, "le") ||
-		alEqual(p, "gt") ||
-		alEqual(p, "ge") ||
-		alEqual(p, "oeq") ||
-		alEqual(p, "one") ||
-		alEqual(p, "olt") ||
-		alEqual(p, "ole") ||
-		alEqual(p, "ogt") ||
-		alEqual(p, "oge") ||
-		alEqual(p, "ueq") ||
-		alEqual(p, "une") ||
-		alEqual(p, "ult") ||
-		alEqual(p, "ule") ||
-		alEqual(p, "ugt") ||
-		alEqual(p, "uge") ||
-		alEqual(p, "ord") ||
-		alEqual(p, "uno") ||
-		alEqual(p, "==") ||
-		alEqual(p, "!=") ||
-		alEqual(p, "<") ||
-		alEqual(p, "<=") ||
-		alEqual(p, ">") ||
-		alEqual(p, ">="))
+	return xaSetHas(
+		p,
+		" eq ne lt le gt ge oeq one olt ole ogt oge ueq une ult ule ugt uge ord uno == != < <= > >= ",
+	)
 }
 
 // Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
@@ -4215,48 +4172,10 @@ func xaAirR2mFwdInsts(insts []any, i int64, n int64, vt any, ents any, subM any,
 				e1 := func() any { if alEq(xaAirVOpTag(val), alSym("var")) { return alCons([]any{base, tk, d, sz, val, alSym("st"), i}, xaAirR2mKill(ents, base, d, sz, nil)) }; return xaAirR2mKill(ents, base, d, sz, nil) }()
 				return xaAirR2mFwdInsts(insts, alWrap((i + 1)), n, vt, e1, subM, alCons(ins, acc), chg)
 			}
-		} else if (alEqual(op, "l.loadx") ||
-			alEqual(op, "l.val.bits") ||
-			alEqual(op, "l.fix.word") ||
-			alEqual(op, "l.bitcast") ||
-			alEqual(op, "l.fadd") ||
-			alEqual(op, "l.fsub") ||
-			alEqual(op, "l.fmul") ||
-			alEqual(op, "l.fdiv") ||
-			alEqual(op, "l.fsqrt") ||
-			alEqual(op, "l.ffloor") ||
-			alEqual(op, "l.fceil") ||
-			alEqual(op, "l.ftrunc") ||
-			alEqual(op, "v.add") ||
-			alEqual(op, "v.sub") ||
-			alEqual(op, "v.mul") ||
-			alEqual(op, "v.div") ||
-			alEqual(op, "v.sqrt") ||
-			alEqual(op, "v.broadcast") ||
-			alEqual(op, "v.pack") ||
-			alEqual(op, "v.packh") ||
-			alEqual(op, "v.extract") ||
-			alEqual(op, "l.add") ||
-			alEqual(op, "l.sub") ||
-			alEqual(op, "l.mul") ||
-			alEqual(op, "l.sar") ||
-			alEqual(op, "l.shl") ||
-			alEqual(op, "l.sext") ||
-			alEqual(op, "l.zext") ||
-			alEqual(op, "l.trunc") ||
-			alEqual(op, "l.and") ||
-			alEqual(op, "l.or") ||
-			alEqual(op, "l.xor") ||
-			alEqual(op, "l.eq") ||
-			alEqual(op, "l.ne") ||
-			alEqual(op, "l.lt") ||
-			alEqual(op, "l.le") ||
-			alEqual(op, "l.gt") ||
-			alEqual(op, "l.ge") ||
-			alEqual(op, "l.ult") ||
-			alEqual(op, "l.ule") ||
-			alEqual(op, "l.select") ||
-			alEqual(op, "h.const")) {
+		} else if alTruthy(xaSetHas(
+			op,
+			" l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ",
+		)) {
 			return xaAirR2mFwdInsts(insts, alWrap((i + 1)), n, vt, ents, subM, alCons(ins, acc), chg)
 		} else {
 			return xaAirR2mFwdInsts(insts, alWrap((i + 1)), n, vt, nil, subM, alCons(ins, acc), chg)
@@ -4317,47 +4236,10 @@ func xaAirR2mDseInsts(insts []any, i int64, liveSt any, acc any, chg any) any {
 				alCons(ins, acc),
 				chg,
 			)
-		} else if (alEqual(op, "l.val.bits") ||
-			alEqual(op, "l.fix.word") ||
-			alEqual(op, "l.bitcast") ||
-			alEqual(op, "l.fadd") ||
-			alEqual(op, "l.fsub") ||
-			alEqual(op, "l.fmul") ||
-			alEqual(op, "l.fdiv") ||
-			alEqual(op, "l.fsqrt") ||
-			alEqual(op, "l.ffloor") ||
-			alEqual(op, "l.fceil") ||
-			alEqual(op, "l.ftrunc") ||
-			alEqual(op, "v.add") ||
-			alEqual(op, "v.sub") ||
-			alEqual(op, "v.mul") ||
-			alEqual(op, "v.div") ||
-			alEqual(op, "v.sqrt") ||
-			alEqual(op, "v.broadcast") ||
-			alEqual(op, "v.pack") ||
-			alEqual(op, "v.packh") ||
-			alEqual(op, "v.extract") ||
-			alEqual(op, "l.add") ||
-			alEqual(op, "l.sub") ||
-			alEqual(op, "l.mul") ||
-			alEqual(op, "l.sar") ||
-			alEqual(op, "l.shl") ||
-			alEqual(op, "l.sext") ||
-			alEqual(op, "l.zext") ||
-			alEqual(op, "l.trunc") ||
-			alEqual(op, "l.and") ||
-			alEqual(op, "l.or") ||
-			alEqual(op, "l.xor") ||
-			alEqual(op, "l.eq") ||
-			alEqual(op, "l.ne") ||
-			alEqual(op, "l.lt") ||
-			alEqual(op, "l.le") ||
-			alEqual(op, "l.gt") ||
-			alEqual(op, "l.ge") ||
-			alEqual(op, "l.ult") ||
-			alEqual(op, "l.ule") ||
-			alEqual(op, "l.select") ||
-			alEqual(op, "h.const")) {
+		} else if alTruthy(xaSetHas(
+			op,
+			" l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ",
+		)) {
 			return xaAirR2mDseInsts(insts, alWrap((i - 1)), liveSt, alCons(ins, acc), chg)
 		} else {
 			return xaAirR2mDseInsts(insts, alWrap((i - 1)), nil, alCons(ins, acc), chg)

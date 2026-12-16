@@ -181,66 +181,9 @@ pub fn xa_air_r9bm_emit(x: Val, m_all: i64, lut: i64, vt: Val) -> Val {
 
 // local
 fn xa_air_r9td_pure_op_p(op: Val) -> Val {
-    (
-        (op == "l.add") ||
-        (
-            (op == "l.sub") ||
-            (
-                (op == "l.shl") ||
-                (
-                    (op == "l.shr") ||
-                    (
-                        (op == "l.sar") ||
-                        (
-                            (op == "l.and") ||
-                            (
-                                (op == "l.or") ||
-                                (
-                                    (op == "l.xor") ||
-                                    (
-                                        (op == "l.sext") ||
-                                        (
-                                            (op == "l.zext") ||
-                                            (
-                                                (op == "l.trunc") ||
-                                                (
-                                                    (op == "l.val.bits") ||
-                                                    (
-                                                        (op == "l.fix.word") ||
-                                                        (
-                                                            (op == "l.eq") ||
-                                                            (
-                                                                (op == "l.ne") ||
-                                                                (
-                                                                    (op == "l.lt") ||
-                                                                    (
-                                                                        (op == "l.le") ||
-                                                                        (
-                                                                            (op == "l.gt") ||
-                                                                            (
-                                                                                (op == "l.ge") ||
-                                                                                (
-                                                                                    (op == "l.ult") ||
-                                                                                    ((op == "l.ule") || ((op == "l.ugt") || ((op == "l.uge") || (op == "l.select"))))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
     )
 }
 
@@ -6103,7 +6046,8 @@ pub fn xa_air_opt_r6_post_fn(fn_: Val) -> Val {
             }
         }
     };
-    let f3 = (if al_truthy(&(wasm_p)) { f2 } else { xa_air_opt_r9_tail_dup_fn(f2) });
+    let f2b = xa_air_opt_u8_tree_unbox_fn(f2);
+    let f3 = (if al_truthy(&(wasm_p)) { f2b } else { xa_air_opt_r9_tail_dup_fn(f2b) });
     let f3b = if (al_truthy(&(wasm_p)) || al_truthy(&(a64_p))) {
         f3
     } else {

@@ -1693,40 +1693,10 @@ func xaAirLLetBindName(_ b: Any?) -> Any? {
 
 /// Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 func xaAirLSpecialFormP(_ hn: Any?) -> Any? {
-    return (hn == "quote" ||
-        hn == "__xa_vec_lit" ||
-        hn == "__xa_uniq" ||
-        hn == "__xa_while" ||
-        hn == "__xa_setq" ||
-        hn == "__xa_raw_f64_struct" ||
-        hn == "__xa_raw_f64_ref" ||
-        hn == "__xa_raw_i64_struct" ||
-        hn == "__xa_raw_i64_ref" ||
-        hn == "__xa_plain_vec_p" ||
-        hn == "__xa_raw_f64_struct_p" ||
-        hn == "__xa_raw_i64_struct_p" ||
-        hn == "__xa_lam_ret" ||
-        hn == "lambda" ||
-        hn == "->>" ||
-        hn == "progn" ||
-        hn == "let" ||
-        hn == "let*" ||
-        hn == "if" ||
-        hn == "cond" ||
-        hn == "case" ||
-        hn == "and" ||
-        hn == "or" ||
-        hn == "values" ||
-        hn == "mv-let" ||
-        hn == "bind" ||
-        hn == "with-arena" ||
-        hn == "catch-return" ||
-        hn == "return-val" ||
-        hn == "def" ||
-        hn == "def-" ||
-        hn == "defun" ||
-        hn == "defun-local" ||
-        hn == "export")
+    return xaSetHas(
+        hn,
+        " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "
+    )
 }
 
 /// Push every expression in a list onto the return-count analysis worklist with the same mode and environment.
@@ -2656,20 +2626,10 @@ func xaAirLExactMvLoop(_ stk: Any?, _ n: Any?, _ fnRetMap: Any?, _ sigs: Any?, _
         } else {
             let hn = symbolToString(e.0)
             let args = e.1
-            if (hn == "quote" ||
-                hn == "lambda" ||
-                hn == "values" ||
-                hn == "__xa_vec_lit" ||
-                hn == "__xa_while" ||
-                hn == "__xa_setq" ||
-                hn == "__xa_raw_f64_struct" ||
-                hn == "__xa_raw_f64_ref" ||
-                hn == "__xa_raw_i64_struct" ||
-                hn == "__xa_raw_i64_ref" ||
-                hn == "__xa_plain_vec_p" ||
-                hn == "__xa_raw_f64_struct_p" ||
-                hn == "__xa_raw_i64_struct_p" ||
-                hn == "__xa_lam_ret") {
+            if (xaSetHas(
+                hn,
+                " quote lambda values __xa_vec_lit __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret "
+            )) != nil {
                 return xaAirLExactMvLoop(rem, n, fnRetMap, sigs, exactM)
             } else if hn == "__xa_uniq" {
                 return xaAirLExactMvLoop(

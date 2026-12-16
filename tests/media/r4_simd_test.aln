@@ -326,7 +326,20 @@
     (sha256 (cat (u8->str o-m4) (u8->str o-2) (u8->str o-3) (u8->str o-4)
                  (u8->str o-off3) (u8->str o-nv21) (u8->str o-32m4) (u8->str o-32s4)))))
 
-;; Test 6: u8-vec-macc-u8 (all st_k in {0,1,2,3,4,-2,-4}, narrow & wide |c_k| in 32768..65535, tight-end, 2-row affine).
+;; Verify packed RGB24/BGR24 (st=3) & RGBA/BGRA (st=4) u8-vec-macc-u8 fast paths against exact scalar formula.
+(def- chk-macc-rgb ((i i64) (cnt i64) (st i64) (o0 i64) (o1 i64) (o2 i64) (c0 i64) (c1 i64) (c2 i64)
+                    (bias i64) (sh i64) (src u8-vec) (out u8-vec)) -> i64
+  (if (fx>= i cnt)
+    0
+    (let* ((p (fx* i st))
+           (acc (fx+ (fx+ (fx* c0 (u8-vec-ref src (fx+ o0 p))) (fx* c1 (u8-vec-ref src (fx+ o1 p))))
+                     (fx+ (fx* c2 (u8-vec-ref src (fx+ o2 p))) bias)))
+           (r (fxshr acc sh))
+           (cl (cond ((fx< r 0) 0) ((fx> r 255) 255) (t r))))
+      (chk (fx= (u8-vec-ref out i) cl) (cat "macc rgb st=" (str st) " i=" (str i)))
+      (chk-macc-rgb (fx+ i 1) cnt st o0 o1 o2 c0 c1 c2 bias sh src out))))
+
+;; Test 6: u8-vec-macc-u8 (all st_k in {0,1,2,3,4,-2,-4}, packed RGB24/BGR24/RGBA/BGRA, narrow & wide |c_k|, tight-end, 2-row affine).
 (def- test-macc-u8 () -> str (!try)
   (let* ((s0 (make-rand-u8 300 1201))
          (s1 (make-rand-u8 300 1202))
@@ -337,15 +350,31 @@
          (out-w (u8-vec-macc-u8 (u8-vec-make 60 0) 2 s0 s1 s2 s3 offs spec-w))
          (spec-s (i64-vec-from-list (list 4 49 77 150 29 -10 4 4 3 0 128 8)))
          (out-s (u8-vec-macc-u8 (u8-vec-make 60 0) 3 s0 s1 s2 s3 offs spec-s))
+         ;; Packed RGB24/BGR24 (tight exact 3*53=159 B) & RGBA/BGRA (tight 4*53=212 B) + exact +/-32767 & -32768 boundaries.
+         (rgb (make-rand-u8 159 1206))
+         (rgba (make-rand-u8 212 1207))
+         (o-rgb (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgb rgb rgb rgb (i64-vec-from-list (list 0 1 2 0))
+                                (i64-vec-from-list (list 3 53 77 150 29 0 3 3 3 1 128 8))))
+         (o-bgr (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgb rgb rgb rgb (i64-vec-from-list (list 2 1 0 0))
+                                (i64-vec-from-list (list 3 53 32767 -32767 16384 0 3 3 3 1 32768 15))))
+         (o-rgba (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgba rgba rgba rgba (i64-vec-from-list (list 0 1 2 0))
+                                 (i64-vec-from-list (list 3 53 77 150 29 0 4 4 4 1 128 8))))
+         (o-bgra (u8-vec-macc-u8 (u8-vec-make 53 0) 0 rgba rgba rgba rgba (i64-vec-from-list (list 2 1 0 0))
+                                 (i64-vec-from-list (list 3 53 -32768 32767 100 0 4 4 4 1 0 15))))
          (ylut (make-rand-u8 256 1205))
          (aff-out (test-macc-affine-2row 36 s0 s1 ylut))
          (tight-dig (test-macc-tight-end)))
     (chk-macc-wide 0 53 s0 s1 s2 s3 out-w)
     (chk-macc-st340 0 49 s0 s1 s2 s3 out-s)
+    (chk-macc-rgb 0 53 3 0 1 2 77 150 29 128 8 rgb o-rgb)
+    (chk-macc-rgb 0 53 3 2 1 0 32767 -32767 16384 32768 15 rgb o-bgr)
+    (chk-macc-rgb 0 53 4 0 1 2 77 150 29 128 8 rgba o-rgba)
+    (chk-macc-rgb 0 53 4 2 1 0 -32768 32767 100 0 15 rgba o-bgra)
     (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs (i64-vec-make 11 0))) "macc spec len")
     (chk-err (lambda () (u8-vec-macc-u8 (u8-vec-make 16 0) 0 s0 s1 s2 s3 offs
                           (i64-vec-from-list (list 1 10 65536 0 0 0 1 1 1 1 0 0)))) "macc coeff>65535")
-    (sha256 (cat (sha256 (u8->str out-w)) (sha256 (u8->str out-s)) (sha256 (u8->str aff-out)) tight-dig))))
+    (sha256 (cat (sha256 (u8->str out-w)) (sha256 (u8->str out-s)) (sha256 (u8->str aff-out)) tight-dig
+                 (sha256 (u8->str o-rgb)) (sha256 (u8->str o-bgr)) (sha256 (u8->str o-rgba)) (sha256 (u8->str o-bgra))))))
 
 ;; Verify resample-h pixel 0 channels 0..3 for both bilinear and area modes.
 (def- chk-resample-h-px0 ((c i64) (src u8-vec) (h-bilin i32-vec) (h-area i32-vec)) -> i64

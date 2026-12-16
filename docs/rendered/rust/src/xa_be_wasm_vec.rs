@@ -346,15 +346,7 @@ pub fn xa_be_wasm_init_heap_pages(mc: Val) -> Val {
         0
     };
     let cm = mc.get("cmod");
-    let syms = if (!al_truthy(&(use_s))) {
-        None
-    } else {
-        if mc.contains_key("live-syms") {
-            mc.get("live-syms")
-        } else {
-            (if cm.is_none() { None } else { xa_cmod_xcmsymord(cm) })
-        }
-    };
+    let syms = (if (!al_truthy(&(use_s))) { None } else { (if mc.contains_key("live-syms") { mc.get("live-syms") } else { (if cm.is_none() { None } else { xa_cmod_xcmsymord(cm) }) }) });
     let slab_b = (if al_truthy(&(use_s)) { xa_be_wasm_init_sym_slab_bytes(syms, 0) } else { 0 });
     let nur_p = (if (h_b <= 0) { 0 } else { al_div(al_wrap((h_b + 65535)), 65536) });
     let sym_p = (if (s_b <= 0) { 0 } else { al_div(al_wrap((s_b + 65535)), 65536) });
@@ -1296,47 +1288,14 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             m12b
         };
         if (al_truthy(&(xa_be_wasm_str_has_p(nm, "big"))) ||
-            (nm == "rt_cstr_to_num") ||
-            (nm == "rt_i64_to_val") ||
-            (nm == "rt_u64_to_val") ||
-            (nm == "rt_w1d_u64_to_val") ||
-            (nm == "rt_w1d_i64_to_val") ||
-            (nm == "rt_w1d_i128_to_val") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "rt_b_u64"))) ||
-            (nm == "rt_w1d_raws_at") ||
-            (nm == "rt_add2") ||
-            (nm == "rt_sub2") ||
-            (nm == "rt_mul2") ||
-            (nm == "rt_div2") ||
-            (nm == "rt_mod2") ||
-            (nm == "rt_add2_fold") ||
-            (nm == "rt_sub2_fold") ||
-            (nm == "rt_mul2_fold") ||
-            (nm == "rt_neg") ||
-            (nm == "rt_b_add") ||
-            (nm == "rt_b_sub") ||
-            (nm == "rt_b_mul") ||
-            (nm == "rt_b_int") ||
-            (nm == "rt_b_string_to_number") ||
-            (nm == "rt_b_f64_to_int") ||
-            (nm == "rt_b_f64_to_bits") ||
-            (nm == "rt_b_sys_time_ns") ||
-            (nm == "rt_b_bytes_u64_at") ||
-            (nm == "rt_b_bytes_i64_at") ||
-            (nm == "rt_b_bytes_xxh64") ||
-            (nm == "rt_b_i32_vec_sum") ||
-            (nm == "rt_b_i32_vec_dot") ||
-            (nm == "rt_vref_i64s") ||
-            (nm == "rt_ext_bytes_u64_at") ||
-            (nm == "rt_ext_bytes_i64_at") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "parse_lisp"))) ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "wire_dec"))) ||
-            (nm == "rt_ffi_i64_to_val") ||
-            (nm == "rt_ffi_u64_to_val") ||
-            (nm == "rt_ffi_read_i64") ||
-            (nm == "rt_ffi_read_u64") ||
-            (nm == "rt_ffi_read_u64_be") ||
-            al_truthy(&(xa_be_wasm_str_has_p(nm, "i64_vec")))) {
+            al_truthy(&(xa_be_wasm_str_has_p(nm, "i64_vec"))) ||
+            al_truthy(&(xa_set_has(
+                nm,
+                " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "
+            )))) {
             map_put(m13, "has-big", true)
         } else {
             m13

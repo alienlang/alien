@@ -144,20 +144,70 @@
     (cons '(lbl ".Lr4m_s3")) (cons (xa-r4a-r2 1289699328 16 9))
     (cons '(lbl ".Lr4m_ld"))))
 
+;; Accumulate one 16-byte channel `src-v` multiplied by broadcasted `i32` coeff `c-v` into `v0..v3` using scratch `v21..v22,v26..v29`.
+(def- xa-r4a-macc-acc-ch (acc src-v c-v)
+  (->> acc
+    (cons (xa-r4a-r2 789095424 21 src-v)) (cons (xa-r4a-r2 1862837248 22 src-v))
+    (cons (xa-r4a-r2 789619712 26 21)) (cons (list 'v-mla 's4 0 26 c-v))
+    (cons (xa-r4a-r2 1863361536 27 21)) (cons (list 'v-mla 's4 1 27 c-v))
+    (cons (xa-r4a-r2 789619712 28 22)) (cons (list 'v-mla 's4 2 28 c-v))
+    (cons (xa-r4a-r2 1863361536 29 22)) (cons (list 'v-mla 's4 3 29 c-v))))
+
+;; Emit single-pass packed RGB24 (`ld3`) & RGBA (`ld4`) 3-lane NEON fast path for `rt_r4_macc_u8_hw` (all |c_k| <= 65535).
+(def- xa-r4a-macc-rgb-fast (acc)
+  (let* ((a0 (->> acc
+               (cons '(cmp-i 12 3)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(ldr-x 10 2 48)) (cons '(ldr-x 11 2 56)) (cons '(cmp-r 10 11)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(ldr-x 11 2 64)) (cons '(cmp-r 10 11)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(cmp-i 10 3)) (cons '(bcond "eq" ".Lr4m_rchk"))
+               (cons '(cmp-i 10 4)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(lbl ".Lr4m_rchk"))
+               (cons '(ldr-x 9 1 0)) (cons '(ldr-x 13 1 8)) (cons '(ldr-x 14 1 16))
+               (cons '(add-i 11 9 1)) (cons '(cmp-r 13 11)) (cons '(bcond "ne" ".Lr4m_bgr"))
+               (cons '(add-i 11 9 2)) (cons '(cmp-r 14 11)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(ldr-x 11 2 16)) (cons '(ldr-x 13 2 24)) (cons '(ldr-x 14 2 32)) (cons '(b ".Lr4m_rgo"))
+               (cons '(lbl ".Lr4m_bgr"))
+               (cons '(add-i 11 14 1)) (cons '(cmp-r 13 11)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(add-i 11 14 2)) (cons '(cmp-r 9 11)) (cons '(bcond "ne" ".Lr4m_gen"))
+               (cons '(mov-rr 9 14))
+               (cons '(ldr-x 11 2 32)) (cons '(ldr-x 13 2 24)) (cons '(ldr-x 14 2 16))
+               (cons '(lbl ".Lr4m_rgo"))
+               (cons (xa-r4a-r2 1308888064 23 11)) (cons (xa-r4a-r2 1308888064 24 13)) (cons (xa-r4a-r2 1308888064 25 14))
+               (cons '(lbl ".Lr4m_rlp"))
+               (cons '(v-mov 0 5)) (cons '(v-mov 1 5)) (cons '(v-mov 2 5)) (cons '(v-mov 3 5))
+               (cons '(cmp-i 10 4)) (cons '(bcond "eq" ".Lr4m_rld4"))
+               (cons (xa-r4a-r2 1289699328 16 9)) (cons '(b ".Lr4m_racc"))
+               (cons '(lbl ".Lr4m_rld4"))
+               (cons (xa-r4a-r2 1289682944 16 9))
+               (cons '(lbl ".Lr4m_racc"))))
+         (a1 (xa-r4a-macc-acc-ch (xa-r4a-macc-acc-ch (xa-r4a-macc-acc-ch a0 16 23) 17 24) 18 25)))
+    (->> a1
+      (cons (xa-r4a-r3 1319126016 0 0 6)) (cons (xa-r4a-r3 1319126016 1 1 6))
+      (cons (xa-r4a-r3 1319126016 2 2 6)) (cons (xa-r4a-r3 1319126016 3 3 6))
+      (cons (xa-r4a-r2 241256448 0 0)) (cons (xa-r4a-r2 1314998272 0 1))
+      (cons (xa-r4a-r2 241256448 2 2)) (cons (xa-r4a-r2 1314998272 2 3))
+      (cons (xa-r4a-r2 773924864 0 0)) (cons (xa-r4a-r2 1847666688 0 2))
+      (cons (xa-r4a-r2 1015088128 0 0))
+      (cons '(sub-i 3 3 16)) (cons '(cbnz 3 ".Lr4m_rlp")) (cons '(b ".Lr4m_done"))
+      (cons '(lbl ".Lr4m_gen")))))
+
 ;; Emit `rt_r4_macc_u8_hw(x0=dst, x1=ptrs, x2=spec, x3=cnt16, x4=mode) -> x0=0`.
-;; Unified 32-bit NEON `mla.4s` handling all |c_k| <= 65535 and all st_k in {0,1,2,3,4,-2,-4} at 16 B/iter.
+;; Unified 32-bit NEON `mla.4s` handling all |c_k| <= 65535 and all st_k in {0,1,2,3,4,-2,-4} at 16 B/iter,
+;; with a single-pass `ld3`/`ld4` fast path for packed 3-channel RGB24/BGR24/RGBA/BGRA.
 (def- xa-r4a-macc-u8-ir (lbl)
-  (let* ((a0 (xa-be-a64-emit-imm64-onto 6 1012760212052510728
-               (xa-be-a64-emit-imm64-onto 5 434038829347897344
-                 (cons '(sub-i 31 31 48) (list (list 'lbl lbl))))))
-         (a1 (->> a0
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (cons '(sub-i 31 31 48))
+               (cons '(ldr-x 5 2 80)) (cons (xa-r4a-r2 1308888064 5 5))
+               (cons '(ldr-x 6 2 88)) (cons '(sub-r 6 31 6)) (cons (xa-r4a-r2 1308888064 6 6))
+               (cons '(ldr-x 12 2 0))))
+         (a0b (xa-be-a64-emit-imm64-onto 6 1012760212052510728
+                (xa-be-a64-emit-imm64-onto 5 434038829347897344
+                  (xa-r4a-macc-rgb-fast a0))))
+         (a1 (->> a0b
                (cons '(add-i 17 31 0))
                (cons '(str-x 5 31 32)) (cons '(str-x 6 31 40)) (cons '(ldr-q 7 31 32))
                (cons '(ldr-x 5 1 0)) (cons '(str-x 5 31 0)) (cons '(ldr-x 5 1 8)) (cons '(str-x 5 31 8))
                (cons '(ldr-x 5 1 16)) (cons '(str-x 5 31 16)) (cons '(ldr-x 5 1 24)) (cons '(str-x 5 31 24))
-               (cons '(ldr-x 5 2 80)) (cons (xa-r4a-r2 1308888064 5 5))
-               (cons '(ldr-x 6 2 88)) (cons '(sub-r 6 31 6)) (cons (xa-r4a-r2 1308888064 6 6))
-               (cons '(ldr-x 12 2 0))
                (cons '(lbl ".Lr4m_out"))
                (cons '(v-mov 0 5)) (cons '(v-mov 1 5)) (cons '(v-mov 2 5)) (cons '(v-mov 3 5))
                (cons '(movz 8 0 0))
@@ -182,6 +232,7 @@
         (cons (xa-r4a-r2 773924864 0 0)) (cons (xa-r4a-r2 1847666688 0 2))
         (cons (xa-r4a-r2 1015088128 0 0))
         (cons '(sub-i 3 3 16)) (cons '(cbnz 3 ".Lr4m_out"))
+        (cons '(lbl ".Lr4m_done"))
         (cons '(add-i 31 31 48)) (cons '(movz 0 0 0)) (cons '(str-x 31 28 224)) (cons '(ret))))))
 
 ;; Emit `rt_r4_resample_h_hw(x0=dst16, x1=src, x2=tidx, x3=tw, x4=toff, x5=params) -> x0=0`.

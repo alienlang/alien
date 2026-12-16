@@ -1768,93 +1768,9 @@ fn xa_mod_all_proper_pairs_p(xs: Val) -> Val {
 /// macro-template flow.
 // local
 fn xa_mfl_consume_p(hn: Val) -> Val {
-    (
-        (hn == "equal") ||
-        (
-            (hn == "eq") ||
-            (
-                (hn == "null") ||
-                (
-                    (hn == "not") ||
-                    (
-                        (hn == "pairp") ||
-                        (
-                            (hn == "symbolp") ||
-                            (
-                                (hn == "numberp") ||
-                                (
-                                    (hn == "stringp") ||
-                                    (
-                                        (hn == "atom") ||
-                                        (
-                                            (hn == "length") ||
-                                            (
-                                                (hn == "len") ||
-                                                (
-                                                    (hn == "has") ||
-                                                    (
-                                                        (hn == "map-has") ||
-                                                        (
-                                                            (hn == "str") ||
-                                                            (
-                                                                (hn == "cat") ||
-                                                                (
-                                                                    (hn == "format-sexp") ||
-                                                                    (
-                                                                        (hn == "error") ||
-                                                                        (
-                                                                            (hn == "=") ||
-                                                                            (
-                                                                                (hn == "<") ||
-                                                                                (
-                                                                                    (hn == ">") ||
-                                                                                    (
-                                                                                        (hn == "<=") ||
-                                                                                        (
-                                                                                            (hn == ">=") ||
-                                                                                            (
-                                                                                                (hn == "+") ||
-                                                                                                (
-                                                                                                    (hn == "-") ||
-                                                                                                    (
-                                                                                                        (hn == "*") ||
-                                                                                                        (
-                                                                                                            (hn == "/") ||
-                                                                                                            (
-                                                                                                                (hn == "mod") ||
-                                                                                                                (
-                                                                                                                    (hn == "fx=") ||
-                                                                                                                    (
-                                                                                                                        (hn == "fx<") ||
-                                                                                                                        ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "fx+") || (hn == "fx-")))))
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        hn,
+        " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "
     )
 }
 
@@ -3212,18 +3128,10 @@ fn xa_mtp_expr_tp(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
         xa_mtp_list(f, sc, mlex, env, tpset)
     } else {
         let hn = string_downcase(head(f).to_string());
-        if ((hn == "quote") ||
-            (hn == "__xa_vec_lit") ||
-            (hn == "quasiquote") ||
-            (hn == "unquote") ||
-            (hn == "unquote-splicing") ||
-            (hn == "struct") ||
-            (hn == "defstruct") ||
-            (hn == "data") ||
-            (hn == "type") ||
-            (hn == "module") ||
-            (hn == "import") ||
-            (hn == "export")) {
+        if al_truthy(&(xa_set_has(
+            hn,
+            " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export "
+        ))) {
             xa_mtp_opaque(f, mlex, env)
         } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
             xa_mtp_let(f, sc, mlex, env, tpset)
@@ -3496,27 +3404,10 @@ fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 xa_mod_rw_expr_eval(head(args), lex, env, cons(vec![6, hd, tail(args), lex], kstk))
             } else if ((hn == "recv-match") && al_truthy(&(xa_mod_all_proper_pairs_p(args)))) {
                 xa_mod_rw_expr_matchcls(args, true, lex, env, cons(vec![1, vec![hd]], kstk))
-            } else if ((hn == "if") ||
-                (hn == "and") ||
-                (hn == "or") ||
-                (hn == "progn") ||
-                (hn == "__xa_while") ||
-                (hn == "catch-return") ||
-                (hn == "return-val") ||
-                (hn == "values") ||
-                (hn == "with-arena") ||
-                (hn == "let") ||
-                (hn == "let*") ||
-                (hn == "par-let") ||
-                (hn == "mv-let") ||
-                (hn == "bind") ||
-                (hn == "lambda") ||
-                (hn == "case") ||
-                (hn == "cond") ||
-                (hn == "match") ||
-                (hn == "recv-match") ||
-                (hn == "future") ||
-                (hn == "->>")) {
+            } else if al_truthy(&(xa_set_has(
+                hn,
+                " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> "
+            ))) {
                 xa_mod_rw_expr_list(args, lex, env, cons(vec![1, vec![hd]], kstk))
             } else if ((hn == "pack-dyn") && pairp(args)) {
                 xa_mod_rw_expr_list(tail(args), lex, env, cons(vec![1, vec![hd, xa_mod_rw_dyn_spec(head(args), xa_nth_safe(11, env), env)]], kstk))
