@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 124 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 125 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -379,105 +379,22 @@ fn xa_acr_p_forbidden_sym_p(nm: Val) -> Val {
     }
 }
 
+/// Lookup `k` in flat `" k:val "` string table `tbl` using zero-alloc `xa-kv-pos`, returning `val` or nil.
+// local
+fn xa_acr_p_kv(k: Val, tbl: Val) -> Val {
+    let p0 = xa_kv_pos(k, tbl);
+    if (p0 < 0) {
+        None
+    } else {
+        (&tbl[p0..string_find(tbl, " ", p0)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
 /// Map a stock actor, dirty-I/O or clock (vDSO) call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
 // local
 fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
-    if (nm == "rt_b_self") {
-        "rt_acr_self"
-    } else if (nm == "rt_b_spawn") {
-        "rt_acr_spawn"
-    } else if (nm == "rt_b_send") {
-        "rt_acr_send"
-    } else if (nm == "rt_b_recv") {
-        "rt_acr_recv"
-    } else if (nm == "rt_b_recv_timeout") {
-        "rt_acr_recv_timeout"
-    } else if (nm == "rt_b_recv_deadline") {
-        "rt_acr_recv_deadline"
-    } else if (nm == "rt_b_recv_mbox_raw") {
-        "rt_acr_recv_mbox_raw"
-    } else if (nm == "rt_b_monitor") {
-        "rt_acr_monitor"
-    } else if (nm == "rt_b_read_file") {
-        "rt_acr_io_read_file"
-    } else if (nm == "rt_b_write_file") {
-        "rt_acr_io_write_file"
-    } else if (nm == "rt_b_append_file") {
-        "rt_acr_io_append_file"
-    } else if (nm == "rt_b_bytes_write_file") {
-        "rt_acr_io_bytes_write_file"
-    } else if (nm == "rt_b_fd_flock") {
-        "rt_acr_io_fd_flock"
-    } else if (nm == "rt_b_fd_fdatasync") {
-        "rt_acr_io_fd_fdatasync"
-    } else if (nm == "rt_b_fd_fsync_dir") {
-        "rt_acr_io_fd_fsync_dir"
-    } else if (nm == "rt_b_sys_stat") {
-        "rt_acr_io_sys_stat"
-    } else if (nm == "rt_b_sys_mkdir") {
-        "rt_acr_io_sys_mkdir"
-    } else if (nm == "rt_b_sys_rename") {
-        "rt_acr_io_sys_rename"
-    } else if (nm == "rt_b_sys_unlink") {
-        "rt_acr_io_sys_unlink"
-    } else if (nm == "rt_b_read_line") {
-        "rt_acr_io_read_line"
-    } else if (nm == "rt_b_sys_exec") {
-        "rt_acr_io_sys_exec"
-    } else if (nm == "rt_b_proc_spawn") {
-        "rt_acr_io_proc_spawn"
-    } else if (nm == "rt_b_proc_write") {
-        "rt_acr_io_proc_write"
-    } else if (nm == "rt_b_proc_read_line") {
-        "rt_acr_io_proc_read_line"
-    } else if (nm == "rt_b_proc_wait") {
-        "rt_acr_io_proc_wait"
-    } else if (nm == "rt_b_sys_lstat") {
-        "rt_acr_io_sys_lstat"
-    } else if (nm == "rt_b_sys_readlink") {
-        "rt_acr_io_sys_readlink"
-    } else if (nm == "rt_b_sys_getcwd") {
-        "rt_acr_io_sys_getcwd"
-    } else if (nm == "rt_b_sys_readdir") {
-        "rt_acr_io_sys_readdir"
-    } else if (nm == "rt_b_unix_listen") {
-        "rt_acr_unix_listen"
-    } else if (nm == "rt_b_unix_connect") {
-        "rt_acr_unix_connect"
-    } else if (nm == "rt_b_unix_accept") {
-        "rt_acr_unix_accept"
-    } else if (nm == "rt_b_unix_read_line") {
-        "rt_acr_unix_read_line"
-    } else if (nm == "rt_b_unix_read_line_bounded") {
-        "rt_acr_unix_read_line_bounded"
-    } else if (nm == "rt_b_unix_write") {
-        "rt_acr_unix_write"
-    } else if (nm == "rt_b_unix_write_bounded") {
-        "rt_acr_unix_write_bounded"
-    } else if (nm == "rt_b_unix_close") {
-        "rt_acr_unix_close"
-    } else if (nm == "rt_b_future") {
-        "rt_acr_future"
-    } else if (nm == "rt_b_force") {
-        "rt_acr_force"
-    } else if (nm == "rt_b_pmap") {
-        "rt_acr_pmap"
-    } else if (nm == "rt_b_pmap_vec") {
-        "rt_acr_pmap_vec"
-    } else if (nm == "rt_b_pfold") {
-        "rt_acr_pfold"
-    } else if (nm == "rt_b_par_run") {
-        "rt_acr_par_run"
-    } else if (nm == "rt_b_node_listen") {
-        "rt_acr_node_listen"
-    } else if (nm == "rt_b_node_connect") {
-        "rt_acr_node_connect"
-    } else if (nm == "rt_b_shm_ring_call") {
-        "rt_acr_io_shm_ring_call"
-    } else if (nm == "rt_b_sys_time_ns") {
-        "rt_acr_sys_time_ns"
-    } else if (nm == "rt_b_sys_wall_seconds") {
-        "rt_acr_sys_wall_seconds"
+    if (stringp(nm) && (nm.len() >= 9) && al_truthy(&(string_eq_at(nm, 0, "rt_b_")))) {
+        xa_acr_p_kv(nm, " rt_b_self:rt_acr_self rt_b_spawn:rt_acr_spawn rt_b_send:rt_acr_send rt_b_recv:rt_acr_recv rt_b_recv_timeout:rt_acr_recv_timeout rt_b_recv_deadline:rt_acr_recv_deadline rt_b_recv_mbox_raw:rt_acr_recv_mbox_raw rt_b_monitor:rt_acr_monitor rt_b_read_file:rt_acr_io_read_file rt_b_write_file:rt_acr_io_write_file rt_b_append_file:rt_acr_io_append_file rt_b_bytes_write_file:rt_acr_io_bytes_write_file rt_b_fd_flock:rt_acr_io_fd_flock rt_b_fd_fdatasync:rt_acr_io_fd_fdatasync rt_b_fd_fsync_dir:rt_acr_io_fd_fsync_dir rt_b_sys_stat:rt_acr_io_sys_stat rt_b_sys_mkdir:rt_acr_io_sys_mkdir rt_b_sys_rename:rt_acr_io_sys_rename rt_b_sys_unlink:rt_acr_io_sys_unlink rt_b_read_line:rt_acr_io_read_line rt_b_sys_exec:rt_acr_io_sys_exec rt_b_proc_spawn:rt_acr_io_proc_spawn rt_b_proc_write:rt_acr_io_proc_write rt_b_proc_read_line:rt_acr_io_proc_read_line rt_b_proc_wait:rt_acr_io_proc_wait rt_b_sys_lstat:rt_acr_io_sys_lstat rt_b_sys_readlink:rt_acr_io_sys_readlink rt_b_sys_getcwd:rt_acr_io_sys_getcwd rt_b_sys_readdir:rt_acr_io_sys_readdir rt_b_unix_listen:rt_acr_unix_listen rt_b_unix_connect:rt_acr_unix_connect rt_b_unix_accept:rt_acr_unix_accept rt_b_unix_read_line:rt_acr_unix_read_line rt_b_unix_read_line_bounded:rt_acr_unix_read_line_bounded rt_b_unix_write:rt_acr_unix_write rt_b_unix_write_bounded:rt_acr_unix_write_bounded rt_b_unix_close:rt_acr_unix_close rt_b_future:rt_acr_future rt_b_force:rt_acr_force rt_b_pmap:rt_acr_pmap rt_b_pmap_vec:rt_acr_pmap_vec rt_b_pfold:rt_acr_pfold rt_b_par_run:rt_acr_par_run rt_b_node_listen:rt_acr_node_listen rt_b_node_connect:rt_acr_node_connect rt_b_shm_ring_call:rt_acr_io_shm_ring_call rt_b_sys_time_ns:rt_acr_sys_time_ns rt_b_sys_wall_seconds:rt_acr_sys_wall_seconds ")
     } else {
         None
     }
@@ -486,323 +403,27 @@ fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
 /// Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
 // local
 fn xa_acr_p_rewrite_actor_clo(nm: Val) -> Val {
-    let s = xa_acr_p_strip_b_pfx(nm);
-    if ((s == "self") || (s == "rt_b_self") || (s == "rt_clo_self")) {
-        "__acr_b_self"
-    } else if ((s == "spawn") || (s == "rt_b_spawn") || (s == "rt_clo_spawn")) {
-        "__acr_b_spawn"
-    } else if ((s == "send") || (s == "rt_b_send") || (s == "rt_clo_send")) {
-        "__acr_b_send"
-    } else if ((s == "recv") || (s == "rt_b_recv") || (s == "rt_clo_recv")) {
-        "__acr_b_recv"
-    } else if ((s == "recv-timeout") ||
-        (s == "recv_timeout") ||
-        (s == "rt_b_recv_timeout") ||
-        (s == "rt_clo_recv_timeout")) {
-        "__acr_b_recv_timeout"
-    } else if ((s == "__xa_recv_mbox_raw") ||
-        (s == "recv-mbox-raw") ||
-        (s == "recv_mbox_raw") ||
-        (s == "rt_b_recv_mbox_raw") ||
-        (s == "rt_clo_recv_mbox_raw")) {
-        "__acr_b_recv_mbox_raw"
-    } else if ((s == "monitor") || (s == "rt_b_monitor") || (s == "rt_clo_monitor")) {
-        "__acr_b_monitor"
-    } else if ((s == "read-file") ||
-        (s == "read_file") ||
-        (s == "rt_b_read_file") ||
-        (s == "rt_clo_read_file")) {
-        "__acr_b_read_file"
-    } else if ((s == "write-file") ||
-        (s == "write_file") ||
-        (s == "rt_b_write_file") ||
-        (s == "rt_clo_write_file")) {
-        "__acr_b_write_file"
-    } else if ((s == "append-file") ||
-        (s == "append_file") ||
-        (s == "rt_b_append_file") ||
-        (s == "rt_clo_append_file")) {
-        "__acr_b_append_file"
-    } else if ((s == "bytes-write-file") ||
-        (s == "bytes_write_file") ||
-        (s == "rt_b_bytes_write_file") ||
-        (s == "rt_clo_bytes_write_file")) {
-        "__acr_b_bytes_write_file"
-    } else if ((s == "fd-flock") || (s == "fd_flock") || (s == "rt_b_fd_flock") || (s == "rt_clo_fd_flock")) {
-        "__acr_b_fd_flock"
-    } else if ((s == "fd-fdatasync") ||
-        (s == "fd_fdatasync") ||
-        (s == "rt_b_fd_fdatasync") ||
-        (s == "rt_clo_fd_fdatasync")) {
-        "__acr_b_fd_fdatasync"
-    } else if ((s == "fd-fsync-dir") ||
-        (s == "fd_fsync_dir") ||
-        (s == "rt_b_fd_fsync_dir") ||
-        (s == "rt_clo_fd_fsync_dir")) {
-        "__acr_b_fd_fsync_dir"
-    } else if ((s == "sys-stat") || (s == "sys_stat") || (s == "rt_b_sys_stat") || (s == "rt_clo_sys_stat")) {
-        "__acr_b_sys_stat"
-    } else if ((s == "sys-mkdir") ||
-        (s == "sys_mkdir") ||
-        (s == "rt_b_sys_mkdir") ||
-        (s == "rt_clo_sys_mkdir")) {
-        "__acr_b_sys_mkdir"
-    } else if ((s == "sys-rename") ||
-        (s == "sys_rename") ||
-        (s == "rt_b_sys_rename") ||
-        (s == "rt_clo_sys_rename")) {
-        "__acr_b_sys_rename"
-    } else if ((s == "sys-unlink") ||
-        (s == "sys_unlink") ||
-        (s == "rt_b_sys_unlink") ||
-        (s == "rt_clo_sys_unlink")) {
-        "__acr_b_sys_unlink"
-    } else if ((s == "read-line") ||
-        (s == "read_line") ||
-        (s == "rt_b_read_line") ||
-        (s == "rt_clo_read_line")) {
-        "__acr_b_read_line"
-    } else if ((s == "sys-exec") || (s == "sys_exec") || (s == "rt_b_sys_exec") || (s == "rt_clo_sys_exec")) {
-        "__acr_b_sys_exec"
-    } else if ((s == "proc-spawn") ||
-        (s == "proc_spawn") ||
-        (s == "rt_b_proc_spawn") ||
-        (s == "rt_clo_proc_spawn")) {
-        "__acr_b_proc_spawn"
-    } else if ((s == "proc-write") ||
-        (s == "proc_write") ||
-        (s == "rt_b_proc_write") ||
-        (s == "rt_clo_proc_write")) {
-        "__acr_b_proc_write"
-    } else if ((s == "proc-read-line") ||
-        (s == "proc_read_line") ||
-        (s == "rt_b_proc_read_line") ||
-        (s == "rt_clo_proc_read_line")) {
-        "__acr_b_proc_read_line"
-    } else if ((s == "proc-wait") ||
-        (s == "proc_wait") ||
-        (s == "rt_b_proc_wait") ||
-        (s == "rt_clo_proc_wait")) {
-        "__acr_b_proc_wait"
-    } else if ((s == "sys-lstat") ||
-        (s == "sys_lstat") ||
-        (s == "rt_b_sys_lstat") ||
-        (s == "rt_clo_sys_lstat")) {
-        "__acr_b_sys_lstat"
-    } else if ((s == "sys-readlink") ||
-        (s == "sys_readlink") ||
-        (s == "rt_b_sys_readlink") ||
-        (s == "rt_clo_sys_readlink")) {
-        "__acr_b_sys_readlink"
-    } else if ((s == "sys-getcwd") ||
-        (s == "sys_getcwd") ||
-        (s == "rt_b_sys_getcwd") ||
-        (s == "rt_clo_sys_getcwd")) {
-        "__acr_b_sys_getcwd"
-    } else if ((s == "sys-readdir") ||
-        (s == "sys_readdir") ||
-        (s == "rt_b_sys_readdir") ||
-        (s == "rt_clo_sys_readdir")) {
-        "__acr_b_sys_readdir"
-    } else if ((s == "unix-listen") ||
-        (s == "unix_listen") ||
-        (s == "rt_b_unix_listen") ||
-        (s == "rt_clo_unix_listen")) {
-        "__acr_b_unix_listen"
-    } else if ((s == "unix-connect") ||
-        (s == "unix_connect") ||
-        (s == "rt_b_unix_connect") ||
-        (s == "rt_clo_unix_connect")) {
-        "__acr_b_unix_connect"
-    } else if ((s == "unix-accept") ||
-        (s == "unix_accept") ||
-        (s == "rt_b_unix_accept") ||
-        (s == "rt_clo_unix_accept")) {
-        "__acr_b_unix_accept"
-    } else if ((s == "unix-read-line") ||
-        (s == "unix_read_line") ||
-        (s == "rt_b_unix_read_line") ||
-        (s == "rt_clo_unix_read_line")) {
-        "__acr_b_unix_read_line"
-    } else if ((s == "unix-read-line-bounded") ||
-        (s == "unix_read_line_bounded") ||
-        (s == "rt_b_unix_read_line_bounded") ||
-        (s == "rt_clo_unix_read_line_bounded")) {
-        "__acr_b_unix_read_line_bounded"
-    } else if ((s == "unix-write") ||
-        (s == "unix_write") ||
-        (s == "rt_b_unix_write") ||
-        (s == "rt_clo_unix_write")) {
-        "__acr_b_unix_write"
-    } else if ((s == "unix-write-bounded") ||
-        (s == "unix_write_bounded") ||
-        (s == "rt_b_unix_write_bounded") ||
-        (s == "rt_clo_unix_write_bounded")) {
-        "__acr_b_unix_write_bounded"
-    } else if ((s == "unix-close") ||
-        (s == "unix_close") ||
-        (s == "rt_b_unix_close") ||
-        (s == "rt_clo_unix_close")) {
-        "__acr_b_unix_close"
-    } else if ((s == "future") || (s == "__xa_future") || (s == "rt_b_future") || (s == "rt_clo_future")) {
-        "__acr_b_future"
-    } else if ((s == "force") || (s == "rt_b_force") || (s == "rt_clo_force")) {
-        "__acr_b_force"
-    } else if ((s == "pmap") || (s == "rt_b_pmap") || (s == "rt_clo_pmap")) {
-        "__acr_b_pmap"
-    } else if ((s == "pmap-vec") || (s == "pmap_vec") || (s == "rt_b_pmap_vec") || (s == "rt_clo_pmap_vec")) {
-        "__acr_b_pmap_vec"
-    } else if ((s == "pfold") || (s == "rt_b_pfold") || (s == "rt_clo_pfold")) {
-        "__acr_b_pfold"
-    } else if ((s == "par-run") ||
-        (s == "par_run") ||
-        (s == "__xa_par_run") ||
-        (s == "rt_b_par_run") ||
-        (s == "rt_clo_par_run")) {
-        "__acr_b_par_run"
-    } else if ((s == "node-listen") ||
-        (s == "node_listen") ||
-        (s == "rt_b_node_listen") ||
-        (s == "rt_clo_node_listen")) {
-        "__acr_b_node_listen"
-    } else if ((s == "node-connect") ||
-        (s == "node_connect") ||
-        (s == "rt_b_node_connect") ||
-        (s == "rt_clo_node_connect")) {
-        "__acr_b_node_connect"
-    } else if ((s == "shm-ring-call") ||
-        (s == "shm_ring_call") ||
-        (s == "rt_b_shm_ring_call") ||
-        (s == "rt_clo_shm_ring_call")) {
-        "__acr_b_shm_ring_call"
-    } else {
-        None
-    }
+    xa_acr_p_kv(xa_acr_p_strip_b_pfx(nm), " self:__acr_b_self rt_b_self:__acr_b_self rt_clo_self:__acr_b_self spawn:__acr_b_spawn rt_b_spawn:__acr_b_spawn rt_clo_spawn:__acr_b_spawn send:__acr_b_send rt_b_send:__acr_b_send rt_clo_send:__acr_b_send recv:__acr_b_recv rt_b_recv:__acr_b_recv rt_clo_recv:__acr_b_recv recv-timeout:__acr_b_recv_timeout recv_timeout:__acr_b_recv_timeout rt_b_recv_timeout:__acr_b_recv_timeout rt_clo_recv_timeout:__acr_b_recv_timeout __xa_recv_mbox_raw:__acr_b_recv_mbox_raw recv-mbox-raw:__acr_b_recv_mbox_raw recv_mbox_raw:__acr_b_recv_mbox_raw rt_b_recv_mbox_raw:__acr_b_recv_mbox_raw rt_clo_recv_mbox_raw:__acr_b_recv_mbox_raw monitor:__acr_b_monitor rt_b_monitor:__acr_b_monitor rt_clo_monitor:__acr_b_monitor read-file:__acr_b_read_file read_file:__acr_b_read_file rt_b_read_file:__acr_b_read_file rt_clo_read_file:__acr_b_read_file write-file:__acr_b_write_file write_file:__acr_b_write_file rt_b_write_file:__acr_b_write_file rt_clo_write_file:__acr_b_write_file append-file:__acr_b_append_file append_file:__acr_b_append_file rt_b_append_file:__acr_b_append_file rt_clo_append_file:__acr_b_append_file bytes-write-file:__acr_b_bytes_write_file bytes_write_file:__acr_b_bytes_write_file rt_b_bytes_write_file:__acr_b_bytes_write_file rt_clo_bytes_write_file:__acr_b_bytes_write_file fd-flock:__acr_b_fd_flock fd_flock:__acr_b_fd_flock rt_b_fd_flock:__acr_b_fd_flock rt_clo_fd_flock:__acr_b_fd_flock fd-fdatasync:__acr_b_fd_fdatasync fd_fdatasync:__acr_b_fd_fdatasync rt_b_fd_fdatasync:__acr_b_fd_fdatasync rt_clo_fd_fdatasync:__acr_b_fd_fdatasync fd-fsync-dir:__acr_b_fd_fsync_dir fd_fsync_dir:__acr_b_fd_fsync_dir rt_b_fd_fsync_dir:__acr_b_fd_fsync_dir rt_clo_fd_fsync_dir:__acr_b_fd_fsync_dir sys-stat:__acr_b_sys_stat sys_stat:__acr_b_sys_stat rt_b_sys_stat:__acr_b_sys_stat rt_clo_sys_stat:__acr_b_sys_stat sys-mkdir:__acr_b_sys_mkdir sys_mkdir:__acr_b_sys_mkdir rt_b_sys_mkdir:__acr_b_sys_mkdir rt_clo_sys_mkdir:__acr_b_sys_mkdir sys-rename:__acr_b_sys_rename sys_rename:__acr_b_sys_rename rt_b_sys_rename:__acr_b_sys_rename rt_clo_sys_rename:__acr_b_sys_rename sys-unlink:__acr_b_sys_unlink sys_unlink:__acr_b_sys_unlink rt_b_sys_unlink:__acr_b_sys_unlink rt_clo_sys_unlink:__acr_b_sys_unlink read-line:__acr_b_read_line read_line:__acr_b_read_line rt_b_read_line:__acr_b_read_line rt_clo_read_line:__acr_b_read_line sys-exec:__acr_b_sys_exec sys_exec:__acr_b_sys_exec rt_b_sys_exec:__acr_b_sys_exec rt_clo_sys_exec:__acr_b_sys_exec proc-spawn:__acr_b_proc_spawn proc_spawn:__acr_b_proc_spawn rt_b_proc_spawn:__acr_b_proc_spawn rt_clo_proc_spawn:__acr_b_proc_spawn proc-write:__acr_b_proc_write proc_write:__acr_b_proc_write rt_b_proc_write:__acr_b_proc_write rt_clo_proc_write:__acr_b_proc_write proc-read-line:__acr_b_proc_read_line proc_read_line:__acr_b_proc_read_line rt_b_proc_read_line:__acr_b_proc_read_line rt_clo_proc_read_line:__acr_b_proc_read_line proc-wait:__acr_b_proc_wait proc_wait:__acr_b_proc_wait rt_b_proc_wait:__acr_b_proc_wait rt_clo_proc_wait:__acr_b_proc_wait sys-lstat:__acr_b_sys_lstat sys_lstat:__acr_b_sys_lstat rt_b_sys_lstat:__acr_b_sys_lstat rt_clo_sys_lstat:__acr_b_sys_lstat sys-readlink:__acr_b_sys_readlink sys_readlink:__acr_b_sys_readlink rt_b_sys_readlink:__acr_b_sys_readlink rt_clo_sys_readlink:__acr_b_sys_readlink sys-getcwd:__acr_b_sys_getcwd sys_getcwd:__acr_b_sys_getcwd rt_b_sys_getcwd:__acr_b_sys_getcwd rt_clo_sys_getcwd:__acr_b_sys_getcwd sys-readdir:__acr_b_sys_readdir sys_readdir:__acr_b_sys_readdir rt_b_sys_readdir:__acr_b_sys_readdir rt_clo_sys_readdir:__acr_b_sys_readdir unix-listen:__acr_b_unix_listen unix_listen:__acr_b_unix_listen rt_b_unix_listen:__acr_b_unix_listen rt_clo_unix_listen:__acr_b_unix_listen unix-connect:__acr_b_unix_connect unix_connect:__acr_b_unix_connect rt_b_unix_connect:__acr_b_unix_connect rt_clo_unix_connect:__acr_b_unix_connect unix-accept:__acr_b_unix_accept unix_accept:__acr_b_unix_accept rt_b_unix_accept:__acr_b_unix_accept rt_clo_unix_accept:__acr_b_unix_accept unix-read-line:__acr_b_unix_read_line unix_read_line:__acr_b_unix_read_line rt_b_unix_read_line:__acr_b_unix_read_line rt_clo_unix_read_line:__acr_b_unix_read_line unix-read-line-bounded:__acr_b_unix_read_line_bounded unix_read_line_bounded:__acr_b_unix_read_line_bounded rt_b_unix_read_line_bounded:__acr_b_unix_read_line_bounded rt_clo_unix_read_line_bounded:__acr_b_unix_read_line_bounded unix-write:__acr_b_unix_write unix_write:__acr_b_unix_write rt_b_unix_write:__acr_b_unix_write rt_clo_unix_write:__acr_b_unix_write unix-write-bounded:__acr_b_unix_write_bounded unix_write_bounded:__acr_b_unix_write_bounded rt_b_unix_write_bounded:__acr_b_unix_write_bounded rt_clo_unix_write_bounded:__acr_b_unix_write_bounded unix-close:__acr_b_unix_close unix_close:__acr_b_unix_close rt_b_unix_close:__acr_b_unix_close rt_clo_unix_close:__acr_b_unix_close future:__acr_b_future __xa_future:__acr_b_future rt_b_future:__acr_b_future rt_clo_future:__acr_b_future force:__acr_b_force rt_b_force:__acr_b_force rt_clo_force:__acr_b_force pmap:__acr_b_pmap rt_b_pmap:__acr_b_pmap rt_clo_pmap:__acr_b_pmap pmap-vec:__acr_b_pmap_vec pmap_vec:__acr_b_pmap_vec rt_b_pmap_vec:__acr_b_pmap_vec rt_clo_pmap_vec:__acr_b_pmap_vec pfold:__acr_b_pfold rt_b_pfold:__acr_b_pfold rt_clo_pfold:__acr_b_pfold par-run:__acr_b_par_run par_run:__acr_b_par_run __xa_par_run:__acr_b_par_run rt_b_par_run:__acr_b_par_run rt_clo_par_run:__acr_b_par_run node-listen:__acr_b_node_listen node_listen:__acr_b_node_listen rt_b_node_listen:__acr_b_node_listen rt_clo_node_listen:__acr_b_node_listen node-connect:__acr_b_node_connect node_connect:__acr_b_node_connect rt_b_node_connect:__acr_b_node_connect rt_clo_node_connect:__acr_b_node_connect shm-ring-call:__acr_b_shm_ring_call shm_ring_call:__acr_b_shm_ring_call rt_b_shm_ring_call:__acr_b_shm_ring_call rt_clo_shm_ring_call:__acr_b_shm_ring_call ")
 }
 
 /// Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
 pub fn xa_acr_p_actor_stock_clo_p(lbl: Val) -> Val {
-    (
-        (lbl == "rt_clo_self") ||
-        (
-            (lbl == "rt_clo_spawn") ||
-            (
-                (lbl == "rt_clo_send") ||
-                (
-                    (lbl == "rt_clo_recv") ||
-                    (
-                        (lbl == "rt_clo_recv_timeout") ||
-                        (
-                            (lbl == "rt_clo_recv_mbox_raw") ||
-                            (
-                                (lbl == "rt_clo_monitor") ||
-                                (
-                                    (lbl == "rt_clo_read_file") ||
-                                    (
-                                        (lbl == "rt_clo_write_file") ||
-                                        (
-                                            (lbl == "rt_clo_append_file") ||
-                                            (
-                                                (lbl == "rt_clo_bytes_write_file") ||
-                                                (
-                                                    (lbl == "rt_clo_sys_stat") ||
-                                                    (
-                                                        (lbl == "rt_clo_sys_mkdir") ||
-                                                        (
-                                                            (lbl == "rt_clo_sys_rename") ||
-                                                            (
-                                                                (lbl == "rt_clo_sys_unlink") ||
-                                                                (
-                                                                    (lbl == "rt_clo_read_line") ||
-                                                                    (
-                                                                        (lbl == "rt_clo_sys_exec") ||
-                                                                        (
-                                                                            (lbl == "rt_clo_proc_spawn") ||
-                                                                            (
-                                                                                (lbl == "rt_clo_proc_write") ||
-                                                                                (
-                                                                                    (lbl == "rt_clo_proc_read_line") ||
-                                                                                    (
-                                                                                        (lbl == "rt_clo_proc_wait") ||
-                                                                                        (
-                                                                                            (lbl == "rt_clo_sys_lstat") ||
-                                                                                            (
-                                                                                                (lbl == "rt_clo_sys_readlink") ||
-                                                                                                (
-                                                                                                    (lbl == "rt_clo_sys_getcwd") ||
-                                                                                                    (
-                                                                                                        (lbl == "rt_clo_sys_readdir") ||
-                                                                                                        (
-                                                                                                            (lbl == "rt_clo_unix_listen") ||
-                                                                                                            (
-                                                                                                                (lbl == "rt_clo_unix_connect") ||
-                                                                                                                (
-                                                                                                                    (lbl == "rt_clo_unix_accept") ||
-                                                                                                                    (
-                                                                                                                        (lbl == "rt_clo_unix_read_line") ||
-                                                                                                                        (
-                                                                                                                            (lbl == "rt_clo_unix_read_line_bounded") ||
-                                                                                                                            (
-                                                                                                                                (lbl == "rt_clo_unix_write") ||
-                                                                                                                                (
-                                                                                                                                    (lbl == "rt_clo_unix_write_bounded") ||
-                                                                                                                                    (
-                                                                                                                                        (lbl == "rt_clo_unix_close") ||
-                                                                                                                                        (
-                                                                                                                                            (lbl == "rt_clo_future") ||
-                                                                                                                                            (
-                                                                                                                                                (lbl == "rt_clo_force") ||
-                                                                                                                                                (
-                                                                                                                                                    (lbl == "rt_clo_pmap") ||
-                                                                                                                                                    (
-                                                                                                                                                        (lbl == "rt_clo_pmap_vec") ||
-                                                                                                                                                        (
-                                                                                                                                                            (lbl == "rt_clo_pfold") ||
-                                                                                                                                                            (
-                                                                                                                                                                (lbl == "rt_clo_par_run") ||
-                                                                                                                                                                (
-                                                                                                                                                                    (lbl == "rt_clo_node_listen") ||
-                                                                                                                                                                    ((lbl == "rt_clo_node_connect") || (lbl == "rt_clo_shm_ring_call"))
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(lbl) {
+        if (lbl.len() >= 11) {
+            if al_truthy(&(string_eq_at(lbl, 0, "rt_clo_"))) {
+                xa_set_has(
+                    lbl,
+                    " rt_clo_self rt_clo_spawn rt_clo_send rt_clo_recv rt_clo_recv_timeout rt_clo_recv_mbox_raw rt_clo_monitor rt_clo_read_file rt_clo_write_file rt_clo_append_file rt_clo_bytes_write_file rt_clo_sys_stat rt_clo_sys_mkdir rt_clo_sys_rename rt_clo_sys_unlink rt_clo_read_line rt_clo_sys_exec rt_clo_proc_spawn rt_clo_proc_write rt_clo_proc_read_line rt_clo_proc_wait rt_clo_sys_lstat rt_clo_sys_readlink rt_clo_sys_getcwd rt_clo_sys_readdir rt_clo_unix_listen rt_clo_unix_connect rt_clo_unix_accept rt_clo_unix_read_line rt_clo_unix_read_line_bounded rt_clo_unix_write rt_clo_unix_write_bounded rt_clo_unix_close rt_clo_future rt_clo_force rt_clo_pmap rt_clo_pmap_vec rt_clo_pfold rt_clo_par_run rt_clo_node_listen rt_clo_node_connect rt_clo_shm_ring_call "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).

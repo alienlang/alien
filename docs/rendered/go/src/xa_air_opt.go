@@ -2837,29 +2837,15 @@ func xaAirOptLDpSrngEdgeShl(cinfo any, pol any, valtbl any, ptrM any, srng any) 
 // True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
 // Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 func xaAirOptDpLenPresRtP(rtn any) any {
-	return (stringp(rtn) &&
-		(alEqual(rtn, "rt_fbip_u8_vec_set") ||
-			alEqual(rtn, "rt_b_u8_vec_set") ||
-			alEqual(rtn, "rt_fbip_u8_vec_set_u16") ||
-			alEqual(rtn, "rt_b_u8_vec_set_u16") ||
-			alEqual(rtn, "rt_fbip_u8_vec_set_u32") ||
-			alEqual(rtn, "rt_b_u8_vec_set_u32") ||
-			alEqual(rtn, "rt_fbip_u8_vec_set_u56") ||
-			alEqual(rtn, "rt_b_u8_vec_set_u56") ||
-			alEqual(rtn, "rt_fbip_u8_vec_copy") ||
-			alEqual(rtn, "rt_b_u8_vec_copy") ||
-			alEqual(rtn, "rt_fbip_u8_vec_fill") ||
-			alEqual(rtn, "rt_b_u8_vec_fill") ||
-			alEqual(rtn, "rt_fbip_u8_vec_copy_str") ||
-			alEqual(rtn, "rt_b_u8_vec_copy_str") ||
-			alEqual(rtn, "rt_fbip_i64_vec_set") ||
-			alEqual(rtn, "rt_b_i64_vec_set") ||
-			alEqual(rtn, "rt_fbip_f64_vec_set") ||
-			alEqual(rtn, "rt_b_f64_vec_set") ||
-			alEqual(rtn, "rt_fbip_i32_vec_set") ||
-			alEqual(rtn, "rt_b_i32_vec_set") ||
-			alEqual(rtn, "rt_fbip_f32_vec_set") ||
-			alEqual(rtn, "rt_b_f32_vec_set")))
+	return alAnd(
+		stringp(rtn),
+		func() any {
+			return xaSetHas(
+				rtn,
+				" rt_fbip_u8_vec_set rt_b_u8_vec_set rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_copy rt_b_u8_vec_copy rt_fbip_u8_vec_fill rt_b_u8_vec_fill rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str rt_fbip_i64_vec_set rt_b_i64_vec_set rt_fbip_f64_vec_set rt_b_f64_vec_set rt_fbip_i32_vec_set rt_b_i32_vec_set rt_fbip_f32_vec_set rt_b_f32_vec_set ",
+			)
+		},
+	)
 }
 
 // Resolve `v` through `ref:` in `pm` (returns `v` when absent).
@@ -3954,22 +3940,10 @@ func xaAirSbbPureSliceP(insts []any, i int64, n int64, forbid any, valtbl any) a
 		op := alStr(xaAirInstOp(ins))
 		as := xaAirInstArgs(ins)
 		okOp := func() any {
-			if (alEqual(op, "l.add") ||
-				alEqual(op, "l.sub") ||
-				alEqual(op, "l.mul") ||
-				alEqual(op, "l.and") ||
-				alEqual(op, "l.or") ||
-				alEqual(op, "l.xor") ||
-				alEqual(op, "l.shl") ||
-				alEqual(op, "l.shr") ||
-				alEqual(op, "l.sar") ||
-				alEqual(op, "l.zext") ||
-				alEqual(op, "l.sext") ||
-				alEqual(op, "l.trunc") ||
-				alEqual(op, "l.bswap") ||
-				alEqual(op, "l.val.bits") ||
-				alEqual(op, "l.fix.word") ||
-				alEqual(op, "h.const")) {
+			if alTruthy(xaSetHas(
+				op,
+				" l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.zext l.sext l.trunc l.bswap l.val.bits l.fix.word h.const ",
+			)) {
 				return true
 			} else if (alEqual(op, "l.loadx") &&
 				pairp(as) &&

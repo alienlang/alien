@@ -5119,24 +5119,10 @@ xa_air_m4b_o1_trapfree_insts_p(Insts, I, N, Vt) ->
             Ins = al_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
             Args = xa_air_inst_args(Ins),
-            Ok = case ((Op =:= "h.const") orelse
-                (Op =:= "h.f64.box") orelse
-                (Op =:= "h.null?") orelse
-                (Op =:= "h.truthy?") orelse
-                (Op =:= "h.eq") orelse
-                (Op =:= "h.fx.add") orelse
-                (Op =:= "h.fx.sub") orelse
-                (Op =:= "h.fx.mul") orelse
-                (Op =:= "h.fx.and") orelse
-                (Op =:= "h.fx.or") orelse
-                (Op =:= "h.fx.xor") orelse
-                (Op =:= "h.fx.shl") orelse
-                (Op =:= "h.fx.shr") orelse
-                (Op =:= "h.fx.lt") orelse
-                (Op =:= "h.fx.le") orelse
-                (Op =:= "h.fx.gt") orelse
-                (Op =:= "h.fx.ge") orelse
-                (Op =:= "h.fx.eq")) of
+            Ok = case al_truthy(xa_set_has(
+                Op,
+                " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq "
+            )) of
                 true -> true;
                 false -> case ((Op =:= "h.f64.unbox") andalso
                     (is_list(Args) andalso Args =/= []) andalso
@@ -5170,20 +5156,10 @@ xa_air_m4b_o1_trapfree_insts_p(Insts, I, N, Vt) ->
                         false -> case ((Op =:= "call.rt") andalso
                             (is_list(Args) andalso Args =/= []) andalso
                             (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                            true -> Rtn = al_str(xa_air_v_op_arg1(al_car(Args))),
-                            ((Rtn =:= "rt_b_f64_add") orelse
-                                (Rtn =:= "rt_b_f64_sub") orelse
-                                (Rtn =:= "rt_b_f64_mul") orelse
-                                (Rtn =:= "rt_b_f64_div") orelse
-                                (Rtn =:= "rt_b_f64_sqrt") orelse
-                                (Rtn =:= "rt_b_f64_floor") orelse
-                                (Rtn =:= "rt_b_f64_ceil") orelse
-                                (Rtn =:= "rt_b_f64_trunc") orelse
-                                (Rtn =:= "rt_b_f64_lt") orelse
-                                (Rtn =:= "rt_b_f64_gt") orelse
-                                (Rtn =:= "rt_b_f64_eq") orelse
-                                (Rtn =:= "rt_b_null") orelse
-                                (Rtn =:= "rt_b_eq"));
+                            true -> xa_set_has(
+                                al_str(xa_air_v_op_arg1(al_car(Args))),
+                                " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "
+                            );
                             false -> nil
                         end
                     end

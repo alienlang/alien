@@ -7932,25 +7932,30 @@ inline std::string al_string_downcase(std::string s) {
               return xa_air_opt_lv_s_try(fn, fx, lp, iv);
             }
           } else {
-            const auto s5 = al_if(al_truthy(closed_trap), [&]() { return xa_air_opt_lv_match_int_mm(lp, iv, fx); }, [&]() { return nullptr; });
-            if (!al_is_null(s5)) {
-              return xa_air_opt_lv_emit_int_mm(fn, fx, lp, iv, s5);
+            const auto s4b = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_try_u8_mred(fn, fx, lp, iv); }, [&]() { return nullptr; });
+            if (!al_is_null(s4b)) {
+              return s4b;
             } else {
-              const auto s6 = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_match_flt_mm(lp, iv, fx); }, [&]() { return nullptr; });
-              if (!al_is_null(s6)) {
-                return xa_air_opt_lv_emit_flt_mm(fn, fx, lp, iv, s6);
+              const auto s5 = al_if(al_truthy(closed_trap), [&]() { return xa_air_opt_lv_match_int_mm(lp, iv, fx); }, [&]() { return nullptr; });
+              if (!al_is_null(s5)) {
+                return xa_air_opt_lv_emit_int_mm(fn, fx, lp, iv, s5);
               } else {
-                const auto s6b = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_try_f64_red(fn, fx, lp, iv); }, [&]() { return nullptr; });
-                if (!al_is_null(s6b)) {
-                  return s6b;
+                const auto s6 = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_match_flt_mm(lp, iv, fx); }, [&]() { return nullptr; });
+                if (!al_is_null(s6)) {
+                  return xa_air_opt_lv_emit_flt_mm(fn, fx, lp, iv, s6);
                 } else {
-                  const auto s7 = al_if((al_truthy(closed) && (!al_truthy(no_map))), [&]() { return xa_air_opt_lv_match_map(lp, iv, fx); }, [&]() { return nullptr; });
-                  if (!al_is_null(s7)) {
-                    return xa_air_opt_lv_emit_map(fn, fx, lp, iv, s7);
-                  } else if (al_truthy(no_map)) {
-                    return nullptr;
+                  const auto s6b = al_if(al_truthy(closed), [&]() { return xa_air_opt_lv_try_f64_red(fn, fx, lp, iv); }, [&]() { return nullptr; });
+                  if (!al_is_null(s6b)) {
+                    return s6b;
                   } else {
-                    return xa_air_opt_lv_s_try(fn, fx, lp, iv);
+                    const auto s7 = al_if((al_truthy(closed) && (!al_truthy(no_map))), [&]() { return xa_air_opt_lv_match_map(lp, iv, fx); }, [&]() { return nullptr; });
+                    if (!al_is_null(s7)) {
+                      return xa_air_opt_lv_emit_map(fn, fx, lp, iv, s7);
+                    } else if (al_truthy(no_map)) {
+                      return nullptr;
+                    } else {
+                      return xa_air_opt_lv_s_try(fn, fx, lp, iv);
+                    }
                   }
                 }
               }

@@ -669,30 +669,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 // local
 [[nodiscard]] AlVal xa_air_r9td_pure_op_p(auto op) {
-  return (al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.trunc") ||
-    al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.fix.word") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.select"));
+  return xa_set_has(
+    op,
+    " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
+  );
 }
 
 // local
@@ -8714,7 +8694,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }
   }();
-  const auto f3 = al_if(al_truthy(wasm_p), [&]() { return f2; }, [&]() { return xa_air_opt_r9_tail_dup_fn(f2); });
+  const auto f2b = xa_air_opt_u8_tree_unbox_fn(f2);
+  const auto f3 = al_if(al_truthy(wasm_p), [&]() { return f2b; }, [&]() { return xa_air_opt_r9_tail_dup_fn(f2b); });
   const auto f3b = al_if((al_truthy(wasm_p) || al_truthy(a64_p)), [&]() { return f3; }, [&]() { return xa_air_opt_r11_i32_sext_shl_fn(f3); });
   if (al_truthy(wasm_p) || al_truthy(a64_p)) {
     return f3b;

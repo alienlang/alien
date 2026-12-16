@@ -740,11 +740,7 @@
 
 ;; Strict allowlist of pure non-memory ops allowed inside a scalar-promoted natural loop.
 (def- xa-air-r4sp-pure-op-p ((op str))
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge") (equal op "l.select")
-      (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.const")))
+  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.val.bits l.fix.word h.const "))
 
 (def- xa-air-r4sp-backedge-step (bes (hbid i64) hnm (pos i64) iv (blocks vec) def-m step)
   (if (null bes) step
@@ -1905,12 +1901,7 @@
 ;; Strict fail-closed allowlist of pure non-writing AIR-L ops for R4-8 Rule 2 (`l.store` is separately constrained
 ;; by `all-init-stores-p` to fresh `uc[p]==3` cons initialization stores only!).
 (def- xa-air-r4sc-pure-op-p ((op str))
-  (or (equal op "l.alloc") (equal op "l.load") (equal op "l.loadx") (equal op "l.tag") (equal op "l.untag")
-      (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.const") (equal op "l.select")
-      (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
+  (xa-set-has op " l.alloc l.load l.loadx l.tag l.untag l.val.bits l.fix.word h.const l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.sext l.zext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "))
 
 (def- xa-air-r4sc-scan-iv ((iv vec) (i i64) (n i64) (b i64) uc-m st-m impure cm esc-v vb-of esc-vb)
   (if (fx>= i n) (list uc-m st-m impure cm esc-v vb-of esc-vb)

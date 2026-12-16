@@ -2411,30 +2411,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when AIR-L opcode string `op` is a safe `nogc` memory/FP/ALU op allowed inside spliced loops.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_sl_mem_op_p(auto op) {
-  return (al_equal(op, "l.load") ||
-    al_equal(op, "l.loadx") ||
-    al_equal(op, "l.store") ||
-    al_equal(op, "l.storex") ||
-    al_equal(op, "l.fadd") ||
-    al_equal(op, "l.fsub") ||
-    al_equal(op, "l.fmul") ||
-    al_equal(op, "l.fdiv") ||
-    al_equal(op, "l.fsqrt") ||
-    al_equal(op, "l.ffloor") ||
-    al_equal(op, "l.fceil") ||
-    al_equal(op, "l.ftrunc") ||
-    al_equal(op, "l.fma") ||
-    al_equal(op, "l.fmsub") ||
-    al_equal(op, "l.fmin") ||
-    al_equal(op, "l.fmax") ||
-    al_equal(op, "l.fcmp") ||
-    al_equal(op, "l.bitcast") ||
-    al_equal(op, "l.cvt.f64.i64") ||
-    al_equal(op, "l.cvt.i64.f64") ||
-    al_equal(op, "l.add.ovf") ||
-    al_equal(op, "l.sub.ovf") ||
-    al_equal(op, "l.umulh") ||
-    al_equal(op, "l.mulh"));
+  return xa_set_has(
+    op,
+    " l.load l.loadx l.store l.storex l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.i64 l.cvt.i64.f64 l.add.ovf l.sub.ovf l.umulh l.mulh "
+  );
 }
 
 /// Build unique-predecessor map `tid -> pred-bid` (or `-1` if multi-pred) for dominating-guard range tightening.
@@ -3697,34 +3677,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_ic_op_ok_p(auto op) {
-  return (al_equal(op, "h.const") ||
-    al_equal(op, "l.val.bits") ||
-    al_equal(op, "l.fix.word") ||
-    al_equal(op, "l.select") ||
-    al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.neg") ||
-    al_equal(op, "l.not") ||
-    al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge") ||
-    al_equal(op, "l.zext") ||
-    al_equal(op, "l.sext") ||
-    al_equal(op, "l.trunc"));
+  return xa_set_has(
+    op,
+    " h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "
+  );
 }
 
 /// Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.

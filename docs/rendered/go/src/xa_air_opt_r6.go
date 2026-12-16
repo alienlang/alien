@@ -323,30 +323,10 @@ func xaAirR9bmEmit(x any, mAll int64, lut int64, vt any) any {
 
 // local
 func xaAirR9tdPureOpP(op any) any {
-	return (alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.fix.word") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.select"))
+	return xaSetHas(
+		op,
+		" l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select ",
+	)
 }
 
 // local
@@ -7125,7 +7105,8 @@ func xaAirOptR6PostFn(fn any) any {
 			}
 		}
 	}()
-	f3 := func() any { if alTruthy(wasmP) { return f2 }; return xaAirOptR9TailDupFn(f2) }()
+	f2b := xaAirOptU8TreeUnboxFn(f2)
+	f3 := func() any { if alTruthy(wasmP) { return f2b }; return xaAirOptR9TailDupFn(f2b) }()
 	f3b := func() any { if (alTruthy(wasmP) || alTruthy(a64P)) { return f3 }; return xaAirOptR11I32SextShlFn(f3) }()
 	if (alTruthy(wasmP) || alTruthy(a64P)) {
 		return f3b

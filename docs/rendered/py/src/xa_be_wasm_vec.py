@@ -323,15 +323,7 @@ def xa_be_wasm_init_heap_pages(mc):
     h_b = ((nb if numberp(nb) else 4194304) if al_truthy(use_h) else 0)
     s_b = ((4096 if al_truthy(xa_be_wasm_o(mc, "embedded")) else 135168) if al_truthy(use_s) else 0)
     cm = mc.get("cmod")
-    syms = (
-        None
-        if (not al_truthy(use_s))
-        else (
-            mc.get("live-syms")
-            if ("live-syms" in mc)
-            else (None if (cm is None) else xa_cmod_xcmsymord(cm))
-        )
-    )
+    syms = (None if (not al_truthy(use_s)) else (mc.get("live-syms") if ("live-syms" in mc) else (None if (cm is None) else xa_cmod_xcmsymord(cm))))
     slab_b = (xa_be_wasm_init_sym_slab_bytes(syms, 0) if al_truthy(use_s) else 0)
     nur_p = (0 if (h_b <= 0) else al_div(al_wrap((h_b + 65535)), 65536))
     sym_p = (0 if (s_b <= 0) else al_div(al_wrap((s_b + 65535)), 65536))
@@ -1201,47 +1193,14 @@ def xa_be_wasm_caps_rt_name(nm, m):
             else m12b
         )
         if (al_truthy(xa_be_wasm_str_has_p(nm, "big")) or
-            al_equal(nm, "rt_cstr_to_num") or
-            al_equal(nm, "rt_i64_to_val") or
-            al_equal(nm, "rt_u64_to_val") or
-            al_equal(nm, "rt_w1d_u64_to_val") or
-            al_equal(nm, "rt_w1d_i64_to_val") or
-            al_equal(nm, "rt_w1d_i128_to_val") or
             al_truthy(xa_be_wasm_str_has_p(nm, "rt_b_u64")) or
-            al_equal(nm, "rt_w1d_raws_at") or
-            al_equal(nm, "rt_add2") or
-            al_equal(nm, "rt_sub2") or
-            al_equal(nm, "rt_mul2") or
-            al_equal(nm, "rt_div2") or
-            al_equal(nm, "rt_mod2") or
-            al_equal(nm, "rt_add2_fold") or
-            al_equal(nm, "rt_sub2_fold") or
-            al_equal(nm, "rt_mul2_fold") or
-            al_equal(nm, "rt_neg") or
-            al_equal(nm, "rt_b_add") or
-            al_equal(nm, "rt_b_sub") or
-            al_equal(nm, "rt_b_mul") or
-            al_equal(nm, "rt_b_int") or
-            al_equal(nm, "rt_b_string_to_number") or
-            al_equal(nm, "rt_b_f64_to_int") or
-            al_equal(nm, "rt_b_f64_to_bits") or
-            al_equal(nm, "rt_b_sys_time_ns") or
-            al_equal(nm, "rt_b_bytes_u64_at") or
-            al_equal(nm, "rt_b_bytes_i64_at") or
-            al_equal(nm, "rt_b_bytes_xxh64") or
-            al_equal(nm, "rt_b_i32_vec_sum") or
-            al_equal(nm, "rt_b_i32_vec_dot") or
-            al_equal(nm, "rt_vref_i64s") or
-            al_equal(nm, "rt_ext_bytes_u64_at") or
-            al_equal(nm, "rt_ext_bytes_i64_at") or
             al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) or
             al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")) or
-            al_equal(nm, "rt_ffi_i64_to_val") or
-            al_equal(nm, "rt_ffi_u64_to_val") or
-            al_equal(nm, "rt_ffi_read_i64") or
-            al_equal(nm, "rt_ffi_read_u64") or
-            al_equal(nm, "rt_ffi_read_u64_be") or
-            al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec"))):
+            al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")) or
+            al_truthy(xa_set_has(
+                nm,
+                " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "
+            ))):
             return map_put(m13, "has-big", True)
         else:
             return m13

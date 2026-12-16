@@ -708,75 +708,18 @@ fn xa_air_parse_op_list_loop(xs: Val, acc: Val) -> Val {
 
 /// Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 pub fn xa_air_op_takes_type0_p(op: Val) -> Val {
-    (
-        (op == "l.load") ||
-        (
-            (op == "l.load.imm") ||
-            (
-                (op == "l.load.vol") ||
-                (
-                    (op == "l.store") ||
-                    (
-                        (op == "l.store.vol") ||
-                        (
-                            (op == "l.loadx") ||
-                            (
-                                (op == "l.storex") ||
-                                (
-                                    (op == "l.load.acq") ||
-                                    (
-                                        (op == "l.load.sc") ||
-                                        (
-                                            (op == "l.store.rel") ||
-                                            (
-                                                (op == "l.store.sc") ||
-                                                (
-                                                    (op == "l.cas") ||
-                                                    ((op == "l.xchg") || ((op == "l.xadd") || ((op == "v.load") || (op == "v.store"))))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store "
     )
 }
 
 /// Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 // local
 fn xa_air_op_takes_sym0_p(op: Val) -> Val {
-    (
-        (op == "call") ||
-        (
-            (op == "call.u") ||
-            (
-                (op == "call.rt") ||
-                (
-                    (op == "call.ext") ||
-                    (
-                        (op == "call.ext.raw") ||
-                        (
-                            (op == "tailcall") ||
-                            (
-                                (op == "tailcall.u") ||
-                                (
-                                    (op == "tailcall.rt") ||
-                                    (
-                                        (op == "h.clo.new") ||
-                                        ((op == "l.cpu.has") || ((op == "l.sys") || ((op == "l.sym.addr") || (op == "trap"))))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " call call.u call.rt call.ext call.ext.raw tailcall tailcall.u tailcall.rt h.clo.new l.cpu.has l.sys l.sym.addr trap "
     )
 }
 
@@ -3239,66 +3182,9 @@ fn xa_air_wproof_fmt_entry(es: Val, acc: Val) -> Val {
 // local
 fn xa_air_v_fcmp_pred_ok_p(pred: Val) -> bool {
     let p = string_downcase(pred.to_string());
-    (
-        (p == "eq") ||
-        (
-            (p == "ne") ||
-            (
-                (p == "lt") ||
-                (
-                    (p == "le") ||
-                    (
-                        (p == "gt") ||
-                        (
-                            (p == "ge") ||
-                            (
-                                (p == "oeq") ||
-                                (
-                                    (p == "one") ||
-                                    (
-                                        (p == "olt") ||
-                                        (
-                                            (p == "ole") ||
-                                            (
-                                                (p == "ogt") ||
-                                                (
-                                                    (p == "oge") ||
-                                                    (
-                                                        (p == "ueq") ||
-                                                        (
-                                                            (p == "une") ||
-                                                            (
-                                                                (p == "ult") ||
-                                                                (
-                                                                    (p == "ule") ||
-                                                                    (
-                                                                        (p == "ugt") ||
-                                                                        (
-                                                                            (p == "uge") ||
-                                                                            (
-                                                                                (p == "ord") ||
-                                                                                (
-                                                                                    (p == "uno") ||
-                                                                                    ((p == "==") || ((p == "!=") || ((p == "<") || ((p == "<=") || ((p == ">") || (p == ">="))))))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        p,
+        " eq ne lt le gt ge oeq one olt ole ogt oge ueq une ult ule ugt uge ord uno == != < <= > >= "
     )
 }
 
@@ -4022,48 +3908,10 @@ fn xa_air_r2m_fwd_insts(insts: Vec<Val>, i: i64, n: i64, vt: Val, ents: Val, sub
                 };
                 xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, e1, sub_m, cons(ins, acc), chg)
             }
-        } else if ((op == "l.loadx") ||
-            (op == "l.val.bits") ||
-            (op == "l.fix.word") ||
-            (op == "l.bitcast") ||
-            (op == "l.fadd") ||
-            (op == "l.fsub") ||
-            (op == "l.fmul") ||
-            (op == "l.fdiv") ||
-            (op == "l.fsqrt") ||
-            (op == "l.ffloor") ||
-            (op == "l.fceil") ||
-            (op == "l.ftrunc") ||
-            (op == "v.add") ||
-            (op == "v.sub") ||
-            (op == "v.mul") ||
-            (op == "v.div") ||
-            (op == "v.sqrt") ||
-            (op == "v.broadcast") ||
-            (op == "v.pack") ||
-            (op == "v.packh") ||
-            (op == "v.extract") ||
-            (op == "l.add") ||
-            (op == "l.sub") ||
-            (op == "l.mul") ||
-            (op == "l.sar") ||
-            (op == "l.shl") ||
-            (op == "l.sext") ||
-            (op == "l.zext") ||
-            (op == "l.trunc") ||
-            (op == "l.and") ||
-            (op == "l.or") ||
-            (op == "l.xor") ||
-            (op == "l.eq") ||
-            (op == "l.ne") ||
-            (op == "l.lt") ||
-            (op == "l.le") ||
-            (op == "l.gt") ||
-            (op == "l.ge") ||
-            (op == "l.ult") ||
-            (op == "l.ule") ||
-            (op == "l.select") ||
-            (op == "h.const")) {
+        } else if al_truthy(&(xa_set_has(
+            op,
+            " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+        ))) {
             xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, ents, sub_m, cons(ins, acc), chg)
         } else {
             xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, None, sub_m, cons(ins, acc), chg)
@@ -4112,47 +3960,10 @@ fn xa_air_r2m_dse_insts(insts: Vec<Val>, i: i64, live_st: Val, acc: Val, chg: Va
             let base = xa_air_v_op_arg1(nth(1, as_));
             let d = xa_air_v_op_arg1(nth(2, as_));
             xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), (if (sz > 0) { xa_air_r2m_kill(live_st, base, d, sz, None) } else { None }), cons(ins, acc), chg)
-        } else if ((op == "l.val.bits") ||
-            (op == "l.fix.word") ||
-            (op == "l.bitcast") ||
-            (op == "l.fadd") ||
-            (op == "l.fsub") ||
-            (op == "l.fmul") ||
-            (op == "l.fdiv") ||
-            (op == "l.fsqrt") ||
-            (op == "l.ffloor") ||
-            (op == "l.fceil") ||
-            (op == "l.ftrunc") ||
-            (op == "v.add") ||
-            (op == "v.sub") ||
-            (op == "v.mul") ||
-            (op == "v.div") ||
-            (op == "v.sqrt") ||
-            (op == "v.broadcast") ||
-            (op == "v.pack") ||
-            (op == "v.packh") ||
-            (op == "v.extract") ||
-            (op == "l.add") ||
-            (op == "l.sub") ||
-            (op == "l.mul") ||
-            (op == "l.sar") ||
-            (op == "l.shl") ||
-            (op == "l.sext") ||
-            (op == "l.zext") ||
-            (op == "l.trunc") ||
-            (op == "l.and") ||
-            (op == "l.or") ||
-            (op == "l.xor") ||
-            (op == "l.eq") ||
-            (op == "l.ne") ||
-            (op == "l.lt") ||
-            (op == "l.le") ||
-            (op == "l.gt") ||
-            (op == "l.ge") ||
-            (op == "l.ult") ||
-            (op == "l.ule") ||
-            (op == "l.select") ||
-            (op == "h.const")) {
+        } else if al_truthy(&(xa_set_has(
+            op,
+            " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+        ))) {
             xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), live_st, cons(ins, acc), chg)
         } else {
             xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), None, cons(ins, acc), chg)

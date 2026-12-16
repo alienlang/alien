@@ -2454,68 +2454,12 @@ function xaAirOptLDpSrngEdgeShl(cinfo, pol, valtbl, ptrM, srng) {
  */
 function xaAirOptDpLenPresRtP(rtn) {
   return (
-    stringp(rtn) &&
-    (
-      al_equal(rtn, "rt_fbip_u8_vec_set") ||
-      (
-        al_equal(rtn, "rt_b_u8_vec_set") ||
-        (
-          al_equal(rtn, "rt_fbip_u8_vec_set_u16") ||
-          (
-            al_equal(rtn, "rt_b_u8_vec_set_u16") ||
-            (
-              al_equal(rtn, "rt_fbip_u8_vec_set_u32") ||
-              (
-                al_equal(rtn, "rt_b_u8_vec_set_u32") ||
-                (
-                  al_equal(rtn, "rt_fbip_u8_vec_set_u56") ||
-                  (
-                    al_equal(rtn, "rt_b_u8_vec_set_u56") ||
-                    (
-                      al_equal(rtn, "rt_fbip_u8_vec_copy") ||
-                      (
-                        al_equal(rtn, "rt_b_u8_vec_copy") ||
-                        (
-                          al_equal(rtn, "rt_fbip_u8_vec_fill") ||
-                          (
-                            al_equal(rtn, "rt_b_u8_vec_fill") ||
-                            (
-                              al_equal(rtn, "rt_fbip_u8_vec_copy_str") ||
-                              (
-                                al_equal(rtn, "rt_b_u8_vec_copy_str") ||
-                                (
-                                  al_equal(rtn, "rt_fbip_i64_vec_set") ||
-                                  (
-                                    al_equal(rtn, "rt_b_i64_vec_set") ||
-                                    (
-                                      al_equal(rtn, "rt_fbip_f64_vec_set") ||
-                                      (
-                                        al_equal(rtn, "rt_b_f64_vec_set") ||
-                                        (
-                                          al_equal(rtn, "rt_fbip_i32_vec_set") ||
-                                          (
-                                            al_equal(rtn, "rt_b_i32_vec_set") ||
-                                            (al_equal(rtn, "rt_fbip_f32_vec_set") || al_equal(rtn, "rt_b_f32_vec_set"))
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
+    stringp(rtn)
+      ? xaSetHas(
+        rtn,
+        " rt_fbip_u8_vec_set rt_b_u8_vec_set rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_copy rt_b_u8_vec_copy rt_fbip_u8_vec_fill rt_b_u8_vec_fill rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str rt_fbip_i64_vec_set rt_b_i64_vec_set rt_fbip_f64_vec_set rt_b_f64_vec_set rt_fbip_i32_vec_set rt_b_i32_vec_set rt_fbip_f32_vec_set rt_b_f32_vec_set "
       )
-    )
+      : null
   );
 }
 
@@ -3516,22 +3460,10 @@ function xaAirSbbPureSliceP(insts, i, n, forbid, valtbl) {
     const ins = al_vec_ref(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const as = xaAirInstArgs(ins);
-    const okOp = ((al_equal(op, "l.add") ||
-      al_equal(op, "l.sub") ||
-      al_equal(op, "l.mul") ||
-      al_equal(op, "l.and") ||
-      al_equal(op, "l.or") ||
-      al_equal(op, "l.xor") ||
-      al_equal(op, "l.shl") ||
-      al_equal(op, "l.shr") ||
-      al_equal(op, "l.sar") ||
-      al_equal(op, "l.zext") ||
-      al_equal(op, "l.sext") ||
-      al_equal(op, "l.trunc") ||
-      al_equal(op, "l.bswap") ||
-      al_equal(op, "l.val.bits") ||
-      al_equal(op, "l.fix.word") ||
-      al_equal(op, "h.const")) ? true : ((al_equal(op, "l.loadx") &&
+    const okOp = (al_truthy(xaSetHas(
+      op,
+      " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.zext l.sext l.trunc l.bswap l.val.bits l.fix.word h.const "
+    )) ? true : ((al_equal(op, "l.loadx") &&
       pairp(as) &&
       pairp(tail(as)) &&
       al_eq(xaAirVOpTag(nth(1n, as)), sym("var")) &&

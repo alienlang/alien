@@ -1765,30 +1765,10 @@ private fun xaAirOptLSlModSweep(fns: Any?, cands: Any?, acc: Any?, chg: Any?): A
 
 // True when AIR-L opcode string `op` is a safe `nogc` memory/FP/ALU op allowed inside spliced loops.
 private fun xaAirOptLSlMemOpP(op: Any?): Any? {
-    return (op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.store" ||
-        op == "l.storex" ||
-        op == "l.fadd" ||
-        op == "l.fsub" ||
-        op == "l.fmul" ||
-        op == "l.fdiv" ||
-        op == "l.fsqrt" ||
-        op == "l.ffloor" ||
-        op == "l.fceil" ||
-        op == "l.ftrunc" ||
-        op == "l.fma" ||
-        op == "l.fmsub" ||
-        op == "l.fmin" ||
-        op == "l.fmax" ||
-        op == "l.fcmp" ||
-        op == "l.bitcast" ||
-        op == "l.cvt.f64.i64" ||
-        op == "l.cvt.i64.f64" ||
-        op == "l.add.ovf" ||
-        op == "l.sub.ovf" ||
-        op == "l.umulh" ||
-        op == "l.mulh")
+    return xaSetHas(
+        op,
+        " l.load l.loadx l.store l.storex l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.bitcast l.cvt.f64.i64 l.cvt.i64.f64 l.add.ovf l.sub.ovf l.umulh l.mulh "
+    )
 }
 
 // Build unique-predecessor map `tid -> pred-bid` (or `-1` if multi-pred) for dominating-guard range tightening.
@@ -2758,34 +2738,10 @@ fun xaAirOptLInlineStraightMod(fns: Any?): Any? {
 
 // Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 private fun xaAirOptLIcOpOkP(op: Any?): Any? {
-    return (op == "h.const" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.select" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.neg" ||
-        op == "l.not" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.zext" ||
-        op == "l.sext" ||
-        op == "l.trunc")
+    return xaSetHas(
+        op,
+        " h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "
+    )
 }
 
 // Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.

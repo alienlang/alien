@@ -1552,40 +1552,10 @@ xa_air_l_let_bind_name(B) ->
 
 %% Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 xa_air_l_special_form_p(Hn) ->
-    ((Hn =:= "quote") orelse
-        (Hn =:= "__xa_vec_lit") orelse
-        (Hn =:= "__xa_uniq") orelse
-        (Hn =:= "__xa_while") orelse
-        (Hn =:= "__xa_setq") orelse
-        (Hn =:= "__xa_raw_f64_struct") orelse
-        (Hn =:= "__xa_raw_f64_ref") orelse
-        (Hn =:= "__xa_raw_i64_struct") orelse
-        (Hn =:= "__xa_raw_i64_ref") orelse
-        (Hn =:= "__xa_plain_vec_p") orelse
-        (Hn =:= "__xa_raw_f64_struct_p") orelse
-        (Hn =:= "__xa_raw_i64_struct_p") orelse
-        (Hn =:= "__xa_lam_ret") orelse
-        (Hn =:= "lambda") orelse
-        (Hn =:= "->>") orelse
-        (Hn =:= "progn") orelse
-        (Hn =:= "let") orelse
-        (Hn =:= "let*") orelse
-        (Hn =:= "if") orelse
-        (Hn =:= "cond") orelse
-        (Hn =:= "case") orelse
-        (Hn =:= "and") orelse
-        (Hn =:= "or") orelse
-        (Hn =:= "values") orelse
-        (Hn =:= "mv-let") orelse
-        (Hn =:= "bind") orelse
-        (Hn =:= "with-arena") orelse
-        (Hn =:= "catch-return") orelse
-        (Hn =:= "return-val") orelse
-        (Hn =:= "def") orelse
-        (Hn =:= "def-") orelse
-        (Hn =:= "defun") orelse
-        (Hn =:= "defun-local") orelse
-        (Hn =:= "export")).
+    xa_set_has(
+        Hn,
+        " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "
+    ).
 
 %% Push every expression in a list onto the return-count analysis worklist with the same mode and environment.
 xa_air_l_push_all_mode(Exprs, Mode, Env, InCatch, Stk) ->
@@ -2941,20 +2911,10 @@ xa_air_l_exact_mv_loop(Stk, N, FnRetMap, Sigs, ExactM) ->
                     true -> nil;
                     false -> Hn = al_str(al_car(E)),
                     Args = al_cdr(E),
-                    case ((Hn =:= "quote") orelse
-                        (Hn =:= "lambda") orelse
-                        (Hn =:= "values") orelse
-                        (Hn =:= "__xa_vec_lit") orelse
-                        (Hn =:= "__xa_while") orelse
-                        (Hn =:= "__xa_setq") orelse
-                        (Hn =:= "__xa_raw_f64_struct") orelse
-                        (Hn =:= "__xa_raw_f64_ref") orelse
-                        (Hn =:= "__xa_raw_i64_struct") orelse
-                        (Hn =:= "__xa_raw_i64_ref") orelse
-                        (Hn =:= "__xa_plain_vec_p") orelse
-                        (Hn =:= "__xa_raw_f64_struct_p") orelse
-                        (Hn =:= "__xa_raw_i64_struct_p") orelse
-                        (Hn =:= "__xa_lam_ret")) of
+                    case al_truthy(xa_set_has(
+                        Hn,
+                        " quote lambda values __xa_vec_lit __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret "
+                    )) of
                         true -> xa_air_l_exact_mv_loop(Rem, N, FnRetMap, Sigs, ExactM);
                         false -> case (Hn =:= "__xa_uniq") of
                             true -> xa_air_l_exact_mv_loop(

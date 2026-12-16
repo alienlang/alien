@@ -120,19 +120,10 @@ fun xaAirR2ssPureSinkP(op: Any?, dty: Any?): Any? {
 
 // Non-safepoint non-call ops that only need their own operand deps flushed (everything else flushes all pending defs).
 private fun xaAirR2ssNoBarrierP(op: Any?): Any? {
-    return (op == "l.storex" ||
-        op == "l.store" ||
-        op == "l.loadx" ||
-        op == "l.load" ||
-        op == "l.trunc" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.sar")
+    return xaSetHas(
+        op,
+        " l.storex l.store l.loadx l.load l.trunc l.sext l.zext l.mul l.and l.or l.xor l.shl l.sar "
+    )
 }
 
 // Sink pure `i64`/`b1` defs right before their first use in the same block; flush all pending defs at any call/safepoint.
@@ -4913,38 +4904,10 @@ private fun xaAirR2u64FindSlot(args: Any?, vn: Any?, idx: Long): Long {
 
 // True for strictly non-trapping, non-writing, non-calling AIR-L ops allowed along trap-int paths.
 fun xaAirR2u64PureOpP(op: Any?): Any? {
-    return (op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.shl" ||
-        op == "l.shr" ||
-        op == "l.sar" ||
-        op == "l.neg" ||
-        op == "l.not" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "l.copy" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "h.const" ||
-        op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.mul.ovf")
+    return xaSetHas(
+        op,
+        " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.val.bits l.fix.word l.sext l.zext l.trunc h.const l.load l.loadx l.mul.ovf "
+    )
 }
 
 // True for pure non-load ops allowed inside a cold `rt_b_i64_vec_ref` block before/after the call.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 27 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4110,11 +4110,35 @@ fn xa_air_opt_l_cks_set(cks: Val, vmap: Val, fx: Val, acc: Val) -> Val {
     }
 }
 
-/// Record constant multiple-of-8 `l.add`/`l.sub` offsets across cloned instructions `insts[i..n)` into `am`.
+/// Lexicographic `a > b` comparator local to this compiler unit for canonical pair keys.
 // local
-fn xa_air_opt_l_cks_add_insts(insts: Vec<Val>, i: i64, n: i64, am: Val) -> Val {
+fn xa_air_opt_l_cks_str_gt(a: String, b: String, i: i64, na: i64, nb: i64) -> bool {
+    if (i >= na) {
+        None
+    } else if (i >= nb) {
+        true
+    } else if (al_at(a, i) == al_at(b, i)) {
+        xa_air_opt_l_cks_str_gt(a, b, al_wrap((i + 1)), na, nb)
+    } else {
+        (al_at(a, i) > al_at(b, i))
+    }
+}
+
+/// Canonical collision-free commutative key for `(l.add ra rb)` root pairs.
+// local
+fn xa_air_opt_l_cks_pair_key(a: String, b: String) -> String {
+    if al_truthy(&(xa_air_opt_l_cks_str_gt(a, b, 0, a.len(), b.len()))) {
+        concat("P", concat(b.len().to_string(), concat(":", concat(b, concat(":", a)))))
+    } else {
+        concat("P", concat(a.len().to_string(), concat(":", concat(a, concat(":", b)))))
+    }
+}
+
+/// Record constant multiple-of-8 `l.add`/`l.sub` offsets into `am` and var+var `l.add` pairs into `a2m`.
+// local
+fn xa_air_opt_l_cks_add_insts(insts: Vec<Val>, i: i64, n: i64, am: Val, a2m: Val) -> Val {
     if (i >= n) {
-        am
+        cons(am, a2m)
     } else {
         let ins = al_vec_ref(insts, i);
         let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
@@ -4133,35 +4157,19 @@ fn xa_air_opt_l_cks_add_insts(insts: Vec<Val>, i: i64, n: i64, am: Val) -> Val {
                 )
             )
         );
-        let pair = if (!al_truthy(&(ok))) {
-            None
-        } else {
-            {
-                let a0 = nth(0, as_);
-                let a1 = nth(1, as_);
-                if ((op == "l.add") &&
-                    al_eq(xa_air_v_op_tag(a0), sym("var")) &&
-                    al_eq(xa_air_v_op_tag(a1), sym("imm-i"))) {
-                    cons(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1))
-                } else if ((op == "l.add") &&
-                    al_eq(xa_air_v_op_tag(a0), sym("imm-i")) &&
-                    al_eq(xa_air_v_op_tag(a1), sym("var"))) {
-                    cons(xa_air_v_op_arg1(a1), xa_air_v_op_arg1(a0))
-                } else if ((op == "l.sub") &&
-                    al_eq(xa_air_v_op_tag(a0), sym("var")) &&
-                    al_eq(xa_air_v_op_tag(a1), sym("imm-i"))) {
-                    let k = xa_air_v_op_arg1(a1);
-                    if (numberp(k) && (!f64p(k)) && al_truthy(&(xa_air_l_fixnum_fits(k)))) {
-                        cons(xa_air_v_op_arg1(a0), (0 - k))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+        let a0 = (if al_truthy(&(ok)) { nth(0, as_) } else { None });
+        let a1 = (if al_truthy(&(ok)) { nth(1, as_) } else { None });
+        let t0 = (if al_truthy(&(ok)) { xa_air_v_op_tag(a0) } else { None });
+        let t1 = (if al_truthy(&(ok)) { xa_air_v_op_tag(a1) } else { None });
+        let pair = (if (!al_truthy(&(ok))) { None } else { (if ((op == "l.add") && al_eq(t0, sym("var")) && al_eq(t1, sym("imm-i"))) { cons(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)) } else { (if ((op == "l.add") && al_eq(t0, sym("imm-i")) && al_eq(t1, sym("var"))) { cons(xa_air_v_op_arg1(a1), xa_air_v_op_arg1(a0)) } else { (if ((op == "l.sub") && al_eq(t0, sym("var")) && al_eq(t1, sym("imm-i"))) { {
+            let k = xa_air_v_op_arg1(a1);
+            if (numberp(k) && (!f64p(k)) && al_truthy(&(xa_air_l_fixnum_fits(k)))) {
+                cons(xa_air_v_op_arg1(a0), (0 - k))
+            } else {
+                None
             }
-        };
-        xa_air_opt_l_cks_add_insts(insts, al_wrap((i + 1)), n, if (pairp(pair) &&
+        } } else { None }) }) }) });
+        let am1 = if (pairp(pair) &&
                 numberp(tail(pair)) &&
                 (!f64p(tail(pair))) &&
                 al_truthy(&(xa_air_l_fixnum_fits(tail(pair)))) &&
@@ -4171,41 +4179,69 @@ fn xa_air_opt_l_cks_add_insts(insts: Vec<Val>, i: i64, n: i64, am: Val) -> Val {
             map_put(am, xa_air_v_dst_name(head(ds)), pair)
         } else {
             am
-        })
+        };
+        let a2m1 = if (al_truthy(&(ok)) && (op == "l.add") && al_eq(t0, sym("var")) && al_eq(t1, sym("var"))) {
+            map_put(a2m, xa_air_v_dst_name(head(ds)), cons(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)))
+        } else {
+            a2m
+        };
+        xa_air_opt_l_cks_add_insts(insts, al_wrap((i + 1)), n, am1, a2m1)
     }
 }
 
-/// Build block-name map and cloned `l.add`/`l.sub` offset map across `cblks`.
+/// Build block-name map, `l.add`/`l.sub` offset map `am`, and var+var `l.add` map `a2m` across `cblks`.
 // local
-fn xa_air_opt_l_cks_maps(cblks: Val, bm: Val, am: Val) -> Val {
+fn xa_air_opt_l_cks_maps(cblks: Val, bm: Val, am: Val, a2m: Val) -> Val {
     if cblks.is_none() {
-        cons(bm, am)
+        vec![bm, am, a2m]
     } else {
         let blk = head(cblks);
         let ins = xa_air_blk_insts(blk);
-        xa_air_opt_l_cks_maps(tail(cblks), map_put(bm, xa_air_blk_name(blk), blk), xa_air_opt_l_cks_add_insts(ins, 0, ins.len(), am))
+        let r = xa_air_opt_l_cks_add_insts(ins, 0, ins.len(), am, a2m);
+        xa_air_opt_l_cks_maps(tail(cblks), map_put(bm, xa_air_blk_name(blk), blk), head(r), tail(r))
     }
 }
 
-/// Resolve SSA variable `vn` through `am` up to `fuel` hops, returning `(root . k)` with `|8*k| <= 32768`.
+/// Chase constant-offset `am` hops from `vn` returning `(base . byte-off)` with `|byte-off| <= 32768`.
 // local
-fn xa_air_opt_l_cks_resolve(vn: Val, am: Val, off: i64, fuel: i64) -> Val {
+fn xa_air_opt_l_cks_chase(vn: Val, am: Val, off: i64, fuel: i64) -> Val {
     let hit = (if (fuel > 0) { am.get(vn) } else { None });
     if hit.is_none() {
-        cons(vn, al_div(off, 8))
+        cons(vn, off)
     } else {
         let ns = (off + tail(hit));
         if ((ns >= -32768) && (ns <= 32768)) {
-            xa_air_opt_l_cks_resolve(head(hit), am, ns, al_wrap((fuel - 1)))
+            xa_air_opt_l_cks_chase(head(hit), am, ns, al_wrap((fuel - 1)))
         } else {
-            cons(vn, al_div(off, 8))
+            cons(vn, off)
+        }
+    }
+}
+
+/// Resolve SSA variable `vn` through `am` and commutative var+var `a2m` into `(root-key . k)` with `|8*k| <= 32768`.
+// local
+fn xa_air_opt_l_cks_resolve(vn: Val, am: Val, a2m: Val) -> Val {
+    let c0 = xa_air_opt_l_cks_chase(vn, am, 0, 8);
+    let v0 = head(c0);
+    let o0 = tail(c0);
+    let p2 = a2m.get(v0);
+    if p2.is_none() {
+        cons(v0, al_div(o0, 8))
+    } else {
+        let ca = xa_air_opt_l_cks_chase(head(p2), am, 0, 8);
+        let cb = xa_air_opt_l_cks_chase(tail(p2), am, 0, 8);
+        let ns = (o0 + (tail(ca) + tail(cb)));
+        if ((ns >= -32768) && (ns <= 32768)) {
+            cons(xa_air_opt_l_cks_pair_key(head(ca), head(cb)), al_div(ns, 8))
+        } else {
+            cons(v0, al_div(o0, 8))
         }
     }
 }
 
 /// Collect proven `(k_lo . k_hi)` intervals per `root` across `ck-set` `l.sar(_, 3)` defs in `insts[i..n)`.
 // local
-fn xa_air_opt_l_cks_bnds_insts(insts: Vec<Val>, i: i64, n: i64, ck_set: Val, am: Val, bm: Val) -> Val {
+fn xa_air_opt_l_cks_bnds_insts(insts: Vec<Val>, i: i64, n: i64, ck_set: Val, am: Val, a2m: Val, bm: Val) -> Val {
     if (i >= n) {
         bm
     } else {
@@ -4242,9 +4278,9 @@ fn xa_air_opt_l_cks_bnds_insts(insts: Vec<Val>, i: i64, n: i64, ck_set: Val, am:
             )
         );
         if (!al_truthy(&(ok))) {
-            xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, bm)
+            xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, a2m, bm)
         } else {
-            let rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, 0, 8);
+            let rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, a2m);
             let rt = head(rk);
             let k = tail(rk);
             let prev = bm.get(rt);
@@ -4256,19 +4292,19 @@ fn xa_air_opt_l_cks_bnds_insts(insts: Vec<Val>, i: i64, n: i64, ck_set: Val, am:
                     (if (k > tail(prev)) { k } else { tail(prev) })
                 )
             };
-            xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, map_put(bm, rt, nb))
+            xa_air_opt_l_cks_bnds_insts(insts, al_wrap((i + 1)), n, ck_set, am, a2m, map_put(bm, rt, nb))
         }
     }
 }
 
 /// Collect proven `(k_lo . k_hi)` intervals per `root` across all blocks of `cblks`.
 // local
-fn xa_air_opt_l_cks_bnds(cblks: Val, ck_set: Val, am: Val, bm: Val) -> Val {
+fn xa_air_opt_l_cks_bnds(cblks: Val, ck_set: Val, am: Val, a2m: Val, bm: Val) -> Val {
     if cblks.is_none() {
         bm
     } else {
         let ins = xa_air_blk_insts(head(cblks));
-        xa_air_opt_l_cks_bnds(tail(cblks), ck_set, am, xa_air_opt_l_cks_bnds_insts(ins, 0, ins.len(), ck_set, am, bm))
+        xa_air_opt_l_cks_bnds(tail(cblks), ck_set, am, a2m, xa_air_opt_l_cks_bnds_insts(ins, 0, ins.len(), ck_set, am, a2m, bm))
     }
 }
 
@@ -4277,7 +4313,7 @@ fn xa_air_opt_l_cks_bnds(cblks: Val, ck_set: Val, am: Val, bm: Val) -> Val {
 /// Soundness: `d1` proved `s_lo, s_hi in [0, INT64_MAX]` with `s_hi = s_lo + 8*(k_hi - k_lo)`, so every `k in [k_lo, k_hi]`
 /// satisfies `0 <= s_lo <= root + 8*k <= s_hi <= INT64_MAX` with zero signed 64-bit wraparound possible.
 // local
-fn xa_air_opt_l_cks_rw_insts(insts: Vec<Val>, i: i64, n: i64, bnds: Val, am: Val, base_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_air_opt_l_cks_rw_insts(insts: Vec<Val>, i: i64, n: i64, bnds: Val, am: Val, a2m: Val, base_m: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![(if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }), base_m, chg]
     } else {
@@ -4311,10 +4347,10 @@ fn xa_air_opt_l_cks_rw_insts(insts: Vec<Val>, i: i64, n: i64, bnds: Val, am: Val
             )
         );
         if (!al_truthy(&(ok))) {
-            xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, base_m, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+            xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, base_m, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
         } else {
             let dn = xa_air_v_dst_name(head(ds));
-            let rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, 0, 8);
+            let rk = xa_air_opt_l_cks_resolve(xa_air_v_op_arg1(nth(0, as_)), am, a2m);
             let rt = head(rk);
             let k = tail(rk);
             let iv = bnds.get(rt);
@@ -4326,11 +4362,11 @@ fn xa_air_opt_l_cks_rw_insts(insts: Vec<Val>, i: i64, n: i64, bnds: Val, am: Val
                 )
             );
             if (!al_truthy(&(in_iv))) {
-                xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, base_m, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+                xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, base_m, (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
             } else {
                 let prev = base_m.get(rt);
                 if prev.is_none() {
-                    xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, map_put(base_m, rt, cons(dn, k)), (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
+                    xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, map_put(base_m, rt, cons(dn, k)), (if al_truthy(&(chg)) { cons(ins, acc) } else { acc }), chg)
                 } else {
                     let diff = (k - tail(prev));
                     let nins = xa_air_mk_inst(
@@ -4341,7 +4377,7 @@ fn xa_air_opt_l_cks_rw_insts(insts: Vec<Val>, i: i64, n: i64, bnds: Val, am: Val
                         xa_air_inst_src(ins),
                         xa_air_inst_attrs(ins)
                     );
-                    xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, base_m, cons(nins, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) })), true)
+                    xa_air_opt_l_cks_rw_insts(insts, al_wrap((i + 1)), n, bnds, am, a2m, base_m, cons(nins, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) })), true)
                 }
             }
         }
@@ -4377,7 +4413,7 @@ fn xa_air_opt_l_cks_bidx(cvec: Vec<Val>, i: i64, n: i64, m: Val) -> Val {
 /// Walk `rpo` inheriting dominating `base-m` from each block's immediate dominator (`idom`), rewriting ONLY blocks
 /// dominated by the loop guard's continuing arm `cg` (never pre-guard header blocks where `iv == limit`).
 // local
-fn xa_air_opt_l_cks_rpo(rpo: Val, cvec: Vec<Val>, idom: Val, cg: i64, bnds: Val, am: Val, obm: Val, rwm: Val) -> Val {
+fn xa_air_opt_l_cks_rpo(rpo: Val, cvec: Vec<Val>, idom: Val, cg: i64, bnds: Val, am: Val, a2m: Val, obm: Val, rwm: Val) -> Val {
     if rpo.is_none() {
         rwm
     } else {
@@ -4389,9 +4425,9 @@ fn xa_air_opt_l_cks_rpo(rpo: Val, cvec: Vec<Val>, idom: Val, cg: i64, bnds: Val,
         let ibm0 = (if par.is_none() { None } else { obm.get(par) });
         let ibm = (if ibm0.is_none() { HashMap::new() } else { ibm0 });
         if (!(al_truthy(&(xa_air_v_dom_p(cg, b, idom))))) {
-            xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, map_put(obm, b, ibm), rwm)
+            xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, a2m, map_put(obm, b, ibm), rwm)
         } else {
-            let r = xa_air_opt_l_cks_rw_insts(ins, 0, ins.len(), bnds, am, ibm, None, None);
+            let r = xa_air_opt_l_cks_rw_insts(ins, 0, ins.len(), bnds, am, a2m, ibm, None, None);
             let rwm1 = if al_truthy(&(nth(2, r))) {
                 map_put(rwm, bn, xa_air_mk_blk(
                     xa_air_blk_id(blk),
@@ -4404,7 +4440,7 @@ fn xa_air_opt_l_cks_rpo(rpo: Val, cvec: Vec<Val>, idom: Val, cg: i64, bnds: Val,
             } else {
                 rwm
             };
-            xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, map_put(obm, b, nth(1, r)), rwm1)
+            xa_air_opt_l_cks_rpo(tail(rpo), cvec, idom, cg, bnds, am, a2m, map_put(obm, b, nth(1, r)), rwm1)
         }
     }
 }
@@ -4428,9 +4464,10 @@ pub fn xa_air_opt_loop_fold_cks_sar(cblks: Val, fh: Val, cgn: Val, cks: Val, vma
     if ((ck_set.len() < 2) || (!stringp(cgn))) {
         cblks
     } else {
-        let ms = xa_air_opt_l_cks_maps(cblks, HashMap::new(), HashMap::new());
-        let am = tail(ms);
-        let bnds = xa_air_opt_l_cks_bnds(cblks, ck_set, am, HashMap::new());
+        let ms = xa_air_opt_l_cks_maps(cblks, HashMap::new(), HashMap::new(), HashMap::new());
+        let am = nth(1, ms);
+        let a2m = nth(2, ms);
+        let bnds = xa_air_opt_l_cks_bnds(cblks, ck_set, am, a2m, HashMap::new());
         let ord = (if (bnds.len() == 0) { None } else { xa_air_opt_l_cks_fh0(cblks, fh, None, None) });
         if ord.is_none() {
             cblks
@@ -4442,7 +4479,7 @@ pub fn xa_air_opt_loop_fold_cks_sar(cblks: Val, fh: Val, cgn: Val, cks: Val, vma
                 cblks
             } else {
                 let pri = xa_air_opt_blks_pri(cvec, cidx);
-                let rwm = xa_air_opt_l_cks_rpo(nth(1, pri), cvec, nth(2, pri), cg, bnds, am, HashMap::new(), HashMap::new());
+                let rwm = xa_air_opt_l_cks_rpo(nth(1, pri), cvec, nth(2, pri), cg, bnds, am, a2m, HashMap::new(), HashMap::new());
                 if (rwm.len() == 0) {
                     cblks
                 } else {

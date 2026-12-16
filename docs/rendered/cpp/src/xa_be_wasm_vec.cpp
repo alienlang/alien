@@ -2267,47 +2267,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto m12b = al_if((al_equal(nm, "rt_b_spawn") || al_equal(nm, "rt_b_self") || al_equal(nm, "rt_b_make_pid")), [&]() { return al_put(m12, "has-pid", true); }, [&]() { return m12; });
     const auto m13 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")), [&]() { return xa_be_wasm_caps_all_subtypes(m12b); }, [&]() { return m12b; });
     if (al_truthy(xa_be_wasm_str_has_p(nm, "big")) ||
-      al_equal(nm, "rt_cstr_to_num") ||
-      al_equal(nm, "rt_i64_to_val") ||
-      al_equal(nm, "rt_u64_to_val") ||
-      al_equal(nm, "rt_w1d_u64_to_val") ||
-      al_equal(nm, "rt_w1d_i64_to_val") ||
-      al_equal(nm, "rt_w1d_i128_to_val") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "rt_b_u64")) ||
-      al_equal(nm, "rt_w1d_raws_at") ||
-      al_equal(nm, "rt_add2") ||
-      al_equal(nm, "rt_sub2") ||
-      al_equal(nm, "rt_mul2") ||
-      al_equal(nm, "rt_div2") ||
-      al_equal(nm, "rt_mod2") ||
-      al_equal(nm, "rt_add2_fold") ||
-      al_equal(nm, "rt_sub2_fold") ||
-      al_equal(nm, "rt_mul2_fold") ||
-      al_equal(nm, "rt_neg") ||
-      al_equal(nm, "rt_b_add") ||
-      al_equal(nm, "rt_b_sub") ||
-      al_equal(nm, "rt_b_mul") ||
-      al_equal(nm, "rt_b_int") ||
-      al_equal(nm, "rt_b_string_to_number") ||
-      al_equal(nm, "rt_b_f64_to_int") ||
-      al_equal(nm, "rt_b_f64_to_bits") ||
-      al_equal(nm, "rt_b_sys_time_ns") ||
-      al_equal(nm, "rt_b_bytes_u64_at") ||
-      al_equal(nm, "rt_b_bytes_i64_at") ||
-      al_equal(nm, "rt_b_bytes_xxh64") ||
-      al_equal(nm, "rt_b_i32_vec_sum") ||
-      al_equal(nm, "rt_b_i32_vec_dot") ||
-      al_equal(nm, "rt_vref_i64s") ||
-      al_equal(nm, "rt_ext_bytes_u64_at") ||
-      al_equal(nm, "rt_ext_bytes_i64_at") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
       al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")) ||
-      al_equal(nm, "rt_ffi_i64_to_val") ||
-      al_equal(nm, "rt_ffi_u64_to_val") ||
-      al_equal(nm, "rt_ffi_read_i64") ||
-      al_equal(nm, "rt_ffi_read_u64") ||
-      al_equal(nm, "rt_ffi_read_u64_be") ||
-      al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec"))) {
+      al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")) ||
+      al_truthy(xa_set_has(
+        nm,
+        " rt_cstr_to_num rt_i64_to_val rt_u64_to_val rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_i128_to_val rt_w1d_raws_at rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_neg rt_b_add rt_b_sub rt_b_mul rt_b_int rt_b_string_to_number rt_b_f64_to_int rt_b_f64_to_bits rt_b_sys_time_ns rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_xxh64 rt_b_i32_vec_sum rt_b_i32_vec_dot rt_vref_i64s rt_ext_bytes_u64_at rt_ext_bytes_i64_at rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_read_i64 rt_ffi_read_u64 rt_ffi_read_u64_be "
+      ))) {
       return al_put(m13, "has-big", true);
     } else {
       return m13;

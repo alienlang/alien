@@ -884,112 +884,16 @@ fun xaAirOptLSbposRtPureP(rtn: Any?): Any? {
 
 // Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
 fun xaAirOptLSbposSafeOpP(op: Any?): Any? {
-    if (op.size < 3L) {
-        return null
-    } else {
-        val c0 = charCodeAt(op, 0L)
-        val c2 = charCodeAt(op, 2L)
-        when {
-            c0 == 104L -> {
-                return (op == "h.const" || op == "h.refine" || op == "h.check" || op == "h.is" || op == "h.copy")
-            }
-            !(c0 == 108L) -> {
-                return null
-            }
-            c2 == 97L -> {
-                return (op == "l.add" || op == "l.add.ovf" || op == "l.and" || op == "l.alloc")
-            }
-            c2 == 98L -> {
-                return (op == "l.bits.f64" || op == "l.bitcast" || op == "l.bswap")
-            }
-            c2 == 99L -> {
-                return (op == "l.copy" ||
-                    op == "l.clz" ||
-                    op == "l.ctz" ||
-                    op == "l.cvt.f64.f32" ||
-                    op == "l.cvt.f32.f64" ||
-                    op == "l.cvt.f64.i64" ||
-                    op == "l.cvt.i64.f64")
-            }
-            c2 == 101L -> {
-                return op == "l.eq"
-            }
-            c2 == 102L -> {
-                return (op == "l.fix.word" ||
-                    op == "l.fadd" ||
-                    op == "l.fsub" ||
-                    op == "l.fmul" ||
-                    op == "l.fdiv" ||
-                    op == "l.feq" ||
-                    op == "l.flt" ||
-                    op == "l.fle" ||
-                    op == "l.fgt" ||
-                    op == "l.fge" ||
-                    op == "l.fne" ||
-                    op == "l.f64.to.i64" ||
-                    op == "l.f64.bits" ||
-                    op == "l.fmin" ||
-                    op == "l.fmax" ||
-                    op == "l.fcmp" ||
-                    op == "l.fsqrt" ||
-                    op == "l.ffloor" ||
-                    op == "l.fceil" ||
-                    op == "l.ftrunc" ||
-                    op == "l.fma" ||
-                    op == "l.fmsub")
-            }
-            c2 == 103L -> {
-                return (op == "l.gt" || op == "l.ge")
-            }
-            c2 == 105L -> {
-                return (op == "l.i64.to.ptr" || op == "l.i64.to.f64")
-            }
-            c2 == 108L -> {
-                return (op == "l.load" || op == "l.loadx" || op == "l.load.imm" || op == "l.lt" || op == "l.le")
-            }
-            c2 == 109L -> {
-                return (op == "l.mul" || op == "l.mul.ovf" || op == "l.memcpy")
-            }
-            c2 == 110L -> {
-                return (op == "l.ne" || op == "l.neg" || op == "l.not" || op == "l.nop")
-            }
-            c2 == 111L -> {
-                return op == "l.or"
-            }
-            c2 == 112L -> {
-                return (op == "l.ptr.to.i64" || op == "l.popcnt")
-            }
-            c2 == 115L -> {
-                return (op == "l.sub" ||
-                    op == "l.sub.ovf" ||
-                    op == "l.shl" ||
-                    op == "l.shr" ||
-                    op == "l.sar" ||
-                    op == "l.select" ||
-                    op == "l.sext" ||
-                    op == "l.store" ||
-                    op == "l.storex")
-            }
-            c2 == 116L -> {
-                return (op == "l.tag" || op == "l.tc.load" || op == "l.trunc")
-            }
-            c2 == 117L -> {
-                return (op == "l.untag" || op == "l.ult" || op == "l.ule" || op == "l.ugt" || op == "l.uge")
-            }
-            c2 == 118L -> {
-                return op == "l.val.bits"
-            }
-            c2 == 120L -> {
-                return op == "l.xor"
-            }
-            c2 == 122L -> {
-                return op == "l.zext"
-            }
-            else -> {
-                return null
-            }
-        }
-    }
+    return (stringp(op) &&
+        op.size >= 3L &&
+        run {
+            val c0 = charCodeAt(op, 0L)
+            (c0 == 108L || c0 == 104L)
+        } &&
+        (xaSetHas(
+            op,
+            " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "
+        )) != null)
 }
 
 // True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.

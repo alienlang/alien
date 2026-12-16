@@ -1496,196 +1496,25 @@ pub fn xa_air_ra_bridge_blk_param_vids_loop(blocks: Val, i: Val, n: Val, vmap: V
 
 /// Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
 pub fn xa_air_ra_bridge_is_h_gc_op_p(opstr: Val) -> Val {
-    (
-        (opstr == "h.cons") ||
-        (
-            (opstr == "h.vec.new") ||
-            (
-                (opstr == "h.vec.set") ||
-                (
-                    (opstr == "h.vec.set.reuse") ||
-                    (
-                        (opstr == "h.map.put") ||
-                        (
-                            (opstr == "h.map.put.reuse") ||
-                            (
-                                (opstr == "h.rev.reuse") ||
-                                (
-                                    (opstr == "h.str.cat") ||
-                                    (
-                                        (opstr == "h.struct.new") ||
-                                        (
-                                            (opstr == "h.clo.new") ||
-                                            (
-                                                (opstr == "h.f64.box") ||
-                                                (
-                                                    (opstr == "h.add") ||
-                                                    (
-                                                        (opstr == "h.sub") ||
-                                                        (
-                                                            (opstr == "h.mul") ||
-                                                            (
-                                                                (opstr == "h.div") ||
-                                                                (
-                                                                    (opstr == "h.mod") ||
-                                                                    (
-                                                                        (opstr == "h.equal") ||
-                                                                        (
-                                                                            (opstr == "l.alloc") ||
-                                                                            (
-                                                                                (opstr == "l.alloc.fill") ||
-                                                                                (
-                                                                                    (opstr == "h.car") ||
-                                                                                    (
-                                                                                        (opstr == "h.cdr") ||
-                                                                                        ((opstr == "h.vec.ref") || ((opstr == "h.map.get") || (opstr == "h.catch.exit")))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        opstr,
+        " h.cons h.vec.new h.vec.set h.vec.set.reuse h.map.put h.map.put.reuse h.rev.reuse h.str.cat h.struct.new h.clo.new h.f64.box h.add h.sub h.mul h.div h.mod h.equal l.alloc l.alloc.fill h.car h.cdr h.vec.ref h.map.get h.catch.exit "
     )
 }
 
 /// Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
 pub fn xa_air_ra_bridge_is_flag_def_op_p(opstr: Val) -> Val {
-    (
-        (opstr == "l.add.ovf") ||
-        (
-            (opstr == "l.sub.ovf") ||
-            (
-                (opstr == "l.mul.ovf") ||
-                (
-                    (opstr == "l.add.c") ||
-                    (
-                        (opstr == "l.sub.c") ||
-                        (
-                            (opstr == "l.eq") ||
-                            (
-                                (opstr == "l.ne") ||
-                                (
-                                    (opstr == "l.lt") ||
-                                    (
-                                        (opstr == "l.le") ||
-                                        (
-                                            (opstr == "l.gt") ||
-                                            (
-                                                (opstr == "l.ge") ||
-                                                (
-                                                    (opstr == "l.ult") ||
-                                                    (
-                                                        (opstr == "l.ule") ||
-                                                        (
-                                                            (opstr == "l.ugt") ||
-                                                            (
-                                                                (opstr == "l.uge") ||
-                                                                (
-                                                                    (opstr == "l.fcmp") ||
-                                                                    (
-                                                                        (opstr == "h.is") ||
-                                                                        (
-                                                                            (opstr == "h.null?") ||
-                                                                            (
-                                                                                (opstr == "h.lt") ||
-                                                                                (
-                                                                                    (opstr == "h.le") ||
-                                                                                    ((opstr == "h.gt") || ((opstr == "h.ge") || ((opstr == "h.eq") || (opstr == "h.ne"))))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        opstr,
+        " l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp h.is h.null? h.lt h.le h.gt h.ge h.eq h.ne "
     )
 }
 
 /// Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
 pub fn xa_air_ra_bridge_is_x64_2addr_p(opstr: Val) -> Val {
-    (
-        (opstr == "l.add") ||
-        (
-            (opstr == "l.sub") ||
-            (
-                (opstr == "l.and") ||
-                (
-                    (opstr == "l.or") ||
-                    (
-                        (opstr == "l.xor") ||
-                        (
-                            (opstr == "l.shl") ||
-                            (
-                                (opstr == "l.shr") ||
-                                (
-                                    (opstr == "l.sar") ||
-                                    (
-                                        (opstr == "l.add.ovf") ||
-                                        (
-                                            (opstr == "l.sub.ovf") ||
-                                            (
-                                                (opstr == "l.add.c") ||
-                                                (
-                                                    (opstr == "l.sub.c") ||
-                                                    (
-                                                        (opstr == "h.fx.add") ||
-                                                        (
-                                                            (opstr == "h.fx.sub") ||
-                                                            (
-                                                                (opstr == "h.fx.and") ||
-                                                                (
-                                                                    (opstr == "h.fx.or") ||
-                                                                    (
-                                                                        (opstr == "h.fx.xor") ||
-                                                                        (
-                                                                            (opstr == "l.fadd") ||
-                                                                            (
-                                                                                (opstr == "l.fsub") ||
-                                                                                ((opstr == "l.fmul") || ((opstr == "l.fdiv") || ((opstr == "l.fmin") || (opstr == "l.fmax"))))
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        opstr,
+        " l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax "
     )
 }
 

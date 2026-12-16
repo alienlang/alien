@@ -486,75 +486,9 @@ def xa_air_r16ds_pure_or_load_p(ins) -> bool:
         (
             (
                 lambda op:
-                    (
-                        al_equal(op, "l.fadd") or
-                        (
-                            al_equal(op, "l.fsub") or
-                            (
-                                al_equal(op, "l.fmul") or
-                                (
-                                    al_equal(op, "l.fdiv") or
-                                    (
-                                        al_equal(op, "l.fsqrt") or
-                                        (
-                                            al_equal(op, "l.fneg") or
-                                            (
-                                                al_equal(op, "l.fabs") or
-                                                (
-                                                    al_equal(op, "l.bitcast") or
-                                                    (
-                                                        al_equal(op, "l.load") or
-                                                        (
-                                                            al_equal(op, "v.load") or
-                                                            (
-                                                                al_equal(op, "v.add") or
-                                                                (
-                                                                    al_equal(op, "v.sub") or
-                                                                    (
-                                                                        al_equal(op, "v.mul") or
-                                                                        (
-                                                                            al_equal(op, "v.div") or
-                                                                            (
-                                                                                al_equal(op, "v.sqrt") or
-                                                                                (
-                                                                                    al_equal(op, "v.broadcast") or
-                                                                                    (
-                                                                                        al_equal(op, "v.pack") or
-                                                                                        (
-                                                                                            al_equal(op, "v.packh") or
-                                                                                            (
-                                                                                                al_equal(op, "v.extract") or
-                                                                                                (
-                                                                                                    al_equal(op, "l.add") or
-                                                                                                    (
-                                                                                                        al_equal(op, "l.sub") or
-                                                                                                        (
-                                                                                                            al_equal(op, "l.mul") or
-                                                                                                            (
-                                                                                                                al_equal(op, "l.sext") or
-                                                                                                                (al_equal(op, "l.zext") or (al_equal(op, "l.trunc") or al_equal(op, "h.const")))
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                    xa_set_has(
+                        op,
+                        " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fneg l.fabs l.bitcast l.load v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sext l.zext l.trunc h.const "
                     )
             )(str(xa_air_inst_op(ins)))
             if (xa_air_inst_attrs(ins) is None)
@@ -3051,31 +2985,10 @@ def xa_air_r17sf_fwd_iv(iv: list[Any], i: int, n: int, cur: int, vt, nn_m, def_m
                 else e1
             )
             return xa_air_r17sf_fwd_iv(iv, al_wrap((i + 1)), n, cur, vt, nn_m, def_m, idom, blks, nb, e2, sub_m, cons(ins, acc), chg)
-        elif (al_equal(op, "l.load") or
-            al_equal(op, "l.val.bits") or
-            al_equal(op, "l.fix.word") or
-            al_equal(op, "l.bitcast") or
-            al_equal(op, "l.add") or
-            al_equal(op, "l.sub") or
-            al_equal(op, "l.mul") or
-            al_equal(op, "l.sar") or
-            al_equal(op, "l.shl") or
-            al_equal(op, "l.sext") or
-            al_equal(op, "l.zext") or
-            al_equal(op, "l.trunc") or
-            al_equal(op, "l.and") or
-            al_equal(op, "l.or") or
-            al_equal(op, "l.xor") or
-            al_equal(op, "l.eq") or
-            al_equal(op, "l.ne") or
-            al_equal(op, "l.lt") or
-            al_equal(op, "l.le") or
-            al_equal(op, "l.gt") or
-            al_equal(op, "l.ge") or
-            al_equal(op, "l.ult") or
-            al_equal(op, "l.ule") or
-            al_equal(op, "l.select") or
-            al_equal(op, "h.const")):
+        elif al_truthy(xa_set_has(
+            op,
+            " l.load l.val.bits l.fix.word l.bitcast l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+        )):
             return xa_air_r17sf_fwd_iv(iv, al_wrap((i + 1)), n, cur, vt, nn_m, def_m, idom, blks, nb, ents, sub_m, cons(ins, acc), chg)
         else:
             return xa_air_r17sf_fwd_iv(iv, al_wrap((i + 1)), n, cur, vt, nn_m, def_m, idom, blks, nb, None, sub_m, cons(ins, acc), chg)

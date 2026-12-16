@@ -2816,6 +2816,21 @@
     (xa-be-x64-emit (list 220 b 8))
     (xa-be-x64-emit (list 217 a b))))
 
+;; Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
+(def- xa-be-x64-sdot-i8-sq (a hi-a tmp st)
+  (->> st
+    (xa-be-x64-emit (list 152 hi-a a))
+    (xa-be-x64-emit (list 218 a a))
+    (xa-be-x64-emit (list 220 a 8))
+    (xa-be-x64-emit (list 217 a a))
+    (xa-be-x64-emit (list 219 hi-a hi-a))
+    (xa-be-x64-emit (list 220 hi-a 8))
+    (xa-be-x64-emit (list 217 hi-a hi-a))
+    (xa-be-x64-emit (list 152 tmp a))
+    (xa-be-x64-emit (list 221 tmp hi-a 136))
+    (xa-be-x64-emit (list 221 a hi-a 221))
+    (xa-be-x64-emit (list 154 a tmp))))
+
 ;; Regroup four signed-byte products per output lane using two cross-register shuffles.
 (def- xa-be-x64-sdot-i8 (a b hi-a hi-b st)
   (->> st
@@ -2875,20 +2890,25 @@
          (xm (at fr 25))
          (used (if free15 (xa-be-x64-sdot-used-xmms xm 0 (if (vecp xm) (vec-len xm) 0) 0) 65535))
          (pool '(15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0))
+         (sq-p (and i8-p (equal a b)))
          (ra (xa-be-x64-sdot-pick pool avoid used))
          (rb (xa-be-x64-sdot-pick pool (cons ra avoid) used))
          (ha (if i8-p (xa-be-x64-sdot-pick pool (cons rb (cons ra avoid)) used) nil))
-         (hb (if i8-p (xa-be-x64-sdot-pick pool (cons ha (cons rb (cons ra avoid))) used) nil))
-         (temps (if i8-p (list ra rb ha hb) (list ra rb)))
+         (hb (if (and i8-p (not sq-p)) (xa-be-x64-sdot-pick pool (cons ha (cons rb (cons ra avoid))) used) nil))
+         (temps (cond (sq-p (list ra rb ha)) (i8-p (list ra rb ha hb)) (t (list ra rb))))
          (saves (xa-be-x64-sdot-saves temps free15 used nil))
          (nb (fx* (xa-list-len saves) 16))
          (s00 (if (fx> nb 0)
                 (->> st (xa-be-x64-emit (list 12 4 nb)) (xa-be-x64-sdot-save saves 0 t))
                 st))
-         (s0 (->> s00
-               (xa-be-x64-load-op-xmm a ra lm vm fr dm)
-               (xa-be-x64-load-op-xmm b rb lm vm fr dm)))
-         (s1 (if i8-p (xa-be-x64-sdot-i8 ra rb ha hb s0) (xa-be-x64-emit (list 217 ra rb) s0)))
+         (s0 (if sq-p
+               (xa-be-x64-load-op-xmm a ra lm vm fr dm s00)
+               (->> s00
+                 (xa-be-x64-load-op-xmm a ra lm vm fr dm)
+                 (xa-be-x64-load-op-xmm b rb lm vm fr dm))))
+         (s1 (cond (sq-p (xa-be-x64-sdot-i8-sq ra ha rb s0))
+                   (i8-p (xa-be-x64-sdot-i8 ra rb ha hb s0))
+                   (t (xa-be-x64-emit (list 217 ra rb) s0))))
          (s2 (->> s1
                (xa-be-x64-load-op-xmm acc rb lm vm fr dm)
                (xa-be-x64-emit (list 154 ra rb))
