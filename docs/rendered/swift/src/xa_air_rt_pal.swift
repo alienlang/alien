@@ -5161,7 +5161,6 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
         ["attrs", "noguard"],
         [
             "impl",
-            ["static", ["ret"]],
             ["windows", ["ret"]],
             ["wasm32", ["ret"]],
             [
@@ -5352,7 +5351,6 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
         ["attrs", "noguard"],
         [
             "impl",
-            ["static", ["ret"]],
             ["windows", ["ret"]],
             ["wasm32", ["ret"]],
             [

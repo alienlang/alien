@@ -5980,7 +5980,6 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
       sexp(
         al_sym("impl"),
-        sexp(al_sym("static"), sexp(al_sym("ret"), int64_t{0})),
         sexp(al_sym("windows"), sexp(al_sym("ret"), int64_t{0})),
         sexp(al_sym("wasm32"), sexp(al_sym("ret"), int64_t{0})),
         sexp(
@@ -6098,7 +6097,6 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
       sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
       sexp(
         al_sym("impl"),
-        sexp(al_sym("static"), sexp(al_sym("ret"), int64_t{0})),
         sexp(al_sym("windows"), sexp(al_sym("ret"), int64_t{0})),
         sexp(al_sym("wasm32"), sexp(al_sym("ret"), int64_t{0})),
         sexp(
@@ -6753,7 +6751,6 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
     sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
       al_sym("impl"),
-      sexp(al_sym("static"), sexp(al_sym("ret"))),
       sexp(al_sym("windows"), sexp(al_sym("ret"))),
       sexp(al_sym("wasm32"), sexp(al_sym("ret"))),
       sexp(

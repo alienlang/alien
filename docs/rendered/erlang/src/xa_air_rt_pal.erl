@@ -4766,7 +4766,6 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
             [attrs, noguard],
             [
                 impl,
-                [static, [ret]],
                 [windows, [ret]],
                 [wasm32, [ret]],
                 [
@@ -4940,7 +4939,6 @@ xa_air_rt_pal_lib_exit_trim_routines() ->
             [attrs, noguard],
             [
                 impl,
-                [static, [ret]],
                 [windows, [ret]],
                 [wasm32, [ret]],
                 [

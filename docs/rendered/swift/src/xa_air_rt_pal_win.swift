@@ -2740,7 +2740,6 @@ func xaAirRtPalDarwinReuseRoutines() -> Any? {
             ["attrs", "noguard", "no-tc"],
             [
                 "impl",
-                ["static", ["ret", 0]],
                 ["windows", ["ret", 0]],
                 ["wasm32", ["ret", 0]],
                 [
@@ -2786,7 +2785,6 @@ func xaAirRtPalDarwinReuseRoutines() -> Any? {
             ["attrs", "noguard", "no-tc"],
             [
                 "impl",
-                ["static", ["ret", 0]],
                 ["windows", ["ret", 0]],
                 ["wasm32", ["ret", 0]],
                 [
@@ -3072,7 +3070,6 @@ func xaAirRtPalLibTrimRoutines() -> Any? {
             ["attrs", "noguard"],
             [
                 "impl",
-                ["static", ["ret"]],
                 ["windows", ["ret"]],
                 ["wasm32", ["ret"]],
                 [

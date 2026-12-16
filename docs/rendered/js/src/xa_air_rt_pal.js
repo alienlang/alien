@@ -6996,7 +6996,7 @@ function xaAirRtPalLibExitTrimRoutines() {
         ]
       ]
     ]
-  ], [sym("routine"), "rt_lib_exit_maybe_trim_slow", null, sym("->"), null, [sym("attrs"), sym("noguard")], [sym("impl"), [sym("static"), [sym("ret")]], [sym("windows"), [sym("ret")]], [sym("wasm32"), [sym("ret")]], [
+  ], [sym("routine"), "rt_lib_exit_maybe_trim_slow", null, sym("->"), null, [sym("attrs"), sym("noguard")], [sym("impl"), [sym("windows"), [sym("ret")]], [sym("wasm32"), [sym("ret")]], [
     sym("portable"),
     [
       sym("let*"),
@@ -7304,7 +7304,6 @@ function xaAirRtPalLibExitTrimRoutines() {
     [sym("attrs"), sym("noguard")],
     [
       sym("impl"),
-      [sym("static"), [sym("ret")]],
       [sym("windows"), [sym("ret")]],
       [sym("wasm32"), [sym("ret")]],
       [
