@@ -6861,7 +6861,7 @@ def xa_air_rt_pal_lib_exit_trim_routines():
                 ]
             ]
         ]
-    ], [sym("routine"), "rt_lib_exit_maybe_trim_slow", None, sym("->"), None, [sym("attrs"), sym("noguard")], [sym("impl"), [sym("static"), [sym("ret")]], [sym("windows"), [sym("ret")]], [sym("wasm32"), [sym("ret")]], [sym("portable"), [
+    ], [sym("routine"), "rt_lib_exit_maybe_trim_slow", None, sym("->"), None, [sym("attrs"), sym("noguard")], [sym("impl"), [sym("windows"), [sym("ret")]], [sym("wasm32"), [sym("ret")]], [sym("portable"), [
         sym("let*"),
         [
             [
@@ -7166,7 +7166,6 @@ def xa_air_rt_pal_lib_exit_trim_routines():
         [sym("attrs"), sym("noguard")],
         [
             sym("impl"),
-            [sym("static"), [sym("ret")]],
             [sym("windows"), [sym("ret")]],
             [sym("wasm32"), [sym("ret")]],
             [

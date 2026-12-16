@@ -2181,9 +2181,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_obj_x64_impl_static_arm_p(auto arms) {
   if (al_is_null(arms)) {
     return nullptr;
-  } else if (al_is_pair(al_head(arms)) &&
-    al_is_sym(al_head(al_head(arms))) &&
-    al_equal(al_string_downcase(al_str(al_head(al_head(arms)))), "static")) {
+  } else if (al_is_pair(al_head(arms)) && al_eq(al_head(al_head(arms)), al_sym("static"))) {
     return true;
   } else {
     return xa_obj_x64_impl_static_arm_p(al_tail(arms));
@@ -2200,9 +2198,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto rem = al_tail(stk);
     if (!al_is_pair(x)) {
       return xa_obj_x64_has_static_impl_p(rem);
-    } else if (al_is_sym(al_head(x)) &&
-      al_equal(al_string_downcase(al_str(al_head(x))), "impl") &&
-      al_truthy(xa_obj_x64_impl_static_arm_p(al_tail(x)))) {
+    } else if (al_eq(al_head(x), al_sym("impl")) && al_truthy(xa_obj_x64_impl_static_arm_p(al_tail(x)))) {
       return true;
     } else {
       return xa_obj_x64_has_static_impl_p(al_cons(al_head(x), al_cons(al_tail(x), rem)));

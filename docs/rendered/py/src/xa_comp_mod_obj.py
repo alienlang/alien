@@ -1172,9 +1172,7 @@ def xa_obj_x64_compact_stubs_live(alts, rt_fns, ref_m, seen, acc):
 def xa_obj_x64_impl_static_arm_p(arms):
     if (arms is None):
         return None
-    elif (pairp(head(arms)) and
-        symbolp(head(head(arms))) and
-        al_equal(string_downcase(str(head(head(arms)))), "static")):
+    elif (pairp(head(arms)) and al_eq(head(head(arms)), sym("static"))):
         return True
     else:
         return xa_obj_x64_impl_static_arm_p(tail(arms))
@@ -1189,9 +1187,7 @@ def xa_obj_x64_has_static_impl_p(stk):
         rem = tail(stk)
         if (not pairp(x)):
             return xa_obj_x64_has_static_impl_p(rem)
-        elif (symbolp(head(x)) and
-            al_equal(string_downcase(str(head(x))), "impl") and
-            al_truthy(xa_obj_x64_impl_static_arm_p(tail(x)))):
+        elif (al_eq(head(x), sym("impl")) and al_truthy(xa_obj_x64_impl_static_arm_p(tail(x)))):
             return True
         else:
             return xa_obj_x64_has_static_impl_p(cons(head(x), cons(tail(x), rem)))

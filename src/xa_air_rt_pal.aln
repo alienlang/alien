@@ -2234,7 +2234,7 @@
       ->
       ()
       (attrs noguard)
-      (impl (static (ret))
+      (impl
         (windows (ret))
         (wasm32 (ret))
         (portable
@@ -2286,7 +2286,7 @@
       ->
       ()
       (attrs noguard)
-      (impl (static (ret))
+      (impl
         (windows (ret))
         (wasm32 (ret))
         (portable
