@@ -1564,6 +1564,221 @@
                                      (ode/ode-opts-full 1.0e-9 1.0e-12 100000 inf 0.0 0.0)) 160 4 986
                     '(5493099326541214453 5500911697156737761 5472204187519800703)))))
 
+;; Specialized 2D RODAS3 witness whose M = 2I - J overflows u11 to -Inf during 2x2 LU elimination.
+(ost/define-rosenbrock-jac-2d reg-ros2d-lu-ovf (t y0 y1)
+  ((f64+ (f64* 1.0e308 y0) (f64* -1.0e308 y1))
+   (f64+ (f64* 1.0e308 y0) (f64* 1.0e308 y1)))
+  (1.0e308 -1.0e308 1.0e308 1.0e308))
+
+;; Specialized 2D RODAS3 witness with constant unit derivative for large-t0 min-step floor parity.
+(ost/define-rosenbrock-jac-2d reg-ros2d-const1 (t y0 y1)
+  (1.0 0.0)
+  (0.0 0.0 0.0 0.0))
+
+;; Specialized 2D RODAS3 witness whose stiff transient shrinks h below 1e-300 mid-run.
+(ost/define-rosenbrock-jac-2d reg-ros2d-midsub (t y0 y1)
+  ((f64* -1.0e305 y0) 0.0)
+  (-1.0e305 0.0 0.0 0.0))
+
+;; Specialized 2D RODAS3 witness with fast stiff decay for large-t0 rejection-below-min-step check.
+(ost/define-rosenbrock-jac-2d reg-ros2d-stiff10 (t y0 y1)
+  ((f64* -1.0e10 y0) 0.0)
+  (-1.0e10 0.0 0.0 0.0))
+
+;; Direct ode_rk/define-rk45-3d witness with stiff scale and h ~ 1e-161 where unscaled (ee/s)^2 overflows.
+(ork/define-rk45-3d reg-ork3d-scale (t y0 y1 y2)
+  ((f64* -1.0e159 y0) 0.0 0.0))
+
+;; Direct ode_rk/define-rk45-3d witness whose third lane decays into subnormals under atol = 0.
+(ork/define-rk45-3d reg-ork3d-subdecay (t y0 y1 y2)
+  ((f64- 0.0 y0) 0.0 (f64* -1000.0 y2)))
+
+;; Verifies n=2, 3 (u11, u12 and u22 pivots), 4 (pivot and off-diagonal) RODAS3 and define-rosenbrock-jac-2d reject
+;; overflowing LU entries before stage solves (nfev = 2).
+(def reg-rodas-lu-overflow () -> bool
+  (let* ((o (ode/ode-opts-full 1.0e-6 1.0e-9 5 (inf) 1.0 0.0))
+         (te (f64-vec-from-list (list 1.0)))
+         (j2 (f64-vec-from-list (list 1.0e308 -1.0e308 1.0e308 1.0e308)))
+         (f2 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+               (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                 (f64-vec-from-list (list (f64+ (f64* 1.0e308 a) (f64* -1.0e308 b))
+                                          (f64+ (f64* 1.0e308 a) (f64* 1.0e308 b)))))))
+         (y2 (f64-vec-from-list (list 1.0e-20 1.0e-20)))
+         (j3 (f64-vec-from-list (list 1.0e308 -1.0e308 0.0 1.0e308 1.0e308 0.0 0.0 0.0 0.0)))
+         (f3 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+               (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                 (f64-vec-from-list (list (f64+ (f64* 1.0e308 a) (f64* -1.0e308 b))
+                                          (f64+ (f64* 1.0e308 a) (f64* 1.0e308 b)) 0.0)))))
+         (y3 (f64-vec-from-list (list 1.0e-20 1.0e-20 0.0)))
+         (j3-u22 (f64-vec-from-list (list 0.0 0.0 0.0 0.0 1.0e308 -1.0e308 0.0 1.0e308 1.0e308)))
+         (f3-u22 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                   (let ((b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
+                     (f64-vec-from-list (list 0.0 (f64+ (f64* 1.0e308 b) (f64* -1.0e308 c))
+                                              (f64+ (f64* 1.0e308 b) (f64* 1.0e308 c)))))))
+         (y3-u22 (f64-vec-from-list (list 0.0 1.0e-20 1.0e-20)))
+         (j3-u12 (f64-vec-from-list (list 1.0e308 0.0 -1.0e308 1.0e308 0.0 1.0e308 0.0 0.0 0.0)))
+         (f3-u12 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                   (let ((a (f64-vec-ref y 0)) (c (f64-vec-ref y 2)))
+                     (f64-vec-from-list (list (f64+ (f64* 1.0e308 a) (f64* -1.0e308 c))
+                                              (f64+ (f64* 1.0e308 a) (f64* 1.0e308 c)) 0.0)))))
+         (y3-u12 (f64-vec-from-list (list 1.0e-20 0.0 1.0e-20)))
+         (j4 (f64-vec-from-list (list 1.0e308 -1.0e308 0.0 0.0 1.0e308 1.0e308 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (f4 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+               (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                 (f64-vec-from-list (list (f64+ (f64* 1.0e308 a) (f64* -1.0e308 b))
+                                          (f64+ (f64* 1.0e308 a) (f64* 1.0e308 b)) 0.0 0.0)))))
+         (y4 (f64-vec-from-list (list 1.0e-20 1.0e-20 0.0 0.0)))
+         (j4-off (f64-vec-from-list (list 1.0e308 0.0 -1.0e308 0.0 1.0e308 0.0 1.0e308 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (f4-off (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                   (let ((a (f64-vec-ref y 0)) (c (f64-vec-ref y 2)))
+                     (f64-vec-from-list (list (f64+ (f64* 1.0e308 a) (f64* -1.0e308 c))
+                                              (f64+ (f64* 1.0e308 a) (f64* 1.0e308 c)) 0.0 0.0)))))
+         (y4-off (f64-vec-from-list (list 1.0e-20 0.0 1.0e-20 0.0)))
+         (rej? (lambda ((r (res/Result ode/OdeResult str))) -> bool
+                 (match r
+                   ((res/Err _e) nil)
+                   ((res/Ok res0)
+                    (and (fx= (ode/oderesult-status res0) 1)
+                         (fx= (ode/oderesult-naccept res0) 0)
+                         (fx= (ode/oderesult-nreject res0) 5)
+                         (fx= (ode/oderesult-nfev res0) 2)))))))
+    (and (rej? (ode/ode-rosenbrock-jac f2 (lambda ((tt f64) (y f64-vec)) -> f64-vec j2) 0.0 1.0 y2 te o))
+         (rej? (reg-ros2d-lu-ovf 0.0 1.0 y2 te o))
+         (rej? (ode/ode-rosenbrock-jac f3 (lambda ((tt f64) (y f64-vec)) -> f64-vec j3) 0.0 1.0 y3 te o))
+         (rej? (ode/ode-rosenbrock-jac f3-u22 (lambda ((tt f64) (y f64-vec)) -> f64-vec j3-u22) 0.0 1.0 y3-u22 te o))
+         (rej? (ode/ode-rosenbrock-jac f3-u12 (lambda ((tt f64) (y f64-vec)) -> f64-vec j3-u12) 0.0 1.0 y3-u12 te o))
+         (rej? (ode/ode-rosenbrock-jac f4 (lambda ((tt f64) (y f64-vec)) -> f64-vec j4) 0.0 1.0 y4 te o))
+         (rej? (ode/ode-rosenbrock-jac f4-off (lambda ((tt f64) (y f64-vec)) -> f64-vec j4-off) 0.0 1.0 y4-off te o)))))
+
+;; Verifies RODAS3 (n=1, 2, 3 and define-rosenbrock-jac-2d) lifts non-rejected h0 to min-step at large t0,
+;; stops with status 2 when max-step lies below min-step, and does not clamp rejected steps back up to min-step.
+(def reg-rodas-large-t0-minstep () -> bool
+  (let* ((t0 1.0e11)
+         (t1 (f64+ 1.0e11 10.0))
+         (o (ode/ode-opts 1.0e-6 1.0e-9))
+         (om (ode/ode-opts-full 1.0e-6 1.0e-9 100 1.0e-10 0.0 0.0))
+         (orj (ode/ode-opts-full 1.0e-12 1.0e-12 100 (inf) 1.0e-3 0.0))
+         (te0 (f64-vec-make 0 0.0))
+         (te1 (f64-vec-from-list (list t1)))
+         (f1 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 1.0)))
+         (f2 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list 1.0 0.0))))
+         (f3 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list 1.0 0.0 0.0))))
+         (fs2 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list (f64* -1.0e10 (f64-vec-ref y 0)) 0.0))))
+         (js2 (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list -1.0e10 0.0 0.0 0.0))))
+         (ys2 (f64-vec-from-list (list 1.0 0.0)))
+         (ok10? (lambda ((r (res/Result ode/OdeResult str)) (dim i64)) -> bool
+                  (match r
+                    ((res/Err _e) nil)
+                    ((res/Ok res0)
+                     (let* ((yv (ode/oderesult-y res0)) (off (fx- (f64-vec-len yv) dim)))
+                       (and (fx= (ode/oderesult-status res0) 0) (fx>= off 0)
+                            (near (f64-vec-ref yv off) 10.0 1.0e-11)))))))
+         (cap2? (lambda ((r (res/Result ode/OdeResult str))) -> bool
+                  (match r
+                    ((res/Err _e) nil)
+                    ((res/Ok res0) (and (fx= (ode/oderesult-status res0) 2) (fx= (ode/oderesult-naccept res0) 0))))))
+         (rej2? (lambda ((r (res/Result ode/OdeResult str))) -> bool
+                  (match r
+                    ((res/Err _e) nil)
+                    ((res/Ok res0) (and (fx= (ode/oderesult-status res0) 2) (fx> (ode/oderesult-nreject res0) 0)))))))
+    (and (ok10? (ode/ode-rosenbrock f1 t0 t1 (f64-vec-make 1 0.0) te0 o) 1)
+         (ok10? (ode/ode-rosenbrock f2 t0 t1 (f64-vec-make 2 0.0) te0 o) 2)
+         (ok10? (ode/ode-rosenbrock f3 t0 t1 (f64-vec-make 3 0.0) te0 o) 3)
+         (ok10? (reg-ros2d-const1 t0 t1 (f64-vec-make 2 0.0) te1 o) 2)
+         (cap2? (ode/ode-rosenbrock f1 t0 t1 (f64-vec-make 1 0.0) te0 om))
+         (cap2? (reg-ros2d-const1 t0 t1 (f64-vec-make 2 0.0) te1 om))
+         (rej2? (ode/ode-rosenbrock-jac fs2 js2 t0 t1 ys2 te1 orj))
+         (rej2? (reg-ros2d-stiff10 t0 t1 ys2 te1 orj)))))
+
+;; Verifies define-rosenbrock-jac-2d matches ode-rosenbrock-jac when stiff rejections shrink h below 1e-300 mid-run,
+;; and ros-loop2 maps a NaN step cap directly to non-finite status 3 with zero LU/RHS evaluations.
+(def reg-rodas-2d-midrun-subnormal () -> bool
+  (let* ((f (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list (f64* -1.0e305 (f64-vec-ref y 0)) 0.0))))
+         (jf (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-from-list (list -1.0e305 0.0 0.0 0.0))))
+         (y0 (f64-vec-from-list (list 1.0 0.0)))
+         (te (f64-vec-from-list (list 1.0e-299)))
+         (o (ode/ode-opts-full 1.0e-12 1.0e-12 500 (inf) 1.0e-299 0.0))
+         (rg (ode/ode-rosenbrock-jac f jf 0.0 1.0e-299 y0 te o))
+         (rm (reg-ros2d-midsub 0.0 1.0e-299 y0 te o))
+         (nan (f64/ 0.0 0.0))
+         (st-nan (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 24 0.0)
+                   10 1.0) 11 1.0e-6) 12 1.0e-9) 13 nan) 14 5.0) 22 0.1))
+         (zf (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 2 0.0)))
+         (zj (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 4 0.0)))
+         (st-out (ost/ros-2d-sub-continue zf zj st-nan))
+         (ok-nan
+           (and (f64= (f64-vec-ref st-out 15) 3.0)
+                (f64= (f64-vec-ref st-out 16) 0.0)
+                (f64= (f64-vec-ref st-out 18) 0.0))))
+    (and ok-nan
+         (match rg
+           ((res/Err _e) nil)
+           ((res/Ok og)
+            (match rm
+              ((res/Err _e) nil)
+              ((res/Ok om)
+               (and (fx> (ode/oderesult-naccept om) 100)
+                    (fx= (ode/oderesult-status om) (ode/oderesult-status og))
+                    (fx= (ode/oderesult-naccept om) (ode/oderesult-naccept og))
+                    (fx= (ode/oderesult-nreject om) (ode/oderesult-nreject og))
+                    (fx= (ode/oderesult-nfev om) (ode/oderesult-nfev og))
+                    (fx= (ode/oderesult-njev om) (ode/oderesult-njev og))
+                    (fx= (ode/oderesult-nlu om) (ode/oderesult-nlu og))))))))))
+
+;; Verifies exported ode_stiff/ros-cbrt handles zero (preserving -0.0 sign), negatives, infinities and NaN.
+(def reg-rodas-cbrt-domain () -> bool
+  (let ((pinf (inf)) (ninf (f64- 0.0 (inf))) (nan (f64/ 0.0 0.0)))
+    (and (f64= (ost/ros-cbrt 0.0) 0.0)
+         (f64> (f64/ 1.0 (ost/ros-cbrt 0.0)) 0.0)
+         (f64= (ost/ros-cbrt -0.0) 0.0)
+         (f64< (f64/ 1.0 (ost/ros-cbrt -0.0)) 0.0)
+         (near (ost/ros-cbrt -8.0) -2.0 1.0e-15)
+         (near (ost/ros-cbrt -27.0) -3.0 1.0e-15)
+         (near (ost/ros-cbrt 8.0) 2.0 1.0e-15)
+         (f64= (ost/ros-cbrt pinf) pinf)
+         (f64= (ost/ros-cbrt ninf) ninf)
+         (let ((cn (ost/ros-cbrt nan))) (not (f64= cn cn))))))
+
+;; Verifies exported ode_rk/rk45-3d-err2 and ode_rk/define-rk45-3d handle extreme scales and atol = 0 subnormal decay.
+(def reg-ork-3d-err2-scale () -> bool
+  (let* ((y0 (f64-vec-from-list (list 1.0 0.0 0.0)))
+         (te (f64-vec-from-list (list 1.0e-160)))
+         (o (ode/ode-opts-full 1.0e-12 1.0e-12 200 (inf) 1.0e-161 0.0))
+         (o0 (ode/ode-opts-full 1.0e-12 0.0 200 (inf) 1.0e-161 0.0))
+         (r (reg-ork3d-scale 0.0 1.0e-160 y0 te o))
+         (r0 (reg-ork3d-scale 0.0 1.0e-160 y0 te o0))
+         (ok-pos
+           (match r
+             ((res/Err _e) nil)
+             ((res/Ok res0)
+              (and (fx= (ode/oderesult-status res0) 0)
+                   (near (f64-vec-ref (ode/oderesult-y res0) 0) 0.9048374180359595 1.0e-10)))))
+         (ok-at0
+           (match r0
+             ((res/Err _e) nil)
+             ((res/Ok res0)
+              (and (fx= (ode/oderesult-status res0) 0)
+                   (fx= (ode/oderesult-naccept res0) 7)
+                   (near (f64-vec-ref (ode/oderesult-y res0) 0) 0.9048374180359595 1.0e-10)))))
+         (e-hostile1 (ork/rk45-3d-err2 1.0e-300 1.0e10 0.0 0.0 1.0e-300 1.0 1.0))
+         (e-hostile2 (ork/rk45-3d-err2 1.0e-300 1.0e-10 0.0 0.0 1.0e-320 1.0 1.0))
+         (e-hostile3 (ork/rk45-3d-err2 1.0e-200 1.0e-200 0.0 0.0 1.0e-310 1.0 1.0))
+         (ok-hostile
+           (and (near (f64/ e-hostile1 3.333333333333333e19) 1.0 1.0e-12)
+                (near (f64/ e-hostile2 3.333333333333333e19) 1.0 1.0e-4)
+                (near-rel e-hostile3 3.333333333333333e-181 1.0e-12)))
+         (odz (ode/ode-opts-full 1.0e-6 0.0 20000 (inf) 0.0 0.0))
+         (rdz (reg-ork3d-subdecay 0.0 1.0 (f64-vec-from-list (list 1.0 1.0 1.0)) (f64-vec-from-list (list 1.0)) odz))
+         (ok-dz
+           (match rdz
+             ((res/Err _e) nil)
+             ((res/Ok res0)
+              (and (fx= (ode/oderesult-status res0) 0)
+                   (fx< (ode/oderesult-naccept res0) 5000)
+                   (near (f64-vec-ref (ode/oderesult-y res0) 0) 0.36787944117144233 1.0e-5)
+                   (f64= (f64-vec-ref (ode/oderesult-y res0) 2) 0.0))))))
+    (and ok-pos ok-at0 ok-hostile ok-dz)))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1628,5 +1843,10 @@
                     (tally "quad-avx-asym-bisect" (reg-quad-avx-asym-bisect))
                     (tally "sparse-iter-mixed-scale" (reg-sparse-iter-mixed-scale))
                     (tally "sparse-iter-huge-rhs-range" (reg-sparse-iter-huge-rhs-range))
-                    (tally "ode-3d-hot-clamp-regimes" (reg-ode-3d-hot-clamp-regimes)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=63 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ode-3d-hot-clamp-regimes" (reg-ode-3d-hot-clamp-regimes))
+                    (tally "rodas-lu-overflow" (reg-rodas-lu-overflow))
+                    (tally "rodas-large-t0-minstep" (reg-rodas-large-t0-minstep))
+                    (tally "rodas-2d-midrun-subnormal" (reg-rodas-2d-midrun-subnormal))
+                    (tally "rodas-cbrt-domain" (reg-rodas-cbrt-domain))
+                    (tally "ork-3d-err2-scale" (reg-ork-3d-err2-scale)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=68 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
