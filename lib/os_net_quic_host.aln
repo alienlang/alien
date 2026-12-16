@@ -199,15 +199,15 @@
             (not (qa/os-net-quic-flag-p pkt-phase))
             (fx< trunc-pn 0) (fx> trunc-pn 65535) (fx> (len hdr) 255))
       (res/Err "ERR_ARG")
-      (let* ((sb (strbuf-new (fx+ 5 (fx+ (len hdr) (len ct)))))
-             (sb (strbuf-push-byte! sb space))
-             (sb (strbuf-push-byte! sb pkt-phase))
-             (sb (strbuf-push-byte! sb (fxand (fxshr trunc-pn 8) 255)))
-             (sb (strbuf-push-byte! sb (fxand trunc-pn 255)))
-             (sb (strbuf-push-byte! sb (len hdr)))
-             (sb (strbuf-push-str! sb hdr))
-             (sb (strbuf-push-str! sb ct)))
-        (res/Ok (strbuf-to-str sb)))))
+      (let* (((sb0 !strbuf) (strbuf-new (fx+ 5 (fx+ (len hdr) (len ct)))))
+             ((sb1 !strbuf) (strbuf-push-byte! sb0 space))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 pkt-phase))
+             ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxand (fxshr trunc-pn 8) 255)))
+             ((sb4 !strbuf) (strbuf-push-byte! sb3 (fxand trunc-pn 255)))
+             ((sb5 !strbuf) (strbuf-push-byte! sb4 (len hdr)))
+             ((sb6 !strbuf) (strbuf-push-str! sb5 hdr))
+             ((sb7 !strbuf) (strbuf-push-str! sb6 ct)))
+        (res/Ok (strbuf-to-str sb7)))))
 
   ;; Feed a bounded list of packed RX datagrams through os-net-quic-on-datagram on bound peer.
   (def- pump-rx-pkts ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (peer-ip str) (peer-port i64)
@@ -292,7 +292,7 @@
                                      (cons (cons ":path" eff-path) extra))))))))))
 
   ;; Concatenate payload bytes from all decoded H3FrmData frames in fs.
-  (def- collect-h3-data ((fs (list h3/H3Frame)) (sb strbuf)) -> str
+  (def- collect-h3-data ((fs (list h3/H3Frame)) (sb !strbuf)) -> str
     (if (null fs)
       (strbuf-to-str sb)
       (match (car fs)
