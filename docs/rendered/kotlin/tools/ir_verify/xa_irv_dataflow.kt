@@ -3582,7 +3582,7 @@ fun xavAmirCopyEq(n: Long, nb: Long, bmap: XaiBlkVec, imap: XaiInstVec, llist: L
 
 // Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 // scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-private fun xavFxSlotSkipP(ins: List<Any?>, tr: Long): Boolean {
+fun xavFxSlotSkipP(ins: List<Any?>, tr: Long): Boolean {
     when (ins.first) {
         1L, 2L, 4L, 14L, 15L, 16L, 38L, 40L, 42L, 44L, 56L, 120L, 135L, 143L, 148L, 163L, 187L, 245L, 246L, 247L, 261L -> {
             val d = nth(1L, ins)
@@ -3712,11 +3712,11 @@ fun xavFxGuardSlot(imap: XaiInstVec, s: Long, e: Long): XaiIntList {
             if (tr < 0L || tr == 5L || !((killM and xavBitm(tr)) == 0L)) {
                 return null
             } else {
-                val prev = imap[(k - 1L).toInt()]
-                if (prev.first == 25L && nth(1L, prev) == tr && (k - 2L) >= s) {
-                    val r2 = nth(2L, prev)
-                    val s1 = xavFxGuardSlotScan(imap, s, k - 2L, tr, null)
-                    val s2 = if (numberp(r2) && !(r2 == 5L) && !(r2 == tr)) xavFxGuardSlotScan(imap, s, k - 2L, r2, null) else null
+                val (oi, _ekm, killed) = xavFxGuardFindOr(imap, s, k - 1L, tr, 0L, null)
+                if (oi >= s && (oi - 1L) >= s) {
+                    val r2 = nth(2L, imap[oi.toInt()])
+                    val s1 = xavFxGuardSlotScan(imap, s, oi - 1L, tr, killed)
+                    val s2 = if (numberp(r2) && !(r2 == 5L) && !(r2 == tr)) xavFxGuardSlotScan(imap, s, oi - 1L, r2, killed) else null
                     when {
                         (s1 != null && s2 != null && !(s1 == s2)) -> {
                             return listOf(s1, s2)
@@ -3858,23 +3858,19 @@ fun xavFxFlagSlotEdge(imap: XaiInstVec, s: Long, e: Long, l2b: XaiStrIntMap, fal
 // Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
 // `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 private fun xavFxGuardMask(imap: XaiInstVec, s: Long, k: Long, reg: Long, killM: Long, eq0: Any?): Long {
-    val km = (65535L xor killM) and 65535L
-    if ((k - 1L) >= s &&
-        run {
-            val p = imap[(k - 1L).toInt()]
-            (p.first == 25L && nth(1L, p) == reg)
-        }) {
-        val p = imap[(k - 1L).toInt()]
-        val r2 = nth(2L, p)
-        val vids = xavVidSimLoop(imap, s, k - 1L, xavEqToVids(eq0, 0L, emptyMap()), 16L)
-        val v1 = vids.getOrDefault(reg, reg)
-        val v2 = vids.getOrDefault(r2, r2)
-        return xavVidMatchMaskLoop(vids, v1, v2, 0L, 0L) and km
-    } else {
-        val vids = xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0L, emptyMap()), 16L)
-        val v1 = vids.getOrDefault(reg, reg)
-        return xavVidMatchMaskLoop(vids, v1, v1, 0L, 0L) and km
+    val vk = xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0L, emptyMap()), 16L)
+    val m0 = xavVidMatchMaskLoop(vk, vk.getOrDefault(reg, reg), vk.getOrDefault(reg, reg), 0L, 0L)
+    val (oi, ekm, _killed) = xavFxGuardFindOr(imap, s, k - 1L, reg, 0L, null)
+    val m1 = run {
+        if (oi < s) {
+            0L
+        } else {
+            val vids = xavVidSimLoop(imap, s, oi, xavEqToVids(eq0, 0L, emptyMap()), 16L)
+            val r2 = nth(2L, imap[oi.toInt()])
+            xavVidMatchMaskLoop(vids, vids.getOrDefault(reg, reg), vids.getOrDefault(r2, r2), 0L, 0L) and ((65535L xor ekm) and 65535L)
+        }
     }
+    return (m0 or m1) and ((65535L xor killM) and 65535L)
 }
 
 // Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every

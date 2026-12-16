@@ -6637,7 +6637,8 @@ export function xavAirNegativeTests(): unknown {
       xavAirNegRtPreserveCases(),
       xavAirNegLeafCases(),
       xavAirNegNilmCases(),
-      xavAirNegStrEqCases()
+      xavAirNegStrEqCases(),
+      xavAirNegOrSpillCases()
     ],
     null
   );
