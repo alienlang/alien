@@ -202,9 +202,14 @@
                         (list "b" 1 (list 8 2) (s-zeros 32))
                         (list "c" 8 (list 32 2) (s-zeros 68)))))
 
-;; n zero bytes.
+;; Returns a string of n zero bytes using O(log n) doubling.
 (def- s-zeros ((n i64)) -> str
-  (if (fx<= n 0) "" (cat (bytes-byte 0) (s-zeros (fx- n 1)))))
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) (bytes-byte 0))
+    (t (let* ((half (s-zeros (fx/ n 2)))
+              (doubled (cat half half)))
+         (if (fx= (fxand n 1) 1) (cat doubled (bytes-byte 0)) doubled)))))
 
 ;; Next Park-Miller state in [1, 2^31 - 2] (products stay far inside the 61-bit fixnums).
 (def- lcg ((s i64)) -> i64
@@ -428,18 +433,82 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Rejects any --rt-bin=* equals-form token in raw argv before runtime-flag stripping.
+(def- reject-rt-bin-eq! ((args (list str))) -> bool
+  (cond
+    ((null args) t)
+    ((strx/starts-with (car args) "--rt-bin=") (error (cat "unknown argument: " (car args))))
+    (t (reject-rt-bin-eq! (cdr args)))))
+
+;; Drops Alien runtime flags (--call, --args, --gc-size, --bench, --gc-stats, --profile) before parsing.
+(def- drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((equal (car args) "--") (append (reverse acc) (cdr args)))
+    ((and (or (equal (car args) "--call") (equal (car args) "--args")
+              (equal (car args) "--gc-size") (equal (car args) "--bench"))
+          (pairp (cdr args))
+          (fx> (len (car (cdr args))) 0)
+          (not (strx/starts-with (car (cdr args)) "-")))
+     (drop-runtime-flags (cdr (cdr args)) acc))
+    ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+    (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+;; Strictly parses optional --rt-bin from argv, rejecting duplicates, empty/flag-like values, and unknown flags.
+(def- parse-test-rt-flag ((args (list str)) (seen (? str))) -> (? str)
+  (cond
+    ((null args) seen)
+    ((equal (car args) "--rt-bin")
+     (cond
+       ((not (null seen)) (error "--rt-bin given more than once"))
+       ((or (null (cdr args)) (fx= (len (car (cdr args))) 0) (strx/starts-with (car (cdr args)) "-"))
+        (error "--rt-bin requires a non-empty executable path"))
+       (t (parse-test-rt-flag (cdr (cdr args)) (car (cdr args))))))
+    (t (error (cat "unknown argument: " (car args))))))
+
+;; Reads the highest-precedence set runtime env var; nil if all 3 are unset, or raises if explicitly empty.
+(def- resolve-rt-env-opt! () -> (? str) !exec
+  (let* ((a (sh/getenv "ALIEN_ML_RT"))
+         (b (if (stringp a) a (sh/getenv "ALIEN_TEST_RT_BIN")))
+         (v (if (stringp b) b (sh/getenv "ALIEN_ML_RT_BIN"))))
+    (cond
+      ((null v) nil)
+      ((fx= (len v) 0) (error "explicit runtime env override is empty"))
+      (t v))))
+
+;; Resolves and validates --rt-bin or env overrides (failing closed on bad flags, empty env, or unusable path).
+(def- resolve-rt-env! () -> str (!io !fs-ro !exec)
+  (let* ((raw (sys-argv))
+         (tail-argv (if (pairp raw) (cdr raw) nil))
+         (_no-eq (reject-rt-bin-eq! tail-argv))
+         (argv (drop-runtime-flags tail-argv nil))
+         (flag-rt (parse-test-rt-flag argv nil))
+         (env-rt (if (not (null flag-rt)) flag-rt (resolve-rt-env-opt!))))
+    (cond
+      ((null env-rt) "")
+      ((and (sh/file-p env-rt) (sh/exec-p env-rt)) env-rt)
+      (t (error (cat "specified runtime binary is missing or not executable: " env-rt))))))
+
 ;; Runs every section; prints M14_QDECODE_HARDENING_PASSED on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
-  (let* ((dir (sh/mktemp-dir "m14-qd-harden."))
-         (_c (c-harnesses! dir))
+  (let* ((env-rt (resolve-rt-env!))
          (_g (gguf-hostile!))
-         (sess (ok! "rt-start" (rt/rt-start (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)) "cpu")))
-         (_l (loader-cases! sess dir))
-         (_d (greedy-cases! sess))
-         (_m (ckpt-mmap-guard-cases! sess dir))
-         (left (active sess))
-         (_s (ok! "rt-stop" (rt/rt-stop sess))))
-    (check (cat "no leaked daemon handles (active_handles=" left ")") (equal left "0"))
-    (sh/rm-rf dir)
-    (print "M14_QDECODE_HARDENING_PASSED")
-    0))
+         (dir (sh/mktemp-dir "m14-qd-harden."))
+         (res
+           (xa-try
+             (lambda ()
+               (let* ((_c (c-harnesses! dir))
+                      (rt-bin (if (fx> (len env-rt) 0) env-rt
+                                (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+                      (sess (ok! "rt-start" (rt/rt-start rt-bin "cpu")))
+                      (_l (loader-cases! sess dir))
+                      (_d (greedy-cases! sess))
+                      (_m (ckpt-mmap-guard-cases! sess dir))
+                      (left (active sess))
+                      (_s (ok! "rt-stop" (rt/rt-stop sess))))
+                 (check (cat "no leaked daemon handles (active_handles=" left ")") (equal left "0"))
+                 (print "M14_QDECODE_HARDENING_PASSED")
+                 0))))
+         (_rm (sh/rm-rf dir)))
+    (if (and (vecp res) (eq (at res 0) 'ok)) (at res 1)
+      (error (cat "M14_QDECODE_HARDENING FAILED: " (format-sexp res))))))

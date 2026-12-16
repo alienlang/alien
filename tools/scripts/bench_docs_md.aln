@@ -1750,18 +1750,17 @@
            (stor-win (and (pos-int-p lb) (pos-int-p min-lb) (pos-int-p fp32-b)
                           (= lb min-lb) (< lb fp32-b)))
            (tps-str (if (pos-f64-p tps) (ml-bold-if (ml-fmt-tps tps) tps-win) "n/a"))
-           (metric (if (and (pos-f64-p ttft) (pos-f64-p tpot) (pos-f64-p tps))
-                     (cat (fmt2 ttft) " ms TTFT / " (fmt2 tpot) " ms TPOT (" tps-str ")")
+           (ttft-str (if (pos-f64-p ttft) (cat (fmt2 ttft) " ms") "n/a"))
+           (tpot-str (if (pos-f64-p tpot) (cat (fmt2 tpot) " ms") "n/a"))
+           (wt-str (if (pos-int-p lb)
+                     (let ((kbs (if (null (int->finite-f64-opt lb))
+                                  (cat (fmt-int-compact lb) " B")
+                                  (ml-fmt-kib lb))))
+                       (ml-bold-if kbs stor-win))
                      "n/a"))
-           (stor (if (pos-int-p lb)
-                   (let* ((kbs (if (null (int->finite-f64-opt lb))
-                                 (cat (fmt-int-compact lb) " B")
-                                 (ml-fmt-kib lb)))
-                          (raw (if (and (pos-f64-p cx) (f64< cx 1.0e9))
-                                 (cat kbs " (" (fmt2 cx) "x)")
-                                 kbs)))
-                     (ml-bold-if raw stor-win))
-                   "n/a"))
+           (cx-str (if (and (pos-f64-p cx) (f64< cx 1.0e9))
+                     (ml-bold-if (cat (fmt2 cx) "x") stor-win)
+                     "n/a"))
            (note2 (cond
                     ((not (null note)) note)
                     ((and (pos-int-p lb) (pos-int-p fp32-b) (< lb fp32-b))
@@ -1773,8 +1772,11 @@
                        (if (null pct) "Quantized weights" (cat pct " smaller linear weights"))))
                     (t "n/a"))))
       (md-bullet-group label
-        (list (cons "Metric" metric)
-              (cons "Storage / Speedup" stor)
+        (list (cons "TTFT" ttft-str)
+              (cons "TPOT" tpot-str)
+              (cons "Decode" tps-str)
+              (cons "Weights" wt-str)
+              (cons "Compression" cx-str)
               (cons "Notes" note2)))))
 
   ;; Finds the smallest positive integer in a list of optional integers, or nil if none exist.
@@ -1786,26 +1788,36 @@
           (ml-min-pos-int-loop (cdr xs) v)
           (ml-min-pos-int-loop (cdr xs) best)))))
 
-  ;; Builds the optional Markdown metadata footer line for ML_BENCH_TABLE using only fields present in ml.
-  (def- build-ml-table-footer (cpu threads iters commit inf-peak zero-leaks)
-    (let* ((d3 (if (fx> (len commit) 0) (list (cat "commit `" commit "`")) nil))
-           (d2 (if (not (null iters)) (cons (cat "median of `" (str iters) "` runs") d3) d3))
+  ;; Formats the trial-count clause describing per-mode, fork, and radix/spec sampling.
+  (def- ml-inf-trial-clause (iters fork-n)
+    (cond
+      ((and (not (null iters)) (pos-int-p fork-n) (> fork-n 1))
+       (cat "per-mode median of `" (str iters) "` runs, fork median of `" (str fork-n) "` trials; radix/spec rows are single-trial"))
+      ((not (null iters))
+       (cat "per-mode median of `" (str iters) "` runs; radix/fork/spec rows are single-trial"))
+      (t nil)))
+
+  ;; Builds the optional Markdown metadata footer lines for ML_BENCH_TABLE (one metric per line).
+  (def- build-ml-table-footer (cpu threads iters fork-n commit inf-peak zero-leaks)
+    (let* ((d3 (if (fx> (len commit) 0) (list "provenance in `bench/ml/results.json`") nil))
+           (tc (ml-inf-trial-clause iters fork-n))
+           (d2 (if (not (null tc)) (cons tc d3) d3))
            (d1 (if (not (null threads)) (cons (cat "`" (str threads) "` threads") d2) d2))
            (host-seg
              (cond
                ((and (fx> (len cpu) 0) (not (null d1)))
-                (cat "Host: `" cpu "` (" (string-join d1 ", ") ")"))
-               ((fx> (len cpu) 0) (cat "Host: `" cpu "`"))
-               ((not (null d1)) (cat "Config: " (string-join d1 ", ")))
+                (cat "- **Host:** `" cpu "` (" (string-join d1 ", ") ")"))
+               ((fx> (len cpu) 0) (cat "- **Host:** `" cpu "`"))
+               ((not (null d1)) (cat "- **Config:** " (string-join d1 ", ")))
                (t nil)))
-           (p3 (if zero-leaks (list "active handles after all benchmarks: `0` (0 leaks)") nil))
+           (p3 (if zero-leaks (list "- **Active handles after all benchmarks:** `0` (0 leaks)") nil))
            (p2 (if (pos-int-p inf-peak)
-                 (cons (cat "peak inference tensor pool: `" (ml-table-mem inf-peak) "`") p3)
+                 (cons (cat "- **Peak inference tensor pool:** `" (ml-table-mem inf-peak) "`") p3)
                  p3))
            (parts (if (null host-seg) p2 (cons host-seg p2))))
       (if (null parts)
         nil
-        (cat "*" (string-join parts "; ") ".*"))))
+        (string-join parts "\n"))))
 
   ;; Formats an Alien-vs-PyTorch training workload as a nested Markdown bullet group with automatic winner bolding.
   (def- ml-train-row (lbl pt-hdr al-v pt-v al-txt pt-txt cmp-txt al-mem pt-mem)
@@ -1924,9 +1936,12 @@
   (def- build-ml-inf-table (ml)
     (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
            (threads (get-ml-meta-int-opt ml "threads"))
-           (iters (get-ml-meta-int-opt ml "iters"))
-           (commit (get-ml-meta-str ml "alien_commit" ""))
+           (iters (let ((tr (get-ml-inf-trials ml))) (if (not (null tr)) tr (get-ml-meta-int-opt ml "iters"))))
            (inf (j/jget-map ml "inference" (map)))
+           (inf-prov-sha (conc-safe-str (jget-raw (j/jget-map inf "provenance" (map)) "git_commit") ""))
+           (commit (if (and (fx> (len inf-prov-sha) 0) (not (equal inf-prov-sha "unknown")))
+                     (if (fx> (len inf-prov-sha) 9) (sub inf-prov-sha 0 9) inf-prov-sha)
+                     (get-ml-meta-str ml "alien_commit" "")))
            (mdl (j/jget-map inf "model" (map)))
            (arch (conc-safe-str (jget-raw mdl "arch") "llama"))
            (nlayers (valid-nonneg-int (jget-raw mdl "n_layers")))
@@ -1942,10 +1957,8 @@
            (rc-ptok (get-ml-inf-int ml "radix_prefix_cache" "prefix_tokens"))
            (rc-win (conc-beats-p rc-cold rc-warm))
            (rc-slow (conc-beats-p rc-warm rc-cold))
-           (rc-met (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm))
-                     (cat (ml-bold-if (cat (fmt2 rc-cold) " ms") rc-slow) " cold -> "
-                          (ml-bold-if (cat (fmt2 rc-warm) " ms") rc-win) " warm TTFT")
-                     "n/a"))
+           (rc-cold-s (if (pos-f64-p rc-cold) (ml-bold-if (cat (fmt2 rc-cold) " ms") rc-slow) "n/a"))
+           (rc-warm-s (if (pos-f64-p rc-warm) (ml-bold-if (cat (fmt2 rc-warm) " ms") rc-win) "n/a"))
            (rc-note (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm))
                       (cond
                         (rc-win
@@ -1961,24 +1974,24 @@
            (fk-sh (get-ml-inf-int ml "fork_rollouts" "shared_tokens"))
            (fk-win (conc-beats-p fk-ind fk-frk))
            (fk-slow (conc-beats-p fk-frk fk-ind))
-           (fk-met (if (and (pos-f64-p fk-ind) (pos-f64-p fk-frk))
-                     (cat (ml-bold-if (cat (fmt2 fk-ind) " ms") fk-slow) " indep -> "
-                          (ml-bold-if (cat (fmt2 fk-frk) " ms") fk-win) " fork")
-                     "n/a"))
+           (fk-ind-s (if (pos-f64-p fk-ind) (ml-bold-if (cat (fmt2 fk-ind) " ms") fk-slow) "n/a"))
+           (fk-frk-s (if (pos-f64-p fk-frk) (ml-bold-if (cat (fmt2 fk-frk) " ms") fk-win) "n/a"))
            (sp-ref (get-ml-inf-f64 ml "speculative_decode" "fp32_ref_ms"))
            (sp-ms (get-ml-inf-f64 ml "speculative_decode" "spec_ms"))
            (sp-k (get-ml-inf-int ml "speculative_decode" "draft_k"))
            (sp-toks (get-ml-inf-int ml "speculative_decode" "tokens"))
            (sp-win (conc-beats-p sp-ref sp-ms))
            (sp-slow (conc-beats-p sp-ms sp-ref))
-           (sp-met (if (and (pos-f64-p sp-ms) (pos-f64-p sp-ref))
-                     (cat (ml-bold-if (cat (fmt2 sp-ms) " ms") sp-win) " vs "
-                          (ml-bold-if (cat (fmt2 sp-ref) " ms") sp-slow) " FP32 ref"
-                          (if (pos-int-p sp-toks) (cat " (" (str sp-toks) " tok)") ""))
-                     "n/a"))
+           (sp-ms-s (if (pos-f64-p sp-ms)
+                      (cat (ml-bold-if (cat (fmt2 sp-ms) " ms") sp-win)
+                           (if (pos-int-p sp-toks) (cat " (" (str sp-toks) " tok)") ""))
+                      "n/a"))
+           (sp-ref-s (if (pos-f64-p sp-ref) (ml-bold-if (cat (fmt2 sp-ref) " ms") sp-slow) "n/a"))
            (sp-par-tri (jget-bool-tri (j/jget-map inf "speculative_decode" (map)) "exact_parity"))
            (sp-note (cond
-                      ((eq sp-par-tri 'true) "Exact speculative-decode parity verified")
+                      ((eq sp-par-tri 'true)
+                       (if sp-slow "Exact speculative-decode parity verified (Active WIP)"
+                         "Exact speculative-decode parity verified"))
                       ((eq sp-par-tri 'false) "Parity not verified")
                       (t "n/a")))
            (inf-peak (valid-nonneg-int (jget-raw inf "peak_bytes")))
@@ -1986,7 +1999,8 @@
            (mdl-tag (if (and (pos-int-p nlayers) (pos-int-p dmodel))
                       (cat "`" arch "`, " (str nlayers) "L / `d=" (str dmodel) "`")
                       (cat "`" arch "`")))
-           (foot (build-ml-table-footer cpu threads iters commit inf-peak zero-leaks))
+           (fk-n (get-ml-inf-int ml "fork_rollouts" "n_trials"))
+           (foot (build-ml-table-footer cpu threads iters fk-n commit inf-peak zero-leaks))
            (t2-core (list
                       ""
                       (cat "#### Alien-ML Quantized Inference, Radix Prefix Cache & CoW Fork (" mdl-tag ")")
@@ -1997,22 +2011,25 @@
                       (ml-inf-mode-row ml "q4_g32" "Q4_G32" b-fp32 best-tps min-lb nil)
                       (md-bullet-group
                         (cat "Radix Prefix Cache (" (str (if (pos-int-p rc-ptok) rc-ptok 32)) "-tok prefix)")
-                        (list (cons "Metric" rc-met)
-                              (cons "Storage / Speedup" (ml-inf-speedup-cell rc-cold rc-warm rc-win))
+                        (list (cons "Cold TTFT" rc-cold-s)
+                              (cons "Warm TTFT" rc-warm-s)
+                              (cons "Speedup" (ml-inf-speedup-cell rc-cold rc-warm rc-win))
                               (cons "Notes" rc-note)))
                       (md-bullet-group
                         (cat "CoW Fork Rollouts ("
                              (str (if (pos-int-p fk-g) fk-g 4)) "x"
                              (str (if (pos-int-p fk-nt) fk-nt 8)) " tok"
                              (if (pos-int-p fk-sh) (cat ", " (str fk-sh) " shared") "") ")")
-                        (list (cons "Metric" fk-met)
-                              (cons "Storage / Speedup" (ml-inf-speedup-cell fk-ind fk-frk fk-win))
+                        (list (cons "Independent" fk-ind-s)
+                              (cons "Fork" fk-frk-s)
+                              (cons "Speedup" (ml-inf-speedup-cell fk-ind fk-frk fk-win))
                               (cons "Notes" "Copy-on-write KV sharing")))
                       (md-bullet-group
                         (cat "Speculative Decode (Q4 draft `k="
                              (str (if (pos-int-p sp-k) sp-k 4)) "` -> FP32)")
-                        (list (cons "Metric" sp-met)
-                              (cons "Storage / Speedup" (ml-inf-speedup-cell sp-ref sp-ms sp-win))
+                        (list (cons "Speculative" sp-ms-s)
+                              (cons "FP32 ref" sp-ref-s)
+                              (cons "Speedup" (ml-inf-speedup-cell sp-ref sp-ms sp-win))
                               (cons "Notes" sp-note))))))
       (if (null foot) t2-core (append t2-core (list "" foot)))))
 
@@ -2169,6 +2186,11 @@
            (cat prefix "Alien-ML benchmarks ran with no speedups over " pt-lbl "; see the chart above for full per-workload numbers."))
           (t (string-join bullets "\n"))))))
 
+  ;; Formats clause strings as Markdown sub-bullets (keeping every generated line well under 350 chars).
+  (def- ml-bullet-clauses ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (ml-bullet-clauses (cdr xs) (cons (cat "- " (car xs) ".") acc))))
+
   ;; Builds the Alien-only quantized inference summary block (ML_INFER_SUMMARY) for docs/ML-GUIDE.md and docs/benchmarks.md.
   (def build-ml-infer-summary (ml)
     (let* ((cpu (get-ml-meta-str ml "host_cpu" ""))
@@ -2216,7 +2238,13 @@
            (has-any (or (not (null (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4
                                                        rc-cold rc-warm fk-ind fk-frk))))
                         (pos-int-p b-fp32) (pos-int-p b-q8) (pos-int-p b-vnni) (pos-int-p b-q4)))
-           (count-part (if (not (null trials)) (cat "median of `" (str trials) "` trials per mode") nil))
+           (fk-n (get-ml-inf-int ml "fork_rollouts" "n_trials"))
+           (count-part (cond
+                         ((and (not (null trials)) (pos-int-p fk-n) (> fk-n 1))
+                          (cat "per-mode median of `" (str trials) "` trials, fork median of `" (str fk-n) "` trials; radix/spec rows are single-trial"))
+                         ((not (null trials))
+                          (cat "per-mode median of `" (str trials) "` trials; radix/fork/spec rows are single-trial"))
+                         (t nil)))
            (prefix (build-ml-summary-prefix cpu threads count-part zero-leaks)))
       (cond
         ((not has-any)
@@ -2225,8 +2253,8 @@
          (cat prefix "Alien-ML quantized inference settings ran with no speedups over the FP32 and uncached baselines; see the chart and table above for full numbers."))
         (t (cat prefix
                 (if (fx> (len prefix) 0) "in " "In ")
-                "quantized inference (Alien-only settings), Alien-ML "
-                (ml-join-clauses inf-parts) ".")))))
+                "quantized inference (Alien-only settings), Alien-ML:\n\n"
+                (string-join (ml-bullet-clauses inf-parts nil) "\n"))))))
 
   ;; Uppercases ASCII a-z bytes in a short backend tag (e.g. "cpu" -> "CPU").
   (def- ml-ascii-upper-loop (txt i n acc)
