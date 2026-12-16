@@ -1069,7 +1069,7 @@ private func xaAcrDioPoolLineReadiness() -> Any? {
                         ["!=", ["call", "rt_acr_dio_cancelled", "job"], 0],
                         ["progn", ["set!", "rc", 0], ["break"]]
                     ],
-                    ["store", "i32", ["i64->ptr", "pfd"], 0, ["trunc", "i32", "fd"]],
+                    ["$x51", "pfd", 0, ["trunc", "i32", "fd"]],
                     ["store", "i16", ["i64->ptr", "pfd"], 4, ["trunc", "i16", "events"]],
                     ["store", "i16", ["i64->ptr", "pfd"], 6, ["trunc", "i16", 0]],
                     ["$x3", ["i64->ptr", "ts"], 0, 0, 8, 20000000],
@@ -1192,7 +1192,7 @@ private func xaAcrDioPoolLineReadiness() -> Any? {
                             "m",
                             1
                         ],
-                        ["store-rel", "i64", ["i64->ptr", "cell"], 0, "m"]
+                        ["$x48", "cell", 0, "m"]
                     ]
                 ],
                 ["call-void", "rt_spin_unlock", "lk"],
@@ -1254,7 +1254,7 @@ private func xaAcrDioPoolLines() -> Any? {
             [
                 "if",
                 ["==", "ctx", 0],
-                ["store", "i64", ["i64->ptr", ["sym-addr", "rt_rl_stdin_poison"]], 0, 1],
+                ["$x45", ["sym-addr", "rt_rl_stdin_poison"], 0, 1],
                 [
                     "let",
                     [["sp", "ptr", ["i64->ptr", ["+", ["sym-addr", "rt_proc_tab"], ["shl", ["and", "ctx", 63], 5]]]]],
@@ -1278,16 +1278,11 @@ private func xaAcrDioPoolLines() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            [
-                "$x11",
-                ["and", [">=", "sb_rem", 0], ["u>", 65536, "sb_rem"]],
-                ["store", "i64", ["i64->ptr", "job"], 88, 2],
-                ["ret"]
-            ],
+            ["$x11", ["and", [">=", "sb_rem", 0], ["u>", 65536, "sb_rem"]], ["$x45", "job", 88, 2], ["ret"]],
             [
                 "let",
                 [["buf", "i64", ["call", "rt_w1s_mmap_anon", 65536, 0]]],
-                ["$x11", ["<=", "buf", 0], ["store", "i64", ["i64->ptr", "job"], 88, 1], ["ret"]],
+                ["$x11", ["<=", "buf", 0], ["$x45", "job", 88, 1], ["ret"]],
                 [
                     "$x9",
                     ["cap", 65536, "n", 0, "got", 0, "lim", 0],
@@ -1310,7 +1305,7 @@ private func xaAcrDioPoolLines() -> Any? {
                                     "$x11",
                                     ["and", [">=", "sb_rem", 0], ["u>", ["+", "cap", "ncap"], "sb_rem"]],
                                     ["sys-void", "munmap", "buf", "cap"],
-                                    ["store", "i64", ["i64->ptr", "job"], 88, 2],
+                                    ["$x45", "job", 88, 2],
                                     ["ret"]
                                 ],
                                 [
@@ -1320,7 +1315,7 @@ private func xaAcrDioPoolLines() -> Any? {
                                         "$x11",
                                         ["<=", "nbuf", 0],
                                         ["sys-void", "munmap", "buf", "cap"],
-                                        ["store", "i64", ["i64->ptr", "job"], 88, 1],
+                                        ["$x45", "job", 88, 1],
                                         ["ret"]
                                     ],
                                     ["call-void", "rt_acr_dio_memcpy", "nbuf", "buf", "n"],
@@ -1369,7 +1364,7 @@ private func xaAcrDioPoolLines() -> Any? {
                         ["==", "lim", 3],
                         ["sys-void", "munmap", "buf", "cap"],
                         ["call-void", "rt_acr_dio_rl_poison", "ctx"],
-                        ["store", "i64", ["i64->ptr", "job"], 88, 3],
+                        ["$x45", "job", 88, 3],
                         ["ret"]
                     ],
                     ["if", ["==", "lim", 4], ["set!", "got", 0]],
@@ -1659,7 +1654,7 @@ private func xaAcrDioPoolExecFailure() -> Any? {
                     ["or", ["<=", "ob", 0], ["<=", "eb", 0]],
                     ["if", [">", "ob", 0], ["sys-void", "munmap", "ob", 65536]],
                     ["if", [">", "eb", 0], ["sys-void", "munmap", "eb", 65536]],
-                    ["store", "i64", ["i64->ptr", "job"], 88, 1],
+                    ["$x45", "job", 88, 1],
                     ["ret"]
                 ],
                 [
@@ -2018,7 +2013,7 @@ private func xaAcrDioPoolChildState() -> Any? {
                 "$x8",
                 ["act", ["load", "i64", ["i64->ptr", "job"], 8], "mlk", ["+", "act", 64], "marked", 0],
                 ["call-void", "rt_spin_lock", "mlk"],
-                ["store-rel", "i64", ["i64->ptr", "job"], 120, "pid"],
+                ["$x48", "job", 120, "pid"],
                 ["$x15", ["==", ["load-acq", "i64", ["i64->ptr", "act"], 192], 2], "marked", 1],
                 ["call-void", "rt_spin_unlock", "mlk"],
                 ["if", ["!=", "marked", 0], ["sys-void", "kill", "pid", 9]],
@@ -2044,7 +2039,7 @@ private func xaAcrDioPoolChildState() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            ["store-rel", "i64", ["i64->ptr", "job"], 120, -1],
+            ["$x48", "job", 120, -1],
             [
                 "$x9",
                 ["act", ["load", "i64", ["i64->ptr", "job"], 8]],
@@ -2072,8 +2067,8 @@ private func xaAcrDioPoolChildState() -> Any? {
                     "impl",
                     [
                         "apple",
-                        ["store", "i32", ["i64->ptr", "si"], 0, ["trunc", "i32", 0]],
-                        ["store", "i32", ["i64->ptr", "si"], 12, ["trunc", "i32", 0]],
+                        ["$x51", "si", 0, ["trunc", "i32", 0]],
+                        ["$x51", "si", 12, ["trunc", "i32", 0]],
                         [
                             "$x9",
                             ["nh", ["call", "rt_pal_waitid_exited_nowait_nohang", "pid", "si"]],
@@ -2101,7 +2096,7 @@ private func xaAcrDioPoolChildState() -> Any? {
                     ],
                     [
                         "portable",
-                        ["store", "i32", ["i64->ptr", "si"], 0, ["trunc", "i32", 0]],
+                        ["$x51", "si", 0, ["trunc", "i32", 0]],
                         [
                             "$x9",
                             ["nh", ["sys", "waitid", 1, "pid", "si", 16777221, 0]],
@@ -2415,16 +2410,16 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                         "$x11",
                         ["!=", ["load", "i64", ["i64->ptr", "sp_i"], 0], "hi"],
                         ["call-void", "rt_w1s_proc_unlock"],
-                        ["store", "i64", ["i64->ptr", "job"], 88, 5],
+                        ["$x45", "job", 88, 5],
                         ["ret"]
                     ],
                     [
                         "$x9",
                         ["old_fd", ["$x6", "sp_i", 16]],
-                        ["store", "i64", ["i64->ptr", "sp_i"], 16, -1],
+                        ["$x45", "sp_i", 16, -1],
                         ["call-void", "rt_w1s_proc_unlock"],
                         ["if", [">=", "old_fd", 0], ["sys-void", "close", "old_fd"]],
-                        ["store", "i64", ["i64->ptr", "job"], 88, 0],
+                        ["$x45", "job", 88, 0],
                         ["ret"]
                     ]
                 ],
@@ -2433,19 +2428,13 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                     "$x11",
                     ["!=", ["load", "i64", ["i64->ptr", "sp_i"], 0], "hi"],
                     ["call-void", "rt_w1s_proc_unlock"],
-                    ["store", "i64", ["i64->ptr", "job"], 88, 5],
+                    ["$x45", "job", 88, 5],
                     ["ret"]
                 ],
                 [
                     "$x9",
                     ["fd", ["$x6", "sp_i", 16], "pid", ["$x6", "sp_i", 8]],
-                    [
-                        "$x11",
-                        ["<", "fd", 0],
-                        ["call-void", "rt_w1s_proc_unlock"],
-                        ["store", "i64", ["i64->ptr", "job"], 88, 1],
-                        ["ret"]
-                    ],
+                    ["$x11", ["<", "fd", 0], ["call-void", "rt_w1s_proc_unlock"], ["$x45", "job", 88, 1], ["ret"]],
                     [
                         "let",
                         [["dupfd", "i64", ["sys", "fcntl", "fd", 1030, 0]]],
@@ -2453,7 +2442,7 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                             "$x11",
                             ["<", "dupfd", 0],
                             ["call-void", "rt_w1s_proc_unlock"],
-                            ["store", "i64", ["i64->ptr", "job"], 88, 1],
+                            ["$x45", "job", 88, 1],
                             ["ret"]
                         ],
                         [
@@ -2477,7 +2466,7 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                                 0,
                                 -1
                             ],
-                            ["store", "i64", ["i64->ptr", "job"], 88, ["if", ["<", "rc", 0], 1, 0]],
+                            ["$x45", "job", 88, ["if", ["<", "rc", 0], 1, 0]],
                             [
                                 "$x11",
                                 ["!=", ["call", "rt_acr_dio_cancelled", "job"], 0],
@@ -2513,24 +2502,18 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                     "$x11",
                     ["!=", ["load", "i64", ["i64->ptr", "sp_i"], 0], "hi"],
                     ["call-void", "rt_w1s_proc_unlock"],
-                    ["store", "i64", ["i64->ptr", "job"], 88, 5],
+                    ["$x45", "job", 88, 5],
                     ["ret"]
                 ],
                 [
                     "$x9",
                     ["fd", ["$x6", "sp_i", 24], "pid", ["$x6", "sp_i", 8]],
-                    [
-                        "$x11",
-                        ["<", "fd", 0],
-                        ["call-void", "rt_w1s_proc_unlock"],
-                        ["store", "i64", ["i64->ptr", "job"], 88, 1],
-                        ["ret"]
-                    ],
+                    ["$x11", ["<", "fd", 0], ["call-void", "rt_w1s_proc_unlock"], ["$x45", "job", 88, 1], ["ret"]],
                     [
                         "$x11",
                         ["!=", ["shr", "fd", 32], 0],
                         ["call-void", "rt_w1s_proc_unlock"],
-                        ["store", "i64", ["i64->ptr", "job"], 88, 3],
+                        ["$x45", "job", 88, 3],
                         ["ret"]
                     ],
                     [
@@ -2540,7 +2523,7 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                             "$x11",
                             ["<", "dupfd", 0],
                             ["call-void", "rt_w1s_proc_unlock"],
-                            ["store", "i64", ["i64->ptr", "job"], 88, 1],
+                            ["$x45", "job", 88, 1],
                             ["ret"]
                         ],
                         [
@@ -2583,7 +2566,7 @@ private func xaAcrDioPoolProcPipes() -> Any? {
                                 ],
                                 ["$x3", ["i64->ptr", "job"], 56, 0, 64, 0, 72, 0, 80, 0],
                                 ["call-void", "rt_acr_dio_cancel_proc", "job", "hi"],
-                                ["store", "i64", ["i64->ptr", "job"], 88, 6]
+                                ["$x45", "job", 88, 6]
                             ]
                         ]
                     ]
@@ -2667,7 +2650,7 @@ private func xaAcrDioPoolProcWait() -> Any? {
                     "e0",
                     ["load", "i64", ["i64->ptr", "job"], 88]
                 ],
-                ["store", "i64", ["i64->ptr", "job"], 24, "hi"],
+                ["$x45", "job", 24, "hi"],
                 ["call-void", "rt_acr_dio_exec_proc_wait", "job"],
                 ["$x3", ["i64->ptr", "job"], 24, "a0", 56, "r0", 88, "e0"]
             ]
@@ -2694,7 +2677,7 @@ private func xaAcrDioPoolProcWait() -> Any? {
                     "$x11",
                     ["!=", ["load", "i64", ["i64->ptr", "sp_i"], 0], "hi"],
                     ["call-void", "rt_w1s_proc_unlock"],
-                    ["store", "i64", ["i64->ptr", "job"], 88, 5],
+                    ["$x45", "job", 88, 5],
                     ["ret"]
                 ],
                 [
@@ -2741,13 +2724,13 @@ private func xaAcrDioPoolProcWait() -> Any? {
                     [
                         "$x9",
                         ["wst", ["ptr->i64", ["alloca", 8]], "wrc", 0],
-                        ["store", "i64", ["i64->ptr", "wst"], 0, 0],
+                        ["$x45", "wst", 0, 0],
                         ["set!", "wrc", ["call", "rt_acr_dio_reap_child", "job", "pid", "wst", "slot"]],
                         ["if", [">=", "out_r", 0], ["sys-void", "close", "out_r"]],
                         ["call-void", "rt_w1s_proc_lock"],
-                        ["store", "i64", ["i64->ptr", "sp_i"], 0, 0],
+                        ["$x45", "sp_i", 0, 0],
                         ["call-void", "rt_w1s_proc_unlock"],
-                        ["$x11", ["<", "wrc", 0], ["store", "i64", ["i64->ptr", "job"], 88, 1], ["ret"]],
+                        ["$x11", ["<", "wrc", 0], ["$x45", "job", 88, 1], ["ret"]],
                         [
                             "$x8",
                             [
@@ -3307,7 +3290,7 @@ private func xaAcrDioPoolFd() -> Any? {
                         ["set!", "rc", ["call", "rt_acr_dio_sync_dir", "arg0"]]
                     ]
                 ],
-                ["store", "i64", ["i64->ptr", "job"], 56, "rc"]
+                ["$x45", "job", 56, "rc"]
             ]
         ]
     ]
@@ -3583,18 +3566,13 @@ private func xaAcrDioPoolQueues() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            ["store", "i64", ["i64->ptr", "job"], 0, 0],
+            ["$x45", "job", 0, 0],
             [
                 "$x9",
                 ["prev", ["$x6", "tail", 0]],
-                [
-                    "if",
-                    ["==", "prev", 0],
-                    ["store", "i64", ["i64->ptr", "head"], 0, "job"],
-                    ["store", "i64", ["i64->ptr", "prev"], 0, "job"]
-                ]
+                ["if", ["==", "prev", 0], ["$x45", "head", 0, "job"], ["$x45", "prev", 0, "job"]]
             ],
-            ["store", "i64", ["i64->ptr", "tail"], 0, "job"]
+            ["$x45", "tail", 0, "job"]
         ],
         [
             "routine",
@@ -3606,9 +3584,9 @@ private func xaAcrDioPoolQueues() -> Any? {
             [
                 "$x9",
                 ["next", ["$x6", "job", 0]],
-                ["store", "i64", ["i64->ptr", "job"], 0, 0],
-                ["store", "i64", ["i64->ptr", ["if", ["==", "prev", 0], "head", "prev"]], 0, "next"],
-                ["if", ["==", "next", 0], ["store", "i64", ["i64->ptr", "tail"], 0, "prev"]]
+                ["$x45", "job", 0, 0],
+                ["$x45", ["if", ["==", "prev", 0], "head", "prev"], 0, "next"],
+                ["if", ["==", "next", 0], ["$x45", "tail", 0, "prev"]]
             ]
         ],
         [
@@ -3660,13 +3638,13 @@ private func xaAcrDioPoolQueues() -> Any? {
                         [
                             "$x8",
                             ["n", ["$x6", "dcnt", 0], "step", ["load", "i64", ["i64->ptr", "job"], 104]],
-                            ["if", ["<", "step", 4], ["store", "i64", ["i64->ptr", "job"], 104, ["+", "step", 1]]],
+                            ["if", ["<", "step", 4], ["$x45", "job", 104, ["+", "step", 1]]],
                             [
                                 "if",
                                 ["or", ["<", "step", 4], ["==", "n", 0]],
                                 [
                                     "progn",
-                                    ["store", "i64", ["i64->ptr", "job"], 96, ["+", "now", 5000000]],
+                                    ["$x45", "job", 96, ["+", "now", 5000000]],
                                     [
                                         "call-void",
                                         "rt_acr_dio_append_locked",
@@ -3677,7 +3655,7 @@ private func xaAcrDioPoolQueues() -> Any? {
                                 ],
                                 [
                                     "progn",
-                                    ["store", "i64", ["i64->ptr", "job"], 96, ["+", "now", 25000000]],
+                                    ["$x45", "job", 96, ["+", "now", 25000000]],
                                     [
                                         "call-void",
                                         "rt_acr_dio_append_locked",
@@ -3687,7 +3665,7 @@ private func xaAcrDioPoolQueues() -> Any? {
                                     ]
                                 ]
                             ],
-                            ["store-rel", "i64", ["i64->ptr", "dcnt"], 0, ["+", "n", 1]]
+                            ["$x48", "dcnt", 0, ["+", "n", 1]]
                         ]
                     ],
                     ["call-void", "rt_spin_unlock", "qlk"],
@@ -3776,7 +3754,7 @@ private func xaAcrDioPoolWorker() -> Any? {
                             [
                                 "$x13",
                                 ["$x6", "dcnt", 0],
-                                ["$x12", "who", ["store", "i64", ["i64->ptr", "owner"], 0, 0]],
+                                ["$x12", "who", ["$x45", "owner", 0, 0]],
                                 [
                                     "let-mv",
                                     [["head_job", "i64"], ["head_cell", "i64"], ["tail_cell", "i64"]],
@@ -3821,7 +3799,7 @@ private func xaAcrDioPoolWorker() -> Any? {
                         [
                             "$x11",
                             ["!=", "first", 0],
-                            ["store", "i64", ["i64->ptr", "owner"], 0, 0],
+                            ["$x45", "owner", 0, 0],
                             ["set!", "wake_retry", 1],
                             ["xadd", "i64", ["i64->ptr", "qft"], 0, 1]
                         ]
@@ -3846,13 +3824,13 @@ private func xaAcrDioPoolWorker() -> Any? {
                                 [
                                     "progn",
                                     ["$x10", "job", "first", "blk", 0, "last_ready", 0],
-                                    ["store", "i64", ["i64->ptr", "owner"], 0, "token"],
+                                    ["$x45", "owner", 0, "token"],
                                     ["set!", "picked_cnt", "dcnt"],
                                     ["call-void", "rt_acr_dio_unlink_locked", "job", 0, "dhead", "dtail"]
                                 ],
                                 [
                                     "progn",
-                                    ["store", "i64", ["i64->ptr", "owner"], 0, ["-", 0, "token"]],
+                                    ["$x45", "owner", 0, ["-", 0, "token"]],
                                     ["set!", "wait_ns", ["if", [">", "flock_ns", 5000000], 5000000, "flock_ns"]]
                                 ]
                             ]
@@ -3864,7 +3842,7 @@ private func xaAcrDioPoolWorker() -> Any? {
                     "job",
                     [
                         "progn",
-                        ["store-rel", "i64", ["i64->ptr", "picked_cnt"], 0, ["-", ["$x6", "picked_cnt", 0], 1]],
+                        ["$x48", "picked_cnt", 0, ["-", ["$x6", "picked_cnt", 0], 1]],
                         ["xadd", "i64", ["i64->ptr", "rcnt"], 0, 1],
                         [
                             "if",
@@ -3897,7 +3875,7 @@ private func xaAcrDioPoolWorker() -> Any? {
                 [
                     "$x9",
                     ["act", ["load", "i64", ["i64->ptr", "job"], 8]],
-                    ["store-rel", "i64", ["i64->ptr", "job"], 120, -1],
+                    ["$x48", "job", 120, -1],
                     [
                         "$x12",
                         "can_cancel",
@@ -3922,11 +3900,11 @@ private func xaAcrDioPoolWorker() -> Any? {
                             "$x9",
                             ["rc", ["call", "rt_acr_dio_defer_flock", "job"]],
                             ["if", ["==", "rc", 0], ["continue"]],
-                            ["store", "i64", ["i64->ptr", "job"], 56, "rc"]
+                            ["$x45", "job", 56, "rc"]
                         ]
                     ],
                     ["xadd", "i64", ["i64->ptr", "act"], 208, 1],
-                    ["store-rel", "i64", ["i64->ptr", "job"], 120, 1],
+                    ["$x48", "job", 120, 1],
                     ["call-void", "rt_acr_wake_from_io", "act"],
                     ["call-void", "rt_acr_desc_release", "act"]
                 ]
@@ -3993,7 +3971,7 @@ private func xaAcrDioPoolSubmit() -> Any? {
                 ],
                 ["call-void", "rt_spin_lock", "qlk"],
                 ["call-void", "rt_acr_dio_append_locked", "job", "qhd", "qtl"],
-                ["store-rel", "i64", ["i64->ptr", "qcnt"], 0, ["+", ["$x6", "qcnt", 0], 1]],
+                ["$x48", "qcnt", 0, ["+", ["$x6", "qcnt", 0], 1]],
                 ["xadd", "i64", ["i64->ptr", "qft"], 0, 1],
                 ["call-void", "rt_spin_unlock", "qlk"],
                 ["sys-void", "futex", "qft", 129, 1, 0, 0, 0]
@@ -4016,13 +3994,13 @@ private func xaAcrDioPoolSubmit() -> Any? {
                     ["call-void", "rt_acr_dio_ensure"]
                 ],
                 ["$x3", ["i64->ptr", "job"], 8, "act", 120, 0],
-                ["store-rel", "i64", ["i64->ptr", "act"], 216, 0],
+                ["$x48", "act", 216, 0],
                 [
                     "$x9",
                     ["mlk", ["+", "act", 64], "tc", 0],
                     ["call-void", "rt_spin_lock", "mlk"],
                     ["set!", "tc", ["load", "i64", ["i64->ptr", "act"], 32]],
-                    ["if", ["!=", "tc", 0], ["store-rel", "i64", ["i64->ptr", ["+", "tc", 122984]], 0, "job"]],
+                    ["if", ["!=", "tc", 0], ["$x48", ["+", "tc", 122984], 0, "job"]],
                     ["call-void", "rt_spin_unlock", "mlk"]
                 ],
                 ["call-void", "rt_acr_dio_enqueue", "job", "fast"],
@@ -4048,7 +4026,7 @@ private func xaAcrDioPoolSubmit() -> Any? {
                         [
                             "if",
                             ["==", ["load-acq", "i64", ["i64->ptr", ["+", "tc", 122984]], 0], "job"],
-                            ["store-rel", "i64", ["i64->ptr", ["+", "tc", 122984]], 0, 0]
+                            ["$x48", ["+", "tc", 122984], 0, 0]
                         ]
                     ],
                     ["call-void", "rt_spin_unlock", "mlk"]

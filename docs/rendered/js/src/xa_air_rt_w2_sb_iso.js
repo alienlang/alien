@@ -23,50 +23,50 @@ function xaAirRtW2sGuardG1() {
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 1n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_perm_lock"], 0n, 0n]
         ],
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 2n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_sym_lock"], 0n, 0n]
         ],
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 4n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_pool_l0_lock"], 0n, 0n]
         ],
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 8n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l1_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_pool_l1_lock"], 0n, 0n]
         ],
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 16n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ux_fd_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_ux_fd_lock"], 0n, 0n]
         ],
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 32n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_fut_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_pool_fut_lock"], 0n, 0n]
         ],
         [
           sym("$x12"),
           [sym("and"), sym("locks"), 64n],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_peer_lock"]], 0n, 0n]
+          [sym("$x48"), [sym("sym-addr"), "rt_peer_lock"], 0n, 0n]
         ]
       ]
     ],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 432n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 440n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 456n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 464n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 496n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 504n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 63400n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 432n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 440n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 456n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 464n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 496n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 504n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 63400n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, 0n],
     [
       sym("$x9"),
       [
@@ -75,9 +75,9 @@ function xaAirRtW2sGuardG1() {
         sym("jhsz"),
         [sym("$x6"), [sym("+"), sym("tc"), 69736n], 0n]
       ],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69728n]], 0n, 0n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69736n]], 0n, 0n],
-      [sym("store"), sym("val"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69744n]], 0n, [null]],
+      [sym("$x45"), [sym("+"), sym("tc"), 69728n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69736n], 0n, 0n],
+      [sym("$x50"), [sym("+"), sym("tc"), 69744n], 0n, [null]],
       [sym("$x12"), sym("jht"), [sym("sys-void"), sym("munmap"), sym("jht"), sym("jhsz")]]
     ],
     [sym("tc-store"), sym("is-major"), 0n],
@@ -122,52 +122,21 @@ function xaAirRtW2sGuardG1() {
               ],
               [sym("break")]
             ],
+            [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554360n], 0n]],
+            [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554368n], 0n]],
             [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554360n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554368n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]],
+              sym("$x45"),
+              [sym("+"), sym("tc"), 296n],
               0n,
               [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554376n]], 0n]
             ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554384n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554392n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554400n], 0n]
-            ],
+            [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554384n], 0n]],
+            [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554392n], 0n]],
+            [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554400n], 0n]],
             [
               sym("$x9"),
               [sym("nxt"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424n]], 0n]],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("nxt")],
+              [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("nxt")],
               [sym("sys-void"), sym("munmap"), sym("node"), 33554432n]
             ]
           ]
@@ -187,8 +156,8 @@ function xaAirRtW2sGuardG1() {
         sym("maddr"),
         [
           sym("progn"),
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88n]], 0n, 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312n]], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 88n], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 312n], 0n, 0n],
           [sym("sys-void"), sym("munmap"), sym("maddr"), sym("msz")]
         ]
       ]
@@ -201,8 +170,8 @@ function xaAirRtW2sGuardG1() {
         sym("esz"),
         [sym("$x6"), [sym("+"), sym("tc"), 65512n], 0n]
       ],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65504n]], 0n, 0n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65512n]], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 65504n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 65512n], 0n, 0n],
       [sym("$x12"), sym("ebuf"), [sym("sys-void"), sym("munmap"), sym("ebuf"), sym("esz")]]
     ],
     [
@@ -213,7 +182,7 @@ function xaAirRtW2sGuardG1() {
         sym("fdp1"),
         [
           sym("progn"),
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65520n]], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 65520n], 0n, 0n],
           [sym("sys-void"), sym("close"), [sym("-"), sym("fdp1"), 1n]]
         ]
       ]
@@ -232,11 +201,11 @@ function xaAirRtW2sGuardG1() {
         sym("pidx"),
         [sym("$x6"), [sym("+"), sym("tc"), 69688n], 0n]
       ],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69656n]], 0n, 0n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69664n]], 0n, 0n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69672n]], 0n, 0n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69680n]], 0n, 0n],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69688n]], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69656n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69664n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69672n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69680n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69688n], 0n, 0n],
       [
         sym("$x12"),
         sym("pout"),
@@ -272,20 +241,20 @@ function xaAirRtW2sGuardG1() {
     [
       sym("$x9"),
       [sym("fblk"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69696n]], 0n]],
-      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69696n]], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("tc"), 69696n], 0n, 0n],
       [
         sym("while"),
         [sym("!="), sym("fblk"), 0n],
         [
           sym("$x9"),
           [sym("nxt_fblk"), [sym("$x6"), sym("fblk"), 72n], sym("fenv"), [sym("$x6"), sym("fblk"), 32n]],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("fblk")], 72n, 0n],
+          [sym("$x45"), sym("fblk"), 72n, 0n],
           [
             sym("$x12"),
             sym("fenv"),
             [
               sym("progn"),
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("fblk")], 32n, 0n],
+              [sym("$x45"), sym("fblk"), 32n, 0n],
               [sym("call-void"), "rt_w2p_msg_free", sym("fenv")]
             ]
           ],
@@ -293,9 +262,9 @@ function xaAirRtW2sGuardG1() {
             sym("let-mv"),
             [[sym("fenc"), sym("i64")], [sym("fok"), sym("i64")]],
             [sym("call"), "rt_w2p_pool_try_enc", sym("msg"), 1n],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("fblk")], 40n, sym("fenc")]
+            [sym("$x48"), sym("fblk"), 40n, sym("fenc")]
           ],
-          [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("fblk")], 0n, 3n],
+          [sym("$x48"), sym("fblk"), 0n, 3n],
           [sym("sys-void"), sym("futex"), sym("fblk"), 129n, 2147483647n, 0n, 0n, 0n],
           [sym("call-void"), "rt_w2p_fut_release_blk", sym("fblk")],
           [sym("set!"), sym("fblk"), sym("nxt_fblk")]
@@ -358,52 +327,21 @@ function xaAirRtW2sGuardG2() {
               ],
               [sym("break")]
             ],
+            [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554360n], 0n]],
+            [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554368n], 0n]],
             [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554360n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554368n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]],
+              sym("$x45"),
+              [sym("+"), sym("tc"), 296n],
               0n,
               [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554376n]], 0n]
             ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554384n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554392n], 0n]
-            ],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]],
-              0n,
-              [sym("$x6"), [sym("+"), sym("node"), 33554400n], 0n]
-            ],
+            [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554384n], 0n]],
+            [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554392n], 0n]],
+            [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554400n], 0n]],
             [
               sym("$x9"),
               [sym("nxt"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424n]], 0n]],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("nxt")]
+              [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("nxt")]
             ],
             [
               sym("$x9"),
@@ -418,8 +356,8 @@ function xaAirRtW2sGuardG2() {
                 sym("maddr"),
                 [
                   sym("progn"),
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88n]], 0n, 0n],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312n]], 0n, 0n],
+                  [sym("$x45"), [sym("+"), sym("tc"), 88n], 0n, 0n],
+                  [sym("$x45"), [sym("+"), sym("tc"), 312n], 0n, 0n],
                   [sym("sys-void"), sym("munmap"), sym("maddr"), sym("msz")]
                 ]
               ]
@@ -437,8 +375,8 @@ function xaAirRtW2sGuardG2() {
                 sym("ebuf"),
                 [
                   sym("progn"),
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65504n]], 0n, 0n],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65512n]], 0n, 0n],
+                  [sym("$x45"), [sym("+"), sym("tc"), 65504n], 0n, 0n],
+                  [sym("$x45"), [sym("+"), sym("tc"), 65512n], 0n, 0n],
                   [sym("sys-void"), sym("munmap"), sym("ebuf"), sym("esz")]
                 ]
               ]
@@ -451,16 +389,16 @@ function xaAirRtW2sGuardG2() {
                 sym("fdp1"),
                 [
                   sym("progn"),
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65520n]], 0n, 0n],
+                  [sym("$x45"), [sym("+"), sym("tc"), 65520n], 0n, 0n],
                   [sym("sys-void"), sym("close"), [sym("-"), sym("fdp1"), 1n]]
                 ]
               ]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88n]], 0n, sym("node")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312n]], 0n, 33554432n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 88n], 0n, sym("node")],
+            [sym("$x45"), [sym("+"), sym("tc"), 312n], 0n, 33554432n],
+            [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, 0n],
             [
               sym("let"),
               [[sym("stash0"), sym("val"), [sym("tc-load"), sym("root-stash")]]],
@@ -499,8 +437,8 @@ function xaAirRtW2sGuardG2() {
                 ]
               ]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312n]], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 88n], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 312n], 0n, 0n],
             [sym("sys-void"), sym("munmap"), sym("node"), 33554432n]
           ]
         ],
@@ -908,7 +846,7 @@ function xaAirRtW2sGuardG3() {
       [
         sym("let"),
         [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 424n]], 0n, 1n]
+        [sym("$x45"), [sym("+"), sym("tc"), 424n], 0n, 1n]
       ],
       [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_sb_mem"]]
     ],
@@ -1118,9 +1056,9 @@ function xaAirRtW2sGuardG4() {
                 [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122904n]], 0n], 0n],
                 [sym("or"), [sym("=="), sym("sbm"), 0n], [sym("=="), sym("sbm"), 3n]]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 123000n]], 0n, sym("sz")],
+              [sym("$x45"), [sym("+"), sym("tc"), 123000n], 0n, sym("sz")],
               [sym("call-void"), "rt_gc_entry"],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 123000n]], 0n, 0n],
+              [sym("$x45"), [sym("+"), sym("tc"), 123000n], 0n, 0n],
               [
                 sym("$x8"),
                 [
@@ -1153,11 +1091,7 @@ function xaAirRtW2sGuardG4() {
                 ]
               ]
             ],
-            [
-              sym("if"),
-              [sym("=="), sym("sbm"), 2n],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 408n, [sym("hp-get")]]
-            ],
+            [sym("if"), [sym("=="), sym("sbm"), 2n], [sym("$x45"), sym("tc"), 408n, [sym("hp-get")]]],
             [
               sym("$x9"),
               [sym("lp"), [sym("call"), "rt_w2s_alloc_old_large", sym("sz")]],
@@ -1324,13 +1258,7 @@ function xaAirRtW2sGuardG4() {
         [sym("=="), [sym("tc-load"), sym("non-main")], 2n],
         [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0n], sym("sz")]
       ],
-      [
-        sym("store"),
-        sym("i64"),
-        [sym("i64->ptr"), sym("p")],
-        0n,
-        [sym("or"), [sym("shl"), sym("sz"), 8n], 16n]
-      ],
+      [sym("$x45"), sym("p"), 0n, [sym("or"), [sym("shl"), sym("sz"), 8n], 16n]],
       [sym("call-void"), "rt_w2s_rem_push_obj", sym("p")],
       [
         sym("let"),
@@ -1350,7 +1278,7 @@ function xaAirRtW2sGuardG4() {
               sym("fl"),
               [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16n]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ent")], 16n, [sym("or"), sym("fl"), 2n]]
+            [sym("$x45"), sym("ent"), 16n, [sym("or"), sym("fl"), 2n]]
           ]
         ]
       ],
@@ -1451,13 +1379,7 @@ function xaAirRtW2sJevG1() {
             sym("if"),
             [sym("u>="), sym("nbytes"), sym("left")],
             [sym("progn"), [sym("call-void"), "rt_w2s_jev_memo_end"], [sym("call-void"), "rt_sandbox_mem_err"]],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]],
-              0n,
-              [sym("-"), sym("left"), sym("nbytes")]
-            ]
+            [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, [sym("-"), sym("left"), sym("nbytes")]]
           ]
         ]
       ]
@@ -1480,12 +1402,12 @@ function xaAirRtW2sJevG1() {
         [
           sym("$x11"),
           [sym("u>"), sym("d"), 256n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
           [sym("call-void"), "rt_w2s_jev_memo_end"],
           [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_depth"]],
           [sym("ret")]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, sym("d")]
+        [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, sym("d")]
       ]
     ],
     [
@@ -1501,13 +1423,7 @@ function xaAirRtW2sJevG1() {
         [
           sym("if"),
           [sym(">"), sym("d"), 0n],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]],
-            0n,
-            [sym("-"), sym("d"), 1n]
-          ]
+          [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, [sym("-"), sym("d"), 1n]]
         ]
       ]
     ],
@@ -1528,10 +1444,10 @@ function xaAirRtW2sJevG1() {
           sym("hbytes"),
           [sym("$x6"), [sym("+"), sym("tc"), 69736n], 0n]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69728n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69736n]], 0n, 0n],
-        [sym("store"), sym("val"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69744n]], 0n, [null]],
+        [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 69728n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 69736n], 0n, 0n],
+        [sym("$x50"), [sym("+"), sym("tc"), 69744n], 0n, [null]],
         [sym("if"), [sym("!="), sym("ht"), 0n], [sym("sys-void"), sym("munmap"), sym("ht"), sym("hbytes")]]
       ]
     ],
@@ -1618,7 +1534,7 @@ function xaAirRtW2sJevG1() {
             ],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ht")], 32n, sym("ep")]
+          [sym("$x45"), sym("ht"), 32n, sym("ep")]
         ]
       ]
     ],
@@ -1741,8 +1657,8 @@ function xaAirRtW2sJevG2() {
           40n,
           0n
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69728n]], 0n, sym("m")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69736n]], 0n, 4096n],
+        [sym("$x45"), [sym("+"), sym("tc"), 69728n], 0n, sym("m")],
+        [sym("$x45"), [sym("+"), sym("tc"), 69736n], 0n, 4096n],
         [sym("set!"), sym("ht"), sym("m")],
         [
           sym("let*"),
@@ -1758,13 +1674,7 @@ function xaAirRtW2sJevG2() {
             [sym("storex"), sym("val"), sym("vpp"), sym("i"), 8n, 16n, [null]],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
           ],
-          [
-            sym("store"),
-            sym("val"),
-            [sym("i64->ptr"), [sym("+"), sym("tc"), 69744n]],
-            0n,
-            [sym("i64->val"), [sym("or"), sym("vp"), 5n]]
-          ]
+          [sym("$x50"), [sym("+"), sym("tc"), 69744n], 0n, [sym("i64->val"), [sym("or"), sym("vp"), 5n]]]
         ]
       ]
     ],
@@ -1832,14 +1742,8 @@ function xaAirRtW2sJevG2() {
             ],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
           ],
-          [
-            sym("store"),
-            sym("val"),
-            [sym("i64->ptr"), [sym("+"), sym("tc"), 69744n]],
-            0n,
-            [sym("i64->val"), [sym("or"), sym("nvp"), 5n]]
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ht")], 24n, sym("nvcap")]
+          [sym("$x50"), [sym("+"), sym("tc"), 69744n], 0n, [sym("i64->val"), [sym("or"), sym("nvp"), 5n]]],
+          [sym("$x45"), sym("ht"), 24n, sym("nvcap")]
         ]
       ],
       [sym("call-void"), "rt_w2s_jev_memo_sync", sym("ht")],
@@ -1940,8 +1844,8 @@ function xaAirRtW2sJevG2() {
             ]
           ],
           [sym("sys-void"), sym("munmap"), sym("ht"), sym("old_bytes")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69728n]], 0n, sym("nht")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69736n]], 0n, sym("new_bytes")],
+          [sym("$x45"), [sym("+"), sym("tc"), 69728n], 0n, sym("nht")],
+          [sym("$x45"), [sym("+"), sym("tc"), 69736n], 0n, sym("new_bytes")],
           [sym("$x10"), sym("ht"), sym("nht"), sym("cap"), sym("new_cap")]
         ]
       ],
@@ -2010,7 +1914,7 @@ function xaAirRtW2sJevG2() {
                   [sym("+"), sym("vp"), [sym("+"), 24n, [sym("shl"), sym("vlen"), 4n]]],
                   [sym("val->i64"), sym("ev_val")]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ht")], 16n, [sym("+"), sym("vlen"), 1n]],
+                [sym("$x45"), sym("ht"), 16n, [sym("+"), sym("vlen"), 1n]],
                 [
                   sym("$x3"),
                   [sym("i64->ptr"), sym("slots")],
@@ -2019,7 +1923,7 @@ function xaAirRtW2sJevG2() {
                   [sym("+"), sym("off"), 8n],
                   [sym("+"), sym("vlen"), 1n]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ht")], 8n, [sym("+"), sym("cnt"), 1n]],
+                [sym("$x45"), sym("ht"), 8n, [sym("+"), sym("cnt"), 1n]],
                 [sym("ret")]
               ]
             ],
@@ -2117,7 +2021,7 @@ function xaAirRtW2sJevG2() {
               [sym("dv"), sym("val"), [sym("i64->val"), [sym("or"), sym("dst"), 5n]]]
             ],
             [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("obj0")], sym("totb")],
-            [sym("store"), sym("val"), [sym("i64->ptr"), sym("dst")], 8n, [null]],
+            [sym("$x50"), sym("dst"), 8n, [null]],
             [sym("call-void"), "rt_w2s_jev_memo_put", sym("v"), sym("dv")],
             [
               sym("let*"),
@@ -3003,7 +2907,7 @@ function xaAirRtW2sJevG5() {
                 [sym("call-void"), "rt_w2s_jev_memo_end"],
                 [sym("call-void"), "rt_sandbox_mem_err"]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, sym("nb")]
+              [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, sym("nb")]
             ]
           ]
         ],
@@ -3237,9 +3141,9 @@ function xaAirRtW2sJevG5() {
               [sym("or"), [sym("=="), sym("node"), 0n], [sym("=="), sym("node"), sym("stop_node")]],
               [sym("break")]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, 0n],
+            [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, 0n],
             [
               sym("set!"),
               sym("kept"),
@@ -3248,7 +3152,7 @@ function xaAirRtW2sJevG5() {
             [
               sym("$x9"),
               [sym("nxt"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424n]], 0n]],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("nxt")],
+              [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("nxt")],
               [sym("sys-void"), sym("munmap"), sym("node"), 33554432n]
             ]
           ]
@@ -3708,50 +3612,50 @@ function xaAirRtW2sSbG2() {
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 1n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_perm_lock"], 0n, 0n]
             ],
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 2n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_sym_lock"], 0n, 0n]
             ],
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 4n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l0_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_pool_l0_lock"], 0n, 0n]
             ],
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 8n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_l1_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_pool_l1_lock"], 0n, 0n]
             ],
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 16n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_ux_fd_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_ux_fd_lock"], 0n, 0n]
             ],
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 32n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_pool_fut_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_pool_fut_lock"], 0n, 0n]
             ],
             [
               sym("$x12"),
               [sym("and"), sym("locks"), 64n],
-              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_peer_lock"]], 0n, 0n]
+              [sym("$x48"), [sym("sym-addr"), "rt_peer_lock"], 0n, 0n]
             ]
           ]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 432n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 440n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 456n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 464n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 496n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 504n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 63400n]], 0n, 0n],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 432n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 440n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 456n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 464n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 496n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 504n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 63400n], 0n, 0n],
+        [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, 0n],
         [
           sym("$x9"),
           [
@@ -3760,9 +3664,9 @@ function xaAirRtW2sSbG2() {
             sym("jhsz"),
             [sym("$x6"), [sym("+"), sym("tc"), 69736n], 0n]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69728n]], 0n, 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69736n]], 0n, 0n],
-          [sym("store"), sym("val"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69744n]], 0n, [null]],
+          [sym("$x45"), [sym("+"), sym("tc"), 69728n], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 69736n], 0n, 0n],
+          [sym("$x50"), [sym("+"), sym("tc"), 69744n], 0n, [null]],
           [sym("$x12"), sym("jht"), [sym("sys-void"), sym("munmap"), sym("jht"), sym("jhsz")]]
         ],
         [sym("tc-store"), sym("is-major"), 0n],
@@ -3788,8 +3692,8 @@ function xaAirRtW2sSbG2() {
             sym("maddr"),
             [
               sym("progn"),
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 88n]], 0n, 0n],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 312n]], 0n, 0n],
+              [sym("$x45"), [sym("+"), sym("tc"), 88n], 0n, 0n],
+              [sym("$x45"), [sym("+"), sym("tc"), 312n], 0n, 0n],
               [sym("sys-void"), sym("munmap"), sym("maddr"), sym("msz")]
             ]
           ]
@@ -3802,8 +3706,8 @@ function xaAirRtW2sSbG2() {
             sym("esz"),
             [sym("$x6"), [sym("+"), sym("tc"), 65512n], 0n]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65504n]], 0n, 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65512n]], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 65504n], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("tc"), 65512n], 0n, 0n],
           [sym("$x12"), sym("ebuf"), [sym("sys-void"), sym("munmap"), sym("ebuf"), sym("esz")]]
         ],
         [
@@ -3814,7 +3718,7 @@ function xaAirRtW2sSbG2() {
             sym("fdp1"),
             [
               sym("progn"),
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65520n]], 0n, 0n],
+              [sym("$x45"), [sym("+"), sym("tc"), 65520n], 0n, 0n],
               [sym("sys-void"), sym("close"), [sym("-"), sym("fdp1"), 1n]]
             ]
           ]
@@ -3883,64 +3787,21 @@ function xaAirRtW2sSbG3() {
       [sym("ret"), [null]]
     ],
     [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554352n]],
+      sym("$x45"),
+      [sym("+"), sym("jit_buf"), 33554352n],
       0n,
       [sym("if"), [sym("=="), sym("sb0"), 3n], 1n, 0n]
     ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554360n]],
-      0n,
-      sym("saved_jrs")
-    ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554368n]],
-      0n,
-      sym("saved_jre")
-    ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554376n]],
-      0n,
-      sym("saved_exp")
-    ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554384n]],
-      0n,
-      sym("saved_ini")
-    ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554392n]],
-      0n,
-      sym("saved_480")
-    ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554400n]],
-      0n,
-      sym("saved_488")
-    ],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554408n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554416n]], 0n, 0n],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554424n]],
-      0n,
-      sym("saved_chain")
-    ],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("jit_buf")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554360n], 0n, sym("saved_jrs")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554368n], 0n, sym("saved_jre")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554376n], 0n, sym("saved_exp")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554384n], 0n, sym("saved_ini")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554392n], 0n, sym("saved_480")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554400n], 0n, sym("saved_488")],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554408n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554416n], 0n, 0n],
+    [sym("$x45"), [sym("+"), sym("jit_buf"), 33554424n], 0n, sym("saved_chain")],
+    [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("jit_buf")],
     [
       sym("let*"),
       [
@@ -3976,7 +3837,7 @@ function xaAirRtW2sSbG3() {
           sym("init_fn"),
           [
             sym("progn"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("saved_chain")],
+            [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("saved_chain")],
             [sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
             [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
             [sym("ret"), [null]]
@@ -4003,7 +3864,7 @@ function xaAirRtW2sSbG3() {
                 [
                   sym("$x11"),
                   [sym("u>="), sym("rec"), [sym("+"), sym("tc"), 69632n]],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("saved_chain")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("saved_chain")],
                   [sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                   [sym("call-void"), "rt_err_catch_depth"],
                   [sym("ret"), [null]]
@@ -4033,14 +3894,14 @@ function xaAirRtW2sSbG3() {
             sym("saved_480"),
             [
               sym("progn"),
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n, sym("saved_jrs")],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]], 0n, sym("saved_jre")]
+              [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, sym("saved_jrs")],
+              [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, sym("saved_jre")]
             ]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n, sym("r_start")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n, sym("r_end")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n, sym("jit_exp")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("init_fn")],
+          [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, sym("r_start")],
+          [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, sym("r_end")],
+          [sym("$x45"), [sym("+"), sym("tc"), 296n], 0n, sym("jit_exp")],
+          [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, sym("init_fn")],
           [
             sym("let"),
             [
@@ -4070,15 +3931,15 @@ function xaAirRtW2sSbG3() {
                 [
                   sym("progn"),
                   [sym("tc-store"), sym("catch-top"), sym("saved_ct")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 224n]], 0n, sym("saved_224")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 224n], 0n, sym("saved_224")],
                   [sym("tc-store"), sym("mv-count"), 0n],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n, sym("saved_jrs")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n, sym("saved_jre")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n, sym("saved_exp")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("saved_ini")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n, sym("saved_480")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]], 0n, sym("saved_488")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("saved_chain")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, sym("saved_jrs")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, sym("saved_jre")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 296n], 0n, sym("saved_exp")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, sym("saved_ini")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, sym("saved_480")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, sym("saved_488")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("saved_chain")],
                   [sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                   [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_notfound"]],
                   [sym("ret"), [null]]
@@ -4088,7 +3949,7 @@ function xaAirRtW2sSbG3() {
                 sym("let"),
                 [[sym("raw_res"), sym("val"), [sym("call"), "rt_apply_list", sym("fn_clo"), sym("args")]]],
                 [sym("tc-store"), sym("catch-top"), sym("saved_ct")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 224n]], 0n, sym("saved_224")],
+                [sym("$x45"), [sym("+"), sym("tc"), 224n], 0n, sym("saved_224")],
                 [sym("tc-store"), sym("mv-count"), 0n],
                 [
                   sym("let*"),
@@ -4121,13 +3982,13 @@ function xaAirRtW2sSbG3() {
                       ]
                     ]
                   ],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n, sym("saved_jrs")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n, sym("saved_jre")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n, sym("saved_exp")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("saved_ini")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n, sym("saved_480")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]], 0n, sym("saved_488")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("saved_chain")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, sym("saved_jrs")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, sym("saved_jre")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 296n], 0n, sym("saved_exp")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, sym("saved_ini")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, sym("saved_480")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, sym("saved_488")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("saved_chain")],
                   [sym("call-void"), "rt_w2s_jit_release", sym("jit_buf")],
                   [sym("ret"), sym("ev_res")]
                 ]
@@ -4163,52 +4024,21 @@ function xaAirRtW2sSbG3() {
             2n
           ]
         ],
+        [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554360n], 0n]],
+        [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554368n], 0n]],
         [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]],
-          0n,
-          [sym("$x6"), [sym("+"), sym("node"), 33554360n], 0n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]],
-          0n,
-          [sym("$x6"), [sym("+"), sym("node"), 33554368n], 0n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]],
+          sym("$x45"),
+          [sym("+"), sym("tc"), 296n],
           0n,
           [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554376n]], 0n]
         ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]],
-          0n,
-          [sym("$x6"), [sym("+"), sym("node"), 33554384n], 0n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]],
-          0n,
-          [sym("$x6"), [sym("+"), sym("node"), 33554392n], 0n]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]],
-          0n,
-          [sym("$x6"), [sym("+"), sym("node"), 33554400n], 0n]
-        ],
+        [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554384n], 0n]],
+        [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554392n], 0n]],
+        [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, [sym("$x6"), [sym("+"), sym("node"), 33554400n], 0n]],
         [
           sym("$x9"),
           [sym("nxt"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424n]], 0n]],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("nxt")],
+          [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("nxt")],
           [
             sym("if"),
             [
@@ -4297,59 +4127,17 @@ function xaAirRtW2sSbG4() {
             [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
             [sym("ret"), [null]]
           ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554352n]], 0n, 2n],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554360n]],
-            0n,
-            sym("saved_jrs")
-          ],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554368n]],
-            0n,
-            sym("saved_jre")
-          ],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554376n]],
-            0n,
-            sym("saved_exp")
-          ],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554384n]],
-            0n,
-            sym("saved_ini")
-          ],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554392n]],
-            0n,
-            sym("saved_480")
-          ],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554400n]],
-            0n,
-            sym("saved_488")
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554408n]], 0n, 0n],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554416n]], 0n, 0n],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554424n]],
-            0n,
-            sym("saved_chain")
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("jit_buf")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554352n], 0n, 2n],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554360n], 0n, sym("saved_jrs")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554368n], 0n, sym("saved_jre")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554376n], 0n, sym("saved_exp")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554384n], 0n, sym("saved_ini")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554392n], 0n, sym("saved_480")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554400n], 0n, sym("saved_488")],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554408n], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554416n], 0n, 0n],
+          [sym("$x45"), [sym("+"), sym("jit_buf"), 33554424n], 0n, sym("saved_chain")],
+          [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("jit_buf")],
           [
             sym("let*"),
             [
@@ -4419,7 +4207,7 @@ function xaAirRtW2sSbG4() {
                 sym("init_fn"),
                 [
                   sym("progn"),
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("saved_chain")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("saved_chain")],
                   [sym("sys-void"), sym("munmap"), sym("jit_buf"), 33554432n],
                   [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
                   [sym("ret"), [null]]
@@ -4430,14 +4218,14 @@ function xaAirRtW2sSbG4() {
                 sym("saved_480"),
                 [
                   sym("progn"),
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n, sym("saved_jrs")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]], 0n, sym("saved_jre")]
+                  [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, sym("saved_jrs")],
+                  [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, sym("saved_jre")]
                 ]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n, sym("r_start")],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n, sym("r_end")],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n, sym("jit_exp")],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("init_fn")],
+              [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, sym("r_start")],
+              [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, sym("r_end")],
+              [sym("$x45"), [sym("+"), sym("tc"), 296n], 0n, sym("jit_exp")],
+              [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, sym("init_fn")],
               [
                 sym("let"),
                 [
@@ -4563,251 +4351,241 @@ function xaAirRtW2sSbG4() {
 /** Compact Wave 2 sandbox core routines (part 5). */
 // local
 function xaAirRtW2sSbG5() {
-  return [[sym("routine"), "rt_w2s_sb_runner", [[sym("req"), sym("val")], [sym("stats_ptr"), sym("i64")]], sym("->"), [sym("val")], [sym("let*"), [
-    [sym("rp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("req")], 5n]]],
-    [sym("forms"), sym("val"), [sym("load"), sym("val"), sym("rp"), 16n]],
-    [sym("fn_name"), sym("val"), [sym("load"), sym("val"), sym("rp"), 24n]],
-    [sym("fn_args"), sym("val"), [sym("load"), sym("val"), sym("rp"), 32n]],
-    [sym("caps"), sym("val"), [sym("load"), sym("val"), sym("rp"), 40n]],
-    [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("stats_ptr")]],
+  return [[sym("routine"), "rt_w2s_sb_runner", [[sym("req"), sym("val")], [sym("stats_ptr"), sym("i64")]], sym("->"), [sym("val")], [
+    sym("let*"),
     [
-      sym("$x2"),
-      sym("want_stats"),
-      [sym("load"), sym("i64"), sym("sp"), 48n],
-      sym("max_steps"),
-      [sym("load"), sym("i64"), sym("sp"), 56n],
-      sym("mem_bytes"),
-      [sym("load"), sym("i64"), sym("sp"), 64n],
-      sym("caps_mask"),
-      [sym("load"), sym("i64"), sym("sp"), 72n],
-      sym("tc"),
-      [sym("tc-load"), sym("base")],
-      sym("saved_chain"),
-      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n]
-    ]
-  ], [
-    sym("$x12"),
-    sym("want_stats"),
-    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stats_ptr")], 0n, [sym("call"), "rt_w2s_now_ns"]]
-  ], [
-    sym("$x9"),
-    [sym("jit_buf"), [sym("call"), "rt_w2s_jit_mmap"]],
-    [
-      sym("$x11"),
-      [sym("<="), sym("jit_buf"), 0n],
-      [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
-      [sym("ret"), [null]]
-    ],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554376n]],
-      0n,
-      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n]
-    ],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554408n]], 0n, 0n],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554416n]], 0n, 0n],
-    [
-      sym("store"),
-      sym("i64"),
-      [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554424n]],
-      0n,
-      sym("saved_chain")
-    ],
-    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("jit_buf")],
-    [
-      sym("let*"),
+      [sym("rp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("req")], 5n]]],
+      [sym("forms"), sym("val"), [sym("load"), sym("val"), sym("rp"), 16n]],
+      [sym("fn_name"), sym("val"), [sym("load"), sym("val"), sym("rp"), 24n]],
+      [sym("fn_args"), sym("val"), [sym("load"), sym("val"), sym("rp"), 32n]],
+      [sym("caps"), sym("val"), [sym("load"), sym("val"), sym("rp"), 40n]],
+      [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("stats_ptr")]],
       [
-        [sym("symalist"), sym("val"), [sym("call"), "rt_build_jit_symalist"]],
+        sym("$x2"),
+        sym("want_stats"),
+        [sym("load"), sym("i64"), sym("sp"), 48n],
+        sym("max_steps"),
+        [sym("load"), sym("i64"), sym("sp"), 56n],
+        sym("mem_bytes"),
+        [sym("load"), sym("i64"), sym("sp"), 64n],
+        sym("caps_mask"),
+        [sym("load"), sym("i64"), sym("sp"), 72n],
+        sym("tc"),
+        [sym("tc-load"), sym("base")],
+        sym("saved_chain"),
+        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n]
+      ]
+    ],
+    [
+      sym("$x12"),
+      sym("want_stats"),
+      [sym("$x45"), sym("stats_ptr"), 0n, [sym("call"), "rt_w2s_now_ns"]]
+    ],
+    [
+      sym("$x9"),
+      [sym("jit_buf"), [sym("call"), "rt_w2s_jit_mmap"]],
+      [
+        sym("$x11"),
+        [sym("<="), sym("jit_buf"), 0n],
+        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
+        [sym("ret"), [null]]
+      ],
+      [
+        sym("$x45"),
+        [sym("+"), sym("jit_buf"), 33554376n],
+        0n,
+        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n]
+      ],
+      [sym("$x45"), [sym("+"), sym("jit_buf"), 33554408n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("jit_buf"), 33554416n], 0n, 0n],
+      [sym("$x45"), [sym("+"), sym("jit_buf"), 33554424n], 0n, sym("saved_chain")],
+      [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("jit_buf")],
+      [
+        sym("let*"),
         [
-          sym("cargs"),
-          sym("val"),
+          [sym("symalist"), sym("val"), [sym("call"), "rt_build_jit_symalist"]],
           [
-            sym("call"),
-            "rt_b_cons",
-            sym("forms"),
+            sym("cargs"),
+            sym("val"),
             [
               sym("call"),
               "rt_b_cons",
-              sym("symalist"),
+              sym("forms"),
               [
                 sym("call"),
                 "rt_b_cons",
-                [sym("i64->val"), [sym("shl"), sym("jit_buf"), 3n]],
-                [sym("call"), "rt_b_cons", sym("caps"), [null]]
+                sym("symalist"),
+                [
+                  sym("call"),
+                  "rt_b_cons",
+                  [sym("i64->val"), [sym("shl"), sym("jit_buf"), 3n]],
+                  [sym("call"), "rt_b_cons", sym("caps"), [null]]
+                ]
               ]
+            ]
+          ],
+          [
+            sym("comp_clo"),
+            sym("val"),
+            [
+              sym("call"),
+              "rt_w2s_host_export_cached",
+              16n,
+              [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_sb"]], 2n], 16n]
             ]
           ]
         ],
         [
-          sym("comp_clo"),
-          sym("val"),
-          [
-            sym("call"),
-            "rt_w2s_host_export_cached",
-            16n,
-            [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_jit_sb"]], 2n], 16n]
-          ]
-        ]
-      ],
-      [
-        sym("$x11"),
-        [sym("=="), [sym("val->i64"), sym("comp_clo")], 0n],
-        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
-        [sym("ret"), [null]]
-      ],
-      [
-        sym("let"),
-        [[sym("pkg"), sym("val"), [sym("call"), "rt_apply_list", sym("comp_clo"), sym("cargs")]]],
+          sym("$x11"),
+          [sym("=="), [sym("val->i64"), sym("comp_clo")], 0n],
+          [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
+          [sym("ret"), [null]]
+        ],
         [
-          sym("let-mv"),
+          sym("let"),
+          [[sym("pkg"), sym("val"), [sym("call"), "rt_apply_list", sym("comp_clo"), sym("cargs")]]],
           [
-            [sym("init_fn"), sym("i64")],
-            [sym("jit_exp"), sym("i64")],
-            [sym("r_start"), sym("i64")],
-            [sym("r_end"), sym("i64")]
-          ],
-          [sym("call"), "rt_w2s_install_jit", sym("jit_buf"), sym("pkg")],
-          [
-            sym("$x13"),
-            sym("init_fn"),
+            sym("let-mv"),
             [
-              sym("progn"),
-              [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
-              [sym("ret"), [null]]
-            ]
-          ],
-          [
-            sym("$x13"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n],
+              [sym("init_fn"), sym("i64")],
+              [sym("jit_exp"), sym("i64")],
+              [sym("r_start"), sym("i64")],
+              [sym("r_end"), sym("i64")]
+            ],
+            [sym("call"), "rt_w2s_install_jit", sym("jit_buf"), sym("pkg")],
             [
-              sym("progn"),
+              sym("$x13"),
+              sym("init_fn"),
               [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]],
-                0n,
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n]
-              ],
-              [
-                sym("store"),
-                sym("i64"),
-                [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]],
-                0n,
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n]
-              ]
-            ]
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n, sym("r_start")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n, sym("r_end")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n, sym("jit_exp")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("init_fn")],
-          [
-            sym("$x9"),
-            [sym("cur_hp"), [sym("hp-get")], sym("cur_hl"), [sym("call"), "rt_w1s_nursery_unsoft"]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 328n]], 0n, sym("max_steps")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 336n]], 0n, sym("mem_bytes")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n, sym("cur_hl")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 408n]], 0n, sym("cur_hp")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 416n]], 0n, sym("cur_hp")],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 424n]], 0n, 0n],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 496n]], 0n, sym("caps_mask")],
-            [
-              sym("if"),
-              [sym("u<"), sym("mem_bytes"), [sym("-"), sym("cur_hl"), sym("cur_hp")]],
-              [sym("hl-set"), [sym("+"), sym("cur_hp"), sym("mem_bytes")]]
-            ]
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stats_ptr")], 8n, 1n],
-          [
-            sym("$x12"),
-            sym("want_stats"),
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stats_ptr")], 0n, [sym("call"), "rt_w2s_now_ns"]]
-          ],
-          [sym("tc-store"), sym("sandbox"), 2n],
-          [
-            sym("let"),
-            [
-              [
-                sym("_init_ign"),
-                sym("val"),
-                [sym("call-rt"), "rt_jit_invoke_tramp", sym("init_fn"), 0n, 0n, 0n, 0n, 0n, 0n]
+                sym("progn"),
+                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_jit_oom"]],
+                [sym("ret"), [null]]
               ]
             ],
+            [
+              sym("$x13"),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n],
+              [
+                sym("progn"),
+                [
+                  sym("$x45"),
+                  [sym("+"), sym("tc"), 480n],
+                  0n,
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n]
+                ],
+                [
+                  sym("$x45"),
+                  [sym("+"), sym("tc"), 488n],
+                  0n,
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n]
+                ]
+              ]
+            ],
+            [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, sym("r_start")],
+            [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, sym("r_end")],
+            [sym("$x45"), [sym("+"), sym("tc"), 296n], 0n, sym("jit_exp")],
+            [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, sym("init_fn")],
+            [
+              sym("$x9"),
+              [sym("cur_hp"), [sym("hp-get")], sym("cur_hl"), [sym("call"), "rt_w1s_nursery_unsoft"]],
+              [sym("$x45"), [sym("+"), sym("tc"), 328n], 0n, sym("max_steps")],
+              [sym("$x45"), [sym("+"), sym("tc"), 336n], 0n, sym("mem_bytes")],
+              [sym("$x45"), [sym("+"), sym("tc"), 368n], 0n, sym("cur_hl")],
+              [sym("$x45"), [sym("+"), sym("tc"), 408n], 0n, sym("cur_hp")],
+              [sym("$x45"), [sym("+"), sym("tc"), 416n], 0n, sym("cur_hp")],
+              [sym("$x45"), [sym("+"), sym("tc"), 424n], 0n, 0n],
+              [sym("$x45"), [sym("+"), sym("tc"), 496n], 0n, sym("caps_mask")],
+              [
+                sym("if"),
+                [sym("u<"), sym("mem_bytes"), [sym("-"), sym("cur_hl"), sym("cur_hp")]],
+                [sym("hl-set"), [sym("+"), sym("cur_hp"), sym("mem_bytes")]]
+              ]
+            ],
+            [sym("$x45"), sym("stats_ptr"), 8n, 1n],
+            [
+              sym("$x12"),
+              sym("want_stats"),
+              [sym("$x45"), sym("stats_ptr"), 0n, [sym("call"), "rt_w2s_now_ns"]]
+            ],
+            [sym("tc-store"), sym("sandbox"), 2n],
             [
               sym("let"),
               [
                 [
-                  sym("fn_clo"),
+                  sym("_init_ign"),
                   sym("val"),
-                  [
-                    sym("call"),
-                    "rt_find_export",
-                    sym("jit_exp"),
-                    [sym("+"), [sym("-"), [sym("val->i64"), sym("fn_name")], 2n], 16n]
-                  ]
-                ]
-              ],
-              [
-                sym("$x13"),
-                [sym("val->i64"), sym("fn_clo")],
-                [
-                  sym("progn"),
-                  [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_notfound"]],
-                  [sym("ret"), [null]]
+                  [sym("call-rt"), "rt_jit_invoke_tramp", sym("init_fn"), 0n, 0n, 0n, 0n, 0n, 0n]
                 ]
               ],
               [
                 sym("let"),
-                [[sym("raw_res"), sym("val"), [sym("call"), "rt_apply_list", sym("fn_clo"), sym("fn_args")]]],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 416n]], 0n, [sym("hp-get")]],
-                [sym("hl-set"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n]],
-                [sym("tc-store"), sym("caps-mask"), 0n],
-                [sym("tc-store"), sym("sandbox"), 1n],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stats_ptr")], 16n, 0n],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 448n]], 0n, 0n],
                 [
-                  sym("$x8"),
                   [
-                    sym("bud0"),
-                    [sym("shr"), sym("mem_bytes"), 3n],
-                    sym("bud1"),
-                    [sym("if"), [sym("u<"), sym("bud0"), 65536n], 65536n, sym("bud0")],
-                    sym("bud2"),
-                    [sym("if"), [sym("u>"), sym("bud1"), 4194304n], 4194304n, sym("bud1")]
-                  ],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, sym("bud2")]
+                    sym("fn_clo"),
+                    sym("val"),
+                    [
+                      sym("call"),
+                      "rt_find_export",
+                      sym("jit_exp"),
+                      [sym("+"), [sym("-"), [sym("val->i64"), sym("fn_name")], 2n], 16n]
+                    ]
+                  ]
                 ],
                 [
-                  sym("$x9"),
-                  [sym("cap_b"), [sym("if"), [sym("u<"), sym("mem_bytes"), 16777216n], sym("mem_bytes"), 16777216n]],
+                  sym("$x13"),
+                  [sym("val->i64"), sym("fn_clo")],
                   [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]],
-                    0n,
-                    [sym("+"), sym("cap_b"), 1n]
+                    sym("progn"),
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_notfound"]],
+                    [sym("ret"), [null]]
                   ]
                 ],
                 [
                   sym("let"),
+                  [[sym("raw_res"), sym("val"), [sym("call"), "rt_apply_list", sym("fn_clo"), sym("fn_args")]]],
+                  [sym("$x45"), [sym("+"), sym("tc"), 416n], 0n, [sym("hp-get")]],
+                  [sym("hl-set"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 368n]], 0n]],
+                  [sym("tc-store"), sym("caps-mask"), 0n],
+                  [sym("tc-store"), sym("sandbox"), 1n],
+                  [sym("$x45"), sym("stats_ptr"), 16n, 0n],
+                  [sym("$x45"), [sym("+"), sym("tc"), 448n], 0n, 0n],
                   [
+                    sym("$x8"),
                     [
-                      sym("ev_res"),
-                      sym("val"),
-                      [
-                        sym("call"),
-                        "rt_jit_evacuate_val",
-                        sym("raw_res"),
-                        sym("jit_buf"),
-                        [sym("+"), sym("jit_buf"), 33554432n]
-                      ]
-                    ]
+                      sym("bud0"),
+                      [sym("shr"), sym("mem_bytes"), 3n],
+                      sym("bud1"),
+                      [sym("if"), [sym("u<"), sym("bud0"), 65536n], 65536n, sym("bud0")],
+                      sym("bud2"),
+                      [sym("if"), [sym("u>"), sym("bud1"), 4194304n], 4194304n, sym("bud1")]
+                    ],
+                    [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, sym("bud2")]
                   ],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 472n]], 0n, 0n],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 65528n]], 0n, 0n],
-                  [sym("$x12"), sym("want_stats"), [sym("call-void"), "rt_w2s_capture_sb_stats", sym("stats_ptr")]],
-                  [sym("ret"), sym("ev_res")]
+                  [
+                    sym("$x9"),
+                    [sym("cap_b"), [sym("if"), [sym("u<"), sym("mem_bytes"), 16777216n], sym("mem_bytes"), 16777216n]],
+                    [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, [sym("+"), sym("cap_b"), 1n]]
+                  ],
+                  [
+                    sym("let"),
+                    [
+                      [
+                        sym("ev_res"),
+                        sym("val"),
+                        [
+                          sym("call"),
+                          "rt_jit_evacuate_val",
+                          sym("raw_res"),
+                          sym("jit_buf"),
+                          [sym("+"), sym("jit_buf"), 33554432n]
+                        ]
+                      ]
+                    ],
+                    [sym("$x45"), [sym("+"), sym("tc"), 472n], 0n, 0n],
+                    [sym("$x45"), [sym("+"), sym("tc"), 65528n], 0n, 0n],
+                    [sym("$x12"), sym("want_stats"), [sym("call-void"), "rt_w2s_capture_sb_stats", sym("stats_ptr")]],
+                    [sym("ret"), sym("ev_res")]
+                  ]
                 ]
               ]
             ]
@@ -4815,7 +4593,7 @@ function xaAirRtW2sSbG5() {
         ]
       ]
     ]
-  ]]], [
+  ]], [
     sym("routine"),
     "rt_w2s_sb_early_err",
     [[sym("msg"), sym("val")], [sym("$x7"), sym("want_stats"), sym("t0")]],
@@ -5090,14 +4868,14 @@ function xaAirRtW2sSbG6() {
                     [sym("call"), "rt_w2s_cleanup_jit_chain", sym("saved_chain"), sym("payload")]
                   ]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 280n]], 0n, sym("saved_jrs")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 288n]], 0n, sym("saved_jre")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296n]], 0n, sym("saved_exp")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 304n]], 0n, sym("saved_ini")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 480n]], 0n, sym("saved_480")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 488n]], 0n, sym("saved_488")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 400n]], 0n, sym("saved_chain")],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 424n]], 0n, 0n],
+                [sym("$x45"), [sym("+"), sym("tc"), 280n], 0n, sym("saved_jrs")],
+                [sym("$x45"), [sym("+"), sym("tc"), 288n], 0n, sym("saved_jre")],
+                [sym("$x45"), [sym("+"), sym("tc"), 296n], 0n, sym("saved_exp")],
+                [sym("$x45"), [sym("+"), sym("tc"), 304n], 0n, sym("saved_ini")],
+                [sym("$x45"), [sym("+"), sym("tc"), 480n], 0n, sym("saved_480")],
+                [sym("$x45"), [sym("+"), sym("tc"), 488n], 0n, sym("saved_488")],
+                [sym("$x45"), [sym("+"), sym("tc"), 400n], 0n, sym("saved_chain")],
+                [sym("$x45"), [sym("+"), sym("tc"), 424n], 0n, 0n],
                 [sym("tc-store"), sym("root-stash"), sym("saved_stash")],
                 [
                   sym("$x13"),

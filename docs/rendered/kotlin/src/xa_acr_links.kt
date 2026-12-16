@@ -55,8 +55,8 @@ private fun xaAcrLinksLinkNodes(): Any? {
                             listOf(
                                 "if",
                                 listOf("==", "prev", 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "act"), 176L, "nxt"),
-                                listOf("store", "i64", listOf("i64->ptr", "prev"), 8L, "nxt")
+                                listOf("\$x45", "act", 176L, "nxt"),
+                                listOf("\$x45", "prev", 8L, "nxt")
                             ),
                             listOf("call-void", "rt_w2p_mon_free", "cur"),
                             listOf("call-void", "rt_acr_desc_release", "peer"),
@@ -104,8 +104,8 @@ private fun xaAcrLinksLinkNodes(): Any? {
                             listOf(
                                 "if",
                                 listOf("==", "prev", 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "act"), 176L, "nxt"),
-                                listOf("store", "i64", listOf("i64->ptr", "prev"), 8L, "nxt")
+                                listOf("\$x45", "act", 176L, "nxt"),
+                                listOf("\$x45", "prev", 8L, "nxt")
                             ),
                             listOf("call-void", "rt_w2p_mon_free", "cur"),
                             listOf("call-void", "rt_acr_desc_release", "peer"),
@@ -131,7 +131,7 @@ private fun xaAcrLinksLinkNodes(): Any? {
                     listOf(
                         "\$x11",
                         listOf("==", listOf("load", "i64", listOf("i64->ptr", "cur"), 0L), "peer"),
-                        listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, listOf("or", "peer", 1L)),
+                        listOf("\$x45", "cur", 0L, listOf("or", "peer", 1L)),
                         listOf("ret", 1L)
                     ),
                     listOf("set!", "cur", listOf("load", "i64", listOf("i64->ptr", "cur"), 8L))
@@ -159,8 +159,8 @@ private fun xaAcrLinksLinkNodes(): Any? {
                             listOf(
                                 "if",
                                 listOf("==", "prev", 0L),
-                                listOf("store", "i64", listOf("i64->ptr", "act"), 176L, "nxt"),
-                                listOf("store", "i64", listOf("i64->ptr", "prev"), 8L, "nxt")
+                                listOf("\$x45", "act", 176L, "nxt"),
+                                listOf("\$x45", "prev", 8L, "nxt")
                             ),
                             listOf("call-void", "rt_w2p_mon_free", "cur"),
                             listOf("call-void", "rt_acr_desc_release", "peer"),
@@ -208,7 +208,7 @@ private fun xaAcrLinksExitDelivery(): Any? {
                             listOf("load-acq", "i64", listOf("i64->ptr", "target"), 88L),
                             listOf(
                                 "progn",
-                                listOf("store-rel", "i64", listOf("i64->ptr", "target"), 192L, 2L),
+                                listOf("\$x48", "target", 192L, 2L),
                                 listOf(
                                     "\$x9",
                                     listOf("tc", listOf("load-acq", "i64", listOf("i64->ptr", "target"), 32L)),
@@ -266,7 +266,7 @@ private fun xaAcrLinksExitDelivery(): Any? {
                                                                 listOf(
                                                                     "progn",
                                                                     listOf("call-void", "rt_acr_timer_remove_locked", "w", "target"),
-                                                                    listOf("store", "i64", listOf("i64->ptr", "target"), 128L, 0L),
+                                                                    listOf("\$x45", "target", 128L, 0L),
                                                                     listOf("call-void", "rt_acr_runq_push_locked", "w", "target"),
                                                                     listOf("\$x10", "pushed", 1L, "need_wake", listOf("call", "rt_acr_claim_worker_wake_ex", "w"))
                                                                 )
@@ -376,7 +376,7 @@ private fun xaAcrLinksExitDelivery(): Any? {
                             )
                         )
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", "enc"), 16L, "plen"),
+                    listOf("\$x45", "enc", 16L, "plen"),
                     listOf(
                         "if",
                         listOf("<=", listOf("call", "rt_acr_deliver_msg", "dst_act", "enc", 0L), 0L),
@@ -490,9 +490,9 @@ private fun xaAcrLinksLinkApi(): Any? {
                                                         listOf("xadd", "i64", listOf("i64->ptr", "self_act"), 208L, 1L),
                                                         listOf("xadd", "i64", listOf("i64->ptr", "target"), 208L, 1L),
                                                         listOf("\$x3", listOf("i64->ptr", "n1"), 0L, "target", 8L, listOf("\$x6", "self_act", 176L)),
-                                                        listOf("store", "i64", listOf("i64->ptr", "self_act"), 176L, "n1"),
+                                                        listOf("\$x45", "self_act", 176L, "n1"),
                                                         listOf("\$x3", listOf("i64->ptr", "n2"), 0L, "self_act", 8L, listOf("\$x6", "target", 176L)),
-                                                        listOf("store", "i64", listOf("i64->ptr", "target"), 176L, "n2"),
+                                                        listOf("\$x45", "target", 176L, "n2"),
                                                         listOf("\$x10", "n1", 0L, "n2", 0L)
                                                     )
                                                 )
@@ -715,7 +715,7 @@ private fun xaAcrLinksLinkApi(): Any? {
                 ),
                 listOf("call-void", "rt_spin_lock", "mlk"),
                 listOf("set!", "prev", listOf("\$x6", "self_act", 184L)),
-                listOf("store-rel", "i64", listOf("i64->ptr", "self_act"), 184L, "new_f"),
+                listOf("\$x48", "self_act", 184L, "new_f"),
                 listOf("call-void", "rt_spin_unlock", "mlk"),
                 listOf("ret", listOf("if", listOf("!=", "prev", 0L), listOf("true"), listOf(null)))
             )
@@ -931,7 +931,7 @@ private fun xaAcrLinksExitPropagation(): Any? {
             listOf("mlk", listOf("+", "dying_act", 64L), "links", 0L),
             listOf("call-void", "rt_spin_lock", "mlk"),
             listOf("set!", "links", listOf("\$x6", "dying_act", 176L)),
-            listOf("store", "i64", listOf("i64->ptr", "dying_act"), 176L, 0L),
+            listOf("\$x45", "dying_act", 176L, 0L),
             listOf("call-void", "rt_spin_unlock", "mlk"),
             listOf("\$x13", "links", listOf("ret")),
             listOf(
@@ -1038,13 +1038,7 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                 listOf(
                     "if",
                     listOf("!=", "n", 0L),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "fl"),
-                        0L,
-                        listOf("load", "i64", listOf("i64->ptr", "n"), 0L)
-                    )
+                    listOf("\$x45", "fl", 0L, listOf("load", "i64", listOf("i64->ptr", "n"), 0L))
                 ),
                 listOf("call-void", "rt_spin_unlock", "lk"),
                 listOf("\$x15", listOf("==", "n", 0L), "n", listOf("call", "rt_perm_alloc_try", 48L)),
@@ -1086,14 +1080,8 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                             listOf("sym-addr", "acr_conn_fl_head")
                         ),
                         listOf("call-void", "rt_spin_lock", "lk"),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", "conn"),
-                            0L,
-                            listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)
-                        ),
-                        listOf("store", "i64", listOf("i64->ptr", "fl"), 0L, "conn"),
+                        listOf("\$x45", "conn", 0L, listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)),
+                        listOf("\$x45", "fl", 0L, "conn"),
                         listOf("call-void", "rt_spin_unlock", "lk")
                     )
                 )
@@ -1112,7 +1100,7 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                 listOf("old_fd", -1L),
                 listOf("call-void", "rt_spin_lock", "conn"),
                 listOf("set!", "old_fd", listOf("load-acq", "i64", listOf("i64->ptr", "conn"), 8L)),
-                listOf("store-rel", "i64", listOf("i64->ptr", "conn"), 8L, -1L),
+                listOf("\$x48", "conn", 8L, -1L),
                 listOf("call-void", "rt_spin_unlock", "conn"),
                 listOf("if", listOf(">=", "old_fd", 0L), listOf("sys-void", "close", "old_fd"))
             )
@@ -1137,13 +1125,7 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                 listOf(
                     "if",
                     listOf("!=", "n", 0L),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "fl"),
-                        0L,
-                        listOf("load", "i64", listOf("i64->ptr", "n"), 0L)
-                    )
+                    listOf("\$x45", "fl", 0L, listOf("load", "i64", listOf("i64->ptr", "n"), 0L))
                 ),
                 listOf("call-void", "rt_spin_unlock", "lk"),
                 listOf(
@@ -1171,14 +1153,8 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                     listOf("sym-addr", "acr_rmon_fl_head")
                 ),
                 listOf("call-void", "rt_spin_lock", "lk"),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", "n"),
-                    0L,
-                    listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)
-                ),
-                listOf("store", "i64", listOf("i64->ptr", "fl"), 0L, "n"),
+                listOf("\$x45", "n", 0L, listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)),
+                listOf("\$x45", "fl", 0L, "n"),
                 listOf("call-void", "rt_spin_unlock", "lk")
             )
         ),
@@ -1213,14 +1189,8 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                         0L
                     ),
                     listOf("call-void", "rt_spin_lock", "lk"),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "n"),
-                        0L,
-                        listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)
-                    ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", "hd"), 0L, "n"),
+                    listOf("\$x45", "n", 0L, listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)),
+                    listOf("\$x48", "hd", 0L, "n"),
                     listOf("call-void", "rt_spin_unlock", "lk"),
                     listOf("ret", 1L)
                 )
@@ -1265,8 +1235,8 @@ private fun xaAcrLinksRemoteMonitorNodes(): Any? {
                                 listOf(
                                     "if",
                                     listOf("==", "prev", 0L),
-                                    listOf("store-rel", "i64", listOf("i64->ptr", "hd"), 0L, "nxt"),
-                                    listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                    listOf("\$x48", "hd", 0L, "nxt"),
+                                    listOf("\$x45", "prev", 0L, "nxt")
                                 ),
                                 listOf("set!", "node", "cur"),
                                 listOf("break")
@@ -1384,7 +1354,7 @@ private fun xaAcrLinksRemoteMonitorDelivery(): Any? {
                             )
                         )
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", "enc"), 16L, "plen"),
+                    listOf("\$x45", "enc", 16L, "plen"),
                     listOf(
                         "if",
                         listOf("<=", listOf("call", "rt_acr_deliver_msg", "dst_act", "enc", 0L), 0L),
@@ -1447,8 +1417,8 @@ private fun xaAcrLinksRemoteMonitorDelivery(): Any? {
                                 listOf(
                                     "if",
                                     listOf("==", "prev", 0L),
-                                    listOf("store-rel", "i64", listOf("i64->ptr", "hd"), 0L, "nxt"),
-                                    listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                    listOf("\$x48", "hd", 0L, "nxt"),
+                                    listOf("\$x45", "prev", 0L, "nxt")
                                 ),
                                 listOf("\$x10", "wl", listOf("load", "i64", "cp", 16L), "node", "cur"),
                                 listOf("break")
@@ -1528,10 +1498,10 @@ private fun xaAcrLinksRemoteMonitorCleanup(): Any? {
                                     listOf(
                                         "if",
                                         listOf("==", "prev", 0L),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "hd"), 0L, "nxt"),
-                                        listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                        listOf("\$x48", "hd", 0L, "nxt"),
+                                        listOf("\$x45", "prev", 0L, "nxt")
                                     ),
-                                    listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, "detached"),
+                                    listOf("\$x45", "cur", 0L, "detached"),
                                     listOf("set!", "detached", "cur")
                                 ),
                                 listOf("set!", "prev", "cur")
@@ -1611,10 +1581,10 @@ private fun xaAcrLinksRemoteMonitorCleanup(): Any? {
                                     listOf(
                                         "if",
                                         listOf("==", "prev", 0L),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "hd"), 0L, "nxt"),
-                                        listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                        listOf("\$x48", "hd", 0L, "nxt"),
+                                        listOf("\$x45", "prev", 0L, "nxt")
                                     ),
-                                    listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, "detached"),
+                                    listOf("\$x45", "cur", 0L, "detached"),
                                     listOf("set!", "detached", "cur")
                                 ),
                                 listOf("set!", "prev", "cur")
@@ -1687,13 +1657,7 @@ private fun xaAcrLinksRemoteMonitorCleanup(): Any? {
                 listOf(
                     "if",
                     listOf("!=", "n", 0L),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "fl"),
-                        0L,
-                        listOf("load", "i64", listOf("i64->ptr", "n"), 0L)
-                    )
+                    listOf("\$x45", "fl", 0L, listOf("load", "i64", listOf("i64->ptr", "n"), 0L))
                 ),
                 listOf("call-void", "rt_spin_unlock", "lk"),
                 listOf(
@@ -1721,14 +1685,8 @@ private fun xaAcrLinksRemoteMonitorCleanup(): Any? {
                     listOf("sym-addr", "acr_rwatch_fl_head")
                 ),
                 listOf("call-void", "rt_spin_lock", "lk"),
-                listOf(
-                    "store",
-                    "i64",
-                    listOf("i64->ptr", "n"),
-                    0L,
-                    listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)
-                ),
-                listOf("store", "i64", listOf("i64->ptr", "fl"), 0L, "n"),
+                listOf("\$x45", "n", 0L, listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)),
+                listOf("\$x45", "fl", 0L, "n"),
                 listOf("call-void", "rt_spin_unlock", "lk")
             )
         )
@@ -1835,9 +1793,9 @@ private fun xaAcrLinksRemoteWatcherRegistry(): Any? {
                                             listOf(
                                                 "progn",
                                                 listOf("xadd", "i64", listOf("i64->ptr", "conn"), 16L, 1L),
-                                                listOf("store", "i64", listOf("i64->ptr", "conn"), 32L, listOf("+", "ccnt", 1L)),
-                                                listOf("store", "i64", listOf("i64->ptr", "rn"), 0L, listOf("\$x6", "rhd", 0L)),
-                                                listOf("store-rel", "i64", listOf("i64->ptr", "rhd"), 0L, "rn"),
+                                                listOf("\$x45", "conn", 32L, listOf("+", "ccnt", 1L)),
+                                                listOf("\$x45", "rn", 0L, listOf("\$x6", "rhd", 0L)),
+                                                listOf("\$x48", "rhd", 0L, "rn"),
                                                 listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_rwatch_cnt")), 0L, 1L),
                                                 listOf("set!", "status", 1L)
                                             )
@@ -1911,16 +1869,10 @@ private fun xaAcrLinksRemoteWatcherRegistry(): Any? {
                                 listOf(
                                     "if",
                                     listOf("==", "prev", 0L),
-                                    listOf("store-rel", "i64", listOf("i64->ptr", "rhd"), 0L, "nxt"),
-                                    listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                    listOf("\$x48", "rhd", 0L, "nxt"),
+                                    listOf("\$x45", "prev", 0L, "nxt")
                                 ),
-                                listOf(
-                                    "store",
-                                    "i64",
-                                    listOf("i64->ptr", "conn"),
-                                    32L,
-                                    listOf("-", listOf("\$x6", "conn", 32L), 1L)
-                                ),
+                                listOf("\$x45", "conn", 32L, listOf("-", listOf("\$x6", "conn", 32L), 1L)),
                                 listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_rwatch_cnt")), 0L, -1L),
                                 listOf("set!", "found", "cur"),
                                 listOf("break")
@@ -1991,10 +1943,10 @@ private fun xaAcrLinksRemoteWatcherRegistry(): Any? {
                                     listOf(
                                         "if",
                                         listOf("==", "prev", 0L),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "rhd"), 0L, "nxt"),
-                                        listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                        listOf("\$x48", "rhd", 0L, "nxt"),
+                                        listOf("\$x45", "prev", 0L, "nxt")
                                     ),
-                                    listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, "detached"),
+                                    listOf("\$x45", "cur", 0L, "detached"),
                                     listOf("set!", "detached", "cur"),
                                     listOf("set!", "removed", listOf("+", "removed", 1L))
                                 ),
@@ -2007,13 +1959,7 @@ private fun xaAcrLinksRemoteWatcherRegistry(): Any? {
                 listOf(
                     "\$x11",
                     listOf(">", "removed", 0L),
-                    listOf(
-                        "store",
-                        "i64",
-                        listOf("i64->ptr", "conn"),
-                        32L,
-                        listOf("-", listOf("\$x6", "conn", 32L), "removed")
-                    ),
+                    listOf("\$x45", "conn", 32L, listOf("-", listOf("\$x6", "conn", 32L), "removed")),
                     listOf(
                         "xadd",
                         "i64",
@@ -2084,21 +2030,11 @@ private fun xaAcrLinksRemoteWatchExit(): Any? {
                                     listOf(
                                         "if",
                                         listOf("==", "prev", 0L),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "rhd"), 0L, "nxt"),
-                                        listOf("store", "i64", listOf("i64->ptr", "prev"), 0L, "nxt")
+                                        listOf("\$x48", "rhd", 0L, "nxt"),
+                                        listOf("\$x45", "prev", 0L, "nxt")
                                     ),
-                                    listOf(
-                                        "\$x12",
-                                        "cn",
-                                        listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", "cn"),
-                                            32L,
-                                            listOf("-", listOf("\$x6", "cn", 32L), 1L)
-                                        )
-                                    ),
-                                    listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, "detached"),
+                                    listOf("\$x12", "cn", listOf("\$x45", "cn", 32L, listOf("-", listOf("\$x6", "cn", 32L), 1L))),
+                                    listOf("\$x45", "cur", 0L, "detached"),
                                     listOf("set!", "detached", "cur"),
                                     listOf("set!", "removed", listOf("+", "removed", 1L))
                                 ),
@@ -3067,13 +3003,9 @@ private fun xaAcrLinksGlaneRoutines(): Any? {
                         "cnt",
                         listOf("+", listOf("\$x6", "slot", 24L), 1L)
                     ),
-                    listOf("store", "i64", listOf("i64->ptr", "node"), 0L, "hd"),
-                    listOf("store", "i64", listOf("i64->ptr", "slot"), 8L, "node"),
-                    listOf(
-                        "if",
-                        listOf("==", "hd", 0L),
-                        listOf("store", "i64", listOf("i64->ptr", "slot"), 16L, "node")
-                    ),
+                    listOf("\$x45", "node", 0L, "hd"),
+                    listOf("\$x45", "slot", 8L, "node"),
+                    listOf("if", listOf("==", "hd", 0L), listOf("\$x45", "slot", 16L, "node")),
                     listOf(
                         "if",
                         listOf(">=", "cnt", 256L),
@@ -3083,7 +3015,7 @@ private fun xaAcrLinksGlaneRoutines(): Any? {
                             listOf("\$x3", listOf("i64->ptr", "slot"), 8L, 0L, 16L, 0L, 24L, 0L),
                             listOf("call-void", "rt_acr_mlane_free_chain", "node", "tl")
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", "slot"), 24L, "cnt")
+                        listOf("\$x45", "slot", 24L, "cnt")
                     )
                 )
             )
@@ -3177,7 +3109,7 @@ private fun xaAcrLinksGlaneRoutines(): Any? {
                                         listOf(
                                             "\$x9",
                                             listOf("ir", listOf("call", "rt_acr_inbox_push", "tw", "act", 0L)),
-                                            listOf("store-rel", "i64", listOf("i64->ptr", "mlk"), 0L, 0L),
+                                            listOf("\$x48", "mlk", 0L, 0L),
                                             listOf("call-void", "rt_acr_inbox_wake", "tw", "ir"),
                                             listOf("ret")
                                         )
@@ -3219,20 +3151,16 @@ private fun xaAcrLinksGlaneRoutines(): Any? {
                                                 listOf("set!", "need_wake", listOf("call", "rt_acr_claim_worker_wake_ex", "w"))
                                             )
                                         ),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "w"), 0L, 0L),
+                                        listOf("\$x48", "w", 0L, 0L),
                                         listOf("break")
                                     ),
-                                    listOf(
-                                        "progn",
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "w"), 0L, 0L),
-                                        listOf("set!", "widx", "widx2")
-                                    )
+                                    listOf("progn", listOf("\$x48", "w", 0L, 0L), listOf("set!", "widx", "widx2"))
                                 )
                             )
                         )
                     )
                 ),
-                listOf("store-rel", "i64", listOf("i64->ptr", "mlk"), 0L, 0L),
+                listOf("\$x48", "mlk", 0L, 0L),
                 listOf(
                     "if",
                     listOf("!=", "need_wake", 0L),
@@ -3321,47 +3249,29 @@ private fun xaAcrLinksGlaneRoutines(): Any? {
                     listOf(
                         "if",
                         listOf("!=", "n", 0L),
-                        listOf(
-                            "store",
-                            "i64",
-                            listOf("i64->ptr", "slot"),
-                            0L,
-                            listOf("load", "i64", listOf("i64->ptr", "n"), 0L)
-                        ),
+                        listOf("\$x45", "slot", 0L, listOf("load", "i64", listOf("i64->ptr", "n"), 0L)),
                         listOf("set!", "n", listOf("call", "rt_acr_mlane_node"))
                     ),
                     listOf("if", listOf("==", "n", 0L), listOf("ret", 0L)),
-                    listOf("store", "i64", listOf("i64->ptr", "n"), 8L, "word"),
+                    listOf("\$x45", "n", 8L, "word"),
                     listOf(
                         "while",
                         listOf("==", "done", 0L),
                         listOf(
                             "\$x11",
                             listOf("!=", listOf("and", "h", 3L), 2L),
-                            listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", "n"),
-                                0L,
-                                listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)
-                            ),
-                            listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, "n"),
+                            listOf("\$x45", "n", 0L, listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)),
+                            listOf("\$x45", "slot", 0L, "n"),
                             listOf("ret", listOf("\$x12", listOf("and", "h", 1L), -3L, 0L))
                         ),
                         listOf(
                             "\$x11",
                             listOf(">=", listOf("shr", "h", 48L), 4096L),
-                            listOf(
-                                "store",
-                                "i64",
-                                listOf("i64->ptr", "n"),
-                                0L,
-                                listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)
-                            ),
-                            listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, "n"),
+                            listOf("\$x45", "n", 0L, listOf("load", "i64", listOf("i64->ptr", "slot"), 0L)),
+                            listOf("\$x45", "slot", 0L, "n"),
                             listOf("ret", 0L)
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", "n"), 0L, listOf("and", "h", 281474976710652L)),
+                        listOf("\$x45", "n", 0L, listOf("and", "h", 281474976710652L)),
                         listOf(
                             "let-mv",
                             listOf(listOf("seen", "i64"), listOf("ok", "b1")),
@@ -3491,7 +3401,7 @@ private fun xaAcrLinksFastHelpers(): Any? {
                             listOf(
                                 "\$x11",
                                 listOf("<", "cur", "end"),
-                                listOf("store", "i64", listOf("i64->ptr", "slot"), 0L, listOf("+", "cur", 1L)),
+                                listOf("\$x45", "slot", 0L, listOf("+", "cur", 1L)),
                                 listOf("ret", "cur")
                             ),
                             listOf(
@@ -3557,8 +3467,8 @@ private fun xaAcrLinksFastHelpers(): Any? {
                     listOf("call-void", "rt_acr_desc_release", "act"),
                     listOf("ret")
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127536L)), 0L, "act"),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127544L)), 0L, "lid"),
+                listOf("\$x45", listOf("+", "stc", 127536L), 0L, "act"),
+                listOf("\$x45", listOf("+", "stc", 127544L), 0L, "lid"),
                 listOf("\$x12", "old", listOf("call-void", "rt_acr_desc_release", "old"))
             )
         ),
@@ -3577,8 +3487,8 @@ private fun xaAcrLinksFastHelpers(): Any? {
                     "old",
                     listOf(
                         "progn",
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127536L)), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "stc", 127544L)), 0L, 0L),
+                        listOf("\$x45", listOf("+", "stc", 127536L), 0L, 0L),
+                        listOf("\$x45", listOf("+", "stc", 127544L), 0L, 0L),
                         listOf("call-void", "rt_acr_desc_release", "old")
                     )
                 )
@@ -3883,7 +3793,7 @@ private fun xaAcrLinksParkDirect(): Any? {
                             "hlen",
                             "delta"
                         ),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "srsp", "hp_off")), 0L, "cns")
+                        listOf("\$x45", listOf("+", "srsp", "hp_off"), 0L, "cns")
                     )
                 ),
                 listOf(
@@ -3900,7 +3810,7 @@ private fun xaAcrLinksParkDirect(): Any? {
                     56L,
                     listOf("or", "hkey", listOf("if", listOf("<", "hc", 32L), listOf("shl", 1L, 40L), 0L))
                 ),
-                listOf("store", "i64", listOf("i64->ptr", "act"), 248L, "blk"),
+                listOf("\$x45", "act", 248L, "blk"),
                 listOf("ret", "blk")
             )
         )
@@ -4785,17 +4695,10 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                     listOf("!=", "hd", 0L),
                                     listOf(
                                         "progn",
+                                        listOf("\$x45", "mslot", 0L, listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)),
                                         listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", "mslot"),
-                                            0L,
-                                            listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)
-                                        ),
-                                        listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", "mslot"),
+                                            "\$x45",
+                                            "mslot",
                                             8L,
                                             listOf("-", listOf("load", "i64", listOf("i64->ptr", "mslot"), 8L), 1L)
                                         ),
@@ -4831,21 +4734,9 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                     listOf(
                                         "\$x11",
                                         listOf("!=", "hd", 0L),
-                                        listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", "fp"),
-                                            0L,
-                                            listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)
-                                        ),
-                                        listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", "cp"),
-                                            0L,
-                                            listOf("-", listOf("load", "i64", listOf("i64->ptr", "cp"), 0L), 1L)
-                                        ),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "lk"), 0L, 0L),
+                                        listOf("\$x45", "fp", 0L, listOf("load", "i64", listOf("i64->ptr", "hd"), 0L)),
+                                        listOf("\$x45", "cp", 0L, listOf("-", listOf("load", "i64", listOf("i64->ptr", "cp"), 0L), 1L)),
+                                        listOf("\$x48", "lk", 0L, 0L),
                                         listOf(
                                             "xadd",
                                             "i64",
@@ -4863,7 +4754,7 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                         listOf("ret", "hd")
                                     )
                                 ),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "lk"), 0L, 0L)
+                                listOf("\$x48", "lk", 0L, 0L)
                             )
                         )
                     ),
@@ -4916,13 +4807,7 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                     listOf("<", "cnt", "wcap"),
                                     listOf(
                                         "progn",
-                                        listOf(
-                                            "store",
-                                            "i64",
-                                            listOf("i64->ptr", "p"),
-                                            0L,
-                                            listOf("load", "i64", listOf("i64->ptr", "mslot"), 0L)
-                                        ),
+                                        listOf("\$x45", "p", 0L, listOf("load", "i64", listOf("i64->ptr", "mslot"), 0L)),
                                         listOf("\$x3", listOf("i64->ptr", "mslot"), 0L, "p", 8L, listOf("+", "cnt", 1L)),
                                         listOf(
                                             "if",
@@ -4958,22 +4843,10 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                     listOf("!=", listOf("xchg", "i64", listOf("i64->ptr", "lk"), 0L, 1L), 0L),
                                     listOf("call-void", "rt_spin_lock", "lk")
                                 ),
-                                listOf(
-                                    "store",
-                                    "i64",
-                                    listOf("i64->ptr", "p"),
-                                    0L,
-                                    listOf("load", "i64", listOf("i64->ptr", "fp"), 0L)
-                                ),
-                                listOf("store", "i64", listOf("i64->ptr", "fp"), 0L, "p"),
-                                listOf(
-                                    "store",
-                                    "i64",
-                                    listOf("i64->ptr", "cp"),
-                                    0L,
-                                    listOf("+", listOf("load", "i64", listOf("i64->ptr", "cp"), 0L), 1L)
-                                ),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "lk"), 0L, 0L),
+                                listOf("\$x45", "p", 0L, listOf("load", "i64", listOf("i64->ptr", "fp"), 0L)),
+                                listOf("\$x45", "fp", 0L, "p"),
+                                listOf("\$x45", "cp", 0L, listOf("+", listOf("load", "i64", listOf("i64->ptr", "cp"), 0L), 1L)),
+                                listOf("\$x48", "lk", 0L, 0L),
                                 listOf(
                                     "xadd",
                                     "i64",
@@ -5045,8 +4918,8 @@ private fun xaAcrLinksNurPoolMaint(): Any? {
                 ),
                 listOf(
                     "progn",
-                    listOf("store-rel", "i64", listOf("i64->ptr", "sp"), 0L, "act"),
-                    listOf("store-rel", "i64", listOf("i64->ptr", "tp"), 0L, "now"),
+                    listOf("\$x48", "sp", 0L, "act"),
+                    listOf("\$x48", "tp", 0L, "now"),
                     listOf("ret", 0L)
                 )
             ),
@@ -5333,7 +5206,7 @@ private fun xaAcrLinksNurPoolMaint(): Any? {
                                             listOf(
                                                 "let",
                                                 listOf(listOf("nx", "i64", listOf("load", "i64", listOf("i64->ptr", "cur"), 0L))),
-                                                listOf("store", "i64", listOf("i64->ptr", "cur"), 0L, "batch"),
+                                                listOf("\$x45", "cur", 0L, "batch"),
                                                 listOf("set!", "batch", "cur"),
                                                 listOf("set!", "cur", "nx"),
                                                 listOf("set!", "cnt", listOf("-", "cnt", 1L)),
@@ -5342,10 +5215,10 @@ private fun xaAcrLinksNurPoolMaint(): Any? {
                                             )
                                         )
                                     ),
-                                    listOf("store", "i64", listOf("i64->ptr", "fp"), 0L, "cur"),
-                                    listOf("store", "i64", listOf("i64->ptr", "cp"), 0L, "cnt")
+                                    listOf("\$x45", "fp", 0L, "cur"),
+                                    listOf("\$x45", "cp", 0L, "cnt")
                                 ),
-                                listOf("store-rel", "i64", listOf("i64->ptr", "lk"), 0L, 0L),
+                                listOf("\$x48", "lk", 0L, 0L),
                                 listOf(
                                     "\$x11",
                                     listOf(">", "n", 0L),
@@ -5410,12 +5283,11 @@ private fun xaAcrLinksNurPoolMaint(): Any? {
                     0L,
                     listOf("load", "i64", listOf("i64->ptr", listOf("+", "fbase", listOf("shl", "b", 3L))), 0L)
                 ),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "fbase", listOf("shl", "b", 3L))), 0L, 0L),
-                listOf("store", "i64", listOf("i64->ptr", listOf("+", "cbase", listOf("shl", "b", 3L))), 0L, 0L),
+                listOf("\$x45", listOf("+", "fbase", listOf("shl", "b", 3L)), 0L, 0L),
+                listOf("\$x45", listOf("+", "cbase", listOf("shl", "b", 3L)), 0L, 0L),
                 listOf(
-                    "store-rel",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", listOf("sym-addr", "acr_nur_bkt_seen"), listOf("shl", "b", 3L))),
+                    "\$x48",
+                    listOf("+", listOf("sym-addr", "acr_nur_bkt_seen"), listOf("shl", "b", 3L)),
                     0L,
                     listOf(
                         "load-acq",
@@ -5425,16 +5297,15 @@ private fun xaAcrLinksNurPoolMaint(): Any? {
                     )
                 ),
                 listOf(
-                    "store-rel",
-                    "i64",
-                    listOf("i64->ptr", listOf("+", listOf("sym-addr", "acr_nur_bkt_ns"), listOf("shl", "b", 3L))),
+                    "\$x48",
+                    listOf("+", listOf("sym-addr", "acr_nur_bkt_ns"), listOf("shl", "b", 3L)),
                     0L,
                     0L
                 ),
                 listOf("set!", "b", listOf("+", "b", 1L))
             ),
-            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_pool_bytes")), 0L, 0L),
-            listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_pool_cap")), 0L, -1L),
+            listOf("\$x48", listOf("sym-addr", "acr_nur_pool_bytes"), 0L, 0L),
+            listOf("\$x48", listOf("sym-addr", "acr_nur_pool_cap"), 0L, -1L),
             listOf("store-rel", "i64", "lp", 0L, 0L),
             listOf("set!", "b", 0L),
             listOf(
@@ -5505,20 +5376,8 @@ private fun xaAcrLinksSlabHyst(): Any? {
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_slab_trim_seen")), 0L)
                         )
                     ),
-                    listOf(
-                        "store-rel",
-                        "i64",
-                        listOf("i64->ptr", listOf("sym-addr", "acr_slab_trim_seen")),
-                        0L,
-                        "act"
-                    ),
-                    listOf(
-                        "store-rel",
-                        "i64",
-                        listOf("i64->ptr", listOf("sym-addr", "acr_slab_trim_ns")),
-                        0L,
-                        "now"
-                    ),
+                    listOf("\$x48", listOf("sym-addr", "acr_slab_trim_seen"), 0L, "act"),
+                    listOf("\$x48", listOf("sym-addr", "acr_slab_trim_ns"), 0L, "now"),
                     listOf("ret", 0L)
                 ),
                 listOf("ret", listOf("if", listOf(">=", listOf("-", "now", "ts"), 20000000L), 1L, 0L))
@@ -5608,14 +5467,8 @@ private fun xaAcrLinksSlabHyst(): Any? {
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_trim_seen")), 0L)
                         )
                     ),
-                    listOf(
-                        "store-rel",
-                        "i64",
-                        listOf("i64->ptr", listOf("sym-addr", "acr_cap_trim_seen")),
-                        0L,
-                        "act"
-                    ),
-                    listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_trim_ns")), 0L, "now"),
+                    listOf("\$x48", listOf("sym-addr", "acr_cap_trim_seen"), 0L, "act"),
+                    listOf("\$x48", listOf("sym-addr", "acr_cap_trim_ns"), 0L, "now"),
                     listOf("ret", 0L)
                 ),
                 listOf("ret", listOf("if", listOf(">=", listOf("-", "now", "ts"), 250000000L), 1L, 0L))
