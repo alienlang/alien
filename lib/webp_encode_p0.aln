@@ -295,12 +295,13 @@
       (t
        (let ((u (u8-vec-u32-at raw (fxshl i 2))))
          (if (fx= u lu)
-           (cond
-             ((fx< rem lp) (make-palres -1 colors indices 0))
-             ((fx>= (fx+ probes (fx- lp 1)) max-p)
-              (make-palres 0 colors indices (fx- rem (fx- max-p probes))))
-             (t (pal-scan-go! raw exact (fx+ i 1) end lu lidx lp (fx+ probes lp) max-p
-                              dict colors (u8-vec-set indices i lidx) count (fx- rem lp))))
+           (let ((mp-left (fx- max-p probes)))
+             (cond
+               ((and (fx>= rem lp) (fx>= mp-left lp))
+                (pal-scan-go! raw exact (fx+ i 1) end lu lidx lp (fx+ probes lp) max-p
+                              dict colors (u8-vec-set indices i lidx) count (fx- rem lp)))
+               ((fx<= rem mp-left) (make-palres -1 colors indices 0))
+               (t (make-palres 0 colors indices (fx- rem mp-left)))))
            (let* ((nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
                           0
                           (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
@@ -354,33 +355,45 @@
                   (colors !i32-vec) (indices !u8-vec) (count i64) (rem i64)) -> PalRes
     (pal-scan-go! raw exact i n -1 0 1 probes max-p dict colors indices count rem))
 
-  ;; Strided 512-sample palette pre-check (zero n-byte indices alloc): returns 0 if >256 colors exist, else 1.
-  (def- pal-strided-ok? ((raw u8-vec) (exact bool) (i i64) (step i64) (k i64) (dict !i64-vec) (cnt i64)) -> bool
-    (if (fx<= k 0)
-      t
-      (let* ((u (u8-vec-u32-at raw (fxshl i 2)))
-             (nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
-                     0
-                     (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
-             (bkt (fib-hash-bucket nv32))
-             (pr (pal-probe dict bkt nv32 0 1024)))
-        (if (fx< pr 0)
-          nil
-          (let* ((slot (fxand pr 1023))
-                 (e (i64-vec-ref dict slot)))
-            (if (fx= e 0)
-              (if (fx= cnt 256)
-                nil
-                (pal-strided-ok? raw exact (fx+ i step) step (fx- k 1)
-                                 (i64-vec-set dict slot (fxor (fxshl nv32 9) (fx+ cnt 1))) (fx+ cnt 1)))
-              (pal-strided-ok? raw exact (fx+ i step) step (fx- k 1) dict cnt)))))))
+  ;; Strided 512-sample palette pre-check bounded by pleft probes (zero n-byte indices alloc).
+  ;; Returns remaining probes >= 0 on accept/inconclusive, or (-1 - remaining) < 0 when >256 colors are proved.
+  (def- pal-strided-ok? ((raw u8-vec) (exact bool) (i i64) (step i64) (k i64)
+                         (dict !i64-vec) (cnt i64) (pleft i64)) -> i64
+    (cond
+      ((fx<= k 0) pleft)
+      ((fx<= pleft 0) 0)
+      (t
+       (let* ((u (u8-vec-u32-at raw (fxshl i 2)))
+              (nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
+                      0
+                      (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
+              (bkt (fib-hash-bucket nv32))
+              (pr (pal-probe dict bkt nv32 0 (if (fx< pleft 1024) pleft 1024))))
+         (if (fx< pr 0)
+           0
+           (let* ((nl (fx- pleft (fxshr pr 10)))
+                  (slot (fxand pr 1023))
+                  (e (i64-vec-ref dict slot)))
+             (if (fx= e 0)
+               (if (fx= cnt 256)
+                 (fx- -1 nl)
+                 (pal-strided-ok? raw exact (fx+ i step) step (fx- k 1)
+                                  (i64-vec-set dict slot (fxor (fxshl nv32 9) (fx+ cnt 1))) (fx+ cnt 1) nl))
+               (pal-strided-ok? raw exact (fx+ i step) step (fx- k 1) dict cnt nl))))))))
 
-  ;; Strided-probed palette scan for Preset 0: rejects >256-color photos/stickers in 512 samples without allocating n-byte indices.
+  ;; Strided-probed palette scan for Preset 0: rejects >256-color photos/stickers within a 2048-probe cap without n-byte alloc.
   (def- pal-scan-p0 ((raw u8-vec) (exact bool) (n i64) (rem0 i64)) -> PalRes
     (let ((max-p (fxshl n 2)))
-      (if (and (fx> n 8192) (fx> rem0 1024)
-               (not (pal-strided-ok? raw exact 0 (fxshr n 9) 512 (i64-vec-make 1024 0) 0)))
-        (make-palres 0 (i32-vec-make 0 0) (u8-vec-make 0 0) (fx- rem0 512))
+      (if (and (fx> n 8192) (fx> rem0 0))
+        (let* ((pmax (if (fx< rem0 2048) rem0 2048))
+               (r (pal-strided-ok? raw exact 0 (fxshr n 9) 512 (i64-vec-make 1024 0) 0 pmax))
+               (spent (fx- pmax (if (fx< r 0) (fx- -1 r) r)))
+               (rem1 (fx- rem0 spent)))
+          (cond
+            ((fx<= rem1 0) (make-palres -1 (i32-vec-make 0 0) (u8-vec-make 0 0) 0))
+            ((fx< r 0) (make-palres 0 (i32-vec-make 0 0) (u8-vec-make 0 0) rem1))
+            (t (pal-scan-go! raw exact 0 n -1 0 1 0 max-p
+                             (i64-vec-make 1024 0) (i32-vec-make 256 0) (u8-vec-make n 0) 0 rem1))))
         (pal-scan-go! raw exact 0 n -1 0 1 0 max-p
                       (i64-vec-make 1024 0) (i32-vec-make 256 0) (u8-vec-make n 0) 0 rem0))))
 
@@ -1004,7 +1017,7 @@
       ((not (fx= (i32-vec-ref src (fx+ i k)) (i32-vec-ref src (fx+ cand k)))) k)
       (t (extend-match-fast src i cand (fx+ k 1) max-len))))
 
-  ;; Result of fused opaque Preset-0 LZ77 + Histogram (single packed tok i32-vec + combined hh where hist lives at [16384..17728)).
+  ;; Result of fused Preset-0 LZ77 + Histogram (packed tok i32-vec + hh where hist lives at [4096..5440) opaque / [8192..9536) alpha).
   (struct LzOpRes (tok i32-vec) (hh i32-vec) (ntok i64))
 
   ;; Tail helper for final 0..2 pixels of lz-p0-op-fused! (sets hh[5144] = 1 for 0-bit constant alpha tree).
@@ -1147,8 +1160,9 @@
        (let* ((px0 (i32-vec-ref src i))
               (px1 (i32-vec-ref src (fx+ i 1)))
               (px2 (i32-vec-ref src (fx+ i 2)))
-              (hv (lz-hash3 px0 px1 px2 8191))
-              (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
+              (q0 (fxxor px0 (fxshr px0 25)))
+              (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
+              (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
               (e1 (i32-vec-ref hh hv))
               ((h1 !i32-vec) (i32-vec-set hh hv (fxor (fxshl tag 25) (fx+ i 1)))))
          (if (and (or (not (fx= px0 px1)) (fx= i 0) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
@@ -1624,11 +1638,14 @@
                          (emit-main-alpha-fused bw2 (lzopres-tok lz) (lzopres-hh lz) nt
                                                 w h cap (fx- (fx- rem3 8192) (fxshl n 1))))
                         ((fx= nt -2)
-                         (let ((lz2 (run-lz77-p0 pxs w n 0 nil dlut dmap rem3)))
-                           (if (or (fx< (lzres-ntok lz2) 0) (fx<= (lzres-rem lz2) 0))
+                         (let ((rem4 (fx- (fx- rem3 8192) (fxshl n 1))))
+                           (if (fx<= rem4 0)
                              (res/Err "webp: encode work budget exceeded")
-                             (emit-main-single bw2 (lzres-tok-a lz2) (lzres-tok-b lz2) (lzres-ntok lz2)
-                                               w h 0 cap (lzres-rem lz2)))))
+                             (let ((lz2 (run-lz77-p0 pxs w n 0 nil dlut dmap rem4)))
+                               (if (or (fx< (lzres-ntok lz2) 0) (fx<= (lzres-rem lz2) 0))
+                                 (res/Err "webp: encode work budget exceeded")
+                                 (emit-main-single bw2 (lzres-tok-a lz2) (lzres-tok-b lz2) (lzres-ntok lz2)
+                                                   w h 0 cap (lzres-rem lz2)))))))
                         (t (res/Err "webp: encode work budget exceeded"))))
                     (let ((lz (run-lz77-p0 pxs w n 0 nil dlut dmap rem3)))
                       (if (or (fx< (lzres-ntok lz) 0) (fx<= (lzres-rem lz) 0))
