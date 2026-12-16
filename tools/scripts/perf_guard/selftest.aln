@@ -1151,9 +1151,123 @@
                            (equal (at rb3 5) (list 100000 100000 115000)))
                       "run-stage2-phase expands bimodal solo 3->5, preserves 3-rep PMU FAIL, catches dangling symlinks via lstat, and preserves prior 3-core reps"))))))
 
+  ;; Verifies v3.0.8 solo RSS compile partitioning against the REAL compile-catalog, solo-rss-rep-limit,
+  ;; production pgm/run-and-absorb-solo-rss (CPU affinity, single-compile-env, distinct chronological RSS note,
+  ;; confirm-walls start-rep=2 suppression, fail-closed unpinned refusal, early-stop on rc=0 empty output &
+  ;; rep-2 output mismatch), and pc_lib_os_rss_solo mode compatibility in report.aln & verdict.aln.
+  (def- test-solo-rss-compiles ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((sids (pgm/solo-rss-compile-ids))
+           (cat-all (pgc/compile-catalog))
+           (cat-ids (pgc/compile-ids cat-all))
+           (rss-ids (pgc/rss-compiles))
+           (sp-real (pgm/split-solo-rss-compiles cat-all))
+           (par-real (at sp-real 0))
+           (solo-real (at sp-real 1))
+           (par-real-ids (pgc/compile-ids par-real))
+           (solo-real-ids (pgc/compile-ids solo-real))
+           (rep-split (pgm/split-rep-compiles par-real rss-ids))
+           (c-pc (car solo-real))
+           (c-f1 (vec "media_os_a64" "full1" "d" "-Os" "aarch64-linux" "obj" nil))
+           (cfg-norss (map "rss-helper" "no-cc"))
+           (cfg-withrss (map "rss-helper" "/bin/true"))
+           (f1 (->> f
+                 (st-check (and (equal sids (list "pc_lib_os"))
+                                (pgc/member-str "pc_lib_os" cat-ids)
+                                (pgc/member-str "pc_lib_os" rss-ids)
+                                (fx= (fx+ (len par-real) (len solo-real)) (len cat-all))
+                                (equal solo-real-ids (list "pc_lib_os"))
+                                (not (pgc/member-str "pc_lib_os" par-real-ids))
+                                (not (pgc/member-str "pc_lib_os" (pgc/compile-ids (at rep-split 1))))
+                                (pgc/member-str "deltablue_o2_x64" (pgc/compile-ids (at rep-split 1)))
+                                (fx= (pgm/solo-rss-rep-limit cfg-norss c-f1 3) 1)
+                                (fx= (pgm/solo-rss-rep-limit cfg-withrss c-f1 3) 3)
+                                (fx= (pgm/solo-rss-rep-limit cfg-norss c-pc 3) 3))
+                           "split-solo-rss-compiles partitions real compile-catalog cleanly and solo-rss-rep-limit honors tier/maxrss")))
+           (td (sh/mktemp-dir "pg-st-solo-rss"))
+           ;; Mode compatibility tests for pc_lib_os_rss_solo in compare-reports-diff & load-baseline-map.
+           (pc-id "mem.pc_lib_os.max_rss_kb")
+           (f-leg (cat td "/r_leg.json")) (f-sol (cat td "/r_sol.json")) (f-bad (cat td "/r_bad.json"))
+           (_wr (progn
+                  (sh/write-atomic f-leg (pgr/report-json-v2 (make-map) "full" t "PASS" nil (list (vec pc-id "rss" 89800 81456 89601 "PASS" 1024 3)) pgc/app-row-p) nil)
+                  (sh/write-atomic f-sol (pgr/report-json-v2 (map "pc_lib_os_rss_solo" t) "full" t "PASS" nil (list (vec pc-id "rss" 84100 81456 89601 "PASS" 324 3)) pgc/app-row-p) nil)
+                  (sh/write-atomic f-bad "{\"schema\":\"alien-perf-guard-report/v2\",\"status\":\"PASS\",\"perf\":true,\"pc_lib_os_rss_solo\":\"yes\",\"errors\":[],\"rows\":[{\"id\":\"mem.pc_lib_os.max_rss_kb\",\"cat\":\"rss\",\"value\":84100,\"verdict\":\"PASS\",\"samples\":3}]}\n" nil)))
+           (cd-mix (pgr/compare-reports-diff f-leg f-sol))
+           (cd-ok (pgr/compare-reports-diff f-sol f-sol))
+           (cd-bad (pgr/compare-reports-diff f-sol f-bad))
+           (bm-leg (pgv/load-baseline-map f-leg))
+           (bm-sol (pgv/load-baseline-map f-sol))
+           (bm-bad (pgv/load-baseline-map f-bad))
+           (cfg-bc-rss (map "rss-helper" "/bin/true" "compiles" (list c-pc)))
+           (cfg-bc-no (map "rss-helper" "no-cc" "compiles" (list c-pc)))
+           (f2 (->> f1
+                 (st-check (and (fx= (at cd-mix 0) 2) (fx= (at cd-ok 0) 0) (fx= (at cd-bad 0) 2)
+                                (not (has bm-leg "error")) (not (pgv/baseline-pc-lib-os-solo-p bm-leg))
+                                (not (has bm-sol "error")) (pgv/baseline-pc-lib-os-solo-p bm-sol)
+                                (has bm-bad "error")
+                                (not (pgm/baseline-pc-lib-os-compat-p cfg-bc-rss bm-leg))
+                                (pgm/baseline-pc-lib-os-compat-p cfg-bc-rss bm-sol)
+                                (pgm/baseline-pc-lib-os-compat-p cfg-bc-no bm-leg))
+                           "pc_lib_os_rss_solo rejects legacy-vs-solo and malformed comparisons, while allowing no-CC non-RSS baseline runs")))
+           ;; Live production pgm/run-and-absorb-solo-rss tests.
+           (pcpus (pgm/all-phys-cpus))
+           (tbin0 (sh/which "taskset"))
+           (tbin (if (stringp tbin0) tbin0 ""))
+           (can-pin (and (pairp pcpus) (not (equal tbin ""))))
+           (cpu (if (pairp pcpus) (car pcpus) 0))
+           (rss-h (cat td "/fake_rss.sh"))
+           (fake-al (cat td "/fake_alien.sh"))
+           (w-ok (cat td "/w_ok")) (w-unp (cat td "/w_unp")) (w-emp (cat td "/w_emp")) (w-mis (cat td "/w_mis"))
+           (_ms (progn (sh/mkdir-p w-ok) (sh/mkdir-p w-unp) (sh/mkdir-p w-emp) (sh/mkdir-p w-mis)))
+           (_ws (progn
+                  (sh/write-atomic rss-h "#!/bin/sh\nout=\"$1\"; shift; \"$@\"; rc=$?\nkb=84100; case \"$out\" in *_2.rss) kb=85428;; *_3.rss) kb=84104;; esac\nprintf '%s\\n' \"$kb\" > \"$out\"; exit $rc\n" nil)
+                  (sh/write-atomic fake-al "#!/bin/sh\nout=\"\"; while [ $# -gt 0 ]; do case \"$1\" in --out-obj|--out-elf) out=\"$2\"; shift 2;; *) shift;; esac; done\ndir=$(dirname \"$out\"); base=$(basename \"$out\"); al=$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status 2>/dev/null || echo ?)\nprintf '%s:%s:%s:%s\\n' \"$base\" \"$al\" \"$ALIEN_POOL_MAX_WORKERS\" \"$ALIEN_PAR_WORKERS\" >> \"$dir/trace.txt\"\ncase \"$dir\" in\n  */w_emp) exit 0 ;;\n  */w_mis) case \"$base\" in *.r2.*) printf 'DIFF' > \"$out\" ;; *) printf 'SAME' > \"$out\" ;; esac; exit 0 ;;\n  *) printf 'OBJDATA' > \"$out\"; exit 0 ;;\nesac\n" nil)
+                  (sh/exec-cmd (list "chmod" "755" rss-h fake-al) "")))
+           (st0 (map "samples" (make-map) "errors" nil "skips" nil "notes" nil))
+           (mk-cfg (lambda ((wk str) (tb str) (cs any)) -> any
+                     (map "root" td "work" wk "alien" fake-al "perf" nil "perf-full" nil "perf-bin" ""
+                          "taskset-bin" tb "rss-helper" rss-h "timeout-bin" "" "timeout-secs" 60 "cpus" cs)))
+           ;; Unpinned fail-closed check (runs even on 0-taskset hosts).
+           (st-unp (pgm/run-and-absorb-solo-rss (mk-cfg w-unp "" nil) st0 (list c-pc) 1 3))
+           (unp-ok (and (pairp (get st-unp "errors")) (not (sh/file-p (cat w-unp "/trace.txt"))))))
+      (if (not can-pin)
+        (progn
+          (sh/rm-rf td)
+          (print "[SKIP] perf_guard test-solo-rss-compiles pinned run: requires taskset and >= 1 allowed CPU")
+          (st-check unp-ok "run-and-absorb-solo-rss fails closed without CPU pinning" f2))
+        (let* ((cfg-ok (mk-cfg w-ok tbin (list cpu)))
+               (st-ok (pgm/run-and-absorb-solo-rss cfg-ok st0 (list c-pc) 1 3))
+               ;; confirm-walls path: start-rep=2 runs only reps 2..3 and emits no duplicate note.
+               (st-r1 (pgm/run-and-absorb-solo-rss cfg-ok st0 (list c-pc) 1 1))
+               (st-cw (pgm/run-and-absorb-solo-rss cfg-ok (put st-r1 "notes" nil) (list c-pc) 2 3))
+               ;; Early-stop on rep-1 rc=0 empty output (must stop after 1 run, not 3).
+               (st-emp (pgm/run-and-absorb-solo-rss (mk-cfg w-emp tbin (list cpu)) st0 (list c-pc) 1 3))
+               ;; Early-stop on rep-2 SHA-256 mismatch (must stop after 2 runs, not 3).
+               (st-mis (pgm/run-and-absorb-solo-rss (mk-cfg w-mis tbin (list cpu)) st0 (list c-pc) 1 3))
+               (tr-ok (if (sh/file-p (cat w-ok "/trace.txt")) (read-file (cat w-ok "/trace.txt")) ""))
+               (tr-emp (if (sh/file-p (cat w-emp "/trace.txt")) (read-file (cat w-emp "/trace.txt")) ""))
+               (tr-mis (if (sh/file-p (cat w-mis "/trace.txt")) (read-file (cat w-mis "/trace.txt")) ""))
+               (exp-line (lambda ((r i64)) -> str (cat (if (fx= r 1) "pc_lib_os.o" (cat "pc_lib_os.r" (str r) ".o")) ":" (str cpu) ":1:1")))
+               (exp-tr-ok (cat (exp-line 1) "\n" (exp-line 2) "\n" (exp-line 3) "\n" (exp-line 1) "\n" (exp-line 2) "\n" (exp-line 3) "\n"))
+               (out1-p (pgm/compile-out-path w-ok "pc_lib_os" 1 "obj" "x86-64-linux"))
+               (out1-ok (and (equal out1-p (cat w-ok "/pc_lib_os.o")) (sh/file-p out1-p) (fx= (sh/file-size out1-p) 7)))
+               (_rm (sh/rm-rf td)))
+          (->> f2
+            (st-check (and unp-ok
+                           out1-ok
+                           (null (get st-ok "errors"))
+                           (equal (reverse (get (get st-ok "samples") pc-id)) (list 84100 85428 84104))
+                           (equal (get st-ok "notes") (list "solo RSS pc_lib_os (reps: 84100, 85428, 84104 KiB)"))
+                           (null (get st-cw "errors"))
+                           (equal (reverse (get (get st-cw "samples") pc-id)) (list 84100 85428 84104))
+                           (null (get st-cw "notes"))
+                           (equal tr-ok exp-tr-ok)
+                           (fx= (len (get st-emp "errors")) 1) (equal tr-emp (cat (exp-line 1) "\n"))
+                           (fx= (len (get st-mis "errors")) 1) (equal tr-mis (cat (exp-line 1) "\n" (exp-line 2) "\n")))
+                      "run-and-absorb-solo-rss writes Phase-3 pc_lib_os.o, enforces CPU pinning, chronological notes, confirm-walls reps 2..3, and O(1) early-stop"))))))
+
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let ((f (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))))))
+    (let ((f (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))
       (print (if (fx= f 0)
                "check_perf_guard self-test: ALL PASSED"
                (cat "check_perf_guard self-test: " (str f) " FAILED")))
