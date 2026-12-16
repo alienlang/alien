@@ -1742,7 +1742,9 @@
       (run-modes repo-dir alien "m13_bug_swarm_opus2_r45_test" "tests/ml/m13_bug_swarm_opus2_r45_test.aln"
         nil "M13_BUG_SWARM_OPUS2_R45_ALL_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_bug_swarm_opus_rev2_r75_test" "tests/ml/m13_bug_swarm_opus_rev2_r75_test.aln"
-        nil "xa-cli-main" "M13_BUG_SWARM_OPUS_REV2_R75_PASSED" (list 'o1)))))
+        nil "xa-cli-main" "M13_BUG_SWARM_OPUS_REV2_R75_PASSED" (list 'o1))
+      (run-modes repo-dir alien "m14_spec_fast_kv_commit_test" "tests/ml/m14_spec_fast_kv_commit_test.aln"
+        nil "M14_SPEC_FAST_KV_COMMIT_PASSED" (ml-modes)))))
 
 ;; Builds libalien_ml_rt.so if missing, links m19_lt_acc_and_ffi_safetensors_test, and runs it.
 (def- run-m19-lt-acc-ffi ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
