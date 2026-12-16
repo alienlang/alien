@@ -3741,6 +3741,8 @@ private func xaAcrRtSchedStartup() -> Any? {
         ["@gsr", "acr_nworkers", "nw"],
         ["@gsr", "acr_allowed_cpus", "ncpu_eff"],
         ["@gsr", "acr_w_asleep", 0],
+        ["@gsr", "acr_main_spin_ns", 0],
+        ["@gsr", "acr_main_spin_streak", 0],
         ["@gsr", "acr_nur_budget", "nur_budget"],
         ["@gsr", "acr_slice_budget", "budget"],
         ["@gsr", "acr_stack_bytes", "stk_bytes"],

@@ -4542,6 +4542,8 @@ private fun xaAcrRtSchedStartup(): Any? {
         listOf("@gsr", "acr_nworkers", "nw"),
         listOf("@gsr", "acr_allowed_cpus", "ncpu_eff"),
         listOf("@gsr", "acr_w_asleep", 0L),
+        listOf("@gsr", "acr_main_spin_ns", 0L),
+        listOf("@gsr", "acr_main_spin_streak", 0L),
         listOf("@gsr", "acr_nur_budget", "nur_budget"),
         listOf("@gsr", "acr_slice_budget", "budget"),
         listOf("@gsr", "acr_stack_bytes", "stk_bytes"),
