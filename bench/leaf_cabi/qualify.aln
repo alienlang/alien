@@ -368,6 +368,7 @@
         (list "w4e_u64_rd_phi" 1)
         (list "w4e_u64_rd" 2)
         (list "w4e_u64_rd_neg" 0)
+        (list "w4e_cptr_rd_neg" 0)
         (list "w4e_u64_rd_s" 0)
         (list "w4e_rot_loop" 1)
         (list "w4e_rot_acc" 1)

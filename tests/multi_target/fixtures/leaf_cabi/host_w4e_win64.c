@@ -321,8 +321,9 @@ int main(int argc, char **argv) {
   fnpu_t rdphi = (fnpu_t)coff_find(&img, "w4e_u64_rd_phi");
   fnp1u_t rd = (fnp1u_t)coff_find(&img, "w4e_u64_rd");
   fnpu_t rdneg = (fnpu_t)coff_find(&img, "w4e_u64_rd_neg");
+  fnp1u_t cptrneg = (fnp1u_t)coff_find(&img, "w4e_cptr_rd_neg");
   fnp1u_t rds = (fnp1u_t)coff_find(&img, "w4e_u64_rd_s");
-  CHECK(rdphi && rd && rdneg && rds);
+  CHECK(rdphi && rd && rdneg && cptrneg && rds);
   MS const char *(*lasterr)(void) = (MS const char *(*)(void))coff_find(&img, "alien_last_error");
   CHECK(lasterr);
   int64_t vs[] = {0, 5, -5, -1, (-9223372036854775807LL - 1LL), 9223372036854775807LL, (1LL << 60) - 1, -(1LL << 60),
@@ -338,6 +339,9 @@ int main(int argc, char **argv) {
   CHECK(rdneg(&pos, 3) == 77 && lasterr() == NULL && rdneg(NULL, 9) == 9);
   CHECK(rdneg(&neg, 3) == ~0ULL && lasterr() != NULL);
   CHECK(rdneg(&pos, 3) == 77 && lasterr() == NULL);
+  CHECK(cptrneg(&pos) == 77 && lasterr() == NULL && cptrneg(NULL) == 0);
+  CHECK(cptrneg(&neg) == 0 && lasterr() != NULL);
+  CHECK(cptrneg(&pos) == 77 && lasterr() == NULL);
   CHECK(rds(&neg) == ~0ULL && lasterr() != NULL);
   CHECK(rds(&pos) == 77 && lasterr() == NULL && rds(NULL) == 0);
 

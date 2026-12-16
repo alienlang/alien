@@ -187,16 +187,32 @@
           ((fx>= k lim) nil)
           (t (xa-air-opt-loop-lsr-live-fix rbids ud-m succ-m (car r) (fx+ k 1) lim)))))
 
-;; Counts distinct canonicalized non-rematerializable GPR values in `ks` defined outside loop `lp`.
-;; Materialized `b1` values occupy `raw-int` GPRs across the loop (only intra-block flag-resident compares stay in
-;; RFLAGS, and those are defined inside `lp` rather than crossing from outside `lp` into header `h`).
-(def- xa-air-opt-loop-lsr-count-gp (ks lp fx inv) -> i64
-  (if (null ks) (map-len inv)
-    (let* ((u (xa-air-opt-loop-lsr-canon-var (car ks) fx 0)) (vt (vec-ref fx 2))
-           (st (if (and (not (has inv u)) (xa-air-opt-loop-lsr-gp-ty-p (xa-air-opt-licm-type-of u vt)))
-                 (xa-air-opt-licm-site u vt (vec-ref fx 0)) nil))
-           (add (and (pairp st) (not (has (vec-ref lp 1) (nth 0 st))) (not (xa-air-opt-loop-lsr-remat-p (nth 1 st))))))
-      (xa-air-opt-loop-lsr-count-gp (cdr ks) lp fx (if add (put inv u t) inv)))))
+;; Build an O(1) parameter-definition index (`param-name -> defining-block-id`) across `blocks[b..nb)`.
+(def- xa-air-opt-loop-lsr-pidx-ps (ps (bid i64) acc)
+  (if (null ps) acc (xa-air-opt-loop-lsr-pidx-ps (cdr ps) bid (put acc (nth 0 (car ps)) bid))))
+(def xa-air-opt-loop-lsr-pidx (blocks (b i64) (nb i64) acc)
+  (if (fx>= b nb) acc
+    (xa-air-opt-loop-lsr-pidx blocks (fx+ b 1) nb (xa-air-opt-loop-lsr-pidx-ps (xa-air-blk-params (vec-ref blocks b)) b acc))))
+
+;; O(1) validated definition site `(bid ins-or-nil)` using `pidx` for block params (`i < 0`) and direct check for `i >= 0`.
+(def xa-air-opt-loop-lsr-site (vn vt blks pidx)
+  (let ((e (if (null vt) nil (get vt vn))))
+    (if (not (and (pairp e) (numberp (nth 3 e)) (numberp (nth 4 e)) (fx>= (nth 3 e) 0) (fx< (nth 3 e) (vec-len blks))))
+      nil
+      (let ((bid (nth 3 e)) (i (nth 4 e)))
+        (if (fx< i 0) (if (equal (get pidx vn) bid) (list bid nil) nil) (xa-air-opt-licm-site vn vt blks))))))
+
+;; Counts distinct canonicalized non-rematerializable GPR values in `lh` defined outside `lp` via expected-O(|lh|)
+;; `map-fold` and O(1) `pidx` lookup (materialized `b1` occupies a `raw-int` GPR across the loop).
+(def xa-air-opt-loop-lsr-count-gp (lh lp fx) -> i64
+  (let* ((vt (vec-ref fx 2)) (blks (vec-ref fx 0)) (lset (vec-ref lp 1))
+         (pidx (if (fx> (vec-len fx) 8) (vec-ref fx 8) (xa-air-opt-loop-lsr-pidx blks 0 (vec-len blks) (map)))))
+    (map-len (map-fold (lambda (inv k _v)
+                         (let* ((u (xa-air-opt-loop-lsr-canon-var k fx 0))
+                                (st (if (and (not (has inv u)) (xa-air-opt-loop-lsr-gp-ty-p (xa-air-opt-licm-type-of u vt)))
+                                      (xa-air-opt-loop-lsr-site u vt blks pidx) nil)))
+                           (if (and (pairp st) (not (has lset (nth 0 st))) (not (xa-air-opt-loop-lsr-remat-p (nth 1 st)))) (put inv u t) inv)))
+               (map) lh))))
 
 ;; Counts distinct meaningful `'gp` values live-through loop `lp` (live-in at header `h` via CFG liveness).
 ;; Fails closed to 8 if the reachable CFG exceeds the liveness budget.
@@ -205,12 +221,13 @@
          (rr (xa-air-opt-loop-lsr-reach (list h) blocks blkidx (put (map) h t) (map) 512)))
     (if (null rr) 8
       (let* ((rb0 (xa-air-sroa-bx-seeds (vec-ref fx 4) (car rr) nil))
-             (rbids (if (fx= (xa-list-len rb0) (map-len (car rr))) rb0 (map-keys (car rr))))
+             (rbids (if (fx= (xa-list-len rb0) (map-len (car rr))) rb0
+                      (map-fold (lambda (acc b _v) (cons b acc)) nil (car rr))))
              (ud-m (xa-air-opt-loop-lsr-ud-map rbids blocks (map)))
              (lin (xa-air-opt-loop-lsr-live-fix rbids ud-m (cdr rr) (map) 0 32)))
         (if (null lin) 8
           (let ((lh (get lin h)))
-            (if (null lh) 0 (xa-air-opt-loop-lsr-count-gp (map-keys lh) lp fx (map)))))))))
+            (if (null lh) 0 (xa-air-opt-loop-lsr-count-gp lh lp fx))))))))
 
 ;;; ============================================================================
 ;;; Non-JIT Sandbox-Mode-2 Folding (`xa-air-opt-no-sb2-mod`)
