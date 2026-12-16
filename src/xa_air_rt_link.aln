@@ -75,10 +75,10 @@
           pal)
     nil))
 
-;; Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
-(def- xa-air-rt-full-merged-forms-with (w1n-rs w1d-rs w1s-rs w2s-rs w2p-rs pal-rs)
+;; Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+(def- xa-air-rt-full-merged-forms-with (core-rs w1n-rs w1d-rs w1s-rs w2s-rs w2p-rs pal-rs)
   (let* ((dlist (xa-air-rt-full-data-forms))
-         (routine-lists (list (xa-air-rt-core-routines)
+         (routine-lists (list core-rs
                               w1n-rs
                               w1d-rs
                               w1s-rs
@@ -92,11 +92,11 @@
 
 ;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 (def xa-air-rt-full-merged-forms ()
-  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w1s-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines) (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w1s-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
 
-;; Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+;; Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 (def xa-air-rt-full-merged-forms-lazy ()
-  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy) (xa-air-rt-pal-routines-lazy)))
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines-lazy) (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1s-routines-lazy) (xa-air-rt-w2s-routines-lazy) (xa-air-rt-w2p-routines-lazy) (xa-air-rt-pal-routines-lazy)))
 
 ;; Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 (def- xa-air-rt-add-tramp-flat (s (i i64) (n i64) m)
@@ -146,7 +146,7 @@
                              (xa-air-rt-w2p-data)
                              (xa-air-rt-pal-data)
                              (xa-air-rt-pal-win-data)))
-            (routine-lists (list (xa-air-rt-core-routines)
+            (routine-lists (list (if lazy-p (xa-air-rt-core-routines-lazy) (xa-air-rt-core-routines))
                                  (if lazy-p (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1n-routines))
                                  (if lazy-p (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1d-routines))
                                  (xa-air-rt-w1d-aead-nonx64-stubs)

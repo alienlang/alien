@@ -7835,7 +7835,7 @@ def xa_be_wasm_pick_own(names, vis, form_m, seen, acc):
             return xa_be_wasm_pick_own(tail(names), vis, form_m, seen, acc)
         else:
             f = form_m.get(nm)
-            return xa_be_wasm_pick_own(tail(names), vis, form_m, map_put(seen, nm, True), (acc if (f is None) else cons(f, acc)))
+            return xa_be_wasm_pick_own(tail(names), vis, form_m, map_put(seen, nm, True), (acc if (f is None) else cons(xa_air_rt_w1n_expand_if_lazy(f), acc)))
 
 # True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
 # local

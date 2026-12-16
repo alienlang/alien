@@ -206,39 +206,39 @@ The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-15-ma
 
 These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and enabling guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse on `!T` unique handles) and fall back to dynamic dispatch on `any`.
 
-- **[`len`](../src/xa_air_rt_core_str.aln#L1161):**
+- **[`len`](../src/xa_air_rt_core_str.aln#L943):**
   - **Signature:** `(len x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`).
-- **[`at`](../src/xa_air_rt_core_str.aln#L1174):**
+- **[`at`](../src/xa_air_rt_core_str.aln#L956):**
   - **Signature:** `(at coll idx)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Indexed element read on `str` (byte code), `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`, `tuple`, and `str`. On `(tuple T1 ... TN)` with a constant integer index `k` (including negative `k`), types the result as `Tk` and rejects out-of-bounds indices at compile time. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`).
-- **[`put`](../src/xa_air_rt_core_str.aln#L1189):**
+- **[`put`](../src/xa_air_rt_core_str.aln#L972):**
   - **Signature:** `(put coll k v)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional update returning a new collection for `map`, `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On `(tuple T1 ... TN)` with a constant integer index `k`, checks `v` against `Tk`, rejects out-of-bounds indices statically, and preserves the tuple type. On an affine unique `!T` handle, can use guarded in-place [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse. Statically rejected on `(pvec T)` (use `pvec-set`).
-- **[`str`](../src/xa_air_rt_core_str.aln#L834):**
+- **[`str`](../src/xa_air_rt_core_str.aln#L670):**
   - **Signature:** `(str x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string.
-- **[`sym`](../src/xa_air_rt_core_str.aln#L827):**
+- **[`sym`](../src/xa_air_rt_core_str.aln#L662):**
   - **Signature:** `(sym x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding).
-- **[`int`](../src/xa_air_rt_core_str.aln#L896):**
+- **[`int`](../src/xa_air_rt_core_str.aln#L716):**
   - **Signature:** `(int x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer.
-- **[`cat`](../src/xa_air_rt_core_str.aln#L212):**
+- **[`cat`](../src/xa_air_rt_core_str.aln#L160):**
   - **Signature:** `(cat s ...)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Concatenate 0 or more strings (unbounded via `apply`).
-- **[`sub`](../src/xa_air_rt_core_str.aln#L515):**
+- **[`sub`](../src/xa_air_rt_core_str.aln#L398):**
   - **Signature:** `(sub s start end)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Byte substring `[start, end)` of string `s`.
-- **[`byte`](../src/xa_air_rt_core_str.aln#L63):**
+- **[`byte`](../src/xa_air_rt_core_str.aln#L42):**
   - **Signature:** `(byte s idx)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string.
@@ -265,15 +265,15 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 ### Pairs & Lists (`15`)
 
-- **[`cons`](../src/xa_air_rt_core.aln#L1052):**
+- **[`cons`](../src/xa_air_rt_core.aln#L967):**
   - **Signature:** `(cons a d)`
   - **Cap:** `pure`
   - **Description:** Construct a pair `(a . d)`.
-- **[`car`](../src/xa_air_rt_core.aln#L1066):**
+- **[`car`](../src/xa_air_rt_core.aln#L978):**
   - **Signature:** `(car p)`
   - **Cap:** `pure`
   - **Description:** First element of pair (`nil` -> `nil`).
-- **[`cdr`](../src/xa_air_rt_core.aln#L1073):**
+- **[`cdr`](../src/xa_air_rt_core.aln#L984):**
   - **Signature:** `(cdr p)`
   - **Cap:** `pure`
   - **Description:** Rest of pair (`nil` -> `nil`).
@@ -293,27 +293,27 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(cddr p)`
   - **Cap:** `pure`
   - **Description:** `(cdr (cdr p))`.
-- **[`list`](../src/xa_air_rt_core.aln#L1244):**
+- **[`list`](../src/xa_air_rt_core.aln#L1101):**
   - **Signature:** `(list x ...)`
   - **Cap:** `pure`
   - **Description:** Build a proper list from 0 or more elements (variadic; unbounded via `apply`).
-- **[`append`](../src/xa_air_rt_core.aln#L1281):**
+- **[`append`](../src/xa_air_rt_core.aln#L1134):**
   - **Signature:** `(append xs ...)`
   - **Cap:** `pure`
   - **Description:** Concatenate 0 or more lists (variadic; unbounded via `apply`).
-- **[`reverse`](../src/xa_air_rt_core.aln#L1215):**
+- **[`reverse`](../src/xa_air_rt_core.aln#L1080):**
   - **Signature:** `(reverse xs)`
   - **Cap:** `pure`
   - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L376) in `-O2`).
-- **[`length`](../src/xa_air_rt_core.aln#L1082):**
+- **[`length`](../src/xa_air_rt_core.aln#L990):**
   - **Signature:** `(length xs)`
   - **Cap:** `pure`
   - **Description:** Number of elements in a proper list.
-- **[`nth`](../src/xa_air_rt_core.aln#L1117):**
+- **[`nth`](../src/xa_air_rt_core.aln#L1011):**
   - **Signature:** `(nth i xs)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list `xs` (note argument order: index first).
-- **[`elt`](../src/xa_air_rt_core.aln#L1154):**
+- **[`elt`](../src/xa_air_rt_core.aln#L1038):**
   - **Signature:** `(elt xs i)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list/sequence `xs` (sequence first).
@@ -330,43 +330,43 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 Integers use tagged 61-bit fixnums on the fast path and automatically promote to arbitrary-precision BigInts on overflow. Annotate such a value `int` to keep the promotion (the `i64` annotation guards the 61-bit range and rejects a promoted result), and `num` where an `f64` is also expected.
 
-- **[`+`](../src/xa_air_rt_core.aln#L872):**
+- **[`+`](../src/xa_air_rt_core.aln#L789):**
   - **Signature:** `(+ x ...)`
   - **Cap:** `pure`
   - **Description:** Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`-`](../src/xa_air_rt_core.aln#L962):**
+- **[`-`](../src/xa_air_rt_core.aln#L879):**
   - **Signature:** `(- x y ...)`
   - **Cap:** `pure`
   - **Description:** Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`).
-- **[`*`](../src/xa_air_rt_core.aln#L955):**
+- **[`*`](../src/xa_air_rt_core.aln#L872):**
   - **Signature:** `(* x ...)`
   - **Cap:** `pure`
   - **Description:** Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`/`](../src/xa_air_rt_core.aln#L805):**
+- **[`/`](../src/xa_air_rt_core.aln#L722):**
   - **Signature:** `(/ a b)`
   - **Cap:** `pure`
   - **Description:** Floored integer division (traps on zero); also binary `f64` division.
-- **[`mod`](../src/xa_air_rt_core.aln#L820):**
+- **[`mod`](../src/xa_air_rt_core.aln#L737):**
   - **Signature:** `(mod a b)`
   - **Cap:** `pure`
   - **Description:** Floored integer remainder (sign matches divisor `b`; traps on zero).
-- **[`<`](../src/xa_air_rt_core.aln#L798):**
+- **[`<`](../src/xa_air_rt_core.aln#L715):**
   - **Signature:** `(< a b)`
   - **Cap:** `pure`
   - **Description:** Strictly less than (`t`/`nil`); also `f64`.
-- **[`>`](../src/xa_air_rt_core.aln#L799):**
+- **[`>`](../src/xa_air_rt_core.aln#L716):**
   - **Signature:** `(> a b)`
   - **Cap:** `pure`
   - **Description:** Strictly greater than (`t`/`nil`); also `f64`.
-- **[`<=`](../src/xa_air_rt_core.aln#L800):**
+- **[`<=`](../src/xa_air_rt_core.aln#L717):**
   - **Signature:** `(<= a b)`
   - **Cap:** `pure`
   - **Description:** Less than or equal (integers only; `Expected integer` on `f64`).
-- **[`>=`](../src/xa_air_rt_core.aln#L801):**
+- **[`>=`](../src/xa_air_rt_core.aln#L718):**
   - **Signature:** `(>= a b)`
   - **Cap:** `pure`
   - **Description:** Greater than or equal (integers only; `Expected integer` on `f64`).
-- **[`=`](../src/xa_air_rt_core.aln#L802):**
+- **[`=`](../src/xa_air_rt_core.aln#L719):**
   - **Signature:** `(= a b)`
   - **Cap:** `pure`
   - **Description:** Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal).
@@ -375,47 +375,47 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 *(Prefer `len`, `cat`, `sub`, `byte`, `str`, `sym`, and `int` from [Section 1](#1-1-token-type-directed-polymorphic-operations) in new code; the explicit type-specific equivalents below remain canonical builtins. See also [Zero-Allocation String Helpers](#zero-allocation-string-helpers) for `string-eq-at`, `string-find`, `string-join`.)*
 
-- **[`string-length`](../src/xa_air_rt_core_str.aln#L57):**
+- **[`string-length`](../src/xa_air_rt_core_str.aln#L37):**
   - **Signature:** `(string-length s)`
   - **Cap:** `pure`
   - **Description:** Byte length of string `s` (explicit string equivalent of `len`).
-- **[`string-ref`](../src/xa_air_rt_core_str.aln#L737):**
+- **[`string-ref`](../src/xa_air_rt_core_str.aln#L586):**
   - **Signature:** `(string-ref s i)`
   - **Cap:** `pure`
   - **Description:** Single-byte string at offset `i` of `s`.
-- **[`string-append`](../src/xa_air_rt_core_str.aln#L212):**
+- **[`string-append`](../src/xa_air_rt_core_str.aln#L160):**
   - **Signature:** `(string-append s ...)`
   - **Cap:** `pure`
   - **Description:** Concatenate 0 or more strings (explicit equivalent of `cat`; unbounded via `apply`).
-- **[`substring`](../src/xa_air_rt_core_str.aln#L515):**
+- **[`substring`](../src/xa_air_rt_core_str.aln#L398):**
   - **Signature:** `(substring s start end)`
   - **Cap:** `pure`
   - **Description:** Byte substring `[start, end)` of string `s` (explicit equivalent of `sub`).
-- **[`string-downcase`](../src/xa_air_rt_core_str.aln#L705):**
+- **[`string-downcase`](../src/xa_air_rt_core_str.aln#L553):**
   - **Signature:** `(string-downcase s)`
   - **Cap:** `pure`
   - **Description:** ASCII lowercase copy of string `s`.
-- **[`char-code`](../src/xa_air_rt_core_str.aln#L754):**
+- **[`char-code`](../src/xa_air_rt_core_str.aln#L602):**
   - **Signature:** `(char-code s)`
   - **Cap:** `pure`
   - **Description:** Unsigned byte value (`0..255`) of the first byte of string `s`.
-- **[`char-code-at`](../src/xa_air_rt_core_str.aln#L63):**
+- **[`char-code-at`](../src/xa_air_rt_core_str.aln#L42):**
   - **Signature:** `(char-code-at s idx)`
   - **Cap:** `pure`
   - **Description:** Unsigned byte value (`0..255`) at byte offset `idx` in `s` (explicit equivalent of `byte`).
-- **[`symbol-to-string`](../src/xa_air_rt_core_str.aln#L763):**
+- **[`symbol-to-string`](../src/xa_air_rt_core_str.aln#L609):**
   - **Signature:** `(symbol-to-string sym)`
   - **Cap:** `pure`
   - **Description:** Raw unescaped name string of symbol `sym`.
-- **[`string-to-symbol`](../src/xa_air_rt_core_str.aln#L772):**
+- **[`string-to-symbol`](../src/xa_air_rt_core_str.aln#L616):**
   - **Signature:** `(string-to-symbol s)`
   - **Cap:** `pure`
   - **Description:** Intern string `s` into a symbol (ASCII-only lowercase folding).
-- **[`number-to-string`](../src/xa_air_rt_core_str.aln#L845):**
+- **[`number-to-string`](../src/xa_air_rt_core_str.aln#L682):**
   - **Signature:** `(number-to-string n)`
   - **Cap:** `pure`
   - **Description:** Decimal string representation of exact integer `n`.
-- **[`string-to-number`](../src/xa_air_rt_core_str.aln#L870):**
+- **[`string-to-number`](../src/xa_air_rt_core_str.aln#L697):**
   - **Signature:** `(string-to-number s)`
   - **Cap:** `pure`
   - **Description:** Lenient decimal integer parse of string `s`.
@@ -426,27 +426,27 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - Core predicates: `null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, `integerp`, `fixnump`, `functionp`, `f64p`
 - Container & handle predicates: `vecp`, `pvecp`, `mapp`, `slicep`, [`pidp`](#os-thread-actors--distributed-tcp-nodes) (tests `pid` and `(pid M)`), `futurep`, `strbufp`, packed vector predicates, and `<struct>-p`/`<data>-p`
 
-- **[`null`](../src/xa_air_rt_core.aln#L902):**
+- **[`null`](../src/xa_air_rt_core.aln#L819):**
   - **Signature:** `(null x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is `nil`; narrows `(? T)` to `nil` in the true branch and `T` in the false branch.
-- **[`not`](../src/xa_air_rt_core.aln#L903):**
+- **[`not`](../src/xa_air_rt_core.aln#L820):**
   - **Signature:** `(not x)`
   - **Cap:** `pure`
   - **Description:** Logical negation (`t` iff `x` is `nil`); composes with `(null x)` and predicates for flow-sensitive narrowing.
-- **[`pairp`](../src/xa_air_rt_core.aln#L892):**
+- **[`pairp`](../src/xa_air_rt_core.aln#L809):**
   - **Signature:** `(pairp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a cons pair (narrows `(? T)` / `any`).
-- **[`symbolp`](../src/xa_air_rt_core.aln#L893):**
+- **[`symbolp`](../src/xa_air_rt_core.aln#L810):**
   - **Signature:** `(symbolp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an interned symbol (narrows `(? T)` / `any`).
-- **[`stringp`](../src/xa_air_rt_core.aln#L894):**
+- **[`stringp`](../src/xa_air_rt_core.aln#L811):**
   - **Signature:** `(stringp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a string (narrows `(? T)` / `any`).
-- **[`numberp`](../src/xa_air_rt_core.aln#L898):**
+- **[`numberp`](../src/xa_air_rt_core.aln#L815):**
   - **Signature:** `(numberp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an exact integer (fixnum or BigInt; `nil` for `f64`; narrows `(? i64)` / `(? f64)`). It is also the guard behind the `int` annotation, and narrows a `num`-typed value to the exact-integer case.
@@ -458,15 +458,15 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(fixnump x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an exact integer inside the 61-bit tagged-fixnum range `[-1152921504606846976, 1152921504606846975]`; `nil` for a wider BigInt, for an `f64` and for every non-number. It is the guard behind the `i64` annotation: in the true branch of a `fixnump` test an `int`- or `num`-typed value narrows to `i64`, which is what makes the [`fx` operators](#7-unchecked-61-bit-fixnum--bitwise-operations-16) available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing.
-- **[`functionp`](../src/xa_air_rt_core.aln#L895):**
+- **[`functionp`](../src/xa_air_rt_core.aln#L812):**
   - **Signature:** `(functionp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a closure/function value (narrows `(? T)` / `any`).
-- **[`eq`](../src/xa_air_rt_core.aln#L852):**
+- **[`eq`](../src/xa_air_rt_core.aln#L769):**
   - **Signature:** `(eq a b)`
   - **Cap:** `pure`
   - **Description:** Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal).
-- **[`equal`](../src/xa_air_rt_core.aln#L1689):**
+- **[`equal`](../src/xa_air_rt_core.aln#L1521):**
   - **Signature:** `(equal a b)`
   - **Cap:** `pure`
   - **Description:** Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
@@ -487,7 +487,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
-- **[`format-sexp`](../src/xa_air_rt_core_str.aln#L1227):**
+- **[`format-sexp`](../src/xa_air_rt_core_str.aln#L1003):**
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
@@ -511,11 +511,11 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
-- **[`print`](../src/xa_air_rt_core_str.aln#L1289):**
+- **[`print`](../src/xa_air_rt_core_str.aln#L1061):**
   - **Signature:** `(print x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stdout.
-- **[`print-err`](../src/xa_air_rt_core_str.aln#L1292):**
+- **[`print-err`](../src/xa_air_rt_core_str.aln#L1062):**
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
@@ -527,7 +527,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
-- **[`error`](../src/xa_air_rt_core_str.aln#L1318):**
+- **[`error`](../src/xa_air_rt_core_str.aln#L1083):**
   - **Signature:** `(error msg ...)`
   - **Cap:** `pure`
   - **Description:** Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`.
@@ -553,7 +553,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `#(e1 e2 ...)`
   - **Cap:** `pure`
   - **Description:** Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`).
-- **[`vec`](../src/xa_air_rt_core_str.aln#L937):**
+- **[`vec`](../src/xa_air_rt_core_str.aln#L756):**
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
@@ -561,19 +561,19 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
-- **[`vecp`](../src/xa_air_rt_core.aln#L845):**
+- **[`vecp`](../src/xa_air_rt_core.aln#L762):**
   - **Signature:** `(vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a flat vector (narrows `(? T)` / `any`).
-- **[`vec-len`](../src/xa_air_rt_core_str.aln#L1003):**
+- **[`vec-len`](../src/xa_air_rt_core_str.aln#L805):**
   - **Signature:** `(vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of elements in flat vector or tuple `v`.
-- **[`vec-ref`](../src/xa_air_rt_core_str.aln#L1036):**
+- **[`vec-ref`](../src/xa_air_rt_core_str.aln#L827):**
   - **Signature:** `(vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
-- **[`vec-set`](../src/xa_air_rt_core_str.aln#L1140):**
+- **[`vec-set`](../src/xa_air_rt_core_str.aln#L924):**
   - **Signature:** `(vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update on flat vector or tuple `v` (in-place FBIP on `(!vec T)`; checks `val` against `Tk` and bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
@@ -745,7 +745,7 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
   - **Signature:** `(string-find s needle start)`
   - **Cap:** `pure`
   - **Description:** Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found.
-- **[`string-join`](../src/xa_air_rt_core_str.aln#L321):**
+- **[`string-join`](../src/xa_air_rt_core_str.aln#L244):**
   - **Signature:** `(string-join xs sep)`
   - **Cap:** `pure`
   - **Description:** Join list of strings `xs` separated by `sep` (strictly requires a proper list of strings and a string separator).
@@ -1954,79 +1954,79 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 
 Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 2^60 - 1`). Arithmetic ops (`fx+`, `fx-`, `fx*`, `fxshl`) wrap modulo 61 bits without promoting to BigInt; passing a BigInt traps at runtime.
 
-- **[`fx+`](../src/xa_air_rt_core.aln#L785):**
+- **[`fx+`](../src/xa_air_rt_core.aln#L702):**
   - **Signature:** `(fx+ a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping addition.
-- **[`fx-`](../src/xa_air_rt_core.aln#L786):**
+- **[`fx-`](../src/xa_air_rt_core.aln#L703):**
   - **Signature:** `(fx- a)` or `(fx- a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping unary negation (1 arg) or subtraction (2 args).
-- **[`fx*`](../src/xa_air_rt_core.aln#L787):**
+- **[`fx*`](../src/xa_air_rt_core.aln#L704):**
   - **Signature:** `(fx* a b)`
   - **Cap:** `pure`
   - **Description:** 61-bit wrapping multiplication.
-- **[`fx/`](../src/xa_air_rt_core.aln#L788):**
+- **[`fx/`](../src/xa_air_rt_core.aln#L705):**
   - **Signature:** `(fx/ a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum division (traps on zero).
-- **[`fxmod`](../src/xa_air_rt_core.aln#L789):**
+- **[`fxmod`](../src/xa_air_rt_core.aln#L706):**
   - **Signature:** `(fxmod a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum remainder (traps on zero).
-- **[`fx<`](../src/xa_air_rt_core.aln#L790):**
+- **[`fx<`](../src/xa_air_rt_core.aln#L707):**
   - **Signature:** `(fx< a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `<`.
-- **[`fx>`](../src/xa_air_rt_core.aln#L791):**
+- **[`fx>`](../src/xa_air_rt_core.aln#L708):**
   - **Signature:** `(fx> a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `>`.
-- **[`fx<=`](../src/xa_air_rt_core.aln#L792):**
+- **[`fx<=`](../src/xa_air_rt_core.aln#L709):**
   - **Signature:** `(fx<= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `<=`.
-- **[`fx>=`](../src/xa_air_rt_core.aln#L793):**
+- **[`fx>=`](../src/xa_air_rt_core.aln#L710):**
   - **Signature:** `(fx>= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `>=`.
-- **[`fx=`](../src/xa_air_rt_core.aln#L794):**
+- **[`fx=`](../src/xa_air_rt_core.aln#L711):**
   - **Signature:** `(fx= a b)`
   - **Cap:** `pure`
   - **Description:** Fixnum `=`.
-- **[`fxand`](../src/xa_air_rt_core.aln#L913):**
+- **[`fxand`](../src/xa_air_rt_core.aln#L830):**
   - **Signature:** `(fxand a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise AND.
-- **[`fxor`](../src/xa_air_rt_core.aln#L914):**
+- **[`fxor`](../src/xa_air_rt_core.aln#L831):**
   - **Signature:** `(fxor a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise OR.
-- **[`fxxor`](../src/xa_air_rt_core.aln#L915):**
+- **[`fxxor`](../src/xa_air_rt_core.aln#L832):**
   - **Signature:** `(fxxor a b)`
   - **Cap:** `pure`
   - **Description:** Bitwise XOR.
-- **[`fxshl`](../src/xa_air_rt_core.aln#L916):**
+- **[`fxshl`](../src/xa_air_rt_core.aln#L833):**
   - **Signature:** `(fxshl a n)`
   - **Cap:** `pure`
   - **Description:** Bitwise left shift by `n` (wraps at 61 bits).
-- **[`fxshr`](../src/xa_air_rt_core.aln#L917):**
+- **[`fxshr`](../src/xa_air_rt_core.aln#L834):**
   - **Signature:** `(fxshr a n)`
   - **Cap:** `pure`
   - **Description:** Arithmetic right shift by `n`.
-- **[`fxmulhi`](../src/xa_air_rt_core.aln#L919):**
+- **[`fxmulhi`](../src/xa_air_rt_core.aln#L836):**
   - **Signature:** `(fxmulhi a b)`
   - **Cap:** `pure`
   - **Description:** High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops.
-- **[`i64-popcnt`](../src/xa_air_rt_core.aln#L1027):**
+- **[`i64-popcnt`](../src/xa_air_rt_core.aln#L944):**
   - **Signature:** `(i64-popcnt x)`
   - **Cap:** `pure`
   - **Description:** 64-bit population count (`0..64`) of the two's-complement bit pattern of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to hardware `popcnt` (x86-64) or `cnt`/`addv` (AArch64).
-- **[`i64-ctz`](../src/xa_air_rt_core.aln#L1028):**
+- **[`i64-ctz`](../src/xa_air_rt_core.aln#L945):**
   - **Signature:** `(i64-ctz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to `tzcnt` (when proven nonzero) or branch-free `bsf`+`cmov` (x86-64) and `rbit`+`clz` (AArch64).
-- **[`i64-clz`](../src/xa_air_rt_core.aln#L1029):**
+- **[`i64-clz`](../src/xa_air_rt_core.aln#L946):**
   - **Signature:** `(i64-clz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64).
@@ -2215,7 +2215,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
-- **[`sys-time-ns`](../src/xa_air_rt_core_str.aln#L1339):**
+- **[`sys-time-ns`](../src/xa_air_rt_core_str.aln#L1103):**
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.

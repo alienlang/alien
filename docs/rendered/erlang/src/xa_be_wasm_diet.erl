@@ -5543,7 +5543,7 @@ xa_be_wasm_pick_own(Names, Vis, FormM, Seen, Acc) ->
                         al_put(Seen, Nm, true),
                         case (F =:= nil orelse F =:= []) of
                             true -> Acc;
-                            false -> al_cons(F, Acc)
+                            false -> al_cons(xa_air_rt_w1n_expand_if_lazy(F), Acc)
                         end
                     )
             end

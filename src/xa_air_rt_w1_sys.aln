@@ -1805,10 +1805,10 @@
           (xa-air-rt-w1s-cli-routines)
           (xa-air-rt-w1s-nursery-routines)))
 
-;; Lazy Wave 1 System routines keeping compacted HOF, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
+;; Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
 (def xa-air-rt-w1s-routines-lazy ()
   (append (xa-air-rt-w1n-lazy-list (xa-air-rt-w1s-hof-raw) 'w2p nil nil)
-          (xa-air-rt-w1s-gc-arena-routines)
+          (xa-air-rt-w1s-gc-arena-routines-lazy)
           (xa-air-rt-w1s-os-io-routines-lazy)
           (xa-air-rt-w1s-entropy-routines)
           (xa-air-rt-w1s-unix-routines-lazy)

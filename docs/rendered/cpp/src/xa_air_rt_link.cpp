@@ -566,12 +566,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto w1n_rs, auto w1d_rs, auto w1s_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto core_rs, auto w1n_rs, auto w1d_rs, auto w1s_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
   const auto dlist = xa_air_rt_full_data_forms();
   const auto routine_lists = al_list(
-    xa_air_rt_core_routines(),
+    core_rs,
     w1n_rs,
     w1d_rs,
     w1s_rs,
@@ -588,6 +588,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 [[nodiscard]] AlVal xa_air_rt_full_merged_forms() {
   return xa_air_rt_full_merged_forms_with(
+    xa_air_rt_core_routines(),
     xa_air_rt_w1n_routines(),
     xa_air_rt_w1d_routines(),
     xa_air_rt_w1s_routines(),
@@ -597,9 +598,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 [[nodiscard]] AlVal xa_air_rt_full_merged_forms_lazy() {
   return xa_air_rt_full_merged_forms_with(
+    xa_air_rt_core_routines_lazy(),
     xa_air_rt_w1n_routines_lazy(),
     xa_air_rt_w1d_routines_lazy(),
     xa_air_rt_w1s_routines_lazy(),
@@ -678,7 +680,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_rt_pal_win_data()
     );
     const auto routine_lists = al_list(
-      xa_air_rt_core_routines(),
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_core_routines_lazy(); }, [&]() { return xa_air_rt_core_routines(); }),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1n_routines_lazy(); }, [&]() { return xa_air_rt_w1n_routines(); }),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1d_routines_lazy(); }, [&]() { return xa_air_rt_w1d_routines(); }),
       xa_air_rt_w1d_aead_nonx64_stubs(),

@@ -6273,7 +6273,7 @@ private func xaBeWasmPickOwn(_ names: Any?, _ vis: Any?, _ formM: Any?, _ seen: 
                 vis,
                 formM,
                 seen.merging([nm: true]) { _, new in new },
-                (f == nil ? acc : (f, acc))
+                (f == nil ? acc : (xaAirRtW1nExpandIfLazy(f), acc))
             )
         }
     }
