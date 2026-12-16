@@ -3386,7 +3386,7 @@ xav_a64_sa_sh_movk(D, SoOut, P0, P1, P2, P3, P4, P5) ->
 % local
 % -spec xav_a64_sa_sh_mark_span(any(), integer(), integer()) -> any().
 xav_a64_sa_sh_mark_span(So, W, Hi) ->
-    case ((W >= Hi) orelse (W >= 0)) of
+    case ((W >= Hi) orelse (W >= 0) orelse (W < -1000)) of
         true -> So;
         false -> xav_a64_sa_sh_mark_span(al_put(So, al_wrap((8000 + W)), 1), al_wrap((W + 8)), Hi)
     end.

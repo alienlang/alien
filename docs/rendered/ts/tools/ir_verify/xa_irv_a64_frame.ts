@@ -3729,7 +3729,7 @@ export function xavA64SaShMovk(d: unknown, soOut: unknown, p0: bigint, p1: bigin
 /** Mark every 8-byte aligned frame word in `[w..hi)` (`w < 0`, `w >= -1000`) as shifted in `so` (`8000+w -> 1`). */
 // local
 function xavA64SaShMarkSpan(so: unknown, w: bigint, hi: bigint): unknown {
-  if (((w >= hi) || (w >= 0n))) {
+  if (((w >= hi) || (w >= 0n) || (w < -1000n))) {
     return so;
   } else {
     return xavA64SaShMarkSpan(mapPut(so, al_wrap((8000n + w)), 1n), al_wrap((w + 8n)), hi);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 224 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5364,8 +5364,25 @@ function xavA64BcsSwPro(imap: readonly unknown[], ecut: bigint, n: bigint, idx: 
     } else {
       const tg = xavA64BcsBrTgt(ins);
       const ti = ((tg === null) ? -1n : al_map_get_or(lmap, tg, -1n));
-      if (((ti < 1n) ||
+      if (((ti < 2n) ||
+        (al_wrap((ti - 1n)) <= ecut) ||
         (tg === null) ||
+        (!(al_truthy((() => {
+          switch (head(al_at(imap, al_wrap((ti - 2n))))) {
+            case sym("b"):
+            case sym("b-far"):
+            case sym("ret"):
+            case sym("br"):
+            case sym("brk"):
+            {
+              return true;
+            }
+            default:
+            {
+              return null;
+            }
+          }
+        })()))) ||
         (!(xavA64BcsSoleBr(imap, 0n, n, tg, -1n, l2b, indBlks) === ecut)))) {
         return [null, -1n, -1n, -1n];
       } else {
@@ -5933,9 +5950,25 @@ function xavA64BcsNegIdxMerge(imap: readonly unknown[], k: bigint, l2b: XaiStrIn
         return [-1n, -1n, -1n, -1n, -1n];
       } else {
         const si = xavA64BcsFindLbl(imap, 0n, n, sk);
-        if (((si >= 0n) &&
+        if (((si >= 1n) &&
           (si < pj) &&
           (al_wrap((pj - si)) <= 8n) &&
+          al_truthy((() => {
+            switch (head(al_at(imap, al_wrap((si - 1n))))) {
+              case sym("b"):
+              case sym("b-far"):
+              case sym("ret"):
+              case sym("br"):
+              case sym("brk"):
+              {
+                return true;
+              }
+              default:
+              {
+                return null;
+              }
+            }
+          })()) &&
           (xavA64BcsSoleBr(imap, 0n, n, sk, -1n, l2b, indBlks) === bi) &&
           al_truthy(xavA64BcsStraightP(imap, al_wrap((si + 1n)), pj)))) {
           return [didx, rlen, si, pj, ck];
@@ -6698,6 +6731,48 @@ export function xavA64SaStrPayLdK(op: string, ins: readonly unknown[], imap: rea
   }
 }
 
+/** Intersect `sp` and `lm` across both exclusive shrink-wrapped prologue copies `[sw-ti..sw-te)` and `[ecut+1..sw-fe)`. */
+// local
+function xavA64BcsSwMerge(imap: readonly unknown[], ecut: bigint, swTi: bigint, swTe: bigint, swFe: bigint, fm: bigint, sp0: XaiIntIntMap, lm0: XaiIntIntMap): [XaiIntIntMap, XaiIntIntMap] {
+  const [spA, lmA] = xavA64BcsScanLen(imap, swTi, swTe, sp0, lm0, true, fm);
+  const [spB, lmB] = xavA64BcsScanLen(imap, al_wrap((ecut + 1n)), swFe, sp0, lm0, true, fm);
+  return [xavA64BcsMapInter(mapKeys(spA), spA, spB, new Map()), xavA64BcsMapInter(mapKeys(lmA), lmA, lmB, new Map())];
+}
+
+/** True when function entry label `ek` (`imap[0]`) can be re-entered by any local branch or indirect jump in `imap[k..n)`. */
+// local
+function xavA64BcsEntryReenteredP(imap: readonly unknown[], k: bigint, n: bigint, ek: string, hasBr: boolean, l2b: XaiStrIntMap, indBlks: [unknown, unknown]): boolean {
+  if (((k === 1n) && al_truthy(hasBr) && al_truthy(xavA64BcsIndHitP(imap, ek, l2b, indBlks)))) {
+    return true;
+  } else if ((k >= n)) {
+    return null;
+  } else {
+    const ins = al_at(imap, k);
+    const op = head(ins);
+    const tg = xavA64BcsBrTgt(ins);
+    if ((((!(tg === null)) && al_equal(tg, ek)) ||
+      (al_truthy(hasBr) &&
+        al_truthy((() => {
+          switch (op) {
+            case sym("adr-lbl"):
+            case sym("adr-lbl-add"):
+            {
+              return true;
+            }
+            default:
+            {
+              return null;
+            }
+          }
+        })()) &&
+        al_equal(xavLblKey(xavI2(ins)), ek)))) {
+      return true;
+    } else {
+      return xavA64BcsEntryReenteredP(imap, al_wrap((k + 1n)), n, ek, hasBr, l2b, indBlks);
+    }
+  }
+}
+
 /**
  * Build `(values ok lm lm-ent sp-ent)` for `xav-a64-sa-bc-str-read-p`, proving `base-src` holds the tracked entry string `sp0`
  * right at `base-at` (intersecting both copies when `sw-ok` marks a dual shrink-wrapped prologue, or advancing across an
@@ -6713,7 +6788,12 @@ function xavA64BcsBuildLm(imap: readonly unknown[], n: bigint, idx: bigint, ecut
     if ((!spB.has(baseSrc))) {
       return [null, new Map(), new Map(), new Map()];
     } else {
-      const [sp1, lm0] = xavA64BcsScanLen(imap, baseAt, elim, spB, lmB, true, fm);
+      const [sp1a, lm0a] = xavA64BcsScanLen(imap, baseAt, elim, spB, lmB, true, fm);
+      const [sp1, lm0] = (
+  al_truthy(swOk)
+    ? xavA64BcsSwMerge(imap, ecut, swTi, swTe, swFe, fm, sp1a, lm0a)
+    : [sp1a, lm0a]
+);
       const lm1 = ((idx < ecut) ? lm0 : xavA64BcsKillAfter(imap, k0, n, es, reach, swTi, swTe, fm, lm0));
       const sp2 = ((idx < ecut) ? sp1 : xavA64BcsKillAfter(imap, k0, n, es, reach, swTi, swTe, fm, sp1));
       if ((bstart >= ecut)) {
@@ -6733,11 +6813,7 @@ function xavA64BcsBuildLm(imap: readonly unknown[], n: bigint, idx: bigint, ecut
       return xavA64BcsPostDom(imap, al_wrap((ecut + 1n)), plim, ecut, n, jb, bstart, lmap, reach, l2b, indBlks);
     })()
 );
-    const [sp1, lm0] = (al_truthy(swOk) ? (() => {
-  const [spA, lmA] = xavA64BcsScanLen(imap, swTi, swTe, spP, lmP, true, fm);
-  const [spB2, lmB2] = xavA64BcsScanLen(imap, al_wrap((ecut + 1n)), swFe, spP, lmP, true, fm);
-  return [xavA64BcsMapInter(mapKeys(spA), spA, spB2, new Map()), xavA64BcsMapInter(mapKeys(lmA), lmA, lmB2, new Map())];
-})() : ((pdM > 0n) ? (() => {
+    const [sp1, lm0] = (al_truthy(swOk) ? xavA64BcsSwMerge(imap, ecut, swTi, swTe, swFe, fm, spP, lmP) : ((pdM > 0n) ? (() => {
   const spM = xavA64BcsKillAfter(imap, ecut, pdM, xavA64BcsBlkStart(imap, ecut), null, -1n, -1n, fm, spP);
   const lmM = xavA64BcsKillAfter(imap, ecut, pdM, xavA64BcsBlkStart(imap, ecut), null, -1n, -1n, fm, lmP);
   return xavA64BcsScanLen(imap, al_wrap((pdM + 1n)), pdE, spM, lmM, true, fm);
@@ -6786,53 +6862,60 @@ export function xavA64SaBcStrReadP(imap: readonly unknown[], idx: bigint, base: 
     return null;
   } else {
     const n = al_len(imap);
-    const bstart = xavA64BcsBlkStart(imap, idx);
-    const fm = xavA64BcsFaMask(imap, n, 2684354560n, 8n);
-    const [lmap, reach] = xavA64BcsReachInfo(imap, n, bstart);
-    const ecut = xavA64BcsEntryCut(imap, 1n, n, lmap, reach);
-    const [swOk, swTi, swTe, swFe] = xavA64BcsSwPro(imap, ecut, n, idx, lmap, reach, l2b, indBlks);
-    const [jb, rstr, off] = xavA64BcsFindBase(imap, idx, ecut, bstart, reach, base, w, l2b, indBlks);
-    if (((jb < 1n) ||
-      ((!(rstr === base)) && al_truthy(xavA64SaRegShiftedP(spOff, rstr))) ||
-      ((!((vbase & 1024n) === 0n)) &&
-        al_truthy((() => {
-          const bb = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + base)), 0n));
-          const br = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + rstr)), 0n));
-          return al_bool((!((xavA64XstrPayRem(bb) > 0n) || ((!(rstr === base)) && al_truthy(xavA64SaStrBaseMarkP(br))))));
-        })())))) {
+    const e0 = al_at(imap, 0n);
+    const ek = (al_eq(head(e0), sym("lbl")) ? xavLblKey(xavI1(e0)) : null);
+    if ((stringp(ek) &&
+      al_truthy(xavA64BcsEntryReenteredP(imap, 1n, n, ek, xavA64BcsHasBrP(imap, 0n, n), l2b, indBlks)))) {
       return null;
     } else {
-      const req = ((off === 13n) ? 6n : al_wrap((w - 1n)));
-      const slim = (() => {
-        const s0 = ((al_wrap((jb - 8n)) > 1n) ? al_wrap((jb - 8n)) : 1n);
-        if ((s0 > bstart)) {
-          return s0;
-        } else {
-          return bstart;
-        }
-      })();
-      const [baseAt, ssl] = xavA64BcsFindSsl(imap, al_wrap((jb - 1n)), slim, jb, rstr);
-      const baseSrc = ((ssl < 0n) ? al_wrap((1000n - ssl)) : rstr);
-      const elim = ((ecut < idx) ? ecut : idx);
-      const olim = ((baseAt < elim) ? baseAt : elim);
-      const oreg = xavA64BcsResolveOreg(imap, olim, ecut, rstr, ssl, fm, swOk, swTi, swTe, swFe);
-      const rstrOk = (al_bool((oreg >= 0n)) || (al_bool((ssl === 0n)) && al_bool((rstr < 8n))));
-      if ((!al_truthy(rstrOk))) {
+      const bstart = xavA64BcsBlkStart(imap, idx);
+      const fm = xavA64BcsFaMask(imap, n, 2684354560n, 8n);
+      const [lmap, reach] = xavA64BcsReachInfo(imap, n, bstart);
+      const ecut = xavA64BcsEntryCut(imap, 1n, n, lmap, reach);
+      const [swOk, swTi, swTe, swFe] = xavA64BcsSwPro(imap, ecut, n, idx, lmap, reach, l2b, indBlks);
+      const [jb, rstr, off] = xavA64BcsFindBase(imap, idx, ecut, bstart, reach, base, w, l2b, indBlks);
+      if (((jb < 1n) ||
+        ((!(rstr === base)) && al_truthy(xavA64SaRegShiftedP(spOff, rstr))) ||
+        ((!((vbase & 1024n) === 0n)) &&
+          al_truthy((() => {
+            const bb = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + base)), 0n));
+            const br = ((spOff === null) ? 0n : al_map_get_or(spOff, al_wrap((300n + rstr)), 0n));
+            return al_bool((!((xavA64XstrPayRem(bb) > 0n) || ((!(rstr === base)) && al_truthy(xavA64SaStrBaseMarkP(br))))));
+          })())))) {
         return null;
       } else {
-        const sp0 = ((oreg >= 0n) ? mapPut(new Map(), oreg, 1n) : mapPut(new Map(), rstr, 1n));
-        const [lmOk, lm, lmEnt, spEnt] = xavA64BcsBuildLm(imap, n, idx, ecut, bstart, jb, baseAt, baseSrc, lmap, reach, swOk, swTi, swTe, swFe, fm, sp0, l2b, indBlks);
-        if (((!al_truthy(lmOk)) || ((al_len(lm) === 0n) && (al_len(spEnt) === 0n)))) {
+        const req = ((off === 13n) ? 6n : al_wrap((w - 1n)));
+        const slim = (() => {
+          const s0 = ((al_wrap((jb - 8n)) > 1n) ? al_wrap((jb - 8n)) : 1n);
+          if ((s0 > bstart)) {
+            return s0;
+          } else {
+            return bstart;
+          }
+        })();
+        const [baseAt, ssl] = xavA64BcsFindSsl(imap, al_wrap((jb - 1n)), slim, jb, rstr);
+        const baseSrc = ((ssl < 0n) ? al_wrap((1000n - ssl)) : rstr);
+        const elim = ((ecut < idx) ? ecut : idx);
+        const olim = ((baseAt < elim) ? baseAt : elim);
+        const oreg = xavA64BcsResolveOreg(imap, olim, ecut, rstr, ssl, fm, swOk, swTi, swTe, swFe);
+        const rstrOk = (al_bool((oreg >= 0n)) || (al_bool((ssl === 0n)) && al_bool((rstr < 8n))));
+        if ((!al_truthy(rstrOk))) {
           return null;
         } else {
-          return al_or(
-            (() => {
-              const lim = ((al_wrap((idx - 16n)) > 0n) ? al_wrap((idx - 16n)) : 0n);
-              const rfix = xavA64BcsFixSrc(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 16n)) > bstart) ? al_wrap((idx - 16n)) : bstart), didx);
-              return xavA64BcsFindChk(imap, al_wrap((idx - 1n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, null, -1n, true, l2b, indBlks);
-            })(),
-            () => ((req === 0n) ? xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks) : null)
-          );
+          const sp0 = ((oreg >= 0n) ? mapPut(new Map(), oreg, 1n) : mapPut(new Map(), rstr, 1n));
+          const [lmOk, lm, lmEnt, spEnt] = xavA64BcsBuildLm(imap, n, idx, ecut, bstart, jb, baseAt, baseSrc, lmap, reach, swOk, swTi, swTe, swFe, fm, sp0, l2b, indBlks);
+          if (((!al_truthy(lmOk)) || ((al_len(lm) === 0n) && (al_len(spEnt) === 0n)))) {
+            return null;
+          } else {
+            return al_or(
+              (() => {
+                const lim = ((al_wrap((idx - 16n)) > 0n) ? al_wrap((idx - 16n)) : 0n);
+                const rfix = xavA64BcsFixSrc(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 16n)) > bstart) ? al_wrap((idx - 16n)) : bstart), didx);
+                return xavA64BcsFindChk(imap, al_wrap((idx - 1n)), lim, idx, ecut, didx, rfix, req, fm, lm, lmEnt, spEnt, null, -1n, true, l2b, indBlks);
+              })(),
+              () => ((req === 0n) ? xavA64BcsBceLoopP(imap, idx, jb, didx, rstr, oreg, ssl, l2b, indBlks) : null)
+            );
+          }
         }
       }
     }
