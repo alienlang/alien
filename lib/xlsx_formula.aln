@@ -170,6 +170,30 @@
         ((r/Some idx) idx)
         ((r/None) -1))))
 
+  ;; Extract optional sheet name and inclusive (r1 c1 r2 c2) bounds from a range or single-cell reference AST node.
+  (def- expr-range-bounds ((e p/FExpr)) -> (values (? str) i64 i64 i64 i64 bool)
+    (match e
+      ((p/FRangeExpr sh r1 c1 r2 c2) (values sh r1 c1 r2 c2 t))
+      ((p/FRefExpr rf)
+       (values (p/fref-sheet rf) (p/fref-row rf) (p/fref-col rf) (p/fref-row rf) (p/fref-col rf) t))
+      (_ (values nil 0 0 0 0 nil))))
+
+  ;; Enqueue call arguments onto the dependency worklist, resizing 3-argument SUMIF's sum_range to criteria_range's shape.
+  (def- call-dep-args ((name str) (args (list p/FExpr)) (rcap i64) (rest (list p/FExpr))) -> (list p/FExpr)
+    (if (and (equal name "SUMIF") (fx= (len args) 3))
+      (let ((a0 (car args)) (a1 (nth 1 args)) (a2 (nth 2 args)))
+        (bind (_csh cr1 cc1 cr2 cc2 ok0) (expr-range-bounds a0)
+          (bind (ssh sr1 sc1 _sr2 _sc2 ok2) (expr-range-bounds a2)
+            (cond
+              ((not (and ok0 ok2)) (append args rest))
+              ((not (range-fits? cr1 cc1 cr2 cc2 rcap)) (cons a0 (cons a1 rest)))
+              (t (let* ((r20 (fx+ sr1 (fx- cr2 cr1)))
+                        (c20 (fx+ sc1 (fx- cc2 cc1)))
+                        (sr2 (if (fx> r20 1048576) 1048576 r20))
+                        (sc2 (if (fx> c20 16384) 16384 c20)))
+                   (cons a0 (cons a1 (cons (p/FRangeExpr ssh sr1 sc1 sr2 sc2) rest)))))))))
+      (append args rest)))
+
   ;; Extract static formula and segment-tree dependencies over an explicit AST worklist (O(1) Wasm32 stack).
   (def- expr-deps-work ((work (list p/FExpr)) (cur-sidx i64) (smap (map str i64)) (fmap (map i64 i64))
                         (skeys (vec (vec (pair i64 i64)))) (bases (vec i64)) (rcap i64) (edge-rem i64) (acc (list i64)))
@@ -204,7 +228,8 @@
              ((p/FUnary _ a) (expr-deps-work (cons a rest) cur-sidx smap fmap skeys bases rcap edge-rem acc))
              ((p/FPostfixPct a) (expr-deps-work (cons a rest) cur-sidx smap fmap skeys bases rcap edge-rem acc))
              ((p/FBin _ l r) (expr-deps-work (cons l (cons r rest)) cur-sidx smap fmap skeys bases rcap edge-rem acc))
-             ((p/FCall _ args) (expr-deps-work (append args rest) cur-sidx smap fmap skeys bases rcap edge-rem acc)))))))
+             ((p/FCall name args)
+              (expr-deps-work (call-dep-args name args rcap rest) cur-sidx smap fmap skeys bases rcap edge-rem acc)))))))
 
   ;; Extract static formula and segment-tree dependencies from one FExpr AST node (returns rem < 0 on cap).
   (def- expr-deps ((expr p/FExpr) (cur-sidx i64) (smap (map str i64)) (fmap (map i64 i64))
