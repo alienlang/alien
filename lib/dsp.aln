@@ -495,8 +495,28 @@
   (def dsp-peak-dbfs ((x f64-vec)) -> (res/Result f64 str)
     (match (dsp-peak x) ((res/Err e) (err-s e)) ((res/Ok p) (res/Ok (dc/dsp-amp-to-db p)))))
 
+  ;; Returns log10(||v||_2) for a non-zero finite vector with peak pk > 0 using exact power-of-two scaling.
+  (def- snr-log10-norm ((v f64-vec) (pk f64)) -> f64
+    (let* ((sc (dc/dsp-pow2-norm pk)) (vs (f64-vec-scale v sc)))
+      (f64- (f64* 0.5 (dc/dsp-log10 (f64-vec-dot vs vs))) (dc/dsp-log10 sc))))
+
+  ;; Mixed-scale and near-DBL_MAX fallback for dsp-snr-db when a single shared scale underflows or overflows.
+  (def- snr-db-scaled ((sig f64-vec) (ref f64-vec)) -> (res/Result f64 str)
+    (let ((rmax (dc/dsp-max-abs ref)))
+      (if (f64= rmax 0.0)
+        (err-s "dsp: reference is silent")
+        (let* ((log-nr (snr-log10-norm ref rmax))
+               (d0 (f64-vec-axpy -1.0 ref sig))
+               (dm0 (dc/dsp-max-abs d0)))
+          (cond
+            ((f64= dm0 0.0) (res/Ok (dc/dsp-inf)))
+            ((dc/dsp-finite-p dm0) (res/Ok (f64* 20.0 (f64- log-nr (snr-log10-norm d0 dm0)))))
+            (t (let* ((diff (f64-vec-axpy -1.0 (f64-vec-scale ref 0.5) (f64-vec-scale sig 0.5)))
+                      (log-nd (f64+ (snr-log10-norm diff (dc/dsp-max-abs diff)) (dc/dsp-log10 2.0))))
+                 (res/Ok (f64* 20.0 (f64- log-nr log-nd))))))))))
+
   ;; Signal-to-noise ratio of sig against reference ref in dB: 10 log10(sum ref^2 / sum (sig - ref)^2) (+inf when
-  ;; identical).
+  ;; identical). Falls back to independent power-of-two norm scaling when shared scaling underflows or overflows.
   (def dsp-snr-db ((sig f64-vec) (ref f64-vec)) -> (res/Result f64 str)
     (let* ((lim (dc/dsp-default-limits)) (es (dc/dsp-check-signal sig lim)) (er (dc/dsp-check-signal ref lim)))
       (cond
@@ -507,10 +527,9 @@
                   (r (f64-vec-scale ref sc))
                   (d (f64-vec-axpy -1.0 r (f64-vec-scale sig sc)))
                   (pr (f64-vec-dot r r)) (pn (f64-vec-dot d d)))
-             (cond
-               ((f64= pr 0.0) (err-s "dsp: reference is silent"))
-               ((f64= pn 0.0) (res/Ok (dc/dsp-inf)))
-               (t (res/Ok (f64* 10.0 (dc/dsp-log10 (f64/ pr pn)))))))))))
+             (if (and (dc/dsp-finite-p pr) (dc/dsp-finite-p pn) (f64> pr 1.0e-280) (f64> pn 1.0e-280))
+               (res/Ok (f64* 10.0 (dc/dsp-log10 (f64/ pr pn))))
+               (snr-db-scaled sig ref)))))))
 
   ;; 4-term Blackman-Harris window of n lanes (sidelobes below -92 dB) for harmonic analysis.
   (def- bh-window ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec
