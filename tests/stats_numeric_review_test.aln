@@ -455,6 +455,299 @@
              (y-m6 (f64-vec-from-list (list 1.0 2.0 3.0))))
         (res/err-p (s/ols x-m6 y-m6 3 2))))))
 
+;; Verifies beta-inc(a, b, x) is non-decreasing across an ascending vector of x values.
+(def- beta-inc-monotone? ((a f64) (b f64) (xs f64-vec) (i i64) (prev f64)) -> bool
+  (if (fx>= i (f64-vec-len xs)) t
+    (match (s/beta-inc a b (f64-vec-ref xs i))
+      ((res/Err _) nil)
+      ((res/Ok v) (and (or (fx= i 0) (not (f64< v prev))) (beta-inc-monotone? a b xs (fx+ i 1) v))))))
+
+;; Pins small-shape pole-free beta normalization, direct upper tails, monotonicity, unit-shape closed forms, and expm1.
+(def review-beta-small-and-symmetry () -> bool
+  (let ((xs (f64-vec-from-list
+              (list 1.0e-10 2.0e-7 2.4e-7 2.5e-7 2.6e-7 0.028 0.04 0.5
+                    (f64- 1.0 0.04) (f64- 1.0 0.028) (f64- 1.0 2.6e-7) (f64- 1.0 2.4e-7)))))
+    (and (within (s/beta-ppf 0.5 1.0e-250 1.0e-250) 0.5 1.0e-15)
+         (within (s/beta-ppf 0.5 1.0e-300 1.0e-300) 0.5 1.0e-15)
+         (within (s/beta-ppf 0.5 1.0e-320 1.0e-320) 0.5 1.0e-15)
+         (within (s/beta-inc 1.0e-300 1.0e-300 0.5) 0.5 1.0e-15)
+         (within (s/beta-inc 1.0e-307 1.0e-307 0.5) 0.5 1.0e-15)
+         (within (s/beta-inc 2.0e8 2.0e8 0.5) 0.5 1.0e-15)
+         (within (s/beta-inc 1.0e9 1.0e9 0.5) 0.5 1.0e-15)
+         (within (s/beta-inc 1.0e-300 3.0e-300 0.5) 0.75 1.0e-15)
+         (within (s/beta-inc 3.0e-300 1.0e-300 0.5) 0.25 1.0e-15)
+         ;; expm1 -1 guard, u==1 guard, and Kahan small-|x| accuracy (< 1e-14, killing plain u - 1)
+         (within (s/beta-inc 1.0 1000.0 0.9) 1.0 1.0e-15)
+         (relative (s/beta-inc 1.0 1.0e-8 0.5) 6.931471781576803e-9 1.0e-14)
+         (relative (s/beta-inc 1.0 1.0e-300 0.5) 6.931471805599453e-301 1.0e-15)
+         (relative (s/gamma-inc 1.0 1.0e-8) 9.99999995e-9 1.0e-14)
+         (relative (s/gamma-ppf 0.9 1.0 1.0) 2.302585092994046 1.0e-14)
+         (relative (s/gamma-ppf 1.0e-300 1.0 1.0) 1.0e-300 1.0e-15)
+         ;; a < 8 / b >= 8 and b < 8 / a >= 8 pole-free branches, log1pmx terms, and lg1p precision
+         (relative (s/beta-inc 2.5 20.0 0.05) 0.1687293901504281 1.0e-14)
+         (relative (s/beta-inc 0.1 10.0 0.01) 0.8244896709066988 1.0e-14)
+         (relative (s/beta-inc 10.0 0.1 0.99) 0.17551032909330122 1.0e-14)
+         (relative (s/beta-inc 20.0 2.5 0.5) 2.6655659761793234e-5 1.0e-14)
+         (relative (s/beta-inc 10.0 1.0e-300 0.5) 1.7998065915165863e-304 1.0e-14)
+         (relative (s/beta-inc 100.0 1.0e-100 0.5) 1.562398503152458e-132 1.0e-14)
+         (relative (s/beta-inc 0.5 1.0e308 1.0e-308) 0.8427007929497149 1.0e-12)
+         (relative (s/beta-inc 0.5 1.0e308 1.0e-307) 0.999992255783569 1.0e-12)
+         (within (s/beta-inc 10.0 1.0e308 1.0e-300) 1.0 1.0e-15)
+         ;; Tiny-shape direct upper tail, integral split, gamma limit, and strict monotonicity
+         (within (s/beta-ppf 1.0e-200 15.65 1.0e-277) 1.0 1.0e-15)
+         (within (s/beta-ppf 1.0e-200 1.0e-277 15.65) 0.0 1.0e-15)
+         (within (s/beta-ppf (f64- 1.0 1.1102230246251565e-16) 1.0e-277 15.65) 0.0 1.0e-15)
+         (relative (s/beta-inc 15.65 1.0e-277 (f64- 1.0 2.4e-7)) 1.1947232834599299e-276 1.0e-13)
+         (relative (s/beta-inc 2.5 1.0e-277 (f64- 1.0 2.4e-7)) 1.3962254968121397e-276 1.0e-13)
+         (relative (s/beta-inc 0.5 0.005 (f64- 1.0 1.0e-5)) 0.062421929185188844 1.0e-11)
+         (relative (s/beta-inc 0.001 0.99 0.35) 0.9989380500732267 1.0e-13)
+         (relative (s/beta-inc 15.65 1.0e-277 (f64- 1.0 0.028)) 6.540636002803806e-278 1.0e-13)
+         (relative (s/beta-inc 15.65 1.0e-277 (f64- 1.0 0.04)) 4.377484813544688e-278 1.0e-13)
+         (relative (s/beta-inc 1.0e12 1.0e-277 (f64- 1.0 1.0e-15)) 6.332338162688354e-277 1.0e-13)
+         (relative (s/beta-inc 1.0e12 1.0e-277 (f64- 1.0 8.0e-13)) 3.105815761579257e-278 1.0e-13)
+         (beta-inc-monotone? 1.0e-277 15.65 xs 0 0.0)
+         (beta-inc-monotone? 15.65 1.0e-277 xs 0 0.0)
+         (beta-inc-monotone? 1.0e-300 1.0e-300 xs 0 0.0)
+         ;; Unit-shape closed forms and beta-pow-inv (p > 0.5 near 1, p <= 0.5, subnormal 1/a)
+         (relative (s/beta-ppf 0.5 1.0e-3 1.0) 9.332636185032189e-302 1.0e-14)
+         (relative (s/beta-ppf (f64- 1.0 9.094947017729282e-13) 9.094947017729282e-13 1.0) 0.367879441171275 1.0e-13)
+         (within (s/beta-ppf 0.5 1.0e-315 1.0) 0.0 1.0e-15)
+         (relative (s/beta-ppf 1.0e-300 1.0 1.0) 1.0e-300 1.0e-15)
+         (relative (s/beta-ppf 1.0e-300 2.0 1.0) 1.0e-150 1.0e-15)
+         (relative (s/beta-ppf 0.5 1.0 1.0e308) 6.931471805599453e-309 1.0e-12)
+         (relative (s/beta-ppf 0.99 1.0 1.0e308) 4.605170185988091e-308 1.0e-12)
+         (relative (s/beta-ppf 0.99 1.0 1.0e300) 4.605170185988091e-300 1.0e-14)
+         (relative (s/beta-ppf 1.0e-300 1.0 1.0e-300) 0.6321205588285577 1.0e-14))))
+
+;; Pins large-b asymptotic beta tails, seam continuity, 1-x==1 gamma limit for a>=8, ordinary shapes, and tiny-pair monotonicity.
+(def review-beta-seam-and-ordinary () -> bool
+  (let* ((a1 1.0e4) (b1 0.05) (x0 (f64/ (f64+ a1 1.0) (f64+ (f64+ a1 b1) 2.0)))
+         (tiny-xs (f64-vec-from-list
+                    (list 1.0e-100 1.0e-10 0.01 0.25 0.49 0.5 0.51 0.75 0.9 0.99 (f64- 1.0 1.0e-12)))))
+    (and ;; Large-b upper-tail continuity across b = 255.9999..1e9 (zero seam jump, <= 20 ulps / <= 5e-15)
+         (relative (s/beta-inc a1 b1 x0) 0.010626781766769467 2.0e-15)
+         (relative (s/beta-inc 0.05 255.9999 0.002) 0.97200171209102415 1.0e-14)
+         (relative (s/beta-inc 0.05 256.0 0.002) 0.97200172374500937 1.0e-14)
+         (relative (s/beta-inc 256.0 0.25 (f64- 1.0 0.0045)) 0.054273656217042221 2.0e-15)
+         (relative (s/beta-inc 0.05 1.0e3 5.0e-4) 0.97131060049638662 1.0e-14)
+         (relative (s/beta-inc 0.05 1.0e4 5.0e-5) 0.97131669419843891 1.0e-14)
+         (relative (s/beta-inc 0.05 1.0e7 5.0e-8) 0.97131737056712153 1.0e-14)
+         (relative (s/beta-inc 0.05 99990000.0 5.0e-9) 0.97131436188055076 1.0e-14)
+         (relative (s/beta-inc 0.05 1.0e8 5.0e-9) 0.97131737117645978 1.0e-14)
+         (relative (s/beta-inc 0.05 1.0e9 5.0e-10) 0.97131737123739359 1.0e-14)
+         (relative (s/beta-ppf 0.99 0.01 99999900.0) 2.6505281626514522e-9 1.0e-14)
+         ;; 1 - x == 1.0 gamma limit for a >= 8 (beta-inc and beta-ppf round-trip; never silent 1.0)
+         (relative (s/beta-inc 10.0 1.0e18 1.2e-17) 0.75760783832948764 1.0e-14)
+         (relative (s/beta-inc 50.0 1.0e19 5.2e-18) 0.62785029842613249 1.0e-14)
+         (relative (s/beta-ppf 0.62785029842613249 50.0 1.0e19) 5.2e-18 1.0e-14)
+         ;; Ordinary shapes and imbalanced pole-free branches preserve <= 1-12 ulp accuracy vs origin/main
+         (within (s/beta-inc 1.0 1.0 0.37) 0.37 1.0e-15)
+         (relative (s/beta-inc 2.0 1.0 1.0e-150) 1.0e-300 1.0e-15)
+         (relative (s/beta-ppf 0.6 2.0 2.0) 0.56706892285226829 1.0e-14)
+         (relative (s/beta-inc 3.0 0.05 0.95) 0.077820925383151884 1.0e-15)
+         (within (s/binomial-cdf 1 3 0.5) 0.5 2.0e-16)
+         (relative (s/beta-inc 0.25 1.0e-300 0.5) 3.8468227767601237e-300 1.0e-14)
+         (relative (s/beta-inc 1.0e-4 7.5 1.0e-300) 0.93348987439372755 2.5e-15)
+         (relative (s/beta-inc 3.0 1.0e-300 0.01) 3.3585350144118357e-307 1.0e-14)
+         (relative (s/beta-inc 3.0 1.0e18 3.96e-18) 0.75597688657593776 5.0e-15)
+         (relative (s/beta-inc 1.0e-7 1.0e-9 0.9) 0.0099009922744796256 1.0e-15)
+         ;; Tiny-pair shapes in [1e-18, 1e-10] stay accurate (<= 2 ulps) and strictly monotone
+         (relative (s/beta-inc 1.0e-18 1.0e-19 0.5) 0.0909090909090909 1.0e-15)
+         (relative (s/beta-inc 1.0e-18 1.0e-19 0.51) 0.0909090909090909 1.0e-15)
+         (relative (s/beta-inc 1.0e-12 1.0e-13 0.51) 0.090909090909094548 1.0e-15)
+         (relative (s/beta-inc 1.0e-12 1.0e-300 0.51) 1.00000000000004e-288 1.0e-14)
+         (relative (s/beta-inc 1.0e-10 1.0e-10 0.49) 0.49999999999799971 1.0e-15)
+         (relative (s/beta-inc 1.0e-10 1.0e-12 (f64- 1.0 1.0e-12)) 0.0099009901263673698 1.0e-14)
+         (relative (s/beta-ppf 0.8333333332 1.0e-10 5.0e-10) 0.16798155793908104 1.0e-6)
+         (beta-inc-monotone? 1.0e-18 1.0e-19 tiny-xs 0 0.0)
+         (beta-inc-monotone? 1.0e-15 1.0e-16 tiny-xs 0 0.0)
+         (beta-inc-monotone? 1.0e-12 1.0e-13 tiny-xs 0 0.0))))
+
+;; Verifies both L-BFGS and nonlinear CG converge to (3, -2) for a scaled 2D quadratic across 500 decades.
+(def- quad-scale-ok? ((sc f64) (tol f64)) -> bool
+  (let* ((f (lambda ((x f64-vec)) -> o/Evaluation
+              (let ((d0 (f64- (f64-vec-ref x 0) 3.0)) (d1 (f64+ (f64-vec-ref x 1) 2.0)))
+                (o/make-evaluation (f64* sc (f64+ (f64* d0 d0) (f64* 4.0 (f64* d1 d1))))
+                  (f64-vec-from-list (list (f64* sc (f64* 2.0 d0)) (f64* sc (f64* 8.0 d1))))))))
+         (x0 (f64-vec-from-list (list 0.0 0.0)))
+         (hit? (lambda ((r (res/Result o/Solution str))) -> bool
+                 (match r
+                   ((res/Err _) nil)
+                   ((res/Ok sol)
+                    (let ((x (o/solution-x sol)))
+                      (and (f64< (n/abs (f64- (f64-vec-ref x 0) 3.0)) 1.0e-6)
+                           (f64< (n/abs (f64+ (f64-vec-ref x 1) 2.0)) 1.0e-6))))))))
+    (and (funcall hit? (o/lbfgs-minimize f x0 5 tol 200))
+         (funcall hit? (o/cg-minimize f x0 tol 200)))))
+
+;; Verifies L-BFGS and CG converge on scaled non-convex Rosenbrock with tight budgets pinning scaled bookkeeping and PR+.
+(def- rosen-scale-ok? ((sc f64) (tol f64) (l-max i64) (c-max i64)) -> bool
+  (let* ((f (lambda ((x f64-vec)) -> o/Evaluation
+              (let* ((x0 (f64-vec-ref x 0)) (x1 (f64-vec-ref x 1))
+                     (a (f64- 1.0 x0)) (b (f64- x1 (f64* x0 x0)))
+                     (v (f64* sc (f64+ (f64* a a) (f64* 100.0 (f64* b b)))))
+                     (g0 (f64* sc (f64- (f64* -2.0 a) (f64* 400.0 (f64* x0 b)))))
+                     (g1 (f64* sc (f64* 200.0 b))))
+                (o/make-evaluation v (f64-vec-from-list (list g0 g1))))))
+         (x0 (f64-vec-from-list (list -1.2 1.0)))
+         (hit? (lambda ((r (res/Result o/Solution str)) (cap i64)) -> bool
+                 (match r
+                   ((res/Err _) nil)
+                   ((res/Ok sol)
+                    (let ((x (o/solution-x sol)))
+                      (and (fx<= (o/solution-iterations sol) cap)
+                           (f64< (n/abs (f64- (f64-vec-ref x 0) 1.0)) 1.0e-5)
+                           (f64< (n/abs (f64- (f64-vec-ref x 1) 1.0)) 1.0e-5))))))))
+    (and (funcall hit? (o/lbfgs-minimize f x0 10 tol l-max) l-max)
+         (funcall hit? (o/cg-minimize f x0 tol c-max) c-max))))
+
+;; Pins bit-exact 1-iteration ordinary-scale convergence on ||x - c||^2 for extreme minimizer distances.
+(def- far-min-ok? ((c f64) (tol f64)) -> bool
+  (let* ((f (lambda ((x f64-vec)) -> o/Evaluation
+              (let ((d0 (f64- (f64-vec-ref x 0) c)) (d1 (f64+ (f64-vec-ref x 1) c)))
+                (o/make-evaluation (f64+ (f64* d0 d0) (f64* d1 d1))
+                  (f64-vec-from-list (list (f64* 2.0 d0) (f64* 2.0 d1)))))))
+         (x0 (f64-vec-from-list (list 0.0 0.0)))
+         (hit? (lambda ((r (res/Result o/Solution str))) -> bool
+                 (match r
+                   ((res/Err _) nil)
+                   ((res/Ok sol)
+                    (let ((x (o/solution-x sol)))
+                      (and (fx= (o/solution-iterations sol) 1)
+                           (f64< (n/abs (f64- (f64-vec-ref x 0) c)) (f64* 1.0e-12 (n/abs c)))
+                           (f64< (n/abs (f64+ (f64-vec-ref x 1) c)) (f64* 1.0e-12 (n/abs c))))))))))
+    (and (funcall hit? (o/lbfgs-minimize f x0 5 tol 20))
+         (funcall hit? (o/cg-minimize f x0 tol 20)))))
+
+;; Pins bit-exact normal-scale Rosenbrock routing (distant start and warm start) plus scaled L-BFGS/CG resets.
+(def- optim-normal-and-reset-ok? () -> bool
+  (let* ((rosen (lambda ((x f64-vec)) -> o/Evaluation
+                  (let* ((x0 (f64-vec-ref x 0)) (x1 (f64-vec-ref x 1))
+                         (a (f64- 1.0 x0)) (b (f64- x1 (f64* x0 x0)))
+                         (v (f64+ (f64* a a) (f64* 100.0 (f64* b b))))
+                         (g0 (f64- (f64* -2.0 a) (f64* 400.0 (f64* x0 b))))
+                         (g1 (f64* 200.0 b)))
+                    (o/make-evaluation v (f64-vec-from-list (list g0 g1))))))
+         (hit-exact? (lambda ((r (res/Result o/Solution str)) (want-it i64)) -> bool
+                       (match r
+                         ((res/Err _) nil)
+                         ((res/Ok sol)
+                          (let ((x (o/solution-x sol)))
+                            (and (fx= (o/solution-iterations sol) want-it)
+                                 (f64< (n/abs (f64- (f64-vec-ref x 0) 1.0)) 1.0e-5)
+                                 (f64< (n/abs (f64- (f64-vec-ref x 1) 1.0)) 1.0e-5)))))))
+         ;; 3D extreme-scale quartic + quadratic: forces varying power-of-two exponents (ey != eq, se != eq) in L-BFGS
+         ;; and exercises PR+ clamp, periodic restart (i mod 3 == 0), and step-size scaling in CG.
+         (sc 1.0e-200)
+         (f-var (lambda ((x f64-vec)) -> o/Evaluation
+                  (let* ((d0 (f64- (f64-vec-ref x 0) 1.0))
+                         (d1 (f64- (f64-vec-ref x 1) -2.0))
+                         (d2 (f64- (f64-vec-ref x 2) 0.5))
+                         (d02 (f64* d0 d0)) (d12 (f64* d1 d1)) (d22 (f64* d2 d2))
+                         (v (f64* sc (f64+ (f64+ (f64* d02 (f64+ 1.0 (f64* 25.0 d02))) (f64* 5.0 d12)) (f64* 13.0 d22))))
+                         (g0 (f64* sc (f64+ (f64* 2.0 d0) (f64* 100.0 (f64* d0 d02)))))
+                         (g1 (f64* sc (f64* 10.0 d1)))
+                         (g2 (f64* sc (f64* 26.0 d2))))
+                    (o/make-evaluation v (f64-vec-from-list (list g0 g1 g2))))))
+         (x3 (f64-vec-from-list (list 100.0 -50.0 30.0)))
+         (hit3? (lambda ((r (res/Result o/Solution str)) (cap i64)) -> bool
+                  (match r
+                    ((res/Err _) nil)
+                    ((res/Ok sol)
+                     (let ((x (o/solution-x sol)))
+                       (and (fx<= (o/solution-iterations sol) cap)
+                            (f64< (n/abs (f64- (f64-vec-ref x 0) 1.0)) 1.0e-4)
+                            (f64< (n/abs (f64+ (f64-vec-ref x 1) 2.0)) 1.0e-4)
+                            (f64< (n/abs (f64- (f64-vec-ref x 2) 0.5)) 1.0e-4)))))))
+         ;; Ill-conditioned 2D extreme-scale quadratic pinning a/ts power-of-two rescaling and exponent signs.
+         (f-ill (lambda ((x f64-vec)) -> o/Evaluation
+                  (let ((d0 (f64- (f64-vec-ref x 0) 3.0)) (d1 (f64+ (f64-vec-ref x 1) 2.0)))
+                    (o/make-evaluation (f64* sc (f64+ (f64* d0 d0) (f64* 1.0e12 (f64* d1 d1))))
+                      (f64-vec-from-list (list (f64* sc (f64* 2.0 d0)) (f64* sc (f64* 2.0e12 d1))))))))
+         (hit-ill? (lambda ((r (res/Result o/Solution str)) (cap i64)) -> bool
+                     (match r
+                       ((res/Err _) nil)
+                       ((res/Ok sol)
+                        (let ((x (o/solution-x sol)))
+                          (and (fx<= (o/solution-iterations sol) cap)
+                               (f64< (n/abs (f64- (f64-vec-ref x 0) 3.0)) 1.0e-5)
+                               (f64< (n/abs (f64+ (f64-vec-ref x 1) 2.0)) 1.0e-5)))))))
+         ;; Extreme curvature ratio + dyadic y0 = 2^-30 forces line-search reset in both lbfgs-scaled-loop and cg-unit-loop.
+         (f-rst (lambda ((x f64-vec)) -> o/Evaluation
+                  (let ((d0 (f64- (f64-vec-ref x 0) 1.0)) (x1 (f64-vec-ref x 1)))
+                    (o/make-evaluation (f64* sc (f64+ (f64* d0 d0) (f64* 1.0e25 (f64* x1 x1))))
+                      (f64-vec-from-list (list (f64* sc (f64* 2.0 d0)) (f64* sc (f64* 2.0e25 x1))))))))
+         (hit-rst? (lambda ((r (res/Result o/Solution str))) -> bool
+                     (match r
+                       ((res/Err _) nil)
+                       ((res/Ok sol)
+                        (let ((x (o/solution-x sol)))
+                          (and (f64< (n/abs (f64- (f64-vec-ref x 0) 1.0)) 1.0e-6)
+                               (f64< (n/abs (f64-vec-ref x 1)) 1.0e-12)))))))
+         ;; 3D asymmetric scaled quadratic with mem=2 (cnt < d): turnaround q != 0 pins ts power-of-two rescaling & sign.
+         (f-ts (lambda ((x f64-vec)) -> o/Evaluation
+                 (let ((x0 (f64-vec-ref x 0)) (x1 (f64-vec-ref x 1)) (x2 (f64-vec-ref x 2)))
+                   (o/make-evaluation
+                     (f64* sc (f64+ (f64+ (f64* x0 x0) (f64* 2.0 (f64* x1 x1))) (f64* 3.0 (f64* x2 x2))))
+                     (f64-vec-from-list (list (f64* sc (f64* 2.0 x0))
+                                              (f64* sc (f64* 4.0 x1))
+                                              (f64* sc (f64* 6.0 x2))))))))
+         ;; 1D 2e306 quadratic where alpha=8 overflows alpha*d0 in Armijo unless 0.0001*d0 is grouped first.
+         (f-arm (lambda ((x f64-vec)) -> o/Evaluation
+                  (let ((d (f64- (f64-vec-ref x 0) 9.0)))
+                    (o/make-evaluation (f64* 2.0e306 (f64* d d))
+                      (f64-vec-from-list (list (f64* 4.0e306 d)))))))
+         ;; Tiny-step scaled quadratic where unit-CG step-size scaling a0 succeeds while a0=1.0 fails 64 zoom steps.
+         (f-a0 (lambda ((x f64-vec)) -> o/Evaluation
+                 (let ((d0 (f64- (f64-vec-ref x 0) 1.0e-18)) (d1 (f64+ (f64-vec-ref x 1) 1.0e-18)))
+                   (o/make-evaluation (f64* sc (f64+ (f64* d0 d0) (f64* 100.0 (f64* d1 d1))))
+                     (f64-vec-from-list (list (f64* sc (f64* 2.0 d0)) (f64* sc (f64* 200.0 d1))))))))
+         (ok-ts (match (o/lbfgs-minimize f-ts (f64-vec-from-list (list 1.0e10 1.0e-15 1.0e-15)) 2 1.0e-222 12)
+                  ((res/Err _) nil)
+                  ((res/Ok sol)
+                   (and (fx<= (o/solution-iterations sol) 12)
+                        (f64< (n/abs (f64-vec-ref (o/solution-x sol) 0)) 1.0e-10)))))
+         (ok-arm (match (o/cg-minimize f-arm (f64-vec-from-list (list 0.0)) 1.0e298 60)
+                   ((res/Err _) nil)
+                   ((res/Ok sol) (f64< (n/abs (f64- (f64-vec-ref (o/solution-x sol) 0) 9.0)) 1.0e-6))))
+         (ok-a0 (match (o/cg-minimize f-a0 (f64-vec-from-list (list 0.0 0.0)) 1.0e-226 100)
+                  ((res/Err _) nil)
+                  ((res/Ok sol) (f64< (n/abs (f64- (f64-vec-ref (o/solution-x sol) 0) 1.0e-18)) 1.0e-22))))
+         (ok-per (match (o/cg-minimize f-var x3 1.0e-208 60)
+                   ((res/Err _) nil)
+                   ((res/Ok sol) (fx= (o/solution-iterations sol) 52)))))
+    (and (far-min-ok? 1.0e-25 1.0e-35)
+         (far-min-ok? 1.0e-20 1.0e-30)
+         (far-min-ok? 1.0e16 1.0e6)
+         (far-min-ok? 1.0e20 1.0e10)
+         (funcall hit-exact? (o/lbfgs-minimize rosen (f64-vec-from-list (list -100.0 100.0)) 10 1.0e-8 2000) 89)
+         (funcall hit-exact? (o/cg-minimize rosen (f64-vec-from-list (list -100.0 100.0)) 1.0e-8 5000) 913)
+         (funcall hit-exact?
+           (o/lbfgs-minimize rosen (f64-vec-from-list (list (f64+ 1.0 4.4e-5) (f64+ 1.0 8.8e-5))) 10 1.0e-10 2000) 15)
+         (funcall hit-exact?
+           (o/cg-minimize rosen (f64-vec-from-list (list (f64+ 1.0 4.4e-5) (f64+ 1.0 8.8e-5))) 1.0e-10 5000) 941)
+         (funcall hit3? (o/lbfgs-minimize f-var x3 6 1.0e-208 45) 45)
+         ok-per ok-ts ok-arm ok-a0
+         (funcall hit-ill? (o/lbfgs-minimize f-ill (f64-vec-from-list (list 0.0 0.0)) 5 1.0e-208 8) 8)
+         (funcall hit-ill? (o/cg-minimize f-ill (f64-vec-from-list (list 0.0 0.0)) 1.0e-208 15) 15)
+         (funcall hit-rst? (o/lbfgs-minimize f-rst (f64-vec-from-list (list 0.0 9.313225746154785e-10)) 4 1.0e-208 10))
+         (funcall hit-rst? (o/cg-minimize f-rst (f64-vec-from-list (list 0.0 9.313225746154785e-10)) 1.0e-208 10)))))
+
+;; Pins scale-invariant L-BFGS and Polak-Ribiere+ CG across extreme objective scales (1e-250 to 1e+306).
+(def review-optim-diff-scales () -> bool
+  (and (quad-scale-ok? 1.0e-250 1.0e-260)
+       (quad-scale-ok? 1.0e-165 1.0e-175)
+       (quad-scale-ok? 1.0e-20 1.0e-30)
+       (quad-scale-ok? 1.0e-10 1.0e-20)
+       (quad-scale-ok? 1.0 1.0e-10)
+       (quad-scale-ok? 1.0e20 1.0e10)
+       (quad-scale-ok? 1.0e155 1.0e145)
+       (quad-scale-ok? 1.0e250 1.0e240)
+       (quad-scale-ok? 1.0e306 1.0e296)
+       (rosen-scale-ok? 1.0e-200 1.0e-207 45 450)
+       (rosen-scale-ok? 1.0e200 1.0e193 45 450)
+       (optim-normal-and-reset-ok?)))
+
 ;; Runs each independently reproducible numerical regression within the package matrix.
 (def main () -> str
   (cond ((not (review-student-tail)) (error "Student-t small tail cancellation"))
@@ -473,4 +766,7 @@
     ((not (review-lp-small-neg-rhs)) (error "LP small negative RHS Phase-I skip"))
     ((not (review-lp-phase1-retry-tol)) (error "LP tightened Phase-I retry and value guard"))
     ((not (review-ols-ridge-extreme-scale)) (error "OLS/Ridge extreme-scale prescaling"))
+    ((not (review-beta-small-and-symmetry)) (error "beta small-shape pole cancellation and symmetry"))
+    ((not (review-beta-seam-and-ordinary)) (error "beta large-b seam, 1-x==1 gamma limit, and ordinary shapes"))
+    ((not (review-optim-diff-scales)) (error "L-BFGS/CG extreme-scale convergence"))
     (t "ALL_TESTS_PASSED")))
