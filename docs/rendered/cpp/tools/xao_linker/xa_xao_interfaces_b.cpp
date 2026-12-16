@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 126 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 132 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -341,6 +341,12 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_sym(const T& x) {
   if constexpr (requires { x.is_sym(); }) return x.is_sym();
   else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
@@ -369,6 +375,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
+}
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
 }
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
@@ -414,6 +427,20 @@ template <typename C, typename I, typename D> inline auto al_vec_get_or(const C&
     const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
     return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
   } else { (void)c; (void)idx; return AlVal(d); }
+}
+inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
 }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
@@ -560,6 +587,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_iface_hdr_loop(auto s, auto i, auto n, auto depth, auto bdepth, auto mode, auto may_if, auto acc);
+[[nodiscard]] std::vector<std::string> xal_dbase_pins_step(int64_t i, int64_t n, XalIdxvecmap imap, std::vector<uint8_t> taken, std::vector<std::string> pins, bool any_pin);
 [[nodiscard]] bool xal_xif_tgen_retry_p(XalStrlist metas);
 [[nodiscard]] AlVal xal_xif_meta_dup_key_1(std::string m);
 [[nodiscard]] AlVal xal_xif_trait_collide_loop(int64_t i, int64_t n, XalIdxvecmap imap, std::unordered_map<std::string, XalIntlist> owners, std::unordered_map<std::string, int64_t> mowners, std::unordered_map<std::string, int64_t> iowners, std::unordered_map<std::string, AlVal> sowners, XalStrlist paths);
@@ -1981,21 +2009,19 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
-[[nodiscard]] int64_t xal_dbase_alloc(int64_t h, int64_t cnt, XalIdxset taken) {
+/// First free 64-tag slot index at or after hash slot `h` (wrapping) in `!u8-vec` bitmap `taken`, or -1 if exhausted.
+// local
+[[nodiscard]] int64_t xal_dbase_alloc_slot(int64_t h, int64_t cnt, const std::vector<uint8_t>& taken) {
   if (cnt >= int64_t{100000}) {
     return int64_t{-1};
+  } else if (!(al_at(taken, h) == int64_t{0})) {
+    return xal_dbase_alloc_slot(
+      al_mod(al_fx_add(h, int64_t{1}), int64_t{100000}),
+      al_fx_add(cnt, int64_t{1}),
+      taken
+    );
   } else {
-    const auto base = al_fx_add(int64_t{1000}, al_fx_mul(h, int64_t{64}));
-    if (al_has(taken, base)) {
-      return xal_dbase_alloc(
-        al_mod(al_fx_add(h, int64_t{1}), int64_t{100000}),
-        al_fx_add(cnt, int64_t{1}),
-        taken
-      );
-    } else {
-      return base;
-    }
+    return h;
   }
 }
 
@@ -2024,59 +2050,88 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Allocate one unit's data metas (declaration order) against the bases already taken; returns
-/// (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
-[[nodiscard]] std::vector<AlVal> xal_dbase_unit(XalStrlist metas, XalIdxset taken, XalStrlist items, bool mismatch) {
+/// Allocate one unit's data metas (declaration order) into `!u8-vec` bitmap `taken` and advance to unit `i + 1`.
+// local
+// !unique: taken: !u8-vec, pins: (!vec str)
+[[nodiscard]] std::vector<std::string> xal_dbase_pins_unit(int64_t i, int64_t n, XalIdxvecmap imap, XalStrlist metas, std::vector<uint8_t> taken, XalStrlist items, bool mismatch, std::vector<std::string> pins, bool any_pin) {
   if (al_is_null(metas)) {
-    return std::vector<AlVal>{taken, items, mismatch};
+    const std::vector<std::string> pins2 = al_if(mismatch, [&]() { return al_vec_set(pins, i, al_string_join(al_reverse(items), " ")); }, [&]() { return pins; }); // !unique
+    return xal_dbase_pins_step(
+      al_fx_add(i, int64_t{1}),
+      n,
+      imap,
+      taken,
+      pins2,
+      (any_pin || mismatch)
+    );
   } else {
     const auto nb = xal_dbase_meta_nb(al_head(metas));
     if (al_is_null(nb)) {
-      return xal_dbase_unit(al_tail(metas), taken, items, mismatch);
+      return xal_dbase_pins_unit(i, n, imap, al_tail(metas), taken, items, mismatch, pins, any_pin);
     } else {
       const auto nm = al_string_downcase(al_head(nb));
-      const auto cb = xal_dbase_alloc(
+      const auto slot = xal_dbase_alloc_slot(
         xal_dbase_hash(nm, int64_t{0}, al_len(nm), int64_t{7}),
         int64_t{0},
         taken
       );
-      return xal_dbase_unit(
+      const auto cb = al_if((slot < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return al_fx_add(int64_t{1000}, al_fx_mul(slot, int64_t{64})); });
+      const std::vector<uint8_t> taken2 = al_if((slot >= int64_t{0}), [&]() { return al_vec_set(taken, slot, int64_t{1}); }, [&]() { return taken; }); // !unique
+      return xal_dbase_pins_unit(
+        i,
+        n,
+        imap,
         al_tail(metas),
-        al_put(taken, cb, true),
+        taken2,
         al_cons(al_cat("(xif-meta (__xa_data_base ", al_format_sexp(nm), " ", al_str(cb), "))"), items),
-        (mismatch || (!(al_equal(cb, al_tail(nb)))))
+        (mismatch || (!(al_equal(cb, al_tail(nb))))),
+        pins,
+        any_pin
       );
     }
   }
 }
 
-/// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
-/// bases differ gets pins for ALL its data types.
-[[nodiscard]] XalIdxstrmap xal_dbase_pins_loop(int64_t i, int64_t n, XalIdxvecmap imap, XalIdxset taken, XalIdxstrmap pins) {
+/// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order using flat `!u8-vec` and `!vec`.
+// local
+// !unique: taken: !u8-vec, pins: (!vec str)
+[[nodiscard]] std::vector<std::string> xal_dbase_pins_step(int64_t i, int64_t n, XalIdxvecmap imap, std::vector<uint8_t> taken, std::vector<std::string> pins, bool any_pin) {
   if (i >= n) {
-    return pins;
+    if (any_pin) {
+      return pins;
+    } else {
+      return std::vector<std::string>{};
+    }
   } else {
     const auto rec = al_get(imap, i);
-    const auto r = xal_dbase_unit(
+    return xal_dbase_pins_unit(
+      i,
+      n,
+      imap,
       al_if(al_is_null(rec), [&]() { return nullptr; }, [&]() { return al_at_c<1>(rec); }),
       taken,
       nullptr,
-      false
-    );
-    return xal_dbase_pins_loop(
-      al_fx_add(i, int64_t{1}),
-      n,
-      imap,
-      al_at_c<0>(r),
-      al_if(al_truthy(al_at_c<2>(r)), [&]() { return al_put(pins, i, al_string_join(al_reverse(al_at_c<1>(r)), " ")); }, [&]() { return pins; })
+      false,
+      pins,
+      any_pin
     );
   }
 }
 
-/// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
-/// are not the whole-program ones (empty map in the common no-collision case).
-[[nodiscard]] XalIdxstrmap xal_dbase_pins(XalIdxvecmap imap, int64_t n) {
-  return xal_dbase_pins_loop(int64_t{0}, n, imap, AlMap{}, AlMap{});
+/// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items vector (length 0 in the common no-collision case).
+[[nodiscard]] std::vector<std::string> xal_dbase_pins(XalIdxvecmap imap, int64_t n) {
+  if (n <= int64_t{0}) {
+    return std::vector<std::string>{};
+  } else {
+    return xal_dbase_pins_step(
+      int64_t{0},
+      n,
+      imap,
+      al_u8_vec_make(int64_t{100000}, int64_t{0}),
+      al_vec_make(n, ""),
+      false
+    );
+  }
 }
 
 /// Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
@@ -2090,8 +2145,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
-[[nodiscard]] std::vector<AlVal> xal_xif_with_pins(std::vector<AlVal> ictx, XalIdxstrmap pins) {
+/// Interface context extended with the unit index -> pin items vector (slot 5) for object compiles.
+[[nodiscard]] std::vector<AlVal> xal_xif_with_pins(std::vector<AlVal> ictx, std::vector<std::string> pins) {
   return std::vector<AlVal>{
     al_at_c<0>(ictx),
     al_at_c<1>(ictx),
@@ -2103,13 +2158,56 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   };
 }
 
+/// Lookup string entry for unit `idx` in either a dense `(vec str)` or a legacy `xal-IdxStrMap`.
+// local
+[[nodiscard]] std::string xal_xif_str_at(auto tbl, int64_t idx) {
+  if (al_is_null(tbl)) {
+    return "";
+  } else if (al_is_vec(tbl)) {
+    if (idx < int64_t{0}) {
+      return "";
+    } else {
+      return al_vec_get_or(tbl, idx, "");
+    }
+  } else {
+    return al_narrow<std::string>(al_map_get_or(tbl, idx, ""));
+  }
+}
+
 /// Pin items of unit `idx` from an interface context ("" when the context carries none).
 [[nodiscard]] std::string xal_xif_pin_for(std::vector<AlVal> ictx, int64_t idx) {
-  const auto pm = al_vec_get_or(ictx, int64_t{5}, nullptr);
-  if (al_is_null(pm)) {
-    return "";
+  return xal_xif_str_at(al_vec_get_or(ictx, int64_t{5}, nullptr), idx);
+}
+
+/// Copy a `(vec str)` into a fresh unique `(!vec str)` for in-place updates across refinement rounds.
+// local
+// !unique: dst: (!vec str), -> (!vec str)
+[[nodiscard]] std::vector<std::string> xal_xif_str_vec_clone(std::vector<std::string> src, int64_t i, int64_t n, std::vector<std::string> dst) {
+  if (i >= n) {
+    return dst;
   } else {
-    return al_narrow<std::string>(al_map_get_or(pm, idx, ""));
+    return xal_xif_str_vec_clone(
+      src,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_vec_set(dst, i, al_vec_get_or(src, i, ""))
+    );
+  }
+}
+
+/// Convert `prev-items` (dense `(vec str)` or empty legacy map) into a mutable length-`n` `(!vec str)`.
+// local
+// !unique: -> (!vec str)
+[[nodiscard]] std::vector<std::string> xal_xif_prev_uvec(auto prev, int64_t n) {
+  if (al_is_vec(prev)) {
+    return xal_xif_str_vec_clone(
+      al_narrow<std::vector<std::string>>(prev),
+      int64_t{0},
+      n,
+      al_vec_make(n, "")
+    );
+  } else {
+    return al_vec_make(n, "");
   }
 }
 
@@ -2118,13 +2216,14 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 /// struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
 /// units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
 // effects: (!fs-ro !try)
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_xif_refine_plan(auto idx, auto mode, auto pins, auto imap, auto ictx, auto sums, auto orig_paths, auto paths, auto hashes, auto sizes, auto comp_key, auto cache_dir, auto compiler_bin, auto secret, auto src_map, auto prev_items, auto jobs, auto plan) {
+// !unique: prev_items: (!vec str)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_xif_refine_plan(auto idx, auto mode, auto pins, auto imap, auto ictx, auto sums, auto orig_paths, auto paths, auto hashes, auto sizes, auto comp_key, auto cache_dir, auto compiler_bin, auto secret, auto src_map, std::vector<std::string> prev_items, auto jobs, auto plan) {
   if (al_is_null(paths)) {
     return std::make_tuple(al_reverse(jobs), al_reverse(plan), prev_items);
   } else {
     const auto rec = al_get(imap, idx);
     const auto sum = al_head(sums);
-    const auto pin = al_map_get_or(pins, idx, "");
+    const auto pin = xal_xif_str_at(pins, al_narrow<int64_t>(idx));
     const auto has_iface = al_and(
       rec,
       [&]() -> AlVal {
@@ -2185,7 +2284,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     }();
     const auto unchanged = ((!(al_eq(mode, al_sym("pin")))) &&
       (al_len(items) > int64_t{0}) &&
-      al_equal(al_map_get_or(prev_items, idx, ""), items));
+      al_equal(al_vec_get_or(prev_items, idx, ""), items));
     if ((al_len(items) == int64_t{0}) || al_truthy(unchanged)) {
       return xal_xif_refine_plan(
         al_fx_add(idx, int64_t{1}),
@@ -2212,7 +2311,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       const auto h16 = al_head(hashes);
       const auto cached_src = al_if(al_truthy(src_map), [&]() { return al_get(src_map, idx); }, [&]() { return nullptr; });
       const auto src = al_or(cached_src, [&]() -> AlVal { return xal_read_matching_source(p, h16); });
-      const auto nprev = al_if(al_eq(mode, al_sym("pin")), [&]() { return prev_items; }, [&]() { return al_put(prev_items, idx, items); });
+      const std::vector<std::string> nprev = al_if(al_eq(mode, al_sym("pin")), [&]() { return prev_items; }, [&]() { return al_vec_set(prev_items, idx, items); }); // !unique
       const auto [hkey, _may] = xal_iface_header_key(src, h16);
       const auto xp = xal_xif_path(
         al_narrow<std::string>(cache_dir),
@@ -2320,6 +2419,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 /// Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_xif_refine_round(auto mode, auto pins, auto imap, auto ictx, auto sums, auto orig_paths, auto paths, auto hashes, auto sizes, auto comp_key, auto cache_dir, auto compiler_bin, auto secret, auto src_map, auto prev_items, auto nw) {
+  const std::vector<std::string> pv0 = xal_xif_prev_uvec(prev_items, xal_list_len(paths)); // !unique
   const auto [jobs, plan, nprev] = xal_xif_refine_plan(
     int64_t{0},
     mode,
@@ -2336,7 +2436,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     compiler_bin,
     secret,
     src_map,
-    prev_items,
+    pv0,
     nullptr,
     nullptr
   );
@@ -2432,7 +2532,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       compiler_bin,
       secret,
       src_map,
-      AlMap{},
+      al_vec_make(n, ""),
       nw
     );
   } else {
@@ -2451,7 +2551,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       compiler_bin,
       secret,
       src_map,
-      AlMap{},
+      al_vec_make(n, ""),
       nw
     );
     if (al_truthy(perr)) {
@@ -2473,7 +2573,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         compiler_bin,
         secret,
         src_map,
-        AlMap{},
+        al_vec_make(n, ""),
         nw
       );
     }
@@ -3449,9 +3549,71 @@ template <typename A = AlVal, typename B = AlVal>
   }
 }
 
-/// Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
+/// Scan `xs` for `(values min-v max-v count)` so `xal-xif-sort-fx` can select the bitmap fast path.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_xif_fx_bounds(XalIntlist xs, int64_t mn, int64_t mx, int64_t cnt) {
+  if (al_is_null(xs)) {
+    return std::make_tuple(mn, mx, cnt);
+  } else {
+    const auto x = al_head(xs);
+    return xal_xif_fx_bounds(
+      al_tail(xs),
+      al_if((x < mn), [&]() { return x; }, [&]() { return mn; }),
+      al_if((x > mx), [&]() { return x; }, [&]() { return mx; }),
+      al_fx_add(cnt, int64_t{1})
+    );
+  }
+}
+
+/// Mark each `x - base` in `!u8-vec` bitmap `bm`, returning an empty `u8-vec` if a duplicate forces merge-sort fallback.
+// local
+// !unique: bm: !u8-vec
+[[nodiscard]] std::vector<uint8_t> xal_xif_bm_mark(XalIntlist xs, int64_t base, std::vector<uint8_t> bm) {
+  if (al_is_null(xs)) {
+    return bm;
+  } else {
+    const auto k = al_fx_sub(al_head(xs), base);
+    if (!(al_at(bm, k) == int64_t{0})) {
+      return al_u8_vec_make(int64_t{0}, int64_t{0});
+    } else {
+      return xal_xif_bm_mark(al_tail(xs), base, al_vec_set(bm, k, int64_t{1}));
+    }
+  }
+}
+
+/// Sweep bitmap `bm` downward from `i` to `0`, consing `base + i` for each set byte into an ascending list.
+// local
+[[nodiscard]] XalIntlist xal_xif_bm_sweep(std::vector<uint8_t> bm, int64_t base, int64_t i, XalIntlist acc) {
+  if (i < int64_t{0}) {
+    return acc;
+  } else {
+    return xal_xif_bm_sweep(
+      bm,
+      base,
+      al_fx_sub(i, int64_t{1}),
+      al_if((al_at(bm, i) == int64_t{0}), [&]() { return acc; }, [&]() { return al_cons(al_fx_add(base, i), acc); })
+    );
+  }
+}
+
+/// Sort a list of unit indices ascending via `!u8-vec` bitmap sweep for dense non-negative IDs, falling back to merge sort otherwise.
 [[nodiscard]] XalIntlist xal_xif_sort_fx(XalIntlist xs) {
-  return xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, {})), {});
+  if (al_is_null(xs) || al_is_null(al_tail(xs))) {
+    return xs;
+  } else {
+    const auto [mn, mx, cnt] = xal_xif_fx_bounds(al_tail(xs), al_head(xs), al_head(xs), int64_t{1});
+    const auto span = al_if(((mn >= int64_t{0}) && (al_fx_sub(mx, mn) <= int64_t{65535})), [&]() { return al_fx_add(al_fx_sub(mx, mn), int64_t{1}); }, [&]() { return int64_t{-1}; });
+    if ((span > int64_t{0}) && (span <= al_fx_add(al_fx_mul(cnt, int64_t{16}), int64_t{256}))) {
+      const auto bm = xal_xif_bm_mark(xs, mn, al_u8_vec_make(span, int64_t{0}));
+      if (al_len(bm) == int64_t{0}) {
+        return xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, {})), {});
+      } else {
+        return xal_xif_bm_sweep(bm, mn, al_fx_sub(span, int64_t{1}), nullptr);
+      }
+    } else {
+      return xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, {})), {});
+    }
+  }
 }
 
 /// Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
@@ -3717,19 +3879,10 @@ template <typename A = AlVal, typename B = AlVal>
     xal_tgen_bin_names(pbin, int64_t{0}, al_len(pbin), AlMap{})
   );
   const auto mods = al_at_c<0>(tg);
-  const auto mk = xal_xif_mark_sig_names(
-    xal_xif_mods_metas(xal_xif_sort_fx(al_map_keys(mods)), al_at_c<0>(ictx), nullptr),
-    al_at_c<2>(ictx),
-    AlMap{}
-  );
+  const auto mod_metas = xal_xif_mods_metas(xal_xif_sort_fx(al_map_keys(mods)), al_at_c<0>(ictx), nullptr);
+  const auto mk = xal_xif_mark_sig_names(mod_metas, al_at_c<2>(ictx), AlMap{});
   const auto snames2 = xal_sort_str_list(al_map_keys(xal_xif_union_keys(al_map_keys(mk), al_at_c<1>(tg))));
-  const auto impls = xal_sort_str_list(
-    al_map_keys(xal_xif_impl_names(
-      xal_xif_mods_metas(xal_xif_sort_fx(al_map_keys(mods)), al_at_c<0>(ictx), nullptr),
-      al_at_c<2>(ictx),
-      AlMap{}
-    ))
-  );
+  const auto impls = xal_sort_str_list(al_map_keys(xal_xif_impl_names(mod_metas, al_at_c<2>(ictx), AlMap{})));
   const auto xnames = xal_sort_str_list(al_map_keys(xal_xif_union_keys(impls, xal_xif_union_keys(al_map_keys(mk), al_at_c<2>(tg)))));
   return std::vector<AlVal>{
     mods,

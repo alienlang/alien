@@ -1907,16 +1907,21 @@ pub fn xae_wire_pack(val: Val) -> Val {
 }
 
 /// Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-pub fn xae_dag_resolve(sl: Val, tbl: HashMap<Val, Val>) -> Val {
+pub fn xae_dag_resolve(sl: Val, tbl: &[Val]) -> Val {
     if (head(sl) == 0) {
         tail(sl)
     } else {
-        tbl.get(tail(sl))
+        let id = tail(sl);
+        if (al_truthy(&(fixnump(id))) && (id >= 0) && (id < tbl.len())) {
+            al_at(tbl, id)
+        } else {
+            None
+        }
     }
 }
 
 /// Resolves a list of DAG wire slots into a proper list of unpacked element values.
-pub fn xae_dag_resolve_list(sls: Vec<Val>, tbl: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
+pub fn xae_dag_resolve_list(sls: Vec<Val>, tbl: &[Val], acc: Vec<Val>) -> Vec<Val> {
     if sls.is_none() {
         reverse(acc)
     } else {
@@ -1925,7 +1930,7 @@ pub fn xae_dag_resolve_list(sls: Vec<Val>, tbl: HashMap<Val, Val>, acc: Vec<Val>
 }
 
 /// Resolves a list of (k-slot . v-slot) pairs into a native host map.
-pub fn xae_dag_resolve_map(kvs: Vec<Val>, tbl: HashMap<Val, Val>, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+pub fn xae_dag_resolve_map(kvs: Vec<Val>, tbl: &[Val], acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if kvs.is_none() {
         acc
     } else {
@@ -1935,7 +1940,7 @@ pub fn xae_dag_resolve_map(kvs: Vec<Val>, tbl: HashMap<Val, Val>, acc: HashMap<V
 }
 
 /// Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-pub fn xae_dag_resolve_entries(kvs: Vec<Val>, tbl: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
+pub fn xae_dag_resolve_entries(kvs: Vec<Val>, tbl: &[Val], acc: Vec<Val>) -> Vec<Val> {
     if kvs.is_none() {
         reverse(acc)
     } else {
@@ -1945,14 +1950,15 @@ pub fn xae_dag_resolve_entries(kvs: Vec<Val>, tbl: HashMap<Val, Val>, acc: Vec<V
 }
 
 /// Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-pub fn xae_wire_unpack_dag_loop(nodes: Vec<Val>, i: i64, n: i64, tbl: HashMap<Val, Val>) -> HashMap<Val, Val> {
+// !unique: tbl: !vec
+pub fn xae_wire_unpack_dag_loop(nodes: Vec<Val>, i: i64, n: i64, tbl: Vec<Val>) -> Vec<Val> {
     if (i >= n) {
         tbl
     } else {
         let nd = al_at(nodes, i);
         let tag = al_at(nd, 0);
-        let v = (if (tag == 0) { xae_make_raw_struct(al_at(nd, 1), al_at(nd, 2)) } else { (if (tag == 1) { cons(xae_dag_resolve(al_at(nd, 1), tbl), xae_dag_resolve(al_at(nd, 2), tbl)) } else { (if (tag == 2) { apply(vec, xae_dag_resolve_list(al_at(nd, 1), tbl, None)) } else { (if (tag == 3) { xae_dag_resolve_map(al_at(nd, 1), tbl, HashMap::new()) } else { xae_make_nan_map(xae_dag_resolve_map(al_at(nd, 1), tbl, HashMap::new()), xae_dag_resolve_entries(al_at(nd, 2), tbl, None)) }) }) }) });
-        xae_wire_unpack_dag_loop(nodes, al_wrap((i + 1)), n, map_put(tbl, i, v))
+        let v = (if (tag == 0) { xae_make_raw_struct(al_at(nd, 1), al_at(nd, 2)) } else { (if (tag == 1) { cons(xae_dag_resolve(al_at(nd, 1), &tbl), xae_dag_resolve(al_at(nd, 2), &tbl)) } else { (if (tag == 2) { apply(vec, xae_dag_resolve_list(al_at(nd, 1), &tbl, None)) } else { (if (tag == 3) { xae_dag_resolve_map(al_at(nd, 1), &tbl, HashMap::new()) } else { xae_make_nan_map(xae_dag_resolve_map(al_at(nd, 1), &tbl, HashMap::new()), xae_dag_resolve_entries(al_at(nd, 2), &tbl, None)) }) }) }) });
+        xae_wire_unpack_dag_loop(nodes, al_wrap((i + 1)), n, vec_set(tbl, i, v))
     }
 }
 
@@ -1963,8 +1969,9 @@ pub fn xae_wire_unpack(val: Val) -> Val {
         al_eq(al_at(val, 0), sym("__xae_wire_dag")) &&
         vecp(al_at(val, 2))) {
         let nodes = al_at(val, 2);
-        let tbl = xae_wire_unpack_dag_loop(nodes, 0, nodes.len(), HashMap::new());
-        xae_dag_resolve(al_at(val, 1), tbl)
+        let n = nodes.len();
+        let tbl = xae_wire_unpack_dag_loop(nodes, 0, n, vec![None; (n) as usize]);
+        xae_dag_resolve(al_at(val, 1), &tbl)
     } else {
         val
     }

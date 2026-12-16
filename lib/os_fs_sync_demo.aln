@@ -280,12 +280,22 @@
         (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-b nil (res/err-err rt))
         (os-fs-sync-import st-b (res/ok-val rt) bscap 3 now-ms live-ch mf blobs))))
 
+  ;; Fill a pre-sized affine vector backwards from a reversed list in O(n) and O(1) stack.
+  (def- rev-list-to-vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-list-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+
+  ;; Materialize a reversed list into a forward-ordered flat vector in one allocation.
+  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec)
+      (let ((n (len xs)))
+        (rev-list-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
+
   ;; Serialize one Space's object metadata list (capped at 64 entries; omits cid_short for CLS-SENSITIVE objects).
-  (def- serialize-objs ((oids (list i64)) (ents (map i64 ObjectMeta)) (taken i64) (acc (vec any)))
+  (def- serialize-objs ((oids (list i64)) (ents (map i64 ObjectMeta)) (taken i64) (acc (list any)))
       -> (pair (vec any) bool)
     (cond
-      ((null oids) (cons acc nil))
-      ((fx>= taken (DEMO-MAX-OBJS-LIST)) (cons acc t))
+      ((null oids) (cons (rev-list-to-vec acc) nil))
+      ((fx>= taken (DEMO-MAX-OBJS-LIST)) (cons (rev-list-to-vec acc) t))
       (t
        (let* ((oid (car oids)) (om (get ents oid)) (cls (objectmeta-conf-cls om))
               (sk (objectmeta-allowed-sinks om))
@@ -295,14 +305,14 @@
                        "syncable" (jb syncable)))
               (m1 (if (fx>= cls 3) m0
                     (put m0 "cid_short" (sub (os-fs-sync-demo-bytes-to-hex (objectmeta-cid om)) 0 12)))))
-         (serialize-objs (cdr oids) ents (fx+ taken 1) (vec-push acc m1))))))
+         (serialize-objs (cdr oids) ents (fx+ taken 1) (cons m1 acc))))))
 
   ;; Serialize one node's redacted summary map.
   (def- serialize-node ((st FsStore) (sid i64) (peer-id i64) (remote-sid i64)) -> (map str any)
     (let* ((sp (os-fs-get-space st sid))
            (ents (if (null sp) (map) (spacestate-entries sp)))
-           (oids (os-fs-sort-i64 (map-keys ents)))
-           (op (serialize-objs oids ents 0 (vec)))
+           (oids (map-keys ents))
+           (op (serialize-objs oids ents 0 nil))
            (pk (os-fs-sync-peer-key peer-id remote-sid))
            (lseq (if (and (not (null sp)) (has (spacestate-sync-peers sp) pk))
                    (syncpeerstate-last-remote-seq (get (spacestate-sync-peers sp) pk)) 0)))

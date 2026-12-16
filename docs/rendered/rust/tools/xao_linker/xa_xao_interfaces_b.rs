@@ -1,6 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 8 effectful]
-fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
-fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
+// [Alien pure view (rust) | 132 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -917,17 +915,15 @@ pub fn xal_dbase_hash(s: String, i: i64, n: i64, acc: i64) -> i64 {
     }
 }
 
-/// First free 64-tag slot base at or after hash slot `h` (wrapping), mirroring xa-data-alloc-base-loop; -1 if exhausted.
-pub fn xal_dbase_alloc(h: i64, cnt: i64, taken: XalIdxset) -> i64 {
+/// First free 64-tag slot index at or after hash slot `h` (wrapping) in `!u8-vec` bitmap `taken`, or -1 if exhausted.
+// local
+fn xal_dbase_alloc_slot(h: i64, cnt: i64, taken: &[u8]) -> i64 {
     if (cnt >= 100000) {
         -1
+    } else if (!(al_at(taken, h) == 0)) {
+        xal_dbase_alloc_slot(al_mod(al_wrap((h + 1)), 100000), al_wrap((cnt + 1)), taken)
     } else {
-        let base = al_wrap((1000 + al_wrap((h * 64))));
-        if taken.contains_key(base) {
-            xal_dbase_alloc(al_mod(al_wrap((h + 1)), 100000), al_wrap((cnt + 1)), taken)
-        } else {
-            base
-        }
+        h
     }
 }
 
@@ -952,43 +948,50 @@ pub fn xal_dbase_meta_nb(m: String) -> Val {
     }
 }
 
-/// Allocate one unit's data metas (declaration order) against the bases already taken; returns
-/// (vec taken pin-items-rev mismatch) where mismatch is true when any allocated base differs from the interface's.
-pub fn xal_dbase_unit(metas: XalStrlist, taken: XalIdxset, items: XalStrlist, mismatch: bool) -> Vec<Val> {
+/// Allocate one unit's data metas (declaration order) into `!u8-vec` bitmap `taken` and advance to unit `i + 1`.
+// local
+// !unique: taken: !u8-vec, pins: (!vec str)
+fn xal_dbase_pins_unit(i: i64, n: i64, imap: XalIdxvecmap, metas: XalStrlist, taken: Vec<u8>, items: XalStrlist, mismatch: bool, pins: Vec<String>, any_pin: bool) -> Vec<String> {
     if metas.is_none() {
-        vec![taken, items, mismatch]
+        let pins2: Vec<String> = (if al_truthy(&(mismatch)) { vec_set(pins, i, string_join(reverse(items), " ")) } else { pins }); // !unique
+        xal_dbase_pins_step(al_wrap((i + 1)), n, imap, taken, pins2, (if al_truthy(&(any_pin)) { any_pin } else { mismatch }))
     } else {
         let nb = xal_dbase_meta_nb(head(metas));
         if nb.is_none() {
-            xal_dbase_unit(tail(metas), taken, items, mismatch)
+            xal_dbase_pins_unit(i, n, imap, tail(metas), taken, items, mismatch, pins, any_pin)
         } else {
             let nm = string_downcase(head(nb));
-            let cb = xal_dbase_alloc(xal_dbase_hash(nm, 0, nm.len(), 7), 0, taken);
-            xal_dbase_unit(tail(metas), map_put(taken, cb, true), cons(concat("(xif-meta (__xa_data_base ", format_sexp(nm), " ", cb.to_string(), "))"), items), (if al_truthy(&(mismatch)) { mismatch } else { (!(cb == tail(nb))) }))
+            let slot = xal_dbase_alloc_slot(xal_dbase_hash(nm, 0, nm.len(), 7), 0, &taken);
+            let cb = (if (slot < 0) { -1 } else { al_wrap((1000 + al_wrap((slot * 64)))) });
+            let taken2: Vec<u8> = (if (slot >= 0) { u8_vec_set(taken, slot, 1) } else { taken }); // !unique
+            xal_dbase_pins_unit(i, n, imap, tail(metas), taken2, cons(concat("(xif-meta (__xa_data_base ", format_sexp(nm), " ", cb.to_string(), "))"), items), (if al_truthy(&(mismatch)) { mismatch } else { (!(cb == tail(nb))) }), pins, any_pin)
         }
     }
 }
 
-/// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order; a unit whose isolated interface
-/// bases differ gets pins for ALL its data types.
-pub fn xal_dbase_pins_loop(i: i64, n: i64, imap: XalIdxvecmap, taken: XalIdxset, pins: XalIdxstrmap) -> XalIdxstrmap {
+/// Replay the whole-program tag-base allocation over units 0..n-1 in manifest order using flat `!u8-vec` and `!vec`.
+// local
+// !unique: taken: !u8-vec, pins: (!vec str)
+fn xal_dbase_pins_step(i: i64, n: i64, imap: XalIdxvecmap, taken: Vec<u8>, pins: Vec<String>, any_pin: bool) -> Vec<String> {
     if (i >= n) {
-        pins
+        if al_truthy(&(any_pin)) {
+            pins
+        } else {
+            vec![]
+        }
     } else {
         let rec = imap.get(i);
-        let r = xal_dbase_unit((if rec.is_none() { None } else { al_at(rec, 1) }), taken, None, None);
-        xal_dbase_pins_loop(al_wrap((i + 1)), n, imap, al_at(r, 0), if al_truthy(&(al_at(r, 2))) {
-            map_put(pins, i, string_join(reverse(al_at(r, 1)), " "))
-        } else {
-            pins
-        })
+        xal_dbase_pins_unit(i, n, imap, (if rec.is_none() { None } else { al_at(rec, 1) }), taken, None, None, pins, any_pin)
     }
 }
 
-/// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items for every unit whose phase-1 interface bases
-/// are not the whole-program ones (empty map in the common no-collision case).
-pub fn xal_dbase_pins(imap: XalIdxvecmap, n: i64) -> XalIdxstrmap {
-    xal_dbase_pins_loop(0, n, imap, HashMap::new(), HashMap::new())
+/// Unit index -> space-joined `(xif-meta (__xa_data_base ...))` pin items vector (length 0 in the common no-collision case).
+pub fn xal_dbase_pins(imap: XalIdxvecmap, n: i64) -> Vec<String> {
+    if (n <= 0) {
+        vec![]
+    } else {
+        xal_dbase_pins_step(0, n, imap, vec![0; (100000) as usize], vec![""; (n) as usize], None)
+    }
 }
 
 /// Splice pin items into a "(item ...)\n" interface item list (creating the list when it is empty).
@@ -1002,8 +1005,8 @@ pub fn xal_xif_items_with_pins(txt: String, pin: String) -> String {
     }
 }
 
-/// Interface context extended with the unit index -> pin items map (slot 5) for object compiles.
-pub fn xal_xif_with_pins(ictx: Vec<Val>, pins: XalIdxstrmap) -> Vec<Val> {
+/// Interface context extended with the unit index -> pin items vector (slot 5) for object compiles.
+pub fn xal_xif_with_pins(ictx: Vec<Val>, pins: Vec<String>) -> Vec<Val> {
     vec![
         al_at(ictx, 0),
         al_at(ictx, 1),
@@ -1015,13 +1018,46 @@ pub fn xal_xif_with_pins(ictx: Vec<Val>, pins: XalIdxstrmap) -> Vec<Val> {
     ]
 }
 
+/// Lookup string entry for unit `idx` in either a dense `(vec str)` or a legacy `xal-IdxStrMap`.
+// local
+fn xal_xif_str_at(tbl: Val, idx: i64) -> String {
+    if tbl.is_none() {
+        ""
+    } else if vecp(tbl) {
+        if (idx < 0) {
+            ""
+        } else {
+            al_vec_get_or(tbl, idx, "")
+        }
+    } else {
+        al_map_get_or(tbl, idx, "")
+    }
+}
+
 /// Pin items of unit `idx` from an interface context ("" when the context carries none).
 pub fn xal_xif_pin_for(ictx: Vec<Val>, idx: i64) -> String {
-    let pm = al_vec_get_or(ictx, 5, None);
-    if pm.is_none() {
-        ""
+    xal_xif_str_at(al_vec_get_or(ictx, 5, None), idx)
+}
+
+/// Copy a `(vec str)` into a fresh unique `(!vec str)` for in-place updates across refinement rounds.
+// local
+// !unique: dst: (!vec str), -> (!vec str)
+fn xal_xif_str_vec_clone(src: Vec<String>, i: i64, n: i64, dst: Vec<String>) -> Vec<String> {
+    if (i >= n) {
+        dst
     } else {
-        al_map_get_or(pm, idx, "")
+        xal_xif_str_vec_clone(src, al_wrap((i + 1)), n, vec_set(dst, i, al_vec_get_or(src, i, "")))
+    }
+}
+
+/// Convert `prev-items` (dense `(vec str)` or empty legacy map) into a mutable length-`n` `(!vec str)`.
+// local
+// !unique: -> (!vec str)
+fn xal_xif_prev_uvec(prev: Val, n: i64) -> Vec<String> {
+    if vecp(prev) {
+        xal_xif_str_vec_clone(prev, 0, n, vec![""; (n) as usize])
+    } else {
+        vec![""; (n) as usize]
     }
 }
 
@@ -1030,13 +1066,14 @@ pub fn xal_xif_pin_for(ictx: Vec<Val>, idx: i64) -> String {
 /// struct/data metas reference a sibling trigger or that imports sibling modules and publishes an interface, skipping
 /// units whose effective item string is unchanged from `prev-items`. Returns (values jobs plan next-prev-items).
 // !caps: (!fs-ro !try)
-pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, prev_items: Val, jobs: Val, plan: Val) -> Val {
+// !unique: prev_items: (!vec str)
+pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, prev_items: Vec<String>, jobs: Val, plan: Val) -> Val {
     if paths.is_none() {
         (reverse(jobs), reverse(plan), prev_items)
     } else {
         let rec = imap.get(idx);
         let sum_2 = head(sums);
-        let pin = al_map_get_or(pins, idx, "");
+        let pin = xal_xif_str_at(pins, idx);
         let has_iface = if al_truthy(&(rec)) {
             ((!((al_at(rec, 1)).is_none())) || (!((al_at(rec, 2)).is_none())))
         } else {
@@ -1068,7 +1105,7 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
         let items = (if al_eq(mode, sym("pin")) { xal_xif_items_with_pins("", pin) } else { (if (sib.len() == 0) { "" } else { xal_xif_items_with_pins(sib, pin) }) });
         let unchanged = (
             (!(al_eq(mode, sym("pin")))) &&
-            ((items.len() > 0) && (al_map_get_or(prev_items, idx, "") == items))
+            ((items.len() > 0) && (al_vec_get_or(prev_items, idx, "") == items))
         );
         if ((items.len() == 0) || al_truthy(&(unchanged))) {
             xal_xif_refine_plan(al_wrap((idx + 1)), mode, pins, imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, jobs, plan)
@@ -1077,7 +1114,7 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
             let h16 = head(hashes);
             let cached_src = (if al_truthy(&(src_map)) { src_map.get(idx) } else { None });
             let src = (if al_truthy(&(cached_src)) { cached_src } else { xal_read_matching_source(p, h16) });
-            let nprev = (if al_eq(mode, sym("pin")) { prev_items } else { map_put(prev_items, idx, items) });
+            let nprev: Vec<String> = (if al_eq(mode, sym("pin")) { prev_items } else { vec_set(prev_items, idx, items) }); // !unique
             let (hkey, _may) = xal_iface_header_key(src, h16);
             let xp = xal_xif_path(cache_dir, comp_key, xal_hash16_multi(vec!["xifr3", hkey, items]));
             let txt = xal_read_authentic(secret, xp);
@@ -1141,7 +1178,8 @@ pub fn xal_xif_refine_load(plan: Val, imap: Val, secret: Val, changed: Val) -> V
 /// Run one planned interface re-derivation round (`mode` 'pin or 'rest) and load its interfaces into `imap`.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_xif_refine_round(mode: Val, pins: Val, imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: Val, hashes: Val, sizes: Val, comp_key: Val, cache_dir: Val, compiler_bin: Val, secret: Val, src_map: Val, prev_items: Val, nw: Val) -> Val {
-    let (jobs, plan, nprev) = xal_xif_refine_plan(0, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, prev_items, None, None);
+    let pv0: Vec<String> = xal_xif_prev_uvec(prev_items, xal_list_len(paths)); // !unique
+    let (jobs, plan, nprev) = xal_xif_refine_plan(0, mode, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, pv0, None, None);
     if plan.is_none() {
         (imap, None, None, nprev)
     } else {
@@ -1183,13 +1221,13 @@ pub fn xal_xif_refine(imap: Val, ictx: Val, sums: Val, orig_paths: Val, paths: V
     let max_rounds = (if (n < 8) { 12 } else { al_wrap((n + 4)) });
     let pins = xal_dbase_pins(imap, n);
     if (pins.len() == 0) {
-        xal_xif_refine_fp(0, max_rounds, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, HashMap::new(), nw)
+        xal_xif_refine_fp(0, max_rounds, pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, vec![""; (n) as usize], nw)
     } else {
-        let (imap1, perr, _ch, _np) = xal_xif_refine_round(sym("pin"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, HashMap::new(), nw);
+        let (imap1, perr, _ch, _np) = xal_xif_refine_round(sym("pin"), pins, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, vec![""; (n) as usize], nw);
         if al_truthy(&(perr)) {
             (None, perr)
         } else {
-            xal_xif_refine_fp(0, max_rounds, pins, imap1, xal_xif_context(imap1, n, HashMap::new()), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, HashMap::new(), nw)
+            xal_xif_refine_fp(0, max_rounds, pins, imap1, xal_xif_context(imap1, n, HashMap::new()), sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, vec![""; (n) as usize], nw)
         }
     }
 }
@@ -1965,9 +2003,65 @@ pub fn xal_xif_cars<A, B>(xs: Vec<(A, B)>, acc: Vec<A>) -> Vec<A> {
     }
 }
 
-/// Sort a list of unit indices ascending for deterministic XIF1 metadata ordering and cache keys.
+/// Scan `xs` for `(values min-v max-v count)` so `xal-xif-sort-fx` can select the bitmap fast path.
+// local
+fn xal_xif_fx_bounds(xs: XalIntlist, mn: i64, mx: i64, cnt: i64) -> Val {
+    if xs.is_none() {
+        (mn, mx, cnt)
+    } else {
+        let x = head(xs);
+        xal_xif_fx_bounds(tail(xs), (if (x < mn) { x } else { mn }), (if (x > mx) { x } else { mx }), al_wrap((cnt + 1)))
+    }
+}
+
+/// Mark each `x - base` in `!u8-vec` bitmap `bm`, returning an empty `u8-vec` if a duplicate forces merge-sort fallback.
+// local
+// !unique: bm: !u8-vec
+fn xal_xif_bm_mark(xs: XalIntlist, base: i64, bm: Vec<u8>) -> Vec<u8> {
+    if xs.is_none() {
+        bm
+    } else {
+        let k = al_wrap((head(xs) - base));
+        if (!(al_at(bm, k) == 0)) {
+            vec![0; (0) as usize]
+        } else {
+            xal_xif_bm_mark(tail(xs), base, u8_vec_set(bm, k, 1))
+        }
+    }
+}
+
+/// Sweep bitmap `bm` downward from `i` to `0`, consing `base + i` for each set byte into an ascending list.
+// local
+fn xal_xif_bm_sweep(bm: Vec<u8>, base: i64, i: i64, acc: XalIntlist) -> XalIntlist {
+    if (i < 0) {
+        acc
+    } else {
+        xal_xif_bm_sweep(bm, base, al_wrap((i - 1)), (if (al_at(bm, i) == 0) { acc } else { cons(al_wrap((base + i)), acc) }))
+    }
+}
+
+/// Sort a list of unit indices ascending via `!u8-vec` bitmap sweep for dense non-negative IDs, falling back to merge sort otherwise.
 pub fn xal_xif_sort_fx(xs: XalIntlist) -> XalIntlist {
-    xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
+    if (xs.is_none() || tail(xs).is_none()) {
+        xs
+    } else {
+        let (mn, mx, cnt) = xal_xif_fx_bounds(tail(xs), head(xs), head(xs), 1);
+        let span = if ((mn >= 0) && (al_wrap((mx - mn)) <= 65535)) {
+            al_wrap((al_wrap((mx - mn)) + 1))
+        } else {
+            -1
+        };
+        if ((span > 0) && (span <= al_wrap((al_wrap((cnt * 16)) + 256)))) {
+            let bm = xal_xif_bm_mark(xs, mn, vec![0; (span) as usize]);
+            if (bm.len() == 0) {
+                xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
+            } else {
+                xal_xif_bm_sweep(bm, mn, al_wrap((span - 1)), None)
+            }
+        } else {
+            xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
+        }
+    }
 }
 
 /// Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
@@ -2172,9 +2266,10 @@ pub fn xal_xif_mods_for(self_: i64, cbin: String, pbin: String, ibin: String, ic
         xal_tgen_bin_names(pbin, 0, pbin.len(), HashMap::new())
     );
     let mods = al_at(tg, 0);
-    let mk = xal_xif_mark_sig_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), HashMap::new());
+    let mod_metas = xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None);
+    let mk = xal_xif_mark_sig_names(mod_metas, al_at(ictx, 2), HashMap::new());
     let snames2 = xal_sort_str_list(map_keys(xal_xif_union_keys(map_keys(mk), al_at(tg, 1))));
-    let impls = xal_sort_str_list(map_keys(xal_xif_impl_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), HashMap::new())));
+    let impls = xal_sort_str_list(map_keys(xal_xif_impl_names(mod_metas, al_at(ictx, 2), HashMap::new())));
     let xnames = xal_sort_str_list(map_keys(xal_xif_union_keys(impls, xal_xif_union_keys(map_keys(mk), al_at(tg, 2)))));
     vec![
         mods,

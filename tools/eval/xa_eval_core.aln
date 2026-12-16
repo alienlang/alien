@@ -1245,19 +1245,22 @@
     val))
 
 ;; Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-(def xae-dag-resolve (sl (tbl map))
+(def xae-dag-resolve (sl (tbl &vec))
   (if (fx= (car sl) 0)
     (cdr sl)
-    (get tbl (cdr sl))))
+    (let ((id (cdr sl)))
+      (if (and (fixnump id) (fx>= id 0) (fx< id (len tbl)))
+        (at tbl id)
+        nil))))
 
 ;; Resolves a list of DAG wire slots into a proper list of unpacked element values.
-(def xae-dag-resolve-list ((sls (list any)) (tbl map) (acc (list any))) -> (list any)
+(def xae-dag-resolve-list ((sls (list any)) (tbl &vec) (acc (list any))) -> (list any)
   (if (null sls)
     (reverse acc)
     (xae-dag-resolve-list (cdr sls) tbl (cons (xae-dag-resolve (car sls) tbl) acc))))
 
 ;; Resolves a list of (k-slot . v-slot) pairs into a native host map.
-(def xae-dag-resolve-map ((kvs (list any)) (tbl map) (acc map)) -> map
+(def xae-dag-resolve-map ((kvs (list any)) (tbl &vec) (acc map)) -> map
   (if (null kvs)
     acc
     (let ((kv (car kvs)))
@@ -1265,7 +1268,7 @@
         (put acc (xae-dag-resolve (car kv) tbl) (xae-dag-resolve (cdr kv) tbl))))))
 
 ;; Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-(def xae-dag-resolve-entries ((kvs (list any)) (tbl map) (acc (list any))) -> (list any)
+(def xae-dag-resolve-entries ((kvs (list any)) (tbl &vec) (acc (list any))) -> (list any)
   (if (null kvs)
     (reverse acc)
     (let ((kv (car kvs)))
@@ -1273,7 +1276,7 @@
         (cons (cons (xae-dag-resolve (car kv) tbl) (xae-dag-resolve (cdr kv) tbl)) acc)))))
 
 ;; Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-(def xae-wire-unpack-dag-loop ((nodes vec) (i i64) (n i64) (tbl map)) -> map
+(def xae-wire-unpack-dag-loop ((nodes vec) (i i64) (n i64) (tbl !vec)) -> vec
   (if (fx>= i n)
     tbl
     (let* ((nd (at nodes i))
@@ -1285,13 +1288,14 @@
                 ((fx= tag 3) (xae-dag-resolve-map (at nd 1) tbl (map)))
                 (t (xae-make-nan-map (xae-dag-resolve-map (at nd 1) tbl (map))
                                      (xae-dag-resolve-entries (at nd 2) tbl nil))))))
-      (xae-wire-unpack-dag-loop nodes (fx+ i 1) n (put tbl i v)))))
+      (xae-wire-unpack-dag-loop nodes (fx+ i 1) n (vec-set tbl i v)))))
 
 ;; Decodes a wire-packed DAG payload back into live evaluator values with an O(1) root check when unpacked.
 (def xae-wire-unpack (val)
   (if (and (vecp val) (fx= (len val) 3) (eq (at val 0) '__xae_wire_dag) (vecp (at val 2)))
     (let* ((nodes (at val 2))
-           (tbl (xae-wire-unpack-dag-loop nodes 0 (len nodes) (map))))
+           (n (len nodes))
+           (tbl (xae-wire-unpack-dag-loop nodes 0 n (vec-make n nil))))
       (xae-dag-resolve (at val 1) tbl))
     val))
 

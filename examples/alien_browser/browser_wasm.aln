@@ -1096,11 +1096,17 @@
                            ",\"interactive\":" (if (cdr h) "true" "false") "}")
                       out-buf out-cap)))))))
 
-;; Join console log lines into a JSON string array.
-(def- logs-json ((xs (list str)) (first bool) (acc str)) -> str
+;; Tail-recursively append JSON-quoted strings into a linear !strbuf and close with "]".
+(def- logs-json-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
   (if (null xs)
-    (cat acc "]")
-    (logs-json (cdr xs) nil (cat acc (if first "" ",") (json/quote-str (car xs))))))
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (json/quote-str (car xs)))))
+      (logs-json-loop (cdr xs) nil s2))))
+
+;; Join string list into a JSON string array in O(N) time and O(1) Wasm32 stack.
+(def- logs-json ((xs (list str))) -> str
+  (logs-json-loop xs t (strbuf-push-byte! (strbuf-new 64) 91)))
 
 ;; Report cached-page metadata plus the read-only DevTools inspector summary as JSON.
 (def browser-web-meta-json ((out-buf any) (out-cap i64)) -> i64 !ffi
@@ -1121,7 +1127,7 @@
                             ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg))
                             ",\"scripts_skipped\":" (str (we/webpage-scripts-skipped pg))
                             ",\"ignored_tags\":" (str (we/webpage-ignored-tags pg))
-                            ",\"console_logs\":" (logs-json (dt/devtoolsreport-console-logs rep) t "[")
+                            ",\"console_logs\":" (logs-json (dt/devtoolsreport-console-logs rep))
                             ",\"fonts_loaded\":" nf
                             ",\"loads\":" (str (bwstate-loads st))
                             ",\"parse_gen\":" (str (we/webpage-parse-gen pg))
@@ -1437,7 +1443,7 @@
         (with-arena
           (let* ((base (wm/web-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24))
                  (auds (wm/web-extract-audio-subresources (bwsub-url sb) (bwsub-raw-html sb) 16)))
-            (write-out (cat (sub base 0 (fx- (len base) 1)) ",\"audios\":" (logs-json auds t "[") "}")
+            (write-out (cat (sub base 0 (fx- (len base) 1)) ",\"audios\":" (logs-json auds) "}")
                        out-buf out-cap)))))))
 
 ;; Form-value storage key of a control: uniquely scoped by parse generation and DOM node ID (`n:<gen>:<nid>` for

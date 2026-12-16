@@ -22,7 +22,8 @@
     TxOp make-txop txop-kind txop-cap-slot txop-obj-id txop-type-bit txop-cls txop-sinks
     txop-label txop-tags txop-attrs txop-payload txop-has-payload
     TxHandle make-txhandle txhandle-boot-id txhandle-space-id txhandle-dom-id txhandle-dom-gen
-    txhandle-base-space-gen txhandle-base-root-cid txhandle-prov-hwm txhandle-prov-fhwm txhandle-prov-sinks txhandle-ops
+    txhandle-base-space-gen txhandle-base-root-cid txhandle-prov-hwm txhandle-prov-fhwm txhandle-prov-sinks
+    txhandle-ops txhandle-ops-rev os-fs-txhandle-push-op
     FsStore make-fsstore fsstore-tier fsstore-boot-id fsstore-sb fsstore-backend fsstore-media
     fsstore-ro-token fsstore-ro-epoch fsstore-promoted-rw fsstore-spaces fsstore-blobs fsstore-blob-locs fsstore-cap-table fsstore-domains
     fsstore-streams fsstore-hot-segments fsstore-pending-cids fsstore-pinned-views
@@ -55,35 +56,62 @@
     (store-coord bool) (delivery-shared i64) (delivery-excl bool)
     (space-barrier i64) (prov-lock i64)
     (quarantine-calls i64) (acq-count i64) (rel-count i64))
-
   (struct HotSegment
     (space-id i64) (obj-id i64) (writer-dom i64) (writer-gen i64)
     (slot-id i64) (anc-slots (list (pair i64 i64))) (base-rev i64)
     (writer-hwm i64) (writer-fhwm i64) (writer-sinks i64)
     (buf str) (dirty bool) (lru-tick i64) (base-size i64))
-
   (struct StreamPin
     (space-id i64) (obj-id i64) (cid str) (meta ObjectMeta))
-
   (struct BrokerAuth
     (boot-id i64) (issuer-dom i64) (role i64))
-
   (struct NetBrokerReservation
     (boot-id i64) (space-id i64) (obj-id i64) (cid str) (size i64)
     (cap-slot i64) (slot-epoch i64) (oneshot i64) (owner-dom i64) (owner-gen i64)
     (obj-epoch i64) (policy-epoch i64) (conf-cls i64) (origin-foreign i64) (req-tag str)
     (lease-exp i64) (anc-slots (list (pair i64 i64))))
-
   (struct UiRenderFrame
     (space-id i64) (obj-id i64) (cid str) (bytes str))
-
   (struct TxOp
     (kind i64) (cap-slot i64) (obj-id i64) (type-bit i64) (cls i64) (sinks i64)
     (label str) (tags (list str)) (attrs (map str str)) (payload str) (has-payload bool))
 
-  (struct TxHandle
+  ;; Internal transaction handle storing staged operations in reverse order for O(1) append.
+  (struct TxHandleRaw
     (boot-id i64) (space-id i64) (dom-id i64) (dom-gen i64) (base-space-gen i64) (base-root-cid str)
-    (prov-hwm i64) (prov-fhwm i64) (prov-sinks i64) (ops (list TxOp)))
+    (prov-hwm i64) (prov-fhwm i64) (prov-sinks i64) (ops-rev (list TxOp)))
+  (type TxHandle TxHandleRaw)
+  ;; Construct a TxHandle from FIFO-ordered operations, storing them reversed internally for O(1) staging.
+  (def make-txhandle ((boot-id i64) (space-id i64) (dom-id i64) (dom-gen i64) (base-space-gen i64)
+                      (base-root-cid str) (prov-hwm i64) (prov-fhwm i64) (prov-sinks i64)
+                      (ops (list TxOp))) -> TxHandle
+    (make-txhandleraw boot-id space-id dom-id dom-gen base-space-gen base-root-cid prov-hwm prov-fhwm prov-sinks
+                      (if (null ops) nil (reverse ops))))
+  ;; Boot ID bound to transaction handle tx.
+  (def txhandle-boot-id ((tx TxHandle)) -> i64 (txhandleraw-boot-id tx))
+  ;; Space ID bound to transaction handle tx.
+  (def txhandle-space-id ((tx TxHandle)) -> i64 (txhandleraw-space-id tx))
+  ;; Caller domain ID bound to transaction handle tx.
+  (def txhandle-dom-id ((tx TxHandle)) -> i64 (txhandleraw-dom-id tx))
+  ;; Caller domain generation pinned by transaction handle tx.
+  (def txhandle-dom-gen ((tx TxHandle)) -> i64 (txhandleraw-dom-gen tx))
+  ;; Base Space generation pinned for CAS validation on commit.
+  (def txhandle-base-space-gen ((tx TxHandle)) -> i64 (txhandleraw-base-space-gen tx))
+  ;; Base Space root CID pinned for CAS validation on commit.
+  (def txhandle-base-root-cid ((tx TxHandle)) -> str (txhandleraw-base-root-cid tx))
+  ;; Caller HWM class pinned when transaction handle tx began.
+  (def txhandle-prov-hwm ((tx TxHandle)) -> i64 (txhandleraw-prov-hwm tx))
+  ;; Caller foreign HWM pinned when transaction handle tx began.
+  (def txhandle-prov-fhwm ((tx TxHandle)) -> i64 (txhandleraw-prov-fhwm tx))
+  ;; Caller sinks ceiling pinned when transaction handle tx began.
+  (def txhandle-prov-sinks ((tx TxHandle)) -> i64 (txhandleraw-prov-sinks tx))
+  ;; Staged operations of transaction handle tx in original FIFO staging order.
+  (def txhandle-ops ((tx TxHandle)) -> (list TxOp) (reverse (txhandleraw-ops-rev tx)))
+  ;; Internal reversed staged-operation list of tx for O(1) empty/length checks.
+  (def txhandle-ops-rev ((tx TxHandle)) -> (list TxOp) (txhandleraw-ops-rev tx))
+  ;; Stage one TxOp onto tx in O(1) while preserving public FIFO order via txhandle-ops.
+  (def os-fs-txhandle-push-op ((tx TxHandle) (op TxOp)) -> TxHandle
+    (txhandleraw-with-ops-rev tx (cons op (txhandleraw-ops-rev tx))))
 
   (struct FsStore
     (tier i64) (boot-id i64) (sb Superblock) (backend FsBackend) (media any)
@@ -133,43 +161,34 @@
                      (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def os-fs-set-media ((st FsStore) (m any)) -> FsStore (store-with-media st m))
-
   (def os-fs-get-space ((st FsStore) (sid i64)) -> (? SpaceState)
     (if (has (fsstore-spaces st) sid) (get (fsstore-spaces st) sid) nil))
-
   (def os-fs-get-domain ((st FsStore) (did i64)) -> (? acc/DomainState)
     (if (has (fsstore-domains st) did) (get (fsstore-domains st) did) nil))
-
   (def os-fs-set-domain ((st FsStore) (dom acc/DomainState)) -> FsStore
     (store-with-core st (fsstore-sb st) (fsstore-media st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st)
                      (fsstore-cap-table st) (put (fsstore-domains st) (acc/domainstate-dom-id dom) dom)
                      (fsstore-hot-segments st) (fsstore-next-space-id st) (fsstore-next-slot-id st)
                      (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st)
                      (fsstore-nor-dirty-tail st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
-
   (def os-fs-store-with-caps ((st FsStore) (ct (map i64 acc/CapRecord)) (nslot i64)) -> FsStore
     (store-with-core st (fsstore-sb st) (fsstore-media st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st)
                      ct (fsstore-domains st) (fsstore-hot-segments st) (fsstore-next-space-id st)
                      nslot (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st)
                      (fsstore-nor-dirty-tail st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
-
   (def- pin-stream-slots ((ks (list i64)) (sm (map i64 acc/StreamHandle)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null ks) acc
       (pin-stream-slots (cdr ks) sm (put acc (acc/streamhandle-slot-id (get sm (car ks))) t))))
-
   (def- pin-resv-slots ((ks (list i64)) (rm (map i64 NetBrokerReservation)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null ks) acc
       (pin-resv-slots (cdr ks) rm (put acc (netbrokerreservation-cap-slot (get rm (car ks))) t))))
-
   (def- pin-parent-slots ((ks (list i64)) (ct (map i64 acc/CapRecord)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null ks) acc
       (let ((ps (acc/caprecord-parent-slot-id (get ct (car ks)))))
         (pin-parent-slots (cdr ks) ct (if (fx> ps 0) (put acc ps t) acc)))))
-
   (def- cap-expired-p ((c acc/CapRecord) (now-ms i64)) -> bool
     (let ((lexp (acc/caprecord-lease-exp c)))
       (and (fx> now-ms 0) (fx> lexp 0) (fx> now-ms lexp))))
-
   (def- gc-caps-loop ((ks (list i64)) (ct (map i64 acc/CapRecord)) (pinned (map i64 bool)) (now-ms i64)
                       (acc (map i64 acc/CapRecord))) -> (map i64 acc/CapRecord)
     (if (null ks) acc
@@ -177,7 +196,6 @@
         (if (or (and (acc/caprecord-active c) (not (cap-expired-p c now-ms))) (has pinned sid))
           (gc-caps-loop (cdr ks) ct pinned now-ms (put acc sid c))
           (gc-caps-loop (cdr ks) ct pinned now-ms acc)))))
-
   (def os-fs-gc-dead-caps ((st FsStore) (now-ms i64)) -> FsStore
     (let* ((ct (fsstore-cap-table st))
            (p1 (pin-stream-slots (map-keys (fsstore-streams st)) (fsstore-streams st) (map)))
@@ -185,7 +203,6 @@
            (p3 (pin-parent-slots (map-keys ct) ct p2))
            (ct1 (gc-caps-loop (map-keys ct) ct p3 now-ms (map))))
       (os-fs-store-with-caps st ct1 (fsstore-next-slot-id st))))
-
   (def os-fs-store-with-hot ((st FsStore) (hm (map str HotSegment)) (clk i64)) -> FsStore
     (store-with-core st (fsstore-sb st) (fsstore-media st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st)
                      (fsstore-cap-table st) (fsstore-domains st) hm (fsstore-next-space-id st)
@@ -239,43 +256,33 @@
   (def os-fs-store-node-getter ((st FsStore)) -> (fn (str) (res/Result str str))
     (let ((be (fsstore-backend st)) (m (fsstore-media st)) (bl (fsstore-blobs st)) (lc (fsstore-blob-locs st)))
       (lambda ((c str)) -> (res/Result str str) (os-fs-resolve-blob be m bl lc c))))
-
   (def os-fs-store-has-blob-p ((st FsStore) (cid str)) -> bool
     (or (has (fsstore-blobs st) cid) (has (fsstore-blob-locs st) cid)))
-
   (def os-fs-store-filter-new-nodes ((nodes (list (pair str (pair i64 str)))) (st FsStore)
                                      (acc (list (pair str (pair i64 str))))) -> (list (pair str (pair i64 str)))
     (cond ((null nodes) (reverse acc))
           ((os-fs-store-has-blob-p st (car (car nodes))) (os-fs-store-filter-new-nodes (cdr nodes) st acc))
           (t (os-fs-store-filter-new-nodes (cdr nodes) st (cons (car nodes) acc)))))
-
   (def os-fs-store-read-blob-bytes ((st FsStore) (cid str)) -> (res/Result str str)
     (os-fs-read-blob-bytes-with cid (os-fs-store-node-getter st)))
-
   (def os-fs-store-read-blob-range ((st FsStore) (cid str) (cs i64) (total-size i64) (off i64) (max-len i64)) -> (res/Result str str)
     (os-fs-read-blob-range-with cid (os-fs-store-node-getter st) cs total-size off max-len))
-
   (def os-fs-store-merkle-update-right ((st FsStore) (old-cid str) (old-size i64) (cs i64) (new-leaf str)) -> (res/Result (pair str (list (pair str (pair i64 str)))) str)
     (os-fs-merkle-update-right-with old-cid old-size cs new-leaf (os-fs-store-node-getter st)))
-
   (def os-fs-store-with-durable ((st FsStore) (sb Superblock) (media any) (spaces (map i64 SpaceState))
                                  (blobs (map str str)) (nsid i64) (nseq i64) (nsnap i64) (ndt bool)) -> FsStore
     (store-with-core st sb media spaces blobs (fsstore-blob-locs st) (fsstore-cap-table st) (fsstore-domains st)
                      (fsstore-hot-segments st) nsid (fsstore-next-slot-id st) nseq nsnap (fsstore-lru-clock st) ndt
                      (fsstore-extent-cids st) (fsstore-wire-cache st)))
-
   (def os-fs-store-quarantined-p ((st FsStore)) -> bool
     (or (fsstore-quarantined st) (fsstore-quarantine-pending st) (fsstore-fallback-quarantine st)))
-
   (def- store-with-handoffs ((st FsStore) (g GuardState) (hs (map i64 i64)) (hd (map i64 i64))
                              (ah (map i64 (vec i64))) (nhid i64)) -> FsStore
     (store-with-ctrl st (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st)
                      (fsstore-nor-dirty-tail st) (fsstore-pending-aosb-mirror st) (fsstore-emerg-q-pending st)
                      g hs hd ah nhid))
-
   (def- store-with-barriers ((st FsStore) (g GuardState) (hs (map i64 i64)) (hd (map i64 i64))) -> FsStore
     (store-with-handoffs st g hs hd (fsstore-active-handoffs st) (fsstore-next-handoff-id st)))
-
   (def- store-with-pending-mirror ((st FsStore) (pm bool)) -> FsStore
     (store-with-ctrl st (fsstore-quarantine-pending st) (fsstore-quarantined st)
                      (or pm (fsstore-repair-pending st)) (fsstore-nor-dirty-tail st) pm

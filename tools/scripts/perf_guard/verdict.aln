@@ -153,13 +153,91 @@
            (fr (fxmod a 100)))
       (cat (if neg "-" "+") (str (fx/ a 100)) "." (if (fx< fr 10) "0" "") (str fr) "%")))
 
-  ;; Lower-middle median of a non-empty integer list, or -1 when empty.
+  ;; Swaps two indices inside an affine `!i64-vec` in place.
+  (def- i64-swap ((v !i64-vec) (i i64) (j i64)) -> !i64-vec
+    (if (fx= i j)
+      v
+      (let* ((a (at v i))
+             (b (at v j))
+             ((v1 !i64-vec) (i64-vec-set v i b)))
+        (i64-vec-set v1 j a))))
+
+  ;; Returns the median of three i64 values for Quickselect pivot selection.
+  (def- med3-i64 ((a i64) (b i64) (c i64)) -> i64
+    (cond
+      ((fx<= a b) (cond ((fx<= b c) b) ((fx<= a c) c) (t a)))
+      ((fx<= a c) a)
+      ((fx<= b c) c)
+      (t b)))
+
+  ;; Max-heap sift-down within subrange `v[base..base+sz)` for Introselect fallback heapsort.
+  (def- heap-sift-max ((v !i64-vec) (base i64) (i i64) (sz i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        v
+        (let* ((r (fx+ l 1))
+               (b1 (if (fx> (at v (fx+ base l)) (at v (fx+ base i))) l i))
+               (big (if (and (fx< r sz) (fx> (at v (fx+ base r)) (at v (fx+ base b1)))) r b1)))
+          (if (fx= big i)
+            v
+            (heap-sift-max (i64-swap v (fx+ base i) (fx+ base big)) base big sz))))))
+
+  ;; Builds a max-heap over `v[base..base+sz)` bottom-up.
+  (def- heap-build ((v !i64-vec) (base i64) (i i64) (sz i64)) -> !i64-vec
+    (if (fx< i 0)
+      v
+      (heap-build (heap-sift-max v base i sz) base (fx- i 1) sz)))
+
+  ;; Drains a max-heap over `v[base..base+sz)` into ascending sorted order in place.
+  (def- heap-drain ((v !i64-vec) (base i64) (sz i64)) -> !i64-vec
+    (if (fx<= sz 1)
+      v
+      (let* ((last (fx- sz 1))
+             ((v1 !i64-vec) (i64-swap v base (fx+ base last))))
+        (heap-drain (heap-sift-max v1 base 0 last) base last))))
+
+  ;; Sorts `v[lo..hi]` ascending in place in O(N log N) worst-case time as Introselect fallback.
+  (def- heapsort-range ((v !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+    (let* ((sz (fx+ (fx- hi lo) 1))
+           ((vh !i64-vec) (heap-build v lo (fx- (fxshr sz 1) 1) sz)))
+      (heap-drain vh lo sz)))
+
+  ;; Three-way Dutch National Flag partition step for Introselect over `v[lo..hi]`.
+  (def- qsel-part ((v !i64-vec) (lo i64) (hi i64) (k i64) (budget i64) (piv i64) (lt i64) (i i64) (gt i64)) -> i64
+    (if (fx> i gt)
+      (cond
+        ((fx< k lt) (qsel-loop v lo (fx- lt 1) k (fx- budget 1)))
+        ((fx> k gt) (qsel-loop v (fx+ gt 1) hi k (fx- budget 1)))
+        (t piv))
+      (let ((x (at v i)))
+        (cond
+          ((fx< x piv) (qsel-part (i64-swap v lt i) lo hi k budget piv (fx+ lt 1) (fx+ i 1) gt))
+          ((fx> x piv) (qsel-part (i64-swap v i gt) lo hi k budget piv lt i (fx- gt 1)))
+          (t (qsel-part v lo hi k budget piv lt (fx+ i 1) gt))))))
+
+  ;; Selects the 0-based `k`-th smallest element in `v[lo..hi]` in O(N) expected / O(N log N) worst-case time.
+  (def- qsel-loop ((v !i64-vec) (lo i64) (hi i64) (k i64) (budget i64)) -> i64
+    (cond
+      ((fx>= lo hi) (at v k))
+      ((fx<= budget 0)
+       (let (((vs !i64-vec) (heapsort-range v lo hi)))
+         (at vs k)))
+      (t
+       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+              (piv (med3-i64 (at v lo) (at v mid) (at v hi))))
+         (qsel-part v lo hi k budget piv lo lo hi)))))
+
+  ;; Lower-middle median of a non-empty integer list via in-place `!i64-vec` Introselect, or -1 when empty.
   (def median ((xs (list i64))) -> i64
     (if (null xs)
       -1
-      (let* ((v (s/sort-ints xs))
-             (m (nth (fx/ (fx- (len v) 1) 2) v)))
-        (if (fixnump m) m -1))))
+      (let* (((v !i64-vec) (i64-vec-from-list xs))
+             (n (len v)))
+        (cond
+          ((fx= n 1) (at v 0))
+          ((fx= n 2) (min-i64 (at v 0) (at v 1)))
+          ((fx= n 3) (med3-i64 (at v 0) (at v 1) (at v 2)))
+          (t (qsel-loop v 0 (fx- n 1) (fx/ (fx- n 1) 2) 64))))))
 
   ;; Minimum of two i64 values.
   (def- min-i64 ((a i64) (b i64)) -> i64

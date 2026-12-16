@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 249 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2138,32 +2138,46 @@ function xaAirRaRpPrefix(dv: bigint[], lm: unknown, p: bigint, n: bigint, cur: b
   }
 }
 
-/** Largest interval end of `ivs` (at least `m`). */
-export function xaAirRaRpMaxEnd(ivs: unknown, m: unknown): unknown {
+/**
+ * Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+ * When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+ */
+// local
+function xaAirRaRpMaxAndCnt(ivs: unknown, m: bigint, cnt: bigint, thr: bigint): unknown {
   if ((ivs === null)) {
-    return m;
+    return cons(m, cnt);
   } else {
-    return xaAirRaRpMaxEnd(tail(ivs), xaAirRaMax2(m, al_vec_ref(head(ivs), 3n)));
+    const iv = head(ivs);
+    const m1 = xaAirRaMax2(m, al_vec_ref(iv, 3n));
+    const c1 = (((cnt < thr) && al_truthy(xaAirRaRpScratchIvP(iv))) ? al_wrap((cnt + 1n)) : cnt);
+    return xaAirRaRpMaxAndCnt(tail(ivs), m1, c1, thr);
   }
 }
 
 /**
  * Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
  * `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
- * when no position does, `thr` is not positive or the function is empty.
+ * when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
+ * intervals exist.
  */
-export function xaAirRaRawPressure(ivs: unknown, thr: unknown, ord: unknown, dv: unknown, spans: unknown): unknown {
-  const maxp = xaAirRaRpMaxEnd(ivs, -1n);
-  if (((thr <= 0n) || (maxp < 0n))) {
+export function xaAirRaRawPressureMaxp(ivs: unknown, thr: bigint, ord: unknown, dv: unknown, spans: unknown): unknown {
+  if (((thr <= 0n) || (dv === null))) {
     return null;
   } else {
-    const n = al_wrap((maxp + 1n));
-    const lm = xaAirRaRpLoopMarks(ord, dv, spans, new Array(al_idx(n)).fill(0n));
-    const pre = xaAirRaRpPrefix(xaAirRaRpDiff(ivs, new Array(al_idx(n)).fill(0n)), lm, 0n, n, 0n, 0n, 0n, thr);
-    if ((al_vec_ref(pre, maxp) === 0n)) {
+    const mc = xaAirRaRpMaxAndCnt(ivs, -1n, 0n, thr);
+    const maxp = head(mc);
+    const cnt = tail(mc);
+    if (((maxp < 0n) || (cnt < thr))) {
       return null;
     } else {
-      return pre;
+      const n = al_wrap((maxp + 1n));
+      const lm = xaAirRaRpLoopMarks(ord, dv, spans, new Array(al_idx(n)).fill(0n));
+      const pre = xaAirRaRpPrefix(xaAirRaRpDiff(ivs, new Array(al_idx(n)).fill(0n)), lm, 0n, n, 0n, 0n, 0n, thr);
+      if ((al_vec_ref(pre, maxp) === 0n)) {
+        return null;
+      } else {
+        return pre;
+      }
     }
   }
 }
@@ -2187,25 +2201,6 @@ export function xaAirRaRawHotP(pre: unknown, rs: unknown): unknown {
     return true;
   } else {
     return xaAirRaRawHotP(pre, tail(rs));
-  }
-}
-
-/**
- * Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
- * `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
- * raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
- * cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
- */
-export function xaAirRaLxRawPressure(ivs: unknown, target: unknown, allowRawRootP: unknown, order: unknown, blks: unknown, spans: unknown): unknown {
-  if ((al_truthy(allowRawRootP) || (spans === null))) {
-    return null;
-  } else {
-    const dv = xaAirRaLoopDepths(order, blks);
-    if ((dv === null)) {
-      return null;
-    } else {
-      return xaAirRaRawPressure(ivs, xaListLen(al_vec_ref(xaAirRaTgtIdxPoolsVec(target), 4n)), order, dv, spans);
-    }
   }
 }
 
@@ -3871,15 +3866,26 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
       const clobMap = xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo));
       const allowGcP = xaAirRaAllowGcSpillP(mfn, true, xaAirRaIvinfoSafepoints(ivinfo));
       const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
+      const blks = al_vec_ref(mfn, 3n);
+      const spans = xaAirRaIvinfoBlkSpans(ivinfo);
+      const nv = al_len(al_vec_ref(mfn, 2n));
+      const hasEcs = ((nv < 16777216n) ? xaAirRaHasAnyEcsP(order, blks) : null);
+      const wantRp = (al_bool((!al_truthy(allowRawRootP))) && al_bool((!(spans === null))));
+      const dv = ((al_truthy(hasEcs) || al_truthy(wantRp)) ? xaAirRaLoopDepths(order, blks) : null);
       const st = xaAirRaLsRun(sortedIvs, xaAirRaLxLoopCx(
-        xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, xaAirRaLxRawPressure(sortedIvs, target, allowRawRootP, order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo)), sortedIvs),
+        xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, (
+          (al_truthy(wantRp) && (!(dv === null)))
+            ? xaAirRaRawPressureMaxp(sortedIvs, xaListLen(al_vec_ref(xaAirRaTgtIdxPoolsVec(target), 4n)), order, dv, spans)
+            : null
+        ), sortedIvs),
         target,
         order,
-        al_vec_ref(mfn, 3n),
-        xaAirRaIvinfoBlkSpans(ivinfo),
-        al_len(al_vec_ref(mfn, 2n)),
-        sortedIvs
-      ), target, [sym("lazy"), order, al_vec_ref(mfn, 3n), al_vec_ref(mfn, 2n)]);
+        blks,
+        spans,
+        hasEcs,
+        sortedIvs,
+        dv
+      ), target, [sym("lazy"), order, blks, al_vec_ref(mfn, 2n)]);
       const homes = xaAirRaLxSpillHomesOpt(st, allowGcP, al_bool((!(al_equal(xaAirRaTgtName(target), "aarch64")))));
       return xaAirRaFinalizeFrameAndResLive(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(homes, 0n), al_vec_ref(homes, 1n), al_vec_ref(homes, 2n), al_vec_ref(homes, 3n), null, needMovesP, al_vec_ref(st, 4n), liveIn);
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 116 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -486,6 +486,15 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; }) {
@@ -569,7 +578,8 @@ inline auto al_get_if(const U& x) {
 [[nodiscard]] AlVal xar_cpp_ty_list_refs_set_p(auto tys, auto tset);
 [[nodiscard]] AlVal xar_cpp_collect_ty_list_refs(auto tys, auto cand_set, auto acc);
 [[nodiscard]] AlVal xar_cpp_mark_undef_refs(auto ks, auto defined, auto self_low, auto need_fwd);
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_cpp_render_pass1(auto items, auto last_ty, auto all_tys, auto fwd_types, auto defined, auto split_mods, auto split_states, auto stbl, auto annotate, auto env, auto docmap, auto doc_pfx, auto acc);
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_cpp_render_pass1(auto items, auto last_ty, auto fwd_types, auto undef_set, auto split_mods, auto split_states, auto stbl, auto annotate, auto env, auto docmap, auto doc_pfx, auto acc);
+[[nodiscard]] AlVal xar_cpp_collect_member_refs(auto expr, auto acc);
 [[nodiscard]] AlVal xar_cpp_render_pass2(auto items, auto last_val, auto split_states, auto stbl, auto annotate, auto env, auto docmap, auto doc_pfx, auto acc);
 [[nodiscard]] AlVal xar_cpp_render_module_env(auto form, auto env, auto stbl, auto annotate, auto docmap, auto doc_pfx);
 
@@ -4546,9 +4556,8 @@ inline auto al_get_if(const U& x) {
   const auto [menv1, mp1_str, msplit_st] = xar_cpp_render_pass1(
     mp1,
     last_ty,
-    all_tys,
     need_fwd,
-    AlMap{},
+    all_tys,
     msplit,
     AlMap{},
     stbl,
@@ -4574,8 +4583,8 @@ inline auto al_get_if(const U& x) {
   return std::make_tuple(p1_code, state);
 }
 
-/// Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_cpp_render_pass1(auto items, auto last_ty, auto all_tys, auto fwd_types, auto defined, auto split_mods, auto split_states, auto stbl, auto annotate, auto env, auto docmap, auto doc_pfx, auto acc) {
+/// Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly.
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_cpp_render_pass1(auto items, auto last_ty, auto fwd_types, auto undef_set, auto split_mods, auto split_states, auto stbl, auto annotate, auto env, auto docmap, auto doc_pfx, auto acc) {
   if (al_is_null(items)) {
     return std::make_tuple(env, al_bytes_concat(al_reverse(acc)), split_states);
   } else {
@@ -4598,9 +4607,8 @@ inline auto al_get_if(const U& x) {
       return xar_cpp_render_pass1(
         rem,
         last_ty,
-        all_tys,
         fwd_types,
-        defined,
+        undef_set,
         split_mods,
         split_states,
         stbl,
@@ -4619,9 +4627,8 @@ inline auto al_get_if(const U& x) {
       return xar_cpp_render_pass1(
         rem,
         last_ty,
-        all_tys,
         fwd_types,
-        defined,
+        undef_set,
         split_mods,
         split_states,
         stbl,
@@ -4637,9 +4644,8 @@ inline auto al_get_if(const U& x) {
       return xar_cpp_render_pass1(
         rem,
         last_ty,
-        all_tys,
         fwd_types,
-        defined,
+        undef_set,
         split_mods,
         split_states,
         stbl,
@@ -4655,9 +4661,8 @@ inline auto al_get_if(const U& x) {
       return xar_cpp_render_pass1(
         rem,
         last_ty,
-        all_tys,
         fwd_types,
-        defined,
+        undef_set,
         split_mods,
         split_states,
         stbl,
@@ -4674,9 +4679,8 @@ inline auto al_get_if(const U& x) {
       return xar_cpp_render_pass1(
         rem,
         last_ty,
-        all_tys,
         fwd_types,
-        defined,
+        undef_set,
         split_mods,
         split_states,
         stbl,
@@ -4696,9 +4700,8 @@ inline auto al_get_if(const U& x) {
         return xar_cpp_render_pass1(
           rem,
           last_ty,
-          all_tys,
           fwd_types,
-          defined,
+          undef_set,
           split_mods,
           al_put(split_states, idx, mstate),
           stbl,
@@ -4715,9 +4718,8 @@ inline auto al_get_if(const U& x) {
         return xar_cpp_render_pass1(
           rem,
           last_ty,
-          all_tys,
           fwd_types,
-          defined,
+          undef_set,
           split_mods,
           split_states,
           stbl,
@@ -4736,9 +4738,8 @@ inline auto al_get_if(const U& x) {
         return xar_cpp_render_pass1(
           rem,
           last_ty,
-          all_tys,
           fwd_types,
-          defined,
+          undef_set,
           split_mods,
           split_states,
           stbl,
@@ -4749,7 +4750,6 @@ inline auto al_get_if(const U& x) {
           acc
         );
       } else {
-        const auto undef_set = xar_cpp_diff_sets(al_map_keys(all_tys), defined, AlMap{});
         const auto code = [&]() -> AlVal {
           if (al_truthy(xar_str_eq2(hn, "struct", "defstruct"))) {
             return xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set);
@@ -4766,9 +4766,8 @@ inline auto al_get_if(const U& x) {
         return xar_cpp_render_pass1(
           rem,
           last_ty,
-          all_tys,
           fwd_types,
-          al_put(defined, tlow, true),
+          al_del(undef_set, tlow),
           split_mods,
           split_states,
           stbl,
@@ -4793,6 +4792,88 @@ inline auto al_get_if(const U& x) {
     const auto a1 = al_put(acc, s, true);
     const auto a2 = al_if(((sl > int64_t{0}) && (al_fx_add(sl, int64_t{1}) < al_len(s))), [&]() { return al_put(a1, al_sub(s, al_fx_add(sl, int64_t{1}), al_len(s)), true); }, [&]() { return a1; });
     return xar_cpp_add_member_refs(al_tail(ks), a2);
+  }
+}
+
+/// Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded.
+// local
+[[nodiscard]] AlVal xar_cpp_put_member_ref(auto s, auto acc) {
+  if (al_has(acc, s)) {
+    return acc;
+  } else {
+    const auto sl = xar_last_slash_loop(s, int64_t{0}, al_len(s), int64_t{-1});
+    const auto a1 = al_put(acc, s, true);
+    if ((sl > int64_t{0}) && (al_fx_add(sl, int64_t{1}) < al_len(s))) {
+      return al_put(a1, al_sub(s, al_fx_add(sl, int64_t{1}), al_len(s)), true);
+    } else {
+      return a1;
+    }
+  }
+}
+
+/// Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`.
+// local
+[[nodiscard]] AlVal xar_cpp_collect_qq_member_refs(auto expr, auto depth, auto acc) {
+  if (!al_is_pair(expr)) {
+    return acc;
+  } else {
+    const auto a = al_head(expr);
+    if (al_is_sym(a) &&
+      (al_eq(a, al_sym("unquote")) || al_eq(a, al_sym("unquote-splicing"))) &&
+      al_is_pair(al_tail(expr))) {
+      if (depth == int64_t{1}) {
+        return xar_cpp_collect_member_refs(al_head(al_tail(expr)), acc);
+      } else {
+        return xar_cpp_collect_qq_member_refs(
+          al_head(al_tail(expr)),
+          al_fx_sub(depth, int64_t{1}),
+          acc
+        );
+      }
+    } else if (al_is_sym(a) && al_eq(a, al_sym("quasiquote")) && al_is_pair(al_tail(expr))) {
+      return xar_cpp_collect_qq_member_refs(
+        al_head(al_tail(expr)),
+        al_fx_add(depth, int64_t{1}),
+        acc
+      );
+    } else if (al_is_pair(a)) {
+      return xar_cpp_collect_qq_member_refs(
+        al_tail(expr),
+        depth,
+        xar_cpp_collect_qq_member_refs(a, depth, acc)
+      );
+    } else {
+      return xar_cpp_collect_qq_member_refs(al_tail(expr), depth, acc);
+    }
+  }
+}
+
+/// Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)).
+// local
+[[nodiscard]] AlVal xar_cpp_collect_member_refs(auto expr, auto acc) {
+  if (al_is_pair(expr)) {
+    const auto a = al_head(expr);
+    if (al_is_sym(a)) {
+      if (al_eq(a, al_sym("quote"))) {
+        return acc;
+      } else if (al_eq(a, al_sym("quasiquote"))) {
+        if (al_is_pair(al_tail(expr))) {
+          return xar_cpp_collect_qq_member_refs(al_head(al_tail(expr)), int64_t{1}, acc);
+        } else {
+          return acc;
+        }
+      } else {
+        return xar_cpp_collect_member_refs(al_tail(expr), xar_cpp_put_member_ref(al_str(a), acc));
+      }
+    } else if (al_is_pair(a)) {
+      return xar_cpp_collect_member_refs(al_tail(expr), xar_cpp_collect_member_refs(a, acc));
+    } else {
+      return xar_cpp_collect_member_refs(al_tail(expr), acc);
+    }
+  } else if (al_is_sym(expr)) {
+    return xar_cpp_put_member_ref(al_str(expr), acc);
+  } else {
+    return acc;
   }
 }
 
@@ -4821,7 +4902,7 @@ inline auto al_get_if(const U& x) {
 }
 
 /// Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
-[[nodiscard]] AlVal xar_cpp_emit_split_mod_fwds(auto forms, auto idx, auto split_mods, auto split_states, auto seen_refs, auto stbl, auto acc) {
+[[nodiscard]] AlVal xar_cpp_emit_split_mod_fwds(auto forms, auto idx, auto split_mods, auto split_states, auto want_refs, auto stbl, auto acc) {
   if (al_is_null(forms)) {
     return al_bytes_concat(al_reverse(acc));
   } else {
@@ -4833,24 +4914,23 @@ inline auto al_get_if(const U& x) {
       const auto body = al_at_c<1>(st);
       const auto menv1 = al_at_c<2>(st);
       const auto mlast_val = al_at_c<3>(st);
-      const auto want = xar_cpp_add_member_refs(al_map_keys(seen_refs), AlMap{});
       const auto protos = xar_cpp_collect_mod_needed_protos(
         body,
         int64_t{0},
         mlast_val,
-        want,
+        want_refs,
         menv1,
         stbl,
         nullptr
       );
       const auto blk = al_if((al_len(protos) == int64_t{0}), [&]() { return ""; }, [&]() { return al_cat("namespace ", ns, " {\n", protos, "}  // namespace ", ns, "\n\n"); });
-      const auto seen2 = xar_cpp_collect_form_refs(f, seen_refs);
+      const auto want2 = xar_cpp_collect_member_refs(f, want_refs);
       return xar_cpp_emit_split_mod_fwds(
         rem,
         al_fx_add(idx, int64_t{1}),
         split_mods,
         split_states,
-        seen2,
+        want2,
         stbl,
         al_if((al_len(blk) > int64_t{0}), [&]() { return al_cons(blk, acc); }, [&]() { return acc; })
       );
@@ -4858,13 +4938,13 @@ inline auto al_get_if(const U& x) {
       const auto skip = (al_is_pair(f) &&
         al_is_sym(al_head(f)) &&
         (al_eq(al_head(f), al_sym("export")) || al_eq(al_head(f), al_sym("import"))));
-      const auto seen2 = al_if(al_truthy(skip), [&]() { return seen_refs; }, [&]() { return xar_cpp_collect_form_refs(f, seen_refs); });
+      const auto want2 = al_if(al_truthy(skip), [&]() { return want_refs; }, [&]() { return xar_cpp_collect_member_refs(f, want_refs); });
       return xar_cpp_emit_split_mod_fwds(
         rem,
         al_fx_add(idx, int64_t{1}),
         split_mods,
         split_states,
-        seen2,
+        want2,
         stbl,
         acc
       );
@@ -5083,9 +5163,8 @@ inline auto al_get_if(const U& x) {
   const auto [env1, p1_str, split_states] = xar_cpp_render_pass1(
     p1,
     last_ty,
-    all_tys,
     need_fwd,
-    AlMap{},
+    all_tys,
     split_mods,
     AlMap{},
     stbl,

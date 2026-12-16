@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 52 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -263,30 +263,202 @@ def xal_as_fresh_slots(slots: list[tuple[str, str]], live: dict[str, str], est: 
         fv = xal_as_fresh_var(pfx, est)
         return xal_as_fresh_slots(tail(slots), map_put(live, k, head(fv)), tail(fv), cons(head(fv), acc))
 
+# Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`.
+# local
+def xal_as_scan_ident_end(src: str, slen: int, i: int) -> int:
+    if ((i < slen) and al_truthy(xal_as_ident_byte_p(al_at(src, i)))):
+        return xal_as_scan_ident_end(src, slen, al_wrap((i + 1)))
+    else:
+        return i
+
+# Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`.
+# local
+def xal_as_collect_idents_loop(src: str, slen: int, i: int, in_str: bool, acc: dict[str, bool]) -> dict[str, bool]:
+    if (i >= slen):
+        return acc
+    else:
+        c = al_at(src, i)
+        if al_truthy(in_str):
+            if al_num_eq(c, 92):
+                return xal_as_collect_idents_loop(src, slen, al_wrap((i + 2)), True, acc)
+            elif al_num_eq(c, 34):
+                return xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), None, acc)
+            else:
+                return xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), True, acc)
+        elif al_num_eq(c, 34):
+            return xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), True, acc)
+        elif al_truthy(xal_as_ident_byte_p(c)):
+            j = xal_as_scan_ident_end(src, slen, al_wrap((i + 1)))
+            tok = al_sub(src, i, j)
+            acc2 = (acc if (tok in acc) else map_put(acc, tok, True))
+            return xal_as_collect_idents_loop(src, slen, j, None, acc2)
+        else:
+            return xal_as_collect_idents_loop(src, slen, al_wrap((i + 1)), None, acc)
+
+# Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings.
+# local
+def xal_as_blank_from_set(nm: str, used: dict[str, bool]) -> str:
+    if ((al_len(nm) > 0) and (not al_equal(nm, "_")) and (nm in used)):
+        return nm
+    else:
+        return "_"
+
+# Appends `n` closing parentheses onto `sb`.
+# local
+# !unique: sb: !strbuf, -> !strbuf
+def xal_as_push_rparens(sb: Strbuf, n: int) -> Strbuf:
+    if (n <= 0):
+        return sb
+    else:
+        return xal_as_push_rparens(strbuf_push_byte_bang(sb, 41), al_wrap((n - 1)))
+
+# Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`.
+# local
+# !unique: sb: !strbuf
+def xal_as_tuple_pat_sb(vs: list[str], used: dict[str, bool], opens: int, sb: Strbuf) -> str:
+    if (tail(vs) is None):
+        sb1: Strbuf = strbuf_push_str_bang(sb, xal_as_blank_from_set(head(vs), used))  # !unique
+        sb2: Strbuf = xal_as_push_rparens(sb1, opens)  # !unique
+        return strbuf_to_str(sb2)
+    else:
+        sb1: Strbuf = strbuf_push_byte_bang(sb, 40)  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, xal_as_blank_from_set(head(vs), used))  # !unique
+        sb3: Strbuf = strbuf_push_str_bang(sb2, ", ")  # !unique
+        return xal_as_tuple_pat_sb(tail(vs), used, al_wrap((opens + 1)), sb3)
+
+# Formats a right-nested Lean pattern tuple blanking any variable absent from `used`.
+# local
+def xal_as_tuple_pat_set(vs: list[str], used: dict[str, bool]) -> str:
+    if (vs is None):
+        return "_"
+    elif (tail(vs) is None):
+        return xal_as_blank_from_set(head(vs), used)
+    else:
+        return xal_as_tuple_pat_sb(vs, used, 0, strbuf_new(64))
+
+# Appends `n` ASCII space bytes onto `sb` in 64-byte chunks.
+# local
+# !unique: sb: !strbuf, -> !strbuf
+def xal_as_push_spaces(sb: Strbuf, n: int) -> Strbuf:
+    sp64 = "                                                                "
+    if (n <= 0):
+        return sb
+    elif (n >= 64):
+        return xal_as_push_spaces(strbuf_push_str_bang(sb, sp64), al_wrap((n - 64)))
+    else:
+        return strbuf_push_slice_bang(sb, sp64, 0, n)
+
+# Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline.
+# local
+# !unique: sb: !strbuf, -> !strbuf
+def xal_as_push_indented_loop(sb: Strbuf, s: str, i: int, n: int, sp: int) -> Strbuf:
+    hit = bytes_find_byte(s, i, 10)
+    if ((hit < 0) or al_num_eq(al_wrap((hit + 1)), n)):
+        return strbuf_push_slice_bang(sb, s, i, n)
+    else:
+        sb1: Strbuf = strbuf_push_slice_bang(sb, s, i, al_wrap((hit + 1)))  # !unique
+        sb2: Strbuf = xal_as_push_spaces(sb1, sp)  # !unique
+        return xal_as_push_indented_loop(sb2, s, al_wrap((hit + 1)), n, sp)
+
+# Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline.
+# local
+# !unique: sb: !strbuf, -> !strbuf
+def xal_as_push_indented(sb: Strbuf, s: str, sp: int) -> Strbuf:
+    if (sp <= 0):
+        return strbuf_push_str_bang(sb, s)
+    else:
+        return xal_as_push_indented_loop(xal_as_push_spaces(sb, sp), s, 0, al_len(s), sp)
+
+# Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline.
+# local
+# !unique: sb: !strbuf
+def xal_as_indent_sb(sb: Strbuf, s: str, i: int, n: int, pad: str) -> str:
+    hit = bytes_find_byte(s, i, 10)
+    if ((hit < 0) or al_num_eq(al_wrap((hit + 1)), n)):
+        return strbuf_to_str(strbuf_push_slice_bang(sb, s, i, n))
+    else:
+        sb1: Strbuf = strbuf_push_slice_bang(sb, s, i, al_wrap((hit + 1)))  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, pad)  # !unique
+        return xal_as_indent_sb(sb2, s, al_wrap((hit + 1)), n, pad)
+
 # Formats an indented block by prefixing `pad` to every line of `s`.
 def xal_as_indent(s: str, pad: str) -> str:
-    return xal_as_indent_loop(s, 0, al_len(s), pad, [pad])
+    n = al_len(s)
+    return xal_as_indent_sb(strbuf_push_str_bang(strbuf_new(al_wrap((n + al_len(pad)))), pad), s, 0, n, pad)
 
-# Tail-recursively inserts `pad` after each newline in `s`.
+# Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags.
 # local
-def xal_as_indent_loop(s: str, i: int, n: int, pad: str, acc: list[str]) -> str:
-    hit = bytes_find_byte(s, i, 10)
-    if (hit < 0):
-        return bytes_concat(reverse(cons(al_sub(s, i, n), acc)))
-    elif al_num_eq(al_wrap((hit + 1)), n):
-        return bytes_concat(reverse(cons(al_sub(s, i, n), acc)))
+def xal_as_step_header(st: list[Any], used: dict[str, bool]) -> tuple[str, bool]:
+    tag = al_at(st, 0)
+    if al_eq(tag, sym("let-val")):
+        return cons(
+            ("let " + xal_as_blank_from_set(al_at(st, 1), used) + " : " + al_at(st, 2) + " := " + al_at(st, 3) + "\n"),
+            None
+        )
+    elif al_eq(tag, sym("let-tuple")):
+        return cons(("let " + xal_as_tuple_pat_set(al_at(st, 1), used) + " := " + al_at(st, 2) + "\n"), None)
+    elif al_eq(tag, sym("opt-val")):
+        return cons(
+            ("match " + al_at(st, 2) + " with\n" + "| none => SRes.trap " + al_at(st, 3) + "\n" + "| some " + xal_as_blank_from_set(al_at(st, 1), used) + " =>\n"),
+            True
+        )
+    elif al_eq(tag, sym("opt-pair")):
+        return cons(
+            ("match " + al_at(st, 3) + " with\n" + "| none => SRes.trap " + al_at(st, 4) + "\n" + "| some (" + xal_as_blank_from_set(al_at(st, 1), used) + ", " + xal_as_blank_from_set(al_at(st, 2), used) + ") =>\n"),
+            True
+        )
+    elif al_eq(tag, sym("sres-sub")):
+        return cons(
+            ("match " + al_at(st, 3) + " with\n" + "| SRes.trap ms_t => SRes.trap ms_t\n" + "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n" + "| SRes.ok " + xal_as_blank_from_set(al_at(st, 1), used) + " " + xal_as_tuple_pat_set(al_at(st, 2), used) + " =>\n"),
+            True
+        )
+    elif al_eq(tag, sym("sres-call")):
+        return cons(
+            ("match " + al_at(st, 1) + " with\n" + "| SRes.trap " + al_at(st, 3) + " => SRes.trap " + al_at(st, 4) + "\n" + "| SRes.outOfFuel " + al_at(st, 5) + " => SRes.outOfFuel " + al_at(st, 6) + "\n" + "| SRes.ok " + xal_as_blank_from_set(al_at(st, 2), used) + " " + xal_as_tuple_pat_set(al_at(st, 7), used) + " =>\n"),
+            True
+        )
     else:
-        return xal_as_indent_loop(s, al_wrap((hit + 1)), n, pad, cons(pad, cons(al_sub(s, i, al_wrap((hit + 1))), acc)))
+        return cons("", None)
+
+# Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers.
+# local
+def xal_as_resolve_steps(steps: list[list[Any]], used: dict[str, bool], acc: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+    if (steps is None):
+        return acc
+    else:
+        item = xal_as_step_header(head(steps), used)
+        hdr = head(item)
+        if al_num_eq(al_len(hdr), 0):
+            return xal_as_resolve_steps(tail(steps), used, acc)
+        else:
+            return xal_as_resolve_steps(tail(steps), xal_as_collect_idents_loop(hdr, al_len(hdr), 0, None, used), cons(item, acc))
+
+# Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth.
+# local
+# !unique: sb: !strbuf
+def xal_as_emit_steps_sb(items: list[tuple[str, bool]], depth: int, body: str, sb: Strbuf) -> str:
+    if (items is None):
+        if al_num_eq(al_len(body), 0):
+            return strbuf_to_str(sb)
+        else:
+            return strbuf_to_str(xal_as_push_indented(sb, body, al_wrap((depth * 2))))
+    else:
+        it = head(items)
+        sb1: Strbuf = xal_as_push_indented(sb, head(it), al_wrap((depth * 2)))  # !unique
+        nd = (al_wrap((depth + 1)) if al_truthy(tail(it)) else depth)
+        return xal_as_emit_steps_sb(tail(items), nd, body, sb1)
 
 # Wraps accumulated expression steps (stored innermost-first in `steps`) around continuation `body`.
 def xal_as_wrap_steps(steps: list[list[Any]], body: str) -> str:
     if (steps is None):
         return body
     else:
-        st = head(steps)
-        tag = al_at(st, 0)
-        next = (("let " + xal_as_blank_unused(al_at(st, 1), body) + " : " + al_at(st, 2) + " := " + al_at(st, 3) + "\n" + body) if al_eq(tag, sym("let-val")) else (("let " + xal_as_tuple_pat(al_at(st, 1), body) + " := " + al_at(st, 2) + "\n" + body) if al_eq(tag, sym("let-tuple")) else (("match " + al_at(st, 2) + " with\n" + "| none => SRes.trap " + al_at(st, 3) + "\n" + "| some " + xal_as_blank_unused(al_at(st, 1), body) + " =>\n" + xal_as_indent(body, "  ")) if al_eq(tag, sym("opt-val")) else (("match " + al_at(st, 3) + " with\n" + "| none => SRes.trap " + al_at(st, 4) + "\n" + "| some (" + xal_as_blank_unused(al_at(st, 1), body) + ", " + xal_as_blank_unused(al_at(st, 2), body) + ") =>\n" + xal_as_indent(body, "  ")) if al_eq(tag, sym("opt-pair")) else (("match " + al_at(st, 3) + " with\n" + "| SRes.trap ms_t => SRes.trap ms_t\n" + "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n" + "| SRes.ok " + xal_as_blank_unused(al_at(st, 1), body) + " " + xal_as_tuple_pat(al_at(st, 2), body) + " =>\n" + xal_as_indent(body, "  ")) if al_eq(tag, sym("sres-sub")) else (("match " + al_at(st, 1) + " with\n" + "| SRes.trap " + al_at(st, 3) + " => SRes.trap " + al_at(st, 4) + "\n" + "| SRes.outOfFuel " + al_at(st, 5) + " => SRes.outOfFuel " + al_at(st, 6) + "\n" + "| SRes.ok " + xal_as_blank_unused(al_at(st, 2), body) + " " + xal_as_tuple_pat(al_at(st, 7), body) + " =>\n" + xal_as_indent(body, "  ")) if al_eq(tag, sym("sres-call")) else body))))))
-        return xal_as_wrap_steps(tail(steps), next)
+        used = xal_as_collect_idents_loop(body, al_len(body), 0, None, {})
+        items = xal_as_resolve_steps(steps, used, None)
+        if (items is None):
+            return body
+        else:
+            return xal_as_emit_steps_sb(items, 0, body, strbuf_new(al_wrap((al_len(body) + 256))))
 
 # Returns true when an expression has zero traps, zero MutState reads/writes, and zero calls (pure Lean term).
 def xal_as_expr_pure_p(x: Any) -> bool:

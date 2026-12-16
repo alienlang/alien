@@ -188,9 +188,19 @@
                 (dfs/os-fs-desktop-new-awaiting usable-bytes))))
       (cons d0 (dfs/desktopfsstate-mount-phase d0))))
 
+  ;; Fill a pre-sized affine vector backwards from a reversed list in O(n) and O(1) stack.
+  (def- rev-list-to-vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-list-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+
+  ;; Materialize a reversed list into a forward-ordered flat vector in one allocation.
+  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec)
+      (let ((n (len xs)))
+        (rev-list-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
+
   ;; Explicit frame for O(1)-stack iterative DesktopVal to JSON conversion.
   (data DvJsonFrame
-    (DjfList (rem (list dfs/DesktopVal)) (acc (vec any)))
+    (DjfList (rem (list dfs/DesktopVal)) (acc (list any)))
     (DjfMap (src (map str dfs/DesktopVal)) (ks (list str)) (key str) (dst (map str any))))
 
   ;; Strictly self-tail-recursive O(1)-stack converter behind dv-map-to-json (mode 0 = enter, 1 = reduce).
@@ -204,7 +214,7 @@
          ((dfs/DvList xs)
           (if (null xs)
             (dv-to-json-iter 1 (vec) stk)
-            (dv-to-json-iter 0 (car xs) (cons (DjfList (cdr xs) (vec)) stk))))
+            (dv-to-json-iter 0 (car xs) (cons (DjfList (cdr xs) nil) stk))))
          ((dfs/DvMap m)
           (let ((ks (map-keys m)))
             (if (null ks)
@@ -215,9 +225,9 @@
        (let ((rest (cdr stk)))
          (match (car stk)
            ((DjfList rem acc)
-            (let ((acc1 (vec-push acc cur)))
+            (let ((acc1 (cons cur acc)))
               (if (null rem)
-                (dv-to-json-iter 1 acc1 rest)
+                (dv-to-json-iter 1 (rev-list-to-vec acc1) rest)
                 (dv-to-json-iter 0 (car rem) (cons (DjfList (cdr rem) acc1) rest)))))
            ((DjfMap src ks k dst)
             (let ((dst1 (put dst k cur)))

@@ -191,50 +191,89 @@
   (def- rt-rev-onto ((rev (list RtTagVal)) (tail (list RtTagVal))) -> (list RtTagVal)
     (if (null rev) tail (rt-rev-onto (cdr rev) (cons (car rev) tail))))
 
-  ;; Insert RtTagVal sorted strictly ascending by tag in O(1) stack.
-  (def- rt-insert-sorted ((xs (list RtTagVal)) (item RtTagVal) (rev (list RtTagVal)))
-    -> (res/Result (list RtTagVal) str)
-    (if (null xs)
-      (res/Ok (rt-rev-onto rev (list item)))
-      (let ((h (car xs)))
-        (cond
-          ((fx= (rttagval-tag item) (rttagval-tag h)) (res/Err "ERR_NET_PROTO"))
-          ((fx< (rttagval-tag item) (rttagval-tag h)) (res/Ok (rt-rev-onto rev (cons item xs))))
-          (t (rt-insert-sorted (cdr xs) item (cons h rev)))))))
+  ;; Merge two tag-sorted RtTagVal lists stably into acc (reversed) in O(1) stack.
+  (def- rt-merge-rev ((a (list RtTagVal)) (b (list RtTagVal)) (acc (list RtTagVal))) -> (list RtTagVal)
+    (cond
+      ((null a) (rt-rev-onto acc b))
+      ((null b) (rt-rev-onto acc a))
+      ((fx<= (rttagval-tag (car a)) (rttagval-tag (car b)))
+       (rt-merge-rev (cdr a) b (cons (car a) acc)))
+      (t (rt-merge-rev a (cdr b) (cons (car b) acc)))))
 
-  ;; Sort RtTagVal pairs strictly ascending by tag, rejecting duplicates.
-  (def- rt-sort-pairs ((xs (list RtTagVal)) (acc (list RtTagVal))) -> (res/Result (list RtTagVal) str)
-    (if (null xs)
-      (res/Ok acc)
-      (match (rt-insert-sorted acc (car xs) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok acc2) (rt-sort-pairs (cdr xs) acc2)))))
+  ;; Pairwise-sort input items into 1- or 2-element ascending runs in O(1) stack.
+  (def- rt-init-runs ((xs (list RtTagVal)) (acc (list (list RtTagVal)))) -> (list (list RtTagVal))
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons xs acc)))
+      (t
+       (let ((a (car xs)) (b (car (cdr xs))))
+         (rt-init-runs (cdr (cdr xs))
+                       (cons (if (fx<= (rttagval-tag a) (rttagval-tag b)) (list a b) (list b a)) acc))))))
 
-  ;; Encode offsets, tags, and concatenated values for a sorted RtTagVal list.
-  (def- rt-encode-parts ((xs (list RtTagVal)) (idx i64) (cur-off i64)
-                         (offs str) (tags str) (vals str)) -> (res/Result str str)
-    (if (null xs)
-      (res/Ok (cat offs tags vals))
-      (let* ((tv (car xs))
-             (v (rttagval-val tv))
-             (vlen (len v)))
-        (if (not (fx= (fxand vlen 3) 0))
-          (res/Err "ERR_ARG")
-          (let ((offs2 (if (fx= idx 0) offs (cat offs (u32-le cur-off)))))
-            (rt-encode-parts (cdr xs) (fx+ idx 1) (fx+ cur-off vlen)
-                             offs2 (cat tags (u32-le (rttagval-tag tv))) (cat vals v)))))))
+  ;; Run one pairwise bottom-up merge pass over sorted runs in O(1) stack.
+  (def- rt-merge-pass ((runs (list (list RtTagVal))) (acc (list (list RtTagVal)))) -> (list (list RtTagVal))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (rt-merge-pass (cdr (cdr runs)) (cons (rt-merge-rev (car runs) (car (cdr runs)) nil) acc)))))
 
-  ;; Encode a Roughtime message (num_tags || offsets[n-1] || tags[n] || values).
+  ;; Repeatedly merge runs until a single sorted list remains in O(N log N) time and O(1) stack.
+  (def- rt-merge-all ((runs (list (list RtTagVal)))) -> (list RtTagVal)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (rt-merge-all (rt-merge-pass runs nil)))))
+
+  ;; Verify strictly ascending tags with zero duplicates on a tag-sorted RtTagVal list.
+  (def- rt-strict-asc-p ((xs (list RtTagVal))) -> bool
+    (cond
+      ((or (null xs) (null (cdr xs))) t)
+      ((fx= (rttagval-tag (car xs)) (rttagval-tag (car (cdr xs)))) nil)
+      (t (rt-strict-asc-p (cdr xs)))))
+
+  ;; Sort RtTagVal pairs strictly ascending by tag in O(N log N), rejecting duplicates.
+  (def- rt-sort-pairs ((xs (list RtTagVal))) -> (res/Result (list RtTagVal) str)
+    (let ((sorted (rt-merge-all (rt-init-runs xs nil))))
+      (if (rt-strict-asc-p sorted) (res/Ok sorted) (res/Err "ERR_NET_PROTO"))))
+
+  ;; Validate 4-byte alignment of all values and sum total value bytes (-1 on misaligned value).
+  (def- rt-sum-val-bytes ((xs (list RtTagVal)) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((vlen (len (rttagval-val (car xs)))))
+        (if (not (fx= (fxand vlen 3) 0)) -1 (rt-sum-val-bytes (cdr xs) (fx+ acc vlen))))))
+
+  ;; Append u32-le offsets for items 1..n-1 into an affine strbuf.
+  (def- rt-push-offsets ((xs (list RtTagVal)) (idx i64) (cur-off i64) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let ((vlen (len (rttagval-val (car xs)))))
+        (rt-push-offsets (cdr xs) (fx+ idx 1) (fx+ cur-off vlen)
+                         (if (fx= idx 0) sb (strbuf-push-u32! sb cur-off))))))
+
+  ;; Append u32-le tags for sorted RtTagVal items into an affine strbuf.
+  (def- rt-push-tags ((xs (list RtTagVal)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (rt-push-tags (cdr xs) (strbuf-push-u32! sb (rttagval-tag (car xs))))))
+
+  ;; Append raw value bytes for sorted RtTagVal items into an affine strbuf.
+  (def- rt-push-vals ((xs (list RtTagVal)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (rt-push-vals (cdr xs) (strbuf-push-str! sb (rttagval-val (car xs))))))
+
+  ;; Encode a Roughtime message (num_tags || offsets[n-1] || tags[n] || values) in one pre-sized strbuf.
   (def timed-encode-msg ((pairs (list RtTagVal))) -> (res/Result str str)
     (let ((n (length pairs)))
       (if (fx= n 0)
         (res/Ok (u32-le 0))
-        (match (rt-sort-pairs pairs nil)
+        (match (rt-sort-pairs pairs)
           ((res/Err e) (res/Err e))
           ((res/Ok sorted)
-           (match (rt-encode-parts sorted 0 0 "" "" "")
-             ((res/Err e) (res/Err e))
-             ((res/Ok body) (res/Ok (cat (u32-le n) body)))))))))
+           (let ((vbytes (rt-sum-val-bytes sorted 0)))
+             (if (fx< vbytes 0)
+               (res/Err "ERR_ARG")
+               (let* ((total (fx+ (fx+ 4 (fx* (fx- (fx* n 2) 1) 4)) vbytes))
+                      ((sb0 !strbuf) (strbuf-push-u32! (strbuf-new total) n))
+                      ((sb1 !strbuf) (rt-push-offsets sorted 0 0 sb0))
+                      ((sb2 !strbuf) (rt-push-tags sorted sb1))
+                      ((sb3 !strbuf) (rt-push-vals sorted sb2)))
+                 (res/Ok (strbuf-to-str sb3))))))))))
 
   ;; Decode n tags and offsets from a Roughtime message enforcing strict ascending tags & 4 B alignment.
   (def- rt-decode-loop ((raw str) (i i64) (n i64) (prev-tag i64) (prev-off i64)

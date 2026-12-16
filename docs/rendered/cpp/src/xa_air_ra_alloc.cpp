@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 249 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3010,39 +3010,51 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Largest interval end of `ivs` (at least `m`).
-[[nodiscard]] AlVal xa_air_ra_rp_max_end(auto ivs, auto m) {
+/// Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+/// When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+// local
+[[nodiscard]] AlVal xa_air_ra_rp_max_and_cnt(auto ivs, int64_t m, int64_t cnt, int64_t thr) {
   if (al_is_null(ivs)) {
-    return m;
+    return al_cons(m, cnt);
   } else {
-    return xa_air_ra_rp_max_end(al_tail(ivs), xa_air_ra_max2(m, al_at_c<3>(al_head(ivs))));
+    const auto iv = al_head(ivs);
+    const auto m1 = xa_air_ra_max2(m, al_at_c<3>(iv));
+    const auto c1 = al_if(((cnt < thr) && al_truthy(xa_air_ra_rp_scratch_iv_p(iv))), [&]() { return al_fx_add(cnt, int64_t{1}); }, [&]() { return cnt; });
+    return xa_air_ra_rp_max_and_cnt(al_tail(ivs), m1, c1, thr);
   }
 }
 
 /// Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
 /// `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
-/// when no position does, `thr` is not positive or the function is empty.
-[[nodiscard]] AlVal xa_air_ra_raw_pressure(auto ivs, auto thr, auto ord, auto dv, auto spans) {
-  const auto maxp = xa_air_ra_rp_max_end(ivs, int64_t{-1});
-  if ((thr <= int64_t{0}) || (maxp < int64_t{0})) {
+/// when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
+/// intervals exist.
+[[nodiscard]] AlVal xa_air_ra_raw_pressure_maxp(auto ivs, int64_t thr, auto ord, auto dv, auto spans) {
+  if ((thr <= int64_t{0}) || al_is_null(dv)) {
     return nullptr;
   } else {
-    const auto n = al_fx_add(maxp, int64_t{1});
-    const auto lm = xa_air_ra_rp_loop_marks(ord, dv, spans, al_i64_vec_make(n, int64_t{0}));
-    const auto pre = xa_air_ra_rp_prefix(
-      xa_air_ra_rp_diff(ivs, al_i64_vec_make(n, int64_t{0})),
-      lm,
-      int64_t{0},
-      n,
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      al_narrow<int64_t>(thr)
-    );
-    if (al_vec_ref(pre, maxp) == int64_t{0}) {
+    const auto mc = xa_air_ra_rp_max_and_cnt(ivs, int64_t{-1}, int64_t{0}, thr);
+    const auto maxp = al_head(mc);
+    const auto cnt = al_tail(mc);
+    if ((maxp < int64_t{0}) || (cnt < thr)) {
       return nullptr;
     } else {
-      return pre;
+      const auto n = al_fx_add(maxp, int64_t{1});
+      const auto lm = xa_air_ra_rp_loop_marks(ord, dv, spans, al_i64_vec_make(n, int64_t{0}));
+      const auto pre = xa_air_ra_rp_prefix(
+        xa_air_ra_rp_diff(ivs, al_i64_vec_make(n, int64_t{0})),
+        lm,
+        int64_t{0},
+        n,
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        thr
+      );
+      if (al_vec_ref(pre, maxp) == int64_t{0}) {
+        return nullptr;
+      } else {
+        return pre;
+      }
     }
   }
 }
@@ -3062,29 +3074,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return true;
   } else {
     return xa_air_ra_raw_hot_p(pre, al_tail(rs));
-  }
-}
-
-/// Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
-/// `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
-/// raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
-/// cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
-[[nodiscard]] AlVal xa_air_ra_lx_raw_pressure(auto ivs, auto target, auto allow_raw_root_p, auto order, auto blks, auto spans) {
-  if (al_truthy(allow_raw_root_p) || al_is_null(spans)) {
-    return nullptr;
-  } else {
-    const auto dv = xa_air_ra_loop_depths(order, blks);
-    if (al_is_null(dv)) {
-      return nullptr;
-    } else {
-      return xa_air_ra_raw_pressure(
-        ivs,
-        xa_list_len(al_at_c<4>(xa_air_ra_tgt_idx_pools_vec(target))),
-        order,
-        dv,
-        spans
-      );
-    }
   }
 }
 
@@ -5737,6 +5726,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
       const auto allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, true, xa_air_ra_ivinfo_safepoints(ivinfo));
       const auto allow_raw_root_p = ((!al_truthy(allow_gc_p)) && (!al_truthy(xa_air_ra_mfn_may_stage_p(mfn))));
+      const auto blks = al_at_c<3>(mfn);
+      const auto spans = xa_air_ra_ivinfo_blk_spans(ivinfo);
+      const auto nv = al_len(al_at_c<2>(mfn));
+      const auto has_ecs = al_and(
+        (nv < int64_t{16777216}),
+        [&]() -> AlVal {
+          return xa_air_ra_has_any_ecs_p(order, blks);
+        }
+      );
+      const auto want_rp = ((!al_truthy(allow_raw_root_p)) && (!al_is_null(spans)));
+      const auto dv = al_if((al_truthy(has_ecs) || al_truthy(want_rp)), [&]() { return xa_air_ra_loop_depths(order, blks); }, [&]() { return nullptr; });
       const auto st = xa_air_ra_ls_run(
         sorted_ivs,
         xa_air_ra_lx_loop_cx(
@@ -5746,25 +5746,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             allow_gc_p,
             allow_raw_root_p,
             true,
-            xa_air_ra_lx_raw_pressure(
-              sorted_ivs,
-              target,
-              allow_raw_root_p,
-              order,
-              al_at_c<3>(mfn),
-              xa_air_ra_ivinfo_blk_spans(ivinfo)
-            ),
+            [&]() -> AlVal {
+              if (al_truthy(want_rp) && (!al_is_null(dv))) {
+                return xa_air_ra_raw_pressure_maxp(
+                  sorted_ivs,
+                  xa_list_len(al_at_c<4>(xa_air_ra_tgt_idx_pools_vec(target))),
+                  order,
+                  dv,
+                  spans
+                );
+              } else {
+                return nullptr;
+              }
+            }(),
             sorted_ivs
           ),
           target,
           order,
-          al_at_c<3>(mfn),
-          xa_air_ra_ivinfo_blk_spans(ivinfo),
-          al_len(al_at_c<2>(mfn)),
-          sorted_ivs
+          blks,
+          spans,
+          has_ecs,
+          sorted_ivs,
+          dv
         ),
         target,
-        std::vector<AlVal>{al_sym("lazy"), order, al_at_c<3>(mfn), al_at_c<2>(mfn)}
+        std::vector<AlVal>{al_sym("lazy"), order, blks, al_at_c<2>(mfn)}
       );
       const auto homes = xa_air_ra_lx_spill_homes_opt(
         st,

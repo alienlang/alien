@@ -348,10 +348,11 @@
 
   ;; Explicitly prune acknowledged outbox frames up to acked-seq ONLY when epoch is finalized (V2S-04 / V2S-09).
   (def- prune-outbox-loop ((fs (list VaultSyncFrame)) (acked-seq i64) (acc (list VaultSyncFrame))) -> (list VaultSyncFrame)
-    (if (null fs) (reverse acc)
-      (if (fx<= (vaultsyncframe-dev-seq (car fs)) acked-seq)
-        (prune-outbox-loop (cdr fs) acked-seq acc)
-        (prune-outbox-loop (cdr fs) acked-seq (cons (car fs) acc)))))
+    (cond
+      ((null fs) (reverse acc))
+      ((fx<= (vaultsyncframe-dev-seq (car fs)) acked-seq)
+       (prune-outbox-loop (cdr fs) acked-seq acc))
+      (t (prune-outbox-loop (cdr fs) acked-seq (cons (car fs) acc)))))
 
   (def vlt-sync-ack-outbox ((st VaultSyncState) (acked-seq i64)) -> (res/Result VaultSyncState str)
     (if (not (vaultsyncstate-epoch-finalized st))
@@ -377,12 +378,8 @@
     (cond ((and (fx>= i na) (fx>= i nb)) 0) ((fx>= i na) -1) ((fx>= i nb) 1)
           ((fx< (byte a i) (byte b i)) -1) ((fx> (byte a i) (byte b i)) 1)
           (t (str-cmp-loop a b (fx+ i 1) na nb))))
+  ;; Pure lexicographic byte comparator wrapper (-1, 0, 1).
   (def- str-cmp ((a str) (b str)) -> i64 (str-cmp-loop a b 0 (len a) (len b)))
-
-  (def- sort-str-ins ((x str) (xs (list str))) -> (list str)
-    (cond ((null xs) (list x)) ((fx<= (str-cmp x (car xs)) 0) (cons x xs)) (t (cons (car xs) (sort-str-ins x (cdr xs))))))
-  (def- sort-strs ((xs (list str))) -> (list str)
-    (if (null xs) nil (sort-str-ins (car xs) (sort-strs (cdr xs)))))
 
   ;; Deterministic vault sync state digest including creator-dev & op (order-independent! V2S-07).
   (def- digest-recs-loop ((ks (list str)) (m (map str VaultSyncRecord)) (sb !strbuf)) -> str
@@ -395,8 +392,9 @@
                  (vaultsyncrecord-writer-dev r) (vaultsyncrecord-creator-dev r)
                  (vaultsyncrecord-payload-digest r)))))))
 
+  ;; Compute canonical SHA-256 digest over records in map-keys bytewise lexicographic order.
   (def vlt-sync-state-digest ((st VaultSyncState)) -> str
-    (digest-recs-loop (sort-strs (map-keys (vaultsyncstate-records st))) (vaultsyncstate-records st) (strbuf-new 256)))
+    (digest-recs-loop (map-keys (vaultsyncstate-records st)) (vaultsyncstate-records st) (strbuf-new 256)))
 
   (def- derive-sender-subkey ((epoch-sk str) (uuid str) (ep i64) (sender-dev str))
       -> (res/Result cs/GcmSiv256SlotKey str)
@@ -474,8 +472,7 @@
 
   ;; Emit a local UPSERT or TOMBSTONE frame (strict outbox <= 32 cap even when finalized! V2S-04/06/09).
   (def- emit-sync-op ((st VaultSyncState) (suid str) (op i64) (ent (? abi/VaultPlainEntry))
-                      (wall-ms i64) (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair VaultSyncState VaultSyncFrame) str)
+                      (wall-ms i64) (rng (fn (i64 str) (res/Result str str)))) -> (res/Result (pair VaultSyncState VaultSyncFrame) str)
     (let* ((recs (vaultsyncstate-records st))
            (has-ex (has recs suid))
            (ex (if has-ex (get recs suid) nil))
@@ -496,12 +493,14 @@
         ((and is-new-tomb (fx>= (vaultsyncstate-tombstone-count st) (SYNC-MAX-TOMBSTONES)))
          (res/Err "ERR_LIMIT: tombstone table saturated (256)"))
         (t
-         (let ((tlv-r (if (fx= op (SYNC-OP-TOMBSTONE)) (res/Ok "")
-                        (if (null ent) (res/Err "ERR_ARG: UPSERT requires entry")
-                          (if (not (v2-kind-elig-p (abi/vaultplainentry-category ent) (abi/vaultplainentry-cred-kind ent)))
-                            (res/Err "ERR_PERM: CAT-OS, SSH(4) & Passkey(9) are strictly device-local")
-                            ;; Strip delegable=0 on wire TLV (local entry keeps local delegable bit if desired).
-                            (abi/vlt-encode-entry-tlv (force-delegable-zero ent)))))))
+         (let ((tlv-r
+                 (cond
+                   ((fx= op (SYNC-OP-TOMBSTONE)) (res/Ok ""))
+                   ((null ent) (res/Err "ERR_ARG: UPSERT requires entry"))
+                   ((not (v2-kind-elig-p (abi/vaultplainentry-category ent) (abi/vaultplainentry-cred-kind ent)))
+                    (res/Err "ERR_PERM: CAT-OS, SSH(4) & Passkey(9) are strictly device-local"))
+                   ;; Strip delegable=0 on wire TLV (local entry keeps local delegable bit if desired).
+                   (t (abi/vlt-encode-entry-tlv (force-delegable-zero ent))))))
            (match tlv-r
              ((res/Err e) (res/Err e))
              ((res/Ok tlv)
@@ -580,11 +579,14 @@
                 (aad (frame-aad uuid (vaultsyncframe-sync-epoch fr) sdid (vaultsyncframe-dev-seq fr)
                                 ekid phash suid (vaultsyncframe-op fr)
                                 (vaultsyncframe-hlc-ms fr) (vaultsyncframe-hlc-cnt fr) n12))
-                (sig-ok (if (null sm) nil
-                          (if (not (vaultsyncmember-active sm)) nil
-                            (match (cs/ed25519-verify-key (vaultsyncmember-ed-pub sm))
-                              ((res/Err _e) nil)
-                              ((res/Ok vk) (cs/verify-ed25519 vk (cat aad ct) sig)))))))
+                (sig-ok
+                  (cond
+                    ((null sm) nil)
+                    ((not (vaultsyncmember-active sm)) nil)
+                    (t
+                     (match (cs/ed25519-verify-key (vaultsyncmember-ed-pub sm))
+                       ((res/Err _e) nil)
+                       ((res/Ok vk) (cs/verify-ed25519 vk (cat aad ct) sig)))))))
            (if (not sig-ok) (res/Err "ERR_AUTH: sync frame Ed25519 signature invalid")
              (match (derive-sender-subkey (vaultsyncstate-epoch-sync-key st) (vaultsyncstate-vault-uuid st)
                                           (vaultsyncframe-sync-epoch fr) sdid)
@@ -694,20 +696,54 @@
                                                        pseq1 phash1 phlc1 recs1 (vaultsyncstate-outbox st)
                                                        (vaultsyncstate-tombstone-floor-hlc st) tcnt1))))))))))))))))))))))))))
 
-  ;; Canonical sorted encoding of members & wraps for FULL authenticated ctrl-body-bytes (V2C-02 / V2S-01 / V2S-02)!
-  (def- ins-member ((m VaultSyncMember) (xs (list VaultSyncMember))) -> (list VaultSyncMember)
-    (cond ((null xs) (list m))
-          ((fx<= (str-cmp (vaultsyncmember-dev-id m) (vaultsyncmember-dev-id (car xs))) 0) (cons m xs))
-          (t (cons (car xs) (ins-member m (cdr xs))))))
-  (def- sort-members ((xs (list VaultSyncMember))) -> (list VaultSyncMember)
-    (if (null xs) nil (ins-member (car xs) (sort-members (cdr xs)))))
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- (ms-rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (ms-rev-onto (cdr rev) (cons (car rev) tail))))
 
-  (def- ins-wrap ((w VaultSyncEpochWrap) (xs (list VaultSyncEpochWrap))) -> (list VaultSyncEpochWrap)
-    (cond ((null xs) (list w))
-          ((fx<= (str-cmp (vaultsyncepochwrap-member-dev w) (vaultsyncepochwrap-member-dev (car xs))) 0) (cons w xs))
-          (t (cons (car xs) (ins-wrap w (cdr xs))))))
+  ;; Merge two sorted lists under le? (<=) in O(|a|+|b|) time and O(1) stack.
+  (def- (ms-merge a) ((xs (list a)) (ys (list a)) (le? (fn (a a) bool)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (ms-rev-onto acc ys))
+      ((null ys) (ms-rev-onto acc xs))
+      ((funcall le? (car xs) (car ys)) (ms-merge (cdr xs) ys le? (cons (car xs) acc)))
+      (t (ms-merge xs (cdr ys) le? (cons (car ys) acc)))))
+
+  ;; Pairwise-sort elements into 1- or 2-element sorted runs in O(1) stack.
+  (def- (ms-init-runs a) ((xs (list a)) (le? (fn (a a) bool)) (acc (list (list a)))) -> (list (list a))
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons xs acc)))
+      (t
+       (let ((x (car xs)) (y (car (cdr xs))))
+         (ms-init-runs (cdr (cdr xs)) le? (cons (if (funcall le? x y) (list x y) (list y x)) acc))))))
+
+  ;; Run one pairwise merge pass over sorted runs in O(1) stack.
+  (def- (ms-merge-pass a) ((runs (list (list a))) (le? (fn (a a) bool)) (acc (list (list a)))) -> (list (list a))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (ms-merge-pass (cdr (cdr runs)) le? (cons (ms-merge (car runs) (car (cdr runs)) le? nil) acc)))))
+
+  ;; Repeatedly merge sorted runs until one sorted list remains in O(N log N) time and O(1) stack.
+  (def- (ms-merge-all a) ((runs (list (list a))) (le? (fn (a a) bool))) -> (list a)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (ms-merge-all (ms-merge-pass runs le? nil) le?))))
+
+  ;; Tail-recursive O(N log N) stable bottom-up merge sort under comparator le?.
+  (def- (msort a) ((xs (list a)) (le? (fn (a a) bool))) -> (list a)
+    (ms-merge-all (ms-init-runs xs le? nil) le?))
+
+  ;; Canonical sorted encoding of members & wraps for FULL authenticated ctrl-body-bytes (V2C-02 / V2S-01 / V2S-02)!
+  (def- sort-members ((xs (list VaultSyncMember))) -> (list VaultSyncMember)
+    (msort xs (lambda ((a VaultSyncMember) (b VaultSyncMember)) -> bool
+                (fx<= (str-cmp (vaultsyncmember-dev-id a) (vaultsyncmember-dev-id b)) 0))))
+
+  ;; Sort VaultSyncEpochWrap entries canonically ascending by member_dev.
   (def- sort-wraps ((xs (list VaultSyncEpochWrap))) -> (list VaultSyncEpochWrap)
-    (if (null xs) nil (ins-wrap (car xs) (sort-wraps (cdr xs)))))
+    (msort xs (lambda ((a VaultSyncEpochWrap) (b VaultSyncEpochWrap)) -> bool
+                (fx<= (str-cmp (vaultsyncepochwrap-member-dev a) (vaultsyncepochwrap-member-dev b)) 0))))
 
   (def- enc-members-loop ((ms (list VaultSyncMember)) (sb !strbuf)) -> str
     (if (null ms) (cr/sha256 (strbuf-to-str sb))
@@ -1105,13 +1141,19 @@
 
   ;; Verify every active member (own + peers) has observed frontier >= stable-hlc (V2S-10)!
   (def- all-members-past-hlc-p ((st VaultSyncState) (ms (list VaultSyncMember)) (target VaultSyncHlc)) -> bool
-    (if (null ms) t
+    (if (null ms)
+      t
       (let ((m (car ms)))
-        (if (not (vaultsyncmember-active m)) (all-members-past-hlc-p st (cdr ms) target)
+        (if (not (vaultsyncmember-active m))
+          (all-members-past-hlc-p st (cdr ms) target)
           (let* ((did (vaultsyncmember-dev-id m))
-                 (obs (if (equal did (vaultsyncstate-own-dev-id st)) (vaultsyncstate-own-hlc st)
-                        (if (has (vaultsyncstate-peer-last-hlc st) did)
-                          (get (vaultsyncstate-peer-last-hlc st) did) (make-vaultsynchlc 0 0)))))
+                 (obs
+                   (cond
+                     ((equal did (vaultsyncstate-own-dev-id st))
+                      (vaultsyncstate-own-hlc st))
+                     ((has (vaultsyncstate-peer-last-hlc st) did)
+                      (get (vaultsyncstate-peer-last-hlc st) did))
+                     (t (make-vaultsynchlc 0 0)))))
             (and (hlc-le-p target obs) (all-members-past-hlc-p st (cdr ms) target)))))))
 
   ;; Causal-frontier tombstone compaction: checks proven per-member frontier & releases ONLY slot-held records (V2C-04 / V2S-06 / V2S-10).
@@ -1150,5 +1192,4 @@
                    (car (cdr c)) (vaultsyncstate-parent-members st)
                    (vaultsyncstate-peer-last-seq st) (vaultsyncstate-peer-last-hash st)
                    (vaultsyncstate-peer-last-hlc st) (car c) (vaultsyncstate-outbox st)
-                   fl1 (cdr (cdr c))))))))
-)
+                   fl1 (cdr (cdr c)))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 173 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -41,6 +41,11 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -633,6 +638,7 @@ function xanKPolyLinLoop(v, cs, pmap, acc) {
 }
 
 /** Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank. */
+/** @param {readonly unknown[]} bank */
 function xanKPolyReplayDefs(steps, bank, bankN, terms, pmap) {
   if ((steps === null)) {
     return cons(true, pmap);
@@ -654,8 +660,8 @@ function xanKPolyReplayDefs(steps, bank, bankN, terms, pmap) {
         (i2 >= bankN))) {
         return cons(null, null);
       } else {
-        const l1 = (bank.get(i1) ?? null);
-        const l2 = (bank.get(i2) ?? null);
+        const l1 = al_at(bank, i1);
+        const l2 = al_at(bank, i2);
         const s = xanLinAdd(l1, l2);
         if (((head(s) === 0n) && (tail(s) === null) && (xanLinCoeff(tail(l1), v) === 1n))) {
           const pv = xanKPolyOfLinRhs(v, head(l1), tail(l1), pmap);
@@ -695,6 +701,7 @@ function xanKPolyReplayDefs(steps, bank, bankN, terms, pmap) {
 }
 
 /** Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions. */
+/** @param {readonly unknown[]} bank */
 function xanKCheckPolyDefEq(bank, bankN, terms, v1, v2, defSteps) {
   if (((!(al_truthy(xanTermIsIntP(v1, terms)))) ||
     (!(al_truthy(xanTermIsIntP(v2, terms)))) ||
@@ -1051,17 +1058,19 @@ function xanKCheckTeq(hypsLe, hypsTeq, terms, pf, t1, t2, depth) {
 
 /**
  * Kernel CG Bank Loader & Step Replayer
- * Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
+ * Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
  */
+/** @param {bigint} idx @param {readonly unknown[]} bank @unique bank: !vec, -> !vec @returns {readonly unknown[]} */
 function xanKLoadBank(hyps, idx, bank) {
   if ((hyps === null)) {
-    return cons(idx, bank);
+    return bank;
   } else {
-    return xanKLoadBank(tail(hyps), al_wrap((idx + 1n)), mapPut(bank, idx, head(hyps)));
+    return xanKLoadBank(tail(hyps), al_wrap((idx + 1n)), vecSet(bank, idx, head(hyps)));
   }
 }
 
 /** Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities. */
+/** @param {readonly unknown[]} bank */
 function xanKEvalComb(wlist, bank, bankN, acc) {
   if ((wlist === null)) {
     return cons(true, acc);
@@ -1077,7 +1086,7 @@ function xanKEvalComb(wlist, bank, bankN, acc) {
       (tail(p) > 0n)))) {
       return cons(null, null);
     } else {
-      const scaled = xanLinScale((bank.get(head(p)) ?? null), tail(p));
+      const scaled = xanLinScale(al_at(bank, head(p)), tail(p));
       return xanKEvalComb(tail(wlist), bank, bankN, xanLinAdd(acc, scaled));
     }
   }
@@ -1099,6 +1108,7 @@ function xanKExtractUnitBound(lin, expectedV) {
 }
 
 /** Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects). */
+/** @param {readonly unknown[]} bank */
 function xanKCgMccormick(st, bank, bankN, terms) {
   const mv = nth(1n, st);
   const i1 = nth(2n, st);
@@ -1122,8 +1132,8 @@ function xanKCgMccormick(st, bank, bankN, terms) {
       if ((!(al_truthy(xanTermIsIntP(va, terms)) && al_truthy(xanTermIsIntP(vb, terms))))) {
         return null;
       } else {
-        const b1 = xanKExtractUnitBound((bank.get(i1) ?? null), va);
-        const b2 = xanKExtractUnitBound((bank.get(i2) ?? null), vb);
+        const b1 = xanKExtractUnitBound(al_at(bank, i1), va);
+        const b2 = xanKExtractUnitBound(al_at(bank, i2), vb);
         if (((b1 === null) || (b2 === null))) {
           return null;
         } else {
@@ -1142,6 +1152,7 @@ function xanKCgMccormick(st, bank, bankN, terms) {
 }
 
 /** Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds. */
+/** @param {readonly unknown[]} bank */
 function xanKCgMulConst(st, bank, bankN, terms) {
   const mv = nth(1n, st);
   const wa = nth(2n, st);
@@ -1173,8 +1184,8 @@ function xanKCgMulConst(st, bank, bankN, terms) {
       } else {
         const vc = ((wa === 0n) ? va : vb);
         const vo = ((wa === 0n) ? vb : va);
-        const b1 = xanKExtractUnitBound((bank.get(i1) ?? null), vc);
-        const b2 = xanKExtractUnitBound((bank.get(i2) ?? null), vc);
+        const b1 = xanKExtractUnitBound(al_at(bank, i1), vc);
+        const b2 = xanKExtractUnitBound(al_at(bank, i2), vc);
         if (((!(b1 === null)) &&
           (!(b2 === null)) &&
           (head(b1) === 1n) &&
@@ -1292,6 +1303,7 @@ function xanKCgFmodC(st, terms) {
 }
 
 /** Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor. */
+/** @param {readonly unknown[]} bank */
 function xanKCgFdivVar(st, bank, bankN, terms) {
   const qv = nth(1n, st);
   const rv = nth(2n, st);
@@ -1328,7 +1340,7 @@ function xanKCgFdivVar(st, bank, bankN, terms) {
     } else {
       const va = al_at(tq, 1n);
       const vd = al_at(tq, 2n);
-      const sb = xanKExtractUnitBound((bank.get(isign) ?? null), vd);
+      const sb = xanKExtractUnitBound(al_at(bank, isign), vd);
       const isPos = (al_bool((!(sb === null))) && (al_bool((head(sb) === -1n)) && al_bool((tail(sb) >= 1n))));
       const isNeg = (al_bool((!(sb === null))) && (al_bool((head(sb) === 1n)) && al_bool((tail(sb) >= 1n))));
       if ((!(al_truthy(isPos) || al_truthy(isNeg)))) {
@@ -1355,6 +1367,7 @@ function xanKCgFdivVar(st, bank, bankN, terms) {
 }
 
 /** Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof. */
+/** @param {readonly unknown[]} bank */
 function xanKCgEqStep(st, tag, bank, bankN, hypsLe, hypsTeq, terms, depth) {
   const v1 = nth(1n, st);
   const v2 = nth(2n, st);
@@ -1386,6 +1399,7 @@ function xanKCgEqStep(st, tag, bank, bankN, hypsLe, hypsTeq, terms, depth) {
 }
 
 /** Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it. */
+/** @param {readonly unknown[]} bank */
 function xanKCgStep(st, bank, bankN, hypsLe, hypsTeq, terms, depth) {
   const tag = ((pairp(st) && al_truthy(xanProperListP(st))) ? head(st) : null);
   const n = ((pairp(st) && al_truthy(xanProperListP(st))) ? xanProperListLen(st) : 0n);
@@ -1405,7 +1419,7 @@ function xanKCgStep(st, bank, bankN, hypsLe, hypsTeq, terms, depth) {
     if ((!(numberp(idx) && numberp(d) && (idx >= 0n) && (idx < bankN) && (d > 0n)))) {
       return null;
     } else {
-      return xanLinCgDiv((bank.get(idx) ?? null), d);
+      return xanLinCgDiv(al_at(bank, idx), d);
     }
   } else if ((al_eq(tag, sym("mccormick")) && (n === 4n))) {
     return xanKCgMccormick(st, bank, bankN, terms);
@@ -1426,18 +1440,19 @@ function xanKCgStep(st, bank, bankN, hypsLe, hypsTeq, terms, depth) {
   }
 }
 
-/** Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions. */
-function xanKReplayCg(steps, bank, bankN, hypsLe, hypsTeq, terms, depth) {
+/** Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`. */
+/** @param {readonly unknown[]} bank @param {bigint} bankN @unique bank: !vec @returns {boolean} */
+function xanKReplayCg(steps, bank, bankN, hypsLe, hypsTeq, terms, depth, cidx) {
   if ((steps === null)) {
-    return cons(true, cons(bankN, bank));
+    return ((cidx >= 0n) ? ((cidx < bankN) ? xanLinIsContraP(al_at(bank, cidx)) : null) : null);
   } else if ((!pairp(steps))) {
-    return cons(null, null);
+    return null;
   } else {
     const res = xanKCgStep(head(steps), bank, bankN, hypsLe, hypsTeq, terms, depth);
     if ((res === null)) {
-      return cons(null, null);
+      return null;
     } else {
-      return xanKReplayCg(tail(steps), mapPut(bank, bankN, res), al_wrap((bankN + 1n)), hypsLe, hypsTeq, terms, depth);
+      return xanKReplayCg(tail(steps), vecSet(bank, bankN, res), al_wrap((bankN + 1n)), hypsLe, hypsTeq, terms, depth, cidx);
     }
   }
 }
@@ -1509,13 +1524,15 @@ function xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, depth) {
             : null
         );
       } else {
-        const loaded = xanKLoadBank(hypsLe, 0n, new Map());
-        const rr = xanKReplayCg(steps, tail(loaded), head(loaded), hypsLe, hypsTeq, terms, depth);
-        return (
-          al_truthy(head(rr))
-            ? ((cidx < head(tail(rr))) ? xanLinIsContraP((tail(tail(rr)).get(cidx) ?? null)) : null)
-            : null
-        );
+        const nh = xanProperListLen(hypsLe);
+        const ns = xanProperListLen(steps);
+        const tot = al_wrap((nh + ns));
+        if ((cidx >= tot)) {
+          return null;
+        } else {
+          const b0 = xanKLoadBank(hypsLe, 0n, new Array(al_idx(tot)).fill(null)); // !unique
+          return xanKReplayCg(steps, b0, nh, hypsLe, hypsTeq, terms, depth, cidx);
+        }
       }
     } else if ((al_eq(tag, sym("split")) && (xanProperListLen(cert) === 5n))) {
       const lexpr = nth(1n, cert);
@@ -1573,12 +1590,50 @@ function xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, depth) {
   }
 }
 
-/** Append a directed equality-proof edge to one node's adjacency list in the CC proof graph. */
+/** Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth. */
+// local
+/** @param {bigint} n @param {readonly unknown[]} pv @returns {readonly unknown[]} */
+function xanSPvecFillNil(n, pv) {
+  if ((n <= 0n)) {
+    return pv;
+  } else {
+    return xanSPvecFillNil(al_wrap((n - 1n)), pvecPush(pv, null));
+  }
+}
+
+/** Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge). */
+// local
+/** @param {bigint} cap @returns {readonly unknown[]} */
+function xanSAdjEmpty(cap) {
+  return [cap, null, null];
+}
+
+/** Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty). */
+// local
+/** @param {readonly unknown[]} adj @param {bigint} u @returns {readonly unknown[]} */
+function xanSAdjEdges(adj, u) {
+  const pv = al_at(adj, 2n);
+  if (((pv === null) || (u < 0n) || (u >= al_at(adj, 0n)))) {
+    return null;
+  } else {
+    return pvecRef(pv, u);
+  }
+}
+
+/** Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph. */
+/** @param {readonly unknown[]} adj @param {bigint} a @param {bigint} b @returns {readonly unknown[]} */
 function xanSAdjAddOne(adj, a, b, pf) {
-  return mapPut(adj, a, cons(cons(b, pf), (adj.get(a) ?? null)));
+  const cap0 = al_at(adj, 0n);
+  const cap = ((a >= cap0) ? al_wrap((a + 1n)) : cap0);
+  const pv0 = al_at(adj, 2n);
+  const pv1 = ((pv0 === null) ? xanSPvecFillNil(cap, pvecEmpty()) : ((cap > cap0) ? xanSPvecFillNil(al_wrap((cap - cap0)), pv0) : pv0));
+  const old = pvecRef(pv1, a);
+  const act = ((old === null) ? cons(a, al_at(adj, 1n)) : al_at(adj, 1n));
+  return [cap, act, pvecSet(pv1, a, cons(cons(b, pf), old))];
 }
 
 /** Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph. */
+/** @param {readonly unknown[]} adj @param {bigint} a @param {bigint} b @returns {readonly unknown[]} */
 function xanSAdjAdd(adj, a, b, pf) {
   if ((a === b)) {
     return adj;
@@ -1588,6 +1643,7 @@ function xanSAdjAdd(adj, a, b, pf) {
 }
 
 /** Seed the congruence-closure proof graph with all path term-equality hypotheses. */
+/** @param {readonly unknown[]} adj @returns {readonly unknown[]} */
 function xanSCcInitHyps(hypsTeq, adj) {
   if ((hypsTeq === null)) {
     return adj;
@@ -1597,21 +1653,21 @@ function xanSCcInitHyps(hypsTeq, adj) {
   }
 }
 
-/** O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil */
-/** @param {bigint} cur @param {bigint} dst @param {XanIntuset} visited */
-function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
+/** O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil. */
+/** @param {bigint} cur @param {bigint} dst @param {Uint8Array} visited @unique visited: !u8-vec */
+function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, pv, visited) {
   if ((!(edges === null))) {
     const e = head(edges);
     const nxt = head(e);
     const epf = tail(e);
-    if (visited.has(nxt)) {
-      return xanSCcBfsStep(tail(edges), cur, pf, qfront, qback, dst, adj, visited);
+    if ((al_vec_ref(visited, nxt) === 1n)) {
+      return xanSCcBfsStep(tail(edges), cur, pf, qfront, qback, dst, pv, visited);
     } else {
       const npf = (al_eq(head(pf), sym("refl")) ? epf : [sym("trans"), cur, pf, epf]);
       if ((nxt === dst)) {
         return npf;
       } else {
-        return xanSCcBfsStep(tail(edges), cur, pf, qfront, cons(cons(nxt, npf), qback), dst, adj, mapPut(visited, nxt, true));
+        return xanSCcBfsStep(tail(edges), cur, pf, qfront, cons(cons(nxt, npf), qback), dst, pv, u8VecSet(visited, nxt, 1n));
       }
     }
   } else if ((!(qfront === null))) {
@@ -1621,7 +1677,7 @@ function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
     if ((ncur === dst)) {
       return npf;
     } else {
-      return xanSCcBfsStep((adj.get(ncur) ?? null), ncur, npf, tail(qfront), qback, dst, adj, visited);
+      return xanSCcBfsStep(pvecRef(pv, ncur), ncur, npf, tail(qfront), qback, dst, pv, visited);
     }
   } else if ((!(qback === null))) {
     const nf = reverse(qback);
@@ -1631,7 +1687,7 @@ function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
     if ((ncur === dst)) {
       return npf;
     } else {
-      return xanSCcBfsStep((adj.get(ncur) ?? null), ncur, npf, tail(nf), null, dst, adj, visited);
+      return xanSCcBfsStep(pvecRef(pv, ncur), ncur, npf, tail(nf), null, dst, pv, visited);
     }
   } else {
     return null;
@@ -1639,14 +1695,18 @@ function xanSCcBfsStep(edges, cur, pf, qfront, qback, dst, adj, visited) {
 }
 
 /** Query the CC proof graph for a shortest certified term-equality proof between two term IDs. */
+/** @param {readonly unknown[]} adj @param {bigint} src @param {bigint} dst */
 function xanSCcFindProof(adj, src, dst) {
   if ((src === dst)) {
     return [sym("refl"), src];
-  } else if (((al_len(adj) === 0n) || ((adj.get(src) ?? null) === null) || ((adj.get(dst) ?? null) === null))) {
+  } else if (((al_at(adj, 1n) === null) ||
+    (xanSAdjEdges(adj, src) === null) ||
+    (xanSAdjEdges(adj, dst) === null))) {
     return null;
   } else {
-    const v0 = mapPut(new Map(), src, true);
-    return xanSCcBfsStep((adj.get(src) ?? null), src, [sym("refl"), src], null, null, dst, adj, v0);
+    const pv = al_at(adj, 2n);
+    const v0 = u8VecSet(new Uint8Array(al_idx(al_at(adj, 0n))).fill(Number(0n)), src, 1n); // !unique
+    return xanSCcBfsStep(pvecRef(pv, src), src, [sym("refl"), src], null, null, dst, pv, v0);
   }
 }
 
@@ -1834,87 +1894,169 @@ function xanSCcCheckTne(hypsTne, adj) {
   }
 }
 
-/** Search for a CC equality proof between one term and any later semantically disjoint term. */
-function xanSCcCheckDisjointInner(id1, rest, terms, adj) {
-  if ((rest === null)) {
+/** Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil. */
+// local
+function xanSDisjointTag(id, terms) {
+  if ((!terms.has(id))) {
     return null;
   } else {
-    const id2 = head(rest);
-    if (al_truthy(xanTermsDisjointP(id1, id2, terms))) {
-      const pf = xanSCcFindProof(adj, id1, id2);
-      if ((!(pf === null))) {
-        return [sym("ctor-disjoint"), id1, id2, pf];
+    const d = (terms.get(id) ?? null);
+    if ((!(al_eq(al_at(d, 0n), sym("app"))))) {
+      return null;
+    } else {
+      const op = al_at(d, 1n);
+      if ((!pairp(op))) {
+        return null;
       } else {
-        return xanSCcCheckDisjointInner(id1, tail(rest), terms, adj);
+        const hd = head(op);
+        if (al_eq(hd, sym("ctor"))) {
+          return cons(0n, tail(op));
+        } else if (al_eq(hd, sym("bool-lit"))) {
+          return cons(1n, tail(op));
+        } else if (al_eq(hd, sym("lit"))) {
+          const k = al_at(d, 3n);
+          if (al_eq(k, sym("str"))) {
+            return cons(2n, tail(op));
+          } else if (al_eq(k, sym("sym"))) {
+            return cons(3n, tail(op));
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
       }
-    } else {
-      return xanSCcCheckDisjointInner(id1, tail(rest), terms, adj);
     }
   }
 }
 
-/** Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph. */
-function xanSCcCheckDisjointList(tids, terms, adj) {
-  if (((tids === null) || (tail(tids) === null))) {
-    return null;
+/** Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict). */
+// local
+/** @param {bigint} u @param {readonly unknown[]} seen @returns {[bigint, readonly unknown[]]} */
+function xanSDisjointRecord(u, terms, seen) {
+  const tg = xanSDisjointTag(u, terms);
+  if ((tg === null)) {
+    return cons(-1n, seen);
   } else {
-    const r = xanSCcCheckDisjointInner(head(tids), tail(tids), terms, adj);
-    if ((!(r === null))) {
-      return r;
+    const k = head(tg);
+    const val = tail(tg);
+    const hit = al_at(seen, k);
+    if ((hit === null)) {
+      return cons(-1n, vecSet(seen, k, cons(u, val)));
+    } else if (al_truthy(((k <= 1n) ? al_bool((!(al_eq(tail(hit), val)))) : al_bool((!(al_equal(tail(hit), val))))))) {
+      return cons(head(hit), seen);
     } else {
-      return xanSCcCheckDisjointList(tail(tids), terms, adj);
+      return cons(-1n, seen);
     }
   }
 }
 
-/** Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint. */
+/** Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component. */
+// local
+/** @param {Uint8Array} visited @unique visited: !u8-vec */
+function xanSCcDisjointForest(nodes, edges, qf, qb, seen, terms, pv, visited) {
+  if ((!(edges === null))) {
+    const nxt = head(head(edges));
+    if ((al_vec_ref(visited, nxt) === 1n)) {
+      return xanSCcDisjointForest(nodes, tail(edges), qf, qb, seen, terms, pv, visited);
+    } else {
+      const rec = xanSDisjointRecord(nxt, terms, seen);
+      if ((head(rec) >= 0n)) {
+        return cons(head(rec), nxt);
+      } else {
+        return xanSCcDisjointForest(nodes, tail(edges), qf, cons(nxt, qb), tail(rec), terms, pv, u8VecSet(visited, nxt, 1n));
+      }
+    }
+  } else if ((!(qf === null))) {
+    return xanSCcDisjointForest(nodes, pvecRef(pv, head(qf)), tail(qf), qb, seen, terms, pv, visited);
+  } else if ((!(qb === null))) {
+    const nf = reverse(qb);
+    return xanSCcDisjointForest(nodes, pvecRef(pv, head(nf)), tail(nf), null, seen, terms, pv, visited);
+  } else if ((!(nodes === null))) {
+    const r = head(nodes);
+    if ((al_vec_ref(visited, r) === 1n)) {
+      return xanSCcDisjointForest(tail(nodes), null, null, null, null, terms, pv, visited);
+    } else {
+      const tg = xanSDisjointTag(r, terms);
+      if ((tg === null)) {
+        return xanSCcDisjointForest(tail(nodes), null, null, null, null, terms, pv, visited);
+      } else {
+        const s0 = vecSet(new Array(al_idx(4n)).fill(null), head(tg), cons(r, tail(tg)));
+        return xanSCcDisjointForest(tail(nodes), pvecRef(pv, r), null, null, s0, terms, pv, u8VecSet(visited, r, 1n));
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict. */
+/** @param {readonly unknown[]} adj */
 function xanSCcCheckDisjoint(tids, terms, adj) {
-  if ((al_len(adj) === 0n)) {
+  const act = al_at(adj, 1n);
+  if ((act === null)) {
     return null;
   } else {
-    return xanSCcCheckDisjointList(mapKeys(adj), terms, adj);
-  }
-}
-
-/** Collect connected int pairs from CC to bridge into LIA */
-function xanSCcCollectIntEqsInner(id1, rest, terms, adj, acc) {
-  if ((rest === null)) {
-    return acc;
-  } else {
-    const id2 = head(rest);
-    if (al_truthy(xanTermIsIntP(id2, terms))) {
-      const pf = xanSCcFindProof(adj, id1, id2);
-      if ((!(pf === null))) {
-        return xanSCcCollectIntEqsInner(id1, tail(rest), terms, adj, cons([id1, id2, pf], acc));
+    const hit = xanSCcDisjointForest(act, null, null, null, null, terms, al_at(adj, 2n), new Uint8Array(al_idx(al_at(adj, 0n))).fill(Number(0n)));
+    if ((hit === null)) {
+      return null;
+    } else {
+      const pf = xanSCcFindProof(adj, head(hit), tail(hit));
+      if ((pf === null)) {
+        return null;
       } else {
-        return xanSCcCollectIntEqsInner(id1, tail(rest), terms, adj, acc);
+        return [sym("ctor-disjoint"), head(hit), tail(hit), pf];
       }
-    } else {
-      return xanSCcCollectIntEqsInner(id1, tail(rest), terms, adj, acc);
     }
   }
 }
 
-/** Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver. */
-function xanSCcCollectIntEqsList(tids, terms, adj, acc) {
-  if (((tids === null) || (tail(tids) === null))) {
-    return acc;
+/** Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component. */
+// local
+/** @param {bigint} root @param {bigint} cur @param {Uint8Array} visited @unique visited: !u8-vec */
+function xanSCcIntEqsForest(nodes, root, edges, cur, pf, qf, qb, terms, pv, visited, acc) {
+  if ((!(edges === null))) {
+    const e = head(edges);
+    const nxt = head(e);
+    const epf = tail(e);
+    if ((al_vec_ref(visited, nxt) === 1n)) {
+      return xanSCcIntEqsForest(nodes, root, tail(edges), cur, pf, qf, qb, terms, pv, visited, acc);
+    } else {
+      const npf = (al_eq(head(pf), sym("refl")) ? epf : [sym("trans"), cur, pf, epf]);
+      const nacc = (al_truthy(xanTermIsIntP(nxt, terms)) ? cons([root, nxt, npf], acc) : acc);
+      return xanSCcIntEqsForest(nodes, root, tail(edges), cur, pf, qf, cons(cons(nxt, npf), qb), terms, pv, u8VecSet(visited, nxt, 1n), nacc);
+    }
+  } else if ((!(qf === null))) {
+    const it = head(qf);
+    const ncur = head(it);
+    const npf = tail(it);
+    return xanSCcIntEqsForest(nodes, root, pvecRef(pv, ncur), ncur, npf, tail(qf), qb, terms, pv, visited, acc);
+  } else if ((!(qb === null))) {
+    const nf = reverse(qb);
+    const it = head(nf);
+    const ncur = head(it);
+    const npf = tail(it);
+    return xanSCcIntEqsForest(nodes, root, pvecRef(pv, ncur), ncur, npf, tail(nf), null, terms, pv, visited, acc);
+  } else if ((!(nodes === null))) {
+    const r = head(nodes);
+    if (((al_vec_ref(visited, r) === 1n) || (!(al_truthy(xanTermIsIntP(r, terms)))))) {
+      return xanSCcIntEqsForest(tail(nodes), root, null, cur, pf, null, null, terms, pv, visited, acc);
+    } else {
+      return xanSCcIntEqsForest(tail(nodes), r, pvecRef(pv, r), r, [sym("refl"), r], null, null, terms, pv, u8VecSet(visited, r, 1n), acc);
+    }
   } else {
-    const id1 = head(tids);
-    if (al_truthy(xanTermIsIntP(id1, terms))) {
-      return xanSCcCollectIntEqsList(tail(tids), terms, adj, xanSCcCollectIntEqsInner(id1, tail(tids), terms, adj, acc));
-    } else {
-      return xanSCcCollectIntEqsList(tail(tids), terms, adj, acc);
-    }
+    return acc;
   }
 }
 
-/** Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver. */
+/** Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver. */
+/** @param {readonly unknown[]} adj */
 function xanSCcCollectIntEqs(tids, terms, adj, acc) {
-  if ((al_len(adj) === 0n)) {
+  const act = al_at(adj, 1n);
+  if ((act === null)) {
     return acc;
   } else {
-    return xanSCcCollectIntEqsList(mapKeys(adj), terms, adj, acc);
+    return xanSCcIntEqsForest(act, 0n, null, 0n, null, null, null, terms, al_at(adj, 2n), new Uint8Array(al_idx(al_at(adj, 0n))).fill(Number(0n)), acc);
   }
 }
 
@@ -2736,13 +2878,21 @@ function xanSFindUnitEq(eqs, nlVars) {
   }
 }
 
+/** Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`. */
+// local
+/** @param {bigint} v @param {Uint8Array} nlv @returns {boolean} */
+function xanSNlVarP(v, nlv) {
+  return (al_bool((v >= 0n)) && (al_bool((v < al_len(nlv))) && al_bool((al_vec_ref(nlv, v) === 1n))));
+}
+
 /** Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination. */
+/** @param {Uint8Array} nlVars */
 function xanSPickUnitVar(cs, nlVars, best) {
   if ((cs === null)) {
     return best;
   } else {
     const p = head(cs);
-    if ((((tail(p) === 1n) || (tail(p) === -1n)) && (!nlVars.has(head(p))))) {
+    if ((((tail(p) === 1n) || (tail(p) === -1n)) && (!(al_truthy(xanSNlVarP(head(p), nlVars)))))) {
       if (((best === null) || (head(p) > head(best)))) {
         return xanSPickUnitVar(tail(cs), nlVars, p);
       } else {
@@ -3171,11 +3321,22 @@ function xanSBacksubInt(trace, asgn) {
   }
 }
 
+/** Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds. */
+// local
+/** @param {Uint8Array} v @param {bigint} i @unique v: !u8-vec, -> !u8-vec @returns {Uint8Array} */
+function xanSU8Mark(v, i) {
+  if (((i >= 0n) && (i < al_len(v)))) {
+    return u8VecSet(v, i, 1n);
+  } else {
+    return v;
+  }
+}
+
 /**
- * Single-pass classification of nonlinear terms:
+ * Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
  * (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
  */
-/** @param {XanIntlist} tids @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntlist} snl @param {XanIntlist} dnl @param {boolean} hasMul @param {XanIntuset} nlv @returns {readonly unknown[]} */
+/** @param {XanIntlist} tids @param {ReadonlyMap<bigint, unknown>} terms @param {XanIntlist} snl @param {XanIntlist} dnl @param {boolean} hasMul @param {Uint8Array} nlv @unique nlv: !u8-vec @returns {readonly unknown[]} */
 function xanSClassifyNlLoop(tids, terms, snl, dnl, hasMul, nlv) {
   if ((tids === null)) {
     return [reverse(snl), reverse(dnl), hasMul, nlv];
@@ -3187,19 +3348,19 @@ function xanSClassifyNlLoop(tids, terms, snl, dnl, hasMul, nlv) {
       const a = al_at(td, 1n);
       const b = al_at(td, 2n);
       const snl1 = ((a === b) ? cons(tid, snl) : snl);
-      const m1 = mapPut(nlv, tid, true);
-      const m2 = mapPut(m1, a, true);
-      const m3 = mapPut(m2, b, true);
+      const m1 = xanSU8Mark(nlv, tid); // !unique
+      const m2 = xanSU8Mark(m1, a); // !unique
+      const m3 = xanSU8Mark(m2, b); // !unique
       return xanSClassifyNlLoop(tail(tids), terms, snl1, cons(tid, dnl), true, m3);
     } else if (al_eq(tag, sym("fdiv"))) {
-      const m1 = mapPut(nlv, tid, true);
-      const m2 = mapPut(m1, al_at(td, 1n), true);
-      const m3 = mapPut(m2, al_at(td, 2n), true);
+      const m1 = xanSU8Mark(nlv, tid); // !unique
+      const m2 = xanSU8Mark(m1, al_at(td, 1n)); // !unique
+      const m3 = xanSU8Mark(m2, al_at(td, 2n)); // !unique
       return xanSClassifyNlLoop(tail(tids), terms, snl, cons(tid, dnl), hasMul, m3);
     } else if (al_eq(tag, sym("fmod"))) {
-      const m1 = mapPut(nlv, tid, true);
-      const m2 = mapPut(m1, al_at(td, 1n), true);
-      const m3 = mapPut(m2, al_at(td, 2n), true);
+      const m1 = xanSU8Mark(nlv, tid); // !unique
+      const m2 = xanSU8Mark(m1, al_at(td, 1n)); // !unique
+      const m3 = xanSU8Mark(m2, al_at(td, 2n)); // !unique
       return xanSClassifyNlLoop(tail(tids), terms, snl, dnl, hasMul, m3);
     } else if ((al_eq(tag, sym("fdiv-c")) || al_eq(tag, sym("fmod-c")))) {
       return xanSClassifyNlLoop(tail(tids), terms, cons(tid, snl), dnl, hasMul, nlv);
@@ -3210,8 +3371,9 @@ function xanSClassifyNlLoop(tids, terms, snl, dnl, hasMul, nlv) {
 }
 
 /** Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas. */
-function xanSClassifyNl(allTids, terms) {
-  return xanSClassifyNlLoop(allTids, terms, null, null, null, new Map());
+/** @param {bigint} nextId */
+function xanSClassifyNl(allTids, terms, nextId) {
+  return xanSClassifyNlLoop(allTids, terms, null, null, null, new Uint8Array(al_idx(((nextId > 0n) ? nextId : 1n))).fill(Number(0n)));
 }
 
 /**
@@ -3648,11 +3810,11 @@ function xanSAddAdjInts(ks, terms, m) {
 }
 
 /** Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing. */
-/** @param {readonly XanIntlist[]} buckets @param {readonly [bigint, bigint][]} hypsTne @param {ReadonlyMap<bigint, unknown>} adj @param {ReadonlyMap<bigint, unknown>} terms @returns {XanIntlist} */
+/** @param {readonly XanIntlist[]} buckets @param {readonly [bigint, bigint][]} hypsTne @param {readonly unknown[]} adj @param {ReadonlyMap<bigint, unknown>} terms @returns {XanIntlist} */
 function xanSCcRelevantInts(buckets, hypsTne, adj, terms) {
   const m0 = xanSAddBucketsIntArgs(buckets, terms, new Map());
   const m1 = xanSAddTneInts(hypsTne, terms, m0);
-  const m2 = ((al_len(adj) === 0n) ? m1 : xanSAddAdjInts(mapKeys(adj), terms, m1));
+  const m2 = ((al_at(adj, 1n) === null) ? m1 : xanSAddAdjInts(al_at(adj, 1n), terms, m1));
   return mapKeys(m2);
 }
 
@@ -3699,9 +3861,9 @@ function xanSCcAddLiaEqsLoop(tids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj,
  */
 function xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms) {
   const allTids = xanSCollectTidsLoop(nextId, null);
-  const nlInfo = xanSClassifyNl(allTids, terms);
+  const nlInfo = xanSClassifyNl(allTids, terms, nextId);
   const buckets = xanSCcBuildBuckets(allTids, terms);
-  const adj0 = xanSCcInitHyps(hypsTeq, new Map());
+  const adj0 = xanSCcInitHyps(hypsTeq, xanSAdjEmpty(nextId));
   const adj1 = xanSCcAddStructProjs(allTids, terms, adj0);
   const adj2 = xanSCcAddVecAxioms(allTids, allTids, hypsLe, hypsTeq, terms, nlInfo, adj1);
   const adj3 = xanSCcSaturateBuckets(buckets, terms, adj2, 5n);

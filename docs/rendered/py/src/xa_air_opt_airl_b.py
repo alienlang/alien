@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2739,6 +2739,24 @@ def xa_air_opt_l_sc_compact_loop(blocks, b, nb, rpo_num, blks_m, merged_m, absor
     else:
         return xa_air_opt_l_sc_compact_loop(blocks, al_wrap((b + 1)), nb, rpo_num, blks_m, merged_m, absorbed, next_id, acc, blkidx, id_map)
 
+# Fast O(|rpo| + attrs) pre-check: true iff `rpo` contains at least one non-entry, non-handler, non-abnormal block with
+# block parameters and incoming edges (necessary for `xa-air-opt-l-sc-find-elim` to inspect `mut-m` or eliminate any param).
+# local
+def xa_air_opt_l_sc_has_elim_blk_p(rpo, blocks, in_edges_m, abnormal_m) -> bool:
+    if (rpo is None):
+        return None
+    else:
+        b = head(rpo)
+        blk = al_vec_ref(blocks, b)
+        if ((not al_num_eq(b, 0)) and
+            pairp(xa_air_blk_params(blk)) and
+            (not (b in abnormal_m)) and
+            (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler"))) and
+            pairp(in_edges_m.get(b))):
+            return True
+        else:
+            return xa_air_opt_l_sc_has_elim_blk_p(tail(rpo), blocks, in_edges_m, abnormal_m)
+
 # Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 # and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 def xa_air_opt_l_simp_cfg_core(blocks, orig_blocks, blkidx, valtbl, rr_opt, has_hnd, has_hcase):
@@ -2763,8 +2781,15 @@ def xa_air_opt_l_simp_cfg_core(blocks, orig_blocks, blkidx, valtbl, rr_opt, has_
         rr1 = (rr if (rw is None) else xa_air_opt_blks_rpo_opt(bs, blkidx, None))
         rpo1 = head(rr1)
         rn1 = tail(rr1)
-        mut_m = xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl)
-        el = xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, mut_m, {}, {}, {})
+        has_el = xa_air_opt_l_sc_has_elim_blk_p(rpo1, bs, in_edges_m, abnormal_m)
+        el = (
+            [{}, {}, {}]
+            if (not al_truthy(has_el))
+            else (
+                lambda mut_m:
+                    xa_air_opt_l_sc_find_elim(rpo1, bs, orig_blocks, in_edges_m, abnormal_m, rn1, valtbl, mut_m, {}, {}, {})
+            )(xa_air_opt_l_sc_build_mut_set(orig_blocks, in_edges_m, valtbl))
+        )
         drop_m = nth(0, el)
         new_bp_m = nth(1, el)
         subst = nth(2, el)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3322,19 +3322,83 @@ def xal_emit_expr_list(xs, nf, int_vars, tenv, bvars, acc):
     else:
         return xal_emit_expr_list(tail(xs), nf, int_vars, tenv, bvars, cons(xal_emit_expr(head(xs), nf, int_vars, tenv, bvars), acc))
 
+# Appends `n` copies of string `s` onto `sb`.
+# local
+# !unique: sb: !strbuf, -> !strbuf
+def xal_sb_push_repeat(sb: Strbuf, s: str, n: int) -> Strbuf:
+    if (n <= 0):
+        return sb
+    else:
+        return xal_sb_push_repeat(strbuf_push_str_bang(sb, s), s, al_wrap((n - 1)))
+
+# Appends `n` copies of byte `b` onto `sb`.
+# local
+# !unique: sb: !strbuf, -> !strbuf
+def xal_sb_push_byte_rep(sb: Strbuf, b: int, n: int) -> Strbuf:
+    if (n <= 0):
+        return sb
+    else:
+        return xal_sb_push_byte_rep(strbuf_push_byte_bang(sb, b), b, al_wrap((n - 1)))
+
+# Tail-recursively appends ` <item>)` for each item in `items` onto `sb`.
+# local
+# !unique: sb: !strbuf
+def xal_fold_left_tail(items: list[str], sb: Strbuf) -> str:
+    if (items is None):
+        return strbuf_to_str(sb)
+    else:
+        sb1: Strbuf = strbuf_push_byte_bang(sb, 32)  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, head(items))  # !unique
+        sb3: Strbuf = strbuf_push_byte_bang(sb2, 41)  # !unique
+        return xal_fold_left_tail(tail(items), sb3)
+
 # Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 def xal_fold_left(op, items, acc):
     if (items is None):
         return acc
     else:
-        return xal_fold_left(op, tail(items), ("(" + op + " " + acc + " " + head(items) + ")"))
+        k = al_len(items)
+        pfx = ("(" + op + " ")
+        sb0: Strbuf = strbuf_new(al_wrap((al_len(acc) + al_wrap((k * al_wrap((al_len(pfx) + 16)))))))  # !unique
+        sb1: Strbuf = xal_sb_push_repeat(sb0, pfx, k)  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, acc)  # !unique
+        return xal_fold_left_tail(items, sb2)
+
+# Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens.
+# local
+# !unique: sb: !strbuf
+def xal_fold_right_emit(pfx: str, items: list[str], acc: str, k: int, sb: Strbuf) -> str:
+    if (items is None):
+        sb1: Strbuf = strbuf_push_str_bang(sb, acc)  # !unique
+        sb2: Strbuf = xal_sb_push_byte_rep(sb1, 41, k)  # !unique
+        return strbuf_to_str(sb2)
+    else:
+        sb1: Strbuf = strbuf_push_str_bang(sb, pfx)  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, head(items))  # !unique
+        sb3: Strbuf = strbuf_push_byte_bang(sb2, 32)  # !unique
+        return xal_fold_right_emit(pfx, tail(items), acc, al_wrap((k + 1)), sb3)
 
 # Right-folds a binary Lean function name (such as `aAppend`) over a reversed argument list.
 def xal_fold_right_rev(op, ritems, acc):
     if (ritems is None):
         return acc
     else:
-        return xal_fold_right_rev(op, tail(ritems), ("(" + op + " " + head(ritems) + " " + acc + ")"))
+        pfx = ("(" + op + " ")
+        return xal_fold_right_emit(pfx, reverse(ritems), acc, 0, strbuf_new(al_wrap((al_len(acc) + 128))))
+
+# Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens.
+# local
+# !unique: sb: !strbuf
+def xal_emit_progn_sb(exprs, nf, int_vars, tenv, bvars, k: int, sb: Strbuf) -> str:
+    if (tail(exprs) is None):
+        sb1: Strbuf = strbuf_push_str_bang(sb, xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars))  # !unique
+        sb2: Strbuf = xal_sb_push_byte_rep(sb1, 41, k)  # !unique
+        return strbuf_to_str(sb2)
+    else:
+        sb1: Strbuf = strbuf_push_str_bang(sb, "(let _ := ")  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars))  # !unique
+        sb3: Strbuf = strbuf_push_str_bang(sb2, "; ")  # !unique
+        return xal_emit_progn_sb(tail(exprs), nf, int_vars, tenv, bvars, al_wrap((k + 1)), sb3)
 
 # Emits sequential `progn`/`with-arena` expressions via chained Lean `let _ := ...;` bindings.
 def xal_emit_progn(exprs, nf, int_vars, tenv, bvars):
@@ -3343,7 +3407,21 @@ def xal_emit_progn(exprs, nf, int_vars, tenv, bvars):
     elif (tail(exprs) is None):
         return xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars)
     else:
-        return ("(let _ := " + xal_emit_expr(head(exprs), nf, int_vars, tenv, bvars) + "; " + xal_emit_progn(tail(exprs), nf, int_vars, tenv, bvars) + ")")
+        return xal_emit_progn_sb(exprs, nf, int_vars, tenv, bvars, 0, strbuf_new(128))
+
+# Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers.
+# local
+# !unique: sb: !strbuf
+def xal_emit_and_sb(args, nf, int_vars, tenv, bvars, k: int, sb: Strbuf) -> str:
+    if (tail(args) is None):
+        sb1: Strbuf = strbuf_push_str_bang(sb, xal_emit_expr(head(args), nf, int_vars, tenv, bvars))  # !unique
+        sb2: Strbuf = xal_sb_push_repeat(sb1, " else AVal.nil)", k)  # !unique
+        return strbuf_to_str(sb2)
+    else:
+        sb1: Strbuf = strbuf_push_str_bang(sb, "(if aTruth ")  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, xal_emit_expr(head(args), nf, int_vars, tenv, bvars))  # !unique
+        sb3: Strbuf = strbuf_push_str_bang(sb2, " then ")  # !unique
+        return xal_emit_and_sb(tail(args), nf, int_vars, tenv, bvars, al_wrap((k + 1)), sb3)
 
 # Emits short-circuiting `and` using `aTruth`, returning the final value or `AVal.nil`.
 def xal_emit_and(args, nf, int_vars, tenv, bvars):
@@ -3352,7 +3430,21 @@ def xal_emit_and(args, nf, int_vars, tenv, bvars):
     elif (tail(args) is None):
         return xal_emit_expr(head(args), nf, int_vars, tenv, bvars)
     else:
-        return ("(if aTruth " + xal_emit_expr(head(args), nf, int_vars, tenv, bvars) + " then " + xal_emit_and(tail(args), nf, int_vars, tenv, bvars) + " else AVal.nil)")
+        return xal_emit_and_sb(args, nf, int_vars, tenv, bvars, 0, strbuf_new(128))
+
+# Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens.
+# local
+# !unique: sb: !strbuf
+def xal_emit_or_sb(args, nf, int_vars, tenv, bvars, k: int, sb: Strbuf) -> str:
+    if (tail(args) is None):
+        sb1: Strbuf = strbuf_push_str_bang(sb, xal_emit_expr(head(args), nf, int_vars, tenv, bvars))  # !unique
+        sb2: Strbuf = xal_sb_push_byte_rep(sb1, 41, k)  # !unique
+        return strbuf_to_str(sb2)
+    else:
+        sb1: Strbuf = strbuf_push_str_bang(sb, "(let __xal_or := ")  # !unique
+        sb2: Strbuf = strbuf_push_str_bang(sb1, xal_emit_expr(head(args), nf, int_vars, tenv, bvars))  # !unique
+        sb3: Strbuf = strbuf_push_str_bang(sb2, "; if aTruth __xal_or then __xal_or else ")  # !unique
+        return xal_emit_or_sb(tail(args), nf, int_vars, tenv, bvars, al_wrap((k + 1)), sb3)
 
 # Emits short-circuiting `or`, binding each test to `__xal_or` so truthy operands evaluate once.
 def xal_emit_or(args, nf, int_vars, tenv, bvars):
@@ -3361,7 +3453,7 @@ def xal_emit_or(args, nf, int_vars, tenv, bvars):
     elif (tail(args) is None):
         return xal_emit_expr(head(args), nf, int_vars, tenv, bvars)
     else:
-        return ("(let __xal_or := " + xal_emit_expr(head(args), nf, int_vars, tenv, bvars) + "; if aTruth __xal_or then __xal_or else " + xal_emit_or(tail(args), nf, int_vars, tenv, bvars) + ")")
+        return xal_emit_or_sb(args, nf, int_vars, tenv, bvars, 0, strbuf_new(128))
 
 # Recognizes an unshadowed `t` cond clause as an unconditional fallback branch.
 def xal_emit_cond_default_p(test, int_vars, tenv, bvars):

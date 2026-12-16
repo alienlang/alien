@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 120 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 129 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2679,6 +2679,132 @@ export function xafDiscSortCands(xs: readonly (readonly unknown[])[]): readonly 
   return xafDiscMergeSort(xs, xafDiscCandBetterP);
 }
 
+/** True when candidate `a` ranks strictly worse than `b` (min-heap ordering with worst winner at root). */
+// local
+function xafDiscCandWorseP(a: readonly unknown[], b: readonly unknown[]): boolean {
+  return xafDiscCandBetterP(b, a);
+}
+
+/** Sift node `i` down within a size-`sz` min-heap `h` whose root holds the worst of the current top-k winners. */
+// local
+/** @unique h: (!vec vec), -> (!vec vec) */
+function xafDiscHeapSiftDown(h: readonly (readonly unknown[])[], i: bigint, sz: bigint): readonly (readonly unknown[])[] {
+  const l = al_wrap((al_wrap((i << 1n)) + 1n));
+  if ((l >= sz)) {
+    return h;
+  } else {
+    const r = al_wrap((l + 1n));
+    const w1 = (al_truthy(xafDiscCandWorseP(al_at(h, l), al_at(h, i))) ? l : i);
+    const w = (((r < sz) && al_truthy(xafDiscCandWorseP(al_at(h, r), al_at(h, w1)))) ? r : w1);
+    if ((w === i)) {
+      return h;
+    } else {
+      const vi = al_at(h, i);
+      const vw = al_at(h, w);
+      const h1: readonly (readonly unknown[])[] = vecSet(h, i, vw); // !unique
+      const h2: readonly (readonly unknown[])[] = vecSet(h1, w, vi); // !unique
+      return xafDiscHeapSiftDown(h2, w, sz);
+    }
+  }
+}
+
+/** Build a min-heap over `h[0..sz)` bottom-up in O(sz) time. */
+// local
+/** @unique h: (!vec vec), -> (!vec vec) */
+function xafDiscHeapify(h: readonly (readonly unknown[])[], i: bigint, sz: bigint): readonly (readonly unknown[])[] {
+  if ((i < 0n)) {
+    return h;
+  } else {
+    return xafDiscHeapify(xafDiscHeapSiftDown(h, i, sz), al_wrap((i - 1n)), sz);
+  }
+}
+
+/** Split up to `k` elements off the front of `xs`, returning `(values reversed-prefix rest)`. */
+// local
+function xafDiscSplitPrefix(xs: readonly (readonly unknown[])[], k: bigint, acc: readonly (readonly unknown[])[]): unknown {
+  if (((xs === null) || (k <= 0n))) {
+    return [acc, xs];
+  } else {
+    return xafDiscSplitPrefix(tail(xs), al_wrap((k - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Populate `!vec` `h` from index `i` with every element of `xs`. */
+// local
+/** @unique h: (!vec vec), -> (!vec vec) */
+function xafDiscFillHeap(xs: readonly (readonly unknown[])[], i: bigint, h: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
+  if ((xs === null)) {
+    return h;
+  } else {
+    return xafDiscFillHeap(tail(xs), al_wrap((i + 1n)), vecSet(h, i, head(xs)));
+  }
+}
+
+/** Stream remaining candidates `xs` past size-`k` min-heap `h`, replacing the worst winner only when beaten. */
+// local
+/** @unique h: (!vec vec), -> (!vec vec) */
+function xafDiscHeapScan(xs: readonly (readonly unknown[])[], k: bigint, h: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
+  if ((xs === null)) {
+    return h;
+  } else {
+    const x = head(xs);
+    if (al_truthy(xafDiscCandBetterP(x, al_at(h, 0n)))) {
+      return xafDiscHeapScan(tail(xs), k, xafDiscHeapSiftDown(vecSet(h, 0n, x), 0n, k));
+    } else {
+      return xafDiscHeapScan(tail(xs), k, h);
+    }
+  }
+}
+
+/** Drain min-heap `h` from worst to best so `acc` is built directly in descending best-first order. */
+// local
+/** @unique h: (!vec vec) */
+function xafDiscHeapDrain(h: readonly (readonly unknown[])[], sz: bigint, acc: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
+  if ((sz <= 0n)) {
+    return acc;
+  } else {
+    const top = al_at(h, 0n);
+    const last = al_wrap((sz - 1n));
+    if ((last === 0n)) {
+      return cons(top, acc);
+    } else {
+      const lv = al_at(h, last);
+      const h1: readonly (readonly unknown[])[] = vecSet(h, 0n, lv); // !unique
+      return xafDiscHeapDrain(xafDiscHeapSiftDown(h1, 0n, last), last, cons(top, acc));
+    }
+  }
+}
+
+/** Single-pass O(N) best-candidate scan for the `k = 1` fast path. */
+// local
+function xafDiscBestOne(xs: readonly (readonly unknown[])[], best: readonly unknown[]): readonly unknown[] {
+  if ((xs === null)) {
+    return best;
+  } else {
+    const x = head(xs);
+    return xafDiscBestOne(tail(xs), (al_truthy(xafDiscCandBetterP(x, best)) ? x : best));
+  }
+}
+
+/** Select the top `k` candidates in exact `xaf-disc-cand-better-p` order without sorting all inputs. */
+export function xafDiscTopCands(xs: readonly (readonly unknown[])[], k: bigint): readonly (readonly unknown[])[] {
+  if (((xs === null) || (k <= 0n))) {
+    return null;
+  } else if ((k === 1n)) {
+    return [xafDiscBestOne(tail(xs), head(xs))];
+  } else {
+    const [pfxRev, rest] = xafDiscSplitPrefix(xs, k, null);
+    if ((rest === null)) {
+      return xafDiscSortCands(reverse(pfxRev));
+    } else {
+      const h0: readonly (readonly unknown[])[] = xafDiscFillHeap(pfxRev, 0n, new Array(al_idx(k)).fill(head(pfxRev))); // !unique
+      const h1: readonly (readonly unknown[])[] = xafDiscHeapify(h0, al_wrap(((k >> 1n) - 1n)), k); // !unique
+      const h2: readonly (readonly unknown[])[] = xafDiscHeapScan(rest, k, h1); // !unique
+      return xafDiscHeapDrain(h2, k, null);
+    }
+  }
+}
+
 /** Take the top-N highest-ranked items from a list. */
 export function xafDiscTakeLoop<A>(xs: readonly A[], n: bigint, acc: readonly A[]): readonly A[] {
   if (((xs === null) || (n <= 0n))) {
@@ -2745,8 +2871,7 @@ export function xafDiscoverSources(srcPairs: readonly [string, string][], dcfg: 
     } else {
       const [siteIdx, bmap, bkeys] = xafDiscIndexSites(sites, scopedP, new Map(), new Map(), null);
       const rawCands = xafDiscEvalBuckets(bkeys, bmap, siteIdx, minGain, scopedP, new Map(), null);
-      const sorted = xafDiscSortCands(rawCands);
-      const top = xafDiscTakeLoop(sorted, maxCnt, null);
+      const top = xafDiscTopCands(rawCands, maxCnt);
       const mode = (al_truthy(scopedP) ? "--discover-higher-order" : "--discover-macros");
       const hdr = (";; alien-fmt " + mode + ": " + al_str(xafListLen(top)) + " candidate(s) (files=" + al_str(xafListLen(srcPairs)) + " min_gain=" + al_str(minGain) + " max=" + al_str(maxCnt) + ")");
       const out = (hdr + xafDiscFormatCands(top, prefix, 1n, 1n, used, null));

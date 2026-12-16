@@ -156,13 +156,13 @@
          "nblocks" (opt-int m "--nblocks" 1 1048576) "tmax" (opt-int m "--tmax" 1 2048)
          "env" (list->vec (launch-env engine)) "launch" (launch-cmd m engine))))
 
-;; Converts a list to a vector.
-(def- list->vec ((xs (list str))) -> any
-  (lv-go xs (vec)))
+;; Converts a list of strings to a flat vector in O(N) time using a single preallocated `!vec`.
+(def- list->vec ((xs (list str))) -> (vec str)
+  (if (null xs) (vec) (lv-fill xs 0 (vec-make (len xs) ""))))
 
-;; Tail helper of list->vec.
-(def- lv-go ((xs (list str)) (acc any)) -> any
-  (if (null xs) acc (lv-go (cdr xs) (vec-push acc (car xs)))))
+;; Tail helper filling preallocated `(!vec str)` slots 0..N-1 in place.
+(def- lv-fill ((xs (list str)) (i i64) (out (!vec str))) -> (vec str)
+  (if (null xs) out (lv-fill (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
 
 ;; Prints the plan in human-readable form.
 (def- print-plan ((pm any) (info any)) -> bool !io

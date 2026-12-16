@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 52 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -320,21 +320,219 @@ export function xalAsFreshSlots(slots: readonly [string, string][], live: Readon
   }
 }
 
-/** Formats an indented block by prefixing `pad` to every line of `s`. */
-export function xalAsIndent(s: string, pad: string): string {
-  return xalAsIndentLoop(s, 0n, al_len(s), pad, [pad]);
+/** Advances index `i` past a maximal contiguous run of Lean identifier bytes in `src`. */
+// local
+function xalAsScanIdentEnd(src: string, slen: bigint, i: bigint): bigint {
+  if (((i < slen) && al_truthy(xalAsIdentByteP(al_at(src, i))))) {
+    return xalAsScanIdentEnd(src, slen, al_wrap((i + 1n)));
+  } else {
+    return i;
+  }
 }
 
-/** Tail-recursively inserts `pad` after each newline in `s`. */
+/** Collects all whole-token Lean identifiers occurring outside double-quoted strings in `src` into `acc`. */
 // local
-function xalAsIndentLoop(s: string, i: bigint, n: bigint, pad: string, acc: readonly string[]): string {
-  const hit = bytesFindByte(s, i, 10n);
-  if ((hit < 0n)) {
-    return bytesConcat(reverse(cons(al_sub(s, i, n), acc)));
-  } else if ((al_wrap((hit + 1n)) === n)) {
-    return bytesConcat(reverse(cons(al_sub(s, i, n), acc)));
+function xalAsCollectIdentsLoop(src: string, slen: bigint, i: bigint, inStr: boolean, acc: ReadonlyMap<string, boolean>): ReadonlyMap<string, boolean> {
+  if ((i >= slen)) {
+    return acc;
   } else {
-    return xalAsIndentLoop(s, al_wrap((hit + 1n)), n, pad, cons(pad, cons(al_sub(s, i, al_wrap((hit + 1n))), acc)));
+    const c = al_at(src, i);
+    if (al_truthy(inStr)) {
+      if ((c === 92n)) {
+        return xalAsCollectIdentsLoop(src, slen, al_wrap((i + 2n)), true, acc);
+      } else if ((c === 34n)) {
+        return xalAsCollectIdentsLoop(src, slen, al_wrap((i + 1n)), null, acc);
+      } else {
+        return xalAsCollectIdentsLoop(src, slen, al_wrap((i + 1n)), true, acc);
+      }
+    } else if ((c === 34n)) {
+      return xalAsCollectIdentsLoop(src, slen, al_wrap((i + 1n)), true, acc);
+    } else if (al_truthy(xalAsIdentByteP(c))) {
+      const j = xalAsScanIdentEnd(src, slen, al_wrap((i + 1n)));
+      const tok = al_sub(src, i, j);
+      const acc2 = (acc.has(tok) ? acc : mapPut(acc, tok, true));
+      return xalAsCollectIdentsLoop(src, slen, j, null, acc2);
+    } else {
+      return xalAsCollectIdentsLoop(src, slen, al_wrap((i + 1n)), null, acc);
+    }
+  }
+}
+
+/** Returns `nm` when present in `used`, else `"_"` to suppress unused-variable warnings. */
+// local
+function xalAsBlankFromSet(nm: string, used: ReadonlyMap<string, boolean>): string {
+  if (((al_len(nm) > 0n) && (!(al_equal(nm, "_"))) && used.has(nm))) {
+    return nm;
+  } else {
+    return "_";
+  }
+}
+
+/** Appends `n` closing parentheses onto `sb`. */
+// local
+/** @unique sb: !strbuf, -> !strbuf */
+function xalAsPushRparens(sb: Strbuf, n: bigint): Strbuf {
+  if ((n <= 0n)) {
+    return sb;
+  } else {
+    return xalAsPushRparens(strbufPushByteBang(sb, 41n), al_wrap((n - 1n)));
+  }
+}
+
+/** Tail-recursively formats a right-nested Lean tuple pattern into `sb`, blanking names absent from `used`. */
+// local
+/** @unique sb: !strbuf */
+function xalAsTuplePatSb(vs: readonly string[], used: ReadonlyMap<string, boolean>, opens: bigint, sb: Strbuf): string {
+  if ((tail(vs) === null)) {
+    const sb1: Strbuf = strbufPushStrBang(sb, xalAsBlankFromSet(head(vs), used)); // !unique
+    const sb2: Strbuf = xalAsPushRparens(sb1, opens); // !unique
+    return strbufToStr(sb2);
+  } else {
+    const sb1: Strbuf = strbufPushByteBang(sb, 40n); // !unique
+    const sb2: Strbuf = strbufPushStrBang(sb1, xalAsBlankFromSet(head(vs), used)); // !unique
+    const sb3: Strbuf = strbufPushStrBang(sb2, ", "); // !unique
+    return xalAsTuplePatSb(tail(vs), used, al_wrap((opens + 1n)), sb3);
+  }
+}
+
+/** Formats a right-nested Lean pattern tuple blanking any variable absent from `used`. */
+// local
+function xalAsTuplePatSet(vs: readonly string[], used: ReadonlyMap<string, boolean>): string {
+  if ((vs === null)) {
+    return "_";
+  } else if ((tail(vs) === null)) {
+    return xalAsBlankFromSet(head(vs), used);
+  } else {
+    return xalAsTuplePatSb(vs, used, 0n, strbufNew(64n));
+  }
+}
+
+/** Appends `n` ASCII space bytes onto `sb` in 64-byte chunks. */
+// local
+/** @unique sb: !strbuf, -> !strbuf */
+function xalAsPushSpaces(sb: Strbuf, n: bigint): Strbuf {
+  const sp64 = "                                                                ";
+  if ((n <= 0n)) {
+    return sb;
+  } else if ((n >= 64n)) {
+    return xalAsPushSpaces(strbufPushStrBang(sb, sp64), al_wrap((n - 64n)));
+  } else {
+    return strbufPushSliceBang(sb, sp64, 0n, n);
+  }
+}
+
+/** Tail-recursively appends `s[i..n)` into `sb`, inserting `sp` spaces after every internal newline. */
+// local
+/** @unique sb: !strbuf, -> !strbuf */
+function xalAsPushIndentedLoop(sb: Strbuf, s: string, i: bigint, n: bigint, sp: bigint): Strbuf {
+  const hit = bytesFindByte(s, i, 10n);
+  if (((hit < 0n) || (al_wrap((hit + 1n)) === n))) {
+    return strbufPushSliceBang(sb, s, i, n);
+  } else {
+    const sb1: Strbuf = strbufPushSliceBang(sb, s, i, al_wrap((hit + 1n))); // !unique
+    const sb2: Strbuf = xalAsPushSpaces(sb1, sp); // !unique
+    return xalAsPushIndentedLoop(sb2, s, al_wrap((hit + 1n)), n, sp);
+  }
+}
+
+/** Appends `s` into `sb` with `sp` leading spaces on its first line and after every internal newline. */
+// local
+/** @unique sb: !strbuf, -> !strbuf */
+function xalAsPushIndented(sb: Strbuf, s: string, sp: bigint): Strbuf {
+  if ((sp <= 0n)) {
+    return strbufPushStrBang(sb, s);
+  } else {
+    return xalAsPushIndentedLoop(xalAsPushSpaces(sb, sp), s, 0n, al_len(s), sp);
+  }
+}
+
+/** Tail-recursively appends `s[i..n)` into `sb`, inserting `pad` after every internal newline. */
+// local
+/** @unique sb: !strbuf */
+function xalAsIndentSb(sb: Strbuf, s: string, i: bigint, n: bigint, pad: string): string {
+  const hit = bytesFindByte(s, i, 10n);
+  if (((hit < 0n) || (al_wrap((hit + 1n)) === n))) {
+    return strbufToStr(strbufPushSliceBang(sb, s, i, n));
+  } else {
+    const sb1: Strbuf = strbufPushSliceBang(sb, s, i, al_wrap((hit + 1n))); // !unique
+    const sb2: Strbuf = strbufPushStrBang(sb1, pad); // !unique
+    return xalAsIndentSb(sb2, s, al_wrap((hit + 1n)), n, pad);
+  }
+}
+
+/** Formats an indented block by prefixing `pad` to every line of `s`. */
+export function xalAsIndent(s: string, pad: string): string {
+  const n = al_len(s);
+  return xalAsIndentSb(strbufPushStrBang(strbufNew(al_wrap((n + al_len(pad)))), pad), s, 0n, n, pad);
+}
+
+/** Builds `(cons header-str adds-indent-p)` for one step against the live `used` identifier set, or `(cons "" nil)` for unknown tags. */
+// local
+function xalAsStepHeader(st: readonly unknown[], used: ReadonlyMap<string, boolean>): [string, boolean] {
+  const tag = al_at(st, 0n);
+  if (al_eq(tag, sym("let-val"))) {
+    return cons(
+      ("let " + xalAsBlankFromSet(al_at(st, 1n), used) + " : " + al_at(st, 2n) + " := " + al_at(st, 3n) + "\n"),
+      null
+    );
+  } else if (al_eq(tag, sym("let-tuple"))) {
+    return cons(("let " + xalAsTuplePatSet(al_at(st, 1n), used) + " := " + al_at(st, 2n) + "\n"), null);
+  } else if (al_eq(tag, sym("opt-val"))) {
+    return cons(
+      ("match " + al_at(st, 2n) + " with\n" + "| none => SRes.trap " + al_at(st, 3n) + "\n" + "| some " + xalAsBlankFromSet(al_at(st, 1n), used) + " =>\n"),
+      true
+    );
+  } else if (al_eq(tag, sym("opt-pair"))) {
+    return cons(
+      ("match " + al_at(st, 3n) + " with\n" + "| none => SRes.trap " + al_at(st, 4n) + "\n" + "| some (" + xalAsBlankFromSet(al_at(st, 1n), used) + ", " + xalAsBlankFromSet(al_at(st, 2n), used) + ") =>\n"),
+      true
+    );
+  } else if (al_eq(tag, sym("sres-sub"))) {
+    return cons(
+      ("match " + al_at(st, 3n) + " with\n" + "| SRes.trap ms_t => SRes.trap ms_t\n" + "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n" + "| SRes.ok " + xalAsBlankFromSet(al_at(st, 1n), used) + " " + xalAsTuplePatSet(al_at(st, 2n), used) + " =>\n"),
+      true
+    );
+  } else if (al_eq(tag, sym("sres-call"))) {
+    return cons(
+      ("match " + al_at(st, 1n) + " with\n" + "| SRes.trap " + al_at(st, 3n) + " => SRes.trap " + al_at(st, 4n) + "\n" + "| SRes.outOfFuel " + al_at(st, 5n) + " => SRes.outOfFuel " + al_at(st, 6n) + "\n" + "| SRes.ok " + xalAsBlankFromSet(al_at(st, 2n), used) + " " + xalAsTuplePatSet(al_at(st, 7n), used) + " =>\n"),
+      true
+    );
+  } else {
+    return cons("", null);
+  }
+}
+
+/** Resolves innermost-first `steps` into outermost-first `(header . adds-indent-p)` items while accumulating used identifiers. */
+// local
+function xalAsResolveSteps(steps: readonly (readonly unknown[])[], used: ReadonlyMap<string, boolean>, acc: readonly [string, boolean][]): readonly [string, boolean][] {
+  if ((steps === null)) {
+    return acc;
+  } else {
+    const item = xalAsStepHeader(head(steps), used);
+    const hdr = item[0];
+    if ((al_len(hdr) === 0n)) {
+      return xalAsResolveSteps(tail(steps), used, acc);
+    } else {
+      return xalAsResolveSteps(tail(steps), xalAsCollectIdentsLoop(hdr, al_len(hdr), 0n, null, used), cons(item, acc));
+    }
+  }
+}
+
+/** Emits outermost-first step headers and final `body` into `sb` directly at each line's exact indentation depth. */
+// local
+/** @unique sb: !strbuf */
+function xalAsEmitStepsSb(items: readonly [string, boolean][], depth: bigint, body: string, sb: Strbuf): string {
+  if ((items === null)) {
+    if ((al_len(body) === 0n)) {
+      return strbufToStr(sb);
+    } else {
+      return strbufToStr(xalAsPushIndented(sb, body, al_wrap((depth * 2n))));
+    }
+  } else {
+    const it = head(items);
+    const sb1: Strbuf = xalAsPushIndented(sb, it[0], al_wrap((depth * 2n))); // !unique
+    const nd = (al_truthy(it[1]) ? al_wrap((depth + 1n)) : depth);
+    return xalAsEmitStepsSb(tail(items), nd, body, sb1);
   }
 }
 
@@ -343,10 +541,13 @@ export function xalAsWrapSteps(steps: readonly (readonly unknown[])[], body: str
   if ((steps === null)) {
     return body;
   } else {
-    const st = head(steps);
-    const tag = al_at(st, 0n);
-    const next = (al_eq(tag, sym("let-val")) ? ("let " + xalAsBlankUnused(al_at(st, 1n), body) + " : " + al_at(st, 2n) + " := " + al_at(st, 3n) + "\n" + body) : (al_eq(tag, sym("let-tuple")) ? ("let " + xalAsTuplePat(al_at(st, 1n), body) + " := " + al_at(st, 2n) + "\n" + body) : (al_eq(tag, sym("opt-val")) ? ("match " + al_at(st, 2n) + " with\n" + "| none => SRes.trap " + al_at(st, 3n) + "\n" + "| some " + xalAsBlankUnused(al_at(st, 1n), body) + " =>\n" + xalAsIndent(body, "  ")) : (al_eq(tag, sym("opt-pair")) ? ("match " + al_at(st, 3n) + " with\n" + "| none => SRes.trap " + al_at(st, 4n) + "\n" + "| some (" + xalAsBlankUnused(al_at(st, 1n), body) + ", " + xalAsBlankUnused(al_at(st, 2n), body) + ") =>\n" + xalAsIndent(body, "  ")) : (al_eq(tag, sym("sres-sub")) ? ("match " + al_at(st, 3n) + " with\n" + "| SRes.trap ms_t => SRes.trap ms_t\n" + "| SRes.outOfFuel ms_o => SRes.outOfFuel ms_o\n" + "| SRes.ok " + xalAsBlankUnused(al_at(st, 1n), body) + " " + xalAsTuplePat(al_at(st, 2n), body) + " =>\n" + xalAsIndent(body, "  ")) : (al_eq(tag, sym("sres-call")) ? ("match " + al_at(st, 1n) + " with\n" + "| SRes.trap " + al_at(st, 3n) + " => SRes.trap " + al_at(st, 4n) + "\n" + "| SRes.outOfFuel " + al_at(st, 5n) + " => SRes.outOfFuel " + al_at(st, 6n) + "\n" + "| SRes.ok " + xalAsBlankUnused(al_at(st, 2n), body) + " " + xalAsTuplePat(al_at(st, 7n), body) + " =>\n" + xalAsIndent(body, "  ")) : body))))));
-    return xalAsWrapSteps(tail(steps), next);
+    const used = xalAsCollectIdentsLoop(body, al_len(body), 0n, null, new Map());
+    const items = xalAsResolveSteps(steps, used, null);
+    if ((items === null)) {
+      return body;
+    } else {
+      return xalAsEmitStepsSb(items, 0n, body, strbufNew(al_wrap((al_len(body) + 256n))));
+    }
   }
 }
 

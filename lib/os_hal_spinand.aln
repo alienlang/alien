@@ -305,9 +305,13 @@
   ;; 2. Read-only frame builders and inner SPI delegation
   ;; ---------------------------------------------------------------------------
 
-  ;; Build a string of n zero dummy bytes.
-  (def- zero-pad ((n i64) (acc str)) -> str
-    (if (fx<= n 0) acc (zero-pad (fx- n 1) (cat acc (bytes-byte 0)))))
+  ;; Fill n zero bytes into an affine strbuf.
+  (def- zero-pad-loop ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zero-pad-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Build a string of n zero dummy bytes in O(n) via one pre-sized affine strbuf.
+  (def- zero-pad ((n i64)) -> str
+    (if (fx<= n 0) "" (zero-pad-loop n (strbuf-new n))))
 
   ;; Build Get Feature frame (0x0F reg 0x00).
   (def- get-feat-frame ((reg i64)) -> str
@@ -333,7 +337,7 @@
            (bytes-byte (fxand (fxshr c2 8) 255))
            (bytes-byte (fxand c2 255))
            (bytes-byte 0)
-           (zero-pad dlen ""))))
+           (zero-pad dlen))))
 
   ;; Build outer 35-word state vector: [0]=op [1..16]=spi-cfg [17..22]=inner-spi [23..30]=a..h
   ;; [31]=aid/ppe [32]=gen/start-eblk [33]=cfg-check-pk [34]=chunk-len.
@@ -616,7 +620,7 @@
       (if (fx= ph 0)
         (match ev
           ((ht/EvStart)
-           (start-spi 20 ws 0 0 0 0 0 0 0 0 "" (cat (bytes-byte (SPINAND-OP-RDID)) (zero-pad 4 ""))))
+           (start-spi 20 ws 0 0 0 0 0 0 0 0 "" (cat (bytes-byte (SPINAND-OP-RDID)) (zero-pad 4))))
           (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
         (let ((r (step-inner-spi st ws ev)))
           (if (not (ht/drvstep-done r))

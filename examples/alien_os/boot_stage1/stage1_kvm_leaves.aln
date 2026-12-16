@@ -315,9 +315,9 @@
 (def xa-bpk-s1-a64-flat (fns)
   (if (null fns) nil (append (car fns) (xa-bpk-s1-a64-flat (cdr fns)))))
 
-;; Emit n zero bytes using pure tail recursion.
-(def xa-bpk-s1-zero-pad (n sb)
-  (if (<= n 0) (strbuf-to-str sb) (xa-bpk-s1-zero-pad (- n 1) (strbuf-push-byte! sb 0))))
+;; Emit n zero bytes using pure tail recursion into a linear !strbuf.
+(def xa-bpk-s1-zero-pad ((n i64) (sb !strbuf))
+  (if (fx<= n 0) (strbuf-to-str sb) (xa-bpk-s1-zero-pad (fx- n 1) (strbuf-push-byte! sb 0))))
 
 ;; Little-endian u16 byte string.
 (def xa-bpk-s1-u16 (v)

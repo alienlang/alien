@@ -26,11 +26,21 @@
   (def- vec-has-id ((v (vec i64)) (id i64) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil) ((fx= (vec-ref v i) id) t) (t (vec-has-id v id (fx+ i 1) n))))
 
-  ;; Remove first occurrence of id from vector v.
-  (def- vec-rem-id ((v (vec i64)) (id i64) (i i64) (n i64) (acc (vec i64))) -> (vec i64)
-    (if (fx>= i n) acc
+  ;; Fill a pre-sized affine i64 vector backwards from a reversed list in O(n) and O(1) stack.
+  (def- rev-i64-to-vec-fill ((xs (list i64)) (i i64) (v (!vec i64))) -> (vec i64)
+    (if (null xs) v (rev-i64-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+
+  ;; Materialize a reversed i64 list into a forward-ordered flat vector in one allocation.
+  (def- rev-i64-to-vec ((xs (list i64))) -> (vec i64)
+    (if (null xs) (vec)
+      (let ((n (len xs)))
+        (rev-i64-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
+
+  ;; Remove all occurrences of id from vector v in O(n) via reverse list + single vector fill.
+  (def- vec-rem-id ((v (vec i64)) (id i64) (i i64) (n i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= i n) (rev-i64-to-vec acc)
       (let ((x (vec-ref v i)))
-        (vec-rem-id v id (fx+ i 1) n (if (fx= x id) acc (vec-push acc x))))))
+        (vec-rem-id v id (fx+ i 1) n (if (fx= x id) acc (cons x acc))))))
 
   ;; Return the last reserved still item-id in resv, or 0 when no stills have been reserved yet.
   (def- last-reserved-seq ((resv (vec i64))) -> i64
@@ -440,7 +450,7 @@
                                    (fxand merged 15) (fxand (fxshr merged 4) 15) (fxand (fxshr merged 8) 63)
                                    (acc/domainstate-slot-count dom-st)))
                            (resv1 (if (fx= kind (st/SENSOR-CAMERA))
-                                    (vec-rem-id resv (st/sampleidentity-item-id id) 0 (vec-len resv) (vec))
+                                    (vec-rem-id resv (st/sampleidentity-item-id id) 0 (vec-len resv) nil)
                                     resv))
                            (blks1 (if (fx= kind (st/SENSOR-MIC)) (st/max2 0 (fx- (st/mediasession-blocks-left s) 1))
                                     (st/mediasession-blocks-left s)))

@@ -453,35 +453,126 @@
 (def- rev-append-rows ((rev-pre (list dbt/DbRow)) (tail (list dbt/DbRow))) -> (list dbt/DbRow)
   (if (null rev-pre) tail (rev-append-rows (cdr rev-pre) (cons (car rev-pre) tail))))
 
-;; Tail-recursively insert post row r into sorted list by col-idx (desc or asc) with O(1) Wasm32 stack.
-(def- sort-posts-ins-go ((r dbt/DbRow) (xs (list dbt/DbRow)) (col-idx i64) (desc bool) (pre (list dbt/DbRow)))
-    -> (list dbt/DbRow)
+;; Push up to n leading rows onto reversed output acc when one side of a bounded merge finishes.
+(def- push-run-rows ((xs (list dbt/DbRow)) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (or (fx<= n 0) (null xs)) acc (push-run-rows (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Advance past up to n rows to locate the next bottom-up run boundary without copying.
+(def- drop-run-rows ((xs (list dbt/DbRow)) (n i64)) -> (list dbt/DbRow)
+  (if (or (fx<= n 0) (null xs)) xs (drop-run-rows (cdr xs) (fx- n 1))))
+
+;; Stably merge two adjacent sorted runs by col-idx (left wins ties to preserve input order).
+(def- merge-run-rows ((xs (list dbt/DbRow)) (ys (list dbt/DbRow)) (nx i64) (ny i64)
+                      (col i64) (desc bool) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (cond
+    ((or (fx<= nx 0) (null xs)) (push-run-rows ys ny acc))
+    ((or (fx<= ny 0) (null ys)) (push-run-rows xs nx acc))
+    (t
+     (let* ((kx (row-int (car xs) col))
+            (ky (row-int (car ys) col))
+            (take-x (if desc (fx>= kx ky) (fx<= kx ky))))
+       (if take-x
+         (merge-run-rows (cdr xs) ys (fx- nx 1) ny col desc (cons (car xs) acc))
+         (merge-run-rows xs (cdr ys) nx (fx- ny 1) col desc (cons (car ys) acc)))))))
+
+;; Run one bottom-up merge pass over width-w runs, leaving output reversed in acc.
+(def- merge-pass-rows ((xs (list dbt/DbRow)) (w i64) (col i64) (desc bool)
+                       (acc (list dbt/DbRow))) -> (list dbt/DbRow)
   (if (null xs)
-    (rev-append-rows pre (list r))
-    (let* ((a (row-int r col-idx))
-           (b (row-int (car xs) col-idx))
-           (before (if desc (fx> a b) (fx< a b))))
-      (if before
-        (rev-append-rows pre (cons r xs))
-        (sort-posts-ins-go r (cdr xs) col-idx desc (cons (car xs) pre))))))
+    acc
+    (let ((ys (drop-run-rows xs w)))
+      (merge-pass-rows (drop-run-rows ys w) w col desc (merge-run-rows xs ys w w col desc acc)))))
 
-;; Insert post row r into sorted list by col-idx (desc or asc).
-(def- sort-posts-ins ((r dbt/DbRow) (xs (list dbt/DbRow)) (col-idx i64) (desc bool)) -> (list dbt/DbRow)
-  (sort-posts-ins-go r xs col-idx desc nil))
+;; Double run width until one run spans all n rows in O(N log N) time and O(1) Wasm32 stack.
+(def- merge-rounds-rows ((xs (list dbt/DbRow)) (w i64) (n i64) (col i64) (desc bool)) -> (list dbt/DbRow)
+  (if (fx>= w n)
+    xs
+    (merge-rounds-rows (rev-append-rows (merge-pass-rows xs w col desc nil) nil) (fx* w 2) n col desc)))
 
-;; Insertion-sort loop for post rows by col-idx.
-(def- sort-posts-loop ((xs (list dbt/DbRow)) (col i64) (desc bool) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-  (if (null xs) acc (sort-posts-loop (cdr xs) col desc (sort-posts-ins (car xs) acc col desc))))
+;; Heap entry carrying sort key, original 0-based position for exact tie-breaking, and post row.
+(struct HeapItem (key i64) (idx i64) (row dbt/DbRow))
 
-;; Sort post rows by sort mode ("newest", "top-likes", or "oldest").
+;; True iff candidate (ka, ia) precedes (kb, ib) under (desc) with exact stable tie-breaking.
+(def- heap-better-p ((ka i64) (ia i64) (kb i64) (ib i64) (desc bool)) -> bool
+  (if desc
+    (or (fx> ka kb) (and (fx= ka kb) (fx< ia ib)))
+    (or (fx< ka kb) (and (fx= ka kb) (fx< ia ib)))))
+
+;; Sift element at index i up toward root 0 in a worst-at-root binary heap on linear !vec.
+(def- heap-sift-up ((h (!vec HeapItem)) (i i64) (desc bool)) -> (!vec HeapItem)
+  (if (fx<= i 0)
+    h
+    (let* ((p (fxshr (fx- i 1) 1))
+           (ci (at h i))
+           (pi (at h p)))
+      (if (heap-better-p (heapitem-key pi) (heapitem-idx pi) (heapitem-key ci) (heapitem-idx ci) desc)
+        (heap-sift-up (vec-set (vec-set h i pi) p ci) p desc)
+        h))))
+
+;; Sift element at index i down within h[0..sz) in a worst-at-root binary heap on linear !vec.
+(def- heap-sift-down ((h (!vec HeapItem)) (i i64) (sz i64) (desc bool)) -> (!vec HeapItem)
+  (let ((l (fx+ (fxshl i 1) 1)))
+    (if (fx>= l sz)
+      h
+      (let* ((r (fx+ l 1))
+             (cur (at h i))
+             (li (at h l))
+             (w0 (if (heap-better-p (heapitem-key cur) (heapitem-idx cur) (heapitem-key li) (heapitem-idx li) desc) l i))
+             (wi (at h w0))
+             (w (if (and (fx< r sz)
+                         (let ((ri (at h r)))
+                           (heap-better-p (heapitem-key wi) (heapitem-idx wi) (heapitem-key ri) (heapitem-idx ri) desc)))
+                  r
+                  w0)))
+        (if (fx= w i)
+          h
+          (let ((wv (at h w)))
+            (heap-sift-down (vec-set (vec-set h i wv) w cur) w sz desc)))))))
+
+;; Drain a worst-at-root binary heap of size sz into an ordered post list in O(sz log sz) time.
+(def- heap-pop-all ((h (!vec HeapItem)) (sz i64) (desc bool) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx<= sz 0)
+    acc
+    (let* ((top (at h 0))
+           (acc1 (cons (heapitem-row top) acc))
+           (last-i (fx- sz 1)))
+      (if (fx<= last-i 0)
+        acc1
+        (let ((last-v (at h last-i)))
+          (heap-pop-all (heap-sift-down (vec-set h 0 last-v) 0 last-i desc) last-i desc acc1))))))
+
+;; Stream rows into a bounded size-lim worst-at-root heap in O(N log lim) worst-case time.
+(def- heap-fill ((xs (list dbt/DbRow)) (col i64) (desc bool) (idx i64) (lim i64)
+                 (h (!vec HeapItem))) -> (list dbt/DbRow)
+  (if (null xs)
+    (heap-pop-all h (if (fx< idx lim) idx lim) desc nil)
+    (let* ((r (car xs))
+           (k (row-int r col)))
+      (if (fx< idx lim)
+        (heap-fill (cdr xs) col desc (fx+ idx 1) lim
+                   (heap-sift-up (vec-set h idx (make-heapitem k idx r)) idx desc))
+        (let ((rt (at h 0)))
+          (if (heap-better-p k idx (heapitem-key rt) (heapitem-idx rt) desc)
+            (heap-fill (cdr xs) col desc (fx+ idx 1) lim
+                       (heap-sift-down (vec-set h 0 (make-heapitem k idx r)) 0 lim desc))
+            (heap-fill (cdr xs) col desc (fx+ idx 1) lim h)))))))
+
+;; Sort post rows by sort mode ("newest", "top-likes", or "oldest") in O(N log N) time.
 (def- sort-posts ((rows (list dbt/DbRow)) (mode str)) -> (list dbt/DbRow)
   (let ((col (if (equal mode "top-likes") 5 6))
         (desc (not (equal mode "oldest"))))
-    (sort-posts-loop rows col desc nil)))
+    (merge-rounds-rows rows 1 (len rows) col desc)))
 
-;; Take at most k rows from a list.
-(def- take-rows ((xs (list dbt/DbRow)) (k i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-rows (cdr xs) (fx- k 1) (cons (car xs) acc))))
+;; Select top lim sorted posts using bounded O(N log lim) heap when lim < N, else O(N log N) merge sort.
+(def- top-posts ((rows (list dbt/DbRow)) (mode str) (lim i64)) -> (list dbt/DbRow)
+  (if (or (null rows) (fx<= lim 0))
+    nil
+    (let ((n (len rows))
+          (col (if (equal mode "top-likes") 5 6))
+          (desc (not (equal mode "oldest"))))
+      (if (fx<= n lim)
+        (merge-rounds-rows rows 1 n col desc)
+        (heap-fill rows col desc 0 lim (vec-make lim (make-heapitem 0 0 (car rows))))))))
 
 ;; Parse simple "k=v&k2=v2" query string into a string map.
 (def- parse-query-str ((qs str) (pos i64) (n i64) (acc (map str str))) -> (map str str)
@@ -614,8 +705,7 @@
          (raw-rows (if (or (equal world "") (equal world "all") (equal world "All"))
                      (dbs/db-snap-all-rows snap 1)
                      (dbs/db-index-eq snap 1 "idx_world" (dbt/DbText world))))
-         (sorted (sort-posts raw-rows sort-m))
-         (capped (take-rows sorted lim nil))
+         (capped (top-posts raw-rows sort-m lim))
          (bms (user-bookmarks-map snap 1))
          (ccnts (comment-counts-map snap))
          (arr (posts-to-json capped bms ccnts (bev/backendcfg-caption-prefix cfg) t

@@ -155,66 +155,62 @@
       (md5-blocks raw 0 full 1732584193 4023233417 2562383102 271733878 kt st)
       (bind ((a1 i64) (b1 i64) (c1 i64) (d1 i64))
         (md5-blocks tail 0 pad-len a0 b0 c0 d0 kt st)
-        (let* ((sb (strbuf-new 16))
-               (sb (strbuf-push-u32! sb a1))
-               (sb (strbuf-push-u32! sb b1))
-               (sb (strbuf-push-u32! sb c1))
-               (sb (strbuf-push-u32! sb d1)))
+        (let* (((sb !strbuf) (strbuf-new 16))
+               ((sb !strbuf) (strbuf-push-u32! sb a1))
+               ((sb !strbuf) (strbuf-push-u32! sb b1))
+               ((sb !strbuf) (strbuf-push-u32! sb c1))
+               ((sb !strbuf) (strbuf-push-u32! sb d1)))
           (strbuf-to-str sb))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Big-endian bit writer & RFC 9639 FLAC subframe/frame encoder
 ;; ---------------------------------------------------------------------------
 
-;; Flush full bytes from MSB-first accumulator `(sb, acc, bits)` until `bits < 8`.
-(def- bw-flush ((sb any) (acc i64) (bits i64)) -> (values any i64 i64)
-  (if (fx< bits 8)
-    (values sb acc bits)
-    (let* ((sh (fx- bits 8))
-           (b (fxand (fxshr acc sh) 255))
-           (mask (fx- (fxshl 1 sh) 1)))
-      (bw-flush (strbuf-push-byte! sb b) (fxand acc mask) sh))))
+;; Pending bitstream state between subframes: finished byte chunks (newest first) plus < 8 pending bits.
+(struct Bw (chunks (list str)) (acc i64) (bits i64))
 
-;; Append `nb` unsigned bits (`0 <= nb <= 32`) to the bit writer.
-(def- bw-put ((sb any) (acc i64) (bits i64) (val i64) (nb i64)) -> (values any i64 i64)
-  (if (fx<= nb 0)
-    (values sb acc bits)
-    (let* ((mask (fx- (fxshl 1 nb) 1))
-           (v (fxand val mask)))
-      (bw-flush sb (fxor (fxshl acc nb) v) (fx+ bits nb)))))
+;; Push `nbytes` (0..7) big-endian low bytes of `v` into linear `!strbuf`.
+(def- sb-push-be-bytes ((sb !strbuf) (v i64) (nbytes i64)) -> !strbuf
+  (if (fx<= nbytes 0)
+    sb
+    (let ((sh (fxshl (fx- nbytes 1) 3)))
+      (sb-push-be-bytes (strbuf-push-byte! sb (fxand (fxshr v sh) 255)) v (fx- nbytes 1)))))
 
-;; Append `q` zero bits followed by a single `1` bit (unary prefix for Rice coding).
-(def- bw-unary ((sb any) (acc i64) (bits i64) (q i64)) -> (values any i64 i64)
-  (if (fx<= q 24)
-    (bw-put sb acc bits 1 (fx+ q 1))
-    (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits 0 24)
-      (bw-unary sb1 a1 b1 (fx- q 24)))))
+;; Push `n` zero bytes into linear `!strbuf` (4 bytes at a time via u32 when large).
+(def- sb-push-zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
+  (cond
+    ((fx<= n 0) sb)
+    ((fx>= n 4) (sb-push-zero-bytes (strbuf-push-u32! sb 0) (fx- n 4)))
+    (t (sb-push-zero-bytes (strbuf-push-byte! sb 0) (fx- n 1)))))
 
-;; Pad remaining bits to the next byte boundary with zero bits and append CRC-16 footer.
-(def- finish-frame ((sb any) (acc i64) (bits i64) (c16t i64-vec)) -> str
-  (let* ((body (if (fx= bits 0)
-                 (strbuf-to-str sb)
-                 (strbuf-to-str (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 bits)) 255)))))
-         (c16 (crc16-str c16t body 0 (len body) 0)))
-    (strbuf-to-str
-      (strbuf-push-byte!
-        (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len body) 2)) body) (fxshr c16 8))
-        (fxand c16 255)))))
+;; Pad remaining bits in `bw` to the next byte boundary with zero bits and append CRC-16 footer.
+(def- finish-frame ((bw Bw) (c16t i64-vec)) -> str
+  (let* ((bits (bw-bits bw))
+         (chunks (if (fx= bits 0)
+                   (bw-chunks bw)
+                   (cons (bytes-byte (fxand (fxshl (bw-acc bw) (fx- 8 bits)) 255)) (bw-chunks bw))))
+         (body (bytes-concat (reverse chunks)))
+         (c16 (crc16-str c16t body 0 (len body) 0))
+         ((out !strbuf) (strbuf-new (fx+ (len body) 2)))
+         ((out !strbuf) (strbuf-push-str! out body))
+         ((out !strbuf) (strbuf-push-byte! out (fxshr c16 8)))
+         ((out !strbuf) (strbuf-push-byte! out (fxand c16 255))))
+    (strbuf-to-str out)))
 
-;; Push UTF-8 coded frame number (RFC 9639 section 9.1.5) to `sb`.
-(def- push-utf8-num ((sb any) (n i64)) -> any
+;; Push UTF-8 coded frame number (RFC 9639 section 9.1.5) to linear `!strbuf`.
+(def- push-utf8-num ((sb !strbuf) (n i64)) -> !strbuf
   (cond
     ((fx< n 128) (strbuf-push-byte! sb n))
     ((fx< n 2048)
      (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr n 6))) (fxor 128 (fxand n 63))))
     ((fx< n 65536)
-     (let* ((sb (strbuf-push-byte! sb (fxor 224 (fxshr n 12))))
-            (sb (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 6) 63)))))
+     (let* (((sb !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr n 12))))
+            ((sb !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 6) 63)))))
        (strbuf-push-byte! sb (fxor 128 (fxand n 63)))))
     (t
-     (let* ((sb (strbuf-push-byte! sb (fxor 240 (fxshr n 18))))
-            (sb (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 12) 63))))
-            (sb (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 6) 63)))))
+     (let* (((sb !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr n 18))))
+            ((sb !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 12) 63))))
+            ((sb !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 6) 63)))))
        (strbuf-push-byte! sb (fxor 128 (fxand n 63)))))))
 
 ;; Fold signed residual `r` to non-negative zigzag integer (`0 -> 0, -1 -> 1, 1 -> 2, ...`).
@@ -299,35 +295,6 @@
          (est (fx+ (fxshr sm k0) (fx* cnt (fx+ k0 1)))))
     (values k0 est)))
 
-;; Emit Rice-coded residuals for `res[i..hi)` with parameter `k` using a fast 52-bit inline accumulator.
-(def- emit-rice-span ((sb any) (acc i64) (bits i64) (res i64-vec) (i i64) (hi i64) (k i64))
-  -> (values any i64 i64)
-  (if (fx>= i hi)
-    (bw-flush sb acc bits)
-    (let* ((u (zigzag (i64-vec-ref res i)))
-           (q (fxshr u k))
-           (rem (fxand u (fx- (fxshl 1 k) 1)))
-           (add (fx+ (fx+ q 1) k)))
-      (if (and (fx<= q 20) (fx<= (fx+ bits add) 52))
-        (let ((na (fxor (fxshl acc add) (fxor (fxshl 1 k) rem)))
-              (nb (fx+ bits add)))
-          (if (fx>= nb 32)
-            (let* ((sh (fx- nb 32))
-                   (w (fxshr na sh))
-                   (sb1 (strbuf-push-byte!
-                          (strbuf-push-byte!
-                            (strbuf-push-byte!
-                              (strbuf-push-byte! sb (fxand (fxshr w 24) 255))
-                              (fxand (fxshr w 16) 255))
-                            (fxand (fxshr w 8) 255))
-                          (fxand w 255))))
-              (emit-rice-span sb1 (fxand na (fx- (fxshl 1 sh) 1)) sh res (fx+ i 1) hi k))
-            (emit-rice-span sb na nb res (fx+ i 1) hi k)))
-        (bind ((sb0 any) (a0 i64) (b0 i64)) (bw-flush sb acc bits)
-          (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-unary sb0 a0 b0 q)
-            (bind ((sb2 any) (a2 i64) (b2 i64)) (bw-put sb1 a1 b1 rem k)
-              (emit-rice-span sb2 a2 b2 res (fx+ i 1) hi k))))))))
-
 ;; Choose largest valid partition order `po <= max-po` such that `n` is divisible by `2^po` and `(n >> po) > ord`.
 (def- pick-porder ((n i64) (ord i64) (po i64)) -> i64
   (cond
@@ -346,26 +313,96 @@
       (bind ((k i64) (b i64)) (pick-rice-k res lo hi 30)
         (plan-parts res n ord po (fx+ p 1) nparts (i64-vec-set ks p k) (fx+ tot b) (or r2 (fx> k 14)))))))
 
-;; Emit all `2^po` Rice/Rice2 partitions into `(sb, acc, bits)`.
-(def- emit-parts ((sb any) (acc i64) (bits i64) (res i64-vec) (n i64) (ord i64) (po i64)
-                  (p i64) (nparts i64) (ks i64-vec) (pbits i64)) -> (values any i64 i64)
-  (if (fx>= p nparts)
-    (values sb acc bits)
-    (let* ((psize (fxshr n po))
-           (lo (if (fx= p 0) ord (fx* p psize)))
-           (hi (fx* (fx+ p 1) psize))
-           (k (i64-vec-ref ks p)))
-      (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits k pbits)
-        (bind ((sb2 any) (a2 i64) (b2 i64)) (emit-rice-span sb1 a1 b1 res lo hi k)
-          (emit-parts sb2 a2 b2 res n ord po (fx+ p 1) nparts ks pbits))))))
+;; Emit all `2^po` Rice/Rice2 partitions and residuals linearly into `!strbuf` in O(1) Wasm32 stack.
+(def- emit-parts-loop ((sb !strbuf) (acc i64) (bits i64) (res i64-vec) (n i64) (ord i64) (po i64)
+                       (p i64) (nparts i64) (ks i64-vec) (pbits i64)
+                       (i i64) (hi i64) (k i64) (in-part bool) (chunks (list str))) -> Bw
+  (cond
+    ((not in-part)
+     (if (fx>= p nparts)
+       (make-bw (cons (strbuf-to-str sb) chunks) acc bits)
+       (let* ((psize (fxshr n po))
+              (lo (if (fx= p 0) ord (fx* p psize)))
+              (nhi (fx* (fx+ p 1) psize))
+              (kp (i64-vec-ref ks p))
+              (a0 (fxor (fxshl acc pbits) (fxand kp (fx- (fxshl 1 pbits) 1))))
+              (b0 (fx+ bits pbits))
+              (r0 (fxand b0 7))
+              ((sb1 !strbuf) (sb-push-be-bytes sb (fxshr a0 r0) (fxshr b0 3))))
+         (emit-parts-loop sb1 (fxand a0 (fx- (fxshl 1 r0) 1)) r0 res n ord po p nparts ks pbits lo nhi kp t chunks))))
+    ((fx>= i hi)
+     (let* ((r0 (fxand bits 7))
+            ((sb1 !strbuf) (sb-push-be-bytes sb (fxshr acc r0) (fxshr bits 3))))
+       (emit-parts-loop sb1 (fxand acc (fx- (fxshl 1 r0) 1)) r0 res n ord po (fx+ p 1) nparts ks pbits 0 0 0 nil chunks)))
+    (t
+     (let* ((u (zigzag (i64-vec-ref res i)))
+            (q (fxshr u k))
+            (rem (fxand u (fx- (fxshl 1 k) 1)))
+            (add (fx+ (fx+ q 1) k)))
+       (if (and (fx<= q 20) (fx<= (fx+ bits add) 52))
+         (let ((na (fxor (fxshl acc add) (fxor (fxshl 1 k) rem)))
+               (nb (fx+ bits add)))
+           (if (fx>= nb 32)
+             (let* ((sh (fx- nb 32))
+                    (w (fxshr na sh))
+                    ((sb1 !strbuf) (strbuf-push-byte!
+                                     (strbuf-push-byte!
+                                       (strbuf-push-byte!
+                                         (strbuf-push-byte! sb (fxand (fxshr w 24) 255))
+                                         (fxand (fxshr w 16) 255))
+                                       (fxand (fxshr w 8) 255))
+                                     (fxand w 255))))
+               (emit-parts-loop sb1 (fxand na (fx- (fxshl 1 sh) 1)) sh res n ord po p nparts ks pbits (fx+ i 1) hi k t chunks))
+             (emit-parts-loop sb na nb res n ord po p nparts ks pbits (fx+ i 1) hi k t chunks)))
+         (let* ((r0 (fxand bits 7))
+                ((sb0 !strbuf) (sb-push-be-bytes sb (fxshr acc r0) (fxshr bits 3)))
+                (a0 (fxand acc (fx- (fxshl 1 r0) 1)))
+                (b0 r0)
+                (tot0 (fx+ b0 q))
+                ((sb1 !strbuf)
+                 (if (fx< tot0 8)
+                   sb0
+                   (sb-push-zero-bytes
+                     (strbuf-push-byte! sb0 (fxand (fxshl a0 (fx- 8 b0)) 255))
+                     (fxshr (fx- q (fx- 8 b0)) 3))))
+                (a1 (if (fx< tot0 8) (fxshl a0 q) 0))
+                (b1 (if (fx< tot0 8) tot0 (fxand (fx- q (fx- 8 b0)) 7)))
+                (w1 (fx+ k 1))
+                (a2 (fxor (fxshl a1 w1) (fxor (fxshl 1 k) rem)))
+                (b2 (fx+ b1 w1))
+                (r2 (fxand b2 7))
+                ((sb2 !strbuf) (sb-push-be-bytes sb1 (fxshr a2 r2) (fxshr b2 3))))
+           (emit-parts-loop sb2 (fxand a2 (fx- (fxshl 1 r2) 1)) r2 res n ord po p nparts ks pbits (fx+ i 1) hi k t chunks)))))))
 
-;; Emit `cnt` raw signed samples `x[i..end)` at `bps` bits each.
-(def- emit-raw-samples ((sb any) (acc i64) (bits i64) (x i64-vec) (i i64) (end i64) (bps i64))
-  -> (values any i64 i64)
+;; Emit `cnt` raw signed samples `x[i..end)` at `bps` bits each linearly into `!strbuf`.
+(def- emit-raw-samples ((sb !strbuf) (acc i64) (bits i64) (x i64-vec) (i i64) (end i64) (bps i64)
+                        (chunks (list str))) -> Bw
   (if (fx>= i end)
-    (values sb acc bits)
-    (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits (i64-vec-ref x i) bps)
-      (emit-raw-samples sb1 a1 b1 x (fx+ i 1) end bps))))
+    (make-bw (cons (strbuf-to-str sb) chunks) acc bits)
+    (let* ((mask (fx- (fxshl 1 bps) 1))
+           (a0 (fxor (fxshl acc bps) (fxand (i64-vec-ref x i) mask)))
+           (b0 (fx+ bits bps))
+           (r0 (fxand b0 7))
+           ((sb1 !strbuf) (sb-push-be-bytes sb (fxshr a0 r0) (fxshr b0 3))))
+      (emit-raw-samples sb1 (fxand a0 (fx- (fxshl 1 r0) 1)) r0 x (fx+ i 1) end bps chunks))))
+
+;; Emit FIXED warmup samples `x[i..ord)`, Rice coding header, and all partitions linearly into one `!strbuf`.
+(def- emit-fixed-warmup ((sb !strbuf) (acc i64) (bits i64) (x i64-vec) (i i64) (ord i64) (bps i64)
+                         (r2 bool) (po i64) (res i64-vec) (n i64) (nparts i64) (ks i64-vec)
+                         (chunks (list str))) -> Bw
+  (if (fx< i ord)
+    (let* ((mask (fx- (fxshl 1 bps) 1))
+           (a0 (fxor (fxshl acc bps) (fxand (i64-vec-ref x i) mask)))
+           (b0 (fx+ bits bps))
+           (r0 (fxand b0 7))
+           ((sb1 !strbuf) (sb-push-be-bytes sb (fxshr a0 r0) (fxshr b0 3))))
+      (emit-fixed-warmup sb1 (fxand a0 (fx- (fxshl 1 r0) 1)) r0 x (fx+ i 1) ord bps r2 po res n nparts ks chunks))
+    (let* ((hdr6 (fxor (fxshl (if r2 1 0) 4) (fxand po 15)))
+           (a0 (fxor (fxshl acc 6) hdr6))
+           (b0 (fx+ bits 6))
+           (r0 (fxand b0 7))
+           ((sb1 !strbuf) (sb-push-be-bytes sb (fxshr a0 r0) (fxshr b0 3))))
+      (emit-parts-loop sb1 (fxand a0 (fx- (fxshl 1 r0) 1)) r0 res n ord po 0 nparts ks (if r2 5 4) 0 0 0 nil chunks))))
 
 ;; Plan one subframe for channel `x[0..n)` at `bps` bits; `kind`: 0=CONSTANT, 1=VERBATIM, 2=FIXED.
 (def- plan-subframe ((x i64-vec) (n i64) (bps i64) (max-po i64))
@@ -387,23 +424,32 @@
                 (values 2 ord po r2 fix-bits res ks)
                 (values 1 0 0 nil verb-bits res ks)))))))))
 
-;; Emit a planned subframe into `(sb, acc, bits)`.
-(def- emit-subframe ((sb any) (acc i64) (bits i64) (x i64-vec) (n i64) (bps i64)
-                     (kind i64) (ord i64) (po i64) (r2 bool) (res i64-vec) (ks i64-vec))
-  -> (values any i64 i64)
-  (cond
-    ((fx= kind 0)
-     (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits 0 8)
-       (bw-put sb1 a1 b1 (i64-vec-ref x 0) bps)))
-    ((fx= kind 1)
-     (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits 2 8)
-       (emit-raw-samples sb1 a1 b1 x 0 n bps)))
-    (t
-     (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits (fxshl (fx+ 8 ord) 1) 8)
-       (bind ((sb2 any) (a2 i64) (b2 i64)) (emit-raw-samples sb1 a1 b1 x 0 ord bps)
-         (bind ((sb3 any) (a3 i64) (b3 i64)) (bw-put sb2 a2 b2 (if r2 1 0) 2)
-           (bind ((sb4 any) (a4 i64) (b4 i64)) (bw-put sb3 a3 b3 po 4)
-             (emit-parts sb4 a4 b4 res n ord po 0 (fxshl 1 po) ks (if r2 5 4)))))))))
+;; Emit a planned subframe into a fresh linear `!strbuf` and append its bytes onto `bw`.
+(def- emit-subframe ((bw Bw) (x i64-vec) (n i64) (bps i64)
+                     (kind i64) (ord i64) (po i64) (r2 bool) (res i64-vec) (ks i64-vec)) -> Bw
+  (let ((acc (bw-acc bw))
+        (bits (bw-bits bw))
+        (chunks (bw-chunks bw)))
+    (cond
+      ((fx= kind 0)
+       (let* ((mask (fx- (fxshl 1 bps) 1))
+              (a0 (fxor (fxshl (fxshl acc 8) bps) (fxand (i64-vec-ref x 0) mask)))
+              (b0 (fx+ (fx+ bits 8) bps))
+              (r0 (fxand b0 7))
+              ((sb !strbuf) (sb-push-be-bytes (strbuf-new 8) (fxshr a0 r0) (fxshr b0 3))))
+         (make-bw (cons (strbuf-to-str sb) chunks) (fxand a0 (fx- (fxshl 1 r0) 1)) r0)))
+      ((fx= kind 1)
+       (let* ((a0 (fxor (fxshl acc 8) 2))
+              (b0 (fx+ bits 8))
+              (r0 (fxand b0 7))
+              ((sb !strbuf) (sb-push-be-bytes (strbuf-new (fx+ (fx* n 3) 8)) (fxshr a0 r0) (fxshr b0 3))))
+         (emit-raw-samples sb (fxand a0 (fx- (fxshl 1 r0) 1)) r0 x 0 n bps chunks)))
+      (t
+       (let* ((a0 (fxor (fxshl acc 8) (fxshl (fx+ 8 ord) 1)))
+              (b0 (fx+ bits 8))
+              (r0 (fxand b0 7))
+              ((sb !strbuf) (sb-push-be-bytes (strbuf-new (fx+ (fxshl n 1) 32)) (fxshr a0 r0) (fxshr b0 3))))
+         (emit-fixed-warmup sb (fxand a0 (fx- (fxshl 1 r0) 1)) r0 x 0 ord bps r2 po res n (fxshl 1 po) ks chunks))))))
 
 ;; Map FLAC block size to 4-bit header code (`6` = 8-bit suffix, `7` = 16-bit suffix).
 (def- bs-code ((bs i64)) -> i64
@@ -423,20 +469,23 @@
 (def- build-frame-header ((fnum i64) (bs i64) (sr i64) (ch-assign i64) (c8t i64-vec)) -> str
   (let* ((bc (bs-code bs))
          (sc (sr-code sr))
-         (sb (strbuf-new 16))
-         (sb (strbuf-push-byte! sb 255))
-         (sb (strbuf-push-byte! sb 248))
-         (sb (strbuf-push-byte! sb (fxor (fxshl bc 4) sc)))
-         (sb (strbuf-push-byte! sb (fxor (fxshl ch-assign 4) 8)))
-         (sb (push-utf8-num sb fnum))
-         (sb (cond
-               ((fx= bc 6) (strbuf-push-byte! sb (fx- bs 1)))
-               ((fx= bc 7)
-                (strbuf-push-byte! (strbuf-push-byte! sb (fxshr (fx- bs 1) 8)) (fxand (fx- bs 1) 255)))
-               (t sb)))
+         ((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! sb 255))
+         ((sb !strbuf) (strbuf-push-byte! sb 248))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxor (fxshl bc 4) sc)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxor (fxshl ch-assign 4) 8)))
+         ((sb !strbuf) (push-utf8-num sb fnum))
+         ((sb !strbuf) (cond
+                         ((fx= bc 6) (strbuf-push-byte! sb (fx- bs 1)))
+                         ((fx= bc 7)
+                          (strbuf-push-byte! (strbuf-push-byte! sb (fxshr (fx- bs 1) 8)) (fxand (fx- bs 1) 255)))
+                         (t sb)))
          (hdr (strbuf-to-str sb))
-         (c8 (crc8-str c8t hdr 0 (len hdr) 0)))
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len hdr) 1)) hdr) c8))))
+         (c8 (crc8-str c8t hdr 0 (len hdr) 0))
+         ((out !strbuf) (strbuf-new (fx+ (len hdr) 1)))
+         ((out !strbuf) (strbuf-push-str! out hdr))
+         ((out !strbuf) (strbuf-push-byte! out c8)))
+    (strbuf-to-str out)))
 
 ;; Unpack mono signed 16-bit LE PCM frames `[f0..f0+bs)` from `raw` into `!i64-vec`.
 (def- unpack-mono ((raw u8-vec) (f0 i64) (i i64) (bs i64) (out !i64-vec)) -> i64-vec
@@ -471,9 +520,8 @@
       (bind ((k i64) (ord i64) (po i64) (r2 bool) (_b i64) (res i64-vec) (ks i64-vec))
         (plan-subframe x bs 16 max-po)
         (let* ((hdr (build-frame-header fnum bs sr 0 c8t))
-               (sb0 (strbuf-push-str! (strbuf-new (fx+ (fxshl bs 1) 64)) hdr)))
-          (bind ((sb1 any) (a1 i64) (b1 i64)) (emit-subframe sb0 0 0 x bs 16 k ord po r2 res ks)
-            (finish-frame sb1 a1 b1 c16t)))))
+               (bw1 (emit-subframe (make-bw (list hdr) 0 0) x bs 16 k ord po r2 res ks)))
+          (finish-frame bw1 c16t))))
     (bind ((lv i64-vec) (rv i64-vec) (mv i64-vec) (sv i64-vec))
       (unpack-stereo raw f0 0 bs (i64-vec-make bs 0) (i64-vec-make bs 0)
                      (i64-vec-make (if decorr bs 0) 0) (i64-vec-make (if decorr bs 0) 0) decorr)
@@ -483,10 +531,9 @@
           (plan-subframe rv bs 16 max-po)
           (if (not decorr)
             (let* ((hdr (build-frame-header fnum bs sr 1 c8t))
-                   (sb0 (strbuf-push-str! (strbuf-new (fx+ (fxshl bs 2) 64)) hdr)))
-              (bind ((sb1 any) (a1 i64) (b1 i64)) (emit-subframe sb0 0 0 lv bs 16 kl ol pol r2l resl ksl)
-                (bind ((sb2 any) (a2 i64) (b2 i64)) (emit-subframe sb1 a1 b1 rv bs 16 kr or0 por r2r resr ksr)
-                  (finish-frame sb2 a2 b2 c16t))))
+                   (bw1 (emit-subframe (make-bw (list hdr) 0 0) lv bs 16 kl ol pol r2l resl ksl))
+                   (bw2 (emit-subframe bw1 rv bs 16 kr or0 por r2r resr ksr)))
+              (finish-frame bw2 c16t))
             (bind ((km i64) (om i64) (pom i64) (r2m bool) (bm i64) (resm i64-vec) (ksm i64-vec))
               (plan-subframe mv bs 16 max-po)
               (bind ((ks0 i64) (os i64) (pos0 i64) (r2s bool) (bs0 i64) (ress i64-vec) (kss i64-vec))
@@ -500,22 +547,20 @@
                        (ca (if (fx< c-sr best) 9 ca)) (best (if (fx< c-sr best) c-sr best))
                        (ca (if (fx< c-ms best) 10 ca))
                        (hdr (build-frame-header fnum bs sr ca c8t))
-                       (sb0 (strbuf-push-str! (strbuf-new (fx+ (fxshl bs 2) 64)) hdr)))
-                  (bind ((sb1 any) (a1 i64) (b1 i64))
-                    (cond
-                      ((fx= ca 9) (emit-subframe sb0 0 0 sv bs 17 ks0 os pos0 r2s ress kss))
-                      ((fx= ca 10) (emit-subframe sb0 0 0 mv bs 16 km om pom r2m resm ksm))
-                      (t (emit-subframe sb0 0 0 lv bs 16 kl ol pol r2l resl ksl)))
-                    (bind ((sb2 any) (a2 i64) (b2 i64))
-                      (cond
-                        ((or (fx= ca 8) (fx= ca 10)) (emit-subframe sb1 a1 b1 sv bs 17 ks0 os pos0 r2s ress kss))
-                        (t (emit-subframe sb1 a1 b1 rv bs 16 kr or0 por r2r resr ksr)))
-                      (finish-frame sb2 a2 b2 c16t))))))))))))
+                       (bw0 (make-bw (list hdr) 0 0))
+                       (bw1 (cond
+                              ((fx= ca 9) (emit-subframe bw0 sv bs 17 ks0 os pos0 r2s ress kss))
+                              ((fx= ca 10) (emit-subframe bw0 mv bs 16 km om pom r2m resm ksm))
+                              (t (emit-subframe bw0 lv bs 16 kl ol pol r2l resl ksl))))
+                       (bw2 (cond
+                              ((or (fx= ca 8) (fx= ca 10)) (emit-subframe bw1 sv bs 17 ks0 os pos0 r2s ress kss))
+                              (t (emit-subframe bw1 rv bs 16 kr or0 por r2r resr ksr)))))
+                  (finish-frame bw2 c16t))))))))))
 
-;; Tail-recursively encode all frames into `sb`, tracking `(min-frame, max-frame)`.
+;; Tail-recursively encode all frames into linear `!strbuf`, tracking `(min-frame, max-frame)`.
 (def- encode-frames-loop ((raw u8-vec) (fnum i64) (f0 i64) (n-frames i64) (bsize i64) (sr i64) (chans i64)
                           (max-po i64) (decorr bool) (c8t i64-vec) (c16t i64-vec)
-                          (sb any) (minf i64) (maxf i64)) -> (values str i64 i64)
+                          (sb !strbuf) (minf i64) (maxf i64)) -> (values str i64 i64)
   (if (fx>= f0 n-frames)
     (values (strbuf-to-str sb) (if (fx> minf 16777215) 0 minf) (if (fx> maxf 16777215) 16777215 maxf))
     (let* ((rem (fx- n-frames f0))
@@ -531,31 +576,32 @@
 (def- build-streaminfo ((bsize i64) (minf i64) (maxf i64) (sr i64) (chans i64) (n-frames i64) (md5 str)) -> str
   (let* ((w0 (fxor (fxor (fxshl sr 12) (fxshl (fx- chans 1) 9)) (fxor (fxshl 15 4) (fxshr n-frames 32))))
          (w1 (fxand n-frames 4294967295))
-         (sb (strbuf-new 42))
-         (sb (strbuf-push-str! sb "fLaC"))
-         (sb (strbuf-push-byte! sb 128))
-         (sb (strbuf-push-byte! sb 0))
-         (sb (strbuf-push-byte! sb 0))
-         (sb (strbuf-push-byte! sb 34))
-         (sb (strbuf-push-byte! sb (fxshr bsize 8)))
-         (sb (strbuf-push-byte! sb (fxand bsize 255)))
-         (sb (strbuf-push-byte! sb (fxshr bsize 8)))
-         (sb (strbuf-push-byte! sb (fxand bsize 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr minf 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr minf 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand minf 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr maxf 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr maxf 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand maxf 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w0 24) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w0 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w0 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand w0 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w1 24) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w1 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w1 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand w1 255))))
-    (strbuf-to-str (strbuf-push-str! sb md5))))
+         ((sb !strbuf) (strbuf-new 42))
+         ((sb !strbuf) (strbuf-push-str! sb "fLaC"))
+         ((sb !strbuf) (strbuf-push-byte! sb 128))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 34))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxshr bsize 8)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand bsize 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxshr bsize 8)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand bsize 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr minf 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr minf 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand minf 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr maxf 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr maxf 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand maxf 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr w0 24) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr w0 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr w0 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand w0 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr w1 24) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr w1 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr w1 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand w1 255)))
+         ((sb !strbuf) (strbuf-push-str! sb md5)))
+    (strbuf-to-str sb)))
 
 ;; Encode raw 16-bit LE PCM `u8-vec` into RFC 9639 FLAC byte string at compression `level` (0..8).
 (def- encode-flac-str ((raw u8-vec) (n-frames i64) (sr i64) (chans i64) (level i64)) -> str
@@ -569,8 +615,11 @@
     (bind ((frames str) (minf i64) (maxf i64))
       (encode-frames-loop raw 0 0 n-frames bsize sr chans max-po decorr c8t c16t
                           (strbuf-new (fx+ (fxshr (u8-vec-len raw) 1) 256)) 16777216 0)
-      (let ((si (build-streaminfo bsize minf maxf sr chans n-frames md5)))
-        (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 42 (len frames))) si) frames))))))
+      (let* ((si (build-streaminfo bsize minf maxf sr chans n-frames md5))
+             ((out !strbuf) (strbuf-new (fx+ 42 (len frames))))
+             ((out !strbuf) (strbuf-push-str! out si))
+             ((out !strbuf) (strbuf-push-str! out frames)))
+        (strbuf-to-str out)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Exported Wasm32 C-ABI entry points

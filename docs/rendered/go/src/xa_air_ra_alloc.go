@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2479,30 +2479,42 @@ func xaAirRaRpPrefix(dv []int64, lm any, p int64, n int64, cur int64, lc int64, 
 	}
 }
 
-// Largest interval end of `ivs` (at least `m`).
-func xaAirRaRpMaxEnd(ivs any, m any) any {
+// Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+// When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+// local
+func xaAirRaRpMaxAndCnt(ivs any, m int64, cnt int64, thr int64) any {
 	if (ivs == nil) {
-		return m
+		return alCons(m, cnt)
 	} else {
-		return xaAirRaRpMaxEnd(alTail(ivs), xaAirRaMax2(m, alVecRef(alHead(ivs), 3)))
+		iv := alHead(ivs)
+		m1 := xaAirRaMax2(m, alVecRef(iv, 3))
+		c1 := func() any { if ((cnt < thr) && alTruthy(xaAirRaRpScratchIvP(iv))) { return alWrap((cnt + 1)) }; return cnt }()
+		return xaAirRaRpMaxAndCnt(alTail(ivs), m1, c1, thr)
 	}
 }
 
 // Scratch-pressure prefix counts of the intervals `ivs` (`pre[p]`: the positions up to p, inside a loop of the blocks
 // `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
-// when no position does, `thr` is not positive or the function is empty.
-func xaAirRaRawPressure(ivs any, thr any, ord any, dv any, spans any) any {
-	maxp := xaAirRaRpMaxEnd(ivs, -1)
-	if ((thr <= 0) || (maxp < 0)) {
+// when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
+// intervals exist.
+func xaAirRaRawPressureMaxp(ivs any, thr int64, ord any, dv any, spans any) any {
+	if ((thr <= 0) || (dv == nil)) {
 		return nil
 	} else {
-		n := alWrap((maxp + 1))
-		lm := xaAirRaRpLoopMarks(ord, dv, spans, i64VecMake(n, 0))
-		pre := xaAirRaRpPrefix(xaAirRaRpDiff(ivs, i64VecMake(n, 0)), lm, 0, n, 0, 0, 0, thr)
-		if (alVecRef(pre, maxp) == 0) {
+		mc := xaAirRaRpMaxAndCnt(ivs, -1, 0, thr)
+		maxp := alHead(mc)
+		cnt := alTail(mc)
+		if ((maxp < 0) || (cnt < thr)) {
 			return nil
 		} else {
-			return pre
+			n := alWrap((maxp + 1))
+			lm := xaAirRaRpLoopMarks(ord, dv, spans, i64VecMake(n, 0))
+			pre := xaAirRaRpPrefix(xaAirRaRpDiff(ivs, i64VecMake(n, 0)), lm, 0, n, 0, 0, 0, thr)
+			if (alVecRef(pre, maxp) == 0) {
+				return nil
+			} else {
+				return pre
+			}
 		}
 	}
 }
@@ -2522,23 +2534,6 @@ func xaAirRaRawHotP(pre any, rs any) any {
 		return true
 	} else {
 		return xaAirRaRawHotP(pre, alTail(rs))
-	}
-}
-
-// Scratch-pressure prefix counts for the linear scan of `ivs` on `target` (blocks `blks` laid out in `order` with spans
-// `spans`): only where raws may not use the root registers (`allow-raw-root-p` nil), with the threshold the size of the
-// raw candidate pool (scratch and rawsave), and only inside loops: outside one, a root register's save and restore
-// cost more than the spill it avoids, and occupant relocation still finds a root register where one pays off.
-func xaAirRaLxRawPressure(ivs any, target any, allowRawRootP any, order any, blks any, spans any) any {
-	if (alTruthy(allowRawRootP) || (spans == nil)) {
-		return nil
-	} else {
-		dv := xaAirRaLoopDepths(order, blks)
-		if (dv == nil) {
-			return nil
-		} else {
-			return xaAirRaRawPressure(ivs, xaListLen(alVecRef(xaAirRaTgtIdxPoolsVec(target), 4)), order, dv, spans)
-		}
 	}
 }
 
@@ -4810,6 +4805,12 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 			clobMap := xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo))
 			allowGcP := xaAirRaAllowGcSpillP(mfn, true, xaAirRaIvinfoSafepoints(ivinfo))
 			allowRawRootP := ((!alTruthy(allowGcP)) && (!alTruthy(xaAirRaMfnMayStageP(mfn))))
+			blks := alVecRef(mfn, 3)
+			spans := xaAirRaIvinfoBlkSpans(ivinfo)
+			nv := alLen(alVecRef(mfn, 2))
+			hasEcs := alAnd((nv < 16777216), func() any { return xaAirRaHasAnyEcsP(order, blks) })
+			wantRp := ((!alTruthy(allowRawRootP)) && (!(spans == nil)))
+			dv := func() any { if (alTruthy(hasEcs) || alTruthy(wantRp)) { return xaAirRaLoopDepths(order, blks) }; return nil }()
 			st := xaAirRaLsRun(
 				sortedIvs,
 				xaAirRaLxLoopCx(
@@ -4819,25 +4820,31 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 						allowGcP,
 						allowRawRootP,
 						true,
-						xaAirRaLxRawPressure(
-							sortedIvs,
-							target,
-							allowRawRootP,
-							order,
-							alVecRef(mfn, 3),
-							xaAirRaIvinfoBlkSpans(ivinfo),
-						),
+						func() any {
+							if (alTruthy(wantRp) && (!(dv == nil))) {
+								return xaAirRaRawPressureMaxp(
+									sortedIvs,
+									xaListLen(alVecRef(xaAirRaTgtIdxPoolsVec(target), 4)),
+									order,
+									dv,
+									spans,
+								)
+							} else {
+								return nil
+							}
+						}(),
 						sortedIvs,
 					),
 					target,
 					order,
-					alVecRef(mfn, 3),
-					xaAirRaIvinfoBlkSpans(ivinfo),
-					alLen(alVecRef(mfn, 2)),
+					blks,
+					spans,
+					hasEcs,
 					sortedIvs,
+					dv,
 				),
 				target,
-				[]any{alSym("lazy"), order, alVecRef(mfn, 3), alVecRef(mfn, 2)},
+				[]any{alSym("lazy"), order, blks, alVecRef(mfn, 2)},
 			)
 			homes := xaAirRaLxSpillHomesOpt(st, allowGcP, (!(alEqual(xaAirRaTgtName(target), "aarch64"))))
 			return xaAirRaFinalizeFrameAndResLive(
