@@ -225464,26 +225464,27 @@ gI U2 ^ !gI0 xA8w
          (ir-clean0 (if (or isr-p leaf-cabi-p) ir-dead
                       (xa-be-x64-compact-raw-frame-ex ir-dead air-l-fn fr noguard-p has-fp-get
                         (and (not (xa-tgt-win64-abi-p target)) (not (xa-cmod-sandbox-p (cdr fx-res)))))))
-         (ir-clean (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res))
-                           (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "ffi-export")
-                           (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
-                     ir-clean0
-                     (let* ((no-eh (not (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))))
-                            (o2-reloc (if (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p)) 'o2 no-eh))
-                            (rets (xa-air-fn-rets air-l-fn))
-                            (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
-                                      (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")))
-                            (sr (if (and sr0 (or (null rets)
-                                                 (and (not (equal (str (car rets)) "i128"))
-                                                      (not (equal (str (car rets)) "u128")))))
-                                  'sr1 sr0)))
-                       (let ((ir-pp (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
-                                      (and (not has-sw) no-eh)
-                                      o2-reloc
-                                      (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks))))))
-                         (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
-                           (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
-                           ir-pp))))))
+         (ir-clean
+           (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res))
+                   (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "ffi-export")
+                   (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
+             ir-clean0
+             (let* ((no-eh (not (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))))
+                    (o2-reloc (if (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p)) 'o2 no-eh))
+                    (rets (xa-air-fn-rets air-l-fn))
+                    (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
+                              (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "sv-nomv")))
+                    (sr (if (and sr0 (or (null rets)
+                                         (and (not (equal (str (car rets)) "i128"))
+                                              (not (equal (str (car rets)) "u128")))))
+                          'sr1 sr0))
+                    (ir-pp (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
+                             (and (not has-sw) no-eh)
+                             o2-reloc
+                             (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks))))))
+               (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
+                 (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
+                 ir-pp)))))
     (xa-dws-x64-finish-fn (xa-be-x64-guard-sink ir-clean (cdr fx-res)) dbg-m fn-lbl air-l-fn loc-map vmap fr
       (not (eq ir-rcs ir-peep))
       (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
@@ -225965,24 +225966,7 @@ gI U2 ^ !gI0 xA8w
 ;; Strict `mir-nhr`-aligned non-returning fatal trap allowlist (exact subset of `xav-amir-nhr-fatal-trap-p` and
 ;; `xa-be-x64-noreturn-rt-p`; excludes `rt_b_error`, `rt_err_user`, `rt_fatal_str`, and returning `rt_err_i64_msg`).
 (def- xa-be-x64-crf-nhr-fatal-trap-p ((tgt str)) -> bool
-  (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
-      (equal tgt "rt_div_zero") (equal tgt "rt_gc_oom")
-      (equal tgt "rt_sb_stack_err") (equal tgt "rt_sandbox_fuel_err")
-      (equal tgt "rt_err_pair") (equal tgt "rt_err_pair_val")
-      (equal tgt "rt_err_not_num") (equal tgt "rt_err_not_num_val")
-      (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_str_val")
-      (equal tgt "rt_err_not_vec") (equal tgt "rt_err_arity") (equal tgt "rt_err_notfn")
-      (equal tgt "rt_err_type") (equal tgt "rt_err_type_val")
-      (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_not_map") (equal tgt "rt_err_not_slice")
-      (equal tgt "rt_err_i32_rng") (equal tgt "rt_err_u8_rng") (equal tgt "rt_err_depth")
-      (equal tgt "rt_err_str_big") (equal tgt "rt_err_str_big_val")
-      (equal tgt "rt_err_i64_val") (equal tgt "rt_err_expects") (equal tgt "rt_err_arity_clo")
-      (equal tgt "rt_err_len_type") (equal tgt "rt_err_vsz")
-      (equal tgt "rt_err_not_f64") (equal tgt "rt_err_not_i64v") (equal tgt "rt_err_not_f64v")
-      (equal tgt "rt_err_not_f32v") (equal tgt "rt_err_not_i32v") (equal tgt "rt_err_not_u8v")
-      (equal tgt "rt_err_f32add_len") (equal tgt "rt_err_i32add_len") (equal tgt "rt_err_nul")
-      (equal tgt "rt_err_io") (equal tgt "rt_err_f64_int")
-      (equal tgt "rt_err_arena_depth") (equal tgt "rt_err_catch_depth")))
+  (xa-set-has tgt " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth "))
 
 ;; True when `ir` satisfies `mir-nhr` self-recursive non-allocating rules: zero TC alloc/catch writes, zero `r12`/`r13`,
 ;; and every `(9 tgt)` call strictly targets `fn-lbl` or an audited `mir-nhr` fatal trap.
@@ -375310,12 +375294,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; Unary pure builtins (`*-len`, `car`/`cdr`, predicates, `fx-`) eligible for dominating `-O2` CSE.
 (def xa-o2-cse-bi1-p (hn)
-  (xa-str-in hn
-    "len" "string-length" "vec-len" "i64-vec-len" "f64-vec-len" "f32-vec-len"
-    "i32-vec-len" "u8-vec-len" "slice-len" "map-len"
-    "car" "cdr" "cadr" "cddr" "caar" "cdar" "null" "not"
-    "pairp" "symbolp" "stringp" "numberp" "vecp" "__xa_plain_vec_p" "mapp" "f64p" "slicep" "pidp" "fx-"
-    "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp" "functionp" "futurep"))
+  (xa-set-has hn " len string-length vec-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len slice-len map-len car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp f64p slicep pidp fx- i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep "))
 
 ;; Binary pure builtins and container reads (`at`/`vec-ref` on boxed types, `map-get`, `fx*`, comparisons)
 ;; eligible for `-O2` CSE.
@@ -400336,15 +400315,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; Pure non-memory allowlist for `F` blocks (forbids calls, allocs, barriers, unknown side effects).
 (def xa-air-r17sp-pure-op-p ((op str)) -> bool
-  (or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "l.bitcast") (equal op "h.const")
-      (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.sar") (equal op "l.shl")
-      (equal op "l.shr") (equal op "l.lshr") (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc")
-      (equal op "l.and") (equal op "l.or") (equal op "l.xor") (equal op "l.eq") (equal op "l.ne")
-      (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
-      (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
-      (equal op "l.select") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul")
-      (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.feq") (equal op "l.flt") (equal op "l.fle")
-      (equal op "l.fgt") (equal op "l.fge") (equal op "l.i2f") (equal op "l.f2i") (equal op "l.fneg") (equal op "l.fabs")))
+  (xa-set-has op " l.val.bits l.fix.word l.bitcast h.const l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.feq l.flt l.fle l.fgt l.fge l.i2f l.f2i l.fneg l.fabs "))
 
 ;; True when SSA var `v` is proven a multiple of `1 << k` (`1 <= k <= 4`): either directly `(l.shl _ (i k))`,
 ;; or a block param whose every incoming edge passes `(l.shl _ (i k))` or itself!
@@ -404277,12 +404248,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; Unary builtins guaranteed never to allocate heap memory or trigger GC.
 (def xa-o2-noalloc-builtin1-p (hn)
-  (xa-str-in hn
-    "car" "cdr" "cadr" "cddr" "caar" "cdar" "null" "not"
-    "pairp" "symbolp" "stringp" "numberp" "vecp" "__xa_plain_vec_p" "mapp" "slicep" "pidp" "f64p"
-    "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp" "functionp" "futurep" "fx-"
-    "string-length" "vec-len" "map-len" "slice-len" "i64-vec-len" "f64-vec-len"
-    "f32-vec-len" "i32-vec-len" "u8-vec-len" "u8-vec-sum" "len" "length" "char-code"))
+  (xa-set-has hn " car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp slicep pidp f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep fx- string-length vec-len map-len slice-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len u8-vec-sum len length char-code "))
 
 ;; Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
 ;; boxing cannot occur).
@@ -409904,13 +409870,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
 (def xa-uq-ro-1arg-p (hn)
-  (xa-str-in hn
-    "null" "not" "pairp" "symbolp" "stringp" "numberp" "functionp" "futurep"
-    "vecp" "pvecp" "__xa_plain_vec_p" "mapp" "pidp" "slicep" "f64p"
-    "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp"
-    "len" "length" "vec-len" "i64-vec-len" "f64-vec-len" "f32-vec-len"
-    "i32-vec-len" "u8-vec-len" "map-len" "map-keys" "strbuf-len" "strbuf-to-str" "strbufp"
-    "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum"))
+  (xa-set-has hn " null not pairp symbolp stringp numberp functionp futurep vecp pvecp __xa_plain_vec_p mapp pidp slicep f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp len length vec-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len map-len map-keys strbuf-len strbuf-to-str strbufp i64-vec-sum f64-vec-sum f32-vec-sum i32-vec-sum u8-vec-sum "))
 
 ;; Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
 ;; without consuming ownership.

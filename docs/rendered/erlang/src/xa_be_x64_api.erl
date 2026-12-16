@@ -3754,49 +3754,10 @@ xa_be_x64_pp_hbm_has_bt_p(Xs) ->
 % local
 % -spec xa_be_x64_crf_nhr_fatal_trap_p(string()) -> boolean().
 xa_be_x64_crf_nhr_fatal_trap_p(Tgt) ->
-    ((Tgt =:= "rt_prim_oob") orelse
-        (Tgt =:= "rt_prim_oob_val") orelse
-        (Tgt =:= "rt_div_zero") orelse
-        (Tgt =:= "rt_gc_oom") orelse
-        (Tgt =:= "rt_sb_stack_err") orelse
-        (Tgt =:= "rt_sandbox_fuel_err") orelse
-        (Tgt =:= "rt_err_pair") orelse
-        (Tgt =:= "rt_err_pair_val") orelse
-        (Tgt =:= "rt_err_not_num") orelse
-        (Tgt =:= "rt_err_not_num_val") orelse
-        (Tgt =:= "rt_err_not_str") orelse
-        (Tgt =:= "rt_err_not_str_val") orelse
-        (Tgt =:= "rt_err_not_vec") orelse
-        (Tgt =:= "rt_err_arity") orelse
-        (Tgt =:= "rt_err_notfn") orelse
-        (Tgt =:= "rt_err_type") orelse
-        (Tgt =:= "rt_err_type_val") orelse
-        (Tgt =:= "rt_err_i64raw_ovf") orelse
-        (Tgt =:= "rt_err_not_map") orelse
-        (Tgt =:= "rt_err_not_slice") orelse
-        (Tgt =:= "rt_err_i32_rng") orelse
-        (Tgt =:= "rt_err_u8_rng") orelse
-        (Tgt =:= "rt_err_depth") orelse
-        (Tgt =:= "rt_err_str_big") orelse
-        (Tgt =:= "rt_err_str_big_val") orelse
-        (Tgt =:= "rt_err_i64_val") orelse
-        (Tgt =:= "rt_err_expects") orelse
-        (Tgt =:= "rt_err_arity_clo") orelse
-        (Tgt =:= "rt_err_len_type") orelse
-        (Tgt =:= "rt_err_vsz") orelse
-        (Tgt =:= "rt_err_not_f64") orelse
-        (Tgt =:= "rt_err_not_i64v") orelse
-        (Tgt =:= "rt_err_not_f64v") orelse
-        (Tgt =:= "rt_err_not_f32v") orelse
-        (Tgt =:= "rt_err_not_i32v") orelse
-        (Tgt =:= "rt_err_not_u8v") orelse
-        (Tgt =:= "rt_err_f32add_len") orelse
-        (Tgt =:= "rt_err_i32add_len") orelse
-        (Tgt =:= "rt_err_nul") orelse
-        (Tgt =:= "rt_err_io") orelse
-        (Tgt =:= "rt_err_f64_int") orelse
-        (Tgt =:= "rt_err_arena_depth") orelse
-        (Tgt =:= "rt_err_catch_depth")).
+    xa_set_has(
+        Tgt,
+        " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth "
+    ).
 
 %% True when `ir` satisfies `mir-nhr` self-recursive non-allocating rules: zero TC alloc/catch writes, zero `r12`/`r13`,
 %% and every `(9 tgt)` call strictly targets `fn-lbl` or an audited `mir-nhr` fatal trap.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 127 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -461,15 +461,28 @@ function xaBeWasmStubTys(s: unknown, i: bigint, end: bigint, syms: unknown, byte
     return cons(reverse(syms), reverse(bytes));
   } else {
     const c = al_at(s, i);
-    if ((c === 45n)) {
-      return cons(null, null);
-    } else if ((c === 51n)) {
+    if ((c === 51n)) {
       return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("i32", syms), cons(127n, bytes));
     } else if ((c === 54n)) {
       return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("i64", syms), cons(126n, bytes));
-    } else {
+    } else if ((c === 102n)) {
       return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("f64", syms), cons(124n, bytes));
+    } else if ((c === 118n)) {
+      return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("val", syms), cons(126n, bytes));
+    } else if ((c === 112n)) {
+      return xaBeWasmStubTys(s, al_wrap((i + 1n)), end, cons("ptr", syms), cons(126n, bytes));
+    } else {
+      return null;
     }
+  }
+}
+
+// local
+function xaBeWasmStubFld(s: unknown, lo: bigint, hi: bigint): unknown {
+  if (((al_wrap((hi - lo)) === 1n) && (al_at(s, lo) === 45n))) {
+    return cons(null, null);
+  } else {
+    return xaBeWasmStubTys(s, lo, hi, null, null);
   }
 }
 
@@ -481,11 +494,23 @@ function xaBeWasmParseStubs(s: unknown, i: bigint, n: bigint, acc: unknown): unk
     const sp = stringFind(s, " ", i);
     const end = ((sp < 0n) ? n : sp);
     const c1 = stringFind(s, ":", i);
-    const c2 = stringFind(s, ":", al_wrap((c1 + 1n)));
-    const ps = xaBeWasmStubTys(s, al_wrap((c1 + 1n)), c2, null, null);
-    const rs = xaBeWasmStubTys(s, al_wrap((c2 + 1n)), end, null, null);
-    return xaBeWasmParseStubs(s, al_wrap((end + 1n)), n, cons([al_sub(s, i, c1), head(ps), head(rs), tail(ps), tail(rs)], acc));
+    const c2 = (((c1 > i) && (c1 < end)) ? stringFind(s, ":", al_wrap((c1 + 1n))) : -1n);
+    if (((c2 > al_wrap((c1 + 1n))) && (al_wrap((c2 + 1n)) < end))) {
+      const ps = xaBeWasmStubFld(s, al_wrap((c1 + 1n)), c2);
+      const rs = xaBeWasmStubFld(s, al_wrap((c2 + 1n)), end);
+      if ((al_truthy(ps) && al_truthy(rs))) {
+        return xaBeWasmParseStubs(s, al_wrap((end + 1n)), n, cons([al_sub(s, i, c1), head(ps), head(rs), tail(ps), tail(rs)], acc));
+      } else {
+        return xaBeWasmParseStubs(s, al_wrap((end + 1n)), n, acc);
+      }
+    } else {
+      return xaBeWasmParseStubs(s, al_wrap((end + 1n)), n, acc);
+    }
   }
+}
+
+export function xaBeWasmParseStubsStr(s: unknown): unknown {
+  return xaBeWasmParseStubs(s, 0n, al_len(s), null);
 }
 
 export function xaBeWasmDietStubSpecs(): unknown {

@@ -3791,49 +3791,10 @@ func xaBeX64PpHbmHasBtP(xs any) bool {
 // `xa-be-x64-noreturn-rt-p`; excludes `rt_b_error`, `rt_err_user`, `rt_fatal_str`, and returning `rt_err_i64_msg`).
 // local
 func xaBeX64CrfNhrFatalTrapP(tgt string) bool {
-	return (alEqual(tgt, "rt_prim_oob") ||
-		alEqual(tgt, "rt_prim_oob_val") ||
-		alEqual(tgt, "rt_div_zero") ||
-		alEqual(tgt, "rt_gc_oom") ||
-		alEqual(tgt, "rt_sb_stack_err") ||
-		alEqual(tgt, "rt_sandbox_fuel_err") ||
-		alEqual(tgt, "rt_err_pair") ||
-		alEqual(tgt, "rt_err_pair_val") ||
-		alEqual(tgt, "rt_err_not_num") ||
-		alEqual(tgt, "rt_err_not_num_val") ||
-		alEqual(tgt, "rt_err_not_str") ||
-		alEqual(tgt, "rt_err_not_str_val") ||
-		alEqual(tgt, "rt_err_not_vec") ||
-		alEqual(tgt, "rt_err_arity") ||
-		alEqual(tgt, "rt_err_notfn") ||
-		alEqual(tgt, "rt_err_type") ||
-		alEqual(tgt, "rt_err_type_val") ||
-		alEqual(tgt, "rt_err_i64raw_ovf") ||
-		alEqual(tgt, "rt_err_not_map") ||
-		alEqual(tgt, "rt_err_not_slice") ||
-		alEqual(tgt, "rt_err_i32_rng") ||
-		alEqual(tgt, "rt_err_u8_rng") ||
-		alEqual(tgt, "rt_err_depth") ||
-		alEqual(tgt, "rt_err_str_big") ||
-		alEqual(tgt, "rt_err_str_big_val") ||
-		alEqual(tgt, "rt_err_i64_val") ||
-		alEqual(tgt, "rt_err_expects") ||
-		alEqual(tgt, "rt_err_arity_clo") ||
-		alEqual(tgt, "rt_err_len_type") ||
-		alEqual(tgt, "rt_err_vsz") ||
-		alEqual(tgt, "rt_err_not_f64") ||
-		alEqual(tgt, "rt_err_not_i64v") ||
-		alEqual(tgt, "rt_err_not_f64v") ||
-		alEqual(tgt, "rt_err_not_f32v") ||
-		alEqual(tgt, "rt_err_not_i32v") ||
-		alEqual(tgt, "rt_err_not_u8v") ||
-		alEqual(tgt, "rt_err_f32add_len") ||
-		alEqual(tgt, "rt_err_i32add_len") ||
-		alEqual(tgt, "rt_err_nul") ||
-		alEqual(tgt, "rt_err_io") ||
-		alEqual(tgt, "rt_err_f64_int") ||
-		alEqual(tgt, "rt_err_arena_depth") ||
-		alEqual(tgt, "rt_err_catch_depth"))
+	return xaSetHas(
+		tgt,
+		" rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_i64raw_ovf rt_err_not_map rt_err_not_slice rt_err_i32_rng rt_err_u8_rng rt_err_depth rt_err_str_big rt_err_str_big_val rt_err_i64_val rt_err_expects rt_err_arity_clo rt_err_len_type rt_err_vsz rt_err_not_f64 rt_err_not_i64v rt_err_not_f64v rt_err_not_f32v rt_err_not_i32v rt_err_not_u8v rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth rt_err_catch_depth ",
+	)
 }
 
 // True when `ir` satisfies `mir-nhr` self-recursive non-allocating rules: zero TC alloc/catch writes, zero `r12`/`r13`,
