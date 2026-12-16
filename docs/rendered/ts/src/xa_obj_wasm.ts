@@ -1286,8 +1286,12 @@ export function xaObjWasmPpBodyRw(body: unknown, np: unknown, locals: unknown, r
   if ((w === 0n)) {
     return r;
   } else {
+    const noehTry = al_bool((trapFn < 0n));
+    const tfn = (al_truthy(noehTry) ? al_wrap((-1n - trapFn)) : trapFn);
     const tail_2 = ((w === 2n) ? xaObjWasmEnd(xaObjWasmReturn(xaObjWasmEnd(head(r)))) : xaObjWasmEnd(head(r)));
-    return cons(xaObjWasmUnreachable(cons([sym("call"), 16n, trapFn], tail_2)), cons(trapFn, tail(r)));
+    const a1 = cons([sym("call"), 16n, tfn], tail_2);
+    const a2 = (al_truthy(noehTry) ? xaObjWasmReturn(xaBeWasmPushZeroRets(rv, a1)) : xaObjWasmUnreachable(a1));
+    return cons(a2, cons(tfn, tail(r)));
   }
 }
 

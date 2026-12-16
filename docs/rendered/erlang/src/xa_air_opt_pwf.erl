@@ -1983,8 +1983,7 @@ xa_air_pwf_run(Fn, Blocks, Nb, RoFns) ->
     Uses0 = xa_air_pwf_uses(Blocks, 0, Nb, #{}),
     Sites0 = xa_air_pwf_sites(Blocks, 0, Nb, Preds0, Defs0, Uses0, Blkidx0, nil),
     FnC = case ((xa_list_len(Sites0) >= 2) andalso
-        (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "opt-size"))) andalso
-        (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact")))) of
+        (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "opt-size")))) of
         true -> xa_air_pwf_fuse_chains(Fn, Blocks, Nb, Blkidx0, Preds0, al_cdr(Cfg0), Uses0, Sites0);
         false -> Fn
     end,

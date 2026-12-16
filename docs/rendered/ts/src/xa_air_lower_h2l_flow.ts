@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4596,7 +4596,9 @@ export function xaAirH2lFnCore(fn: unknown, fnBase: unknown, dataMap: unknown): 
   );
   const fattrs = xaAirFnAttrs(fn);
   const szP = al_or(xaAirVHasAttrP(fattrs, "opt-size"), () => xaAirVHasAttrP(fattrs, "wasm-compact"));
-  const o2P = ((al_truthy(szP) && al_truthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) ? sym("size-wasm") : (al_truthy(szP) ? sym("size") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null)));
+  const o2P = ((al_truthy(szP) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "tgt-wasm")) &&
+    al_truthy(xaAirVHasAttrP(fattrs, "loop-opt"))) ? sym("size-wasm-o2") : ((al_truthy(szP) && al_truthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) ? sym("size-wasm") : (al_truthy(szP) ? sym("size") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null))));
   const uvals0 = (al_truthy(nth(6n, sr)) ? xaAirH2lReserveParams(fparams, valtbl) : null);
   const st0a = xaAirH2lStSetO2(
     xaAirH2lStSetElidebox(
@@ -4675,9 +4677,15 @@ export function xaAirH2lMod(hmod: unknown): unknown {
   return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)));
 }
 
-/** True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`). */
+/** True when H->L lowering is in Wasm32 `--wasm-compact` size mode (`'size-wasm` or `'size-wasm-o2`). */
 export function xaAirH2lStSzWasmP(st: unknown): unknown {
-  return al_eq(al_vec_ref(al_vec_ref(st, 5n), 14n), sym("size-wasm"));
+  const v = al_vec_ref(al_vec_ref(st, 5n), 14n);
+  return (al_eq(v, sym("size-wasm")) || al_eq(v, sym("size-wasm-o2")));
+}
+
+/** True when H->L lowering is in `-O2` Wasm32 `--wasm-compact` mode (`'size-wasm-o2`). */
+export function xaAirH2lStSzWasmO2P(st: unknown): unknown {
+  return al_eq(al_vec_ref(al_vec_ref(st, 5n), 14n), sym("size-wasm-o2"));
 }
 
 /**

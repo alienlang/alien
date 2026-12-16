@@ -1227,12 +1227,20 @@ pub fn xa_obj_wasm_pp_body_rw(body: Val, np: Val, locals: Val, rv: Val, trap_fn:
     if (w == 0) {
         r
     } else {
+        let noeh_try = (trap_fn < 0);
+        let tfn = (if al_truthy(&(noeh_try)) { al_wrap((-1 - trap_fn)) } else { trap_fn });
         let tail_2 = if (w == 2) {
             xa_obj_wasm_end(xa_obj_wasm_return(xa_obj_wasm_end(head(r))))
         } else {
             xa_obj_wasm_end(head(r))
         };
-        cons(xa_obj_wasm_unreachable(cons(vec![sym("call"), 16, trap_fn], tail_2)), cons(trap_fn, tail(r)))
+        let a1 = cons(vec![sym("call"), 16, tfn], tail_2);
+        let a2 = if al_truthy(&(noeh_try)) {
+            xa_obj_wasm_return(xa_be_wasm_push_zero_rets(rv, a1))
+        } else {
+            xa_obj_wasm_unreachable(a1)
+        };
+        cons(a2, cons(tfn, tail(r)))
     }
 }
 

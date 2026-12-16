@@ -3078,7 +3078,6 @@ func xaAirPtwAnalyzeFn(fn any, allNames any) any {
 						(!(alTruthy(xaAirVHasAttrP(attrs, "wproof-calls")))) &&
 						(!(alTruthy(xaAirVHasAttrP(attrs, "ffi-export")))) &&
 						(!(alTruthy(xaAirVHasAttrP(attrs, "opt-size")))) &&
-						(!(alTruthy(xaAirVHasAttrP(attrs, "wasm-compact")))) &&
 						(!((flen >= 5) && alTruthy(stringEqAt(fname, alWrap((flen - 5)), "__pwf")))) &&
 						(!(alHas(allNames, alCat(fname, "__pwf")))) &&
 						(!alTruthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn))))) &&

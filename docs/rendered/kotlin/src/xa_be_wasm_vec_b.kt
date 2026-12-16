@@ -589,16 +589,17 @@ private fun xaBeWasmProNatBody(ng: Any?, mc: Any?): Any? {
     )
 }
 
-// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 private fun xaBeWasmProSsp384Body(ng: Any?, mc: Any?): Any? {
     val lim = if (ng != null) xaBeWasmShadowLoMc(mc) else xaBeWasmShadowSoftMc(mc)
+    val u = xaBeWasmSspUnit(mc)
     val err = if (ng != null || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == null) "rt_wasm_stack_trap" else "rt_sb_stack_err"
     return listOf(
         listOf(126L),
         xaBeWasmAsm(
             null,
             gget(xaBeWasmGSsp()),
-            i64(384L),
+            i64(u),
             op(125L),
             ltee(0L),
             i64(lim),
@@ -663,7 +664,18 @@ fun xaBeWasmDietStubBody(nm: Any?, mc: Any?): Any? {
         ),
         "__wasm_pro_ssp384"(xaBeWasmProSsp384Body(null, mc)),
         "__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
-        "__wasm_epi_ssp384"(listOf(null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(384L), op(124L), gset(xaBeWasmGSsp())))),
+        "__wasm_epi_ssp384"(
+            listOf(
+                null,
+                xaBeWasmAsm(
+                    null,
+                    gget(xaBeWasmGSsp()),
+                    i64(xaBeWasmSspUnit(mc)),
+                    op(124L),
+                    gset(xaBeWasmGSsp())
+                )
+            )
+        ),
         "__wasm_ld32"(xaBeWasmLdKBody(0L, 4L, 52L, 2L, mc)),
         "__wasm_ld32_o"(xaBeWasmLdOBody(4L, 52L, 2L, mc)),
         "__wasm_st32"(xaBeWasmStKBody(0L, 4L, 62L, 2L, mc)),
@@ -3387,13 +3399,14 @@ private fun xaBeWasmGdSgetBlks(fn: Any?, blks: Any?): Any? {
 }
 
 // Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
-private fun xaBeWasmDietGuardsFn(fn: Any?, dm: Any?, dbgP: Any?): Any? {
+private fun xaBeWasmDietGuardsFn(fn: Any?, dm: Any?, dbgP: Any?, hs: Any?): Any? {
     val blks0 = xaAirFnBlocks(fn)
     val nb0 = xaAirVNblks(blks0)
+    val hotP = ((hs != null && hs[xaAirFnName(fn)] != null) || xaBeWasmFnHotP(fn) != null)
     if (nb0 <= 0L) {
         return fn
     } else {
-        val sc = xaBeWasmGdScanBlks(blks0, 0L, nb0, emptyMap(), emptyMap())
+        val sc = if (hotP != null) null else xaBeWasmGdScanBlks(blks0, 0L, nb0, emptyMap(), emptyMap())
         val vt0 = run {
             val v = xaAirFnValtbl(fn)
             if (v == null) {
@@ -3402,7 +3415,7 @@ private fun xaBeWasmDietGuardsFn(fn: Any?, dm: Any?, dbgP: Any?): Any? {
                 v
             }
         }
-        val ol = xaBeWasmGdOutlineBlks(blks0, 0L, nb0, sc.first, sc.second, dm, vt0, 0L, null)
+        val ol = if (hotP != null) listOf(blks0, vt0, 0L) else xaBeWasmGdOutlineBlks(blks0, 0L, nb0, sc.first, sc.second, dm, vt0, 0L, null)
         val blks1 = nth(0L, ol)
         val vt1 = nth(1L, ol)
         val entry = xaAirBlkName(xaAirVBlkAt(blks1, 0L))
@@ -3424,9 +3437,9 @@ private fun xaBeWasmDietGuardsFn(fn: Any?, dm: Any?, dbgP: Any?): Any? {
             null
         )
         val nb3 = xaAirVNblks(blks3)
-        val sc3 = xaBeWasmGdScanBlks(blks3, 0L, nb3, emptyMap(), emptyMap())
-        val in3 = xaBeWasmGdPredCounts(blks3, 0L, nb3, emptyMap())
-        val m2r = xaBeWasmGdMatch2Blks(blks3, 0L, nb3, entry, sc3.first, sc3.second, in3, vt1, 0L, null)
+        val sc3 = if (hotP != null) null else xaBeWasmGdScanBlks(blks3, 0L, nb3, emptyMap(), emptyMap())
+        val in3 = if (hotP != null) null else xaBeWasmGdPredCounts(blks3, 0L, nb3, emptyMap())
+        val m2r = if (hotP != null) listOf(blks3, vt1, 0L) else xaBeWasmGdMatch2Blks(blks3, 0L, nb3, entry, sc3.first, sc3.second, in3, vt1, 0L, null)
         val blks4 = nth(0L, m2r)
         val __th_1 = run {
             if (nth(2L, m2r) == 0L) {
@@ -3455,7 +3468,7 @@ private fun xaBeWasmDietGuardsFn(fn: Any?, dm: Any?, dbgP: Any?): Any? {
 }
 
 // Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
-private fun xaBeWasmDietGuardsFns(fns: Any?, dm: Any?, dbgP: Any?, acc: Any?): Any? {
+private fun xaBeWasmDietGuardsFns(fns: Any?, dm: Any?, dbgP: Any?, hs: Any?, acc: Any?): Any? {
     if (fns == null) {
         return reverse(acc)
     } else {
@@ -3463,14 +3476,17 @@ private fun xaBeWasmDietGuardsFns(fns: Any?, dm: Any?, dbgP: Any?, acc: Any?): A
             fns.second,
             dm,
             dbgP,
-            Pair(xaBeWasmDietGuardsFn(fns.first, dm, dbgP), acc)
+            hs,
+            Pair(xaBeWasmDietGuardsFn(fns.first, dm, dbgP, hs), acc)
         )
     }
 }
 
 // Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 fun xaBeWasmDietGuardsMod(lmod: Any?, dm: Any?, dbgP: Any?): Any? {
-    val fns1 = xaBeWasmDietGuardsFns(xaAirModFuncs(lmod), dm, dbgP, null)
+    val fns0 = xaAirModFuncs(lmod)
+    val hs = xaBeWasmBuildHotSet(fns0)
+    val fns1 = xaBeWasmDietGuardsFns(fns0, dm, dbgP, hs, null)
     val eng = emptyMap()
     val if1 = xaBeWasmImmRetRound(fns1, emptyMap(), emptyMap(), eng)
     val if2 = xaBeWasmImmRetRound(fns1, if1, if1, eng)

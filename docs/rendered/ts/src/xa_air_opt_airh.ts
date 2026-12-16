@@ -2639,7 +2639,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
     const compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
     const sizeP = (al_truthy(compactP) ? compactP : xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size"));
     const mvFast = (al_truthy(pureP) ? ((nrets > 1n) ? xaAirOptHMvNoHeavyP(blocks, 0n, nb) : null) : null);
-    const maxInsts = (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? ((nrets > 1n) ? (al_truthy(mvFast) ? 96n : 64n) : 720n) : ((nrets > 1n) ? 160n : 180n))));
+    const maxInsts = (al_truthy(compactP) ? (al_truthy(pureP) ? 4n : 0n) : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? ((nrets > 1n) ? (al_truthy(mvFast) ? 96n : 64n) : 720n) : ((nrets > 1n) ? 160n : 180n))));
     const dkFn = (() => {
       const d0 = xaAirOptSroaInlKinds(fn, dataKinds);
       if ((nrets > 1n)) {
@@ -2655,7 +2655,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
       return (
         (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler"))))
           ? (
-            (al_len(insts) <= (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? 120n : 40n))))
+            (al_len(insts) <= (al_truthy(compactP) ? (al_truthy(pureP) ? 4n : 0n) : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? 120n : 40n))))
               ? (
                 al_truthy(xaAirOptHInlineTermOkP(term, nrets, dkFn, null, xaAirFnName(fn)))
                   ? (
@@ -4296,7 +4296,14 @@ export function xaAirOptHInlineMod(hmod: unknown): unknown {
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
     const nfuns = (
       al_truthy(compactP)
-        ? xaAirOptHMvStampFnsDk(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+        ? xaAirOptHMvStampFnsDk(
+          (
+            al_truthy(xaAirOptParAnyLoopOptP(funcs))
+              ? xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+              : xaAirSroaCloFns(funcs, dataKinds)
+          ),
+          dataKinds
+        )
         : xaAirIpaPlistMod(
           xaAirOptHMvStampFnsDk(
             xaAirW13bPromoteMod(

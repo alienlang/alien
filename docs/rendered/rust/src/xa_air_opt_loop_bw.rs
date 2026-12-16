@@ -4138,7 +4138,7 @@ fn xa_air_opt_kd_fp(rpo: Val, blocks: Val, blkidx: Val, rn: Val, valtbl: Val, pr
 
 /// Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
 // local
-fn xa_air_opt_kd_rw_insts(insts: Vec<Val>, i: i64, n: i64, rng_m: Val, fold_m: Val, div_rw_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_air_opt_kd_rw_insts(insts: Vec<Val>, i: i64, n: i64, rng_m: Val, fold_m: Val, div_rw_m: Val, wasm_p: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         if al_truthy(&(chg)) {
             xa_air_list_to_vec(reverse(acc))
@@ -4158,7 +4158,7 @@ fn xa_air_opt_kd_rw_insts(insts: Vec<Val>, i: i64, n: i64, rng_m: Val, fold_m: V
             xa_air_inst_src(ins),
             xa_air_inst_attrs(ins),
             al_eq(tv, sym("true"))
-        ) } else { (if (!drw.is_none()) { xa_air_opt_kd_div_rw(ins, opstr, drw) } else { (if ((xa_air_v_param_type(head(dsts)).to_string() == "i64") &&
+        ) } else { (if (!drw.is_none()) { xa_air_opt_kd_div_rw_tgt(ins, opstr, drw, wasm_p) } else { (if ((xa_air_v_param_type(head(dsts)).to_string() == "i64") &&
             pairp(rv) &&
             (head(rv) == tail(rv)) &&
             al_truthy(&(xa_air_l_fixnum_fits(head(rv)))) &&
@@ -4171,7 +4171,7 @@ fn xa_air_opt_kd_rw_insts(insts: Vec<Val>, i: i64, n: i64, rng_m: Val, fold_m: V
             xa_air_inst_src(ins),
             None
         ) } else { None }) }) }) });
-        xa_air_opt_kd_rw_insts(insts, al_wrap((i + 1)), n, rng_m, fold_m, div_rw_m, if pairp(nins) {
+        xa_air_opt_kd_rw_insts(insts, al_wrap((i + 1)), n, rng_m, fold_m, div_rw_m, wasm_p, if pairp(nins) {
             xa_append_fast(nins, acc)
         } else {
             cons((if nins.is_none() { ins } else { nins }), acc)
@@ -4180,21 +4180,21 @@ fn xa_air_opt_kd_rw_insts(insts: Vec<Val>, i: i64, n: i64, rng_m: Val, fold_m: V
 }
 
 // local
-fn xa_air_opt_kd_rw_blks(rpo: Val, blocks: Val, live_m: Val, rng_m: Val, fold_m: Val, div_rw_m: Val, blks_m: Val, folded: Val) -> Val {
+fn xa_air_opt_kd_rw_blks(rpo: Val, blocks: Val, live_m: Val, rng_m: Val, fold_m: Val, div_rw_m: Val, wasm_p: Val, blks_m: Val, folded: Val) -> Val {
     if rpo.is_none() {
         cons(blks_m, folded)
     } else {
         let b = head(rpo);
         if (!live_m.contains_key(b)) {
-            xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, blks_m, folded)
+            xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, wasm_p, blks_m, folded)
         } else {
             let blk = al_vec_ref(blocks, b);
             let insts = xa_air_blk_insts(blk);
-            let ni = xa_air_opt_kd_rw_insts(insts, 0, insts.len(), rng_m, fold_m, div_rw_m, None, None);
+            let ni = xa_air_opt_kd_rw_insts(insts, 0, insts.len(), rng_m, fold_m, div_rw_m, wasm_p, None, None);
             let term = xa_air_blk_term(blk);
             let nterm = xa_air_opt_cfold_term(term, fold_m);
             let tchg = (!(al_eq(nterm, term)));
-            xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, if (ni.is_none() && (!al_truthy(&(tchg)))) {
+            xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, wasm_p, if (ni.is_none() && (!al_truthy(&(tchg)))) {
                 blks_m
             } else {
                 map_put(blks_m, b, xa_air_mk_blk(
@@ -4235,7 +4235,8 @@ pub fn xa_air_opt_kd_fn_seeded(fn_: Val, entry_seed: Val) -> Val {
             (entry_seed.is_none() && ((nth(1, wr)).len() == 0) && ((nth(2, wr)).len() == 0))) {
             fn_
         } else {
-            let rw = xa_air_opt_kd_rw_blks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), HashMap::new(), None);
+            let wasm_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "tgt-wasm");
+            let rw = xa_air_opt_kd_rw_blks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), wasm_p, HashMap::new(), None);
             if (head(rw).len() == 0) {
                 fn_
             } else if al_truthy(&(tail(rw))) {

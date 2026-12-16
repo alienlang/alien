@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 2 effectful]
 // effects: sys-exec=2
 package alien
 
@@ -59,6 +59,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -3033,31 +3034,16 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any,
 }
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
+// Under `--wasm-compact`, inline in loop blocks and hot user functions; in non-compact mode, inline in all user
+// functions (blocks in tail-calling `noreturn` dispatchers may carry `cold` despite executing on hot paths).
 func xaBeWasmInlineMemP(bi any, fx_2 any, mc any) any {
-	return alAnd(
-		(!(alTruthy(xaBeWasmO(mc, "compact")))),
+	return alOr(
+		xaBeWasmTryNoehP(mc),
 		func() any {
 			return alAnd(
 				(!(alTruthy(alGet(fx_2, "rt-p")))),
 				func() any {
-					return alOr(
-						func() any {
-							ilb := alGet(fx_2, "in-loop-blks")
-							return ((!(ilb == nil)) && (!(alGet(ilb, bi) == nil)))
-						}(),
-						func() any {
-							return alAnd(
-								alGet(fx_2, "use-tlim8"),
-								func() any {
-									return func() any {
-										scfg := alGet(fx_2, "scfg")
-										return ((!(scfg == nil)) &&
-											(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
-									}()
-								},
-							)
-						},
-					)
+					return func() any { if alTruthy(xaBeWasmO(mc, "compact")) { return alGet(fx_2, "hot-p") }; return true }()
 				},
 			)
 		},
@@ -3163,6 +3149,26 @@ func xaBeWasmAddrxInline(base any, idx any, scale any, off any, nb any, fx_2 any
 			return xaObjWasmOp(167, __th_7)
 		}(), alTail(r3))
 	}
+}
+
+// True when `(base, off)` is a compiler-generated tagged heap-`val` access whose fixed-offset load/store can skip
+// software `g_memlim` checks. Under `--wasm-compact`, apply only in loop blocks / hot kernels so cold code keeps
+// 2-byte `__wasm_ld64`/`__wasm_st64` compact stubs.
+// local
+func xaBeWasmValHeapMemP(base any, off any, bi any, fx_2 any, mc any) any {
+	return alAnd(
+		(!(alTruthy(alGet(fx_2, "rt-p")))),
+		func() any {
+			return alAnd(
+				alOr((!(alTruthy(xaBeWasmO(mc, "compact")))), func() any { return alGet(fx_2, "hot-p") }),
+				func() any {
+					return (alEq(xaAirVOpTag(base), alSym("var")) &&
+						alEq(xaAirVOpTag(off), alSym("imm-i")) &&
+						alEqual(xaBeWasmVty(xaAirVOpArg1(base), alGet(fx_2, "valtbl")), "val"))
+				},
+			)
+		},
+	)
 }
 
 // Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops).
@@ -3290,7 +3296,8 @@ func xaBeWasmEmitLoadOpt(ins any, bi any, ii any, fx_2 any, mc any, acc any) any
 	key := alWrap((alWrap((bi * 4294967296)) + ii))
 	skip := alGet(fx_2, "mchk-skip")
 	spans := alGet(fx_2, "mchk-span")
-	if ((!(skip == nil)) && (!(alGet(skip, key) == nil))) {
+	if (((!(skip == nil)) && (!(alGet(skip, key) == nil))) ||
+		alTruthy(xaBeWasmValHeapMemP(nth(0, rest), off, bi, fx_2, mc))) {
 		k := xaAirVOpArg1(off)
 		r := xaBeWasmUncheckedAddr(nth(0, rest), k, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc))
 		return alCons(xaBeWasmSetPre(
@@ -3336,12 +3343,8 @@ func xaBeWasmEmitStoreOpt(ins any, bi any, ii any, fx_2 any, mc any, acc any) an
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx_2) }; return ty }()
 	key := alWrap((alWrap((bi * 4294967296)) + ii))
 	skip := alGet(fx_2, "mchk-skip")
-	if ((!(skip == nil)) &&
-		(!(alGet(skip, key) == nil)) &&
-		(!(alTruthy(xaBeWasmO(mc, "compact")) &&
-			(xaBeWasmMemVt(mty) == 126) &&
-			(xaBeWasmMemWidth(mty) == 8) &&
-			(!(xaBeWasmSt64OffStub(xaAirVOpArg1(off)) == nil))))) {
+	if (((!(skip == nil)) && (!(alGet(skip, key) == nil))) ||
+		alTruthy(xaBeWasmValHeapMemP(nth(0, rest), off, bi, fx_2, mc))) {
 		k := xaAirVOpArg1(off)
 		r0 := xaBeWasmUncheckedAddr(nth(0, rest), k, fx_2, mc, acc)
 		r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, alTail(r0), alHead(r0))
@@ -3368,7 +3371,9 @@ func xaBeWasmEmitLoadxOpt(ins any, bi any, ii any, fx_2 any, mc any, acc any) an
 	key := alWrap((alWrap((bi * 4294967296)) + ii))
 	skip := alGet(fx_2, "mchk-skip")
 	spans := alGet(fx_2, "mchk-span")
-	if ((!(skip == nil)) && (!(alGet(skip, key) == nil))) {
+	if (((!(skip == nil)) && (!(alGet(skip, key) == nil))) ||
+		(alTruthy(alGet(fx_2, "pwf-p")) &&
+			alTruthy(xaBeWasmValHeapMemP(nth(0, rest), off, bi, fx_2, mc)))) {
 		k := xaAirVOpArg1(off)
 		r := xaBeWasmUncheckedAddrx(
 			nth(0, rest),
@@ -3434,7 +3439,9 @@ func xaBeWasmEmitStorexOpt(ins any, bi any, ii any, fx_2 any, mc any, acc any) a
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx_2) }; return ty }()
 	key := alWrap((alWrap((bi * 4294967296)) + ii))
 	skip := alGet(fx_2, "mchk-skip")
-	if ((!(skip == nil)) && (!(alGet(skip, key) == nil))) {
+	if (((!(skip == nil)) && (!(alGet(skip, key) == nil))) ||
+		(alTruthy(alGet(fx_2, "pwf-p")) &&
+			alTruthy(xaBeWasmValHeapMemP(nth(0, rest), off, bi, fx_2, mc)))) {
 		k := xaAirVOpArg1(off)
 		r0 := xaBeWasmUncheckedAddrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx_2, mc, acc)
 		r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, alTail(r0), alHead(r0))
@@ -3466,12 +3473,159 @@ func xaBeWasmEmitCallInline(ins any, bi any, fx_2 any, mc any, acc any) any {
 	ds := xaAirInstDsts(ins)
 	vwP := alEqual(nm, "rt_w1d_vec_writable")
 	inP := alEqual(nm, "rt_w1d_in_nursery")
+	fi32P := alEqual(nm, "rt_ffi_val_to_i32")
+	fu32P := alEqual(nm, "rt_ffi_val_to_u32")
+	fi64P := alEqual(nm, "rt_ffi_val_to_i64")
+	fu64P := alEqual(nm, "rt_ffi_val_to_u64")
 	if (alEqual(op, "call.rt") &&
+		(alTruthy(fi32P) || alTruthy(fu32P) || alTruthy(fi64P) || alTruthy(fu64P)) &&
+		(xaListLen(args) == 2) &&
+		pairp(ds) &&
+		(alTail(ds) == nil) &&
+		(!(alTruthy(alGet(fx_2, "rt-p"))))) {
+		a1 := nth(1, args)
+		kcV := func() any {
+			t1 := xaAirVOpTag(a1)
+			if alEq(t1, alSym("imm-i")) {
+				return xaAirVOpArg1(a1)
+			} else if alEq(t1, alSym("var")) {
+				return xaBeWasmKconstOf(xaAirVOpArg1(a1), fx_2)
+			} else {
+				return nil
+			}
+		}()
+		kOk := alAnd(
+			numberp(kcV),
+			func() any {
+				return alAnd(
+					(!f64p(kcV)),
+					func() any {
+						return alAnd(
+							(alMod(kcV, 8) == 0),
+							func() any {
+								return func() any {
+									kv := alDiv(kcV, 8)
+									if alTruthy(fi64P) {
+										return true
+									} else if alTruthy(fu64P) {
+										return (kv >= 0)
+									} else if alTruthy(fi32P) {
+										return ((kv >= -2147483648) && (kv <= 2147483647))
+									} else {
+										return ((kv >= 0) && (kv <= 4294967295))
+									}
+								}()
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(kOk) {
+			return alCons(xaBeWasmSet(xaAirVDstName(alHead(ds)), 126, fx_2, xaObjWasmI64Const(alDiv(kcV, 8), acc)), mc)
+		} else {
+			ta := alGet(fx_2, "ta")
+			tb := alGet(fx_2, "tb")
+			r0 := xaBeWasmOp(a1, 126, nil, fx_2, mc, acc)
+			fidx := xaBeWasmFidx(nm, alTail(r0))
+			aChk := func() any {
+				if alTruthy(fi64P) {
+					return xaBeWasmAsm(
+						alHead(r0),
+						ltee(ta),
+						i64(7),
+						op(131),
+						op(80),
+						if_(126),
+						lget(ta),
+						i64(3),
+						op(135),
+						else_(),
+						lget(ta),
+						call(fidx),
+						end(),
+					)
+				} else if alTruthy(fu64P) {
+					return xaBeWasmAsm(
+						alHead(r0),
+						ltee(ta),
+						i64(7),
+						op(131),
+						op(80),
+						lget(ta),
+						i64(0),
+						op(89),
+						op(113),
+						if_(126),
+						lget(ta),
+						i64(3),
+						op(135),
+						else_(),
+						lget(ta),
+						call(fidx),
+						end(),
+					)
+				} else if alTruthy(fi32P) {
+					return xaBeWasmAsm(
+						alHead(r0),
+						ltee(ta),
+						i64(7),
+						op(131),
+						op(80),
+						if_(126),
+						lget(ta),
+						i64(3),
+						op(135),
+						ltee(tb),
+						i64(2147483648),
+						op(124),
+						i64(4294967295),
+						op(88),
+						if_(126),
+						lget(tb),
+						else_(),
+						lget(ta),
+						call(fidx),
+						end(),
+						else_(),
+						lget(ta),
+						call(fidx),
+						end(),
+					)
+				} else {
+					return xaBeWasmAsm(
+						alHead(r0),
+						ltee(ta),
+						i64(7),
+						op(131),
+						op(80),
+						if_(126),
+						lget(ta),
+						i64(3),
+						op(135),
+						ltee(tb),
+						i64(4294967295),
+						op(88),
+						if_(126),
+						lget(tb),
+						else_(),
+						lget(ta),
+						call(fidx),
+						end(),
+						else_(),
+						lget(ta),
+						call(fidx),
+						end(),
+					)
+				}
+			}()
+			return alCons(xaBeWasmSet(xaAirVDstName(alHead(ds)), 126, fx_2, aChk), alTail(r0))
+		}
+	} else if (alEqual(op, "call.rt") &&
 		(alTruthy(vwP) || alTruthy(inP)) &&
 		(xaListLen(args) == 2) &&
 		pairp(ds) &&
 		(alTail(ds) == nil) &&
-		(!(alTruthy(xaBeWasmO(mc, "compact")))) &&
 		(!(alTruthy(alGet(fx_2, "rt-p"))))) {
 		ta := alGet(fx_2, "ta")
 		tb := alGet(fx_2, "tb")
@@ -5160,7 +5314,8 @@ func xaBeWasmFinishFuncsLivePar(recs any, idx any, thunkBase any, liveSeen any, 
 	liveCnt := nth(3, prep)
 	total := nth(4, prep)
 	thunks := alGet(mc2, "thunks")
-	trapFn := xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+	trapFn0 := xaBeWasmFidx("rt_wasm_oob_trap", mc2)
+	trapFn := func() any { if alTruthy(xaBeWasmTryNoehP(mc2)) { return alWrap((-1 - trapFn0)) }; return trapFn0 }()
 	nw := xaBeWasmChooseWorkers(liveCnt, mc2)
 	livePairs := func() any {
 		if ((liveCnt < 16) || (nw <= 1)) {

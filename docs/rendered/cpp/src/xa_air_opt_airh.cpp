@@ -3753,7 +3753,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto max_insts = [&]() -> AlVal {
       if (al_truthy(compact_p)) {
-        return int64_t{10};
+        if (al_truthy(pure_p)) {
+          return int64_t{4};
+        } else {
+          return int64_t{0};
+        }
       } else if (al_truthy(size_p)) {
         return int64_t{12};
       } else if (al_truthy(pure_p)) {
@@ -3790,7 +3794,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return al_and(
             (al_len(insts) <= [&]() -> AlVal {
               if (al_truthy(compact_p)) {
-                return int64_t{10};
+                if (al_truthy(pure_p)) {
+                  return int64_t{4};
+                } else {
+                  return int64_t{0};
+                }
               } else if (al_truthy(size_p)) {
                 return int64_t{12};
               } else if (al_truthy(pure_p)) {
@@ -6236,7 +6244,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
     const auto nfuns = [&]() -> AlVal {
       if (al_truthy(compact_p)) {
-        return xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds);
+        return xa_air_opt_h_mv_stamp_fns_dk(
+          al_if(al_truthy(xa_air_opt_par_any_loop_opt_p(funcs)), [&]() { return xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds); }, [&]() { return xa_air_sroa_clo_fns(funcs, data_kinds); }),
+          data_kinds
+        );
       } else {
         return xa_air_ipa_plist_mod(
           xa_air_opt_h_mv_stamp_fns_dk(

@@ -1672,7 +1672,6 @@
                     (not (xa-air-v-has-attr-p attrs "wproof-calls"))
                     (not (xa-air-v-has-attr-p attrs "ffi-export"))
                     (not (xa-air-v-has-attr-p attrs "opt-size"))
-                    (not (xa-air-v-has-attr-p attrs "wasm-compact"))
                     (not (and (fx>= flen 5) (string-eq-at fname (fx- flen 5) "__pwf")))
                     (not (has all-names (cat fname "__pwf")))
                     (not (xa-air-ptw-has-pfx-p (map-keys (xa-air-fn-blkidx fn))))

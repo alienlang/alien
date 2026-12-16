@@ -838,7 +838,7 @@ function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
   const oobFidx = xaBeWasmFidx("rt_wasm_oob_trap", mc3);
   const sr = xaBeWasmScanRecs(preRecs, nimp, oobFidx, new Map(), new Map(), new Map());
   const rtBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), null, null, null, null, null);
-  const owndata = xaBeWasmOwnData();
+  const owndata = xaBeWasmOwnData(mc3);
   const d7 = xaBeWasmBuildD7(mod, (mc3.get("live-bigs") ?? null), (mc3.get("live-quos") ?? null), (mc3.get("live-syms") ?? null), (mc3.get("qs-bss") ?? null), (mc3.get("qs-data") ?? null));
   const rawBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaAirPoolRawData(xaCmodXcmdata(mod))), null, null, null, null, null);
   const baseRef = (() => {
@@ -854,7 +854,7 @@ function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
   const rtdata = xaBeWasmFlattenLiveBlks(rtBlks, refFinal, null);
   const rawKept = xaBeWasmFlattenLiveBlks(rawBlks, refFinal, null);
   const ownKept = (
-    al_truthy((mc3b.get("mcu-nogc") ?? null))
+    (al_truthy((mc3b.get("mcu-nogc") ?? null)) || al_truthy(xaBeWasmO(mc3b, "compact")))
       ? xaBeWasmShakeOwnData(owndata, refFinal, pairp((mc3b.get("thunk-ord") ?? null)), null)
       : owndata
   );
@@ -873,11 +873,16 @@ function xaBeWasmLayoutDataShaken(preRecs, nimp, exportFidxs, bcloRefs, mc3) {
   const daliases = tail(dd);
   const base = xaBeWasmDataBase(mc3b);
   const p1 = xaBeWasmDataPass1(dataAll, base, new Map());
-  const ffiBase = xaBeWasmAlign(
-    (al_truthy((mc3b.get("mcu-nogc") ?? null)) ? al_wrap((head(p1) + 4096n)) : head(p1)),
-    65536n
+  const compactP = (
+    al_bool((!(al_truthy((mc3b.get("mcu-nogc") ?? null))))) &&
+    al_bool((!(xaBeWasmO(mc3b, "compact") === null)))
   );
-  const ffiLimit = (ffiBase + xaBeWasmFfiSize(mc3b));
+  const ffiBase = (al_truthy((mc3b.get("mcu-nogc") ?? null)) ? xaBeWasmAlign(al_wrap((head(p1) + 4096n)), 65536n) : (al_truthy(compactP) ? xaBeWasmAlign(head(p1), 64n) : xaBeWasmAlign(head(p1), 65536n)));
+  const ffiLimit = (
+    al_truthy(compactP)
+      ? xaBeWasmAlign(al_wrap((ffiBase + 1024n)), 65536n)
+      : (ffiBase + xaBeWasmFfiSize(mc3b))
+  );
   const mmapBase = ffiLimit;
   const amap0 = xaBeWasmApplyAliases(mapKeys(daliases), daliases, tail(p1));
   const amap = (() => {
@@ -1177,10 +1182,19 @@ function xaBeWasmCapsRtName(nm, m) {
         al_equal(nm, "rt_b_sym") ||
         al_equal(nm, "rt_str_range_to_sym") ||
         al_equal(nm, "rt_b_slice_to_symbol") ||
+        al_equal(nm, "rt_b_xa_try") ||
+        al_equal(nm, "rt_clo_xa_try") ||
         al_truthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
         al_equal(nm, "rt_b_format_program") ||
         al_truthy(xaBeWasmStrHasP(nm, "wire_dec")))
-        ? mapPut(m0, "uses-syms", true)
+        ? (() => {
+          const ms = mapPut(m0, "uses-syms", true);
+          if ((al_equal(nm, "rt_b_xa_try") || al_equal(nm, "rt_clo_xa_try"))) {
+            return mapPut(mapPut(ms, "uses-try", true), "uses-heap", true);
+          } else {
+            return ms;
+          }
+        })()
         : m0
     );
     const m2 = (
@@ -2938,19 +2952,23 @@ function xaBeWasmMcuCandP(td, libP, caps, exps, exts, bcloFlbls, ufns) {
   );
 }
 
-/** Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise). */
+/** Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default). */
 function xaBeWasmShadowLoMc(mc) {
   if (al_truthy((mc.get("mcu-nogc") ?? null))) {
     return 8192n;
+  } else if (al_truthy(xaBeWasmO(mc, "compact"))) {
+    return 79872n;
   } else {
     return xaBeWasmShadowLo();
   }
 }
 
-/** Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise). */
+/** Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default). */
 function xaBeWasmShadowSoftMc(mc) {
   if (al_truthy((mc.get("mcu-nogc") ?? null))) {
     return 12288n;
+  } else if (al_truthy(xaBeWasmO(mc, "compact"))) {
+    return 83968n;
   } else {
     return xaBeWasmShadowSoft();
   }
@@ -3539,7 +3557,7 @@ function xaBeWasmLasterrAppendVec(lsrc, ln, lt, mc, acc) {
   return xaBeWasmAsm(
     xaBeWasmBufAppend(
       xaBeWasmLasterr(mc),
-      4095n,
+      al_wrap((xaBeWasmLasterrCap(mc) - 1n)),
       scr24,
       lsrc,
       ln,
@@ -4190,7 +4208,9 @@ function xaBeWasmInitFfiArena(mc, acc) {
       xaBeWasmAddr64("rt_wasm_ffi_base", 16n),
       mem(55n, 3n, 0n),
       xaBeWasmAddr32("rt_wasm_ffi_base", 16n),
-      i64((xaBeWasmFfiSize(mc) - 16n)),
+      xaBeWasmAddr64("rt_wasm_ffi_limit", 0n),
+      xaBeWasmAddr64("rt_wasm_ffi_base", 16n),
+      op(125n),
       mem(55n, 3n, 8n)
     );
   }

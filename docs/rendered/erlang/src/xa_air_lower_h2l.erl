@@ -173,7 +173,7 @@ xa_air_h2l_st_o2_p(St) ->
 %% Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 xa_air_h2l_st_sz_p(St) ->
     V = al_at(al_at(St, 5), 14),
-    ((V =:= size) orelse (V =:= 'size-wasm')).
+    ((V =:= size) orelse (V =:= 'size-wasm') orelse (V =:= 'size-wasm-o2')).
 
 %% Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 xa_air_h2l_st_set_o2(St, O2P) ->
@@ -1388,7 +1388,8 @@ xa_air_h2l_emit_packed_set_direct(Ek, Args, Dst, St) ->
 xa_air_h2l_tvec_ref_sz_p(Ek, Rtn, Known, Inb, Attrs, Dst, St) ->
     case al_truthy(xa_air_h2l_st_sz_p(St)) of
         true ->
-            ((((not al_truthy(Known)) andalso (Rtn =:= "rt_b_at")) orelse
+            ((not (al_truthy(xa_air_h2l_st_sz_wasm_o2_p(St)) andalso al_truthy(Known) andalso (not (Ek =:= i64)))) andalso
+                (((not al_truthy(Known)) andalso (Rtn =:= "rt_b_at")) orelse
                     ((not al_truthy(xa_air_h2l_tvec_float_p(Ek))) andalso
                         al_null(xa_air_v_get_attr(Attrs, "fxuse")) andalso
                         ((not al_truthy(Known)) orelse (not al_truthy(Inb)) orelse (Ek =:= i64)))) andalso

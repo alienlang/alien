@@ -4707,7 +4707,7 @@ function xaAirOptKdUmagic(d, xmax, s, p) {
  * (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
  * in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
  */
-function xaAirOptKdDivRw(ins, opstr, drw) {
+function xaAirOptKdDivRwTgt(ins, opstr, drw, wasmP) {
   const dsts = xaAirInstDsts(ins);
   const args = xaAirInstArgs(ins);
   const src = xaAirInstSrc(ins);
@@ -4716,7 +4716,8 @@ function xaAirOptKdDivRw(ins, opstr, drw) {
   const xmax = nth(3n, drw);
   const d = nth(4n, drw);
   const mg = (
-    (al_truthy(nth(5n, drw)) &&
+    ((!al_truthy(wasmP)) &&
+      al_truthy(nth(5n, drw)) &&
       numberp(d) &&
       (!f64p(d)) &&
       (d >= 3n) &&

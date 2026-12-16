@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5419,13 +5419,13 @@ function xaAirIpaSvnmPromoteLoop(fns, cleanM, acc) {
  * Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
  * after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
  */
-function xaAirOptLScSrCascade(blks, blkidx, valtbl, rr, hasHnd, hasHcase, chg, rem) {
+function xaAirOptLScSrCascadeTgt(blks, blkidx, valtbl, rr, hasHnd, hasHcase, wp, chg, rem) {
   if (((rem <= 0n) || (al_len(blks) <= 1n))) {
     return [blks, blkidx, chg, rr];
   } else {
     const vr0 = xaAirOptRebuildVtLoop(blks, 0n, al_len(blks), new Map(), null, 0n);
     const vt0 = ((vr0 === null) ? valtbl : nth(0n, vr0));
-    const sr = xaAirOptLSrWithRpoOpt(blks, vt0, blkidx, hasHnd);
+    const sr = xaAirOptLSrWithRpoOptTgt(blks, vt0, blkidx, hasHnd, wp);
     const srBlks = nth(0n, sr);
     const srChg = nth(1n, sr);
     if ((!al_truthy(srChg))) {
@@ -5446,12 +5446,16 @@ function xaAirOptLScSrCascade(blks, blkidx, valtbl, rr, hasHnd, hasHcase, chg, r
       const scChg = nth(2n, sc);
       const scRr = nth(3n, sc);
       if ((al_truthy(tail(tr)) || al_truthy(scChg))) {
-        return xaAirOptLScSrCascade(scBlks, scBi, vt0, scRr, hasHnd, hasHcase, true, al_wrap((rem - 1n)));
+        return xaAirOptLScSrCascadeTgt(scBlks, scBi, vt0, scRr, hasHnd, hasHcase, wp, true, al_wrap((rem - 1n)));
       } else {
         return [scBlks, scBi, true, scRr];
       }
     }
   }
+}
+
+function xaAirOptLScSrCascade(blks, blkidx, valtbl, rr, hasHnd, hasHcase, chg, rem) {
+  return xaAirOptLScSrCascadeTgt(blks, blkidx, valtbl, rr, hasHnd, hasHcase, null, chg, rem);
 }
 
 /** Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks. */

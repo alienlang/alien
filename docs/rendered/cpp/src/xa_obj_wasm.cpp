@@ -2156,8 +2156,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   if (w == int64_t{0}) {
     return r;
   } else {
+    const auto noeh_try = (trap_fn < int64_t{0});
+    const auto tfn = al_if(al_truthy(noeh_try), [&]() { return al_fx_sub(int64_t{-1}, trap_fn); }, [&]() { return trap_fn; });
     const auto tail = al_if((w == int64_t{2}), [&]() { return xa_obj_wasm_end(xa_obj_wasm_return(xa_obj_wasm_end(al_head(r)))); }, [&]() { return xa_obj_wasm_end(al_head(r)); });
-    return al_cons(xa_obj_wasm_unreachable(al_cons(al_list(al_sym("call"), int64_t{16}, trap_fn), tail)), al_cons(trap_fn, al_tail(r)));
+    const auto a1 = al_cons(al_list(al_sym("call"), int64_t{16}, tfn), tail);
+    const auto a2 = al_if(al_truthy(noeh_try), [&]() { return xa_obj_wasm_return(xa_be_wasm_push_zero_rets(rv, a1)); }, [&]() { return xa_obj_wasm_unreachable(a1); });
+    return al_cons(a2, al_cons(tfn, al_tail(r)));
   }
 }
 

@@ -570,10 +570,11 @@ function xaBeWasmProNatBody(ng, mc) {
   ];
 }
 
-/** Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns. */
+/** Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns. */
 // local
 function xaBeWasmProSsp384Body(ng, mc) {
   const lim = (al_truthy(ng) ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc));
+  const u = xaBeWasmSspUnit(mc);
   const err = (
     (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
       ? "rt_wasm_stack_trap"
@@ -584,7 +585,7 @@ function xaBeWasmProSsp384Body(ng, mc) {
     xaBeWasmAsm(
       null,
       gget(xaBeWasmGSsp()),
-      i64(384n),
+      i64(u),
       op(125n),
       ltee(0n),
       i64(lim),
@@ -644,7 +645,12 @@ function xaBeWasmDietStubBody(nm, mc) {
     "__wasm_epi_ssp"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(124n), gset(xaBeWasmGSsp()))]),
     "__wasm_pro_ssp384"(xaBeWasmProSsp384Body(null, mc)),
     "__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
-    "__wasm_epi_ssp384"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(384n), op(124n), gset(xaBeWasmGSsp()))]),
+    "__wasm_epi_ssp384"(
+      [
+        null,
+        xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(xaBeWasmSspUnit(mc)), op(124n), gset(xaBeWasmGSsp()))
+      ]
+    ),
     "__wasm_ld32"(xaBeWasmLdKBody(0n, 4n, 52n, 2n, mc)),
     "__wasm_ld32_o"(xaBeWasmLdOBody(4n, 52n, 2n, mc)),
     "__wasm_st32"(xaBeWasmStKBody(0n, 4n, 62n, 2n, mc)),
@@ -3339,13 +3345,18 @@ function xaBeWasmGdSgetBlks(fn, blks) {
 
 /** Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`. */
 // local
-function xaBeWasmDietGuardsFn(fn, dm, dbgP) {
+function xaBeWasmDietGuardsFn(fn, dm, dbgP, hs) {
   const blks0 = xaAirFnBlocks(fn);
   const nb0 = xaAirVNblks(blks0);
+  const hotP = (
+    ((!(hs === null)) && (!((hs.get(xaAirFnName(fn)) ?? null) === null)))
+      ? true
+      : xaBeWasmFnHotP(fn)
+  );
   if ((nb0 <= 0n)) {
     return fn;
   } else {
-    const sc = xaBeWasmGdScanBlks(blks0, 0n, nb0, new Map(), new Map());
+    const sc = (al_truthy(hotP) ? null : xaBeWasmGdScanBlks(blks0, 0n, nb0, new Map(), new Map()));
     const vt0 = (() => {
       const v = xaAirFnValtbl(fn);
       if ((v === null)) {
@@ -3354,7 +3365,11 @@ function xaBeWasmDietGuardsFn(fn, dm, dbgP) {
         return v;
       }
     })();
-    const ol = xaBeWasmGdOutlineBlks(blks0, 0n, nb0, head(sc), tail(sc), dm, vt0, 0n, null);
+    const ol = (
+      al_truthy(hotP)
+        ? [blks0, vt0, 0n]
+        : xaBeWasmGdOutlineBlks(blks0, 0n, nb0, head(sc), tail(sc), dm, vt0, 0n, null)
+    );
     const blks1 = nth(0n, ol);
     const vt1 = nth(1n, ol);
     const entry = xaAirBlkName(xaAirVBlkAt(blks1, 0n));
@@ -3376,9 +3391,13 @@ function xaBeWasmDietGuardsFn(fn, dm, dbgP) {
       null
     );
     const nb3 = xaAirVNblks(blks3);
-    const sc3 = xaBeWasmGdScanBlks(blks3, 0n, nb3, new Map(), new Map());
-    const in3 = xaBeWasmGdPredCounts(blks3, 0n, nb3, new Map());
-    const m2r = xaBeWasmGdMatch2Blks(blks3, 0n, nb3, entry, head(sc3), tail(sc3), in3, vt1, 0n, null);
+    const sc3 = (al_truthy(hotP) ? null : xaBeWasmGdScanBlks(blks3, 0n, nb3, new Map(), new Map()));
+    const in3 = (al_truthy(hotP) ? null : xaBeWasmGdPredCounts(blks3, 0n, nb3, new Map()));
+    const m2r = (
+      al_truthy(hotP)
+        ? [blks3, vt1, 0n]
+        : xaBeWasmGdMatch2Blks(blks3, 0n, nb3, entry, head(sc3), tail(sc3), in3, vt1, 0n, null)
+    );
     const blks4 = nth(0n, m2r);
     const __th_1 = (
       (nth(2n, m2r) === 0n)
@@ -3408,17 +3427,19 @@ function xaBeWasmDietGuardsFn(fn, dm, dbgP) {
 
 /** Map `xa-be-wasm-diet-guards-fn` over function list `fns`. */
 // local
-function xaBeWasmDietGuardsFns(fns, dm, dbgP, acc) {
+function xaBeWasmDietGuardsFns(fns, dm, dbgP, hs, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    return xaBeWasmDietGuardsFns(tail(fns), dm, dbgP, cons(xaBeWasmDietGuardsFn(head(fns), dm, dbgP), acc));
+    return xaBeWasmDietGuardsFns(tail(fns), dm, dbgP, hs, cons(xaBeWasmDietGuardsFn(head(fns), dm, dbgP, hs), acc));
   }
 }
 
 /** Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting. */
 function xaBeWasmDietGuardsMod(lmod, dm, dbgP) {
-  const fns1 = xaBeWasmDietGuardsFns(xaAirModFuncs(lmod), dm, dbgP, null);
+  const fns0 = xaAirModFuncs(lmod);
+  const hs = xaBeWasmBuildHotSet(fns0);
+  const fns1 = xaBeWasmDietGuardsFns(fns0, dm, dbgP, hs, null);
   const eng = new Map();
   const if1 = xaBeWasmImmRetRound(fns1, new Map(), new Map(), eng);
   const if2 = xaBeWasmImmRetRound(fns1, if1, if1, eng);

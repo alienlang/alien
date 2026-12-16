@@ -4143,7 +4143,7 @@ private func xaAirOptKdFp(_ rpo: Any?, _ blocks: Any?, _ blkidx: Any?, _ rn: Any
 }
 
 /// Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
-private func xaAirOptKdRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ rngM: Any?, _ foldM: Any?, _ divRwM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaAirOptKdRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ rngM: Any?, _ foldM: Any?, _ divRwM: Any?, _ wasmP: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if i >= n {
         if chg != nil {
             return xaAirListToVec(reverse(acc))
@@ -4164,7 +4164,7 @@ private func xaAirOptKdRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ rngM: A
             } else if tv != nil {
                 return xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), xaAirInstAttrs(ins), tv == "true")
             } else if drw != nil {
-                return xaAirOptKdDivRw(ins, opstr, drw)
+                return xaAirOptKdDivRwTgt(ins, opstr, drw, wasmP)
             } else if (String(xaAirVParamType(dsts.0)) == "i64" &&
                 pairp(rv) &&
                 rv.0 == rv.1 &&
@@ -4190,23 +4190,24 @@ private func xaAirOptKdRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ rngM: A
             rngM,
             foldM,
             divRwM,
+            wasmP,
             (pairp(nins) ? xaAppendFast(nins, acc) : ((nins == nil ? ins : nins), acc)),
             (chg != nil || nins != nil)
         )
     }
 }
 
-private func xaAirOptKdRwBlks(_ rpo: Any?, _ blocks: Any?, _ liveM: Any?, _ rngM: Any?, _ foldM: Any?, _ divRwM: Any?, _ blksM: Any?, _ folded: Any?) -> Any? {
+private func xaAirOptKdRwBlks(_ rpo: Any?, _ blocks: Any?, _ liveM: Any?, _ rngM: Any?, _ foldM: Any?, _ divRwM: Any?, _ wasmP: Any?, _ blksM: Any?, _ folded: Any?) -> Any? {
     if rpo == nil {
         return (blksM, folded)
     } else {
         let b = rpo.0
         if !(liveM.index(forKey: b) != nil) {
-            return xaAirOptKdRwBlks(rpo.1, blocks, liveM, rngM, foldM, divRwM, blksM, folded)
+            return xaAirOptKdRwBlks(rpo.1, blocks, liveM, rngM, foldM, divRwM, wasmP, blksM, folded)
         } else {
             let blk = blocks[Int(b)]
             let insts = xaAirBlkInsts(blk)
-            let ni = xaAirOptKdRwInsts(insts, 0, Int64(insts.count), rngM, foldM, divRwM, nil, nil)
+            let ni = xaAirOptKdRwInsts(insts, 0, Int64(insts.count), rngM, foldM, divRwM, wasmP, nil, nil)
             let term = xaAirBlkTerm(blk)
             let nterm = xaAirOptCfoldTerm(term, foldM)
             let tchg = !(nterm == term)
@@ -4217,6 +4218,7 @@ private func xaAirOptKdRwBlks(_ rpo: Any?, _ blocks: Any?, _ liveM: Any?, _ rngM
                 rngM,
                 foldM,
                 divRwM,
+                wasmP,
                 ({
                     if (ni == nil && !(tchg != nil)) {
                         return blksM
@@ -4262,7 +4264,8 @@ func xaAirOptKdFnSeeded(_ fn: Any?, _ entrySeed: Any?) -> Any? {
             (entrySeed == nil && Int64((nth(1, wr)).count) == 0 && Int64((nth(2, wr)).count) == 0)) {
             return fn
         } else {
-            let rw = xaAirOptKdRwBlks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), [:], nil)
+            let wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+            let rw = xaAirOptKdRwBlks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), wasmP, [:], nil)
             if Int64(rw.0.count) == 0 {
                 return fn
             } else if rw.1 != nil {

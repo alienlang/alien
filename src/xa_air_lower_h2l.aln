@@ -118,7 +118,8 @@
 (def xa-air-h2l-st-o2-p (st) (eq (vec-ref (vec-ref st 5) 14) t))
 
 ;; Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
-(def xa-air-h2l-st-sz-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size) (eq v 'size-wasm))))
+(def xa-air-h2l-st-sz-p (st)
+  (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size) (eq v 'size-wasm) (eq v 'size-wasm-o2))))
 
 ;; Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 (def xa-air-h2l-st-set-o2 (st o2-p)
@@ -706,6 +707,7 @@
 ;; typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
 (def xa-air-h2l-tvec-ref-sz-p (ek rtn known inb attrs dst st)
   (and (xa-air-h2l-st-sz-p st)
+       (not (and (xa-air-h2l-st-sz-wasm-o2-p st) known (not (eq ek 'i64))))
        (or (and (not known) (equal rtn "rt_b_at"))
            (and (not (xa-air-h2l-tvec-float-p ek))
                 (null (xa-air-v-get-attr attrs "fxuse"))

@@ -1173,17 +1173,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 // local
 [[nodiscard]] AlVal xa_be_wasm_pro_ssp384_body(auto ng, auto mc) {
   const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
+  const auto u = xa_be_wasm_ssp_unit(mc);
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
   return al_list(
     al_list(int64_t{126}),
     xa_be_wasm_asm(
       nullptr,
       gget(xa_be_wasm_g_ssp()),
-      i64(int64_t{384}),
+      i64(u),
       op(int64_t{125}),
       ltee(int64_t{0}),
       i64(lim),
@@ -1258,7 +1259,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_be_wasm_asm(
         nullptr,
         gget(xa_be_wasm_g_ssp()),
-        i64(int64_t{384}),
+        i64(xa_be_wasm_ssp_unit(mc)),
         op(int64_t{124}),
         gset(xa_be_wasm_g_ssp())
       )
@@ -4392,13 +4393,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_diet_guards_fn(auto fn, auto dm, auto dbg_p) {
+[[nodiscard]] AlVal xa_be_wasm_diet_guards_fn(auto fn, auto dm, auto dbg_p, auto hs) {
   const auto blks0 = xa_air_fn_blocks(fn);
   const auto nb0 = xa_air_v_nblks(blks0);
+  const auto hot_p = al_or(
+    ((!al_is_null(hs)) && (!(al_is_null(al_get(hs, xa_air_fn_name(fn)))))),
+    [&]() -> AlVal {
+      return xa_be_wasm_fn_hot_p(fn);
+    }
+  );
   if (nb0 <= int64_t{0}) {
     return fn;
   } else {
-    const auto sc = xa_be_wasm_gd_scan_blks(blks0, int64_t{0}, nb0, AlMap{}, AlMap{});
+    const auto sc = al_if(al_truthy(hot_p), [&]() { return nullptr; }, [&]() { return xa_be_wasm_gd_scan_blks(blks0, int64_t{0}, nb0, AlMap{}, AlMap{}); });
     const auto vt0 = [&]() -> AlVal {
       const auto v = xa_air_fn_valtbl(fn);
       if (al_is_null(v)) {
@@ -4407,17 +4414,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return v;
       }
     }();
-    const auto ol = xa_be_wasm_gd_outline_blks(
-      blks0,
-      int64_t{0},
-      nb0,
-      al_head(sc),
-      al_tail(sc),
-      dm,
-      vt0,
-      int64_t{0},
-      nullptr
-    );
+    const auto ol = [&]() -> AlVal {
+      if (al_truthy(hot_p)) {
+        return al_list(blks0, vt0, int64_t{0});
+      } else {
+        return xa_be_wasm_gd_outline_blks(
+          blks0,
+          int64_t{0},
+          nb0,
+          al_head(sc),
+          al_tail(sc),
+          dm,
+          vt0,
+          int64_t{0},
+          nullptr
+        );
+      }
+    }();
     const auto blks1 = al_nth(int64_t{0}, ol);
     const auto vt1 = al_nth(int64_t{1}, ol);
     const auto entry = xa_air_blk_name(xa_air_v_blk_at(blks1, int64_t{0}));
@@ -4455,20 +4468,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       nullptr
     );
     const auto nb3 = xa_air_v_nblks(blks3);
-    const auto sc3 = xa_be_wasm_gd_scan_blks(blks3, int64_t{0}, nb3, AlMap{}, AlMap{});
-    const auto in3 = xa_be_wasm_gd_pred_counts(blks3, int64_t{0}, nb3, AlMap{});
-    const auto m2r = xa_be_wasm_gd_match2_blks(
-      blks3,
-      int64_t{0},
-      nb3,
-      entry,
-      al_head(sc3),
-      al_tail(sc3),
-      in3,
-      vt1,
-      int64_t{0},
-      nullptr
-    );
+    const auto sc3 = al_if(al_truthy(hot_p), [&]() { return nullptr; }, [&]() { return xa_be_wasm_gd_scan_blks(blks3, int64_t{0}, nb3, AlMap{}, AlMap{}); });
+    const auto in3 = al_if(al_truthy(hot_p), [&]() { return nullptr; }, [&]() { return xa_be_wasm_gd_pred_counts(blks3, int64_t{0}, nb3, AlMap{}); });
+    const auto m2r = [&]() -> AlVal {
+      if (al_truthy(hot_p)) {
+        return al_list(blks3, vt1, int64_t{0});
+      } else {
+        return xa_be_wasm_gd_match2_blks(
+          blks3,
+          int64_t{0},
+          nb3,
+          entry,
+          al_head(sc3),
+          al_tail(sc3),
+          in3,
+          vt1,
+          int64_t{0},
+          nullptr
+        );
+      }
+    }();
     const auto blks4 = al_nth(int64_t{0}, m2r);
     [[maybe_unused]] const auto _x_th_1 = [&]() -> AlVal {
       if (al_nth(int64_t{2}, m2r) == int64_t{0}) {
@@ -4507,7 +4526,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_diet_guards_fns(auto fns, auto dm, auto dbg_p, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_diet_guards_fns(auto fns, auto dm, auto dbg_p, auto hs, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
   } else {
@@ -4515,14 +4534,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_tail(fns),
       dm,
       dbg_p,
-      al_cons(xa_be_wasm_diet_guards_fn(al_head(fns), dm, dbg_p), acc)
+      hs,
+      al_cons(xa_be_wasm_diet_guards_fn(al_head(fns), dm, dbg_p, hs), acc)
     );
   }
 }
 
 /// Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 [[nodiscard]] AlVal xa_be_wasm_diet_guards_mod(auto lmod, auto dm, auto dbg_p) {
-  const auto fns1 = xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(lmod), dm, dbg_p, nullptr);
+  const auto fns0 = xa_air_mod_funcs(lmod);
+  const auto hs = xa_be_wasm_build_hot_set(fns0);
+  const auto fns1 = xa_be_wasm_diet_guards_fns(fns0, dm, dbg_p, hs, nullptr);
   const auto eng = AlMap{};
   const auto if1 = xa_be_wasm_imm_ret_round(fns1, AlMap{}, AlMap{}, eng);
   const auto if2 = xa_be_wasm_imm_ret_round(fns1, if1, if1, eng);

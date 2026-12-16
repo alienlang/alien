@@ -6158,7 +6158,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = umulh(a, m) [>> s]
 /// (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
 /// in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
-[[nodiscard]] AlVal xa_air_opt_kd_div_rw(auto ins, auto opstr, auto drw) {
+[[nodiscard]] AlVal xa_air_opt_kd_div_rw_tgt(auto ins, auto opstr, auto drw, auto wasm_p) {
   const auto dsts = xa_air_inst_dsts(ins);
   const auto args = xa_air_inst_args(ins);
   const auto src = xa_air_inst_src(ins);
@@ -6167,7 +6167,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto xmax = al_nth(int64_t{3}, drw);
   const auto d = al_nth(int64_t{4}, drw);
   const auto mg = [&]() -> AlVal {
-    if (al_truthy(al_nth(int64_t{5}, drw)) &&
+    if ((!al_truthy(wasm_p)) &&
+      al_truthy(al_nth(int64_t{5}, drw)) &&
       al_is_int(d) &&
       (!al_is_f64(d)) &&
       (d >= int64_t{3}) &&

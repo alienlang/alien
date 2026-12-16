@@ -795,7 +795,7 @@ func xaBeWasmLayoutDataShaken(_ preRecs: Any?, _ nimp: Any?, _ exportFidxs: Any?
     let oobFidx = xaBeWasmFidx("rt_wasm_oob_trap", mc3)
     let sr = xaBeWasmScanRecs(preRecs, nimp, oobFidx, [:], [:], [:])
     let rtBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), nil, nil, nil, nil, nil)
-    let owndata = xaBeWasmOwnData()
+    let owndata = xaBeWasmOwnData(mc3)
     let d7 = xaBeWasmBuildD7(
         mod,
         mc3["live-bigs"],
@@ -840,7 +840,7 @@ func xaBeWasmLayoutDataShaken(_ preRecs: Any?, _ nimp: Any?, _ exportFidxs: Any?
     let tailRev = xaBeWasmBuildTailRev(mod, refFinal)
     let rtdata = xaBeWasmFlattenLiveBlks(rtBlks, refFinal, nil)
     let rawKept = xaBeWasmFlattenLiveBlks(rawBlks, refFinal, nil)
-    let ownKept = (mc3b["mcu-nogc"] != nil ? xaBeWasmShakeOwnData(owndata, refFinal, pairp(mc3b["thunk-ord"]), nil) : owndata)
+    let ownKept = ((mc3b["mcu-nogc"] != nil || (xaBeWasmO(mc3b, "compact")) != nil) ? xaBeWasmShakeOwnData(owndata, refFinal, pairp(mc3b["thunk-ord"]), nil) : owndata)
     let udata = ({
         let __th_1 = d7
         let __th_2 = xaEmitDataStrs(nth(2, jf), mod, __th_1)
@@ -856,8 +856,17 @@ func xaBeWasmLayoutDataShaken(_ preRecs: Any?, _ nimp: Any?, _ exportFidxs: Any?
     let daliases = dd.1
     let base = xaBeWasmDataBase(mc3b)
     let p1 = xaBeWasmDataPass1(dataAll, base, [:])
-    let ffiBase = xaBeWasmAlign((mc3b["mcu-nogc"] != nil ? p1.0 + 4096 : p1.0), 65536)
-    let ffiLimit = ffiBase + xaBeWasmFfiSize(mc3b)
+    let compactP = (!(mc3b["mcu-nogc"] != nil) && (xaBeWasmO(mc3b, "compact")) != nil)
+    let ffiBase = ({
+        if mc3b["mcu-nogc"] != nil {
+            return xaBeWasmAlign(p1.0 + 4096, 65536)
+        } else if compactP != nil {
+            return xaBeWasmAlign(p1.0, 64)
+        } else {
+            return xaBeWasmAlign(p1.0, 65536)
+        }
+    }())
+    let ffiLimit = (compactP != nil ? xaBeWasmAlign(ffiBase + 1024, 65536) : ffiBase + xaBeWasmFfiSize(mc3b))
     let mmapBase = ffiLimit
     let amap0 = xaBeWasmApplyAliases(mapKeys(daliases), daliases, p1.1)
     let amap = ({
@@ -1160,10 +1169,17 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
                 nm == "rt_b_sym" ||
                 nm == "rt_str_range_to_sym" ||
                 nm == "rt_b_slice_to_symbol" ||
+                nm == "rt_b_xa_try" ||
+                nm == "rt_clo_xa_try" ||
                 (xaBeWasmStrHasP(nm, "parse_lisp")) != nil ||
                 nm == "rt_b_format_program" ||
                 (xaBeWasmStrHasP(nm, "wire_dec")) != nil) {
-                return m0.merging(["uses-syms": true]) { _, new in new }
+                let ms = m0.merging(["uses-syms": true]) { _, new in new }
+                if (nm == "rt_b_xa_try" || nm == "rt_clo_xa_try") {
+                    return (ms.merging(["uses-try": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new }
+                } else {
+                    return ms
+                }
             } else {
                 return m0
             }
@@ -2787,19 +2803,23 @@ func xaBeWasmMcuCandP(_ td: Any?, _ libP: Any?, _ caps: Any?, _ exps: Any?, _ ex
         xaBeWasmFnsNoHighTcP(ufns) != nil)
 }
 
-/// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+/// Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 func xaBeWasmShadowLoMc(_ mc: Any?) -> Any? {
     if mc["mcu-nogc"] != nil {
         return 8192
+    } else if (xaBeWasmO(mc, "compact")) != nil {
+        return 79872
     } else {
         return xaBeWasmShadowLo()
     }
 }
 
-/// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+/// Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 func xaBeWasmShadowSoftMc(_ mc: Any?) -> Any? {
     if mc["mcu-nogc"] != nil {
         return 12288
+    } else if (xaBeWasmO(mc, "compact")) != nil {
+        return 83968
     } else {
         return xaBeWasmShadowSoft()
     }
@@ -3402,7 +3422,7 @@ func xaBeWasmLasterrAppendVec(_ lsrc: Any?, _ ln: Any?, _ lt: Any?, _ mc: Any?, 
     return xaBeWasmAsm(
         xaBeWasmBufAppend(
             xaBeWasmLasterr(mc),
-            4095,
+            xaBeWasmLasterrCap(mc) - 1,
             scr24,
             lsrc,
             ln,
@@ -4026,7 +4046,9 @@ func xaBeWasmInitFfiArena(_ mc: Any?, _ acc: Any?) -> Any? {
             xaBeWasmAddr64("rt_wasm_ffi_base", 16),
             mem(55, 3, 0),
             xaBeWasmAddr32("rt_wasm_ffi_base", 16),
-            i64(xaBeWasmFfiSize(mc) - 16),
+            xaBeWasmAddr64("rt_wasm_ffi_limit", 0),
+            xaBeWasmAddr64("rt_wasm_ffi_base", 16),
+            op(125),
             mem(55, 3, 8)
         )
     }

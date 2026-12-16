@@ -5174,7 +5174,8 @@ fun xaAirOptLFnCore(fn0: Any?): Any? {
     val blkidx0 = xaAirFnBlkidx(fn)
     val nb = blocks0.size
     val hasHnd = if (nb <= 1L) null else xaAirOptHasHandlerP(blocks0, 0L, nb)
-    val sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd)
+    val wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+    val sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp)
     val srBlks = nth(0L, sr)
     val srChg = nth(1L, sr)
     val srRr = nth(2L, sr)

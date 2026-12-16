@@ -1643,7 +1643,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     nullptr,
     nullptr
   );
-  const auto owndata = xa_be_wasm_own_data();
+  const auto owndata = xa_be_wasm_own_data(mc3);
   const auto d7 = xa_be_wasm_build_d7(
     mod,
     al_get(mc3, "live-bigs"),
@@ -1689,7 +1689,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto rtdata = xa_be_wasm_flatten_live_blks(rt_blks, ref_final, nullptr);
   const auto raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, nullptr);
   const auto own_kept = [&]() -> AlVal {
-    if (al_truthy(al_get(mc3b, "mcu-nogc"))) {
+    if (al_truthy(al_get(mc3b, "mcu-nogc")) || al_truthy(xa_be_wasm_o(mc3b, "compact"))) {
       return xa_be_wasm_shake_own_data(
         owndata,
         ref_final,
@@ -1715,11 +1715,17 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto daliases = al_tail(dd);
   const auto base = xa_be_wasm_data_base(mc3b);
   const auto p1 = xa_be_wasm_data_pass1(data_all, base, AlMap{});
-  const auto ffi_base = xa_be_wasm_align(
-    al_if(al_truthy(al_get(mc3b, "mcu-nogc")), [&]() { return al_fx_add(al_head(p1), int64_t{4096}); }, [&]() { return al_head(p1); }),
-    int64_t{65536}
-  );
-  const auto ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b));
+  const auto compact_p = ((!(al_truthy(al_get(mc3b, "mcu-nogc")))) && (!(al_is_null(xa_be_wasm_o(mc3b, "compact")))));
+  const auto ffi_base = [&]() -> AlVal {
+    if (al_truthy(al_get(mc3b, "mcu-nogc"))) {
+      return xa_be_wasm_align(al_fx_add(al_head(p1), int64_t{4096}), int64_t{65536});
+    } else if (al_truthy(compact_p)) {
+      return xa_be_wasm_align(al_head(p1), int64_t{64});
+    } else {
+      return xa_be_wasm_align(al_head(p1), int64_t{65536});
+    }
+  }();
+  const auto ffi_limit = al_if(al_truthy(compact_p), [&]() { return xa_be_wasm_align(al_fx_add(ffi_base, int64_t{1024}), int64_t{65536}); }, [&]() { return (ffi_base + xa_be_wasm_ffi_size(mc3b)); });
   const auto mmap_base = ffi_limit;
   const auto amap0 = xa_be_wasm_apply_aliases(al_map_keys(daliases), daliases, al_tail(p1));
   const auto amap = [&]() -> AlVal {
@@ -2091,10 +2097,17 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         al_equal(nm, "rt_b_sym") ||
         al_equal(nm, "rt_str_range_to_sym") ||
         al_equal(nm, "rt_b_slice_to_symbol") ||
+        al_equal(nm, "rt_b_xa_try") ||
+        al_equal(nm, "rt_clo_xa_try") ||
         al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
         al_equal(nm, "rt_b_format_program") ||
         al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec"))) {
-        return al_put(m0, "uses-syms", true);
+        const auto ms = al_put(m0, "uses-syms", true);
+        if (al_equal(nm, "rt_b_xa_try") || al_equal(nm, "rt_clo_xa_try")) {
+          return al_put(al_put(ms, "uses-try", true), "uses-heap", true);
+        } else {
+          return ms;
+        }
       } else {
         return m0;
       }
@@ -4026,19 +4039,23 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+/// Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 [[nodiscard]] AlVal xa_be_wasm_shadow_lo_mc(auto mc) {
   if (al_truthy(al_get(mc, "mcu-nogc"))) {
     return int64_t{8192};
+  } else if (al_truthy(xa_be_wasm_o(mc, "compact"))) {
+    return int64_t{79872};
   } else {
     return xa_be_wasm_shadow_lo();
   }
 }
 
-/// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+/// Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 [[nodiscard]] AlVal xa_be_wasm_shadow_soft_mc(auto mc) {
   if (al_truthy(al_get(mc, "mcu-nogc"))) {
     return int64_t{12288};
+  } else if (al_truthy(xa_be_wasm_o(mc, "compact"))) {
+    return int64_t{83968};
   } else {
     return xa_be_wasm_shadow_soft();
   }
@@ -4776,7 +4793,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_be_wasm_asm(
     xa_be_wasm_buf_append(
       xa_be_wasm_lasterr(mc),
-      int64_t{4095},
+      al_fx_sub(xa_be_wasm_lasterr_cap(mc), int64_t{1}),
       scr24,
       lsrc,
       ln,
@@ -5569,7 +5586,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       xa_be_wasm_addr64("rt_wasm_ffi_base", int64_t{16}),
       mem(int64_t{55}, int64_t{3}, int64_t{0}),
       xa_be_wasm_addr32("rt_wasm_ffi_base", int64_t{16}),
-      i64((xa_be_wasm_ffi_size(mc) - int64_t{16})),
+      xa_be_wasm_addr64("rt_wasm_ffi_limit", int64_t{0}),
+      xa_be_wasm_addr64("rt_wasm_ffi_base", int64_t{16}),
+      op(int64_t{125}),
       mem(int64_t{55}, int64_t{3}, int64_t{8})
     );
   }

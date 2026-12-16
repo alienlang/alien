@@ -2874,7 +2874,8 @@
          (elide-m (if (null (nth 1 finfo)) em0 (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel))))
          (fattrs (xa-air-fn-attrs fn))
          (sz-p (or (xa-air-v-has-attr-p fattrs "opt-size") (xa-air-v-has-attr-p fattrs "wasm-compact")))
-         (o2-p (cond ((and sz-p (xa-air-v-has-attr-p fattrs "tgt-wasm")) 'size-wasm)
+         (o2-p (cond ((and sz-p (xa-air-v-has-attr-p fattrs "tgt-wasm") (xa-air-v-has-attr-p fattrs "loop-opt")) 'size-wasm-o2)
+                     ((and sz-p (xa-air-v-has-attr-p fattrs "tgt-wasm")) 'size-wasm)
                      (sz-p 'size)
                      ((xa-air-v-has-attr-p fattrs "loop-opt") t)
                      (t nil)))
@@ -2936,8 +2937,12 @@
          (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
     (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns (xa-air-mod-attrs hmod)))))
 
-;; True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
-(def xa-air-h2l-st-sz-wasm-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-wasm))
+;; True when H->L lowering is in Wasm32 `--wasm-compact` size mode (`'size-wasm` or `'size-wasm-o2`).
+(def xa-air-h2l-st-sz-wasm-p (st)
+  (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm) (eq v 'size-wasm-o2))))
+
+;; True when H->L lowering is in `-O2` Wasm32 `--wasm-compact` mode (`'size-wasm-o2`).
+(def xa-air-h2l-st-sz-wasm-o2-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-wasm-o2))
 
 ;; Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
 ;; followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.

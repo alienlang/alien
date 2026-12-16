@@ -3389,32 +3389,28 @@ function xaAirPtwRootAnalyze(fn, allNames, env) {
           ? (
             (!(al_truthy(xaAirVHasAttrP(at, "opt-size"))))
               ? (
-                (!(al_truthy(xaAirVHasAttrP(at, "wasm-compact"))))
+                (!(al_truthy(xaAirVHasAttrP(at, "entry"))))
                   ? (
-                    (!(al_truthy(xaAirVHasAttrP(at, "entry"))))
+                    (!(al_truthy(xaAirVHasAttrP(at, "acr-preempt"))))
                       ? (
-                        (!(al_truthy(xaAirVHasAttrP(at, "acr-preempt"))))
+                        (!(al_truthy(xaAirVHasAttrP(at, "wproof-calls"))))
                           ? (
-                            (!(al_truthy(xaAirVHasAttrP(at, "wproof-calls"))))
+                            (!(al_truthy(xaAirVHasAttrP(at, "ffi-export"))))
                               ? (
-                                (!(al_truthy(xaAirVHasAttrP(at, "ffi-export"))))
+                                (!al_truthy(xaAirPtwForbidAttrP(fn)))
                                   ? (
-                                    (!al_truthy(xaAirPtwForbidAttrP(fn)))
+                                    (!((nl >= 5n) && al_truthy(stringEqAt(nm, al_wrap((nl - 5n)), "__pwf"))))
                                       ? (
-                                        (!((nl >= 5n) && al_truthy(stringEqAt(nm, al_wrap((nl - 5n)), "__pwf"))))
+                                        (!(allNames.has((nm + "__pwf"))))
                                           ? (
-                                            (!(allNames.has((nm + "__pwf"))))
+                                            (!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn)))))
                                               ? (
-                                                (!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn)))))
+                                                (!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn)))))
                                                   ? (
-                                                    (!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn)))))
+                                                    al_truthy(xaAirPtwHasLoopP(blocks, 0n, nb))
                                                       ? (
-                                                        al_truthy(xaAirPtwHasLoopP(blocks, 0n, nb))
-                                                          ? (
-                                                            (!(al_truthy(xaAirPtwRootHasHandlerP(blocks, 0n, nb))))
-                                                              ? al_or(xaAirPwfAnyProbeP(blocks, 0n, nb), () => xaAirPtwRootHasTwinCallP(blocks, 0n, nb, twins))
-                                                              : null
-                                                          )
+                                                        (!(al_truthy(xaAirPtwRootHasHandlerP(blocks, 0n, nb))))
+                                                          ? al_or(xaAirPwfAnyProbeP(blocks, 0n, nb), () => xaAirPtwRootHasTwinCallP(blocks, 0n, nb, twins))
                                                           : null
                                                       )
                                                       : null

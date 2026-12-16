@@ -1120,7 +1120,8 @@ export function xaBeWasmEmitCall(ins: unknown, bi: unknown, ii: unknown, fx: unk
       const p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null);
       return xaBeWasmNativePad(tail(p), xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(head(p), fx, nth(0n, cr)));
     })() : xaBeWasmRecv(ds, nth(2n, cr), null, fx, nth(0n, cr))));
-    return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1n, cr));
+    const a2 = xaBeWasmReloadAt(bi, ii, xs, fx, a1);
+    return cons((al_equal(nm, "rt_b_xa_try") ? a2 : xaBeWasmTryChk(fx, nth(1n, cr), a2)), nth(1n, cr));
   }
 }
 
@@ -1137,7 +1138,7 @@ export function xaBeWasmCloCallee(clo: unknown, argc: unknown, tailP: unknown, f
     op(82n),
     if_(64n),
     call(nth(0n, xaBeWasmFnInfo("rt_err_notfn", mc))),
-    unreach(),
+    xaBeWasmAccAppend((al_truthy(xaBeWasmTryNoehP(mc)) ? xaBeWasmTryRet(fx, mc, null) : xaObjWasmUnreachable(null))),
     end(),
     lget(ta),
     xaBeWasmCloArgv(tailP, fx),
@@ -1172,7 +1173,7 @@ export function xaBeWasmEmitCallClo(ins: unknown, bi: unknown, ii: unknown, fx: 
       ? xaBeWasmSetPre(xaAirVDstName(head(ds)), dsk, 126n, fx, a3)
       : xaBeWasmRecv(ds, 126n, null, fx, a3)
   );
-  return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a4), tail(r2));
+  return cons(xaBeWasmTryChk(fx, tail(r2), xaBeWasmReloadAt(bi, ii, xs, fx, a4)), tail(r2));
 }
 
 /**
@@ -1191,8 +1192,23 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
   const directP = (al_bool((sk === null)) && al_bool((xaBeWasmLvt(dn, fx) === 126n)));
   const dl = (al_truthy(directP) ? ((fx.get("loc") ?? null).get(dn) ?? null) : tb);
   const immP = xaBeWasmAllocImmP(opN);
-  const tryInfo = xaBeWasmFnInfo("__wasm_try_alloc", mc);
-  const hdrInfo = xaBeWasmFnInfo("__wasm_alloc_hdr", mc);
+  const inlineP = (
+    (!(al_truthy((fx.get("rt-p") ?? null))))
+      ? (
+        (!(al_truthy(xaBeWasmO(mc, "compact"))))
+          ? true
+          : al_or(
+            (fx.get("hot-p") ?? null),
+            () => (() => {
+              const ilb = (fx.get("in-loop-blks") ?? null);
+              return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
+            })()
+          )
+      )
+      : null
+  );
+  const tryInfo = (al_truthy(inlineP) ? null : xaBeWasmFnInfo("__wasm_try_alloc", mc));
+  const hdrInfo = (al_truthy(inlineP) ? null : xaBeWasmFnInfo("__wasm_alloc_hdr", mc));
   const slowIdx = nth(0n, xaBeWasmFnInfo("rt_alloc_slow", mc));
   if ((al_truthy(immP) &&
     al_eq(xaAirVOpTag(opH), sym("imm-i")) &&
@@ -1219,6 +1235,7 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
                 i64(sz),
                 call(slowIdx),
                 lset(dl),
+                xaBeWasmTryChk(fx, mc),
                 xaBeWasmReloadAt(bi, ii, xs, fx),
                 end(),
                 lget(dl),
@@ -1247,7 +1264,10 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
                 xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
                 i64(sz),
                 call(slowIdx),
+                lset(dl),
+                xaBeWasmTryChk(fx, mc),
                 xaBeWasmReloadAt(bi, ii, xs, fx),
+                lget(dl),
                 end(),
                 ltee(dl),
                 op(167n)
@@ -1261,8 +1281,12 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
           const r = xaBeWasmOp(opN, 126n, null, fx, mc, a1);
           return cons(
             xaBeWasmAsm(
-              xaBeWasmReloadAt(bi, ii, xs, fx, xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), head(r))),
-              ltee(dl),
+              xaBeWasmTryChk(
+                fx,
+                tail(r),
+                xaBeWasmReloadAt(bi, ii, xs, fx, xaObjWasmLocalSet(dl, xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), head(r))))
+              ),
+              lget(dl),
               op(167n)
             ),
             tail(r)
@@ -1298,9 +1322,11 @@ export function xaBeWasmEmitAllocFill(ins: unknown, bi: unknown, ii: unknown, fx
   const a2 = (() => {
     const __th_1 = head(r1);
     const __th_2 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), __th_1);
-    const __th_3 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_2);
-    const __th_4 = xaObjWasmLocalTee(tb, __th_3);
-    return xaObjWasmOp(167n, __th_4);
+    const __th_3 = xaObjWasmLocalSet(tb, __th_2);
+    const __th_4 = xaBeWasmTryChk(fx, tail(r1), __th_3);
+    const __th_5 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_4);
+    const __th_6 = xaObjWasmLocalGet(tb, __th_5);
+    return xaObjWasmOp(167n, __th_6);
   })();
   const r2 = xaBeWasmOp(opH, 126n, null, fx, tail(r1), a2);
   const a3 = xaObjWasmLocalGet(tb, xaObjWasmMem(55n, 3n, 0n, head(r2)));
@@ -1461,7 +1487,7 @@ export function xaBeWasmDivremFallback(ins: unknown, kind: unknown, fx: unknown,
     op(80n),
     if_(64n),
     call(nth(0n, xaBeWasmFnInfo("rt_div_zero", mc))),
-    unreach(),
+    xaBeWasmAccAppend((al_truthy(xaBeWasmTryNoehP(mc)) ? xaBeWasmTryRet(fx, mc, null) : xaObjWasmUnreachable(null))),
     end()
   );
   const a3 = xaBeWasmStrCase(
@@ -2518,9 +2544,38 @@ export function xaBeWasmFfiVt(ty: unknown): unknown {
 }
 
 /**
- * Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). The import runs
- * inside a host import record, so an export the host re-enters can roll back to this call site and the caller resumes
- * on its own shadow frame and arena state even if the host caught a trap of a nested export.
+ * Inline fast return after a host import call: sync `$memlim` only if `memory.size` actually changed, and pop the
+ * host import record inline when `$act == 0` (normal return without an unrecovered nested trap), falling back to
+ * `rt_wasm_host_return` on the cold trap-recovery path. Stack-neutral so any import return value stays on top.
+ * Fast-path lazy host-import return check: refresh `$memlim` only if `memory.size != $mempages`, recover via
+ * `rt_wasm_host_return` ONLY if a re-entered export trapped (`$act != 2`), else restore `$act = 1`. Stack-neutral.
+ */
+// local
+function xaBeWasmHostReturnInline(fx: unknown, mc: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    msize(),
+    gget(xaBeWasmGMempages()),
+    op(71n),
+    if_(64n),
+    callFn("rt_wasm_sync_memlim", mc),
+    end(),
+    gget(xaBeWasmGAct()),
+    i32(2n),
+    op(71n),
+    if_(64n),
+    callFn("rt_wasm_host_return", mc),
+    else_(),
+    i32(1n),
+    gset(xaBeWasmGAct()),
+    end()
+  );
+}
+
+/**
+ * Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). When the module
+ * exports C-ABI re-entry points (`has-exps`), sets `$act = 2` so a re-entering export lazily pushes a recovery snapshot
+ * (0 memory stores on non-reentrant host calls); standalone modules emit direct `call $imp` + 3-opcode `$mempages` check.
  */
 export function xaBeWasmEmitCallExt(ins: unknown, bi: unknown, ii: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
@@ -2531,112 +2586,60 @@ export function xaBeWasmEmitCallExt(ins: unknown, bi: unknown, ii: unknown, fx: 
   } else {
     const cargs = tail(tail(args));
     const pvts = nth(1n, imp);
-    const xs = xaBeWasmAcross(bi, ii, fx);
-    const a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc);
+    const reentP = al_bool((!((mc.get("has-exps") ?? null) === null)));
+    const xs = (al_truthy(reentP) ? xaBeWasmAcross(bi, ii, fx) : null);
+    const a0 = (al_truthy(reentP) ? xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc) : acc);
     const r = xaBeWasmExtArgs(cargs, pvts, fx, mc, a0);
-    const a1 = (() => {
-      const __th_1 = head(r);
-      const __th_2 = xaBeWasmHostEnter(fx, mc, __th_1);
-      const __th_3 = xaObjWasmCall(nth(0n, imp), __th_2);
-      const __th_4 = xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), __th_3);
-      return xaBeWasmHostLeaveTg(fx, mc, __th_4);
-    })();
+    const a1 = (
+      al_truthy(reentP)
+        ? (() => {
+          const __th_1 = head(r);
+          const __th_2 = xaBeWasmHostEnter(fx, mc, __th_1);
+          const __th_3 = xaObjWasmCall(nth(0n, imp), __th_2);
+          return xaBeWasmHostReturnInline(fx, mc, __th_3);
+        })()
+        : xaBeWasmAsm(
+          xaObjWasmCall(nth(0n, imp), head(r)),
+          msize(),
+          gget(xaBeWasmGMempages()),
+          op(71n),
+          if_(64n),
+          callFn("rt_wasm_sync_memlim", mc),
+          end()
+        )
+    );
     const rvt = nth(2n, imp);
     const dsts = xaAirInstDsts(ins);
     const a2 = ((dsts === null) ? ((rvt === null) ? a1 : xaObjWasmDrop(a1)) : ((rvt === null) ? xaBeWasmSet(xaAirVDstName(head(dsts)), 126n, fx, xaObjWasmI64Const(0n, a1)) : ((rvt === 127n) ? xaBeWasmSet(xaAirVDstName(head(dsts)), 126n, fx, cons((al_truthy(nth(3n, imp)) ? 172n : 173n), a1)) : xaBeWasmSet(xaAirVDstName(head(dsts)), rvt, fx, a1))));
-    return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a2), tail(r));
+    return cons((al_truthy(reentP) ? xaBeWasmReloadAt(bi, ii, xs, fx, a2) : a2), tail(r));
   }
 }
 
-/** Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed). */
+/** Push extern-call arguments converted to their host valtypes (fold constant i32 args directly to `i32.const`). */
 export function xaBeWasmExtArgs(ops: unknown, vts: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   if (((ops === null) || (vts === null))) {
     return cons(acc, mc);
+  } else if ((head(vts) === 127n)) {
+    const op = head(ops);
+    const k = (al_eq(xaAirVOpTag(op), sym("imm-i")) ? xaAirVOpArg1(op) : (al_eq(xaAirVOpTag(op), sym("var")) ? xaBeWasmKconstOf(xaAirVOpArg1(op), fx) : null));
+    if (numberp(k)) {
+      return xaBeWasmExtArgs(tail(ops), tail(vts), fx, mc, xaObjWasmI32Const(k, acc));
+    } else {
+      const r = xaBeWasmOp(op, 126n, null, fx, mc, acc);
+      return xaBeWasmExtArgs(tail(ops), tail(vts), fx, tail(r), cons(167n, head(r)));
+    }
   } else {
-    const r = xaBeWasmOp(head(ops), ((head(vts) === 127n) ? 126n : head(vts)), null, fx, mc, acc);
-    return xaBeWasmExtArgs(tail(ops), tail(vts), fx, tail(r), ((head(vts) === 127n) ? cons(167n, head(r)) : head(r)));
-  }
-}
-
-/** Restore caller's O(1) tail-guard globals saved in `tb`/`tc` across a host import call (stack effect 0->0). */
-// local
-function xaBeWasmHostLeaveTg(fx: unknown, mc: unknown, acc: unknown): unknown {
-  if (al_truthy(xaBeWasmHasTgP(mc))) {
-    return xaBeWasmAsm(
-      acc,
-      lget((fx.get("tb") ?? null)),
-      gset(xaBeWasmGTgSsp()),
-      lget((fx.get("tc") ?? null)),
-      gset(xaBeWasmGTgState())
-    );
-  } else {
-    return acc;
+    const r = xaBeWasmOp(head(ops), head(vts), null, fx, mc, acc);
+    return xaBeWasmExtArgs(tail(ops), tail(vts), fx, tail(r), head(r));
   }
 }
 
 /**
- * Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
- * $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
- * stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
- * rt_wasm_host_return pops the record once the import returns.
+ * Mark Wasm suspended inside a host import (`$act = 2`) in 2 opcodes; any re-entering export lazily pushes a 64B recovery
+ * record via `rt_wasm_reenter_push`, so non-reentrant host calls pay zero memory traffic.
  */
 export function xaBeWasmHostEnter(fx: unknown, mc: unknown, acc: unknown): unknown {
-  const ta = (fx.get("ta") ?? null);
-  const a0 = (
-    al_truthy(xaBeWasmHasTgP(mc))
-      ? xaBeWasmAsm(
-        acc,
-        gget(xaBeWasmGTgSsp()),
-        lset((fx.get("tb") ?? null)),
-        gget(xaBeWasmGTgState()),
-        lset((fx.get("tc") ?? null))
-      )
-      : acc
-  );
-  return xaBeWasmAsm(
-    a0,
-    gget(xaBeWasmGSsp()),
-    i64(xaBeWasmHostRecSize()),
-    op(125n),
-    ltee(ta),
-    i64(xaBeWasmShadowSoftMc(mc)),
-    op(83n),
-    trapIf("rt_sb_stack_err", mc),
-    lget(ta),
-    gset(xaBeWasmGSsp()),
-    lget(ta),
-    op(167n),
-    gget(xaBeWasmGImpRec()),
-    mem(55n, 3n, 0n),
-    lget(ta),
-    op(167n),
-    gget(xaBeWasmGFp()),
-    mem(55n, 3n, 8n),
-    lget(ta),
-    op(167n),
-    i32(xaBeWasmTcArenaDepth()),
-    mem(41n, 3n, 0n),
-    mem(55n, 3n, 16n),
-    lget(ta),
-    op(167n),
-    i32(xaBeWasmTcFfiTop()),
-    mem(41n, 3n, 0n),
-    mem(55n, 3n, 24n),
-    lget(ta),
-    op(167n),
-    i32(xaBeWasmTcCstrTop()),
-    mem(41n, 3n, 0n),
-    mem(55n, 3n, 32n),
-    lget(ta),
-    op(167n),
-    gget(xaBeWasmGAct()),
-    op(173n),
-    mem(55n, 3n, 40n),
-    lget(ta),
-    gset(xaBeWasmGImpRec()),
-    i32(0n),
-    gset(xaBeWasmGAct())
-  );
+  return xaBeWasmAsm(acc, i32(2n), gset(xaBeWasmGAct()));
 }
 
 /** Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks. */

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3909,7 +3909,306 @@ def xa_be_wasm_dm_fold_vref1_blks(blks, bi, nb, icm, acc, chg):
             acc
         ), (chg if al_truthy(chg) else (True if (not (nis is None)) else thit)))
 
-# Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
+# True when any successor in `succs` branches backward (`bidx[s] <= bi`).
+# local
+def xa_be_wasm_any_back_p(succs, bi, bidx):
+    if (succs is None):
+        return None
+    else:
+        ti = bidx.get(head(succs))
+        if (numberp(ti) and (ti <= bi)):
+            return True
+        else:
+            return xa_be_wasm_any_back_p(tail(succs), bi, bidx)
+
+# True when any instruction in `insts[ii..ni)` directly calls `fnm`.
+# local
+def xa_be_wasm_any_self_call_p(insts, ii, ni, fnm):
+    if (ii >= ni):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, ii)
+        op = str(xa_air_inst_op(ins))
+        if ((al_equal(op, "call") or al_equal(op, "call.u")) and
+            al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), fnm)):
+            return True
+        else:
+            return xa_be_wasm_any_self_call_p(insts, al_wrap((ii + 1)), ni, fnm)
+
+# Build block-name -> index map for `blks[i..nb)`.
+# local
+def xa_be_wasm_fn_bidx(blks, i, nb, acc):
+    if (i >= nb):
+        return acc
+    else:
+        return xa_be_wasm_fn_bidx(blks, al_wrap((i + 1)), nb, map_put(acc, xa_air_blk_name(xa_air_v_blk_at(blks, i)), i))
+
+# True when `fn` contains a loop back-edge or direct self-call/tailcall (hot compute kernel; skip compact outlining).
+# local
+def xa_be_wasm_fn_hot_blk_p(blks, bi, nb, fnm, bidx):
+    if (bi >= nb):
+        return None
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        tm = xa_air_blk_term(b)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        self_tm = (
+            (al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) and
+            al_equal(xa_air_v_callee_name(targs), fnm)
+        )
+        insts = xa_air_blk_insts(b)
+        if (al_truthy(self_tm) or
+            al_truthy(xa_be_wasm_any_back_p(xa_be_wasm_term_succs(tm), bi, bidx)) or
+            al_truthy(xa_be_wasm_any_self_call_p(insts, 0, xa_air_v_ninsts(insts), fnm))):
+            return True
+        else:
+            return xa_be_wasm_fn_hot_blk_p(blks, al_wrap((bi + 1)), nb, fnm, bidx)
+
+# True when `fn` is a compiler-specialized packed-vector kernel (`*__pwf`) or a tight user loop / self-recursive
+# kernel (`<= 10` blocks, non-`rt_*`) whose fast paths stay inline even under `--wasm-compact`.
+def xa_be_wasm_fn_pwf_p(nm):
+    return (string_eq_at(nm, al_wrap((al_len(nm) - 5)), "__pwf") if (al_len(nm) >= 5) else None)
+
+# True when any non-cold block contains an allocation or runtime/indirect call. When `allow-ucall` is nil,
+# non-self user calls also disqualify the function (used for larger `> 10`-block orchestration loops).
+# local
+def xa_be_wasm_insts_has_alloc_or_call_p(insts, i, ni, fnm, allow_ucall):
+    if (i >= ni):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        if (al_equal(op, "l.alloc") or
+            al_equal(op, "l.alloc.nur") or
+            al_equal(op, "call.ind") or
+            al_equal(op, "call.clo")):
+            return True
+        elif al_equal(op, "call.rt"):
+            cn = xa_air_v_callee_name(xa_air_inst_args(ins))
+            if (al_equal(cn, "rt_w1d_vec_writable") or al_equal(cn, "rt_w1d_in_nursery")):
+                return xa_be_wasm_insts_has_alloc_or_call_p(insts, al_wrap((i + 1)), ni, fnm, allow_ucall)
+            else:
+                return True
+        elif (al_equal(op, "call") or al_equal(op, "call.u")):
+            if (al_truthy(allow_ucall) or al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), fnm)):
+                return xa_be_wasm_insts_has_alloc_or_call_p(insts, al_wrap((i + 1)), ni, fnm, allow_ucall)
+            else:
+                return True
+        else:
+            return xa_be_wasm_insts_has_alloc_or_call_p(insts, al_wrap((i + 1)), ni, fnm, allow_ucall)
+
+# local
+def xa_be_wasm_blks_has_alloc_p(blks, bi, nb, fnm, allow_ucall):
+    if (bi >= nb):
+        return None
+    else:
+        blk = xa_air_v_blk_at(blks, bi)
+        insts = xa_air_blk_insts(blk)
+        if ((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"))) and
+            al_truthy(xa_be_wasm_insts_has_alloc_or_call_p(insts, 0, xa_air_v_ninsts(insts), fnm, allow_ucall))):
+            return True
+        else:
+            return xa_be_wasm_blks_has_alloc_p(blks, al_wrap((bi + 1)), nb, fnm, allow_ucall)
+
+# Collect direct user callees of `blks` into set `acc` (used to promote small 0-user-call helpers called by hot
+# self-recursive functions, such as `move-top` in Towers).
+# local
+def xa_be_wasm_collect_ucalls_insts(insts, i, ni, acc):
+    if (i >= ni):
+        return acc
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        return xa_be_wasm_collect_ucalls_insts(insts, al_wrap((i + 1)), ni, (
+            map_put(acc, xa_air_v_callee_name(xa_air_inst_args(ins)), True)
+            if (al_equal(op, "call") or al_equal(op, "call.u"))
+            else acc
+        ))
+
+# local
+def xa_be_wasm_collect_ucalls_blks(blks, bi, nb, acc):
+    if (bi >= nb):
+        return acc
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        insts = xa_air_blk_insts(b)
+        a1 = xa_be_wasm_collect_ucalls_insts(insts, 0, xa_air_v_ninsts(insts), acc)
+        tm = xa_air_blk_term(b)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        return xa_be_wasm_collect_ucalls_blks(blks, al_wrap((bi + 1)), nb, (
+            map_put(a1, xa_air_v_callee_name(xa_air_term_args(tm)), True)
+            if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
+            else a1
+        ))
+
+# True when `blks` makes zero direct/indirect user calls (only local ops / runtime allocs).
+# local
+def xa_be_wasm_blks_no_ucall_p(blks, bi, nb):
+    if (bi >= nb):
+        return True
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        cs = xa_be_wasm_collect_ucalls_blks(xa_air_list_to_vec([b]), 0, 1, {})
+        if (al_len(cs) > 0):
+            return None
+        else:
+            return xa_be_wasm_blks_no_ucall_p(blks, al_wrap((bi + 1)), nb)
+
+# True when `fn` makes a direct non-tail recursive call to itself (`call fnm` / `call.u fnm`).
+# local
+def xa_be_wasm_fn_self_rec_p(blks, bi, nb, fnm):
+    if (bi >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
+        if al_truthy(xa_be_wasm_any_self_call_p(insts, 0, xa_air_v_ninsts(insts), fnm)):
+            return True
+        else:
+            return xa_be_wasm_fn_self_rec_p(blks, al_wrap((bi + 1)), nb, fnm)
+
+# True when every callee name in map `cs` is already present in `hot-set`.
+# local
+def xa_be_wasm_all_in_set_p(ks, hs):
+    if (ks is None):
+        return True
+    elif (hs.get(head(ks)) is None):
+        return None
+    else:
+        return xa_be_wasm_all_in_set_p(tail(ks), hs)
+
+# Second pass: promote small (`<= 16`-block) zero-alloc outer loops whose ONLY user callees are already in `hs`
+# (e.g., `sieve-loop` calling `mark-loop`), without touching DB/orchestration loops calling cold helpers.
+# local
+def xa_be_wasm_hot_outer_loop(fns, hs, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        at = xa_air_fn_attrs(fn)
+        blks = xa_air_fn_blocks(fn)
+        nb = xa_air_v_nblks(blks)
+        add_p = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        lambda cs:
+                                            (xa_be_wasm_all_in_set_p(map_keys(cs), hs) if (al_len(cs) > 0) else None)
+                                    )(xa_be_wasm_collect_ucalls_blks(blks, 0, nb, {}))
+                                    if al_truthy(xa_be_wasm_fn_hot_blk_p(blks, 0, nb, nm, xa_be_wasm_fn_bidx(blks, 0, nb, {})))
+                                    else None
+                                )
+                                if (not al_truthy(xa_be_wasm_blks_has_alloc_p(blks, 0, nb, nm, True)))
+                                else None
+                            )
+                            if (not ((al_len(nm) >= 3) and al_truthy(string_eq_at(nm, 0, "rt_"))))
+                            else None
+                        )
+                        if al_truthy(xa_air_opt_licm_tag_p(at, "loop-opt"))
+                        else None
+                    )
+                    if (nb <= 16)
+                    else None
+                )
+                if (nb > 0)
+                else None
+            )
+            if (acc.get(nm) is None)
+            else None
+        )
+        return xa_be_wasm_hot_outer_loop(tail(fns), hs, (map_put(acc, nm, True) if al_truthy(add_p) else acc))
+
+# Build the module-wide set of hot user function names (`xa-be-wasm-fn-hot-p` plus small 0-user-call leaf helpers
+# called by self-recursive `-O2` functions and zero-alloc outer loops calling only hot inner kernels).
+def xa_be_wasm_build_hot_set(fns):
+    rec_callees = xa_be_wasm_hot_rec_callees(fns, {})
+    hs0 = xa_be_wasm_hot_set_loop(fns, rec_callees, {})
+    return xa_be_wasm_hot_outer_loop(fns, hs0, hs0)
+
+# local
+def xa_be_wasm_hot_rec_callees(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        at = xa_air_fn_attrs(fn)
+        blks = xa_air_fn_blocks(fn)
+        nb = xa_air_v_nblks(blks)
+        return xa_be_wasm_hot_rec_callees(tail(fns), (
+            xa_be_wasm_collect_ucalls_blks(blks, 0, nb, acc)
+            if ((nb > 0) and
+                (nb <= 8) and
+                al_truthy(xa_air_opt_licm_tag_p(at, "loop-opt")) and
+                (not ((al_len(nm) >= 3) and al_truthy(string_eq_at(nm, 0, "rt_")))) and
+                al_truthy(xa_be_wasm_fn_self_rec_p(blks, 0, nb, nm)))
+            else acc
+        ))
+
+# local
+def xa_be_wasm_hot_set_loop(fns, rc, acc):
+    if (fns is None):
+        return acc
+    else:
+        fn = head(fns)
+        nm = xa_air_fn_name(fn)
+        at = xa_air_fn_attrs(fn)
+        blks = xa_air_fn_blocks(fn)
+        nb = xa_air_v_nblks(blks)
+        is_h = al_or(
+            xa_be_wasm_fn_hot_p(fn),
+            lambda: (
+                (
+                    (
+                        (
+                            (
+                                xa_be_wasm_blks_no_ucall_p(blks, 0, nb)
+                                if (not ((al_len(nm) >= 3) and al_truthy(string_eq_at(nm, 0, "rt_"))))
+                                else None
+                            )
+                            if al_truthy(xa_air_opt_licm_tag_p(at, "loop-opt"))
+                            else None
+                        )
+                        if (nb <= 24)
+                        else None
+                    )
+                    if (nb > 0)
+                    else None
+                )
+                if (not (rc.get(nm) is None))
+                else None
+            )
+        )
+        return xa_be_wasm_hot_set_loop(tail(fns), rc, (map_put(acc, nm, True) if al_truthy(is_h) else acc))
+
+def xa_be_wasm_fn_hot_p(fn):
+    nm = xa_air_fn_name(fn)
+    at = xa_air_fn_attrs(fn)
+    blks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blks)
+    if (nb <= 0):
+        return None
+    elif ((al_len(nm) >= 3) and al_truthy(string_eq_at(nm, 0, "rt_"))):
+        return None
+    elif (not al_truthy(xa_air_opt_licm_tag_p(at, "loop-opt"))):
+        return None
+    elif al_truthy(xa_be_wasm_fn_pwf_p(nm)):
+        return True
+    elif ((nb <= 5) and al_truthy(xa_be_wasm_fn_self_rec_p(blks, 0, nb, nm))):
+        return True
+    elif (nb > 16):
+        return None
+    elif al_truthy(xa_be_wasm_blks_has_alloc_p(blks, 0, nb, nm, None)):
+        return None
+    else:
+        return xa_be_wasm_fn_hot_blk_p(blks, 0, nb, nm, xa_be_wasm_fn_bidx(blks, 0, nb, {}))
+
+# Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns` (skipping tight user loop kernels).
 def xa_be_wasm_diet_diamonds_fns(fns, acc):
     if (fns is None):
         return reverse(acc)
@@ -3921,7 +4220,7 @@ def xa_be_wasm_diet_diamonds_fns(fns, acc):
         return xa_be_wasm_diet_diamonds_fns(tail(fns), cons(
             (
                 fn
-                if (nb <= 0)
+                if ((nb <= 0) or al_truthy(xa_be_wasm_fn_hot_p(fn)))
                 else (
                     lambda dm0:
                         (
@@ -5659,7 +5958,13 @@ def xa_be_wasm_emit_vmem(ins, bi, ii, store_p, fx, mc, acc):
     r0 = (xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc) if al_truthy(unck) else ((
         lambda ri:
             [head(ri), tail(ri), xa_be_wasm_moff(nth(2, args))]
-    )(xa_be_wasm_addr_inline(nth(1, args), nth(2, args), 16, fx, mc, acc)) if al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc)) else xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc)))
+    )(xa_be_wasm_addr_inline(nth(1, args), nth(2, args), 16, fx, mc, acc)) if (al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc)) and
+        (al_truthy(xa_be_wasm_try_noeh_p(mc)) or
+            al_truthy(fx.get("use-tlim8")) or
+            al_truthy((
+                lambda ilb:
+                    (al_bool((not (ilb is None))) and al_bool((not (ilb.get(bi) is None))))
+            )(fx.get("in-loop-blks"))))) else xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc)))
     if al_truthy(store_p):
         r1 = xa_be_wasm_op(nth(3, args), 123, None, fx, nth(1, r0), head(r0))
         return cons(xa_be_wasm_store_ty_o("vec", nth(2, r0), head(r1)), tail(r1))

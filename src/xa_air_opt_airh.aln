@@ -1641,13 +1641,13 @@
            (compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
            (size-p (or compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")))
            (mv-fast (and pure-p (fx> nrets 1) (xa-air-opt-h-mv-no-heavy-p blocks 0 nb)))
-           (max-insts (cond (compact-p 10) (size-p 12) (pure-p (if (fx> nrets 1) (if mv-fast 96 64) 720)) ((fx> nrets 1) 160) (t 180)))
+           (max-insts (cond (compact-p (if pure-p 4 0)) (size-p 12) (pure-p (if (fx> nrets 1) (if mv-fast 96 64) 720)) ((fx> nrets 1) 160) (t 180)))
            (dk-fn (let ((d0 (xa-air-opt-sroa-inl-kinds fn data-kinds))) (if (fx> nrets 1) (put d0 'mv-rt t) d0))))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0)) (insts (xa-air-blk-insts blk0)) (term (xa-air-blk-term blk0)))
            (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
-                (fx<= (vec-len insts) (cond (compact-p 10) (size-p 12) (pure-p 120) (t 40)))
+                (fx<= (vec-len insts) (cond (compact-p (if pure-p 4 0)) (size-p 12) (pure-p 120) (t 40)))
                 (xa-air-opt-h-inline-term-ok-p term nrets dk-fn nil (xa-air-fn-name fn))
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
@@ -2725,7 +2725,11 @@
            (compact-p (xa-air-opt-h-any-compact-p funcs))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
            (nfuns (if compact-p
-                    (xa-air-opt-h-mv-stamp-fns-dk (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                    (xa-air-opt-h-mv-stamp-fns-dk
+                      (if (xa-air-opt-par-any-loop-opt-p funcs)
+                        (xa-air-opt-h-inline-local-fns (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                        (xa-air-sroa-clo-fns funcs data-kinds))
+                      data-kinds)
                     (xa-air-ipa-plist-mod
                       (xa-air-opt-h-mv-stamp-fns-dk (xa-air-w13b-promote-mod (xa-air-opt-h-inline-mv-post-fns
                         (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-leaf-loops-fns (xa-air-ipa-spec-fixnum

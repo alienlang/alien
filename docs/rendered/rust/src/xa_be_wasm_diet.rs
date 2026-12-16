@@ -7582,7 +7582,26 @@ fn xa_be_wasm_diet_compact_gc_run() -> Val {
                     sym("gc-minor-cnt"),
                     vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]
                 ],
-                vec![sym("tc-store"), sym("gc-bytes-live"), vec![sym("-"), sym("new_ob"), sym("os")]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("live_m"), sym("i64"), vec![sym("-"), sym("new_ob"), sym("os")]]],
+                    vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_m")],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("u>"),
+                            sym("live_m"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69968]], 0]
+                        ],
+                        vec![
+                            sym("store"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69968]],
+                            0,
+                            sym("live_m")
+                        ]
+                    ]
+                ],
                 vec![
                     sym("if"),
                     vec![
@@ -7609,6 +7628,39 @@ fn xa_be_wasm_diet_compact_gc_run() -> Val {
                         ],
                         vec![sym("tc-store"), sym("old-alt-start"), 0],
                         vec![sym("tc-store"), sym("old-alt-end"), 0]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("u<"), vec![sym("-"), sym("ne"), sym("ns")], 2097152],
+                        vec![sym("<="), vec![sym("tc-load"), sym("gc-minor-cnt")], 4]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("gn0"), sym("i64"), vec![sym("shl"), vec![sym("-"), sym("ne"), sym("ns")], 3]],
+                            vec![
+                                sym("gn"),
+                                sym("i64"),
+                                vec![sym("if"), vec![sym("u>"), sym("gn0"), 2097152], 2097152, sym("gn0")]
+                            ],
+                            vec![sym("gm"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("gn"), 3, 34, -1, 0]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("and"), vec![sym(">"), sym("gm"), 0], vec![sym("u<="), sym("gm"), -4096]],
+                            vec![
+                                sym("progn"),
+                                vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]],
+                                vec![sym("set!"), sym("ns"), sym("gm")],
+                                vec![sym("set!"), sym("ne"), vec![sym("+"), sym("gm"), sym("gn")]],
+                                vec![sym("tc-store"), sym("nursery-start"), sym("ns")],
+                                vec![sym("tc-store"), sym("nursery-end"), sym("ne")],
+                                vec![sym("tc-store"), sym("nursery-size"), sym("gn")]
+                            ]
+                        ]
                     ]
                 ],
                 vec![sym("hp-set"), sym("ns")],
@@ -7787,6 +7839,21 @@ fn xa_be_wasm_diet_compact_gc_run() -> Val {
                 ],
                 vec![sym("tc-store"), sym("semi-size"), sym("s_cur")],
                 vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_o")],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("u>"),
+                        sym("live_o"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69968]], 0]
+                    ],
+                    vec![
+                        sym("store"),
+                        sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69968]],
+                        0,
+                        sym("live_o")
+                    ]
+                ],
                 vec![sym("tc-store"), sym("remset-count"), 0],
                 vec![
                     sym("tc-store"),
@@ -8667,7 +8734,7 @@ fn xa_be_wasm_root_fns(fns: Val, dm: Val, acc: Val) -> Val {
 fn xa_be_wasm_fast_builtin_p(s: Val) -> Val {
     xa_set_has(
         s,
-        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_b_xa_try rt_wasm_try_msg rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
     )
 }
 
@@ -9221,10 +9288,15 @@ pub fn xa_be_wasm_build_rt_mode(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flb
     } else {
         r4
     };
-    let r6 = if al_truthy(&(caps_in.get("has-big"))) {
-        cons("rt_init_bigs_wasm", cons("rt_cstr_to_num", r5))
+    let r5a = if al_truthy(&(caps_in.get("uses-try"))) {
+        xa_append_fast(vec!["rt_intern_buf", "rt_b_vec", "rt_str_alloc", "rt_err_notfn"], r5)
     } else {
         r5
+    };
+    let r6 = if al_truthy(&(caps_in.get("has-big"))) {
+        cons("rt_init_bigs_wasm", cons("rt_cstr_to_num", r5a))
+    } else {
+        r5a
     };
     let own_base = xa_append_fast(
         xa_be_wasm_rt_sys_routines(),

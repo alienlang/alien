@@ -4721,7 +4721,7 @@ pub fn xa_air_opt_kd_umagic(d: Val, xmax: Val, s: i64, p: Val) -> Val {
 /// non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = umulh(a, m) [>> s]
 /// (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
 /// in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
-pub fn xa_air_opt_kd_div_rw(ins: Val, opstr: Val, drw: Val) -> Val {
+pub fn xa_air_opt_kd_div_rw_tgt(ins: Val, opstr: Val, drw: Val, wasm_p: Val) -> Val {
     let dsts = xa_air_inst_dsts(ins);
     let args = xa_air_inst_args(ins);
     let src = xa_air_inst_src(ins);
@@ -4729,7 +4729,8 @@ pub fn xa_air_opt_kd_div_rw(ins: Val, opstr: Val, drw: Val) -> Val {
     let rem_p = ((opstr == "l.srem") || (opstr == "l.urem"));
     let xmax = nth(3, drw);
     let d = nth(4, drw);
-    let mg = if (al_truthy(&(nth(5, drw))) &&
+    let mg = if ((!al_truthy(&(wasm_p))) &&
+            al_truthy(&(nth(5, drw))) &&
             numberp(d) &&
             (!f64p(d)) &&
             (d >= 3) &&

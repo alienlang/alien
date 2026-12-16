@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1677,6 +1677,14 @@ fn xa_air_opt_l_sr_unsigned_divrem(insts: Vec<Val>, i: i64, n: i64, valtbl: Val,
             let cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
             xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), vec![nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
         }
+    } else if (al_truthy(&(tag0_m.get("?tgt-wasm"))) && (xa_air_opt_u64_pow2_exp(d) < 1)) {
+        let a1_2 = if al_truthy(&(xa_air_opt_tags_has_p(attrs, "nz"))) {
+            attrs
+        } else {
+            xa_air_opt_attrs_set(attrs, "nz", true)
+        };
+        let nins = xa_air_mk_inst(dsts, opstr, vec![a0, vec![sym("imm-i"), d]], facts, isrc, a1_2);
+        xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
     } else {
         let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
         let sr = xa_air_opt_l_emit_udivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0);
@@ -1732,6 +1740,14 @@ fn xa_air_opt_l_sr_signed_divrem(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, b
             let cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
             xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), vec![nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
         }
+    } else if (al_truthy(&(tag0_m.get("?tgt-wasm"))) && (xa_air_opt_u64_pow2_exp(d) < 1)) {
+        let a1_2 = if al_truthy(&(xa_air_opt_tags_has_p(attrs, "nz"))) {
+            attrs
+        } else {
+            xa_air_opt_attrs_set(attrs, "nz", true)
+        };
+        let nins = xa_air_mk_inst(dsts, opstr, vec![a0, vec![sym("imm-i"), d]], facts, isrc, a1_2);
+        xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
     } else {
         let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
         let sr = xa_air_opt_l_emit_sdivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0);
@@ -2432,9 +2448,9 @@ pub fn xa_air_opt_l_sr_rpo_loop(rpo: Val, blocks: Val, valtbl: Val, tag0_m: Val,
     }
 }
 
-/// Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
+/// Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
 /// Returns (blocks changed rpo-pair has-hcase).
-pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_hnd: Val) -> Val {
+pub fn xa_air_opt_l_sr_with_rpo_opt_tgt(blocks: Val, valtbl: Val, blkidx: Val, has_hnd: Val, wasm_p: Val) -> Val {
     let nb = blocks.len();
     if (nb <= 0) {
         vec![blocks, None, None, None]
@@ -2445,7 +2461,8 @@ pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_h
             xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd)
         };
         let rpo = head(rpo_pair);
-        let rr = xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), 0, HashMap::new(), None, None);
+        let t0_init = (if al_truthy(&(wasm_p)) { map_put(HashMap::new(), "?tgt-wasm", true) } else { HashMap::new() });
+        let rr = xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, t0_init, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), 0, HashMap::new(), None, None);
         let subst = nth(0, rr);
         let blks_m = nth(1, rr);
         let cfg_chg = nth(2, rr);
@@ -2469,6 +2486,10 @@ pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_h
     }
 }
 
+pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_hnd: Val) -> Val {
+    xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, None)
+}
+
 /// Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
 pub fn xa_air_opt_l_sr_with_rpo(blocks: Val, valtbl: Val, blkidx: Val) -> Val {
     let nb = blocks.len();
@@ -2483,11 +2504,14 @@ pub fn xa_air_opt_l_sr_core(blocks: Val, valtbl: Val, blkidx: Val) -> Val {
 
 /// Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
 pub fn xa_air_opt_l_sr(fn_: Val) -> Val {
-    let sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(fn_), xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_));
-    if tail(sr).is_none() {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = blks.len();
+    let wp = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "tgt-wasm");
+    let sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_), (if (nb <= 1) { None } else { xa_air_opt_has_handler_p(blks, 0, nb) }), wp);
+    if (nth(1, sr)).is_none() {
         fn_
     } else {
-        xa_air_opt_rebuild_fn(fn_, head(sr))
+        xa_air_opt_rebuild_fn(fn_, nth(0, sr))
     }
 }
 
@@ -2518,13 +2542,9 @@ fn xa_air_pwf_ptw_elig_p(fn_: Val) -> Val {
                         if (!(al_truthy(&(xa_air_v_has_attr_p(at, "wproof-calls"))))) {
                             if (!(al_truthy(&(xa_air_v_has_attr_p(at, "ffi-export"))))) {
                                 if (!(al_truthy(&(xa_air_v_has_attr_p(at, "opt-size"))))) {
-                                    if (!(al_truthy(&(xa_air_v_has_attr_p(at, "wasm-compact"))))) {
-                                        if (!al_truthy(&(xa_air_ptw_forbid_attr_p(fn_)))) {
-                                            if (!((nl >= 5) && al_truthy(&(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))) {
-                                                xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
-                                            } else {
-                                                None
-                                            }
+                                    if (!al_truthy(&(xa_air_ptw_forbid_attr_p(fn_)))) {
+                                        if (!((nl >= 5) && al_truthy(&(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))) {
+                                            xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
                                         } else {
                                             None
                                         }
@@ -2560,7 +2580,7 @@ fn xa_air_pwf_ptw_elig_p(fn_: Val) -> Val {
 /// Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
 /// Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 // local
-fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val) -> Val {
+fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val, wc_p: Val) -> Val {
     if (i >= n) {
         cons(fb, cs)
     } else {
@@ -2568,34 +2588,39 @@ fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val) -> Va
         let op = xa_air_pwf_op(ins);
         let args = xa_air_inst_args(ins);
         if (op == "call.rt") {
-            let k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
+            let cn = xa_air_v_callee_name(args);
+            let k = if (al_truthy(&(wc_p)) && (cn == "rt_fbip_i64_vec_set")) {
+                None
+            } else {
+                xa_air_pwf_rt_kind(cn)
+            };
             let fb1 = (if (fb < 0) { fb } else { (if k.is_none() { fb } else { (if al_eq(k, sym("strbuf")) { al_wrap((fb + 1)) } else { -1 }) }) });
-            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb1, cs)
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb1, cs, wc_p)
         } else if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "h.clo.new")) {
             let cn = xa_air_v_callee_name(args);
-            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (if stringp(cn) { cons(cn, cs) } else { cs }))
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (if stringp(cn) { cons(cn, cs) } else { cs }), wc_p)
         } else {
-            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, cs)
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, cs, wc_p)
         }
     }
 }
 
 /// Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 // local
-fn xa_air_pwf_ptw_scan_blks(blks: Val, b: Val, nb: Val, fb: Val, cs: Val) -> Val {
+fn xa_air_pwf_ptw_scan_blks(blks: Val, b: Val, nb: Val, fb: Val, cs: Val, wc_p: Val) -> Val {
     if (b >= nb) {
         cons(fb, cs)
     } else {
         let blk = al_vec_ref(blks, b);
         let ins = xa_air_blk_insts(blk);
-        let ir = xa_air_pwf_ptw_scan_insts(ins, 0, xa_air_v_ninsts(ins), fb, cs);
+        let ir = xa_air_pwf_ptw_scan_insts(ins, 0, xa_air_v_ninsts(ins), fb, cs, wc_p);
         let term = xa_air_blk_term(blk);
         let cn = if ((!term.is_none()) && al_truthy(&(xa_air_v_call_op_p(xa_air_term_op(term).to_string())))) {
             xa_air_v_callee_name(xa_air_term_args(term))
         } else {
             None
         };
-        xa_air_pwf_ptw_scan_blks(blks, al_wrap((b + 1)), nb, head(ir), (if stringp(cn) { cons(cn, tail(ir)) } else { tail(ir) }))
+        xa_air_pwf_ptw_scan_blks(blks, al_wrap((b + 1)), nb, head(ir), (if stringp(cn) { cons(cn, tail(ir)) } else { tail(ir) }), wc_p)
     }
 }
 
@@ -2624,7 +2649,8 @@ fn xa_air_pwf_ptw_scan_all(fns: Val, all_m: Val, rev: Val, seeds: Val) -> Val {
             xa_air_pwf_ptw_scan_all(tail(fns), am, rev, seeds)
         } else {
             let bs = xa_air_fn_blocks(fn_);
-            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, bs.len(), 0, None);
+            let wc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
+            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, bs.len(), 0, None, wc_p);
             let fb = head(sr);
             let is_seed = if (fb < 0) {
                 true
@@ -2749,7 +2775,7 @@ fn xa_air_pwf_ptw_chained(fns: Val, twm: Val, acc: Val) -> Val {
             };
             xa_air_pwf_ptw_chained(tail(fns), twm, (if al_truthy(&(keep_st)) { map_put(acc, twn, true) } else { acc }))
         } else {
-            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, 0, None);
+            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, 0, None, xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact"));
             xa_air_pwf_ptw_chained(tail(fns), twm, xa_air_pwf_ptw_mark_cs(tail(sr), nm, twm, acc))
         }
     }

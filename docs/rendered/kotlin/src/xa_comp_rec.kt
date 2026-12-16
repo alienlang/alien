@@ -3007,7 +3007,6 @@ private fun xaAirPtwAnalyzeFn(fn: Any?, allNames: Any?): Any? {
         !((xaAirVHasAttrP(attrs, "wproof-calls")) != null) &&
         !((xaAirVHasAttrP(attrs, "ffi-export")) != null) &&
         !((xaAirVHasAttrP(attrs, "opt-size")) != null) &&
-        !((xaAirVHasAttrP(attrs, "wasm-compact")) != null) &&
         !(flen >= 5L && (stringEqAt(fname, flen - 5L, "__pwf")) != null) &&
         !(allNames.containsKey(fname + "__pwf")) &&
         !(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn))) != null) &&

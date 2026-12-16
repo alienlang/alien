@@ -1078,12 +1078,20 @@ def xa_obj_wasm_pp_body_rw(body, np, locals, rv, trap_fn):
     if al_num_eq(w, 0):
         return r
     else:
+        noeh_try = al_bool((trap_fn < 0))
+        tfn = (al_wrap((-1 - trap_fn)) if al_truthy(noeh_try) else trap_fn)
         tail_2 = (
             xa_obj_wasm_end(xa_obj_wasm_return(xa_obj_wasm_end(head(r))))
             if al_num_eq(w, 2)
             else xa_obj_wasm_end(head(r))
         )
-        return cons(xa_obj_wasm_unreachable(cons([sym("call"), 16, trap_fn], tail_2)), cons(trap_fn, tail(r)))
+        a1 = cons([sym("call"), 16, tfn], tail_2)
+        a2 = (
+            xa_obj_wasm_return(xa_be_wasm_push_zero_rets(rv, a1))
+            if al_truthy(noeh_try)
+            else xa_obj_wasm_unreachable(a1)
+        )
+        return cons(a2, cons(tfn, tail(r)))
 
 # Split a list after its first n elements: (prefix . rest).
 def xa_obj_wasm_pp_split(xs, n, acc):

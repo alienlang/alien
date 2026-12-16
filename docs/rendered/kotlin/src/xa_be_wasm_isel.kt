@@ -1266,7 +1266,8 @@ fun xaBeWasmEmitCall(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: Any
                 }
             }
         }
-        return Pair(xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1L, cr))
+        val a2 = xaBeWasmReloadAt(bi, ii, xs, fx, a1)
+        return Pair(if (nm == "rt_b_xa_try") a2 else xaBeWasmTryChk(fx, nth(1L, cr), a2), nth(1L, cr))
     }
 }
 
@@ -1283,7 +1284,7 @@ fun xaBeWasmCloCallee(clo: Any?, argc: Any?, tailP: Any?, fx: Any?, mc: Any?, ac
         op(82L),
         `if`(64L),
         call(nth(0L, xaBeWasmFnInfo("rt_err_notfn", mc))),
-        unreach(),
+        xaBeWasmAccAppend(if (xaBeWasmTryNoehP(mc) != null) xaBeWasmTryRet(fx, mc, null) else xaObjWasmUnreachable(null)),
         end(),
         lget(ta),
         xaBeWasmCloArgv(tailP, fx),
@@ -1321,7 +1322,7 @@ fun xaBeWasmEmitCallClo(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: 
     )
     val a3 = xaBeWasmClearStage(xaListLen(cargs), fx, xaObjWasmCallIndirect(xaBeWasmCloType(), r2.first))
     val a4 = if (dsk != null) xaBeWasmSetPre(xaAirVDstName(ds.first), dsk, 126L, fx, a3) else xaBeWasmRecv(ds, 126L, null, fx, a3)
-    return Pair(xaBeWasmReloadAt(bi, ii, xs, fx, a4), r2.second)
+    return Pair(xaBeWasmTryChk(fx, r2.second, xaBeWasmReloadAt(bi, ii, xs, fx, a4)), r2.second)
 }
 
 // Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr.
@@ -1338,8 +1339,15 @@ fun xaBeWasmEmitAlloc(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
     val directP = (sk == null && xaBeWasmLvt(dn, fx) == 126L)
     val dl = if (directP != null) fx["loc"][dn] else tb
     val immP = xaBeWasmAllocImmP(opN)
-    val tryInfo = xaBeWasmFnInfo("__wasm_try_alloc", mc)
-    val hdrInfo = xaBeWasmFnInfo("__wasm_alloc_hdr", mc)
+    val inlineP = (!(fx["rt-p"] != null) &&
+        (!((xaBeWasmO(mc, "compact")) != null) ||
+            fx["hot-p"] != null ||
+            run {
+                val ilb = fx["in-loop-blks"]
+                (ilb != null && ilb[bi] != null)
+            }))
+    val tryInfo = if (inlineP != null) null else xaBeWasmFnInfo("__wasm_try_alloc", mc)
+    val hdrInfo = if (inlineP != null) null else xaBeWasmFnInfo("__wasm_alloc_hdr", mc)
     val slowIdx = nth(0L, xaBeWasmFnInfo("rt_alloc_slow", mc))
     if (immP != null &&
         xaAirVOpTag(opH) == "imm-i" &&
@@ -1364,6 +1372,7 @@ fun xaBeWasmEmitAlloc(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
                         i64(sz),
                         call(slowIdx),
                         lset(dl),
+                        xaBeWasmTryChk(fx, mc),
                         xaBeWasmReloadAt(bi, ii, xs, fx),
                         end(),
                         lget(dl),
@@ -1389,7 +1398,10 @@ fun xaBeWasmEmitAlloc(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
                         xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
                         i64(sz),
                         call(slowIdx),
+                        lset(dl),
+                        xaBeWasmTryChk(fx, mc),
                         xaBeWasmReloadAt(bi, ii, xs, fx),
+                        lget(dl),
                         end(),
                         ltee(dl),
                         op(167L)
@@ -1399,14 +1411,18 @@ fun xaBeWasmEmitAlloc(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
                 val a1 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
                 val r = xaBeWasmOp(opN, 126L, null, fx, mc, a1)
                 Pair(xaBeWasmAsm(
-                    xaBeWasmReloadAt(
-                        bi,
-                        ii,
-                        xs,
+                    xaBeWasmTryChk(
                         fx,
-                        xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_alloc", mc)), r.first)
+                        r.second,
+                        xaBeWasmReloadAt(
+                            bi,
+                            ii,
+                            xs,
+                            fx,
+                            xaObjWasmLocalSet(dl, xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_alloc", mc)), r.first))
+                        )
                     ),
-                    ltee(dl),
+                    lget(dl),
                     op(167L)
                 ), r.second)
             }
@@ -1432,9 +1448,11 @@ fun xaBeWasmEmitAllocFill(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc
     val a2 = run {
         val __th_1 = r1.first
         val __th_2 = xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_alloc", mc)), __th_1)
-        val __th_3 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_2)
-        val __th_4 = xaObjWasmLocalTee(tb, __th_3)
-        xaObjWasmOp(167L, __th_4)
+        val __th_3 = xaObjWasmLocalSet(tb, __th_2)
+        val __th_4 = xaBeWasmTryChk(fx, r1.second, __th_3)
+        val __th_5 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_4)
+        val __th_6 = xaObjWasmLocalGet(tb, __th_5)
+        xaObjWasmOp(167L, __th_6)
     }
     val r2 = xaBeWasmOp(opH, 126L, null, fx, r1.second, a2)
     val a3 = xaObjWasmLocalGet(tb, xaObjWasmMem(55L, 3L, 0L, r2.first))
@@ -1612,7 +1630,7 @@ fun xaBeWasmDivremFallback(ins: Any?, kind: Any?, fx: Any?, mc: Any?, acc: Any?)
         op(80L),
         `if`(64L),
         call(nth(0L, xaBeWasmFnInfo("rt_div_zero", mc))),
-        unreach(),
+        xaBeWasmAccAppend(if (xaBeWasmTryNoehP(mc) != null) xaBeWasmTryRet(fx, mc, null) else xaObjWasmUnreachable(null)),
         end()
     )
     val a3 = xaBeWasmStrCase(
@@ -2738,9 +2756,35 @@ fun xaBeWasmFfiVt(ty: Any?): Any? {
     }
 }
 
-// Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). The import runs
-// inside a host import record, so an export the host re-enters can roll back to this call site and the caller resumes
-// on its own shadow frame and arena state even if the host caught a trap of a nested export.
+// Inline fast return after a host import call: sync `$memlim` only if `memory.size` actually changed, and pop the
+// host import record inline when `$act == 0` (normal return without an unrecovered nested trap), falling back to
+// `rt_wasm_host_return` on the cold trap-recovery path. Stack-neutral so any import return value stays on top.
+// Fast-path lazy host-import return check: refresh `$memlim` only if `memory.size != $mempages`, recover via
+// `rt_wasm_host_return` ONLY if a re-entered export trapped (`$act != 2`), else restore `$act = 1`. Stack-neutral.
+private fun xaBeWasmHostReturnInline(fx: Any?, mc: Any?, acc: Any?): Any? {
+    return xaBeWasmAsm(
+        acc,
+        msize(),
+        gget(xaBeWasmGMempages()),
+        op(71L),
+        `if`(64L),
+        callFn("rt_wasm_sync_memlim", mc),
+        end(),
+        gget(xaBeWasmGAct()),
+        i32(2L),
+        op(71L),
+        `if`(64L),
+        callFn("rt_wasm_host_return", mc),
+        `else`(),
+        i32(1L),
+        gset(xaBeWasmGAct()),
+        end()
+    )
+}
+
+// Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). When the module
+// exports C-ABI re-entry points (`has-exps`), sets `$act = 2` so a re-entering export lazily pushes a recovery snapshot
+// (0 memory stores on non-reentrant host calls); standalone modules emit direct `call $imp` + 3-opcode `$mempages` check.
 fun xaBeWasmEmitCallExt(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     val args = xaAirInstArgs(ins)
     val sym = xaAirVOpArg1(args.first).toString()
@@ -2750,15 +2794,27 @@ fun xaBeWasmEmitCallExt(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: 
     } else {
         val cargs = args.second.second
         val pvts = nth(1L, imp)
-        val xs = xaBeWasmAcross(bi, ii, fx)
-        val a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
+        val reentP = mc["has-exps"] != null
+        val xs = if (reentP != null) xaBeWasmAcross(bi, ii, fx) else null
+        val a0 = if (reentP != null) xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc) else acc
         val r = xaBeWasmExtArgs(cargs, pvts, fx, mc, a0)
         val a1 = run {
-            val __th_1 = r.first
-            val __th_2 = xaBeWasmHostEnter(fx, mc, __th_1)
-            val __th_3 = xaObjWasmCall(nth(0L, imp), __th_2)
-            val __th_4 = xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), __th_3)
-            xaBeWasmHostLeaveTg(fx, mc, __th_4)
+            if (reentP != null) {
+                val __th_1 = r.first
+                val __th_2 = xaBeWasmHostEnter(fx, mc, __th_1)
+                val __th_3 = xaObjWasmCall(nth(0L, imp), __th_2)
+                xaBeWasmHostReturnInline(fx, mc, __th_3)
+            } else {
+                xaBeWasmAsm(
+                    xaObjWasmCall(nth(0L, imp), r.first),
+                    msize(),
+                    gget(xaBeWasmGMempages()),
+                    op(71L),
+                    `if`(64L),
+                    callFn("rt_wasm_sync_memlim", mc),
+                    end()
+                )
+            }
         }
         val rvt = nth(2L, imp)
         val dsts = xaAirInstDsts(ins)
@@ -2787,107 +2843,49 @@ fun xaBeWasmEmitCallExt(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: 
                 }
             }
         }
-        return Pair(xaBeWasmReloadAt(bi, ii, xs, fx, a2), r.second)
+        return Pair(if (reentP != null) xaBeWasmReloadAt(bi, ii, xs, fx, a2) else a2, r.second)
     }
 }
 
-// Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed).
+// Push extern-call arguments converted to their host valtypes (fold constant i32 args directly to `i32.const`).
 fun xaBeWasmExtArgs(ops: Any?, vts: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
     when {
         (ops == null || vts == null) -> {
             return Pair(acc, mc)
         }
+        vts.first == 127L -> {
+            val op = ops.first
+            val k = run {
+                when {
+                    xaAirVOpTag(op) == "imm-i" -> {
+                        xaAirVOpArg1(op)
+                    }
+                    xaAirVOpTag(op) == "var" -> {
+                        xaBeWasmKconstOf(xaAirVOpArg1(op), fx)
+                    }
+                    else -> {
+                        null
+                    }
+                }
+            }
+            if (numberp(k)) {
+                return xaBeWasmExtArgs(ops.second, vts.second, fx, mc, xaObjWasmI32Const(k, acc))
+            } else {
+                val r = xaBeWasmOp(op, 126L, null, fx, mc, acc)
+                return xaBeWasmExtArgs(ops.second, vts.second, fx, r.second, Pair(167L, r.first))
+            }
+        }
         else -> {
-            val r = xaBeWasmOp(ops.first, if (vts.first == 127L) 126L else vts.first, null, fx, mc, acc)
-            return xaBeWasmExtArgs(
-                ops.second,
-                vts.second,
-                fx,
-                r.second,
-                if (vts.first == 127L) Pair(167L, r.first) else r.first
-            )
+            val r = xaBeWasmOp(ops.first, vts.first, null, fx, mc, acc)
+            return xaBeWasmExtArgs(ops.second, vts.second, fx, r.second, r.first)
         }
     }
 }
 
-// Restore caller's O(1) tail-guard globals saved in `tb`/`tc` across a host import call (stack effect 0->0).
-private fun xaBeWasmHostLeaveTg(fx: Any?, mc: Any?, acc: Any?): Any? {
-    if (xaBeWasmHasTgP(mc) != null) {
-        return xaBeWasmAsm(
-            acc,
-            lget(fx["tb"]),
-            gset(xaBeWasmGTgSsp()),
-            lget(fx["tc"]),
-            gset(xaBeWasmGTgState())
-        )
-    } else {
-        return acc
-    }
-}
-
-// Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-// $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-// stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-// rt_wasm_host_return pops the record once the import returns.
+// Mark Wasm suspended inside a host import (`$act = 2`) in 2 opcodes; any re-entering export lazily pushes a 64B recovery
+// record via `rt_wasm_reenter_push`, so non-reentrant host calls pay zero memory traffic.
 fun xaBeWasmHostEnter(fx: Any?, mc: Any?, acc: Any?): Any? {
-    val ta = fx["ta"]
-    val a0 = run {
-        if (xaBeWasmHasTgP(mc) != null) {
-            xaBeWasmAsm(
-                acc,
-                gget(xaBeWasmGTgSsp()),
-                lset(fx["tb"]),
-                gget(xaBeWasmGTgState()),
-                lset(fx["tc"])
-            )
-        } else {
-            acc
-        }
-    }
-    return xaBeWasmAsm(
-        a0,
-        gget(xaBeWasmGSsp()),
-        i64(xaBeWasmHostRecSize()),
-        op(125L),
-        ltee(ta),
-        i64(xaBeWasmShadowSoftMc(mc)),
-        op(83L),
-        trapIf("rt_sb_stack_err", mc),
-        lget(ta),
-        gset(xaBeWasmGSsp()),
-        lget(ta),
-        op(167L),
-        gget(xaBeWasmGImpRec()),
-        mem(55L, 3L, 0L),
-        lget(ta),
-        op(167L),
-        gget(xaBeWasmGFp()),
-        mem(55L, 3L, 8L),
-        lget(ta),
-        op(167L),
-        i32(xaBeWasmTcArenaDepth()),
-        mem(41L, 3L, 0L),
-        mem(55L, 3L, 16L),
-        lget(ta),
-        op(167L),
-        i32(xaBeWasmTcFfiTop()),
-        mem(41L, 3L, 0L),
-        mem(55L, 3L, 24L),
-        lget(ta),
-        op(167L),
-        i32(xaBeWasmTcCstrTop()),
-        mem(41L, 3L, 0L),
-        mem(55L, 3L, 32L),
-        lget(ta),
-        op(167L),
-        gget(xaBeWasmGAct()),
-        op(173L),
-        mem(55L, 3L, 40L),
-        lget(ta),
-        gset(xaBeWasmGImpRec()),
-        i32(0L),
-        gset(xaBeWasmGAct())
-    )
+    return xaBeWasmAsm(acc, i32(2L), gset(xaBeWasmGAct()))
 }
 
 // Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.

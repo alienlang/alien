@@ -604,13 +604,14 @@ xa_be_wasm_pro_nat_body(Ng, Mc) ->
         )
     ].
 
-%% Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+%% Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 % local
 xa_be_wasm_pro_ssp384_body(Ng, Mc) ->
     Lim = case al_truthy(Ng) of
         true -> xa_be_wasm_shadow_lo_mc(Mc);
         false -> xa_be_wasm_shadow_soft_mc(Mc)
     end,
+    U = xa_be_wasm_ssp_unit(Mc),
     Err = case (al_truthy(Ng) orelse al_null(xa_be_wasm_fn_info("rt_sb_stack_err", Mc))) of
         true -> "rt_wasm_stack_trap";
         false -> "rt_sb_stack_err"
@@ -620,7 +621,7 @@ xa_be_wasm_pro_ssp384_body(Ng, Mc) ->
         xa_be_wasm_asm(
             nil,
             gget(xa_be_wasm_g_ssp()),
-            i64(384),
+            i64(U),
             op(125),
             ltee(0),
             i64(Lim),
@@ -682,7 +683,16 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
         ]),
         ("__wasm_pro_ssp384")(xa_be_wasm_pro_ssp384_body(nil, Mc)),
         ("__wasm_pro_ssp384_ng")(xa_be_wasm_pro_ssp384_body(true, Mc)),
-        ("__wasm_epi_ssp384")([nil, xa_be_wasm_asm(nil, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))]),
+        ("__wasm_epi_ssp384")([
+            nil,
+            xa_be_wasm_asm(
+                nil,
+                gget(xa_be_wasm_g_ssp()),
+                i64(xa_be_wasm_ssp_unit(Mc)),
+                op(124),
+                gset(xa_be_wasm_g_ssp())
+            )
+        ]),
         ("__wasm_ld32")(xa_be_wasm_ld_k_body(0, 4, 52, 2, Mc)),
         ("__wasm_ld32_o")(xa_be_wasm_ld_o_body(4, 52, 2, Mc)),
         ("__wasm_st32")(xa_be_wasm_st_k_body(0, 4, 62, 2, Mc)),
@@ -3607,13 +3617,22 @@ xa_be_wasm_gd_sget_blks(Fn, Blks) ->
 
 %% Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 % local
-xa_be_wasm_diet_guards_fn(Fn, Dm, DbgP) ->
+xa_be_wasm_diet_guards_fn(Fn, Dm, DbgP, Hs) ->
     Blks0 = xa_air_fn_blocks(Fn),
     Nb0 = xa_air_v_nblks(Blks0),
+    HotP = case ((not (Hs =:= nil orelse Hs =:= [])) andalso
+        (not al_null(maps:get(xa_air_fn_name(Fn), Hs, nil)))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_be_wasm_fn_hot_p(Fn)
+    end,
     case (Nb0 =< 0) of
         true -> Fn;
         false ->
-            Sc = xa_be_wasm_gd_scan_blks(Blks0, 0, Nb0, #{}, #{}),
+            Sc = case al_truthy(HotP) of
+                true -> nil;
+                false -> xa_be_wasm_gd_scan_blks(Blks0, 0, Nb0, #{}, #{})
+            end,
             Vt0 = begin
                 V = xa_air_fn_valtbl(Fn),
                 case (V =:= nil orelse V =:= []) of
@@ -3621,7 +3640,10 @@ xa_be_wasm_diet_guards_fn(Fn, Dm, DbgP) ->
                     false -> V
                 end
             end,
-            Ol = xa_be_wasm_gd_outline_blks(Blks0, 0, Nb0, al_car(Sc), al_cdr(Sc), Dm, Vt0, 0, nil),
+            Ol = case al_truthy(HotP) of
+                true -> [Blks0, Vt0, 0];
+                false -> xa_be_wasm_gd_outline_blks(Blks0, 0, Nb0, al_car(Sc), al_cdr(Sc), Dm, Vt0, 0, nil)
+            end,
             Blks1 = al_nth(0, Ol),
             Vt1 = al_nth(1, Ol),
             Entry = xa_air_blk_name(xa_air_v_blk_at(Blks1, 0)),
@@ -3646,9 +3668,18 @@ xa_be_wasm_diet_guards_fn(Fn, Dm, DbgP) ->
                 nil
             ),
             Nb3 = xa_air_v_nblks(Blks3),
-            Sc3 = xa_be_wasm_gd_scan_blks(Blks3, 0, Nb3, #{}, #{}),
-            In3 = xa_be_wasm_gd_pred_counts(Blks3, 0, Nb3, #{}),
-            M2r = xa_be_wasm_gd_match2_blks(Blks3, 0, Nb3, Entry, al_car(Sc3), al_cdr(Sc3), In3, Vt1, 0, nil),
+            Sc3 = case al_truthy(HotP) of
+                true -> nil;
+                false -> xa_be_wasm_gd_scan_blks(Blks3, 0, Nb3, #{}, #{})
+            end,
+            In3 = case al_truthy(HotP) of
+                true -> nil;
+                false -> xa_be_wasm_gd_pred_counts(Blks3, 0, Nb3, #{})
+            end,
+            M2r = case al_truthy(HotP) of
+                true -> [Blks3, Vt1, 0];
+                false -> xa_be_wasm_gd_match2_blks(Blks3, 0, Nb3, Entry, al_car(Sc3), al_cdr(Sc3), In3, Vt1, 0, nil)
+            end,
             Blks4 = al_nth(0, M2r),
             _Th1 = case (al_nth(2, M2r) =:= 0) of
                 true -> Blks4;
@@ -3664,7 +3695,7 @@ xa_be_wasm_diet_guards_fn(Fn, Dm, DbgP) ->
 
 %% Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
 % local
-xa_be_wasm_diet_guards_fns(Fns, Dm, DbgP, Acc) ->
+xa_be_wasm_diet_guards_fns(Fns, Dm, DbgP, Hs, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -3672,13 +3703,16 @@ xa_be_wasm_diet_guards_fns(Fns, Dm, DbgP, Acc) ->
                 al_cdr(Fns),
                 Dm,
                 DbgP,
-                al_cons(xa_be_wasm_diet_guards_fn(al_car(Fns), Dm, DbgP), Acc)
+                Hs,
+                al_cons(xa_be_wasm_diet_guards_fn(al_car(Fns), Dm, DbgP, Hs), Acc)
             )
     end.
 
 %% Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 xa_be_wasm_diet_guards_mod(Lmod, Dm, DbgP) ->
-    Fns1 = xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(Lmod), Dm, DbgP, nil),
+    Fns0 = xa_air_mod_funcs(Lmod),
+    Hs = xa_be_wasm_build_hot_set(Fns0),
+    Fns1 = xa_be_wasm_diet_guards_fns(Fns0, Dm, DbgP, Hs, nil),
     Eng = #{},
     If1 = xa_be_wasm_imm_ret_round(Fns1, #{}, #{}, Eng),
     If2 = xa_be_wasm_imm_ret_round(Fns1, If1, If1, Eng),

@@ -197,7 +197,7 @@ func xaAirH2lStO2P(_ st: Any?) -> Any? {
 /// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 func xaAirH2lStSzP(_ st: Any?) -> Any? {
     let v = st[5][14]
-    return (v == "size" || v == "size-wasm")
+    return (v == "size" || v == "size-wasm" || v == "size-wasm-o2")
 }
 
 /// Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -1336,6 +1336,7 @@ func xaAirH2lEmitPackedSetDirect(_ ek: Any?, _ args: Any?, _ dst: Any?, _ st: An
 /// typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
 func xaAirH2lTvecRefSzP(_ ek: Any?, _ rtn: Any?, _ known: Any?, _ inb: Any?, _ attrs: Any?, _ dst: Any?, _ st: Any?) -> Any? {
     return (xaAirH2lStSzP(st) != nil &&
+        !(xaAirH2lStSzWasmO2P(st) != nil && known != nil && !(ek == "i64")) &&
         ((!(known != nil) && rtn == "rt_b_at") ||
             (!(xaAirH2lTvecFloatP(ek) != nil) &&
                 (xaAirVGetAttr(attrs, "fxuse")) == nil &&

@@ -4461,7 +4461,7 @@ func xaAirOptKdUmagic(_ d: Any?, _ xmax: Any?, _ s: Int64, _ p: Any?) -> Any? {
 /// non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = umulh(a, m) [>> s]
 /// (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
 /// in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
-func xaAirOptKdDivRw(_ ins: Any?, _ opstr: Any?, _ drw: Any?) -> Any? {
+func xaAirOptKdDivRwTgt(_ ins: Any?, _ opstr: Any?, _ drw: Any?, _ wasmP: Any?) -> Any? {
     let dsts = xaAirInstDsts(ins)
     let args = xaAirInstArgs(ins)
     let src = xaAirInstSrc(ins)
@@ -4470,7 +4470,8 @@ func xaAirOptKdDivRw(_ ins: Any?, _ opstr: Any?, _ drw: Any?) -> Any? {
     let xmax = nth(3, drw)
     let d = nth(4, drw)
     let mg = ({
-        if ((nth(5, drw)) != nil &&
+        if (!(wasmP != nil) &&
+            (nth(5, drw)) != nil &&
             numberp(d) &&
             !f64p(d) &&
             d >= 3 &&

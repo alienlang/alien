@@ -5969,12 +5969,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       st
     );
   } else if (al_equal(ty, "bool")) {
+    const auto r1 = xa_air_l_emit1("vb", "i64", "l.val.bits", al_list(al_list(al_sym("var"), v)), st);
+    const auto r2 = xa_air_l_emit1(
+      "bc",
+      "b1",
+      "l.cmp.ne",
+      al_list(al_list(al_sym("var"), al_head(r1)), al_list(al_sym("imm-i"), int64_t{7})),
+      al_tail(r1)
+    );
     return xa_air_l_emit1(
       "fa",
       "i64",
-      "call.rt",
-      al_list(al_list(al_sym("imm-sym"), "rt_ffi_val_to_bool"), al_list(al_sym("var"), v)),
-      st
+      "l.zext",
+      al_list(al_list(al_sym("var"), al_head(r2))),
+      al_tail(r2)
     );
   } else if (al_equal(ty, "c-str")) {
     return xa_air_l_emit1(
@@ -6161,15 +6169,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_list(al_list(al_sym("var"), al_head(r1)), al_list(al_sym("imm-i"), int64_t{32})),
       al_tail(r1)
     );
+    const auto r3 = xa_air_l_emit1(
+      "s3",
+      "i64",
+      "l.shl",
+      al_list(al_list(al_sym("var"), al_head(r2)), al_list(al_sym("imm-i"), int64_t{3})),
+      al_tail(r2)
+    );
     return xa_air_l_emit1(
       "rv",
       "val",
-      "call.rt",
-      al_list(
-        al_list(al_sym("imm-sym"), "rt_ffi_i64_to_val"),
-        al_list(al_sym("var"), al_head(r2))
-      ),
-      al_tail(r2)
+      "l.fix.word",
+      al_list(al_list(al_sym("var"), al_head(r3))),
+      al_tail(r3)
     );
   } else if (al_equal(rty, "u32")) {
     const auto r1 = xa_air_l_emit1(
@@ -6179,15 +6191,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_list(al_list(al_sym("var"), raw_v), al_list(al_sym("imm-i"), int64_t{4294967295LL})),
       st
     );
+    const auto r2 = xa_air_l_emit1(
+      "u2",
+      "i64",
+      "l.shl",
+      al_list(al_list(al_sym("var"), al_head(r1)), al_list(al_sym("imm-i"), int64_t{3})),
+      al_tail(r1)
+    );
     return xa_air_l_emit1(
       "rv",
       "val",
-      "call.rt",
-      al_list(
-        al_list(al_sym("imm-sym"), "rt_ffi_u64_to_val"),
-        al_list(al_sym("var"), al_head(r1))
-      ),
-      al_tail(r1)
+      "l.fix.word",
+      al_list(al_list(al_sym("var"), al_head(r2))),
+      al_tail(r2)
     );
   } else if (al_equal(rty, "f64")) {
     return xa_air_l_emit1(

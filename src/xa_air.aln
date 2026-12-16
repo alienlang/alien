@@ -488,14 +488,13 @@
 
 ;; Reject capabilities without a runtime implementation on browser wasm32.
 (def xa-tgt-cap-deny-wasm-unknown () -> int
-  (fxor (xa-air-cap-bit "try")
-    (fxor (xa-air-cap-bit "fs-ro")
-      (fxor (xa-air-cap-bit "fs-rw")
-        (fxor (xa-air-cap-bit "net")
-          (fxor (xa-air-cap-bit "exec")
-            (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit"))))))))
+  (fxor (xa-air-cap-bit "fs-ro")
+    (fxor (xa-air-cap-bit "fs-rw")
+      (fxor (xa-air-cap-bit "net")
+        (fxor (xa-air-cap-bit "exec")
+          (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit")))))))
 
-;; WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+;; WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 (def xa-tgt-cap-deny-wasm-wasi () -> int
   (xa-tgt-cap-deny-wasm-unknown))
 

@@ -2579,7 +2579,6 @@ private func xaAirPtwAnalyzeFn(_ fn: Any?, _ allNames: Any?) -> Any? {
         !((xaAirVHasAttrP(attrs, "wproof-calls")) != nil) &&
         !((xaAirVHasAttrP(attrs, "ffi-export")) != nil) &&
         !((xaAirVHasAttrP(attrs, "opt-size")) != nil) &&
-        !((xaAirVHasAttrP(attrs, "wasm-compact")) != nil) &&
         !(flen >= 5 && (stringEqAt(fname, flen - 5, "__pwf")) != nil) &&
         !(allNames.index(forKey: fname + "__pwf") != nil) &&
         !(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn))) != nil) &&

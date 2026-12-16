@@ -904,10 +904,16 @@
                                (w3-compile unsupported-fs rejected wasi "-O1" nil)))
              (write-ok (w3-reject "WASI write capability rejected" "capability not supported on target: fs-rw"
                                   (w3-compile unsupported-write rejected wasi "-O1" nil)))
-             (try-web-ok (w3-reject "web try capability rejected" "capability not supported on target: try"
-                                    (w3-compile unsupported-try rejected web "-O1" nil)))
-             (try-wasi-ok (w3-reject "WASI try capability rejected" "capability not supported on target: try"
-                                     (w3-compile unsupported-try rejected wasi "-O1" nil)))
+             (try-web-ok (let* ((tw (cat dir "/try-web.wasm"))
+                                (twe (cat dir "/try-web-emb.wasm"))
+                                (_c1 (w3-ok "web xa-try" (w3-compile-opts unsupported-try tw web "-O2" nil)))
+                                (_c2 (w3-ok "web xa-try embedded" (w3-compile-opts unsupported-try twe web "-O2" '("--wasm-embedded")))))
+                           (print "[PASS] web xa-try compiles (EH + --wasm-embedded)") 1))
+             (try-wasi-ok (let* ((ts (cat dir "/try-wasi.wasm"))
+                                 (tse (cat dir "/try-wasi-emb.wasm"))
+                                 (_c1 (w3-ok "WASI xa-try" (w3-compile-opts unsupported-try ts wasi "-O2" nil)))
+                                 (_c2 (w3-ok "WASI xa-try embedded" (w3-compile-opts unsupported-try tse wasi "-O2" '("--wasm-embedded")))))
+                            (print "[PASS] WASI xa-try compiles (EH + --wasm-embedded)") 1))
              (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)

@@ -2372,15 +2372,12 @@ def xa_air_ptw_analyze_fn(fn, all_names):
                             (
                                 al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "opt-size")))) and
                                 (
-                                    al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "wasm-compact")))) and
+                                    al_bool((not ((flen >= 5) and al_truthy(string_eq_at(fname, al_wrap((flen - 5)), "__pwf"))))) and
                                     (
-                                        al_bool((not ((flen >= 5) and al_truthy(string_eq_at(fname, al_wrap((flen - 5)), "__pwf"))))) and
+                                        al_bool((not ((fname + "__pwf") in all_names))) and
                                         (
-                                            al_bool((not ((fname + "__pwf") in all_names))) and
-                                            (
-                                                al_bool((not al_truthy(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_blkidx(fn)))))) and
-                                                al_bool((not al_truthy(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_valtbl(fn))))))
-                                            )
+                                            al_bool((not al_truthy(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_blkidx(fn)))))) and
+                                            al_bool((not al_truthy(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_valtbl(fn))))))
                                         )
                                     )
                                 )

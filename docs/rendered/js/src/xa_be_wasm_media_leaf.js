@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3921,7 +3921,357 @@ function xaBeWasmDmFoldVref1Blks(blks, bi, nb, icm, acc, chg) {
   }
 }
 
-/** Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`. */
+/** True when any successor in `succs` branches backward (`bidx[s] <= bi`). */
+// local
+function xaBeWasmAnyBackP(succs, bi, bidx) {
+  if ((succs === null)) {
+    return null;
+  } else {
+    const ti = (bidx.get(head(succs)) ?? null);
+    if ((numberp(ti) && (ti <= bi))) {
+      return true;
+    } else {
+      return xaBeWasmAnyBackP(tail(succs), bi, bidx);
+    }
+  }
+}
+
+/** True when any instruction in `insts[ii..ni)` directly calls `fnm`. */
+// local
+function xaBeWasmAnySelfCallP(insts, ii, ni, fnm) {
+  if ((ii >= ni)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, ii);
+    const op = al_str(xaAirInstOp(ins));
+    if (((al_equal(op, "call") || al_equal(op, "call.u")) &&
+      al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), fnm))) {
+      return true;
+    } else {
+      return xaBeWasmAnySelfCallP(insts, al_wrap((ii + 1n)), ni, fnm);
+    }
+  }
+}
+
+/** Build block-name -> index map for `blks[i..nb)`. */
+// local
+function xaBeWasmFnBidx(blks, i, nb, acc) {
+  if ((i >= nb)) {
+    return acc;
+  } else {
+    return xaBeWasmFnBidx(blks, al_wrap((i + 1n)), nb, mapPut(acc, xaAirBlkName(xaAirVBlkAt(blks, i)), i));
+  }
+}
+
+/** True when `fn` contains a loop back-edge or direct self-call/tailcall (hot compute kernel; skip compact outlining). */
+// local
+function xaBeWasmFnHotBlkP(blks, bi, nb, fnm, bidx) {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const tm = xaAirBlkTerm(b);
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    const selfTm = (
+      (al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) &&
+      al_equal(xaAirVCalleeName(targs), fnm)
+    );
+    const insts = xaAirBlkInsts(b);
+    if ((al_truthy(selfTm) ||
+      al_truthy(xaBeWasmAnyBackP(xaBeWasmTermSuccs(tm), bi, bidx)) ||
+      al_truthy(xaBeWasmAnySelfCallP(insts, 0n, xaAirVNinsts(insts), fnm)))) {
+      return true;
+    } else {
+      return xaBeWasmFnHotBlkP(blks, al_wrap((bi + 1n)), nb, fnm, bidx);
+    }
+  }
+}
+
+/**
+ * True when `fn` is a compiler-specialized packed-vector kernel (`*__pwf`) or a tight user loop / self-recursive
+ * kernel (`<= 10` blocks, non-`rt_*`) whose fast paths stay inline even under `--wasm-compact`.
+ */
+function xaBeWasmFnPwfP(nm) {
+  return ((al_len(nm) >= 5n) ? stringEqAt(nm, al_wrap((al_len(nm) - 5n)), "__pwf") : null);
+}
+
+/**
+ * True when any non-cold block contains an allocation or runtime/indirect call. When `allow-ucall` is nil,
+ * non-self user calls also disqualify the function (used for larger `> 10`-block orchestration loops).
+ */
+// local
+function xaBeWasmInstsHasAllocOrCallP(insts, i, ni, fnm, allowUcall) {
+  if ((i >= ni)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    if ((al_equal(op, "l.alloc") ||
+      al_equal(op, "l.alloc.nur") ||
+      al_equal(op, "call.ind") ||
+      al_equal(op, "call.clo"))) {
+      return true;
+    } else if (al_equal(op, "call.rt")) {
+      const cn = xaAirVCalleeName(xaAirInstArgs(ins));
+      if ((al_equal(cn, "rt_w1d_vec_writable") || al_equal(cn, "rt_w1d_in_nursery"))) {
+        return xaBeWasmInstsHasAllocOrCallP(insts, al_wrap((i + 1n)), ni, fnm, allowUcall);
+      } else {
+        return true;
+      }
+    } else if ((al_equal(op, "call") || al_equal(op, "call.u"))) {
+      if ((al_truthy(allowUcall) || al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), fnm))) {
+        return xaBeWasmInstsHasAllocOrCallP(insts, al_wrap((i + 1n)), ni, fnm, allowUcall);
+      } else {
+        return true;
+      }
+    } else {
+      return xaBeWasmInstsHasAllocOrCallP(insts, al_wrap((i + 1n)), ni, fnm, allowUcall);
+    }
+  }
+}
+
+// local
+function xaBeWasmBlksHasAllocP(blks, bi, nb, fnm, allowUcall) {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const blk = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(blk);
+    if (((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")))) &&
+      al_truthy(xaBeWasmInstsHasAllocOrCallP(insts, 0n, xaAirVNinsts(insts), fnm, allowUcall)))) {
+      return true;
+    } else {
+      return xaBeWasmBlksHasAllocP(blks, al_wrap((bi + 1n)), nb, fnm, allowUcall);
+    }
+  }
+}
+
+/**
+ * Collect direct user callees of `blks` into set `acc` (used to promote small 0-user-call helpers called by hot
+ * self-recursive functions, such as `move-top` in Towers).
+ */
+// local
+function xaBeWasmCollectUcallsInsts(insts, i, ni, acc) {
+  if ((i >= ni)) {
+    return acc;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    return xaBeWasmCollectUcallsInsts(insts, al_wrap((i + 1n)), ni, (
+      (al_equal(op, "call") || al_equal(op, "call.u"))
+        ? mapPut(acc, xaAirVCalleeName(xaAirInstArgs(ins)), true)
+        : acc
+    ));
+  }
+}
+
+// local
+function xaBeWasmCollectUcallsBlks(blks, bi, nb, acc) {
+  if ((bi >= nb)) {
+    return acc;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(b);
+    const a1 = xaBeWasmCollectUcallsInsts(insts, 0n, xaAirVNinsts(insts), acc);
+    const tm = xaAirBlkTerm(b);
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    return xaBeWasmCollectUcallsBlks(blks, al_wrap((bi + 1n)), nb, (
+      (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"))
+        ? mapPut(a1, xaAirVCalleeName(xaAirTermArgs(tm)), true)
+        : a1
+    ));
+  }
+}
+
+/** True when `blks` makes zero direct/indirect user calls (only local ops / runtime allocs). */
+// local
+function xaBeWasmBlksNoUcallP(blks, bi, nb) {
+  if ((bi >= nb)) {
+    return true;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const cs = xaBeWasmCollectUcallsBlks(xaAirListToVec([b]), 0n, 1n, new Map());
+    if ((al_len(cs) > 0n)) {
+      return null;
+    } else {
+      return xaBeWasmBlksNoUcallP(blks, al_wrap((bi + 1n)), nb);
+    }
+  }
+}
+
+/** True when `fn` makes a direct non-tail recursive call to itself (`call fnm` / `call.u fnm`). */
+// local
+function xaBeWasmFnSelfRecP(blks, bi, nb, fnm) {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi));
+    if (al_truthy(xaBeWasmAnySelfCallP(insts, 0n, xaAirVNinsts(insts), fnm))) {
+      return true;
+    } else {
+      return xaBeWasmFnSelfRecP(blks, al_wrap((bi + 1n)), nb, fnm);
+    }
+  }
+}
+
+/** True when every callee name in map `cs` is already present in `hot-set`. */
+// local
+function xaBeWasmAllInSetP(ks, hs) {
+  if ((ks === null)) {
+    return true;
+  } else if (((hs.get(head(ks)) ?? null) === null)) {
+    return null;
+  } else {
+    return xaBeWasmAllInSetP(tail(ks), hs);
+  }
+}
+
+/**
+ * Second pass: promote small (`<= 16`-block) zero-alloc outer loops whose ONLY user callees are already in `hs`
+ * (e.g., `sieve-loop` calling `mark-loop`), without touching DB/orchestration loops calling cold helpers.
+ */
+// local
+function xaBeWasmHotOuterLoop(fns, hs, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const at = xaAirFnAttrs(fn);
+    const blks = xaAirFnBlocks(fn);
+    const nb = xaAirVNblks(blks);
+    const addP = (
+      ((acc.get(nm) ?? null) === null)
+        ? (
+          (nb > 0n)
+            ? (
+              (nb <= 16n)
+                ? (
+                  al_truthy(xaAirOptLicmTagP(at, "loop-opt"))
+                    ? (
+                      (!((al_len(nm) >= 3n) && al_truthy(stringEqAt(nm, 0n, "rt_"))))
+                        ? (
+                          (!(al_truthy(xaBeWasmBlksHasAllocP(blks, 0n, nb, nm, true))))
+                            ? (
+                              al_truthy(xaBeWasmFnHotBlkP(blks, 0n, nb, nm, xaBeWasmFnBidx(blks, 0n, nb, new Map())))
+                                ? (() => {
+                                  const cs = xaBeWasmCollectUcallsBlks(blks, 0n, nb, new Map());
+                                  return ((al_len(cs) > 0n) ? xaBeWasmAllInSetP(mapKeys(cs), hs) : null);
+                                })()
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaBeWasmHotOuterLoop(tail(fns), hs, (al_truthy(addP) ? mapPut(acc, nm, true) : acc));
+  }
+}
+
+/**
+ * Build the module-wide set of hot user function names (`xa-be-wasm-fn-hot-p` plus small 0-user-call leaf helpers
+ * called by self-recursive `-O2` functions and zero-alloc outer loops calling only hot inner kernels).
+ */
+function xaBeWasmBuildHotSet(fns) {
+  const recCallees = xaBeWasmHotRecCallees(fns, new Map());
+  const hs0 = xaBeWasmHotSetLoop(fns, recCallees, new Map());
+  return xaBeWasmHotOuterLoop(fns, hs0, hs0);
+}
+
+// local
+function xaBeWasmHotRecCallees(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const at = xaAirFnAttrs(fn);
+    const blks = xaAirFnBlocks(fn);
+    const nb = xaAirVNblks(blks);
+    return xaBeWasmHotRecCallees(tail(fns), (
+      ((nb > 0n) &&
+        (nb <= 8n) &&
+        al_truthy(xaAirOptLicmTagP(at, "loop-opt")) &&
+        (!((al_len(nm) >= 3n) && al_truthy(stringEqAt(nm, 0n, "rt_")))) &&
+        al_truthy(xaBeWasmFnSelfRecP(blks, 0n, nb, nm)))
+        ? xaBeWasmCollectUcallsBlks(blks, 0n, nb, acc)
+        : acc
+    ));
+  }
+}
+
+// local
+function xaBeWasmHotSetLoop(fns, rc, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const nm = xaAirFnName(fn);
+    const at = xaAirFnAttrs(fn);
+    const blks = xaAirFnBlocks(fn);
+    const nb = xaAirVNblks(blks);
+    const isH = al_or(
+      xaBeWasmFnHotP(fn),
+      () => (
+        (!((rc.get(nm) ?? null) === null))
+          ? (
+            (nb > 0n)
+              ? (
+                (nb <= 24n)
+                  ? (
+                    al_truthy(xaAirOptLicmTagP(at, "loop-opt"))
+                      ? (
+                        (!((al_len(nm) >= 3n) && al_truthy(stringEqAt(nm, 0n, "rt_"))))
+                          ? xaBeWasmBlksNoUcallP(blks, 0n, nb)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+    );
+    return xaBeWasmHotSetLoop(tail(fns), rc, (al_truthy(isH) ? mapPut(acc, nm, true) : acc));
+  }
+}
+
+function xaBeWasmFnHotP(fn) {
+  const nm = xaAirFnName(fn);
+  const at = xaAirFnAttrs(fn);
+  const blks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blks);
+  if ((nb <= 0n)) {
+    return null;
+  } else if (((al_len(nm) >= 3n) && al_truthy(stringEqAt(nm, 0n, "rt_")))) {
+    return null;
+  } else if ((!(al_truthy(xaAirOptLicmTagP(at, "loop-opt"))))) {
+    return null;
+  } else if (al_truthy(xaBeWasmFnPwfP(nm))) {
+    return true;
+  } else if (((nb <= 5n) && al_truthy(xaBeWasmFnSelfRecP(blks, 0n, nb, nm)))) {
+    return true;
+  } else if ((nb > 16n)) {
+    return null;
+  } else if (al_truthy(xaBeWasmBlksHasAllocP(blks, 0n, nb, nm, null))) {
+    return null;
+  } else {
+    return xaBeWasmFnHotBlkP(blks, 0n, nb, nm, xaBeWasmFnBidx(blks, 0n, nb, new Map()));
+  }
+}
+
+/** Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns` (skipping tight user loop kernels). */
 function xaBeWasmDietDiamondsFns(fns, acc) {
   if ((fns === null)) {
     return reverse(acc);
@@ -3932,7 +4282,7 @@ function xaBeWasmDietDiamondsFns(fns, acc) {
     const wcP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
     return xaBeWasmDietDiamondsFns(tail(fns), cons(
       (
-        (nb <= 0n)
+        ((nb <= 0n) || al_truthy(xaBeWasmFnHotP(fn)))
           ? fn
           : (() => {
             const dm0 = (
@@ -5793,7 +6143,13 @@ function xaBeWasmEmitVmem(ins, bi, ii, storeP, fx_2, mc, acc) {
     al_bool((!(skip === null))) &&
     al_bool((!((skip.get(al_wrap((al_wrap((bi * 4294967296n)) + ii))) ?? null) === null)))
   );
-  const r0 = (al_truthy(unck) ? xaBeWasmVmemAddrUnck(nth(1n, args), nth(2n, args), 4096n, fx_2, mc, acc) : (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc)) ? (() => {
+  const r0 = (al_truthy(unck) ? xaBeWasmVmemAddrUnck(nth(1n, args), nth(2n, args), 4096n, fx_2, mc, acc) : ((al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc)) &&
+    (al_truthy(xaBeWasmTryNoehP(mc)) ||
+      al_truthy((fx_2.get("use-tlim8") ?? null)) ||
+      al_truthy((() => {
+        const ilb = (fx_2.get("in-loop-blks") ?? null);
+        return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
+      })()))) ? (() => {
     const ri = xaBeWasmAddrInline(nth(1n, args), nth(2n, args), 16n, fx_2, mc, acc);
     return [head(ri), tail(ri), xaBeWasmMoff(nth(2n, args))];
   })() : xaBeWasmVmemAddr(nth(1n, args), nth(2n, args), fx_2, mc, acc)));

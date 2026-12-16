@@ -3643,7 +3643,7 @@ def xa_air_opt_kd_fp(rpo, blocks, blkidx, rn, valtbl, pred_m, back_m, spec_m, en
 
 # Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
 # local
-def xa_air_opt_kd_rw_insts(insts: list[Any], i: int, n: int, rng_m, fold_m, div_rw_m, acc, chg):
+def xa_air_opt_kd_rw_insts(insts: list[Any], i: int, n: int, rng_m, fold_m, div_rw_m, wasm_p, acc, chg):
     if (i >= n):
         if al_truthy(chg):
             return xa_air_list_to_vec(reverse(acc))
@@ -3662,7 +3662,7 @@ def xa_air_opt_kd_rw_insts(insts: list[Any], i: int, n: int, rng_m, fold_m, div_
             xa_air_inst_src(ins),
             xa_air_inst_attrs(ins),
             al_eq(tv, sym("true"))
-        ) if (not (tv is None)) else (xa_air_opt_kd_div_rw(ins, opstr, drw) if (not (drw is None)) else (xa_air_mk_inst(
+        ) if (not (tv is None)) else (xa_air_opt_kd_div_rw_tgt(ins, opstr, drw, wasm_p) if (not (drw is None)) else (xa_air_mk_inst(
             dsts,
             "l.add",
             [[sym("imm-i"), head(rv)], [sym("imm-i"), 0]],
@@ -3675,24 +3675,24 @@ def xa_air_opt_kd_rw_insts(insts: list[Any], i: int, n: int, rng_m, fold_m, div_
             al_truthy(xa_air_l_fixnum_fits(head(rv))) and
             (al_truthy(xa_air_opt_kb_int_op_p(opstr)) or al_equal(opstr, "l.val.bits")) and
             (not al_truthy(xa_air_opt_kb_const_form_p(ins, head(rv))))) else None))))
-        return xa_air_opt_kd_rw_insts(insts, al_wrap((i + 1)), n, rng_m, fold_m, div_rw_m, (xa_append_fast(nins, acc) if pairp(nins) else cons((ins if (nins is None) else nins), acc)), (chg if al_truthy(chg) else al_bool((not (nins is None)))))
+        return xa_air_opt_kd_rw_insts(insts, al_wrap((i + 1)), n, rng_m, fold_m, div_rw_m, wasm_p, (xa_append_fast(nins, acc) if pairp(nins) else cons((ins if (nins is None) else nins), acc)), (chg if al_truthy(chg) else al_bool((not (nins is None)))))
 
 # local
-def xa_air_opt_kd_rw_blks(rpo, blocks, live_m, rng_m, fold_m, div_rw_m, blks_m, folded):
+def xa_air_opt_kd_rw_blks(rpo, blocks, live_m, rng_m, fold_m, div_rw_m, wasm_p, blks_m, folded):
     if (rpo is None):
         return cons(blks_m, folded)
     else:
         b = head(rpo)
         if (not (b in live_m)):
-            return xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, blks_m, folded)
+            return xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, wasm_p, blks_m, folded)
         else:
             blk = al_vec_ref(blocks, b)
             insts = xa_air_blk_insts(blk)
-            ni = xa_air_opt_kd_rw_insts(insts, 0, al_len(insts), rng_m, fold_m, div_rw_m, None, None)
+            ni = xa_air_opt_kd_rw_insts(insts, 0, al_len(insts), rng_m, fold_m, div_rw_m, wasm_p, None, None)
             term = xa_air_blk_term(blk)
             nterm = xa_air_opt_cfold_term(term, fold_m)
             tchg = al_bool((not al_eq(nterm, term)))
-            return xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, (
+            return xa_air_opt_kd_rw_blks(tail(rpo), blocks, live_m, rng_m, fold_m, div_rw_m, wasm_p, (
                 blks_m
                 if ((ni is None) and (not al_truthy(tchg)))
                 else map_put(blks_m, b, xa_air_mk_blk(
@@ -3730,7 +3730,8 @@ def xa_air_opt_kd_fn_seeded(fn, entry_seed):
             ((entry_seed is None) and al_num_eq(al_len(nth(1, wr)), 0) and al_num_eq(al_len(nth(2, wr)), 0))):
             return fn
         else:
-            rw = xa_air_opt_kd_rw_blks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), {}, None)
+            wasm_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "tgt-wasm")
+            rw = xa_air_opt_kd_rw_blks(rpo, blocks, nth(3, wr), nth(0, wr), nth(1, wr), nth(2, wr), wasm_p, {}, None)
             if al_num_eq(al_len(head(rw)), 0):
                 return fn
             elif al_truthy(tail(rw)):

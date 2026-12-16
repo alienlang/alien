@@ -213,7 +213,7 @@ fun xaAirH2lStO2P(st: Any?): Any? {
 // Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 fun xaAirH2lStSzP(st: Any?): Any? {
     val v = st[5][14]
-    return (v == "size" || v == "size-wasm")
+    return (v == "size" || v == "size-wasm" || v == "size-wasm-o2")
 }
 
 // Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -1610,6 +1610,7 @@ fun xaAirH2lEmitPackedSetDirect(ek: Any?, args: Any?, dst: Any?, st: Any?): Any?
 // typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
 fun xaAirH2lTvecRefSzP(ek: Any?, rtn: Any?, known: Any?, inb: Any?, attrs: Any?, dst: Any?, st: Any?): Any? {
     return (xaAirH2lStSzP(st) != null &&
+        !(xaAirH2lStSzWasmO2P(st) != null && known != null && !(ek == "i64")) &&
         ((!(known != null) && rtn == "rt_b_at") ||
             (!(xaAirH2lTvecFloatP(ek) != null) &&
                 (xaAirVGetAttr(attrs, "fxuse")) == null &&

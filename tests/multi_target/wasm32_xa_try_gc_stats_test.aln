@@ -1,0 +1,122 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32_xa_try_gc_stats_test.aln -- Verify Wasm32 catchable xa-try (EH + --wasm-embedded no-eh),
+;;; exported alien_gc_stats, lazy host-import re-entry, and <= 2-page (128 KiB) --wasm-embedded initial linear memory.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32_xa_try_gc_stats_test.aln
+
+(import sh :as sh)
+
+(def- wxt-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (wxt-trim (sub s 0 (- n 1)))
+      s)))
+
+(def- wxt-exec ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv "")) (rc (at res 0)) (out (at res 1)) (err (at res 2)))
+    (if (= rc 0) out (error (cat "wasm32_xa_try_gc_stats_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+(def- wxt-src-try () -> str
+  (cat
+    "(def- ok-p (r) (and (vecp r) (fx= (vec-len r) 2) (eq (vec-ref r 0) 'ok)))\n"
+    "(def- err-p (r) (and (vecp r) (fx= (vec-len r) 2) (eq (vec-ref r 0) 'err)))\n"
+    "(def- div-h ((a i64) (b i64)) -> i64 (fx/ a b))\n"
+    "(def- oob-h ((v (vec any)) (i i64)) -> any (vec-ref v i))\n"
+    "(def- rec-h ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (rec-h (fx- n 1)))))\n"
+    "(def run-try () -> i64 !try\n"
+    "  (let* ((r-ok  (xa-try (lambda () (fx+ 20 22))))\n"
+    "         (r-err (xa-try (lambda () (error \"try-boom\"))))\n"
+    "         (r-div (xa-try (lambda () (div-h 100 0))))\n"
+    "         (r-oob (xa-try (lambda () (oob-h (vec 1 2 3) 99))))\n"
+    "         (r-nes (xa-try (lambda ()\n"
+    "                          (let ((in (xa-try (lambda () (error \"inner-boom\")))))\n"
+    "                            (if (and (err-p in) (equal (vec-ref in 1) \"inner-boom\")) 999 (error \"bad\"))))))\n"
+    "         (r-stk (xa-try (lambda () (rec-h 100000))))\n"
+    "         (r-aft (xa-try (lambda () (fx* 6 7)))))\n"
+    "    (if (and (ok-p r-ok) (equal (vec-ref r-ok 1) 42)\n"
+    "             (err-p r-err) (equal (vec-ref r-err 1) \"try-boom\")\n"
+    "             (err-p r-div) (equal (vec-ref r-div 1) \"Division by zero\")\n"
+    "             (err-p r-oob) (equal (vec-ref r-oob 1) \"Index out of bounds\")\n"
+    "             (ok-p r-nes) (equal (vec-ref r-nes 1) 999)\n"
+    "             (err-p r-stk) (equal (vec-ref r-stk 1) \"Stack overflow\")\n"
+    "             (ok-p r-aft) (equal (vec-ref r-aft 1) 42))\n"
+    "      777\n"
+    "      -1)))\n"
+    "(export-c \"run_try\" run-try () -> i64 :on-error -2)\n"))
+
+(def- wxt-src-stats () -> str
+  (cat
+    "(extern-c host-add2 \"host_add2\" ((a i32) (b i32)) -> i32)\n"
+    "(def- churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (let ((v (u8-vec-make 1024 7))) (churn (fx- n 1) (fx+ acc (u8-vec-ref v 0))))))\n"
+    "(def run-churn ((n i64)) -> i64 (churn n 0))\n"
+    "(def- host-loop ((n i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx<= n 0) acc (host-loop (fx- n 1) (fx+ acc (host-add2 (fxand n 1023) 1)))))\n"
+    "(def run-host ((n i64)) -> i64 !ffi (host-loop n 0))\n"
+    "(export-c \"run_churn\" run-churn ((n i64)) -> i64 :on-error -1)\n"
+    "(export-c \"run_host\" run-host ((n i64)) -> i64 :on-error -1)\n"))
+
+(def- wxt-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import assert from 'node:assert/strict';\n"
+    "const [,, tryEh, tryEmb, statsEmb] = process.argv;\n"
+    "function minPages(buf) {\n"
+    "  let p = 8;\n"
+    "  const u = () => { let r = 0, s = 0; while (true) { const x = buf[p++]; r |= (x & 0x7f) << s; if (!(x & 0x80)) return r; s += 7; } };\n"
+    "  while (p < buf.length) { const id = buf[p++]; const sz = u(); const end = p + sz; if (id === 5) { u(); const fl = buf[p++]; return u(); } p = end; }\n"
+    "  return -1;\n"
+    "}\n"
+    "const bEh = fs.readFileSync(tryEh), bEmb = fs.readFileSync(tryEmb), bSt = fs.readFileSync(statsEmb);\n"
+    "assert.ok(minPages(bSt) <= 2, 'embedded initial memory must be <= 2 pages (128 KiB), got ' + minPages(bSt));\n"
+    "for (const [tag, buf] of [['try-eh', bEh], ['try-emb', bEmb]]) {\n"
+    "  const { instance } = await WebAssembly.instantiate(buf, {});\n"
+    "  assert.equal(instance.exports.run_try(), 777n, tag + ' run_try');\n"
+    "  assert.equal(instance.exports.run_try(), 777n, tag + ' run_try repeat');\n"
+    "}\n"
+    "let reentered = false;\n"
+    "const { instance: stInst } = await WebAssembly.instantiate(bSt, {\n"
+    "  env: { host_add2: (a, b) => { if (!reentered && a === 5) { reentered = true; assert.equal(stInst.exports.run_churn(10n), 70n); } return (a + b) | 0; } }\n"
+    "});\n"
+    "const e = stInst.exports;\n"
+    "assert.equal(e.run_host(1000n), 501500n, 'lazy re-entry host loop');\n"
+    "assert.equal(reentered, true, 'host callback re-entered export');\n"
+    "assert.equal(e.alien_gc_stats(0), -1, 'alien_gc_stats rejects guard-page ptr');\n"
+    "const p = e.alien_wasm_alloc(64);\n"
+    "assert.equal(e.alien_gc_stats(p), 0, 'alien_gc_stats before churn');\n"
+    "const dv0 = new DataView(e.memory.buffer);\n"
+    "const alloc0 = dv0.getBigInt64(p, true);\n"
+    "assert.equal(e.run_churn(400n), 2800n, 'run_churn 400 KiB');\n"
+    "assert.equal(e.alien_gc_stats(p), 0, 'alien_gc_stats after churn');\n"
+    "const dv1 = new DataView(e.memory.buffer);\n"
+    "const alloc1 = dv1.getBigInt64(p, true), live1 = dv1.getBigInt64(p + 8, true), peak1 = dv1.getBigInt64(p + 16, true), min1 = dv1.getBigInt64(p + 24, true);\n"
+    "assert.ok(alloc1 > alloc0 + 300000n, 'gc-bytes-alloc monotonic: ' + alloc0 + ' -> ' + alloc1);\n"
+    "assert.ok(live1 >= 0n && peak1 >= 0n && min1 >= 1n, 'gc stats sane: live=' + live1 + ' peak=' + peak1 + ' min=' + min1);\n"
+    "console.log('PASS_ALL pages=' + minPages(bSt) + ' alloc=' + alloc1 + ' min=' + min1);\n"))
+
+(def xa-cli-main () -> i64 (!exec !io !fs !fs-ro !try)
+  (sh/with-temp-dir "wasm-try-gc"
+    (lambda (dir)
+      (let* ((f-try (cat dir "/try.aln"))
+             (f-st (cat dir "/stats.aln"))
+             (f-js (cat dir "/host.mjs"))
+             (w-eh (cat dir "/try_eh.wasm"))
+             (w-emb (cat dir "/try_emb.wasm"))
+             (w-st (cat dir "/stats_emb.wasm")))
+        (write-file f-try (wxt-src-try))
+        (write-file f-st (wxt-src-stats))
+        (write-file f-js (wxt-js))
+        (wxt-exec "compile try EH"
+          (list "./build/alien" "-O2" "--target" "wasm32-web" "--lib" "--caps" "try" "--file" f-try "--out-obj" w-eh))
+        (wxt-exec "compile try embedded"
+          (list "./build/alien" "-O2" "--target" "wasm32-web" "--wasm-embedded" "--lib" "--caps" "try" "--file" f-try "--out-obj" w-emb))
+        (wxt-exec "compile stats+host embedded"
+          (list "./build/alien" "-O2" "--target" "wasm32-web" "--wasm-embedded" "--lib" "--caps" "ffi" "--file" f-st "--out-obj" w-st))
+        (let ((r (wxt-exec "node verify" (list "node" f-js w-eh w-emb w-st))))
+          (print (cat "[PASS] node: " (wxt-trim r))))
+        (let ((bp (wxt-trim (at (sys-exec (list "sh" "-c" "command -v bun 2>/dev/null || true") "") 1))))
+          (if (fx> (len bp) 0)
+            (let ((rb (wxt-exec "bun verify" (list bp f-js w-eh w-emb w-st))))
+              (print (cat "[PASS] bun: " (wxt-trim rb))))
+            (print "[SKIP] bun not on PATH")))
+        (print "wasm32_xa_try_gc_stats_test: ALL PASS")
+        0))))

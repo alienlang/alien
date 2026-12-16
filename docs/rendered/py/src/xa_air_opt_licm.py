@@ -3820,7 +3820,8 @@ def xa_air_opt_l_fn_fast_cfg(fn):
     blkidx0 = xa_air_fn_blkidx(fn)
     nb = al_len(blocks0)
     has_hnd = (None if (nb <= 1) else xa_air_opt_has_handler_p(blocks0, 0, nb))
-    sr = xa_air_opt_l_sr_with_rpo_opt(blocks0, valtbl0, blkidx0, has_hnd)
+    wp = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "tgt-wasm")
+    sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blocks0, valtbl0, blkidx0, has_hnd, wp)
     sr_blks = nth(0, sr)
     sr_chg = nth(1, sr)
     sr_rr = nth(2, sr)
@@ -3842,13 +3843,14 @@ def xa_air_opt_l_fn_fast_cfg(fn):
     )
     o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")
     sc = (
-        xa_air_opt_l_sc_sr_cascade(
+        xa_air_opt_l_sc_sr_cascade_tgt(
             nth(0, sc0),
             nth(1, sc0),
             valtbl0,
             nth(3, sc0),
             has_hnd,
             has_hcase,
+            wp,
             True,
             6
         )
@@ -3880,7 +3882,8 @@ def xa_air_opt_l_fn_core_light(fn0):
     blkidx0 = xa_air_fn_blkidx(fn)
     nb = al_len(blocks0)
     has_hnd = (None if (nb <= 1) else xa_air_opt_has_handler_p(blocks0, 0, nb))
-    sr = xa_air_opt_l_sr_with_rpo_opt(blocks0, valtbl0, blkidx0, has_hnd)
+    wp = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "tgt-wasm")
+    sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blocks0, valtbl0, blkidx0, has_hnd, wp)
     sr_blks = nth(0, sr)
     sr_chg = nth(1, sr)
     sr_rr = nth(2, sr)

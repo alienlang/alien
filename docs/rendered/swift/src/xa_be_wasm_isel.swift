@@ -1100,7 +1100,8 @@ func xaBeWasmEmitCall(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: Any
                 return xaBeWasmRecv(ds, nth(2, cr), nil, fx, nth(0, cr))
             }
         }())
-        return (xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1, cr))
+        let a2 = xaBeWasmReloadAt(bi, ii, xs, fx, a1)
+        return ((nm == "rt_b_xa_try" ? a2 : xaBeWasmTryChk(fx, nth(1, cr), a2)), nth(1, cr))
     }
 }
 
@@ -1117,7 +1118,7 @@ func xaBeWasmCloCallee(_ clo: Any?, _ argc: Any?, _ tailP: Any?, _ fx: Any?, _ m
         op(82),
         `if`(64),
         call(nth(0, xaBeWasmFnInfo("rt_err_notfn", mc))),
-        unreach(),
+        xaBeWasmAccAppend((xaBeWasmTryNoehP(mc) != nil ? xaBeWasmTryRet(fx, mc, nil) : xaObjWasmUnreachable(nil))),
         end(),
         lget(ta),
         xaBeWasmCloArgv(tailP, fx),
@@ -1148,7 +1149,7 @@ func xaBeWasmEmitCallClo(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: 
     let r2 = xaBeWasmCloCallee(args.0, xaListLen(cargs), nil, fx, r1.1, xaBeWasmSlotPre(dsk, fx, r1.0))
     let a3 = xaBeWasmClearStage(xaListLen(cargs), fx, xaObjWasmCallIndirect(xaBeWasmCloType(), r2.0))
     let a4 = (dsk != nil ? xaBeWasmSetPre(xaAirVDstName(ds.0), dsk, 126, fx, a3) : xaBeWasmRecv(ds, 126, nil, fx, a3))
-    return (xaBeWasmReloadAt(bi, ii, xs, fx, a4), r2.1)
+    return (xaBeWasmTryChk(fx, r2.1, xaBeWasmReloadAt(bi, ii, xs, fx, a4)), r2.1)
 }
 
 /// Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr.
@@ -1165,8 +1166,15 @@ func xaBeWasmEmitAlloc(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
     let directP = (sk == nil && xaBeWasmLvt(dn, fx) == 126)
     let dl = (directP != nil ? fx["loc"][dn] : tb)
     let immP = xaBeWasmAllocImmP(opN)
-    let tryInfo = xaBeWasmFnInfo("__wasm_try_alloc", mc)
-    let hdrInfo = xaBeWasmFnInfo("__wasm_alloc_hdr", mc)
+    let inlineP = (!(fx["rt-p"] != nil) &&
+        (!((xaBeWasmO(mc, "compact")) != nil) ||
+            fx["hot-p"] != nil ||
+            ({
+                let ilb = fx["in-loop-blks"]
+                return (ilb != nil && ilb[bi] != nil)
+            }())))
+    let tryInfo = (inlineP != nil ? nil : xaBeWasmFnInfo("__wasm_try_alloc", mc))
+    let hdrInfo = (inlineP != nil ? nil : xaBeWasmFnInfo("__wasm_alloc_hdr", mc))
     let slowIdx = nth(0, xaBeWasmFnInfo("rt_alloc_slow", mc))
     if (immP != nil &&
         xaAirVOpTag(opH) == "imm-i" &&
@@ -1191,6 +1199,7 @@ func xaBeWasmEmitAlloc(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
                         i64(sz),
                         call(slowIdx),
                         lset(dl),
+                        xaBeWasmTryChk(fx, mc),
                         xaBeWasmReloadAt(bi, ii, xs, fx),
                         end(),
                         lget(dl),
@@ -1216,7 +1225,10 @@ func xaBeWasmEmitAlloc(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
                         xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
                         i64(sz),
                         call(slowIdx),
+                        lset(dl),
+                        xaBeWasmTryChk(fx, mc),
                         xaBeWasmReloadAt(bi, ii, xs, fx),
+                        lget(dl),
                         end(),
                         ltee(dl),
                         op(167)
@@ -1226,8 +1238,18 @@ func xaBeWasmEmitAlloc(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: An
                 let a1 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
                 let r = xaBeWasmOp(opN, 126, nil, fx, mc, a1)
                 return (xaBeWasmAsm(
-                    xaBeWasmReloadAt(bi, ii, xs, fx, xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_alloc", mc)), r.0)),
-                    ltee(dl),
+                    xaBeWasmTryChk(
+                        fx,
+                        r.1,
+                        xaBeWasmReloadAt(
+                            bi,
+                            ii,
+                            xs,
+                            fx,
+                            xaObjWasmLocalSet(dl, xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_alloc", mc)), r.0))
+                        )
+                    ),
+                    lget(dl),
                     op(167)
                 ), r.1)
             }
@@ -1253,9 +1275,11 @@ func xaBeWasmEmitAllocFill(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc
     let a2 = ({
         let __th_1 = r1.0
         let __th_2 = xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_alloc", mc)), __th_1)
-        let __th_3 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_2)
-        let __th_4 = xaObjWasmLocalTee(tb, __th_3)
-        return xaObjWasmOp(167, __th_4)
+        let __th_3 = xaObjWasmLocalSet(tb, __th_2)
+        let __th_4 = xaBeWasmTryChk(fx, r1.1, __th_3)
+        let __th_5 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_4)
+        let __th_6 = xaObjWasmLocalGet(tb, __th_5)
+        return xaObjWasmOp(167, __th_6)
     }())
     let r2 = xaBeWasmOp(opH, 126, nil, fx, r1.1, a2)
     let a3 = xaObjWasmLocalGet(tb, xaObjWasmMem(55, 3, 0, r2.0))
@@ -1425,7 +1449,7 @@ func xaBeWasmDivremFallback(_ ins: Any?, _ kind: Any?, _ fx: Any?, _ mc: Any?, _
         op(80),
         `if`(64),
         call(nth(0, xaBeWasmFnInfo("rt_div_zero", mc))),
-        unreach(),
+        xaBeWasmAccAppend((xaBeWasmTryNoehP(mc) != nil ? xaBeWasmTryRet(fx, mc, nil) : xaObjWasmUnreachable(nil))),
         end()
     )
     let a3 = xaBeWasmStrCase(
@@ -2462,9 +2486,35 @@ func xaBeWasmFfiVt(_ ty: Any?) -> Any? {
     }
 }
 
-/// Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). The import runs
-/// inside a host import record, so an export the host re-enters can roll back to this call site and the caller resumes
-/// on its own shadow frame and arena state even if the host caught a trap of a nested export.
+/// Inline fast return after a host import call: sync `$memlim` only if `memory.size` actually changed, and pop the
+/// host import record inline when `$act == 0` (normal return without an unrecovered nested trap), falling back to
+/// `rt_wasm_host_return` on the cold trap-recovery path. Stack-neutral so any import return value stays on top.
+/// Fast-path lazy host-import return check: refresh `$memlim` only if `memory.size != $mempages`, recover via
+/// `rt_wasm_host_return` ONLY if a re-entered export trapped (`$act != 2`), else restore `$act = 1`. Stack-neutral.
+private func xaBeWasmHostReturnInline(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
+    return xaBeWasmAsm(
+        acc,
+        msize(),
+        gget(xaBeWasmGMempages()),
+        op(71),
+        `if`(64),
+        callFn("rt_wasm_sync_memlim", mc),
+        end(),
+        gget(xaBeWasmGAct()),
+        i32(2),
+        op(71),
+        `if`(64),
+        callFn("rt_wasm_host_return", mc),
+        `else`(),
+        i32(1),
+        gset(xaBeWasmGAct()),
+        end()
+    )
+}
+
+/// Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). When the module
+/// exports C-ABI re-entry points (`has-exps`), sets `$act = 2` so a re-entering export lazily pushes a recovery snapshot
+/// (0 memory stores on non-reentrant host calls); standalone modules emit direct `call $imp` + 3-opcode `$mempages` check.
 func xaBeWasmEmitCallExt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     let args = xaAirInstArgs(ins)
     let sym = String(xaAirVOpArg1(args.0))
@@ -2474,15 +2524,27 @@ func xaBeWasmEmitCallExt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: 
     } else {
         let cargs = args.1.1
         let pvts = nth(1, imp)
-        let xs = xaBeWasmAcross(bi, ii, fx)
-        let a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
+        let reentP = mc["has-exps"] != nil
+        let xs = (reentP != nil ? xaBeWasmAcross(bi, ii, fx) : nil)
+        let a0 = (reentP != nil ? xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc) : acc)
         let r = xaBeWasmExtArgs(cargs, pvts, fx, mc, a0)
         let a1 = ({
-            let __th_1 = r.0
-            let __th_2 = xaBeWasmHostEnter(fx, mc, __th_1)
-            let __th_3 = xaObjWasmCall(nth(0, imp), __th_2)
-            let __th_4 = xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), __th_3)
-            return xaBeWasmHostLeaveTg(fx, mc, __th_4)
+            if reentP != nil {
+                let __th_1 = r.0
+                let __th_2 = xaBeWasmHostEnter(fx, mc, __th_1)
+                let __th_3 = xaObjWasmCall(nth(0, imp), __th_2)
+                return xaBeWasmHostReturnInline(fx, mc, __th_3)
+            } else {
+                return xaBeWasmAsm(
+                    xaObjWasmCall(nth(0, imp), r.0),
+                    msize(),
+                    gget(xaBeWasmGMempages()),
+                    op(71),
+                    `if`(64),
+                    callFn("rt_wasm_sync_memlim", mc),
+                    end()
+                )
+            }
         }())
         let rvt = nth(2, imp)
         let dsts = xaAirInstDsts(ins)
@@ -2501,98 +2563,41 @@ func xaBeWasmEmitCallExt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx: Any?, _ mc: 
                 return xaBeWasmSet(xaAirVDstName(dsts.0), rvt, fx, a1)
             }
         }())
-        return (xaBeWasmReloadAt(bi, ii, xs, fx, a2), r.1)
+        return ((reentP != nil ? xaBeWasmReloadAt(bi, ii, xs, fx, a2) : a2), r.1)
     }
 }
 
-/// Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed).
+/// Push extern-call arguments converted to their host valtypes (fold constant i32 args directly to `i32.const`).
 func xaBeWasmExtArgs(_ ops: Any?, _ vts: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     if (ops == nil || vts == nil) {
         return (acc, mc)
-    } else {
-        let r = xaBeWasmOp(ops.0, (vts.0 == 127 ? 126 : vts.0), nil, fx, mc, acc)
-        return xaBeWasmExtArgs(ops.1, vts.1, fx, r.1, (vts.0 == 127 ? (167, r.0) : r.0))
-    }
-}
-
-/// Restore caller's O(1) tail-guard globals saved in `tb`/`tc` across a host import call (stack effect 0->0).
-private func xaBeWasmHostLeaveTg(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    if xaBeWasmHasTgP(mc) != nil {
-        return xaBeWasmAsm(
-            acc,
-            lget(fx["tb"]),
-            gset(xaBeWasmGTgSsp()),
-            lget(fx["tc"]),
-            gset(xaBeWasmGTgState())
-        )
-    } else {
-        return acc
-    }
-}
-
-/// Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-/// $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-/// stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-/// rt_wasm_host_return pops the record once the import returns.
-func xaBeWasmHostEnter(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    let ta = fx["ta"]
-    let a0 = ({
-        if xaBeWasmHasTgP(mc) != nil {
-            return xaBeWasmAsm(
-                acc,
-                gget(xaBeWasmGTgSsp()),
-                lset(fx["tb"]),
-                gget(xaBeWasmGTgState()),
-                lset(fx["tc"])
-            )
+    } else if vts.0 == 127 {
+        let op = ops.0
+        let k = ({
+            if xaAirVOpTag(op) == "imm-i" {
+                return xaAirVOpArg1(op)
+            } else if xaAirVOpTag(op) == "var" {
+                return xaBeWasmKconstOf(xaAirVOpArg1(op), fx)
+            } else {
+                return nil
+            }
+        }())
+        if numberp(k) {
+            return xaBeWasmExtArgs(ops.1, vts.1, fx, mc, xaObjWasmI32Const(k, acc))
         } else {
-            return acc
+            let r = xaBeWasmOp(op, 126, nil, fx, mc, acc)
+            return xaBeWasmExtArgs(ops.1, vts.1, fx, r.1, (167, r.0))
         }
-    }())
-    return xaBeWasmAsm(
-        a0,
-        gget(xaBeWasmGSsp()),
-        i64(xaBeWasmHostRecSize()),
-        op(125),
-        ltee(ta),
-        i64(xaBeWasmShadowSoftMc(mc)),
-        op(83),
-        trapIf("rt_sb_stack_err", mc),
-        lget(ta),
-        gset(xaBeWasmGSsp()),
-        lget(ta),
-        op(167),
-        gget(xaBeWasmGImpRec()),
-        mem(55, 3, 0),
-        lget(ta),
-        op(167),
-        gget(xaBeWasmGFp()),
-        mem(55, 3, 8),
-        lget(ta),
-        op(167),
-        i32(xaBeWasmTcArenaDepth()),
-        mem(41, 3, 0),
-        mem(55, 3, 16),
-        lget(ta),
-        op(167),
-        i32(xaBeWasmTcFfiTop()),
-        mem(41, 3, 0),
-        mem(55, 3, 24),
-        lget(ta),
-        op(167),
-        i32(xaBeWasmTcCstrTop()),
-        mem(41, 3, 0),
-        mem(55, 3, 32),
-        lget(ta),
-        op(167),
-        gget(xaBeWasmGAct()),
-        op(173),
-        mem(55, 3, 40),
-        lget(ta),
-        gset(xaBeWasmGImpRec()),
-        i32(0),
-        gset(xaBeWasmGAct())
-    )
+    } else {
+        let r = xaBeWasmOp(ops.0, vts.0, nil, fx, mc, acc)
+        return xaBeWasmExtArgs(ops.1, vts.1, fx, r.1, r.0)
+    }
+}
+
+/// Mark Wasm suspended inside a host import (`$act = 2`) in 2 opcodes; any re-entering export lazily pushes a 64B recovery
+/// record via `rt_wasm_reenter_push`, so non-reentrant host calls pay zero memory traffic.
+func xaBeWasmHostEnter(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
+    return xaBeWasmAsm(acc, i32(2), gset(xaBeWasmGAct()))
 }
 
 /// Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.

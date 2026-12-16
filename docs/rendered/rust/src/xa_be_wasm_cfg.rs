@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 2 effectful]
 // effects: sys-exec=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -19,6 +19,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Append unique elements of `xs` onto `acc` (preserving order of first appearance).
@@ -2352,32 +2353,17 @@ pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, 
 }
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
+/// Under `--wasm-compact`, inline in loop blocks and hot user functions; in non-compact mode, inline in all user
+/// functions (blocks in tail-calling `noreturn` dispatchers may carry `cold` despite executing on hot paths).
 pub fn xa_be_wasm_inline_mem_p(bi: Val, fx: Val, mc: Val) -> Val {
-    if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) {
-        if (!al_truthy(&(fx.get("rt-p")))) {
-            al_or(
-                {
-                    let ilb = fx.get("in-loop-blks");
-                    ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
-                },
-                || if al_truthy(&(fx.get("use-tlim8"))) {
-                    {
-                        let scfg = fx.get("scfg");
-                        (
-                            (!scfg.is_none()) &&
-                            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
-                        )
-                    }
-                } else {
-                    None
-                }
-            )
+    al_or(
+        xa_be_wasm_try_noeh_p(mc),
+        || if (!al_truthy(&(fx.get("rt-p")))) {
+            (if al_truthy(&(xa_be_wasm_o(mc, "compact"))) { fx.get("hot-p") } else { true })
         } else {
             None
         }
-    } else {
-        None
-    }
+    )
 }
 
 /// Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -2480,6 +2466,28 @@ pub fn xa_be_wasm_addrx_inline(base: Val, idx: Val, scale: Val, off: Val, nb: Va
             },
             tail(r3)
         )
+    }
+}
+
+/// True when `(base, off)` is a compiler-generated tagged heap-`val` access whose fixed-offset load/store can skip
+/// software `g_memlim` checks. Under `--wasm-compact`, apply only in loop blocks / hot kernels so cold code keeps
+/// 2-byte `__wasm_ld64`/`__wasm_st64` compact stubs.
+// local
+fn xa_be_wasm_val_heap_mem_p(base: Val, off: Val, bi: Val, fx: Val, mc: Val) -> Val {
+    if (!al_truthy(&(fx.get("rt-p")))) {
+        if al_truthy(&((if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) { true } else { fx.get("hot-p") }))) {
+            (
+                al_eq(xa_air_v_op_tag(base), sym("var")) &&
+                (
+                    al_eq(xa_air_v_op_tag(off), sym("imm-i")) &&
+                    (xa_be_wasm_vty(xa_air_v_op_arg1(base), fx.get("valtbl")) == "val")
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
@@ -2600,7 +2608,8 @@ pub fn xa_be_wasm_emit_load_opt(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, ac
     let key = al_wrap((al_wrap((bi * 4294967296)) + ii));
     let skip = fx.get("mchk-skip");
     let spans = fx.get("mchk-span");
-    if ((!skip.is_none()) && (!skip.get(key).is_none())) {
+    if (((!skip.is_none()) && (!skip.get(key).is_none())) ||
+        al_truthy(&(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc)))) {
         let k = xa_air_v_op_arg1(off);
         let r = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc));
         cons(
@@ -2648,12 +2657,8 @@ pub fn xa_be_wasm_emit_store_opt(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, a
     let mty = (if ty.is_none() { xa_be_wasm_opty(vop, fx) } else { ty });
     let key = al_wrap((al_wrap((bi * 4294967296)) + ii));
     let skip = fx.get("mchk-skip");
-    if ((!skip.is_none()) &&
-        (!skip.get(key).is_none()) &&
-        (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))) &&
-            (xa_be_wasm_mem_vt(mty) == 126) &&
-            (xa_be_wasm_mem_width(mty) == 8) &&
-            (!xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off)).is_none())))) {
+    if (((!skip.is_none()) && (!skip.get(key).is_none())) ||
+        al_truthy(&(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc)))) {
         let k = xa_air_v_op_arg1(off);
         let r0 = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, acc);
         let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
@@ -2680,7 +2685,9 @@ pub fn xa_be_wasm_emit_loadx_opt(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, a
     let key = al_wrap((al_wrap((bi * 4294967296)) + ii));
     let skip = fx.get("mchk-skip");
     let spans = fx.get("mchk-span");
-    if ((!skip.is_none()) && (!skip.get(key).is_none())) {
+    if (((!skip.is_none()) && (!skip.get(key).is_none())) ||
+        (al_truthy(&(fx.get("pwf-p"))) &&
+            al_truthy(&(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc))))) {
         let k = xa_air_v_op_arg1(off);
         let r = xa_be_wasm_unchecked_addrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc));
         cons(
@@ -2729,7 +2736,9 @@ pub fn xa_be_wasm_emit_storex_opt(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, 
     let mty = (if ty.is_none() { xa_be_wasm_opty(vop, fx) } else { ty });
     let key = al_wrap((al_wrap((bi * 4294967296)) + ii));
     let skip = fx.get("mchk-skip");
-    if ((!skip.is_none()) && (!skip.get(key).is_none())) {
+    if (((!skip.is_none()) && (!skip.get(key).is_none())) ||
+        (al_truthy(&(fx.get("pwf-p"))) &&
+            al_truthy(&(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc))))) {
         let k = xa_air_v_op_arg1(off);
         let r0 = xa_be_wasm_unchecked_addrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx, mc, acc);
         let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
@@ -2752,12 +2761,149 @@ pub fn xa_be_wasm_emit_call_inline(ins: Val, bi: Val, fx: Val, mc: Val, acc: Val
     let ds = xa_air_inst_dsts(ins);
     let vw_p = (nm == "rt_w1d_vec_writable");
     let in_p = (nm == "rt_w1d_in_nursery");
+    let fi32_p = (nm == "rt_ffi_val_to_i32");
+    let fu32_p = (nm == "rt_ffi_val_to_u32");
+    let fi64_p = (nm == "rt_ffi_val_to_i64");
+    let fu64_p = (nm == "rt_ffi_val_to_u64");
     if ((op == "call.rt") &&
+        (al_truthy(&(fi32_p)) || al_truthy(&(fu32_p)) || al_truthy(&(fi64_p)) || al_truthy(&(fu64_p))) &&
+        (xa_list_len(args) == 2) &&
+        pairp(ds) &&
+        tail(ds).is_none() &&
+        (!al_truthy(&(fx.get("rt-p"))))) {
+        let a1 = nth(1, args);
+        let kc_v = {
+            let t1 = xa_air_v_op_tag(a1);
+            if al_eq(t1, sym("imm-i")) {
+                xa_air_v_op_arg1(a1)
+            } else if al_eq(t1, sym("var")) {
+                xa_be_wasm_kconst_of(xa_air_v_op_arg1(a1), fx)
+            } else {
+                None
+            }
+        };
+        let k_ok = if numberp(kc_v) {
+            if (!f64p(kc_v)) {
+                if (al_mod(kc_v, 8) == 0) {
+                    {
+                        let kv = al_div(kc_v, 8);
+                        if al_truthy(&(fi64_p)) {
+                            true
+                        } else if al_truthy(&(fu64_p)) {
+                            (kv >= 0)
+                        } else if al_truthy(&(fi32_p)) {
+                            ((kv >= -2147483648) && (kv <= 2147483647))
+                        } else {
+                            ((kv >= 0) && (kv <= 4294967295))
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(k_ok)) {
+            cons(
+                xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, xa_obj_wasm_i64_const(al_div(kc_v, 8), acc)),
+                mc
+            )
+        } else {
+            let ta = fx.get("ta");
+            let tb = fx.get("tb");
+            let r0 = xa_be_wasm_op(a1, 126, None, fx, mc, acc);
+            let fidx = xa_be_wasm_fidx(nm, tail(r0));
+            let a_chk = (if al_truthy(&(fi64_p)) { xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) } else { (if al_truthy(&(fu64_p)) { xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                lget(ta),
+                i64(0),
+                op(89),
+                op(113),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) } else { (if al_truthy(&(fi32_p)) { xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                ltee(tb),
+                i64(2147483648),
+                op(124),
+                i64(4294967295),
+                op(88),
+                if_(126),
+                lget(tb),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end(),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) } else { xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                ltee(tb),
+                i64(4294967295),
+                op(88),
+                if_(126),
+                lget(tb),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end(),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) }) }) });
+            cons(xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, a_chk), tail(r0))
+        }
+    } else if ((op == "call.rt") &&
         (al_truthy(&(vw_p)) || al_truthy(&(in_p))) &&
         (xa_list_len(args) == 2) &&
         pairp(ds) &&
         tail(ds).is_none() &&
-        (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) &&
         (!al_truthy(&(fx.get("rt-p"))))) {
         let ta = fx.get("ta");
         let tb = fx.get("tb");
@@ -4241,7 +4387,8 @@ pub fn xa_be_wasm_finish_funcs_live_par(recs: Val, idx: Val, thunk_base: Val, li
     let live_cnt = nth(3, prep);
     let total = nth(4, prep);
     let thunks = mc2.get("thunks");
-    let trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+    let trap_fn0 = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+    let trap_fn = (if al_truthy(&(xa_be_wasm_try_noeh_p(mc2))) { al_wrap((-1 - trap_fn0)) } else { trap_fn0 });
     let nw = xa_be_wasm_choose_workers(live_cnt, mc2);
     let live_pairs = if ((live_cnt < 16) || (nw <= 1)) {
         xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m, None)

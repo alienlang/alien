@@ -10942,9 +10942,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("gc-minor-cnt")), int64_t{1})
         ),
         sexp(
-          al_sym("tc-store"),
-          al_sym("gc-bytes-live"),
-          sexp(al_sym("-"), al_sym("new_ob"), al_sym("os"))
+          al_sym("let"),
+          sexp(sexp(al_sym("live_m"), al_sym("i64"), sexp(al_sym("-"), al_sym("new_ob"), al_sym("os")))),
+          sexp(al_sym("tc-store"), al_sym("gc-bytes-live"), al_sym("live_m")),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("u>"),
+              al_sym("live_m"),
+              sexp(
+                al_sym("load"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69968})),
+                int64_t{0}
+              )
+            ),
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69968})),
+              int64_t{0},
+              al_sym("live_m")
+            )
+          )
         ),
         sexp(
           al_sym("if"),
@@ -10986,6 +11006,70 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             ),
             sexp(al_sym("tc-store"), al_sym("old-alt-start"), int64_t{0}),
             sexp(al_sym("tc-store"), al_sym("old-alt-end"), int64_t{0})
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("u<"), sexp(al_sym("-"), al_sym("ne"), al_sym("ns")), int64_t{2097152}),
+            sexp(al_sym("<="), sexp(al_sym("tc-load"), al_sym("gc-minor-cnt")), int64_t{4})
+          ),
+          sexp(
+            al_sym("let*"),
+            sexp(
+              sexp(
+                al_sym("gn0"),
+                al_sym("i64"),
+                sexp(al_sym("shl"), sexp(al_sym("-"), al_sym("ne"), al_sym("ns")), int64_t{3})
+              ),
+              sexp(
+                al_sym("gn"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("u>"), al_sym("gn0"), int64_t{2097152}),
+                  int64_t{2097152},
+                  al_sym("gn0")
+                )
+              ),
+              sexp(
+                al_sym("gm"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("sys"),
+                  al_sym("mmap"),
+                  int64_t{0},
+                  al_sym("gn"),
+                  int64_t{3},
+                  int64_t{34},
+                  int64_t{-1},
+                  int64_t{0}
+                )
+              )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">"), al_sym("gm"), int64_t{0}),
+                sexp(al_sym("u<="), al_sym("gm"), int64_t{-4096})
+              ),
+              sexp(
+                al_sym("progn"),
+                sexp(
+                  al_sym("sys-void"),
+                  al_sym("munmap"),
+                  al_sym("ns"),
+                  sexp(al_sym("-"), al_sym("ne"), al_sym("ns"))
+                ),
+                sexp(al_sym("set!"), al_sym("ns"), al_sym("gm")),
+                sexp(al_sym("set!"), al_sym("ne"), sexp(al_sym("+"), al_sym("gm"), al_sym("gn"))),
+                sexp(al_sym("tc-store"), al_sym("nursery-start"), al_sym("ns")),
+                sexp(al_sym("tc-store"), al_sym("nursery-end"), al_sym("ne")),
+                sexp(al_sym("tc-store"), al_sym("nursery-size"), al_sym("gn"))
+              )
+            )
           )
         ),
         sexp(al_sym("hp-set"), al_sym("ns")),
@@ -11263,6 +11347,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ),
         sexp(al_sym("tc-store"), al_sym("semi-size"), al_sym("s_cur")),
         sexp(al_sym("tc-store"), al_sym("gc-bytes-live"), al_sym("live_o")),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("u>"),
+            al_sym("live_o"),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69968})),
+              int64_t{0}
+            )
+          ),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69968})),
+            int64_t{0},
+            al_sym("live_o")
+          )
+        ),
         sexp(al_sym("tc-store"), al_sym("remset-count"), int64_t{0}),
         sexp(
           al_sym("tc-store"),
@@ -12264,7 +12368,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_wasm_fast_builtin_p(auto s) {
   return xa_set_has(
     s,
-    " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+    " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_b_xa_try rt_wasm_try_msg rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
   );
 }
 
@@ -12933,7 +13037,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   const auto r5 = al_if(al_truthy(al_get(caps_in, "uses-syms")), [&]() { return al_cons("rt_init_syms_wasm", al_cons("rt_intern_buf_ptr", r4)); }, [&]() { return r4; });
-  const auto r6 = al_if(al_truthy(al_get(caps_in, "has-big")), [&]() { return al_cons("rt_init_bigs_wasm", al_cons("rt_cstr_to_num", r5)); }, [&]() { return r5; });
+  const auto r5a = al_if(al_truthy(al_get(caps_in, "uses-try")), [&]() { return xa_append_fast(sexp("rt_intern_buf", "rt_b_vec", "rt_str_alloc", "rt_err_notfn"), r5); }, [&]() { return r5; });
+  const auto r6 = al_if(al_truthy(al_get(caps_in, "has-big")), [&]() { return al_cons("rt_init_bigs_wasm", al_cons("rt_cstr_to_num", r5a)); }, [&]() { return r5a; });
   const auto own_base = xa_append_fast(
     xa_be_wasm_rt_sys_routines(),
     xa_append_fast(xa_be_wasm_rt_helper_routines(), xa_be_wasm_rt_ffi_routines())

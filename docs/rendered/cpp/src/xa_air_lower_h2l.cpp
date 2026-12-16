@@ -831,7 +831,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 [[nodiscard]] AlVal xa_air_h2l_st_sz_p(auto st) {
   const auto v = al_at_c<14>(al_at_c<5>(st));
-  return (al_eq(v, al_sym("size")) || al_eq(v, al_sym("size-wasm")));
+  return (al_eq(v, al_sym("size")) ||
+    al_eq(v, al_sym("size-wasm")) ||
+    al_eq(v, al_sym("size-wasm-o2")));
 }
 
 /// Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -2503,7 +2505,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_and(
     xa_air_h2l_st_sz_p(st),
     [&]() -> AlVal {
-      return ((((!al_truthy(known)) && al_equal(rtn, "rt_b_at")) ||
+      return ((!(al_truthy(xa_air_h2l_st_sz_wasm_o2_p(st)) &&
+          al_truthy(known) &&
+          (!(al_eq(ek, al_sym("i64")))))) &&
+        (((!al_truthy(known)) && al_equal(rtn, "rt_b_at")) ||
           ((!al_truthy(xa_air_h2l_tvec_float_p(ek))) &&
             al_is_null(xa_air_v_get_attr(attrs, "fxuse")) &&
             ((!al_truthy(known)) || (!al_truthy(inb)) || al_eq(ek, al_sym("i64"))))) &&

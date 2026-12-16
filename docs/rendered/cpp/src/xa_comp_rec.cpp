@@ -3693,7 +3693,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             (!(al_truthy(xa_air_v_has_attr_p(attrs, "wproof-calls")))) &&
             (!(al_truthy(xa_air_v_has_attr_p(attrs, "ffi-export")))) &&
             (!(al_truthy(xa_air_v_has_attr_p(attrs, "opt-size")))) &&
-            (!(al_truthy(xa_air_v_has_attr_p(attrs, "wasm-compact")))) &&
             (!((flen >= int64_t{5}) && al_string_eq_at(fname, al_fx_sub(flen, int64_t{5}), "__pwf"))) &&
             (!(al_has(all_names, al_cat(fname, "__pwf")))) &&
             (!al_truthy(xa_air_ptw_has_pfx_p(al_map_keys(xa_air_fn_blkidx(fn))))) &&

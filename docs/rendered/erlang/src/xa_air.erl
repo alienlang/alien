@@ -1004,9 +1004,9 @@ xa_tgt_cap_deny_android() ->
 %% Reject capabilities without a runtime implementation on browser wasm32.
 % -spec xa_tgt_cap_deny_wasm_unknown() -> integer().
 xa_tgt_cap_deny_wasm_unknown() ->
-    (xa_air_cap_bit("try") bor (xa_air_cap_bit("fs-ro") bor (xa_air_cap_bit("fs-rw") bor (xa_air_cap_bit("net") bor (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit"))))))).
+    (xa_air_cap_bit("fs-ro") bor (xa_air_cap_bit("fs-rw") bor (xa_air_cap_bit("net") bor (xa_air_cap_bit("exec") bor (xa_air_cap_bit("actors") bor xa_air_cap_bit("jit")))))).
 
-%% WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+%% WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 % -spec xa_tgt_cap_deny_wasm_wasi() -> integer().
 xa_tgt_cap_deny_wasm_wasi() ->
     xa_tgt_cap_deny_wasm_unknown().

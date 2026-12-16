@@ -5904,7 +5904,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
 // local
-[[nodiscard]] AlVal xa_air_opt_kd_rw_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto rng_m, auto fold_m, auto div_rw_m, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_air_opt_kd_rw_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto rng_m, auto fold_m, auto div_rw_m, auto wasm_p, auto acc, auto chg) {
   if (i >= n) {
     if (al_truthy(chg)) {
       return xa_air_list_to_vec(al_reverse(acc));
@@ -5930,7 +5930,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_eq(tv, al_sym("true"))
         );
       } else if (!al_is_null(drw)) {
-        return xa_air_opt_kd_div_rw(ins, opstr, drw);
+        return xa_air_opt_kd_div_rw_tgt(ins, opstr, drw, wasm_p);
       } else if (al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64") &&
         al_is_pair(rv) &&
         (al_head(rv) == al_tail(rv)) &&
@@ -5956,6 +5956,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       rng_m,
       fold_m,
       div_rw_m,
+      wasm_p,
       al_if(al_is_pair(nins), [&]() { return xa_append_fast(nins, acc); }, [&]() { return al_cons(al_if(al_is_null(nins), [&]() { return ins; }, [&]() { return nins; }), acc); }),
       al_or(chg, [&]() -> AlVal { return (!al_is_null(nins)); })
     );
@@ -5963,7 +5964,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 // local
-[[nodiscard]] AlVal xa_air_opt_kd_rw_blks(auto rpo, auto blocks, auto live_m, auto rng_m, auto fold_m, auto div_rw_m, auto blks_m, auto folded) {
+[[nodiscard]] AlVal xa_air_opt_kd_rw_blks(auto rpo, auto blocks, auto live_m, auto rng_m, auto fold_m, auto div_rw_m, auto wasm_p, auto blks_m, auto folded) {
   if (al_is_null(rpo)) {
     return al_cons(blks_m, folded);
   } else {
@@ -5976,6 +5977,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rng_m,
         fold_m,
         div_rw_m,
+        wasm_p,
         blks_m,
         folded
       );
@@ -5989,6 +5991,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rng_m,
         fold_m,
         div_rw_m,
+        wasm_p,
         nullptr,
         nullptr
       );
@@ -6002,6 +6005,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         rng_m,
         fold_m,
         div_rw_m,
+        wasm_p,
         [&]() -> AlVal {
           if (al_is_null(ni) && (!al_truthy(tchg))) {
             return blks_m;
@@ -6063,6 +6067,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (al_len(al_nth(int64_t{2}, wr)) == int64_t{0}))) {
       return fn;
     } else {
+      const auto wasm_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "tgt-wasm");
       const auto rw = xa_air_opt_kd_rw_blks(
         rpo,
         blocks,
@@ -6070,6 +6075,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_nth(int64_t{0}, wr),
         al_nth(int64_t{1}, wr),
         al_nth(int64_t{2}, wr),
+        wasm_p,
         AlMap{},
         nullptr
       );

@@ -4899,7 +4899,7 @@ fun xaAirOptKdUmagic(d: Any?, xmax: Any?, s: Long, p: Any?): Any? {
 // non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = umulh(a, m) [>> s]
 // (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
 // in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
-fun xaAirOptKdDivRw(ins: Any?, opstr: Any?, drw: Any?): Any? {
+fun xaAirOptKdDivRwTgt(ins: Any?, opstr: Any?, drw: Any?, wasmP: Any?): Any? {
     val dsts = xaAirInstDsts(ins)
     val args = xaAirInstArgs(ins)
     val src = xaAirInstSrc(ins)
@@ -4908,7 +4908,8 @@ fun xaAirOptKdDivRw(ins: Any?, opstr: Any?, drw: Any?): Any? {
     val xmax = nth(3L, drw)
     val d = nth(4L, drw)
     val mg = run {
-        if ((nth(5L, drw)) != null &&
+        if (!(wasmP != null) &&
+            (nth(5L, drw)) != null &&
             numberp(d) &&
             !f64p(d) &&
             d >= 3L &&

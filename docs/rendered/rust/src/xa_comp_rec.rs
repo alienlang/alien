@@ -2742,15 +2742,12 @@ fn xa_air_ptw_analyze_fn(fn_: Val, all_names: Val) -> Val {
                             (
                                 (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "opt-size"))))) &&
                                 (
-                                    (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "wasm-compact"))))) &&
+                                    (!((flen >= 5) && al_truthy(&(string_eq_at(fname, al_wrap((flen - 5)), "__pwf"))))) &&
                                     (
-                                        (!((flen >= 5) && al_truthy(&(string_eq_at(fname, al_wrap((flen - 5)), "__pwf"))))) &&
+                                        (!(all_names.contains_key(concat(fname, "__pwf")))) &&
                                         (
-                                            (!(all_names.contains_key(concat(fname, "__pwf")))) &&
-                                            (
-                                                (!al_truthy(&(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_blkidx(fn_)))))) &&
-                                                (!al_truthy(&(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_valtbl(fn_))))))
-                                            )
+                                            (!al_truthy(&(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_blkidx(fn_)))))) &&
+                                            (!al_truthy(&(xa_air_ptw_has_pfx_p(map_keys(xa_air_fn_valtbl(fn_))))))
                                         )
                                     )
                                 )

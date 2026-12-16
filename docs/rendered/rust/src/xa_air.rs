@@ -882,10 +882,10 @@ pub fn xa_tgt_cap_deny_android() -> AlienInt {
 
 /// Reject capabilities without a runtime implementation on browser wasm32.
 pub fn xa_tgt_cap_deny_wasm_unknown() -> AlienInt {
-    (xa_air_cap_bit("try") | (xa_air_cap_bit("fs-ro") | (xa_air_cap_bit("fs-rw") | (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit")))))))
+    (xa_air_cap_bit("fs-ro") | (xa_air_cap_bit("fs-rw") | (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit"))))))
 }
 
-/// WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+/// WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 pub fn xa_tgt_cap_deny_wasm_wasi() -> AlienInt {
     xa_tgt_cap_deny_wasm_unknown()
 }

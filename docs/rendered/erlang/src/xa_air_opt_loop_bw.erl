@@ -5119,8 +5119,8 @@ xa_air_opt_kd_fp(Rpo, Blocks, Blkidx, Rn, Valtbl, PredM, BackM, SpecM, EntrySeed
 
 %% Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
 % local
-% -spec xa_air_opt_kd_rw_insts(list(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_air_opt_kd_rw_insts(Insts, I, N, RngM, FoldM, DivRwM, Acc, Chg) ->
+% -spec xa_air_opt_kd_rw_insts(list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_opt_kd_rw_insts(Insts, I, N, RngM, FoldM, DivRwM, WasmP, Acc, Chg) ->
     case (I >= N) of
         true ->
             case al_truthy(Chg) of
@@ -5157,7 +5157,7 @@ xa_air_opt_kd_rw_insts(Insts, I, N, RngM, FoldM, DivRwM, Acc, Chg) ->
                         (Tv =:= '$alien:sym:true')
                     );
                     false -> case (not (Drw =:= nil orelse Drw =:= [])) of
-                        true -> xa_air_opt_kd_div_rw(Ins, Opstr, Drw);
+                        true -> xa_air_opt_kd_div_rw_tgt(Ins, Opstr, Drw, WasmP);
                         false -> case ((al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") andalso
                             (is_list(Rv) andalso Rv =/= []) andalso
                             (al_car(Rv) == al_cdr(Rv)) andalso
@@ -5184,6 +5184,7 @@ xa_air_opt_kd_rw_insts(Insts, I, N, RngM, FoldM, DivRwM, Acc, Chg) ->
                 RngM,
                 FoldM,
                 DivRwM,
+                WasmP,
                 case (is_list(Nins) andalso Nins =/= []) of
                     true -> xa_append_fast(Nins, Acc);
                     false ->
@@ -5201,17 +5202,17 @@ xa_air_opt_kd_rw_insts(Insts, I, N, RngM, FoldM, DivRwM, Acc, Chg) ->
     end.
 
 % local
-xa_air_opt_kd_rw_blks(Rpo, Blocks, LiveM, RngM, FoldM, DivRwM, BlksM, Folded) ->
+xa_air_opt_kd_rw_blks(Rpo, Blocks, LiveM, RngM, FoldM, DivRwM, WasmP, BlksM, Folded) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> al_cons(BlksM, Folded);
         false ->
             B = al_car(Rpo),
             case (not maps:is_key(B, LiveM)) of
-                true -> xa_air_opt_kd_rw_blks(al_cdr(Rpo), Blocks, LiveM, RngM, FoldM, DivRwM, BlksM, Folded);
+                true -> xa_air_opt_kd_rw_blks(al_cdr(Rpo), Blocks, LiveM, RngM, FoldM, DivRwM, WasmP, BlksM, Folded);
                 false ->
                     Blk = al_at(Blocks, B),
                     Insts = xa_air_blk_insts(Blk),
-                    Ni = xa_air_opt_kd_rw_insts(Insts, 0, al_len(Insts), RngM, FoldM, DivRwM, nil, nil),
+                    Ni = xa_air_opt_kd_rw_insts(Insts, 0, al_len(Insts), RngM, FoldM, DivRwM, WasmP, nil, nil),
                     Term = xa_air_blk_term(Blk),
                     Nterm = xa_air_opt_cfold_term(Term, FoldM),
                     Tchg = (not (Nterm =:= Term)),
@@ -5222,6 +5223,7 @@ xa_air_opt_kd_rw_blks(Rpo, Blocks, LiveM, RngM, FoldM, DivRwM, BlksM, Folded) ->
                         RngM,
                         FoldM,
                         DivRwM,
+                        WasmP,
                         case ((Ni =:= nil orelse Ni =:= []) andalso (not al_truthy(Tchg))) of
                             true -> BlksM;
                             false ->
@@ -5274,6 +5276,7 @@ xa_air_opt_kd_fn_seeded(Fn, EntrySeed) ->
                     (al_len(al_nth(2, Wr)) =:= 0))) of
                 true -> Fn;
                 false ->
+                    WasmP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "tgt-wasm"),
                     Rw = xa_air_opt_kd_rw_blks(
                         Rpo,
                         Blocks,
@@ -5281,6 +5284,7 @@ xa_air_opt_kd_fn_seeded(Fn, EntrySeed) ->
                         al_nth(0, Wr),
                         al_nth(1, Wr),
                         al_nth(2, Wr),
+                        WasmP,
                         #{},
                         nil
                     ),

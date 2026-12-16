@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3940,7 +3940,374 @@ func xaBeWasmDmFoldVref1Blks(blks any, bi any, nb any, icm any, acc any, chg any
 	}
 }
 
-// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
+// True when any successor in `succs` branches backward (`bidx[s] <= bi`).
+// local
+func xaBeWasmAnyBackP(succs any, bi any, bidx any) any {
+	if (succs == nil) {
+		return nil
+	} else {
+		ti := alGet(bidx, alHead(succs))
+		if (numberp(ti) && (ti <= bi)) {
+			return true
+		} else {
+			return xaBeWasmAnyBackP(alTail(succs), bi, bidx)
+		}
+	}
+}
+
+// True when any instruction in `insts[ii..ni)` directly calls `fnm`.
+// local
+func xaBeWasmAnySelfCallP(insts any, ii any, ni any, fnm any) any {
+	if (ii >= ni) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, ii)
+		op := alStr(xaAirInstOp(ins))
+		if ((alEqual(op, "call") || alEqual(op, "call.u")) &&
+			alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), fnm)) {
+			return true
+		} else {
+			return xaBeWasmAnySelfCallP(insts, alWrap((ii + 1)), ni, fnm)
+		}
+	}
+}
+
+// Build block-name -> index map for `blks[i..nb)`.
+// local
+func xaBeWasmFnBidx(blks any, i any, nb any, acc any) any {
+	if (i >= nb) {
+		return acc
+	} else {
+		return xaBeWasmFnBidx(blks, alWrap((i + 1)), nb, alPut(acc, xaAirBlkName(xaAirVBlkAt(blks, i)), i))
+	}
+}
+
+// True when `fn` contains a loop back-edge or direct self-call/tailcall (hot compute kernel; skip compact outlining).
+// local
+func xaBeWasmFnHotBlkP(blks any, bi any, nb any, fnm any, bidx any) any {
+	if (bi >= nb) {
+		return nil
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		tm := xaAirBlkTerm(b)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		selfTm := ((alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) &&
+			alEqual(xaAirVCalleeName(targs), fnm))
+		insts := xaAirBlkInsts(b)
+		if (alTruthy(selfTm) ||
+			alTruthy(xaBeWasmAnyBackP(xaBeWasmTermSuccs(tm), bi, bidx)) ||
+			alTruthy(xaBeWasmAnySelfCallP(insts, 0, xaAirVNinsts(insts), fnm))) {
+			return true
+		} else {
+			return xaBeWasmFnHotBlkP(blks, alWrap((bi + 1)), nb, fnm, bidx)
+		}
+	}
+}
+
+// True when `fn` is a compiler-specialized packed-vector kernel (`*__pwf`) or a tight user loop / self-recursive
+// kernel (`<= 10` blocks, non-`rt_*`) whose fast paths stay inline even under `--wasm-compact`.
+func xaBeWasmFnPwfP(nm any) any {
+	return alAnd((alLen(nm) >= 5), func() any { return stringEqAt(nm, alWrap((alLen(nm) - 5)), "__pwf") })
+}
+
+// True when any non-cold block contains an allocation or runtime/indirect call. When `allow-ucall` is nil,
+// non-self user calls also disqualify the function (used for larger `> 10`-block orchestration loops).
+// local
+func xaBeWasmInstsHasAllocOrCallP(insts any, i any, ni any, fnm any, allowUcall any) any {
+	if (i >= ni) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		if (alEqual(op, "l.alloc") ||
+			alEqual(op, "l.alloc.nur") ||
+			alEqual(op, "call.ind") ||
+			alEqual(op, "call.clo")) {
+			return true
+		} else if alEqual(op, "call.rt") {
+			cn := xaAirVCalleeName(xaAirInstArgs(ins))
+			if (alEqual(cn, "rt_w1d_vec_writable") || alEqual(cn, "rt_w1d_in_nursery")) {
+				return xaBeWasmInstsHasAllocOrCallP(insts, alWrap((i + 1)), ni, fnm, allowUcall)
+			} else {
+				return true
+			}
+		} else if (alEqual(op, "call") || alEqual(op, "call.u")) {
+			if (alTruthy(allowUcall) || alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), fnm)) {
+				return xaBeWasmInstsHasAllocOrCallP(insts, alWrap((i + 1)), ni, fnm, allowUcall)
+			} else {
+				return true
+			}
+		} else {
+			return xaBeWasmInstsHasAllocOrCallP(insts, alWrap((i + 1)), ni, fnm, allowUcall)
+		}
+	}
+}
+
+// local
+func xaBeWasmBlksHasAllocP(blks any, bi any, nb any, fnm any, allowUcall any) any {
+	if (bi >= nb) {
+		return nil
+	} else {
+		blk := xaAirVBlkAt(blks, bi)
+		insts := xaAirBlkInsts(blk)
+		if ((!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")))) &&
+			alTruthy(xaBeWasmInstsHasAllocOrCallP(insts, 0, xaAirVNinsts(insts), fnm, allowUcall))) {
+			return true
+		} else {
+			return xaBeWasmBlksHasAllocP(blks, alWrap((bi + 1)), nb, fnm, allowUcall)
+		}
+	}
+}
+
+// Collect direct user callees of `blks` into set `acc` (used to promote small 0-user-call helpers called by hot
+// self-recursive functions, such as `move-top` in Towers).
+// local
+func xaBeWasmCollectUcallsInsts(insts any, i any, ni any, acc any) any {
+	if (i >= ni) {
+		return acc
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		return xaBeWasmCollectUcallsInsts(
+			insts,
+			alWrap((i + 1)),
+			ni,
+			func() any { if (alEqual(op, "call") || alEqual(op, "call.u")) { return alPut(acc, xaAirVCalleeName(xaAirInstArgs(ins)), true) }; return acc }(),
+		)
+	}
+}
+
+// local
+func xaBeWasmCollectUcallsBlks(blks any, bi any, nb any, acc any) any {
+	if (bi >= nb) {
+		return acc
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		insts := xaAirBlkInsts(b)
+		a1 := xaBeWasmCollectUcallsInsts(insts, 0, xaAirVNinsts(insts), acc)
+		tm := xaAirBlkTerm(b)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		return xaBeWasmCollectUcallsBlks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) { return alPut(a1, xaAirVCalleeName(xaAirTermArgs(tm)), true) }; return a1 }(),
+		)
+	}
+}
+
+// True when `blks` makes zero direct/indirect user calls (only local ops / runtime allocs).
+// local
+func xaBeWasmBlksNoUcallP(blks any, bi any, nb any) any {
+	if (bi >= nb) {
+		return true
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		cs := xaBeWasmCollectUcallsBlks(xaAirListToVec([]any{b}), 0, 1, map[any]any{})
+		if (alLen(cs) > 0) {
+			return nil
+		} else {
+			return xaBeWasmBlksNoUcallP(blks, alWrap((bi + 1)), nb)
+		}
+	}
+}
+
+// True when `fn` makes a direct non-tail recursive call to itself (`call fnm` / `call.u fnm`).
+// local
+func xaBeWasmFnSelfRecP(blks any, bi any, nb any, fnm any) any {
+	if (bi >= nb) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		if alTruthy(xaBeWasmAnySelfCallP(insts, 0, xaAirVNinsts(insts), fnm)) {
+			return true
+		} else {
+			return xaBeWasmFnSelfRecP(blks, alWrap((bi + 1)), nb, fnm)
+		}
+	}
+}
+
+// True when every callee name in map `cs` is already present in `hot-set`.
+// local
+func xaBeWasmAllInSetP(ks any, hs any) any {
+	if (ks == nil) {
+		return true
+	} else if (alGet(hs, alHead(ks)) == nil) {
+		return nil
+	} else {
+		return xaBeWasmAllInSetP(alTail(ks), hs)
+	}
+}
+
+// Second pass: promote small (`<= 16`-block) zero-alloc outer loops whose ONLY user callees are already in `hs`
+// (e.g., `sieve-loop` calling `mark-loop`), without touching DB/orchestration loops calling cold helpers.
+// local
+func xaBeWasmHotOuterLoop(fns any, hs any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		nm := xaAirFnName(fn)
+		at := xaAirFnAttrs(fn)
+		blks := xaAirFnBlocks(fn)
+		nb := xaAirVNblks(blks)
+		addP := alAnd(
+			(alGet(acc, nm) == nil),
+			func() any {
+				return alAnd(
+					(nb > 0),
+					func() any {
+						return alAnd(
+							(nb <= 16),
+							func() any {
+								return alAnd(
+									xaAirOptLicmTagP(at, "loop-opt"),
+									func() any {
+										return alAnd(
+											(!((alLen(nm) >= 3) && alTruthy(stringEqAt(nm, 0, "rt_")))),
+											func() any {
+												return alAnd(
+													(!(alTruthy(xaBeWasmBlksHasAllocP(blks, 0, nb, nm, true)))),
+													func() any {
+														return alAnd(
+															xaBeWasmFnHotBlkP(blks, 0, nb, nm, xaBeWasmFnBidx(blks, 0, nb, map[any]any{})),
+															func() any {
+																return func() any {
+																	cs := xaBeWasmCollectUcallsBlks(blks, 0, nb, map[any]any{})
+																	return alAnd((alLen(cs) > 0), func() any { return xaBeWasmAllInSetP(mapKeys(cs), hs) })
+																}()
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaBeWasmHotOuterLoop(
+			alTail(fns),
+			hs,
+			func() any { if alTruthy(addP) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Build the module-wide set of hot user function names (`xa-be-wasm-fn-hot-p` plus small 0-user-call leaf helpers
+// called by self-recursive `-O2` functions and zero-alloc outer loops calling only hot inner kernels).
+func xaBeWasmBuildHotSet(fns any) any {
+	recCallees := xaBeWasmHotRecCallees(fns, map[any]any{})
+	hs0 := xaBeWasmHotSetLoop(fns, recCallees, map[any]any{})
+	return xaBeWasmHotOuterLoop(fns, hs0, hs0)
+}
+
+// local
+func xaBeWasmHotRecCallees(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		nm := xaAirFnName(fn)
+		at := xaAirFnAttrs(fn)
+		blks := xaAirFnBlocks(fn)
+		nb := xaAirVNblks(blks)
+		return xaBeWasmHotRecCallees(
+			alTail(fns),
+			func() any {
+				if ((nb > 0) &&
+					(nb <= 8) &&
+					alTruthy(xaAirOptLicmTagP(at, "loop-opt")) &&
+					(!((alLen(nm) >= 3) && alTruthy(stringEqAt(nm, 0, "rt_")))) &&
+					alTruthy(xaBeWasmFnSelfRecP(blks, 0, nb, nm))) {
+					return xaBeWasmCollectUcallsBlks(blks, 0, nb, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// local
+func xaBeWasmHotSetLoop(fns any, rc any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		nm := xaAirFnName(fn)
+		at := xaAirFnAttrs(fn)
+		blks := xaAirFnBlocks(fn)
+		nb := xaAirVNblks(blks)
+		isH := alOr(
+			xaBeWasmFnHotP(fn),
+			func() any {
+				return alAnd(
+					(!(alGet(rc, nm) == nil)),
+					func() any {
+						return alAnd(
+							(nb > 0),
+							func() any {
+								return alAnd(
+									(nb <= 24),
+									func() any {
+										return alAnd(
+											xaAirOptLicmTagP(at, "loop-opt"),
+											func() any {
+												return alAnd(
+													(!((alLen(nm) >= 3) && alTruthy(stringEqAt(nm, 0, "rt_")))),
+													func() any {
+														return xaBeWasmBlksNoUcallP(blks, 0, nb)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaBeWasmHotSetLoop(
+			alTail(fns),
+			rc,
+			func() any { if alTruthy(isH) { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+func xaBeWasmFnHotP(fn any) any {
+	nm := xaAirFnName(fn)
+	at := xaAirFnAttrs(fn)
+	blks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blks)
+	if (nb <= 0) {
+		return nil
+	} else if ((alLen(nm) >= 3) && alTruthy(stringEqAt(nm, 0, "rt_"))) {
+		return nil
+	} else if (!(alTruthy(xaAirOptLicmTagP(at, "loop-opt")))) {
+		return nil
+	} else if alTruthy(xaBeWasmFnPwfP(nm)) {
+		return true
+	} else if ((nb <= 5) && alTruthy(xaBeWasmFnSelfRecP(blks, 0, nb, nm))) {
+		return true
+	} else if (nb > 16) {
+		return nil
+	} else if alTruthy(xaBeWasmBlksHasAllocP(blks, 0, nb, nm, nil)) {
+		return nil
+	} else {
+		return xaBeWasmFnHotBlkP(blks, 0, nb, nm, xaBeWasmFnBidx(blks, 0, nb, map[any]any{}))
+	}
+}
+
+// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns` (skipping tight user loop kernels).
 func xaBeWasmDietDiamondsFns(fns any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
@@ -3952,7 +4319,7 @@ func xaBeWasmDietDiamondsFns(fns any, acc any) any {
 		return xaBeWasmDietDiamondsFns(
 			alTail(fns),
 			alCons(func() any {
-				if (nb <= 0) {
+				if ((nb <= 0) || alTruthy(xaBeWasmFnHotP(fn))) {
 					return fn
 				} else {
 					dm0 := func() any {
@@ -6140,7 +6507,13 @@ func xaBeWasmEmitVmem(ins any, bi any, ii any, storeP any, fx_2 any, mc any, acc
 	r0 := func() any {
 		if alTruthy(unck) {
 			return xaBeWasmVmemAddrUnck(nth(1, args), nth(2, args), 4096, fx_2, mc, acc)
-		} else if alTruthy(xaBeWasmInlineMemP(bi, fx_2, mc)) {
+		} else if (alTruthy(xaBeWasmInlineMemP(bi, fx_2, mc)) &&
+			(alTruthy(xaBeWasmTryNoehP(mc)) ||
+				alTruthy(alGet(fx_2, "use-tlim8")) ||
+				alTruthy(func() any {
+					ilb := alGet(fx_2, "in-loop-blks")
+					return ((!(ilb == nil)) && (!(alGet(ilb, bi) == nil)))
+				}()))) {
 			ri := xaBeWasmAddrInline(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
 			return []any{alHead(ri), alTail(ri), xaBeWasmMoff(nth(2, args))}
 		} else {

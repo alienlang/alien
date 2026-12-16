@@ -320,7 +320,7 @@ export function xaAirH2lStO2P(st: unknown): unknown {
 /** Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function. */
 export function xaAirH2lStSzP(st: unknown): unknown {
   const v = al_vec_ref(al_vec_ref(st, 5n), 14n);
-  return (al_eq(v, sym("size")) || al_eq(v, sym("size-wasm")));
+  return (al_eq(v, sym("size")) || (al_eq(v, sym("size-wasm")) || al_eq(v, sym("size-wasm-o2"))));
 }
 
 /** Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function. */
@@ -1815,19 +1815,22 @@ export function xaAirH2lTvecRefSzP(ek: unknown, rtn: unknown, known: unknown, in
   return (
     al_truthy(xaAirH2lStSzP(st))
       ? (
+        al_bool((!(al_truthy(xaAirH2lStSzWasmO2P(st)) && al_truthy(known) && (!(al_eq(ek, sym("i64"))))))) &&
         (
-          (al_bool((!al_truthy(known))) && al_equal(rtn, "rt_b_at")) ||
           (
-            al_bool((!al_truthy(xaAirH2lTvecFloatP(ek)))) &&
+            (al_bool((!al_truthy(known))) && al_equal(rtn, "rt_b_at")) ||
             (
-              al_bool((xaAirVGetAttr(attrs, "fxuse") === null)) &&
-              (al_bool((!al_truthy(known))) || (al_bool((!al_truthy(inb))) || al_eq(ek, sym("i64"))))
+              al_bool((!al_truthy(xaAirH2lTvecFloatP(ek)))) &&
+              (
+                al_bool((xaAirVGetAttr(attrs, "fxuse") === null)) &&
+                (al_bool((!al_truthy(known))) || (al_bool((!al_truthy(inb))) || al_eq(ek, sym("i64"))))
+              )
             )
+          ) &&
+          (
+            al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st)))))) &&
+            al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st))))))
           )
-        ) &&
-        (
-          al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElidebox(st)))))) &&
-          al_bool((!(al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st))))))
         )
       )
       : null

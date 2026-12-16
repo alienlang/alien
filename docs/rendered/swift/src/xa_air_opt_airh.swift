@@ -2559,7 +2559,11 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
         let mvFast = (pureP != nil && nrets > 1 && xaAirOptHMvNoHeavyP(blocks, 0, nb))
         let maxInsts = ({
             if compactP != nil {
-                return 10
+                if pureP != nil {
+                    return 4
+                } else {
+                    return 0
+                }
             } else if sizeP != nil {
                 return 12
             } else if pureP != nil {
@@ -2593,7 +2597,11 @@ func xaAirOptHInlineCalleeOkP(_ fn: Any?, _ dataKinds: Any?) -> Any? {
             return (!((xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")) != nil) &&
                 Int64(insts.count) <= ({
                     if compactP != nil {
-                        return 10
+                        if pureP != nil {
+                            return 4
+                        } else {
+                            return 0
+                        }
                     } else if sizeP != nil {
                         return 12
                     } else if pureP != nil {
@@ -4530,7 +4538,10 @@ func xaAirOptHInlineMod(_ hmod: Any?) -> Any? {
         let dataKinds = (xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), [:])).merging(["keep-frames": true]) { _, new in new }
         let nfuns = ({
             if compactP != nil {
-                return xaAirOptHMvStampFnsDk(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+                return xaAirOptHMvStampFnsDk(
+                    (xaAirOptParAnyLoopOptP(funcs) != nil ? xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds) : xaAirSroaCloFns(funcs, dataKinds)),
+                    dataKinds
+                )
             } else {
                 return xaAirIpaPlistMod(
                     xaAirOptHMvStampFnsDk(

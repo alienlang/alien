@@ -5878,7 +5878,10 @@ fn xa_air_h2l_lower_rt_access(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
         } else {
             xa_air_h2l_arg_fix_p(3, None, orig_args, args, kmap, valtbl, blocks)
         };
-        if al_truthy(&(xa_air_h2l_st_sz_p(st0))) {
+        if (al_truthy(&(xa_air_h2l_st_sz_p(st0))) &&
+            (!(al_truthy(&(xa_air_h2l_st_sz_wasm_o2_p(st0))) &&
+                al_truthy(&(kv)) &&
+                (!(al_eq(ek, sym("i64"))))))) {
             xa_air_h2l_emit_packed_set_direct(ek, args, dst, st0)
         } else {
             xa_air_h2l_emit_packed_set(ek, args, kv, ki, kx, dst, st0)

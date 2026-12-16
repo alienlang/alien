@@ -885,7 +885,7 @@ fun xaBeWasmLayoutDataShaken(preRecs: Any?, nimp: Any?, exportFidxs: Any?, bcloR
     val oobFidx = xaBeWasmFidx("rt_wasm_oob_trap", mc3)
     val sr = xaBeWasmScanRecs(preRecs, nimp, oobFidx, emptyMap(), emptyMap(), emptyMap())
     val rtBlks = xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), null, null, null, null, null)
-    val owndata = xaBeWasmOwnData()
+    val owndata = xaBeWasmOwnData(mc3)
     val d7 = xaBeWasmBuildD7(
         mod,
         mc3["live-bigs"],
@@ -930,7 +930,7 @@ fun xaBeWasmLayoutDataShaken(preRecs: Any?, nimp: Any?, exportFidxs: Any?, bcloR
     val tailRev = xaBeWasmBuildTailRev(mod, refFinal)
     val rtdata = xaBeWasmFlattenLiveBlks(rtBlks, refFinal, null)
     val rawKept = xaBeWasmFlattenLiveBlks(rawBlks, refFinal, null)
-    val ownKept = if (mc3b["mcu-nogc"] != null) xaBeWasmShakeOwnData(owndata, refFinal, pairp(mc3b["thunk-ord"]), null) else owndata
+    val ownKept = if (mc3b["mcu-nogc"] != null || (xaBeWasmO(mc3b, "compact")) != null) xaBeWasmShakeOwnData(owndata, refFinal, pairp(mc3b["thunk-ord"]), null) else owndata
     val udata = run {
         val __th_1 = d7
         val __th_2 = xaEmitDataStrs(nth(2L, jf), mod, __th_1)
@@ -946,8 +946,21 @@ fun xaBeWasmLayoutDataShaken(preRecs: Any?, nimp: Any?, exportFidxs: Any?, bcloR
     val daliases = dd.second
     val base = xaBeWasmDataBase(mc3b)
     val p1 = xaBeWasmDataPass1(dataAll, base, emptyMap())
-    val ffiBase = xaBeWasmAlign(if (mc3b["mcu-nogc"] != null) p1.first + 4096L else p1.first, 65536L)
-    val ffiLimit = ffiBase + xaBeWasmFfiSize(mc3b)
+    val compactP = (!(mc3b["mcu-nogc"] != null) && (xaBeWasmO(mc3b, "compact")) != null)
+    val ffiBase = run {
+        when {
+            mc3b["mcu-nogc"] != null -> {
+                xaBeWasmAlign(p1.first + 4096L, 65536L)
+            }
+            compactP != null -> {
+                xaBeWasmAlign(p1.first, 64L)
+            }
+            else -> {
+                xaBeWasmAlign(p1.first, 65536L)
+            }
+        }
+    }
+    val ffiLimit = if (compactP != null) xaBeWasmAlign(ffiBase + 1024L, 65536L) else ffiBase + xaBeWasmFfiSize(mc3b)
     val mmapBase = ffiLimit
     val amap0 = xaBeWasmApplyAliases(mapKeys(daliases), daliases, p1.second)
     val amap = run {
@@ -1279,10 +1292,17 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
                 nm == "rt_b_sym" ||
                 nm == "rt_str_range_to_sym" ||
                 nm == "rt_b_slice_to_symbol" ||
+                nm == "rt_b_xa_try" ||
+                nm == "rt_clo_xa_try" ||
                 (xaBeWasmStrHasP(nm, "parse_lisp")) != null ||
                 nm == "rt_b_format_program" ||
                 (xaBeWasmStrHasP(nm, "wire_dec")) != null) {
-                (m0 + ("uses-syms" to true))
+                val ms = (m0 + ("uses-syms" to true))
+                if (nm == "rt_b_xa_try" || nm == "rt_clo_xa_try") {
+                    ((ms + ("uses-try" to true)) + ("uses-heap" to true))
+                } else {
+                    ms
+                }
             } else {
                 m0
             }
@@ -3033,21 +3053,33 @@ fun xaBeWasmMcuCandP(td: Any?, libP: Any?, caps: Any?, exps: Any?, exts: Any?, b
         xaBeWasmFnsNoHighTcP(ufns) != null)
 }
 
-// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+// Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 fun xaBeWasmShadowLoMc(mc: Any?): Any? {
-    if (mc["mcu-nogc"] != null) {
-        return 8192L
-    } else {
-        return xaBeWasmShadowLo()
+    when {
+        mc["mcu-nogc"] != null -> {
+            return 8192L
+        }
+        (xaBeWasmO(mc, "compact")) != null -> {
+            return 79872L
+        }
+        else -> {
+            return xaBeWasmShadowLo()
+        }
     }
 }
 
-// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+// Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 fun xaBeWasmShadowSoftMc(mc: Any?): Any? {
-    if (mc["mcu-nogc"] != null) {
-        return 12288L
-    } else {
-        return xaBeWasmShadowSoft()
+    when {
+        mc["mcu-nogc"] != null -> {
+            return 12288L
+        }
+        (xaBeWasmO(mc, "compact")) != null -> {
+            return 83968L
+        }
+        else -> {
+            return xaBeWasmShadowSoft()
+        }
     }
 }
 
@@ -3693,7 +3725,7 @@ fun xaBeWasmLasterrAppendVec(lsrc: Any?, ln: Any?, lt: Any?, mc: Any?, acc: Any?
     return xaBeWasmAsm(
         xaBeWasmBufAppend(
             xaBeWasmLasterr(mc),
-            4095L,
+            xaBeWasmLasterrCap(mc) - 1L,
             scr24,
             lsrc,
             ln,
@@ -4362,7 +4394,9 @@ fun xaBeWasmInitFfiArena(mc: Any?, acc: Any?): Any? {
             xaBeWasmAddr64("rt_wasm_ffi_base", 16L),
             mem(55L, 3L, 0L),
             xaBeWasmAddr32("rt_wasm_ffi_base", 16L),
-            i64(xaBeWasmFfiSize(mc) - 16L),
+            xaBeWasmAddr64("rt_wasm_ffi_limit", 0L),
+            xaBeWasmAddr64("rt_wasm_ffi_base", 16L),
+            op(125L),
             mem(55L, 3L, 8L)
         )
     }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 2 effectful]
 # effects: sys-exec=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2081,31 +2081,16 @@ def xa_be_wasm_mchk_plan(blks, infos, nb, scfg, ng, valtbl, vp_pos):
     return cons(head(res), sp5)
 
 # True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
+# Under `--wasm-compact`, inline in loop blocks and hot user functions; in non-compact mode, inline in all user
+# functions (blocks in tail-calling `noreturn` dispatchers may carry `cold` despite executing on hot paths).
 def xa_be_wasm_inline_mem_p(bi, fx, mc):
-    return (
-        (
-            al_or(
-                (
-                    lambda ilb:
-                        (al_bool((not (ilb is None))) and al_bool((not (ilb.get(bi) is None))))
-                )(fx.get("in-loop-blks")),
-                lambda: (
-                    (
-                        lambda scfg:
-                            (
-                                al_bool((not (scfg is None))) and
-                                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
-                            )
-                    )(fx.get("scfg"))
-                    if al_truthy(fx.get("use-tlim8"))
-                    else None
-                )
-            )
+    return al_or(
+        xa_be_wasm_try_noeh_p(mc),
+        lambda: (
+            (fx.get("hot-p") if al_truthy(xa_be_wasm_o(mc, "compact")) else True)
             if (not al_truthy(fx.get("rt-p")))
             else None
         )
-        if (not al_truthy(xa_be_wasm_o(mc, "compact")))
-        else None
     )
 
 # Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -2241,6 +2226,27 @@ def xa_be_wasm_addrx_inline(base, idx, scale, off, nb, fx, mc, acc):
             tail(r3)
         )
 
+# True when `(base, off)` is a compiler-generated tagged heap-`val` access whose fixed-offset load/store can skip
+# software `g_memlim` checks. Under `--wasm-compact`, apply only in loop blocks / hot kernels so cold code keeps
+# 2-byte `__wasm_ld64`/`__wasm_st64` compact stubs.
+# local
+def xa_be_wasm_val_heap_mem_p(base, off, bi, fx, mc):
+    return (
+        (
+            (
+                al_eq(xa_air_v_op_tag(base), sym("var")) and
+                (
+                    al_eq(xa_air_v_op_tag(off), sym("imm-i")) and
+                    al_equal(xa_be_wasm_vty(xa_air_v_op_arg1(base), fx.get("valtbl")), "val")
+                )
+            )
+            if al_truthy((True if (not al_truthy(xa_be_wasm_o(mc, "compact"))) else fx.get("hot-p")))
+            else None
+        )
+        if (not al_truthy(fx.get("rt-p")))
+        else None
+    )
+
 # Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops).
 # local
 def xa_be_wasm_unchecked_addr(base, k, fx, mc, acc):
@@ -2370,7 +2376,8 @@ def xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc):
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
     skip = fx.get("mchk-skip")
     spans = fx.get("mchk-span")
-    if ((not (skip is None)) and (not (skip.get(key) is None))):
+    if (((not (skip is None)) and (not (skip.get(key) is None))) or
+        al_truthy(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc))):
         k = xa_air_v_op_arg1(off)
         r = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return cons(
@@ -2416,12 +2423,8 @@ def xa_be_wasm_emit_store_opt(ins, bi, ii, fx, mc, acc):
     mty = (xa_be_wasm_opty(vop, fx) if (ty is None) else ty)
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
     skip = fx.get("mchk-skip")
-    if ((not (skip is None)) and
-        (not (skip.get(key) is None)) and
-        (not (al_truthy(xa_be_wasm_o(mc, "compact")) and
-            al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
-            al_num_eq(xa_be_wasm_mem_width(mty), 8) and
-            (not (xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off)) is None))))):
+    if (((not (skip is None)) and (not (skip.get(key) is None))) or
+        al_truthy(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc))):
         k = xa_air_v_op_arg1(off)
         r0 = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, acc)
         r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
@@ -2446,7 +2449,9 @@ def xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc):
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
     skip = fx.get("mchk-skip")
     spans = fx.get("mchk-span")
-    if ((not (skip is None)) and (not (skip.get(key) is None))):
+    if (((not (skip is None)) and (not (skip.get(key) is None))) or
+        (al_truthy(fx.get("pwf-p")) and
+            al_truthy(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc)))):
         k = xa_air_v_op_arg1(off)
         r = xa_be_wasm_unchecked_addrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return cons(
@@ -2493,7 +2498,9 @@ def xa_be_wasm_emit_storex_opt(ins, bi, ii, fx, mc, acc):
     mty = (xa_be_wasm_opty(vop, fx) if (ty is None) else ty)
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
     skip = fx.get("mchk-skip")
-    if ((not (skip is None)) and (not (skip.get(key) is None))):
+    if (((not (skip is None)) and (not (skip.get(key) is None))) or
+        (al_truthy(fx.get("pwf-p")) and
+            al_truthy(xa_be_wasm_val_heap_mem_p(nth(0, rest), off, bi, fx, mc)))):
         k = xa_air_v_op_arg1(off)
         r0 = xa_be_wasm_unchecked_addrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx, mc, acc)
         r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
@@ -2514,12 +2521,134 @@ def xa_be_wasm_emit_call_inline(ins, bi, fx, mc, acc):
     ds = xa_air_inst_dsts(ins)
     vw_p = al_equal(nm, "rt_w1d_vec_writable")
     in_p = al_equal(nm, "rt_w1d_in_nursery")
+    fi32_p = al_equal(nm, "rt_ffi_val_to_i32")
+    fu32_p = al_equal(nm, "rt_ffi_val_to_u32")
+    fi64_p = al_equal(nm, "rt_ffi_val_to_i64")
+    fu64_p = al_equal(nm, "rt_ffi_val_to_u64")
     if (al_equal(op, "call.rt") and
+        (al_truthy(fi32_p) or al_truthy(fu32_p) or al_truthy(fi64_p) or al_truthy(fu64_p)) and
+        al_num_eq(xa_list_len(args), 2) and
+        pairp(ds) and
+        (tail(ds) is None) and
+        (not al_truthy(fx.get("rt-p")))):
+        a1 = nth(1, args)
+        kc_v = (
+            lambda t1:
+                (xa_air_v_op_arg1(a1) if al_eq(t1, sym("imm-i")) else (xa_be_wasm_kconst_of(xa_air_v_op_arg1(a1), fx) if al_eq(t1, sym("var")) else None))
+        )(xa_air_v_op_tag(a1))
+        k_ok = (
+            (
+                (
+                    (
+                        lambda kv:
+                            (True if al_truthy(fi64_p) else (al_bool((kv >= 0)) if al_truthy(fu64_p) else ((al_bool((kv >= -2147483648)) and al_bool((kv <= 2147483647))) if al_truthy(fi32_p) else (al_bool((kv >= 0)) and al_bool((kv <= 4294967295))))))
+                    )(al_div(kc_v, 8))
+                    if al_num_eq((kc_v % 8), 0)
+                    else None
+                )
+                if (not f64p(kc_v))
+                else None
+            )
+            if numberp(kc_v)
+            else None
+        )
+        if al_truthy(k_ok):
+            return cons(
+                xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, xa_obj_wasm_i64_const(al_div(kc_v, 8), acc)),
+                mc
+            )
+        else:
+            ta = fx.get("ta")
+            tb = fx.get("tb")
+            r0 = xa_be_wasm_op(a1, 126, None, fx, mc, acc)
+            fidx = xa_be_wasm_fidx(nm, tail(r0))
+            a_chk = (xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) if al_truthy(fi64_p) else (xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                lget(ta),
+                i64(0),
+                op(89),
+                op(113),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) if al_truthy(fu64_p) else (xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                ltee(tb),
+                i64(2147483648),
+                op(124),
+                i64(4294967295),
+                op(88),
+                if_(126),
+                lget(tb),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end(),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ) if al_truthy(fi32_p) else xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i64(7),
+                op(131),
+                op(80),
+                if_(126),
+                lget(ta),
+                i64(3),
+                op(135),
+                ltee(tb),
+                i64(4294967295),
+                op(88),
+                if_(126),
+                lget(tb),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end(),
+                else_(),
+                lget(ta),
+                call(fidx),
+                end()
+            ))))
+            return cons(xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, a_chk), tail(r0))
+    elif (al_equal(op, "call.rt") and
         (al_truthy(vw_p) or al_truthy(in_p)) and
         al_num_eq(xa_list_len(args), 2) and
         pairp(ds) and
         (tail(ds) is None) and
-        (not al_truthy(xa_be_wasm_o(mc, "compact"))) and
         (not al_truthy(fx.get("rt-p")))):
         ta = fx.get("ta")
         tb = fx.get("tb")
@@ -3889,7 +4018,8 @@ def xa_be_wasm_finish_funcs_live_par(recs, idx, thunk_base, live_seen, amap, mc)
     live_cnt = nth(3, prep)
     total = nth(4, prep)
     thunks = mc2.get("thunks")
-    trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2)
+    trap_fn0 = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2)
+    trap_fn = (al_wrap((-1 - trap_fn0)) if al_truthy(xa_be_wasm_try_noeh_p(mc2)) else trap_fn0)
     nw = xa_be_wasm_choose_workers(live_cnt, mc2)
     live_pairs = (
         xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m, None)

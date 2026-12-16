@@ -4606,7 +4606,8 @@ function xaAirH2lLowerRtAccess(ins, dsts, origArgs, args, facts, src, attrs, val
         ? xaAirH2lArgKindP(3n, null, origArgs, args, kmap, "f64")
         : xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks)
     );
-    if (al_truthy(xaAirH2lStSzP(st0))) {
+    if ((al_truthy(xaAirH2lStSzP(st0)) &&
+      (!(al_truthy(xaAirH2lStSzWasmO2P(st0)) && al_truthy(kv) && (!(al_eq(ek, sym("i64")))))))) {
       return xaAirH2lEmitPackedSetDirect(ek, args, dst, st0);
     } else {
       return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0);

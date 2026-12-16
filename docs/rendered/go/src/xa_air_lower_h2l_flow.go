@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5629,7 +5629,11 @@ func xaAirH2lFnCore(fn any, fnBase any, dataMap any) any {
 		},
 	)
 	o2P := func() any {
-		if (alTruthy(szP) && alTruthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) {
+		if (alTruthy(szP) &&
+			alTruthy(xaAirVHasAttrP(fattrs, "tgt-wasm")) &&
+			alTruthy(xaAirVHasAttrP(fattrs, "loop-opt"))) {
+			return alSym("size-wasm-o2")
+		} else if (alTruthy(szP) && alTruthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) {
 			return alSym("size-wasm")
 		} else if alTruthy(szP) {
 			return alSym("size")
@@ -5743,9 +5747,15 @@ func xaAirH2lMod(hmod any) any {
 	return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)))
 }
 
-// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (`'size-wasm` or `'size-wasm-o2`).
 func xaAirH2lStSzWasmP(st any) any {
-	return alEq(alVecRef(alVecRef(st, 5), 14), alSym("size-wasm"))
+	v := alVecRef(alVecRef(st, 5), 14)
+	return (alEq(v, alSym("size-wasm")) || alEq(v, alSym("size-wasm-o2")))
+}
+
+// True when H->L lowering is in `-O2` Wasm32 `--wasm-compact` mode (`'size-wasm-o2`).
+func xaAirH2lStSzWasmO2P(st any) any {
+	return alEq(alVecRef(alVecRef(st, 5), 14), alSym("size-wasm-o2"))
 }
 
 // Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,

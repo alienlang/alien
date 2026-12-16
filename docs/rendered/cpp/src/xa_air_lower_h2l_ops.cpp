@@ -8460,7 +8460,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto ki = xa_air_h2l_arg_fix_p(int64_t{2}, ak2, orig_args, args, kmap, valtbl, blocks);
     const auto kx = al_if(al_truthy(xa_air_h2l_tvec_float_p(ek)), [&]() { return xa_air_h2l_arg_kind_p(int64_t{3}, nullptr, orig_args, args, kmap, "f64"); }, [&]() { return xa_air_h2l_arg_fix_p(int64_t{3}, nullptr, orig_args, args, kmap, valtbl, blocks); });
-    if (al_truthy(xa_air_h2l_st_sz_p(st0))) {
+    if (al_truthy(xa_air_h2l_st_sz_p(st0)) &&
+      (!(al_truthy(xa_air_h2l_st_sz_wasm_o2_p(st0)) &&
+        al_truthy(kv) &&
+        (!(al_eq(ek, al_sym("i64"))))))) {
       return xa_air_h2l_emit_packed_set_direct(ek, args, dst, st0);
     } else {
       return xa_air_h2l_emit_packed_set(ek, args, kv, ki, kx, dst, st0);

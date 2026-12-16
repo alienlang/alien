@@ -1703,9 +1703,7 @@ export function xaAirPwfRun(fn: unknown, blocks: unknown, nb: unknown, roFns: un
   const uses0 = xaAirPwfUses(blocks, 0n, nb, new Map());
   const sites0 = xaAirPwfSites(blocks, 0n, nb, preds0, defs0, uses0, blkidx0, null);
   const fnC = (
-    ((xaListLen(sites0) >= 2n) &&
-      (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
-      (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")))))
+    ((xaListLen(sites0) >= 2n) && (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))))
       ? xaAirPwfFuseChains(fn, blocks, nb, blkidx0, preds0, tail(cfg0), uses0, sites0)
       : fn
   );

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 230 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6802,7 +6802,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   );
   const auto o2_p = [&]() -> AlVal {
-    if (al_truthy(sz_p) && al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) {
+    if (al_truthy(sz_p) &&
+      al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm")) &&
+      al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) {
+      return al_sym("size-wasm-o2");
+    } else if (al_truthy(sz_p) && al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) {
       return al_sym("size-wasm");
     } else if (al_truthy(sz_p)) {
       return al_sym("size");
@@ -6954,9 +6958,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)));
 }
 
-/// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+/// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (`'size-wasm` or `'size-wasm-o2`).
 [[nodiscard]] AlVal xa_air_h2l_st_sz_wasm_p(auto st) {
-  return al_eq(al_at_c<14>(al_at_c<5>(st)), al_sym("size-wasm"));
+  const auto v = al_at_c<14>(al_at_c<5>(st));
+  return (al_eq(v, al_sym("size-wasm")) || al_eq(v, al_sym("size-wasm-o2")));
+}
+
+/// True when H->L lowering is in `-O2` Wasm32 `--wasm-compact` mode (`'size-wasm-o2`).
+[[nodiscard]] AlVal xa_air_h2l_st_sz_wasm_o2_p(auto st) {
+  return al_eq(al_at_c<14>(al_at_c<5>(st)), al_sym("size-wasm-o2"));
 }
 
 /// Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,

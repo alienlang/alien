@@ -2824,7 +2824,11 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
         val maxInsts = run {
             when {
                 compactP != null -> {
-                    10L
+                    if (pureP != null) {
+                        4L
+                    } else {
+                        0L
+                    }
                 }
                 sizeP != null -> {
                     12L
@@ -2865,7 +2869,11 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                     insts.size <= run {
                         when {
                             compactP != null -> {
-                                10L
+                                if (pureP != null) {
+                                    4L
+                                } else {
+                                    0L
+                                }
                             }
                             sizeP != null -> {
                                 12L
@@ -4883,7 +4891,10 @@ fun xaAirOptHInlineMod(hmod: Any?): Any? {
         val dataKinds = ((xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), emptyMap())) + ("keep-frames" to true))
         val nfuns = run {
             if (compactP != null) {
-                xaAirOptHMvStampFnsDk(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+                xaAirOptHMvStampFnsDk(
+                    if (xaAirOptParAnyLoopOptP(funcs) != null) xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds) else xaAirSroaCloFns(funcs, dataKinds),
+                    dataKinds
+                )
             } else {
                 xaAirIpaPlistMod(
                     xaAirOptHMvStampFnsDk(

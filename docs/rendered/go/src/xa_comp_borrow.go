@@ -4277,47 +4277,42 @@ func xaAirPtwRootAnalyze(fn any, allNames any, env any) any {
 						(!(alTruthy(xaAirVHasAttrP(at, "opt-size")))),
 						func() any {
 							return alAnd(
-								(!(alTruthy(xaAirVHasAttrP(at, "wasm-compact")))),
+								(!(alTruthy(xaAirVHasAttrP(at, "entry")))),
 								func() any {
 									return alAnd(
-										(!(alTruthy(xaAirVHasAttrP(at, "entry")))),
+										(!(alTruthy(xaAirVHasAttrP(at, "acr-preempt")))),
 										func() any {
 											return alAnd(
-												(!(alTruthy(xaAirVHasAttrP(at, "acr-preempt")))),
+												(!(alTruthy(xaAirVHasAttrP(at, "wproof-calls")))),
 												func() any {
 													return alAnd(
-														(!(alTruthy(xaAirVHasAttrP(at, "wproof-calls")))),
+														(!(alTruthy(xaAirVHasAttrP(at, "ffi-export")))),
 														func() any {
 															return alAnd(
-																(!(alTruthy(xaAirVHasAttrP(at, "ffi-export")))),
+																(!alTruthy(xaAirPtwForbidAttrP(fn))),
 																func() any {
 																	return alAnd(
-																		(!alTruthy(xaAirPtwForbidAttrP(fn))),
+																		(!((nl >= 5) && alTruthy(stringEqAt(nm, alWrap((nl - 5)), "__pwf")))),
 																		func() any {
 																			return alAnd(
-																				(!((nl >= 5) && alTruthy(stringEqAt(nm, alWrap((nl - 5)), "__pwf")))),
+																				(!(alHas(allNames, alCat(nm, "__pwf")))),
 																				func() any {
 																					return alAnd(
-																						(!(alHas(allNames, alCat(nm, "__pwf")))),
+																						(!alTruthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn))))),
 																						func() any {
 																							return alAnd(
-																								(!alTruthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn))))),
+																								(!alTruthy(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn))))),
 																								func() any {
 																									return alAnd(
-																										(!alTruthy(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn))))),
+																										xaAirPtwHasLoopP(blocks, 0, nb),
 																										func() any {
 																											return alAnd(
-																												xaAirPtwHasLoopP(blocks, 0, nb),
+																												(!(alTruthy(xaAirPtwRootHasHandlerP(blocks, 0, nb)))),
 																												func() any {
-																													return alAnd(
-																														(!(alTruthy(xaAirPtwRootHasHandlerP(blocks, 0, nb)))),
+																													return alOr(
+																														xaAirPwfAnyProbeP(blocks, 0, nb),
 																														func() any {
-																															return alOr(
-																																xaAirPwfAnyProbeP(blocks, 0, nb),
-																																func() any {
-																																	return xaAirPtwRootHasTwinCallP(blocks, 0, nb, twins)
-																																},
-																															)
+																															return xaAirPtwRootHasTwinCallP(blocks, 0, nb, twins)
 																														},
 																													)
 																												},

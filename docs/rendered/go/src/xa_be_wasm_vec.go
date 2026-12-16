@@ -1058,7 +1058,7 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	oobFidx := xaBeWasmFidx("rt_wasm_oob_trap", mc3)
 	sr := xaBeWasmScanRecs(preRecs, nimp, oobFidx, map[any]any{}, map[any]any{}, map[any]any{})
 	rtBlks := xaBeWasmSplitDataBlocks(xaNormInsts(xaBeWasmRtData(bcloRefs)), nil, nil, nil, nil, nil)
-	owndata := xaBeWasmOwnData()
+	owndata := xaBeWasmOwnData(mc3)
 	d7 := xaBeWasmBuildD7(
 		mod,
 		alGet(mc3, "live-bigs"),
@@ -1103,7 +1103,7 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	tailRev := xaBeWasmBuildTailRev(mod, refFinal)
 	rtdata := xaBeWasmFlattenLiveBlks(rtBlks, refFinal, nil)
 	rawKept := xaBeWasmFlattenLiveBlks(rawBlks, refFinal, nil)
-	ownKept := func() any { if alTruthy(alGet(mc3b, "mcu-nogc")) { return xaBeWasmShakeOwnData(owndata, refFinal, pairp(alGet(mc3b, "thunk-ord")), nil) }; return owndata }()
+	ownKept := func() any { if (alTruthy(alGet(mc3b, "mcu-nogc")) || alTruthy(xaBeWasmO(mc3b, "compact"))) { return xaBeWasmShakeOwnData(owndata, refFinal, pairp(alGet(mc3b, "thunk-ord")), nil) }; return owndata }()
 	udata := func() any {
 		__th_1 := d7
 		__th_2 := xaEmitDataStrs(nth(2, jf), mod, __th_1)
@@ -1119,11 +1119,17 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	daliases := alTail(dd)
 	base := xaBeWasmDataBase(mc3b)
 	p1 := xaBeWasmDataPass1(dataAll, base, map[any]any{})
-	ffiBase := xaBeWasmAlign(
-		func() any { if alTruthy(alGet(mc3b, "mcu-nogc")) { return alWrap((alHead(p1) + 4096)) }; return alHead(p1) }(),
-		65536,
-	)
-	ffiLimit := (ffiBase + xaBeWasmFfiSize(mc3b))
+	compactP := ((!(alTruthy(alGet(mc3b, "mcu-nogc")))) && (!(xaBeWasmO(mc3b, "compact") == nil)))
+	ffiBase := func() any {
+		if alTruthy(alGet(mc3b, "mcu-nogc")) {
+			return xaBeWasmAlign(alWrap((alHead(p1) + 4096)), 65536)
+		} else if alTruthy(compactP) {
+			return xaBeWasmAlign(alHead(p1), 64)
+		} else {
+			return xaBeWasmAlign(alHead(p1), 65536)
+		}
+	}()
+	ffiLimit := func() any { if alTruthy(compactP) { return xaBeWasmAlign(alWrap((ffiBase + 1024)), 65536) }; return (ffiBase + xaBeWasmFfiSize(mc3b)) }()
 	mmapBase := ffiLimit
 	amap0 := xaBeWasmApplyAliases(mapKeys(daliases), daliases, alTail(p1))
 	amap := func() any {
@@ -1451,10 +1457,17 @@ func xaBeWasmCapsRtName(nm any, m any) any {
 				alEqual(nm, "rt_b_sym") ||
 				alEqual(nm, "rt_str_range_to_sym") ||
 				alEqual(nm, "rt_b_slice_to_symbol") ||
+				alEqual(nm, "rt_b_xa_try") ||
+				alEqual(nm, "rt_clo_xa_try") ||
 				alTruthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
 				alEqual(nm, "rt_b_format_program") ||
 				alTruthy(xaBeWasmStrHasP(nm, "wire_dec"))) {
-				return alPut(m0, "uses-syms", true)
+				ms := alPut(m0, "uses-syms", true)
+				if (alEqual(nm, "rt_b_xa_try") || alEqual(nm, "rt_clo_xa_try")) {
+					return alPut(alPut(ms, "uses-try", true), "uses-heap", true)
+				} else {
+					return ms
+				}
 			} else {
 				return m0
 			}
@@ -3294,19 +3307,23 @@ func xaBeWasmMcuCandP(td any, libP any, caps any, exps any, exts any, bcloFlbls 
 	)
 }
 
-// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+// Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 func xaBeWasmShadowLoMc(mc any) any {
 	if alTruthy(alGet(mc, "mcu-nogc")) {
 		return 8192
+	} else if alTruthy(xaBeWasmO(mc, "compact")) {
+		return 79872
 	} else {
 		return xaBeWasmShadowLo()
 	}
 }
 
-// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+// Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 func xaBeWasmShadowSoftMc(mc any) any {
 	if alTruthy(alGet(mc, "mcu-nogc")) {
 		return 12288
+	} else if alTruthy(xaBeWasmO(mc, "compact")) {
+		return 83968
 	} else {
 		return xaBeWasmShadowSoft()
 	}
@@ -3957,7 +3974,7 @@ func xaBeWasmLasterrAppendVec(lsrc any, ln any, lt any, mc any, acc any) any {
 	return xaBeWasmAsm(
 		xaBeWasmBufAppend(
 			xaBeWasmLasterr(mc),
-			4095,
+			alWrap((xaBeWasmLasterrCap(mc) - 1)),
 			scr24,
 			lsrc,
 			ln,
@@ -4654,7 +4671,9 @@ func xaBeWasmInitFfiArena(mc any, acc any) any {
 			xaBeWasmAddr64("rt_wasm_ffi_base", 16),
 			mem(55, 3, 0),
 			xaBeWasmAddr32("rt_wasm_ffi_base", 16),
-			i64((xaBeWasmFfiSize(mc) - 16)),
+			xaBeWasmAddr64("rt_wasm_ffi_limit", 0),
+			xaBeWasmAddr64("rt_wasm_ffi_base", 16),
+			op(125),
 			mem(55, 3, 8),
 		)
 	}

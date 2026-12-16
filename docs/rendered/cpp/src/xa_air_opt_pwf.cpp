@@ -2549,8 +2549,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto sites0 = xa_air_pwf_sites(blocks, int64_t{0}, nb, preds0, defs0, uses0, blkidx0, nullptr);
   const auto fn_c = [&]() -> AlVal {
     if ((xa_list_len(sites0) >= int64_t{2}) &&
-      (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")))) &&
-      (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact"))))) {
+      (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))))) {
       return xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, al_tail(cfg0), uses0, sites0);
     } else {
       return fn;

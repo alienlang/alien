@@ -4049,7 +4049,8 @@ func xaAirOptLFnFastCfg(_ fn: Any?) -> Any? {
     let blkidx0 = xaAirFnBlkidx(fn)
     let nb = Int64(blocks0.count)
     let hasHnd = (nb <= 1 ? nil : xaAirOptHasHandlerP(blocks0, 0, nb))
-    let sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd)
+    let wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+    let sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp)
     let srBlks = nth(0, sr)
     let srChg = nth(1, sr)
     let srRr = nth(2, sr)
@@ -4072,7 +4073,23 @@ func xaAirOptLFnFastCfg(_ fn: Any?) -> Any? {
         }
     }())
     let o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
-    let sc = ((o2P != nil && (nth(2, sc0)) != nil && Int64((nth(0, sc0)).count) > 1) ? xaAirOptLScSrCascade(nth(0, sc0), nth(1, sc0), valtbl0, nth(3, sc0), hasHnd, hasHcase, true, 6) : sc0)
+    let sc = ({
+        if (o2P != nil && (nth(2, sc0)) != nil && Int64((nth(0, sc0)).count) > 1) {
+            return xaAirOptLScSrCascadeTgt(
+                nth(0, sc0),
+                nth(1, sc0),
+                valtbl0,
+                nth(3, sc0),
+                hasHnd,
+                hasHcase,
+                wp,
+                true,
+                6
+            )
+        } else {
+            return sc0
+        }
+    }())
     let scBlks = nth(0, sc)
     let scBlkidx = nth(1, sc)
     let scChg = nth(2, sc)
@@ -4100,7 +4117,8 @@ func xaAirOptLFnCoreLight(_ fn0: Any?) -> Any? {
     let blkidx0 = xaAirFnBlkidx(fn)
     let nb = Int64(blocks0.count)
     let hasHnd = (nb <= 1 ? nil : xaAirOptHasHandlerP(blocks0, 0, nb))
-    let sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd)
+    let wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+    let sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp)
     let srBlks = nth(0, sr)
     let srChg = nth(1, sr)
     let srRr = nth(2, sr)

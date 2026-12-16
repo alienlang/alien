@@ -846,8 +846,12 @@
          (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased) 0 w -1 0 nil pre)))
     (cond
       ((fx= w 0) r)
-      (t (let ((tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r)))))
-           (cons (xa-obj-wasm-unreachable (cons (list 'call 16 trap-fn) tail)) (cons trap-fn (cdr r))))))))
+      (t (let* ((noeh-try (fx< trap-fn 0))
+                (tfn (if noeh-try (fx- -1 trap-fn) trap-fn))
+                (tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r))))
+                (a1 (cons (list 'call 16 tfn) tail))
+                (a2 (if noeh-try (xa-obj-wasm-return (xa-be-wasm-push-zero-rets rv a1)) (xa-obj-wasm-unreachable a1))))
+           (cons a2 (cons tfn (cdr r))))))))
 
 ;; Split a list after its first n elements: (prefix . rest).
 (def xa-obj-wasm-pp-split (xs n acc)

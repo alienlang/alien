@@ -4096,7 +4096,8 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
   const blkidx0 = xaAirFnBlkidx(fn);
   const nb = al_len(blocks0);
   const hasHnd = ((nb <= 1n) ? null : xaAirOptHasHandlerP(blocks0, 0n, nb));
-  const sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd);
+  const wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm");
+  const sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp);
   const srBlks = nth(0n, sr);
   const srChg = nth(1n, sr);
   const srRr = nth(2n, sr);

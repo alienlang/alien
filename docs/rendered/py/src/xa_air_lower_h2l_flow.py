@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3901,7 +3901,9 @@ def xa_air_h2l_fn_core(fn, fn_base, data_map):
         xa_air_v_has_attr_p(fattrs, "opt-size"),
         lambda: xa_air_v_has_attr_p(fattrs, "wasm-compact")
     )
-    o2_p = (sym("size-wasm") if (al_truthy(sz_p) and al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) else (sym("size") if al_truthy(sz_p) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None)))
+    o2_p = (sym("size-wasm-o2") if (al_truthy(sz_p) and
+        al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm")) and
+        al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) else (sym("size-wasm") if (al_truthy(sz_p) and al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) else (sym("size") if al_truthy(sz_p) else (True if al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt")) else None))))
     uvals0 = (xa_air_h2l_reserve_params(fparams, valtbl) if al_truthy(nth(6, sr)) else None)
     st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
@@ -3979,9 +3981,14 @@ def xa_air_h2l_mod(hmod):
     fns = xa_air_l_fix_effects_opts(fns1, priv_p)
     return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))
 
-# True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+# True when H->L lowering is in Wasm32 `--wasm-compact` size mode (`'size-wasm` or `'size-wasm-o2`).
 def xa_air_h2l_st_sz_wasm_p(st):
-    return al_eq(st[5][14], sym("size-wasm"))
+    v = st[5][14]
+    return (al_eq(v, sym("size-wasm")) or al_eq(v, sym("size-wasm-o2")))
+
+# True when H->L lowering is in `-O2` Wasm32 `--wasm-compact` mode (`'size-wasm-o2`).
+def xa_air_h2l_st_sz_wasm_o2_p(st):
+    return al_eq(st[5][14], sym("size-wasm-o2"))
 
 # Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
 # followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.

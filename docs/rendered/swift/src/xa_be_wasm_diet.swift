@@ -5322,7 +5322,16 @@ private func xaBeWasmDietCompactGcRun() -> Any? {
                     ["call-void", "rt_w1s_gc_sweep_syms_2gen", "tc", "ns", "ne", 0, 0, 0],
                     ["tc-store", "remset-count", 0],
                     ["tc-store", "gc-minor-cnt", ["+", ["tc-load", "gc-minor-cnt"], 1]],
-                    ["tc-store", "gc-bytes-live", ["-", "new_ob", "os"]],
+                    [
+                        "let",
+                        [["live_m", "i64", ["-", "new_ob", "os"]]],
+                        ["tc-store", "gc-bytes-live", "live_m"],
+                        [
+                            "if",
+                            ["u>", "live_m", ["load", "i64", ["i64->ptr", ["+", "tc", 69968]], 0]],
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 69968]], 0, "live_m"]
+                        ]
+                    ],
                     [
                         "if",
                         ["and", ["!=", "alt_s", 0], ["!=", "alt_s", "os"], ["u>", "alt_e", "alt_s"]],
@@ -5344,6 +5353,31 @@ private func xaBeWasmDietCompactGcRun() -> Any? {
                             ],
                             ["tc-store", "old-alt-start", 0],
                             ["tc-store", "old-alt-end", 0]
+                        ]
+                    ],
+                    [
+                        "if",
+                        ["and", ["u<", ["-", "ne", "ns"], 2097152], ["<=", ["tc-load", "gc-minor-cnt"], 4]],
+                        [
+                            "let*",
+                            [
+                                ["gn0", "i64", ["shl", ["-", "ne", "ns"], 3]],
+                                ["gn", "i64", ["if", ["u>", "gn0", 2097152], 2097152, "gn0"]],
+                                ["gm", "i64", ["sys", "mmap", 0, "gn", 3, 34, -1, 0]]
+                            ],
+                            [
+                                "if",
+                                ["and", [">", "gm", 0], ["u<=", "gm", -4096]],
+                                [
+                                    "progn",
+                                    ["sys-void", "munmap", "ns", ["-", "ne", "ns"]],
+                                    ["set!", "ns", "gm"],
+                                    ["set!", "ne", ["+", "gm", "gn"]],
+                                    ["tc-store", "nursery-start", "ns"],
+                                    ["tc-store", "nursery-end", "ne"],
+                                    ["tc-store", "nursery-size", "gn"]
+                                ]
+                            ]
                         ]
                     ],
                     ["hp-set", "ns"],
@@ -5437,6 +5471,11 @@ private func xaBeWasmDietCompactGcRun() -> Any? {
                     ],
                     ["tc-store", "semi-size", "s_cur"],
                     ["tc-store", "gc-bytes-live", "live_o"],
+                    [
+                        "if",
+                        ["u>", "live_o", ["load", "i64", ["i64->ptr", ["+", "tc", 69968]], 0]],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69968]], 0, "live_o"]
+                    ],
                     ["tc-store", "remset-count", 0],
                     ["tc-store", "gc-major-cnt", ["+", ["tc-load", "gc-major-cnt"], 1]],
                     [
@@ -6218,7 +6257,7 @@ private func xaBeWasmRootFns(_ fns: Any?, _ dm: Any?, _ acc: Any?) -> Any? {
 private func xaBeWasmFastBuiltinP(_ s: Any?) -> Any? {
     return xaSetHas(
         s,
-        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_b_xa_try rt_wasm_try_msg rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
     )
 }
 
@@ -6716,7 +6755,8 @@ func xaBeWasmBuildRtMode(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ b
         }
     }())
     let r5 = (capsIn["uses-syms"] != nil ? ("rt_init_syms_wasm", ("rt_intern_buf_ptr", r4)) : r4)
-    let r6 = (capsIn["has-big"] != nil ? ("rt_init_bigs_wasm", ("rt_cstr_to_num", r5)) : r5)
+    let r5a = (capsIn["uses-try"] != nil ? xaAppendFast(["rt_intern_buf", "rt_b_vec", "rt_str_alloc", "rt_err_notfn"], r5) : r5)
+    let r6 = (capsIn["has-big"] != nil ? ("rt_init_bigs_wasm", ("rt_cstr_to_num", r5a)) : r5a)
     let ownBase = xaAppendFast(
         xaBeWasmRtSysRoutines(),
         xaAppendFast(xaBeWasmRtHelperRoutines(), xaBeWasmRtFfiRoutines())

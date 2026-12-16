@@ -2408,7 +2408,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
             if al_truthy(pure_p)
             else None
         )
-        max_insts = (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else (((96 if al_truthy(mv_fast) else 64) if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))))
+        max_insts = ((4 if al_truthy(pure_p) else 0) if al_truthy(compact_p) else (12 if al_truthy(size_p) else (((96 if al_truthy(mv_fast) else 64) if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))))
         dk_fn = (
             lambda d0:
                 (map_put(d0, sym("mv-rt"), True) if (nrets > 1) else d0)
@@ -2432,7 +2432,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
                         if al_truthy(xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, None, xa_air_fn_name(fn)))
                         else None
                     )
-                    if (al_len(insts) <= (10 if al_truthy(compact_p) else (12 if al_truthy(size_p) else (120 if al_truthy(pure_p) else 40))))
+                    if (al_len(insts) <= ((4 if al_truthy(pure_p) else 0) if al_truthy(compact_p) else (12 if al_truthy(size_p) else (120 if al_truthy(pure_p) else 40))))
                     else None
                 )
                 if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler")))
@@ -3849,7 +3849,14 @@ def xa_air_opt_h_inline_mod(hmod):
         compact_p = xa_air_opt_h_any_compact_p(funcs)
         data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
         nfuns = (
-            xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds)
+            xa_air_opt_h_mv_stamp_fns_dk(
+                (
+                    xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds)
+                    if al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))
+                    else xa_air_sroa_clo_fns(funcs, data_kinds)
+                ),
+                data_kinds
+            )
             if al_truthy(compact_p)
             else xa_air_ipa_plist_mod(
                 xa_air_opt_h_mv_stamp_fns_dk(

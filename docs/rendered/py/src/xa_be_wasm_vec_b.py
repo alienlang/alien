@@ -535,10 +535,11 @@ def xa_be_wasm_pro_nat_body(ng, mc):
         )
     ]
 
-# Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+# Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 # local
 def xa_be_wasm_pro_ssp384_body(ng, mc):
     lim = (xa_be_wasm_shadow_lo_mc(mc) if al_truthy(ng) else xa_be_wasm_shadow_soft_mc(mc))
+    u = xa_be_wasm_ssp_unit(mc)
     err = (
         "rt_wasm_stack_trap"
         if (al_truthy(ng) or (xa_be_wasm_fn_info("rt_sb_stack_err", mc) is None))
@@ -549,7 +550,7 @@ def xa_be_wasm_pro_ssp384_body(ng, mc):
         xa_be_wasm_asm(
             None,
             gget(xa_be_wasm_g_ssp()),
-            i64(384),
+            i64(u),
             op(125),
             ltee(0),
             i64(lim),
@@ -613,7 +614,18 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         ),
         "__wasm_pro_ssp384"(xa_be_wasm_pro_ssp384_body(None, mc)),
         "__wasm_pro_ssp384_ng"(xa_be_wasm_pro_ssp384_body(True, mc)),
-        "__wasm_epi_ssp384"([None, xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(384), op(124), gset(xa_be_wasm_g_ssp()))]),
+        "__wasm_epi_ssp384"(
+            [
+                None,
+                xa_be_wasm_asm(
+                    None,
+                    gget(xa_be_wasm_g_ssp()),
+                    i64(xa_be_wasm_ssp_unit(mc)),
+                    op(124),
+                    gset(xa_be_wasm_g_ssp())
+                )
+            ]
+        ),
         "__wasm_ld32"(xa_be_wasm_ld_k_body(0, 4, 52, 2, mc)),
         "__wasm_ld32_o"(xa_be_wasm_ld_o_body(4, 52, 2, mc)),
         "__wasm_st32"(xa_be_wasm_st_k_body(0, 4, 62, 2, mc)),
@@ -3170,15 +3182,24 @@ def xa_be_wasm_gd_sget_blks(fn, blks):
 
 # Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 # local
-def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p):
+def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p, hs):
     blks0 = xa_air_fn_blocks(fn)
     nb0 = xa_air_v_nblks(blks0)
+    hot_p = (
+        True
+        if ((not (hs is None)) and (not (hs.get(xa_air_fn_name(fn)) is None)))
+        else xa_be_wasm_fn_hot_p(fn)
+    )
     if (nb0 <= 0):
         return fn
     else:
-        sc = xa_be_wasm_gd_scan_blks(blks0, 0, nb0, {}, {})
+        sc = (None if al_truthy(hot_p) else xa_be_wasm_gd_scan_blks(blks0, 0, nb0, {}, {}))
         vt0 = (lambda v: ({} if (v is None) else v))(xa_air_fn_valtbl(fn))
-        ol = xa_be_wasm_gd_outline_blks(blks0, 0, nb0, head(sc), tail(sc), dm, vt0, 0, None)
+        ol = (
+            [blks0, vt0, 0]
+            if al_truthy(hot_p)
+            else xa_be_wasm_gd_outline_blks(blks0, 0, nb0, head(sc), tail(sc), dm, vt0, 0, None)
+        )
         blks1 = nth(0, ol)
         vt1 = nth(1, ol)
         entry = xa_air_blk_name(xa_air_v_blk_at(blks1, 0))
@@ -3193,9 +3214,13 @@ def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p):
         rcfg = xa_be_wasm_build_reach_cfg(blks2, 0, nb0, reach, nth(3, st), {}, {}, {})
         blks3 = xa_be_wasm_gd_prune_merge(blks2, 0, nb0, entry, reach, nth(2, st), nth(0, rcfg), {}, {}, None)
         nb3 = xa_air_v_nblks(blks3)
-        sc3 = xa_be_wasm_gd_scan_blks(blks3, 0, nb3, {}, {})
-        in3 = xa_be_wasm_gd_pred_counts(blks3, 0, nb3, {})
-        m2r = xa_be_wasm_gd_match2_blks(blks3, 0, nb3, entry, head(sc3), tail(sc3), in3, vt1, 0, None)
+        sc3 = (None if al_truthy(hot_p) else xa_be_wasm_gd_scan_blks(blks3, 0, nb3, {}, {}))
+        in3 = (None if al_truthy(hot_p) else xa_be_wasm_gd_pred_counts(blks3, 0, nb3, {}))
+        m2r = (
+            [blks3, vt1, 0]
+            if al_truthy(hot_p)
+            else xa_be_wasm_gd_match2_blks(blks3, 0, nb3, entry, head(sc3), tail(sc3), in3, vt1, 0, None)
+        )
         blks4 = nth(0, m2r)
         __th_1 = (
             blks4
@@ -3216,15 +3241,17 @@ def xa_be_wasm_diet_guards_fn(fn, dm, dbg_p):
 
 # Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
 # local
-def xa_be_wasm_diet_guards_fns(fns, dm, dbg_p, acc):
+def xa_be_wasm_diet_guards_fns(fns, dm, dbg_p, hs, acc):
     if (fns is None):
         return reverse(acc)
     else:
-        return xa_be_wasm_diet_guards_fns(tail(fns), dm, dbg_p, cons(xa_be_wasm_diet_guards_fn(head(fns), dm, dbg_p), acc))
+        return xa_be_wasm_diet_guards_fns(tail(fns), dm, dbg_p, hs, cons(xa_be_wasm_diet_guards_fn(head(fns), dm, dbg_p, hs), acc))
 
 # Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 def xa_be_wasm_diet_guards_mod(lmod, dm, dbg_p):
-    fns1 = xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(lmod), dm, dbg_p, None)
+    fns0 = xa_air_mod_funcs(lmod)
+    hs = xa_be_wasm_build_hot_set(fns0)
+    fns1 = xa_be_wasm_diet_guards_fns(fns0, dm, dbg_p, hs, None)
     eng = {}
     if1 = xa_be_wasm_imm_ret_round(fns1, {}, {}, eng)
     if2 = xa_be_wasm_imm_ret_round(fns1, if1, if1, eng)

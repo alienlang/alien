@@ -714,8 +714,9 @@
                     (let ((p (xa-be-wasm-native-pops (xa-be-wasm-info-rvts info) ds nil)))
                       (xa-be-wasm-native-pad (cdr p) (xa-be-wasm-info-nres info) fx
                         (xa-be-wasm-native-recv (car p) fx (nth 0 cr)))))
-                   (t (xa-be-wasm-recv ds (nth 2 cr) nil fx (nth 0 cr))))))
-        (cons (xa-be-wasm-reload-at bi ii xs fx a1) (nth 1 cr))))))
+                   (t (xa-be-wasm-recv ds (nth 2 cr) nil fx (nth 0 cr)))))
+             (a2 (xa-be-wasm-reload-at bi ii xs fx a1)))
+        (cons (if (equal nm "rt_b_xa_try") a2 (xa-be-wasm-try-chk fx (nth 1 cr) a2)) (nth 1 cr))))))
 
 ;; Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
 (def xa-be-wasm-clo-callee (clo argc tail-p fx mc acc)
@@ -723,7 +724,9 @@
          (ta (get fx "ta"))
          (a1 (xa-be-wasm-asm (car r)
                (ltee ta) (i64 7) (op 131) (i64 4) (op 82)
-               (if 64) (call (nth 0 (xa-be-wasm-fn-info "rt_err_notfn" mc))) (unreach) (end)
+               (if 64) (call (nth 0 (xa-be-wasm-fn-info "rt_err_notfn" mc)))
+               (xa-be-wasm-acc-append (if (xa-be-wasm-try-noeh-p mc) (xa-be-wasm-try-ret fx mc nil) (xa-obj-wasm-unreachable nil)))
+               (end)
                (lget ta) (xa-be-wasm-clo-argv tail-p fx) (i32 argc)
                (xa-be-wasm-load-clo-index ta fx mc))))
     (cons a1 (cdr r))))
@@ -748,7 +751,7 @@
          (a4 (if (not (null dsk))
                (xa-be-wasm-set-pre (xa-air-v-dst-name (car ds)) dsk 126 fx a3)
                (xa-be-wasm-recv ds 126 nil fx a3))))
-    (cons (xa-be-wasm-reload-at bi ii xs fx a4) (cdr r2))))
+    (cons (xa-be-wasm-try-chk fx (cdr r2) (xa-be-wasm-reload-at bi ii xs fx a4)) (cdr r2))))
 
 ;; Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr.
 ;; Writes directly to `dn`'s i64 local when non-slot-resident to avoid redundant `tb -> dn` copies.
@@ -764,8 +767,13 @@
          (direct-p (and (null sk) (fx= (xa-be-wasm-lvt dn fx) 126)))
          (dl (if direct-p (get (get fx "loc") dn) tb))
          (imm-p (xa-be-wasm-alloc-imm-p op-n))
-         (try-info (xa-be-wasm-fn-info "__wasm_try_alloc" mc))
-         (hdr-info (xa-be-wasm-fn-info "__wasm_alloc_hdr" mc))
+         (inline-p (and (not (get fx "rt-p"))
+                        (or (not (xa-be-wasm-o mc "compact"))
+                            (get fx "hot-p")
+                            (let ((ilb (get fx "in-loop-blks")))
+                              (and (not (null ilb)) (not (null (get ilb bi))))))))
+         (try-info (if inline-p nil (xa-be-wasm-fn-info "__wasm_try_alloc" mc)))
+         (hdr-info (if inline-p nil (xa-be-wasm-fn-info "__wasm_alloc_hdr" mc)))
          (slow-idx (nth 0 (xa-be-wasm-fn-info "rt_alloc_slow" mc))))
     (if (and imm-p (eq (xa-air-v-op-tag op-h) 'imm-i) (not (xa-be-wasm-any-local-val-p xs fx)) (not (null hdr-info)))
       (let* ((sz (xa-be-wasm-align (xa-air-v-op-arg1 op-n) 8))
@@ -779,6 +787,7 @@
                                (if 64)
                                (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx)
                                (i64 sz) (call slow-idx) (lset dl)
+                               (xa-be-wasm-try-chk fx mc)
                                (xa-be-wasm-reload-at bi ii xs fx) (end)
                                (lget dl) (op 167))
                              mc)
@@ -787,13 +796,13 @@
                                (gget (xa-be-wasm-g-hl)) (op 88)
                                (gget (xa-be-wasm-g-gc-stress)) (op 69) (op 113)
                                (if 126) (gget (xa-be-wasm-g-hp)) (lget ta) (gset (xa-be-wasm-g-hp))
-                               (else) (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx) (i64 sz) (call slow-idx) (xa-be-wasm-reload-at bi ii xs fx) (end)
+                               (else) (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx) (i64 sz) (call slow-idx) (lset dl) (xa-be-wasm-try-chk fx mc) (xa-be-wasm-reload-at bi ii xs fx) (lget dl) (end)
                                (ltee dl) (op 167))
                              mc)))
                    (let* ((a1 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
                           (r (xa-be-wasm-op op-n 126 nil fx mc a1)))
-                     (cons (xa-be-wasm-asm (xa-be-wasm-reload-at bi ii xs fx (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_alloc" mc)) (car r)))
-                             (ltee dl) (op 167))
+                     (cons (xa-be-wasm-asm (xa-be-wasm-try-chk fx (cdr r) (xa-be-wasm-reload-at bi ii xs fx (xa-obj-wasm-local-set dl (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_alloc" mc)) (car r)))))
+                             (lget dl) (op 167))
                            (cdr r)))))
              (r3 (xa-be-wasm-op op-h 126 nil fx (cdr r0) (car r0)))
              (a4 (xa-obj-wasm-mem 55 3 0 (car r3))))
@@ -814,8 +823,10 @@
          (r1 (xa-be-wasm-op op-n 126 nil fx mc a1))
          (a2 (->> (car r1)
                (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info "rt_alloc" mc)))
+               (xa-obj-wasm-local-set tb)
+               (xa-be-wasm-try-chk fx (cdr r1))
                (xa-be-wasm-reload-at bi ii xs fx)
-               (xa-obj-wasm-local-tee tb)
+               (xa-obj-wasm-local-get tb)
                (xa-obj-wasm-op 167)))
          (r2 (xa-be-wasm-op op-h 126 nil fx (cdr r1) a2))
          (a3 (xa-obj-wasm-local-get tb (xa-obj-wasm-mem 55 3 0 (car r2))))
@@ -942,7 +953,8 @@
          (a2 (xa-be-wasm-asm a1
                (lget tb) (op 80) (if 64)
                (call (nth 0 (xa-be-wasm-fn-info "rt_div_zero" mc)))
-               (unreach) (end)))
+               (xa-be-wasm-acc-append (if (xa-be-wasm-try-noeh-p mc) (xa-be-wasm-try-ret fx mc nil) (xa-obj-wasm-unreachable nil)))
+               (end)))
          (a3 (xa-be-wasm-str-case kind
                ("udiv" (xa-be-wasm-asm a2 (lget ta) (lget tb) (op 128)))
                ("urem" (xa-be-wasm-asm a2 (lget ta) (lget tb) (op 130)))
@@ -1610,9 +1622,22 @@
       ((equal s "f32") 125)
       (t 127))))
 
-;; Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). The import runs
-;; inside a host import record, so an export the host re-enters can roll back to this call site and the caller resumes
-;; on its own shadow frame and arena state even if the host caught a trap of a nested export.
+;; Inline fast return after a host import call: sync `$memlim` only if `memory.size` actually changed, and pop the
+;; host import record inline when `$act == 0` (normal return without an unrecovered nested trap), falling back to
+;; `rt_wasm_host_return` on the cold trap-recovery path. Stack-neutral so any import return value stays on top.
+;; Fast-path lazy host-import return check: refresh `$memlim` only if `memory.size != $mempages`, recover via
+;; `rt_wasm_host_return` ONLY if a re-entered export trapped (`$act != 2`), else restore `$act = 1`. Stack-neutral.
+(def- xa-be-wasm-host-return-inline (fx mc acc)
+  (xa-be-wasm-asm acc
+    (msize) (gget (xa-be-wasm-g-mempages)) (op 71)
+    (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end)
+    (gget (xa-be-wasm-g-act)) (i32 2) (op 71)
+    (if 64) (call-fn "rt_wasm_host_return" mc)
+    (else) (i32 1) (gset (xa-be-wasm-g-act)) (end)))
+
+;; Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). When the module
+;; exports C-ABI re-entry points (`has-exps`), sets `$act = 2` so a re-entering export lazily pushes a recovery snapshot
+;; (0 memory stores on non-reentrant host calls); standalone modules emit direct `call $imp` + 3-opcode `$mempages` check.
 (def xa-be-wasm-emit-call-ext (ins bi ii fx mc acc)
   (let* ((args (xa-air-inst-args ins))
          (sym (str (xa-air-v-op-arg1 (car args))))
@@ -1621,14 +1646,18 @@
       (error (cat "unsupported on wasm32: call.ext " sym " (only declared extern-c host imports are callable)"))
       (let* ((cargs (cdr (cdr args)))
              (pvts (nth 1 imp))
-             (xs (xa-be-wasm-across bi ii fx))
-             (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
+             (reent-p (not (null (get mc "has-exps"))))
+             (xs (if reent-p (xa-be-wasm-across bi ii fx) nil))
+             (a0 (if reent-p (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc) acc))
              (r (xa-be-wasm-ext-args cargs pvts fx mc a0))
-             (a1 (->> (car r)
-                   (xa-be-wasm-host-enter fx mc)
-                   (xa-obj-wasm-call (nth 0 imp))
-                   (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_host_return" mc))
-                   (xa-be-wasm-host-leave-tg fx mc)))
+             (a1 (if reent-p
+                   (->> (car r)
+                     (xa-be-wasm-host-enter fx mc)
+                     (xa-obj-wasm-call (nth 0 imp))
+                     (xa-be-wasm-host-return-inline fx mc))
+                   (xa-be-wasm-asm (xa-obj-wasm-call (nth 0 imp) (car r))
+                     (msize) (gget (xa-be-wasm-g-mempages)) (op 71)
+                     (if 64) (call-fn "rt_wasm_sync_memlim" mc) (end))))
              (rvt (nth 2 imp))
              (dsts (xa-air-inst-dsts ins))
              (a2 (cond
@@ -1637,46 +1666,28 @@
                    ((fx= rvt 127)
                     (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (cons (if (nth 3 imp) 172 173) a1)))
                    (t (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) rvt fx a1)))))
-        (cons (xa-be-wasm-reload-at bi ii xs fx a2) (cdr r))))))
+        (cons (if reent-p (xa-be-wasm-reload-at bi ii xs fx a2) a2) (cdr r))))))
 
-;; Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed).
+;; Push extern-call arguments converted to their host valtypes (fold constant i32 args directly to `i32.const`).
 (def xa-be-wasm-ext-args (ops vts fx mc acc)
   (cond
     ((or (null ops) (null vts)) (cons acc mc))
-    (t (let ((r (xa-be-wasm-op (car ops) (if (fx= (car vts) 127) 126 (car vts)) nil fx mc acc)))
-         (xa-be-wasm-ext-args (cdr ops) (cdr vts) fx (cdr r) (if (fx= (car vts) 127) (cons 167 (car r)) (car r)))))))
+    ((fx= (car vts) 127)
+     (let* ((op (car ops))
+            (k (cond ((eq (xa-air-v-op-tag op) 'imm-i) (xa-air-v-op-arg1 op))
+                     ((eq (xa-air-v-op-tag op) 'var) (xa-be-wasm-kconst-of (xa-air-v-op-arg1 op) fx))
+                     (t nil))))
+       (if (numberp k)
+         (xa-be-wasm-ext-args (cdr ops) (cdr vts) fx mc (xa-obj-wasm-i32-const k acc))
+         (let ((r (xa-be-wasm-op op 126 nil fx mc acc)))
+           (xa-be-wasm-ext-args (cdr ops) (cdr vts) fx (cdr r) (cons 167 (car r)))))))
+    (t (let ((r (xa-be-wasm-op (car ops) (car vts) nil fx mc acc)))
+         (xa-be-wasm-ext-args (cdr ops) (cdr vts) fx (cdr r) (car r))))))
 
-;; Restore caller's O(1) tail-guard globals saved in `tb`/`tc` across a host import call (stack effect 0->0).
-(def- xa-be-wasm-host-leave-tg (fx mc acc)
-  (if (xa-be-wasm-has-tg-p mc)
-    (xa-be-wasm-asm acc
-      (lget (get fx "tb")) (gset (xa-be-wasm-g-tg-ssp))
-      (lget (get fx "tc")) (gset (xa-be-wasm-g-tg-state)))
-    acc))
-
-;; Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-;; $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-;; stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-;; rt_wasm_host_return pops the record once the import returns.
+;; Mark Wasm suspended inside a host import (`$act = 2`) in 2 opcodes; any re-entering export lazily pushes a 64B recovery
+;; record via `rt_wasm_reenter_push`, so non-reentrant host calls pay zero memory traffic.
 (def xa-be-wasm-host-enter (fx mc acc)
-  (let* ((ta (get fx "ta"))
-         (a0 (if (xa-be-wasm-has-tg-p mc)
-               (xa-be-wasm-asm acc
-                 (gget (xa-be-wasm-g-tg-ssp)) (lset (get fx "tb"))
-                 (gget (xa-be-wasm-g-tg-state)) (lset (get fx "tc")))
-               acc)))
-    (xa-be-wasm-asm a0
-      (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-host-rec-size)) (op 125) (ltee ta)
-      (i64 (xa-be-wasm-shadow-soft-mc mc)) (op 83) (trap-if "rt_sb_stack_err" mc)
-      (lget ta) (gset (xa-be-wasm-g-ssp))
-      (lget ta) (op 167) (gget (xa-be-wasm-g-imp-rec)) (mem 55 3 0)
-      (lget ta) (op 167) (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
-      (lget ta) (op 167) (i32 (xa-be-wasm-tc-arena-depth)) (mem 41 3 0) (mem 55 3 16)
-      (lget ta) (op 167) (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0) (mem 55 3 24)
-      (lget ta) (op 167) (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0) (mem 55 3 32)
-      (lget ta) (op 167) (gget (xa-be-wasm-g-act)) (op 173) (mem 55 3 40)
-      (lget ta) (gset (xa-be-wasm-g-imp-rec))
-      (i32 0) (gset (xa-be-wasm-g-act)))))
+  (xa-be-wasm-asm acc (i32 2) (gset (xa-be-wasm-g-act))))
 
 ;;; ============================================================================
 ;;; 6. Compact Outlined Slot/Memory Stubs & Extended Bytecode Peepholes

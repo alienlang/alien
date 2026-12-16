@@ -4468,7 +4468,8 @@ fun xaAirOptLFnFastCfg(fn: Any?): Any? {
     val blkidx0 = xaAirFnBlkidx(fn)
     val nb = blocks0.size
     val hasHnd = if (nb <= 1L) null else xaAirOptHasHandlerP(blocks0, 0L, nb)
-    val sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd)
+    val wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+    val sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp)
     val srBlks = nth(0L, sr)
     val srChg = nth(1L, sr)
     val srRr = nth(2L, sr)
@@ -4498,13 +4499,14 @@ fun xaAirOptLFnFastCfg(fn: Any?): Any? {
     val o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
     val sc = run {
         if (o2P != null && (nth(2L, sc0)) != null && (nth(0L, sc0)).size > 1L) {
-            xaAirOptLScSrCascade(
+            xaAirOptLScSrCascadeTgt(
                 nth(0L, sc0),
                 nth(1L, sc0),
                 valtbl0,
                 nth(3L, sc0),
                 hasHnd,
                 hasHcase,
+                wp,
                 true,
                 6L
             )
@@ -4539,7 +4541,8 @@ fun xaAirOptLFnCoreLight(fn0: Any?): Any? {
     val blkidx0 = xaAirFnBlkidx(fn)
     val nb = blocks0.size
     val hasHnd = if (nb <= 1L) null else xaAirOptHasHandlerP(blocks0, 0L, nb)
-    val sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd)
+    val wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+    val sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp)
     val srBlks = nth(0L, sr)
     val srChg = nth(1L, sr)
     val srRr = nth(2L, sr)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2754,6 +2754,26 @@ func xaAirOptLSrUnsignedDivrem(insts []any, i int64, n int64, valtbl any, blocks
 				true,
 			)
 		}
+	} else if (alTruthy(alGet(tag0M, "?tgt-wasm")) && (xaAirOptU64Pow2Exp(d) < 1)) {
+		a1_2 := func() any { if alTruthy(xaAirOptTagsHasP(attrs, "nz")) { return attrs }; return xaAirOptAttrsSet(attrs, "nz", true) }()
+		nins := xaAirMkInst(dsts, opstr, []any{a0, []any{alSym("imm-i"), d}}, facts, isrc, a1_2)
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			defM,
+			subst,
+			ext1,
+			tmpId,
+			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+			true,
+		)
 	} else {
 		acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
 		sr := xaAirOptLEmitUdivremSr(isRem, dsts, a0, d, facts, isrc, attrs, valtbl, tmpId, acc0)
@@ -2889,6 +2909,26 @@ func xaAirOptLSrSignedDivrem(insts []any, i int64, n int64, valtbl any, blocks a
 				true,
 			)
 		}
+	} else if (alTruthy(alGet(tag0M, "?tgt-wasm")) && (xaAirOptU64Pow2Exp(d) < 1)) {
+		a1_2 := func() any { if alTruthy(xaAirOptTagsHasP(attrs, "nz")) { return attrs }; return xaAirOptAttrsSet(attrs, "nz", true) }()
+		nins := xaAirMkInst(dsts, opstr, []any{a0, []any{alSym("imm-i"), d}}, facts, isrc, a1_2)
+		return xaAirOptLSrInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			defM,
+			subst,
+			ext1,
+			tmpId,
+			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+			true,
+		)
 	} else {
 		acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
 		sr := xaAirOptLEmitSdivremSr(isRem, dsts, a0, d, facts, isrc, attrs, valtbl, tmpId, acc0)
@@ -4276,20 +4316,21 @@ func xaAirOptLSrRpoLoop(rpo any, blocks any, valtbl any, tag0M any, ci64M any, c
 	}
 }
 
-// Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
+// Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
 // Returns (blocks changed rpo-pair has-hcase).
-func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
+func xaAirOptLSrWithRpoOptTgt(blocks any, valtbl any, blkidx any, hasHnd any, wasmP any) any {
 	nb := alLen(blocks)
 	if (nb <= 0) {
 		return []any{blocks, nil, nil, nil}
 	} else {
 		rpoPair := func() any { if (nb == 1) { return alCons([]any{0}, alPut(map[any]any{}, 0, 0)) }; return xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) }()
 		rpo := alHead(rpoPair)
+		t0Init := func() any { if alTruthy(wasmP) { return alPut(map[any]any{}, "?tgt-wasm", true) }; return map[any]any{} }()
 		rr := xaAirOptLSrRpoLoop(
 			rpo,
 			blocks,
 			valtbl,
-			map[any]any{},
+			t0Init,
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
@@ -4321,6 +4362,10 @@ func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
 	}
 }
 
+func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
+	return xaAirOptLSrWithRpoOptTgt(blocks, valtbl, blkidx, hasHnd, nil)
+}
+
 // Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
 func xaAirOptLSrWithRpo(blocks any, valtbl any, blkidx any) any {
 	nb := alLen(blocks)
@@ -4340,11 +4385,20 @@ func xaAirOptLSrCore(blocks any, valtbl any, blkidx any) any {
 
 // Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
 func xaAirOptLSr(fn any) any {
-	sr := xaAirOptLSrCore(xaAirFnBlocks(fn), xaAirFnValtbl(fn), xaAirFnBlkidx(fn))
-	if (alTail(sr) == nil) {
+	blks := xaAirFnBlocks(fn)
+	nb := alLen(blks)
+	wp := xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
+	sr := xaAirOptLSrWithRpoOptTgt(
+		blks,
+		xaAirFnValtbl(fn),
+		xaAirFnBlkidx(fn),
+		func() any { if (nb <= 1) { return nil }; return xaAirOptHasHandlerP(blks, 0, nb) }(),
+		wp,
+	)
+	if (nth(1, sr) == nil) {
 		return fn
 	} else {
-		return xaAirOptRebuildFn(fn, alHead(sr))
+		return xaAirOptRebuildFn(fn, nth(0, sr))
 	}
 }
 
@@ -4392,17 +4446,12 @@ func xaAirPwfPtwEligP(fn any) any {
 																(!(alTruthy(xaAirVHasAttrP(at, "opt-size")))),
 																func() any {
 																	return alAnd(
-																		(!(alTruthy(xaAirVHasAttrP(at, "wasm-compact")))),
+																		(!alTruthy(xaAirPtwForbidAttrP(fn))),
 																		func() any {
 																			return alAnd(
-																				(!alTruthy(xaAirPtwForbidAttrP(fn))),
+																				(!((nl >= 5) && alTruthy(stringEqAt(nm, alWrap((nl - 5)), "__pwf")))),
 																				func() any {
-																					return alAnd(
-																						(!((nl >= 5) && alTruthy(stringEqAt(nm, alWrap((nl - 5)), "__pwf")))),
-																						func() any {
-																							return xaAirPwfPtwValParamP(xaAirBlkParams(alVecRef(bs, 0)))
-																						},
-																					)
+																					return xaAirPwfPtwValParamP(xaAirBlkParams(alVecRef(bs, 0)))
 																				},
 																			)
 																		},
@@ -4428,7 +4477,7 @@ func xaAirPwfPtwEligP(fn any) any {
 // Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
 // Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 // local
-func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
+func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any, wcP any) any {
 	if (i >= n) {
 		return alCons(fb, cs)
 	} else {
@@ -4436,7 +4485,8 @@ func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
 		op := xaAirPwfOp(ins)
 		args := xaAirInstArgs(ins)
 		if alEqual(op, "call.rt") {
-			k := xaAirPwfRtKind(xaAirVCalleeName(args))
+			cn := xaAirVCalleeName(args)
+			k := func() any { if (alTruthy(wcP) && alEqual(cn, "rt_fbip_i64_vec_set")) { return nil }; return xaAirPwfRtKind(cn) }()
 			fb1 := func() any {
 				if (fb < 0) {
 					return fb
@@ -4448,7 +4498,7 @@ func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
 					return -1
 				}
 			}()
-			return xaAirPwfPtwScanInsts(insts, alWrap((i + 1)), n, fb1, cs)
+			return xaAirPwfPtwScanInsts(insts, alWrap((i + 1)), n, fb1, cs, wcP)
 		} else if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "h.clo.new")) {
 			cn := xaAirVCalleeName(args)
 			return xaAirPwfPtwScanInsts(
@@ -4457,22 +4507,23 @@ func xaAirPwfPtwScanInsts(insts any, i any, n any, fb any, cs any) any {
 				n,
 				fb,
 				func() any { if stringp(cn) { return alCons(cn, cs) }; return cs }(),
+				wcP,
 			)
 		} else {
-			return xaAirPwfPtwScanInsts(insts, alWrap((i + 1)), n, fb, cs)
+			return xaAirPwfPtwScanInsts(insts, alWrap((i + 1)), n, fb, cs, wcP)
 		}
 	}
 }
 
 // Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 // local
-func xaAirPwfPtwScanBlks(blks any, b any, nb any, fb any, cs any) any {
+func xaAirPwfPtwScanBlks(blks any, b any, nb any, fb any, cs any, wcP any) any {
 	if (b >= nb) {
 		return alCons(fb, cs)
 	} else {
 		blk := alVecRef(blks, b)
 		ins := xaAirBlkInsts(blk)
-		ir := xaAirPwfPtwScanInsts(ins, 0, xaAirVNinsts(ins), fb, cs)
+		ir := xaAirPwfPtwScanInsts(ins, 0, xaAirVNinsts(ins), fb, cs, wcP)
 		term := xaAirBlkTerm(blk)
 		cn := func() any { if ((!(term == nil)) && alTruthy(xaAirVCallOpP(alStr(xaAirTermOp(term))))) { return xaAirVCalleeName(xaAirTermArgs(term)) }; return nil }()
 		return xaAirPwfPtwScanBlks(
@@ -4481,6 +4532,7 @@ func xaAirPwfPtwScanBlks(blks any, b any, nb any, fb any, cs any) any {
 			nb,
 			alHead(ir),
 			func() any { if stringp(cn) { return alCons(cn, alTail(ir)) }; return alTail(ir) }(),
+			wcP,
 		)
 	}
 }
@@ -4514,7 +4566,8 @@ func xaAirPwfPtwScanAll(fns any, allM any, rev any, seeds any) any {
 			return xaAirPwfPtwScanAll(alTail(fns), am, rev, seeds)
 		} else {
 			bs := xaAirFnBlocks(fn)
-			sr := xaAirPwfPtwScanBlks(bs, 0, alLen(bs), 0, nil)
+			wcP := xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
+			sr := xaAirPwfPtwScanBlks(bs, 0, alLen(bs), 0, nil, wcP)
 			fb := alHead(sr)
 			isSeed := alOr(
 				(fb < 0),
@@ -4656,7 +4709,7 @@ func xaAirPwfPtwChained(fns any, twm any, acc any) any {
 				func() any { if alTruthy(keepSt) { return alPut(acc, twn, true) }; return acc }(),
 			)
 		} else {
-			sr := xaAirPwfPtwScanBlks(bs, 0, nb, 0, nil)
+			sr := xaAirPwfPtwScanBlks(bs, 0, nb, 0, nil, xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact"))
 			return xaAirPwfPtwChained(alTail(fns), twm, xaAirPwfPtwMarkCs(alTail(sr), nm, twm, acc))
 		}
 	}

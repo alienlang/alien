@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 183 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 2 effectful]
 // effects: sys-exec=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -58,6 +58,12 @@ function al_div(a, b) { // integers (BigInt): floored division (rounds toward -i
   }
   if (typeof a === "number" && typeof b === "number") return a / b;
   throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -2353,32 +2359,19 @@ function xaBeWasmMchkPlan(blks, infos, nb, scfg, ng, valtbl, vpPos) {
   return cons(head(res), sp5);
 }
 
-/** True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls. */
+/**
+ * True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
+ * Under `--wasm-compact`, inline in loop blocks and hot user functions; in non-compact mode, inline in all user
+ * functions (blocks in tail-calling `noreturn` dispatchers may carry `cold` despite executing on hot paths).
+ */
 function xaBeWasmInlineMemP(bi, fx_2, mc) {
-  return (
-    (!(al_truthy(xaBeWasmO(mc, "compact"))))
-      ? (
-        (!(al_truthy((fx_2.get("rt-p") ?? null))))
-          ? al_or(
-            (() => {
-              const ilb = (fx_2.get("in-loop-blks") ?? null);
-              return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
-            })(),
-            () => (
-              al_truthy((fx_2.get("use-tlim8") ?? null))
-                ? (() => {
-                  const scfg = (fx_2.get("scfg") ?? null);
-                  return (
-                    al_bool((!(scfg === null))) &&
-                    al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
-                  );
-                })()
-                : null
-            )
-          )
-          : null
-      )
-      : null
+  return al_or(
+    xaBeWasmTryNoehP(mc),
+    () => (
+      (!(al_truthy((fx_2.get("rt-p") ?? null))))
+        ? (al_truthy(xaBeWasmO(mc, "compact")) ? (fx_2.get("hot-p") ?? null) : true)
+        : null
+    )
   );
 }
 
@@ -2483,6 +2476,30 @@ function xaBeWasmAddrxInline(base, idx, scale, off, nb, fx_2, mc, acc) {
       tail(r3)
     );
   }
+}
+
+/**
+ * True when `(base, off)` is a compiler-generated tagged heap-`val` access whose fixed-offset load/store can skip
+ * software `g_memlim` checks. Under `--wasm-compact`, apply only in loop blocks / hot kernels so cold code keeps
+ * 2-byte `__wasm_ld64`/`__wasm_st64` compact stubs.
+ */
+// local
+function xaBeWasmValHeapMemP(base, off, bi, fx_2, mc) {
+  return (
+    (!(al_truthy((fx_2.get("rt-p") ?? null))))
+      ? (
+        al_truthy(((!(al_truthy(xaBeWasmO(mc, "compact")))) ? true : (fx_2.get("hot-p") ?? null)))
+          ? (
+            al_eq(xaAirVOpTag(base), sym("var")) &&
+            (
+              al_eq(xaAirVOpTag(off), sym("imm-i")) &&
+              al_equal(xaBeWasmVty(xaAirVOpArg1(base), (fx_2.get("valtbl") ?? null)), "val")
+            )
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops). */
@@ -2598,7 +2615,8 @@ function xaBeWasmEmitLoadOpt(ins, bi, ii, fx_2, mc, acc) {
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
   const skip = (fx_2.get("mchk-skip") ?? null);
   const spans = (fx_2.get("mchk-span") ?? null);
-  if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
+  if ((((!(skip === null)) && (!((skip.get(key) ?? null) === null))) ||
+    al_truthy(xaBeWasmValHeapMemP(nth(0n, rest), off, bi, fx_2, mc)))) {
     const k = xaAirVOpArg1(off);
     const r = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     return cons(
@@ -2637,12 +2655,8 @@ function xaBeWasmEmitStoreOpt(ins, bi, ii, fx_2, mc, acc) {
   const mty = ((ty === null) ? xaBeWasmOpty(vop, fx_2) : ty);
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
   const skip = (fx_2.get("mchk-skip") ?? null);
-  if (((!(skip === null)) &&
-    (!((skip.get(key) ?? null) === null)) &&
-    (!(al_truthy(xaBeWasmO(mc, "compact")) &&
-      (xaBeWasmMemVt(mty) === 126n) &&
-      (xaBeWasmMemWidth(mty) === 8n) &&
-      (!(xaBeWasmSt64OffStub(xaAirVOpArg1(off)) === null)))))) {
+  if ((((!(skip === null)) && (!((skip.get(key) ?? null) === null))) ||
+    al_truthy(xaBeWasmValHeapMemP(nth(0n, rest), off, bi, fx_2, mc)))) {
     const k = xaAirVOpArg1(off);
     const r0 = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, acc);
     const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
@@ -2669,7 +2683,9 @@ function xaBeWasmEmitLoadxOpt(ins, bi, ii, fx_2, mc, acc) {
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
   const skip = (fx_2.get("mchk-skip") ?? null);
   const spans = (fx_2.get("mchk-span") ?? null);
-  if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
+  if ((((!(skip === null)) && (!((skip.get(key) ?? null) === null))) ||
+    (al_truthy((fx_2.get("pwf-p") ?? null)) &&
+      al_truthy(xaBeWasmValHeapMemP(nth(0n, rest), off, bi, fx_2, mc))))) {
     const k = xaAirVOpArg1(off);
     const r = xaBeWasmUncheckedAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), k, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     return cons(
@@ -2709,7 +2725,9 @@ function xaBeWasmEmitStorexOpt(ins, bi, ii, fx_2, mc, acc) {
   const mty = ((ty === null) ? xaBeWasmOpty(vop, fx_2) : ty);
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
   const skip = (fx_2.get("mchk-skip") ?? null);
-  if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
+  if ((((!(skip === null)) && (!((skip.get(key) ?? null) === null))) ||
+    (al_truthy((fx_2.get("pwf-p") ?? null)) &&
+      al_truthy(xaBeWasmValHeapMemP(nth(0n, rest), off, bi, fx_2, mc))))) {
     const k = xaAirVOpArg1(off);
     const r0 = xaBeWasmUncheckedAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), k, fx_2, mc, acc);
     const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx_2, tail(r0), head(r0));
@@ -2734,12 +2752,146 @@ function xaBeWasmEmitCallInline(ins, bi, fx_2, mc, acc) {
   const ds = xaAirInstDsts(ins);
   const vwP = al_equal(nm, "rt_w1d_vec_writable");
   const inP = al_equal(nm, "rt_w1d_in_nursery");
+  const fi32P = al_equal(nm, "rt_ffi_val_to_i32");
+  const fu32P = al_equal(nm, "rt_ffi_val_to_u32");
+  const fi64P = al_equal(nm, "rt_ffi_val_to_i64");
+  const fu64P = al_equal(nm, "rt_ffi_val_to_u64");
   if ((al_equal(op, "call.rt") &&
+    (al_truthy(fi32P) || al_truthy(fu32P) || al_truthy(fi64P) || al_truthy(fu64P)) &&
+    (xaListLen(args) === 2n) &&
+    pairp(ds) &&
+    (tail(ds) === null) &&
+    (!(al_truthy((fx_2.get("rt-p") ?? null)))))) {
+    const a1 = nth(1n, args);
+    const kcV = (() => {
+      const t1 = xaAirVOpTag(a1);
+      if (al_eq(t1, sym("imm-i"))) {
+        return xaAirVOpArg1(a1);
+      } else if (al_eq(t1, sym("var"))) {
+        return xaBeWasmKconstOf(xaAirVOpArg1(a1), fx_2);
+      } else {
+        return null;
+      }
+    })();
+    const kOk = (
+      numberp(kcV)
+        ? (
+          (!f64p(kcV))
+            ? (
+              (al_mod(kcV, 8n) === 0n)
+                ? (() => {
+                  const kv = al_div(kcV, 8n);
+                  if (al_truthy(fi64P)) {
+                    return true;
+                  } else if (al_truthy(fu64P)) {
+                    return al_bool((kv >= 0n));
+                  } else if (al_truthy(fi32P)) {
+                    return (al_bool((kv >= -2147483648n)) && al_bool((kv <= 2147483647n)));
+                  } else {
+                    return (al_bool((kv >= 0n)) && al_bool((kv <= 4294967295n)));
+                  }
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if (al_truthy(kOk)) {
+      return cons(xaBeWasmSet(xaAirVDstName(head(ds)), 126n, fx_2, xaObjWasmI64Const(al_div(kcV, 8n), acc)), mc);
+    } else {
+      const ta = (fx_2.get("ta") ?? null);
+      const tb = (fx_2.get("tb") ?? null);
+      const r0 = xaBeWasmOp(a1, 126n, null, fx_2, mc, acc);
+      const fidx = xaBeWasmFidx(nm, tail(r0));
+      const aChk = (al_truthy(fi64P) ? xaBeWasmAsm(
+        head(r0),
+        ltee(ta),
+        i64(7n),
+        op(131n),
+        op(80n),
+        if_(126n),
+        lget(ta),
+        i64(3n),
+        op(135n),
+        else_(),
+        lget(ta),
+        call(fidx),
+        end()
+      ) : (al_truthy(fu64P) ? xaBeWasmAsm(
+        head(r0),
+        ltee(ta),
+        i64(7n),
+        op(131n),
+        op(80n),
+        lget(ta),
+        i64(0n),
+        op(89n),
+        op(113n),
+        if_(126n),
+        lget(ta),
+        i64(3n),
+        op(135n),
+        else_(),
+        lget(ta),
+        call(fidx),
+        end()
+      ) : (al_truthy(fi32P) ? xaBeWasmAsm(
+        head(r0),
+        ltee(ta),
+        i64(7n),
+        op(131n),
+        op(80n),
+        if_(126n),
+        lget(ta),
+        i64(3n),
+        op(135n),
+        ltee(tb),
+        i64(2147483648n),
+        op(124n),
+        i64(4294967295n),
+        op(88n),
+        if_(126n),
+        lget(tb),
+        else_(),
+        lget(ta),
+        call(fidx),
+        end(),
+        else_(),
+        lget(ta),
+        call(fidx),
+        end()
+      ) : xaBeWasmAsm(
+        head(r0),
+        ltee(ta),
+        i64(7n),
+        op(131n),
+        op(80n),
+        if_(126n),
+        lget(ta),
+        i64(3n),
+        op(135n),
+        ltee(tb),
+        i64(4294967295n),
+        op(88n),
+        if_(126n),
+        lget(tb),
+        else_(),
+        lget(ta),
+        call(fidx),
+        end(),
+        else_(),
+        lget(ta),
+        call(fidx),
+        end()
+      ))));
+      return cons(xaBeWasmSet(xaAirVDstName(head(ds)), 126n, fx_2, aChk), tail(r0));
+    }
+  } else if ((al_equal(op, "call.rt") &&
     (al_truthy(vwP) || al_truthy(inP)) &&
     (xaListLen(args) === 2n) &&
     pairp(ds) &&
     (tail(ds) === null) &&
-    (!(al_truthy(xaBeWasmO(mc, "compact")))) &&
     (!(al_truthy((fx_2.get("rt-p") ?? null)))))) {
     const ta = (fx_2.get("ta") ?? null);
     const tb = (fx_2.get("tb") ?? null);
@@ -4219,7 +4371,8 @@ function xaBeWasmFinishFuncsLivePar(recs, idx, thunkBase, liveSeen, amap, mc) {
   const liveCnt = nth(3n, prep);
   const total = nth(4n, prep);
   const thunks = (mc2.get("thunks") ?? null);
-  const trapFn = xaBeWasmFidx("rt_wasm_oob_trap", mc2);
+  const trapFn0 = xaBeWasmFidx("rt_wasm_oob_trap", mc2);
+  const trapFn = (al_truthy(xaBeWasmTryNoehP(mc2)) ? al_wrap((-1n - trapFn0)) : trapFn0);
   const nw = xaBeWasmChooseWorkers(liveCnt, mc2);
   const livePairs = (
     ((liveCnt < 16n) || (nw <= 1n))

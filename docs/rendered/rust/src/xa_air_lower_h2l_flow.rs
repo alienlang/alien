@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4566,7 +4566,9 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     };
     let fattrs = xa_air_fn_attrs(fn_);
     let sz_p = al_or(xa_air_v_has_attr_p(fattrs, "opt-size"), || xa_air_v_has_attr_p(fattrs, "wasm-compact"));
-    let o2_p = (if (al_truthy(&(sz_p)) && al_truthy(&(xa_air_v_has_attr_p(fattrs, "tgt-wasm")))) { sym("size-wasm") } else { (if al_truthy(&(sz_p)) { sym("size") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) }) });
+    let o2_p = (if (al_truthy(&(sz_p)) &&
+        al_truthy(&(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) &&
+        al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt")))) { sym("size-wasm-o2") } else { (if (al_truthy(&(sz_p)) && al_truthy(&(xa_air_v_has_attr_p(fattrs, "tgt-wasm")))) { sym("size-wasm") } else { (if al_truthy(&(sz_p)) { sym("size") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) }) }) });
     let uvals0 = (if al_truthy(&(nth(6, sr))) { xa_air_h2l_reserve_params(fparams, valtbl) } else { None });
     let st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(
@@ -4649,9 +4651,15 @@ pub fn xa_air_h2l_mod(hmod: Val) -> Val {
     xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))
 }
 
-/// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+/// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (`'size-wasm` or `'size-wasm-o2`).
 pub fn xa_air_h2l_st_sz_wasm_p(st: Val) -> Val {
-    al_eq(st[5][14], sym("size-wasm"))
+    let v = st[5][14];
+    (al_eq(v, sym("size-wasm")) || al_eq(v, sym("size-wasm-o2")))
+}
+
+/// True when H->L lowering is in `-O2` Wasm32 `--wasm-compact` mode (`'size-wasm-o2`).
+pub fn xa_air_h2l_st_sz_wasm_o2_p(st: Val) -> Val {
+    al_eq(st[5][14], sym("size-wasm-o2"))
 }
 
 /// Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,

@@ -937,7 +937,7 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     OobFidx = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc3),
     Sr = xa_be_wasm_scan_recs(PreRecs, Nimp, OobFidx, #{}, #{}, #{}),
     RtBlks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(BcloRefs)), nil, nil, nil, nil, nil),
-    Owndata = xa_be_wasm_own_data(),
+    Owndata = xa_be_wasm_own_data(Mc3),
     D7 = xa_be_wasm_build_d7(
         Mod,
         maps:get("live-bigs", Mc3, nil),
@@ -982,7 +982,7 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     TailRev = xa_be_wasm_build_tail_rev(Mod, RefFinal),
     Rtdata = xa_be_wasm_flatten_live_blks(RtBlks, RefFinal, nil),
     RawKept = xa_be_wasm_flatten_live_blks(RawBlks, RefFinal, nil),
-    OwnKept = case al_truthy(maps:get("mcu-nogc", Mc3b, nil)) of
+    OwnKept = case (al_truthy(maps:get("mcu-nogc", Mc3b, nil)) orelse al_truthy(xa_be_wasm_o(Mc3b, "compact"))) of
         true -> xa_be_wasm_shake_own_data(Owndata, RefFinal, al_pairp(maps:get("thunk-ord", Mc3b, nil)), nil);
         false -> Owndata
     end,
@@ -1001,14 +1001,19 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     Daliases = al_cdr(Dd),
     Base = xa_be_wasm_data_base(Mc3b),
     P1 = xa_be_wasm_data_pass1(DataAll, Base, #{}),
-    FfiBase = xa_be_wasm_align(
-        case al_truthy(maps:get("mcu-nogc", Mc3b, nil)) of
-            true -> al_wrap((al_car(P1) + 4096));
-            false -> al_car(P1)
-        end,
-        65536
-    ),
-    FfiLimit = (FfiBase + xa_be_wasm_ffi_size(Mc3b)),
+    CompactP = ((not al_truthy(maps:get("mcu-nogc", Mc3b, nil))) andalso
+        (not al_null(xa_be_wasm_o(Mc3b, "compact")))),
+    FfiBase = case al_truthy(maps:get("mcu-nogc", Mc3b, nil)) of
+        true -> xa_be_wasm_align(al_wrap((al_car(P1) + 4096)), 65536);
+        false -> case al_truthy(CompactP) of
+            true -> xa_be_wasm_align(al_car(P1), 64);
+            false -> xa_be_wasm_align(al_car(P1), 65536)
+        end
+    end,
+    FfiLimit = case al_truthy(CompactP) of
+        true -> xa_be_wasm_align(al_wrap((FfiBase + 1024)), 65536);
+        false -> (FfiBase + xa_be_wasm_ffi_size(Mc3b))
+    end,
     MmapBase = FfiLimit,
     Amap0 = xa_be_wasm_apply_aliases(maps:keys(Daliases), Daliases, al_cdr(P1)),
     Amap = begin
@@ -1373,10 +1378,17 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_b_sym") orelse
                 (Nm =:= "rt_str_range_to_sym") orelse
                 (Nm =:= "rt_b_slice_to_symbol") orelse
+                (Nm =:= "rt_b_xa_try") orelse
+                (Nm =:= "rt_clo_xa_try") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
                 (Nm =:= "rt_b_format_program") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec"))) of
-                true -> al_put(M0, "uses-syms", true);
+                true ->
+                    Ms = al_put(M0, "uses-syms", true),
+                    case ((Nm =:= "rt_b_xa_try") orelse (Nm =:= "rt_clo_xa_try")) of
+                        true -> al_put(al_put(Ms, "uses-try", true), "uses-heap", true);
+                        false -> Ms
+                    end;
                 false -> M0
             end,
             M2 = case (al_truthy(string_eq_at(Nm, 0, "rt_arena_")) orelse
@@ -3222,18 +3234,24 @@ xa_be_wasm_mcu_cand_p(Td, LibP, Caps, Exps, Exts, BcloFlbls, Ufns) ->
         false -> nil
     end.
 
-%% Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+%% Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 xa_be_wasm_shadow_lo_mc(Mc) ->
     case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
         true -> 8192;
-        false -> xa_be_wasm_shadow_lo()
+        false -> case al_truthy(xa_be_wasm_o(Mc, "compact")) of
+            true -> 79872;
+            false -> xa_be_wasm_shadow_lo()
+        end
     end.
 
-%% Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+%% Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 xa_be_wasm_shadow_soft_mc(Mc) ->
     case al_truthy(maps:get("mcu-nogc", Mc, nil)) of
         true -> 12288;
-        false -> xa_be_wasm_shadow_soft()
+        false -> case al_truthy(xa_be_wasm_o(Mc, "compact")) of
+            true -> 83968;
+            false -> xa_be_wasm_shadow_soft()
+        end
     end.
 
 %% Inline 61-bit fixnum tagging for scalar MCU export-c params (zero call on the hot path; exact `rt_ffi_*` slow path on overflow).
@@ -3932,7 +3950,7 @@ xa_be_wasm_lasterr_append_vec(Lsrc, Ln, Lt, Mc, Acc) ->
     xa_be_wasm_asm(
         xa_be_wasm_buf_append(
             xa_be_wasm_lasterr(Mc),
-            4095,
+            al_wrap((xa_be_wasm_lasterr_cap(Mc) - 1)),
             Scr24,
             Lsrc,
             Ln,
@@ -4685,7 +4703,9 @@ xa_be_wasm_init_ffi_arena(Mc, Acc) ->
                 xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
                 mem(55, 3, 0),
                 xa_be_wasm_addr32("rt_wasm_ffi_base", 16),
-                i64((xa_be_wasm_ffi_size(Mc) - 16)),
+                xa_be_wasm_addr64("rt_wasm_ffi_limit", 0),
+                xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
+                op(125),
                 mem(55, 3, 8)
             )
     end.

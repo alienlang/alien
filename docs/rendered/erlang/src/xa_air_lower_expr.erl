@@ -4750,7 +4750,9 @@ xa_air_l_ext_marshal_one(V, Ty, St) ->
                         false -> case (Ty =:= "f32") of
                             true -> xa_air_l_emit1("fa", "f32", "call.rt", [['imm-sym', "rt_ffi_val_to_f32"], [var, V]], St);
                             false -> case (Ty =:= "bool") of
-                                true -> xa_air_l_emit1("fa", "i64", "call.rt", [['imm-sym', "rt_ffi_val_to_bool"], [var, V]], St);
+                                true -> R1 = xa_air_l_emit1("vb", "i64", "l.val.bits", [[var, V]], St),
+                                R2 = xa_air_l_emit1("bc", "b1", "l.cmp.ne", [[var, al_car(R1)], ['imm-i', 7]], al_cdr(R1)),
+                                xa_air_l_emit1("fa", "i64", "l.zext", [[var, al_car(R2)]], al_cdr(R2));
                                 false -> case (Ty =:= "c-str") of
                                     true -> xa_air_l_emit1("fa", "i64", "call.rt", [['imm-sym', "rt_ffi_val_to_cstr_buf"], [var, V]], St);
                                     false -> case al_truthy(xa_ffi_c_fn_ty_p(Ty)) of
@@ -4870,22 +4872,12 @@ xa_air_l_ext_unmarshal_ret(Rty, RawV, St) ->
                 false -> case (Rty =:= "i32") of
                     true -> R1 = xa_air_l_emit1("s1", "i64", "l.shl", [[var, RawV], ['imm-i', 32]], St),
                     R2 = xa_air_l_emit1("s2", "i64", "l.sar", [[var, al_car(R1)], ['imm-i', 32]], al_cdr(R1)),
-                    xa_air_l_emit1(
-                        "rv",
-                        "val",
-                        "call.rt",
-                        [['imm-sym', "rt_ffi_i64_to_val"], [var, al_car(R2)]],
-                        al_cdr(R2)
-                    );
+                    R3 = xa_air_l_emit1("s3", "i64", "l.shl", [[var, al_car(R2)], ['imm-i', 3]], al_cdr(R2)),
+                    xa_air_l_emit1("rv", "val", "l.fix.word", [[var, al_car(R3)]], al_cdr(R3));
                     false -> case (Rty =:= "u32") of
                         true -> R1_1 = xa_air_l_emit1("u1", "i64", "l.and", [[var, RawV], ['imm-i', 4294967295]], St),
-                        xa_air_l_emit1(
-                            "rv",
-                            "val",
-                            "call.rt",
-                            [['imm-sym', "rt_ffi_u64_to_val"], [var, al_car(R1_1)]],
-                            al_cdr(R1_1)
-                        );
+                        R2_1 = xa_air_l_emit1("u2", "i64", "l.shl", [[var, al_car(R1_1)], ['imm-i', 3]], al_cdr(R1_1)),
+                        xa_air_l_emit1("rv", "val", "l.fix.word", [[var, al_car(R2_1)]], al_cdr(R2_1));
                         false -> case (Rty =:= "f64") of
                             true -> xa_air_l_emit1("rv", "val", "call.rt", [['imm-sym', "rt_ffi_box_f64"], [var, RawV]], St);
                             false -> case (Rty =:= "f32") of

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1508,6 +1508,14 @@ def xa_air_opt_l_sr_unsigned_divrem(insts: list[Any], i: int, n: int, valtbl, bl
             nins = xa_air_mk_inst(dsts, "l.add", [a0, [sym("imm-i"), 0]], facts, isrc, attrs)
             cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
             return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), [nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (al_truthy(tag0_m.get("?tgt-wasm")) and (xa_air_opt_u64_pow2_exp(d) < 1)):
+        a1_2 = (
+            attrs
+            if al_truthy(xa_air_opt_tags_has_p(attrs, "nz"))
+            else xa_air_opt_attrs_set(attrs, "nz", True)
+        )
+        nins = xa_air_mk_inst(dsts, opstr, [a0, [sym("imm-i"), d]], facts, isrc, a1_2)
+        return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
     else:
         acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
         sr = xa_air_opt_l_emit_udivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0)
@@ -1552,6 +1560,14 @@ def xa_air_opt_l_sr_signed_divrem(insts: list[Any], i: int, n: int, valtbl, bloc
             nins = xa_air_mk_inst(dsts, "l.add", [a0, [sym("imm-i"), 0]], facts, isrc, attrs)
             cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst)
             return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), [nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
+    elif (al_truthy(tag0_m.get("?tgt-wasm")) and (xa_air_opt_u64_pow2_exp(d) < 1)):
+        a1_2 = (
+            attrs
+            if al_truthy(xa_air_opt_tags_has_p(attrs, "nz"))
+            else xa_air_opt_attrs_set(attrs, "nz", True)
+        )
+        nins = xa_air_mk_inst(dsts, opstr, [a0, [sym("imm-i"), d]], facts, isrc, a1_2)
+        return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
     else:
         acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
         sr = xa_air_opt_l_emit_sdivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0)
@@ -2168,9 +2184,9 @@ def xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, tag0_m, ci64_m, cb1_m, not_b1_
         )
         return xa_air_opt_l_sr_rpo_loop(tail(rpo), blocks, valtbl, nt0, nci, ncb1, nnotb1, ndef, nfit, nsubst, ntmp, nblks_m, (cfg_chg if al_truthy(cfg_chg) else tchg), nhcase)
 
-# Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
+# Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
 # Returns (blocks changed rpo-pair has-hcase).
-def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
+def xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, wasm_p):
     nb = al_len(blocks)
     if (nb <= 0):
         return [blocks, None, None, None]
@@ -2181,7 +2197,8 @@ def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
             else xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd)
         )
         rpo = head(rpo_pair)
-        rr = xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, {}, {}, {}, {}, {}, {}, {}, 0, {}, None, None)
+        t0_init = (map_put({}, "?tgt-wasm", True) if al_truthy(wasm_p) else {})
+        rr = xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, t0_init, {}, {}, {}, {}, {}, {}, 0, {}, None, None)
         subst = nth(0, rr)
         blks_m = nth(1, rr)
         cfg_chg = nth(2, rr)
@@ -2202,6 +2219,9 @@ def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
             )
             return [blks1, True, (None if al_truthy(cfg_chg) else rpo_pair), has_hcase]
 
+def xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, has_hnd):
+    return xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, None)
+
 # Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
 def xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx):
     nb = al_len(blocks)
@@ -2214,11 +2234,14 @@ def xa_air_opt_l_sr_core(blocks, valtbl, blkidx):
 
 # Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
 def xa_air_opt_l_sr(fn):
-    sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(fn), xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn))
-    if (tail(sr) is None):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    wp = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "tgt-wasm")
+    sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn), (None if (nb <= 1) else xa_air_opt_has_handler_p(blks, 0, nb)), wp)
+    if (nth(1, sr) is None):
         return fn
     else:
-        return xa_air_opt_rebuild_fn(fn, head(sr))
+        return xa_air_opt_rebuild_fn(fn, nth(0, sr))
 
 # True when some entry block parameter of `ps` has type `"val"`.
 # local
@@ -2247,15 +2270,11 @@ def xa_air_pwf_ptw_elig_p(fn):
                                 (
                                     (
                                         (
-                                            (
-                                                xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
-                                                if (not ((nl >= 5) and al_truthy(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))
-                                                else None
-                                            )
-                                            if (not al_truthy(xa_air_ptw_forbid_attr_p(fn)))
+                                            xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
+                                            if (not ((nl >= 5) and al_truthy(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))
                                             else None
                                         )
-                                        if (not al_truthy(xa_air_v_has_attr_p(at, "wasm-compact")))
+                                        if (not al_truthy(xa_air_ptw_forbid_attr_p(fn)))
                                         else None
                                     )
                                     if (not al_truthy(xa_air_v_has_attr_p(at, "opt-size")))
@@ -2286,7 +2305,7 @@ def xa_air_pwf_ptw_elig_p(fn):
 # Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
 # Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 # local
-def xa_air_pwf_ptw_scan_insts(insts, i, n, fb, cs):
+def xa_air_pwf_ptw_scan_insts(insts, i, n, fb, cs, wc_p):
     if (i >= n):
         return cons(fb, cs)
     else:
@@ -2294,31 +2313,32 @@ def xa_air_pwf_ptw_scan_insts(insts, i, n, fb, cs):
         op = xa_air_pwf_op(ins)
         args = xa_air_inst_args(ins)
         if al_equal(op, "call.rt"):
-            k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args))
+            cn = xa_air_v_callee_name(args)
+            k = (None if (al_truthy(wc_p) and al_equal(cn, "rt_fbip_i64_vec_set")) else xa_air_pwf_rt_kind(cn))
             fb1 = (fb if (fb < 0) else (fb if (k is None) else (al_wrap((fb + 1)) if al_eq(k, sym("strbuf")) else -1)))
-            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb1, cs)
+            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb1, cs, wc_p)
         elif (al_truthy(xa_air_v_call_op_p(op)) or al_equal(op, "h.clo.new")):
             cn = xa_air_v_callee_name(args)
-            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (cons(cn, cs) if stringp(cn) else cs))
+            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (cons(cn, cs) if stringp(cn) else cs), wc_p)
         else:
-            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, cs)
+            return xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, cs, wc_p)
 
 # Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 # local
-def xa_air_pwf_ptw_scan_blks(blks, b, nb, fb, cs):
+def xa_air_pwf_ptw_scan_blks(blks, b, nb, fb, cs, wc_p):
     if (b >= nb):
         return cons(fb, cs)
     else:
         blk = al_vec_ref(blks, b)
         ins = xa_air_blk_insts(blk)
-        ir = xa_air_pwf_ptw_scan_insts(ins, 0, xa_air_v_ninsts(ins), fb, cs)
+        ir = xa_air_pwf_ptw_scan_insts(ins, 0, xa_air_v_ninsts(ins), fb, cs, wc_p)
         term = xa_air_blk_term(blk)
         cn = (
             xa_air_v_callee_name(xa_air_term_args(term))
             if ((not (term is None)) and al_truthy(xa_air_v_call_op_p(str(xa_air_term_op(term)))))
             else None
         )
-        return xa_air_pwf_ptw_scan_blks(blks, al_wrap((b + 1)), nb, head(ir), (cons(cn, tail(ir)) if stringp(cn) else tail(ir)))
+        return xa_air_pwf_ptw_scan_blks(blks, al_wrap((b + 1)), nb, head(ir), (cons(cn, tail(ir)) if stringp(cn) else tail(ir)), wc_p)
 
 # Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.
 # local
@@ -2343,7 +2363,8 @@ def xa_air_pwf_ptw_scan_all(fns, all_m, rev, seeds):
             return xa_air_pwf_ptw_scan_all(tail(fns), am, rev, seeds)
         else:
             bs = xa_air_fn_blocks(fn)
-            sr = xa_air_pwf_ptw_scan_blks(bs, 0, al_len(bs), 0, None)
+            wc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")
+            sr = xa_air_pwf_ptw_scan_blks(bs, 0, al_len(bs), 0, None, wc_p)
             fb = head(sr)
             is_seed = (
                 True
@@ -2445,7 +2466,7 @@ def xa_air_pwf_ptw_chained(fns, twm, acc):
             )
             return xa_air_pwf_ptw_chained(tail(fns), twm, (map_put(acc, twn, True) if al_truthy(keep_st) else acc))
         else:
-            sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, 0, None)
+            sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, 0, None, xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact"))
             return xa_air_pwf_ptw_chained(tail(fns), twm, xa_air_pwf_ptw_mark_cs(tail(sr), nm, twm, acc))
 
 # Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag

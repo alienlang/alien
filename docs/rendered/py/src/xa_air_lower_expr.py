@@ -3669,13 +3669,9 @@ def xa_air_l_ext_marshal_one(v, ty, st):
     elif al_equal(ty, "f32"):
         return xa_air_l_emit1("fa", "f32", "call.rt", [[sym("imm-sym"), "rt_ffi_val_to_f32"], [sym("var"), v]], st)
     elif al_equal(ty, "bool"):
-        return xa_air_l_emit1(
-            "fa",
-            "i64",
-            "call.rt",
-            [[sym("imm-sym"), "rt_ffi_val_to_bool"], [sym("var"), v]],
-            st
-        )
+        r1 = xa_air_l_emit1("vb", "i64", "l.val.bits", [[sym("var"), v]], st)
+        r2 = xa_air_l_emit1("bc", "b1", "l.cmp.ne", [[sym("var"), head(r1)], [sym("imm-i"), 7]], tail(r1))
+        return xa_air_l_emit1("fa", "i64", "l.zext", [[sym("var"), head(r2)]], tail(r2))
     elif al_equal(ty, "c-str"):
         return xa_air_l_emit1(
             "fa",
@@ -3777,22 +3773,12 @@ def xa_air_l_ext_unmarshal_ret(rty, raw_v, st):
     elif al_equal(rty, "i32"):
         r1 = xa_air_l_emit1("s1", "i64", "l.shl", [[sym("var"), raw_v], [sym("imm-i"), 32]], st)
         r2 = xa_air_l_emit1("s2", "i64", "l.sar", [[sym("var"), head(r1)], [sym("imm-i"), 32]], tail(r1))
-        return xa_air_l_emit1(
-            "rv",
-            "val",
-            "call.rt",
-            [[sym("imm-sym"), "rt_ffi_i64_to_val"], [sym("var"), head(r2)]],
-            tail(r2)
-        )
+        r3 = xa_air_l_emit1("s3", "i64", "l.shl", [[sym("var"), head(r2)], [sym("imm-i"), 3]], tail(r2))
+        return xa_air_l_emit1("rv", "val", "l.fix.word", [[sym("var"), head(r3)]], tail(r3))
     elif al_equal(rty, "u32"):
         r1 = xa_air_l_emit1("u1", "i64", "l.and", [[sym("var"), raw_v], [sym("imm-i"), 4294967295]], st)
-        return xa_air_l_emit1(
-            "rv",
-            "val",
-            "call.rt",
-            [[sym("imm-sym"), "rt_ffi_u64_to_val"], [sym("var"), head(r1)]],
-            tail(r1)
-        )
+        r2 = xa_air_l_emit1("u2", "i64", "l.shl", [[sym("var"), head(r1)], [sym("imm-i"), 3]], tail(r1))
+        return xa_air_l_emit1("rv", "val", "l.fix.word", [[sym("var"), head(r2)]], tail(r2))
     elif al_equal(rty, "f64"):
         return xa_air_l_emit1(
             "rv",

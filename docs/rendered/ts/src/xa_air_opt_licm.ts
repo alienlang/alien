@@ -4317,7 +4317,8 @@ export function xaAirOptLFnFastCfg(fn: unknown): unknown {
   const blkidx0 = xaAirFnBlkidx(fn);
   const nb = al_len(blocks0);
   const hasHnd = ((nb <= 1n) ? null : xaAirOptHasHandlerP(blocks0, 0n, nb));
-  const sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd);
+  const wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm");
+  const sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp);
   const srBlks = nth(0n, sr);
   const srChg = nth(1n, sr);
   const srRr = nth(2n, sr);
@@ -4340,7 +4341,17 @@ export function xaAirOptLFnFastCfg(fn: unknown): unknown {
   const o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt");
   const sc = (
     (al_truthy(o2P) && al_truthy(nth(2n, sc0)) && (al_len(nth(0n, sc0)) > 1n))
-      ? xaAirOptLScSrCascade(nth(0n, sc0), nth(1n, sc0), valtbl0, nth(3n, sc0), hasHnd, hasHcase, true, 6n)
+      ? xaAirOptLScSrCascadeTgt(
+        nth(0n, sc0),
+        nth(1n, sc0),
+        valtbl0,
+        nth(3n, sc0),
+        hasHnd,
+        hasHcase,
+        wp,
+        true,
+        6n
+      )
       : sc0
   );
   const scBlks = nth(0n, sc);
@@ -4372,7 +4383,8 @@ export function xaAirOptLFnCoreLight(fn0: unknown): unknown {
   const blkidx0 = xaAirFnBlkidx(fn);
   const nb = al_len(blocks0);
   const hasHnd = ((nb <= 1n) ? null : xaAirOptHasHandlerP(blocks0, 0n, nb));
-  const sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, hasHnd);
+  const wp = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm");
+  const sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, hasHnd, wp);
   const srBlks = nth(0n, sr);
   const srChg = nth(1n, sr);
   const srRr = nth(2n, sr);

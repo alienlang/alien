@@ -5004,7 +5004,7 @@ func xaAirOptKdFp(rpo any, blocks any, blkidx any, rn any, valtbl any, predM any
 
 // Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
 // local
-func xaAirOptKdRwInsts(insts []any, i int64, n int64, rngM any, foldM any, divRwM any, acc any, chg any) any {
+func xaAirOptKdRwInsts(insts []any, i int64, n int64, rngM any, foldM any, divRwM any, wasmP any, acc any, chg any) any {
 	if (i >= n) {
 		if alTruthy(chg) {
 			return xaAirListToVec(reverse(acc))
@@ -5025,7 +5025,7 @@ func xaAirOptKdRwInsts(insts []any, i int64, n int64, rngM any, foldM any, divRw
 			} else if (!(tv == nil)) {
 				return xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), xaAirInstAttrs(ins), alEq(tv, alSym("true")))
 			} else if (!(drw == nil)) {
-				return xaAirOptKdDivRw(ins, opstr, drw)
+				return xaAirOptKdDivRwTgt(ins, opstr, drw, wasmP)
 			} else if (alEqual(alStr(xaAirVParamType(alHead(dsts))), "i64") &&
 				pairp(rv) &&
 				(alHead(rv) == alTail(rv)) &&
@@ -5051,6 +5051,7 @@ func xaAirOptKdRwInsts(insts []any, i int64, n int64, rngM any, foldM any, divRw
 			rngM,
 			foldM,
 			divRwM,
+			wasmP,
 			func() any { if pairp(nins) { return xaAppendFast(nins, acc) }; return alCons(func() any { if (nins == nil) { return ins }; return nins }(), acc) }(),
 			alOr(chg, func() any { return (!(nins == nil)) }),
 		)
@@ -5058,17 +5059,17 @@ func xaAirOptKdRwInsts(insts []any, i int64, n int64, rngM any, foldM any, divRw
 }
 
 // local
-func xaAirOptKdRwBlks(rpo any, blocks any, liveM any, rngM any, foldM any, divRwM any, blksM any, folded any) any {
+func xaAirOptKdRwBlks(rpo any, blocks any, liveM any, rngM any, foldM any, divRwM any, wasmP any, blksM any, folded any) any {
 	if (rpo == nil) {
 		return alCons(blksM, folded)
 	} else {
 		b := alHead(rpo)
 		if (!(alHas(liveM, b))) {
-			return xaAirOptKdRwBlks(alTail(rpo), blocks, liveM, rngM, foldM, divRwM, blksM, folded)
+			return xaAirOptKdRwBlks(alTail(rpo), blocks, liveM, rngM, foldM, divRwM, wasmP, blksM, folded)
 		} else {
 			blk := alVecRef(blocks, b)
 			insts := xaAirBlkInsts(blk)
-			ni := xaAirOptKdRwInsts(insts, 0, alLen(insts), rngM, foldM, divRwM, nil, nil)
+			ni := xaAirOptKdRwInsts(insts, 0, alLen(insts), rngM, foldM, divRwM, wasmP, nil, nil)
 			term := xaAirBlkTerm(blk)
 			nterm := xaAirOptCfoldTerm(term, foldM)
 			tchg := (!(alEq(nterm, term)))
@@ -5079,6 +5080,7 @@ func xaAirOptKdRwBlks(rpo any, blocks any, liveM any, rngM any, foldM any, divRw
 				rngM,
 				foldM,
 				divRwM,
+				wasmP,
 				func() any {
 					if ((ni == nil) && (!alTruthy(tchg))) {
 						return blksM
@@ -5123,6 +5125,7 @@ func xaAirOptKdFnSeeded(fn any, entrySeed any) any {
 		if ((wr == nil) || ((entrySeed == nil) && (alLen(nth(1, wr)) == 0) && (alLen(nth(2, wr)) == 0))) {
 			return fn
 		} else {
+			wasmP := xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
 			rw := xaAirOptKdRwBlks(
 				rpo,
 				blocks,
@@ -5130,6 +5133,7 @@ func xaAirOptKdFnSeeded(fn any, entrySeed any) any {
 				nth(0, wr),
 				nth(1, wr),
 				nth(2, wr),
+				wasmP,
 				map[any]any{},
 				nil,
 			)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3998,7 +3998,340 @@ fn xa_be_wasm_dm_fold_vref1_blks(blks: Val, bi: Val, nb: Val, icm: Val, acc: Val
     }
 }
 
-/// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
+/// True when any successor in `succs` branches backward (`bidx[s] <= bi`).
+// local
+fn xa_be_wasm_any_back_p(succs: Val, bi: Val, bidx: Val) -> Val {
+    if succs.is_none() {
+        None
+    } else {
+        let ti = bidx.get(head(succs));
+        if (numberp(ti) && (ti <= bi)) {
+            true
+        } else {
+            xa_be_wasm_any_back_p(tail(succs), bi, bidx)
+        }
+    }
+}
+
+/// True when any instruction in `insts[ii..ni)` directly calls `fnm`.
+// local
+fn xa_be_wasm_any_self_call_p(insts: Val, ii: Val, ni: Val, fnm: Val) -> Val {
+    if (ii >= ni) {
+        None
+    } else {
+        let ins = xa_air_v_inst_at(insts, ii);
+        let op = xa_air_inst_op(ins).to_string();
+        if (((op == "call") || (op == "call.u")) && (xa_air_v_callee_name(xa_air_inst_args(ins)) == fnm)) {
+            true
+        } else {
+            xa_be_wasm_any_self_call_p(insts, al_wrap((ii + 1)), ni, fnm)
+        }
+    }
+}
+
+/// Build block-name -> index map for `blks[i..nb)`.
+// local
+fn xa_be_wasm_fn_bidx(blks: Val, i: Val, nb: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        acc
+    } else {
+        xa_be_wasm_fn_bidx(blks, al_wrap((i + 1)), nb, map_put(acc, xa_air_blk_name(xa_air_v_blk_at(blks, i)), i))
+    }
+}
+
+/// True when `fn` contains a loop back-edge or direct self-call/tailcall (hot compute kernel; skip compact outlining).
+// local
+fn xa_be_wasm_fn_hot_blk_p(blks: Val, bi: Val, nb: Val, fnm: Val, bidx: Val) -> Val {
+    if (bi >= nb) {
+        None
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let self_tm = (((top == "tailcall") || (top == "tailcall.u")) && (xa_air_v_callee_name(targs) == fnm));
+        let insts = xa_air_blk_insts(b);
+        if (al_truthy(&(self_tm)) ||
+            al_truthy(&(xa_be_wasm_any_back_p(xa_be_wasm_term_succs(tm), bi, bidx))) ||
+            al_truthy(&(xa_be_wasm_any_self_call_p(insts, 0, xa_air_v_ninsts(insts), fnm)))) {
+            true
+        } else {
+            xa_be_wasm_fn_hot_blk_p(blks, al_wrap((bi + 1)), nb, fnm, bidx)
+        }
+    }
+}
+
+/// True when `fn` is a compiler-specialized packed-vector kernel (`*__pwf`) or a tight user loop / self-recursive
+/// kernel (`<= 10` blocks, non-`rt_*`) whose fast paths stay inline even under `--wasm-compact`.
+pub fn xa_be_wasm_fn_pwf_p(nm: Val) -> Val {
+    (if (nm.len() >= 5) { string_eq_at(nm, al_wrap((nm.len() - 5)), "__pwf") } else { None })
+}
+
+/// True when any non-cold block contains an allocation or runtime/indirect call. When `allow-ucall` is nil,
+/// non-self user calls also disqualify the function (used for larger `> 10`-block orchestration loops).
+// local
+fn xa_be_wasm_insts_has_alloc_or_call_p(insts: Val, i: Val, ni: Val, fnm: Val, allow_ucall: Val) -> Val {
+    if (i >= ni) {
+        None
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        if ((op == "l.alloc") || (op == "l.alloc.nur") || (op == "call.ind") || (op == "call.clo")) {
+            true
+        } else if (op == "call.rt") {
+            let cn = xa_air_v_callee_name(xa_air_inst_args(ins));
+            if ((cn == "rt_w1d_vec_writable") || (cn == "rt_w1d_in_nursery")) {
+                xa_be_wasm_insts_has_alloc_or_call_p(insts, al_wrap((i + 1)), ni, fnm, allow_ucall)
+            } else {
+                true
+            }
+        } else if ((op == "call") || (op == "call.u")) {
+            if (al_truthy(&(allow_ucall)) || (xa_air_v_callee_name(xa_air_inst_args(ins)) == fnm)) {
+                xa_be_wasm_insts_has_alloc_or_call_p(insts, al_wrap((i + 1)), ni, fnm, allow_ucall)
+            } else {
+                true
+            }
+        } else {
+            xa_be_wasm_insts_has_alloc_or_call_p(insts, al_wrap((i + 1)), ni, fnm, allow_ucall)
+        }
+    }
+}
+
+// local
+fn xa_be_wasm_blks_has_alloc_p(blks: Val, bi: Val, nb: Val, fnm: Val, allow_ucall: Val) -> Val {
+    if (bi >= nb) {
+        None
+    } else {
+        let blk = xa_air_v_blk_at(blks, bi);
+        let insts = xa_air_blk_insts(blk);
+        if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"))))) &&
+            al_truthy(&(xa_be_wasm_insts_has_alloc_or_call_p(insts, 0, xa_air_v_ninsts(insts), fnm, allow_ucall)))) {
+            true
+        } else {
+            xa_be_wasm_blks_has_alloc_p(blks, al_wrap((bi + 1)), nb, fnm, allow_ucall)
+        }
+    }
+}
+
+/// Collect direct user callees of `blks` into set `acc` (used to promote small 0-user-call helpers called by hot
+/// self-recursive functions, such as `move-top` in Towers).
+// local
+fn xa_be_wasm_collect_ucalls_insts(insts: Val, i: Val, ni: Val, acc: Val) -> Val {
+    if (i >= ni) {
+        acc
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        xa_be_wasm_collect_ucalls_insts(insts, al_wrap((i + 1)), ni, if ((op == "call") || (op == "call.u")) {
+            map_put(acc, xa_air_v_callee_name(xa_air_inst_args(ins)), true)
+        } else {
+            acc
+        })
+    }
+}
+
+// local
+fn xa_be_wasm_collect_ucalls_blks(blks: Val, bi: Val, nb: Val, acc: Val) -> Val {
+    if (bi >= nb) {
+        acc
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let insts = xa_air_blk_insts(b);
+        let a1 = xa_be_wasm_collect_ucalls_insts(insts, 0, xa_air_v_ninsts(insts), acc);
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        xa_be_wasm_collect_ucalls_blks(blks, al_wrap((bi + 1)), nb, if ((top == "tailcall") || (top == "tailcall.u")) {
+            map_put(a1, xa_air_v_callee_name(xa_air_term_args(tm)), true)
+        } else {
+            a1
+        })
+    }
+}
+
+/// True when `blks` makes zero direct/indirect user calls (only local ops / runtime allocs).
+// local
+fn xa_be_wasm_blks_no_ucall_p(blks: Val, bi: Val, nb: Val) -> Val {
+    if (bi >= nb) {
+        true
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let cs = xa_be_wasm_collect_ucalls_blks(xa_air_list_to_vec(vec![b]), 0, 1, HashMap::new());
+        if (cs.len() > 0) {
+            None
+        } else {
+            xa_be_wasm_blks_no_ucall_p(blks, al_wrap((bi + 1)), nb)
+        }
+    }
+}
+
+/// True when `fn` makes a direct non-tail recursive call to itself (`call fnm` / `call.u fnm`).
+// local
+fn xa_be_wasm_fn_self_rec_p(blks: Val, bi: Val, nb: Val, fnm: Val) -> Val {
+    if (bi >= nb) {
+        None
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+        if al_truthy(&(xa_be_wasm_any_self_call_p(insts, 0, xa_air_v_ninsts(insts), fnm))) {
+            true
+        } else {
+            xa_be_wasm_fn_self_rec_p(blks, al_wrap((bi + 1)), nb, fnm)
+        }
+    }
+}
+
+/// True when every callee name in map `cs` is already present in `hot-set`.
+// local
+fn xa_be_wasm_all_in_set_p(ks: Val, hs: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if hs.get(head(ks)).is_none() {
+        None
+    } else {
+        xa_be_wasm_all_in_set_p(tail(ks), hs)
+    }
+}
+
+/// Second pass: promote small (`<= 16`-block) zero-alloc outer loops whose ONLY user callees are already in `hs`
+/// (e.g., `sieve-loop` calling `mark-loop`), without touching DB/orchestration loops calling cold helpers.
+// local
+fn xa_be_wasm_hot_outer_loop(fns: Val, hs: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        let at = xa_air_fn_attrs(fn_);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = xa_air_v_nblks(blks);
+        let add_p = if acc.get(nm).is_none() {
+            if (nb > 0) {
+                if (nb <= 16) {
+                    if al_truthy(&(xa_air_opt_licm_tag_p(at, "loop-opt"))) {
+                        if (!((nm.len() >= 3) && al_truthy(&(string_eq_at(nm, 0, "rt_"))))) {
+                            if (!(al_truthy(&(xa_be_wasm_blks_has_alloc_p(blks, 0, nb, nm, true))))) {
+                                if al_truthy(&(xa_be_wasm_fn_hot_blk_p(blks, 0, nb, nm, xa_be_wasm_fn_bidx(blks, 0, nb, HashMap::new())))) {
+                                    {
+                                        let cs = xa_be_wasm_collect_ucalls_blks(blks, 0, nb, HashMap::new());
+                                        (if (cs.len() > 0) { xa_be_wasm_all_in_set_p(map_keys(cs), hs) } else { None })
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_be_wasm_hot_outer_loop(tail(fns), hs, (if al_truthy(&(add_p)) { map_put(acc, nm, true) } else { acc }))
+    }
+}
+
+/// Build the module-wide set of hot user function names (`xa-be-wasm-fn-hot-p` plus small 0-user-call leaf helpers
+/// called by self-recursive `-O2` functions and zero-alloc outer loops calling only hot inner kernels).
+pub fn xa_be_wasm_build_hot_set(fns: Val) -> Val {
+    let rec_callees = xa_be_wasm_hot_rec_callees(fns, HashMap::new());
+    let hs0 = xa_be_wasm_hot_set_loop(fns, rec_callees, HashMap::new());
+    xa_be_wasm_hot_outer_loop(fns, hs0, hs0)
+}
+
+// local
+fn xa_be_wasm_hot_rec_callees(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        let at = xa_air_fn_attrs(fn_);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = xa_air_v_nblks(blks);
+        xa_be_wasm_hot_rec_callees(tail(fns), if ((nb > 0) &&
+                (nb <= 8) &&
+                al_truthy(&(xa_air_opt_licm_tag_p(at, "loop-opt"))) &&
+                (!((nm.len() >= 3) && al_truthy(&(string_eq_at(nm, 0, "rt_"))))) &&
+                al_truthy(&(xa_be_wasm_fn_self_rec_p(blks, 0, nb, nm)))) {
+            xa_be_wasm_collect_ucalls_blks(blks, 0, nb, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+// local
+fn xa_be_wasm_hot_set_loop(fns: Val, rc: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        let at = xa_air_fn_attrs(fn_);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = xa_air_v_nblks(blks);
+        let is_h = al_or(
+            xa_be_wasm_fn_hot_p(fn_),
+            || if (!rc.get(nm).is_none()) {
+                if (nb > 0) {
+                    if (nb <= 24) {
+                        if al_truthy(&(xa_air_opt_licm_tag_p(at, "loop-opt"))) {
+                            if (!((nm.len() >= 3) && al_truthy(&(string_eq_at(nm, 0, "rt_"))))) {
+                                xa_be_wasm_blks_no_ucall_p(blks, 0, nb)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        );
+        xa_be_wasm_hot_set_loop(tail(fns), rc, (if al_truthy(&(is_h)) { map_put(acc, nm, true) } else { acc }))
+    }
+}
+
+pub fn xa_be_wasm_fn_hot_p(fn_: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let at = xa_air_fn_attrs(fn_);
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blks);
+    if (nb <= 0) {
+        None
+    } else if ((nm.len() >= 3) && al_truthy(&(string_eq_at(nm, 0, "rt_")))) {
+        None
+    } else if (!(al_truthy(&(xa_air_opt_licm_tag_p(at, "loop-opt"))))) {
+        None
+    } else if al_truthy(&(xa_be_wasm_fn_pwf_p(nm))) {
+        true
+    } else if ((nb <= 5) && al_truthy(&(xa_be_wasm_fn_self_rec_p(blks, 0, nb, nm)))) {
+        true
+    } else if (nb > 16) {
+        None
+    } else if al_truthy(&(xa_be_wasm_blks_has_alloc_p(blks, 0, nb, nm, None))) {
+        None
+    } else {
+        xa_be_wasm_fn_hot_blk_p(blks, 0, nb, nm, xa_be_wasm_fn_bidx(blks, 0, nb, HashMap::new()))
+    }
+}
+
+/// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns` (skipping tight user loop kernels).
 pub fn xa_be_wasm_diet_diamonds_fns(fns: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
@@ -4008,7 +4341,7 @@ pub fn xa_be_wasm_diet_diamonds_fns(fns: Val, acc: Val) -> Val {
         let nb = xa_air_v_nblks(blks0);
         let wc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "wasm-compact");
         xa_be_wasm_diet_diamonds_fns(tail(fns), cons(
-            if (nb <= 0) {
+            if ((nb <= 0) || al_truthy(&(xa_be_wasm_fn_hot_p(fn_)))) {
                 fn_
             } else {
                 {
@@ -5874,7 +6207,13 @@ pub fn xa_be_wasm_emit_vmem(ins: Val, bi: Val, ii: Val, store_p: Val, fx: Val, m
     );
     let skip = fx.get("mchk-skip");
     let unck = ((!skip.is_none()) && (!((skip.get(al_wrap((al_wrap((bi * 4294967296)) + ii)))).is_none())));
-    let r0 = (if al_truthy(&(unck)) { xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc) } else { (if al_truthy(&(xa_be_wasm_inline_mem_p(bi, fx, mc))) { {
+    let r0 = (if al_truthy(&(unck)) { xa_be_wasm_vmem_addr_unck(nth(1, args), nth(2, args), 4096, fx, mc, acc) } else { (if (al_truthy(&(xa_be_wasm_inline_mem_p(bi, fx, mc))) &&
+        (al_truthy(&(xa_be_wasm_try_noeh_p(mc))) ||
+            al_truthy(&(fx.get("use-tlim8"))) ||
+            al_truthy(&({
+                let ilb = fx.get("in-loop-blks");
+                ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
+            })))) { {
         let ri = xa_be_wasm_addr_inline(nth(1, args), nth(2, args), 16, fx, mc, acc);
         vec![head(ri), tail(ri), xa_be_wasm_moff(nth(2, args))]
     } } else { xa_be_wasm_vmem_addr(nth(1, args), nth(2, args), fx, mc, acc) }) });

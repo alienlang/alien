@@ -764,17 +764,18 @@ func xaBeWasmProNatBody(ng any, mc any) any {
 	}
 }
 
-// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 // local
 func xaBeWasmProSsp384Body(ng any, mc any) any {
 	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLoMc(mc) }; return xaBeWasmShadowSoftMc(mc) }()
+	u := xaBeWasmSspUnit(mc)
 	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
 		[]any{126},
 		xaBeWasmAsm(
 			nil,
 			gget(xaBeWasmGSsp()),
-			i64(384),
+			i64(u),
 			op(125),
 			ltee(0),
 			i64(lim),
@@ -839,7 +840,12 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		),
 		"__wasm_pro_ssp384"(xaBeWasmProSsp384Body(nil, mc)),
 		"__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
-		"__wasm_epi_ssp384"([]any{nil, xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), i64(384), op(124), gset(xaBeWasmGSsp()))}),
+		"__wasm_epi_ssp384"(
+			[]any{
+				nil,
+				xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), i64(xaBeWasmSspUnit(mc)), op(124), gset(xaBeWasmGSsp())),
+			},
+		),
 		"__wasm_ld32"(xaBeWasmLdKBody(0, 4, 52, 2, mc)),
 		"__wasm_ld32_o"(xaBeWasmLdOBody(4, 52, 2, mc)),
 		"__wasm_st32"(xaBeWasmStKBody(0, 4, 62, 2, mc)),
@@ -3674,13 +3680,19 @@ func xaBeWasmGdSgetBlks(fn any, blks any) any {
 
 // Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 // local
-func xaBeWasmDietGuardsFn(fn any, dm any, dbgP any) any {
+func xaBeWasmDietGuardsFn(fn any, dm any, dbgP any, hs any) any {
 	blks0 := xaAirFnBlocks(fn)
 	nb0 := xaAirVNblks(blks0)
+	hotP := alOr(
+		((!(hs == nil)) && (!(alGet(hs, xaAirFnName(fn)) == nil))),
+		func() any {
+			return xaBeWasmFnHotP(fn)
+		},
+	)
 	if (nb0 <= 0) {
 		return fn
 	} else {
-		sc := xaBeWasmGdScanBlks(blks0, 0, nb0, map[any]any{}, map[any]any{})
+		sc := func() any { if alTruthy(hotP) { return nil }; return xaBeWasmGdScanBlks(blks0, 0, nb0, map[any]any{}, map[any]any{}) }()
 		vt0 := func() any {
 			v := xaAirFnValtbl(fn)
 			if (v == nil) {
@@ -3689,7 +3701,7 @@ func xaBeWasmDietGuardsFn(fn any, dm any, dbgP any) any {
 				return v
 			}
 		}()
-		ol := xaBeWasmGdOutlineBlks(blks0, 0, nb0, alHead(sc), alTail(sc), dm, vt0, 0, nil)
+		ol := func() any { if alTruthy(hotP) { return []any{blks0, vt0, 0} }; return xaBeWasmGdOutlineBlks(blks0, 0, nb0, alHead(sc), alTail(sc), dm, vt0, 0, nil) }()
 		blks1 := nth(0, ol)
 		vt1 := nth(1, ol)
 		entry := xaAirBlkName(xaAirVBlkAt(blks1, 0))
@@ -3720,9 +3732,9 @@ func xaBeWasmDietGuardsFn(fn any, dm any, dbgP any) any {
 			nil,
 		)
 		nb3 := xaAirVNblks(blks3)
-		sc3 := xaBeWasmGdScanBlks(blks3, 0, nb3, map[any]any{}, map[any]any{})
-		in3 := xaBeWasmGdPredCounts(blks3, 0, nb3, map[any]any{})
-		m2r := xaBeWasmGdMatch2Blks(blks3, 0, nb3, entry, alHead(sc3), alTail(sc3), in3, vt1, 0, nil)
+		sc3 := func() any { if alTruthy(hotP) { return nil }; return xaBeWasmGdScanBlks(blks3, 0, nb3, map[any]any{}, map[any]any{}) }()
+		in3 := func() any { if alTruthy(hotP) { return nil }; return xaBeWasmGdPredCounts(blks3, 0, nb3, map[any]any{}) }()
+		m2r := func() any { if alTruthy(hotP) { return []any{blks3, vt1, 0} }; return xaBeWasmGdMatch2Blks(blks3, 0, nb3, entry, alHead(sc3), alTail(sc3), in3, vt1, 0, nil) }()
 		blks4 := nth(0, m2r)
 		__th_1 := func() any {
 			if (nth(2, m2r) == 0) {
@@ -3761,7 +3773,7 @@ func xaBeWasmDietGuardsFn(fn any, dm any, dbgP any) any {
 
 // Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
 // local
-func xaBeWasmDietGuardsFns(fns any, dm any, dbgP any, acc any) any {
+func xaBeWasmDietGuardsFns(fns any, dm any, dbgP any, hs any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
@@ -3769,14 +3781,17 @@ func xaBeWasmDietGuardsFns(fns any, dm any, dbgP any, acc any) any {
 			alTail(fns),
 			dm,
 			dbgP,
-			alCons(xaBeWasmDietGuardsFn(alHead(fns), dm, dbgP), acc),
+			hs,
+			alCons(xaBeWasmDietGuardsFn(alHead(fns), dm, dbgP, hs), acc),
 		)
 	}
 }
 
 // Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 func xaBeWasmDietGuardsMod(lmod any, dm any, dbgP any) any {
-	fns1 := xaBeWasmDietGuardsFns(xaAirModFuncs(lmod), dm, dbgP, nil)
+	fns0 := xaAirModFuncs(lmod)
+	hs := xaBeWasmBuildHotSet(fns0)
+	fns1 := xaBeWasmDietGuardsFns(fns0, dm, dbgP, hs, nil)
 	eng := map[any]any{}
 	if1 := xaBeWasmImmRetRound(fns1, map[any]any{}, map[any]any{}, eng)
 	if2 := xaBeWasmImmRetRound(fns1, if1, if1, eng)

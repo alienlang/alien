@@ -4772,7 +4772,7 @@ private fun xaAirOptKdFp(rpo: Any?, blocks: Any?, blkidx: Any?, rn: Any?, valtbl
 }
 
 // Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
-private fun xaAirOptKdRwInsts(insts: List<Any?>, i: Long, n: Long, rngM: Any?, foldM: Any?, divRwM: Any?, acc: Any?, chg: Any?): Any? {
+private fun xaAirOptKdRwInsts(insts: List<Any?>, i: Long, n: Long, rngM: Any?, foldM: Any?, divRwM: Any?, wasmP: Any?, acc: Any?, chg: Any?): Any? {
     if (i >= n) {
         if (chg != null) {
             return xaAirListToVec(reverse(acc))
@@ -4796,7 +4796,7 @@ private fun xaAirOptKdRwInsts(insts: List<Any?>, i: Long, n: Long, rngM: Any?, f
                     xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), xaAirInstAttrs(ins), tv == "true")
                 }
                 drw != null -> {
-                    xaAirOptKdDivRw(ins, opstr, drw)
+                    xaAirOptKdDivRwTgt(ins, opstr, drw, wasmP)
                 }
                 (xaAirVParamType(dsts.first).toString() == "i64" &&
                     pairp(rv) &&
@@ -4825,23 +4825,24 @@ private fun xaAirOptKdRwInsts(insts: List<Any?>, i: Long, n: Long, rngM: Any?, f
             rngM,
             foldM,
             divRwM,
+            wasmP,
             if (pairp(nins)) xaAppendFast(nins, acc) else Pair(if (nins == null) ins else nins, acc),
             (chg != null || nins != null)
         )
     }
 }
 
-private fun xaAirOptKdRwBlks(rpo: Any?, blocks: Any?, liveM: Any?, rngM: Any?, foldM: Any?, divRwM: Any?, blksM: Any?, folded: Any?): Any? {
+private fun xaAirOptKdRwBlks(rpo: Any?, blocks: Any?, liveM: Any?, rngM: Any?, foldM: Any?, divRwM: Any?, wasmP: Any?, blksM: Any?, folded: Any?): Any? {
     if (rpo == null) {
         return Pair(blksM, folded)
     } else {
         val b = rpo.first
         if (!liveM.containsKey(b)) {
-            return xaAirOptKdRwBlks(rpo.second, blocks, liveM, rngM, foldM, divRwM, blksM, folded)
+            return xaAirOptKdRwBlks(rpo.second, blocks, liveM, rngM, foldM, divRwM, wasmP, blksM, folded)
         } else {
             val blk = blocks[b.toInt()]
             val insts = xaAirBlkInsts(blk)
-            val ni = xaAirOptKdRwInsts(insts, 0L, insts.size, rngM, foldM, divRwM, null, null)
+            val ni = xaAirOptKdRwInsts(insts, 0L, insts.size, rngM, foldM, divRwM, wasmP, null, null)
             val term = xaAirBlkTerm(blk)
             val nterm = xaAirOptCfoldTerm(term, foldM)
             val tchg = !(nterm == term)
@@ -4852,6 +4853,7 @@ private fun xaAirOptKdRwBlks(rpo: Any?, blocks: Any?, liveM: Any?, rngM: Any?, f
                 rngM,
                 foldM,
                 divRwM,
+                wasmP,
                 run {
                     if (ni == null && !(tchg != null)) {
                         blksM
@@ -4896,6 +4898,7 @@ fun xaAirOptKdFnSeeded(fn: Any?, entrySeed: Any?): Any? {
         if (wr == null || (entrySeed == null && (nth(1L, wr)).size == 0L && (nth(2L, wr)).size == 0L)) {
             return fn
         } else {
+            val wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm")
             val rw = xaAirOptKdRwBlks(
                 rpo,
                 blocks,
@@ -4903,6 +4906,7 @@ fun xaAirOptKdFnSeeded(fn: Any?, entrySeed: Any?): Any? {
                 nth(0L, wr),
                 nth(1L, wr),
                 nth(2L, wr),
+                wasmP,
                 emptyMap(),
                 null
             )

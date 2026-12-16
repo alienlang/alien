@@ -4226,7 +4226,7 @@ function xaAirOptKdFp(rpo, blocks, blkidx, rn, valtbl, predM, backM, specM, entr
 /** Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output. */
 // local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
-function xaAirOptKdRwInsts(insts, i, n, rngM, foldM, divRwM, acc, chg) {
+function xaAirOptKdRwInsts(insts, i, n, rngM, foldM, divRwM, wasmP, acc, chg) {
   if ((i >= n)) {
     if (al_truthy(chg)) {
       return xaAirListToVec(reverse(acc));
@@ -4241,7 +4241,7 @@ function xaAirOptKdRwInsts(insts, i, n, rngM, foldM, divRwM, acc, chg) {
     const tv = ((dn === null) ? null : (foldM.get(dn) ?? null));
     const drw = ((dn === null) ? null : (divRwM.get(dn) ?? null));
     const rv = ((dn === null) ? null : (rngM.get(dn) ?? null));
-    const nins = ((dn === null) ? null : ((!(tv === null)) ? xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), xaAirInstAttrs(ins), al_eq(tv, sym("true"))) : ((!(drw === null)) ? xaAirOptKdDivRw(ins, opstr, drw) : ((al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
+    const nins = ((dn === null) ? null : ((!(tv === null)) ? xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), xaAirInstAttrs(ins), al_eq(tv, sym("true"))) : ((!(drw === null)) ? xaAirOptKdDivRwTgt(ins, opstr, drw, wasmP) : ((al_equal(al_str(xaAirVParamType(head(dsts))), "i64") &&
       pairp(rv) &&
       (head(rv) === tail(rv)) &&
       al_truthy(xaAirLFixnumFits(head(rv))) &&
@@ -4254,26 +4254,26 @@ function xaAirOptKdRwInsts(insts, i, n, rngM, foldM, divRwM, acc, chg) {
       xaAirInstSrc(ins),
       null
     ) : null))));
-    return xaAirOptKdRwInsts(insts, al_wrap((i + 1n)), n, rngM, foldM, divRwM, (pairp(nins) ? xaAppendFast(nins, acc) : cons(((nins === null) ? ins : nins), acc)), (al_truthy(chg) ? chg : al_bool((!(nins === null)))));
+    return xaAirOptKdRwInsts(insts, al_wrap((i + 1n)), n, rngM, foldM, divRwM, wasmP, (pairp(nins) ? xaAppendFast(nins, acc) : cons(((nins === null) ? ins : nins), acc)), (al_truthy(chg) ? chg : al_bool((!(nins === null)))));
   }
 }
 
 // local
-function xaAirOptKdRwBlks(rpo, blocks, liveM, rngM, foldM, divRwM, blksM, folded) {
+function xaAirOptKdRwBlks(rpo, blocks, liveM, rngM, foldM, divRwM, wasmP, blksM, folded) {
   if ((rpo === null)) {
     return cons(blksM, folded);
   } else {
     const b = head(rpo);
     if ((!liveM.has(b))) {
-      return xaAirOptKdRwBlks(tail(rpo), blocks, liveM, rngM, foldM, divRwM, blksM, folded);
+      return xaAirOptKdRwBlks(tail(rpo), blocks, liveM, rngM, foldM, divRwM, wasmP, blksM, folded);
     } else {
       const blk = al_vec_ref(blocks, b);
       const insts = xaAirBlkInsts(blk);
-      const ni = xaAirOptKdRwInsts(insts, 0n, al_len(insts), rngM, foldM, divRwM, null, null);
+      const ni = xaAirOptKdRwInsts(insts, 0n, al_len(insts), rngM, foldM, divRwM, wasmP, null, null);
       const term = xaAirBlkTerm(blk);
       const nterm = xaAirOptCfoldTerm(term, foldM);
       const tchg = al_bool((!(al_eq(nterm, term))));
-      return xaAirOptKdRwBlks(tail(rpo), blocks, liveM, rngM, foldM, divRwM, (
+      return xaAirOptKdRwBlks(tail(rpo), blocks, liveM, rngM, foldM, divRwM, wasmP, (
         ((ni === null) && (!al_truthy(tchg)))
           ? blksM
           : mapPut(blksM, b, xaAirMkBlk(
@@ -4316,7 +4316,8 @@ function xaAirOptKdFnSeeded(fn, entrySeed) {
       ((entrySeed === null) && (al_len(nth(1n, wr)) === 0n) && (al_len(nth(2n, wr)) === 0n)))) {
       return fn;
     } else {
-      const rw = xaAirOptKdRwBlks(rpo, blocks, nth(3n, wr), nth(0n, wr), nth(1n, wr), nth(2n, wr), new Map(), null);
+      const wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn), "tgt-wasm");
+      const rw = xaAirOptKdRwBlks(rpo, blocks, nth(3n, wr), nth(0n, wr), nth(1n, wr), nth(2n, wr), wasmP, new Map(), null);
       if ((al_len(head(rw)) === 0n)) {
         return fn;
       } else if (al_truthy(tail(rw))) {

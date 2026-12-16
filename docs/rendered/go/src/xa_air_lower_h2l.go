@@ -430,7 +430,7 @@ func xaAirH2lStO2P(st any) any {
 // Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 func xaAirH2lStSzP(st any) any {
 	v := alVecRef(alVecRef(st, 5), 14)
-	return (alEq(v, alSym("size")) || alEq(v, alSym("size-wasm")))
+	return (alEq(v, alSym("size")) || alEq(v, alSym("size-wasm")) || alEq(v, alSym("size-wasm-o2")))
 }
 
 // Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -1799,7 +1799,8 @@ func xaAirH2lTvecRefSzP(ek any, rtn any, known any, inb any, attrs any, dst any,
 	return alAnd(
 		xaAirH2lStSzP(st),
 		func() any {
-			return ((((!alTruthy(known)) && alEqual(rtn, "rt_b_at")) ||
+			return ((!(alTruthy(xaAirH2lStSzWasmO2P(st)) && alTruthy(known) && (!(alEq(ek, alSym("i64")))))) &&
+				(((!alTruthy(known)) && alEqual(rtn, "rt_b_at")) ||
 					((!alTruthy(xaAirH2lTvecFloatP(ek))) &&
 						(xaAirVGetAttr(attrs, "fxuse") == nil) &&
 						((!alTruthy(known)) || (!alTruthy(inb)) || alEq(ek, alSym("i64"))))) &&

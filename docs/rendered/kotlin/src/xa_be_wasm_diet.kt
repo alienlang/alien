@@ -6474,7 +6474,16 @@ private fun xaBeWasmDietCompactGcRun(): Any? {
                     listOf("call-void", "rt_w1s_gc_sweep_syms_2gen", "tc", "ns", "ne", 0L, 0L, 0L),
                     listOf("tc-store", "remset-count", 0L),
                     listOf("tc-store", "gc-minor-cnt", listOf("+", listOf("tc-load", "gc-minor-cnt"), 1L)),
-                    listOf("tc-store", "gc-bytes-live", listOf("-", "new_ob", "os")),
+                    listOf(
+                        "let",
+                        listOf(listOf("live_m", "i64", listOf("-", "new_ob", "os"))),
+                        listOf("tc-store", "gc-bytes-live", "live_m"),
+                        listOf(
+                            "if",
+                            listOf("u>", "live_m", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69968L)), 0L)),
+                            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69968L)), 0L, "live_m")
+                        )
+                    ),
                     listOf(
                         "if",
                         listOf(
@@ -6501,6 +6510,35 @@ private fun xaBeWasmDietCompactGcRun(): Any? {
                             ),
                             listOf("tc-store", "old-alt-start", 0L),
                             listOf("tc-store", "old-alt-end", 0L)
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf("u<", listOf("-", "ne", "ns"), 2097152L),
+                            listOf("<=", listOf("tc-load", "gc-minor-cnt"), 4L)
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("gn0", "i64", listOf("shl", listOf("-", "ne", "ns"), 3L)),
+                                listOf("gn", "i64", listOf("if", listOf("u>", "gn0", 2097152L), 2097152L, "gn0")),
+                                listOf("gm", "i64", listOf("sys", "mmap", 0L, "gn", 3L, 34L, -1L, 0L))
+                            ),
+                            listOf(
+                                "if",
+                                listOf("and", listOf(">", "gm", 0L), listOf("u<=", "gm", -4096L)),
+                                listOf(
+                                    "progn",
+                                    listOf("sys-void", "munmap", "ns", listOf("-", "ne", "ns")),
+                                    listOf("set!", "ns", "gm"),
+                                    listOf("set!", "ne", listOf("+", "gm", "gn")),
+                                    listOf("tc-store", "nursery-start", "ns"),
+                                    listOf("tc-store", "nursery-end", "ne"),
+                                    listOf("tc-store", "nursery-size", "gn")
+                                )
+                            )
                         )
                     ),
                     listOf("hp-set", "ns"),
@@ -6628,6 +6666,11 @@ private fun xaBeWasmDietCompactGcRun(): Any? {
                     ),
                     listOf("tc-store", "semi-size", "s_cur"),
                     listOf("tc-store", "gc-bytes-live", "live_o"),
+                    listOf(
+                        "if",
+                        listOf("u>", "live_o", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69968L)), 0L)),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69968L)), 0L, "live_o")
+                    ),
                     listOf("tc-store", "remset-count", 0L),
                     listOf("tc-store", "gc-major-cnt", listOf("+", listOf("tc-load", "gc-major-cnt"), 1L)),
                     listOf(
@@ -7479,7 +7522,7 @@ private fun xaBeWasmRootFns(fns: Any?, dm: Any?, acc: Any?): Any? {
 private fun xaBeWasmFastBuiltinP(s: Any?): Any? {
     return xaSetHas(
         s,
-        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_b_xa_try rt_wasm_try_msg rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
     )
 }
 
@@ -8016,7 +8059,8 @@ fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: A
         }
     }
     val r5 = if (capsIn["uses-syms"] != null) Pair("rt_init_syms_wasm", Pair("rt_intern_buf_ptr", r4)) else r4
-    val r6 = if (capsIn["has-big"] != null) Pair("rt_init_bigs_wasm", Pair("rt_cstr_to_num", r5)) else r5
+    val r5a = if (capsIn["uses-try"] != null) xaAppendFast(listOf("rt_intern_buf", "rt_b_vec", "rt_str_alloc", "rt_err_notfn"), r5) else r5
+    val r6 = if (capsIn["has-big"] != null) Pair("rt_init_bigs_wasm", Pair("rt_cstr_to_num", r5a)) else r5a
     val ownBase = xaAppendFast(
         xaBeWasmRtSysRoutines(),
         xaAppendFast(xaBeWasmRtHelperRoutines(), xaBeWasmRtFfiRoutines())

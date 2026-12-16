@@ -9142,9 +9142,29 @@ func xaBeWasmDietCompactGcRun() any {
 						[]any{alSym("+"), []any{alSym("tc-load"), alSym("gc-minor-cnt")}, 1},
 					},
 					[]any{
-						alSym("tc-store"),
-						alSym("gc-bytes-live"),
-						[]any{alSym("-"), alSym("new_ob"), alSym("os")},
+						alSym("let"),
+						[]any{[]any{alSym("live_m"), alSym("i64"), []any{alSym("-"), alSym("new_ob"), alSym("os")}}},
+						[]any{alSym("tc-store"), alSym("gc-bytes-live"), alSym("live_m")},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("u>"),
+								alSym("live_m"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69968}},
+									0,
+								},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69968}},
+								0,
+								alSym("live_m"),
+							},
+						},
 					},
 					[]any{
 						alSym("if"),
@@ -9186,6 +9206,52 @@ func xaBeWasmDietCompactGcRun() any {
 							},
 							[]any{alSym("tc-store"), alSym("old-alt-start"), 0},
 							[]any{alSym("tc-store"), alSym("old-alt-end"), 0},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("u<"), []any{alSym("-"), alSym("ne"), alSym("ns")}, 2097152},
+							[]any{alSym("<="), []any{alSym("tc-load"), alSym("gc-minor-cnt")}, 4},
+						},
+						[]any{
+							alSym("let*"),
+							[]any{
+								[]any{
+									alSym("gn0"),
+									alSym("i64"),
+									[]any{alSym("shl"), []any{alSym("-"), alSym("ne"), alSym("ns")}, 3},
+								},
+								[]any{
+									alSym("gn"),
+									alSym("i64"),
+									[]any{alSym("if"), []any{alSym("u>"), alSym("gn0"), 2097152}, 2097152, alSym("gn0")},
+								},
+								[]any{
+									alSym("gm"),
+									alSym("i64"),
+									[]any{alSym("sys"), alSym("mmap"), 0, alSym("gn"), 3, 34, -1, 0},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("and"), []any{alSym(">"), alSym("gm"), 0}, []any{alSym("u<="), alSym("gm"), -4096}},
+								[]any{
+									alSym("progn"),
+									[]any{
+										alSym("sys-void"),
+										alSym("munmap"),
+										alSym("ns"),
+										[]any{alSym("-"), alSym("ne"), alSym("ns")},
+									},
+									[]any{alSym("set!"), alSym("ns"), alSym("gm")},
+									[]any{alSym("set!"), alSym("ne"), []any{alSym("+"), alSym("gm"), alSym("gn")}},
+									[]any{alSym("tc-store"), alSym("nursery-start"), alSym("ns")},
+									[]any{alSym("tc-store"), alSym("nursery-end"), alSym("ne")},
+									[]any{alSym("tc-store"), alSym("nursery-size"), alSym("gn")},
+								},
+							},
 						},
 					},
 					[]any{alSym("hp-set"), alSym("ns")},
@@ -9415,6 +9481,26 @@ func xaBeWasmDietCompactGcRun() any {
 					},
 					[]any{alSym("tc-store"), alSym("semi-size"), alSym("s_cur")},
 					[]any{alSym("tc-store"), alSym("gc-bytes-live"), alSym("live_o")},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("u>"),
+							alSym("live_o"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69968}},
+								0,
+							},
+						},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69968}},
+							0,
+							alSym("live_o"),
+						},
+					},
 					[]any{alSym("tc-store"), alSym("remset-count"), 0},
 					[]any{
 						alSym("tc-store"),
@@ -10390,7 +10476,7 @@ func xaBeWasmRootFns(fns any, dm any, acc any) any {
 func xaBeWasmFastBuiltinP(s any) any {
 	return xaSetHas(
 		s,
-		" rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit ",
+		" rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_b_xa_try rt_wasm_try_msg rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit ",
 	)
 }
 
@@ -10976,7 +11062,8 @@ func xaBeWasmBuildRtMode(td any, lmod any, cmod any, dm any, bcloFlbls any, bclo
 		}
 	}()
 	r5 := func() any { if alTruthy(alGet(capsIn, "uses-syms")) { return alCons("rt_init_syms_wasm", alCons("rt_intern_buf_ptr", r4)) }; return r4 }()
-	r6 := func() any { if alTruthy(alGet(capsIn, "has-big")) { return alCons("rt_init_bigs_wasm", alCons("rt_cstr_to_num", r5)) }; return r5 }()
+	r5a := func() any { if alTruthy(alGet(capsIn, "uses-try")) { return xaAppendFast([]any{"rt_intern_buf", "rt_b_vec", "rt_str_alloc", "rt_err_notfn"}, r5) }; return r5 }()
+	r6 := func() any { if alTruthy(alGet(capsIn, "has-big")) { return alCons("rt_init_bigs_wasm", alCons("rt_cstr_to_num", r5a)) }; return r5a }()
 	ownBase := xaAppendFast(
 		xaBeWasmRtSysRoutines(),
 		xaAppendFast(xaBeWasmRtHelperRoutines(), xaBeWasmRtFfiRoutines()),

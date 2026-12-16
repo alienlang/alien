@@ -3168,7 +3168,10 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                 false -> nil
             end,
             MaxInsts = case al_truthy(CompactP) of
-                true -> 10;
+                true -> case al_truthy(PureP) of
+                    true -> 4;
+                    false -> 0
+                end;
                 false -> case al_truthy(SizeP) of
                     true -> 12;
                     false -> case al_truthy(PureP) of
@@ -3201,7 +3204,10 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                 case (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk0), "handler"))) of
                     true ->
                         case (al_len(Insts) =< case al_truthy(CompactP) of
-                            true -> 10;
+                            true -> case al_truthy(PureP) of
+                                true -> 4;
+                                false -> 0
+                            end;
                             false -> case al_truthy(SizeP) of
                                 true -> 12;
                                 false -> case al_truthy(PureP) of
@@ -5410,7 +5416,14 @@ xa_air_opt_h_inline_mod(Hmod) ->
             CompactP = xa_air_opt_h_any_compact_p(Funcs),
             DataKinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(Hmod), #{}), 'keep-frames', true),
             Nfuns = case al_truthy(CompactP) of
-                true -> xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds);
+                true ->
+                    xa_air_opt_h_mv_stamp_fns_dk(
+                        case al_truthy(xa_air_opt_par_any_loop_opt_p(Funcs)) of
+                            true -> xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(Funcs, DataKinds), DataKinds);
+                            false -> xa_air_sroa_clo_fns(Funcs, DataKinds)
+                        end,
+                        DataKinds
+                    );
                 false ->
                     xa_air_ipa_plist_mod(
                         xa_air_opt_h_mv_stamp_fns_dk(

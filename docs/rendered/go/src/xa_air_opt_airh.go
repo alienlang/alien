@@ -3021,7 +3021,11 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		)
 		maxInsts := func() any {
 			if alTruthy(compactP) {
-				return 10
+				if alTruthy(pureP) {
+					return 4
+				} else {
+					return 0
+				}
 			} else if alTruthy(sizeP) {
 				return 12
 			} else if alTruthy(pureP) {
@@ -3058,7 +3062,11 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 					return alAnd(
 						(alLen(insts) <= func() any {
 							if alTruthy(compactP) {
-								return 10
+								if alTruthy(pureP) {
+									return 4
+								} else {
+									return 0
+								}
 							} else if alTruthy(sizeP) {
 								return 12
 							} else if alTruthy(pureP) {
@@ -5207,7 +5215,10 @@ func xaAirOptHInlineMod(hmod any) any {
 		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
 		nfuns := func() any {
 			if alTruthy(compactP) {
-				return xaAirOptHMvStampFnsDk(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+				return xaAirOptHMvStampFnsDk(
+					func() any { if alTruthy(xaAirOptParAnyLoopOptP(funcs)) { return xaAirOptHInlineLocalFns(xaAirSroaCloFns(funcs, dataKinds), dataKinds) }; return xaAirSroaCloFns(funcs, dataKinds) }(),
+					dataKinds,
+				)
 			} else {
 				return xaAirIpaPlistMod(
 					xaAirOptHMvStampFnsDk(

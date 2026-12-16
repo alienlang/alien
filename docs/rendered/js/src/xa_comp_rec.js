@@ -2872,15 +2872,12 @@ function xaAirPtwAnalyzeFn(fn, allNames) {
                   (
                     al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "opt-size"))))) &&
                     (
-                      al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "wasm-compact"))))) &&
+                      al_bool((!((flen >= 5n) && al_truthy(stringEqAt(fname, al_wrap((flen - 5n)), "__pwf"))))) &&
                       (
-                        al_bool((!((flen >= 5n) && al_truthy(stringEqAt(fname, al_wrap((flen - 5n)), "__pwf"))))) &&
+                        al_bool((!(allNames.has((fname + "__pwf"))))) &&
                         (
-                          al_bool((!(allNames.has((fname + "__pwf"))))) &&
-                          (
-                            al_bool((!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn)))))) &&
-                            al_bool((!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn))))))
-                          )
+                          al_bool((!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnBlkidx(fn)))))) &&
+                          al_bool((!al_truthy(xaAirPtwHasPfxP(mapKeys(xaAirFnValtbl(fn))))))
                         )
                       )
                     )

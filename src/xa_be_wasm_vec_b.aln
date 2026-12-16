@@ -267,13 +267,14 @@
         (i64 lim) (op 83) (trap-if err mc)
         (lget 1) (gset (xa-be-wasm-g-ssp))))))
 
-;; Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+;; Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 (def- xa-be-wasm-pro-ssp384-body (ng mc)
   (let ((lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
+        (u (xa-be-wasm-ssp-unit mc))
         (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
     (list (list 126)
       (xa-be-wasm-asm nil
-        (gget (xa-be-wasm-g-ssp)) (i64 384) (op 125) (ltee 0)
+        (gget (xa-be-wasm-g-ssp)) (i64 u) (op 125) (ltee 0)
         (i64 lim) (op 83) (trap-if err mc)
         (lget 0) (gset (xa-be-wasm-g-ssp))))))
 
@@ -308,7 +309,7 @@
     ("__wasm_pro_ssp384" (xa-be-wasm-pro-ssp384-body nil mc))
     ("__wasm_pro_ssp384_ng" (xa-be-wasm-pro-ssp384-body t mc))
     ("__wasm_epi_ssp384"
-     (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp)) (i64 384) (op 124) (gset (xa-be-wasm-g-ssp)))))
+     (list nil (xa-be-wasm-asm nil (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-ssp-unit mc)) (op 124) (gset (xa-be-wasm-g-ssp)))))
     ("__wasm_ld32" (xa-be-wasm-ld-k-body 0 4 52 2 mc))
     ("__wasm_ld32_o" (xa-be-wasm-ld-o-body 4 52 2 mc))
     ("__wasm_st32" (xa-be-wasm-st-k-body 0 4 62 2 mc))
@@ -1660,14 +1661,15 @@
                           (xa-air-blk-attrs b))))))))))))
 
 ;; Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
-(def- xa-be-wasm-diet-guards-fn (fn dm dbg-p)
+(def- xa-be-wasm-diet-guards-fn (fn dm dbg-p hs)
   (let* ((blks0 (xa-air-fn-blocks fn))
-         (nb0 (xa-air-v-nblks blks0)))
+         (nb0 (xa-air-v-nblks blks0))
+         (hot-p (or (and (not (null hs)) (not (null (get hs (xa-air-fn-name fn))))) (xa-be-wasm-fn-hot-p fn))))
     (if (fx<= nb0 0)
       fn
-      (let* ((sc (xa-be-wasm-gd-scan-blks blks0 0 nb0 (map) (map)))
+      (let* ((sc (if hot-p nil (xa-be-wasm-gd-scan-blks blks0 0 nb0 (map) (map))))
              (vt0 (let ((v (xa-air-fn-valtbl fn))) (if (null v) (map) v)))
-             (ol (xa-be-wasm-gd-outline-blks blks0 0 nb0 (car sc) (cdr sc) dm vt0 0 nil))
+             (ol (if hot-p (list blks0 vt0 0) (xa-be-wasm-gd-outline-blks blks0 0 nb0 (car sc) (cdr sc) dm vt0 0 nil)))
              (blks1 (nth 0 ol))
              (vt1 (nth 1 ol))
              (entry (xa-air-blk-name (xa-air-v-blk-at blks1 0)))
@@ -1678,9 +1680,9 @@
              (rcfg (xa-be-wasm-build-reach-cfg blks2 0 nb0 reach (nth 3 st) (map) (map) (map)))
              (blks3 (xa-be-wasm-gd-prune-merge blks2 0 nb0 entry reach (nth 2 st) (nth 0 rcfg) (map) (map) nil))
              (nb3 (xa-air-v-nblks blks3))
-             (sc3 (xa-be-wasm-gd-scan-blks blks3 0 nb3 (map) (map)))
-             (in3 (xa-be-wasm-gd-pred-counts blks3 0 nb3 (map)))
-             (m2r (xa-be-wasm-gd-match2-blks blks3 0 nb3 entry (car sc3) (cdr sc3) in3 vt1 0 nil))
+             (sc3 (if hot-p nil (xa-be-wasm-gd-scan-blks blks3 0 nb3 (map) (map))))
+             (in3 (if hot-p nil (xa-be-wasm-gd-pred-counts blks3 0 nb3 (map))))
+             (m2r (if hot-p (list blks3 vt1 0) (xa-be-wasm-gd-match2-blks blks3 0 nb3 entry (car sc3) (cdr sc3) in3 vt1 0 nil)))
              (blks4 (nth 0 m2r)))
         (->>
           (if (fx= (nth 2 m2r) 0) blks4
@@ -1692,14 +1694,16 @@
           (xa-air-opt-rebuild-fn fn))))))
 
 ;; Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
-(def- xa-be-wasm-diet-guards-fns (fns dm dbg-p acc)
+(def- xa-be-wasm-diet-guards-fns (fns dm dbg-p hs acc)
   (if (null fns)
     (reverse acc)
-    (xa-be-wasm-diet-guards-fns (cdr fns) dm dbg-p (cons (xa-be-wasm-diet-guards-fn (car fns) dm dbg-p) acc))))
+    (xa-be-wasm-diet-guards-fns (cdr fns) dm dbg-p hs (cons (xa-be-wasm-diet-guards-fn (car fns) dm dbg-p hs) acc))))
 
 ;; Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 (def xa-be-wasm-diet-guards-mod (lmod dm dbg-p)
-  (let* ((fns1 (xa-be-wasm-diet-guards-fns (xa-air-mod-funcs lmod) dm dbg-p nil))
+  (let* ((fns0 (xa-air-mod-funcs lmod))
+         (hs (xa-be-wasm-build-hot-set fns0))
+         (fns1 (xa-be-wasm-diet-guards-fns fns0 dm dbg-p hs nil))
          (eng (map))
          (if1 (xa-be-wasm-imm-ret-round fns1 (map) (map) eng))
          (if2 (xa-be-wasm-imm-ret-round fns1 if1 if1 eng))

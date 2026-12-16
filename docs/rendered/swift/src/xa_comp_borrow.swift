@@ -3191,7 +3191,6 @@ private func xaAirPtwRootAnalyze(_ fn: Any?, _ allNames: Any?, _ env: Any?) -> A
     let elig = (nb >= 2 &&
         (xaAirVHasAttrP(at, "loop-opt")) != nil &&
         !((xaAirVHasAttrP(at, "opt-size")) != nil) &&
-        !((xaAirVHasAttrP(at, "wasm-compact")) != nil) &&
         !((xaAirVHasAttrP(at, "entry")) != nil) &&
         !((xaAirVHasAttrP(at, "acr-preempt")) != nil) &&
         !((xaAirVHasAttrP(at, "wproof-calls")) != nil) &&

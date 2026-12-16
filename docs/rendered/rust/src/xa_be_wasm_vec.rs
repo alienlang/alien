@@ -817,7 +817,7 @@ pub fn xa_be_wasm_layout_data_shaken(pre_recs: Val, nimp: Val, export_fidxs: Val
     let oob_fidx = xa_be_wasm_fidx("rt_wasm_oob_trap", mc3);
     let sr = xa_be_wasm_scan_recs(pre_recs, nimp, oob_fidx, HashMap::new(), HashMap::new(), HashMap::new());
     let rt_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(bclo_refs)), None, None, None, None, None);
-    let owndata = xa_be_wasm_own_data();
+    let owndata = xa_be_wasm_own_data(mc3);
     let d7 = xa_be_wasm_build_d7(mod_, mc3.get("live-bigs"), mc3.get("live-quos"), mc3.get("live-syms"), mc3.get("qs-bss"), mc3.get("qs-data"));
     let raw_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod_))), None, None, None, None, None);
     let base_ref = {
@@ -832,7 +832,7 @@ pub fn xa_be_wasm_layout_data_shaken(pre_recs: Val, nimp: Val, export_fidxs: Val
     let tail_rev = xa_be_wasm_build_tail_rev(mod_, ref_final);
     let rtdata = xa_be_wasm_flatten_live_blks(rt_blks, ref_final, None);
     let raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, None);
-    let own_kept = if al_truthy(&(mc3b.get("mcu-nogc"))) {
+    let own_kept = if (al_truthy(&(mc3b.get("mcu-nogc"))) || al_truthy(&(xa_be_wasm_o(mc3b, "compact")))) {
         xa_be_wasm_shake_own_data(owndata, ref_final, pairp(mc3b.get("thunk-ord")), None)
     } else {
         owndata
@@ -852,11 +852,13 @@ pub fn xa_be_wasm_layout_data_shaken(pre_recs: Val, nimp: Val, export_fidxs: Val
     let daliases = tail(dd);
     let base = xa_be_wasm_data_base(mc3b);
     let p1 = xa_be_wasm_data_pass1(data_all, base, HashMap::new());
-    let ffi_base = xa_be_wasm_align(
-        (if al_truthy(&(mc3b.get("mcu-nogc"))) { al_wrap((head(p1) + 4096)) } else { head(p1) }),
-        65536
-    );
-    let ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b));
+    let compact_p = ((!al_truthy(&(mc3b.get("mcu-nogc")))) && (!((xa_be_wasm_o(mc3b, "compact")).is_none())));
+    let ffi_base = (if al_truthy(&(mc3b.get("mcu-nogc"))) { xa_be_wasm_align(al_wrap((head(p1) + 4096)), 65536) } else { (if al_truthy(&(compact_p)) { xa_be_wasm_align(head(p1), 64) } else { xa_be_wasm_align(head(p1), 65536) }) });
+    let ffi_limit = if al_truthy(&(compact_p)) {
+        xa_be_wasm_align(al_wrap((ffi_base + 1024)), 65536)
+    } else {
+        (ffi_base + xa_be_wasm_ffi_size(mc3b))
+    };
     let mmap_base = ffi_limit;
     let amap0 = xa_be_wasm_apply_aliases(map_keys(daliases), daliases, tail(p1));
     let amap = {
@@ -1153,10 +1155,19 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
                 (nm == "rt_b_sym") ||
                 (nm == "rt_str_range_to_sym") ||
                 (nm == "rt_b_slice_to_symbol") ||
+                (nm == "rt_b_xa_try") ||
+                (nm == "rt_clo_xa_try") ||
                 al_truthy(&(xa_be_wasm_str_has_p(nm, "parse_lisp"))) ||
                 (nm == "rt_b_format_program") ||
                 al_truthy(&(xa_be_wasm_str_has_p(nm, "wire_dec")))) {
-            map_put(m0, "uses-syms", true)
+            {
+                let ms = map_put(m0, "uses-syms", true);
+                if ((nm == "rt_b_xa_try") || (nm == "rt_clo_xa_try")) {
+                    map_put(map_put(ms, "uses-try", true), "uses-heap", true)
+                } else {
+                    ms
+                }
+            }
         } else {
             m0
         };
@@ -2945,19 +2956,23 @@ pub fn xa_be_wasm_mcu_cand_p(td: Val, lib_p: Val, caps: Val, exps: Val, exts: Va
     }
 }
 
-/// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+/// Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 pub fn xa_be_wasm_shadow_lo_mc(mc: Val) -> Val {
     if al_truthy(&(mc.get("mcu-nogc"))) {
         8192
+    } else if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
+        79872
     } else {
         xa_be_wasm_shadow_lo()
     }
 }
 
-/// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+/// Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 pub fn xa_be_wasm_shadow_soft_mc(mc: Val) -> Val {
     if al_truthy(&(mc.get("mcu-nogc"))) {
         12288
+    } else if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
+        83968
     } else {
         xa_be_wasm_shadow_soft()
     }
@@ -3577,7 +3592,7 @@ pub fn xa_be_wasm_lasterr_append_vec(lsrc: Val, ln: Val, lt: Val, mc: Val, acc: 
     xa_be_wasm_asm(
         xa_be_wasm_buf_append(
             xa_be_wasm_lasterr(mc),
-            4095,
+            al_wrap((xa_be_wasm_lasterr_cap(mc) - 1)),
             scr24,
             lsrc,
             ln,
@@ -4228,7 +4243,9 @@ pub fn xa_be_wasm_init_ffi_arena(mc: Val, acc: Val) -> Val {
             xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
             mem(55, 3, 0),
             xa_be_wasm_addr32("rt_wasm_ffi_base", 16),
-            i64((xa_be_wasm_ffi_size(mc) - 16)),
+            xa_be_wasm_addr64("rt_wasm_ffi_limit", 0),
+            xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
+            op(125),
             mem(55, 3, 8)
         )
     }

@@ -215,7 +215,7 @@ def xa_air_h2l_st_o2_p(st):
 # Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 def xa_air_h2l_st_sz_p(st):
     v = st[5][14]
-    return (al_eq(v, sym("size")) or al_eq(v, sym("size-wasm")))
+    return (al_eq(v, sym("size")) or (al_eq(v, sym("size-wasm")) or al_eq(v, sym("size-wasm-o2"))))
 
 # Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 def xa_air_h2l_st_set_o2(st, o2_p):
@@ -1309,19 +1309,22 @@ def xa_air_h2l_emit_packed_set_direct(ek, args, dst, st):
 def xa_air_h2l_tvec_ref_sz_p(ek, rtn, known, inb, attrs, dst, st):
     return (
         (
+            al_bool((not (al_truthy(xa_air_h2l_st_sz_wasm_o2_p(st)) and al_truthy(known) and (not al_eq(ek, sym("i64")))))) and
             (
-                (al_bool((not al_truthy(known))) and al_equal(rtn, "rt_b_at")) or
                 (
-                    al_bool((not al_truthy(xa_air_h2l_tvec_float_p(ek)))) and
+                    (al_bool((not al_truthy(known))) and al_equal(rtn, "rt_b_at")) or
                     (
-                        al_bool((xa_air_v_get_attr(attrs, "fxuse") is None)) and
-                        (al_bool((not al_truthy(known))) or (al_bool((not al_truthy(inb))) or al_eq(ek, sym("i64"))))
+                        al_bool((not al_truthy(xa_air_h2l_tvec_float_p(ek)))) and
+                        (
+                            al_bool((xa_air_v_get_attr(attrs, "fxuse") is None)) and
+                            (al_bool((not al_truthy(known))) or (al_bool((not al_truthy(inb))) or al_eq(ek, sym("i64"))))
+                        )
                     )
+                ) and
+                (
+                    al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st))))) and
+                    al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st)))))
                 )
-            ) and
-            (
-                al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st))))) and
-                al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st)))))
             )
         )
         if al_truthy(xa_air_h2l_st_sz_p(st))

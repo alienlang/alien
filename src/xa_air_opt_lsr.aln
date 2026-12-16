@@ -2095,7 +2095,7 @@
 ;; non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = umulh(a, m) [>> s]
 ;; (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
 ;; in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
-(def xa-air-opt-kd-div-rw (ins opstr drw)
+(def xa-air-opt-kd-div-rw-tgt (ins opstr drw wasm-p)
   (let* ((dsts (xa-air-inst-dsts ins))
          (args (xa-air-inst-args ins))
          (src (xa-air-inst-src ins))
@@ -2103,7 +2103,8 @@
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
          (xmax (nth 3 drw))
          (d (nth 4 drw))
-         (mg (if (and (nth 5 drw) (numberp d) (not (f64p d)) (>= d 3) (fx< (xa-air-opt-u64-pow2-exp d) 1)
+         ;; On Wasm32, native 1-byte i64.div_u/rem_u is ~30x faster than software call $rt_wasm_umulh.
+         (mg (if (and (not wasm-p) (nth 5 drw) (numberp d) (not (f64p d)) (>= d 3) (fx< (xa-air-opt-u64-pow2-exp d) 1)
                       (numberp xmax) (not (f64p xmax)) (>= xmax d))
                (xa-air-opt-kd-umagic d xmax 0 18446744073709551616)
                nil)))

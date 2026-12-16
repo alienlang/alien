@@ -6083,7 +6083,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   const auto blkidx0 = xa_air_fn_blkidx(fn);
   const auto nb = al_len(blocks0);
   const auto has_hnd = al_if((nb <= int64_t{1}), [&]() { return nullptr; }, [&]() { return xa_air_opt_has_handler_p(blocks0, int64_t{0}, nb); });
-  const auto sr = xa_air_opt_l_sr_with_rpo_opt(blocks0, valtbl0, blkidx0, has_hnd);
+  const auto wp = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "tgt-wasm");
+  const auto sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blocks0, valtbl0, blkidx0, has_hnd, wp);
   const auto sr_blks = al_nth(int64_t{0}, sr);
   const auto sr_chg = al_nth(int64_t{1}, sr);
   const auto sr_rr = al_nth(int64_t{2}, sr);

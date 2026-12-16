@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_dbp_mark_ops/2, xa_air_dbp_mark_facts/2, xa_air_dbp_filter/3, xa_air_opt_drop_dead_bp_fn/1, xa_air_uiv_in_edges/6, xa_air_uiv_set_nth/4, xa_air_uiv_fact_refs/5, xa_air_uiv_find_vbits/4, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_shake_mod_data/1]).
+-export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt_tgt/5, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_dbp_mark_ops/2, xa_air_dbp_mark_facts/2, xa_air_dbp_filter/3, xa_air_opt_drop_dead_bp_fn/1, xa_air_uiv_in_edges/6, xa_air_uiv_set_nth/4, xa_air_uiv_fact_refs/5, xa_air_uiv_find_vbits/4, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_shake_mod_data/1]).
 
 %% Tag-0 & constant-i64 helpers
 %% Checks whether an i64 operand is provably a multiple of 8 (low 3 tag bits == 0) for tag0/mask optimizations.
@@ -2664,28 +2664,52 @@ xa_air_opt_l_sr_unsigned_divrem(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M,
                                 true
                             )
                     end;
-                    false -> Acc0 = case al_truthy(Chg) of
-                        true -> Acc;
-                        false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
-                    end,
-                    Sr = xa_air_opt_l_emit_udivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
-                    xa_air_opt_l_sr_insts(
-                        Insts,
-                        al_wrap((I + 1)),
-                        N,
-                        Valtbl,
-                        Blocks,
-                        Tag0M,
-                        Ci64M,
-                        Cb1M,
-                        NotB1M,
-                        DefM,
-                        Subst,
-                        Ext1,
-                        al_cdr(Sr),
-                        al_car(Sr),
-                        true
-                    )
+                    false -> case (al_truthy(maps:get("?tgt-wasm", Tag0M, nil)) andalso (xa_air_opt_u64_pow2_exp(D) < 1)) of
+                        true -> A1_1 = case al_truthy(xa_air_opt_tags_has_p(Attrs, "nz")) of
+                            true -> Attrs;
+                            false -> xa_air_opt_attrs_set(Attrs, "nz", true)
+                        end,
+                        Nins_3 = xa_air_mk_inst(Dsts, Opstr, [A0, ['imm-i', D]], Facts, Isrc, A1_1),
+                        xa_air_opt_l_sr_insts(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            Valtbl,
+                            Blocks,
+                            Tag0M,
+                            Ci64M,
+                            Cb1M,
+                            NotB1M,
+                            DefM,
+                            Subst,
+                            Ext1,
+                            TmpId,
+                            xa_air_opt_l_sr_acc(Insts, I, Nins_3, Acc, Chg, true),
+                            true
+                        );
+                        false -> Acc0 = case al_truthy(Chg) of
+                            true -> Acc;
+                            false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                        end,
+                        Sr = xa_air_opt_l_emit_udivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
+                        xa_air_opt_l_sr_insts(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            Valtbl,
+                            Blocks,
+                            Tag0M,
+                            Ci64M,
+                            Cb1M,
+                            NotB1M,
+                            DefM,
+                            Subst,
+                            Ext1,
+                            al_cdr(Sr),
+                            al_car(Sr),
+                            true
+                        )
+                    end
                 end
             end
         end
@@ -2809,28 +2833,52 @@ xa_air_opt_l_sr_signed_divrem(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, N
                             true
                         )
                 end;
-                false -> Acc0 = case al_truthy(Chg) of
-                    true -> Acc;
-                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
-                end,
-                Sr = xa_air_opt_l_emit_sdivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
-                xa_air_opt_l_sr_insts(
-                    Insts,
-                    al_wrap((I + 1)),
-                    N,
-                    Valtbl,
-                    Blocks,
-                    Tag0M,
-                    Ci64M,
-                    Cb1M,
-                    NotB1M,
-                    DefM,
-                    Subst,
-                    Ext1,
-                    al_cdr(Sr),
-                    al_car(Sr),
-                    true
-                )
+                false -> case (al_truthy(maps:get("?tgt-wasm", Tag0M, nil)) andalso (xa_air_opt_u64_pow2_exp(D) < 1)) of
+                    true -> A1_1 = case al_truthy(xa_air_opt_tags_has_p(Attrs, "nz")) of
+                        true -> Attrs;
+                        false -> xa_air_opt_attrs_set(Attrs, "nz", true)
+                    end,
+                    Nins_3 = xa_air_mk_inst(Dsts, Opstr, [A0, ['imm-i', D]], Facts, Isrc, A1_1),
+                    xa_air_opt_l_sr_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Valtbl,
+                        Blocks,
+                        Tag0M,
+                        Ci64M,
+                        Cb1M,
+                        NotB1M,
+                        DefM,
+                        Subst,
+                        Ext1,
+                        TmpId,
+                        xa_air_opt_l_sr_acc(Insts, I, Nins_3, Acc, Chg, true),
+                        true
+                    );
+                    false -> Acc0 = case al_truthy(Chg) of
+                        true -> Acc;
+                        false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                    end,
+                    Sr = xa_air_opt_l_emit_sdivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
+                    xa_air_opt_l_sr_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Valtbl,
+                        Blocks,
+                        Tag0M,
+                        Ci64M,
+                        Cb1M,
+                        NotB1M,
+                        DefM,
+                        Subst,
+                        Ext1,
+                        al_cdr(Sr),
+                        al_car(Sr),
+                        true
+                    )
+                end
             end
         end
     end.
@@ -4302,9 +4350,9 @@ xa_air_opt_l_sr_rpo_loop(Rpo, Blocks, Valtbl, Tag0M, Ci64M, Cb1M, NotB1M, DefM, 
             )
     end.
 
-%% Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
+%% Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
 %% Returns (blocks changed rpo-pair has-hcase).
-xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
+xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks, Valtbl, Blkidx, HasHnd, WasmP) ->
     Nb = al_len(Blocks),
     case (Nb =< 0) of
         true -> [Blocks, nil, nil, nil];
@@ -4314,7 +4362,26 @@ xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
                 false -> xa_air_opt_blks_rpo_opt(Blocks, Blkidx, HasHnd)
             end,
             Rpo = al_car(RpoPair),
-            Rr = xa_air_opt_l_sr_rpo_loop(Rpo, Blocks, Valtbl, #{}, #{}, #{}, #{}, #{}, #{}, #{}, 0, #{}, nil, nil),
+            T0Init = case al_truthy(WasmP) of
+                true -> al_put(#{}, "?tgt-wasm", true);
+                false -> #{}
+            end,
+            Rr = xa_air_opt_l_sr_rpo_loop(
+                Rpo,
+                Blocks,
+                Valtbl,
+                T0Init,
+                #{},
+                #{},
+                #{},
+                #{},
+                #{},
+                #{},
+                0,
+                #{},
+                nil,
+                nil
+            ),
             Subst = al_nth(0, Rr),
             BlksM = al_nth(1, Rr),
             CfgChg = al_nth(2, Rr),
@@ -4343,6 +4410,9 @@ xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
             end
     end.
 
+xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
+    xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks, Valtbl, Blkidx, HasHnd, nil).
+
 %% Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
 xa_air_opt_l_sr_with_rpo(Blocks, Valtbl, Blkidx) ->
     Nb = al_len(Blocks),
@@ -4363,10 +4433,22 @@ xa_air_opt_l_sr_core(Blocks, Valtbl, Blkidx) ->
 
 %% Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
 xa_air_opt_l_sr(Fn) ->
-    Sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(Fn), xa_air_fn_valtbl(Fn), xa_air_fn_blkidx(Fn)),
-    case al_null(al_cdr(Sr)) of
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blks),
+    Wp = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "tgt-wasm"),
+    Sr = xa_air_opt_l_sr_with_rpo_opt_tgt(
+        Blks,
+        xa_air_fn_valtbl(Fn),
+        xa_air_fn_blkidx(Fn),
+        case (Nb =< 1) of
+            true -> nil;
+            false -> xa_air_opt_has_handler_p(Blks, 0, Nb)
+        end,
+        Wp
+    ),
+    case al_null(al_nth(1, Sr)) of
         true -> Fn;
-        false -> xa_air_opt_rebuild_fn(Fn, al_car(Sr))
+        false -> xa_air_opt_rebuild_fn(Fn, al_nth(0, Sr))
     end.
 
 %% True when some entry block parameter of `ps` has type `"val"`.
@@ -4403,15 +4485,11 @@ xa_air_pwf_ptw_elig_p(Fn) ->
                                                         true ->
                                                             case (not al_truthy(xa_air_v_has_attr_p(At, "opt-size"))) of
                                                                 true ->
-                                                                    case (not al_truthy(xa_air_v_has_attr_p(At, "wasm-compact"))) of
+                                                                    case (not al_truthy(xa_air_ptw_forbid_attr_p(Fn))) of
                                                                         true ->
-                                                                            case (not al_truthy(xa_air_ptw_forbid_attr_p(Fn))) of
+                                                                            case (not ((Nl >= 5) andalso al_truthy(string_eq_at(Nm, al_wrap((Nl - 5)), "__pwf")))) of
                                                                                 true ->
-                                                                                    case (not ((Nl >= 5) andalso al_truthy(string_eq_at(Nm, al_wrap((Nl - 5)), "__pwf")))) of
-                                                                                        true ->
-                                                                                            xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at(Bs, 0)));
-                                                                                        false -> nil
-                                                                                    end;
+                                                                                    xa_air_pwf_ptw_val_param_p(xa_air_blk_params(al_at(Bs, 0)));
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil
@@ -4436,7 +4514,7 @@ xa_air_pwf_ptw_elig_p(Fn) ->
 %% Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
 %% Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 % local
-xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs) ->
+xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs, WcP) ->
     case (I >= N) of
         true -> al_cons(Fb, Cs);
         false ->
@@ -4444,7 +4522,11 @@ xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs) ->
             Op = xa_air_pwf_op(Ins),
             Args = xa_air_inst_args(Ins),
             case (Op =:= "call.rt") of
-                true -> K = xa_air_pwf_rt_kind(xa_air_v_callee_name(Args)),
+                true -> Cn = xa_air_v_callee_name(Args),
+                K = case (al_truthy(WcP) andalso (Cn =:= "rt_fbip_i64_vec_set")) of
+                    true -> nil;
+                    false -> xa_air_pwf_rt_kind(Cn)
+                end,
                 Fb1 = case (Fb < 0) of
                     true -> Fb;
                     false -> case (K =:= nil orelse K =:= []) of
@@ -4455,33 +4537,34 @@ xa_air_pwf_ptw_scan_insts(Insts, I, N, Fb, Cs) ->
                         end
                     end
                 end,
-                xa_air_pwf_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Fb1, Cs);
+                xa_air_pwf_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Fb1, Cs, WcP);
                 false -> case (al_truthy(xa_air_v_call_op_p(Op)) orelse (Op =:= "h.clo.new")) of
-                    true -> Cn = xa_air_v_callee_name(Args),
+                    true -> Cn_1 = xa_air_v_callee_name(Args),
                     xa_air_pwf_ptw_scan_insts(
                         Insts,
                         al_wrap((I + 1)),
                         N,
                         Fb,
-                        case is_list(Cn) of
-                            true -> al_cons(Cn, Cs);
+                        case is_list(Cn_1) of
+                            true -> al_cons(Cn_1, Cs);
                             false -> Cs
-                        end
+                        end,
+                        WcP
                     );
-                    false -> xa_air_pwf_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Fb, Cs)
+                    false -> xa_air_pwf_ptw_scan_insts(Insts, al_wrap((I + 1)), N, Fb, Cs, WcP)
                 end
             end
     end.
 
 %% Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 % local
-xa_air_pwf_ptw_scan_blks(Blks, B, Nb, Fb, Cs) ->
+xa_air_pwf_ptw_scan_blks(Blks, B, Nb, Fb, Cs, WcP) ->
     case (B >= Nb) of
         true -> al_cons(Fb, Cs);
         false ->
             Blk = al_at(Blks, B),
             Ins = xa_air_blk_insts(Blk),
-            Ir = xa_air_pwf_ptw_scan_insts(Ins, 0, xa_air_v_ninsts(Ins), Fb, Cs),
+            Ir = xa_air_pwf_ptw_scan_insts(Ins, 0, xa_air_v_ninsts(Ins), Fb, Cs, WcP),
             Term = xa_air_blk_term(Blk),
             Cn = case ((not (Term =:= nil orelse Term =:= [])) andalso
                 al_truthy(xa_air_v_call_op_p(al_str(xa_air_term_op(Term))))) of
@@ -4496,7 +4579,8 @@ xa_air_pwf_ptw_scan_blks(Blks, B, Nb, Fb, Cs) ->
                 case is_list(Cn) of
                     true -> al_cons(Cn, al_cdr(Ir));
                     false -> al_cdr(Ir)
-                end
+                end,
+                WcP
             )
     end.
 
@@ -4531,7 +4615,8 @@ xa_air_pwf_ptw_scan_all(Fns, AllM, Rev, Seeds) ->
                 true -> xa_air_pwf_ptw_scan_all(al_cdr(Fns), Am, Rev, Seeds);
                 false ->
                     Bs = xa_air_fn_blocks(Fn),
-                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, al_len(Bs), 0, nil),
+                    WcP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact"),
+                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, al_len(Bs), 0, nil, WcP),
                     Fb = al_car(Sr),
                     IsSeed = case (Fb < 0) of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -4678,7 +4763,14 @@ xa_air_pwf_ptw_chained(Fns, Twm, Acc) ->
                         end
                     );
                 false ->
-                    Sr = xa_air_pwf_ptw_scan_blks(Bs, 0, Nb, 0, nil),
+                    Sr = xa_air_pwf_ptw_scan_blks(
+                        Bs,
+                        0,
+                        Nb,
+                        0,
+                        nil,
+                        xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact")
+                    ),
                     xa_air_pwf_ptw_chained(al_cdr(Fns), Twm, xa_air_pwf_ptw_mark_cs(al_cdr(Sr), Nm, Twm, Acc))
             end
     end.

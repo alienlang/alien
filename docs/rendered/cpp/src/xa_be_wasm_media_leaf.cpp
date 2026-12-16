@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 149 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -435,6 +435,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 
 [[nodiscard]] AlVal xa_be_wasm_dm_eq_br(auto blk, auto lhs, auto imm, auto uc);
+[[nodiscard]] AlVal xa_be_wasm_hot_rec_callees(auto fns, auto acc);
+[[nodiscard]] AlVal xa_be_wasm_hot_set_loop(auto fns, auto rc, auto acc);
+[[nodiscard]] AlVal xa_be_wasm_fn_hot_p(auto fn);
 [[nodiscard]] AlVal xa_be_wasm_ovf_fast(auto ins, auto kind, auto fx, auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_vlh_guard_specs(auto specs, auto iv_op, auto fx, auto mc, auto acc);
 
@@ -5074,7 +5077,426 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
+/// True when any successor in `succs` branches backward (`bidx[s] <= bi`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_any_back_p(auto succs, auto bi, auto bidx) {
+  if (al_is_null(succs)) {
+    return nullptr;
+  } else {
+    const auto ti = al_get(bidx, al_head(succs));
+    if (al_is_int(ti) && (ti <= bi)) {
+      return true;
+    } else {
+      return xa_be_wasm_any_back_p(al_tail(succs), bi, bidx);
+    }
+  }
+}
+
+/// True when any instruction in `insts[ii..ni)` directly calls `fnm`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_any_self_call_p(auto insts, auto ii, auto ni, auto fnm) {
+  if (ii >= ni) {
+    return nullptr;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, ii);
+    const auto op = al_str(xa_air_inst_op(ins));
+    if ((al_equal(op, "call") || al_equal(op, "call.u")) &&
+      al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), fnm)) {
+      return true;
+    } else {
+      return xa_be_wasm_any_self_call_p(insts, al_fx_add(ii, int64_t{1}), ni, fnm);
+    }
+  }
+}
+
+/// Build block-name -> index map for `blks[i..nb)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_fn_bidx(auto blks, auto i, auto nb, auto acc) {
+  if (i >= nb) {
+    return acc;
+  } else {
+    return xa_be_wasm_fn_bidx(
+      blks,
+      al_fx_add(i, int64_t{1}),
+      nb,
+      al_put(acc, xa_air_blk_name(xa_air_v_blk_at(blks, i)), i)
+    );
+  }
+}
+
+/// True when `fn` contains a loop back-edge or direct self-call/tailcall (hot compute kernel; skip compact outlining).
+// local
+[[nodiscard]] AlVal xa_be_wasm_fn_hot_blk_p(auto blks, auto bi, auto nb, auto fnm, auto bidx) {
+  if (bi >= nb) {
+    return nullptr;
+  } else {
+    const auto b = xa_air_v_blk_at(blks, bi);
+    const auto tm = xa_air_blk_term(b);
+    const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
+    const auto targs = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
+    const auto self_tm = ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) &&
+      al_equal(xa_air_v_callee_name(targs), fnm));
+    const auto insts = xa_air_blk_insts(b);
+    if (al_truthy(self_tm) ||
+      al_truthy(xa_be_wasm_any_back_p(xa_be_wasm_term_succs(tm), bi, bidx)) ||
+      al_truthy(xa_be_wasm_any_self_call_p(insts, int64_t{0}, xa_air_v_ninsts(insts), fnm))) {
+      return true;
+    } else {
+      return xa_be_wasm_fn_hot_blk_p(blks, al_fx_add(bi, int64_t{1}), nb, fnm, bidx);
+    }
+  }
+}
+
+/// True when `fn` is a compiler-specialized packed-vector kernel (`*__pwf`) or a tight user loop / self-recursive
+/// kernel (`<= 10` blocks, non-`rt_*`) whose fast paths stay inline even under `--wasm-compact`.
+[[nodiscard]] AlVal xa_be_wasm_fn_pwf_p(auto nm) {
+  return ((al_len(nm) >= int64_t{5}) &&
+    al_string_eq_at(nm, al_fx_sub(al_len(nm), int64_t{5}), "__pwf"));
+}
+
+/// True when any non-cold block contains an allocation or runtime/indirect call. When `allow-ucall` is nil,
+/// non-self user calls also disqualify the function (used for larger `> 10`-block orchestration loops).
+// local
+[[nodiscard]] AlVal xa_be_wasm_insts_has_alloc_or_call_p(auto insts, auto i, auto ni, auto fnm, auto allow_ucall) {
+  if (i >= ni) {
+    return nullptr;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    if (al_equal(op, "l.alloc") ||
+      al_equal(op, "l.alloc.nur") ||
+      al_equal(op, "call.ind") ||
+      al_equal(op, "call.clo")) {
+      return true;
+    } else if (al_equal(op, "call.rt")) {
+      const auto cn = xa_air_v_callee_name(xa_air_inst_args(ins));
+      if (al_equal(cn, "rt_w1d_vec_writable") || al_equal(cn, "rt_w1d_in_nursery")) {
+        return xa_be_wasm_insts_has_alloc_or_call_p(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          ni,
+          fnm,
+          allow_ucall
+        );
+      } else {
+        return true;
+      }
+    } else if (al_equal(op, "call") || al_equal(op, "call.u")) {
+      if (al_truthy(allow_ucall) || al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), fnm)) {
+        return xa_be_wasm_insts_has_alloc_or_call_p(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          ni,
+          fnm,
+          allow_ucall
+        );
+      } else {
+        return true;
+      }
+    } else {
+      return xa_be_wasm_insts_has_alloc_or_call_p(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        ni,
+        fnm,
+        allow_ucall
+      );
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_blks_has_alloc_p(auto blks, auto bi, auto nb, auto fnm, auto allow_ucall) {
+  if (bi >= nb) {
+    return nullptr;
+  } else {
+    const auto blk = xa_air_v_blk_at(blks, bi);
+    const auto insts = xa_air_blk_insts(blk);
+    if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")))) &&
+      al_truthy(xa_be_wasm_insts_has_alloc_or_call_p(
+        insts,
+        int64_t{0},
+        xa_air_v_ninsts(insts),
+        fnm,
+        allow_ucall
+      ))) {
+      return true;
+    } else {
+      return xa_be_wasm_blks_has_alloc_p(blks, al_fx_add(bi, int64_t{1}), nb, fnm, allow_ucall);
+    }
+  }
+}
+
+/// Collect direct user callees of `blks` into set `acc` (used to promote small 0-user-call helpers called by hot
+/// self-recursive functions, such as `move-top` in Towers).
+// local
+[[nodiscard]] AlVal xa_be_wasm_collect_ucalls_insts(auto insts, auto i, auto ni, auto acc) {
+  if (i >= ni) {
+    return acc;
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    return xa_be_wasm_collect_ucalls_insts(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      ni,
+      al_if((al_equal(op, "call") || al_equal(op, "call.u")), [&]() { return al_put(acc, xa_air_v_callee_name(xa_air_inst_args(ins)), true); }, [&]() { return acc; })
+    );
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_collect_ucalls_blks(auto blks, auto bi, auto nb, auto acc) {
+  if (bi >= nb) {
+    return acc;
+  } else {
+    const auto b = xa_air_v_blk_at(blks, bi);
+    const auto insts = xa_air_blk_insts(b);
+    const auto a1 = xa_be_wasm_collect_ucalls_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), acc);
+    const auto tm = xa_air_blk_term(b);
+    const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
+    return xa_be_wasm_collect_ucalls_blks(
+      blks,
+      al_fx_add(bi, int64_t{1}),
+      nb,
+      al_if((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")), [&]() { return al_put(a1, xa_air_v_callee_name(xa_air_term_args(tm)), true); }, [&]() { return a1; })
+    );
+  }
+}
+
+/// True when `blks` makes zero direct/indirect user calls (only local ops / runtime allocs).
+// local
+[[nodiscard]] AlVal xa_be_wasm_blks_no_ucall_p(auto blks, auto bi, auto nb) {
+  if (bi >= nb) {
+    return true;
+  } else {
+    const auto b = xa_air_v_blk_at(blks, bi);
+    const auto cs = xa_be_wasm_collect_ucalls_blks(
+      xa_air_list_to_vec(al_list(b)),
+      int64_t{0},
+      int64_t{1},
+      AlMap{}
+    );
+    if (al_len(cs) > int64_t{0}) {
+      return nullptr;
+    } else {
+      return xa_be_wasm_blks_no_ucall_p(blks, al_fx_add(bi, int64_t{1}), nb);
+    }
+  }
+}
+
+/// True when `fn` makes a direct non-tail recursive call to itself (`call fnm` / `call.u fnm`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_fn_self_rec_p(auto blks, auto bi, auto nb, auto fnm) {
+  if (bi >= nb) {
+    return nullptr;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
+    if (al_truthy(xa_be_wasm_any_self_call_p(insts, int64_t{0}, xa_air_v_ninsts(insts), fnm))) {
+      return true;
+    } else {
+      return xa_be_wasm_fn_self_rec_p(blks, al_fx_add(bi, int64_t{1}), nb, fnm);
+    }
+  }
+}
+
+/// True when every callee name in map `cs` is already present in `hot-set`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_all_in_set_p(auto ks, auto hs) {
+  if (al_is_null(ks)) {
+    return true;
+  } else if (al_is_null(al_get(hs, al_head(ks)))) {
+    return nullptr;
+  } else {
+    return xa_be_wasm_all_in_set_p(al_tail(ks), hs);
+  }
+}
+
+/// Second pass: promote small (`<= 16`-block) zero-alloc outer loops whose ONLY user callees are already in `hs`
+/// (e.g., `sieve-loop` calling `mark-loop`), without touching DB/orchestration loops calling cold helpers.
+// local
+[[nodiscard]] AlVal xa_be_wasm_hot_outer_loop(auto fns, auto hs, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto nm = xa_air_fn_name(fn);
+    const auto at = xa_air_fn_attrs(fn);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = xa_air_v_nblks(blks);
+    const auto add_p = al_and(
+      al_is_null(al_get(acc, nm)),
+      [&]() -> AlVal {
+        return al_and(
+          (nb > int64_t{0}),
+          [&]() -> AlVal {
+            return al_and(
+              (nb <= int64_t{16}),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_air_opt_licm_tag_p(at, "loop-opt"),
+                  [&]() -> AlVal {
+                    return al_and(
+                      (!((al_len(nm) >= int64_t{3}) && al_string_eq_at(nm, int64_t{0}, "rt_"))),
+                      [&]() -> AlVal {
+                        return al_and(
+                          (!(al_truthy(xa_be_wasm_blks_has_alloc_p(blks, int64_t{0}, nb, nm, true)))),
+                          [&]() -> AlVal {
+                            return al_and(
+                              xa_be_wasm_fn_hot_blk_p(
+                                blks,
+                                int64_t{0},
+                                nb,
+                                nm,
+                                xa_be_wasm_fn_bidx(blks, int64_t{0}, nb, AlMap{})
+                              ),
+                              [&]() -> AlVal {
+                                return [&]() -> AlVal {
+                                  const auto cs = xa_be_wasm_collect_ucalls_blks(blks, int64_t{0}, nb, AlMap{});
+                                  return al_and(
+                                    (al_len(cs) > int64_t{0}),
+                                    [&]() -> AlVal {
+                                      return xa_be_wasm_all_in_set_p(al_map_keys(cs), hs);
+                                    }
+                                  );
+                                }();
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    return xa_be_wasm_hot_outer_loop(
+      al_tail(fns),
+      hs,
+      al_if(al_truthy(add_p), [&]() { return al_put(acc, nm, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Build the module-wide set of hot user function names (`xa-be-wasm-fn-hot-p` plus small 0-user-call leaf helpers
+/// called by self-recursive `-O2` functions and zero-alloc outer loops calling only hot inner kernels).
+[[nodiscard]] AlVal xa_be_wasm_build_hot_set(auto fns) {
+  const auto rec_callees = xa_be_wasm_hot_rec_callees(fns, AlMap{});
+  const auto hs0 = xa_be_wasm_hot_set_loop(fns, rec_callees, AlMap{});
+  return xa_be_wasm_hot_outer_loop(fns, hs0, hs0);
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_hot_rec_callees(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto nm = xa_air_fn_name(fn);
+    const auto at = xa_air_fn_attrs(fn);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = xa_air_v_nblks(blks);
+    return xa_be_wasm_hot_rec_callees(
+      al_tail(fns),
+      [&]() -> AlVal {
+        if ((nb > int64_t{0}) &&
+          (nb <= int64_t{8}) &&
+          al_truthy(xa_air_opt_licm_tag_p(at, "loop-opt")) &&
+          (!((al_len(nm) >= int64_t{3}) && al_string_eq_at(nm, int64_t{0}, "rt_"))) &&
+          al_truthy(xa_be_wasm_fn_self_rec_p(blks, int64_t{0}, nb, nm))) {
+          return xa_be_wasm_collect_ucalls_blks(blks, int64_t{0}, nb, acc);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_hot_set_loop(auto fns, auto rc, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto nm = xa_air_fn_name(fn);
+    const auto at = xa_air_fn_attrs(fn);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = xa_air_v_nblks(blks);
+    const auto is_h = al_or(
+      xa_be_wasm_fn_hot_p(fn),
+      [&]() -> AlVal {
+        return al_and(
+          (!(al_is_null(al_get(rc, nm)))),
+          [&]() -> AlVal {
+            return al_and(
+              (nb > int64_t{0}),
+              [&]() -> AlVal {
+                return al_and(
+                  (nb <= int64_t{24}),
+                  [&]() -> AlVal {
+                    return al_and(
+                      xa_air_opt_licm_tag_p(at, "loop-opt"),
+                      [&]() -> AlVal {
+                        return al_and(
+                          (!((al_len(nm) >= int64_t{3}) && al_string_eq_at(nm, int64_t{0}, "rt_"))),
+                          [&]() -> AlVal {
+                            return xa_be_wasm_blks_no_ucall_p(blks, int64_t{0}, nb);
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    return xa_be_wasm_hot_set_loop(
+      al_tail(fns),
+      rc,
+      al_if(al_truthy(is_h), [&]() { return al_put(acc, nm, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+[[nodiscard]] AlVal xa_be_wasm_fn_hot_p(auto fn) {
+  const auto nm = xa_air_fn_name(fn);
+  const auto at = xa_air_fn_attrs(fn);
+  const auto blks = xa_air_fn_blocks(fn);
+  const auto nb = xa_air_v_nblks(blks);
+  if (nb <= int64_t{0}) {
+    return nullptr;
+  } else if ((al_len(nm) >= int64_t{3}) && al_string_eq_at(nm, int64_t{0}, "rt_")) {
+    return nullptr;
+  } else if (!(al_truthy(xa_air_opt_licm_tag_p(at, "loop-opt")))) {
+    return nullptr;
+  } else if (al_truthy(xa_be_wasm_fn_pwf_p(nm))) {
+    return true;
+  } else if ((nb <= int64_t{5}) && al_truthy(xa_be_wasm_fn_self_rec_p(blks, int64_t{0}, nb, nm))) {
+    return true;
+  } else if (nb > int64_t{16}) {
+    return nullptr;
+  } else if (al_truthy(xa_be_wasm_blks_has_alloc_p(blks, int64_t{0}, nb, nm, nullptr))) {
+    return nullptr;
+  } else {
+    return xa_be_wasm_fn_hot_blk_p(
+      blks,
+      int64_t{0},
+      nb,
+      nm,
+      xa_be_wasm_fn_bidx(blks, int64_t{0}, nb, AlMap{})
+    );
+  }
+}
+
+/// Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns` (skipping tight user loop kernels).
 [[nodiscard]] AlVal xa_be_wasm_diet_diamonds_fns(auto fns, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
@@ -5086,7 +5508,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     return xa_be_wasm_diet_diamonds_fns(
       al_tail(fns),
       al_cons([&]() -> AlVal {
-        if (nb <= int64_t{0}) {
+        if ((nb <= int64_t{0}) || al_truthy(xa_be_wasm_fn_hot_p(fn))) {
           return fn;
         } else {
           const auto dm0 = [&]() -> AlVal {
@@ -7664,7 +8086,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         mc,
         acc
       );
-    } else if (al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc))) {
+    } else if (al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc)) &&
+      (al_truthy(xa_be_wasm_try_noeh_p(mc)) ||
+        al_truthy(al_get(fx, "use-tlim8")) ||
+        al_truthy([&]() -> AlVal {
+          const auto ilb = al_get(fx, "in-loop-blks");
+          return ((!al_is_null(ilb)) && (!(al_is_null(al_get(ilb, bi)))));
+        }()))) {
       const auto ri = xa_be_wasm_addr_inline(
         al_nth(int64_t{1}, args),
         al_nth(int64_t{2}, args),

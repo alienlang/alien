@@ -234,7 +234,7 @@ pub fn xa_air_h2l_st_o2_p(st: Val) -> Val {
 /// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
 pub fn xa_air_h2l_st_sz_p(st: Val) -> Val {
     let v = st[5][14];
-    (al_eq(v, sym("size")) || al_eq(v, sym("size-wasm")))
+    (al_eq(v, sym("size")) || (al_eq(v, sym("size-wasm")) || al_eq(v, sym("size-wasm-o2"))))
 }
 
 /// Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
@@ -1600,19 +1600,24 @@ pub fn xa_air_h2l_emit_packed_set_direct(ek: Val, args: Val, dst: Val, st: Val) 
 pub fn xa_air_h2l_tvec_ref_sz_p(ek: Val, rtn: Val, known: Val, inb: Val, attrs: Val, dst: Val, st: Val) -> Val {
     if al_truthy(&(xa_air_h2l_st_sz_p(st))) {
         (
+            (!(al_truthy(&(xa_air_h2l_st_sz_wasm_o2_p(st))) &&
+                al_truthy(&(known)) &&
+                (!(al_eq(ek, sym("i64")))))) &&
             (
-                ((!al_truthy(&(known))) && (rtn == "rt_b_at")) ||
                 (
-                    (!al_truthy(&(xa_air_h2l_tvec_float_p(ek)))) &&
+                    ((!al_truthy(&(known))) && (rtn == "rt_b_at")) ||
                     (
-                        (xa_air_v_get_attr(attrs, "fxuse")).is_none() &&
-                        ((!al_truthy(&(known))) || ((!al_truthy(&(inb))) || al_eq(ek, sym("i64"))))
+                        (!al_truthy(&(xa_air_h2l_tvec_float_p(ek)))) &&
+                        (
+                            (xa_air_v_get_attr(attrs, "fxuse")).is_none() &&
+                            ((!al_truthy(&(known))) || ((!al_truthy(&(inb))) || al_eq(ek, sym("i64"))))
+                        )
                     )
+                ) &&
+                (
+                    (!(al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st)))))) &&
+                    (!(al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st))))))
                 )
-            ) &&
-            (
-                (!(al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st)))))) &&
-                (!(al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st))))))
             )
         )
     } else {

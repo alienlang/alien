@@ -6811,7 +6811,20 @@ def xa_be_wasm_diet_compact_gc_run():
                     [sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), 0, 0, 0],
                     [sym("tc-store"), sym("remset-count"), 0],
                     [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1]],
-                    [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_ob"), sym("os")]],
+                    [
+                        sym("let"),
+                        [[sym("live_m"), sym("i64"), [sym("-"), sym("new_ob"), sym("os")]]],
+                        [sym("tc-store"), sym("gc-bytes-live"), sym("live_m")],
+                        [
+                            sym("if"),
+                            [
+                                sym("u>"),
+                                sym("live_m"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69968]], 0]
+                            ],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69968]], 0, sym("live_m")]
+                        ]
+                    ],
                     [
                         sym("if"),
                         [
@@ -6838,6 +6851,35 @@ def xa_be_wasm_diet_compact_gc_run():
                             ],
                             [sym("tc-store"), sym("old-alt-start"), 0],
                             [sym("tc-store"), sym("old-alt-end"), 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("u<"), [sym("-"), sym("ne"), sym("ns")], 2097152],
+                            [sym("<="), [sym("tc-load"), sym("gc-minor-cnt")], 4]
+                        ],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("gn0"), sym("i64"), [sym("shl"), [sym("-"), sym("ne"), sym("ns")], 3]],
+                                [sym("gn"), sym("i64"), [sym("if"), [sym("u>"), sym("gn0"), 2097152], 2097152, sym("gn0")]],
+                                [sym("gm"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("gn"), 3, 34, -1, 0]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("and"), [sym(">"), sym("gm"), 0], [sym("u<="), sym("gm"), -4096]],
+                                [
+                                    sym("progn"),
+                                    [sym("sys-void"), sym("munmap"), sym("ns"), [sym("-"), sym("ne"), sym("ns")]],
+                                    [sym("set!"), sym("ns"), sym("gm")],
+                                    [sym("set!"), sym("ne"), [sym("+"), sym("gm"), sym("gn")]],
+                                    [sym("tc-store"), sym("nursery-start"), sym("ns")],
+                                    [sym("tc-store"), sym("nursery-end"), sym("ne")],
+                                    [sym("tc-store"), sym("nursery-size"), sym("gn")]
+                                ]
+                            ]
                         ]
                     ],
                     [sym("hp-set"), sym("ns")],
@@ -6989,6 +7031,15 @@ def xa_be_wasm_diet_compact_gc_run():
                     ],
                     [sym("tc-store"), sym("semi-size"), sym("s_cur")],
                     [sym("tc-store"), sym("gc-bytes-live"), sym("live_o")],
+                    [
+                        sym("if"),
+                        [
+                            sym("u>"),
+                            sym("live_o"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69968]], 0]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69968]], 0, sym("live_o")]
+                    ],
                     [sym("tc-store"), sym("remset-count"), 0],
                     [sym("tc-store"), sym("gc-major-cnt"), [sym("+"), [sym("tc-load"), sym("gc-major-cnt")], 1]],
                     [
@@ -7792,7 +7843,7 @@ def xa_be_wasm_root_fns(fns, dm, acc):
 def xa_be_wasm_fast_builtin_p(s):
     return xa_set_has(
         s,
-        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
+        " rt_wasm_memory_size rt_wasm_shadow_avail rt_wasm_memory_grow rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_stack_trap rt_wasm_oob_trap rt_wasm_sync_memlim rt_wasm_host_return rt_wasm_reenter_push rt_wasm_reenter_pop rt_wasm_reset_state rt_wasm_leaf_cold rt_wasm_msg_i64ovf rt_wasm_restore_state rt_wasm_image_end rt_wasm_mmap_base rt_wasm_mm_brk rt_wasm_mm_free rt_wasm_ffi_base rt_wasm_ffi_extent rt_wasm_ffi_free_head rt_wasm_ffi_limit rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_b_xa_try rt_wasm_try_msg rt_wasm_sp_nl rt_wasm_tail_argv rt_wasm_scratch_cells rt_wasm_static_str_t rt_wasm_static_sym_t rt_semi_size rt_hash_seed rt_val_empty_str rt_str_empty rt_val_t rt_main_stk_limit "
     )
 
 # True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
@@ -8291,10 +8342,15 @@ def xa_be_wasm_build_rt_mode(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, e
         if al_truthy(caps_in.get("uses-syms"))
         else r4
     )
-    r6 = (
-        cons("rt_init_bigs_wasm", cons("rt_cstr_to_num", r5))
-        if al_truthy(caps_in.get("has-big"))
+    r5a = (
+        xa_append_fast(["rt_intern_buf", "rt_b_vec", "rt_str_alloc", "rt_err_notfn"], r5)
+        if al_truthy(caps_in.get("uses-try"))
         else r5
+    )
+    r6 = (
+        cons("rt_init_bigs_wasm", cons("rt_cstr_to_num", r5a))
+        if al_truthy(caps_in.get("has-big"))
+        else r5a
     )
     own_base = xa_append_fast(
         xa_be_wasm_rt_sys_routines(),

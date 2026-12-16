@@ -748,7 +748,7 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     oob_fidx = xa_be_wasm_fidx("rt_wasm_oob_trap", mc3)
     sr = xa_be_wasm_scan_recs(pre_recs, nimp, oob_fidx, {}, {}, {})
     rt_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(bclo_refs)), None, None, None, None, None)
-    owndata = xa_be_wasm_own_data()
+    owndata = xa_be_wasm_own_data(mc3)
     d7 = xa_be_wasm_build_d7(mod, mc3.get("live-bigs"), mc3.get("live-quos"), mc3.get("live-syms"), mc3.get("qs-bss"), mc3.get("qs-data"))
     raw_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod))), None, None, None, None, None)
     base_ref = (
@@ -767,7 +767,7 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, None)
     own_kept = (
         xa_be_wasm_shake_own_data(owndata, ref_final, pairp(mc3b.get("thunk-ord")), None)
-        if al_truthy(mc3b.get("mcu-nogc"))
+        if (al_truthy(mc3b.get("mcu-nogc")) or al_truthy(xa_be_wasm_o(mc3b, "compact")))
         else owndata
     )
     udata = (
@@ -792,11 +792,16 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     daliases = tail(dd)
     base = xa_be_wasm_data_base(mc3b)
     p1 = xa_be_wasm_data_pass1(data_all, base, {})
-    ffi_base = xa_be_wasm_align(
-        (al_wrap((head(p1) + 4096)) if al_truthy(mc3b.get("mcu-nogc")) else head(p1)),
-        65536
+    compact_p = (
+        al_bool((not al_truthy(mc3b.get("mcu-nogc")))) and
+        al_bool((not (xa_be_wasm_o(mc3b, "compact") is None)))
     )
-    ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b))
+    ffi_base = (xa_be_wasm_align(al_wrap((head(p1) + 4096)), 65536) if al_truthy(mc3b.get("mcu-nogc")) else (xa_be_wasm_align(head(p1), 64) if al_truthy(compact_p) else xa_be_wasm_align(head(p1), 65536)))
+    ffi_limit = (
+        xa_be_wasm_align(al_wrap((ffi_base + 1024)), 65536)
+        if al_truthy(compact_p)
+        else (ffi_base + xa_be_wasm_ffi_size(mc3b))
+    )
     mmap_base = ffi_limit
     amap0 = xa_be_wasm_apply_aliases(map_keys(daliases), daliases, tail(p1))
     amap = (
@@ -1064,13 +1069,22 @@ def xa_be_wasm_caps_rt_name(nm, m):
             else map_put(m, "uses-heap", True)
         )
         m1 = (
-            map_put(m0, "uses-syms", True)
+            (
+                lambda ms:
+                    (
+                        map_put(map_put(ms, "uses-try", True), "uses-heap", True)
+                        if (al_equal(nm, "rt_b_xa_try") or al_equal(nm, "rt_clo_xa_try"))
+                        else ms
+                    )
+            )(map_put(m0, "uses-syms", True))
             if (al_equal(nm, "rt_intern_buf") or
                 al_equal(nm, "rt_intern_buf_ptr") or
                 al_equal(nm, "rt_b_string_to_symbol") or
                 al_equal(nm, "rt_b_sym") or
                 al_equal(nm, "rt_str_range_to_sym") or
                 al_equal(nm, "rt_b_slice_to_symbol") or
+                al_equal(nm, "rt_b_xa_try") or
+                al_equal(nm, "rt_clo_xa_try") or
                 al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) or
                 al_equal(nm, "rt_b_format_program") or
                 al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")))
@@ -2755,17 +2769,21 @@ def xa_be_wasm_mcu_cand_p(td, lib_p, caps, exps, exts, bclo_flbls, ufns):
         else None
     )
 
-# Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+# Context-aware lowest shadow-stack address (8 KiB in MCU zero-GC mode, 79,872 B under --wasm-compact, 135,168 default).
 def xa_be_wasm_shadow_lo_mc(mc):
     if al_truthy(mc.get("mcu-nogc")):
         return 8192
+    elif al_truthy(xa_be_wasm_o(mc, "compact")):
+        return 79872
     else:
         return xa_be_wasm_shadow_lo()
 
-# Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+# Context-aware soft shadow-stack limit (12 KiB MCU, 83,968 B under --wasm-compact, 200,704 default).
 def xa_be_wasm_shadow_soft_mc(mc):
     if al_truthy(mc.get("mcu-nogc")):
         return 12288
+    elif al_truthy(xa_be_wasm_o(mc, "compact")):
+        return 83968
     else:
         return xa_be_wasm_shadow_soft()
 
@@ -3308,7 +3326,7 @@ def xa_be_wasm_lasterr_append_vec(lsrc, ln, lt, mc, acc):
     return xa_be_wasm_asm(
         xa_be_wasm_buf_append(
             xa_be_wasm_lasterr(mc),
-            4095,
+            al_wrap((xa_be_wasm_lasterr_cap(mc) - 1)),
             scr24,
             lsrc,
             ln,
@@ -3893,7 +3911,9 @@ def xa_be_wasm_init_ffi_arena(mc, acc):
             xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
             mem(55, 3, 0),
             xa_be_wasm_addr32("rt_wasm_ffi_base", 16),
-            i64((xa_be_wasm_ffi_size(mc) - 16)),
+            xa_be_wasm_addr64("rt_wasm_ffi_limit", 0),
+            xa_be_wasm_addr64("rt_wasm_ffi_base", 16),
+            op(125),
             mem(55, 3, 8)
         )
 

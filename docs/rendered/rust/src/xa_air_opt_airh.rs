@@ -2638,7 +2638,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         } else {
             None
         };
-        let max_insts = (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { (if al_truthy(&(mv_fast)) { 96 } else { 64 }) } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) }) });
+        let max_insts = (if al_truthy(&(compact_p)) { (if al_truthy(&(pure_p)) { 4 } else { 0 }) } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { (if (nrets > 1) { (if al_truthy(&(mv_fast)) { 96 } else { 64 }) } else { 720 }) } else { (if (nrets > 1) { 160 } else { 180 }) }) }) });
         let dk_fn = {
             let d0 = xa_air_opt_sroa_inl_kinds(fn_, data_kinds);
             if (nrets > 1) {
@@ -2652,7 +2652,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
             let insts = xa_air_blk_insts(blk0);
             let term = xa_air_blk_term(blk0);
             if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk0), "handler"))))) {
-                if (insts.len() <= (if al_truthy(&(compact_p)) { 10 } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { 120 } else { 40 }) }) })) {
+                if (insts.len() <= (if al_truthy(&(compact_p)) { (if al_truthy(&(pure_p)) { 4 } else { 0 }) } else { (if al_truthy(&(size_p)) { 12 } else { (if al_truthy(&(pure_p)) { 120 } else { 40 }) }) })) {
                     if al_truthy(&(xa_air_opt_h_inline_term_ok_p(term, nrets, dk_fn, None, xa_air_fn_name(fn_)))) {
                         if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {
                             if al_truthy(&(xa_air_opt_h_inline_params_ok_p(xa_air_fn_params(fn_), valtbl))) {
@@ -4315,7 +4315,14 @@ pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
         let compact_p = xa_air_opt_h_any_compact_p(funcs);
         let data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new()), sym("keep-frames"), true);
         let nfuns = if al_truthy(&(compact_p)) {
-            xa_air_opt_h_mv_stamp_fns_dk(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds)
+            xa_air_opt_h_mv_stamp_fns_dk(
+                if al_truthy(&(xa_air_opt_par_any_loop_opt_p(funcs))) {
+                    xa_air_opt_h_inline_local_fns(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds)
+                } else {
+                    xa_air_sroa_clo_fns(funcs, data_kinds)
+                },
+                data_kinds
+            )
         } else {
             xa_air_ipa_plist_mod(
                 xa_air_opt_h_mv_stamp_fns_dk(

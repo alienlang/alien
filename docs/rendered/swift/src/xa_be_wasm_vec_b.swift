@@ -540,16 +540,17 @@ private func xaBeWasmProNatBody(_ ng: Any?, _ mc: Any?) -> Any? {
     ]
 }
 
-/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
+/// Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed `$ssp` reserve for small `N=0` fns.
 private func xaBeWasmProSsp384Body(_ ng: Any?, _ mc: Any?) -> Any? {
     let lim = (ng != nil ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc))
+    let u = xaBeWasmSspUnit(mc)
     let err = ((ng != nil || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == nil) ? "rt_wasm_stack_trap" : "rt_sb_stack_err")
     return [
         [126],
         xaBeWasmAsm(
             nil,
             gget(xaBeWasmGSsp()),
-            i64(384),
+            i64(u),
             op(125),
             ltee(0),
             i64(lim),
@@ -609,7 +610,12 @@ func xaBeWasmDietStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
         "__wasm_epi_ssp"([nil, xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), lget(0), op(173), op(124), gset(xaBeWasmGSsp()))]),
         "__wasm_pro_ssp384"(xaBeWasmProSsp384Body(nil, mc)),
         "__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
-        "__wasm_epi_ssp384"([nil, xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), i64(384), op(124), gset(xaBeWasmGSsp()))]),
+        "__wasm_epi_ssp384"(
+            [
+                nil,
+                xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), i64(xaBeWasmSspUnit(mc)), op(124), gset(xaBeWasmGSsp()))
+            ]
+        ),
         "__wasm_ld32"(xaBeWasmLdKBody(0, 4, 52, 2, mc)),
         "__wasm_ld32_o"(xaBeWasmLdOBody(4, 52, 2, mc)),
         "__wasm_st32"(xaBeWasmStKBody(0, 4, 62, 2, mc)),
@@ -3107,13 +3113,14 @@ private func xaBeWasmGdSgetBlks(_ fn: Any?, _ blks: Any?) -> Any? {
 }
 
 /// Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
-private func xaBeWasmDietGuardsFn(_ fn: Any?, _ dm: Any?, _ dbgP: Any?) -> Any? {
+private func xaBeWasmDietGuardsFn(_ fn: Any?, _ dm: Any?, _ dbgP: Any?, _ hs: Any?) -> Any? {
     let blks0 = xaAirFnBlocks(fn)
     let nb0 = xaAirVNblks(blks0)
+    let hotP = ((hs != nil && hs[xaAirFnName(fn)] != nil) || xaBeWasmFnHotP(fn) != nil)
     if nb0 <= 0 {
         return fn
     } else {
-        let sc = xaBeWasmGdScanBlks(blks0, 0, nb0, [:], [:])
+        let sc = (hotP != nil ? nil : xaBeWasmGdScanBlks(blks0, 0, nb0, [:], [:]))
         let vt0 = ({
             let v = xaAirFnValtbl(fn)
             if v == nil {
@@ -3122,7 +3129,7 @@ private func xaBeWasmDietGuardsFn(_ fn: Any?, _ dm: Any?, _ dbgP: Any?) -> Any? 
                 return v
             }
         }())
-        let ol = xaBeWasmGdOutlineBlks(blks0, 0, nb0, sc.0, sc.1, dm, vt0, 0, nil)
+        let ol = (hotP != nil ? [blks0, vt0, 0] : xaBeWasmGdOutlineBlks(blks0, 0, nb0, sc.0, sc.1, dm, vt0, 0, nil))
         let blks1 = nth(0, ol)
         let vt1 = nth(1, ol)
         let entry = xaAirBlkName(xaAirVBlkAt(blks1, 0))
@@ -3133,9 +3140,9 @@ private func xaBeWasmDietGuardsFn(_ fn: Any?, _ dm: Any?, _ dbgP: Any?) -> Any? 
         let rcfg = xaBeWasmBuildReachCfg(blks2, 0, nb0, reach, nth(3, st), [:], [:], [:])
         let blks3 = xaBeWasmGdPruneMerge(blks2, 0, nb0, entry, reach, nth(2, st), nth(0, rcfg), [:], [:], nil)
         let nb3 = xaAirVNblks(blks3)
-        let sc3 = xaBeWasmGdScanBlks(blks3, 0, nb3, [:], [:])
-        let in3 = xaBeWasmGdPredCounts(blks3, 0, nb3, [:])
-        let m2r = xaBeWasmGdMatch2Blks(blks3, 0, nb3, entry, sc3.0, sc3.1, in3, vt1, 0, nil)
+        let sc3 = (hotP != nil ? nil : xaBeWasmGdScanBlks(blks3, 0, nb3, [:], [:]))
+        let in3 = (hotP != nil ? nil : xaBeWasmGdPredCounts(blks3, 0, nb3, [:]))
+        let m2r = (hotP != nil ? [blks3, vt1, 0] : xaBeWasmGdMatch2Blks(blks3, 0, nb3, entry, sc3.0, sc3.1, in3, vt1, 0, nil))
         let blks4 = nth(0, m2r)
         let __th_1 = ({
             if nth(2, m2r) == 0 {
@@ -3153,17 +3160,19 @@ private func xaBeWasmDietGuardsFn(_ fn: Any?, _ dm: Any?, _ dbgP: Any?) -> Any? 
 }
 
 /// Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
-private func xaBeWasmDietGuardsFns(_ fns: Any?, _ dm: Any?, _ dbgP: Any?, _ acc: Any?) -> Any? {
+private func xaBeWasmDietGuardsFns(_ fns: Any?, _ dm: Any?, _ dbgP: Any?, _ hs: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else {
-        return xaBeWasmDietGuardsFns(fns.1, dm, dbgP, (xaBeWasmDietGuardsFn(fns.0, dm, dbgP), acc))
+        return xaBeWasmDietGuardsFns(fns.1, dm, dbgP, hs, (xaBeWasmDietGuardsFn(fns.0, dm, dbgP, hs), acc))
     }
 }
 
 /// Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
 func xaBeWasmDietGuardsMod(_ lmod: Any?, _ dm: Any?, _ dbgP: Any?) -> Any? {
-    let fns1 = xaBeWasmDietGuardsFns(xaAirModFuncs(lmod), dm, dbgP, nil)
+    let fns0 = xaAirModFuncs(lmod)
+    let hs = xaBeWasmBuildHotSet(fns0)
+    let fns1 = xaBeWasmDietGuardsFns(fns0, dm, dbgP, hs, nil)
     let eng = [:]
     let if1 = xaBeWasmImmRetRound(fns1, [:], [:], eng)
     let if2 = xaBeWasmImmRetRound(fns1, if1, if1, eng)

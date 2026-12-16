@@ -5103,7 +5103,8 @@ xa_air_h2l_lower_rt_access(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
                                                     true -> xa_air_h2l_arg_kind_p(3, nil, OrigArgs, Args, Kmap, "f64");
                                                     false -> xa_air_h2l_arg_fix_p(3, nil, OrigArgs, Args, Kmap, Valtbl, Blocks)
                                                 end,
-                                                case al_truthy(xa_air_h2l_st_sz_p(St0)) of
+                                                case (al_truthy(xa_air_h2l_st_sz_p(St0)) andalso
+                                                    (not (al_truthy(xa_air_h2l_st_sz_wasm_o2_p(St0)) andalso al_truthy(Kv) andalso (not (Ek =:= i64))))) of
                                                     true -> xa_air_h2l_emit_packed_set_direct(Ek, Args, Dst, St0);
                                                     false -> xa_air_h2l_emit_packed_set(Ek, Args, Kv, Ki, Kx, Dst, St0)
                                                 end;

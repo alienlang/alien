@@ -2873,7 +2873,6 @@ xa_air_ptw_analyze_fn(Fn, AllNames) ->
                         (not al_truthy(xa_air_v_has_attr_p(Attrs, "wproof-calls"))) andalso
                         (not al_truthy(xa_air_v_has_attr_p(Attrs, "ffi-export"))) andalso
                         (not al_truthy(xa_air_v_has_attr_p(Attrs, "opt-size"))) andalso
-                        (not al_truthy(xa_air_v_has_attr_p(Attrs, "wasm-compact"))) andalso
                         (not ((Flen >= 5) andalso al_truthy(string_eq_at(Fname, al_wrap((Flen - 5)), "__pwf")))) andalso
                         (not maps:is_key((Fname ++ "__pwf"), AllNames)) andalso
                         (not al_truthy(xa_air_ptw_has_pfx_p(maps:keys(xa_air_fn_blkidx(Fn))))) andalso
