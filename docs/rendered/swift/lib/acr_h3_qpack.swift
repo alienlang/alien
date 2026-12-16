@@ -1663,7 +1663,8 @@ enum AcrH3Qpack {
     }
 
     /// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
-    private static func decFieldDyn(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64, _ rem: Int64) -> ((String, String), Int64)? {
+    /// Returns ((name . value) . (next-off . ref-abs)), with ref-abs = -1 when no dynamic entry is referenced.
+    private static func decFieldDyn(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64, _ rem: Int64) -> ((String, String), (Int64, Int64))? {
         if rem < 0 {
             return nil
         } else {
@@ -1678,14 +1679,15 @@ enum AcrH3Qpack {
                     if (r.0 < 0 || r.0 >= 99) {
                         return nil
                     } else {
-                        return ((qpackStaticName(r.0), qpackStaticVal(r.0)), r.1)
+                        return ((qpackStaticName(r.0), qpackStaticVal(r.0)), (r.1, -1))
                     }
                 } else {
-                    let e = dynChecked(tbl, (base - 1) - r.0, ric)
+                    let abs = (base - 1) - r.0
+                    let e = dynChecked(tbl, abs, ric)
                     if e == nil {
                         return nil
                     } else {
-                        return ((e.name, e.value), r.1)
+                        return ((e.name, e.value), (r.1, abs))
                     }
                 }
             } else if (b & 240) == 16 {
@@ -1693,11 +1695,12 @@ enum AcrH3Qpack {
                 if r == nil {
                     return nil
                 } else {
-                    let e = dynChecked(tbl, base + r.0, ric)
+                    let abs = base + r.0
+                    let e = dynChecked(tbl, abs, ric)
                     if e == nil {
                         return nil
                     } else {
-                        return ((e.name, e.value), r.1)
+                        return ((e.name, e.value), (r.1, abs))
                     }
                 }
             } else if (b & 192) == 64 {
@@ -1706,6 +1709,7 @@ enum AcrH3Qpack {
                 if r == nil {
                     return nil
                 } else {
+                    let abs = (isSt != nil ? -1 : (base - 1) - r.0)
                     let nm = ({
                         if isSt != nil {
                             if (r.0 < 0 || r.0 >= 99) {
@@ -1714,7 +1718,7 @@ enum AcrH3Qpack {
                                 return qpackStaticName(r.0)
                             }
                         } else {
-                            let e = dynChecked(tbl, (base - 1) - r.0, ric)
+                            let e = dynChecked(tbl, abs, ric)
                             if e == nil {
                                 return nil
                             } else {
@@ -1733,7 +1737,7 @@ enum AcrH3Qpack {
                             if v == nil {
                                 return nil
                             } else {
-                                return ((nm, v.0), v.1)
+                                return ((nm, v.0), (v.1, abs))
                             }
                         }
                     }
@@ -1751,7 +1755,7 @@ enum AcrH3Qpack {
                         if v == nil {
                             return nil
                         } else {
-                            return ((nm.0, v.0), v.1)
+                            return ((nm.0, v.0), (v.1, -1))
                         }
                     }
                 }
@@ -1760,7 +1764,8 @@ enum AcrH3Qpack {
                 if r == nil {
                     return nil
                 } else {
-                    let e = dynChecked(tbl, base + r.0, ric)
+                    let abs = base + r.0
+                    let e = dynChecked(tbl, abs, ric)
                     if e == nil {
                         return nil
                     } else {
@@ -1772,7 +1777,7 @@ enum AcrH3Qpack {
                             if v == nil {
                                 return nil
                             } else {
-                                return ((e.name, v.0), v.1)
+                                return ((e.name, v.0), (v.1, abs))
                             }
                         }
                     }
@@ -1783,10 +1788,14 @@ enum AcrH3Qpack {
         }
     }
 
-    /// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
-    private static func decFieldsDynLoop(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64, _ size: Int64, _ n: Int64, _ acc: [(String, String)]) -> QpackDecRes {
+    /// Decode dynamic field lines until end of section, enforcing size, line-count, and exact RFC 9204 Section 4.5.1.1 RIC.
+    private static func decFieldsDynLoop(_ tbl: QpackTable, _ base: Int64, _ ric: Int64, _ s: String, _ off: Int64, _ size: Int64, _ n: Int64, _ maxRef: Int64, _ acc: [(String, String)]) -> QpackDecRes {
         if off >= Int64(s.count) {
-            return QpackDecRes(status: 0, fields: reverse(acc), ric: ric, err: 0)
+            if (maxRef + 1) == ric {
+                return QpackDecRes(status: 0, fields: reverse(acc), ric: ric, err: 0)
+            } else {
+                return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
+            }
         } else if n >= maxFieldLines() {
             return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
         } else {
@@ -1794,11 +1803,15 @@ enum AcrH3Qpack {
             if r == nil {
                 return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
             } else {
-                let sz = size + (32 + (Int64(r.0.0.count) + Int64(r.0.1.count)))
+                let fld = r.0
+                let nxt = r.1.0
+                let ref = r.1.1
+                let m2 = (ref > maxRef ? ref : maxRef)
+                let sz = size + (32 + (Int64(fld.0.count) + Int64(fld.1.count)))
                 if sz > maxFieldSectionSize() {
                     return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
                 } else {
-                    return decFieldsDynLoop(tbl, base, ric, s, r.1, sz, n + 1, (r.0, acc))
+                    return decFieldsDynLoop(tbl, base, ric, s, nxt, sz, n + 1, m2, (fld, acc))
                 }
             }
         }
@@ -1827,7 +1840,7 @@ enum AcrH3Qpack {
                     if base < 0 {
                         return QpackDecRes(status: 2, fields: nil, ric: 0, err: 512)
                     } else {
-                        return decFieldsDynLoop(tbl, base, ric, s, db.1, 0, 0, nil)
+                        return decFieldsDynLoop(tbl, base, ric, s, db.1, 0, 0, -1, nil)
                     }
                 }
             }

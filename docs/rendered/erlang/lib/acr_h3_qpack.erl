@@ -1777,8 +1777,9 @@ dyn_checked(Tbl, Abs, Ric) ->
     end.
 
 %% Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+%% Returns ((name . value) . (next-off . ref-abs)), with ref-abs = -1 when no dynamic entry is referenced.
 % local
-% -spec dec_field_dyn(qpacktable(), integer(), integer(), string(), integer(), integer()) -> {{string(), string()}, integer()} | nil.
+% -spec dec_field_dyn(qpacktable(), integer(), integer(), string(), integer(), integer()) -> {{string(), string()}, {integer(), integer()}} | nil.
 dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
     case (Rem < 0) of
         true -> nil;
@@ -1793,12 +1794,13 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                     false -> case al_truthy(IsSt) of
                         true -> case ((al_car(R) < 0) orelse (al_car(R) >= 99)) of
                             true -> nil;
-                            false -> al_cons(al_cons(qpack_static_name(al_car(R)), qpack_static_val(al_car(R))), al_cdr(R))
+                            false -> [al_cons(qpack_static_name(al_car(R)), qpack_static_val(al_car(R))) | al_cons(al_cdr(R), -1)]
                         end;
-                        false -> E = dyn_checked(Tbl, al_wrap((al_wrap((Base - 1)) - al_car(R))), Ric),
+                        false -> Abs = al_wrap((al_wrap((Base - 1)) - al_car(R))),
+                        E = dyn_checked(Tbl, Abs, Ric),
                         case (E =:= nil orelse E =:= []) of
                             true -> nil;
-                            false -> al_cons(al_cons(qpackentry_name(E), qpackentry_value(E)), al_cdr(R))
+                            false -> [al_cons(qpackentry_name(E), qpackentry_value(E)) | al_cons(al_cdr(R), Abs)]
                         end
                     end
                 end;
@@ -1807,10 +1809,11 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                     case (R_1 =:= nil orelse R_1 =:= []) of
                         true -> nil;
                         false ->
-                            E_1 = dyn_checked(Tbl, al_wrap((Base + al_car(R_1))), Ric),
+                            Abs_1 = al_wrap((Base + al_car(R_1))),
+                            E_1 = dyn_checked(Tbl, Abs_1, Ric),
                             case (E_1 =:= nil orelse E_1 =:= []) of
                                 true -> nil;
-                                false -> al_cons(al_cons(qpackentry_name(E_1), qpackentry_value(E_1)), al_cdr(R_1))
+                                false -> [al_cons(qpackentry_name(E_1), qpackentry_value(E_1)) | al_cons(al_cdr(R_1), Abs_1)]
                             end
                     end;
                     false -> case ((B band 192) =:= 64) of
@@ -1819,6 +1822,10 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                         case (R_2 =:= nil orelse R_2 =:= []) of
                             true -> nil;
                             false ->
+                                Abs_2 = case al_truthy(IsSt_1) of
+                                    true -> -1;
+                                    false -> al_wrap((al_wrap((Base - 1)) - al_car(R_2)))
+                                end,
                                 Nm = case al_truthy(IsSt_1) of
                                     true ->
                                         case ((al_car(R_2) < 0) orelse (al_car(R_2) >= 99)) of
@@ -1826,7 +1833,7 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                                             false -> qpack_static_name(al_car(R_2))
                                         end;
                                     false ->
-                                        E_2 = dyn_checked(Tbl, al_wrap((al_wrap((Base - 1)) - al_car(R_2))), Ric),
+                                        E_2 = dyn_checked(Tbl, Abs_2, Ric),
                                         case (E_2 =:= nil orelse E_2 =:= []) of
                                             true -> nil;
                                             false -> qpackentry_name(E_2)
@@ -1842,7 +1849,7 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                                                 V = qpack_decode_str(S, al_cdr(R_2), 7, true, Ht, Vbud),
                                                 case (V =:= nil orelse V =:= []) of
                                                     true -> nil;
-                                                    false -> al_cons(al_cons(Nm, al_car(V)), al_cdr(V))
+                                                    false -> [al_cons(Nm, al_car(V)) | al_cons(al_cdr(V), Abs_2)]
                                                 end
                                         end
                                 end
@@ -1859,7 +1866,7 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                                             V_1 = qpack_decode_str(S, al_cdr(Nm_1), 7, true, Ht, Vbud_1),
                                             case (V_1 =:= nil orelse V_1 =:= []) of
                                                 true -> nil;
-                                                false -> al_cons(al_cons(al_car(Nm_1), al_car(V_1)), al_cdr(V_1))
+                                                false -> [al_cons(al_car(Nm_1), al_car(V_1)) | al_cons(al_cdr(V_1), -1)]
                                             end
                                     end
                             end;
@@ -1868,7 +1875,8 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                                 case (R_3 =:= nil orelse R_3 =:= []) of
                                     true -> nil;
                                     false ->
-                                        E_3 = dyn_checked(Tbl, al_wrap((Base + al_car(R_3))), Ric),
+                                        Abs_3 = al_wrap((Base + al_car(R_3))),
+                                        E_3 = dyn_checked(Tbl, Abs_3, Ric),
                                         case (E_3 =:= nil orelse E_3 =:= []) of
                                             true -> nil;
                                             false ->
@@ -1879,7 +1887,7 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
                                                         V_2 = qpack_decode_str(S, al_cdr(R_3), 7, true, Ht, Vbud_2),
                                                         case (V_2 =:= nil orelse V_2 =:= []) of
                                                             true -> nil;
-                                                            false -> al_cons(al_cons(qpackentry_name(E_3), al_car(V_2)), al_cdr(V_2))
+                                                            false -> [al_cons(qpackentry_name(E_3), al_car(V_2)) | al_cons(al_cdr(V_2), Abs_3)]
                                                         end
                                                 end
                                         end
@@ -1892,22 +1900,32 @@ dec_field_dyn(Tbl, Base, Ric, S, Off, Rem) ->
             end
     end.
 
-%% Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
+%% Decode dynamic field lines until end of section, enforcing size, line-count, and exact RFC 9204 Section 4.5.1.1 RIC.
 % local
-% -spec dec_fields_dyn_loop(qpacktable(), integer(), integer(), string(), integer(), integer(), integer(), list({string(), string()})) -> qpackdecres().
-dec_fields_dyn_loop(Tbl, Base, Ric, S, Off, Size, N, Acc) ->
+% -spec dec_fields_dyn_loop(qpacktable(), integer(), integer(), string(), integer(), integer(), integer(), integer(), list({string(), string()})) -> qpackdecres().
+dec_fields_dyn_loop(Tbl, Base, Ric, S, Off, Size, N, MaxRef, Acc) ->
     case (Off >= al_len(S)) of
-        true -> make_qpackdecres(0, lists:reverse(Acc), Ric, 0);
+        true -> case (al_wrap((MaxRef + 1)) =:= Ric) of
+            true -> make_qpackdecres(0, lists:reverse(Acc), Ric, 0);
+            false -> make_qpackdecres(2, nil, 0, 512)
+        end;
         false -> case (N >= max_field_lines()) of
             true -> make_qpackdecres(2, nil, 0, 512);
             false -> R = dec_field_dyn(Tbl, Base, Ric, S, Off, al_wrap((al_wrap((max_field_section_size() - Size)) - 32))),
             case (R =:= nil orelse R =:= []) of
                 true -> make_qpackdecres(2, nil, 0, 512);
                 false ->
-                    Sz = al_wrap((Size + al_wrap((32 + al_wrap((al_len(al_car(al_car(R))) + al_len(al_cdr(al_car(R))))))))),
+                    Fld = al_car(R),
+                    Nxt = al_car(al_cdr(R)),
+                    Ref = al_cdr(al_cdr(R)),
+                    M2 = case (Ref > MaxRef) of
+                        true -> Ref;
+                        false -> MaxRef
+                    end,
+                    Sz = al_wrap((Size + al_wrap((32 + al_wrap((al_len(al_car(Fld)) + al_len(al_cdr(Fld)))))))),
                     case (Sz > max_field_section_size()) of
                         true -> make_qpackdecres(2, nil, 0, 512);
-                        false -> dec_fields_dyn_loop(Tbl, Base, Ric, S, al_cdr(R), Sz, al_wrap((N + 1)), al_cons(al_car(R), Acc))
+                        false -> dec_fields_dyn_loop(Tbl, Base, Ric, S, Nxt, Sz, al_wrap((N + 1)), M2, al_cons(Fld, Acc))
                     end
             end
         end
@@ -1938,7 +1956,7 @@ qpack_decode_section_dyn(Tbl, S) ->
                             end,
                             case (Base < 0) of
                                 true -> make_qpackdecres(2, nil, 0, 512);
-                                false -> dec_fields_dyn_loop(Tbl, Base, Ric, S, al_cdr(Db), 0, 0, nil)
+                                false -> dec_fields_dyn_loop(Tbl, Base, Ric, S, al_cdr(Db), 0, 0, -1, nil)
                             end
                     end
                 end
