@@ -1297,6 +1297,84 @@ pub fn xa_be_wasm_rt_override_routines() -> Val {
             vec![sym("attrs"), sym("noguard"), sym("noreturn")],
             vec![sym("call-void"), "rt_wasm_stack_trap"],
             vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_sb_charge",
+            vec![vec![sym("cost"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_s2n_ws_fuel",
+            vec![vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_fatal_sb_mem",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_err_type"],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_s2n_sb",
+            vec![
+                vec![sym("s"), sym("val")],
+                vec![sym("i0"), sym("i64")],
+                vec![sym("slen"), sym("i64")],
+                vec![sym("neg"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_mul_gen",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_sub_sb",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_cmp_sb",
+            vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")], vec![sym("sa"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1n_fmt_big_sb",
+            vec![vec![sym("n"), sym("val")], vec![sym("nl"), sym("i64")], vec![sym("sign"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), vec![None]]
         ]
     ]
 }
