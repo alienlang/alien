@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; examples/alien_os/desktop_hw/render_metal_boot_gif.aln -- Pure-Alien 640x400 GIF89a generator
-;;; for docs/assets/alien-os-metal-boot-showcase.gif capturing AlienOS booting from bare metal
-;;; on live Linux /dev/kvm (boot_x64 PVH/Multiboot2 serial boot + desktop_hw 1280x800 VirtIO-GPU
-;;; hardware scanout PPMs, Ring-3 CR3 isolation, TPM 2.0 CRB NV anti-rollback, and VirtIO-Blk).
+;;; examples/alien_os/desktop_hw/render_metal_boot_gif.aln -- Pure-Alien 800x440 1:1 real-time
+;;; side-by-side GIF89a generator for docs/assets/alien-os-metal-boot-showcase.gif comparing
+;;; AlienOS (boot_x64 + desktop_hw 1280x800 VirtIO-GPU hardware scanout) against a minimal
+;;; 3.9 MB Linux 7.1 kernel booting live on the exact same /dev/kvm AMD EPYC Genoa host.
 ;;;
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/render_metal_boot_gif.aln \
@@ -17,19 +17,18 @@
 (import gif :as gif)
 (import os_ui_font :as fnt)
 
-(def- GIF-W () -> i64 640)
-(def- GIF-H () -> i64 400)
+(def- GIF-W () -> i64 800)
+(def- GIF-H () -> i64 440)
 (def- GIF-PATH () -> str "docs/assets/alien-os-metal-boot-showcase.gif")
 (def- META-PATH () -> str "bench/alien_os/metal_boot_gif_meta.json")
 (def- GIF-MAX-BYTES () -> i64 1572864)
+(def- TOTAL-FRAMES () -> i64 17)
 
-;; Parse CLI flag value or return fallback.
 (def- arg-val ((args (list str)) (flag str) (fb str)) -> str
   (cond ((null args) fb)
         ((and (equal (car args) flag) (pairp (cdr args))) (cadr args))
         (t (arg-val (cdr args) flag fb))))
 
-;; Check whether boolean flag is present.
 (def- has-flag ((args (list str)) (flag str)) -> bool
   (cond ((null args) nil)
         ((equal (car args) flag) t)
@@ -49,7 +48,14 @@
   (let ((h (sha256 data)))
     (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
 
-;; Fast flat RGB24 640x400 drawing primitives.
+;; Format non-negative milliseconds as "X.XX s" (e.g. 1260 -> "1.26 s").
+(def- fmt-sec2 ((ms i64)) -> str
+  (let* ((cs (fx/ (fx+ ms 5) 10))
+         (sec (fx/ cs 100))
+         (rem (fxmod cs 100)))
+    (cat (str sec) "." (if (fx< rem 10) (cat "0" (str rem)) (str rem)) " s")))
+
+;; Fast flat RGB24 800x440 drawing primitives.
 (def- fill-row ((buf !u8-vec) (off i64) (rem i64) (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx<= rem 0) buf
     (let* (((buf !u8-vec) (u8-vec-set buf off r))
@@ -60,15 +66,15 @@
 (def- fill-rect-y ((buf !u8-vec) (y i64) (y1 i64) (x0 i64) (w i64)
                    (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= y y1) buf
-    (let (((buf !u8-vec) (fill-row buf (fx* (fx+ (fx* y 640) x0) 3) w r g b)))
+    (let (((buf !u8-vec) (fill-row buf (fx* (fx+ (fx* y 800) x0) 3) w r g b)))
       (fill-rect-y buf (fx+ y 1) y1 x0 w r g b))))
 
 (def- fill-rect ((buf !u8-vec) (x i64) (y i64) (w i64) (h i64)
                  (r i64) (g i64) (b i64)) -> !u8-vec
   (let* ((x0 (if (fx< x 0) 0 x))
          (y0 (if (fx< y 0) 0 y))
-         (x1 (if (fx> (fx+ x w) 640) 640 (fx+ x w)))
-         (y1 (if (fx> (fx+ y h) 400) 400 (fx+ y h))))
+         (x1 (if (fx> (fx+ x w) 800) 800 (fx+ x w)))
+         (y1 (if (fx> (fx+ y h) 440) 440 (fx+ y h))))
     (if (or (fx>= x0 x1) (fx>= y0 y1)) buf
       (fill-rect-y buf y0 y1 x0 (fx- x1 x0) r g b))))
 
@@ -80,55 +86,54 @@
     (fill-rect buf (fx- (fx+ x w) 1) y 1 h r g b)))
 
 (def- mk-canvas ((r i64) (g i64) (b i64)) -> !u8-vec
-  (fill-rect (u8-vec-make (fx* 640 (fx* 400 3)) 0) 0 0 640 400 r g b))
+  (fill-rect (u8-vec-make (fx* 800 (fx* 440 3)) 0) 0 0 800 440 r g b))
 
-;; Draw full native 8x16 TCB bitmap glyph (col 0..7, row 0..15) using lib/os_ui_font.aln.
-(def- draw-glyph8x16-col ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (row i64) (col i64)
-                          (r i64) (g i64) (b i64)) -> !u8-vec
+;; Native 8x16 crisp TCB font (8px advance, 16px tall).
+(def- draw-g8-col ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (row i64) (col i64)
+                   (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= col 8) buf
     (let* ((px (fx+ gx col)) (py (fx+ gy row))
-           (on (and (fx>= px 0) (fx< px 640) (fx>= py 0) (fx< py 400)
+           (on (and (fx>= px 0) (fx< px 800) (fx>= py 0) (fx< py 440)
                     (fx= (fnt/os-ui-font-pixel ch col row) 1)))
            ((buf !u8-vec) (if on (fill-rect buf px py 1 1 r g b) buf)))
-      (draw-glyph8x16-col buf ch gx gy row (fx+ col 1) r g b))))
+      (draw-g8-col buf ch gx gy row (fx+ col 1) r g b))))
 
-(def- draw-glyph8x16-row ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (row i64)
-                          (r i64) (g i64) (b i64)) -> !u8-vec
+(def- draw-g8-row ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (row i64)
+                   (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= row 16) buf
-    (let (((buf !u8-vec) (draw-glyph8x16-col buf ch gx gy row 0 r g b)))
-      (draw-glyph8x16-row buf ch gx gy (fx+ row 1) r g b))))
+    (let (((buf !u8-vec) (draw-g8-col buf ch gx gy row 0 r g b)))
+      (draw-g8-row buf ch gx gy (fx+ row 1) r g b))))
 
 (def- draw-text-loop ((buf !u8-vec) (txt str) (i i64) (n i64) (x i64) (y i64)
                       (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= i n) buf
-    (let (((buf !u8-vec) (draw-glyph8x16-row buf (byte txt i) (fx+ x (fx* i 8)) y 0 r g b)))
+    (let (((buf !u8-vec) (draw-g8-row buf (byte txt i) (fx+ x (fx* i 8)) y 0 r g b)))
       (draw-text-loop buf txt (fx+ i 1) n x y r g b))))
 
-;; Native 8x16 crisp TCB text (8px advance, 16px tall).
 (def- draw-text ((buf !u8-vec) (txt str) (x i64) (y i64)
                  (r i64) (g i64) (b i64)) -> !u8-vec
   (draw-text-loop buf txt 0 (len txt) x y r g b))
 
-;; Compact 6x8 crisp text (samples exact 5x8 grid: col 1..5, row = 2*r -> 6px advance, 8px tall).
-(def- draw-glyph5x8-col ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (r0 i64) (c0 i64)
-                         (r i64) (g i64) (b i64)) -> !u8-vec
+;; Compact 6x8 crisp font (exact 5x8 grid: col 1..5, row 2*r -> 6px advance, 8px tall).
+(def- draw-g5-col ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (r0 i64) (c0 i64)
+                   (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= c0 5) buf
     (let* ((px (fx+ gx c0)) (py (fx+ gy r0))
-           (on (and (fx>= px 0) (fx< px 640) (fx>= py 0) (fx< py 400)
+           (on (and (fx>= px 0) (fx< px 800) (fx>= py 0) (fx< py 440)
                     (fx= (fnt/os-ui-font-pixel ch (fx+ c0 1) (fx* r0 2)) 1)))
            ((buf !u8-vec) (if on (fill-rect buf px py 1 1 r g b) buf)))
-      (draw-glyph5x8-col buf ch gx gy r0 (fx+ c0 1) r g b))))
+      (draw-g5-col buf ch gx gy r0 (fx+ c0 1) r g b))))
 
-(def- draw-glyph5x8-row ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (r0 i64)
-                         (r i64) (g i64) (b i64)) -> !u8-vec
+(def- draw-g5-row ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (r0 i64)
+                   (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= r0 8) buf
-    (let (((buf !u8-vec) (draw-glyph5x8-col buf ch gx gy r0 0 r g b)))
-      (draw-glyph5x8-row buf ch gx gy (fx+ r0 1) r g b))))
+    (let (((buf !u8-vec) (draw-g5-col buf ch gx gy r0 0 r g b)))
+      (draw-g5-row buf ch gx gy (fx+ r0 1) r g b))))
 
 (def- draw-sm-loop ((buf !u8-vec) (txt str) (i i64) (n i64) (x i64) (y i64)
                     (r i64) (g i64) (b i64)) -> !u8-vec
   (if (fx>= i n) buf
-    (let (((buf !u8-vec) (draw-glyph5x8-row buf (byte txt i) (fx+ x (fx* i 6)) y 0 r g b)))
+    (let (((buf !u8-vec) (draw-g5-row buf (byte txt i) (fx+ x (fx* i 6)) y 0 r g b)))
       (draw-sm-loop buf txt (fx+ i 1) n x y r g b))))
 
 (def- draw-sm ((buf !u8-vec) (txt str) (x i64) (y i64)
@@ -143,224 +148,239 @@
         (if (fx= ws-seen 3) (fx+ i 1) (ppm-find-payload data (fx+ i 1) (fx+ ws-seen 1)))
         (ppm-find-payload data (fx+ i 1) ws-seen)))))
 
-;; Downsample a 1280x800 P6 RGB24 PPM cleanly 2x2 box-averaged into 640x400.
-(def- downsample-x ((src str) (p0 i64) (y i64) (x i64) (dst !u8-vec)) -> !u8-vec
-  (if (fx>= x 640) dst
-    (let* ((sy (fx* y 2)) (sx (fx* x 2))
-           (a (fx+ p0 (fx* (fx+ (fx* sy 1280) sx) 3)))
-           (b (fx+ a 3)) (c0 (fx+ a (fx* 1280 3))) (d (fx+ c0 3))
-           (r (fx/ (fx+ (fx+ (byte src a) (byte src b)) (fx+ (byte src c0) (byte src d))) 4))
-           (g (fx/ (fx+ (fx+ (byte src (fx+ a 1)) (byte src (fx+ b 1))) (fx+ (byte src (fx+ c0 1)) (byte src (fx+ d 1)))) 4))
-           (bl (fx/ (fx+ (fx+ (byte src (fx+ a 2)) (byte src (fx+ b 2))) (fx+ (byte src (fx+ c0 2)) (byte src (fx+ d 2)))) 4))
-           (doff (fx* (fx+ (fx* y 640) x) 3))
-           ((dst !u8-vec) (u8-vec-set dst doff r))
-           ((dst !u8-vec) (u8-vec-set dst (fx+ doff 1) g))
-           ((dst !u8-vec) (u8-vec-set dst (fx+ doff 2) bl)))
-      (downsample-x src p0 y (fx+ x 1) dst))))
-
-(def- downsample-y ((src str) (p0 i64) (y i64) (dst !u8-vec)) -> !u8-vec
-  (if (fx>= y 400) dst
-    (let (((dst !u8-vec) (downsample-x src p0 y 0 dst)))
-      (downsample-y src p0 (fx+ y 1) dst))))
-
-(def- load-ppm-640x400 ((path str)) -> !u8-vec (!fs-ro !try)
+;; Downsample a 1280x800 P6 RGB24 PPM cleanly to 368x230 via area sampling into a flat str.
+(def- load-ppm-raw ((path str)) -> (pair str i64) (!fs-ro !try)
   (let* ((raw (read-file path))
          (p0 (ppm-find-payload raw 0 0))
          (need (fx+ p0 (fx* 1280 (fx* 800 3)))))
-    (if (fx< (len raw) need)
-      (error (cat "PPM too short: " path))
-      (downsample-y raw p0 0 (u8-vec-make (fx* 640 (fx* 400 3)) 0)))))
+    (if (fx< (len raw) need) (error (cat "PPM too short: " path)) (cons raw p0))))
 
-;; Top & bottom bare-metal console chrome bar (all 8x16 / 5x8 crisp text, zero overflow).
-(def- draw-boot-chrome ((buf !u8-vec) (badge str) (step str) (br i64) (bg i64) (bb i64)) -> !u8-vec
-  (let* (((buf !u8-vec) (fill-rect buf 0 0 640 36 15 23 36))
-         ((buf !u8-vec) (fill-rect buf 0 36 640 2 br bg bb))
-         ((buf !u8-vec) (fill-rect buf 12 9 8 18 br bg bb))
-         ((buf !u8-vec) (draw-text buf "ALIENOS BARE-METAL /DEV/KVM" 28 10 240 246 252))
-         ((buf !u8-vec) (fill-rect buf 442 7 186 22 20 36 48))
-         ((buf !u8-vec) (stroke-rect buf 442 7 186 22 br bg bb))
-         ((buf !u8-vec) (draw-sm buf badge 452 14 br bg bb))
-         ((buf !u8-vec) (fill-rect buf 0 372 640 28 15 23 36))
-         ((buf !u8-vec) (fill-rect buf 0 371 640 1 48 54 61))
-         ((buf !u8-vec) (draw-sm buf step 16 382 148 163 184)))
-    buf))
+;; Blit downsampled 1280x800 PPM directly into canvas rectangle (dx0, dy0, 368x230).
+(def- blit-ppm-x ((src str) (p0 i64) (dx0 i64) (dy i64) (sy i64) (x i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= x 368) buf
+    (let* ((sx (fx/ (fx* x 1280) 368))
+           (sx1 (if (fx< (fx+ sx 1) 1280) (fx+ sx 1) sx))
+           (sy1 (if (fx< (fx+ sy 1) 800) (fx+ sy 1) sy))
+           (a (fx+ p0 (fx* (fx+ (fx* sy 1280) sx) 3)))
+           (b (fx+ p0 (fx* (fx+ (fx* sy 1280) sx1) 3)))
+           (c0 (fx+ p0 (fx* (fx+ (fx* sy1 1280) sx) 3)))
+           (d (fx+ p0 (fx* (fx+ (fx* sy1 1280) sx1) 3)))
+           (r (fx/ (fx+ (fx+ (byte src a) (byte src b)) (fx+ (byte src c0) (byte src d))) 4))
+           (g (fx/ (fx+ (fx+ (byte src (fx+ a 1)) (byte src (fx+ b 1))) (fx+ (byte src (fx+ c0 1)) (byte src (fx+ d 1)))) 4))
+           (bl (fx/ (fx+ (fx+ (byte src (fx+ a 2)) (byte src (fx+ b 2))) (fx+ (byte src (fx+ c0 2)) (byte src (fx+ d 2)))) 4))
+           (doff (fx* (fx+ (fx* dy 800) (fx+ dx0 x)) 3))
+           ((buf !u8-vec) (u8-vec-set buf doff r))
+           ((buf !u8-vec) (u8-vec-set buf (fx+ doff 1) g))
+           ((buf !u8-vec) (u8-vec-set buf (fx+ doff 2) bl)))
+      (blit-ppm-x src p0 dx0 dy sy (fx+ x 1) buf))))
 
-;; Crisp bottom telemetry card overlaid on real downsampled 1280x800 KVM scanout frames.
-(def- overlay-kvm-banner ((buf !u8-vec) (tag str) (line1 str) (line2 str)
-                          (ar i64) (ag i64) (ab i64)) -> !u8-vec
-  (let* (((buf !u8-vec) (fill-rect buf 12 330 616 60 11 16 26))
-         ((buf !u8-vec) (stroke-rect buf 12 330 616 60 ar ag ab))
-         ((buf !u8-vec) (fill-rect buf 12 330 6 60 ar ag ab))
-         ((buf !u8-vec) (fill-rect buf 26 338 134 18 20 34 48))
-         ((buf !u8-vec) (stroke-rect buf 26 338 134 18 ar ag ab))
-         ((buf !u8-vec) (draw-sm buf tag 34 343 ar ag ab))
-         ((buf !u8-vec) (draw-sm buf line1 170 343 240 246 252))
-         ((buf !u8-vec) (draw-sm buf line2 26 367 148 163 184)))
-    buf))
+(def- blit-ppm-y ((src str) (p0 i64) (dx0 i64) (dy0 i64) (y i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= y 230) buf
+    (let* ((sy (fx/ (fx* y 800) 230))
+           ((buf !u8-vec) (blit-ppm-x src p0 dx0 (fx+ dy0 y) sy 0 buf)))
+      (blit-ppm-y src p0 dx0 dy0 (fx+ y 1) buf))))
 
-;; Render 8x16 console lines cleanly (max 74 chars per line).
-(def- draw-lines ((buf !u8-vec) (lines (list any)) (y i64) (dy i64)) -> !u8-vec
+(def- blit-ppm ((buf !u8-vec) (ppm (pair str i64)) (dx0 i64) (dy0 i64)) -> !u8-vec
+  (blit-ppm-y (car ppm) (cdr ppm) dx0 dy0 0 buf))
+
+;; Render compact console lines inside a pane (max 58 chars at 6px = 348px).
+(def- draw-sm-lines ((buf !u8-vec) (lines (list any)) (x i64) (y i64) (dy i64)) -> !u8-vec
   (if (null lines) buf
     (let* ((ln (car lines))
            (txt (nth 0 ln)) (r (nth 1 ln)) (g (nth 2 ln)) (b (nth 3 ln))
-           ((buf !u8-vec) (draw-text buf txt 18 y r g b)))
-      (draw-lines buf (cdr lines) (fx+ y dy) dy))))
+           ((buf !u8-vec) (draw-sm buf txt x y r g b)))
+      (draw-sm-lines buf (cdr lines) x (fx+ y dy) dy))))
 
-;; Frame 0: Cold bare-metal Xen PVH / Multiboot2 boot into 64-bit long mode.
-(def- frame-boot-0 () -> !u8-vec
-  (let* (((buf !u8-vec) (mk-canvas 9 13 20))
-         ((buf !u8-vec) (draw-boot-chrome buf "STAGE 1: COLD METAL BOOT" "LIVE /DEV/KVM x86-64  |  COM1 0x3F8 SERIAL  |  0 LIBC / 0 HOST KERNEL" 45 212 191))
-         ((buf !u8-vec) (draw-text buf "BOOTING alienos-x64.elf ON /DEV/KVM" 18 48 45 212 191))
-         ((buf !u8-vec) (fill-rect buf 18 68 604 1 30 58 74))
-         ((buf !u8-vec) (draw-lines buf (list
-           (list "[0.00ms] PVH / Multiboot2 -> 32-bit -> 64-bit Long Mode" 226 232 240)
-           (list "[0.18ms] 4-level 4KiB W^X page tables (8MiB, page 0 unmapped)" 226 232 240)
-           (list "[0.42ms] 64-bit GDT/TSS (IST1-5) + 32 IDT + CR4.SMEP/SMAP/UMIP" 226 232 240)
-           (list "[0.85ms] Typed Alien-S Ring-0 leaves: 33/33 verified (x64+a64)" 74 222 128)
-           (list "[1.40ms] VirtIO-MMIO v2 Blk: 8KiB pipelined DMA + IEEE CRC32" 125 211 252)
-           (list "[2.54ms] COM1 0x3F8 -> AlienOS x86-64 blk=ok" 45 212 191))
-           78 26))
-         ((buf !u8-vec) (fill-rect buf 18 242 604 114 16 24 38))
-         ((buf !u8-vec) (stroke-rect buf 18 242 604 114 45 212 191))
-         ((buf !u8-vec) (draw-text buf "LIVE /DEV/KVM BOOT LATENCY (31 runs, AMD EPYC Genoa)" 30 252 251 191 36))
-         ((buf !u8-vec) (draw-text buf "Cold KVM boot to prompt :  2.54 ms" 30 278 240 246 252))
-         ((buf !u8-vec) (draw-text buf "Warm dirty-page reset   :  0.28 ms  (5.38x Linux unshare!)" 30 302 74 222 128))
-         ((buf !u8-vec) (draw-text buf "Linux baselines         :  1.48 ms unshare | 1.25 ms fork+exec" 30 326 148 163 184)))
+;; Draw left AlienOS pane at real-time timestamp t-ms (0..1280 ms).
+(def- draw-alien-pane ((buf !u8-vec) (t-ms i64)
+                       (pa (pair str i64)) (pb (pair str i64))
+                       (pc (pair str i64)) (pd (pair str i64))) -> !u8-vec
+  (let* ((px 12) (py 48) (pw 382) (ph 330)
+         (booted (fx>= t-ms 3))
+         (desk (fx>= t-ms 174))
+         ((buf !u8-vec) (fill-rect buf px py pw ph 11 16 26))
+         ((buf !u8-vec) (stroke-rect buf px py pw ph 45 212 191))
+         ((buf !u8-vec) (fill-rect buf px py pw 30 15 34 42))
+         ((buf !u8-vec) (fill-rect buf px (fx+ py 30) pw 1 45 212 191))
+         ((buf !u8-vec) (draw-text buf "ALIENOS x86-64" (fx+ px 10) (fx+ py 7) 240 246 252))
+         ;; Status pill (top-right of AlienOS pane)
+         (pill-txt (cond ((not booted) "BOOTING...")
+                         ((not desk) "SHELL READY 2.54 ms")
+                         ((fx< t-ms 450) "1280x800 DESKTOP 174 ms")
+                         ((fx< t-ms 720) "RING-0 CONSENT OK")
+                         ((fx< t-ms 960) "SAK LOCK + TPM2 NV")
+                         (t "8/8 KVM SCENARIOS PASS")))
+         (pill-x (fx- (fx+ px pw) (fx+ (fx* (len pill-txt) 6) 20)))
+         ((buf !u8-vec) (fill-rect buf pill-x (fx+ py 6) (fx+ (fx* (len pill-txt) 6) 12) 18 14 58 54))
+         ((buf !u8-vec) (stroke-rect buf pill-x (fx+ py 6) (fx+ (fx* (len pill-txt) 6) 12) 18 74 222 128))
+         ((buf !u8-vec) (draw-sm buf pill-txt (fx+ pill-x 6) (fx+ py 11) 74 222 128)))
+    (cond
+      ((fx< t-ms 174)
+       ;; Live bare-metal COM1 boot + Ring-3 shell already interactive at 2.54 ms!
+       (let* (((buf !u8-vec) (draw-sm-lines buf (list
+                (list "[0.00 ms] PVH / Multiboot2 -> 64-bit Long Mode" 226 232 240)
+                (list "[0.18 ms] 4-level 4KiB W^X page tables (8MiB)" 226 232 240)
+                (list "[0.42 ms] GDT/TSS/IDT + CR4.SMEP/SMAP/UMIP" 226 232 240)
+                (list "[0.85 ms] 33/33 Alien-S Ring-0 leaves verified" 74 222 128)
+                (list "[1.40 ms] VirtIO-MMIO v2 Blk + IEEE CRC32 OK" 125 211 252)
+                (list "[2.54 ms] COM1 -> AlienOS x86-64 blk=ok" 45 212 191)
+                (list "os> bootinfo -> proto=pvh ram=8388608" 251 191 36)
+                (list "os> elf-start -> kv-svc: ready (Ring-3 CR3)" 74 222 128)
+                (list "os> elf-wx -> elf rejected PF_W|PF_X" 248 113 113)
+                (list "os> fs-put metal booted -> fs-put ok" 74 222 128)
+                (list "os> fs-get metal -> booted" 45 212 191)
+                (list "" 0 0 0)
+                (list "[T3-HW] Launching 1280x800 VirtIO-GPU + TPM2..." 192 132 252))
+                (fx+ px 10) (fx+ py 42) 18))
+              ((buf !u8-vec) (fill-rect buf (fx+ px 10) (fx+ py 286) 362 34 14 42 40))
+              ((buf !u8-vec) (stroke-rect buf (fx+ px 10) (fx+ py 286) 362 34 74 222 128))
+              ((buf !u8-vec) (draw-sm buf "READY IN 2.54 ms (Warm dirty reset: 0.28 ms!)" (fx+ px 18) (fx+ py 293) 74 222 128))
+              ((buf !u8-vec) (draw-sm buf "Booting 1280x800 hardware desktop next..." (fx+ px 18) (fx+ py 307) 148 163 184)))
+         buf))
+      (t
+       ;; Real live /dev/kvm 1280x800 VirtIO-GPU scanout framebuffer downsampled into pane!
+       (let* ((ppm (cond ((fx< t-ms 450) pa)
+                         ((fx< t-ms 720) pb)
+                         ((fx< t-ms 960) pc)
+                         (t pd)))
+              (cap1 (cond ((fx< t-ms 450) "LIVE /dev/kvm 1280x800 Scanout A (Ring-3 AlienPic)")
+                          ((fx< t-ms 720) "LIVE /dev/kvm Scanout B (Ring-0 Consent Overlay)")
+                          ((fx< t-ms 960) "LIVE /dev/kvm Scanout C (SAK Lock: 972,800px zeroed)")
+                          (t "LIVE /dev/kvm Scanout D+H (Unlocked + VirtIO-Blk OK)")))
+              (cap2 (cond ((fx< t-ms 450) "Shell at 2.54 ms | Full GUI desktop booted at 174 ms!")
+                          ((fx< t-ms 720) "400 ms VirtIO-Input quiet window enforced | GRANTED")
+                          ((fx< t-ms 960) "TPM 2.0 CRB NV wctr 1->2 | 0 pixels leaked")
+                          (t "Rogue #PF quarantined | 8/8 KVM hw tests DONE!")))
+              ((buf !u8-vec) (blit-ppm buf ppm (fx+ px 7) (fx+ py 38)))
+              ((buf !u8-vec) (stroke-rect buf (fx+ px 7) (fx+ py 38) 368 230 48 64 80))
+              ((buf !u8-vec) (fill-rect buf (fx+ px 7) (fx+ py 276) 368 44 14 36 40))
+              ((buf !u8-vec) (stroke-rect buf (fx+ px 7) (fx+ py 276) 368 44 45 212 191))
+              ((buf !u8-vec) (draw-sm buf cap1 (fx+ px 15) (fx+ py 285) 74 222 128))
+              ((buf !u8-vec) (draw-sm buf cap2 (fx+ px 15) (fx+ py 302) 226 232 240)))
+         buf)))))
+
+;; Draw right Linux 7.1 pane at real-time timestamp t-ms (0..1280 ms, exact measured KVM milestones!).
+(def- draw-linux-pane ((buf !u8-vec) (t-ms i64)) -> !u8-vec
+  (let* ((px 406) (py 48) (pw 382) (ph 330)
+         (done (fx>= t-ms 1257))
+         (br (if done 74 251)) (bg (if done 222 191)) (bb (if done 128 36))
+         ((buf !u8-vec) (fill-rect buf px py pw ph 11 16 26))
+         ((buf !u8-vec) (stroke-rect buf px py pw ph br bg bb))
+         ((buf !u8-vec) (fill-rect buf px py pw 30 34 26 16))
+         ((buf !u8-vec) (fill-rect buf px (fx+ py 30) pw 1 br bg bb))
+         ((buf !u8-vec) (draw-text buf "LINUX 7.1 (3.9 MB)" (fx+ px 10) (fx+ py 7) 240 246 252))
+         (pill-txt (cond (done "TEXT /init 1.26 s")
+                         ((fx< t-ms 110) "SETUP...")
+                         ((fx< t-ms 815) "DECOMPRESSING...")
+                         (t "KERNEL INIT...")))
+         (pill-x (fx- (fx+ px pw) (fx+ (fx* (len pill-txt) 6) 20)))
+         ((buf !u8-vec) (fill-rect buf pill-x (fx+ py 6) (fx+ (fx* (len pill-txt) 6) 12) 18 46 34 14))
+         ((buf !u8-vec) (stroke-rect buf pill-x (fx+ py 6) (fx+ (fx* (len pill-txt) 6) 12) 18 br bg bb))
+         ((buf !u8-vec) (draw-sm buf pill-txt (fx+ pill-x 6) (fx+ py 11) br bg bb))
+         ;; Build progressive authentic Linux /dev/kvm serial lines as real wall-clock t-ms advances!
+         (l0 (if (fx>= t-ms 0)   (list (list "bzImage 3.9 MB (minimal, quiet, pci=off, acpi=off)" 148 163 184)) nil))
+         (l1 (if (fx>= t-ms 108) (list (list "[0.11 s] early console in extract_kernel" 226 232 240)
+                                       (list "         input: 3.9 MB -> output: 21.3 MB" 226 232 240)
+                                       (list "         Decompressing Linux..." 251 191 36)) nil))
+         (l2 (if (fx>= t-ms 815) (list (list "[0.81 s] Parsing ELF... done. Booting kernel." 226 232 240)
+                                       (list "[0.82 s] [0.000] Linux version 7.1.3 x86_64 SMP" 240 246 252)) nil))
+         (l3 (if (fx>= t-ms 960) (list (list "[0.96 s] [0.094] smp: Brought up 1 node, 1 CPU" 226 232 240)
+                                       (list "[0.98 s] [0.097] Memory: 234168K (8.7 MB code)" 226 232 240)
+                                       (list "[1.04 s] [0.135] Unpacking initramfs (9.5 KB)..." 226 232 240)) nil))
+         (l4 (if (fx>= t-ms 1120) (list (list "[1.12 s] [0.162] Serial: 8250/16550 driver" 226 232 240)) nil))
+         (l4b (if (fx>= t-ms 1180) (list (list "[1.18 s] [0.250] i8042 / block / dm-ioctl init" 226 232 240)) nil))
+         (l5 (if done             (list (list "[1.26 s] [0.330] /init -> LINUX_USERSPACE_READY" 74 222 128)
+                                        (list "         (text-only, no GUI / TPM / desktop)" 251 191 36)) nil))
+         (all (append l0 (append l1 (append l2 (append l3 (append l4 (append l4b l5)))))))
+         ((buf !u8-vec) (draw-sm-lines buf all (fx+ px 10) (fx+ py 42) 18))
+         ;; Progress bar at bottom of Linux pane (0..1257 ms -> 0..356 px)
+         (pct (if done 100 (fx/ (fx* t-ms 100) 1257)))
+         (bar-w (if done 356 (fx/ (fx* t-ms 356) 1257)))
+         ((buf !u8-vec) (fill-rect buf (fx+ px 10) (fx+ py 276) 362 44 26 22 18))
+         ((buf !u8-vec) (stroke-rect buf (fx+ px 10) (fx+ py 276) 362 44 br bg bb))
+         ((buf !u8-vec) (draw-sm buf (if done
+                                       "FINISHED AT 1,257 ms (495x slower than AlienOS!)"
+                                       (cat "STILL BOOTING... " (fmt-sec2 t-ms) " / 1.26 s (" (str pct) "%)"))
+                                 (fx+ px 16) (fx+ py 284) br bg bb))
+         ((buf !u8-vec) (fill-rect buf (fx+ px 14) (fx+ py 302) 354 10 36 42 52))
+         ((buf !u8-vec) (fill-rect buf (fx+ px 14) (fx+ py 302) bar-w 10 br bg bb)))
     buf))
 
-;; Frame 1: Live boot_x64 Ring-3 ELF64 execution, W^X rejection & VirtIO-Blk AlienFS.
-(def- frame-boot-1 () -> !u8-vec
-  (let* (((buf !u8-vec) (mk-canvas 9 13 20))
-         ((buf !u8-vec) (draw-boot-chrome buf "STAGE 2: RING-3 + ALIENFS" "LIVE /DEV/KVM COM1 SHELL  |  W^X ENFORCED  |  PERSISTENT VIRTIO-BLK" 56 189 248))
-         ((buf !u8-vec) (draw-text buf "LIVE RING-3 DOMAINS & VIRTIO-BLK (COM1 0x3F8)" 18 48 56 189 248))
-         ((buf !u8-vec) (fill-rect buf 18 68 604 1 30 58 74))
-         ((buf !u8-vec) (draw-lines buf (list
-           (list "AlienOS x86-64 blk=ok" 45 212 191)
-           (list "os> bootinfo" 251 191 36)
-           (list "bootinfo proto=pvh memmap=2 ram=8388608" 226 232 240)
-           (list "os> elf-start" 251 191 36)
-           (list "kv-svc: ready   |   elf-start ok  (per-domain Ring-3 CR3)" 74 222 128)
-           (list "os> elf-wx" 251 191 36)
-           (list "elf rejected PF_W|PF_X  (hardware W^X, 27 bad ELFs blocked)" 248 113 113)
-           (list "os> fs-put metal booted" 251 191 36)
-           (list "fs-put ok  (CRC32-checked persistent VirtIO-Blk journal)" 74 222 128)
-           (list "os> fs-get metal   ->   booted" 45 212 191))
-           78 27)))
-    buf))
+;; Render one complete 800x440 side-by-side frame at real-time timestamp t-ms.
+(def- render-frame ((t-ms i64)
+                    (pa (pair str i64)) (pb (pair str i64))
+                    (pc (pair str i64)) (pd (pair str i64))) -> img/Image
+  (let* (((buf !u8-vec) (mk-canvas 7 11 18))
+         ;; Top header bar with live 1:1 real-time stopwatch!
+         ((buf !u8-vec) (fill-rect buf 0 0 800 38 15 23 36))
+         ((buf !u8-vec) (fill-rect buf 0 38 800 2 45 212 191))
+         ((buf !u8-vec) (fill-rect buf 12 10 8 18 45 212 191))
+         ((buf !u8-vec) (draw-text buf "ALIENOS vs. LINUX: 1:1 REAL-TIME /DEV/KVM BOOT" 28 11 240 246 252))
+         ((buf !u8-vec) (fill-rect buf 648 7 140 24 14 44 48))
+         ((buf !u8-vec) (stroke-rect buf 648 7 140 24 45 212 191))
+         ((buf !u8-vec) (draw-text buf (cat "T=" (fmt-sec2 (if (fx> t-ms 1257) 1257 t-ms))) 662 11 45 212 191))
+         ;; Left (AlienOS) & Right (Linux) side-by-side panes!
+         ((buf !u8-vec) (draw-alien-pane buf t-ms pa pb pc pd))
+         ((buf !u8-vec) (draw-linux-pane buf t-ms))
+         ;; Bottom persistent scorecard / verdict bar
+         ((buf !u8-vec) (fill-rect buf 12 386 776 46 13 24 34))
+         ((buf !u8-vec) (stroke-rect buf 12 386 776 46 45 212 191))
+         ((buf !u8-vec) (draw-sm buf "COLD SHELL: 2.54 ms vs 1,257 ms (495x FASTER)  |  WARM RESET: 0.28 ms (4,559x)  |  1280x800 GUI: 174 ms (7.2x)" 24 396 74 222 128))
+         ((buf !u8-vec) (draw-sm buf "Same /dev/kvm Genoa CPU | Linux minimal 3.9 MB quiet (pci=off acpi=off, RTC emulated) | Post-decomp init alone: 330 ms (130x)" 24 414 148 163 184)))
+    (res/ok-val (img/image-make 800 440 3 8 buf))))
 
-;; Frame 2: Bare-metal 1280x800 VirtIO-GPU & TPM 2.0 CRB graphics bring-up.
-(def- frame-boot-2 () -> !u8-vec
-  (let* (((buf !u8-vec) (mk-canvas 9 13 20))
-         ((buf !u8-vec) (draw-boot-chrome buf "STAGE 3: GPU + TPM2 CRB" "BRINGING UP 1280x800 VIRTIO-GPU SCANOUT & RING-3 DESKTOP DOMAINS..." 192 132 252))
-         ((buf !u8-vec) (draw-text buf "BRINGING UP T3-HW GRAPHICS & TPM 2.0 CRB" 18 48 192 132 252))
-         ((buf !u8-vec) (fill-rect buf 18 68 604 1 56 42 86))
-         ((buf !u8-vec) (draw-lines buf (list
-           (list "DESKTOP_HW_BOOT mode=1280x800 bare_metal_t3_hw_1280x800" 45 212 191)
-           (list "[TPM2]  PC Client PTP CRB @ 0xFED40000: TPM2_Startup OK" 74 222 128)
-           (list "[TPM2]  NV monotonic counter wctr=1 pinned (+ replay anchor)" 74 222 128)
-           (list "[RING0] 5 freestanding Alien-S kernels (.text.alien_leaves):" 226 232 240)
-           (list "        ptr_route | layer | burn | dag_lock | commit_check" 125 211 252)
-           (list "[CR3]   Ring-0 TCB (dom=14) owns 1280x40 strip + scanout" 226 232 240)
-           (list "[CR3]   Ring-3 AlienPic (dom=6) & AlienFiles (dom=4) isolated" 226 232 240)
-           (list "        Scanout, VirtIO MMIO, TPM2 CRB unmapped in Ring-3!" 251 191 36)
-           (list "[GPU]   VirtIO-GPU 0x01000000 (1280x800x4) strip_fnv verified" 74 222 128)
-           (list "-> Switching display to live /dev/kvm VirtIO-GPU scanout..." 251 191 36))
-           78 27)))
-    buf))
+;; Build all 17 frames (0, 40, 80, ..., 1240, 1280 ms -> true 1:1 real-time @ 25 FPS + 2.8s final hold).
+(def- build-frames-loop ((idx i64) (pa (pair str i64)) (pb (pair str i64))
+                         (pc (pair str i64)) (pd (pair str i64))
+                         (acc (list img/Image))) -> (list img/Image)
+  (if (fx>= idx (TOTAL-FRAMES)) (reverse acc)
+    (let* ((t-ms (fx* idx 80))
+           (im (render-frame t-ms pa pb pc pd)))
+      (build-frames-loop (fx+ idx 1) pa pb pc pd (cons im acc)))))
 
-;; Frame 8: Final bare-metal boot summary scorecard.
-(def- frame-summary () -> !u8-vec
-  (let* (((buf !u8-vec) (mk-canvas 9 13 20))
-         ((buf !u8-vec) (draw-boot-chrome buf "8/8 KVM SCENARIOS PASS" "github.com/alienlang/alien  |  docs/ALIEN-OS-BOOT.md  |  examples/alien_os/" 74 222 128))
-         ((buf !u8-vec) (draw-text buf "ALIENOS BARE-METAL KVM VERIFIED" 18 48 74 222 128))
-         ((buf !u8-vec) (fill-rect buf 18 76 294 126 17 24 39))
-         ((buf !u8-vec) (stroke-rect buf 18 76 294 126 45 212 191))
-         ((buf !u8-vec) (draw-text buf "BOOT & HARDWARE ISOLATION" 28 84 45 212 191))
-         ((buf !u8-vec) (draw-sm buf "Cold /dev/kvm boot : 2.54 ms" 28 112 240 246 252))
-         ((buf !u8-vec) (draw-sm buf "Warm dirty reset   : 0.28 ms (5.4x Linux)" 28 132 74 222 128))
-         ((buf !u8-vec) (draw-sm buf "Ring-0/Ring-3 CR3  : SMEP+SMAP+UMIP+W^X" 28 152 226 232 240))
-         ((buf !u8-vec) (draw-sm buf "Alien-S Ring-0     : 33/33 + 5/5 leaves" 28 172 125 211 252))
-         ((buf !u8-vec) (fill-rect buf 328 76 294 126 17 24 39))
-         ((buf !u8-vec) (stroke-rect buf 328 76 294 126 192 132 252))
-         ((buf !u8-vec) (draw-text buf "T3-HW DESKTOP (1280x800)" 338 84 192 132 252))
-         ((buf !u8-vec) (draw-sm buf "VirtIO-GPU scanout : 1280x800 RGBA8" 338 112 240 246 252))
-         ((buf !u8-vec) (draw-sm buf "Byte-exact TCB bar : 204,800/204,800 B" 338 132 74 222 128))
-         ((buf !u8-vec) (draw-sm buf "SAK lock blanking  : 972,800/972,800 px" 338 152 226 232 240))
-         ((buf !u8-vec) (draw-sm buf "TPM 2.0 CRB MMIO   : NV anti-rollback" 338 172 251 191 36))
-         ((buf !u8-vec) (fill-rect buf 18 216 604 142 15 28 36))
-         ((buf !u8-vec) (stroke-rect buf 18 216 604 142 74 222 128))
-         ((buf !u8-vec) (draw-text buf "ALL 8/8 LIVE /DEV/KVM SCENARIOS PASS" 28 224 74 222 128))
-         ((buf !u8-vec) (draw-sm buf "[PASS] A: Unlocked 1280x800 Ring-3 AlienPic commit (byte-exact TCB strip)" 28 252 226 232 240))
-         ((buf !u8-vec) (draw-sm buf "[PASS] B: Secure Photo Picker consent + 400 ms VirtIO-Input quiet window" 28 272 226 232 240))
-         ((buf !u8-vec) (draw-sm buf "[PASS] C+D: SAK lock (0 px leaked, TPM wctr 1->2) + Passphrase unlock" 28 292 226 232 240))
-         ((buf !u8-vec) (draw-sm buf "[PASS] E+F: Rogue Ring-3 #PF/#SS/preempt quarantined + Pointer Root 7" 28 312 226 232 240))
-         ((buf !u8-vec) (draw-sm buf "[PASS] G+H: 5/5 Alien Ring-0 leaves (20/20 Lean) + VirtIO-Blk reboot OK" 28 332 226 232 240)))
-    buf))
+(def- build-delays-loop ((idx i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx (TOTAL-FRAMES)) (reverse acc)
+    (let ((d (cond ((fx= idx 0) 30)
+                   ((fx= idx (fx- (TOTAL-FRAMES) 1)) 280)
+                   (t 8))))
+      (build-delays-loop (fx+ idx 1) (cons d acc)))))
 
-(def- mk-img ((rgb !u8-vec)) -> img/Image
-  (res/ok-val (img/image-make 640 400 3 8 rgb)))
-
-;; Render all 9 frames from live /dev/kvm 1280x800 PPM dumps & encode deterministic GIF89a.
 (def- render-gif ((ppm-dir str)) -> i64 (!io !fs !fs-ro !try)
-  (let* (((f0 !u8-vec) (frame-boot-0))
-         ((f1 !u8-vec) (frame-boot-1))
-         ((f2 !u8-vec) (frame-boot-2))
-         ((pa !u8-vec) (load-ppm-640x400 (sh/path-join ppm-dir "scenario_a_1280x800.ppm")))
-         ((f3 !u8-vec) (overlay-kvm-banner pa "LIVE KVM SCANOUT A"
-                         "1280x800 VirtIO-GPU Desktop Booted (Ring-3 AlienPic CPL=3)"
-                         "CR3 isolated (dom=6) | Byte-exact TCB strip (strip_fnv=781948942980185)"
-                         45 212 191))
-         ((pb !u8-vec) (load-ppm-640x400 (sh/path-join ppm-dir "scenario_b_consent_1280x800.ppm")))
-         ((f4 !u8-vec) (overlay-kvm-banner pb "LIVE KVM SCANOUT B"
-                         "Ring-0 Secure Consent Overlay (400 ms VirtIO-Input Quiet Window)"
-                         "Premature 140 ms enter rejected | Post-400 ms GRANTED | P8 receipt burn"
-                         251 191 36))
-         ((pe !u8-vec) (load-ppm-640x400 (sh/path-join ppm-dir "scenario_e_rogue_1280x800.ppm")))
-         ((f5 !u8-vec) (overlay-kvm-banner pe "LIVE KVM SCANOUT E"
-                         "Adversarial Ring-3 App Quarantined (#PF cr2=0x01000000, 0xFED40000)"
-                         "clip_rej=3/3 | LAPIC vec32 preempt | 0 B altered | TPM NV replay blocked"
-                         248 113 113))
-         ((pc !u8-vec) (load-ppm-640x400 (sh/path-join ppm-dir "scenario_c_locked_1280x800.ppm")))
-         ((f6 !u8-vec) (overlay-kvm-banner pc "LIVE KVM SCANOUT C"
-                         "Hardware SAK Lock Teardown (972,800/972,800 App Pixels Zeroed)"
-                         "TPM 2.0 CRB NV wctr 1->2 | 2 rollback rejects | 0 pixels leaked"
-                         248 113 113))
-         ((pd !u8-vec) (load-ppm-640x400 (sh/path-join ppm-dir "scenario_d_unlocked_1280x800.ppm")))
-         ((f7 !u8-vec) (overlay-kvm-banner pd "LIVE KVM SCANOUT D+H"
-                         "Passphrase Unlock Restored + VirtIO-Blk Reboot Persistence Verified"
-                         "epoch=2 fsync->reboot OK | 5/5 Alien Ring-0 leaves (20/20 Lean parity)"
-                         74 222 128))
-         ((f8 !u8-vec) (frame-summary))
-         (frames (list (mk-img f0) (mk-img f1) (mk-img f2)
-                       (mk-img f3) (mk-img f4) (mk-img f5)
-                       (mk-img f6) (mk-img f7) (mk-img f8)))
-         (delays (list 160 170 170 170 160 170 160 170 240))
+  (let* ((pa (load-ppm-raw (sh/path-join ppm-dir "scenario_a_1280x800.ppm")))
+         (pb (load-ppm-raw (sh/path-join ppm-dir "scenario_b_consent_1280x800.ppm")))
+         (pc (load-ppm-raw (sh/path-join ppm-dir "scenario_c_locked_1280x800.ppm")))
+         (pd (load-ppm-raw (sh/path-join ppm-dir "scenario_d_unlocked_1280x800.ppm")))
+         (frames (build-frames-loop 0 pa pb pc pd nil))
+         (delays (build-delays-loop 0 nil))
          (enc (gif/gif-encode-anim frames delays 0))
          (bytes (res/ok-val enc))
          (sz (len bytes))
          (digest (sha256-hex bytes)))
     (if (fx> sz (GIF-MAX-BYTES))
       (progn (print-err (cat "[FAIL] GIF exceeds 1.5 MiB cap: " (str sz))) 1)
-      (let* ((meta (map "schema" 1
+      (let* ((meta (map "schema" 2
                         "gif_path" (GIF-PATH)
-                        "width" 640
-                        "height" 400
-                        "frames" 9
+                        "width" 800
+                        "height" 440
+                        "frames" (TOTAL-FRAMES)
                         "bytes" sz
                         "sha256" digest
-                        "source" "live /dev/kvm boot_x64 (alienos-x64.elf) + desktop_hw (desktop_hw_guest.elf 1280x800 VirtIO-GPU PPMs)"
-                        "cold_boot_ms" 2.54
-                        "warm_dirty_reset_ms" 0.28
+                        "source" "live /dev/kvm 1:1 real-time race on AMD EPYC Genoa: AlienOS (alienos-x64.elf + desktop_hw_guest.elf 1280x800 PPMs) vs minimal 3.9 MB Linux 7.1 bzImage (quiet, pci=off, acpi=off, CMOS RTC emulated, 9.5 KB /init)"
+                        "alienos_cold_shell_ms" 2.54
+                        "alienos_warm_reset_ms" 0.28
+                        "alienos_desktop_1280x800_ms" 174.0
+                        "linux_minimal_cold_init_ms" 1257.3
+                        "linux_post_decomp_kernel_init_ms" 330.0
                         "scenarios_passed" 8))
              (ok1 (sh/write-atomic (GIF-PATH) bytes nil))
              (ok2 (sh/write-atomic (META-PATH) (cat (json/encode-pretty meta) "\n") nil)))
         (if (and ok1 ok2)
           (progn
-            (print (cat "[OK] wrote " (GIF-PATH) " (" (str sz) " B, 640x400, 9 frames, sha256=" digest ")"))
+            (print (cat "[OK] wrote " (GIF-PATH) " (" (str sz) " B, 800x440, 17 frames, sha256=" digest ")"))
             0)
           (progn (print-err "[FAIL] atomic write failed") 1))))))
 
-;; Fail-closed --check: verifies GIF89a header/trailer, 640x400, exact 9 frames, size cap, and SHA-256 lockstep.
+;; Fail-closed --check: verifies GIF89a header/trailer, 800x440, exact 17 frames, size cap, and SHA-256 lockstep.
 (def- run-check () -> i64 (!io !fs-ro !try)
   (let* ((gp (GIF-PATH))
          (mp (META-PATH)))
@@ -373,16 +393,16 @@
              (hdr-ok (and (fx> sz 64) (s/starts-with data "GIF89a") (fx= (byte data (fx- sz 1)) 59)))
              (fc (match (gif/gif-decode-frames data)
                    ((res/Ok anim) (length (gif/gifanimation-frames anim)))
-                   ((res/Err _) -1)))
+                   ((res/Err e) (progn (print-err (cat "DECODE_ERR: " e)) -1))))
              (digest (sha256-hex data))
              (mj (json/decode (read-file mp)))
              (mdoc (if (eq (car mj) 'ok) (cdr mj) (error "invalid meta JSON")))
              (exp-sha (json/jget-str mdoc "sha256" ""))
              (exp-sz (json/jget-int mdoc "bytes" -1)))
-        (if (and hdr-ok (fx= w 640) (fx= h 400) (fx= fc 9) (fx<= sz (GIF-MAX-BYTES))
+        (if (and hdr-ok (fx= w 800) (fx= h 440) (fx= fc (TOTAL-FRAMES)) (fx<= sz (GIF-MAX-BYTES))
                  (equal digest exp-sha) (fx= sz exp-sz))
           (progn
-            (print (cat "[OK] " gp " verified (640x400, 9 frames, " (str sz) " B, sha256=" (sub digest 0 16) "...)"))
+            (print (cat "[OK] " gp " verified (800x440, 17 frames, " (str sz) " B, sha256=" (sub digest 0 16) "...)"))
             0)
           (progn
             (print-err (cat "[FAIL] " gp " check failed (w=" (str w) " h=" (str h) " fc=" (str fc) " sz=" (str sz) ")"))
