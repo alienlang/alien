@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 10 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1145,33 +1146,10 @@ def xa_comp_rt_scan_visited(ks, gmask, rtds):
 # Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
 # local
 def xa_comp_rt_live_w1n(visited, acc, em):
-    s0 = xa_comp_rt_live_from_forms([
-        [
-            sym("data"),
-            "rt_d_msg_f64_int",
-            "string",
-            "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
-        ],
-        [
-            sym("data"),
-            "rt_d_msg_bits_f64",
-            "string",
-            "bits->f64 expects an integer from 0 to 18446744073709551615\n"
-        ],
-        [sym("data"), "rt_d_nan", "string", "nan"],
-        [sym("data"), "rt_d_inf", "string", "inf"],
-        [sym("data"), "rt_d_neg_inf", "string", "-inf"],
-        [sym("data"), "rt_d_pos_zero", "string", "0.0"],
-        [sym("data"), "rt_d_neg_zero", "string", "-0.0"],
-        [sym("data"), "rt_d_zero_str", "string", "0"],
-        [sym("data"), "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"],
-        [
-            sym("data"),
-            "rt_d_digits100",
-            "string",
-            "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
-        ]
-    ], None, visited, None, acc, em)
+    s0 = xa_comp_rt_live_from_forms((
+        lambda ds:
+            reverse(xa_air_rt_parse_str_data_rev(ds, 0, al_len(ds), None))
+    )("rt_d_msg_f64_int\tf64->int: value is NaN, infinite, or outside the 64-bit integer range\n|rt_d_msg_bits_f64\tbits->f64 expects an integer from 0 to 18446744073709551615\n|rt_d_nan\tnan|rt_d_inf\tinf|rt_d_neg_inf\t-inf|rt_d_pos_zero\t0.0|rt_d_neg_zero\t-0.0|rt_d_zero_str\t0|rt_d_w1n_sb_mem\tSandbox memory limit exceeded|rt_d_digits100\t00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899|"), None, visited, None, acc, em)
     s1 = (
         xa_comp_rt_add_raw("rt_d_w1n_i100_strs", xa_air_rt_w1n_i100_strs_rev(99, None), visited, head(s0), tail(s0))
         if ("rt_d_w1n_i100_strs" in visited)
@@ -1413,38 +1391,34 @@ def xa_comp_rt_live_w1d_subs(visited, acc, em):
         if ("rt_d_simd_html" in visited)
         else cons(acc, em)
     )
-    s1 = xa_comp_rt_live_from_forms([
-        [sym("data"), "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
-        [sym("data"), "rt_d_aead_no_hw", "string", "ALIEN_NO_HW_AEAD"],
-        [sym("data"), "rt_d_a64_sha2", "string", "ALIEN_A64_SHA2"],
-        [sym("data"), "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
-        [sym("data"), "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"],
-        [sym("data"), "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"],
-        [sym("data"), "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes256_ecb_bad_key", "string", "AES-256-ECB: key must be 32 bytes\n"],
-        [sym("data"), "rt_d_aes256_ecb_bad_blk", "string", "AES-256-ECB: block must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes128_dec_bad_key", "string", "AES-128-ECB-decrypt: key must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes128_dec_bad_blk", "string", "AES-128-ECB-decrypt: block must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes256_dec_bad_key", "string", "AES-256-ECB-decrypt: key must be 32 bytes\n"],
-        [sym("data"), "rt_d_aes256_dec_bad_blk", "string", "AES-256-ECB-decrypt: block must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes128_cbc_bad_key", "string", "AES-128-CBC-MAC: key must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes128_cbc_bad_iv", "string", "AES-128-CBC-MAC: iv must be 16 bytes\n"],
-        [
-            sym("data"),
-            "rt_d_aes128_cbc_bad_blks",
-            "string",
-            "AES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n"
-        ],
-        [sym("data"), "rt_d_aes128_ctr_bad_key", "string", "AES-128-CTR32BE: key must be 16 bytes\n"],
-        [sym("data"), "rt_d_aes128_ctr_bad_iv", "string", "AES-128-CTR32BE: iv must be 16 bytes\n"],
-        [
-            sym("data"),
-            "rt_d_aead_too_long",
-            "string",
-            "AEAD: plaintext exceeds the per-nonce length limit\n"
-        ],
-        [sym("data"), "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
-    ], None, visited, None, head(s0), tail(s0))
+    s1 = xa_comp_rt_live_from_forms((
+        lambda da0:
+            (
+                lambda ds1:
+                    (
+                        lambda da1:
+                            (
+                                lambda da2:
+                                    (
+                                        lambda ds3:
+                                            (
+                                                lambda __th_1:
+                                                    (
+                                                        lambda __th_2:
+                                                            (
+                                                                lambda __th_3:
+                                                                    reverse(__th_3)
+                                                            )(cons(
+                                                                    [sym("data"), "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]],
+                                                                    __th_2
+                                                                ))
+                                                    )(xa_air_rt_parse_str_data_rev(ds3, 0, al_len(ds3), __th_1))
+                                            )(da2)
+                                    )("rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|")
+                            )(cons([sym("data"), "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], da1))
+                    )(xa_air_rt_parse_str_data_rev(ds1, 0, al_len(ds1), da0))
+            )("rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|")
+    )(cons([sym("data"), "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], None)), None, visited, None, head(s0), tail(s0))
     s2 = (
         xa_comp_rt_live_from_forms(xa_air_rt_w1d_keccak_data(), None, visited, None, head(s1), tail(s1))
         if (("rt_d_keccak_rc" in visited) or
@@ -1504,39 +1478,28 @@ def xa_comp_rt_live_w1d_subs(visited, acc, em):
 # local
 def xa_comp_rt_live_w1d(visited, acc, em):
     s0 = xa_comp_rt_live_w1d_raws(visited, acc, em)
-    s1 = xa_comp_rt_live_from_forms([
-        [sym("data"), "rt_d_msg_not_map", "string", "Expected map\n"],
-        [sym("data"), "rt_d_msg_not_slice", "string", "Expected slice\n"],
-        [sym("data"), "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"],
-        [
-            sym("data"),
-            "rt_d_msg_i32_rng",
-            "string",
-            "i32 element out of range (expected -2147483648..2147483647)\n"
-        ],
-        [sym("data"), "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"],
-        [sym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
-        [sym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
-        [sym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
-        [sym("data"), "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
-        [sym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"],
-        [sym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"],
-        [sym("data"), "rt_d_fmt_fut", "string", "#<future>"],
-        [sym("data"), "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"],
-        [sym("data"), "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"],
-        [sym("data"), "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
-        [sym("data"), "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
-        [sym("data"), "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
-        [sym("data"), "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
-        [sym("data"), "rt_d_fmt_gt", "string", ">"],
-        [sym("data"), "rt_d_fmt_squote", "string", "'"],
-        [sym("data"), "rt_d_fmt_dotch", "string", "."],
-        [sym("data"), "rt_d_fmt_bar", "string", "|"],
-        [sym("data"), "rt_d_fmt_esc_nl", "string", "\\n"],
-        [sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"],
-        [sym("data"), "rt_d_fmt_esc_cr", "string", "\\r"],
-        [sym("data"), "rt_d_w1d_io", "string", "File I/O error\n"]
-    ], None, visited, None, head(s0), tail(s0))
+    s1 = xa_comp_rt_live_from_forms((
+        lambda ds0:
+            (
+                lambda da0:
+                    (
+                        lambda da1:
+                            (
+                                lambda ds2:
+                                    (
+                                        lambda da2:
+                                            (
+                                                lambda da3:
+                                                    (
+                                                        lambda ds4:
+                                                            (lambda da4: reverse(da4))(xa_air_rt_parse_str_data_rev(ds4, 0, al_len(ds4), da3))
+                                                    )("rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|")
+                                            )(cons([sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"], da2))
+                                    )(xa_air_rt_parse_str_data_rev(ds2, 0, al_len(ds2), da1))
+                            )("rt_d_fmt_esc_nl\t\\n|")
+                    )(cons([sym("data"), "rt_d_fmt_bar", "string", "|"], da0))
+            )(xa_air_rt_parse_str_data_rev(ds0, 0, al_len(ds0), None))
+    )("rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|"), None, visited, None, head(s0), tail(s0))
     return xa_comp_rt_live_w1d_subs(visited, head(s1), tail(s1))
 
 # Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.
@@ -1994,94 +1957,41 @@ def xa_air_m4b_rt_shani_needed_p(rt_names):
     )
 
 # Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
+# local
+def xa_air_m4b_parse_uint(s, i: int, end: int, acc: int):
+    if (i >= end):
+        return acc
+    else:
+        return xa_air_m4b_parse_uint(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+
+# local
+def xa_air_m4b_rt_data_flat(s, i: int, n: int, acc):
+    if (i >= n):
+        return acc
+    else:
+        sp = string_find(s, " ", i)
+        end = (n if (sp < 0) else sp)
+        co = string_find(s, ":", i)
+        if ((co < 0) or (co >= end)):
+            return xa_air_m4b_rt_data_flat(s, al_wrap((end + 1)), n, xa_rt_data_q(al_sub(s, i, end), 0, acc))
+        else:
+            nm = al_sub(s, i, co)
+            tag = al_at(s, al_wrap((co + 1)))
+            val = xa_air_m4b_parse_uint(s, al_wrap((co + 2)), end, 0)
+            if al_num_eq(tag, 117):
+                return xa_air_m4b_rt_data_flat(s, al_wrap((end + 1)), n, xa_rt_data_q(nm, val, acc))
+            elif al_num_eq(tag, 109):
+                return xa_air_m4b_rt_data_flat(s, al_wrap((end + 1)), n, xa_rt_data_q(nm, al_wrap((0 - val)), acc))
+            else:
+                return xa_air_m4b_rt_data_flat(s, al_wrap((end + 1)), n, xa_air_m4b_data_z(nm, val, acc))
+
 def xa_air_m4b_rt_data_scalars(acc):
-    __th_1 = acc
-    __th_2 = xa_rt_data_q("rt_cli_argc", 0, __th_1)
-    __th_3 = xa_rt_data_q("rt_cli_argv", 0, __th_2)
-    __th_4 = xa_rt_data_q("rt_cli_envp", 0, __th_3)
-    __th_5 = xa_rt_data_q("rt_main_stk_limit", 0, __th_4)
-    __th_6 = xa_rt_data_q("rt_const_frozen", 0, __th_5)
-    __th_7 = xa_rt_data_q("rt_perm_lock", 0, __th_6)
-    __th_8 = xa_rt_data_q("rt_perm_ptr", 0, __th_7)
-    __th_9 = xa_rt_data_q("rt_perm_end", 0, __th_8)
-    __th_10 = xa_rt_data_q("rt_sym_lock", 0, __th_9)
-    __th_11 = xa_rt_data_q("rt_hash_seed", 0, __th_10)
-    __th_12 = xa_rt_data_q("rt_semi_size", 33554432, __th_11)
-    __th_13 = xa_rt_data_q("rt_multicore_active", 0, __th_12)
-    __th_14 = xa_rt_data_q("rt_weak_swept", 0, __th_13)
-    __th_15 = xa_rt_data_q("rt_node_id", 0, __th_14)
-    __th_16 = xa_rt_data_q("rt_next_local_id", 2, __th_15)
-    __th_17 = xa_rt_data_q("rt_ffi_handle_next_gen", 0, __th_16)
-    __th_18 = xa_rt_data_q("rt_actor_lock", 0, __th_17)
-    __th_19 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_18)
-    __th_20 = xa_rt_data_q("rt_mon_freelist", 0, __th_19)
-    __th_21 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_20)
-    __th_22 = xa_rt_data_q("rt_msg_slab_head", 0, __th_21)
-    __th_23 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_22)
-    __th_24 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_23)
-    __th_25 = xa_air_m4b_data_z("rt_xf_blk_head", 40, __th_24)
-    __th_26 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, __th_25)
-    __th_27 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_26)
-    __th_28 = xa_rt_data_q("rt_dead_thr_head", 0, __th_27)
-    __th_29 = xa_rt_data_q("rt_pool_lock", 0, __th_28)
-    __th_30 = xa_rt_data_q("rt_pool_inited", 0, __th_29)
-    __th_31 = xa_rt_data_q("rt_pool_nworkers", 0, __th_30)
-    __th_32 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_31)
-    __th_33 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_32)
-    __th_34 = xa_rt_data_q("rt_pool_l0_job", 0, __th_33)
-    __th_35 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_34)
-    __th_36 = xa_rt_data_q("rt_pool_l0_done", 0, __th_35)
-    __th_37 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_36)
-    __th_38 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_37)
-    __th_39 = xa_rt_data_q("rt_pool_l1_job", 0, __th_38)
-    __th_40 = xa_rt_data_q("rt_pool_l1_done", 0, __th_39)
-    __th_41 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_40)
-    __th_42 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_41)
-    __th_43 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_42)
-    __th_44 = xa_rt_data_q("rt_pool_fut_head", 0, __th_43)
-    __th_45 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_44)
-    __th_46 = xa_rt_data_q("rt_peer_lock", 0, __th_45)
-    __th_47 = xa_rt_data_q("rt_listen_fd", -1, __th_46)
-    __th_48 = xa_air_m4b_data_eb_reg(__th_47)
-    __th_49 = xa_rt_data_q("rt_ext_bytes_reg_ptr", 0, __th_48)
-    __th_50 = xa_rt_data_q("rt_ext_bytes_state", 0, __th_49)
-    __th_51 = xa_rt_data_q("rt_mut_bytes_gen", 0, __th_50)
-    __th_52 = xa_rt_data_q("rt_listen_port", 0, __th_51)
-    __th_53 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_52)
-    __th_54 = xa_rt_data_q("rt_remote_pend", 0, __th_53)
-    __th_55 = xa_rt_data_q("rt_cpend_next", 0, __th_54)
-    __th_56 = xa_rt_data_q("rt_hs_next", 0, __th_55)
-    __th_57 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_56)
-    __th_58 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_57)
-    __th_59 = xa_rt_data_q("rt_shm_generation", 0, __th_58)
-    __th_60 = xa_rt_data_q("rt_proc_lock", 0, __th_59)
-    __th_61 = xa_rt_data_q("rt_proc_generation", 0, __th_60)
-    __th_62 = xa_rt_data_q("rt_rl_stdin_poison", 0, __th_61)
-    __th_63 = xa_rt_data_q("rt_media_hw_flags", 0, __th_62)
-    __th_64 = xa_rt_data_q("rt_opt_sbworker", 0, __th_63)
-    __th_65 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_64)
-    __th_66 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_65)
-    __th_67 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_66)
-    __th_68 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_67)
-    __th_69 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_68)
-    __th_70 = xa_rt_data_q("m4b_opt_bench", 0, __th_69)
-    __th_71 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_70)
-    __th_72 = xa_rt_data_q("m4b_opt_raw", 0, __th_71)
-    __th_73 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_72)
-    __th_74 = xa_rt_data_q("m4b_opt_profile", 0, __th_73)
-    __th_75 = xa_rt_data_q("m4b_opt_profjson", 0, __th_74)
-    __th_76 = xa_rt_data_q("m4b_opt_compd", 0, __th_75)
-    __th_77 = xa_rt_data_q("m4b_opt_rinit", 0, __th_76)
-    __th_78 = xa_rt_data_q("m4b_opt_rstep", 0, __th_77)
-    __th_79 = xa_rt_data_q("m4b_opt_rreply", 0, __th_78)
-    __th_80 = xa_rt_data_q("m4b_opt_tsep", 0, __th_79)
-    __th_81 = xa_rt_data_q("m4b_opt_sfile", 0, __th_80)
-    __th_82 = xa_air_m4b_rt_data_fpx_flags(__th_81)
-    __th_83 = xa_rt_data_q("rt_has_sha_ni", 0, __th_82)
-    __th_84 = xa_rt_data_q("rt_has_sse42", 0, __th_83)
-    __th_85 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_84)
-    __th_86 = xa_rt_data_q("rt_nur_rsv_end", 0, __th_85)
-    return xa_rt_data_q("rt_arena_epoch_gen", 0, __th_86)
+    s1 = "rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_hash_seed rt_semi_size:u33554432 rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id:u2 rt_ffi_handle_next_gen rt_actor_lock rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_done rt_pool_l0_scratch rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_listen_fd:m1 "
+    a1 = xa_air_m4b_data_eb_reg(xa_air_m4b_rt_data_flat(s1, 0, al_len(s1), acc))
+    s2 = "rt_ext_bytes_reg_ptr rt_ext_bytes_state rt_mut_bytes_gen rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_hs_next rt_ux_fd_lock rt_ux_fd_generation rt_shm_generation rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_opt_sbworker m4b_opt_call_cstr m4b_opt_out_cstr m4b_opt_outelf_cstr m4b_opt_outelfhex_cstr m4b_opt_jit_cstr m4b_opt_bench m4b_opt_gcstats m4b_opt_raw m4b_opt_fmtprog m4b_opt_profile m4b_opt_profjson m4b_opt_compd m4b_opt_rinit m4b_opt_rstep m4b_opt_rreply m4b_opt_tsep m4b_opt_sfile "
+    a2 = xa_air_m4b_rt_data_fpx_flags(xa_air_m4b_rt_data_flat(s2, 0, al_len(s2), a1))
+    s3 = "rt_has_sha_ni rt_has_sse42 rt_nur_rsv_base rt_nur_rsv_end rt_arena_epoch_gen "
+    return xa_air_m4b_rt_data_flat(s3, 0, al_len(s3), a2)
 
 # Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 def xa_air_m4b_rt_data_cstrs(acc):

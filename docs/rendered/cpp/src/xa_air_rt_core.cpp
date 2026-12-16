@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 29 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -186,6 +186,28 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
 }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
+inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) + AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -258,6 +280,36 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   } else { (void)c; (void)raw; return AlVal{}; }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
 inline AlVal al_quasiquote(AlVal x) { return x; }
 inline AlVal al_unquote(AlVal x) { return x; }
 template <typename C> inline auto al_reverse(const C& xs) {
@@ -265,345 +317,84 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 
 /// Returns M4a core portable runtime static (data ...) forms: formatting tokens, type names, and error messages.
+[[nodiscard]] AlVal xa_air_rt_parse_str_data_rev(auto s, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto bar = al_string_find(s, "|", i);
+    const auto end = al_if((bar < int64_t{0}), [&]() { return n; }, [&]() { return bar; });
+    const auto tb = al_string_find(s, "\t", i);
+    return xa_air_rt_parse_str_data_rev(
+      s,
+      al_fx_add(end, int64_t{1}),
+      n,
+      al_cons(al_list(
+        al_sym("data"),
+        al_sub(s, i, tb),
+        "string",
+        al_sub(s, al_fx_add(tb, int64_t{1}), end)
+      ), acc)
+    );
+  }
+}
+
 [[nodiscard]] AlVal xa_air_rt_core_data() {
-  return sexp(
-    sexp(al_sym("data"), "rt_d_err_pfx", "string", "LispError: "),
-    sexp(al_sym("data"), "rt_d_bt_hdr", "string", "Backtrace:\n"),
-    sexp(al_sym("data"), "rt_d_bt_at", "string", "  at "),
-    sexp(al_sym("data"), "rt_d_nl", "string", "\n"),
-    sexp(al_sym("data"), "rt_d_sp", "string", " "),
-    sexp(al_sym("data"), "rt_d_dot", "string", " . "),
-    sexp(al_sym("data"), "rt_d_lparen", "string", "("),
-    sexp(al_sym("data"), "rt_d_rparen", "string", ")"),
-    sexp(al_sym("data"), "rt_d_vec_open", "string", "#("),
-    sexp(al_sym("data"), "rt_d_nil", "string", "nil"),
-    sexp(al_sym("data"), "rt_d_t", "string", "t"),
+  const auto s0 = "rt_d_err_pfx\tLispError: |rt_d_bt_hdr\tBacktrace:\n|rt_d_bt_at\t  at |rt_d_nl\t\n|rt_d_sp\t |rt_d_dot\t . |rt_d_lparen\t(|rt_d_rparen\t)|rt_d_vec_open\t#(|rt_d_nil\tnil|rt_d_t\tt|";
+  const auto a0 = xa_air_rt_parse_str_data_rev(s0, int64_t{0}, al_len(s0), nullptr);
+  const auto a1 = xa_rev_prepend(
     sexp(
-      al_sym("data"),
-      "rt_d_sym_t_obj",
-      "raw",
       sexp(
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0}
+        al_sym("data"),
+        "rt_d_sym_t_obj",
+        "raw",
+        sexp(
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0}
+        )
       )
     ),
-    sexp(al_sym("data"), "rt_d_empty", "string", ""),
-    sexp(al_sym("data"), "rt_d_quote", "string", "\""),
-    sexp(al_sym("data"), "rt_d_esc_q", "string", "\\\""),
-    sexp(al_sym("data"), "rt_d_esc_bs", "string", "\\\\"),
-    sexp(al_sym("data"), "rt_d_clo_str", "string", "#<fn>"),
-    sexp(al_sym("data"), "rt_d_f64_str", "string", "#<f64>"),
-    sexp(al_sym("data"), "rt_d_big_str", "string", "#<bigint>"),
-    sexp(al_sym("data"), "rt_d_obj_str", "string", "#<obj>"),
-    sexp(al_sym("data"), "rt_d_msg_pair", "string", "Expected pair\n"),
-    sexp(al_sym("data"), "rt_d_msg_not_num", "string", "Expected integer\n"),
-    sexp(al_sym("data"), "rt_d_msg_not_str", "string", "Expected string\n"),
-    sexp(al_sym("data"), "rt_d_msg_not_vec", "string", "Expected vector\n"),
-    sexp(al_sym("data"), "rt_d_msg_div_zero", "string", "Division by zero\n"),
-    sexp(al_sym("data"), "rt_d_msg_oob", "string", "Index out of bounds\n"),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_str_big",
-      "string",
-      "String length limit exceeded (limit 67108864 bytes)\n"
-    ),
-    sexp(al_sym("data"), "rt_d_msg_arity", "string", "Arity mismatch\n"),
-    sexp(al_sym("data"), "rt_d_msg_notfn", "string", "Not callable\n"),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_gc_oom",
-      "string",
-      "Out of memory: heap size limit exceeded or cannot map more heap\n"
-    ),
-    sexp(al_sym("data"), "rt_d_msg_stk_ovf", "string", "Stack overflow\n"),
-    sexp(al_sym("data"), "rt_d_msg_append_arg", "string", "append expects lists, got "),
-    sexp(al_sym("data"), "rt_d_type_nil", "string", "nil"),
-    sexp(al_sym("data"), "rt_d_type_int", "string", "integer"),
-    sexp(al_sym("data"), "rt_d_type_pair", "string", "pair"),
-    sexp(al_sym("data"), "rt_d_type_str", "string", "string"),
-    sexp(al_sym("data"), "rt_d_type_sym", "string", "symbol"),
-    sexp(al_sym("data"), "rt_d_type_fn", "string", "function"),
-    sexp(al_sym("data"), "rt_d_type_obj", "string", "object"),
-    sexp(al_sym("data"), "rt_d_type_vec", "string", "vec"),
-    sexp(al_sym("data"), "rt_d_type_f32v", "string", "f32-vec"),
-    sexp(al_sym("data"), "rt_d_type_i64v", "string", "i64-vec"),
-    sexp(al_sym("data"), "rt_d_type_map", "string", "map"),
-    sexp(al_sym("data"), "rt_d_type_i32v", "string", "i32-vec"),
-    sexp(al_sym("data"), "rt_d_type_slice", "string", "slice"),
-    sexp(al_sym("data"), "rt_d_type_strbuf", "string", "strbuf"),
-    sexp(al_sym("data"), "rt_d_type_eb", "string", "ext-bytes"),
-    sexp(al_sym("data"), "rt_d_type_mb", "string", "mut-bytes"),
-    sexp(al_sym("data"), "rt_d_type_f64", "string", "f64"),
-    sexp(al_sym("data"), "rt_d_type_u8v", "string", "u8-vec"),
-    sexp(al_sym("data"), "rt_d_type_f64v", "string", "f64-vec"),
-    sexp(al_sym("data"), "rt_d_type_pid", "string", "pid"),
-    sexp(al_sym("data"), "rt_d_type_struct", "string", "struct"),
-    sexp(al_sym("data"), "rt_d_msg_user", "string", "Runtime error"),
-    sexp(al_sym("data"), "rt_d_msg_error", "string", "error"),
-    sexp(al_sym("data"), "rt_d_msg_type", "string", "Runtime type error\n"),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64raw_ovf",
-      "string",
-      "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ovf",
-      "string",
-      "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_pair",
-      "string",
-      "Type error: expected i64, got pair\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_str",
-      "string",
-      "Type error: expected i64, got string\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_sym",
-      "string",
-      "Type error: expected i64, got symbol\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_fn",
-      "string",
-      "Type error: expected i64, got function\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_vec",
-      "string",
-      "Type error: expected i64, got vec\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_f32v",
-      "string",
-      "Type error: expected i64, got f32-vec\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_i64v",
-      "string",
-      "Type error: expected i64, got i64-vec\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_map",
-      "string",
-      "Type error: expected i64, got map\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_i32v",
-      "string",
-      "Type error: expected i64, got i32-vec\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_slice",
-      "string",
-      "Type error: expected i64, got slice\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_f64",
-      "string",
-      "Type error: expected i64, got f64\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_u8v",
-      "string",
-      "Type error: expected i64, got u8-vec\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_f64v",
-      "string",
-      "Type error: expected i64, got f64-vec\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_pid",
-      "string",
-      "Type error: expected i64, got pid\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_struct",
-      "string",
-      "Type error: expected i64, got struct\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_obj",
-      "string",
-      "Type error: expected i64, got object\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_nil",
-      "string",
-      "Type error: expected i64, got nil\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_i64ty_int",
-      "string",
-      "Type error: expected i64, got integer\n"
-    ),
-    sexp(al_sym("data"), "rt_d_ar_pfx", "string", "Arity mismatch: "),
-    sexp(al_sym("data"), "rt_d_ar_expects", "string", " expects "),
-    sexp(al_sym("data"), "rt_d_ar_arg", "string", " argument"),
-    sexp(al_sym("data"), "rt_d_ar_s", "string", "s"),
-    sexp(al_sym("data"), "rt_d_ar_got", "string", ", got "),
-    sexp(al_sym("data"), "rt_d_msg_sb_cap", "string", "Capability violation"),
-    sexp(al_sym("data"), "rt_d_msg_fuel", "string", "Sandbox fuel exhausted"),
-    sexp(
-      al_sym("data"),
-      "rt_d_msg_catch_depth",
-      "string",
-      "Catch-return nesting depth exceeded"
-    ),
-    sexp(al_sym("data"), "rt_d_efs_sapp", "string", "string-append expects strings, got "),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_len",
-      "string",
-      "len expects str, vec, map, slice, or list, got "
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_at",
-      "string",
-      "at expects str, list, vec, typed vec, or slice, got "
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_put",
-      "string",
-      "put expects vec, typed vec, f64-vec, or map, got "
-    ),
-    sexp(al_sym("data"), "rt_d_ef_int", "string", "int expects integer, str, or f64, got "),
-    sexp(al_sym("data"), "rt_d_ef_sym", "string", "sym expects str, sym, or slice, got "),
-    sexp(al_sym("data"), "rt_d_ef_vref", "string", "vec-ref expects vec, got "),
-    sexp(al_sym("data"), "rt_d_ef_vset", "string", "vec-set expects vec, got "),
-    sexp(al_sym("data"), "rt_d_ef_f64", "string", "expected an f64 value, got "),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_f64v",
-      "string",
-      "f64-vec operation expects an f64-vec, got "
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_f32v",
-      "string",
-      "f32-vec operation expects an f32-vec, got "
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_i32v",
-      "string",
-      "i32-vec operation expects an i32-vec, got "
-    ),
-    sexp(al_sym("data"), "rt_d_ef_u8v", "string", "u8-vec operation expects a u8-vec, got "),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_i64v",
-      "string",
-      "i64-vec operation expects an i64-vec, got "
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_aplist",
-      "string",
-      "apply expects a proper list as its last argument, got "
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_vsz1",
-      "string",
-      "Vector size out of range (valid sizes are 0 to "
-    ),
-    sexp(al_sym("data"), "rt_d_ef_vsz2", "string", " elements)\n"),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_vsz_33m",
-      "string",
-      "Vector size out of range (valid sizes are 0 to 33554432 elements)\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_vsz_134m",
-      "string",
-      "Vector size out of range (valid sizes are 0 to 134217724 elements)\n"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_ef_vsz_268m",
-      "string",
-      "Vector size out of range (valid sizes are 0 to 268435456 elements)\n"
-    ),
-    sexp(al_sym("data"), "rt_d_prof_hdr", "string", "PROFILE_TOP:\n"),
-    sexp(al_sym("data"), "rt_d_prof_at", "string", "  at "),
-    sexp(al_sym("data"), "rt_d_prof_calls", "string", " calls="),
-    sexp(al_sym("data"), "rt_d_prof_cyc", "string", " cycles="),
-    sexp(al_sym("data"), "rt_d_profj_hdr", "string", "{\"profile\":["),
-    sexp(al_sym("data"), "rt_d_profj_fn", "string", "{\"fn\":\""),
-    sexp(al_sym("data"), "rt_d_profj_calls", "string", "\",\"calls\":"),
-    sexp(al_sym("data"), "rt_d_profj_cyc", "string", ",\"cycles\":"),
-    sexp(al_sym("data"), "rt_d_profj_rbrace", "string", "}"),
-    sexp(al_sym("data"), "rt_d_profj_comma", "string", ","),
-    sexp(al_sym("data"), "rt_d_profj_end", "string", "]}\n"),
-    sexp(al_sym("data"), "rt_d_profj_esc_q", "string", "\\\""),
-    sexp(al_sym("data"), "rt_d_profj_esc_bs", "string", "\\\\"),
-    sexp(al_sym("data"), "rt_d_profj_ufffd", "string", "\\ufffd"),
-    sexp(al_sym("data"), "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="),
-    sexp(al_sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="),
-    sexp(al_sym("data"), "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2=")
+    a0
   );
+  const auto s2 = "rt_d_empty\t|rt_d_quote\t\"|rt_d_esc_q\t\\\"|rt_d_esc_bs\t\\\\|rt_d_clo_str\t#<fn>|rt_d_f64_str\t#<f64>|rt_d_big_str\t#<bigint>|rt_d_obj_str\t#<obj>|rt_d_msg_pair\tExpected pair\n|rt_d_msg_not_num\tExpected integer\n|rt_d_msg_not_str\tExpected string\n|rt_d_msg_not_vec\tExpected vector\n|rt_d_msg_div_zero\tDivision by zero\n|rt_d_msg_oob\tIndex out of bounds\n|rt_d_msg_str_big\tString length limit exceeded (limit 67108864 bytes)\n|rt_d_msg_arity\tArity mismatch\n|rt_d_msg_notfn\tNot callable\n|rt_d_msg_gc_oom\tOut of memory: heap size limit exceeded or cannot map more heap\n|rt_d_msg_stk_ovf\tStack overflow\n|rt_d_msg_append_arg\tappend expects lists, got |rt_d_type_nil\tnil|rt_d_type_int\tinteger|rt_d_type_pair\tpair|rt_d_type_str\tstring|rt_d_type_sym\tsymbol|rt_d_type_fn\tfunction|rt_d_type_obj\tobject|rt_d_type_vec\tvec|rt_d_type_f32v\tf32-vec|rt_d_type_i64v\ti64-vec|rt_d_type_map\tmap|rt_d_type_i32v\ti32-vec|rt_d_type_slice\tslice|rt_d_type_strbuf\tstrbuf|rt_d_type_eb\text-bytes|rt_d_type_mb\tmut-bytes|rt_d_type_f64\tf64|rt_d_type_u8v\tu8-vec|rt_d_type_f64v\tf64-vec|rt_d_type_pid\tpid|rt_d_type_struct\tstruct|rt_d_msg_user\tRuntime error|rt_d_msg_error\terror|rt_d_msg_type\tRuntime type error\n|rt_d_msg_i64raw_ovf\ti64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\n|rt_d_msg_i64ovf\ti64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n|rt_d_msg_i64ty_pair\tType error: expected i64, got pair\n|rt_d_msg_i64ty_str\tType error: expected i64, got string\n|rt_d_msg_i64ty_sym\tType error: expected i64, got symbol\n|rt_d_msg_i64ty_fn\tType error: expected i64, got function\n|rt_d_msg_i64ty_vec\tType error: expected i64, got vec\n|rt_d_msg_i64ty_f32v\tType error: expected i64, got f32-vec\n|rt_d_msg_i64ty_i64v\tType error: expected i64, got i64-vec\n|rt_d_msg_i64ty_map\tType error: expected i64, got map\n|rt_d_msg_i64ty_i32v\tType error: expected i64, got i32-vec\n|rt_d_msg_i64ty_slice\tType error: expected i64, got slice\n|rt_d_msg_i64ty_f64\tType error: expected i64, got f64\n|rt_d_msg_i64ty_u8v\tType error: expected i64, got u8-vec\n|rt_d_msg_i64ty_f64v\tType error: expected i64, got f64-vec\n|rt_d_msg_i64ty_pid\tType error: expected i64, got pid\n|rt_d_msg_i64ty_struct\tType error: expected i64, got struct\n|rt_d_msg_i64ty_obj\tType error: expected i64, got object\n|rt_d_msg_i64ty_nil\tType error: expected i64, got nil\n|rt_d_msg_i64ty_int\tType error: expected i64, got integer\n|rt_d_ar_pfx\tArity mismatch: |rt_d_ar_expects\t expects |rt_d_ar_arg\t argument|rt_d_ar_s\ts|rt_d_ar_got\t, got |rt_d_msg_sb_cap\tCapability violation|rt_d_msg_fuel\tSandbox fuel exhausted|rt_d_msg_catch_depth\tCatch-return nesting depth exceeded|rt_d_efs_sapp\tstring-append expects strings, got |rt_d_ef_len\tlen expects str, vec, map, slice, or list, got |rt_d_ef_at\tat expects str, list, vec, typed vec, or slice, got |rt_d_ef_put\tput expects vec, typed vec, f64-vec, or map, got |rt_d_ef_int\tint expects integer, str, or f64, got |rt_d_ef_sym\tsym expects str, sym, or slice, got |rt_d_ef_vref\tvec-ref expects vec, got |rt_d_ef_vset\tvec-set expects vec, got |rt_d_ef_f64\texpected an f64 value, got |rt_d_ef_f64v\tf64-vec operation expects an f64-vec, got |rt_d_ef_f32v\tf32-vec operation expects an f32-vec, got |rt_d_ef_i32v\ti32-vec operation expects an i32-vec, got |rt_d_ef_u8v\tu8-vec operation expects a u8-vec, got |rt_d_ef_i64v\ti64-vec operation expects an i64-vec, got |rt_d_ef_aplist\tapply expects a proper list as its last argument, got |rt_d_ef_vsz1\tVector size out of range (valid sizes are 0 to |rt_d_ef_vsz2\t elements)\n|rt_d_ef_vsz_33m\tVector size out of range (valid sizes are 0 to 33554432 elements)\n|rt_d_ef_vsz_134m\tVector size out of range (valid sizes are 0 to 134217724 elements)\n|rt_d_ef_vsz_268m\tVector size out of range (valid sizes are 0 to 268435456 elements)\n|rt_d_prof_hdr\tPROFILE_TOP:\n|rt_d_prof_at\t  at |rt_d_prof_calls\t calls=|rt_d_prof_cyc\t cycles=|rt_d_profj_hdr\t{\"profile\":[|rt_d_profj_fn\t{\"fn\":\"|rt_d_profj_calls\t\",\"calls\":|rt_d_profj_cyc\t,\"cycles\":|rt_d_profj_rbrace\t}|rt_d_profj_comma\t,|rt_d_profj_end\t]}\n|rt_d_profj_esc_q\t\\\"|rt_d_profj_esc_bs\t\\\\|rt_d_profj_ufffd\t\\ufffd|rt_d_env_profjson\tALIEN_PROFILE_JSON=|rt_d_env_gcstats\tALIEN_GC_STATS=|rt_d_env_noavx2\tALIEN_NO_AVX2=|";
+  const auto a2 = xa_air_rt_parse_str_data_rev(s2, int64_t{0}, al_len(s2), a1);
+  return al_reverse(a2);
 }
 
 /// Core I/O and error-trap routines rt_write_all through rt_fatal_str (part 1 of 4 of xa-air-rt-core-io-err-routines).

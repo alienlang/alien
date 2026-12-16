@@ -493,162 +493,17 @@ func xaBeX64FfiNogcP(nm any) any {
 func xaBeX64RtNogcP(rtName string) bool {
 	if (alLen(rtName) < 6) {
 		return nil
-	} else if (alEqual(rtName, "rt_w1d_in_nursery") ||
-		alEqual(rtName, "rt_w1d_vec_writable") ||
-		alEqual(rtName, "rt_w1d_hash_seed") ||
-		alEqual(rtName, "rt_err_i32_rng") ||
-		alEqual(rtName, "rt_err_u8_rng")) {
-		return true
 	} else if alTruthy(xaBeX64FpxSoftNogcP(rtName)) {
 		return true
 	} else if alTruthy(xaWordRtNogcP(rtName)) {
 		return true
-	} else if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) {
-		__xar_case_k := alAt(rtName, 5)
-		switch __xar_case_k {
-		case 98:
-			return (alEqual(rtName, "rt_b_bytes_byte") ||
-				alEqual(rtName, "rt_b_bytes_u32_at") ||
-				alEqual(rtName, "rt_b_bytes_find_byte") ||
-				alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
-				alEqual(rtName, "rt_b_bytes_skip_ws") ||
-				alEqual(rtName, "rt_b_bytes_find_html_special") ||
-				alEqual(rtName, "rt_b_bytes_find_byte_in") ||
-				alEqual(rtName, "rt_b_bytes_scan_atom") ||
-				alEqual(rtName, "rt_b_bytes_find_json_special") ||
-				alEqual(rtName, "rt_b_bytes_skip_json_ws"))
-		case 99:
-			return (alEqual(rtName, "rt_b_char_code") || alEqual(rtName, "rt_b_char_code_at"))
-		case 101:
-			return (alEqual(rtName, "rt_b_eq") || alEqual(rtName, "rt_b_equal"))
-		case 102:
-			return (alEqual(rtName, "rt_b_fx_add") ||
-				alEqual(rtName, "rt_b_fx_sub") ||
-				alEqual(rtName, "rt_b_fx_mul") ||
-				alEqual(rtName, "rt_b_fx_div") ||
-				alEqual(rtName, "rt_b_fx_mod") ||
-				alEqual(rtName, "rt_b_fx_lt") ||
-				alEqual(rtName, "rt_b_fx_gt") ||
-				alEqual(rtName, "rt_b_fx_le") ||
-				alEqual(rtName, "rt_b_fx_ge") ||
-				alEqual(rtName, "rt_b_fx_eq") ||
-				alEqual(rtName, "rt_b_fxand") ||
-				alEqual(rtName, "rt_b_fxor") ||
-				alEqual(rtName, "rt_b_fxxor") ||
-				alEqual(rtName, "rt_b_fxshl") ||
-				alEqual(rtName, "rt_b_fxshr") ||
-				alEqual(rtName, "rt_b_fx_sub_v") ||
-				alEqual(rtName, "rt_b_functionp") ||
-				alEqual(rtName, "rt_b_futurep") ||
-				alEqual(rtName, "rt_b_f64p") ||
-				alEqual(rtName, "rt_b_f64_vecp") ||
-				alEqual(rtName, "rt_b_f32_vecp") ||
-				alEqual(rtName, "rt_b_f64_vec_len") ||
-				alEqual(rtName, "rt_b_f32_vec_len") ||
-				alEqual(rtName, "rt_b_f64_lt") ||
-				alEqual(rtName, "rt_b_f64_gt") ||
-				alEqual(rtName, "rt_b_f64_eq") ||
-				alEqual(rtName, "rt_b_f64_vec_sum_u") ||
-				alEqual(rtName, "rt_b_f64_vec_dot_u"))
-		case 103:
-			return (alEqual(rtName, "rt_b_gt") || alEqual(rtName, "rt_b_ge"))
-		case 105:
-			return (alEqual(rtName, "rt_b_i64_vecp") ||
-				alEqual(rtName, "rt_b_i32_vecp") ||
-				alEqual(rtName, "rt_b_i64_vec_len") ||
-				alEqual(rtName, "rt_b_i32_vec_len") ||
-				alEqual(rtName, "rt_b_i32_vec_ref"))
-		case 108:
-			return (alEqual(rtName, "rt_b_len") ||
-				alEqual(rtName, "rt_b_length") ||
-				alEqual(rtName, "rt_b_lt") ||
-				alEqual(rtName, "rt_b_le"))
-		case 109:
-			return (alEqual(rtName, "rt_b_map_get") ||
-				alEqual(rtName, "rt_b_map_has") ||
-				alEqual(rtName, "rt_b_map_len") ||
-				alEqual(rtName, "rt_b_mapp") ||
-				alEqual(rtName, "rt_b_map_get_raw") ||
-				alEqual(rtName, "rt_b_map_has_raw") ||
-				alEqual(rtName, "rt_b_map_get_sym_raw") ||
-				alEqual(rtName, "rt_b_map_has_sym_raw") ||
-				alEqual(rtName, "rt_b_map_get_id_sub") ||
-				alEqual(rtName, "rt_b_map_get_str_sub"))
-		case 110:
-			return (alEqual(rtName, "rt_b_null") ||
-				alEqual(rtName, "rt_b_not") ||
-				alEqual(rtName, "rt_b_numberp") ||
-				alEqual(rtName, "rt_b_num_eq") ||
-				alEqual(rtName, "rt_b_nth"))
-		case 112:
-			return (alEqual(rtName, "rt_b_pairp") || alEqual(rtName, "rt_b_pidp"))
-		case 114:
-			return (alEqual(rtName, "rt_b_recv_stash_take") ||
-				alEqual(rtName, "rt_b_recv_stash_put") ||
-				alEqual(rtName, "rt_b_recv_deadline"))
-		case 115:
-			return (alEqual(rtName, "rt_b_symbolp") ||
-				alEqual(rtName, "rt_b_stringp") ||
-				alEqual(rtName, "rt_b_slicep") ||
-				alEqual(rtName, "rt_b_string_length") ||
-				alEqual(rtName, "rt_b_slice_len") ||
-				alEqual(rtName, "rt_b_string_eq_at") ||
-				alEqual(rtName, "rt_b_string_find") ||
-				alEqual(rtName, "rt_b_slice_ref") ||
-				alEqual(rtName, "rt_b_slice_eq") ||
-				alEqual(rtName, "rt_b_shm_ring_attach") ||
-				alEqual(rtName, "rt_b_shm_ring_close"))
-		case 117:
-			return (alEqual(rtName, "rt_b_u8_vecp") ||
-				alEqual(rtName, "rt_b_u8_vec_len") ||
-				alEqual(rtName, "rt_b_u8_vec_ref") ||
-				alEqual(rtName, "rt_b_u8_vec_find") ||
-				alEqual(rtName, "rt_b_u8_vec_sum") ||
-				alEqual(rtName, "rt_b_unix_close"))
-		case 118:
-			return (alEqual(rtName, "rt_b_vecp") || alEqual(rtName, "rt_b_vec_len"))
-		default:
-			return nil
-		}
+	} else if ((alAt(rtName, 3) == 102) && alTruthy(xaBeX64FfiNogcP(rtName))) {
+		return true
 	} else {
-		__xar_case_k := alAt(rtName, 3)
-		switch __xar_case_k {
-		case 97:
-			return (alEqual(rtName, "rt_arena_enter") ||
-				alEqual(rtName, "rt_arena_exit_mv") ||
-				alEqual(rtName, "rt_arena_unwind_to") ||
-				alEqual(rtName, "rt_arena_unwind_to_depth"))
-		case 98:
-			return alEqual(rtName, "rt_big_cmp_abs")
-		case 99:
-			return (alEqual(rtName, "rt_cmp") || alEqual(rtName, "rt_cmp_i") || alEqual(rtName, "rt_crc32c_hw"))
-		case 101:
-			return (alEqual(rtName, "rt_equal_bool") || alEqual(rtName, "rt_el_core"))
-		case 102:
-			return (alEqual(rtName, "rt_f64_unbox") ||
-				alEqual(rtName, "rt_f64_from_i64_u") ||
-				alEqual(rtName, "rt_f64_both") ||
-				alEqual(rtName, "rt_fatal_str") ||
-				alTruthy(xaBeX64FfiNogcP(rtName)))
-		case 109:
-			return alEqual(rtName, "rt_map_get_str_range")
-		case 114:
-			return (alEqual(rtName, "rt_rem_slot") || alEqual(rtName, "rt_ryu_ent_mv"))
-		case 115:
-			return (alEqual(rtName, "rt_slice_chk") ||
-				alEqual(rtName, "rt_str_range_eq") ||
-				alEqual(rtName, "rt_sha256_blocks_shani") ||
-				alEqual(rtName, "rt_sha1_blocks_shani"))
-		case 118:
-			return (alEqual(rtName, "rt_val_to_i64") || alEqual(rtName, "rt_val_to_raw_i64"))
-		case 120:
-			return (alEqual(rtName, "rt_x64_detect_avx2_fma") ||
-				alEqual(rtName, "rt_x64_detect_avx512vl_dq") ||
-				alEqual(rtName, "rt_x64_detect_sse41") ||
-				alEqual(rtName, "rt_x64_detect_sha_ni"))
-		default:
-			return nil
-		}
+		return xaSetHas(
+			rtName,
+			" rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_hash_seed rt_err_i32_rng rt_err_u8_rng rt_b_bytes_byte rt_b_bytes_u32_at rt_b_bytes_find_byte rt_b_bytes_find_non_ascii rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_find_byte_in rt_b_bytes_scan_atom rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_char_code rt_b_char_code_at rt_b_eq rt_b_equal rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fx_sub_v rt_b_functionp rt_b_futurep rt_b_f64p rt_b_f64_vecp rt_b_f32_vecp rt_b_f64_vec_len rt_b_f32_vec_len rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_gt rt_b_ge rt_b_i64_vecp rt_b_i32_vecp rt_b_i64_vec_len rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_len rt_b_length rt_b_lt rt_b_le rt_b_map_get rt_b_map_has rt_b_map_len rt_b_mapp rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_null rt_b_not rt_b_numberp rt_b_num_eq rt_b_nth rt_b_pairp rt_b_pidp rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_symbolp rt_b_stringp rt_b_slicep rt_b_string_length rt_b_slice_len rt_b_string_eq_at rt_b_string_find rt_b_slice_ref rt_b_slice_eq rt_b_shm_ring_attach rt_b_shm_ring_close rt_b_u8_vecp rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_unix_close rt_b_vecp rt_b_vec_len rt_arena_enter rt_arena_exit_mv rt_arena_unwind_to rt_arena_unwind_to_depth rt_big_cmp_abs rt_cmp rt_cmp_i rt_crc32c_hw rt_equal_bool rt_el_core rt_f64_unbox rt_f64_from_i64_u rt_f64_both rt_fatal_str rt_map_get_str_range rt_rem_slot rt_ryu_ent_mv rt_slice_chk rt_str_range_eq rt_sha256_blocks_shani rt_sha1_blocks_shani rt_val_to_i64 rt_val_to_raw_i64 rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni ",
+		)
 	}
 }
 
