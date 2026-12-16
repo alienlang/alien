@@ -886,7 +886,13 @@ xa_air_rt_w1n_expand_lazy_tag(Ltag) ->
     It = al_car(al_cdr(al_cdr(Ltag))),
     Ntbl = case (Kind =:= w1n) of
         true -> xa_air_rt_w1n_ntbl();
-        false -> xa_air_rt_w1d_bytes_ntbl()
+        false -> case (Kind =:= w1d) of
+            true -> xa_air_rt_w1d_bytes_ntbl();
+            false -> case (Kind =:= w2p) of
+                true -> nil;
+                false -> error("xa-air-rt-w1n: unknown lazy routine kind")
+            end
+        end
     end,
     Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
     Smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()),
