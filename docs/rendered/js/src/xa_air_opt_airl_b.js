@@ -4197,7 +4197,7 @@ function xaAirOptLKindGuardFold(fn) {
  */
 function xaAirOptLFnPre(fn0) {
   const wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn0), "tgt-wasm");
-  const f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))));
+  const f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptKbLo32Fn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))));
   const f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0));
   const caps1 = xaAirFnCaps(f1);
   const f2 = (
@@ -4213,7 +4213,7 @@ function xaAirOptLFnPre(fn0) {
       ? xaAirOptLO2Pre(f2)
       : xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))
   );
-  const f4 = xaAirOptLO2PostPre(f3);
+  const f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f3));
   if (al_truthy(wasmP)) {
     return f4;
   } else {

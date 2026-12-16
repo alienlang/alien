@@ -6592,7 +6592,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         const auto f3b = al_if(al_eq(f3, f2b), [&]() { return f3; }, [&]() { return xa_air_opt_r1_sar3_fn(f3); });
         const auto f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
         const auto f5 = xa_air_opt_r1_load2_win_fn(f4);
-        const auto f6 = al_if(al_eq(f5, f4), [&]() { return f5; }, [&]() { return xa_air_opt_r1_sink_br_fn(f5); });
+        const auto f6 = xa_air_opt_kb_lo32_fn(al_if(al_eq(f5, f4), [&]() { return f5; }, [&]() { return xa_air_opt_r1_sink_br_fn(f5); }));
         const auto f7 = [&]() -> AlVal {
           const auto fa = xa_air_fn_attrs(f6);
           if (al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) ||

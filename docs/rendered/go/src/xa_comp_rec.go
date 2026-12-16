@@ -5788,7 +5788,7 @@ func xaAirOptLFnPostRo(fn any, roFns any) any {
 				f3b := func() any { if alEq(f3, f2b) { return f3 }; return xaAirOptR1Sar3Fn(f3) }()
 				f4 := xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
 				f5 := xaAirOptR1Load2WinFn(f4)
-				f6 := func() any { if alEq(f5, f4) { return f5 }; return xaAirOptR1SinkBrFn(f5) }()
+				f6 := xaAirOptKbLo32Fn(func() any { if alEq(f5, f4) { return f5 }; return xaAirOptR1SinkBrFn(f5) }())
 				f7 := func() any {
 					fa := xaAirFnAttrs(f6)
 					if (alTruthy(xaAirVHasAttrP(fa, "tgt-wasm")) || alTruthy(xaAirVHasAttrP(fa, "opt-size"))) {

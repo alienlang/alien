@@ -4960,7 +4960,7 @@ function xaAirM4bOptLFnPre(fn0) {
     const f2a = (al_truthy(cyc) ? xaAirOptLHoistImm64Fn(xaAirOptLUnrollScanFn(f2)) : f2);
     return xaAirOptLCseImm64Fn(f2a);
   } else {
-    const fa1 = (((pm & 260n) === 0n) ? f00 : xaAirOptLBswapFn(f00));
+    const fa1 = xaAirOptKbLo32Fn((((pm & 260n) === 0n) ? f00 : xaAirOptLBswapFn(f00)));
     const fa2 = xaAirOptLicmSinkFn(fa1);
     const fa3 = xaAirOptLUnswitchFn(fa2);
     const fa4 = (
@@ -4982,14 +4982,14 @@ function xaAirM4bOptLFnPre(fn0) {
         : f1
     );
     if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size"))) {
-      const f4 = xaAirOptLO2PostPre(xaAirOptLO2Pre(f2));
+      const f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptLO2Pre(f2)));
       return xaAirOptLCseImm64Fn((al_truthy(cyc) ? xaAirOptLHoistImm64Fn(f4) : f4));
     } else if (al_truthy(cyc)) {
-      return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))));
+      return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))))));
     } else {
       const f2p = ((al_eq(f2, f00) && ((pm & 40n) === 0n)) ? f2 : xaAirOptLO2Pre(f2));
       const f2b = ((al_eq(f2p, f00) && ((pm & 8n) === 0n)) ? f2p : xaAirOptBwFn(f2p));
-      return xaAirOptLCseImm64Fn(xaAirOptLO2PostPre(f2b));
+      return xaAirOptLCseImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f2b)));
     }
   }
 }
@@ -5053,7 +5053,7 @@ function xaAirM4bOptLFnPostRo(fn, roFns) {
       const q14 = xaAirOptR2PostDomFn(q13);
       const q15 = xaAirOptR1SinkBrFn(q14);
       const q16 = ((al_eq(q15, q6) && ((qm & 16n) === 0n)) ? q15 : xaAirOptR1Load2WinFn(q15));
-      const q17 = ((al_eq(q15, q14) && al_eq(q16, q15)) ? q16 : xaAirOptR1SinkBrFn(q16));
+      const q17 = xaAirOptKbLo32Fn(((al_eq(q15, q14) && al_eq(q16, q15)) ? q16 : xaAirOptR1SinkBrFn(q16)));
       const q17b = (() => {
         const fa = xaAirFnAttrs(q17);
         if (((!al_truthy(cyc)) ||

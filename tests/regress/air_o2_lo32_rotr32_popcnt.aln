@@ -1,0 +1,89 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Regression: unboxed 64-bit i64-popcnt/ctz/clz & i64-vec copy, demanded-lo32 & l.rotr32 rotate recognition
+;; (including negative dirty-high-bit & observed-high-bit controls), commuted u64-and fixsafe, and bounded
+;; variable l.shl known-bits for u8-vec-set bitsets (including OOB trap preservation).
+
+;; Opaque identity preventing compile-time constant folding of trap checks.
+(def- hide (x) (car (list x)))
+
+;; Capture ok/err result of thunk f.
+(def- try1 (f) (!try) (xa-try f))
+
+;; Fill i64-vec with all 64 single-bit masks plus boundary extremes.
+(def- fill-bit-vec ((v !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 64)
+    (let* (((v !i64-vec) (i64-vec-set v 64 0))
+           ((v !i64-vec) (i64-vec-set v 65 -1))
+           ((v !i64-vec) (i64-vec-set v 66 -9223372036854775808))
+           ((v !i64-vec) (i64-vec-set v 67 9223372036854775807))
+           ((v !i64-vec) (i64-vec-set v 68 6148914691236517205))
+           ((v !i64-vec) (i64-vec-set v 69 -6148914691236517206)))
+      v)
+    (fill-bit-vec (i64-vec-set v i (u64->i64 (u64-shl (u64 1) (u64 i)))) (fx+ i 1))))
+
+;; Direct unboxed i64-popcnt / i64-ctz / i64-clz sum over i64-vec (no u64 wrapper!).
+(def- sum-bitops ((v i64-vec) (i i64) (n i64) (ap i64) (az i64) (al i64)) -> (list i64)
+  (if (fx>= i n) (list ap az al)
+    (let ((x (i64-vec-ref v i)))
+      (sum-bitops v (fx+ i 1) n
+        (fx+ ap (i64-popcnt x)) (fx+ az (i64-ctz x)) (fx+ al (i64-clz x))))))
+
+;; Direct unboxed i64-vec copy (no u64 wrapper!).
+(def- copy-i64v ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (copy-i64v src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+;; Positive 32-bit rotate chain (Murmur3-style u32 mul + rotl15 + mul + xor + rotl13 + mul5 + c).
+(def- rot32-chain ((i i64) (n i64) (h0 i64)) -> i64
+  (if (fx>= i n) h0
+    (let* ((h (u64 h0))
+           (k0 (u64-and (u64* (u64 (fx+ (fx* i 2654435) 17)) -862048943) 4294967295))
+           (k1 (u64-or (u64-shl k0 15) (u64-shr k0 17)))
+           (k2 (u64-and (u64* k1 461845907) 4294967295))
+           (h1 (u64-xor h k2))
+           (h2 (u64-or (u64-shl h1 13) (u64-shr h1 19)))
+           (h3 (u64-and (u64+ (u64+ h2 (u64-shl h2 2)) -430675100) 4294967295)))
+      (rot32-chain (fx+ i 1) n (let ((u h3)) (if (fixnump u) u 0))))))
+
+;; Negative control 1: dirty upper 32 bits in x MUST leak into (u64-shr x 17) (must NOT become l.rotr32!).
+(def- dirty-hi-rot ((v i64-vec) (i i64)) -> i64
+  (let* ((x (u64 (i64-vec-ref v i)))
+         (r (u64-and (u64-or (u64-shl x 15) (u64-shr x 17)) 4294967295)))
+    (if (fixnump r) r 0)))
+
+;; Negative control 2: upper bits of (u64-or (u64-shl u32 15) (u64-shr u32 17)) ARE observed via u64-shr 32!
+(def- obs-hi-rot ((x i64)) -> i64
+  (let* ((u (u64-and 4294967295 (u64 x)))
+         (r (u64-or (u64-shl u 15) (u64-shr u 17)))
+         (hi (u64-shr r 32)))
+    (if (fixnump hi) hi 0)))
+
+;; Negative control 3: non-complementary shifts (15 + 18 != 32) MUST NOT become l.rotr32!
+(def- noncomp-rot ((x i64)) -> i64
+  (let* ((u (u64-and (u64 x) 4294967295))
+         (r (u64-and (u64-or (u64-shl u 15) (u64-shr u 18)) 4294967295)))
+    (if (fixnump r) r 0)))
+
+;; Variable-shift u8-vec bitset loop exercising bounded l.shl known-bits range-check elision.
+(def- set-u8-bits ((b !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx>= p n) b
+    (let* ((bi (fxshr p 3))
+           (nv (fxor (u8-vec-ref b bi) (fxshl 1 (fxand p 7)))))
+      (set-u8-bits (u8-vec-set b bi nv) (fx+ p 1) n))))
+
+;; Sum all bytes of u8-vec.
+(def- sum-u8v ((b u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-u8v b (fx+ i 1) n (fx+ acc (u8-vec-ref b i)))))
+
+(def main () -> any !try
+  (let* ((v (fill-bit-vec (i64-vec-make 70 0) 0))
+         (vc (copy-i64v v (i64-vec-make 70 0) 0 70))
+         (bs (sum-bitops vc 0 70 0 0 0))
+         (rc (rot32-chain 0 256 42))
+         (dh (dirty-hi-rot v 40))
+         (oh (obs-hi-rot 305419896))
+         (nc (noncomp-rot (i64-vec-ref v 65)))
+         (ub (set-u8-bits (u8-vec-make 8 0) 0 64))
+         (us (sum-u8v ub 0 8 0))
+         (t-hi (try1 (lambda () (u8-vec-set (u8-vec-make 2 0) 0 (hide 256)))))
+         (t-lo (try1 (lambda () (u8-vec-set (u8-vec-make 2 0) 0 (hide -1))))))
+    (list (equal v vc) bs rc dh oh nc us t-hi t-lo)))

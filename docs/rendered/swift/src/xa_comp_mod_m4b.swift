@@ -4912,7 +4912,7 @@ func xaAirM4bOptLFnPre(_ fn0: Any?) -> Any? {
         let f2a = (cyc != nil ? xaAirOptLHoistImm64Fn(xaAirOptLUnrollScanFn(f2)) : f2)
         return xaAirOptLCseImm64Fn(f2a)
     } else {
-        let fa1 = ((pm & 260) == 0 ? f00 : xaAirOptLBswapFn(f00))
+        let fa1 = xaAirOptKbLo32Fn(((pm & 260) == 0 ? f00 : xaAirOptLBswapFn(f00)))
         let fa2 = xaAirOptLicmSinkFn(fa1)
         let fa3 = xaAirOptLUnswitchFn(fa2)
         let fa4 = ((fa3 == f00 && ((pm & 8) == 0 || (pm & 128) == 0)) ? fa3 : xaAirOptLStrBypassFn(fa3))
@@ -4932,14 +4932,14 @@ func xaAirM4bOptLFnPre(_ fn0: Any?) -> Any? {
             }
         }())
         if (xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != nil {
-            let f4 = xaAirOptLO2PostPre(xaAirOptLO2Pre(f2))
+            let f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptLO2Pre(f2)))
             return xaAirOptLCseImm64Fn((cyc != nil ? xaAirOptLHoistImm64Fn(f4) : f4))
         } else if cyc != nil {
-            return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+            return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))))))
         } else {
             let f2p = ((f2 == f00 && (pm & 40) == 0) ? f2 : xaAirOptLO2Pre(f2))
             let f2b = ((f2p == f00 && (pm & 8) == 0) ? f2p : xaAirOptBwFn(f2p))
-            return xaAirOptLCseImm64Fn(xaAirOptLO2PostPre(f2b))
+            return xaAirOptLCseImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f2b)))
         }
     }
 }
@@ -4999,7 +4999,7 @@ func xaAirM4bOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
             let q14 = xaAirOptR2PostDomFn(q13)
             let q15 = xaAirOptR1SinkBrFn(q14)
             let q16 = ((q15 == q6 && (qm & 16) == 0) ? q15 : xaAirOptR1Load2WinFn(q15))
-            let q17 = ((q15 == q14 && q16 == q15) ? q16 : xaAirOptR1SinkBrFn(q16))
+            let q17 = xaAirOptKbLo32Fn(((q15 == q14 && q16 == q15) ? q16 : xaAirOptR1SinkBrFn(q16)))
             let q17b = ({
                 let fa = xaAirFnAttrs(q17)
                 if (!(cyc != nil) ||

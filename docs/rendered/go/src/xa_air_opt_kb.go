@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 257 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -695,6 +695,39 @@ func xaAirOptKbShiftVar(opstr any, f any) any {
 	}
 }
 
+// Bounded variable `a << b` when `a` has non-negative finite bounds `[la, ha]` and `b` has finite bounds `[lb, hb]`
+// inside `[0, 60]` with `ha * 2^hb <= 2^62 - 1` (guaranteed non-wrapping positive signed word).
+// local
+func xaAirOptKbShlVar(a any, b any) any {
+	la := nth(3, a)
+	ha := xaAirOptKbHi(a)
+	lb := nth(3, b)
+	hb := xaAirOptKbHi(b)
+	if ((la == nil) ||
+		(ha == nil) ||
+		(lb == nil) ||
+		(hb == nil) ||
+		(la < 0) ||
+		(lb < 0) ||
+		(lb > hb) ||
+		(hb > 60)) {
+		return nil
+	} else {
+		hi := (ha * xaAirOptKbPow2(hb))
+		if (hi > 4611686018427387903) {
+			return nil
+		} else {
+			lo := (la * xaAirOptKbPow2(lb))
+			tz := alWrap((xaAirOptKbTz(nth(2, a)) + lb))
+			m := xaAirOptKbAnd(
+				xaAirOptKbCover(hi),
+				xaAirOptKbHighMask(func() any { if (tz > 63) { return 63 }; return tz }()),
+			)
+			return xaAirOptKbMk(nil, 0, m, lo, hi)
+		}
+	}
+}
+
 // Interval of a + b (sub-p: a - b) when every bound is finite and neither end leaves the word range, as
 // `(lo . hi)`; nil when the operation may wrap.
 func xaAirOptKbRngAddsub(a any, b any, subP any) any {
@@ -821,7 +854,7 @@ func xaAirOptKbBinop(opstr any, o0 any, o1 any, avM any) any {
 		}
 	} else if alEqual(opstr, "l.shl") {
 		if (cb == nil) {
-			return nil
+			return xaAirOptKbShlVar(a, b)
 		} else {
 			return xaAirOptKbShlC(a, xaAirOptKbShcount(cb))
 		}
@@ -1273,6 +1306,16 @@ func xaAirOptKbXferEx(opstr any, args any, avM any, foldM any, slenM any, valtbl
 		return xaAirOptKbWord(alHead(args), avM, valtbl)
 	} else if alEqual(opstr, "h.const") {
 		return xaAirOptKbHconst(args)
+	} else if alEqual(opstr, "l.rotr32") {
+		ca := func() any { if pairp(args) { return xaAirOptKbConst(xaAirOptKbOpnd(alHead(args), avM)) }; return nil }()
+		cb := func() any { if (pairp(args) && pairp(alTail(args))) { return xaAirOptKbConst(xaAirOptKbOpnd(nth(1, args), avM)) }; return nil }()
+		if ((!(ca == nil)) && (!(cb == nil))) {
+			u := xaAirOptKbAnd(ca, 4294967295)
+			r := (xaAirOptKbShcount(cb) & 31)
+			return xaAirOptKbK(func() any { if (r == 0) { return u }; return xaAirOptKbAnd(xaAirOptKbOr(xaAirOptKbShr(u, r), xaAirOptKbShl(u, alWrap((32 - r)))), 4294967295) }())
+		} else {
+			return xaAirOptKbMk(nil, 0, 4294967295, 0, 4294967295)
+		}
 	} else if alEqual(opstr, "l.zext") {
 		return xaAirOptKbExt(true, args, valtbl)
 	} else if alEqual(opstr, "l.sext") {
@@ -5389,6 +5432,1024 @@ func xaAirOptLColdSinkFn(fn any) any {
 			} else {
 				return xaAirOptRebuildFnBi(fn, xaAirCsRebuildBlks(blocks, 0, nb, nth(0, r), nth(1, r), nil), blkidx)
 			}
+		}
+	}
+}
+
+// True when `op` is a non-negative integer immediate in `[0, 4294967295]`.
+// local
+func xaAirLo32ImmU32P(op any) any {
+	return alAnd(
+		alEq(xaAirVOpTag(op), alSym("imm-i")),
+		func() any {
+			return func() any {
+				c := xaAirVOpArg1(op)
+				return (numberp(c) && (!f64p(c)) && (c >= 0) && (c <= 4294967295))
+			}()
+		},
+	)
+}
+
+// True when `op` is a non-negative integer immediate in `[0, 34359738360]` (`4294967295 << 3`, tagged `u32` fixnum).
+// local
+func xaAirLo32ImmFixu32P(op any) any {
+	return alAnd(
+		alEq(xaAirVOpTag(op), alSym("imm-i")),
+		func() any {
+			return func() any {
+				c := xaAirVOpArg1(op)
+				return (numberp(c) && (!f64p(c)) && (c >= 0) && (c <= 34359738360))
+			}()
+		},
+	)
+}
+
+// True when `op` is the exact `0xffffffff` (`4294967295`) immediate or a hoisted constant var in `kff-m`.
+// local
+func xaAirLo32ImmFfP(op any, kffM any) any {
+	return ((alEq(xaAirVOpTag(op), alSym("imm-i")) && alEqual(xaAirVOpArg1(op), 4294967295)) ||
+		((!(kffM == nil)) && alEq(xaAirVOpTag(op), alSym("var")) && alHas(kffM, xaAirVOpArg1(op))))
+}
+
+// True when `op` is an `"i64"` SSA variable in `valtbl`.
+// local
+func xaAirLo32I64VarP(op any, valtbl any) any {
+	return (alEq(xaAirVOpTag(op), alSym("var")) && alEqual(alStr(xaAirVOpType(op, valtbl)), "i64"))
+}
+
+// True when `op` is proven to have bits `32..63 == 0` (either a `u32` immediate or a var in `u32-m`).
+// local
+func xaAirLo32OpU32P(op any, u32M any) any {
+	return alOr(
+		xaAirLo32ImmU32P(op),
+		func() any {
+			return (alEq(xaAirVOpTag(op), alSym("var")) && alHas(u32M, xaAirVOpArg1(op)))
+		},
+	)
+}
+
+// Extract `"i64"` var name from `(l.and x 4294967295)` or `(l.and 4294967295 x)` (imm or `kff-m` var), else nil.
+// local
+func xaAirLo32And32Src(args any, valtbl any, kffM any) any {
+	if (!(pairp(args) && pairp(alTail(args)))) {
+		return nil
+	} else {
+		a0 := alHead(args)
+		a1 := alHead(alTail(args))
+		if (alTruthy(xaAirLo32I64VarP(a0, valtbl)) && alTruthy(xaAirLo32ImmFfP(a1, kffM))) {
+			return xaAirVOpArg1(a0)
+		} else if (alTruthy(xaAirLo32I64VarP(a1, valtbl)) && alTruthy(xaAirLo32ImmFfP(a0, kffM))) {
+			return xaAirVOpArg1(a1)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fast pre-scan: returns `2` if `h.case` is present (bail), else `1` if `l.or`/`l.rotr32`/`4294967295` is found.
+// local
+func xaAirLo32HasCandInsts(insts []any, i int64, n int64, st int64) any {
+	if ((i >= n) || (st == 2)) {
+		return st
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		st1 := func() any {
+			if alEqual(op, "h.case") {
+				return 2
+			} else if (st == 1) {
+				return 1
+			} else if (alEqual(op, "l.or") ||
+				alEqual(op, "l.rotr32") ||
+				((alEqual(op, "l.and") || alEqual(op, "l.add")) &&
+					pairp(args) &&
+					pairp(alTail(args)) &&
+					(alTruthy(xaAirLo32ImmFfP(alHead(args), nil)) ||
+						alTruthy(xaAirLo32ImmFfP(alHead(alTail(args)), nil))))) {
+				return 1
+			} else {
+				return 0
+			}
+		}()
+		return xaAirLo32HasCandInsts(insts, alWrap((i + 1)), n, st1)
+	}
+}
+
+// Fast pre-scan over blocks `b..nb-1`: returns `1` iff eligible (candidate present and zero `h.case`).
+// local
+func xaAirLo32HasCandBlks(blocks []any, b int64, nb int64, st int64) any {
+	if ((b >= nb) || (st == 2)) {
+		return (st == 1)
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirLo32HasCandBlks(blocks, alWrap((b + 1)), nb, xaAirLo32HasCandInsts(iv, 0, alLen(iv), st))
+	}
+}
+
+// Seed `fixu32-m` with entry `"val"` parameters carrying `fix` and `(range lo hi)` inside `[0, 4294967295]`.
+// local
+func xaAirLo32SeedParams(ps any, fixu32M any) any {
+	if (ps == nil) {
+		return fixu32M
+	} else {
+		p := alHead(ps)
+		fs := xaAirVParamFacts(p)
+		rng := func() any { if (alEqual(alStr(xaAirVParamType(p)), "val") && alTruthy(xaAirVHasFactP(fs, "fix"))) { return xaAirOptKbParamRng(fs) }; return nil }()
+		return xaAirLo32SeedParams(
+			alTail(ps),
+			func() any { if (pairp(rng) && (alHead(rng) >= 0) && (alTail(rng) <= 4294967295)) { return alPut(fixu32M, xaAirVParamName(p), true) }; return fixu32M }(),
+		)
+	}
+}
+
+// Scan instructions `i..n-1` recording `defs`, `u32-m`, `fixu32-m`, and hoisted `0xffffffff` vars (`kff-m`).
+// local
+func xaAirLo32ScanInsts(insts []any, i int64, n int64, valtbl any, defs any, u32M any, fixu32M any, kffM any) any {
+	if (i >= n) {
+		return []any{defs, u32M, fixu32M, kffM}
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		s1d := (pairp(dsts) && (alTail(dsts) == nil))
+		one := alAnd(s1d, func() any { return (!alTruthy(xaAirR1PinnedInstP(ins))) })
+		d0 := func() any { if alTruthy(s1d) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		dty := func() any { if alTruthy(s1d) { return alStr(xaAirVParamType(alHead(dsts))) }; return "" }()
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		k1 := func() any {
+			if (alTruthy(one) &&
+				alEqual(dty, "i64") &&
+				alEqual(op, "l.add") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				((alTruthy(xaAirLo32ImmFfP(alHead(args), nil)) &&
+						alEqual(alHead(alTail(args)), []any{alSym("imm-i"), 0})) ||
+					(alTruthy(xaAirLo32ImmFfP(alHead(alTail(args)), nil)) &&
+						alEqual(alHead(args), []any{alSym("imm-i"), 0})))) {
+				return alPut(kffM, d0, true)
+			} else {
+				return kffM
+			}
+		}()
+		f1 := func() any {
+			if (alTruthy(one) &&
+				alEqual(dty, "i64") &&
+				alEqual(op, "l.val.bits") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+				alHas(fixu32M, xaAirVOpArg1(alHead(args)))) {
+				return alPut(fixu32M, d0, true)
+			} else if (alTruthy(one) &&
+				alEqual(dty, "i64") &&
+				alEqual(op, "l.and") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				(alTruthy(xaAirLo32ImmFixu32P(alHead(args))) ||
+					alTruthy(xaAirLo32ImmFixu32P(alHead(alTail(args)))))) {
+				return alPut(fixu32M, d0, true)
+			} else if (alTruthy(one) &&
+				alEqual(dty, "i64") &&
+				alEqual(op, "l.shl") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alEqual(alHead(alTail(args)), []any{alSym("imm-i"), 3}) &&
+				alTruthy(xaAirLo32OpU32P(alHead(args), u32M))) {
+				return alPut(fixu32M, d0, true)
+			} else if (alTruthy(one) &&
+				alEqual(dty, "val") &&
+				alEqual(op, "l.fix.word") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+				alHas(fixu32M, xaAirVOpArg1(alHead(args)))) {
+				return alPut(fixu32M, d0, true)
+			} else if (alTruthy(s1d) &&
+				alEqual(dty, "val") &&
+				alEqual(op, "h.refine") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+				alHas(fixu32M, xaAirVOpArg1(alHead(args)))) {
+				return alPut(fixu32M, d0, true)
+			} else {
+				return fixu32M
+			}
+		}()
+		u1 := func() any {
+			if (!(alTruthy(one) && alEqual(dty, "i64"))) {
+				return u32M
+			} else {
+				isU32 := func() any {
+					if (!(alEq(k1, kffM))) {
+						return true
+					} else if (alEqual(op, "l.and") && pairp(args) && pairp(alTail(args))) {
+						return alOr(
+							xaAirLo32OpU32P(alHead(args), u32M),
+							func() any {
+								return xaAirLo32OpU32P(alHead(alTail(args)), u32M)
+							},
+						)
+					} else if alEqual(op, "l.rotr32") {
+						return true
+					} else if (alEqual(op, "l.popcnt") || alEqual(op, "l.ctz") || alEqual(op, "l.clz")) {
+						return true
+					} else if (alEqual(op, "l.zext") && pairp(args) && pairp(alTail(args))) {
+						w := xaAirOptKbWidth(xaAirVOpType(alHead(alTail(args)), valtbl))
+						return ((w > 0) && (w <= 32))
+					} else if (alEqual(op, "l.shr") &&
+						pairp(args) &&
+						pairp(alTail(args)) &&
+						alEq(xaAirVOpTag(alHead(alTail(args))), alSym("imm-i"))) {
+						return alOr(
+							(xaAirOptKbShcount(xaAirVOpArg1(alHead(alTail(args)))) >= 32),
+							func() any {
+								return xaAirLo32OpU32P(alHead(args), u32M)
+							},
+						)
+					} else if (alEqual(op, "l.sar") &&
+						pairp(args) &&
+						pairp(alTail(args)) &&
+						alEqual(alHead(alTail(args)), []any{alSym("imm-i"), 3}) &&
+						alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+						return alHas(fixu32M, xaAirVOpArg1(alHead(args)))
+					} else if ((alEqual(op, "l.or") || alEqual(op, "l.xor")) && pairp(args) && pairp(alTail(args))) {
+						return alAnd(
+							xaAirLo32OpU32P(alHead(args), u32M),
+							func() any {
+								return xaAirLo32OpU32P(alHead(alTail(args)), u32M)
+							},
+						)
+					} else if (alEqual(op, "l.copy") && pairp(args)) {
+						return xaAirLo32OpU32P(alHead(args), u32M)
+					} else if (alEqual(op, "l.select") && pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
+						return alAnd(
+							xaAirLo32OpU32P(alHead(alTail(args)), u32M),
+							func() any {
+								return xaAirLo32OpU32P(nth(2, args), u32M)
+							},
+						)
+					} else {
+						return nil
+					}
+				}()
+				if alTruthy(isU32) {
+					return alPut(u32M, d0, true)
+				} else {
+					return u32M
+				}
+			}
+		}()
+		d1 := func() any {
+			if (!(alTruthy(one) && alEqual(dty, "i64") && pairp(args) && pairp(alTail(args)))) {
+				return defs
+			} else if ((alEqual(op, "l.shl") || alEqual(op, "l.shr")) &&
+				alTruthy(xaAirLo32I64VarP(alHead(args), valtbl)) &&
+				alEq(xaAirVOpTag(alHead(alTail(args))), alSym("imm-i"))) {
+				k := xaAirOptKbShcount(xaAirVOpArg1(alHead(alTail(args))))
+				if ((k >= 1) && (k <= 31)) {
+					return alPut(defs, d0, []any{
+						func() any { if alEqual(op, "l.shl") { return alSym("shl") }; return alSym("shr") }(),
+						xaAirVOpArg1(alHead(args)),
+						k,
+					})
+				} else {
+					return defs
+				}
+			} else if alEqual(op, "l.and") {
+				src := xaAirLo32And32Src(args, valtbl, k1)
+				if (src == nil) {
+					return defs
+				} else {
+					return alPut(defs, d0, []any{alSym("and32"), src})
+				}
+			} else if (alEqual(op, "l.or") &&
+				alTruthy(xaAirLo32I64VarP(alHead(args), valtbl)) &&
+				alTruthy(xaAirLo32I64VarP(alHead(alTail(args)), valtbl))) {
+				return alPut(defs, d0, []any{alSym("or"), xaAirVOpArg1(alHead(args)), xaAirVOpArg1(alHead(alTail(args)))})
+			} else {
+				return defs
+			}
+		}()
+		return xaAirLo32ScanInsts(insts, alWrap((i + 1)), n, valtbl, d1, u1, f1, k1)
+	}
+}
+
+// Scan all blocks in RPO order to populate `defs`, `u32-m`, `fixu32-m`, and `kff-m`.
+// local
+func xaAirLo32ScanRpo(rpo any, blocks []any, valtbl any, defs any, u32M any, fixu32M any, kffM any) any {
+	if (rpo == nil) {
+		return []any{defs, u32M, fixu32M, kffM}
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, alHead(rpo)))
+		r := xaAirLo32ScanInsts(iv, 0, alLen(iv), valtbl, defs, u32M, fixu32M, kffM)
+		return xaAirLo32ScanRpo(alTail(rpo), blocks, valtbl, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+	}
+}
+
+// Collect regular `jump`/`br` incoming argument lists per block id (`edges-m`) and mark irregular targets (`irr-m`).
+// local
+func xaAirLo32CollectEdges(blocks []any, b int64, nb int64, blkidx any, edgesM any, irrM any) any {
+	if (b >= nb) {
+		return alCons(edgesM, irrM)
+	} else {
+		blk := alVecRef(blocks, b)
+		ir0 := xaAirPwfIrrStk(
+			xaAirBlkInstsOpsIrr(xaAirBlkInsts(blk), 0, alLen(xaAirBlkInsts(blk)), nil),
+			blkidx,
+			irrM,
+		)
+		tm := xaAirBlkTerm(blk)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		ta := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		if (alEqual(top, "jump") &&
+			pairp(ta) &&
+			(alTail(ta) == nil) &&
+			alEq(xaAirVOpTag(alHead(ta)), alSym("blk-ref"))) {
+			t0 := alGet(blkidx, xaAirVOpArg1(alHead(ta)))
+			return xaAirLo32CollectEdges(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				blkidx,
+				func() any { if (t0 == nil) { return edgesM }; return alPut(edgesM, t0, alCons(xaAirVOpArg2(alHead(ta)), alGet(edgesM, t0))) }(),
+				ir0,
+			)
+		} else if (alEqual(top, "br") &&
+			(xaListLen(ta) == 3) &&
+			alEq(xaAirVOpTag(nth(1, ta)), alSym("blk-ref")) &&
+			alEq(xaAirVOpTag(nth(2, ta)), alSym("blk-ref"))) {
+			t1 := alGet(blkidx, xaAirVOpArg1(nth(1, ta)))
+			t2 := alGet(blkidx, xaAirVOpArg1(nth(2, ta)))
+			e1 := func() any { if (t1 == nil) { return edgesM }; return alPut(edgesM, t1, alCons(xaAirVOpArg2(nth(1, ta)), alGet(edgesM, t1))) }()
+			e2 := func() any { if (t2 == nil) { return e1 }; return alPut(e1, t2, alCons(xaAirVOpArg2(nth(2, ta)), alGet(e1, t2))) }()
+			return xaAirLo32CollectEdges(blocks, alWrap((b + 1)), nb, blkidx, e2, ir0)
+		} else {
+			return xaAirLo32CollectEdges(
+				blocks,
+				alWrap((b + 1)),
+				nb,
+				blkidx,
+				edgesM,
+				func() any { if (tm == nil) { return ir0 }; return xaAirPwfIrrStk(ta, blkidx, ir0) }(),
+			)
+		}
+	}
+}
+
+// Collect any `blk-ref` operands inside `h.case` / `h.catch.enter` instructions of `insts[i..n)` as irregular.
+// local
+func xaAirBlkInstsOpsIrr(insts []any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		return xaAirBlkInstsOpsIrr(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if (alEqual(op, "h.case") || alEqual(op, "h.catch.enter")) { return xaAppendFast(xaAirInstArgs(ins), acc) }; return acc }(),
+		)
+	}
+}
+
+// True when every incoming edge arg at position `j` of param `pnm` is `u32` (or `pnm` itself, with >=1 non-self edge).
+// local
+func xaAirLo32BpEdgesU32P(es any, j int64, pnm any, u32M any, sawOther any) any {
+	if (es == nil) {
+		return sawOther
+	} else {
+		ea := alHead(es)
+		if (j >= xaListLen(ea)) {
+			return nil
+		} else {
+			a := nth(j, ea)
+			if (alEq(xaAirVOpTag(a), alSym("var")) && alEqual(xaAirVOpArg1(a), pnm)) {
+				return xaAirLo32BpEdgesU32P(alTail(es), j, pnm, u32M, sawOther)
+			} else if alTruthy(xaAirLo32OpU32P(a, u32M)) {
+				return xaAirLo32BpEdgesU32P(alTail(es), j, pnm, u32M, true)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// True when every incoming edge arg at position `j` of param `pnm` is in `fixu32-m` (or `pnm`, with >=1 non-self edge).
+// local
+func xaAirLo32BpEdgesFixu32P(es any, j int64, pnm any, fixu32M any, sawOther any) any {
+	if (es == nil) {
+		return sawOther
+	} else {
+		ea := alHead(es)
+		if (j >= xaListLen(ea)) {
+			return nil
+		} else {
+			a := nth(j, ea)
+			if (alEq(xaAirVOpTag(a), alSym("var")) && alEqual(xaAirVOpArg1(a), pnm)) {
+				return xaAirLo32BpEdgesFixu32P(alTail(es), j, pnm, fixu32M, sawOther)
+			} else if (alEq(xaAirVOpTag(a), alSym("var")) && alHas(fixu32M, xaAirVOpArg1(a))) {
+				return xaAirLo32BpEdgesFixu32P(alTail(es), j, pnm, fixu32M, true)
+			} else if alTruthy(xaAirLo32ImmU32P(a)) {
+				return xaAirLo32BpEdgesFixu32P(alTail(es), j, pnm, fixu32M, true)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Add `u32`-proven `"i64"` and `fixu32`-proven `"val"` block params of `ps` to `(u32-m fixu32-m chg)`.
+// local
+func xaAirLo32BpParams(ps any, j int64, es any, u32M any, fixu32M any, chg any) any {
+	if (ps == nil) {
+		return []any{u32M, fixu32M, chg}
+	} else {
+		p := alHead(ps)
+		pnm := xaAirVParamName(p)
+		pty := alStr(xaAirVParamType(p))
+		if (alEqual(pty, "i64") &&
+			(!(alHas(u32M, pnm))) &&
+			alTruthy(xaAirLo32BpEdgesU32P(es, j, pnm, u32M, nil))) {
+			return xaAirLo32BpParams(alTail(ps), alWrap((j + 1)), es, alPut(u32M, pnm, true), fixu32M, true)
+		} else if (alEqual(pty, "val") &&
+			(!(alHas(fixu32M, pnm))) &&
+			alTruthy(xaAirLo32BpEdgesFixu32P(es, j, pnm, fixu32M, nil))) {
+			return xaAirLo32BpParams(alTail(ps), alWrap((j + 1)), es, u32M, alPut(fixu32M, pnm, true), true)
+		} else {
+			return xaAirLo32BpParams(alTail(ps), alWrap((j + 1)), es, u32M, fixu32M, chg)
+		}
+	}
+}
+
+// Propagate `u32-m` and `fixu32-m` into non-entry, non-handler, non-irregular block parameters.
+// local
+func xaAirLo32BpBlks(blocks []any, b int64, nb int64, edgesM any, irrM any, u32M any, fixu32M any, chg any) any {
+	if (b >= nb) {
+		return []any{u32M, fixu32M, chg}
+	} else {
+		blk := alVecRef(blocks, b)
+		ps := xaAirBlkParams(blk)
+		es := alGet(edgesM, b)
+		if ((ps == nil) ||
+			(es == nil) ||
+			alHas(irrM, b) ||
+			alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"))) {
+			return xaAirLo32BpBlks(blocks, alWrap((b + 1)), nb, edgesM, irrM, u32M, fixu32M, chg)
+		} else {
+			r := xaAirLo32BpParams(ps, 0, es, u32M, fixu32M, chg)
+			return xaAirLo32BpBlks(blocks, alWrap((b + 1)), nb, edgesM, irrM, nth(0, r), nth(1, r), nth(2, r))
+		}
+	}
+}
+
+// Mark every `var` anywhere in operand list `stk` into map `m`.
+// local
+func xaAirLo32MarkVars(stk any, m any) any {
+	if (stk == nil) {
+		return m
+	} else {
+		o := alHead(stk)
+		if (!pairp(o)) {
+			return xaAirLo32MarkVars(alTail(stk), m)
+		} else if (alEq(alHead(o), alSym("var")) && pairp(alTail(o))) {
+			return xaAirLo32MarkVars(alTail(stk), alPut(m, nth(1, o), true))
+		} else {
+			return xaAirLo32MarkVars(xaAppendFast(o, alTail(stk)), m)
+		}
+	}
+}
+
+// True when single-dst `op` is pure and side-effect-free so an unused def can be skipped during backward `need64`.
+// local
+func xaAirLo32PureOpP(op any) any {
+	return (alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.mul") ||
+		alEqual(op, "l.and") ||
+		alEqual(op, "l.or") ||
+		alEqual(op, "l.xor") ||
+		alEqual(op, "l.shl") ||
+		alEqual(op, "l.shr") ||
+		alEqual(op, "l.sar") ||
+		alEqual(op, "l.rotr32") ||
+		alEqual(op, "l.copy") ||
+		alEqual(op, "l.select") ||
+		alEqual(op, "l.zext") ||
+		alEqual(op, "l.sext") ||
+		alEqual(op, "l.trunc") ||
+		alEqual(op, "l.not") ||
+		alEqual(op, "l.neg") ||
+		alEqual(op, "l.popcnt") ||
+		alEqual(op, "l.ctz") ||
+		alEqual(op, "l.clz"))
+}
+
+// Mark all operands of `ins` in `used-m` and only those whose high 32 bits may be observed in `need64`.
+// local
+func xaAirLo32BackInst(ins any, valtbl any, kffM any, usedM any, need64 any) any {
+	dsts := xaAirInstDsts(ins)
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	one := (pairp(dsts) && (alTail(dsts) == nil))
+	d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+	dty := func() any { if alTruthy(one) { return alStr(xaAirVParamType(alHead(dsts))) }; return "" }()
+	if (alTruthy(one) &&
+		alTruthy(xaAirLo32PureOpP(op)) &&
+		(!alTruthy(xaAirR1PinnedInstP(ins))) &&
+		(!(alHas(usedM, d0)))) {
+		return alCons(usedM, need64)
+	} else {
+		u1 := xaAirLo32MarkVars(args, usedM)
+		dN64 := ((!alTruthy(one)) ||
+			(!(alEqual(dty, "i64"))) ||
+			(!(xaAirInstFacts(ins) == nil)) ||
+			alHas(need64, d0))
+		n1 := func() any {
+			if (alTruthy(one) &&
+				alEqual(dty, "i64") &&
+				alEqual(op, "l.and") &&
+				pairp(args) &&
+				pairp(alTail(args))) {
+				a0 := alHead(args)
+				a1 := alHead(alTail(args))
+				if (alTruthy(xaAirLo32ImmU32P(a1)) || alTruthy(xaAirLo32ImmFfP(a1, kffM))) {
+					return xaAirLo32MarkVars([]any{a1}, need64)
+				} else if (alTruthy(xaAirLo32ImmU32P(a0)) || alTruthy(xaAirLo32ImmFfP(a0, kffM))) {
+					return xaAirLo32MarkVars([]any{a0}, need64)
+				} else if alTruthy(dN64) {
+					return xaAirLo32MarkVars(args, need64)
+				} else {
+					return need64
+				}
+			} else if (alTruthy(one) &&
+				alEqual(dty, "i64") &&
+				alEqual(op, "l.rotr32") &&
+				pairp(args) &&
+				pairp(alTail(args))) {
+				return xaAirLo32MarkVars([]any{alHead(alTail(args))}, need64)
+			} else if (alTruthy(one) &&
+				alEqual(op, "l.trunc") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alTruthy(func() any {
+					w := xaAirOptKbWidth(dty)
+					return ((w > 0) && (w <= 32))
+				}())) {
+				return need64
+			} else if ((!alTruthy(dN64)) &&
+				(alEqual(op, "l.add") ||
+					alEqual(op, "l.sub") ||
+					alEqual(op, "l.mul") ||
+					alEqual(op, "l.or") ||
+					alEqual(op, "l.xor") ||
+					alEqual(op, "l.copy"))) {
+				return need64
+			} else if ((!alTruthy(dN64)) && alEqual(op, "l.shl") && pairp(args) && pairp(alTail(args))) {
+				return xaAirLo32MarkVars([]any{alHead(alTail(args))}, need64)
+			} else {
+				return xaAirLo32MarkVars(args, need64)
+			}
+		}()
+		return alCons(u1, n1)
+	}
+}
+
+// Walk block instructions `i` down to `0` updating `(used-m . need64)`.
+// local
+func xaAirLo32BackInsts(insts []any, i int64, valtbl any, kffM any, usedM any, need64 any) any {
+	if (i < 0) {
+		return alCons(usedM, need64)
+	} else {
+		r := xaAirLo32BackInst(alVecRef(insts, i), valtbl, kffM, usedM, need64)
+		return xaAirLo32BackInsts(insts, alWrap((i - 1)), valtbl, kffM, alHead(r), alTail(r))
+	}
+}
+
+// Build a set of block indices present in `rpo`.
+// local
+func xaAirLo32RpoSet(rpo any, acc any) any {
+	if (rpo == nil) {
+		return acc
+	} else {
+		return xaAirLo32RpoSet(alTail(rpo), alPut(acc, alHead(rpo), true))
+	}
+}
+
+// Seed `used-m` and `need64` from relational facts in block params `ps`.
+// local
+func xaAirLo32SeedPfacts(ps any, usedM any, need64 any) any {
+	if (ps == nil) {
+		return alCons(usedM, need64)
+	} else {
+		fs := xaAirVParamFacts(alHead(ps))
+		if (fs == nil) {
+			return xaAirLo32SeedPfacts(alTail(ps), usedM, need64)
+		} else {
+			return xaAirLo32SeedPfacts(alTail(ps), xaAirDbpMarkFacts(fs, usedM), xaAirDbpMarkFacts(fs, need64))
+		}
+	}
+}
+
+// Seed `used-m` and `need64` from instruction facts (always) and instruction args (for non-RPO blocks).
+// local
+func xaAirLo32SeedInsts(insts []any, i int64, n int64, markArgsP any, usedM any, need64 any) any {
+	if (i >= n) {
+		return alCons(usedM, need64)
+	} else {
+		ins := alVecRef(insts, i)
+		fs := xaAirInstFacts(ins)
+		u0 := func() any { if (fs == nil) { return usedM }; return xaAirDbpMarkFacts(fs, usedM) }()
+		n0 := func() any { if (fs == nil) { return need64 }; return xaAirDbpMarkFacts(fs, need64) }()
+		as := func() any { if alTruthy(markArgsP) { return xaAirInstArgs(ins) }; return nil }()
+		u1 := func() any { if (as == nil) { return u0 }; return xaAirLo32MarkVars(as, u0) }()
+		n1 := func() any { if (as == nil) { return n0 }; return xaAirLo32MarkVars(as, n0) }()
+		return xaAirLo32SeedInsts(insts, alWrap((i + 1)), n, markArgsP, u1, n1)
+	}
+}
+
+// Seed `used-m` and `need64` from terminators, relational facts, and any non-RPO blocks across `b..nb-1`.
+// local
+func xaAirLo32SeedTerms(blocks []any, b int64, nb int64, rpoM any, usedM any, need64 any) any {
+	if (b >= nb) {
+		return alCons(usedM, need64)
+	} else {
+		blk := alVecRef(blocks, b)
+		tm := xaAirBlkTerm(blk)
+		ta := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		u0 := func() any { if (ta == nil) { return usedM }; return xaAirLo32MarkVars(ta, usedM) }()
+		n0 := func() any { if (ta == nil) { return need64 }; return xaAirLo32MarkVars(ta, need64) }()
+		pf := xaAirLo32SeedPfacts(xaAirBlkParams(blk), u0, n0)
+		iv := xaAirBlkInsts(blk)
+		ir := xaAirLo32SeedInsts(iv, 0, alLen(iv), (!(alHas(rpoM, b))), alHead(pf), alTail(pf))
+		return xaAirLo32SeedTerms(blocks, alWrap((b + 1)), nb, rpoM, alHead(ir), alTail(ir))
+	}
+}
+
+// Single reverse-RPO backward sweep computing `need64` (exact for non-terminator SSA uses).
+// local
+func xaAirLo32BackRrpo(rrpo any, blocks []any, valtbl any, kffM any, usedM any, need64 any) any {
+	if (rrpo == nil) {
+		return need64
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, alHead(rrpo)))
+		r := xaAirLo32BackInsts(iv, alWrap((alLen(iv) - 1)), valtbl, kffM, usedM, need64)
+		return xaAirLo32BackRrpo(alTail(rrpo), blocks, valtbl, kffM, alHead(r), alTail(r))
+	}
+}
+
+// Unwrap `x = (l.and y 4294967295)` -> `y` when `defs` records `and32`, else `x`.
+// local
+func xaAirLo32UnwrapAnd32(x any, defs any) any {
+	dx := alGet(defs, x)
+	if (pairp(dx) && alEq(alHead(dx), alSym("and32"))) {
+		return alHead(alTail(dx))
+	} else {
+		return x
+	}
+}
+
+// Match `{va, vb} = {(l.shl x k), (l.shr x (32 - k))}` (or masked `l.shl` when `allow-mask-shl`) for `u32` `x`.
+// Returns `(raw-x . r)` for `(l.rotr32 raw-x (i r))`, or nil.
+// local
+func xaAirLo32MatchRotPair(va any, vb any, defs any, u32M any, allowMaskShl any) any {
+	da0 := alGet(defs, va)
+	db0 := alGet(defs, vb)
+	da := func() any { if (alTruthy(allowMaskShl) && pairp(da0) && alEq(alHead(da0), alSym("and32"))) { return alGet(defs, alHead(alTail(da0))) }; return da0 }()
+	db := func() any { if (alTruthy(allowMaskShl) && pairp(db0) && alEq(alHead(db0), alSym("and32"))) { return alGet(defs, alHead(alTail(db0))) }; return db0 }()
+	if (pairp(da) &&
+		alEq(alHead(da), alSym("shl")) &&
+		pairp(db) &&
+		alEq(alHead(db), alSym("shr")) &&
+		alEqual(nth(1, da), nth(1, db)) &&
+		(alWrap((nth(2, da) + nth(2, db))) == 32) &&
+		alHas(u32M, nth(1, da)) &&
+		((!alTruthy(allowMaskShl)) || (pairp(da0) && alEq(alHead(da0), alSym("and32"))))) {
+		return alCons(xaAirLo32UnwrapAnd32(nth(1, da), defs), nth(2, db))
+	} else if (pairp(db) &&
+		alEq(alHead(db), alSym("shl")) &&
+		pairp(da) &&
+		alEq(alHead(da), alSym("shr")) &&
+		alEqual(nth(1, db), nth(1, da)) &&
+		(alWrap((nth(2, db) + nth(2, da))) == 32) &&
+		alHas(u32M, nth(1, db)) &&
+		((!alTruthy(allowMaskShl)) || (pairp(db0) && alEq(alHead(db0), alSym("and32"))))) {
+		return alCons(xaAirLo32UnwrapAnd32(nth(1, db), defs), nth(2, da))
+	} else {
+		return nil
+	}
+}
+
+// Phase 1: rewrite 32-bit rotate patterns and `l.rotr32 (l.and y 0xffffffff) r` in `insts[i..n)`.
+// local
+func xaAirLo32RotInsts(insts []any, i int64, n int64, valtbl any, defs any, u32M any, kffM any, need64 any, acc any, chg any) any {
+	if (i >= n) {
+		return alCons(func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(), chg)
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		one := (pairp(dsts) && (alTail(dsts) == nil) && (!alTruthy(xaAirR1PinnedInstP(ins))))
+		d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		dty := func() any { if alTruthy(one) { return alStr(xaAirVParamType(alHead(dsts))) }; return "" }()
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		rot := func() any {
+			if (!(alTruthy(one) && alEqual(dty, "i64") && pairp(args) && pairp(alTail(args)))) {
+				return nil
+			} else if (alEqual(op, "l.or") &&
+				alTruthy(xaAirLo32I64VarP(alHead(args), valtbl)) &&
+				alTruthy(xaAirLo32I64VarP(alHead(alTail(args)), valtbl))) {
+				va := xaAirVOpArg1(alHead(args))
+				vb := xaAirVOpArg1(alHead(alTail(args)))
+				return alOr(
+					func() any { if ((xaAirInstFacts(ins) == nil) && (!(alHas(need64, d0)))) { return xaAirLo32MatchRotPair(va, vb, defs, u32M, nil) }; return nil }(),
+					func() any {
+						return xaAirLo32MatchRotPair(va, vb, defs, u32M, true)
+					},
+				)
+			} else if alEqual(op, "l.and") {
+				src := xaAirLo32And32Src(args, valtbl, kffM)
+				ds := func() any { if (src == nil) { return nil }; return alGet(defs, src) }()
+				if (pairp(ds) && alEq(alHead(ds), alSym("or"))) {
+					return xaAirLo32MatchRotPair(nth(1, ds), nth(2, ds), defs, u32M, nil)
+				} else {
+					return nil
+				}
+			} else if (alEqual(op, "l.rotr32") && alTruthy(xaAirLo32I64VarP(alHead(args), valtbl))) {
+				x := xaAirVOpArg1(alHead(args))
+				u := xaAirLo32UnwrapAnd32(x, defs)
+				if alEqual(u, x) {
+					return nil
+				} else {
+					return alCons(u, alHead(alTail(args)))
+				}
+			} else {
+				return nil
+			}
+		}()
+		if (rot == nil) {
+			return xaAirLo32RotInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				defs,
+				u32M,
+				kffM,
+				need64,
+				func() any { if alTruthy(chg) { return alCons(ins, acc) }; return acc }(),
+				chg,
+			)
+		} else {
+			kOp := func() any { if numberp(alTail(rot)) { return []any{alSym("imm-i"), alTail(rot)} }; return alTail(rot) }()
+			nins := xaAirMkInst(
+				dsts,
+				"l.rotr32",
+				[]any{[]any{alSym("var"), alHead(rot)}, kOp},
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			)
+			acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
+			return xaAirLo32RotInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				defs,
+				u32M,
+				kffM,
+				need64,
+				alCons(nins, acc0),
+				true,
+			)
+		}
+	}
+}
+
+// Phase 1 across blocks `b..nb-1`.
+// local
+func xaAirLo32RotBlks(blocks []any, b int64, nb int64, valtbl any, defs any, u32M any, kffM any, need64 any, acc any, chg any) any {
+	if (b >= nb) {
+		return alCons(func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return blocks }(), chg)
+	} else {
+		blk := alVecRef(blocks, b)
+		iv := xaAirBlkInsts(blk)
+		r := xaAirLo32RotInsts(iv, 0, alLen(iv), valtbl, defs, u32M, kffM, need64, nil, nil)
+		nbk := func() any {
+			if alTruthy(alTail(r)) {
+				return xaAirMkBlk(
+					b,
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					alHead(r),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				)
+			} else {
+				return blk
+			}
+		}()
+		return xaAirLo32RotBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			valtbl,
+			defs,
+			u32M,
+			kffM,
+			need64,
+			alCons(nbk, acc),
+			alOr(chg, func() any { return alTail(r) }),
+		)
+	}
+}
+
+// Resolve transitive `subst` chain `v -> root` for `lo32` elision.
+// local
+func xaAirLo32SubstRoot(v any, subst any) any {
+	hit := alGet(subst, v)
+	if (pairp(hit) && alEq(alHead(hit), alSym("var"))) {
+		return xaAirLo32SubstRoot(alHead(alTail(hit)), subst)
+	} else {
+		return v
+	}
+}
+
+// Phase 2: replace dead `(l.and x 4294967295)` (not in `need64`) and `(l.sar (l.shl u32 3) 3)` with `(l.add root 0)`.
+// local
+func xaAirLo32ElideInsts(insts []any, i int64, n int64, valtbl any, defs any, u32M any, kffM any, need64 any, subst any, acc any, chg any) any {
+	if (i >= n) {
+		return []any{
+			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
+			subst,
+			chg,
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		one := (pairp(dsts) && (alTail(dsts) == nil) && (!alTruthy(xaAirR1PinnedInstP(ins))))
+		d0 := func() any { if alTruthy(one) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		dty := func() any { if alTruthy(one) { return alStr(xaAirVParamType(alHead(dsts))) }; return "" }()
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		src0 := func() any {
+			if (!(alTruthy(one) && alEqual(dty, "i64") && (xaAirInstFacts(ins) == nil))) {
+				return nil
+			} else if (alEqual(op, "l.and") && (!(alHas(need64, d0)))) {
+				return xaAirLo32And32Src(args, valtbl, kffM)
+			} else if (alEqual(op, "l.sar") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alTruthy(xaAirLo32I64VarP(alHead(args), valtbl)) &&
+				alEqual(alHead(alTail(args)), []any{alSym("imm-i"), 3})) {
+				da := alGet(defs, xaAirVOpArg1(alHead(args)))
+				if (pairp(da) && alEq(alHead(da), alSym("shl")) && (nth(2, da) == 3) && alHas(u32M, nth(1, da))) {
+					return nth(1, da)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}()
+		if (src0 == nil) {
+			return xaAirLo32ElideInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				defs,
+				u32M,
+				kffM,
+				need64,
+				subst,
+				func() any { if alTruthy(chg) { return alCons(ins, acc) }; return acc }(),
+				chg,
+			)
+		} else {
+			src := xaAirLo32SubstRoot(src0, subst)
+			nins := xaAirMkInst(
+				dsts,
+				"l.add",
+				[]any{[]any{alSym("var"), src}, []any{alSym("imm-i"), 0}},
+				nil,
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			)
+			acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
+			return xaAirLo32ElideInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				defs,
+				u32M,
+				kffM,
+				need64,
+				alPut(subst, d0, []any{alSym("var"), src}),
+				alCons(nins, acc0),
+				true,
+			)
+		}
+	}
+}
+
+// Phase 2 across blocks `b..nb-1`.
+// local
+func xaAirLo32ElideBlks(blocks []any, b int64, nb int64, valtbl any, defs any, u32M any, kffM any, need64 any, subst any, acc any, chg any) any {
+	if (b >= nb) {
+		return []any{
+			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return blocks }(),
+			subst,
+			chg,
+		}
+	} else {
+		blk := alVecRef(blocks, b)
+		iv := xaAirBlkInsts(blk)
+		r := xaAirLo32ElideInsts(iv, 0, alLen(iv), valtbl, defs, u32M, kffM, need64, subst, nil, nil)
+		nbk := func() any {
+			if alTruthy(nth(2, r)) {
+				return xaAirMkBlk(
+					b,
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					nth(0, r),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				)
+			} else {
+				return blk
+			}
+		}()
+		return xaAirLo32ElideBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			valtbl,
+			defs,
+			u32M,
+			kffM,
+			need64,
+			nth(1, r),
+			alCons(nbk, acc),
+			alOr(chg, func() any { return nth(2, r) }),
+		)
+	}
+}
+
+// `-O2` demanded-lo32 & 32-bit rotate recognition pass: rewrites `u32` shift-or rotates to `l.rotr32` and elides
+// redundant `l.and _ 4294967295` masks whose upper 32 bits are never observed.
+func xaAirOptKbLo32Fn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
+	if ((nb == 0) ||
+		(!alTruthy(xaAirOptLoopEnabledP(fn))) ||
+		(!(alTruthy(xaAirLo32HasCandBlks(blocks, 0, nb, 0))))) {
+		return fn
+	} else {
+		blkidx := xaAirFnBlkidx(fn)
+		valtbl := xaAirFnValtbl(fn)
+		rpo := nth(1, xaAirOptBlksPri(blocks, blkidx))
+		rpoM := xaAirLo32RpoSet(rpo, map[any]any{})
+		rrpo := reverse(rpo)
+		f0 := xaAirLo32SeedParams(xaAirBlkParams(alVecRef(blocks, 0)), map[any]any{})
+		s1 := xaAirLo32ScanRpo(rpo, blocks, valtbl, map[any]any{}, map[any]any{}, f0, map[any]any{})
+		ed := xaAirLo32CollectEdges(blocks, 0, nb, blkidx, map[any]any{}, map[any]any{})
+		bp := xaAirLo32BpBlks(blocks, 1, nb, alHead(ed), alTail(ed), nth(1, s1), nth(2, s1), nil)
+		s2 := func() any { if alTruthy(nth(2, bp)) { return xaAirLo32ScanRpo(rpo, blocks, valtbl, nth(0, s1), nth(0, bp), nth(1, bp), nth(3, s1)) }; return s1 }()
+		kff := nth(3, s2)
+		ts1 := xaAirLo32SeedTerms(blocks, 0, nb, rpoM, map[any]any{}, map[any]any{})
+		n641 := xaAirLo32BackRrpo(rrpo, blocks, valtbl, kff, alHead(ts1), alTail(ts1))
+		p1 := xaAirLo32RotBlks(blocks, 0, nb, valtbl, nth(0, s2), nth(1, s2), kff, n641, nil, nil)
+		blks1 := alHead(p1)
+		n642 := func() any {
+			if alTruthy(alTail(p1)) {
+				ts2 := xaAirLo32SeedTerms(blks1, 0, nb, rpoM, map[any]any{}, map[any]any{})
+				return xaAirLo32BackRrpo(rrpo, blks1, valtbl, kff, alHead(ts2), alTail(ts2))
+			} else {
+				return n641
+			}
+		}()
+		p2 := xaAirLo32ElideBlks(
+			blks1,
+			0,
+			nb,
+			valtbl,
+			nth(0, s2),
+			nth(1, s2),
+			kff,
+			n642,
+			map[any]any{},
+			nil,
+			nil,
+		)
+		if (!(alTruthy(alTail(p1)) || alTruthy(nth(2, p2)))) {
+			return fn
+		} else {
+			bv0 := nth(0, p2)
+			sub := nth(1, p2)
+			bv := func() any { if (alLen(sub) == 0) { return bv0 }; return xaAirOptApplySubstBlks(bv0, 0, nb, sub, nil) }()
+			return xaAirOptLCfgDce(xaAirOptRebuildFn(fn, bv))
 		}
 	}
 }
