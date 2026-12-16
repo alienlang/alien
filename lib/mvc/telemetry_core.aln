@@ -928,51 +928,6 @@
   ;; 8. Deterministic Prometheus 0.0.4 Exposition (16 Metric Families)
   ;; ---------------------------------------------------------------------------
 
-  ;; Bytewise string comparison for deterministic label sorting.
-  (def- str-lt ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((and (fx>= i na) (fx>= i nb)) nil)
-      ((fx>= i na) t)
-      ((fx>= i nb) nil)
-      ((fx< (byte a i) (byte b i)) t)
-      ((fx> (byte a i) (byte b i)) nil)
-      (t (str-lt a b (fx+ i 1) na nb))))
-
-  ;; Reverse-append xs onto acc tail-recursively.
-  (def- rev-onto ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
-
-  ;; Merge two sorted string lists in O(1) stack.
-  (def- merge-str ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null a) (rev-onto acc b))
-      ((null b) (rev-onto acc a))
-      ((str-lt (car a) (car b) 0 (len (car a)) (len (car b)))
-       (merge-str (cdr a) b (cons (car a) acc)))
-      (t (merge-str a (cdr b) (cons (car b) acc)))))
-
-  ;; Pairwise merge adjacent sorted runs.
-  (def- merge-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-pass (cdr (cdr runs)) (cons (merge-str (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Iteratively merge sorted runs until one sorted list remains.
-  (def- merge-loop ((runs (list (list str)))) -> (list str)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-loop (merge-pass runs nil)))))
-
-  ;; Wrap each string in xs as a singleton run.
-  (def- singleton-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
-    (if (null xs) acc (singleton-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Bottom-up tail-recursive merge sort for deterministic Prometheus output.
-  (def- sort-keys ((xs (list str))) -> (list str)
-    (merge-loop (singleton-runs xs nil)))
-
   ;; Render a single-label metric family into sb in sorted key order.
   (def- render-labeled-1 ((metric str) (lname str) (ks (list str)) (m (map str i64)) (sb !strbuf)) -> !strbuf
     (if (null ks)
@@ -1000,15 +955,15 @@
            (rop (telemetrystate-repo-ops st))
            (rev (telemetrystate-revoke-barriers st))
            ((sb1 !strbuf) (strbuf-push-str! sb "# HELP mvc_security_rejections_total Security gate rejections by reason.\n# TYPE mvc_security_rejections_total counter\n"))
-           ((sb2 !strbuf) (render-labeled-1 "mvc_security_rejections_total" "reason" (sort-keys (map-keys sec)) sec sb1))
+           ((sb2 !strbuf) (render-labeled-1 "mvc_security_rejections_total" "reason" (map-keys sec) sec sb1))
            ((sb3 !strbuf) (strbuf-push-str! sb2 "# HELP mvc_repo_ops_total MvcRepo operations by kind.\n# TYPE mvc_repo_ops_total counter\n"))
-           ((sb4 !strbuf) (render-labeled-1 "mvc_repo_ops_total" "kind" (sort-keys (map-keys rop)) rop sb3))
+           ((sb4 !strbuf) (render-labeled-1 "mvc_repo_ops_total" "kind" (map-keys rop) rop sb3))
            ((sb5 !strbuf) (strbuf-push-str! sb4 (cat "# HELP mvc_repo_reader_lease_hits_total Total reader lease hits.\n# TYPE mvc_repo_reader_lease_hits_total counter\nmvc_repo_reader_lease_hits_total " (str (readertotals-lease-hits rt)) "\n")))
            ((sb6 !strbuf) (strbuf-push-str! sb5 (cat "# HELP mvc_repo_reader_lease_refreshes_total Total reader lease refreshes.\n# TYPE mvc_repo_reader_lease_refreshes_total counter\nmvc_repo_reader_lease_refreshes_total " (str (readertotals-lease-refreshes rt)) "\n")))
            ((sb7 !strbuf) (strbuf-push-str! sb6 (cat "# HELP mvc_repo_reader_deltas_total Total incremental deltas applied by readers.\n# TYPE mvc_repo_reader_deltas_total counter\nmvc_repo_reader_deltas_total " (str (readertotals-deltas rt)) "\n")))
            ((sb8 !strbuf) (strbuf-push-str! sb7 (cat "# HELP mvc_repo_reader_full_snaps_total Total full snapshots loaded by readers.\n# TYPE mvc_repo_reader_full_snaps_total counter\nmvc_repo_reader_full_snaps_total " (str (readertotals-full-snaps rt)) "\n")))
            ((sb9 !strbuf) (strbuf-push-str! sb8 "# HELP mvc_repo_revoke_barriers_total Revoke barrier outcomes.\n# TYPE mvc_repo_revoke_barriers_total counter\n")))
-      (render-labeled-1 "mvc_repo_revoke_barriers_total" "outcome" (sort-keys (map-keys rev)) rev sb9)))
+      (render-labeled-1 "mvc_repo_revoke_barriers_total" "outcome" (map-keys rev) rev sb9)))
 
   ;; Render families 11 through 16 (jobs, streams, and dropped telemetry events) into sb.
   (def- render-jobs-and-streams ((st TelemetryState) (sb !strbuf)) -> !strbuf
@@ -1017,14 +972,14 @@
            (jdlq (telemetrystate-job-dlq st))
            (se (telemetrystate-stream-events st))
            ((sb1 !strbuf) (strbuf-push-str! sb "# HELP mvc_job_queue_depth Current pending jobs per queue.\n# TYPE mvc_job_queue_depth gauge\n"))
-           ((sb2 !strbuf) (render-labeled-1 "mvc_job_queue_depth" "queue" (sort-keys (map-keys jd)) jd sb1))
+           ((sb2 !strbuf) (render-labeled-1 "mvc_job_queue_depth" "queue" (map-keys jd) jd sb1))
            ((sb3 !strbuf) (strbuf-push-str! sb2 "# HELP mvc_job_runs_total Job executions by queue and outcome.\n# TYPE mvc_job_runs_total counter\n"))
-           ((sb4 !strbuf) (render-prelabeled "mvc_job_runs_total" (sort-keys (map-keys jr)) jr sb3))
+           ((sb4 !strbuf) (render-prelabeled "mvc_job_runs_total" (map-keys jr) jr sb3))
            ((sb5 !strbuf) (strbuf-push-str! sb4 "# HELP mvc_job_dlq_total Jobs moved to dead-letter queue.\n# TYPE mvc_job_dlq_total counter\n"))
-           ((sb6 !strbuf) (render-labeled-1 "mvc_job_dlq_total" "queue" (sort-keys (map-keys jdlq)) jdlq sb5))
+           ((sb6 !strbuf) (render-labeled-1 "mvc_job_dlq_total" "queue" (map-keys jdlq) jdlq sb5))
            ((sb7 !strbuf) (strbuf-push-str! sb6 (cat "# HELP mvc_stream_active_subscribers Current active live stream subscribers.\n# TYPE mvc_stream_active_subscribers gauge\nmvc_stream_active_subscribers " (str (telemetrystate-stream-active-subs st)) "\n")))
            ((sb8 !strbuf) (strbuf-push-str! sb7 "# HELP mvc_stream_events_total Live stream broker events by kind.\n# TYPE mvc_stream_events_total counter\n"))
-           ((sb9 !strbuf) (render-labeled-1 "mvc_stream_events_total" "kind" (sort-keys (map-keys se)) se sb8)))
+           ((sb9 !strbuf) (render-labeled-1 "mvc_stream_events_total" "kind" (map-keys se) se sb8)))
       (strbuf-push-str! sb9
         (cat "# HELP mvc_telemetry_dropped_events_total Telemetry events dropped due to ring or credit backpressure.\n# TYPE mvc_telemetry_dropped_events_total counter\nmvc_telemetry_dropped_events_total "
              (str (telemetrystate-dropped-events st)) "\n"))))

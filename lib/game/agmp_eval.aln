@@ -224,7 +224,8 @@
            ((s7 !strbuf) (push-fxs (reverse fxs) s6)))
       (strbuf-to-str s7)))
 
-  (def- clone-f64-64 ((src f64-vec) (dst f64-vec) (i i64)) -> f64-vec
+  ;; Clone and sanitize 64 parameter lanes in-place into affine !f64-vec dst.
+  (def- clone-f64-64 ((src f64-vec) (dst !f64-vec) (i i64)) -> f64-vec
     (if (fx>= i 64) dst (clone-f64-64 src (f64-vec-set dst i (gcore/ag-clean-f64 (at src i))) (fx+ i 1))))
 
   ;; Evaluates a pre-parsed AGMP AST with strict node-count, depth, index, and buffer-length bounds, emitting AGOV v1 bytes.

@@ -610,7 +610,7 @@
   (def- push-syncrow! ((sb !strbuf) (r sy/SyncRow)) -> !strbuf
     (match r
       ((sy/SyncRowCell cr)
-       (let* ((cids (sort-i64-asc (map-keys (rg/cellrow-cols cr))))
+       (let* ((cids (map-keys (rg/cellrow-cols cr)))
               (nc (len cids))
               (lv (rg/cellrow-live cr))
               (st (match (rg/livereg-state lv) ((rg/LiveAlive) 0) ((rg/LiveDeleted) 1)))

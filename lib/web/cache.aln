@@ -820,7 +820,7 @@
            (let* ((init (init-targets-loop live-mask 0 n-shards (map) nil))
                   (ts (car init))
                   (hd (cdr init)))
-             (if (null (map-keys ts))
+             (if (fx= (len ts) 0)
                (slot-ctl-drain-answer slot-idx b gate shards salt caller (slot-unavail-msg b op))
                (let ((ts1 (fanout-shard-reqs shards (map-keys ts) ts b me d-clamped op)))
                  (slot-ctl-await-shards slot-idx gate shards salt b caller d-clamped op ts1 nil nil hd)))))
@@ -981,8 +981,8 @@
   ;; True iff gate has any pending or recorded writer for the active token.
   (def- gate-has-writers-p ((st GateState)) -> bool
     (let ((att (gatestate-att st)))
-      (or (not (null (map-keys (gateattach-pending-writers att))))
-          (not (null (map-keys (gateattach-recorded-writers att)))))))
+      (or (fx> (len (gateattach-pending-writers att)) 0)
+          (fx> (len (gateattach-recorded-writers att)) 0))))
 
   ;; True iff gate currently admits caller tickets.
   (def- gate-open-p ((st GateState)) -> bool

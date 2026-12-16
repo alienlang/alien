@@ -129,31 +129,35 @@
          (ren-stmts (cdr ss) vn k bpfx nid ren (cons (ir/SDelayWrite ln (ren-expr v vn k ren)) acc)))
         (other (ren-stmts (cdr ss) vn k bpfx nid ren (cons other acc))))))
 
+  ;; Prepend statements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def- rev-prepend-stmts ((xs (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null xs) acc (rev-prepend-stmts (cdr xs) (cons (car xs) acc))))
+
   ;; Expand iterations `k .. n - 1` of an eligible `SFor` threading monotonic `nid`.
   ;; Returns `(pair expanded-stmts next-nid)`.
   (def- unroll-iters ((vn str) (k i64) (n i64) (body (list ir/Stmt)) (bpfx str) (nid i64) (acc (list ir/Stmt)))
       -> (pair (list ir/Stmt) i64)
     (if (fx>= k n)
-      (cons acc nid)
+      (cons (reverse acc) nid)
       (let* ((pr (ren-stmts body vn k bpfx nid (map) nil))
              (nid1 (car (cdr pr))))
-        (unroll-iters vn (fx+ k 1) n body bpfx nid1 (append acc (car pr))))))
+        (unroll-iters vn (fx+ k 1) n body bpfx nid1 (rev-prepend-stmts (car pr) acc)))))
 
   ;; Unroll top-level small constant-trip `SFor` loops (`1 <= n <= 8`, flat, recursive `n * stmt-count <= 192`,
   ;; aggregate expansion budget `rem-budget >= 0`) so LICM sees static loads without risking local explosion.
   ;; Returns `(pair expanded-stmts remaining-budget)`.
   (def- unroll-top ((ss (list ir/Stmt)) (bpfx str) (nid i64) (rem-budget i64) (acc (list ir/Stmt)))
       -> (pair (list ir/Stmt) i64)
-    (if (null ss) (cons acc rem-budget)
+    (if (null ss) (cons (reverse acc) rem-budget)
       (match (car ss)
         ((ir/SFor vn n body)
          (let* ((bc (stmt-count body 0))
                 (exp-c (fx* n bc)))
            (if (and (fx>= n 1) (fx<= n 8) (fx<= bc 24) (fx<= exp-c 192) (fx<= exp-c rem-budget) (flat-ok body))
              (let ((ur (unroll-iters vn 0 n body bpfx nid nil)))
-               (unroll-top (cdr ss) bpfx (cdr ur) (fx- rem-budget exp-c) (append acc (car ur))))
-             (unroll-top (cdr ss) bpfx nid rem-budget (append acc (list (car ss)))))))
-        (other (unroll-top (cdr ss) bpfx nid rem-budget (append acc (list other)))))))
+               (unroll-top (cdr ss) bpfx (cdr ur) (fx- rem-budget exp-c) (rev-prepend-stmts (car ur) acc)))
+             (unroll-top (cdr ss) bpfx nid rem-budget (cons (car ss) acc)))))
+        (other (unroll-top (cdr ss) bpfx nid rem-budget (cons other acc))))))
 
   ;; Collect all variable names mutated by `SSet` anywhere in `ss`.
   (def- mutated-vars ((ss (list ir/Stmt)) (acc (list str))) -> (list str)

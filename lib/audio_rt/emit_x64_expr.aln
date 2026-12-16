@@ -1725,7 +1725,7 @@
              (ctx1 (stepctx-for ctx vn ib1 (ctx-kregs ctx) ixc0))
              (rb (emit-stmts-w b ctx1 lp (map-del env vn) (StepCtxRec-init-nn ctx) wrote body t splats)))
         (cons (car rb) (cons (ra/lp-reset-to lp (car (cdr rb))) (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rb))) pf))))))
-      (if-some (bg (if (or (StepCtxRec-ymm-mode ctx) (not (null (map-keys (StepCtxRec-reg-remap ctx)))))
+      (if-some (bg (if (or (StepCtxRec-ymm-mode ctx) (fx> (len (StepCtxRec-reg-remap ctx)) 0))
                      nil
                      (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) (StepCtxRec-blk-rns ctx) env vn n body
                        (lambda ((bx enc/X64Buf) (ix ir/IExpr) (d i64)) -> enc/X64Buf
@@ -1733,7 +1733,7 @@
         (cons bg (cons lp (cons env (cons (StepCtxRec-init-nn ctx) (cons wrote pf)))))
         (let* ((w8 (if (and (not (StepCtxRec-ymm-mode ctx)) (not (StepCtxRec-pin-safe32 ctx))
                             (fx>= (StepCtxRec-slot-stride ctx) 32)
-                            (null (map-keys (StepCtxRec-reg-remap ctx))) (fx>= n 4) (fx= (fxand n 1) 0))
+                            (fx= (len (StepCtxRec-reg-remap ctx)) 0) (fx>= n 4) (fx= (fxand n 1) 0))
                      (if-some (wp (gemv/try-widen-sfor-vec8 vn n body env splats))
                        (let* ((b1 (cdr wp))
                               (pkv (car (ra/stmts-peak-regs b1)))
@@ -1759,7 +1759,7 @@
                (ib1 (fold/ib-put-var (ctx-ib ctx-eff) vn (cons 0 (if (fx> n-eff 0) (fx- n-eff 1) 0))))
                (ixc0 (fold/drop-rdi-ixc (ops/prune-ixc (map-keys (ctx-ixc ctx-eff)) (ctx-ixc ctx-eff) (ops/iexpr-var-tok vn) (map))))
                (body-pg (ra/stmts-peak-gregs-no-xmasks body-eff (ra/find-xmm-mask-vars body-eff)))
-               (spare-g (if (and (fx> n-eff 1) (null (map-keys (StepCtxRec-reg-remap ctx-eff))))
+               (spare-g (if (and (fx> n-eff 1) (fx= (len (StepCtxRec-reg-remap ctx-eff)) 0))
                           (fx- (ra/lp-free-gregs-cap lp1 gc) body-pg) 0))
                (avail (map-put (StepCtxRec-u32-vars ctx-eff) vn t))
                (kmap (if (fx> spare-g 0) (ops/build-reg-info (ir/kernel-regions (sc/program-kernel (StepCtxRec-prog ctx-eff))) (map)) (map)))

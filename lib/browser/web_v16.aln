@@ -460,7 +460,7 @@
            (rows (iclamp (max-placed-row (car placed) (_cu/imax 1 exp-rows)) 1 max-rows))
            (rhs (let ((rv (car rp))) (if (fx>= (len rv) rows) rv (vec-pad-i64 rv rows 40))))
            (occ (cdr placed))
-           (cws (if (and af (not (null (map-keys occ))))
+           (cws (if (and af (fx> (len occ) 0))
                   (let* ((ac (_cu/imax 1 (count-active-cols occ cols rows 0 0)))
                          (cw (_cu/imax 1 (fx/ (_cu/imax 1 (fx- avail-w (fx* (fx- ac 1) cgap))) ac))))
                     (collapse-autofit-cols occ cols rows avail-w cgap 0 cw nil))

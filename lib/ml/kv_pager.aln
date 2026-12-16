@@ -304,27 +304,80 @@
          (not (get refs (radixentry-phys-block ent)))
          (not (get pinned (radixentry-phys-block ent)))))
 
-  ;; Collect the initial eviction frontier once, ignoring interior, active, and pinned entries.
-  (def- collect-leaves ((eids (list i64)) (rby (map i64 RadixEntry))
-                        (refs (map i64 i64)) (pinned (map i64 bool))
-                        (acc (list RadixEntry))) -> (list RadixEntry)
-    (if (null eids)
-      acc
-      (let ((ent (get rby (car eids))))
-        (collect-leaves (cdr eids) rby refs pinned (if (evictable-p ent refs pinned) (cons ent acc) acc)))))
+  ;; Strict lexicographic order on (last-tick, entry-id) matching leaf-only LRU eviction semantics.
+  (def- leaf-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
+    (or (fx< t1 t2) (and (fx= t1 t2) (fx< id1 id2))))
 
-  ;; Return the oldest candidate and the rest; ties use the smaller entry ID.
-  (def- take-lru-leaf ((leaves (list RadixEntry)) (best RadixEntry)
-                       (rest (list RadixEntry))) -> (pair RadixEntry (list RadixEntry))
-    (if (null leaves)
-      (cons best rest)
-      (let* ((ent (car leaves))
-             (tick (radixentry-last-tick ent))
-             (best-tick (radixentry-last-tick best)))
-        (if (or (fx< tick best-tick)
-                (and (fx= tick best-tick) (fx< (radixentry-entry-id ent) (radixentry-entry-id best))))
-          (take-lru-leaf (cdr leaves) ent (cons best rest))
-          (take-lru-leaf (cdr leaves) best (cons ent rest))))))
+  ;; Finds the single oldest evictable leaf directly via map-fold without sorting keys or allocating a heap.
+  (def- find-min-evictable-leaf ((rby (map i64 RadixEntry)) (refs (map i64 i64))
+                                 (pinned (map i64 bool))) -> (? RadixEntry)
+    (map-fold
+      (lambda ((best (? RadixEntry)) (_eid i64) (ent RadixEntry)) -> (? RadixEntry)
+        (if (evictable-p ent refs pinned)
+          (if (or (null best)
+                  (leaf-lt-p (radixentry-last-tick ent) (radixentry-entry-id ent)
+                             (radixentry-last-tick best) (radixentry-entry-id best)))
+            ent
+            best)
+          best))
+      nil rby))
+
+  ;; Collects initial evictable leaves and count directly via map-fold without sorting map-keys.
+  (def- collect-evictable-leaves ((rby (map i64 RadixEntry)) (refs (map i64 i64))
+                                  (pinned (map i64 bool))) -> (pair (list RadixEntry) i64)
+    (map-fold
+      (lambda ((acc (pair (list RadixEntry) i64)) (_eid i64) (ent RadixEntry)) -> (pair (list RadixEntry) i64)
+        (if (evictable-p ent refs pinned)
+          (cons (cons ent (car acc)) (fx+ (cdr acc) 1))
+          acc))
+      (cons '() 0) rby))
+
+  ;; Fills packed min-heap buffer h[2*i]=last-tick, h[2*i+1]=entry-id from collected leaves.
+  (def- lru-heap-fill ((xs (list RadixEntry)) (h !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs)
+      h
+      (let* ((ent (car xs))
+             (p (fxshl i 1))
+             ((h1 !i64-vec) (i64-vec-set (i64-vec-set h p (radixentry-last-tick ent))
+                                         (fx+ p 1) (radixentry-entry-id ent))))
+        (lru-heap-fill (cdr xs) h1 (fx+ i 1)))))
+
+  ;; Sifts node i down in packed min-heap h[0..2*sz) ordered by (last-tick, entry-id).
+  (def- lru-heap-sift-down ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        h
+        (let* ((r (fx+ l 1))
+               (pi (fxshl i 1))
+               (pl (fxshl l 1))
+               (ti (i64-vec-ref h pi))
+               (ei (i64-vec-ref h (fx+ pi 1)))
+               (tl (i64-vec-ref h pl))
+               (el (i64-vec-ref h (fx+ pl 1)))
+               (m1 (if (leaf-lt-p tl el ti ei) l i))
+               (tm1 (if (fx= m1 l) tl ti))
+               (em1 (if (fx= m1 l) el ei))
+               (m2 (if (fx< r sz)
+                     (let* ((pr (fxshl r 1))
+                            (tr (i64-vec-ref h pr))
+                            (er (i64-vec-ref h (fx+ pr 1))))
+                       (if (leaf-lt-p tr er tm1 em1) r m1))
+                     m1)))
+          (if (fx= m2 i)
+            h
+            (let* ((pm (fxshl m2 1))
+                   (tm (i64-vec-ref h pm))
+                   (em (i64-vec-ref h (fx+ pm 1)))
+                   ((h1 !i64-vec) (i64-vec-set (i64-vec-set h pi tm) (fx+ pi 1) em))
+                   ((h2 !i64-vec) (i64-vec-set (i64-vec-set h1 pm ti) (fx+ pm 1) ei)))
+              (lru-heap-sift-down h2 sz m2)))))))
+
+  ;; Builds packed min-heap h[0..2*sz) bottom-up in O(sz) time.
+  (def- lru-heap-build ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
+    (if (fx< i 0)
+      h
+      (let (((h1 !i64-vec) (lru-heap-sift-down h sz i)))
+        (lru-heap-build h1 sz (fx- i 1)))))
 
   ;; Rebuild one state, substituting field overrides in constructor order without intermediate copies.
   (defmacro pager-state-with (st changes)
@@ -384,22 +437,33 @@
           (pager-state-with st ((free-list fl1) (seq-refs refs) (radix-ref rref1)
                                 (radix-nodes rnodes1) (radix-by-id rby2)))))
 
-  ;; Drain the LRU frontier, adding only the parent newly exposed by each removal.
-  (def- evict-leaves ((st KvPagerState) (shortfall i64) (pinned (map i64 bool))
-                     (leaves (list RadixEntry))) -> (? KvPagerState)
-    (if (null leaves)
+  ;; Drains the LRU frontier in O(K log L) via packed binary min-heap, pushing any newly uncovered evictable parent.
+  ;; Since each pop pushes at most one parent, heap size never exceeds initial L.
+  (def- evict-leaves-heap ((st KvPagerState) (shortfall i64) (pinned (map i64 bool))
+                           (h !i64-vec) (sz i64)) -> (? KvPagerState)
+    (if (fx<= sz 0)
       nil
-      (let* ((picked (take-lru-leaf (cdr leaves) (car leaves) '()))
-             (victim (car picked))
+      (let* ((vid (i64-vec-ref h 1))
+             (victim (get (kvpagerstate-radix-by-id st) vid))
              (st1 (evict-leaf st victim)))
         (if (fx= shortfall 1)
           st1
-          (let* ((parent (get (kvpagerstate-radix-by-id st1) (radixentry-parent-id victim)))
-                 (rest (cdr picked))
-                 (frontier (if (and (not (null parent)) (evictable-p parent (kvpagerstate-seq-refs st1) pinned))
-                             (cons parent rest)
-                             rest)))
-            (evict-leaves st1 (fx- shortfall 1) pinned frontier))))))
+          (let* ((pid (radixentry-parent-id victim))
+                 (parent (if (fx= pid -1) nil (get (kvpagerstate-radix-by-id st1) pid))))
+            (if (and (not (null parent)) (evictable-p parent (kvpagerstate-seq-refs st1) pinned))
+              (let* (((h1 !i64-vec) (i64-vec-set (i64-vec-set h 0 (radixentry-last-tick parent))
+                                                 1 (radixentry-entry-id parent)))
+                     ((h2 !i64-vec) (lru-heap-sift-down h1 sz 0)))
+                (evict-leaves-heap st1 (fx- shortfall 1) pinned h2 sz))
+              (let ((nsz (fx- sz 1)))
+                (if (fx<= nsz 0)
+                  nil
+                  (let* ((last-p (fxshl nsz 1))
+                         (lt (i64-vec-ref h last-p))
+                         (le (i64-vec-ref h (fx+ last-p 1)))
+                         ((h1 !i64-vec) (i64-vec-set (i64-vec-set h 0 lt) 1 le))
+                         ((h2 !i64-vec) (lru-heap-sift-down h1 nsz 0)))
+                    (evict-leaves-heap st1 (fx- shortfall 1) pinned h2 nsz))))))))))
 
   ;; Traverse at most the requested number of free-list cells.
   (def- free-shortfall ((fl (list i64)) (need i64)) -> i64
@@ -407,13 +471,40 @@
       need
       (free-shortfall (cdr fl) (fx- need 1))))
 
-  ;; Evict exactly the missing number of blocks, or return nil on OOM.
+  ;; Evict exactly the missing number of blocks in O(N + K log L), or return nil on OOM.
   (def- ensure-free-blocks ((st KvPagerState) (target-free i64) (pinned (map i64 bool))) -> (? KvPagerState)
+    (let ((shortfall (free-shortfall (kvpagerstate-free-list st) target-free)))
+      (cond
+        ((fx<= shortfall 0) st)
+        ((fx= shortfall 1)
+         (let ((best (find-min-evictable-leaf (kvpagerstate-radix-by-id st) (kvpagerstate-seq-refs st) pinned)))
+           (if (null best) nil (evict-leaf st best))))
+        (t
+         (let* ((pr (collect-evictable-leaves (kvpagerstate-radix-by-id st) (kvpagerstate-seq-refs st) pinned))
+                (cnt (cdr pr)))
+           (if (fx<= cnt 0)
+             nil
+             (let* (((h0 !i64-vec) (lru-heap-fill (car pr) (i64-vec-make (fxshl cnt 1) 0) 0))
+                    ((h1 !i64-vec) (lru-heap-build h0 cnt (fx- (fxshr cnt 1) 1))))
+               (evict-leaves-heap st shortfall pinned h1 cnt))))))))
+
+  ;; Reorder the first `k` newly-evicted blocks from front of `fl` to FIFO order after `old-free` (O(need)).
+  (def- split-rev-prefix ((fl (list i64)) (k i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (or (fx<= k 0) (null fl))
+      (cons acc fl)
+      (split-rev-prefix (cdr fl) (fx- k 1) (cons (car fl) acc))))
+
+  ;; Evict missing blocks in O(N + K log L) and order free-list as old-free ++ (evicted in exact LRU order).
+  (def- ensure-free-blocks-fifo ((st KvPagerState) (target-free i64) (pinned (map i64 bool))) -> (? KvPagerState)
     (let ((shortfall (free-shortfall (kvpagerstate-free-list st) target-free)))
       (if (fx<= shortfall 0)
         st
-        (let ((rby (kvpagerstate-radix-by-id st)))
-          (evict-leaves st shortfall pinned (collect-leaves (map-keys rby) rby (kvpagerstate-seq-refs st) pinned '()))))))
+        (let ((st1 (ensure-free-blocks st target-free pinned)))
+          (if (null st1)
+            nil
+            (let* ((sp (split-rev-prefix (kvpagerstate-free-list st1) shortfall '()))
+                   (fl-fifo (rev-ints-into (rev-ints (cdr sp)) (car sp))))
+              (pager-state-with st1 ((free-list fl-fifo)))))))))
 
   ;; Pop one exclusive free physical block (evicting a non-pinned LRU leaf if free-list is empty).
   (def- alloc-one-block ((st KvPagerState) (pinned (map i64 bool))) -> (? (pair KvPagerState i64))
@@ -602,6 +693,18 @@
             (prepare-new-blocks (car ar) seq-id seq blks (fx- rem count) bsz pinned rev-copies
                                 (emit-slot-run phys 0 count rev-slots) (cons phys new-blks) replaced))))))
 
+  ;; Pre-evict all blocks required for `rem` tokens in one O(N + K log L) heap pass, then allocate them in exact FIFO order.
+  (def- prepare-new-blocks-batch ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks (list i64))
+                                  (rem i64) (bsz i64) (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
+                                  (rev-slots (list WriteSlotOp)) (new-blks (list i64)) (replaced bool))
+      -> (pair sym any)
+    (if (fx<= rem bsz)
+      (prepare-new-blocks st seq-id seq blks rem bsz pinned rev-copies rev-slots new-blks replaced)
+      (let ((st1 (ensure-free-blocks-fifo st (ceil-div rem bsz) pinned)))
+        (if (null st1)
+          (cons 'err "OOM")
+          (prepare-new-blocks st1 seq-id seq blks rem bsz pinned rev-copies rev-slots new-blks replaced)))))
+
   ;; Prepare an existing partial tail once, using CoW before emitting writes if it is not exclusive.
   (def- prepare-seq-tokens ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (rem i64) (bsz i64)
                             (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
@@ -609,7 +712,7 @@
     (let* ((blks (seqkventry-blocks seq))
            (off (fxmod (seqkventry-written-len seq) bsz)))
       (if (or (fx= rem 0) (fx= off 0))
-        (prepare-new-blocks st seq-id seq blks rem bsz pinned rev-copies rev-slots '() nil)
+        (prepare-new-blocks-batch st seq-id seq blks rem bsz pinned rev-copies rev-slots '() nil)
         (let* ((tail (last-int blks))
                (refs (kvpagerstate-seq-refs st))
                (count (get-or refs tail 0))
@@ -618,8 +721,8 @@
                (end-off (fx+ off write-count))
                (rem1 (fx- rem write-count)))
           (if (and (fx= count 1) (not (get (kvpagerstate-radix-ref st) tail)))
-            (prepare-new-blocks st seq-id seq blks rem1 bsz pinned rev-copies
-                                (emit-slot-run tail off end-off rev-slots) '() nil)
+            (prepare-new-blocks-batch st seq-id seq blks rem1 bsz pinned rev-copies
+                                      (emit-slot-run tail off end-off rev-slots) '() nil)
             ;; The source remains active until allocation completes, then stays pinned for the batch.
             (let ((ar (alloc-one-block st pinned)))
               (if (null ar)
@@ -628,9 +731,9 @@
                        (dst (cdr ar))
                        (refs1 (seq-ref-dec (kvpagerstate-seq-refs st1) tail count))
                        (st2 (pager-state-with st1 ((seq-refs refs1)))))
-                  (prepare-new-blocks st2 seq-id seq (replace-last-int blks dst) rem1 bsz
-                                      (put pinned tail t) (cons (make-copyblockop tail dst off) rev-copies)
-                                      (emit-slot-run dst off end-off rev-slots) '() t)))))))))
+                  (prepare-new-blocks-batch st2 seq-id seq (replace-last-int blks dst) rem1 bsz
+                                            (put pinned tail t) (cons (make-copyblockop tail dst off) rev-copies)
+                                            (emit-slot-run dst off end-off rev-slots) '() t)))))))))
 
   ;; Process all (seq-id . num-new-tokens) entries in a pager-prepare-writes batch atomically.
   (def- prepare-batch-loop ((st KvPagerState) (reqs (list (pair i64 i64)))

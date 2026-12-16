@@ -94,7 +94,7 @@
   (def- request-wire ((c MvcHttpClient) (method str) (path str) (hs (list (pair str str))) (body str)) -> (? str)
     (if (not (and (wire-token method 0) (wire-target path 0))) nil
       (let* ((jar (mvchttpclient-cookies c))
-             (h1 (if (null (map-keys jar)) hs (header-default hs "Cookie" (cookie-line jar (map-keys jar) ""))))
+             (h1 (if (fx= (len jar) 0) hs (header-default hs "Cookie" (cookie-line jar (map-keys jar) ""))))
              (h2 (header-default (header-default h1 "Host" (cat "127.0.0.1:" (str (mvchttpclient-port c)))) "Connection" "close"))
              (h3 (if (or (has-header h2 "transfer-encoding")
                          (and (equal body "") (or (equal method "GET") (equal method "HEAD")))) h2
@@ -197,7 +197,7 @@
   ;; Carry forward the page's token across redirects and routine reseals of the same session.
   (def- make-reply ((c MvcHttpClient) (status i64) (hs (map str (list str))) (body str)) -> HttpReply
     (let* ((jar (update-cookies (mvchttpclient-cookies c) (get-or hs "set-cookie" nil)))
-           (csrf (or (csrf-token body) (if (null (map-keys jar)) "" (mvchttpclient-csrf c)))))
+           (csrf (or (csrf-token body) (if (fx= (len jar) 0) "" (mvchttpclient-csrf c)))))
       (make-httpreply (make-mvchttpclient (mvchttpclient-port c) jar csrf) status hs body)))
 
   ;; Decode finite replies from the app's HTTP/1.1 serializer. Transfer-coded bodies and upgrades use http-open.

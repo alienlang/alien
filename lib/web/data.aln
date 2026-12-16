@@ -576,10 +576,10 @@
   ;; 2. Pure In-Process Multi-Version Snapshot KV Store (for DST & W8a)
   ;; ---------------------------------------------------------------------------
 
-  ;; Immutable multi-version key-value store tracking monotonic commit tx IDs.
+  ;; Immutable multi-version key-value store tracking monotonic commit tx IDs in ascending pvecs.
   (struct MvccStore
     (tx i64)
-    (versions (map str (list (pair i64 str)))))
+    (versions (map str (pvec (pair i64 str)))))
 
   ;; Construct an empty MvccStore at tx 0.
   (def mvcc-new () -> MvccStore
@@ -593,19 +593,35 @@
   (def mvcc-put ((st MvccStore) (key str) (val str)) -> (pair i64 MvccStore)
     (let* ((ntx (fx+ (mvccstore-tx st) 1))
            (vm (mvccstore-versions st))
-           (hist (get-or vm key nil)))
-      (cons ntx (make-mvccstore ntx (put vm key (cons (cons ntx val) hist))))))
+           (hist0 (get vm key))
+           (hist1 (pvec-push (if (null hist0) (pvec-empty) hist0) (cons ntx val))))
+      (cons ntx (make-mvccstore ntx (put vm key hist1)))))
 
-  ;; Find the newest version of key committed at or before snap-tx.
-  (def- find-ver-at ((hist (list (pair i64 str))) (snap-tx i64)) -> (? str)
-    (cond
-      ((null hist) nil)
-      ((fx<= (car (car hist)) snap-tx) (cdr (car hist)))
-      (t (find-ver-at (cdr hist) snap-tx))))
+  ;; Binary search ascending version history for largest index in [lo, hi) with tx <= snap-tx.
+  (def- find-ver-bsearch ((hist (pvec (pair i64 str))) (snap-tx i64) (lo i64) (hi i64)) -> (? str)
+    (if (fx<= (fx- hi lo) 1)
+      (cdr (pvec-ref hist lo))
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (fx<= (car (pvec-ref hist mid)) snap-tx)
+          (find-ver-bsearch hist snap-tx mid hi)
+          (find-ver-bsearch hist snap-tx lo mid)))))
+
+  ;; Find the newest version of key committed at or before snap-tx in O(log V) (O(1) for latest/miss).
+  (def- find-ver-at ((hist (? (pvec (pair i64 str)))) (snap-tx i64)) -> (? str)
+    (if (null hist)
+      nil
+      (let ((n (pvec-len hist)))
+        (if (fx<= n 0)
+          nil
+          (let ((last (pvec-ref hist (fx- n 1))))
+            (cond
+              ((fx<= (car last) snap-tx) (cdr last))
+              ((fx> (car (pvec-ref hist 0)) snap-tx) nil)
+              (t (find-ver-bsearch hist snap-tx 0 (fx- n 1)))))))))
 
   ;; Read key at immutable MVCC snapshot snap-tx.
   (def mvcc-get-at ((st MvccStore) (key str) (snap-tx i64)) -> (? str)
-    (find-ver-at (get-or (mvccstore-versions st) key nil) snap-tx))
+    (find-ver-at (get (mvccstore-versions st) key) snap-tx))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Reusable Local Amortized MVCC Read Lease (for Reader Actors & W6)

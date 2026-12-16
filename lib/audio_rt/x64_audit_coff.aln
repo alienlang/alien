@@ -280,11 +280,15 @@
       (let ((last (nth (fx- (len insns) 1) insns)))
         (or (fx= (dec/decinsn-op last) (dec/OP-RET)) (fx= (dec/decinsn-op last) (dec/OP-JMP))))))
 
+  ;; Prepend elements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def- rev-prepend-insns ((xs (list dec/DecInsn)) (acc (list dec/DecInsn))) -> (list dec/DecInsn)
+    (if (null xs) acc (rev-prepend-insns (cdr xs) (cons (car xs) acc))))
+
   ;; Decode all 18 functions in `.text`.
   (def- decode-all-fns ((text str) (pfx str) (sfxs (list str)) (smap (map str (pair i64 i64)))
                         (fmap (map str (list dec/DecInsn))) (all (list dec/DecInsn)) (errs (list str)))
       -> (pair (map str (list dec/DecInsn)) (pair (list dec/DecInsn) (list str)))
-    (if (null sfxs) (cons fmap (cons all errs))
+    (if (null sfxs) (cons fmap (cons (reverse all) errs))
       (let* ((nm (cat pfx (car sfxs)))
              (sp (map-get smap nm)))
         (if (null sp)
@@ -294,7 +298,7 @@
             ((res/Ok insns)
              (let ((e1 (if (ends-with-term-p insns) errs
                          (cons (cat "x64_audit_coff: function " nm " does not end in terminator") errs))))
-               (decode-all-fns text pfx (cdr sfxs) smap (map-put fmap nm insns) (append all insns) e1))))))))
+               (decode-all-fns text pfx (cdr sfxs) smap (map-put fmap nm insns) (rev-prepend-insns insns all) e1))))))))
 
   ;; ---- COFF Relocation & Zero Double-Bias Linked Target Audit ----
 
@@ -1103,7 +1107,7 @@
            (rm0 (map-put (map-put (map-put (map) 1 (ROLE-SLAB)) 2 (ROLE-HOST-IN))
                          8 (if interleaved (ROLE-HOST-OUT) (ROLE-UNK))))
            (be-tg (collect-be-targets insns (map)))
-           (be (if (null (map-keys be-tg)) (map)
+           (be (if (fx= (len be-tg) 0) (map)
                  (role-fix insns rel-map ro-spans slab-sz esoff interleaved rm0 (map) 0))))
       (audit-proc-mem-loop nm insns rel-map ro-spans slab-sz esoff co interleaved rm0 -1 0 -1 0 -1 -1 nil
                            be-tg t (map) (map) be)))

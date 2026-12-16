@@ -944,7 +944,7 @@
     (let* ((reqs (dedup-keys (to-list (get sc "required")) (map) nil))
            (rset (list->set reqs (map)))
            (pord (dedup-keys (to-list (get sc "propertyOrder")) (map) nil))
-           (keys (if (not (null pord)) pord (append reqs (filter-not-in (s/sort-strings (map-keys props)) rset nil)))))
+           (keys (if (not (null pord)) pord (append reqs (filter-not-in (map-keys props) rset nil)))))
       (cons keys rset)))
 
   ;; Compiles object schema with ordered required + optional typed fields into a bounded regex (<= 64 KiB).

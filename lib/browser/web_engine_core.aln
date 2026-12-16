@@ -1036,7 +1036,7 @@
                           (dom-keys (map i64 str)) (need-js bool) (over (map str str)) (clk (map str bool))
                           (ran i64) (skipped i64) (ignored i64) (logs (list str)) (pstate (map str str)) (pgen i64)) -> WebPage
     (let* ((vw (ws/clampi vw0 200 4096)) (hdoc (lh/legacydoc-raw-doc ldoc)) (root (lh/legacydoc-root ldoc))
-           (has-clk (not (null (map-keys clk)))) (has-ov (not (null (map-keys over))))
+           (has-clk (fx> (len clk) 0)) (has-ov (fx> (len over) 0))
            (inl-css (ws/join-css (lh/legacydoc-styles ldoc)))
            (css-raw (cond ((fx= (len ext-css) 0) inl-css) ((fx= (len inl-css) 0) ext-css) (t (cat ext-css "\n" inl-css))))
            (css-all (if (fx= (len css-raw) 0) "" (w12/css-eval-media-sheets css-raw vw vh dark)))
@@ -1074,7 +1074,7 @@
                              (scripts-ran i64) (js-click-keys (list str)) (pgen i64)) -> WebPage
     (let* ((lims (lim/browser-clamp-limits limits)) (ldoc (lh/legacy-parse-html-forgiving raw-html lims))
            (root (lh/legacydoc-root ldoc))
-           (has-ext-js (or (not (null (map-keys js-state))) (not (null js-click-keys))))
+           (has-ext-js (or (fx> (len js-state) 0) (not (null js-click-keys))))
            (has-oc? (wgt/has-onclick-sink? (lh/legacydoc-blocked-sinks ldoc)))
            (dom-keys (if has-ext-js (car (wgt/walk-dom-keys-nojs (lh/legacydoc-raw-doc ldoc) has-oc? (lh/legacynode-children root) (map) 0)) (map)))
            (over (if (null prev) js-state (w12/merge-ui-keys-v12 (w12/merge-ui-keys-v12 js-state (webpage-js-state prev) (map-keys (webpage-js-state prev))) js-state (map-keys js-state))))

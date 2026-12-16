@@ -468,7 +468,7 @@
                           (ignore-index i64) (lr f64) (beta1 f64) (beta2 f64)
                           (eps f64) (wd f64)) -> (pair sym any) (!io !fs !net !try)
     (let* ((sess (distgroup-sess pg))
-           (ks (s/sort-strings (map-keys params)))
+           (ks (map-keys params))
            (tgt-r (ex/ml-to-host-list! sess target-ids)))
       (if (eq (car tgt-r) 'err)
         tgt-r

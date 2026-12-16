@@ -115,12 +115,15 @@
         (cons 'err te)
         (cons 'ok (make-bucketpolicy 'table (car buckets) (list-last-i64 buckets) 0 0 0 buckets)))))
 
-  ;; Finds the smallest min-size * 2^k >= size, clamped to max-size without overflow.
-  (def- pow2-bucket-loop ((cur i64) (size i64) (hi i64)) -> i64
-    (cond
-      ((fx>= cur size) (if (fx> cur hi) hi cur))
-      ((fx> cur (fx/ hi 2)) hi)
-      (t (pow2-bucket-loop (fx* cur 2) size hi))))
+  ;; Finds the smallest lo * 2^k >= size in O(1) via i64-clz, clamped to max-size without overflow.
+  (def- pow2-bucket ((lo i64) (size i64) (hi i64)) -> i64
+    (if (fx>= lo size)
+      (if (fx> lo hi) hi lo)
+      (let* ((q (fx+ (fx/ (fx- size 1) lo) 1))
+             (k (fx- 64 (i64-clz (fx- q 1)))))
+        (if (or (fx>= k 60) (fx> lo (fxshr hi k)))
+          hi
+          (fxshl lo k)))))
 
   ;; Computes exact ceil(a * b / d) without 61-bit fixnum overflow for 0 < a < d and 0 < b < d.
   (def- mul-div-ceil-loop ((a i64) (d i64) (cq i64) (cr i64) (aq i64) (ar i64)) -> i64
@@ -210,7 +213,7 @@
          (cons 'err (cat "bucket-for-size: size " (str size) " exceeds max-size " (str (bucketpolicy-max-size pol)))))
         ((fx<= size (bucketpolicy-min-size pol)) (cons 'ok (bucketpolicy-min-size pol)))
         ((eq (bucketpolicy-kind pol) 'pow2)
-         (cons 'ok (pow2-bucket-loop (bucketpolicy-min-size pol) size (bucketpolicy-max-size pol))))
+         (cons 'ok (pow2-bucket (bucketpolicy-min-size pol) size (bucketpolicy-max-size pol))))
         ((eq (bucketpolicy-kind pol) 'geometric)
          (let ((lo (bucketpolicy-min-size pol))
                (hi (bucketpolicy-max-size pol))

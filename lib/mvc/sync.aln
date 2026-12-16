@@ -538,103 +538,170 @@
     (reason str))
 
   ;; Bounded, principal-scoped offline mutation queue with local monotonic session-gen.
+  ;; Bounded FIFO outbox backed by a generation-tagged Okasaki two-list queue + idem-key index.
+  ;; make-syncoutbox is intentionally unexported so queue invariants stay sealed.
   (struct SyncOutbox
     (principal-id i64)
     (session-gen i64)
     (max-count i64)
     (max-bytes i64)
     (cur-bytes i64)
-    (pending (list PendingMutation))
+    (pending-front (list (pair i64 PendingMutation)))
+    (pending-back (list (pair i64 PendingMutation)))
+    (pending-qlen i64)
+    (next-gen i64)
+    (pending-map (map str (pair i64 PendingMutation)))
     (rejected (list RejectedMutation)))
+
+  ;; True iff a queued (gen . mutation) entry is still live in pm.
+  (def- qentry-live-p ((e (pair i64 PendingMutation)) (pm (map str (pair i64 PendingMutation)))) -> bool
+    (let ((cur (get pm (pendingmutation-idem-key (cdr e)))))
+      (and (not (null cur)) (fx= (car cur) (car e)))))
+
+  ;; Collect live PendingMutations from xs onto acc in reverse order.
+  (def- collect-live-muts ((xs (list (pair i64 PendingMutation))) (pm (map str (pair i64 PendingMutation)))
+                           (acc (list PendingMutation))) -> (list PendingMutation)
+    (if (null xs)
+      acc
+      (let ((e (car xs)))
+        (collect-live-muts (cdr xs) pm (if (qentry-live-p e pm) (cons (cdr e) acc) acc)))))
+
+  ;; Collect live (gen . mutation) entries from xs onto acc in reverse order.
+  (def- collect-live-entries ((xs (list (pair i64 PendingMutation))) (pm (map str (pair i64 PendingMutation)))
+                              (acc (list (pair i64 PendingMutation)))) -> (list (pair i64 PendingMutation))
+    (if (null xs)
+      acc
+      (let ((e (car xs)))
+        (collect-live-entries (cdr xs) pm (if (qentry-live-p e pm) (cons e acc) acc)))))
+
+  ;; Drop dead tombstone entries from the head of an Okasaki queue, flipping back -> front when front empties.
+  (def- trim-okasaki-front ((front (list (pair i64 PendingMutation))) (back (list (pair i64 PendingMutation)))
+                            (qlen i64) (pm (map str (pair i64 PendingMutation))))
+      -> (tuple (list (pair i64 PendingMutation)) (list (pair i64 PendingMutation)) i64)
+    (cond
+      ((null front)
+       (if (null back)
+         (vec nil nil 0)
+         (trim-okasaki-front (reverse back) nil qlen pm)))
+      ((qentry-live-p (car front) pm) (vec front back qlen))
+      (t (trim-okasaki-front (cdr front) back (if (fx> qlen 0) (fx- qlen 1) 0) pm))))
+
+  ;; Compact both halves of an Okasaki queue into a single live front list when tombstones exceed live entries.
+  (def- compact-okasaki ((front (list (pair i64 PendingMutation))) (back (list (pair i64 PendingMutation)))
+                         (pm (map str (pair i64 PendingMutation))))
+      -> (tuple (list (pair i64 PendingMutation)) (list (pair i64 PendingMutation)) i64)
+    (let* ((a1 (collect-live-entries front pm nil))
+           (a2 (collect-live-entries (reverse back) pm a1))
+           (live (reverse a2)))
+      (vec live nil (len pm))))
+
+  ;; Materialize all live pending mutations in exact FIFO enqueue order.
+  (def syncoutbox-pending ((ob SyncOutbox)) -> (list PendingMutation)
+    (let* ((pm (syncoutbox-pending-map ob))
+           (a1 (collect-live-muts (syncoutbox-pending-front ob) pm nil))
+           (a2 (collect-live-muts (reverse (syncoutbox-pending-back ob)) pm a1)))
+      (reverse a2)))
 
   ;; Create Desktop/AlienTouch outbox (256 entries, 256 KiB total).
   (def sync-outbox-new ((principal-id i64) (session-gen i64)) -> SyncOutbox
-    (make-syncoutbox principal-id session-gen (SYNC-OUTBOX-MAX-COUNT) (SYNC-OUTBOX-MAX-BYTES) 0 nil nil))
+    (make-syncoutbox principal-id session-gen (SYNC-OUTBOX-MAX-COUNT) (SYNC-OUTBOX-MAX-BYTES)
+      0 nil nil 0 1 (map) nil))
 
   ;; Create AlienOS outbox sized for 65,536 B FileCap snapshots (16 entries, 8 KiB total).
   (def sync-outbox-new-os ((principal-id i64) (session-gen i64)) -> SyncOutbox
-    (make-syncoutbox principal-id session-gen (OS-OUTBOX-MAX-COUNT) (OS-OUTBOX-MAX-BYTES) 0 nil nil))
+    (make-syncoutbox principal-id session-gen (OS-OUTBOX-MAX-COUNT) (OS-OUTBOX-MAX-BYTES)
+      0 nil nil 0 1 (map) nil))
 
   ;; Universal callback fence: every snapshot/mutation/grant/stream/SSE callback MUST pass this check.
   (def sync-callback-valid-p ((ob SyncOutbox) (captured-session-gen i64)) -> bool
     (fx= (syncoutbox-session-gen ob) captured-session-gen))
 
-  (def- find-idem ((xs (list PendingMutation)) (k str)) -> (? PendingMutation)
-    (cond
-      ((null xs) nil)
-      ((equal (pendingmutation-idem-key (car xs)) k) (car xs))
-      (t (find-idem (cdr xs) k))))
-
-  ;; Enqueue one mutation idempotently (rejecting same idem-key with different body-hash!).
+  ;; Enqueue one mutation idempotently in O(1) (rejecting same idem-key with different body-hash!).
   (def sync-outbox-enqueue ((ob SyncOutbox) (m PendingMutation)) -> (res/Result SyncOutbox str)
-    (let ((sz (fx+ (len (pendingmutation-payload-json m)) (len (pendingmutation-idem-key m))))
-          (existing (find-idem (syncoutbox-pending ob) (pendingmutation-idem-key m))))
+    (let* ((k (pendingmutation-idem-key m))
+           (sz (fx+ (len (pendingmutation-payload-json m)) (len k)))
+           (pm (syncoutbox-pending-map ob))
+           (existing (get pm k)))
       (cond
         ((not (fx= (pendingmutation-principal-id m) (syncoutbox-principal-id ob)))
          (res/Err "sync-outbox: principal mismatch"))
         ((not (fx= (pendingmutation-session-gen m) (syncoutbox-session-gen ob)))
          (res/Err "sync-outbox: stale session-gen"))
-        ((not (sync-idem-key-valid-p (pendingmutation-idem-key m)))
+        ((not (sync-idem-key-valid-p k))
          (res/Err "sync-outbox: invalid idem-key"))
         ((or (not (sync-model-valid-p (pendingmutation-model m)))
              (fx< (pendingmutation-pk m) 0) (fx> (pendingmutation-pk m) (SYNC-MAX-SEQ)))
          (res/Err "sync-outbox: invalid model or pk"))
         ((not (null existing))
-         (if (equal (pendingmutation-body-hash existing) (pendingmutation-body-hash m))
+         (if (equal (pendingmutation-body-hash (cdr existing)) (pendingmutation-body-hash m))
            (res/Ok ob)
            (res/Err "sync-outbox: idem-key body-hash conflict")))
-        ((fx>= (len (syncoutbox-pending ob)) (syncoutbox-max-count ob))
+        ((fx>= (len pm) (syncoutbox-max-count ob))
          (res/Err "sync-outbox: count cap exceeded"))
         ((let ((cb (let ((c0 (syncoutbox-cur-bytes ob))) (if (fx< c0 0) 0 c0))))
            (fx> (fx+ cb sz) (syncoutbox-max-bytes ob)))
          (res/Err "sync-outbox: byte cap exceeded"))
         (t
-         (let ((cb (let ((c0 (syncoutbox-cur-bytes ob))) (if (fx< c0 0) 0 c0))))
+         (let* ((cb (let ((c0 (syncoutbox-cur-bytes ob))) (if (fx< c0 0) 0 c0)))
+                (g (syncoutbox-next-gen ob))
+                (entry (cons g m))
+                (f0 (syncoutbox-pending-front ob))
+                (b0 (syncoutbox-pending-back ob))
+                (f1 (if (and (null f0) (null b0)) (list entry) f0))
+                (b1 (if (and (null f0) (null b0)) nil (cons entry b0))))
            (res/Ok (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
                      (syncoutbox-max-count ob) (syncoutbox-max-bytes ob)
-                     (fx+ cb sz)
-                     (append (syncoutbox-pending ob) (list m))
-                     (syncoutbox-rejected ob))))))))
+                     (fx+ cb sz) f1 b1 (fx+ (syncoutbox-pending-qlen ob) 1) (fx+ g 1)
+                     (put pm k entry) (syncoutbox-rejected ob))))))))
 
-  (def- drop-idem-loop ((xs (list PendingMutation)) (k str) (acc (list PendingMutation)) (freed i64))
-      -> (pair (list PendingMutation) i64)
-    (if (null xs)
-      (cons (reverse acc) freed)
-      (let ((m (car xs)))
-        (if (equal (pendingmutation-idem-key m) k)
-          (drop-idem-loop (cdr xs) k acc
-            (fx+ freed (fx+ (len (pendingmutation-payload-json m)) (len (pendingmutation-idem-key m)))))
-          (drop-idem-loop (cdr xs) k (cons m acc) freed)))))
-
-  ;; Remove an acknowledged mutation by idem-key (requires current session-gen).
+  ;; Remove an acknowledged mutation by idem-key in O(1) amortized (requires current session-gen).
   (def sync-outbox-ack ((ob SyncOutbox) (captured-gen i64) (idem-key str)) -> SyncOutbox
     (if (not (sync-callback-valid-p ob captured-gen))
       ob
-      (let* ((r (drop-idem-loop (syncoutbox-pending ob) idem-key nil 0))
-             (nb (fx- (syncoutbox-cur-bytes ob) (cdr r))))
-        (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
-          (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) (if (fx< nb 0) 0 nb)
-          (car r) (syncoutbox-rejected ob)))))
+      (let* ((pm (syncoutbox-pending-map ob))
+             (hit (get pm idem-key)))
+        (if (null hit)
+          ob
+          (let* ((m (cdr hit))
+                 (freed (fx+ (len (pendingmutation-payload-json m)) (len (pendingmutation-idem-key m))))
+                 (nb (fx- (syncoutbox-cur-bytes ob) freed))
+                 (pm1 (del pm idem-key))
+                 (q0 (trim-okasaki-front (syncoutbox-pending-front ob) (syncoutbox-pending-back ob)
+                       (syncoutbox-pending-qlen ob) pm1))
+                 (q1 (if (fx> (at q0 2) (fx+ (fx* (len pm1) 2) 16))
+                       (compact-okasaki (at q0 0) (at q0 1) pm1)
+                       q0)))
+            (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
+              (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) (if (fx< nb 0) 0 nb)
+              (at q1 0) (at q1 1) (at q1 2) (syncoutbox-next-gen ob) pm1
+              (syncoutbox-rejected ob)))))))
+
+  ;; Keep at most n leading items of xs in original order.
+  (def- take-rejected ((xs (list RejectedMutation)) (n i64) (acc (list RejectedMutation))) -> (list RejectedMutation)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (take-rejected (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Quarantine ONE permanently rejected pending entry (400/409/410/422 or 403 forbidden) for current session-gen.
   (def sync-outbox-quarantine ((ob SyncOutbox) (captured-gen i64) (idem-key str)
                                (status i64) (reason str)) -> SyncOutbox
     (if (or (not (sync-callback-valid-p ob captured-gen))
-            (null (find-idem (syncoutbox-pending ob) idem-key)))
+            (not (has (syncoutbox-pending-map ob) idem-key)))
       ob
       (let* ((ob1 (sync-outbox-ack ob captured-gen idem-key))
              (rej (cons (make-rejectedmutation idem-key status reason) (syncoutbox-rejected ob1)))
-             (trimmed (if (fx> (len rej) (SYNC-REJECTED-MAX)) (reverse (cdr (reverse rej))) rej)))
+             (trimmed (take-rejected rej (SYNC-REJECTED-MAX) nil)))
         (make-syncoutbox (syncoutbox-principal-id ob1) (syncoutbox-session-gen ob1)
           (syncoutbox-max-count ob1) (syncoutbox-max-bytes ob1) (syncoutbox-cur-bytes ob1)
-          (syncoutbox-pending ob1) trimmed))))
+          (syncoutbox-pending-front ob1) (syncoutbox-pending-back ob1) (syncoutbox-pending-qlen ob1)
+          (syncoutbox-next-gen ob1) (syncoutbox-pending-map ob1) trimmed))))
 
   ;; Purge pending & rejected entries and advance session-gen (without 61-bit wraparound) for principal switch or logout.
   (def sync-outbox-purge ((ob SyncOutbox) (new-principal-id i64)) -> SyncOutbox
     (let* ((g (syncoutbox-session-gen ob))
            (next-g (if (or (fx< g 0) (fx>= g 1152921504606846975)) 1 (fx+ g 1))))
       (make-syncoutbox new-principal-id next-g
-        (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) 0 nil nil)))
+        (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) 0 nil nil 0 1 (map) nil)))
 
   ;; Atomic local revocation step (SSE mvc-revoked-v1, logout, principal switch, 401, or 403 revoked/expired):
   ;; checks captured-gen first, then bumps session-gen, purges outbox, and transitions cursor to SyncRevoked.

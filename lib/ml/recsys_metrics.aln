@@ -505,25 +505,6 @@
       (let ((sp (split-entries xs nil nil)))
         (merge-entries (sort-entries (car sp)) (sort-entries (cdr sp)) nil))))
 
-  ;; Merges two sorted string lists.
-  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((str-lt (car b) (car a)) (merge-strs a (cdr b) (cons (car b) acc)))
-      (t (merge-strs (cdr a) b (cons (car a) acc)))))
-
-  ;; Splits string list into two halves.
-  (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
-    (if (null xs) (cons a b) (split-strs (cdr xs) b (cons (car xs) a))))
-
-  ;; Sorts strings deterministically in ascending ASCII byte order.
-  (def- sort-strs ((xs (list str))) -> (list str)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-strs xs nil nil)))
-        (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp)) nil))))
-
   ;; Multiplies validated non-negative shape dims left-to-right, returning -1 on u64 overflow.
   (def- shape-numel ((dims (list i64)) (acc int)) -> int
     (if (null dims)
@@ -634,7 +615,7 @@
       (if (eq (car vr) 'err)
         vr
         (let* ((m0 (if (has metadata "format") metadata (put metadata "format" "pt")))
-               (mks (sort-strs (map-keys m0)))
+               (mks (map-keys m0))
                (mr (meta-json-loop mks m0 nil)))
           (if (eq (car mr) 'err)
             mr
@@ -821,7 +802,7 @@
                                        (t (cons 'err "st-decode: __metadata__ must be an object")))))
                             (if (eq (car mr) 'err)
                               mr
-                              (let* ((ks (sort-strs (map-keys root)))
+                              (let* ((ks (map-keys root))
                                      (data-off (fx+ 8 hlen))
                                      (data-len (fx- n data-off))
                                      (er (decode-entries-loop ks root img data-off data-len

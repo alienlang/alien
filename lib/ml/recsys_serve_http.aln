@@ -93,6 +93,77 @@
     (restart-p bool)
     (shutdown-timeout-ms i64))
 
+  ;; Internal loop state extending CoordState with an O(1) amortized Okasaki ready-queue back list,
+  ;; cached minimum deadline lower bound across pending/ready/held queues, and O(1) pending wire bytes.
+  (struct CoordRun
+    (st CoordState)
+    (ready-back (list ReadyBatch))
+    (min-dl (? int))
+    (pending-wire i64))
+
+  ;; Replaces only the CoordState inside cr, preserving queue-cache metadata.
+  (def- cr-with-st ((cr CoordRun) (st CoordState)) -> CoordRun
+    (make-coordrun st (coordrun-ready-back cr) (coordrun-min-dl cr) (coordrun-pending-wire cr)))
+
+  ;; Updates a cached minimum deadline lower bound with one newly admitted deadline.
+  (def- min-dl-add ((cur (? int)) (dl int)) -> int
+    (if (or (null cur) (< dl cur)) dl cur))
+
+  ;; Total number of queued requests across pending, ready, and held queues.
+  (def- queued-total ((st CoordState)) -> i64
+    (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
+
+  ;; Returns t iff the Okasaki ready-batch queue (front + ready-back) has no batches.
+  (def- rq-empty-p ((cr CoordRun)) -> bool
+    (and (null (coordstate-ready-q (coordrun-st cr))) (null (coordrun-ready-back cr))))
+
+  ;; Clears cached min-dl and ready-back when all queues become empty.
+  (def- cr-clear-if-empty ((cr CoordRun)) -> CoordRun
+    (if (fx= (queued-total (coordrun-st cr)) 0)
+      (make-coordrun (coordrun-st cr) nil nil 0)
+      cr))
+
+  ;; Enqueues one ReadyBatch at the back of the Okasaki ready queue in O(1).
+  (def- rq-snoc ((cr CoordRun) (rb ReadyBatch)) -> CoordRun
+    (let ((st (coordrun-st cr)))
+      (if (and (null (coordstate-ready-q st)) (null (coordrun-ready-back cr)))
+        (make-coordrun (coordstate-with-ready-q st (list rb)) nil (coordrun-min-dl cr) (coordrun-pending-wire cr))
+        (make-coordrun st (cons rb (coordrun-ready-back cr)) (coordrun-min-dl cr) (coordrun-pending-wire cr)))))
+
+  ;; Pops the oldest ReadyBatch from a non-empty Okasaki ready queue in amortized O(1).
+  (def- rq-pop ((cr CoordRun)) -> (pair ReadyBatch CoordRun)
+    (let* ((st (coordrun-st cr))
+           (front (coordstate-ready-q st)))
+      (if (not (null front))
+        (cons (car front)
+              (make-coordrun (coordstate-with-ready-q st (cdr front))
+                             (coordrun-ready-back cr) (coordrun-min-dl cr) (coordrun-pending-wire cr)))
+        (let ((rev (reverse (coordrun-ready-back cr))))
+          (cons (car rev)
+                (make-coordrun (coordstate-with-ready-q st (cdr rev))
+                               nil (coordrun-min-dl cr) (coordrun-pending-wire cr)))))))
+
+  ;; Computes minimum deadline across a QueuedReq list.
+  (def- min-dl-queued ((xs (list rsc/QueuedReq)) (cur (? int))) -> (? int)
+    (if (null xs) cur (min-dl-queued (cdr xs) (min-dl-add cur (rsc/queuedreq-deadline-ns (car xs))))))
+
+  ;; Computes minimum deadline across a ReadyBatch list.
+  (def- min-dl-ready ((xs (list ReadyBatch)) (cur (? int))) -> (? int)
+    (if (null xs) cur (min-dl-ready (cdr xs) (min-dl-queued (readybatch-qs (car xs)) cur))))
+
+  ;; Computes minimum deadline across a RawPendingReq list.
+  (def- min-dl-raw ((xs (list RawPendingReq)) (cur (? int))) -> (? int)
+    (if (null xs) cur (min-dl-raw (cdr xs) (min-dl-add cur (rawpendingreq-deadline-ns (car xs))))))
+
+  ;; Initializes CoordRun from an externally constructed CoordState in O(1) when queues start empty.
+  (def- init-coord-run ((st CoordState)) -> CoordRun
+    (if (fx= (queued-total st) 0)
+      (make-coordrun st nil nil 0)
+      (let* ((d1 (min-dl-queued (coordstate-pending st) nil))
+             (d2 (min-dl-ready (coordstate-ready-q st) d1))
+             (d3 (min-dl-raw (coordstate-held-raw st) d2)))
+        (make-coordrun st nil d3 (pending-wire-bytes (coordstate-pending st) 0)))))
+
   ;; Returns t iff a reload transaction is in the committing phase (blocks ready-q dispatch).
   (def- reload-committing-p ((tx (? sp/ReloadTxn))) -> bool
     (and (not (null tx))
@@ -138,10 +209,6 @@
         (send (pvec-ref wpids i) msg)
         (send-to-all-workers-loop wpids (fx+ i 1) n msg))))
 
-  ;; Appends element x to the end of a FIFO list.
-  (def- snoc-ready ((xs (list ReadyBatch)) (x ReadyBatch)) -> (list ReadyBatch)
-    (append xs (list x)))
-
   ;; Returns a copy of CoordState with updated fields for common state transitions.
   (def- update-coord-pool-q ((st CoordState) (pool sp/PoolState) (telem rs/ServeTelemetry)
                              (pending (list rsc/QueuedReq)) (pending-reqs i64) (pending-items i64)
@@ -155,52 +222,50 @@
               pending-reqs) pending-items) deadline-ns) ready-q) ready-reqs))
 
   ;; Dispatches as many queued ReadyBatches as healthy worker capacity allows (blocked only during 'committing).
-  (def- dispatch-ready-batches! ((st CoordState)) -> CoordState (!io !actors !try)
-    (if (or (null (coordstate-ready-q st)) (reload-committing-p (coordstate-reload-txn st)))
-      st
-      (let ((sel (sp/pool-select-worker-except (coordstate-pool st) (coordstate-control-wids st))))
-        (if (null sel)
-          st
-          (let* ((wid (car sel))
-                 (pool2 (cdr sel))
-                 (rb (car (coordstate-ready-q st)))
-                 (rest-q (cdr (coordstate-ready-q st)))
-                 (qs (readybatch-qs rb))
-                 (id (rsc/next-rpc-id))
-                 (rem-reqs (fx- (coordstate-ready-reqs st) (len qs)))
-                 (msg (list 'exec qs id (pvec-ref (coordstate-generations st) wid) (coordstate-active-digest st)))
-                 (target (pvec-ref (coordstate-worker-pids st) wid))
-                 (sent (xa-try (lambda () (send target msg))))
-                 (ok (and (eq (at sent 0) 'ok) (at sent 1)))
-                 (next (if ok
-                         (coordstate-with-batch-ids
-                           (coordstate-with-inflight st (pvec-set (coordstate-inflight st) wid qs))
-                           (pvec-set (coordstate-batch-ids st) wid id))
-                         (progn
-                           (rsc/reply-batch-unavailable-loop qs "inference dispatch unavailable")
-                           (coordstate-with-telem st (record-n-errors (coordstate-telem st) (len qs)))))))
-            (dispatch-ready-batches!
-              (update-coord-pool-q next (if ok pool2 (coordstate-pool st)) (coordstate-telem next)
-                                   (coordstate-pending st) (coordstate-pending-reqs st)
-                                   (coordstate-pending-items st) (coordstate-deadline-ns st)
-                                   rest-q (if (fx< rem-reqs 0) 0 rem-reqs))))))))
+  (def- dispatch-ready-batches! ((cr CoordRun)) -> CoordRun (!io !actors !try)
+    (let ((st (coordrun-st cr)))
+      (if (or (rq-empty-p cr) (reload-committing-p (coordstate-reload-txn st)))
+        cr
+        (let ((sel (sp/pool-select-worker-except (coordstate-pool st) (coordstate-control-wids st))))
+          (if (null sel)
+            cr
+            (let* ((wid (car sel))
+                   (pool2 (cdr sel))
+                   (popped (rq-pop cr))
+                   (rb (car popped))
+                   (cr1 (cdr popped))
+                   (st1 (coordrun-st cr1))
+                   (qs (readybatch-qs rb))
+                   (id (rsc/next-rpc-id))
+                   (rem-reqs (fx- (coordstate-ready-reqs st1) (len qs)))
+                   (msg (list 'exec qs id (pvec-ref (coordstate-generations st1) wid) (coordstate-active-digest st1)))
+                   (target (pvec-ref (coordstate-worker-pids st1) wid))
+                   (sent (xa-try (lambda () (send target msg))))
+                   (ok (and (eq (at sent 0) 'ok) (at sent 1)))
+                   (next (if ok
+                           (coordstate-with-batch-ids
+                             (coordstate-with-inflight st1 (pvec-set (coordstate-inflight st1) wid qs))
+                             (pvec-set (coordstate-batch-ids st1) wid id))
+                           (progn
+                             (rsc/reply-batch-unavailable-loop qs "inference dispatch unavailable")
+                             (coordstate-with-telem st1 (record-n-errors (coordstate-telem st1) (len qs))))))
+                   (st2 (update-coord-pool-q next (if ok pool2 (coordstate-pool next)) (coordstate-telem next)
+                                             (coordstate-pending next) (coordstate-pending-reqs next)
+                                             (coordstate-pending-items next) (coordstate-deadline-ns next)
+                                             (coordstate-ready-q next) (if (fx< rem-reqs 0) 0 rem-reqs))))
+              (dispatch-ready-batches! (cr-clear-if-empty (cr-with-st cr1 st2)))))))))
 
-  ;; Coalesces pending requests into a ReadyBatch and dispatches immediately if capacity is available.
-  (def- flush-pending-to-pool! ((st CoordState)) -> CoordState (!io !actors !try)
-    (if (null (coordstate-pending st))
-      (dispatch-ready-batches! st)
-      (let* ((qs (reverse (coordstate-pending st)))
-             (rq2 (snoc-ready (coordstate-ready-q st) (make-readybatch qs))))
-        (->> (fx+ (coordstate-ready-reqs st) (len qs))
-          (update-coord-pool-q st
-            (coordstate-pool st)
-            (coordstate-telem st)
-            nil
-            0
-            0
-            0
-            rq2)
-          dispatch-ready-batches!))))
+  ;; Coalesces pending requests into a ReadyBatch in O(1) amortized queue time and dispatches if capacity exists.
+  (def- flush-pending-to-pool! ((cr CoordRun)) -> CoordRun (!io !actors !try)
+    (let ((st (coordrun-st cr)))
+      (if (null (coordstate-pending st))
+        (dispatch-ready-batches! cr)
+        (let* ((qs (reverse (coordstate-pending st)))
+               (st1 (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
+                                         nil 0 0 0
+                                         (coordstate-ready-q st) (fx+ (coordstate-ready-reqs st) (len qs))))
+               (cr1 (make-coordrun st1 (coordrun-ready-back cr) (coordrun-min-dl cr) 0)))
+          (dispatch-ready-batches! (rq-snoc cr1 (make-readybatch qs)))))))
 
   ;; Sums original body lengths to bound encoded actor messages before building a batch.
   (def- pending-wire-bytes ((qs (list rsc/QueuedReq)) (n i64)) -> i64
@@ -212,78 +277,89 @@
 
   ;; Validates and admits one prediction request against the active model configuration. Non-HSTU binary bodies
   ;; are only scanned (same checks and 400 messages as a full decode, zero allocation) and passed through.
-  (def- admit-predict-req! ((st CoordState) (reply rsc/HttpReply) (body str) (is-bin bool)
-                           (enq-ns i64) (dl-ns i64)) -> CoordState (!io !actors !try)
-    (let* ((schema (coordstate-active-schema st))
+  (def- admit-predict-req! ((cr CoordRun) (reply rsc/HttpReply) (body str) (is-bin bool)
+                           (enq-ns i64) (dl-ns i64)) -> CoordRun (!io !actors !try)
+    (let* ((st (coordrun-st cr))
+           (schema (coordstate-active-schema st))
            (mb (coordstate-max-batch st))
            (pass (and is-bin (not (eq (rs/serveschema-model-type schema) 'hstu))))
            (rp (cond
                  (pass (rs/scan-predict-binary-schema body schema mb))
                  (is-bin (rs/decode-predict-binary-schema body schema mb))
                  (t (rs/parse-predict-request-schema body schema mb)))))
-      (admit-parsed-req! st reply rp (len body) is-bin enq-ns dl-ns (if pass body ""))))
+      (admit-parsed-req! cr reply rp (len body) is-bin enq-ns dl-ns (if pass body ""))))
 
   ;; Admits a validated request into the open micro-batch window: rp is (ok . PredictRequest), or (ok . item-count)
   ;; when raw holds the passed-through binary body, or (err . msg) which is answered 400.
-  (def- admit-parsed-req! ((st CoordState) (reply rsc/HttpReply) (rp (pair sym any)) (wire i64) (is-bin bool)
-                           (enq-ns i64) (dl-ns i64) (raw str)) -> CoordState (!io !actors !try)
-    (let ((mb (coordstate-max-batch st)))
+  (def- admit-parsed-req! ((cr CoordRun) (reply rsc/HttpReply) (rp (pair sym any)) (wire i64) (is-bin bool)
+                           (enq-ns i64) (dl-ns i64) (raw str)) -> CoordRun (!io !actors !try)
+    (let* ((st (coordrun-st cr))
+           (mb (coordstate-max-batch st)))
       (if (eq (car rp) 'err)
         (progn
           (rsc/send-http-reply! reply (list 'bad-request (str (cdr rp))))
-          (update-coord-pool-q st (coordstate-pool st) (rs/telemetry-record-error (coordstate-telem st))
-                               (coordstate-pending st) (coordstate-pending-reqs st)
-                               (coordstate-pending-items st) (coordstate-deadline-ns st)
-                               (coordstate-ready-q st) (coordstate-ready-reqs st)))
+          (cr-with-st cr (coordstate-with-telem st (rs/telemetry-record-error (coordstate-telem st)))))
         (let* ((raw-p (fx> (len raw) 0))
                (req (if raw-p (wire-placeholder-req) (cdr rp)))
                (n-items (if raw-p (cdr rp) (len (rs/predictrequest-items req))))
                (qitem (rsc/make-queuedreq reply req is-bin enq-ns wire dl-ns raw n-items))
                (pi (coordstate-pending-items st))
                (pr (coordstate-pending-reqs st))
-               (mw (coordstate-max-wait-ms st)))
+               (mw (coordstate-max-wait-ms st))
+               (pwire (coordrun-pending-wire cr)))
           (cond
             ;; Keep aggregate bodies within 4 MiB. Even small JSON IDs expanded to tagged
             ;; cons cells and 10-byte integers then fit below the 64 MiB ACR encoder cap.
             ((and (fx> pi 0) (or (fx> (fx+ pi n-items) mb)
-                                     (fx> (pending-wire-bytes (coordstate-pending st) wire) 4194304)))
-             (let ((st1 (flush-pending-to-pool! st)))
+                                 (fx> (fx+ pwire wire) 4194304)))
+             (let* ((cr1 (flush-pending-to-pool! cr))
+                    (st1 (coordrun-st cr1))
+                    (dl1 (min-dl-add (coordrun-min-dl cr1) dl-ns)))
                (if (or (fx>= n-items mb) (fx<= mw 0))
                  (flush-pending-to-pool!
+                   (make-coordrun
+                     (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1)
+                                          (list qitem) 1 n-items 0
+                                          (coordstate-ready-q st1) (coordstate-ready-reqs st1))
+                     (coordrun-ready-back cr1) dl1 wire))
+                 (make-coordrun
                    (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1)
-                                        (list qitem) 1 n-items 0
-                                        (coordstate-ready-q st1) (coordstate-ready-reqs st1)))
-                 (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1)
-                                      (list qitem) 1 n-items (+ (sys-time-ns) (* mw 1000000))
-                                      (coordstate-ready-q st1) (coordstate-ready-reqs st1)))))
+                                        (list qitem) 1 n-items (+ (sys-time-ns) (* mw 1000000))
+                                        (coordstate-ready-q st1) (coordstate-ready-reqs st1))
+                   (coordrun-ready-back cr1) dl1 wire))))
             ;; Reaches max-batch or zero coalescing window: flush immediately.
             ((or (fx>= (fx+ pi n-items) mb) (fx<= mw 0))
              (flush-pending-to-pool!
-               (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
-                                    (cons qitem (coordstate-pending st)) (fx+ pr 1) (fx+ pi n-items) 0
-                                    (coordstate-ready-q st) (coordstate-ready-reqs st))))
+               (make-coordrun
+                 (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
+                                      (cons qitem (coordstate-pending st)) (fx+ pr 1) (fx+ pi n-items) 0
+                                      (coordstate-ready-q st) (coordstate-ready-reqs st))
+                 (coordrun-ready-back cr) (min-dl-add (coordrun-min-dl cr) dl-ns) (fx+ pwire wire))))
             ;; Accumulate into open micro-batch window.
             (t
              (let ((next-dl (if (fx= pr 0)
                               (+ (sys-time-ns) (* mw 1000000))
                               (coordstate-deadline-ns st))))
-               (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
-                                    (cons qitem (coordstate-pending st)) (fx+ pr 1) (fx+ pi n-items)
-                                    next-dl (coordstate-ready-q st) (coordstate-ready-reqs st)))))))))
+               (make-coordrun
+                 (update-coord-pool-q st (coordstate-pool st) (coordstate-telem st)
+                                      (cons qitem (coordstate-pending st)) (fx+ pr 1) (fx+ pi n-items)
+                                      next-dl (coordstate-ready-q st) (coordstate-ready-reqs st))
+                 (coordrun-ready-back cr) (min-dl-add (coordrun-min-dl cr) dl-ns) (fx+ pwire wire)))))))))
 
   ;; Replays all RawPendingReqs buffered during reload commit against the newly committed model version.
-  (def- replay-held-raw-loop! ((st CoordState) (raws (list RawPendingReq))) -> CoordState (!io !actors !try)
+  (def- replay-held-raw-loop! ((cr CoordRun) (raws (list RawPendingReq))) -> CoordRun (!io !actors !try)
     (if (null raws)
-      st
+      cr
       (let* ((r (car raws))
-             (st1 (if (>= (sys-time-ns) (rawpendingreq-deadline-ns r))
+             (cr1 (if (>= (sys-time-ns) (rawpendingreq-deadline-ns r))
                     (progn
                       (rsc/send-http-reply! (rawpendingreq-reply r) (list 'timeout "prediction timed out"))
-                      (coordstate-with-telem st (rs/telemetry-record-error (coordstate-telem st))))
-                    (admit-predict-req! st (rawpendingreq-reply r) (rawpendingreq-body r)
+                      (let ((st (coordrun-st cr)))
+                        (cr-with-st cr (coordstate-with-telem st (rs/telemetry-record-error (coordstate-telem st))))))
+                    (admit-predict-req! cr (rawpendingreq-reply r) (rawpendingreq-body r)
                                         (rawpendingreq-is-bin r) (rawpendingreq-enqueue-ns r)
                                         (rawpendingreq-deadline-ns r)))))
-        (replay-held-raw-loop! st1 (cdr raws)))))
+        (replay-held-raw-loop! cr1 (cdr raws)))))
 
   ;; Formats one worker JSON entry including its OS daemon PID for /v1/workers diagnostics.
   (def- fmt-worker-diag-loop ((ps sp/PoolState) (dpids (pvec i64)) (i i64) (n i64)
@@ -387,84 +463,83 @@
             t)
           (nudge-stalled-daemons! st (fx+ i 1))))))
 
-  ;; Prunes expired queued requests (now >= deadline), answering each 504 before admission or dispatch.
-  (def- prune-queued-loop ((xs (list rsc/QueuedReq)) (now i64) (acc (list rsc/QueuedReq)) (items i64) (n-exp i64))
+  ;; Prunes expired queued requests (now >= deadline), answering each 504 and tracking wire bytes + min deadline.
+  (def- prune-queued-loop ((xs (list rsc/QueuedReq)) (now int) (acc (list rsc/QueuedReq))
+                           (items i64) (n-exp i64) (wire i64) (min-dl (? int)))
     -> (list any) (!io !actors)
     (if (null xs)
-      (list (reverse acc) items n-exp)
-      (let ((q (car xs)))
-        (if (>= now (rsc/queuedreq-deadline-ns q))
+      (list (reverse acc) items n-exp wire min-dl)
+      (let* ((q (car xs))
+             (dl (rsc/queuedreq-deadline-ns q)))
+        (if (>= now dl)
           (progn
             (rsc/send-http-reply! (rsc/queuedreq-reply q) (list 'timeout "prediction timed out"))
-            (prune-queued-loop (cdr xs) now acc items (fx+ n-exp 1)))
+            (prune-queued-loop (cdr xs) now acc items (fx+ n-exp 1) wire min-dl))
           (prune-queued-loop (cdr xs) now (cons q acc) (fx+ items (rsc/queuedreq-n-items q))
-                             n-exp)))))
+                             n-exp (fx+ wire (rsc/queuedreq-wire-bytes q)) (min-dl-add min-dl dl))))))
 
-  ;; Prunes expired requests from every ready batch, dropping batches that become empty.
-  (def- prune-ready-loop ((xs (list ReadyBatch)) (now i64) (acc (list ReadyBatch)) (n i64) (n-exp i64))
+  ;; Prunes expired requests across Okasaki ready queue (front then reversed back), tracking min deadline.
+  (def- prune-ready-loop ((front (list ReadyBatch)) (back (list ReadyBatch)) (now int)
+                          (acc (list ReadyBatch)) (n i64) (n-exp i64) (min-dl (? int)))
+    -> (list any) (!io !actors)
+    (cond
+      ((null front)
+       (if (null back)
+         (list (reverse acc) n n-exp min-dl)
+         (prune-ready-loop (reverse back) nil now acc n n-exp min-dl)))
+      (t
+       (let* ((pr (prune-queued-loop (readybatch-qs (car front)) now nil 0 0 0 min-dl))
+              (qs (nth 0 pr)))
+         (prune-ready-loop (cdr front) back now (if (null qs) acc (cons (make-readybatch qs) acc))
+                           (fx+ n (len qs)) (fx+ n-exp (nth 2 pr)) (nth 4 pr))))))
+
+  ;; Prunes expired raw requests held behind a reload, tracking surviving min deadline.
+  (def- prune-raw-loop ((xs (list RawPendingReq)) (now int) (acc (list RawPendingReq))
+                        (n-exp i64) (min-dl (? int)))
     -> (list any) (!io !actors)
     (if (null xs)
-      (list (reverse acc) n n-exp)
-      (let* ((pr (prune-queued-loop (readybatch-qs (car xs)) now nil 0 0))
-             (qs (nth 0 pr)))
-        (prune-ready-loop (cdr xs) now (if (null qs) acc (cons (make-readybatch qs) acc)) (fx+ n (len qs))
-                          (fx+ n-exp (nth 2 pr))))))
-
-  ;; Prunes expired raw requests held behind a reload.
-  (def- prune-raw-loop ((xs (list RawPendingReq)) (now i64) (acc (list RawPendingReq)) (n-exp i64))
-    -> (pair (list RawPendingReq) i64) (!io !actors)
-    (if (null xs)
-      (cons (reverse acc) n-exp)
-      (let ((r (car xs)))
-        (if (>= now (rawpendingreq-deadline-ns r))
+      (list (reverse acc) n-exp min-dl)
+      (let* ((r (car xs))
+             (dl (rawpendingreq-deadline-ns r)))
+        (if (>= now dl)
           (progn
             (rsc/send-http-reply! (rawpendingreq-reply r) (list 'timeout "prediction timed out"))
-            (prune-raw-loop (cdr xs) now acc (fx+ n-exp 1)))
-          (prune-raw-loop (cdr xs) now (cons r acc) n-exp)))))
+            (prune-raw-loop (cdr xs) now acc (fx+ n-exp 1) min-dl))
+          (prune-raw-loop (cdr xs) now (cons r acc) n-exp (min-dl-add min-dl dl))))))
 
-  ;; True iff a queued request of xs has reached its deadline at now (allocation-free pre-check).
-  (def- any-queued-expired-p ((xs (list rsc/QueuedReq)) (now i64)) -> bool
-    (cond
-      ((null xs) nil)
-      ((>= now (rsc/queuedreq-deadline-ns (car xs))) t)
-      (t (any-queued-expired-p (cdr xs) now))))
+  ;; Full prune pass invoked only when now >= cached min-dl (or min-dl unknown); refreshes exact min-dl.
+  (def- prune-expired-scan! ((cr CoordRun) (now int)) -> CoordRun (!io !actors)
+    (let* ((st (coordrun-st cr))
+           (pp (prune-queued-loop (reverse (coordstate-pending st)) now nil 0 0 0 nil))
+           (pr (prune-ready-loop (coordstate-ready-q st) (coordrun-ready-back cr) now nil 0 0 (nth 4 pp)))
+           (ph (prune-raw-loop (reverse (coordstate-held-raw st)) now nil 0 (nth 3 pr)))
+           (n-exp (fx+ (nth 2 pp) (fx+ (nth 2 pr) (nth 1 ph))))
+           (kept-r (nth 0 pr))
+           (new-dl (nth 2 ph))
+           (new-wire (nth 3 pp)))
+      (if (fx= n-exp 0)
+        (make-coordrun (coordstate-with-ready-q st kept-r) nil new-dl new-wire)
+        (let* ((kept-p (reverse (nth 0 pp)))
+               (kept-h (nth 0 ph))
+               (st1 (coordstate-with-held-reqs (coordstate-with-held-raw st (reverse kept-h)) (len kept-h)))
+               (st2 (update-coord-pool-q st1 (coordstate-pool st1) (record-n-errors (coordstate-telem st1) n-exp)
+                                         kept-p (len kept-p) (nth 1 pp)
+                                         (if (null kept-p) 0 (coordstate-deadline-ns st1))
+                                         kept-r (nth 1 pr))))
+          (make-coordrun st2 nil new-dl new-wire)))))
 
-  ;; True iff a request of any ready batch has reached its deadline at now.
-  (def- any-ready-expired-p ((xs (list ReadyBatch)) (now i64)) -> bool
-    (cond
-      ((null xs) nil)
-      ((any-queued-expired-p (readybatch-qs (car xs)) now) t)
-      (t (any-ready-expired-p (cdr xs) now))))
-
-  ;; True iff a held raw request has reached its deadline at now.
-  (def- any-raw-expired-p ((xs (list RawPendingReq)) (now i64)) -> bool
-    (cond
-      ((null xs) nil)
-      ((>= now (rawpendingreq-deadline-ns (car xs))) t)
-      (t (any-raw-expired-p (cdr xs) now))))
-
-  ;; Prunes all expired pending, ready and held requests (#230: a fresh request is never stuck behind dead ones).
-  ;; The allocation-free scan keeps the per-message cost O(queue) reads when nothing has expired.
-  (def- prune-expired! ((st CoordState)) -> CoordState (!io !actors)
-    (if (or (fx= 0 (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
-            (let ((now0 (sys-time-ns)))
-              (not (or (any-queued-expired-p (coordstate-pending st) now0)
-                       (any-ready-expired-p (coordstate-ready-q st) now0)
-                       (any-raw-expired-p (coordstate-held-raw st) now0)))))
-      st
-      (let* ((now (sys-time-ns))
-             (pp (prune-queued-loop (reverse (coordstate-pending st)) now nil 0 0))
-             (pr (prune-ready-loop (coordstate-ready-q st) now nil 0 0))
-             (ph (prune-raw-loop (reverse (coordstate-held-raw st)) now nil 0))
-             (n-exp (fx+ (nth 2 pp) (fx+ (nth 2 pr) (cdr ph)))))
-        (if (fx= n-exp 0)
-          st
-          (let* ((kept-p (reverse (nth 0 pp)))
-                 (st1 (coordstate-with-held-reqs (coordstate-with-held-raw st (reverse (car ph))) (len (car ph)))))
-            (update-coord-pool-q st1 (coordstate-pool st1) (record-n-errors (coordstate-telem st1) n-exp)
-                                 kept-p (len kept-p) (nth 1 pp)
-                                 (if (null kept-p) 0 (coordstate-deadline-ns st1))
-                                 (nth 0 pr) (nth 1 pr)))))))
+  ;; Prunes expired pending, ready, and held requests (#230) in O(1) when now < cached min-dl.
+  (def- prune-expired! ((cr CoordRun)) -> CoordRun (!io !actors)
+    (let ((st (coordrun-st cr)))
+      (if (fx= 0 (queued-total st))
+        (if (and (null (coordrun-min-dl cr)) (null (coordrun-ready-back cr)))
+          cr
+          (make-coordrun st nil nil 0))
+        (let ((now (sys-time-ns))
+              (mdl (coordrun-min-dl cr)))
+          (if (and (not (null mdl)) (< now mdl))
+            cr
+            (prune-expired-scan! cr now))))))
 
   ;; Re-validates one queued request against a target schema, returning (ok . QueuedReq') or (err . msg). A
   ;; passed-through binary body is decoded under its own (previously validated) header and checked with the same
@@ -484,44 +559,54 @@
          (cons 'ok (rsc/queuedreq-with-wire (rsc/queuedreq-with-req q (cdr dr)) "")))
         (t (cons 'ok q)))))
 
-  ;; Re-validates queued requests against a target schema, answering each mismatch 400.
+  ;; Re-validates queued requests against a target schema, answering each mismatch 400 and summing wire bytes.
   (def- revalidate-queued-loop ((xs (list rsc/QueuedReq)) (schema rs/ServeSchema) (mb i64) (acc (list rsc/QueuedReq))
-                                (items i64) (n-bad i64)) -> (list any) (!io !actors)
+                                (items i64) (n-bad i64) (wire i64)) -> (list any) (!io !actors)
     (if (null xs)
-      (list (reverse acc) items n-bad)
+      (list (reverse acc) items n-bad wire)
       (let* ((q (car xs))
              (rv (revalidate-queued-req q schema mb)))
         (if (eq (car rv) 'ok)
-          (revalidate-queued-loop (cdr xs) schema mb (cons (cdr rv) acc) (fx+ items (rsc/queuedreq-n-items (cdr rv))) n-bad)
+          (let ((q1 (cdr rv)))
+            (revalidate-queued-loop (cdr xs) schema mb (cons q1 acc)
+                                    (fx+ items (rsc/queuedreq-n-items q1)) n-bad
+                                    (fx+ wire (rsc/queuedreq-wire-bytes q1))))
           (progn
             (rsc/send-http-reply! (rsc/queuedreq-reply q)
                               (list 'bad-request (cat "model config changed during reload: " (str (cdr rv)))))
-            (revalidate-queued-loop (cdr xs) schema mb acc items (fx+ n-bad 1)))))))
+            (revalidate-queued-loop (cdr xs) schema mb acc items (fx+ n-bad 1) wire))))))
 
-  ;; Re-validates every undispatched queued request (pending window and ready batches) after a reload commit
+  ;; Re-validates every undispatched queued request (pending window and Okasaki ready batches) after a reload commit
   ;; (#230 validate-predict-request-for-cfg semantics: a schema mismatch answers 400, never a padded 200).
-  (def- revalidate-queued! ((st CoordState)) -> CoordState (!io !actors)
-    (if (fx= 0 (fx+ (coordstate-pending-reqs st) (coordstate-ready-reqs st)))
-      st
-      (let* ((schema (coordstate-active-schema st))
-             (mb (coordstate-max-batch st))
-             (vp (revalidate-queued-loop (reverse (coordstate-pending st)) schema mb nil 0 0))
-             (vr (revalidate-ready-loop (coordstate-ready-q st) schema mb nil 0 0))
-             (kept-p (reverse (nth 0 vp))))
-        (update-coord-pool-q st (coordstate-pool st)
-                             (record-n-errors (coordstate-telem st) (fx+ (nth 2 vp) (nth 2 vr)))
-                             kept-p (len kept-p) (nth 1 vp) (if (null kept-p) 0 (coordstate-deadline-ns st))
-                             (nth 0 vr) (nth 1 vr)))))
+  (def- revalidate-queued! ((cr CoordRun)) -> CoordRun (!io !actors)
+    (let ((st (coordrun-st cr)))
+      (if (fx= 0 (fx+ (coordstate-pending-reqs st) (coordstate-ready-reqs st)))
+        cr
+        (let* ((schema (coordstate-active-schema st))
+               (mb (coordstate-max-batch st))
+               (vp (revalidate-queued-loop (reverse (coordstate-pending st)) schema mb nil 0 0 0))
+               (vr (revalidate-ready-loop (coordstate-ready-q st) (coordrun-ready-back cr) schema mb nil 0 0))
+               (kept-p (reverse (nth 0 vp)))
+               (st1 (update-coord-pool-q st (coordstate-pool st)
+                                         (record-n-errors (coordstate-telem st) (fx+ (nth 2 vp) (nth 2 vr)))
+                                         kept-p (len kept-p) (nth 1 vp)
+                                         (if (null kept-p) 0 (coordstate-deadline-ns st))
+                                         (nth 0 vr) (nth 1 vr))))
+          (cr-clear-if-empty (make-coordrun st1 nil (coordrun-min-dl cr) (nth 3 vp)))))))
 
-  ;; Re-validates every ready batch.
-  (def- revalidate-ready-loop ((xs (list ReadyBatch)) (schema rs/ServeSchema) (mb i64) (acc (list ReadyBatch))
-                               (n i64) (n-bad i64)) -> (list any) (!io !actors)
-    (if (null xs)
-      (list (reverse acc) n n-bad)
-      (let* ((vr (revalidate-queued-loop (readybatch-qs (car xs)) schema mb nil 0 0))
-             (qs (nth 0 vr)))
-        (revalidate-ready-loop (cdr xs) schema mb (if (null qs) acc (cons (make-readybatch qs) acc))
-                               (fx+ n (len qs)) (fx+ n-bad (nth 2 vr))))))
+  ;; Re-validates every ready batch across Okasaki front and back lists in exact FIFO order.
+  (def- revalidate-ready-loop ((front (list ReadyBatch)) (back (list ReadyBatch)) (schema rs/ServeSchema) (mb i64)
+                               (acc (list ReadyBatch)) (n i64) (n-bad i64)) -> (list any) (!io !actors)
+    (cond
+      ((null front)
+       (if (null back)
+         (list (reverse acc) n n-bad)
+         (revalidate-ready-loop (reverse back) nil schema mb acc n n-bad)))
+      (t
+       (let* ((vr (revalidate-queued-loop (readybatch-qs (car front)) schema mb nil 0 0 0))
+              (qs (nth 0 vr)))
+         (revalidate-ready-loop (cdr front) back schema mb (if (null qs) acc (cons (make-readybatch qs) acc))
+                                (fx+ n (len qs)) (fx+ n-bad (nth 2 vr)))))))
 
   ;; Reserves a slot before any control work so no inference can queue behind a failing health RPC.
   (def- reserve-control ((st CoordState) (wid i64) (id i64)) -> CoordState
@@ -631,8 +716,9 @@
              committed (fx+ i 1)))))))
 
   ;; Publishes only the commit-acknowledged workers; no raw predict is decoded until after this swap.
-  (def- complete-reload-commit! ((st CoordState) (tx sp/ReloadTxn)) -> CoordState (!io !actors)
-    (let* ((ver (sp/reloadtxn-target-version tx))
+  (def- complete-reload-commit! ((cr CoordRun) (tx sp/ReloadTxn)) -> CoordRun (!io !actors)
+    (let* ((st (coordrun-st cr))
+           (ver (sp/reloadtxn-target-version tx))
            (committed (sp/reloadtxn-committed-ok tx))
            (st1 (coordstate-with-active-digest (coordstate-with-active-ver st ver) (coordstate-staged-digest st)))
            (st2 (coordstate-with-active-dir st1 (sp/reloadtxn-bundle-dir tx)))
@@ -644,23 +730,25 @@
            (st5 (coordstate-with-pool st4 (sp/pool-update-worker-versions (coordstate-pool st) committed ver)))
            (st6 (sync-other-workers! st5 committed 0)))
       (if (null job) nil (rsc/send-http-reply! (reloadjob-reply job) (list 'ok ver)))
-      (revalidate-queued! (clear-reload (coordstate-with-telem st6 (rs/telemetry-record-reload-ok (coordstate-telem st) ver))))))
+      (revalidate-queued!
+        (cr-with-st cr (clear-reload (coordstate-with-telem st6 (rs/telemetry-record-reload-ok (coordstate-telem st) ver)))))))
 
   ;; Finishes the commit barrier or waits for more acks. Excluded workers cannot serve until synced.
-  (def- advance-commit! ((st CoordState) (tx sp/ReloadTxn)) -> CoordState (!io !actors)
+  (def- advance-commit! ((cr CoordRun) (tx sp/ReloadTxn)) -> CoordRun (!io !actors)
     (cond
       ((null (sp/reloadtxn-expected-ids tx))
-       (abort-reload-txn! st 'unavailable "inference runtime unavailable"))
-      ((sp/reload-commit-complete-p tx) (complete-reload-commit! st tx))
-      (t (coordstate-with-reload-txn st tx))))
+       (cr-with-st cr (abort-reload-txn! (coordrun-st cr) 'unavailable "inference runtime unavailable")))
+      ((sp/reload-commit-complete-p tx) (complete-reload-commit! cr tx))
+      (t (cr-with-st cr (coordstate-with-reload-txn (coordrun-st cr) tx)))))
 
   ;; Selects the next transaction only when previously admitted work has drained on the old schema.
-  (def- maybe-start-reload! ((st CoordState)) -> CoordState (!io !actors)
-    (let ((q (coordstate-reload-queue st)))
+  (def- maybe-start-reload! ((cr CoordRun)) -> CoordRun (!io !actors)
+    (let* ((st (coordrun-st cr))
+           (q (coordstate-reload-queue st)))
       (if (or (null q) (not (null (coordstate-reload-txn st)))
-              (not (null (coordstate-pending st))) (not (null (coordstate-ready-q st)))
+              (not (null (coordstate-pending st))) (not (rq-empty-p cr))
               (fx> (sp/pool-total-inflight (coordstate-pool st)) 0) (not (null (coordstate-control-wids st))))
-        st
+        cr
         (let* ((job (car q))
                (st1 (coordstate-with-reload-queue st (cdr q)))
                (ps (coordstate-pool st))
@@ -668,14 +756,15 @@
                (tid (coordstate-reload-next-id st)))
           (cond
             ((fx= (rsc/remaining-ms (reloadjob-deadline job)) 0)
-             (maybe-start-reload! (reject-reload! st1 job 'cancelled "")))
+             (maybe-start-reload! (cr-with-st cr (reject-reload! st1 job 'cancelled ""))))
             ((null ids)
-             (maybe-start-reload! (reject-reload! st1 job 'unavailable (pool-unavailable-reason ps))))
+             (maybe-start-reload! (cr-with-st cr (reject-reload! st1 job 'unavailable (pool-unavailable-reason ps)))))
             (t
              (send-to-wids-loop (coordstate-worker-pids st) ids (list 'stage-reload tid (reloadjob-dir job)))
-             (coordstate-with-reload-txn
-               (coordstate-with-reload-job (coordstate-with-reload-next-id st1 (fx+ tid 1)) job)
-               (sp/reload-begin tid (reloadjob-dir job) 0 ids))))))))
+             (cr-with-st cr
+               (coordstate-with-reload-txn
+                 (coordstate-with-reload-job (coordstate-with-reload-next-id st1 (fx+ tid 1)) job)
+                 (sp/reload-begin tid (reloadjob-dir job) 0 ids)))))))))
 
   ;; Starts the irrevocable commit only before the deadline; cancellation thereafter cannot yield a 504.
   (def- commit-if-live! ((st CoordState) (tx sp/ReloadTxn)) -> CoordState (!io !actors)
@@ -729,32 +818,42 @@
       (filter-raw-request (cdr xs) target
         (if (http-reply-equal-p (rawpendingreq-reply (car xs)) target) acc (cons (car xs) acc)))))
 
-  ;; Removes a cancelled request from the open micro-batching window.
+  ;; Removes a cancelled request from the open micro-batching window while tracking remaining items and wire bytes.
   (def- filter-queued-request ((xs (list rsc/QueuedReq)) (target rsc/HttpReply) (acc (list rsc/QueuedReq))
-                               (items i64)) -> (pair (list rsc/QueuedReq) i64)
-    (if (null xs) (cons (reverse acc) items)
+                               (items i64) (wire i64)) -> (list any)
+    (if (null xs) (list (reverse acc) items wire)
       (let ((q (car xs)))
         (if (http-reply-equal-p (rsc/queuedreq-reply q) target)
-          (filter-queued-request (cdr xs) target acc items)
-          (filter-queued-request (cdr xs) target (cons q acc) (fx+ items (rsc/queuedreq-n-items q)))))))
+          (filter-queued-request (cdr xs) target acc items wire)
+          (filter-queued-request (cdr xs) target (cons q acc)
+                                 (fx+ items (rsc/queuedreq-n-items q))
+                                 (fx+ wire (rsc/queuedreq-wire-bytes q)))))))
 
-  ;; Retains FIFO ready batches while dropping a cancelled request (and any newly empty batch).
-  (def- filter-ready-loop ((xs (list ReadyBatch)) (target rsc/HttpReply) (acc (list ReadyBatch)) (n i64))
-                         -> (pair (list ReadyBatch) i64)
-    (if (null xs) (cons (reverse acc) n)
-      (let* ((rs (filter-queued-request (readybatch-qs (car xs)) target nil 0))
-             (qs (car rs)))
-        (filter-ready-loop (cdr xs) target
-          (if (null qs) acc (cons (make-readybatch qs) acc)) (fx+ n (len qs))))))
+  ;; Retains FIFO ready batches across Okasaki front and back while dropping a cancelled request.
+  (def- filter-ready-loop ((front (list ReadyBatch)) (back (list ReadyBatch)) (target rsc/HttpReply)
+                           (acc (list ReadyBatch)) (n i64)) -> (pair (list ReadyBatch) i64)
+    (cond
+      ((null front)
+       (if (null back)
+         (cons (reverse acc) n)
+         (filter-ready-loop (reverse back) nil target acc n)))
+      (t
+       (let* ((rs (filter-queued-request (readybatch-qs (car front)) target nil 0 0))
+              (qs (nth 0 rs)))
+         (filter-ready-loop (cdr front) back target
+           (if (null qs) acc (cons (make-readybatch qs) acc)) (fx+ n (len qs)))))))
 
   ;; Removes a cancelled predict from all undispatched queues while preserving the remaining window.
-  (def- cancel-predict! ((st CoordState) (target rsc/HttpReply)) -> CoordState
-    (let* ((raw (filter-raw-request (coordstate-held-raw st) target nil))
-           (q (filter-queued-request (coordstate-pending st) target nil 0))
-           (ready (filter-ready-loop (coordstate-ready-q st) target nil 0))
-           (st1 (coordstate-with-held-reqs (coordstate-with-held-raw st raw) (len raw))))
-      (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1) (car q) (len (car q)) (cdr q)
-                           (if (null (car q)) 0 (coordstate-deadline-ns st1)) (car ready) (cdr ready))))
+  (def- cancel-predict! ((cr CoordRun) (target rsc/HttpReply)) -> CoordRun
+    (let* ((st (coordrun-st cr))
+           (raw (filter-raw-request (coordstate-held-raw st) target nil))
+           (q (filter-queued-request (coordstate-pending st) target nil 0 0))
+           (ready (filter-ready-loop (coordstate-ready-q st) (coordrun-ready-back cr) target nil 0))
+           (st1 (coordstate-with-held-reqs (coordstate-with-held-raw st raw) (len raw)))
+           (kept-q (nth 0 q))
+           (st2 (update-coord-pool-q st1 (coordstate-pool st1) (coordstate-telem st1) kept-q (len kept-q) (nth 1 q)
+                                     (if (null kept-q) 0 (coordstate-deadline-ns st1)) (car ready) (cdr ready))))
+      (cr-clear-if-empty (make-coordrun st2 nil (coordrun-min-dl cr) (nth 2 q)))))
 
   ;; Rejects ready but undispatched batches without touching a live in-flight RPC.
   (def- fail-ready-loop! ((xs (list ReadyBatch)) (why str)) -> bool (!io !actors)
@@ -783,23 +882,31 @@
       (progn (rsc/send-http-reply! (car xs) answer) (reply-probe-loop! (cdr xs) answer))))
 
   ;; Main's fail-closed queue policy, generalized to a pool: other live slots can still serve.
-  (def- fail-queued! ((st CoordState) (why str)) -> CoordState (!io !actors)
-    (rsc/reply-batch-unavailable-loop (coordstate-pending st) why)
-    (fail-ready-loop! (coordstate-ready-q st) why)
-    (fail-raw-loop! (coordstate-held-raw st) why)
-    (let* ((n (fx+ (coordstate-pending-reqs st) (fx+ (coordstate-ready-reqs st) (coordstate-held-reqs st))))
-           (st1 (fail-reloads-loop! st (coordstate-reload-queue st) why))
-           (st2 (coordstate-with-held-reqs (coordstate-with-held-raw st1 nil) 0)))
-      (update-coord-pool-q st2 (coordstate-pool st2) (record-n-errors (coordstate-telem st2) n) nil 0 0 0 nil 0)))
+  (def- fail-queued! ((cr CoordRun) (why str)) -> CoordRun (!io !actors)
+    (let ((st (coordrun-st cr)))
+      (rsc/reply-batch-unavailable-loop (coordstate-pending st) why)
+      (fail-ready-loop! (coordstate-ready-q st) why)
+      (if (not (null (coordrun-ready-back cr)))
+        (fail-ready-loop! (reverse (coordrun-ready-back cr)) why)
+        t)
+      (fail-raw-loop! (coordstate-held-raw st) why)
+      (let* ((n (queued-total st))
+             (st1 (fail-reloads-loop! st (coordstate-reload-queue st) why))
+             (st2 (coordstate-with-held-reqs (coordstate-with-held-raw st1 nil) 0))
+             (st3 (update-coord-pool-q st2 (coordstate-pool st2) (record-n-errors (coordstate-telem st2) n) nil 0 0 0 nil 0)))
+        (make-coordrun st3 nil nil 0))))
 
   ;; Holds raw requests until all pending reloads resolve, then applies the resulting schema in FIFO order.
-  (def- advance-coord! ((st CoordState)) -> CoordState (!io !actors !try)
-    (let* ((dispatched (dispatch-ready-batches! st))
-           (next (maybe-start-probe! (maybe-start-reload! dispatched))))
-      (if (and (null (coordstate-reload-txn next)) (null (coordstate-reload-queue next))
-               (not (null (coordstate-held-raw next))))
-        (replay-held-raw-loop! (coordstate-with-held-reqs (coordstate-with-held-raw next nil) 0)
-                               (reverse (coordstate-held-raw next)))
+  (def- advance-coord! ((cr CoordRun)) -> CoordRun (!io !actors !try)
+    (let* ((dispatched (dispatch-ready-batches! cr))
+           (rel (maybe-start-reload! dispatched))
+           (next (cr-with-st rel (maybe-start-probe! (coordrun-st rel))))
+           (st (coordrun-st next)))
+      (if (and (null (coordstate-reload-txn st)) (null (coordstate-reload-queue st))
+               (not (null (coordstate-held-raw st))))
+        (let* ((st1 (coordstate-with-held-reqs (coordstate-with-held-raw st nil) 0))
+               (cr1 (cr-clear-if-empty (cr-with-st next st1))))
+          (replay-held-raw-loop! cr1 (reverse (coordstate-held-raw st))))
         next)))
 
   ;; A late job completion cannot release a replacement worker's new batch.
@@ -823,16 +930,18 @@
         (coordstate-with-telem st2 telem))))
 
   ;; Retires a dead runtime before any replacement can be admitted.
-  (def- coord-crash! ((st CoordState) (wid i64)) -> CoordState (!io !actors)
-    (rsc/reply-batch-unavailable-loop (pvec-ref (coordstate-inflight st) wid) "inference runtime unavailable")
-    (let* ((st1 (release-job (release-control st wid) wid 0 0 nil 0))
-           (ps (sp/pool-mark-restarting (coordstate-pool st1) wid))
-           (next (coordstate-with-pool st1 ps))
-           (tx (coordstate-reload-txn next)))
-      (cond
-        ((or (null tx) (not (sp/reload-expected-p tx wid))) next)
-        ((reload-committing-p tx) (advance-commit! next (sp/reload-remove-expected tx wid)))
-        (t (abort-reload-txn! next 'unavailable "inference runtime unavailable")))))
+  (def- coord-crash! ((cr CoordRun) (wid i64)) -> CoordRun (!io !actors)
+    (let ((st (coordrun-st cr)))
+      (rsc/reply-batch-unavailable-loop (pvec-ref (coordstate-inflight st) wid) "inference runtime unavailable")
+      (let* ((st1 (release-job (release-control st wid) wid 0 0 nil 0))
+             (ps (sp/pool-mark-restarting (coordstate-pool st1) wid))
+             (next (coordstate-with-pool st1 ps))
+             (cr1 (cr-with-st cr next))
+             (tx (coordstate-reload-txn next)))
+        (cond
+          ((or (null tx) (not (sp/reload-expected-p tx wid))) cr1)
+          ((reload-committing-p tx) (advance-commit! cr1 (sp/reload-remove-expected tx wid)))
+          (t (cr-with-st cr1 (abort-reload-txn! next 'unavailable "inference runtime unavailable")))))))
 
   ;; A replacement is dispatchable only after it confirms the current bundle; stale restarts queue a sync.
   (def- coord-recovered! ((st CoordState) (msg (list any))) -> CoordState (!io !actors)
@@ -901,63 +1010,67 @@
         (t (coordstate-with-probe-waiters st (cons reply waiters))))))
 
   ;; Handles prediction admission and worker lifecycle messages for the coordinator.
-  (def- coord-dispatch-work ((st CoordState) (tag sym) (msg any)) -> CoordState (!io !fs !fs-ro !exec !actors !try)
-    (let ((ps (coordstate-pool st))
-          (tx (coordstate-reload-txn st)))
+  (def- coord-dispatch-work ((cr CoordRun) (tag sym) (msg any)) -> CoordRun (!io !fs !fs-ro !exec !actors !try)
+    (let* ((st (coordrun-st cr))
+           (ps (coordstate-pool st))
+           (tx (coordstate-reload-txn st)))
       (cond
              ((or (eq tag 'predict) (eq tag 'predict-req))
-              (let* ((st0 (prune-expired! st))
+              (let* ((cr0 (prune-expired! cr))
+                     (st0 (coordrun-st cr0))
                      (ps0 (coordstate-pool st0))
                      (reply (nth 1 msg))
                      (dl-ns (nth 5 msg))
-                     (queued (fx+ (coordstate-pending-reqs st0)
-                                  (fx+ (coordstate-ready-reqs st0) (coordstate-held-reqs st0))))
+                     (queued (queued-total st0))
                      (total (fx+ queued (inflight-request-count (coordstate-inflight st0) 0 0))))
                 (cond
                   ((not (pool-admits-p st0 ps0))
                    (rsc/send-http-reply! reply (list 'unavailable (pool-unavailable-reason ps0)))
-                   (coordstate-with-telem st0 (rs/telemetry-record-error (coordstate-telem st0))))
+                   (cr-with-st cr0 (coordstate-with-telem st0 (rs/telemetry-record-error (coordstate-telem st0)))))
                   ((>= (sys-time-ns) dl-ns)
                    (rsc/send-http-reply! reply (list 'timeout "prediction timed out"))
-                   (coordstate-with-telem st0 (rs/telemetry-record-error (coordstate-telem st0))))
+                   (cr-with-st cr0 (coordstate-with-telem st0 (rs/telemetry-record-error (coordstate-telem st0)))))
                   ((fx>= total (coordstate-max-queue st0))
                    (rsc/send-http-reply! reply (list 'overloaded))
-                   (coordstate-with-telem st0 (rs/telemetry-record-429 (coordstate-telem st0))))
+                   (cr-with-st cr0 (coordstate-with-telem st0 (rs/telemetry-record-429 (coordstate-telem st0)))))
                   ((eq tag 'predict-req)
                    (if (or (not (null tx)) (not (null (coordstate-reload-queue st0))))
                      (progn
                        (rsc/send-http-reply! reply (list 'unavailable "model reload in progress"))
-                       st0)
-                     (admit-parsed-req! st0 reply
+                       cr0)
+                     (admit-parsed-req! cr0 reply
                                         (rs/validate-predict-request-for-schema (nth 2 msg) (coordstate-active-schema st0)
                                                                                 (coordstate-max-batch st0))
                                         4096 nil (nth 4 msg) dl-ns "")))
                   ((or (not (null tx)) (not (null (coordstate-reload-queue st0))))
                    (let ((raw (make-rawpendingreq reply (nth 2 msg) (nth 3 msg) (nth 4 msg) dl-ns)))
-                     (coordstate-with-held-reqs (coordstate-with-held-raw st0 (cons raw (coordstate-held-raw st0)))
-                                              (fx+ (coordstate-held-reqs st0) 1))))
-                  (t (admit-predict-req! st0 reply (nth 2 msg) (nth 3 msg) (nth 4 msg) dl-ns)))))
+                     (make-coordrun
+                       (coordstate-with-held-reqs (coordstate-with-held-raw st0 (cons raw (coordstate-held-raw st0)))
+                                                  (fx+ (coordstate-held-reqs st0) 1))
+                       (coordrun-ready-back cr0) (min-dl-add (coordrun-min-dl cr0) dl-ns) (coordrun-pending-wire cr0))))
+                  (t (admit-predict-req! cr0 reply (nth 2 msg) (nth 3 msg) (nth 4 msg) dl-ns)))))
              ((eq tag 'daemon-active)
-              (coord-daemon-active st (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg) (nth 5 msg)))
-             ((eq tag 'cancel) (cancel-predict! st (nth 1 msg)))
+              (cr-with-st cr (coord-daemon-active st (nth 1 msg) (nth 2 msg) (nth 3 msg) (nth 4 msg) (nth 5 msg))))
+             ((eq tag 'cancel) (cancel-predict! cr (nth 1 msg)))
              ((eq tag 'worker-reply)
               (let ((wid (nth 1 msg)) (id (nth 2 msg)))
                 (if (current-batch-p st wid id)
                   (send (nth 3 msg) (cons (nth 4 msg) (nth 5 msg))) nil)
-                st))
+                cr))
              ((eq tag 'worker-done)
               (let ((wid (nth 1 msg)) (id (nth 2 msg)))
                 (if (current-batch-p st wid id)
-                  (release-job st wid (nth 3 msg) (nth 4 msg) (nth 5 msg) (nth 6 msg)) st)))
+                  (cr-with-st cr (release-job st wid (nth 3 msg) (nth 4 msg) (nth 5 msg) (nth 6 msg))) cr)))
              ((eq tag 'worker-failed)
-              (if (current-batch-p st (nth 1 msg) (nth 2 msg)) (release-job st (nth 1 msg) 0 0 nil 0) st))
-             ((eq tag 'worker-crashed) (coord-crash! st (nth 1 msg)))
-             ((eq tag 'worker-recovered) (coord-recovered! st msg))
+              (if (current-batch-p st (nth 1 msg) (nth 2 msg)) (cr-with-st cr (release-job st (nth 1 msg) 0 0 nil 0)) cr))
+             ((eq tag 'worker-crashed) (coord-crash! cr (nth 1 msg)))
+             ((eq tag 'worker-recovered) (cr-with-st cr (coord-recovered! st msg)))
              ((eq tag 'worker-unhealthy)
               (let* ((pool (sp/pool-mark-unhealthy ps (nth 1 msg)))
-                     (next (coordstate-with-pool st pool)))
+                     (next (coordstate-with-pool st pool))
+                     (cr1 (cr-with-st cr next)))
                 ;; Work queued behind a failed respawn must not wait for its deadline.
-                (if (pool-admits-p next pool) next (fail-queued! next (pool-unavailable-reason pool)))))
+                (if (pool-admits-p next pool) cr1 (fail-queued! cr1 (pool-unavailable-reason pool)))))
              ((eq tag 'link-state)
               (let* ((wid (nth 1 msg))
                      (link (nth 2 msg))
@@ -968,7 +1081,8 @@
                             (finish-probe! next (list 'unavailable why)) next))
                      ;; A dead link can never answer its control job (e.g. a failed fail-closed health ping): release
                      ;; the reservation so reloads, probes and bench requests keep using the surviving workers.
-                     (st1 (if (eq link 'dead) (release-control st0 wid) st0)))
+                     (st1 (if (eq link 'dead) (release-control st0 wid) st0))
+                     (cr1 (cr-with-st cr st1)))
                 ;; Best-effort cleanup or an INFO probe can discover death outside the batch error path.
                 (if (and (eq link 'dead) (coordstate-restart-p st)
                          (not (eq (sp/workerslot-status (sp/pool-get-worker ps wid)) 'dead))
@@ -976,89 +1090,95 @@
                   (send (pvec-ref (coordstate-worker-pids st) wid)
                         (list 'health-ping 0 (pvec-ref (coordstate-generations st) wid))) nil)
                 (if (and (not (eq link 'ok)) (fx= (sp/pool-healthy-count pool) 0))
-                  (fail-queued! st1 why) st1)))
-             (t st))))
+                  (fail-queued! cr1 why) cr1)))
+             (t cr))))
 
   ;; Handles reload, health probe, metrics, and control messages for the coordinator.
-  (def- coord-dispatch-ctrl ((st CoordState) (tag sym) (msg any)) -> CoordState (!io !fs !fs-ro !exec !actors !try)
-    (let* ((ps (coordstate-pool st))
+  (def- coord-dispatch-ctrl ((cr CoordRun) (tag sym) (msg any)) -> CoordRun (!io !fs !fs-ro !exec !actors !try)
+    (let* ((st (coordrun-st cr))
+           (ps (coordstate-pool st))
            (n (sp/pool-size ps))
            (tx (coordstate-reload-txn st)))
       (cond
              ((eq tag 'reload)
               (let ((job (make-reloadjob (nth 1 msg) (nth 2 msg) (nth 3 msg))))
                 (cond
-                  ((fx= (sp/pool-healthy-count ps) 0) (reject-reload! st job 'unavailable (pool-unavailable-reason ps)))
-                  ((fx>= (len (coordstate-reload-queue st)) 16) (reject-reload! st job 'overloaded ""))
-                  (t (coordstate-with-reload-queue (flush-pending-to-pool! st)
-                       (append (coordstate-reload-queue st) (list job)))))))
+                  ((fx= (sp/pool-healthy-count ps) 0) (cr-with-st cr (reject-reload! st job 'unavailable (pool-unavailable-reason ps))))
+                  ((fx>= (len (coordstate-reload-queue st)) 16) (cr-with-st cr (reject-reload! st job 'overloaded "")))
+                  (t (let* ((cr1 (flush-pending-to-pool! cr))
+                            (st1 (coordrun-st cr1)))
+                       (cr-with-st cr1
+                         (coordstate-with-reload-queue st1 (append (coordstate-reload-queue st1) (list job)))))))))
              ((eq tag 'reload-cancel)
               (let ((target (nth 1 msg)) (job (coordstate-reload-job st)))
                 (if (and (not (null job)) (http-reply-equal-p target (reloadjob-reply job)))
-                  (if (reload-committing-p tx) st (abort-reload-txn! st 'cancelled ""))
-                  (cancel-queued-reload! st target (coordstate-reload-queue st) nil))))
-             ((eq tag 'stage-ok) (accept-stage! st msg))
+                  (if (reload-committing-p tx) cr (cr-with-st cr (abort-reload-txn! st 'cancelled "")))
+                  (cr-with-st cr (cancel-queued-reload! st target (coordstate-reload-queue st) nil)))))
+             ((eq tag 'stage-ok) (cr-with-st cr (accept-stage! st msg)))
              ((eq tag 'stage-err)
               (let ((why (nth 3 msg)))
                 (if (reload-event-p tx (nth 2 msg) (nth 1 msg) 'staging)
-                  (if (sq/link-fatal-err-p why)
-                    (abort-reload-txn! st 'unavailable "inference runtime unavailable")
-                    (abort-reload-txn! st 'err why))
-                  st)))
+                  (cr-with-st cr
+                    (if (sq/link-fatal-err-p why)
+                      (abort-reload-txn! st 'unavailable "inference runtime unavailable")
+                      (abort-reload-txn! st 'err why)))
+                  cr)))
              ((eq tag 'commit-ok)
               (if (and (not (null tx)) (reload-event-p tx (nth 2 msg) (nth 1 msg) 'committing))
-                (advance-commit! st (sp/reload-record-commit-ok tx (nth 1 msg))) st))
+                (advance-commit! cr (sp/reload-record-commit-ok tx (nth 1 msg))) cr))
              ((eq tag 'commit-err)
               (if (and (not (null tx)) (reload-event-p tx (nth 2 msg) (nth 1 msg) 'committing))
                 (let* ((wid (nth 1 msg))
                        (slot (sp/pool-get-worker ps wid))
                        (pool (sp/pool-mark-syncing ps wid (sp/workerslot-transport slot) (sp/workerslot-version slot))))
-                  (advance-commit! (coordstate-with-pool st pool) (sp/reload-remove-expected tx wid)))
-                st))
+                  (advance-commit! (cr-with-st cr (coordstate-with-pool st pool)) (sp/reload-remove-expected tx wid)))
+                cr))
              ((eq tag 'health-tick)
-              (if (or (not (null tx)) (not (null (coordstate-reload-queue st)))) st
-                (health-check-workers-loop st 0 n)))
-             ((or (eq tag 'health-done) (eq tag 'bench-done)) (release-matching-control st (nth 1 msg) (nth 2 msg)))
+              (if (or (not (null tx)) (not (null (coordstate-reload-queue st)))) cr
+                (cr-with-st cr (health-check-workers-loop st 0 n))))
+             ((or (eq tag 'health-done) (eq tag 'bench-done)) (cr-with-st cr (release-matching-control st (nth 1 msg) (nth 2 msg))))
              ((eq tag 'metrics)
               (let* ((up (/ (- (sys-time-ns) (coordstate-start-ns st)) 1000000))
                      (body (if (nth 2 msg) (rs/format-metrics-prom (coordstate-telem st) up)
                              (rs/format-metrics-json (coordstate-telem st) up))))
-                (rsc/send-http-reply! (nth 1 msg) (list 'ok body)) st))
-             ((eq tag 'health) (coord-probe! st (nth 1 msg)))
+                (rsc/send-http-reply! (nth 1 msg) (list 'ok body)) cr))
+             ((eq tag 'health) (cr-with-st cr (coord-probe! st (nth 1 msg))))
              ((eq tag 'probe-done)
               (let ((st1 (release-matching-control st (nth 1 msg) (nth 2 msg))))
-                (if (and (fx= (coordstate-probe-wid st) (nth 1 msg)) (fx= (coordstate-probe-ref st) (nth 2 msg)))
-                (let ((res (nth 3 msg)))
-                  (finish-probe! st1
-                    (if (and (eq (car res) 'ok) (fx= (nth 4 msg) (coordstate-active-ver st))
-                             (equal (nth 5 msg) (coordstate-active-digest st)))
-                      (list 'ok (nth 4 msg) (car (cdr res)) (cdr (cdr res)) (sp/pool-healthy-count ps) n)
-                      (list 'unavailable (pool-unavailable-reason ps)))))
-                st1)))
+                (cr-with-st cr
+                  (if (and (fx= (coordstate-probe-wid st) (nth 1 msg)) (fx= (coordstate-probe-ref st) (nth 2 msg)))
+                    (let ((res (nth 3 msg)))
+                      (finish-probe! st1
+                        (if (and (eq (car res) 'ok) (fx= (nth 4 msg) (coordstate-active-ver st))
+                                 (equal (nth 5 msg) (coordstate-active-digest st)))
+                          (list 'ok (nth 4 msg) (car (cdr res)) (cdr (cdr res)) (sp/pool-healthy-count ps) n)
+                          (list 'unavailable (pool-unavailable-reason ps)))))
+                    st1))))
              ((eq tag 'workers)
-              (rsc/send-http-reply! (nth 1 msg) (list 'ok (format-workers-endpoint-json st))) st)
+              (rsc/send-http-reply! (nth 1 msg) (list 'ok (format-workers-endpoint-json st))) cr)
              ((eq tag 'active-schema)
-              (rsc/send-http-reply! (nth 1 msg) (list 'ok (coordstate-active-ver st) (coordstate-active-schema st))) st)
+              (rsc/send-http-reply! (nth 1 msg) (list 'ok (coordstate-active-ver st) (coordstate-active-schema st))) cr)
              ((eq tag 'bench-rpc)
               (let ((wid (first-control-worker ps (coordstate-control-wids st) 0 t))
                     (reply (nth 1 msg)))
                 (if (or (fx< wid 0) (fx>= (coordstate-bench-wid st) 0) (not (null tx))
                         (not (null (coordstate-reload-queue st))))
-                  (progn (rsc/send-http-reply! reply (list 'err "no idle worker available for bench-rpc")) st)
+                  (progn (rsc/send-http-reply! reply (list 'err "no idle worker available for bench-rpc")) cr)
                   (progn
                     (send (pvec-ref (coordstate-worker-pids st) wid)
                           (list 'bench-rpc reply (nth 2 msg) (+ (sys-time-ns) 30000000000)))
-                    (coordstate-with-bench-wid (reserve-control st wid (rsc/httpreply-nonce reply)) wid)))))
-             (t st))))
+                    (cr-with-st cr (coordstate-with-bench-wid (reserve-control st wid (rsc/httpreply-nonce reply)) wid))))))
+             (t cr))))
 
-  ;; Processes one coordinator message, returning nil on shutdown or the updated CoordState to continue.
-  (def- coord-dispatch ((st CoordState) (msg any)) -> (? CoordState) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((tag (if (pairp msg) (car msg) nil))
+  ;; Processes one coordinator message, returning nil on shutdown or the updated CoordRun to continue.
+  (def- coord-dispatch ((cr CoordRun) (msg any)) -> (? CoordRun) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((st (coordrun-st cr))
+           (tag (if (pairp msg) (car msg) nil))
            (ps (coordstate-pool st))
            (n (sp/pool-size ps)))
       (cond
         ((eq tag 'shutdown)
-         (fail-queued! st "server unavailable")
+         (fail-queued! cr "server unavailable")
          (finish-probe! st (list 'unavailable "server unavailable"))
          (reply-probe-loop! (coordstate-deferred-probes st) (list 'unavailable "server unavailable"))
          (if (coordstate-restart-p st) nil (nudge-stalled-daemons! st 0))
@@ -1077,23 +1197,28 @@
              (eq tag 'commit-ok) (eq tag 'commit-err) (eq tag 'health-tick) (eq tag 'health-done)
              (eq tag 'bench-done) (eq tag 'metrics) (eq tag 'health) (eq tag 'probe-done)
              (eq tag 'workers) (eq tag 'active-schema) (eq tag 'bench-rpc))
-         (coord-dispatch-ctrl st tag msg))
-        (t (coord-dispatch-work st tag msg)))))
+         (coord-dispatch-ctrl cr tag msg))
+        (t (coord-dispatch-work cr tag msg)))))
+
+  ;; Internal self-tail-recursive coordinator actor loop carrying Okasaki queue and min-deadline cache.
+  (def- coord-loop-run ((state CoordRun)) -> sym (!io !fs !fs-ro !exec !actors !try)
+    (let* ((cr (advance-coord! (prune-expired! state)))
+           (st (coordrun-st cr)))
+      (if (fx= (coordstate-pending-reqs st) 0)
+        (let ((nxt (coord-dispatch cr (recv))))
+          (if (null nxt) 'stopped (coord-loop-run nxt)))
+        (let ((rem (rsc/remaining-ms (coordstate-deadline-ns st))))
+          (if (fx<= rem 0)
+            (coord-loop-run (flush-pending-to-pool! cr))
+            (let ((got (recv-timeout rem)))
+              (if (null got)
+                (coord-loop-run (flush-pending-to-pool! cr))
+                (let ((nxt (coord-dispatch cr (cdr got))))
+                  (if (null nxt) 'stopped (coord-loop-run nxt))))))))))
 
   ;; Self-tail-recursive batching coordinator actor loop using recv when idle and recv-timeout when batching.
   (def coord-loop ((state CoordState)) -> sym (!io !fs !fs-ro !exec !actors !try)
-    (let ((st (advance-coord! (prune-expired! state))))
-      (if (fx= (coordstate-pending-reqs st) 0)
-        (let ((nxt (coord-dispatch st (recv))))
-          (if (null nxt) 'stopped (coord-loop nxt)))
-        (let ((rem (rsc/remaining-ms (coordstate-deadline-ns st))))
-          (if (fx<= rem 0)
-            (coord-loop (flush-pending-to-pool! st))
-            (let ((got (recv-timeout rem)))
-              (if (null got)
-                (coord-loop (flush-pending-to-pool! st))
-                (let ((nxt (coord-dispatch st (cdr got))))
-                  (if (null nxt) 'stopped (coord-loop nxt))))))))))
+    (coord-loop-run (init-coord-run state)))
 
   ;; Periodic health check timer actor that notifies coord every interval-ms until stopped.
   (def health-timer-loop ((coord pid) (interval-ms i64)) -> sym (!io !actors)
