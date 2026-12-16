@@ -191,25 +191,24 @@ func xaAirRtW2pLockG1() any {
 							[]any{alSym("u>"), []any{alSym("+"), alSym("p"), 32768}, alSym("pend")},
 							[]any{
 								alSym("let"),
-								[]any{[]any{alSym("slab_sz"), alSym("i64"), 8388608}},
+								[]any{[]any{alSym("hp_i"), alSym("i64"), 0}, []any{alSym("slab_sz"), alSym("i64"), 8388608}},
 								[]any{
 									alSym("impl"),
 									[]any{alSym("static"), []any{alSym("progn")}},
 									[]any{
 										alSym("portable"),
 										[]any{
-											alSym("if"),
+											alSym("progn"),
+											[]any{alSym("set!"), alSym("hp_i"), []any{alSym("sym-addr"), "rt_perm_chunk_head"}},
 											[]any{
-												alSym("=="),
+												alSym("if"),
 												[]any{
-													alSym("load"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_perm_chunk_head"}},
+													alSym("=="),
+													[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hp_i")}, 0},
 													0,
 												},
-												0,
+												[]any{alSym("set!"), alSym("slab_sz"), 65536},
 											},
-											[]any{alSym("set!"), alSym("slab_sz"), 65536},
 										},
 									},
 								},
@@ -246,13 +245,7 @@ func xaAirRtW2pLockG1() any {
 											alSym("portable"),
 											[]any{
 												alSym("let"),
-												[]any{
-													[]any{
-														alSym("hp_addr"),
-														alSym("ptr"),
-														[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_perm_chunk_head"}},
-													},
-												},
+												[]any{[]any{alSym("hp_addr"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("hp_i")}}},
 												[]any{
 													alSym("$x3"),
 													[]any{alSym("i64->ptr"), alSym("m")},

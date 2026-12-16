@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1124,129 +1124,6 @@ func xaAirRtW2sGuardG3() any {
 	}
 }
 
-// Best-effort non-trapping adaptive `--lib` nursery growth (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB).
-// local
-func xaAirRtW2sLibGrowNur() any {
-	return []any{
-		[]any{
-			alSym("routine"),
-			"rt_lib_try_grow_nur",
-			[]any{[]any{alSym("tc"), alSym("i64")}},
-			alSym("->"),
-			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("if"),
-				[]any{
-					alSym("and"),
-					[]any{alSym("=="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
-					[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-					[]any{
-						alSym("!="),
-						[]any{
-							alSym("load"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 272}},
-							0,
-						},
-						0,
-					},
-					[]any{alSym("u<"), []any{alSym("tc-load"), alSym("nursery-size")}, 4194304},
-					[]any{alSym(">="), []any{alSym("tc-load"), alSym("gc-minor-cnt")}, 4},
-					[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("gc-minor-cnt")}, 3}, 0},
-				},
-				[]any{
-					alSym("let*"),
-					[]any{
-						[]any{
-							alSym("tgt0"),
-							alSym("i64"),
-							[]any{alSym("shl"), []any{alSym("tc-load"), alSym("nursery-size")}, 2},
-						},
-						[]any{
-							alSym("tgt1"),
-							alSym("i64"),
-							[]any{alSym("if"), []any{alSym("u>"), alSym("tgt0"), 4194304}, 4194304, alSym("tgt0")},
-						},
-						[]any{alSym("mcap"), alSym("i64"), []any{alSym("call"), "rt_w1s_max_heap_cap"}},
-						[]any{
-							alSym("tgt"),
-							alSym("i64"),
-							[]any{
-								alSym("if"),
-								[]any{
-									alSym("and"),
-									[]any{alSym(">"), alSym("mcap"), 0},
-									[]any{alSym("u>"), alSym("tgt1"), alSym("mcap")},
-								},
-								alSym("mcap"),
-								alSym("tgt1"),
-							},
-						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("u>"), alSym("tgt"), []any{alSym("tc-load"), alSym("nursery-size")}},
-						[]any{
-							alSym("let"),
-							[]any{
-								[]any{
-									alSym("m"),
-									alSym("i64"),
-									[]any{alSym("sys"), alSym("mmap"), 0, alSym("tgt"), 3, 34, -1, 0},
-								},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("and"), []any{alSym(">"), alSym("m"), 0}, []any{alSym("u<="), alSym("m"), -4096}},
-								[]any{
-									alSym("progn"),
-									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), []any{alSym("tc-load"), alSym("old-alt-start")}, 1}, 0},
-										[]any{
-											alSym("call-void"),
-											"rt_w1s_ring_leave",
-											[]any{alSym("tc-load"), alSym("old-start")},
-											[]any{alSym("tc-load"), alSym("old-end")},
-										},
-									},
-									[]any{
-										alSym("let"),
-										[]any{
-											[]any{alSym("alt_s"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-start")}},
-											[]any{alSym("alt_e"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}},
-											[]any{alSym("os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
-										},
-										[]any{
-											alSym("if"),
-											[]any{
-												alSym("and"),
-												[]any{alSym("!="), alSym("alt_s"), 0},
-												[]any{alSym("u>"), alSym("alt_e"), alSym("alt_s")},
-												[]any{alSym("!="), alSym("alt_s"), alSym("os")},
-											},
-											[]any{
-												alSym("sys-void"),
-												alSym("munmap"),
-												alSym("alt_s"),
-												[]any{alSym("-"), alSym("alt_e"), alSym("alt_s")},
-											},
-										},
-									},
-									[]any{alSym("tc-store"), alSym("old-alt-start"), alSym("m")},
-									[]any{alSym("tc-store"), alSym("old-alt-end"), []any{alSym("+"), alSym("m"), alSym("tgt")}},
-									[]any{alSym("call-void"), "rt_gc_entry"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
 // Compact Wave 2 sandbox guard routines (part 4).
 // local
 func xaAirRtW2sGuardG4() any {
@@ -1522,15 +1399,7 @@ func xaAirRtW2sGuardG4() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), []any{alSym("tc-load"), alSym("nursery-start")}, 0},
-					[]any{
-						alSym("progn"),
-						[]any{alSym("call-void"), "rt_gc_entry"},
-						[]any{
-							alSym("impl"),
-							[]any{alSym("static"), []any{alSym("progn")}},
-							[]any{alSym("portable"), []any{alSym("call-void"), "rt_lib_try_grow_nur", alSym("tc")}},
-						},
-					},
+					[]any{alSym("call-void"), "rt_gc_entry"},
 				},
 				[]any{
 					alSym("$x8"),
@@ -6487,10 +6356,7 @@ func xaAirRtW2sGuardRaw() any {
 		xaAirRtW2sGuardG1(),
 		append(
 			xaAirRtW2sGuardG2(),
-			append(
-				xaAirRtW2sGuardG2b(),
-				append(xaAirRtW2sGuardG3(), xaAppendFast(xaAirRtW2sLibGrowNur(), xaAirRtW2sGuardG4())),
-			),
+			append(xaAirRtW2sGuardG2b(), append(xaAirRtW2sGuardG3(), xaAirRtW2sGuardG4())),
 		),
 	)
 }
