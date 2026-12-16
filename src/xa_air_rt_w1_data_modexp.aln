@@ -359,9 +359,23 @@
 ;; Exponentiation driver and `bytes-modexp-ct` builtin entrypoint.
 (def- xa-air-rt-w1d-modexp-entry-routines ()
   '(
+    ;; Verify at least `need` bytes of stack headroom above TC[504] (`stack-limit`) on native targets or above
+    ;; `shadow_soft` on Wasm32 before entering large-alloca crypto workers; traps cleanly via `rt_sb_stack_err`
+    ;; (unsigned, wrap-free, constant-time: reads only public stack/shadow-stack pointers and public limits).
+    (routine "rt_w1d_crypto_stk_chk" ((need i64)) -> ()
+      (attrs noguard)
+      (impl
+        (wasm32
+          (if (u<= (call "rt_wasm_shadow_avail") need)
+            (call-void "rt_sb_stack_err")))
+        (portable
+          (let ((slim i64 (tc-load stack-limit))
+                (fp i64 (fp-get)))
+            (if (and (!= slim 0) (or (u<= fp slim) (u<= (- fp slim) need)))
+              (call-void "rt_sb_stack_err"))))))
+
     ;; Constant-time 4-bit fixed-window Montgomery modexp on untagged strings (ob, oe, om -> oo); wipes all stack scratch.
     (routine "rt_w1d_modexp_raw" ((ob i64) (oe i64) (om i64) (oo i64)) -> ()
-      (attrs noguard)
       (let* ((blen i64 (load i64 (i64->ptr ob) 8))
              (elen i64 (load i64 (i64->ptr oe) 8))
              (mlen i64 (load i64 (i64->ptr om) 8))
@@ -418,7 +432,7 @@
 
     ;; Scrub dead stack frames below `rt_b_bytes_modexp_ct` (overwriting `rt_w1d_modexp_raw` and callee spill slots).
     (routine "rt_w1d_modexp_scrub_stack" () -> ()
-      (attrs noguard noinline)
+      (attrs noinline)
       (let ((buf ptr (alloca 14336)))
         (call-void "rt_w1d_aead_zero_buf" buf 14336)))
 
@@ -444,6 +458,7 @@
             (let ((bad i64 (or (xor (and last 1) 1) (and (select (== hi_or 0) 1 0) (select (< last 3) 1 0)))))
               (if (!= bad 0)
                 (progn (call-void "rt_fatal_str" (data "rt_d_modexp_bad")) (ret (nil))))))
+          (call-void "rt_w1d_crypto_stk_chk" 18432)
           (if (== (tc-load sandbox) 2)
             (let* ((nl i64 (shr (+ mlen 7) 3))
                    (nl2 i64 (* nl nl)))
@@ -904,7 +919,7 @@
 
     ;; Scrub dead stack frames below `rt_w1d_ecc_exec` (overwriting `rt_w1d_ecc_run`, P-384/P-256 callees, and spill slots).
     (routine "rt_w1d_ecc_scrub_stack" () -> ()
-      (attrs noguard noinline)
+      (attrs noinline)
       (let ((buf ptr (alloca 7168)))
         (call-void "rt_w1d_aead_zero_buf" buf 7168)))
   ))
@@ -1076,6 +1091,7 @@
 
     ;; 1 when st is an i64-vec, code a string and lo, hi fixnums with 0 <= lo <= (hi & 4095) <= len(code) / 8
     ;; and 0 <= hi < 8192 (bit 12 = 4096 requests 52-bit lane sanitization on exit); else raises and returns 0.
+    ;; Enforces a pre-entry 9 KiB headroom check only when the instruction range is non-empty (`u_lo < r_hi`).
     (routine "rt_w1d_ecc_chk" ((st val) (code val) (lo val) (hi val)) -> (i64)
       (let ((ws i64 (val->i64 st))
             (wc i64 (val->i64 code))
@@ -1090,7 +1106,8 @@
                (r_hi i64 (and u_hi 4095)))
           (if (or (< u_lo 0) (< u_hi 0) (>= u_hi 8192) (> u_lo r_hi)
                   (u> r_hi (shr (load i64 (i64->ptr (- wc 2)) 8) 3)))
-            (progn (call-void "rt_fatal_str" (data "rt_d_ecc_bad")) (ret 0))))
+            (progn (call-void "rt_fatal_str" (data "rt_d_ecc_bad")) (ret 0)))
+          (if (< u_lo r_hi) (call-void "rt_w1d_crypto_stk_chk" 9216)))
         (ret 1)))
   ))
 

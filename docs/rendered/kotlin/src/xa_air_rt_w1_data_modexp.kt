@@ -880,11 +880,48 @@ private fun xaAirRtW1dModexpEntryRoutines(): Any? {
     return listOf(
         listOf(
             "routine",
+            "rt_w1d_crypto_stk_chk",
+            listOf(listOf("need", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard"),
+            listOf(
+                "impl",
+                listOf(
+                    "wasm32",
+                    listOf(
+                        "if",
+                        listOf("u<=", listOf("call", "rt_wasm_shadow_avail"), "need"),
+                        listOf("call-void", "rt_sb_stack_err")
+                    )
+                ),
+                listOf(
+                    "portable",
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf("slim", "i64", listOf("tc-load", "stack-limit")),
+                            listOf("fp", "i64", listOf("fp-get"))
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("!=", "slim", 0L),
+                                listOf("or", listOf("u<=", "fp", "slim"), listOf("u<=", listOf("-", "fp", "slim"), "need"))
+                            ),
+                            listOf("call-void", "rt_sb_stack_err")
+                        )
+                    )
+                )
+            )
+        ),
+        listOf(
+            "routine",
             "rt_w1d_modexp_raw",
             listOf(listOf("ob", "i64"), listOf("oe", "i64"), listOf("om", "i64"), listOf("oo", "i64")),
             "->",
             null,
-            listOf("attrs", "noguard"),
             listOf(
                 "let*",
                 listOf(
@@ -1020,7 +1057,7 @@ private fun xaAirRtW1dModexpEntryRoutines(): Any? {
             null,
             "->",
             null,
-            listOf("attrs", "noguard", "noinline"),
+            listOf("attrs", "noinline"),
             listOf(
                 "let",
                 listOf(listOf("buf", "ptr", listOf("alloca", 14336L))),
@@ -1121,6 +1158,7 @@ private fun xaAirRtW1dModexpEntryRoutines(): Any? {
                             )
                         )
                     ),
+                    listOf("call-void", "rt_w1d_crypto_stk_chk", 18432L),
                     listOf(
                         "if",
                         listOf("==", listOf("tc-load", "sandbox"), 2L),
@@ -2321,7 +2359,7 @@ private fun xaAirRtW1dP384MulpOps(): Any? {
             null,
             "->",
             null,
-            listOf("attrs", "noguard", "noinline"),
+            listOf("attrs", "noinline"),
             listOf(
                 "let",
                 listOf(listOf("buf", "ptr", listOf("alloca", 7168L))),
@@ -3021,7 +3059,8 @@ private fun xaAirRtW1dEccVmRun(): Any? {
                             listOf("call-void", "rt_fatal_str", listOf("data", "rt_d_ecc_bad")),
                             listOf("ret", 0L)
                         )
-                    )
+                    ),
+                    listOf("if", listOf("<", "u_lo", "r_hi"), listOf("call-void", "rt_w1d_crypto_stk_chk", 9216L))
                 ),
                 listOf("ret", 1L)
             )

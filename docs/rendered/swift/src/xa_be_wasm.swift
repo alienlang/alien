@@ -471,13 +471,14 @@ func xaBeWasmResolveBody(_ rev: Any?, _ amap: Any?, _ thunks: Any?, _ out: Any?)
 func xaBeWasmIntrinsicSigs(_ m: Any?) -> Any? {
     let __th_1 = m
     let __th_2 = xaSbPut("rt_wasm_memory_size", ["i64"], __th_1)
-    let __th_3 = xaSbPut("rt_wasm_memory_grow", ["i64"], __th_2)
-    let __th_4 = xaSbPut("rt_wasm_host_write", ["i64"], __th_3)
-    let __th_5 = xaSbPut("rt_wasm_host_read", ["i64"], __th_4)
-    let __th_6 = xaSbPut("rt_wasm_host_exit", nil, __th_5)
-    let __th_7 = xaSbPut("rt_wasm_clock_ns", ["i64"], __th_6)
-    let __th_8 = xaSbPut("rt_wasm_wall_ns", ["i64"], __th_7)
-    return xaSbPut("rt_wasm_stack_trap", nil, __th_8)
+    let __th_3 = xaSbPut("rt_wasm_shadow_avail", ["i64"], __th_2)
+    let __th_4 = xaSbPut("rt_wasm_memory_grow", ["i64"], __th_3)
+    let __th_5 = xaSbPut("rt_wasm_host_write", ["i64"], __th_4)
+    let __th_6 = xaSbPut("rt_wasm_host_read", ["i64"], __th_5)
+    let __th_7 = xaSbPut("rt_wasm_host_exit", nil, __th_6)
+    let __th_8 = xaSbPut("rt_wasm_clock_ns", ["i64"], __th_7)
+    let __th_9 = xaSbPut("rt_wasm_wall_ns", ["i64"], __th_8)
+    return xaSbPut("rt_wasm_stack_trap", nil, __th_9)
 }
 
 /// Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -1974,7 +1975,7 @@ func xaBeWasmCompactSpecs() -> Any? {
 func xaBeWasmStubSpecs() -> Any? {
     return xaAppendFast(
         xaBeWasmCompactSpecs(),
-        xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
+        xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
     )
 }
 
@@ -2352,6 +2353,26 @@ func xaBeWasmStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
             ]
         ),
         "rt_wasm_leaf_cold"([nil, xaBeWasmLeafColdBody(mc)]),
+        "rt_wasm_shadow_avail"(
+            ({
+                let soft = xaBeWasmShadowSoftMc(mc)
+                return [
+                    [126],
+                    xaBeWasmAsm(
+                        nil,
+                        gget(xaBeWasmGSsp()),
+                        ltee(0),
+                        i64(soft),
+                        op(125),
+                        i64(0),
+                        lget(0),
+                        i64(soft),
+                        op(86),
+                        select()
+                    )
+                ]
+            }())
+        ),
         `else`(xaBeWasmCompactStubBody(nm, mc))
     )
 }
