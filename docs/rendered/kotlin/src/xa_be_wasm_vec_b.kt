@@ -5463,16 +5463,23 @@ fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: Any?): Any
     if (nv <= maxSlots && (availBytes <= 0L || worstTot <= availBytes)) {
         return null
     } else {
-        val cfg = xaBeWasmCfgInfo(blks, vt)
+        val kcs = xaBeWasmKconstMap(
+            blks,
+            nb,
+            if (al == null) emptyMap() else nth(1L, al),
+            if (mc == null) null else mc["dm"]
+        )
+        val kc = kcs.first
+        val lvtbl = if (kcs.second.size == 0L) vt else xaBeWasmKconstValtbl(mapKeys(kcs.second), vt)
+        val cfg = xaBeWasmCfgInfo(blks, lvtbl)
         val livein = xaBeWasmLiveFix(nth(2L, cfg), emptyMap(), nb)
-        val across = xaBeWasmAcrossAll(blks, nth(2L, cfg), livein, 0L, nb, vt, nogc, emptyMap())
+        val across = xaBeWasmAcrossAll(blks, nth(2L, cfg), livein, 0L, nb, lvtbl, nogc, emptyMap())
         val sl = xaBeWasmAssignSlots(mapKeys(across), across, emptyMap(), 0L)
         val k = sl.second
         val natEst = run {
             if (!(hasCall != null)) {
                 0L
             } else {
-                val kc = (xaBeWasmKconstMap(blks, nb, nth(1L, al), null)).first
                 val __th_1 = xaBeWasmBuildTrees(blks, nb, kc, emptyMap(), sl.first)
                 val __th_2 = xaBeWasmEstNlocals(nlocRaw, kc, emptyMap(), __th_1)
                 val __th_3 = ntemp + __th_2

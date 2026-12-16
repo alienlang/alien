@@ -3053,7 +3053,13 @@ def xa_obj_wc_rt_hof_p(cn):
                                 al_equal(cn, "rt_b_pvec_fold") or
                                 (
                                     al_equal(cn, "rt_b_xa_try") or
-                                    (al_equal(cn, "rt_b_pmap") or (al_equal(cn, "rt_b_pmap_vec") or al_equal(cn, "rt_b_pfold")))
+                                    (
+                                        al_equal(cn, "rt_b_pmap") or
+                                        (
+                                            al_equal(cn, "rt_b_pmap_vec") or
+                                            (al_equal(cn, "rt_b_pfold") or (al_equal(cn, "rt_b_par_run") or al_equal(cn, "rt_b_force")))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -3088,6 +3094,7 @@ def xa_obj_wc_scan_insts(insts, i, n, fnm, fn_set, lr_p, cc_p, cmap, cs, clo_m):
             return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, cc_p, head(e), tail(e), cm2)
         elif (al_equal(op, "call.clo") or
             al_equal(op, "h.call.clo") or
+            al_equal(op, "h.mv.call") or
             (al_equal(op, "call.rt") and al_truthy(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(args))))):
             return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, True, cmap, cs, clo_m)
         else:

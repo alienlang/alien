@@ -717,9 +717,11 @@ func xaBeWasmThunkSlot(_ name: Any?, _ mc: Any?) -> Any? {
     }
 }
 
-/// Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+/// Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 func xaBeWasmCodeLblName(_ lbl: Any?, _ mc: Any?) -> Any? {
-    let nm = mc["lbl2name"][lbl]
+    let ea = mc["entry-alias"]
+    let ca = (ea == nil ? nil : ea[lbl])
+    let nm = (ca != nil ? ca : mc["lbl2name"][lbl])
     if nm != nil {
         return nm
     } else if (xaBeWasmFnInfo(lbl, mc)) != nil {

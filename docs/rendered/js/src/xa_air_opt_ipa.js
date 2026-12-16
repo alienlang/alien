@@ -1309,11 +1309,12 @@ function xaAirIpaAnyHotLoopOptP(fns) {
   }
 }
 
-/** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`. */
+/** Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`. */
 function xaAirIpaHofCaller(fn, st) {
   if (((!al_truthy(xaAirIpaLoopOptP(fn))) ||
     al_truthy(xaAirIpaTopInitP(fn)) ||
     al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) ||
+    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) ||
     (!(al_truthy(xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)))))))) {
     return cons(fn, st);
   } else {

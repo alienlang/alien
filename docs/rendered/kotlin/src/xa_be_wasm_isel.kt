@@ -860,9 +860,11 @@ fun xaBeWasmThunkSlot(name: Any?, mc: Any?): Any? {
     }
 }
 
-// Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+// Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 fun xaBeWasmCodeLblName(lbl: Any?, mc: Any?): Any? {
-    val nm = mc["lbl2name"][lbl]
+    val ea = mc["entry-alias"]
+    val ca = if (ea == null) null else ea[lbl]
+    val nm = if (ca != null) ca else mc["lbl2name"][lbl]
     when {
         nm != null -> {
             return nm

@@ -2049,11 +2049,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 [[nodiscard]] AlVal xa_air_ipa_hof_caller(auto fn, auto st) {
   if ((!al_truthy(xa_air_ipa_loop_opt_p(fn))) ||
     al_truthy(xa_air_ipa_top_init_p(fn)) ||
     al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")) ||
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wasm-compact")) ||
     (!(al_truthy(xa_air_ipa_blks_clo_new_p(
       xa_air_fn_blocks(fn),
       int64_t{0},
