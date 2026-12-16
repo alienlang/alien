@@ -197,7 +197,7 @@
       (make-devtoolsreport "html" (we/webpage-url pg) (we/webpage-title pg) (we/webpage-content-h pg)
         (we/webpage-vw pg) (we/webpage-vh pg) (len bs) (at cnt 1) (at cnt 0) (at cnt 2)
         ran (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
-        (bound-logs logs) (len logs) (len (map-keys (we/webpage-js-state pg))) (len raw)
+        (bound-logs logs) (len logs) (len (we/webpage-js-state pg)) (len raw)
         (devtools-security-posture tier t 0 0 (we/webpage-url pg))
         (devtools-frame-stats frame-us))))
 

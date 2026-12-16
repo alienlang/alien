@@ -449,7 +449,7 @@
            (has-p (fx> (len (sc/program-params p)) 0))
            (has-t (fx> (len (sc/program-tables p)) 0))
            (has-b (fx> (len (sc/program-banks p)) 0))
-           (has-ro (fx> (len (map-keys ro-syms)) 0)))
+           (has-ro (fx> (len ro-syms) 0)))
       (cond
         ((equal role "_prefault")
          (if (and (av/a64flowres-saw-hdr-check fr) (or (not has-ro) (av/a64flowres-saw-ro-read fr))

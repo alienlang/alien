@@ -539,7 +539,7 @@ refute_self(St, Rinc) ->
     M2 = al_put(swimstate_members(St), MyId, SelfMb),
     St2 = with_inc_members(St, NewInc, M2),
     RefuteRumor = make_swimrumor(MyId, swimstate_me(St), alive, NewInc),
-    Rng2 = gossip_to_peers(St2, [RefuteRumor], state_crdt_wire(St2), al_wrap((1 + al_len(maps:keys(M2))))),
+    Rng2 = gossip_to_peers(St2, [RefuteRumor], state_crdt_wire(St2), al_wrap((1 + al_len(M2)))),
     with_rng(St2, Rng2).
 
 %% Merge one incoming SwimRumor into SwimState. Out-of-range incarnations and unknown statuses are
@@ -720,7 +720,7 @@ cap_dead(M) ->
 retire_dead(St, Now) ->
     M = swimstate_members(St),
     M2 = cap_dead(drop_expired_dead(maps:keys(M), M, swimstate_id(St), Now, swim_dead_retention_ns(swimstate_cfg(St)))),
-    case (al_len(maps:keys(M2)) =:= al_len(maps:keys(M))) of
+    case (al_len(M2) =:= al_len(M)) of
         true -> St;
         false -> with_members(St, M2)
     end.

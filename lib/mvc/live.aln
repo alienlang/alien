@@ -487,44 +487,25 @@
   (def- binding ((ctx mt/MvcCtx) (tenant (? str))) -> lc/LiveBinding
     (let ((w (who ctx))) (lc/make-livebinding (tenant-key ctx tenant) (at w 0) (at w 2) "")))
 
-  ;; Lexicographic byte comparison a < b from offset i.
-  (def- str-lt ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((fx>= i na) (fx< na nb))
-      ((fx>= i nb) nil)
-      ((fx< (byte a i) (byte b i)) t)
-      ((fx> (byte a i) (byte b i)) nil)
-      (t (str-lt a b (fx+ i 1) na nb))))
-
-  ;; Prepend reversed prefix rev onto tail in O(1) stack.
-  (def- rev-append-strs ((rev (list str)) (tail (list str))) -> (list str)
-    (if (null rev) tail (rev-append-strs (cdr rev) (cons (car rev) tail))))
-
-  ;; Insert string s into sorted list xs in ascending lexicographic order (O(1) stack).
-  (def- str-insert-loop ((s str) (xs (list str)) (rev (list str))) -> (list str)
-    (cond
-      ((null xs) (rev-append-strs rev (list s)))
-      ((str-lt s (car xs) 0 (len s) (len (car xs))) (rev-append-strs rev (cons s xs)))
-      (t (str-insert-loop s (cdr xs) (cons (car xs) rev)))))
-
-  ;; Sort string list xs in ascending lexicographic order.
-  (def- str-sort ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (str-sort (cdr xs) (str-insert-loop (car xs) acc nil))))
-
   ;; Percent-encode one path parameter key or value (falling back to a disjoint %00-prefixed hex encoding on Err).
   (def- enc-param ((s str)) -> str
     (match (uri/uri-encode-component s) ((res/Ok e) e) ((res/Err _) (cat "%00" (crypto/hex-encode s)))))
 
-  ;; Canonical sorted URL-encoded query suffix of path parameters ps over keys ks.
-  (def- scope-pairs ((ps (map str str)) (ks (list str)) (acc str)) -> str
-    (if (null ks) acc
-      (let* ((k (car ks)) (p (cat (enc-param k) "=" (enc-param (get-or ps k "")))))
-        (scope-pairs ps (cdr ks) (if (equal acc "") p (cat acc "&" p))))))
+  ;; Canonical sorted URL-encoded query suffix of path parameters ps over bytewise-sorted keys ks via !strbuf.
+  (def- scope-pairs ((ps (map str str)) (ks (list str)) (first? bool) (sb !strbuf)) -> str
+    (if (null ks)
+      (strbuf-to-str sb)
+      (let* ((k (car ks))
+             ((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 38)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (enc-param k)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 61))
+             ((s4 !strbuf) (strbuf-push-str! s3 (enc-param (get-or ps k "")))))
+        (scope-pairs ps (cdr ks) nil s4))))
 
   ;; Scoped mount identifier: mount when the route has no path captures, else mount?<sorted k=v pairs>.
   (def- scoped-mount ((ctx mt/MvcCtx) (mount str)) -> str
     (let ((ps (mt/mvcctx-path-params ctx)))
-      (if (fx= (len ps) 0) mount (cat mount "?" (scope-pairs ps (str-sort (map-keys ps) nil) "")))))
+      (if (fx= (len ps) 0) mount (cat mount "?" (scope-pairs ps (map-keys ps) t (strbuf-new 64))))))
 
   ;; Registry key of the request's mount (isolated per captured route parameter tuple).
   (def- key-of ((ctx mt/MvcCtx) (mount str)) -> str (let ((w (who ctx))) (lr/live-key (at w 0) (at w 1) (scoped-mount ctx mount))))

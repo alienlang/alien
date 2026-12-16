@@ -76,9 +76,9 @@
   (struct BatchCtx2 (sc ScCtx) (sdata i64-vec) (rm01 i64) (rm23 i64) (abA i64) (abB i64)
                     (wbs (vec i32-vec)) (wts (vec (vec u8-vec))) (cs (vec i32-vec)) (wovl (map i64 i64)))
 
-  ;; Slim 17-field flat replica state (nvna=(nall<<30)|nvis, 1-alloc 32B lcbvis + packed ldops -> zero double-alloc!).
+  ;; Slim 18-field flat replica state (nvna=(nall<<30)|nvis, cvisd caches 1 dirty chunk delta, 64B lcbvis + packed ldops).
   (struct RgaText (clock i64) (vc0 i64) (rl0 i64) (nvna i64) (ndels i64)
-                  (chunks (vec i32-vec)) (cvis i32-vec)
+                  (chunks (vec i32-vec)) (cvis i32-vec) (cvisd i64)
                   (cdirty i64) (lcbvis (list (pair i64 u8-vec)))
                   (linfo i64) (lbufs (list (pair i64 u8-vec))) (lmeta (list (pair i64 i64)))
                   (ltlist (list i64)) (lolog (list i64)) (ldops (list i64)) (dops (list DelRec)) (idx RgaIdx))
@@ -114,13 +114,29 @@
   ;; Packs (nvis, nall) into 60-bit nvna word.
   (def- pack-nvna ((nvis i64) (nall i64)) -> i64 (fxor (fxshl nall 30) nvis))
 
+  ;; Materializes any pending single-chunk cvisd delta into cvis (zero-alloc when cd == 0).
+  (def- flush-cvis ((cv i32-vec) (cd i64)) -> i32-vec
+    (if (fx= cd 0) cv
+      (let ((oci (fx- (fxshr cd 32) 1)) (odd (fx- (fxand cd 4294967295) 2147483648)))
+        (if (fx= odd 0) cv (i32-vec-set cv oci (fx+ (i32-vec-ref cv oci) odd))))))
+  ;; Clones cvis once into an affine !i32-vec with any pending single-chunk cvisd delta applied in place.
+  (def- flush-cvis-aff ((cv i32-vec) (cd i64)) -> !i32-vec
+    (let (((v !i32-vec) (vec-sub cv 0 (i32-vec-len cv))))
+      (if (fx= cd 0) v
+        (let ((oci (fx- (fxshr cd 32) 1)) (odd (fx- (fxand cd 4294967295) 2147483648)))
+          (if (fx= odd 0) v (i32-vec-set v oci (fx+ (i32-vec-ref v oci) odd)))))))
+  ;; Applies delta to chunk ci via single-slot cvisd cache, flushing prior dirty chunk only on chunk switch.
+  (def- cvis-bump ((cv i32-vec) (cd i64) (ci i64) (delta i64)) -> (values i32-vec i64)
+    (let ((p (fxor (fxshl (fx+ ci 1) 32) (fx+ delta 2147483648))))
+      (cond ((fx= cd 0) (values cv p)) ((fx= (fx- (fxshr cd 32) 1) ci) (values cv (fx+ cd delta))) (t (values (flush-cvis cv cd) p)))))
+
   ;; Empty document for replica r under lim (interns r into slot 0 immediately; Err when r is out of range).
   (def rga-new-with ((lim CrdtLimits) (r i64)) -> (res/Result RgaText str)
     (if (cr/crdt-valid-replica-p r)
       (let* ((e32 (i32-vec-make 0 0)) (e64 (i64-vec-make 0 0)) (eu8 (u8-vec-make 0 0)) (ev (vec))
              (cold (make-coldrga (map) (map) (map) (map) (map) (map) 0 0 lim))
              (ix (make-rgaidx r 0 0 0 0 0 0 (vec) e64 eu8 e64 0 0 (fx+ r 1) 0 e32 e32 e32 e32 ev ev ev ev nil nil nil cold)))
-        (res/Ok (make-rgatext 0 0 0 0 0 (vec) e32 0 nil 0 nil nil nil nil nil nil ix)))
+        (res/Ok (make-rgatext 0 0 0 0 0 (vec) e32 0 0 nil 0 nil nil nil nil nil nil ix)))
       (res/Err "crdt: replica id out of range")))
 
   ;; Empty document for replica r under the default limits.
@@ -479,38 +495,42 @@
   ;; True when element j (0..53) is tombstoned in 54-bit dead mask dm.
   (def- dead-at? ((dm i64) (j i64)) -> bool (not (fx= (fxand dm (fxshl 1 j)) 0)))
 
-  ;; Parallel-load tree-sum-of-4 visible-count scan over chunk cvis (compact L1I!).
-  (def- scan-vis ((v i32-vec) (i i64) (rem i64) (n i64)) -> (values i64 i64)
+  ;; Reads chunk visible count v[i] adjusted by optional single-chunk delta (dci, dd).
+  (def- cv-at ((v i32-vec) (i i64) (dci i64) (dd i64)) -> i64
+    (let ((x (i32-vec-ref v i))) (if (fx= i dci) (fx+ x dd) x)))
+
+  ;; Parallel-load tree-sum-of-4 visible-count scan over chunk cvis with optional single-chunk delta (dci, dd).
+  (def- scan-vis ((v i32-vec) (i i64) (rem i64) (n i64) (dci i64) (dd i64)) -> (values i64 i64)
     (if (fx<= (fx+ i 4) n)
-      (let* ((c0 (i32-vec-ref v i)) (c1 (i32-vec-ref v (fx+ i 1)))
-             (c2 (i32-vec-ref v (fx+ i 2))) (c3 (i32-vec-ref v (fx+ i 3)))
+      (let* ((c0 (cv-at v i dci dd)) (c1 (cv-at v (fx+ i 1) dci dd))
+             (c2 (cv-at v (fx+ i 2) dci dd)) (c3 (cv-at v (fx+ i 3) dci dd))
              (s4 (fx+ (fx+ c0 c1) (fx+ c2 c3))))
         (cond
-          ((fx>= rem s4) (scan-vis v (fx+ i 4) (fx- rem s4) n))
+          ((fx>= rem s4) (scan-vis v (fx+ i 4) (fx- rem s4) n dci dd))
           ((fx< rem c0) (values i rem))
           (t (let ((r1 (fx- rem c0)))
                (if (fx< r1 c1) (values (fx+ i 1) r1)
                  (let ((r2 (fx- r1 c1)))
                    (if (fx< r2 c2) (values (fx+ i 2) r2) (values (fx+ i 3) (fx- r2 c2)))))))))
-      (let ((c (i32-vec-ref v i)))
-        (if (fx>= rem c) (scan-vis v (fx+ i 1) (fx- rem c) n) (values i rem)))))
+      (let ((c (cv-at v i dci dd)))
+        (if (fx>= rem c) (scan-vis v (fx+ i 1) (fx- rem c) n dci dd) (values i rem)))))
 
-  ;; Backward parallel-load tree-sum-of-4 visible-count scan over chunk cvis from tail (compact L1I!).
-  (def- scan-vis-back ((v i32-vec) (i i64) (rem-from-end i64)) -> (values i64 i64)
+  ;; Backward parallel-load tree-sum-of-4 visible-count scan over chunk cvis with optional single-chunk delta.
+  (def- scan-vis-back ((v i32-vec) (i i64) (rem-from-end i64) (dci i64) (dd i64)) -> (values i64 i64)
     (if (fx>= i 3)
-      (let* ((c0 (i32-vec-ref v i)) (c1 (i32-vec-ref v (fx- i 1)))
-             (c2 (i32-vec-ref v (fx- i 2))) (c3 (i32-vec-ref v (fx- i 3)))
+      (let* ((c0 (cv-at v i dci dd)) (c1 (cv-at v (fx- i 1) dci dd))
+             (c2 (cv-at v (fx- i 2) dci dd)) (c3 (cv-at v (fx- i 3) dci dd))
              (s4 (fx+ (fx+ c0 c1) (fx+ c2 c3))))
         (cond
-          ((fx>= rem-from-end s4) (scan-vis-back v (fx- i 4) (fx- rem-from-end s4)))
+          ((fx>= rem-from-end s4) (scan-vis-back v (fx- i 4) (fx- rem-from-end s4) dci dd))
           ((fx< rem-from-end c0) (values i (fx- (fx- c0 1) rem-from-end)))
           (t (let ((r1 (fx- rem-from-end c0)))
                (if (fx< r1 c1) (values (fx- i 1) (fx- (fx- c1 1) r1))
                  (let ((r2 (fx- r1 c1)))
                    (if (fx< r2 c2) (values (fx- i 2) (fx- (fx- c2 1) r2))
                      (values (fx- i 3) (fx- (fx- c3 1) (fx- r2 c2))))))))))
-      (let ((c (i32-vec-ref v i)))
-        (if (fx>= rem-from-end c) (scan-vis-back v (fx- i 1) (fx- rem-from-end c))
+      (let ((c (cv-at v i dci dd)))
+        (if (fx>= rem-from-end c) (scan-vis-back v (fx- i 1) (fx- rem-from-end c) dci dd)
           (values i (fx- (fx- c 1) rem-from-end))))))
 
   ;; SWAR 4-block-at-a-time scan over 32-byte chunk slice v[p..endp) (stops cleanly at p == endp!).
@@ -535,11 +555,13 @@
 
   ;; Returns 4-value (values packed-pos b m cv32) where packed-pos = (ser:24<<29)|(ci:17<<12)|(bi:6<<6)|off:6.
   (def- vis-pos ((d RgaText) (i i64)) -> (values i64 u8-vec i64 (? u8-vec))
-    (let* ((cv (rgatext-cvis d)) (nc (i32-vec-len cv)) (nvis (d-nvis d)))
+    (let* ((cv (rgatext-cvis d)) (nc (i32-vec-len cv)) (nvis (d-nvis d))
+           (cd (rgatext-cvisd d)) (dci (fx- (fxshr cd 32) 1))
+           (dd (if (fx= cd 0) 0 (fx- (fxand cd 4294967295) 2147483648))))
       (bind ((ci i64) (rem1 i64))
             (if (fx< i (fxshr nvis 1))
-              (scan-vis cv 0 i nc)
-              (scan-vis-back cv (fx- nc 1) (fx- (fx- nvis 1) i)))
+              (scan-vis cv 0 i nc dci dd)
+              (scan-vis-back cv (fx- nc 1) (fx- (fx- nvis 1) i) dci dd))
         (let* ((bs (vec-ref (rgatext-chunks d) ci)) (n (i32-vec-len bs)) (ix (rgatext-idx d))
                (hit (if (fx= (fxand (rgatext-cdirty d) (chunk-bit ci)) 0)
                       nil (alist-buf-get (rgatext-lcbvis d) ci))))
@@ -573,7 +595,7 @@
            ((bf0 (!vec u8-vec)) (apply-lbufs-post (bufs-grow-for (rgaidx-bufs ix) nser) (rgatext-lbufs d)))
            ((bm0 !i64-vec) (apply-lmeta-post (bmeta-grow-for (rgaidx-bmeta ix) nser) (rgatext-lmeta d)))
            ((cb0 !u8-vec) (apply-lcbvis-post (cbvis-grow-for (rgaidx-cbvis ix) (fx+ nc 1)) (rgatext-lcbvis d))))
-      (finish-split-2way-build cs (rgatext-cvis d) (rgaidx-binfo ix) (rgaidx-sbase ix) bf0 bm0 cb0
+      (finish-split-2way-build cs (flush-cvis (rgatext-cvis d) (rgatext-cvisd d)) (rgaidx-binfo ix) (rgaidx-sbase ix) bf0 bm0 cb0
         (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix)
         (flush-loc-wt0 d) (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix)
         (coldrga-whi cold) (coldrga-wovl cold) ci bi off r rsl s k ser0 ser1 p0 m0 p1 m1 (cmax))))
@@ -636,14 +658,12 @@
                         xs1))
                  (nix (split-local-idx ix nbi nser wovl1))
                  (nli (fx+ (fxor li (fxor (ser-bit ser0) (ser-bit ser1))) (fxshl (fx+ k 2) 48)))
-                 (cv (rgatext-cvis d))
                  (clk (let ((c0 (rgatext-clock d))) (if (fx> last-l c0) last-l c0))))
-            (make-rgatext clk last-s last-l (pack-nvna nvis nall) (rgatext-ndels d)
-              (vec-set cs ci nbs) (i32-vec-set cv ci (fx+ (i32-vec-ref cv ci) k))
-              (fxor (rgatext-cdirty d) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d)) nli
-              (cons (cons ser1 p1) (cons (cons ser0 p0) (rgatext-lbufs d)))
-              (cons (cons ser1 m1) (cons (cons ser0 m0) (rgatext-lmeta d)))
-              xs2 (cons (pack-o48 r s orig) (rgatext-lolog d)) (rgatext-ldops d) (rgatext-dops d) nix)))
+            (bind ((ncv i32-vec) (ncd i64)) (cvis-bump (rgatext-cvis d) (rgatext-cvisd d) ci k)
+              (make-rgatext clk last-s last-l (pack-nvna nvis nall) (rgatext-ndels d) (vec-set cs ci nbs) ncv ncd
+                (fxor (rgatext-cdirty d) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d)) nli
+                (cons (cons ser1 p1) (cons (cons ser0 p0) (rgatext-lbufs d))) (cons (cons ser1 m1) (cons (cons ser0 m0) (rgatext-lmeta d)))
+                xs2 (cons (pack-o48 r s orig) (rgatext-lolog d)) (rgatext-ldops d) (rgatext-dops d) nix))))
         (split-local-cold d ci bi off r s l k orig txt b nvis nall))))
 
   ;; Core overflowing block split returning SplitOut (zero-temp-buf direct 8B 2-way fast path + bounded-gen snext).
@@ -665,7 +685,7 @@
                    (pieces (car cut)) (nser (cdr cut))
                    ((bf0 (!vec u8-vec)) (apply-lbufs-post (bufs-grow-for (rgaidx-bufs ix) nser) (rgatext-lbufs d)))
                    ((bm0 !i64-vec) (apply-lmeta-post (bmeta-grow-for (rgaidx-bmeta ix) nser) (rgatext-lmeta d))))
-              (split-multi-build cs (rgatext-cvis d) (rgaidx-binfo ix) (rgaidx-sbase ix) bf0 bm0 (rgaidx-rm01 ix) (rgaidx-rm23 ix)
+              (split-multi-build cs (flush-cvis (rgatext-cvis d) (rgatext-cvisd d)) (rgaidx-binfo ix) (rgaidx-sbase ix) bf0 bm0 (rgaidx-rm01 ix) (rgaidx-rm23 ix)
                 (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) (flush-loc-wt0 d) (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix)
                 (coldrga-whi cold) (coldrga-wovl cold) pieces nser ci bi off r rsl s k ser0 (cmax))))))))
 
@@ -684,15 +704,14 @@
 
   ;; Flushes local lbufs/lmeta/lcbvis/ltlist/lolog into d's RgaIdx (self-guard prevents inlining into del-direct!).
   (def- flush-local-doc ((d RgaText)) -> RgaText
-    (cond ((fx< (rgatext-linfo d) 0) (flush-local-doc d)) ((fx= (rgatext-linfo d) 0) d)
+    (cond ((fx< (rgatext-linfo d) 0) (flush-local-doc d)) ((and (fx= (rgatext-linfo d) 0) (fx= (rgatext-cvisd d) 0)) d)
           (t (let ((ix (rgatext-idx d)) (wt0 (flush-loc-wt0 d)) (ol1 (flush-lolog d)) (ld1 (flush-ldops d)))
                (bind ((nbf (vec u8-vec)) (nbm i64-vec) (ncb u8-vec)) (d-flushed-bmc d)
                  (make-rgatext (rgatext-clock d) (rgatext-vc0 d) (rgatext-rl0 d) (rgatext-nvna d) (rgatext-ndels d)
-                   (rgatext-chunks d) (rgatext-cvis d) 0 nil 0 nil nil nil nil nil (rgatext-dops d)
+                   (rgatext-chunks d) (flush-cvis (rgatext-cvis d) (rgatext-cvisd d)) 0 0 nil 0 nil nil nil nil nil (rgatext-dops d)
                    (make-rgaidx (rgaidx-replica ix) (rgaidx-vc1 ix) (rgaidx-vc2 ix) (rgaidx-vc3 ix) (rgaidx-rl1 ix) (rgaidx-rl2 ix) (rgaidx-rl3 ix)
-                     nbf nbm ncb (rgaidx-binfo ix) (rgaidx-nbpos ix) (rgaidx-sbase ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix)
-                     (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) wt0 (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix)
-                     (rgaidx-blogs ix) ld1 ol1 (rgaidx-cold ix))))))))
+                     nbf nbm ncb (rgaidx-binfo ix) (rgaidx-nbpos ix) (rgaidx-sbase ix) (rgaidx-rm01 ix) (rgaidx-rm23 ix) (rgaidx-wb0 ix)
+                     (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) wt0 (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix) (rgaidx-blogs ix) ld1 ol1 (rgaidx-cold ix))))))))
 
   ;; Unpacks SplitOut, runs geometric wb compaction when due, and finishes one insert update.
   (def- finish-split-doc ((d RgaText) (r i64) (rsl i64) (rm01 i64) (rm23 i64) (last-s i64) (last-l i64)
@@ -714,9 +733,9 @@
                       (compactout-wb0 co) (compactout-wb1 co) (compactout-wb2 co) (compactout-wb3 co) ev ev ev ev (rgaidx-blogs ix0) ld1 olog1 ncold))
                   (make-rgaidx (rgaidx-replica ix0) v1 v2 v3 r1 r2 r3 nbf nbm ncbv nbi nbp sb rm01 rm23 wb0 wb1 wb2 wb3 wt0 wt1 wt2 wt3
                     (rgaidx-blogs ix0) ld1 olog1 (cold-with-op (rgaidx-cold ix0) r rsl last-s last-l whi wovl t)))))
-      (make-rgatext clk v0 r0 (pack-nvna nvis nall) (rgatext-ndels d) ncs ncv 0 nil 0 nil nil nil nil nil (rgatext-dops d) nix)))
+      (make-rgatext clk v0 r0 (pack-nvna nvis nall) (rgatext-ndels d) ncs ncv 0 0 nil 0 nil nil nil nil nil (rgatext-dops d) nix)))
 
-  ;; Cold path of integrate-ins: flushes local deltas, splices 8B/32B block, updates cbvis/bufs/bmeta/wt/whi/olog.
+  ;; Cold path of integrate-ins: flushes local deltas in place, splices 8B/32B block, updates cbvis/bufs/bmeta/wt/whi/olog.
   (def- integrate-ins-flush ((d RgaText) (r i64) (rsl i64) (rm01 i64) (rm23 i64) (s i64) (l i64) (k i64) (orig i64) (txt str)
                              (ci i64) (bi i64) (ser i64) (b u8-vec) (m i64) (off i64) (nvis i64) (nall i64)) -> RgaText
     (let* ((ix (rgatext-idx d)) (c0 (rgaidx-cold ix)) (last-s (fx+ s (fx- k 1))) (last-l (fx+ l (fx- k 1)))
@@ -724,15 +743,19 @@
            (nb (if stay-c (splice-c8-str-in b (fxor (fxshl off 6) k) (id-c24 r s) l txt)
                  (splice-blk-w-buf b (blk-cnt b) (fx+ (blk-cnt b) k) off r s l k orig txt -1 (map))))
            (ol1 (if stay-c (cons (list (pack-o48 r s orig)) ol0) ol0))
-           (nv (fx+ (meta-vis m) k)) (nm (pack-meta nv (splice-dead1 (meta-dead m) off k))) (cv (rgatext-cvis d)))
-      (bind ((bf0 (vec u8-vec)) (bm0 i64-vec) (cb0 u8-vec)) (d-flushed-bmc d)
-        (bind ((t0 (vec u8-vec)) (t1 (vec u8-vec)) (t2 (vec u8-vec)) (t3 (vec u8-vec)) (whi1 (map i64 i32-vec)))
-              (put-run-wt-whi (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) wt0 (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix)
-                (coldrga-whi c0) r rsl s (fx+ s k) (fxor (fxshl ser 7) off))
-          (finish-split-doc d r rsl rm01 rm23 last-s last-l
-            (make-splitout (rgatext-chunks d) (i32-vec-set cv ci (fx+ (i32-vec-ref cv ci) k)) (u8-vec-set cb0 (fxor (fxshl ci 6) bi) nv)
-              (vec-set bf0 ser nb) (i64-vec-set bm0 ser nm) (rgaidx-binfo ix) (rgaidx-nbpos ix) (rgaidx-sbase ix)
-              (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) t0 t1 t2 t3 whi1 (coldrga-wovl c0)) ol1 nvis nall)))))
+           (nv (fx+ (meta-vis m) k)) (nm (pack-meta nv (splice-dead1 (meta-dead m) off k)))
+           (nbp (rgaidx-nbpos ix)) (nc (vec-len (rgatext-chunks d))) (lb (rgatext-lbufs d)) (lm (rgatext-lmeta d))
+           (lc (rgatext-lcbvis d)) (bs0 (rgaidx-bufs ix)) (bm0 (rgaidx-bmeta ix)) (cb0 (rgaidx-cbvis ix))
+           ((bf1 (!vec u8-vec)) (vec-set (if (null lb) (vec-sub bs0 0 (vec-len bs0)) (apply-lbufs-post (bufs-grow-for bs0 nbp) lb)) ser nb))
+           ((bm1 !i64-vec) (i64-vec-set (if (null lm) (vec-sub bm0 0 (i64-vec-len bm0)) (apply-lmeta-post (bmeta-grow-for bm0 nbp) lm)) ser nm))
+           ((cb1 !u8-vec) (u8-vec-set (if (null lc) (vec-sub cb0 0 (u8-vec-len cb0)) (apply-lcbvis-post (cbvis-grow-for cb0 nc) lc)) (fxor (fxshl ci 6) bi) nv))
+           ((cv0 !i32-vec) (flush-cvis-aff (rgatext-cvis d) (rgatext-cvisd d))) (cv1 (i32-vec-set cv0 ci (fx+ (i32-vec-ref cv0 ci) k))))
+      (bind ((t0 (vec u8-vec)) (t1 (vec u8-vec)) (t2 (vec u8-vec)) (t3 (vec u8-vec)) (whi1 (map i64 i32-vec)))
+            (put-run-wt-whi (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) wt0 (rgaidx-wt1 ix) (rgaidx-wt2 ix) (rgaidx-wt3 ix)
+              (coldrga-whi c0) r rsl s (fx+ s k) (fxor (fxshl ser 7) off))
+        (finish-split-doc d r rsl rm01 rm23 last-s last-l
+          (make-splitout (rgatext-chunks d) cv1 cb1 bf1 bm1 (rgaidx-binfo ix) nbp (rgaidx-sbase ix)
+            (rgaidx-wb0 ix) (rgaidx-wb1 ix) (rgaidx-wb2 ix) (rgaidx-wb3 ix) t0 t1 t2 t3 whi1 (coldrga-wovl c0)) ol1 nvis nall))))
 
   ;; Cold non-inlined >= 8192 Unicode writer for closed-world splice-c8-pk-in.
   (def- write-c8-u-in ((b !u8-vec) (p i64) (id0 i64) (l0 i64) (k i64) (pk i64)) -> !u8-vec
@@ -829,14 +852,11 @@
                    (nxs (if (fx= k 1) (cons (fxor (fxshl s0 32) v0) (rgatext-ltlist d))
                           (ltlist-push-run (rgatext-ltlist d) s0 k v0)))
                    (nol (if stay-c (cons (pack-o48 r s orig) (rgatext-lolog d)) (rgatext-lolog d)))
-                   (cv (rgatext-cvis d))
                    (ncv32 (if (null cv32) (cbvis-copy-set (rgaidx-cbvis ix) ci bi nv) (u8-vec-set cv32 bi nv))))
-              (make-rgatext last-l last-s last-l nvna1 (rgatext-ndels d)
-                (rgatext-chunks d) (i32-vec-set cv ci (fx+ (i32-vec-ref cv ci) k))
-                (fxor (rgatext-cdirty d) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d))
-                (fx+ (fxor li (ser-bit ser)) (fxshl k 48))
-                (cons (cons ser nb) (rgatext-lbufs d)) (cons (cons ser nm) (rgatext-lmeta d))
-                nxs nol (rgatext-ldops d) (rgatext-dops d) ix))
+              (bind ((ncv i32-vec) (ncd i64)) (cvis-bump (rgatext-cvis d) (rgatext-cvisd d) ci k)
+                (make-rgatext last-l last-s last-l nvna1 (rgatext-ndels d) (rgatext-chunks d) ncv ncd
+                  (fxor (rgatext-cdirty d) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d)) (fx+ (fxor li (ser-bit ser)) (fxshl k 48))
+                  (cons (cons ser nb) (rgatext-lbufs d)) (cons (cons ser nm) (rgatext-lmeta d)) nxs nol (rgatext-ldops d) (rgatext-dops d) ix)))
             (integrate-ins-flush d r 0 (rgaidx-rm01 ix) (rgaidx-rm23 ix) s l k orig txt ci bi ser b m off
               (fxand nvna1 1073741823) (fxshr nvna1 30))))
         (split-local-fast d ci bi off r s l k orig txt (fxand nvna1 1073741823) (fxshr nvna1 30)))))
@@ -880,24 +900,17 @@
                    ix0
                    (let* ((c0 (rgaidx-cold ix0))
                           (nc (cold-with-op c0 r rsl s l (coldrga-whi c0) (coldrga-wovl c0) nil)))
-                     (make-rgaidx (rgaidx-replica ix0) v1 v2 v3 r1 r2 r3
-                       (rgaidx-bufs ix0) (rgaidx-bmeta ix0) (rgaidx-cbvis ix0) (rgaidx-binfo ix0)
-                       (rgaidx-nbpos ix0) (rgaidx-sbase ix0) rm01 rm23
-                       (rgaidx-wb0 ix0) (rgaidx-wb1 ix0) (rgaidx-wb2 ix0) (rgaidx-wb3 ix0)
-                       (rgaidx-wt0 ix0) (rgaidx-wt1 ix0) (rgaidx-wt2 ix0) (rgaidx-wt3 ix0)
-                       (rgaidx-blogs ix0) (rgaidx-ldlog ix0) (rgaidx-olog ix0) nc)))))
+                     (make-rgaidx (rgaidx-replica ix0) v1 v2 v3 r1 r2 r3 (rgaidx-bufs ix0) (rgaidx-bmeta ix0) (rgaidx-cbvis ix0) (rgaidx-binfo ix0)
+                       (rgaidx-nbpos ix0) (rgaidx-sbase ix0) rm01 rm23 (rgaidx-wb0 ix0) (rgaidx-wb1 ix0) (rgaidx-wb2 ix0) (rgaidx-wb3 ix0)
+                       (rgaidx-wt0 ix0) (rgaidx-wt1 ix0) (rgaidx-wt2 ix0) (rgaidx-wt3 ix0) (rgaidx-blogs ix0) (rgaidx-ldlog ix0) (rgaidx-olog ix0) nc)))))
         (if (not (fx= (fxand meta bit) 0))
-          (make-rgatext clk v0 r0 (rgatext-nvna d1) (fx+ (rgatext-ndels d1) 1) cs (rgatext-cvis d1)
-            (rgatext-cdirty d1) (rgatext-lcbvis d1) (rgatext-linfo d1) (rgatext-lbufs d1) (rgatext-lmeta d1)
-            (rgatext-ltlist d1) (rgatext-lolog d1) (rgatext-ldops d1) dops1 ix)
-          (let* ((nm (fx- (fxor meta bit) (fxshl 1 54))) (cv (rgatext-cvis d1))
-                 (ncv32 (u8-vec-set (d-chunk-vis32 d1 qci) qbi (fxshr nm 54))))
-            (make-rgatext clk v0 r0 (fx- (rgatext-nvna d1) 1) (fx+ (rgatext-ndels d1) 1) cs
-              (i32-vec-set cv qci (fx- (i32-vec-ref cv qci) 1))
-              (fxor (rgatext-cdirty d1) (chunk-bit qci)) (cons (cons qci ncv32) (rgatext-lcbvis d1))
-              (fx+ (fxor (rgatext-linfo d1) (ser-bit ser)) 281474976710656)
-              (rgatext-lbufs d1) (cons (cons ser nm) (rgatext-lmeta d1))
-              (rgatext-ltlist d1) (rgatext-lolog d1) (rgatext-ldops d1) dops1 ix))))))
+          (make-rgatext clk v0 r0 (rgatext-nvna d1) (fx+ (rgatext-ndels d1) 1) cs (rgatext-cvis d1) (rgatext-cvisd d1) (rgatext-cdirty d1)
+            (rgatext-lcbvis d1) (rgatext-linfo d1) (rgatext-lbufs d1) (rgatext-lmeta d1) (rgatext-ltlist d1) (rgatext-lolog d1) (rgatext-ldops d1) dops1 ix)
+          (let* ((nm (fx- (fxor meta bit) (fxshl 1 54))) (ncv32 (u8-vec-set (d-chunk-vis32 d1 qci) qbi (fxshr nm 54))))
+            (bind ((ncv i32-vec) (ncd i64)) (cvis-bump (rgatext-cvis d1) (rgatext-cvisd d1) qci -1)
+              (make-rgatext clk v0 r0 (fx- (rgatext-nvna d1) 1) (fx+ (rgatext-ndels d1) 1) cs ncv ncd (fxor (rgatext-cdirty d1) (chunk-bit qci))
+                (cons (cons qci ncv32) (rgatext-lcbvis d1)) (fx+ (fxor (rgatext-linfo d1) (ser-bit ser)) 281474976710656)
+                (rgatext-lbufs d1) (cons (cons ser nm) (rgatext-lmeta d1)) (rgatext-ltlist d1) (rgatext-lolog d1) (rgatext-ldops d1) dops1 ix)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Readiness, pending queue, and sequential op integration
@@ -1081,7 +1094,7 @@
                   (compactout-wb0 co) (compactout-wb1 co) (compactout-wb2 co) (compactout-wb3 co)
                   ev ev ev ev blogs1 ldlog1 olog1 ncold)))
       (res/Ok (make-rgatext clk v0 l0 (pack-nvna nvis nall) (fx+ (rgatext-ndels d0) ndel)
-                cs cv 0 nil 0 nil nil nil nil nil (rgatext-dops d0) nix))))
+                cs cv 0 0 nil 0 nil nil nil nil nil (rgatext-dops d0) nix))))
 
   ;; Cold non-inlined wovl ColdRga updater (keeps make-coldrga out of hot batch-finish L1I!).
   (def- cold-with-wovl ((cold0 ColdRga) (wovl (map i64 i64))) -> ColdRga
@@ -1133,7 +1146,7 @@
                       bufs bmeta cbvis binfo nbp sb rm01 rm23 wb0 wb1 wb2 wb3 nt0 nt1 nt2 nt3
                       blogs1 ldlog1 olog1 ncold)))
           (res/Ok (make-rgatext clk v0 l0 (pack-nvna nvis nall) (fx+ (rgatext-ndels d0) ndel)
-                    cs cv 0 nil 0 nil nil nil nil nil (rgatext-dops d0) nix))))))
+                    cs cv 0 0 nil 0 nil nil nil nil nil (rgatext-dops d0) nix))))))
 
   ;; Cold non-inlined wide-splice helper for batch-loop-2rep (a mid-batch compact->wide promotion keeps origins implicit).
   (def- batch-splice-wide ((ctx BatchCtx2) (b u8-vec) (bn i64) (off i64)
@@ -1592,53 +1605,70 @@
             (values nci nbi ns (d-buf d ns) (d-meta d ns)
               (if (fx= (fxand (rgatext-cdirty d) (chunk-bit nci)) 0) nil (alist-buf-get (rgatext-lcbvis d) nci))))))))
 
-  ;; Slim single-commit local block delete for multi-block / n>2 / flush deletes (O(1) stack on Wasm32!).
+  ;; Zero-COW bulk delete loop updating affine bmeta/cbvis/cvis in place across arbitrarily many blocks.
+  (def- del-direct-bulk ((d1 RgaText) (clk i64) (vc0 i64) (rl0 i64) (nvna i64) (ndels i64) (dops (list DelRec))
+                         (bm !i64-vec) (cb !u8-vec) (cv !i32-vec) (ci i64) (bi i64) (ser i64) (b u8-vec)
+                         (meta i64) (off i64) (n i64) (acc (list RgaOp))) -> (res/Result (pair RgaText (list RgaOp)) str)
+    (let* ((cs (rgatext-chunks d1)) (ix (rgatext-idx d1)) (bufs (rgaidx-bufs ix))
+           (s0 (fx+ vc0 1)) (l0 (fx+ clk 1)) (lim-c (fx- (cr/crdt-max-counter) 1)))
+      (if (fx<= n 0)
+        (res/Ok (cons (make-rgatext clk vc0 rl0 nvna ndels cs cv 0 0 nil 0 nil nil nil nil nil dops
+                        (rgaidx-with-cbvis (rgaidx-with-bmeta ix bm) cb)) (reverse acc)))
+        (bind ((m i64) (got i64) (noff i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
+              (del-blk-scan b meta (blk-cnt b) off n (rgaidx-replica ix) s0 l0 0 0 acc dops)
+          (cond
+            ((fx= got 0)
+             (bind ((nci i64) (nbi i64)) (next-blk cs ci bi)
+               (if (fx< nci 0) (del-direct-bulk d1 clk vc0 rl0 nvna ndels dops bm cb cv ci bi ser b meta off 0 acc)
+                 (let* ((ns (i32-vec-ref (vec-ref cs nci) nbi)) (nm (i64-vec-ref bm ns)))
+                   (del-direct-bulk d1 clk vc0 rl0 nvna ndels dops bm cb cv nci nbi ns (vec-ref bufs ns) nm 0 n acc)))))
+            ((or (fx> (fx+ s0 (fx- got 1)) lim-c) (fx> (fx+ l0 (fx- got 1)) lim-c)) (res/Err "crdt: op seq or stamp out of range"))
+            (t (let* ((last-s (fx+ vc0 got)) (last-l (fx+ clk got)) (nm (fx- (fxor meta m) (fxshl got 54)))
+                      ((bm1 !i64-vec) (i64-vec-set bm ser nm)) ((cb1 !u8-vec) (u8-vec-set cb (fxor (fxshl ci 6) bi) (fxshr nm 54)))
+                      ((cv1 !i32-vec) (i32-vec-set cv ci (fx- (i32-vec-ref cv ci) got))))
+                 (del-direct-bulk d1 last-l last-s last-l (fx- nvna got) (fx+ ndels got) dops1
+                   bm1 cb1 cv1 ci bi ser b nm noff (fx- n got) acc1))))))))
+
+  ;; Slim single-commit local block delete (zero-COW cvisd cache for small deletes, affine bulk path for n > 256 or flush).
   (def- del-direct ((d RgaText) (ci i64) (bi i64) (ser i64) (b u8-vec) (meta i64) (off i64) (n i64)
                     (acc (list RgaOp)) (cv32 (? u8-vec))) -> (res/Result (pair RgaText (list RgaOp)) str)
-    (if (fx<= n 0)
-      (res/Ok (cons d (reverse acc)))
-      (let* ((fl (fx>= (fxshr (rgatext-linfo d) 48) 48))
-             (d1 (if fl (flush-local-doc d) d)) (cv32a (if fl nil cv32)) (cnt (blk-cnt b)))
-        (if (fx>= off cnt)
-          (bind ((nci i64) (nbi i64) (ns i64) (nb u8-vec) (nmeta i64) (cvn (? u8-vec))) (del-next-blk d1 ci bi b)
-            (if (fx< nci 0) (res/Ok (cons d1 (reverse acc))) (del-direct d1 nci nbi ns nb nmeta 0 n acc cvn)))
-          (let* ((ix1 (rgatext-idx d1)) (r (rgaidx-replica ix1))
-                 (s0 (fx+ (rgatext-vc0 d1) 1)) (l0 (fx+ (rgatext-clock d1) 1))
-                 (lim-c (fx- (cr/crdt-max-counter) 1)))
-            (bind ((m i64) (got i64) (noff i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
-                  (del-blk-scan b meta cnt off n r s0 l0 0 0 acc (rgatext-dops d1))
-              (cond
-                ((fx= got 0)
-                 (bind ((nci i64) (nbi i64) (ns i64) (nb u8-vec) (nmeta i64) (cvn (? u8-vec))) (del-next-blk d1 ci bi b)
-                   (if (fx< nci 0) (res/Ok (cons d1 (reverse acc))) (del-direct d1 nci nbi ns nb nmeta 0 n acc cvn))))
-                ((or (fx> (fx+ s0 (fx- got 1)) lim-c) (fx> (fx+ l0 (fx- got 1)) lim-c))
-                 (res/Err "crdt: op seq or stamp out of range"))
-                (t (let* ((last-s (fx+ s0 (fx- got 1))) (last-l (fx+ l0 (fx- got 1)))
-                          (clk (let ((c0 (rgatext-clock d1))) (if (fx> last-l c0) last-l c0)))
-                          (nm (fx- (fxor meta m) (fxshl got 54))) (cv (rgatext-cvis d1)) (nv (fxshr nm 54))
-                          (ncv32 (if (null cv32a) (cbvis-copy-set (rgaidx-cbvis ix1) ci bi nv) (u8-vec-set cv32a bi nv)))
-                          (d2 (make-rgatext clk last-s last-l (fx- (rgatext-nvna d1) got) (fx+ (rgatext-ndels d1) got)
-                                (rgatext-chunks d1) (i32-vec-set cv ci (fx- (i32-vec-ref cv ci) got))
-                                (fxor (rgatext-cdirty d1) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d1))
-                                (fx+ (fxor (rgatext-linfo d1) (ser-bit ser)) 281474976710656)
-                                (rgatext-lbufs d1) (cons (cons ser nm) (rgatext-lmeta d1))
-                                (rgatext-ltlist d1) (rgatext-lolog d1) (rgatext-ldops d1) dops1 ix1)))
-                     (if (fx= got n)
-                       (res/Ok (cons d2 (reverse acc1)))
-                       (del-direct d2 ci bi ser b nm noff (fx- n got) acc1 ncv32)))))))))))
+    (let ((fl (fx>= (fxshr (rgatext-linfo d) 48) 48)))
+      (if (or (fx> n 256) (and fl (fx> n 64)))
+        (let* ((d1 (flush-local-doc d)) (ix (rgatext-idx d1)) (bufs (rgaidx-bufs ix))
+               (bm0 (rgaidx-bmeta ix)) (cb0 (rgaidx-cbvis ix)) (m0 (i64-vec-ref bm0 ser))
+               ((bm !i64-vec) (vec-sub bm0 0 (i64-vec-len bm0))) ((cb !u8-vec) (vec-sub cb0 0 (u8-vec-len cb0)))
+               ((cv !i32-vec) (flush-cvis-aff (rgatext-cvis d1) 0)))
+          (del-direct-bulk d1 (rgatext-clock d1) (rgatext-vc0 d1) (rgatext-rl0 d1) (rgatext-nvna d1) (rgatext-ndels d1)
+            (rgatext-dops d1) bm cb cv ci bi ser (vec-ref bufs ser) m0 off n acc))
+        (let* ((d1 (if fl (flush-local-doc d) d)) (cv32a (if fl nil cv32)) (ix1 (rgatext-idx d1))
+               (s0 (fx+ (rgatext-vc0 d1) 1)) (l0 (fx+ (rgatext-clock d1) 1)) (lim-c (fx- (cr/crdt-max-counter) 1)))
+          (bind ((m i64) (got i64) (noff i64) (acc1 (list RgaOp)) (dops1 (list DelRec)))
+                (del-blk-scan b meta (blk-cnt b) off n (rgaidx-replica ix1) s0 l0 0 0 acc (rgatext-dops d1))
+            (cond
+              ((fx= got 0)
+               (bind ((nci i64) (nbi i64) (ns i64) (nb u8-vec) (nmeta i64) (cvn (? u8-vec))) (del-next-blk d1 ci bi b)
+                 (if (or (fx<= n 0) (fx< nci 0)) (res/Ok (cons d1 (reverse acc))) (del-direct d1 nci nbi ns nb nmeta 0 n acc cvn))))
+              ((or (fx> (fx+ s0 (fx- got 1)) lim-c) (fx> (fx+ l0 (fx- got 1)) lim-c)) (res/Err "crdt: op seq or stamp out of range"))
+              (t (let* ((last-s (fx+ s0 (fx- got 1))) (last-l (fx+ l0 (fx- got 1))) (nm (fx- (fxor meta m) (fxshl got 54)))
+                        (clk (let ((c0 (rgatext-clock d1))) (if (fx> last-l c0) last-l c0))) (nv (fxshr nm 54))
+                        (ncv32 (if (null cv32a) (cbvis-copy-set (rgaidx-cbvis ix1) ci bi nv) (u8-vec-set cv32a bi nv))))
+                   (bind ((ncv i32-vec) (ncd i64)) (cvis-bump (rgatext-cvis d1) (rgatext-cvisd d1) ci (fx- 0 got))
+                     (let ((d2 (make-rgatext clk last-s last-l (fx- (rgatext-nvna d1) got) (fx+ (rgatext-ndels d1) got) (rgatext-chunks d1) ncv ncd
+                                 (fxor (rgatext-cdirty d1) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d1))
+                                 (fx+ (fxor (rgatext-linfo d1) (ser-bit ser)) 281474976710656) (rgatext-lbufs d1) (cons (cons ser nm) (rgatext-lmeta d1))
+                                 (rgatext-ltlist d1) (rgatext-lolog d1) (rgatext-ldops d1) dops1 ix1)))
+                       (if (fx= got n) (res/Ok (cons d2 (reverse acc1))) (del-direct d2 ci bi ser b nm noff (fx- n got) acc1 ncv32))))))))))))
 
-  ;; Single-copy compact builder for 1- or 2-cp same-block local delete (1-alloc cbvis-copy-set!).
+  ;; Single-copy compact builder for 1- or 2-cp same-block local delete (zero cvis copy via cvisd cache).
   (def- del-commit-fast ((d RgaText) (ci i64) (bi i64) (ser i64) (nm i64) (got i64) (last-s i64) (last-l i64)
                          (cv32 (? u8-vec)) (ldops1 (list i64)) (ops (list RgaOp))) -> (res/Result (pair RgaText (list RgaOp)) str)
-    (let* ((ix (rgatext-idx d)) (cv (rgatext-cvis d)) (nv (fxshr nm 54))
-           (ncv32 (if (null cv32) (cbvis-copy-set (rgaidx-cbvis ix) ci bi nv) (u8-vec-set cv32 bi nv)))
-           (d2 (make-rgatext last-l last-s last-l (fx- (rgatext-nvna d) got) (fx+ (rgatext-ndels d) got)
-                 (rgatext-chunks d) (i32-vec-set cv ci (fx- (i32-vec-ref cv ci) got))
-                 (fxor (rgatext-cdirty d) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d))
-                 (fx+ (fxor (rgatext-linfo d) (ser-bit ser)) 281474976710656)
-                 (rgatext-lbufs d) (cons (cons ser nm) (rgatext-lmeta d))
-                 (rgatext-ltlist d) (rgatext-lolog d) ldops1 (rgatext-dops d) ix)))
-      (res/Ok (cons d2 ops))))
+    (let* ((ix (rgatext-idx d)) (nv (fxshr nm 54))
+           (ncv32 (if (null cv32) (cbvis-copy-set (rgaidx-cbvis ix) ci bi nv) (u8-vec-set cv32 bi nv))))
+      (bind ((ncv i32-vec) (ncd i64)) (cvis-bump (rgatext-cvis d) (rgatext-cvisd d) ci (fx- 0 got))
+        (res/Ok (cons (make-rgatext last-l last-s last-l (fx- (rgatext-nvna d) got) (fx+ (rgatext-ndels d) got) (rgatext-chunks d) ncv ncd
+                        (fxor (rgatext-cdirty d) (chunk-bit ci)) (cons (cons ci ncv32) (rgatext-lcbvis d))
+                        (fx+ (fxor (rgatext-linfo d) (ser-bit ser)) 281474976710656) (rgatext-lbufs d) (cons (cons ser nm) (rgatext-lmeta d))
+                        (rgatext-ltlist d) (rgatext-lolog d) ldops1 (rgatext-dops d) ix) ops)))))
 
   ;; Tiny non-recursive L1I-resident leaf for 97% of local deletes (n=1 or n=2 within one block; ~2 KB!).
   (def- del-direct-12 ((d RgaText) (ci i64) (bi i64) (ser i64) (b u8-vec) (meta i64) (off i64) (n i64)
@@ -1920,7 +1950,7 @@
            (nix (rgaidx-with-cbvis (rgaidx-with-bmeta (rgaidx-with-bufs ix (vec-set (rgaidx-bufs ix) ser0 nb))
                                      (i64-vec-set (rgaidx-bmeta ix) ser0 nm)) (u8-vec-set (rgaidx-cbvis ix) 0 (meta-vis nm)))))
       (make-rgatext (rgatext-clock d1) (rgatext-vc0 d1) (rgatext-rl0 d1) (fx+ (rgatext-nvna d1) dvis) (rgatext-ndels d1)
-        (rgatext-chunks d1) (i32-vec-set cv 0 (fx+ (i32-vec-ref cv 0) dvis)) 0 nil 0 nil nil nil nil nil (rgatext-dops d1) nix)))
+        (rgatext-chunks d1) (i32-vec-set cv 0 (fx+ (i32-vec-ref cv 0) dvis)) 0 0 nil 0 nil nil nil nil nil (rgatext-dops d1) nix)))
 
   ;; Flips dead bit k of block 0 (selftest helper).
   (def- st-flip-dead ((d RgaText) (k i64) (dead bool) (dvis i64)) -> RgaText

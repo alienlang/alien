@@ -2696,7 +2696,7 @@ export namespace acr_h3 {
   // local
   /** @caps (!io !actors) */
   function connDrain(c: q.Quicconn, active: ReadonlyMap<Pid<H3WkCmd>, bigint>, deadline: bigint, bud: H3Budget): boolean {
-    if (((al_len(mapKeys(active)) === 0n) || (sysTimeNs() >= deadline))) {
+    if (((al_len(active) === 0n) || (sysTimeNs() >= deadline))) {
       return q.quicClose(c, 256n, "server shutdown");
     } else {
       const __xar_msg = recvTimeout(50n); // recv-match

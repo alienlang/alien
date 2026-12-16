@@ -365,58 +365,189 @@
         (let ((v0 (f64-vec-ref vs k)))
           (if want-max (fmax-loop vs (fx+ k 1) j v0) (fmin-loop vs (fx+ k 1) j v0))))))
 
-  ;; True when a sorts before b in the quantile order: numeric, with -0.0 before 0.0.
-  (def- f64-before ((a f64) (b f64)) -> bool
-    (or (f64< a b) (and (f64= a b) (f64= a 0.0) (f64< (f64/ 1.0 a) 0.0) (f64> (f64/ 1.0 b) 0.0))))
+  ;; Floor base-2 logarithm of positive n for the Introselect recursion budget.
+  (def- ilog2-i64 ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) acc (ilog2-i64 (fxshr n 1) (fx+ acc 1))))
 
-  ;; Merges two sorted f64 lists (stable: the left element first on ties).
-  (def- fmerge ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+  ;; Shifts elements greater than key right inside v[lo..i) and inserts key (strictly self-tail-recursive).
+  (def- ins-shift-f64 ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
+    (if (fx< j lo)
+      (f64-vec-set v lo key)
+      (let ((vj (f64-vec-ref v j)))
+        (if (f64> vj key)
+          (ins-shift-f64 (f64-vec-set v (fx+ j 1) vj) lo (fx- j 1) key)
+          (f64-vec-set v (fx+ j 1) key)))))
+
+  ;; In-place unboxed insertion sort over NaN-free v[lo..hi) in O(1) stack.
+  (def- ins-sort-f64 ((v !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      v
+      (let ((key (f64-vec-ref v i))
+            (prev (f64-vec-ref v (fx- i 1))))
+        (if (f64< key prev)
+          (ins-sort-f64 (ins-shift-f64 (f64-vec-set v i prev) lo (fx- i 2) key) lo (fx+ i 1) hi)
+          (ins-sort-f64 v lo (fx+ i 1) hi)))))
+
+  ;; Sifts val down from root within max-heap v[lo..lo+end) in place.
+  (def- heap-sift-f64 ((v !f64-vec) (lo i64) (root i64) (end i64) (val f64)) -> !f64-vec
+    (let ((left (fx+ (fxshl root 1) 1)))
+      (if (fx>= left end)
+        (f64-vec-set v (fx+ lo root) val)
+        (let* ((right (fx+ left 1))
+               (lv (f64-vec-ref v (fx+ lo left)))
+               (rv (if (fx< right end) (f64-vec-ref v (fx+ lo right)) lv))
+               (use-r (and (fx< right end) (f64> rv lv)))
+               (child (if use-r right left))
+               (cv (if use-r rv lv)))
+          (if (f64> cv val)
+            (heap-sift-f64 (f64-vec-set v (fx+ lo root) cv) lo child end val)
+            (f64-vec-set v (fx+ lo root) val))))))
+
+  ;; Builds a max-heap over NaN-free v[lo..lo+m) bottom-up.
+  (def- heap-build-f64 ((v !f64-vec) (lo i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx< i 0) v
+      (let ((val (f64-vec-ref v (fx+ lo i))))
+        (heap-build-f64 (heap-sift-f64 v lo i m val) lo (fx- i 1) m))))
+
+  ;; Drains max-heap v[lo..lo+end] into ascending order in place.
+  (def- heap-drain-f64 ((v !f64-vec) (lo i64) (end i64)) -> !f64-vec
+    (if (fx<= end 0)
+      v
+      (let* ((top (f64-vec-ref v lo))
+             (last (f64-vec-ref v (fx+ lo end)))
+             ((v1 !f64-vec) (f64-vec-set v (fx+ lo end) top)))
+        (heap-drain-f64 (heap-sift-f64 v1 lo 0 end last) lo (fx- end 1)))))
+
+  ;; In-place O(m log m) Heapsort fallback over NaN-free v[lo..lo+m).
+  (def- heapsort-f64 ((v !f64-vec) (lo i64) (m i64)) -> !f64-vec
+    (if (fx<= m 1) v (heap-drain-f64 (heap-build-f64 v lo (fx- (fxshr m 1) 1) m) lo (fx- m 1))))
+
+  ;; Moves the minimum of v[lo..hi) to v[lo] without extra writes (k == lo fast path).
+  (def- min-range-f64 ((v !f64-vec) (lo i64) (i i64) (hi i64) (best f64) (bi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      (if (fx= bi lo) v (let ((old (f64-vec-ref v lo))) (f64-vec-set (f64-vec-set v lo best) bi old)))
+      (let ((x (f64-vec-ref v i)))
+        (if (f64< x best) (min-range-f64 v lo (fx+ i 1) hi x i) (min-range-f64 v lo (fx+ i 1) hi best bi)))))
+
+  ;; Moves the maximum of v[lo..hi1] to v[hi1] without extra writes (k == hi - 1 fast path).
+  (def- max-range-f64 ((v !f64-vec) (hi1 i64) (i i64) (best f64) (bi i64)) -> !f64-vec
+    (if (fx> i hi1)
+      (if (fx= bi hi1) v (let ((old (f64-vec-ref v hi1))) (f64-vec-set (f64-vec-set v hi1 best) bi old)))
+      (let ((x (f64-vec-ref v i)))
+        (if (f64> x best) (max-range-f64 v hi1 (fx+ i 1) x i) (max-range-f64 v hi1 (fx+ i 1) best bi)))))
+
+  ;; Advances l past elements strictly less than pivot (sentinel-bounded).
+  (def- hoare-scan-l ((v &f64-vec) (l i64) (pivot f64)) -> i64
+    (if (f64< (f64-vec-ref v l) pivot) (hoare-scan-l v (fx+ l 1) pivot) l))
+
+  ;; Retreats r past elements strictly greater than pivot (sentinel-bounded).
+  (def- hoare-scan-r ((v &f64-vec) (r i64) (pivot f64)) -> i64
+    (if (f64> (f64-vec-ref v r) pivot) (hoare-scan-r v (fx- r 1) pivot) r))
+
+  ;; Strictly self-tail-recursive Hoare Introselect placing the k-th smallest NaN-free element at v[k] (l < 0 starts a partition).
+  (def- introselect-f64 ((v !f64-vec) (lo i64) (hi i64) (k i64) (limit i64) (l i64) (r i64) (pivot f64)) -> !f64-vec
+    (if (fx< l 0)
+      (let ((m (fx- hi lo)))
+        (cond
+          ((fx<= m 1) v)
+          ((fx= k lo) (let ((v0 (f64-vec-ref v lo))) (min-range-f64 v lo (fx+ lo 1) hi v0 lo)))
+          ((fx= k (fx- hi 1)) (let ((v0 (f64-vec-ref v lo))) (max-range-f64 v (fx- hi 1) (fx+ lo 1) v0 lo)))
+          ((fx<= m 7) (ins-sort-f64 v lo (fx+ lo 1) hi))
+          ((fx<= limit 0) (heapsort-f64 v lo m))
+          (t
+           (let* ((mid (fx+ lo (fxshr m 1)))
+                  (hi1 (fx- hi 1))
+                  (a (f64-vec-ref v lo))
+                  (b (f64-vec-ref v mid))
+                  (c (f64-vec-ref v hi1))
+                  ((v1 !f64-vec) (if (f64> a b) (f64-vec-set (f64-vec-set v lo b) mid a) v))
+                  (a1 (if (f64> a b) b a))
+                  (b1 (if (f64> a b) a b))
+                  ((v2 !f64-vec) (if (f64> b1 c) (f64-vec-set (f64-vec-set v1 mid c) hi1 b1) v1))
+                  (b2 (if (f64> b1 c) c b1))
+                  ((v3 !f64-vec) (if (f64> a1 b2) (f64-vec-set (f64-vec-set v2 lo b2) mid a1) v2))
+                  (piv (if (f64> a1 b2) a1 b2)))
+             (introselect-f64 v3 lo hi k limit lo hi1 piv)))))
+      (let* ((l1 (hoare-scan-l v l pivot))
+             (r1 (hoare-scan-r v r pivot)))
+        (if (fx>= l1 r1)
+          (if (fx<= k r1)
+            (introselect-f64 v lo (fx+ r1 1) k (fx- limit 1) -1 0 0.0)
+            (introselect-f64 v (fx+ r1 1) hi k (fx- limit 1) -1 0 0.0))
+          (let ((vl (f64-vec-ref v l1))
+                (vr (f64-vec-ref v r1)))
+            (if (f64= vl vr)
+              (introselect-f64 v lo hi k limit (fx+ l1 1) (fx- r1 1) pivot)
+              (introselect-f64 (f64-vec-set (f64-vec-set v l1 vr) r1 vl)
+                               lo hi k limit (fx+ l1 1) (fx- r1 1) pivot)))))))
+
+  ;; Minimum of NaN-free suffix v[i..end) starting from best (yields rank lo-i + 1 after selecting lo-i).
+  (def- min-suffix-f64 ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx>= i end)
+      best
+      (let ((x (f64-vec-ref v i)))
+        (min-suffix-f64 v (fx+ i 1) end (if (f64< x best) x best)))))
+
+  ;; Counts elements strictly below +0.0 in total IEEE order (all negatives plus -0.0) to resolve signed zeros.
+  (def- count-neg-f64 ((v f64-vec) (i i64) (n i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let* ((x (f64-vec-ref v i))
+             (neg (or (f64< x 0.0) (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))))
+        (count-neg-f64 v (fx+ i 1) n (if neg (fx+ cnt 1) cnt)))))
+
+  ;; Evaluates PromQL quantile 0 <= q <= 1 over the n NaN-free values in v[0..n) via O(n) Introselect.
+  (def- quantile-select ((v !f64-vec) (n i64) (q f64)) -> f64
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((f64-before (car b) (car a)) (fmerge a (cdr b) (cons (car b) acc)))
-      (t (fmerge (cdr a) b (cons (car a) acc)))))
+      ((fx<= n 0) (qnan))
+      ((fx= n 1) (f64-vec-ref v 0))
+      (t
+       (let* ((rank (f64* q (f64 (fx- n 1))))
+              (lo (f64->int rank))
+              (lo-i (if (and (fixnump lo) (fx>= lo 0)) (if (fx< lo n) lo (fx- n 1)) 0))
+              (hi-i (if (fx< (fx+ lo-i 1) n) (fx+ lo-i 1) (fx- n 1)))
+              (w (f64- rank (f64 lo-i)))
+              (lim (fxshl (ilog2-i64 n 0) 1)))
+         (cond
+           ((or (fx= lo-i hi-i) (f64= w 0.0))
+            (let* (((pv f64-vec) (introselect-f64 v 0 n lo-i lim -1 0 0.0))
+                   (lv (f64-vec-ref pv lo-i)))
+              (if (f64= lv 0.0) (if (fx< lo-i (count-neg-f64 pv 0 n 0)) -0.0 0.0) lv)))
+           ((f64= w 1.0)
+            (let* (((pv f64-vec) (introselect-f64 v 0 n hi-i lim -1 0 0.0))
+                   (hv (f64-vec-ref pv hi-i)))
+              (if (f64= hv 0.0) (if (fx< hi-i (count-neg-f64 pv 0 n 0)) -0.0 0.0) hv)))
+           (t
+            (let* (((pv f64-vec) (introselect-f64 v 0 n lo-i lim -1 0 0.0))
+                   (lv0 (f64-vec-ref pv lo-i))
+                   (hv0 (min-suffix-f64 pv (fx+ lo-i 2) n (f64-vec-ref pv (fx+ lo-i 1)))))
+              (if (or (f64= lv0 0.0) (f64= hv0 0.0))
+                (let* ((nc (count-neg-f64 pv 0 n 0))
+                       (lv (if (f64= lv0 0.0) (if (fx< lo-i nc) -0.0 0.0) lv0))
+                       (hv (if (f64= hv0 0.0) (if (fx< hi-i nc) -0.0 0.0) hv0)))
+                  (f64+ (f64* lv (f64- 1.0 w)) (f64* hv w)))
+                (f64+ (f64* lv0 (f64- 1.0 w)) (f64* hv0 w))))))))))
 
-  ;; The first k elements of xs and the rest as (values front back).
-  (def- fsplit-at ((xs (list f64)) (k i64) (acc (list f64))) -> (values (list f64) (list f64))
-    (if (or (fx= k 0) (null xs)) (values (reverse acc) xs) (fsplit-at (cdr xs) (fx- k 1) (cons (car xs) acc))))
+  ;; Copies the non-NaN values of vs[i..j) into dst[0..n) in one pass and evaluates quantile q.
+  (def- copy-non-nan ((vs f64-vec) (i i64) (j i64) (dst !f64-vec) (n i64) (q f64)) -> f64
+    (if (fx>= i j)
+      (quantile-select dst n q)
+      (let ((x (f64-vec-ref vs i)))
+        (if (f64= x x)
+          (copy-non-nan vs (fx+ i 1) j (f64-vec-set dst n x) (fx+ n 1) q)
+          (copy-non-nan vs (fx+ i 1) j dst n q)))))
 
-  ;; Stable merge sort of an f64 list in the quantile order.
-  (def- fsort ((xs (list f64)) (n i64)) -> (list f64)
-    (if (fx< n 2) xs
-      (let ((h (fxshr n 1)))
-        (bind ((a (list f64)) (b (list f64))) (fsplit-at xs h nil)
-          (fmerge (fsort a h) (fsort b (fx- n h)) nil)))))
-
-  ;; The non-NaN values of vs[i..j) as a list (reversed order is irrelevant before sorting).
-  (def- non-nan ((vs f64-vec) (i i64) (j i64) (acc (list f64))) -> (list f64)
-    (if (fx>= i j) acc (let ((x (f64-vec-ref vs i))) (non-nan vs (fx+ i 1) j (if (f64= x x) (cons x acc) acc)))))
-
-  ;; Prometheus quantile q (0..1) of the non-NaN values of vs[i..j): rank q * (n - 1) interpolated linearly
-  ;; Quantile q of the non-NaN values of vs[i..j) as PromQL quantile: values sorted (-0.0 before 0.0), rank
+  ;; Quantile q of the non-NaN values of vs[i..j) as PromQL quantile: values ordered (-0.0 before 0.0), rank
   ;; q * (n - 1), linear interpolation between its neighbours, and the neighbour itself when the rank is exact
   ;; (so an infinity is never multiplied by 0.0). NaN when there are no values or q is NaN; -Inf for q < 0 and
   ;; +Inf for q > 1.
   (def quantile-of ((vs f64-vec) (i i64) (j i64) (q f64)) -> f64
     (let ((vlen (f64-vec-len vs)))
-      (if (or (fx< i 0) (fx< j i) (fx> j vlen)) (qnan)
-        (let* ((xs (non-nan vs i j nil)) (n (length xs)))
-          (cond
-            ((or (fx= n 0) (not (f64= q q))) (qnan))
-            ((f64< q 0.0) (f64/ -1.0 0.0))
-            ((f64> q 1.0) (f64/ 1.0 0.0))
-            (t (quantile-sorted (f64-vec-from-list (fsort xs n)) n q)))))))
-
-  ;; Quantile 0 <= q <= 1 of the n sorted values sv.
-  (def- quantile-sorted ((sv f64-vec) (n i64) (q f64)) -> f64
-    (let* ((rank (f64* q (f64 (fx- n 1))))
-           (lo (f64->int rank)) (lo-i (if (and (fixnump lo) (fx>= lo 0)) (if (fx< lo n) lo (fx- n 1)) 0))
-           (hi-i (if (fx< (fx+ lo-i 1) n) (fx+ lo-i 1) (fx- n 1)))
-           (w (f64- rank (f64 lo-i))))
       (cond
-        ((or (fx= lo-i hi-i) (f64= w 0.0)) (f64-vec-ref sv lo-i))
-        ((f64= w 1.0) (f64-vec-ref sv hi-i))
-        (t (f64+ (f64* (f64-vec-ref sv lo-i) (f64- 1.0 w)) (f64* (f64-vec-ref sv hi-i) w))))))
+        ((or (fx< i 0) (fx< j i) (fx> j vlen) (fx= i j) (not (f64= q q))) (qnan))
+        ((f64< q 0.0) (if (fx>= (first-number vs i j) j) (qnan) (f64/ -1.0 0.0)))
+        ((f64> q 1.0) (if (fx>= (first-number vs i j) j) (qnan) (f64/ 1.0 0.0)))
+        (t (copy-non-nan vs i j (f64-vec-make (fx- j i) 0.0) 0 q)))))
 
   ;; Aggregation code c over vs[i..j) (j > i).
   (def- agg-value ((vs f64-vec) (i i64) (j i64) (c i64)) -> f64

@@ -555,7 +555,7 @@ export namespace acr_swim {
     const m2 = mapPut(swimstateMembers(st), myId, selfMb);
     const st2 = withIncMembers(st, newInc, m2);
     const refuteRumor = makeSwimrumor(myId, swimstateMe(st), sym("alive"), newInc);
-    const rng2 = gossipToPeers(st2, [refuteRumor], stateCrdtWire(st2), al_wrap((1n + al_len(mapKeys(m2)))));
+    const rng2 = gossipToPeers(st2, [refuteRumor], stateCrdtWire(st2), al_wrap((1n + al_len(m2))));
     return withRng(st2, rng2);
   }
 
@@ -739,7 +739,7 @@ export namespace acr_swim {
   function retireDead(st: SwimState, now: bigint): SwimState {
     const m = swimstateMembers(st);
     const m2 = capDead(dropExpiredDead(mapKeys(m), m, swimstateId(st), now, swimDeadRetentionNs(swimstateCfg(st))));
-    if ((al_len(mapKeys(m2)) === al_len(mapKeys(m)))) {
+    if ((al_len(m2) === al_len(m))) {
       return st;
     } else {
       return withMembers(st, m2);

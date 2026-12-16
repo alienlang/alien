@@ -419,7 +419,7 @@
                  (s2 (add-distinct-pt box dpr-q4 rem-trans-at p2 s1))
                  (s3 (add-distinct-pt box dpr-q4 rem-trans-at p3 s2))
                  (s4 (add-distinct-pt box dpr-q4 rem-trans-at p4 s3)))
-            (fx>= (len (map-keys s4)) 4))))))
+            (fx>= (len s4) 4))))))
 
   (def- add-distinct-pt ((box PresentedBoxV16) (dpr-q4 i64) (rem-trans-at (fn (i64 i64) i64))
                          (pt (pair i64 i64)) (seen (map i64 bool))) -> (map i64 bool)
