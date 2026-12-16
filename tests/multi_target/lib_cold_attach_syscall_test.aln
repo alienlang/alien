@@ -3,8 +3,10 @@
 ;;;   1. Zero /proc/self/maps and zero /proc/self/auxv opens on x86-64-linux across init, first call, ext-bytes,
 ;;;      and pthread attach (plus zero gettid/getpid on worker pthreads after main-thread init).
 ;;;   2. Stack-overflow safety on main thread (default, ulimit -s 256, ulimit -s 128, runtime setrlimit 256 KiB,
-;;;      sigaltstack SA_ONSTACK) and worker pthreads (8 MiB, 128 KiB, 64 KiB, custom pthread_attr_setstack slices
-;;;      inside larger malloc buffers with 64 KiB canary regions, and 128 KiB worker-thread fork()).
+;;;      sigaltstack SA_ONSTACK) and worker pthreads (8 MiB, 128 KiB, 64 KiB, 32 KiB, 24 KiB, 16 KiB PTHREAD_STACK_MIN,
+;;;      concurrent 16 KiB pthreads, 16 KiB-first init, custom pthread_attr_setstack slices including 16 KiB inside
+;;;      larger buffers with 64 KiB canary regions, 128 KiB worker-thread fork(), and degenerate < 16 KiB / 0 / wrap
+;;;      stack-bound fail-closed checks).
 ;;;   3. Portable rt_pal_auxv_query path (x86-64-linux-android native run + aarch64-linux live qemu-aarch64 run):
 ;;;      0 /proc/self/maps opens and at most 1 /proc/self/auxv open across init + first call + ext-bytes + workers.
 ;;;   4. 3x dlopen -> init -> call -> ext-bytes -> detach -> shutdown -> dlclose cycles.
@@ -53,7 +55,7 @@
     acc
     (lca-count-lines-loop (cdr ls) needle (if (s/contains (car ls) needle) (fx+ acc 1) acc))))
 
-;; Emit the minimal Alien --lib source exporting scalar, recursive, and allocating functions.
+;; Emit the minimal Alien --lib source exporting scalar, recursive, and allocating/GC functions.
 (def- lca-lib-src () -> str
   (cat
     "(def lib-add ((a i64) (b i64)) -> i64 (+ a b))\n"
@@ -63,7 +65,11 @@
     "(def- alloc-loop ((i i64) (n i64) (acc i64)) -> i64\n"
     "  (if (>= i n) acc (alloc-loop (+ i 1) n (+ acc (len (str i))))))\n"
     "(def lib-alloc-sum ((n i64)) -> i64 (alloc-loop 0 n 0))\n"
-    "(export-c \"lib_alloc_sum\" lib-alloc-sum ((n i64)) -> i64)\n"))
+    "(export-c \"lib_alloc_sum\" lib-alloc-sum ((n i64)) -> i64)\n"
+    "(def- gc-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (>= i n) acc (let ((v (u8-vec-make 8192 (fxand i 255)))) (gc-loop (+ i 1) n (+ acc (u8-vec-ref v 0))))))\n"
+    "(def lib-gc-churn ((n i64)) -> i64 (gc-loop 0 n 0))\n"
+    "(export-c \"lib_gc_churn\" lib-gc-churn ((n i64)) -> i64)\n"))
 
 ;; Emit C host part 1: headers, overflow checker, worker pthread entry, fork worker, and sigaltstack/makecontext helpers.
 (def- lca-host-c-p1 () -> str
@@ -84,11 +90,18 @@
     "  int drc = alien_lib_thread_detach();\n"
     "  w->ok = (s == 5 && r1 == w->shallow && ov && r2 == w->shallow && e2 == NULL && cok && drc == 0);\n"
     "  return NULL;\n}\n"
-    "static void *w_tiny16k(void *p) {\n"
-    "  WA *w = (WA *)p; int64_t r = lib_rec(3000000); const char *e = alien_last_error();\n"
-    "  int cok = 1; for (size_t i = 0; i < w->clen; i++) if (w->canary[i] != 0xA5) { cok = 0; break; }\n"
-    "  int drc = alien_lib_thread_detach();\n"
-    "  w->ok = (r == 0 && e != NULL && cok && drc == 0); return NULL;\n}\n"
+    "static void *w_small16k(void *p) {\n"
+    "  WA *w = (WA *)p;\n"
+    "  int64_t want_g = 0; for (int i = 0; i < 640; i++) want_g += (i & 255);\n"
+    "  int ok = 1;\n"
+    "  for (int cyc = 0; cyc < 2 && ok; cyc++) {\n"
+    "    int64_t s = lib_alloc_sum(5); int64_t g = lib_gc_churn(640); int64_t r1 = lib_rec(15);\n"
+    "    int ov = check_ovf(); int64_t r2 = lib_rec(15); const char *e2 = alien_last_error();\n"
+    "    int drc = alien_lib_thread_detach();\n"
+    "    if (!(s == 5 && g == want_g && r1 == 15 && ov && r2 == 15 && e2 == NULL && drc == 0)) ok = 0;\n"
+    "  }\n"
+    "  if (w->canary) { for (size_t i = 0; i < w->clen; i++) if (w->canary[i] != 0xA5) { ok = 0; break; } }\n"
+    "  w->ok = ok; return NULL;\n}\n"
     "static void *w_fork(void *p) {\n"
     "  pid_t pid = fork();\n"
     "  if (pid == 0) {\n"
@@ -103,7 +116,7 @@
     "static ucontext_t g_mc, g_cc; static int64_t g_co_r = -1; static const char *g_co_e = NULL;\n"
     "static void co_entry(void) { g_co_r = lib_rec(5000000); g_co_e = alien_last_error(); }\n"))
 
-;; Emit C host part 2: specialized edge-case modes (rlimit, main-only, worker-fork, worker-only, sigalt, coroutine).
+;; Emit C host part 2: specialized edge-case modes (rlimit, main-only, worker-fork, worker-only, worker-16k-init, sigalt, coroutine).
 (def- lca-host-c-p2 () -> str
   (cat
     "static int run_edge_mode(const char *m) {\n"
@@ -124,6 +137,12 @@
     "    WA w = {100, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 131072);\n"
     "    CHECK(pthread_create(&t, &a, w_fn, &w) == 0, \"pth\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
     "    CHECK(w.ok, \"wonly\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"worker-16k-init\") == 0) {\n"
+    "    WA ws[8]; pthread_t ts[8]; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "    CHECK(pthread_attr_setstacksize(&a, 16384) == 0, \"set16k\");\n"
+    "    for (int i = 0; i < 8; i++) { ws[i] = (WA){15, 0, NULL, 0}; CHECK(pthread_create(&ts[i], &a, w_small16k, &ws[i]) == 0, \"pth16k\"); }\n"
+    "    for (int i = 0; i < 8; i++) { pthread_join(ts[i], NULL); CHECK(ws[i].ok, \"w16k_conc\"); }\n"
+    "    pthread_attr_destroy(&a); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
     "  if (strcmp(m, \"worker-fork\") == 0) {\n"
     "    int ok = 0; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 131072);\n"
     "    CHECK(pthread_create(&t, &a, w_fork, &ok) == 0, \"pth\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
@@ -150,7 +169,7 @@
     "    CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); munmap(buf, tot); return 0;\n  }\n"
     "  return -1;\n}\n"))
 
-;; Emit C host part 3: default "all" mode testing main, ext_bytes, and 6 pthread stack sizes (incl. 16 KiB fail-closed).
+;; Emit C host part 3: default "all" mode testing main, ext_bytes, and 9 pthread stack sizes (8M down to 16 KiB + canary).
 (def- lca-host-c-p3 () -> str
   (cat
     "int main(int argc, char **argv) {\n"
@@ -168,6 +187,12 @@
     "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w128k\"); }\n"
     "  { WA w = {50, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 65536);\n"
     "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w64k\"); }\n"
+    "  { WA w = {25, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 32768);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w32k\"); }\n"
+    "  { WA w = {20, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 24576);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w24k\"); }\n"
+    "  { WA w = {15, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 16384);\n"
+    "    pthread_create(&t, &a, w_small16k, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w16k\"); }\n"
     "  { unsigned char *b = NULL; posix_memalign((void **)&b, 4096, 65536 + 131072 + 4096); memset(b, 0xA5, 65536);\n"
     "    WA w = {100, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 131072);\n"
     "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc128k\"); }\n"
@@ -175,9 +200,43 @@
     "    WA w = {50, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 65536);\n"
     "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc64k\"); }\n"
     "  { unsigned char *b = NULL; posix_memalign((void **)&b, 4096, 65536 + 16384 + 4096); memset(b, 0xA5, 65536);\n"
-    "    WA w = {0, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 16384);\n"
-    "    pthread_create(&t, &a, w_tiny16k, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc16k\"); }\n"
+    "    WA w = {15, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 16384);\n"
+    "    pthread_create(&t, &a, w_small16k, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc16k\"); }\n"
     "  CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n}\n"))
+
+;; Emit C host interposing pthread_attr_getstack to verify degenerate/tiny/inverted stack bounds fail closed while 16 KiB passes.
+(def- lca-degen-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <dlfcn.h>\n#include <pthread.h>\n#include \"lca.h\"\n"
+    "static volatile int g_ovr = 0; static void *g_base = NULL; static size_t g_sz = 0;\n"
+    "int pthread_attr_getstack(const pthread_attr_t *a, void **addr, size_t *sz) {\n"
+    "  static int (*real_fn)(const pthread_attr_t *, void **, size_t *) = NULL;\n"
+    "  if (!real_fn) real_fn = dlsym(RTLD_NEXT, \"pthread_attr_getstack\");\n"
+    "  int rc = real_fn(a, addr, sz); if (rc == 0 && g_ovr) { *addr = g_base; *sz = g_sz; } return rc;\n}\n"
+    "typedef struct { int mode; int ok; } DC;\n"
+    "static void *d_fn(void *p) {\n"
+    "  DC *d = (DC *)p; volatile int m = 0; uintptr_t sp = (uintptr_t)&m, pg = sp & ~(uintptr_t)4095;\n"
+    "  g_ovr = 1;\n"
+    "  switch (d->mode) {\n"
+    "    case 0: g_base = (void *)(pg - 4096); g_sz = 0; break;\n"
+    "    case 1: g_base = (void *)(pg - 2048); g_sz = 4096; break;\n"
+    "    case 2: g_base = (void *)(pg - 4096); g_sz = 8192; break;\n"
+    "    case 3: g_base = (void *)(pg - 8192); g_sz = 12288; break;\n"
+    "    case 4: g_base = (void *)(pg - 8192); g_sz = 16383; break;\n"
+    "    case 5: g_base = NULL; g_sz = 65536; break;\n"
+    "    case 6: g_base = (void *)(uintptr_t)-4096ULL; g_sz = 65536; break;\n"
+    "    case 7: g_base = (void *)(sp + 4096); g_sz = 65536; break;\n"
+    "    case 8: g_base = (void *)(pg - 131072); g_sz = 65536; break;\n"
+    "    case 9: g_base = (void *)(pg - 12288); g_sz = 16384; break;\n  }\n"
+    "  int64_t r = lib_rec(10); const char *e = alien_last_error(); g_ovr = 0;\n"
+    "  d->ok = (d->mode == 9) ? (r == 10 && e == NULL) : (r == 0 && e && strstr(e, \"thread TC attach failed\") != NULL);\n"
+    "  alien_lib_thread_detach(); return NULL;\n}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  for (int m = 0; m < 10; m++) {\n"
+    "    DC d = {m, 0}; pthread_t t; pthread_create(&t, NULL, d_fn, &d); pthread_join(t, NULL);\n"
+    "    if (!d.ok) { fprintf(stderr, \"FAIL degen mode=%d\\n\", m); return 10 + m; }\n  }\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 2;\n  return 0;\n}\n"))
 
 ;; Emit C dlopen host performing 3 init -> call -> ext-bytes -> detach -> shutdown -> dlclose cycles.
 (def- lca-dlhost-c () -> str
@@ -226,7 +285,7 @@
     "  if (ov != 0 || !e || e[0] != 'S') return 14; if (lib_rec(50) != 50) return 15;\n"
     "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 16; return 0;\n}\n"))
 
-;; Run all host binary modes (all, rlimit down/up, ulimit 256/128/unlimited, worker-only, worker-fork, sigalt, coroutine) and strace checks.
+;; Run all host binary modes (all, rlimit down/up, ulimit 256/128/unlimited, worker-only, worker-16k-init, worker-fork, sigalt, coroutine) and strace checks.
 (def- lca-run-x64-suite ((st (list i64)) (label str) (bin str) (strace (? str)) (max-auxv i64)) -> (list i64) (!io !fs-ro !exec)
   (let* ((r-all (lca-run (list bin "all")))
          (r-rl (lca-run (list bin "rlimit-256k")))
@@ -234,14 +293,15 @@
          (r-u128 (lca-run (list "sh" "-c" (cat "ulimit -s 128 && \"" bin "\" main-only"))))
          (r-uinf (lca-run (list "sh" "-c" (cat "ulimit -s unlimited && \"" bin "\" unlimited"))))
          (r-wo (lca-run (list bin "worker-only")))
+         (r-w16 (lca-run (list bin "worker-16k-init")))
          (r-fk (lca-run (list bin "worker-fork")))
          (r-sa (lca-run (list bin "sigalt")))
          (r-co (lca-run (list bin "coroutine")))
-         (s1 (lca-chk st (cat label ": main + ext_bytes + 8M/128K/64K/custom-canary/16K-fail-closed pthreads")
+         (s1 (lca-chk st (cat label ": main + ext_bytes + 8M/128K/64K/32K/24K/16K/custom-canary pthreads")
                (fx= (at r-all 0) 0)))
-         (s2 (lca-chk s1 (cat label ": setrlimit down+up, ulimit 256/128/unlimited, worker-only, worker-fork, sigalt + coroutine fail-closed")
+         (s2 (lca-chk s1 (cat label ": setrlimit, ulimit 256/128/unlimited, worker-only, 8x-16K-init, fork, sigalt + coroutine fail-closed")
                (and (fx= (at r-rl 0) 0) (fx= (at r-u256 0) 0) (fx= (at r-u128 0) 0) (fx= (at r-uinf 0) 0)
-                    (fx= (at r-wo 0) 0) (fx= (at r-fk 0) 0) (fx= (at r-sa 0) 0) (fx= (at r-co 0) 0)))))
+                    (fx= (at r-wo 0) 0) (fx= (at r-w16 0) 0) (fx= (at r-fk 0) 0) (fx= (at r-sa 0) 0) (fx= (at r-co 0) 0)))))
     (if (null strace)
       (lca-skip s2 (cat label ": strace /proc/self/* open count") "strace")
       (let* ((rs (lca-run (list strace "-f" "-e" "trace=openat,gettid,getpid" bin "all")))
@@ -319,35 +379,52 @@
          (src (cat dir "/lca.aln"))
          (hdr (cat dir "/lca.h"))
          (x64-obj (cat dir "/x64_lin.o"))
+         (x64-r15 (cat dir "/x64_r15.o"))
          (x64-and (cat dir "/x64_and.o"))
          (host-c (cat dir "/host.c"))
          (dl-c (cat dir "/dlhost.c"))
+         (dg-c (cat dir "/degen.c"))
          (_w1 (write-file src (lca-lib-src)))
          (_w2 (write-file host-c (cat (lca-host-c-p1) (cat (lca-host-c-p2) (lca-host-c-p3)))))
          (_w3 (write-file dl-c (lca-dlhost-c)))
+         (_w4 (write-file dg-c (lca-degen-c)))
          (gcc (sh/which "gcc"))
          (strace (sh/which "strace"))
          (nm (lca-find-tool "llvm-nm" '("/opt/llvm/bin" "/usr/bin")))
          (od (lca-find-tool "llvm-objdump" '("/opt/llvm/bin" "/usr/bin")))
          (r-x64 (lca-run (list alien "--file" src "--lib" "--out-obj" x64-obj "--emit-header" hdr "-O2")))
-         (st0 (lca-chk (list 0 0 0) "x86-64-linux --lib .o + header builds" (fx= (at r-x64 0) 0)))
+         (r-r15 (lca-run (list alien "--file" src "--lib" "--lib-tc=r15" "--out-obj" x64-r15 "-O2")))
+         (st0 (lca-chk (list 0 0 0) "x86-64-linux --lib .o (gs + r15) + header builds"
+                (and (fx= (at r-x64 0) 0) (fx= (at r-r15 0) 0))))
          (st1 (lca-cross-target-audits st0 alien src dir nm od))
          (st2 (if (null gcc)
                 (lca-skip st1 "live x86-64-linux, x86-64-linux-android, and dlopen C host checks" "gcc")
                 (let* ((bin-lin (cat dir "/host_lin"))
+                       (bin-r15 (cat dir "/host_r15"))
                        (bin-and (cat dir "/host_and"))
                        (so-lin (cat dir "/liblca.so"))
                        (bin-dl (cat dir "/dlhost"))
+                       (bin-dg (cat dir "/degen"))
                        (rl1 (lca-run (list gcc "-O3" (cat "-I" dir) host-c x64-obj "-lpthread" "-o" bin-lin)))
+                       (rl1b (lca-run (list gcc "-O3" (cat "-I" dir) host-c x64-r15 "-lpthread" "-o" bin-r15)))
                        (rl2 (lca-run (list gcc "-O3" (cat "-I" dir) host-c x64-and "-lpthread" "-o" bin-and)))
                        (rl3 (lca-run (list gcc "-shared" "-o" so-lin x64-obj "-lpthread")))
                        (rl4 (lca-run (list gcc "-O3" dl-c "-ldl" "-lpthread" "-o" bin-dl)))
-                       (sa (lca-chk st1 "gcc links x86-64-linux, x86-64-linux-android, and dlopen hosts"
-                             (and (fx= (at rl1 0) 0) (fx= (at rl2 0) 0) (fx= (at rl3 0) 0) (fx= (at rl4 0) 0))))
+                       (rl5 (lca-run (list gcc "-O3" (cat "-I" dir) dg-c x64-obj "-ldl" "-lpthread" "-o" bin-dg)))
+                       (sa (lca-chk st1 "gcc links x86-64-linux (gs + r15), android, dlopen, and degenerate-bounds hosts"
+                             (and (fx= (at rl1 0) 0) (fx= (at rl1b 0) 0) (fx= (at rl2 0) 0)
+                                  (fx= (at rl3 0) 0) (fx= (at rl4 0) 0) (fx= (at rl5 0) 0))))
                        (sb (lca-run-x64-suite sa "x86-64-linux" bin-lin strace 0))
                        (sc (lca-run-x64-suite sb "x86-64-linux-android(portable-auxv)" bin-and strace 1))
+                       (rr15 (lca-run (list bin-r15 "all")))
+                       (rr15w (lca-run (list bin-r15 "worker-16k-init")))
+                       (sd (lca-chk sc "x86-64-linux --lib-tc=r15: 16K..8M pthreads + 8x-16K-init + canary"
+                             (and (fx= (at rr15 0) 0) (fx= (at rr15w 0) 0))))
+                       (rdg (lca-run (list bin-dg)))
+                       (se (lca-chk sd "x86-64-linux degenerate stack bounds (<16K/0/wrap/OOB) fail closed & exact 16K attaches"
+                             (fx= (at rdg 0) 0)))
                        (rdl (lca-run (list bin-dl so-lin))))
-                  (lca-chk sc "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
+                  (lca-chk se "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
                     (fx= (at rdl 0) 0))))))
     (sh/rm-rf dir)
     (print (cat "=== lib_cold_attach_syscall_test: PASS=" (str (nth 0 st2))

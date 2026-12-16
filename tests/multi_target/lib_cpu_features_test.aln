@@ -37,20 +37,23 @@
   (cat (kernel-src) "(def main () -> i64 !io (progn (print (cat \"HMAC \" (str (run-hmac 300)))) 0))\n"))
 
 ;; C host: initialize the library, then print the feature flags it published and the kernel result. With argument
-;; `retry`, a first alien_lib_init on a 24 KiB pthread stack must fail retryably (FIRST <rc>), then ALIEN_NO_SHA_NI=1
-;; is set before the successful retry on the main thread.
+;; `retry`, a first alien_lib_init on a sigaltstack SA_ONSTACK signal stack must fail retryably (FIRST <rc>), then
+;; ALIEN_NO_SHA_NI=1 is set before the successful retry on the main thread.
 (def- host-c () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+  (cat "#define _XOPEN_SOURCE 700\n#include <pthread.h>\n#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n"
        "#include <stdlib.h>\n#include <string.h>\n"
        "int32_t alien_lib_init(void);\nint32_t alien_lib_shutdown(void);\nint64_t al_hmac(int64_t n);\n"
        "extern int64_t rt_has_sha_ni;\nextern int64_t rt_has_sse41;\n"
-       "static int32_t first_rc;\n"
-       "static void *first_init(void *a){(void)a; first_rc=alien_lib_init(); return NULL;}\n"
+       "static volatile int32_t first_rc = 0;\n"
+       "static void on_usr1(int s){(void)s; first_rc=alien_lib_init();}\n"
        "int main(int argc,char **argv){\n"
-       "  if(argc>1&&strcmp(argv[1],\"retry\")==0){pthread_attr_t at; pthread_t th;\n"
-       "    if(pthread_attr_init(&at)!=0||pthread_attr_setstacksize(&at,24576)!=0) return 3;\n"
-       "    if(pthread_create(&th,&at,first_init,NULL)!=0) return 3;\n"
-       "    pthread_join(th,NULL); printf(\"FIRST %d\\n\",(int)first_rc); setenv(\"ALIEN_NO_SHA_NI\",\"1\",1);}\n"
+       "  if(argc>1&&strcmp(argv[1],\"retry\")==0){\n"
+       "    void *sm=malloc(262144); if(!sm) return 3;\n"
+       "    stack_t ss; ss.ss_sp=sm; ss.ss_size=262144; ss.ss_flags=0;\n"
+       "    if(sigaltstack(&ss,NULL)!=0) return 3;\n"
+       "    struct sigaction sa; memset(&sa,0,sizeof(sa)); sa.sa_handler=on_usr1; sa.sa_flags=SA_ONSTACK;\n"
+       "    if(sigaction(SIGUSR1,&sa,NULL)!=0) return 3;\n"
+       "    raise(SIGUSR1); printf(\"FIRST %d\\n\",(int)first_rc); free(sm); setenv(\"ALIEN_NO_SHA_NI\",\"1\",1);}\n"
        "  if(alien_lib_init()!=0){fprintf(stderr,\"init fail\\n\");return 2;}\n"
        "  int64_t h=al_hmac(300);\n"
        "  printf(\"FLAGS %lld %lld\\nHMAC %lld\\n\",(long long)rt_has_sha_ni,(long long)rt_has_sse41,(long long)h);\n"
@@ -121,17 +124,17 @@
              (st3 (check st2 (s/contains b-r15 "<rt_x64_detect_sha_ni>") "r15 rt_pal_init_fsgsbase calls rt_x64_detect_sha_ni"
                     (if (equal b-r15 "") "rt_pal_init_fsgsbase not found" "no call")))
              (st4 (check st3 (and (s/contains p-gs "cpuid") (s/contains p-gs "0x20000000") (s/contains p-gs "0x80200"))
-                    "rt_x64_detect_sha_ni tests SSSE3+SSE4.1 (0x80200) and CPUID.7:EBX.SHA (0x20000000)" p-gs)))
-        (let* ((d-and (at (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-and) "") 1))
-               (b-and (fn-body d-and "rt_pal_init_fsgsbase"))
-               (st5 (check st4 (s/contains b-and "<rt_x64_detect_sha_ni>") "android rt_pal_init_fsgsbase calls rt_x64_detect_sha_ni"
-                      (if (equal b-and "") "rt_pal_init_fsgsbase not found" "no call")))
-               (wr (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-win) ""))
-               (b-win (fn-body (at wr 1) "rt_pal_init_fsgsbase")))
-          (if (or (not (fx= (at wr 0) 0)) (equal b-win ""))
-            (progn (print "[SKIP] win64 rt_pal_init_fsgsbase check: objdump cannot disassemble this COFF object") st5)
-            (check st5 (not (s/contains b-win "rt_x64_detect_sha_ni"))
-              "win64 rt_pal_init_fsgsbase leaves rt_has_sha_ni unset (no SHA-NI SHA-1 leaf on Windows)" "probe called")))))))
+                    "rt_x64_detect_sha_ni tests SSSE3+SSE4.1 (0x80200) and CPUID.7:EBX.SHA (0x20000000)" p-gs))
+             (d-and (at (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-and) "") 1))
+             (b-and (fn-body d-and "rt_pal_init_fsgsbase"))
+             (st5 (check st4 (s/contains b-and "<rt_x64_detect_sha_ni>") "android rt_pal_init_fsgsbase calls rt_x64_detect_sha_ni"
+                    (if (equal b-and "") "rt_pal_init_fsgsbase not found" "no call")))
+             (wr (sh/exec-cmd (list objdump "-d" "--no-show-raw-insn" o-win) ""))
+             (b-win (fn-body (at wr 1) "rt_pal_init_fsgsbase")))
+        (if (or (not (fx= (at wr 0) 0)) (equal b-win ""))
+          (progn (print "[SKIP] win64 rt_pal_init_fsgsbase check: objdump cannot disassemble this COFF object") st5)
+          (check st5 (not (s/contains b-win "rt_x64_detect_sha_ni"))
+            "win64 rt_pal_init_fsgsbase leaves rt_has_sha_ni unset (no SHA-NI SHA-1 leaf on Windows)" "probe called"))))))
 
 ;; Overrides cleared for every run so a caller's ALIEN_NO_SHA_NI / ALIEN_NO_SSE41 cannot leak in; case pairs follow.
 (def- clean-env ((env (list (pair str (? str))))) -> (list (pair str (? str)))
