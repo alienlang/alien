@@ -2102,40 +2102,40 @@ func xaBeWasmStubSpecs() -> Any? {
 }
 
 /// Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+/// Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 func xaBeWasmBufAppend(_ buf: Any?, _ cap: Any?, _ lenAddr: Any?, _ lsrc: Any?, _ ln: Any?, _ lt: Any?, _ nulTermP: Any?, _ acc: Any?) -> Any? {
+    let ll = lt + 1
     let base = xaBeWasmAsm(
         acc,
         i32(cap),
         i32(lenAddr),
         mem(40, 2, 0),
+        ltee(ll),
         op(107),
         lget(ln),
         op(167),
         ltee(lt),
         i32(cap),
-        i32(lenAddr),
-        mem(40, 2, 0),
+        lget(ll),
         op(107),
         lget(lt),
         op(73),
         select(),
         lset(lt),
         i32(buf),
-        i32(lenAddr),
-        mem(40, 2, 0),
+        lget(ll),
         op(106),
         lget(lsrc),
         op(167),
         lget(lt),
         mcopy(),
         i32(lenAddr),
-        i32(lenAddr),
-        mem(40, 2, 0),
+        lget(ll),
         lget(lt),
         op(106)
     )
     if nulTermP != nil {
-        return xaBeWasmAsm(base, ltee(lt), mem(54, 2, 0), i32(buf), lget(lt), op(106), i32(0), mem(58, 0, 0))
+        return xaBeWasmAsm(base, ltee(lt), mem(54, 2, 0), lget(lt), i32(0), mem(58, 0, buf))
     } else {
         return xaObjWasmMem(54, 2, 0, base)
     }
@@ -2234,7 +2234,7 @@ func xaBeWasmCallVectorBody(_ mc: Any?) -> Any? {
 /// Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 func xaBeWasmWasiFdIo(_ scr: Any?, _ wasiFn: Any?, _ mc: Any?, _ pre: Any?) -> Any? {
     return [
-        [127],
+        [127, 127],
         xaBeWasmAsm(
             pre,
             i32(scr + 16),
@@ -2363,7 +2363,7 @@ func xaBeWasmStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                     return xaBeWasmWasiFdIo(scr, "wasi_fd_write", mc, pre)
                 } else {
                     return [
-                        [127],
+                        [127, 127],
                         xaBeWasmAsm(
                             pre,
                             lget(0),

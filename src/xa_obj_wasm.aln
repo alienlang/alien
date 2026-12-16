@@ -808,9 +808,18 @@
     ((and (eq (get (nth 0 lp) v) 1) (null (get (nth 2 lp) v))) (xa-obj-wasm-pp-rw xs lp d w -1 lc cs acc))
     (t (xa-obj-wasm-pp-rw xs lp d w -1 0 cs (xa-obj-wasm-pp-lop 34 v acc)))))
 
+;; True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space.
+(def- xa-obj-wasm-pp-next-end-p (xs)
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'dbg)) (xa-obj-wasm-pp-next-end-p (cdr xs)))
+    (t (and (not (pairp (car xs))) (fx= (car xs) 11)))))
+
 ;; Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 (def xa-obj-wasm-pp-rw-op (op xs lp d w cs acc)
   (cond
+    ((and (fx= op 5) (xa-obj-wasm-pp-next-end-p xs))
+     (xa-obj-wasm-pp-rw xs lp d w -1 0 cs acc))
     ((or (fx= op 12) (fx= op 13))
      (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
        (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
