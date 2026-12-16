@@ -220,7 +220,7 @@ private func xaR5aMe(_ base: Any?, _ vd: Any?, _ vn: Any?, _ vm: Any?, _ idx: An
     ], acc)
 }
 
-/// Emit 8 butterfly + narrow (`rshrn #11` in Pass 1 or `shrn #16` in Pass 2) ops from (v22..v25, v26..v29) -> v10..v17.
+/// Emit 8 butterfly + saturating narrow (`sqrshrn #11` in Pass 1 or `sqshrn #16` in Pass 2) ops from (v22..v25, v26..v29) -> v10..v17.
 private func xaR5aIdct8BfNar(_ nop: Any?, _ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = xaSbaS("a 30 22 29", __th_1)
@@ -248,7 +248,7 @@ private func xaR5aIdct8FullHalf(_ hiP: Any?, _ p2P: Any?, _ acc: Any?) -> Any? {
     let ms = (hiP != nil ? 1329618944 : 255877120)
     let sa = (hiP != nil ? 1314914304 : 241172480)
     let ss = (hiP != nil ? 1314922496 : 241180672)
-    let nop = (p2P != nil ? (hiP != nil ? 1326482432 : 252740608) : (hiP != nil ? 1326812160 : 253070336))
+    let nop = (p2P != nil ? (hiP != nil ? 1326486528 : 252744704) : (hiP != nil ? 1326816256 : 253074432))
     let a0 = ({
         let __th_1 = acc
         let __th_2 = (xaR4aR3(sa, 18, 0, 4), __th_1)
@@ -288,7 +288,7 @@ private func xaR5aIdct8Sp4Half(_ hiP: Any?, _ p2P: Any?, _ acc: Any?) -> Any? {
     let ma = (hiP != nil ? 1329602560 : 255860736)
     let ms = (hiP != nil ? 1329618944 : 255877120)
     let sx = (hiP != nil ? 1326490624 : 252748800)
-    let nop = (p2P != nil ? (hiP != nil ? 1326482432 : 252740608) : (hiP != nil ? 1326812160 : 253070336))
+    let nop = (p2P != nil ? (hiP != nil ? 1326486528 : 252744704) : (hiP != nil ? 1326816256 : 253074432))
     let a0 = ({
         let __th_1 = acc
         let __th_2 = (xaR4aR2(sx, 18, 0), __th_1)
@@ -647,7 +647,7 @@ private func xaR5aJdecRowOnto(_ acc: Any?) -> Any? {
     )
     let a1 = xaR5aJdecHuff(a0)
     let a2 = xaSbaS(
-        "nz 17 .Lq3d;ai 6 16 63;cz 6 .Lq6t;ldr-h 0 8 0;sb 0 0 0 15;sb 6 27 0 15;cr 0 6;bc ne .Lq3d;l .Lq6t;ai 0 27 4;sb 0 0 3 63;ai 0 0 128;ci 0 0;bc ge .Lq3e;mz 0 0 0;l .Lq3e;ci 0 255;bc le .Lq3f;mz 0 255 0;l .Lq3f;q8 0 0;lx 6 31 632;lx 1 31 640;mr 7 14;ci 7 1;bc ne .Lq3g;str-b 0 6 0;b .Lqd;l .Lq3g;ci 7 8;bc eq .Lq08;orr-r-lsl 0 0 0 8;ci 7 2;bc ne .Lq3h;str-h 0 6 0;ar 6 6 1;str-h 0 6 0;b .Lqd;l .Lq3h;orr-r-lsl 0 0 0 16;sw 0 6 0;ar 6 6 1;sw 0 6 0;ar 6 6 1;sw 0 6 0;ar 6 6 1;sw 0 6 0;b .Lqd;l .Lq08;str-d 0 6 0;ar 6 6 1;si 7 7 1;nz 7 .Lq08;b .Lqd;l .Lq3d;ai 11 27 1024;ci 11 2047;bc hi .Lq1;ci 14 8;bc ne .Lq3i;lx 0 31 632;lx 1 31 640;mr 2 8;tst-bm 17 63 2;bc eq .Lq6u;tst-bm 17 60 2;bc eq .Lq6v;tbnz 17 3 .Lq6w;tbnz 17 6 .Lq6x;bl .Lqw4;v-movi0 0;ru 2902458624;ru 2902524160;b .Lqd;l .Lq6u;bl .Lqw_c0;b .Lq6z0;l .Lq6v;bl .Lqw_r0;v-movi0 0;sq 0 8 0;b .Lqd;l .Lq6x;bl .Lqw_l4;b .Lq6z1;l .Lq6w;tbnz 17 6 .Lq6h;bl .Lqw_t4;v-movi0 0;ru 2902458624;ru 2902524160;b .Lqd;l .Lq6h;bl .Lqw;l .Lq6z1;v-movi0 0;ru 2902458624;ru 2902524160;ru 2902589696;ru 2902655232;b .Lqd;l .Lq6z0;v-movi0 0;ru 2902458624;ru 2902524160;tbz 17 6 .Lqd;ru 2902589696;ru 2902655232;b .Lqd;l .Lq3i;sx 14 31 752;mz 6 7 0;l .Lq3j;al 11 8 6 4;lq 0 11 0;qb 1 0;qc 2 0;al 11 8 6 5;sq 1 11 0;sq 2 11 16;cz 6 .Lq3k;si 6 6 1;b .Lq3j;l .Lq3k;ci 14 2;bc eq .Lq3l",
+        "nz 17 .Lq3d;ai 0 27 4;sb 0 0 3 63;ai 0 0 128;ci 0 0;bc ge .Lq3e;mz 0 0 0;l .Lq3e;ci 0 255;bc le .Lq3f;mz 0 255 0;l .Lq3f;q8 0 0;lx 6 31 632;lx 1 31 640;mr 7 14;ci 7 1;bc ne .Lq3g;str-b 0 6 0;b .Lqd;l .Lq3g;ci 7 8;bc eq .Lq08;orr-r-lsl 0 0 0 8;ci 7 2;bc ne .Lq3h;str-h 0 6 0;ar 6 6 1;str-h 0 6 0;b .Lqd;l .Lq3h;orr-r-lsl 0 0 0 16;sw 0 6 0;ar 6 6 1;sw 0 6 0;ar 6 6 1;sw 0 6 0;ar 6 6 1;sw 0 6 0;b .Lqd;l .Lq08;str-d 0 6 0;ar 6 6 1;si 7 7 1;nz 7 .Lq08;b .Lqd;l .Lq3d;ai 11 27 1024;ci 11 2047;bc hi .Lq1;ci 14 8;bc ne .Lq3i;lx 0 31 632;lx 1 31 640;mr 2 8;tst-bm 17 63 2;bc eq .Lq6u;tst-bm 17 60 2;bc eq .Lq6v;tbnz 17 3 .Lq6w;tbnz 17 6 .Lq6x;bl .Lqw4;v-movi0 0;ru 2902458624;ru 2902524160;b .Lqd;l .Lq6u;bl .Lqw_c0;b .Lq6z0;l .Lq6v;bl .Lqw_r0;v-movi0 0;sq 0 8 0;b .Lqd;l .Lq6x;bl .Lqw_l4;b .Lq6z1;l .Lq6w;tbnz 17 6 .Lq6h;bl .Lqw_t4;v-movi0 0;ru 2902458624;ru 2902524160;b .Lqd;l .Lq6h;bl .Lqw;l .Lq6z1;v-movi0 0;ru 2902458624;ru 2902524160;ru 2902589696;ru 2902655232;b .Lqd;l .Lq6z0;v-movi0 0;ru 2902458624;ru 2902524160;tbz 17 6 .Lqd;ru 2902589696;ru 2902655232;b .Lqd;l .Lq3i;sx 14 31 752;mz 6 7 0;l .Lq3j;al 11 8 6 4;lq 0 11 0;qb 1 0;qc 2 0;al 11 8 6 5;sq 1 11 0;sq 2 11 16;cz 6 .Lq3k;si 6 6 1;b .Lq3j;l .Lq3k;ci 14 2;bc eq .Lq3l",
         a1
     )
     let a3 = xaR5aIdct2PassOnto(
