@@ -462,20 +462,10 @@
 
 ;; Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 (def xa-be-a64-fcmp-single-cc (pred)
-  (cond
-    ((or (equal pred "oeq") (equal pred "eq")) "eq")
-    ((or (equal pred "une") (equal pred "ne")) "ne")
-    ((or (equal pred "olt") (equal pred "lt")) "mi")
-    ((or (equal pred "ole") (equal pred "le")) "ls")
-    ((or (equal pred "ogt") (equal pred "gt")) "gt")
-    ((or (equal pred "oge") (equal pred "ge")) "ge")
-    ((equal pred "ult") "lt")
-    ((equal pred "ule") "le")
-    ((equal pred "ugt") "hi")
-    ((equal pred "uge") "pl")
-    ((equal pred "ord") "vc")
-    ((equal pred "uno") "vs")
-    (t nil)))
+  (case (xa-kv-uint pred " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 ")
+    (0 "eq") (1 "ne") (2 "mi") (3 "ls") (4 "gt") (5 "ge")
+    (6 "lt") (7 "le") (8 "hi") (9 "pl") (10 "vc") (11 "vs")
+    (else nil)))
 
 ;; Materialize an IEEE-754 floating-point comparison to 0/1 via `cset` (combining two `cset`s for `ueq`/`one`).
 (def xa-be-a64-emit-fcmp (dst-xloc args valtbl loc-map vmap fr data-map st)
