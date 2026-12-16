@@ -245,6 +245,8 @@
            (s2m (js/jget-str p "stage2_rss_mode" ""))
            (has-s2r (has p "stage2_rss_ratchet_ok"))
            (s2r (if (and has-s2r (not (null (get p "stage2_rss_ratchet_ok")))) "true" "false"))
+           (has-pcs (has p "pc_lib_os_rss_solo"))
+           (pcs (if (and has-pcs (not (null (get p "pc_lib_os_rss_solo")))) "true" "false"))
            (ordered (append (filter-rows rows t app-row-fn nil) (filter-rows rows nil app-row-fn nil))))
       (cat "{\"schema\":\"alien-perf-guard-report/v2\""
            ",\"run_id\":" (jstr (js/jget-str p "run_id" ""))
@@ -257,6 +259,7 @@
            ",\"perf\":" (if perf-ok "true" "false")
            (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (jstr s2m)))
            (if has-s2r (cat ",\"stage2_rss_ratchet_ok\":" s2r) "")
+           (if has-pcs (cat ",\"pc_lib_os_rss_solo\":" pcs) "")
            ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0))
            ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
@@ -306,6 +309,9 @@
               ((and (has (cdr d) "stage2_rss_ratchet_ok")
                     (not (js/json-bool-p (get (cdr d) "stage2_rss_ratchet_ok"))))
                (map "error" (cat path ": malformed stage2_rss_ratchet_ok")))
+              ((and (has (cdr d) "pc_lib_os_rss_solo")
+                    (not (js/json-bool-p (get (cdr d) "pc_lib_os_rss_solo"))))
+               (map "error" (cat path ": malformed pc_lib_os_rss_solo")))
               ((not (or (equal (js/jget-str (cdr d) "status" "") "PASS")
                         (equal (js/jget-str (cdr d) "status" "") "FAIL")))
                (map "error" (cat path ": cannot compare report with status "
@@ -321,7 +327,8 @@
                      ((fx= (map-len m) 0) (map "error" (cat path ": report has zero non-INFO comparable rows")))
                      (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)
                              "stage2-mode" (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")
-                             "stage2-ratchet-ok" (js/jget-bool (cdr d) "stage2_rss_ratchet_ok" t))))))))))))
+                             "stage2-ratchet-ok" (js/jget-bool (cdr d) "stage2_rss_ratchet_ok" t)
+                             "pc-lib-os-solo" (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil))))))))))))
 
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs
   ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
@@ -450,6 +457,15 @@
                    " vs "
                    (if (equal (get hr "stage2-mode") "") "solo/legacy" (get hr "stage2-mode"))
                    "); re-generate with --stage2-solo for comparable Stage-2 RSS")))
+        ((and (has (get br "vals") "mem.pc_lib_os.max_rss_kb")
+              (has (get hr "vals") "mem.pc_lib_os.max_rss_kb")
+              (not (equal (get br "pc-lib-os-solo") (get hr "pc-lib-os-solo"))))
+         (vec 2 nil nil nil nil nil
+              (cat "compare-reports: incompatible pc_lib_os_rss_solo ("
+                   (if (get br "pc-lib-os-solo") "solo" "legacy/parallel")
+                   " vs "
+                   (if (get hr "pc-lib-os-solo") "solo" "legacy/parallel")
+                   "); regenerate baseline on v3.0.8+ for comparable pc_lib_os RSS")))
         (t (let* ((bm (get br "vals"))
                   (hm (get hr "vals"))
                   (both-perf (and (get br "perf") (get hr "perf")))
