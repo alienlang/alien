@@ -54,7 +54,8 @@
     (pending-upd i64)
     (static-names (map str i64))
     (by-name (map str i64))
-    (by-pair (map str (map str i64))))
+    (by-pair (map str (map str i64)))
+    (indexed bool))
 
   ;; Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
   (data HpDecRes
@@ -640,7 +641,7 @@
   ;; Construct a fresh HPACK context with the given initial and protocol max dynamic table size (clamped >= 0).
   (def acr-h2-hpack-new ((max-table-size i64)) -> HpackCtx
     (let ((msz (if (fx< max-table-size 0) 0 max-table-size)))
-      (make-hpackctx (map) 0 0 0 msz msz (build-huff-table) -1 (hpack-index-names 61 (map)) (map) (map))))
+      (make-hpackctx (map) 0 0 0 msz msz (build-huff-table) -1 (hpack-index-names 61 (map)) (map) (map) nil)))
 
   ;; Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
   (def- hpack-unindex-pair ((bp (map str (map str i64))) (name str) (val str) (seq i64)) -> (map str (map str i64))
@@ -680,7 +681,7 @@
             (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
               (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) nm)
         (make-hpackctx tbl tail head sz nm (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
-          (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) bn bp))))
+          (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) bn bp (hpackctx-indexed ctx)))))
 
   ;; Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
   ;; queues the RFC 7541 Section 4.2 dynamic table size update for the next header block.
@@ -693,24 +694,48 @@
              (tail i64) (head i64) (sz i64))
             (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
               (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) eff-max)
-        (make-hpackctx tbl tail head sz eff-max pm (hpackctx-huff ctx) pend (hpackctx-static-names ctx) bn bp))))
+        (make-hpackctx tbl tail head sz eff-max pm (hpackctx-huff ctx) pend (hpackctx-static-names ctx) bn bp
+          (hpackctx-indexed ctx)))))
+
+  ;; Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path).
+  (def- hpack-reindex ((tbl (map i64 (pair str str))) (seq i64) (head i64)
+                       (bn (map str i64)) (bp (map str (map str i64))))
+      -> (pair (map str i64) (map str (map str i64)))
+    (if (fx>= seq head)
+      (cons bn bp)
+      (let* ((e (get tbl seq))
+             (nm (car e))
+             (vl (cdr e))
+             (vm (if (has bp nm) (get bp nm) (map))))
+        (hpack-reindex tbl (fx+ seq 1) head (put bn nm seq) (put bp nm (put vm vl seq))))))
 
   ;; Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
-  ;; idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+  ;; maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
+  ;; already-indexed contexts update incrementally without rebuilding.
   (def- hpack-insert ((ctx HpackCtx) (name str) (val str) (idx bool)) -> HpackCtx
-    (let ((esz (hpack-entry-size name val))
-          (msz (hpackctx-max-size ctx))
-          (pmsz (hpackctx-proto-max-size ctx))
-          (ht (hpackctx-huff ctx)))
+    (let* ((esz (hpack-entry-size name val))
+           (msz (hpackctx-max-size ctx))
+           (pmsz (hpackctx-proto-max-size ctx))
+           (ht (hpackctx-huff ctx))
+           (was-idx (hpackctx-indexed ctx))
+           (maint (or idx was-idx)))
       (if (fx> esz msz)
-        (make-hpackctx (map) 0 0 0 msz pmsz ht (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) (map) (map))
+        (make-hpackctx (map) 0 0 0 msz pmsz ht (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) (map) (map) was-idx)
         (bind ((tbl (map i64 (pair str str))) (bn (map str i64)) (bp (map str (map str i64)))
                (tail i64) (head i64) (sz i64))
-              (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
+              (hpack-evict (hpackctx-table ctx)
+                (if was-idx (hpackctx-by-name ctx) (map))
+                (if was-idx (hpackctx-by-pair ctx) (map))
                 (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) (fx- msz esz))
-          (let ((bp1 (if idx (put bp name (put (if (has bp name) (get bp name) (map)) val head)) bp)))
+          (let* ((rebuilt (if (and idx (not was-idx) (fx< tail head))
+                            (hpack-reindex tbl tail head (map) (map))
+                            (cons bn bp)))
+                 (bn0 (car rebuilt))
+                 (bp0 (cdr rebuilt))
+                 (bn1 (if maint (put bn0 name head) (map)))
+                 (bp1 (if maint (put bp0 name (put (if (has bp0 name) (get bp0 name) (map)) val head)) (map))))
             (make-hpackctx (put tbl head (cons name val)) tail (fx+ head 1) (fx+ sz esz) msz pmsz ht
-              (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) (if idx (put bn name head) bn) bp1))))))
+              (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) bn1 bp1 maint))))))
 
   ;; Look up 1-based HPACK index across static (1..61) and dynamic (62..) tables in O(1).
   (def- hpack-table-get ((ctx HpackCtx) (idx i64)) -> (? (pair str str))
@@ -735,24 +760,40 @@
           ((equal (cdr entry) val) idx)
           (t (hpack-static-exact name val (fx+ idx 1)))))))
 
-  ;; Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
-  (def- hpack-find-dynamic ((ctx HpackCtx) (name str) (val str) (first i64)) -> (pair i64 bool)
-    (let* ((head1 (fx- (hpackctx-head ctx) 1))
-           (bp (hpackctx-by-pair ctx))
+  ;; Rebuild reverse lookup maps once in O(N) when encoder-side lookup first touches an unindexed context.
+  (def- hpack-ensure-indexed ((ctx HpackCtx)) -> HpackCtx
+    (if (hpackctx-indexed ctx)
+      ctx
+      (let* ((tail (hpackctx-tail ctx))
+             (head (hpackctx-head ctx))
+             (rebuilt (if (fx< tail head)
+                        (hpack-reindex (hpackctx-table ctx) tail head (map) (map))
+                        (cons (map) (map)))))
+        (make-hpackctx (hpackctx-table ctx) tail head (hpackctx-size ctx)
+          (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
+          (hpackctx-pending-upd ctx) (hpackctx-static-names ctx)
+          (car rebuilt) (cdr rebuilt) t))))
+
+  ;; Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
+  ;; rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
+  (def- hpack-find-dynamic ((ctx HpackCtx) (name str) (val str) (first i64)) -> (values i64 bool HpackCtx)
+    (let* ((ctx1 (hpack-ensure-indexed ctx))
+           (head1 (fx- (hpackctx-head ctx1) 1))
+           (bp (hpackctx-by-pair ctx1))
            (pseq (if (has bp name) (get-or (get bp name) val -1) -1)))
       (cond
-        ((fx>= pseq 0) (cons (fx+ 62 (fx- head1 pseq)) t))
-        ((fx> first 0) (cons first nil))
+        ((fx>= pseq 0) (values (fx+ 62 (fx- head1 pseq)) t ctx1))
+        ((fx> first 0) (values first nil ctx1))
         (t
-         (let ((nseq (get-or (hpackctx-by-name ctx) name -1)))
-           (if (fx>= nseq 0) (cons (fx+ 62 (fx- head1 nseq)) nil) (cons 0 nil)))))))
+         (let ((nseq (get-or (hpackctx-by-name ctx1) name -1)))
+           (if (fx>= nseq 0) (values (fx+ 62 (fx- head1 nseq)) nil ctx1) (values 0 nil ctx1)))))))
 
-  ;; Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
-  (def- hpack-find ((ctx HpackCtx) (name str) (val str)) -> (pair i64 bool)
+  ;; Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx).
+  (def- hpack-find ((ctx HpackCtx) (name str) (val str)) -> (values i64 bool HpackCtx)
     (let* ((first (get-or (hpackctx-static-names ctx) name 0))
            (exact (if (fx= first 0) 0 (hpack-static-exact name val first))))
       (if (fx> exact 0)
-        (cons exact t)
+        (values exact t ctx)
         (hpack-find-dynamic ctx name val first))))
 
   ;; Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
@@ -762,7 +803,7 @@
         (cons hs (cons (acr-h2-hpack-int-encode (len hs) 128 7) acc))
         (cons s (cons (acr-h2-hpack-int-encode (len s) 0 7) acc)))))
 
-  ;; Encode header list sequentially, threading updated HpackCtx.
+  ;; Encode header list sequentially, threading updated (and indexed) HpackCtx.
   (def- hpack-encode-loop ((ctx HpackCtx) (hdrs (list (pair str str))) (use-huffman bool)
                            (acc (list str))) -> (pair str HpackCtx)
     (if (null hdrs)
@@ -770,23 +811,21 @@
       (let* ((h (car hdrs))
              (name (car h))
              (val (cdr h))
-             (found (hpack-find ctx name val))
-             (idx (car found))
-             (exact (cdr found))
              (ht (hpackctx-huff ctx)))
-        (cond
-          (exact
-           (let ((wire (acr-h2-hpack-int-encode idx 128 7)))
-             (hpack-encode-loop ctx (cdr hdrs) use-huffman (cons wire acc))))
-          ((fx> idx 0)
-           (let ((chunks (hpack-encode-str ht val use-huffman (cons (acr-h2-hpack-int-encode idx 64 6) acc)))
-                 (ctx1 (hpack-insert ctx name val t)))
-             (hpack-encode-loop ctx1 (cdr hdrs) use-huffman chunks)))
-          (t
-           (let* ((name-chunks (hpack-encode-str ht name use-huffman (cons (bytes-byte 64) acc)))
-                  (chunks (hpack-encode-str ht val use-huffman name-chunks))
-                  (ctx1 (hpack-insert ctx name val t)))
-             (hpack-encode-loop ctx1 (cdr hdrs) use-huffman chunks)))))))
+        (bind ((idx i64) (exact bool) (ctx0 HpackCtx)) (hpack-find ctx name val)
+          (cond
+            (exact
+             (let ((wire (acr-h2-hpack-int-encode idx 128 7)))
+               (hpack-encode-loop ctx0 (cdr hdrs) use-huffman (cons wire acc))))
+            ((fx> idx 0)
+             (let ((chunks (hpack-encode-str ht val use-huffman (cons (acr-h2-hpack-int-encode idx 64 6) acc)))
+                   (ctx1 (hpack-insert ctx0 name val t)))
+               (hpack-encode-loop ctx1 (cdr hdrs) use-huffman chunks)))
+            (t
+             (let* ((name-chunks (hpack-encode-str ht name use-huffman (cons (bytes-byte 64) acc)))
+                    (chunks (hpack-encode-str ht val use-huffman name-chunks))
+                    (ctx1 (hpack-insert ctx0 name val t)))
+               (hpack-encode-loop ctx1 (cdr hdrs) use-huffman chunks))))))))
 
   ;; Encode a list of (name . value) header pairs into an HPACK header block, returning (cons wire ctx).
   (def acr-h2-hpack-encode ((ctx HpackCtx) (headers (list (pair str str))) (use-huffman bool)) -> (pair str HpackCtx)
@@ -796,7 +835,7 @@
         (let ((ctx1 (make-hpackctx (hpackctx-table ctx) (hpackctx-tail ctx) (hpackctx-head ctx)
                       (hpackctx-size ctx) (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx)
                       (hpackctx-huff ctx) -1 (hpackctx-static-names ctx)
-                      (hpackctx-by-name ctx) (hpackctx-by-pair ctx))))
+                      (hpackctx-by-name ctx) (hpackctx-by-pair ctx) (hpackctx-indexed ctx))))
           (hpack-encode-loop ctx1 headers use-huffman
             (list (acr-h2-hpack-int-encode pend 32 5)))))))
 

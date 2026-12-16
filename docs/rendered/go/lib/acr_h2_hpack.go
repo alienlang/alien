@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (go) | 77 fns, 8 structs | 0 effectful]
 package acr_h2_hpack
 
 // Alien semantics helpers used below
@@ -9,6 +9,7 @@ type AlPair struct {
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -249,10 +250,11 @@ type HpackCtx struct {
 	StaticNames map[string]int64
 	ByName map[string]int64
 	ByPair map[string]map[string]int64
+	Indexed bool
 }
 
-func makeHpackctx(table map[int64]struct{ Head string; Tail string }, tail int64, head int64, size int64, maxSize int64, protoMaxSize int64, huff H2HuffTable, pendingUpd int64, staticNames map[string]int64, byName map[string]int64, byPair map[string]map[string]int64) HpackCtx {
-	return HpackCtx{Table: table, Tail: tail, Head: head, Size: size, MaxSize: maxSize, ProtoMaxSize: protoMaxSize, Huff: huff, PendingUpd: pendingUpd, StaticNames: staticNames, ByName: byName, ByPair: byPair}
+func makeHpackctx(table map[int64]struct{ Head string; Tail string }, tail int64, head int64, size int64, maxSize int64, protoMaxSize int64, huff H2HuffTable, pendingUpd int64, staticNames map[string]int64, byName map[string]int64, byPair map[string]map[string]int64, indexed bool) HpackCtx {
+	return HpackCtx{Table: table, Tail: tail, Head: head, Size: size, MaxSize: maxSize, ProtoMaxSize: protoMaxSize, Huff: huff, PendingUpd: pendingUpd, StaticNames: staticNames, ByName: byName, ByPair: byPair, Indexed: indexed}
 }
 
 // Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -1490,6 +1492,7 @@ func acrH2HpackNew(maxTableSize int64) HpackCtx {
 		hpackIndexNames(61, map[any]any{}),
 		map[any]any{},
 		map[any]any{},
+		nil,
 	)
 }
 
@@ -1561,6 +1564,7 @@ func acrH2HpackSetMaxSize(ctx HpackCtx, newMax int64) HpackCtx {
 		hpackctxStaticNames(ctx),
 		bn,
 		bp,
+		hpackctxIndexed(ctx),
 	)
 }
 
@@ -1592,17 +1596,41 @@ func acrH2HpackSetProtoMax(ctx HpackCtx, protoMax int64) HpackCtx {
 		hpackctxStaticNames(ctx),
 		bn,
 		bp,
+		hpackctxIndexed(ctx),
 	)
 }
 
+// Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path).
+// local
+func hpackReindex(tbl map[int64]struct{ Head string; Tail string }, seq int64, head int64, bn map[string]int64, bp map[string]map[string]int64) struct{ Head map[string]int64; Tail map[string]map[string]int64 } {
+	if (seq >= head) {
+		return struct{ Head map[string]int64; Tail map[string]map[string]int64 }{Head: bn, Tail: bp}
+	} else {
+		e := tbl[seq]
+		nm := alHead(e)
+		vl := alTail(e)
+		vm := func() any { if alHas(bp, nm) { return bp[nm] }; return map[any]any{} }()
+		return hpackReindex(
+			tbl,
+			alWrap((seq + 1)),
+			head,
+			alPut(bn, nm, seq),
+			alPut(bp, nm, alPut(vm, vl, seq)),
+		)
+	}
+}
+
 // Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
-// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+// maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
+// already-indexed contexts update incrementally without rebuilding.
 // local
 func hpackInsert(ctx HpackCtx, name string, val string, idx bool) HpackCtx {
 	esz := hpackEntrySize(name, val)
 	msz := hpackctxMaxSize(ctx)
 	pmsz := hpackctxProtoMaxSize(ctx)
 	ht := hpackctxHuff(ctx)
+	wasIdx := hpackctxIndexed(ctx)
+	maint := alOr(idx, func() any { return wasIdx })
 	if (esz > msz) {
 		return makeHpackctx(
 			map[any]any{},
@@ -1616,18 +1644,23 @@ func hpackInsert(ctx HpackCtx, name string, val string, idx bool) HpackCtx {
 			hpackctxStaticNames(ctx),
 			map[any]any{},
 			map[any]any{},
+			wasIdx,
 		)
 	} else {
 		tbl, bn, bp, tail, head, sz := hpackEvict(
 	hpackctxTable(ctx),
-	hpackctxByName(ctx),
-	hpackctxByPair(ctx),
+	func() any { if alTruthy(wasIdx) { return hpackctxByName(ctx) }; return map[any]any{} }(),
+	func() any { if alTruthy(wasIdx) { return hpackctxByPair(ctx) }; return map[any]any{} }(),
 	hpackctxTail(ctx),
 	hpackctxHead(ctx),
 	hpackctxSize(ctx),
 	alWrap((msz - esz)),
 )
-		bp1 := func() any { if alTruthy(idx) { return alPut(bp, name, alPut(func() any { if alHas(bp, name) { return alGet(bp, name) }; return map[any]any{} }(), val, head)) }; return bp }()
+		rebuilt := func() any { if (alTruthy(idx) && (!alTruthy(wasIdx)) && (tail < head)) { return hpackReindex(tbl, tail, head, map[any]any{}, map[any]any{}) }; return alCons(bn, bp) }()
+		bn0 := alHead(rebuilt)
+		bp0 := alTail(rebuilt)
+		bn1 := func() any { if alTruthy(maint) { return alPut(bn0, name, head) }; return map[any]any{} }()
+		bp1 := func() any { if alTruthy(maint) { return alPut(bp0, name, alPut(func() any { if alHas(bp0, name) { return alGet(bp0, name) }; return map[any]any{} }(), val, head)) }; return map[any]any{} }()
 		return makeHpackctx(
 			alPut(tbl, head, alCons(name, val)),
 			tail,
@@ -1638,8 +1671,9 @@ func hpackInsert(ctx HpackCtx, name string, val string, idx bool) HpackCtx {
 			ht,
 			hpackctxPendingUpd(ctx),
 			hpackctxStaticNames(ctx),
-			func() any { if alTruthy(idx) { return alPut(bn, name, head) }; return bn }(),
+			bn1,
 			bp1,
+			maint,
 		)
 	}
 }
@@ -1680,33 +1714,61 @@ func hpackStaticExact(name string, val string, idx int64) int64 {
 	}
 }
 
-// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
+// Rebuild reverse lookup maps once in O(N) when encoder-side lookup first touches an unindexed context.
 // local
-func hpackFindDynamic(ctx HpackCtx, name string, val string, first int64) struct{ Head int64; Tail bool } {
-	head1 := alWrap((hpackctxHead(ctx) - 1))
-	bp := hpackctxByPair(ctx)
+func hpackEnsureIndexed(ctx HpackCtx) HpackCtx {
+	if alTruthy(hpackctxIndexed(ctx)) {
+		return ctx
+	} else {
+		tail := hpackctxTail(ctx)
+		head := hpackctxHead(ctx)
+		rebuilt := func() any { if (tail < head) { return hpackReindex(hpackctxTable(ctx), tail, head, map[any]any{}, map[any]any{}) }; return alCons(map[any]any{}, map[any]any{}) }()
+		return makeHpackctx(
+			hpackctxTable(ctx),
+			tail,
+			head,
+			hpackctxSize(ctx),
+			hpackctxMaxSize(ctx),
+			hpackctxProtoMaxSize(ctx),
+			hpackctxHuff(ctx),
+			hpackctxPendingUpd(ctx),
+			hpackctxStaticNames(ctx),
+			alHead(rebuilt),
+			alTail(rebuilt),
+			true,
+		)
+	}
+}
+
+// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
+// rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
+// local
+func hpackFindDynamic(ctx HpackCtx, name string, val string, first int64) (int64, bool, HpackCtx) {
+	ctx1 := hpackEnsureIndexed(ctx)
+	head1 := alWrap((hpackctxHead(ctx1) - 1))
+	bp := hpackctxByPair(ctx1)
 	pseq := func() any { if alHas(bp, name) { return alMapGetOr(alGet(bp, name), val, -1) }; return -1 }()
 	if (pseq >= 0) {
-		return struct{ Head int64; Tail bool }{Head: alWrap((62 + alWrap((head1 - pseq)))), Tail: true}
+		return alWrap((62 + alWrap((head1 - pseq)))), true, ctx1
 	} else if (first > 0) {
-		return struct{ Head int64; Tail bool }{Head: first, Tail: nil}
+		return first, nil, ctx1
 	} else {
-		nseq := alMapGetOr(hpackctxByName(ctx), name, -1)
+		nseq := alMapGetOr(hpackctxByName(ctx1), name, -1)
 		if (nseq >= 0) {
-			return struct{ Head int64; Tail bool }{Head: alWrap((62 + alWrap((head1 - nseq)))), Tail: nil}
+			return alWrap((62 + alWrap((head1 - nseq)))), nil, ctx1
 		} else {
-			return struct{ Head int64; Tail bool }{Head: 0, Tail: nil}
+			return 0, nil, ctx1
 		}
 	}
 }
 
-// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
+// Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx).
 // local
-func hpackFind(ctx HpackCtx, name string, val string) struct{ Head int64; Tail bool } {
+func hpackFind(ctx HpackCtx, name string, val string) (int64, bool, HpackCtx) {
 	first := alMapGetOr(hpackctxStaticNames(ctx), name, 0)
 	exact := func() any { if (first == 0) { return 0 }; return hpackStaticExact(name, val, first) }()
 	if (exact > 0) {
-		return struct{ Head int64; Tail bool }{Head: exact, Tail: true}
+		return exact, true, ctx
 	} else {
 		return hpackFindDynamic(ctx, name, val, first)
 	}
@@ -1723,7 +1785,7 @@ func hpackEncodeStr(ht H2HuffTable, s string, useHuffman bool, acc []string) []s
 	}
 }
 
-// Encode header list sequentially, threading updated HpackCtx.
+// Encode header list sequentially, threading updated (and indexed) HpackCtx.
 // local
 func hpackEncodeLoop(ctx HpackCtx, hdrs []struct{ Head string; Tail string }, useHuffman bool, acc []string) struct{ Head string; Tail HpackCtx } {
 	if (hdrs == nil) {
@@ -1732,21 +1794,19 @@ func hpackEncodeLoop(ctx HpackCtx, hdrs []struct{ Head string; Tail string }, us
 		h := alHead(hdrs)
 		name := alHead(h)
 		val := alTail(h)
-		found := hpackFind(ctx, name, val)
-		idx := alHead(found)
-		exact := alTail(found)
 		ht := hpackctxHuff(ctx)
+		idx, exact, ctx0 := hpackFind(ctx, name, val)
 		if alTruthy(exact) {
 			wire := acrH2HpackIntEncode(idx, 128, 7)
-			return hpackEncodeLoop(ctx, alTail(hdrs), useHuffman, alCons(wire, acc))
+			return hpackEncodeLoop(ctx0, alTail(hdrs), useHuffman, alCons(wire, acc))
 		} else if (idx > 0) {
 			chunks := hpackEncodeStr(ht, val, useHuffman, alCons(acrH2HpackIntEncode(idx, 64, 6), acc))
-			ctx1 := hpackInsert(ctx, name, val, true)
+			ctx1 := hpackInsert(ctx0, name, val, true)
 			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, chunks)
 		} else {
 			nameChunks := hpackEncodeStr(ht, name, useHuffman, alCons(bytesByte(64), acc))
 			chunks := hpackEncodeStr(ht, val, useHuffman, nameChunks)
-			ctx1 := hpackInsert(ctx, name, val, true)
+			ctx1 := hpackInsert(ctx0, name, val, true)
 			return hpackEncodeLoop(ctx1, alTail(hdrs), useHuffman, chunks)
 		}
 	}
@@ -1770,6 +1830,7 @@ func acrH2HpackEncode(ctx HpackCtx, headers []struct{ Head string; Tail string }
 			hpackctxStaticNames(ctx),
 			hpackctxByName(ctx),
 			hpackctxByPair(ctx),
+			hpackctxIndexed(ctx),
 		)
 		return hpackEncodeLoop(ctx1, headers, useHuffman, []any{acrH2HpackIntEncode(pend, 32, 5)})
 	}

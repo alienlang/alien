@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (js) | 77 fns, 8 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -92,7 +92,7 @@ function AcrH2Hpack__HpackStrErr(detail) { return { tag: "AcrH2Hpack__HpackStrEr
  * with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
  */
 class AcrH2Hpack__HpackCtx {
-  constructor(table, tail, head, size, maxSize, protoMaxSize, huff, pendingUpd, staticNames, byName, byPair) {
+  constructor(table, tail, head, size, maxSize, protoMaxSize, huff, pendingUpd, staticNames, byName, byPair, indexed) {
     this.table = table;
     this.tail = tail;
     this.head = head;
@@ -104,6 +104,7 @@ class AcrH2Hpack__HpackCtx {
     this.staticNames = staticNames;
     this.byName = byName;
     this.byPair = byPair;
+    this.indexed = indexed;
     Object.freeze(this);
   }
 }
@@ -1144,7 +1145,8 @@ function acr_h2_hpack__acrH2HpackNew(maxTableSize) {
     -1n,
     acr_h2_hpack__hpackIndexNames(61n, new Map()),
     new Map(),
-    new Map()
+    new Map(),
+    null
   );
 }
 
@@ -1212,7 +1214,8 @@ function acr_h2_hpack__acrH2HpackSetMaxSize(ctx, newMax) {
     acr_h2_hpack__hpackctxPendingUpd(ctx),
     acr_h2_hpack__hpackctxStaticNames(ctx),
     bn,
-    bp
+    bp,
+    acr_h2_hpack__hpackctxIndexed(ctx)
   );
 }
 
@@ -1238,13 +1241,30 @@ function acr_h2_hpack__acrH2HpackSetProtoMax(ctx, protoMax) {
     pend,
     acr_h2_hpack__hpackctxStaticNames(ctx),
     bn,
-    bp
+    bp,
+    acr_h2_hpack__hpackctxIndexed(ctx)
   );
+}
+
+/** Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path). */
+// local
+/** @param {ReadonlyMap<bigint, [string, string]>} tbl @param {bigint} seq @param {bigint} head_2 @param {ReadonlyMap<string, bigint>} bn @param {ReadonlyMap<string, ReadonlyMap<string, bigint>>} bp @returns {[ReadonlyMap<string, bigint>, ReadonlyMap<string, ReadonlyMap<string, bigint>>]} */
+function acr_h2_hpack__hpackReindex(tbl, seq, head_2, bn, bp) {
+  if ((seq >= head_2)) {
+    return cons(bn, bp);
+  } else {
+    const e = (tbl.get(seq) ?? null);
+    const nm = head(e);
+    const vl = tail(e);
+    const vm = (bp.has(nm) ? (bp.get(nm) ?? null) : new Map());
+    return acr_h2_hpack__hpackReindex(tbl, al_wrap((seq + 1n)), head_2, mapPut(bn, nm, seq), mapPut(bp, nm, mapPut(vm, vl, seq)));
+  }
 }
 
 /**
  * Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
- * idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+ * maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
+ * already-indexed contexts update incrementally without rebuilding.
  */
 // local
 /** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @param {boolean} idx @returns {AcrH2Hpack__HpackCtx} */
@@ -1253,6 +1273,8 @@ function acr_h2_hpack__hpackInsert(ctx, name, val, idx) {
   const msz = acr_h2_hpack__hpackctxMaxSize(ctx);
   const pmsz = acr_h2_hpack__hpackctxProtoMaxSize(ctx);
   const ht = acr_h2_hpack__hpackctxHuff(ctx);
+  const wasIdx = acr_h2_hpack__hpackctxIndexed(ctx);
+  const maint = (al_truthy(idx) ? idx : wasIdx);
   if ((esz > msz)) {
     return acr_h2_hpack__makeHpackctx(
       new Map(),
@@ -1265,14 +1287,23 @@ function acr_h2_hpack__hpackInsert(ctx, name, val, idx) {
       acr_h2_hpack__hpackctxPendingUpd(ctx),
       acr_h2_hpack__hpackctxStaticNames(ctx),
       new Map(),
-      new Map()
+      new Map(),
+      wasIdx
     );
   } else {
-    const [tbl, bn, bp, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), acr_h2_hpack__hpackctxByName(ctx), acr_h2_hpack__hpackctxByPair(ctx), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), al_wrap((msz - esz)));
+    const [tbl, bn, bp, tail_2, head_2, sz] = acr_h2_hpack__hpackEvict(acr_h2_hpack__hpackctxTable(ctx), (al_truthy(wasIdx) ? acr_h2_hpack__hpackctxByName(ctx) : new Map()), (al_truthy(wasIdx) ? acr_h2_hpack__hpackctxByPair(ctx) : new Map()), acr_h2_hpack__hpackctxTail(ctx), acr_h2_hpack__hpackctxHead(ctx), acr_h2_hpack__hpackctxSize(ctx), al_wrap((msz - esz)));
+    const rebuilt = (
+      (al_truthy(idx) && (!al_truthy(wasIdx)) && (tail_2 < head_2))
+        ? acr_h2_hpack__hpackReindex(tbl, tail_2, head_2, new Map(), new Map())
+        : cons(bn, bp)
+    );
+    const bn0 = head(rebuilt);
+    const bp0 = tail(rebuilt);
+    const bn1 = (al_truthy(maint) ? mapPut(bn0, name, head_2) : new Map());
     const bp1 = (
-      al_truthy(idx)
-        ? mapPut(bp, name, mapPut((bp.has(name) ? (bp.get(name) ?? null) : new Map()), val, head_2))
-        : bp
+      al_truthy(maint)
+        ? mapPut(bp0, name, mapPut((bp0.has(name) ? (bp0.get(name) ?? null) : new Map()), val, head_2))
+        : new Map()
     );
     return acr_h2_hpack__makeHpackctx(
       mapPut(tbl, head_2, cons(name, val)),
@@ -1284,8 +1315,9 @@ function acr_h2_hpack__hpackInsert(ctx, name, val, idx) {
       ht,
       acr_h2_hpack__hpackctxPendingUpd(ctx),
       acr_h2_hpack__hpackctxStaticNames(ctx),
-      (al_truthy(idx) ? mapPut(bn, name, head_2) : bn),
-      bp1
+      bn1,
+      bp1,
+      maint
     );
   }
 }
@@ -1328,35 +1360,70 @@ function acr_h2_hpack__hpackStaticExact(name, val, idx) {
   }
 }
 
-/** Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first. */
+/** Rebuild reverse lookup maps once in O(N) when encoder-side lookup first touches an unindexed context. */
 // local
-/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @param {bigint} first @returns {[bigint, boolean]} */
+/** @param {AcrH2Hpack__HpackCtx} ctx @returns {AcrH2Hpack__HpackCtx} */
+function acr_h2_hpack__hpackEnsureIndexed(ctx) {
+  if (al_truthy(acr_h2_hpack__hpackctxIndexed(ctx))) {
+    return ctx;
+  } else {
+    const tail_2 = acr_h2_hpack__hpackctxTail(ctx);
+    const head_2 = acr_h2_hpack__hpackctxHead(ctx);
+    const rebuilt = (
+      (tail_2 < head_2)
+        ? acr_h2_hpack__hpackReindex(acr_h2_hpack__hpackctxTable(ctx), tail_2, head_2, new Map(), new Map())
+        : cons(new Map(), new Map())
+    );
+    return acr_h2_hpack__makeHpackctx(
+      acr_h2_hpack__hpackctxTable(ctx),
+      tail_2,
+      head_2,
+      acr_h2_hpack__hpackctxSize(ctx),
+      acr_h2_hpack__hpackctxMaxSize(ctx),
+      acr_h2_hpack__hpackctxProtoMaxSize(ctx),
+      acr_h2_hpack__hpackctxHuff(ctx),
+      acr_h2_hpack__hpackctxPendingUpd(ctx),
+      acr_h2_hpack__hpackctxStaticNames(ctx),
+      head(rebuilt),
+      tail(rebuilt),
+      true
+    );
+  }
+}
+
+/**
+ * Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
+ * rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
+ */
+// local
+/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @param {bigint} first @returns {[bigint, boolean, AcrH2Hpack__HpackCtx]} */
 function acr_h2_hpack__hpackFindDynamic(ctx, name, val, first) {
-  const head1 = al_wrap((acr_h2_hpack__hpackctxHead(ctx) - 1n));
-  const bp = acr_h2_hpack__hpackctxByPair(ctx);
+  const ctx1 = acr_h2_hpack__hpackEnsureIndexed(ctx);
+  const head1 = al_wrap((acr_h2_hpack__hpackctxHead(ctx1) - 1n));
+  const bp = acr_h2_hpack__hpackctxByPair(ctx1);
   const pseq = (bp.has(name) ? al_map_get_or((bp.get(name) ?? null), val, -1n) : -1n);
   if ((pseq >= 0n)) {
-    return cons(al_wrap((62n + al_wrap((head1 - pseq)))), true);
+    return [al_wrap((62n + al_wrap((head1 - pseq)))), true, ctx1];
   } else if ((first > 0n)) {
-    return cons(first, null);
+    return [first, null, ctx1];
   } else {
-    const nseq = al_map_get_or(acr_h2_hpack__hpackctxByName(ctx), name, -1n);
+    const nseq = al_map_get_or(acr_h2_hpack__hpackctxByName(ctx1), name, -1n);
     if ((nseq >= 0n)) {
-      return cons(al_wrap((62n + al_wrap((head1 - nseq)))), null);
+      return [al_wrap((62n + al_wrap((head1 - nseq)))), null, ctx1];
     } else {
-      return cons(0n, null);
+      return [0n, null, ctx1];
     }
   }
 }
 
-/** Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p). */
+/** Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx). */
 // local
-/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @returns {[bigint, boolean]} */
+/** @param {AcrH2Hpack__HpackCtx} ctx @param {string} name @param {string} val @returns {[bigint, boolean, AcrH2Hpack__HpackCtx]} */
 function acr_h2_hpack__hpackFind(ctx, name, val) {
   const first = al_map_get_or(acr_h2_hpack__hpackctxStaticNames(ctx), name, 0n);
   const exact = ((first === 0n) ? 0n : acr_h2_hpack__hpackStaticExact(name, val, first));
   if ((exact > 0n)) {
-    return cons(exact, true);
+    return [exact, true, ctx];
   } else {
     return acr_h2_hpack__hpackFindDynamic(ctx, name, val, first);
   }
@@ -1374,7 +1441,7 @@ function acr_h2_hpack__hpackEncodeStr(ht, s, useHuffman, acc) {
   }
 }
 
-/** Encode header list sequentially, threading updated HpackCtx. */
+/** Encode header list sequentially, threading updated (and indexed) HpackCtx. */
 // local
 /** @param {AcrH2Hpack__HpackCtx} ctx @param {readonly [string, string][]} hdrs @param {boolean} useHuffman @param {readonly string[]} acc @returns {[string, AcrH2Hpack__HpackCtx]} */
 function acr_h2_hpack__hpackEncodeLoop(ctx, hdrs, useHuffman, acc) {
@@ -1384,21 +1451,19 @@ function acr_h2_hpack__hpackEncodeLoop(ctx, hdrs, useHuffman, acc) {
     const h = head(hdrs);
     const name = head(h);
     const val = tail(h);
-    const found = acr_h2_hpack__hpackFind(ctx, name, val);
-    const idx = head(found);
-    const exact = tail(found);
     const ht = acr_h2_hpack__hpackctxHuff(ctx);
+    const [idx, exact, ctx0] = acr_h2_hpack__hpackFind(ctx, name, val);
     if (al_truthy(exact)) {
       const wire = acr_h2_hpack__acrH2HpackIntEncode(idx, 128n, 7n);
-      return acr_h2_hpack__hpackEncodeLoop(ctx, tail(hdrs), useHuffman, cons(wire, acc));
+      return acr_h2_hpack__hpackEncodeLoop(ctx0, tail(hdrs), useHuffman, cons(wire, acc));
     } else if ((idx > 0n)) {
       const chunks = acr_h2_hpack__hpackEncodeStr(ht, val, useHuffman, cons(acr_h2_hpack__acrH2HpackIntEncode(idx, 64n, 6n), acc));
-      const ctx1 = acr_h2_hpack__hpackInsert(ctx, name, val, true);
+      const ctx1 = acr_h2_hpack__hpackInsert(ctx0, name, val, true);
       return acr_h2_hpack__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, chunks);
     } else {
       const nameChunks = acr_h2_hpack__hpackEncodeStr(ht, name, useHuffman, cons(bytesByte(64n), acc));
       const chunks = acr_h2_hpack__hpackEncodeStr(ht, val, useHuffman, nameChunks);
-      const ctx1 = acr_h2_hpack__hpackInsert(ctx, name, val, true);
+      const ctx1 = acr_h2_hpack__hpackInsert(ctx0, name, val, true);
       return acr_h2_hpack__hpackEncodeLoop(ctx1, tail(hdrs), useHuffman, chunks);
     }
   }
@@ -1422,7 +1487,8 @@ function acr_h2_hpack__acrH2HpackEncode(ctx, headers, useHuffman) {
       -1n,
       acr_h2_hpack__hpackctxStaticNames(ctx),
       acr_h2_hpack__hpackctxByName(ctx),
-      acr_h2_hpack__hpackctxByPair(ctx)
+      acr_h2_hpack__hpackctxByPair(ctx),
+      acr_h2_hpack__hpackctxIndexed(ctx)
     );
     return acr_h2_hpack__hpackEncodeLoop(ctx1, headers, useHuffman, [acr_h2_hpack__acrH2HpackIntEncode(pend, 32n, 5n)]);
   }
