@@ -3710,13 +3710,16 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                             "while",
                             ["<", "k", 2048],
                             [
-                                "if",
+                                "let*",
                                 [
-                                    "u>",
-                                    ["shr", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 6144, ["shl", "k", 2]]]], 16],
-                                    10
+                                    ["w", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 6144, ["shl", "k", 2]]]]],
+                                    ["nb", "i64", ["shr", "w", 16]]
                                 ],
-                                ["set!", "ok", 0]
+                                [
+                                    "if",
+                                    ["or", ["u>", "nb", 10], ["!=", ["shr", ["and", "w", 65535], "nb"], 0]],
+                                    ["set!", "ok", 0]
+                                ]
                             ],
                             ["set!", "k", ["+", "k", 1]]
                         ],
@@ -3725,9 +3728,23 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                             "while",
                             ["<", "k", 512],
                             [
-                                "if",
-                                ["u>", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 14340, ["shl", "k", 3]]]], 26],
-                                ["set!", "ok", 0]
+                                "let*",
+                                [
+                                    ["off", "i64", ["+", 14336, ["shl", "k", 3]]],
+                                    ["c", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], "off"]]],
+                                    ["tl", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", "off", 4]]]],
+                                    ["nb", "i64", ["and", "k", 15]]
+                                ],
+                                [
+                                    "if",
+                                    [
+                                        "or",
+                                        ["u>", "tl", 26],
+                                        ["and", ["<=", "nb", 10], ["<", "tl", "nb"]],
+                                        ["!=", ["shr", "c", "tl"], 0]
+                                    ],
+                                    ["set!", "ok", 0]
+                                ]
                             ],
                             ["set!", "k", ["+", "k", 1]]
                         ],
@@ -3736,9 +3753,23 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                             "while",
                             ["<", "k", 32],
                             [
-                                "if",
-                                ["u>", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", 1796, ["shl", "k", 3]]]], 27],
-                                ["set!", "ok", 0]
+                                "let*",
+                                [
+                                    ["off", "i64", ["+", 1792, ["shl", "k", 3]]],
+                                    ["c", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], "off"]]],
+                                    ["tl", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "pp"], ["+", "off", 4]]]],
+                                    ["cat", "i64", ["and", "k", 15]]
+                                ],
+                                [
+                                    "if",
+                                    [
+                                        "or",
+                                        ["u>", "tl", 27],
+                                        ["and", ["<=", "cat", 11], ["<", "tl", "cat"]],
+                                        ["!=", ["shr", "c", "tl"], 0]
+                                    ],
+                                    ["set!", "ok", 0]
+                                ]
                             ],
                             ["set!", "k", ["+", "k", 1]]
                         ]
