@@ -160,7 +160,9 @@ Do not modify input files while a reader is open.
   - *Alien-ML (`ml`)*:
     - Active GPU stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, Hopper `sm_90a` WGMMA+TMA FA3, Blackwell `sm_100`/`sm_103` native `tcgen05` FlashAttention-4 (BF16 fwd/bwd + E4M3 FP8 fwd, disable via `ALIEN_ML_FA4_SM100=0`), cuBLASLt FP4/FP8, NVSwitch-5 `multimem` one-shot collectives, GPU PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
     - AVX-512F/BF16/VNNI CPU microkernels (`140/144` Genoa scale CPU wins, `53/7/0` A100-80GB Llama-3 inference), plus full LLM serving and closed-loop online RLVR.
-    - Single-GPU A100-80GB LLM pre-training (`bench/ml/results_a100_train.json`) is a parity-verified **8/8 win** against PyTorch `2.15.0+cu132` (`torch.compile max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW): `gpt-f32` wins at `126.48 ms` (`1.009x`, `83.1%` MFU, `3/3` exact FP32 reps PASS) and all 7 BF16 cells win at **`1.089x-1.262x`** (`21/21` BF16 reps passing closed-loop, FP64-gold, matched-state step-5, grad-norm self-consistency, and FP64 AdamW self-consistency parity).
+    - Single-GPU A100-80GB LLM pre-training (`bench/ml/results_a100_train.json`): **1.053x-1.262x** faster across all 8 cells (**8/8** parity-verified wins vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
+      - **`gpt-f32` (`EFFICIENT_ATTENTION` SDPA):** **1.053x** faster (`123.55 ms`, `85.1%` MFU vs same-host PyTorch `2.8.0+cu128` `130.05 ms`; `1.033x` vs retained PyTorch `2.15`, `3/3` exact FP32 reps PASS).
+      - **7 retained BF16 cells (vs PyTorch `2.15.0+cu132`, FlashAttention-2):** **`1.089x-1.262x`** faster (`21/21` BF16 reps passing closed-loop, FP64-gold, matched-state step-5, and FP64 AdamW parity).
     - 4xB300 shared-weight CP=4 + DP=4 BF16 training passes strict loss (`<= 1%`) and grad-norm (`<= 5%`) parity.
     - Multi-node IB RDMA remains open work (Hopper `sm_90a` WGMMA+TMA, Blackwell `sm_100`/`sm_103` `tcgen05` FA4 + FP4 + `multimem`, 4-stage SW128 RecSys pipeline, and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln`, `ext/ml/rt_cuda_flash_fa4_sm100.h`, `lib/ml/cuda_recsys_sm90a_pipe.aln`, and `lib/ml/cuda_fp8_lt.aln`).
 
@@ -2108,8 +2110,8 @@ On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per 
     - Narrowest 4 JAX margins: **1.034x-1.045x**
     - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
 - **Parity & leak gate**: **7/7** parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`), `active_handles == 0` on every run. See the full 60-cell breakdown in [`docs/benchmarks.md`](benchmarks.md#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard).
-- **Single-GPU A100-80GB LLM pre-training scorecard ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW)**:
-  - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`, update rel-L2 `<= 5.3e-4`).
+- **Single-GPU A100-80GB LLM pre-training scorecard ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `1.053x-1.262x` faster across all 8 cells, `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW; `EFFICIENT_ATTENTION` on FP32, FA2 on BF16)**:
+  - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS vs same-host PyTorch `2.8.0+cu128`):** **123.55 ms** (`85.1%` MFU) vs `130.05 ms` (**1.053x**; `1.033x` vs retained PyTorch `2.15`, step-1 FP64-gold rel-L2 `2.09e-6` vs PyTorch `2.78e-6`, 5-step grad cosine `> 0.99999999`, gnorm self-consistency `<= 2.9e-7`).
   - **`gpt-bf16`:** **15.55 ms** (`42.3%` MFU) vs `16.94 ms` (**1.089x**).
   - **`350m-b4`:** **36.46 ms** (`38.2%` MFU) vs `41.75 ms` (**1.145x**).
   - **`350m-b8`:** **62.27 ms** (`44.7%` MFU) vs `68.34 ms` (**1.097x**).
