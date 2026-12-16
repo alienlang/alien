@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 57 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 58 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_ffi_sub/2, xa_air_rt_sub_rows/4, xa_air_rt_pal_ffi_expand/1, xa_air_rt_pal_ffi_routines/0, xa_air_rt_pal_ffi_routines_lazy/0, xa_air_rt_pal_ffi_bmi2_nonx64_stubs/0, xa_air_rt_pal_ffi_scan_routines/0, xa_air_rt_pal_ffi_scan_routines_lazy/0]).
 
@@ -2908,7 +2908,17 @@ xa_air_rt_pal_ffi_dot_and_allocation() ->
         [
             'let',
             [[n, i64, [call, "rt_ffi_val_to_i64", nv]]],
-            ['if', ['or', ['<=', n, 0], ['u>', n, 268435456]], '__oob__'],
+            ['if', ['or', ['<=', n, 0], ['u>', n, 1073741824]], '__oob__'],
+            [
+                'if',
+                ['<=', n, 1024],
+                [
+                    'let',
+                    [[m, i64, [call, "rt_ffi_slab_alloc", n]]],
+                    ['if', ['==', m, 0], [progn, ['call-void', "rt_gc_oom"], [ret, [nil]]]],
+                    [tailcall, "rt_ffi_u64_to_val", m]
+                ]
+            ],
             [
                 'let*',
                 [[sz, i64, ['and', ['+', n, 4095], -4096]], [m, i64, [call, "rt_pal_mmap_anon", sz]]],
@@ -2929,7 +2939,18 @@ xa_air_rt_pal_ffi_dot_and_allocation() ->
             'let*',
             [[p, i64, [call, "rt_ffi_val_to_u64", pv]], [n, i64, [call, "rt_ffi_val_to_i64", nv]]],
             ['if', ['==', p, 0], '__nul__'],
-            ['if', ['or', ['<=', n, 0], ['u>', n, 268435456]], '__oob__'],
+            ['if', ['or', ['<=', n, 0], ['u>', n, 1073741824]], '__oob__'],
+            [
+                'if',
+                ['and', ['<=', n, 1024], ['!=', ['and', p, 4095], 0]],
+                [
+                    progn,
+                    [call, "rt_ffi_ptr_add_raw", p, n],
+                    ['if', ['==', [call, "rt_ffi_slab_free", p, n], 0], '__oob__'],
+                    [ret, [nil]]
+                ]
+            ],
+            ['if', ['!=', ['and', p, 4095], 0], '__oob__'],
             [
                 'let',
                 [[sz, i64, ['and', ['+', n, 4095], -4096]]],
@@ -3098,27 +3119,363 @@ xa_air_rt_pal_ffi_state() ->
 %% past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
 %% air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
 %% and the scalar marshalers only compute, compare or convert integers and floats.
+%% 4 KiB sub-page slab allocator for `rt_ffi_alloc_buf` / `rt_ffi_free_buf` (7 power-of-2 classes: 16..1024 B).
+%% Header at slab+0..95 (32B-aligned): +0 magic, +8 class_idx, +16 live_cnt, +24 free_head, +32 prev, +40 next,
+%% +48 bump_off (init 96), +56 in_list, +64..95 256-bit live-slot bitmap (O(1) double-free detection).
+% local
+xa_air_rt_pal_ffi_slab_routines() ->
+    [
+        [
+            routine,
+            "rt_ffi_slab_state",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc', noinline],
+            [ret, ['val->i64', [data, "rt_d_ffi_slab_state"]]]
+        ],
+        [
+            routine,
+            "rt_ffi_slab_lock_acq",
+            [[st, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[lp, ptr, ['i64->ptr', st]]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    ['let-mv', [[old, i64], [ok, b1]], [cas, i64, lp, 0, 0, 1], ['if', ok, [break]]],
+                    ['spin-hint']
+                ]
+            ],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_ffi_slab_alloc",
+            [[n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [c, i64, 0],
+                    [csz, i64, 16],
+                    [st, i64, [call, "rt_ffi_slab_state"]],
+                    [heads, i64, ['+', st, 8]],
+                    [empties, i64, ['+', st, 64]],
+                    [lp, ptr, ['i64->ptr', st]]
+                ],
+                [while, ['<', csz, n], ['set!', csz, [shl, csz, 1]], ['set!', c, ['+', c, 1]]],
+                [
+                    'let',
+                    [[coff, i64, [shl, c, 3]], [sh, i64, ['+', c, 4]], [res, i64, 0], [need_z, i64, 0]],
+                    ['call-void', "rt_ffi_slab_lock_acq", st],
+                    [
+                        'let',
+                        [[slab, i64, [load, i64, ['i64->ptr', ['+', heads, coff]], 0]]],
+                        [
+                            'if',
+                            ['==', slab, 0],
+                            [
+                                'let',
+                                [[es, i64, [load, i64, ['i64->ptr', ['+', empties, coff]], 0]]],
+                                [
+                                    'if',
+                                    ['!=', es, 0],
+                                    [
+                                        progn,
+                                        [store, i64, ['i64->ptr', ['+', empties, coff]], 0, 0],
+                                        [store, i64, ['i64->ptr', ['+', es, 32]], 0, 0],
+                                        [store, i64, ['i64->ptr', ['+', es, 40]], 0, 0],
+                                        [store, i64, ['i64->ptr', ['+', es, 56]], 0, 1],
+                                        [store, i64, ['i64->ptr', ['+', heads, coff]], 0, es],
+                                        ['set!', slab, es]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['!=', slab, 0],
+                            [
+                                'let*',
+                                [[sp, ptr, ['i64->ptr', slab]], [fh, i64, [load, i64, sp, 24]], [bo, i64, [load, i64, sp, 48]]],
+                                [
+                                    'if',
+                                    ['!=', fh, 0],
+                                    [
+                                        progn,
+                                        ['set!', res, fh],
+                                        ['set!', need_z, 1],
+                                        ['set!', fh, [load, i64, ['i64->ptr', fh], 0]],
+                                        [store, i64, sp, 24, fh]
+                                    ],
+                                    [progn, ['set!', res, ['+', slab, bo]], ['set!', bo, ['+', bo, csz]], [store, i64, sp, 48, bo]]
+                                ],
+                                [
+                                    'let*',
+                                    [
+                                        [idx, i64, [shr, ['-', ['-', res, slab], 96], sh]],
+                                        [bptr, ptr, ['i64->ptr', ['+', slab, 64, [shl, [shr, idx, 6], 3]]]],
+                                        [bit, i64, [shl, 1, ['and', idx, 63]]]
+                                    ],
+                                    [store, i64, bptr, 0, ['or', [load, i64, bptr, 0], bit]]
+                                ],
+                                [store, i64, sp, 16, ['+', [load, i64, sp, 16], 1]],
+                                [
+                                    'if',
+                                    ['and', ['==', fh, 0], ['>', ['+', bo, csz], 4096]],
+                                    [
+                                        'let',
+                                        [[nx, i64, [load, i64, sp, 40]]],
+                                        [store, i64, ['i64->ptr', ['+', heads, coff]], 0, nx],
+                                        ['if', ['!=', nx, 0], [store, i64, ['i64->ptr', ['+', nx, 32]], 0, 0]],
+                                        [store, i64, sp, 32, 0],
+                                        [store, i64, sp, 40, 0],
+                                        [store, i64, sp, 56, 0]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['store-rel', i64, lp, 0, 0],
+                    [
+                        'if',
+                        ['!=', res, 0],
+                        [
+                            progn,
+                            [
+                                'if',
+                                ['!=', need_z, 0],
+                                [
+                                    'let',
+                                    [[i, i64, 0]],
+                                    [while, ['<', i, csz], [store, i64, ['i64->ptr', ['+', res, i]], 0, 0], ['set!', i, ['+', i, 8]]]
+                                ]
+                            ],
+                            [ret, res]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[ns, i64, [call, "rt_pal_mmap_anon", 4096]]],
+                        ['if', ['or', ['<=', ns, 0], ['u>', ns, -4096]], [ret, 0]],
+                        [
+                            'let',
+                            [[nsp, ptr, ['i64->ptr', ns]], [bo1, i64, ['+', 96, csz]]],
+                            [store, i64, nsp, 0, 5063812098665367113],
+                            [store, i64, nsp, 8, c],
+                            [store, i64, nsp, 16, 1],
+                            [store, i64, nsp, 24, 0],
+                            [store, i64, nsp, 32, 0],
+                            [store, i64, nsp, 40, 0],
+                            [store, i64, nsp, 48, bo1],
+                            [store, i64, nsp, 64, 1],
+                            [
+                                'if',
+                                ['<=', ['+', bo1, csz], 4096],
+                                [
+                                    progn,
+                                    ['call-void', "rt_ffi_slab_lock_acq", st],
+                                    [
+                                        'let',
+                                        [[oh, i64, [load, i64, ['i64->ptr', ['+', heads, coff]], 0]]],
+                                        [store, i64, nsp, 40, oh],
+                                        [store, i64, nsp, 56, 1],
+                                        ['if', ['!=', oh, 0], [store, i64, ['i64->ptr', ['+', oh, 32]], 0, ns]],
+                                        [store, i64, ['i64->ptr', ['+', heads, coff]], 0, ns]
+                                    ],
+                                    ['store-rel', i64, lp, 0, 0]
+                                ],
+                                [store, i64, nsp, 56, 0]
+                            ],
+                            [ret, ['+', ns, 96]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [routine, "rt_ffi_slab_free_none", [[p, i64], [n, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [
+            routine,
+            "rt_ffi_slab_free",
+            [[p, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[c, i64, 0], [csz, i64, 16], [slab, i64, ['and', p, -4096]], [off, i64, ['-', p, slab]]],
+                [while, ['<', csz, n], ['set!', csz, [shl, csz, 1]], ['set!', c, ['+', c, 1]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['<', off, 96],
+                        ['!=', ['and', ['-', off, 96], ['-', csz, 1]], 0],
+                        ['>', ['+', off, csz], 4096]
+                    ],
+                    [ret, 0]
+                ],
+                [
+                    'let*',
+                    [
+                        [coff, i64, [shl, c, 3]],
+                        [sh, i64, ['+', c, 4]],
+                        [idx, i64, [shr, ['-', off, 96], sh]],
+                        [bptr, ptr, ['i64->ptr', ['+', slab, 64, [shl, [shr, idx, 6], 3]]]],
+                        [bit, i64, [shl, 1, ['and', idx, 63]]],
+                        [st, i64, [call, "rt_ffi_slab_state"]],
+                        [heads, i64, ['+', st, 8]],
+                        [empties, i64, ['+', st, 64]],
+                        [lp, ptr, ['i64->ptr', st]],
+                        [sp, ptr, ['i64->ptr', slab]],
+                        [to_unmap, i64, 0],
+                        [ok, i64, 0]
+                    ],
+                    ['call-void', "rt_ffi_slab_lock_acq", st],
+                    [
+                        'let',
+                        [[live, i64, [load, i64, sp, 16]], [bw, i64, [load, i64, bptr, 0]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['==', [load, i64, sp, 0], 5063812098665367113],
+                                ['==', [load, i64, sp, 8], c],
+                                ['>', live, 0],
+                                ['!=', ['and', bw, bit], 0]
+                            ],
+                            [
+                                progn,
+                                ['set!', ok, 1],
+                                [store, i64, bptr, 0, ['xor', bw, bit]],
+                                [store, i64, ['i64->ptr', p], 0, [load, i64, sp, 24]],
+                                [store, i64, sp, 24, p],
+                                ['set!', live, ['-', live, 1]],
+                                [store, i64, sp, 16, live],
+                                [
+                                    'if',
+                                    ['==', live, 0],
+                                    [
+                                        progn,
+                                        [
+                                            'if',
+                                            ['!=', [load, i64, sp, 56], 0],
+                                            [
+                                                'let',
+                                                [[pv, i64, [load, i64, sp, 32]], [nx, i64, [load, i64, sp, 40]]],
+                                                [
+                                                    'if',
+                                                    ['!=', pv, 0],
+                                                    [store, i64, ['i64->ptr', ['+', pv, 40]], 0, nx],
+                                                    [store, i64, ['i64->ptr', ['+', heads, coff]], 0, nx]
+                                                ],
+                                                ['if', ['!=', nx, 0], [store, i64, ['i64->ptr', ['+', nx, 32]], 0, pv]],
+                                                [store, i64, sp, 32, 0],
+                                                [store, i64, sp, 40, 0],
+                                                [store, i64, sp, 56, 0]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', [load, i64, ['i64->ptr', ['+', empties, coff]], 0], 0],
+                                            [store, i64, ['i64->ptr', ['+', empties, coff]], 0, slab],
+                                            [progn, [store, i64, sp, 0, 0], ['set!', to_unmap, slab]]
+                                        ]
+                                    ],
+                                    [
+                                        'if',
+                                        ['==', [load, i64, sp, 56], 0],
+                                        [
+                                            'let',
+                                            [[oh, i64, [load, i64, ['i64->ptr', ['+', heads, coff]], 0]]],
+                                            [store, i64, sp, 32, 0],
+                                            [store, i64, sp, 40, oh],
+                                            [store, i64, sp, 56, 1],
+                                            ['if', ['!=', oh, 0], [store, i64, ['i64->ptr', ['+', oh, 32]], 0, slab]],
+                                            [store, i64, ['i64->ptr', ['+', heads, coff]], 0, slab]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['store-rel', i64, lp, 0, 0],
+                    ['if', ['!=', to_unmap, 0], ['call-void', "rt_pal_munmap_raw", to_unmap, 4096]],
+                    [ret, ok]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_slab_shutdown",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [
+                    [c, i64, 0],
+                    [st, i64, [call, "rt_ffi_slab_state"]],
+                    [empties, i64, ['+', st, 64]],
+                    [lp, ptr, ['i64->ptr', st]]
+                ],
+                [
+                    while,
+                    ['<', c, 7],
+                    [
+                        'let',
+                        [[coff, i64, [shl, c, 3]], [es, i64, 0]],
+                        ['call-void', "rt_ffi_slab_lock_acq", st],
+                        ['set!', es, [load, i64, ['i64->ptr', ['+', empties, coff]], 0]],
+                        [
+                            'if',
+                            ['!=', es, 0],
+                            [
+                                progn,
+                                [store, i64, ['i64->ptr', ['+', empties, coff]], 0, 0],
+                                [store, i64, ['i64->ptr', es], 0, 0]
+                            ]
+                        ],
+                        ['store-rel', i64, lp, 0, 0],
+                        ['if', ['!=', es, 0], ['call-void', "rt_pal_munmap_raw", es, 4096]]
+                    ],
+                    ['set!', c, ['+', c, 1]]
+                ]
+            ],
+            [ret]
+        ]
+    ].
+
 %% Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
 % local
 xa_air_rt_pal_ffi_raw_unexp() ->
     _Th1 = xa_air_rt_pal_ffi_fd_buffers(),
-    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_state(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th12),
-    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th13),
-    _Th15 = xa_append_fast(xa_air_rt_pal_ffi_cstr_cleanup(), _Th14),
-    _Th16 = xa_append_fast(xa_air_rt_pal_ffi_cbytes(), _Th15),
-    _Th17 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th16),
-    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th17).
+    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_slab_routines(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_state(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _Th13),
+    _Th15 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _Th14),
+    _Th16 = xa_append_fast(xa_air_rt_pal_ffi_cstr_cleanup(), _Th15),
+    _Th17 = xa_append_fast(xa_air_rt_pal_ffi_cbytes(), _Th16),
+    _Th18 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _Th17),
+    xa_append_fast(xa_air_rt_pal_ffi_scalars(), _Th18).
 
 %% Public export assembling all FFI routines (eagerly expanded).
 xa_air_rt_pal_ffi_routines() ->

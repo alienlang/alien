@@ -344,7 +344,12 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
             (not al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", ExtraRoots)));
         false -> nil
     end,
-    A0 = al_cons(["rt_w1n_fmt_u64_long" | "rt_w1n_fmt_u64_long_diet"], xa_air_rt_standalone_jit_alts()),
+    A0 = al_cons(["rt_w1n_fmt_u64_long" | "rt_w1n_fmt_u64_long_diet"], case (al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", UBoth)) orelse
+    al_truthy(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", UBoth)) orelse
+    al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", ExtraRoots))) of
+    true -> xa_air_rt_standalone_jit_alts();
+    false -> [["rt_ffi_slab_shutdown" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_ffi_slab_free" | "rt_ffi_slab_free_none"], xa_air_rt_standalone_jit_alts())]
+end),
     A1 = case al_truthy(ParP) of
         true -> A0;
         false ->
@@ -676,9 +681,15 @@ xa_air_rt_compact_obj_alts_ext(URefs, ExtraRoots, LibP, HasFfi, AllValP, FfiFltP
             end;
         false -> nil
     end,
-    A1b = case al_truthy(DaemonObjP) of
+    A1b0 = case al_truthy(DaemonObjP) of
         true -> A1a;
         false -> al_cons(["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"], A1a)
+    end,
+    A1b = case (al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", URefs)) orelse
+        al_truthy(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", URefs)) orelse
+        al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", ExtraRoots))) of
+        true -> A1b0;
+        false -> [["rt_ffi_slab_shutdown" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_ffi_slab_free" | "rt_ffi_slab_free_none"], A1b0)]
     end,
     A1 = case (not al_truthy(LibP)) of
         true -> A1b;

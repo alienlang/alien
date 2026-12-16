@@ -480,7 +480,19 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
       ? al_bool((!(al_truthy(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)))))
       : null
   );
-  const a0 = cons(cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAirRtStandaloneJitAlts());
+  const a0 = cons(
+    cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
+    (
+      (al_truthy(xaAirRtInListP("rt_ffi_alloc_buf", uBoth)) ||
+        al_truthy(xaAirRtInListP("rt_clo_ffi_alloc_buf", uBoth)) ||
+        al_truthy(xaAirRtInListP("rt_ffi_alloc_buf", extraRoots)))
+        ? xaAirRtStandaloneJitAlts()
+        : cons(
+          cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"),
+          cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xaAirRtStandaloneJitAlts())
+        )
+    )
+  );
   const a1 = (
     al_truthy(parP)
       ? a0
@@ -816,10 +828,20 @@ function xaAirRtCompactObjAltsExt(uRefs, extraRoots, libP, hasFfi, allValP, ffiF
       )
       : null
   );
-  const a1b = (
+  const a1b0 = (
     al_truthy(daemonObjP)
       ? a1a
       : cons(cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+  );
+  const a1b = (
+    (al_truthy(xaAirRtInListP("rt_ffi_alloc_buf", uRefs)) ||
+      al_truthy(xaAirRtInListP("rt_clo_ffi_alloc_buf", uRefs)) ||
+      al_truthy(xaAirRtInListP("rt_ffi_alloc_buf", extraRoots)))
+      ? a1b0
+      : cons(
+        cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"),
+        cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0)
+      )
   );
   const a1 = (
     (!al_truthy(libP))
