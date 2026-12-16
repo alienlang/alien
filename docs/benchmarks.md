@@ -535,6 +535,47 @@ Baseline: PyTorch `2.8.0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + T
 </details>
 
 - **Zero ties & clean separation:** All 60 inference cells separate cleanly outside the 3% tie band (minimum win **1.055x** on strict IEEE `8B FP32 S=512` at `91.3%` of A100's `19.5 TF/s` FP32 peak).
+- **Single-GPU A100-80GB cross-framework OSS GPU scorecard** ([`bench/ml/results_a100_oss_frameworks.json`](../bench/ml/results_a100_oss_frameworks.json)):
+  - **Per-cell speedup range:** **1.034x-5.586x** faster
+  - **Cross-framework geomean range:** **1.17x-2.06x** faster
+  - **Cells won:** **111/111**
+  - **Ties:** `0`
+  - **Framework wins:** `0`
+  - **Capture setup:** Fresh 3-process Alien-ML A100 runs paired with carried-forward same-host framework baselines in `baseline_provenance`.
+  - **Decode KV depth:** `ctx=512`
+  - **Handle hygiene:** `active_handles == 0` after every Alien-ML run.
+  - **Shared-weight PyTorch parity cases passed:** `7/7`
+  - **Finite logit tensors verified:** `44/44`
+  - **Narrowest JAX margins (same-window re-runs need a JAX-equipped A100 host):**
+    - Narrowest 4 JAX margins: **1.034x-1.045x**
+    - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
+  - **JAX (`0.12.1`, XLA + cuDNN):**
+    - Geomean speedup: **1.171x** faster
+    - Cells won: **30/30**
+    - Ties: `0`
+    - Framework wins: `0`
+    - `1B BF16 S=128` speedup: **1.073x** faster
+    - `8B BF16 B=32` speedup: **1.051x** faster
+    - Strict IEEE `3B FP32 S=512` speedup: **1.054x** faster
+    - Strict IEEE `3B FP32 S=512` utilization: `92.6%` of A100 FP32 peak
+    - Strict IEEE `8B FP32 S=512` speedup: **1.050x** faster
+    - Strict IEEE `8B FP32 S=512` utilization: `93.1%` of A100 FP32 peak
+  - **ONNX Runtime (`1.32.0`, CUDA EP + GQA + CUDA Graphs):**
+    - Geomean speedup: **1.202x** faster
+    - Cells won: **21/21**
+    - Ties: `0`
+    - Framework wins: `0`
+  - **`llama.cpp` (`ggml-cuda`, FlashAttn, F16/BF16/Q8_0/Q4_0):**
+    - Geomean speedup: **2.064x** faster
+    - Peak per-cell speedup: **5.586x** faster
+    - Cells won: **45/45**
+    - Ties: `0`
+    - Framework wins: `0`
+  - **vLLM (`0.34.0`, V1 engine, CUDA Graphs, BF16):**
+    - Geomean speedup: **1.548x** faster
+    - Cells won: **15/15**
+    - Ties: `0`
+    - Framework wins: `0`
 - **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), **8/8 parity-verified wins**, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW):
   - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`).
   - **`gpt-bf16`:** **15.55 ms** (`42.3%` MFU) vs `16.94 ms` (**1.089x**).
