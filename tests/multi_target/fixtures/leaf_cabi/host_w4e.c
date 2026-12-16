@@ -54,6 +54,7 @@ i64 w4e_r7b_sib_false(i64);
 D2(u64, w4e_u64_rd_phi, void *, u64)
 D1(u64, w4e_u64_rd, void *)
 u64 w4e_u64_rd_neg(void *, u64);
+void *w4e_cptr_rd_neg(void *);
 u64 w4e_u64_rd_s(void *);
 D2(i64, w4e_rot_loop, void *, i32)
 D2(i64, w4e_rot_acc, void *, i32)
@@ -221,6 +222,9 @@ int main(void) {
     i64 pos = 77, neg = -77;
     CHECK(w4e_u64_rd_neg(&pos, 3) == 77 && w4e_u64_rd_neg(0, 9) == 9);
     CHECK(w4e_u64_rd_neg(&neg, 3) == ~0ul && alien_last_error() != 0);
+    (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
+    CHECK(w4e_cptr_rd_neg(&pos) == (void *)77 && alien_last_error() == 0 && w4e_cptr_rd_neg(0) == 0);
+    CHECK(w4e_cptr_rd_neg(&neg) == 0 && alien_last_error() != 0);
     (void)xa_lf_slow_w4e_aligned_tier1(0, 0, 0, 0);
     CHECK(w4e_u64_rd_s(&pos) == 77 && alien_last_error() == 0 && w4e_u64_rd_s(0) == 0);
     CHECK(w4e_u64_rd_s(&neg) == ~0ul && alien_last_error() != 0);

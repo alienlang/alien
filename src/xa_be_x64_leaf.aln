@@ -7,9 +7,9 @@
 ;;; ============================================================================
 ;;; A qualifying export runs a verified register-only clone of its compiled Alien body straight from the C frame: no
 ;;; rt_lib_enter, gs: switch, TC save/restore, catch barrier or marshaling call. The entry takes the clone only while
-;;; rt_lib_init_state == 1, rt_lib_err_active == 0 (no TC holds an unread alien_last_error, so the clear the general
-;;; path does would be a no-op) and rt_lib_init_errbuf is empty (an unattached caller still reads a NULL
-;;; alien_last_error), and only for arguments the general path would marshal to the same tagged fixnum words. Every
+;;; the folded lifecycle gate `rt_lib_leaf_gate == 1` (encoding `rt_lib_init_state == 1` [bit 0], `rt_lib_init_errbuf`
+;;; empty [bit 1 = 0], and `rt_lib_err_active == 0` [bits 2..63 = 0]), and only for arguments the general path would
+;;; marshal to the same tagged fixnum words. Every
 ;;; other call falls through to the unchanged general trampoline with all C argument registers intact.
 ;;; Two independent proofs qualify an export: AIR-L (whitelisted pure scalar ops; at every ret of an i64/int export a
 ;;; tagged fixnum) and machine IR (scratch GPRs only, no memory access but a load of rt_val_t, no stack, call, TC or

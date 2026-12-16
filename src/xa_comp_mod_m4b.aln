@@ -2838,7 +2838,9 @@
                    (xa-air-opt-l-fn-core f1) f1)))
         (cond
           ((xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
-           (let ((f4 (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre (xa-air-opt-l-o2-pre f2)))))
+           (let* ((f2p (xa-air-opt-l-o2-pre f2))
+                  (f2l (if cyc (xa-air-opt-loop-fn f2p) f2p))
+                  (f4 (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre (if (eq f2l f2p) f2p (xa-air-opt-r8-fold-idx-mem-fn f2l))))))
              (xa-air-opt-l-cse-imm64-fn (if cyc (xa-air-opt-l-hoist-imm64-fn f4) f4))))
           (cyc
            (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn

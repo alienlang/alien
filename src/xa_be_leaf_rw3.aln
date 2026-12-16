@@ -485,8 +485,8 @@
                     (xa-be-leaf-rw-rp-all (xa-be-leaf-rw-rp-all (get r3 "rp") (cons w (xa-be-leaf-rw-list-rm pset r)) (if signed-p 'signed 'unsigned))
                       (cdr r2k) 'unsigned))
                   (list 'R3 jn (nth 3 m)))))))))))
-;; True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
-(def xa-be-leaf-rw-r3-keep-p (rsym cret) (and (equal rsym "rt_ffi_read_i64") (equal cret "u64")))
+;; True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64`/`c-ptr` only.
+(def xa-be-leaf-rw-r3-keep-p (rsym cret) (and (equal rsym "rt_ffi_read_i64") (or (equal cret "u64") (equal cret "c-ptr"))))
 ;; R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
 ;; the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
 ;; result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
@@ -807,7 +807,7 @@
          (ta (if (and b (equal (xa-be-leaf-rw-top b) "ret")) (xa-air-term-args (xa-be-leaf-rb-term b)) nil))
          (v (if (and ta (null (cdr ta))) (xa-be-leaf-rw-vname (car ta)) nil))
          (ci (if v (xa-be-leaf-rw-dinst ref v) nil))
-         (x (if (and ci (equal (get ref "cret") "u64") (equal (xa-be-leaf-rw-rt-sym ci) "rt_w1d_u64_to_val")
+         (x (if (and ci (or (equal (get ref "cret") "u64") (equal (get ref "cret") "c-ptr")) (equal (xa-be-leaf-rw-rt-sym ci) "rt_w1d_u64_to_val")
                      (fx= (xa-list-len (xa-air-inst-args ci)) 2) (fx= (xa-be-leaf-rw-nuses ref v) 1))
               (xa-be-leaf-rw-arg ci 1) nil))
          (xn (if x (xa-be-leaf-rw-vname x) nil))
@@ -1307,7 +1307,7 @@
 (def xa-be-leaf-rw-r5u64-ret-ok-p (ref bm v)
   (let* ((rp (get ref "rp"))
          (rn (if (and (has bm v) (xa-be-leaf-rw-vname (get bm v))) (xa-be-leaf-rw-vname (get bm v)) v)))
-    (and (equal (get ref "cret") "u64")
+    (and (or (equal (get ref "cret") "u64") (equal (get ref "cret") "c-ptr"))
          (or (null rn) (not (has rp rn)) (eq (get rp rn) 'unsigned)))))
 (def xa-be-leaf-rw-r5u64-keep (ref an bm cm ks acc)
   (if (null ks)
@@ -1850,7 +1850,7 @@
       (t nil))))
 (def xa-be-leaf-rw-r6-fx (n av cret)
   (let* ((rng (cond ((or (equal cret "i64") (equal cret "int")) (list (xa-be-leaf-iv-smin) (xa-be-leaf-iv-smax)))
-                    ((equal cret "u64") (list 0 (xa-be-leaf-iv-smax)))
+                    ((or (equal cret "u64") (equal cret "c-ptr")) (list 0 (xa-be-leaf-iv-smax)))
                     ((equal cret "i32") (list (- 0 (xa-be-leaf-iv-pow2 34)) (- (xa-be-leaf-iv-pow2 34) 8)))
                     ((equal cret "u32") (list 0 (- (xa-be-leaf-iv-pow2 35) 8)))
                     (t nil)))
@@ -1869,7 +1869,7 @@
     (cond
       ((or (equal cret "i64") (equal cret "int"))
        (cond ((eq rp 'signed) (list 'var)) ((<= (xa-be-leaf-iv-uhi av) m63) (list 'var)) (t (list 'chk-u m63))))
-      ((equal cret "u64")
+      ((or (equal cret "u64") (equal cret "c-ptr"))
        (cond ((eq rp 'unsigned) (list 'var)) ((>= (xa-be-leaf-iv-lo av) 0) (list 'var)) (t (list 'chk-u m63))))
       ((equal cret "i32")
        (cond
