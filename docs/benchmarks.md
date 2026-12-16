@@ -556,8 +556,11 @@ Baseline: PyTorch `2.8.0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + T
 </details>
 
 - **Zero ties & clean separation:** All 60 inference cells separate cleanly outside the 3% tie band (minimum win **1.055x** on strict IEEE `8B FP32 S=512` at `91.3%` of A100's `19.5 TF/s` FP32 peak).
-- **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), **8/8 parity-verified wins**, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW):
-  - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`).
+- **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `1.053x-1.262x` faster across all 8 cells, `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
+  - **Baseline versions & attention:** `gpt-f32` runs alternating against same-host PyTorch `2.8.0+cu128` (`EFFICIENT_ATTENTION` SDPA); 7 BF16 cells are retained from PyTorch `2.15.0+cu132` (FlashAttention-2).
+  - **`gpt-f32` speedup (strict IEEE FP32, `3/3` alternating reps PASS):** **1.0526x** (`1.053x` rounded) faster vs same-host PyTorch `2.8.0+cu128` (`1.0331x` vs retained PyTorch `2.15` `127.64 ms`).
+  - **`gpt-f32` latency & MFU:** **123.55 ms** (`85.1%` MFU) vs `130.05 ms` (`80.8%` MFU).
+  - **`gpt-f32` FP64 gold & 5-step parity:** step-1 grad rel-L2 `2.09e-6` vs FP64 gold (`1.33x` closer than PyTorch compiled `2.78e-6`), 5-step grad cosine `> 0.99999999`, gnorm self-consistency `<= 2.9e-7`.
   - **`gpt-bf16`:** **15.55 ms** (`42.3%` MFU) vs `16.94 ms` (**1.089x**).
   - **`350m-b4`:** **36.46 ms** (`38.2%` MFU) vs `41.75 ms` (**1.145x**).
   - **`350m-b8`:** **62.27 ms** (`44.7%` MFU) vs `68.34 ms` (**1.097x**).
