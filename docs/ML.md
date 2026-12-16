@@ -674,9 +674,46 @@ These functions return `(ok . payload)` or `(err . message)`. Thread the returne
 
 - **A100-80GB 60-cell Llama-3 inference (`bench/ml/results_a100_infer.json`)**: **60 wins / 0 ties / 0 PyTorch wins** (**1.05x-4.32x**), on the same A100-SXM4-80GB host (fresh 3-process Alien-ML runs reusing the PyTorch `2.8.0` / Triton `3.4.0` captures from the same host session under matched cuBLAS `12.8.4`).
   - Decode **36/0/0**, Prefill **24/0/0**, all four precisions (`BF16`/`W8A16`/`W4A16`/strict IEEE `FP32`) **15/0/0**, **7/7** parity PASS (`44/44` finite logit tensors), `active_handles == 0`.
-  - Covers W8A16/W4A16 MMA + W4T GEMV, native-BSHD `FLASH_ATTN_FWD`, fused GQA `XFORM_ROPE_QKV_BSHD`, 64-cand cuBLASLt, skinny-M `M=1..8` GEMV/GEMM, and `ROPE_PAGED_KV_WRITE`.
-  - **Fused BF16 `XFORM_GEMM_SWIGLU` precision**: when launched (`16 <= M <= 128`, `K >= 64`, `K % 64 == 0`, `180` CTAs across `108` SMs on 8B), SiLU runs directly on FP32 accumulators before final BF16 store (avoiding BF16 intermediate overflow/underflow); the 2-step fallback rounds intermediate `gate`/`up` through BF16 scratch.
-  - **Opt-in `XFORM_STATIC_WEIGHTS 1`**: caches K-major FP32 linear weights when NN times faster (up to `2x` FP32 linear-weight VRAM); after `XFORM_STATIC_WEIGHTS 0`, prior graphs must be freed and recaptured (`CGRAPH_RUN` returns `ERR_STALE_HANDLE`), and `1 -> 0 -> 1` while an old graph stays live can briefly hold both copies until freed.
+  - Kernel coverage:
+    - W8A16/W4A16 MMA + W4T GEMV, native-BSHD `FLASH_ATTN_FWD`, fused GQA `XFORM_ROPE_QKV_BSHD`, and `ROPE_PAGED_KV_WRITE`.
+    - cuBLASLt autotuning evaluates up to `64` candidates.
+    - `RT_LT_RED_ALL` exposes INPLACE split-K candidates for eligible `DT_F32` `M >= 256` prefill plans.
+    - Skinny-M GEMV/GEMM kernels cover `1 <= M <= 8`.
+  - **Fused BF16 `XFORM_GEMM_SWIGLU` precision**:
+    - `m32` dispatch covers `16 <= M <= 32`.
+    - `m32` CTA occupancy: `8` warps per CTA.
+    - `m32` static shared memory: `12 KiB` per CTA.
+    - `128x80` dispatch covers `33 <= M <= 128`.
+    - Both fused tiles require `K >= 64` aligned to multiples of `64`.
+    - Applies IEEE-safe `div.rn.f32` SiLU on FP32 accumulators before final BF16 store (fallback rounds intermediate `gate`/`up` through BF16).
+  - **Opt-in `XFORM_STATIC_WEIGHTS 1`**: caches K-major FP32 linear weights when NN times faster (up to `2x` FP32 VRAM); revoking with `XFORM_STATIC_WEIGHTS 0` invalidates cached K-major weight copies and any graphs that captured those cached copies (`ERR_STALE_HANDLE` until freed and recaptured).
+- **A100-80GB cross-framework OSS GPU inference (`bench/ml/results_a100_oss_frameworks.json`):**
+  - **Per-cell speedup range:** **1.034x-5.586x** faster
+  - **Cross-framework geomean range:** **1.17x-2.06x** faster
+  - **Cells won:** **111/111**
+  - **Ties:** `0`
+  - **Framework wins:** `0`
+  - **JAX (`0.12.1`):**
+    - Geomean speedup: **1.171x** faster
+    - Cells won: **30/30**
+  - **ONNX Runtime (`1.32.0`):**
+    - Geomean speedup: **1.202x** faster
+    - Cells won: **21/21**
+  - **`llama.cpp` (`ggml-cuda`):**
+    - Geomean speedup: **2.064x** faster
+    - Peak per-cell speedup: **5.586x** faster
+    - Cells won: **45/45**
+  - **vLLM (`0.34.0`):**
+    - Geomean speedup: **1.548x** faster
+    - Cells won: **15/15**
+  - **Capture trials:** Fresh 3-process Alien-ML runs paired with carried-forward same-host framework baselines in `baseline_provenance`.
+  - **Decode KV depth:** `ctx=512`
+  - **Handle hygiene:** `active_handles == 0` after every Alien-ML run.
+  - **Shared-weight PyTorch parity cases passed:** `7/7`
+  - **Finite logit tensors verified:** `44/44`
+  - **Narrowest JAX margins (same-window re-runs need a JAX-equipped A100 host):**
+    - Narrowest 4 JAX margins: **1.034x-1.045x**
+    - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
 - **192-vCPU AMD EPYC-Genoa scale CPU (`bench/ml/results_scale.json`, `GAP-4`/`GAP-4b`)**: **140 / 144 Alien wins (`97.2%`)** across Llama-3.2 `1B`/`3B` at `8T`/`16T` vs PyTorch oneDNN and `torch.compile`, with **100% clean sweeps** on `BF16`, `Q8_VNNI`, `Q4_G32`, and `B=4` continuous batching (4 remaining losses: `3B 8T q8_0` FP32-act TTFT where `Q8_VNNI` wins `2.18x`, and 3 `FP32` `B=1` decode cells within `2.5%-12.8%`).
 - **4xA100-40GB PCIe multi-GPU & zero-copy DLPack CPU offload (`bench/ml/results_a100_multigpu.json`, `GAP-6`)**: Direct P2P IPC (`W=2`, `4 KB-256 KB`: `1.16x-1.36x` vs `symm_mem`) and Host-SHM DDIO (`W=4`, `4 KB-16 KB`: `1.15x-3.19x` vs `symm_mem`; `64 KB-256 KB` NCCL-only) beat NCCL across `4 KB-256 KB` BF16 AllReduce (`1.36x-8.59x`), while PyTorch holds a `<4%` edge on several large NCCL sizes (`11/18` cells; Alien leads 5, ties 2). `TP2`/`TP4` Llama-3 8B sweep `10/10` cells (`1.05x-3.70x`), 16-layer `DP4` FSDP matches PyTorch with full-math parity (`1.005x`), and zero-copy DLPack CPU offload wins `4/4` workloads (`1.07x-4.02x` vs matched/strongest PyTorch arms, `0` copies, `active_handles == 0`).
 - **Single-GPU A100-80GB LLM training (`bench/ml/results_a100_train.json`)**: **8/8 parity-verified wins** (`24/24` fresh-process reps PASS) against PyTorch `2.15.0+cu132` (`torch.compile max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW): `gpt-f32` wins at `126.48 ms` (`1.009x`, `83.1%` MFU, `3/3` exact 5-step reps PASS) and all 7 BF16 cells (`gpt-bf16` through `8b-4layer`) win at **`1.089x-1.262x`** (`21/21` reps passing 5-step closed-loop parity, step-1 FP64-gold parity `0.958x-1.020x` PyTorch error, matched-state step-5 replay with live sparse-embed carry-over, grad-norm self-consistency `<= 2.2e-6`, and exact FP64 AdamW self-consistency `<= 3.21e-8` params).
