@@ -101,10 +101,12 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("tc", "i64", listOf("tc-load", "base")),
-                    listOf("act", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L))
+                    "tc",
+                    listOf("tc-load", "base"),
+                    "act",
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L)
                 ),
                 listOf(
                     "if",
@@ -112,18 +114,20 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                     listOf(
                         "let",
                         listOf(listOf("ts", "ptr", listOf("alloca", 16L))),
-                        listOf("store", "i64", "ts", 0L, 0L),
-                        listOf("store", "i64", "ts", 8L, 50000L),
+                        listOf("\$x3", "ts", 0L, 0L, 8L, 50000L),
                         listOf("sys-void", "nanosleep", listOf("ptr->i64", "ts"), 0L),
                         listOf("ret")
                     )
                 ),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("w", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122896L)), 0L)),
-                        listOf("sched_rsp", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 40L)),
-                        listOf("sched_tc", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 48L))
+                        "w",
+                        listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122896L)), 0L),
+                        "sched_rsp",
+                        listOf("load", "i64", listOf("i64->ptr", "w"), 40L),
+                        "sched_tc",
+                        listOf("load", "i64", listOf("i64->ptr", "w"), 48L)
                     ),
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122928L)), 0L, 2L),
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 122936L)), 0L, "wake_ns"),
@@ -135,19 +139,17 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_lock_peer",
-            listOf(listOf("peer", "i64"), listOf("dl_ns", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "peer", "dl_ns")),
+            "i64",
             listOf(
-                "let",
-                listOf(listOf("lk", "i64", listOf("+", "peer", 16L))),
+                "\$x9",
+                listOf("lk", listOf("+", "peer", 16L)),
                 listOf(
                     "while",
                     listOf("==", 1L, 1L),
                     listOf(
-                        "if",
-                        listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "lk"), 0L), 0L),
+                        "\$x13",
+                        listOf("load-acq", "i64", listOf("i64->ptr", "lk"), 0L),
                         listOf(
                             "let-mv",
                             listOf(listOf("old", "i64"), listOf("ok", "b1")),
@@ -172,10 +174,8 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_wait_dl",
-            listOf(listOf("fd", "i64"), listOf("events", "i64"), listOf("dl_ns", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "events", "dl_ns")),
+            "i64",
             listOf(
                 "let",
                 listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
@@ -185,14 +185,8 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                     listOf("ret", 0L)
                 ),
                 listOf(
-                    "let",
-                    listOf(
-                        listOf(
-                            "wms",
-                            "i64",
-                            listOf("sdiv", listOf("+", listOf("-", "dl_ns", "now"), 999999L), 1000000L)
-                        )
-                    ),
+                    "\$x9",
+                    listOf("wms", listOf("sdiv", listOf("+", listOf("-", "dl_ns", "now"), 999999L), 1000000L)),
                     listOf(
                         "tailcall",
                         "rt_acr_reactor_wait_fd",
@@ -206,19 +200,13 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_xfer",
-            listOf(
-                listOf("fd", "i64"),
-                listOf("buf", "i64"),
-                listOf("n", "i64"),
-                listOf("is_write", "i64"),
-                listOf("dl_ns", "i64")
-            ),
+            listOf(listOf("\$x7", "fd", "buf", "n", "is_write", "dl_ns")),
             "->",
             listOf("i64", "i64"),
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(listOf("off", "i64", 0L), listOf("rc", "i64", 0L)),
+                "\$x9",
+                listOf("off", 0L, "rc", 0L),
                 listOf(
                     "while",
                     listOf("<", "off", "n"),
@@ -226,7 +214,7 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                         "if",
                         listOf("!=", "is_write", 0L),
                         listOf(
-                            "set!",
+                            "\$x10",
                             "rc",
                             listOf(
                                 "sys",
@@ -237,10 +225,7 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                                 16448L,
                                 0L,
                                 0L
-                            )
-                        ),
-                        listOf(
-                            "set!",
+                            ),
                             "rc",
                             listOf("sys", "recvfrom", "fd", listOf("+", "buf", "off"), listOf("-", "n", "off"), 64L, 0L, 0L)
                         )
@@ -250,30 +235,24 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                         listOf(">", "rc", 0L),
                         listOf("set!", "off", listOf("+", "off", "rc")),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("!=", "rc", -4L),
+                            listOf("if", listOf("==", "rc", 0L), listOf("ret", "off", 0L)),
+                            listOf("if", listOf("!=", "rc", -11L), listOf("ret", "off", "rc")),
                             listOf(
-                                "progn",
-                                listOf("if", listOf("==", "rc", 0L), listOf("ret", "off", 0L)),
-                                listOf("if", listOf("!=", "rc", -11L), listOf("ret", "off", "rc")),
+                                "\$x9",
                                 listOf(
-                                    "let",
+                                    "wr",
                                     listOf(
-                                        listOf(
-                                            "wr",
-                                            "i64",
-                                            listOf(
-                                                "call",
-                                                "rt_acr_node_wait_dl",
-                                                "fd",
-                                                listOf("if", listOf("!=", "is_write", 0L), 4L, 1L),
-                                                "dl_ns"
-                                            )
-                                        )
-                                    ),
-                                    listOf("if", listOf("==", "wr", 0L), listOf("ret", "off", -11L)),
-                                    listOf("if", listOf("<", "wr", 0L), listOf("ret", "off", "wr"))
-                                )
+                                        "call",
+                                        "rt_acr_node_wait_dl",
+                                        "fd",
+                                        listOf("if", listOf("!=", "is_write", 0L), 4L, 1L),
+                                        "dl_ns"
+                                    )
+                                ),
+                                listOf("\$x13", "wr", listOf("ret", "off", -11L)),
+                                listOf("if", listOf("<", "wr", 0L), listOf("ret", "off", "wr"))
                             )
                         )
                     )
@@ -285,9 +264,7 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
             "routine",
             "rt_acr_node_client_hs",
             listOf(listOf("fd", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
                 "let-mv",
                 listOf(listOf("ck_p", "i64"), listOf("ck_l", "i64")),
@@ -295,15 +272,22 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                 listOf("if", listOf("==", "ck_p", 0L), listOf("ret", 0L))
             ),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("sbuf", "i64", listOf("ptr->i64", listOf("alloca", 40L))),
-                    listOf("ns_p", "i64", listOf("+", "sbuf", 8L)),
-                    listOf("cbuf", "i64", listOf("ptr->i64", listOf("alloca", 64L))),
-                    listOf("cmac_p", "i64", listOf("+", "cbuf", 32L)),
-                    listOf("smac_rx", "i64", listOf("ptr->i64", listOf("alloca", 32L))),
-                    listOf("smac_exp", "i64", listOf("ptr->i64", listOf("alloca", 32L))),
-                    listOf("now1", "i64", listOf("call", "rt_acr_now_ns"))
+                    "sbuf",
+                    listOf("ptr->i64", listOf("alloca", 40L)),
+                    "ns_p",
+                    listOf("+", "sbuf", 8L),
+                    "cbuf",
+                    listOf("ptr->i64", listOf("alloca", 64L)),
+                    "cmac_p",
+                    listOf("+", "cbuf", 32L),
+                    "smac_rx",
+                    listOf("ptr->i64", listOf("alloca", 32L)),
+                    "smac_exp",
+                    listOf("ptr->i64", listOf("alloca", 32L)),
+                    "now1",
+                    listOf("call", "rt_acr_now_ns")
                 ),
                 listOf("if", listOf("<", "now1", 0L), listOf("ret", 5L)),
                 listOf(
@@ -311,45 +295,33 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                     listOf(listOf("g1", "i64"), listOf("s1", "i64")),
                     listOf("call", "rt_acr_node_xfer", "fd", "sbuf", 40L, 0L, listOf("+", "now1", 5000000000L)),
                     listOf(
-                        "if",
+                        "\$x11",
                         listOf("!=", "s1", 1L),
-                        listOf(
-                            "progn",
-                            listOf("if", listOf(">", "g1", 0L), listOf("ret", 4L)),
-                            listOf("if", listOf("==", "s1", 0L), listOf("ret", 2L)),
-                            listOf("if", listOf("==", "s1", -11L), listOf("ret", 3L)),
-                            listOf("ret", 5L)
-                        )
+                        listOf("if", listOf(">", "g1", 0L), listOf("ret", 4L)),
+                        listOf("\$x13", "s1", listOf("ret", 2L)),
+                        listOf("if", listOf("==", "s1", -11L), listOf("ret", 3L)),
+                        listOf("ret", 5L)
                     )
                 ),
                 listOf(
-                    "if",
+                    "\$x14",
                     listOf(
                         "!=",
                         listOf("load", "i64", listOf("i64->ptr", "sbuf"), 0L),
-                        listOf(
-                            "load",
-                            "i64",
-                            listOf("i64->ptr", listOf("val->i64", listOf("data", "acr_d_node_magic"))),
-                            0L
-                        )
+                        listOf("\$x6", listOf("val->i64", listOf("data", "acr_d_node_magic")), 0L)
                     ),
-                    listOf("ret", 0L)
+                    0L
                 ),
                 listOf("if", listOf("!=", listOf("sys", "getrandom", "cbuf", 32L, 0L), 32L), listOf("ret", 0L)),
                 listOf(
-                    "if",
+                    "\$x13",
                     listOf(
-                        "==",
-                        listOf(
-                            "call",
-                            "rt_w2p_mac",
-                            listOf("val->i64", listOf("data", "acr_d_node_lbl_c")),
-                            "ns_p",
-                            "cbuf",
-                            "cmac_p"
-                        ),
-                        0L
+                        "call",
+                        "rt_w2p_mac",
+                        listOf("val->i64", listOf("data", "acr_d_node_lbl_c")),
+                        "ns_p",
+                        "cbuf",
+                        "cmac_p"
                     ),
                     listOf("ret", 0L)
                 ),
@@ -365,29 +337,25 @@ private fun xaAcrReactorNodeHsRoutines(): Any? {
                     )
                 ),
                 listOf(
-                    "let",
-                    listOf(listOf("now3", "i64", listOf("call", "rt_acr_now_ns"))),
+                    "\$x9",
+                    listOf("now3", listOf("call", "rt_acr_now_ns")),
                     listOf("if", listOf("<", "now3", 0L), listOf("ret", 5L)),
                     listOf(
                         "let-mv",
                         listOf(listOf("g3", "i64"), listOf("s3", "i64")),
                         listOf("call", "rt_acr_node_xfer", "fd", "smac_rx", 32L, 0L, listOf("+", "now3", 5000000000L)),
-                        listOf("if", listOf("!=", "s3", 1L), listOf("ret", listOf("if", listOf(">", "g3", 0L), 2L, 0L)))
+                        listOf("\$x14", listOf("!=", "s3", 1L), listOf("if", listOf(">", "g3", 0L), 2L, 0L))
                     )
                 ),
                 listOf(
-                    "if",
+                    "\$x13",
                     listOf(
-                        "==",
-                        listOf(
-                            "call",
-                            "rt_w2p_mac",
-                            listOf("val->i64", listOf("data", "acr_d_node_lbl_s")),
-                            "cbuf",
-                            "ns_p",
-                            "smac_exp"
-                        ),
-                        0L
+                        "call",
+                        "rt_w2p_mac",
+                        listOf("val->i64", listOf("data", "acr_d_node_lbl_s")),
+                        "cbuf",
+                        "ns_p",
+                        "smac_exp"
                     ),
                     listOf("ret", 0L)
                 ),
@@ -408,10 +376,8 @@ private fun xaAcrReactorNodeDialRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_dial",
-            listOf(listOf("fd", "i64"), listOf("ip", "i64"), listOf("pi", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "ip", "pi")),
+            "i64",
             listOf(
                 "let",
                 listOf(listOf("one", "ptr", listOf("alloca", 8L)), listOf("sa", "ptr", listOf("alloca", 16L))),
@@ -423,11 +389,11 @@ private fun xaAcrReactorNodeDialRoutines(): Any? {
                 listOf("store", "i8", "sa", 3L, listOf("trunc", "i8", "pi")),
                 listOf("store", "i32", "sa", 4L, listOf("trunc", "i32", "ip")),
                 listOf(
-                    "let",
-                    listOf(listOf("rc", "i64", listOf("sys", "connect", "fd", listOf("ptr->i64", "sa"), 16L))),
+                    "\$x9",
+                    listOf("rc", listOf("sys", "connect", "fd", listOf("ptr->i64", "sa"), 16L)),
                     listOf(
-                        "if",
-                        listOf("!=", "rc", 0L),
+                        "\$x12",
+                        "rc",
                         listOf(
                             "progn",
                             listOf(
@@ -440,12 +406,8 @@ private fun xaAcrReactorNodeDialRoutines(): Any? {
                                 listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
                                 listOf("if", listOf("<", "now", 0L), listOf("ret", 6L)),
                                 listOf(
-                                    "if",
-                                    listOf(
-                                        "==",
-                                        listOf("call", "rt_acr_connect_wait", "fd", 10000L, listOf("+", "now", 10000000000L)),
-                                        0L
-                                    ),
+                                    "\$x13",
+                                    listOf("call", "rt_acr_connect_wait", "fd", 10000L, listOf("+", "now", 10000000000L)),
                                     listOf("ret", 6L)
                                 )
                             )
@@ -459,16 +421,18 @@ private fun xaAcrReactorNodeDialRoutines(): Any? {
             "routine",
             "rt_acr_node_peer_get",
             listOf(listOf("ni", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("plk", "i64", listOf("sym-addr", "rt_peer_lock")),
-                    listOf("bkt", "i64", listOf("and", "ni", 255L)),
-                    listOf("bkts_i", "i64", listOf("sym-addr", "rt_peer_buckets")),
-                    listOf("peer", "i64", 0L)
+                    "plk",
+                    listOf("sym-addr", "rt_peer_lock"),
+                    "bkt",
+                    listOf("and", "ni", 255L),
+                    "bkts_i",
+                    listOf("sym-addr", "rt_peer_buckets"),
+                    "peer",
+                    0L
                 ),
                 listOf("call-void", "rt_spin_lock", "plk"),
                 listOf("call-void", "rt_w2p_tc_lock_set", 64L),
@@ -486,25 +450,25 @@ private fun xaAcrReactorNodeDialRoutines(): Any? {
                         listOf("set!", "cur", listOf("load", "i64", listOf("i64->ptr", "cur"), 24L))
                     ),
                     listOf(
-                        "if",
-                        listOf("!=", "cur", 0L),
+                        "\$x12",
+                        "cur",
                         listOf("set!", "peer", "cur"),
                         listOf(
-                            "let",
-                            listOf(listOf("new_p", "i64", listOf("call", "rt_perm_alloc_try", 48L))),
+                            "\$x9",
+                            listOf("new_p", listOf("call", "rt_perm_alloc_try", 48L)),
                             listOf(
-                                "if",
-                                listOf("!=", "new_p", 0L),
+                                "\$x12",
+                                "new_p",
                                 listOf(
                                     "let",
                                     listOf(listOf("np", "ptr", listOf("i64->ptr", "new_p"))),
                                     listOf("store", "i64", "np", 0L, "ni"),
                                     listOf("store-rel", "i64", "np", 8L, -1L),
-                                    listOf("store", "i64", "np", 16L, 0L),
                                     listOf(
-                                        "store",
-                                        "i64",
+                                        "\$x3",
                                         "np",
+                                        16L,
+                                        0L,
                                         24L,
                                         listOf("loadx", "i64", listOf("i64->ptr", "bkts_i"), "bkt", 8L, 0L)
                                     ),
@@ -525,7 +489,7 @@ private fun xaAcrReactorNodeDialRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_drop_fd_locked",
-            listOf(listOf("peer", "i64"), listOf("fd", "i64")),
+            listOf(listOf("\$x7", "peer", "fd")),
             "->",
             null,
             listOf("attrs", "noguard"),
@@ -542,21 +506,27 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_write_frame",
-            listOf(listOf("peer", "i64"), listOf("hdr", "i64"), listOf("enc", "i64"), listOf("plen", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "peer", "hdr", "enc", "plen")),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("mh", "i64", listOf("ptr->i64", listOf("alloca", 56L))),
-                    listOf("iov", "i64", listOf("ptr->i64", listOf("alloca", 32L))),
-                    listOf("lk", "i64", listOf("+", "peer", 16L)),
-                    listOf("total", "i64", listOf("+", "plen", 12L)),
-                    listOf("dl", "i64", 0L),
-                    listOf("off", "i64", 0L),
-                    listOf("got", "i64", 0L),
-                    listOf("fd", "i64", -1L)
+                    "mh",
+                    listOf("ptr->i64", listOf("alloca", 56L)),
+                    "iov",
+                    listOf("ptr->i64", listOf("alloca", 32L)),
+                    "lk",
+                    listOf("+", "peer", 16L),
+                    "total",
+                    listOf("+", "plen", 12L),
+                    "dl",
+                    0L,
+                    "off",
+                    0L,
+                    "got",
+                    0L,
+                    "fd",
+                    -1L
                 ),
                 listOf("memset", listOf("i64->ptr", "mh"), listOf("trunc", "i8", 0L), 56L),
                 listOf("store", "i64", listOf("i64->ptr", "mh"), 16L, "iov"),
@@ -564,8 +534,8 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
                     "while",
                     listOf("==", "got", 0L),
                     listOf(
-                        "if",
-                        listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "lk"), 0L), 0L),
+                        "\$x13",
+                        listOf("load-acq", "i64", listOf("i64->ptr", "lk"), 0L),
                         listOf(
                             "let-mv",
                             listOf(listOf("old", "i64"), listOf("ok", "b1")),
@@ -574,13 +544,13 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
                         )
                     ),
                     listOf(
-                        "if",
-                        listOf("==", "got", 0L),
+                        "\$x13",
+                        "got",
                         listOf(
                             "let",
                             listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
                             listOf("if", listOf("<", "now", 0L), listOf("ret", 1L)),
-                            listOf("if", listOf("==", "dl", 0L), listOf("set!", "dl", listOf("+", "now", 999999999L))),
+                            listOf("\$x15", listOf("==", "dl", 0L), "dl", listOf("+", "now", 999999999L)),
                             listOf("if", listOf(">=", "now", "dl"), listOf("ret", 1L)),
                             listOf("call-void", "rt_acr_node_backoff", listOf("+", "now", 50000L))
                         )
@@ -588,9 +558,10 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
                 ),
                 listOf("set!", "fd", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L)),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("<", "fd", 0L),
-                    listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret", 1L))
+                    listOf("call-void", "rt_spin_unlock", "lk"),
+                    listOf("ret", 1L)
                 ),
                 listOf(
                     "while",
@@ -600,10 +571,18 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
                         listOf("<", "off", 12L),
                         listOf(
                             "progn",
-                            listOf("store", "i64", listOf("i64->ptr", "iov"), 0L, listOf("+", "hdr", "off")),
-                            listOf("store", "i64", listOf("i64->ptr", "iov"), 8L, listOf("-", 12L, "off")),
-                            listOf("store", "i64", listOf("i64->ptr", "iov"), 16L, listOf("+", "enc", 24L)),
-                            listOf("store", "i64", listOf("i64->ptr", "iov"), 24L, "plen"),
+                            listOf(
+                                "\$x3",
+                                listOf("i64->ptr", "iov"),
+                                0L,
+                                listOf("+", "hdr", "off"),
+                                8L,
+                                listOf("-", 12L, "off"),
+                                16L,
+                                listOf("+", "enc", 24L),
+                                24L,
+                                "plen"
+                            ),
                             listOf(
                                 "store",
                                 "i64",
@@ -615,19 +594,19 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
                         listOf(
                             "progn",
                             listOf(
-                                "store",
-                                "i64",
+                                "\$x3",
                                 listOf("i64->ptr", "iov"),
                                 0L,
-                                listOf("+", listOf("+", "enc", 12L), "off")
+                                listOf("\$x40", "enc", 12L, "off"),
+                                8L,
+                                listOf("-", "total", "off")
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "iov"), 8L, listOf("-", "total", "off")),
                             listOf("store", "i64", listOf("i64->ptr", "mh"), 24L, 1L)
                         )
                     ),
                     listOf(
-                        "let",
-                        listOf(listOf("rc", "i64", listOf("call", "rt_acr_sys_sendmsg", "fd", "mh", 16448L))),
+                        "\$x9",
+                        listOf("rc", listOf("call", "rt_acr_sys_sendmsg", "fd", "mh", 16448L)),
                         listOf(
                             "if",
                             listOf(">", "rc", 0L),
@@ -635,48 +614,45 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
                                 "progn",
                                 listOf("set!", "off", listOf("+", "off", "rc")),
                                 listOf(
-                                    "if",
+                                    "\$x11",
                                     listOf(">=", "off", "total"),
-                                    listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret", 0L))
+                                    listOf("call-void", "rt_spin_unlock", "lk"),
+                                    listOf("ret", 0L)
                                 )
                             ),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf("!=", "rc", -4L),
                                 listOf(
-                                    "progn",
+                                    "\$x11",
+                                    listOf("==", "rc", -11L),
                                     listOf(
-                                        "if",
-                                        listOf("==", "rc", -11L),
+                                        "\$x13",
+                                        "dl",
                                         listOf(
-                                            "progn",
-                                            listOf(
-                                                "if",
-                                                listOf("==", "dl", 0L),
-                                                listOf(
-                                                    "let",
-                                                    listOf(listOf("now0", "i64", listOf("call", "rt_acr_now_ns"))),
-                                                    listOf("set!", "dl", listOf("if", listOf("<", "now0", 0L), 1L, listOf("+", "now0", 999999999L)))
-                                                )
-                                            ),
-                                            listOf(
-                                                "if",
-                                                listOf(">", listOf("call", "rt_acr_node_wait_dl", "fd", 4L, "dl"), 0L),
-                                                listOf("continue")
-                                            )
+                                            "\$x9",
+                                            listOf("now0", listOf("call", "rt_acr_now_ns")),
+                                            listOf("set!", "dl", listOf("if", listOf("<", "now0", 0L), 1L, listOf("+", "now0", 999999999L)))
                                         )
                                     ),
                                     listOf(
-                                        "let",
-                                        listOf(
-                                            listOf("pnid", "i64", listOf("load", "i64", listOf("i64->ptr", "peer"), 0L)),
-                                            listOf("cgen", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L))
-                                        ),
-                                        listOf("call-void", "rt_acr_node_drop_fd_locked", "peer", "fd"),
-                                        listOf("call-void", "rt_spin_unlock", "lk"),
-                                        listOf("call-void", "rt_acr_rmon_flush_node_gen", "pnid", "cgen"),
-                                        listOf("ret", 1L)
+                                        "if",
+                                        listOf(">", listOf("call", "rt_acr_node_wait_dl", "fd", 4L, "dl"), 0L),
+                                        listOf("continue")
                                     )
+                                ),
+                                listOf(
+                                    "\$x9",
+                                    listOf(
+                                        "pnid",
+                                        listOf("load", "i64", listOf("i64->ptr", "peer"), 0L),
+                                        "cgen",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L)
+                                    ),
+                                    listOf("call-void", "rt_acr_node_drop_fd_locked", "peer", "fd"),
+                                    listOf("call-void", "rt_spin_unlock", "lk"),
+                                    listOf("call-void", "rt_acr_rmon_flush_node_gen", "pnid", "cgen"),
+                                    listOf("ret", 1L)
                                 )
                             )
                         )
@@ -688,47 +664,40 @@ private fun xaAcrReactorNodeSendRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_send_remote",
-            listOf(listOf("raw_pid", "i64"), listOf("dst_node", "i64"), listOf("msg", "val")),
+            listOf(listOf("\$x7", "raw_pid", "dst_node"), listOf("msg", "val")),
             "->",
             listOf("val"),
             listOf(
                 "let",
                 listOf(listOf("peer", "i64", listOf("call", "rt_w2p_peer_lookup", "dst_node"))),
                 listOf(
-                    "if",
+                    "\$x11",
                     listOf("==", "peer", 0L),
-                    listOf(
-                        "progn",
-                        listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_node_msg_no_peer")),
-                        listOf("ret", listOf(null))
-                    )
+                    listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_node_msg_no_peer")),
+                    listOf("ret", listOf(null))
                 ),
                 listOf("call-void", "rt_acr_reactor_ensure"),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("enc", "i64", listOf("call", "rt_wire_encode", "msg", 1L)),
-                        listOf(
-                            "plen",
-                            "i64",
-                            listOf("and", listOf("load", "i64", listOf("i64->ptr", "enc"), 16L), 4294967295L)
-                        ),
-                        listOf("hdr", "i64", listOf("ptr->i64", listOf("alloca", 16L)))
+                        "enc",
+                        listOf("call", "rt_wire_encode", "msg", 1L),
+                        "plen",
+                        listOf("and", listOf("load", "i64", listOf("i64->ptr", "enc"), 16L), 4294967295L),
+                        "hdr",
+                        listOf("ptr->i64", listOf("alloca", 16L))
                     ),
                     listOf("store", "i32", listOf("i64->ptr", "hdr"), 0L, listOf("trunc", "i32", "plen")),
                     listOf("store", "i64", listOf("i64->ptr", "hdr"), 4L, "raw_pid"),
                     listOf(
-                        "let",
-                        listOf(listOf("st", "i64", listOf("call", "rt_acr_node_write_frame", "peer", "hdr", "enc", "plen"))),
+                        "\$x9",
+                        listOf("st", listOf("call", "rt_acr_node_write_frame", "peer", "hdr", "enc", "plen")),
                         listOf("call-void", "rt_w2p_msg_free", "enc"),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("!=", "st", 0L),
-                            listOf(
-                                "progn",
-                                listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_node_msg_send_err")),
-                                listOf("ret", listOf(null))
-                            )
+                            listOf("call-void", "rt_fatal_str", listOf("data", "acr_d_node_msg_send_err")),
+                            listOf("ret", listOf(null))
                         ),
                         listOf("ret", "msg")
                     )
@@ -744,100 +713,98 @@ private fun xaAcrReactorNodeCtrlIoRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_send_mon_req",
+            listOf(listOf("\$x7", "raw_pid", "dst_node", "peer", "my_node", "my_lid", "ref")),
+            "i64",
             listOf(
-                listOf("raw_pid", "i64"),
-                listOf("dst_node", "i64"),
-                listOf("peer", "i64"),
-                listOf("my_node", "i64"),
-                listOf("my_lid", "i64"),
-                listOf("ref", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf(
-                "let",
-                listOf(listOf("now0", "i64", listOf("call", "rt_acr_now_ns"))),
+                "\$x9",
+                listOf("now0", listOf("call", "rt_acr_now_ns")),
                 listOf("if", listOf("<", "now0", 0L), listOf("ret", 0L)),
                 listOf(
-                    "let",
+                    "\$x9",
+                    listOf("dl", listOf("+", "now0", 999999999L), "lk", listOf("+", "peer", 16L)),
+                    listOf("\$x12", listOf("call", "rt_acr_node_lock_peer", "peer", "dl"), listOf("ret", 0L)),
                     listOf(
-                        listOf("dl", "i64", listOf("+", "now0", 999999999L)),
-                        listOf("lk", "i64", listOf("+", "peer", 16L))
-                    ),
-                    listOf(
-                        "if",
-                        listOf("!=", listOf("call", "rt_acr_node_lock_peer", "peer", "dl"), 0L),
-                        listOf("ret", 0L)
-                    ),
-                    listOf(
-                        "let",
+                        "\$x9",
                         listOf(
-                            listOf("fd", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L)),
-                            listOf("cgen", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L))
+                            "fd",
+                            listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L),
+                            "cgen",
+                            listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L)
                         ),
                         listOf(
-                            "if",
+                            "\$x11",
                             listOf("or", listOf("<", "fd", 0L), listOf("<=", "cgen", 0L)),
-                            listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret", 0L))
+                            listOf("call-void", "rt_spin_unlock", "lk"),
+                            listOf("ret", 0L)
                         ),
                         listOf(
-                            "if",
-                            listOf(
-                                "==",
-                                listOf("call", "rt_acr_rmon_add", "ref", "my_node", "my_lid", "raw_pid", "dst_node", "cgen"),
-                                0L
-                            ),
+                            "\$x13",
+                            listOf("call", "rt_acr_rmon_add", "ref", "my_node", "my_lid", "raw_pid", "dst_node", "cgen"),
                             listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret", -1L))
                         ),
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf("cbuf", "i64", listOf("ptr->i64", listOf("alloca", 48L))),
-                                listOf("mh", "i64", listOf("ptr->i64", listOf("alloca", 56L))),
-                                listOf("iov", "i64", listOf("ptr->i64", listOf("alloca", 16L))),
-                                listOf("off", "i64", 0L)
+                                "cbuf",
+                                listOf("ptr->i64", listOf("alloca", 48L)),
+                                "mh",
+                                listOf("ptr->i64", listOf("alloca", 56L)),
+                                "iov",
+                                listOf("ptr->i64", listOf("alloca", 16L)),
+                                "off",
+                                0L
                             ),
                             listOf("store", "i32", listOf("i64->ptr", "cbuf"), 0L, listOf("trunc", "i32", 2147483649L)),
-                            listOf("store", "i64", listOf("i64->ptr", "cbuf"), 4L, "raw_pid"),
-                            listOf("store", "i64", listOf("i64->ptr", "cbuf"), 12L, "my_node"),
-                            listOf("store", "i64", listOf("i64->ptr", "cbuf"), 20L, "my_lid"),
-                            listOf("store", "i64", listOf("i64->ptr", "cbuf"), 28L, "ref"),
-                            listOf("store", "i64", listOf("i64->ptr", "cbuf"), 36L, 0L),
+                            listOf(
+                                "\$x3",
+                                listOf("i64->ptr", "cbuf"),
+                                4L,
+                                "raw_pid",
+                                12L,
+                                "my_node",
+                                20L,
+                                "my_lid",
+                                28L,
+                                "ref",
+                                36L,
+                                0L
+                            ),
                             listOf("memset", listOf("i64->ptr", "mh"), listOf("trunc", "i8", 0L), 56L),
-                            listOf("store", "i64", listOf("i64->ptr", "mh"), 16L, "iov"),
-                            listOf("store", "i64", listOf("i64->ptr", "mh"), 24L, 1L),
+                            listOf("\$x3", listOf("i64->ptr", "mh"), 16L, "iov", 24L, 1L),
                             listOf(
                                 "while",
                                 listOf("<", "off", 44L),
-                                listOf("store", "i64", listOf("i64->ptr", "iov"), 0L, listOf("+", "cbuf", "off")),
-                                listOf("store", "i64", listOf("i64->ptr", "iov"), 8L, listOf("-", 44L, "off")),
                                 listOf(
-                                    "let",
-                                    listOf(listOf("rc", "i64", listOf("call", "rt_acr_sys_sendmsg", "fd", "mh", 16448L))),
+                                    "\$x3",
+                                    listOf("i64->ptr", "iov"),
+                                    0L,
+                                    listOf("+", "cbuf", "off"),
+                                    8L,
+                                    listOf("-", 44L, "off")
+                                ),
+                                listOf(
+                                    "\$x9",
+                                    listOf("rc", listOf("call", "rt_acr_sys_sendmsg", "fd", "mh", 16448L)),
                                     listOf(
                                         "if",
                                         listOf(">", "rc", 0L),
                                         listOf("set!", "off", listOf("+", "off", "rc")),
                                         listOf(
-                                            "if",
+                                            "\$x11",
                                             listOf("!=", "rc", -4L),
                                             listOf(
-                                                "progn",
+                                                "if",
+                                                listOf("==", "rc", -11L),
                                                 listOf(
                                                     "if",
-                                                    listOf("==", "rc", -11L),
-                                                    listOf(
-                                                        "if",
-                                                        listOf(">", listOf("call", "rt_acr_node_wait_dl", "fd", 4L, "dl"), 0L),
-                                                        listOf("continue")
-                                                    )
-                                                ),
-                                                listOf("call-void", "rt_acr_node_drop_fd_locked", "peer", "fd"),
-                                                listOf("call-void", "rt_spin_unlock", "lk"),
-                                                listOf("call-void", "rt_acr_rmon_flush_node_gen", "dst_node", "cgen"),
-                                                listOf("ret", 2L)
-                                            )
+                                                    listOf(">", listOf("call", "rt_acr_node_wait_dl", "fd", 4L, "dl"), 0L),
+                                                    listOf("continue")
+                                                )
+                                            ),
+                                            listOf("call-void", "rt_acr_node_drop_fd_locked", "peer", "fd"),
+                                            listOf("call-void", "rt_spin_unlock", "lk"),
+                                            listOf("call-void", "rt_acr_rmon_flush_node_gen", "dst_node", "cgen"),
+                                            listOf("ret", 2L)
                                         )
                                     )
                                 )
@@ -852,67 +819,64 @@ private fun xaAcrReactorNodeCtrlIoRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_read_exact_dl",
+            listOf(listOf("\$x7", "fd", "buf", "n", "timeout_ns")),
+            "i64",
             listOf(
-                listOf("fd", "i64"),
-                listOf("buf", "i64"),
-                listOf("n", "i64"),
-                listOf("timeout_ns", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf(
-                "let",
-                listOf(listOf("now0", "i64", listOf("call", "rt_acr_now_ns"))),
+                "\$x9",
+                listOf("now0", listOf("call", "rt_acr_now_ns")),
                 listOf("if", listOf("<", "now0", 0L), listOf("ret", 0L)),
                 listOf(
-                    "let",
+                    "\$x9",
                     listOf(
-                        listOf("dl", "i64", listOf("+", "now0", "timeout_ns")),
-                        listOf("off", "i64", 0L),
-                        listOf("pfd_i", "i64", listOf("ptr->i64", listOf("alloca", 8L))),
-                        listOf("ts_i", "i64", listOf("ptr->i64", listOf("alloca", 16L)))
+                        "dl",
+                        listOf("+", "now0", "timeout_ns"),
+                        "off",
+                        0L,
+                        "pfd_i",
+                        listOf("ptr->i64", listOf("alloca", 8L)),
+                        "ts_i",
+                        listOf("ptr->i64", listOf("alloca", 16L))
                     ),
                     listOf(
                         "while",
                         listOf("<", "off", "n"),
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf(
-                                    "rc",
-                                    "i64",
-                                    listOf("sys", "recvfrom", "fd", listOf("+", "buf", "off"), listOf("-", "n", "off"), 64L, 0L, 0L)
-                                )
+                                "rc",
+                                listOf("sys", "recvfrom", "fd", listOf("+", "buf", "off"), listOf("-", "n", "off"), 64L, 0L, 0L)
                             ),
                             listOf(
                                 "if",
                                 listOf(">", "rc", 0L),
                                 listOf("set!", "off", listOf("+", "off", "rc")),
                                 listOf(
-                                    "if",
+                                    "\$x11",
                                     listOf("!=", "rc", -4L),
+                                    listOf("if", listOf("or", listOf("==", "rc", 0L), listOf("!=", "rc", -11L)), listOf("ret", 0L)),
                                     listOf(
-                                        "progn",
-                                        listOf("if", listOf("or", listOf("==", "rc", 0L), listOf("!=", "rc", -11L)), listOf("ret", 0L)),
+                                        "let",
+                                        listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
+                                        listOf("if", listOf("or", listOf("<", "now", 0L), listOf(">=", "now", "dl")), listOf("ret", 0L)),
                                         listOf(
-                                            "let",
-                                            listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
-                                            listOf("if", listOf("or", listOf("<", "now", 0L), listOf(">=", "now", "dl")), listOf("ret", 0L)),
+                                            "\$x9",
+                                            listOf("rem", listOf("-", "dl", "now")),
                                             listOf(
-                                                "let",
-                                                listOf(listOf("rem", "i64", listOf("-", "dl", "now"))),
-                                                listOf("store", "i64", listOf("i64->ptr", "ts_i"), 0L, listOf("udiv", "rem", 1000000000L)),
-                                                listOf("store", "i64", listOf("i64->ptr", "ts_i"), 8L, listOf("urem", "rem", 1000000000L)),
-                                                listOf("store", "i32", listOf("i64->ptr", "pfd_i"), 0L, listOf("trunc", "i32", "fd")),
-                                                listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 4L, listOf("trunc", "i16", 1L)),
-                                                listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 6L, listOf("trunc", "i16", 0L)),
-                                                listOf(
-                                                    "let",
-                                                    listOf(listOf("prc", "i64", listOf("sys", "ppoll", "pfd_i", 1L, "ts_i", 0L, 8L))),
-                                                    listOf("if", listOf("==", "prc", -4L), listOf("continue")),
-                                                    listOf("if", listOf("<=", "prc", 0L), listOf("ret", 0L))
-                                                )
+                                                "\$x3",
+                                                listOf("i64->ptr", "ts_i"),
+                                                0L,
+                                                listOf("udiv", "rem", 1000000000L),
+                                                8L,
+                                                listOf("urem", "rem", 1000000000L)
+                                            ),
+                                            listOf("store", "i32", listOf("i64->ptr", "pfd_i"), 0L, listOf("trunc", "i32", "fd")),
+                                            listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 4L, listOf("trunc", "i16", 1L)),
+                                            listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 6L, listOf("trunc", "i16", 0L)),
+                                            listOf(
+                                                "\$x9",
+                                                listOf("prc", listOf("sys", "ppoll", "pfd_i", 1L, "ts_i", 0L, 8L)),
+                                                listOf("if", listOf("==", "prc", -4L), listOf("continue")),
+                                                listOf("if", listOf("<=", "prc", 0L), listOf("ret", 0L))
                                             )
                                         )
                                     )
@@ -927,36 +891,34 @@ private fun xaAcrReactorNodeCtrlIoRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_ctrl_write_exact",
-            listOf(listOf("fd", "i64"), listOf("buf", "i64"), listOf("n", "i64"), listOf("dl_ns", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "buf", "n", "dl_ns")),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("off", "i64", 0L),
-                    listOf("pfd_i", "i64", listOf("ptr->i64", listOf("alloca", 8L))),
-                    listOf("ts_i", "i64", listOf("ptr->i64", listOf("alloca", 16L)))
+                    "off",
+                    0L,
+                    "pfd_i",
+                    listOf("ptr->i64", listOf("alloca", 8L)),
+                    "ts_i",
+                    listOf("ptr->i64", listOf("alloca", 16L))
                 ),
                 listOf(
                     "while",
                     listOf("<", "off", "n"),
                     listOf(
-                        "let",
+                        "\$x9",
                         listOf(
+                            "rc",
                             listOf(
-                                "rc",
-                                "i64",
-                                listOf(
-                                    "sys",
-                                    "sendto",
-                                    "fd",
-                                    listOf("+", "buf", "off"),
-                                    listOf("-", "n", "off"),
-                                    16448L,
-                                    0L,
-                                    0L
-                                )
+                                "sys",
+                                "sendto",
+                                "fd",
+                                listOf("+", "buf", "off"),
+                                listOf("-", "n", "off"),
+                                16448L,
+                                0L,
+                                0L
                             )
                         ),
                         listOf(
@@ -964,52 +926,48 @@ private fun xaAcrReactorNodeCtrlIoRoutines(): Any? {
                             listOf(">", "rc", 0L),
                             listOf("set!", "off", listOf("+", "off", "rc")),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf("!=", "rc", -4L),
+                                listOf("if", listOf("!=", "rc", -11L), listOf("ret", -1L)),
                                 listOf(
-                                    "progn",
-                                    listOf("if", listOf("!=", "rc", -11L), listOf("ret", -1L)),
+                                    "let",
+                                    listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
+                                    listOf(
+                                        "\$x14",
+                                        listOf("or", listOf("<", "now", 0L), listOf(">=", "now", "dl_ns")),
+                                        listOf("if", listOf(">", "off", 0L), -1L, 0L)
+                                    ),
                                     listOf(
                                         "let",
-                                        listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
+                                        listOf(listOf("rem", "i64", listOf("-", "dl_ns", "now"))),
                                         listOf(
-                                            "if",
-                                            listOf("or", listOf("<", "now", 0L), listOf(">=", "now", "dl_ns")),
-                                            listOf("ret", listOf("if", listOf(">", "off", 0L), -1L, 0L))
+                                            "\$x3",
+                                            listOf("i64->ptr", "ts_i"),
+                                            0L,
+                                            listOf("udiv", "rem", 1000000000L),
+                                            8L,
+                                            listOf("urem", "rem", 1000000000L)
                                         ),
+                                        listOf("store", "i32", listOf("i64->ptr", "pfd_i"), 0L, listOf("trunc", "i32", "fd")),
+                                        listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 4L, listOf("trunc", "i16", 4L)),
+                                        listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 6L, listOf("trunc", "i16", 0L)),
                                         listOf(
-                                            "let",
-                                            listOf(listOf("rem", "i64", listOf("-", "dl_ns", "now"))),
-                                            listOf("store", "i64", listOf("i64->ptr", "ts_i"), 0L, listOf("udiv", "rem", 1000000000L)),
-                                            listOf("store", "i64", listOf("i64->ptr", "ts_i"), 8L, listOf("urem", "rem", 1000000000L)),
-                                            listOf("store", "i32", listOf("i64->ptr", "pfd_i"), 0L, listOf("trunc", "i32", "fd")),
-                                            listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 4L, listOf("trunc", "i16", 4L)),
-                                            listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 6L, listOf("trunc", "i16", 0L)),
+                                            "\$x9",
+                                            listOf("prc", listOf("sys", "ppoll", "pfd_i", 1L, "ts_i", 0L, 8L)),
+                                            listOf("if", listOf("==", "prc", -4L), listOf("continue")),
+                                            listOf("\$x14", listOf("==", "prc", 0L), listOf("if", listOf(">", "off", 0L), -1L, 0L)),
+                                            listOf("if", listOf("<", "prc", 0L), listOf("ret", -1L)),
                                             listOf(
-                                                "let",
-                                                listOf(listOf("prc", "i64", listOf("sys", "ppoll", "pfd_i", 1L, "ts_i", 0L, 8L))),
-                                                listOf("if", listOf("==", "prc", -4L), listOf("continue")),
+                                                "\$x9",
                                                 listOf(
-                                                    "if",
-                                                    listOf("==", "prc", 0L),
-                                                    listOf("ret", listOf("if", listOf(">", "off", 0L), -1L, 0L))
-                                                ),
-                                                listOf("if", listOf("<", "prc", 0L), listOf("ret", -1L)),
-                                                listOf(
-                                                    "let",
+                                                    "rev",
                                                     listOf(
-                                                        listOf(
-                                                            "rev",
-                                                            "i64",
-                                                            listOf(
-                                                                "and",
-                                                                listOf("zext", "i64", listOf("load", "i16", listOf("i64->ptr", "pfd_i"), 6L)),
-                                                                65535L
-                                                            )
-                                                        )
-                                                    ),
-                                                    listOf("if", listOf("!=", listOf("and", "rev", 56L), 0L), listOf("ret", -1L))
-                                                )
+                                                        "and",
+                                                        listOf("zext", "i64", listOf("load", "i16", listOf("i64->ptr", "pfd_i"), 6L)),
+                                                        65535L
+                                                    )
+                                                ),
+                                                listOf("if", listOf("!=", listOf("and", "rev", 56L), 0L), listOf("ret", -1L))
                                             )
                                         )
                                     )
@@ -1025,15 +983,16 @@ private fun xaAcrReactorNodeCtrlIoRoutines(): Any? {
             "routine",
             "rt_acr_ctrl_alloc",
             null,
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            "i64",
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("lk", "i64", listOf("sym-addr", "acr_ctrl_fl_lock")),
-                    listOf("fl", "i64", listOf("sym-addr", "acr_ctrl_fl_head")),
-                    listOf("n", "i64", 0L)
+                    "lk",
+                    listOf("sym-addr", "acr_ctrl_fl_lock"),
+                    "fl",
+                    listOf("sym-addr", "acr_ctrl_fl_head"),
+                    "n",
+                    0L
                 ),
                 listOf("call-void", "rt_spin_lock", "lk"),
                 listOf("set!", "n", listOf("load", "i64", listOf("i64->ptr", "fl"), 0L)),
@@ -1069,12 +1028,14 @@ private fun xaAcrReactorNodeCtrlWorkerRoutines(): Any? {
         "->",
         null,
         listOf("attrs", "noguard"),
-        listOf("if", listOf("==", "job", 0L), listOf("ret")),
+        listOf("\$x13", "job", listOf("ret")),
         listOf(
-            "let",
+            "\$x9",
             listOf(
-                listOf("lk", "i64", listOf("sym-addr", "acr_ctrl_fl_lock")),
-                listOf("fl", "i64", listOf("sym-addr", "acr_ctrl_fl_head"))
+                "lk",
+                listOf("sym-addr", "acr_ctrl_fl_lock"),
+                "fl",
+                listOf("sym-addr", "acr_ctrl_fl_head")
             ),
             listOf("call-void", "rt_spin_lock", "lk"),
             listOf(
@@ -1087,165 +1048,175 @@ private fun xaAcrReactorNodeCtrlWorkerRoutines(): Any? {
             listOf("store", "i64", listOf("i64->ptr", "fl"), 0L, "job"),
             listOf("call-void", "rt_spin_unlock", "lk")
         )
-    ), listOf("routine", "rt_acr_ctrl_worker_entry", listOf(listOf("unused", "i64")), "->", null, listOf("attrs", "noguard"), listOf("let", listOf(
-        listOf("qlk", "i64", listOf("sym-addr", "acr_ctrl_q_lock")),
-        listOf("qhd", "i64", listOf("sym-addr", "acr_ctrl_q_head")),
-        listOf("qtl", "i64", listOf("sym-addr", "acr_ctrl_q_tail")),
-        listOf("qft", "i64", listOf("sym-addr", "acr_ctrl_q_futex")),
-        listOf("qln", "i64", listOf("sym-addr", "acr_ctrl_q_len")),
-        listOf("fbuf", "i64", listOf("ptr->i64", listOf("alloca", 48L)))
-    ), listOf(
-        "while",
-        listOf("==", 1L, 1L),
+    ), listOf("routine", "rt_acr_ctrl_worker_entry", listOf(listOf("unused", "i64")), "->", null, listOf("attrs", "noguard"), listOf(
+        "\$x9",
         listOf(
-            "let",
-            listOf(listOf("job", "i64", 0L), listOf("seq", "i64", 0L)),
-            listOf("call-void", "rt_spin_lock", "qlk"),
-            listOf("set!", "job", listOf("load", "i64", listOf("i64->ptr", "qhd"), 0L)),
+            "qlk",
+            listOf("sym-addr", "acr_ctrl_q_lock"),
+            "qhd",
+            listOf("sym-addr", "acr_ctrl_q_head"),
+            "qtl",
+            listOf("sym-addr", "acr_ctrl_q_tail"),
+            "qft",
+            listOf("sym-addr", "acr_ctrl_q_futex"),
+            "qln",
+            listOf("sym-addr", "acr_ctrl_q_len"),
+            "fbuf",
+            listOf("ptr->i64", listOf("alloca", 48L))
+        ),
+        listOf(
+            "while",
+            listOf("==", 1L, 1L),
             listOf(
-                "if",
-                listOf("!=", "job", 0L),
+                "\$x9",
+                listOf("job", 0L, "seq", 0L),
+                listOf("call-void", "rt_spin_lock", "qlk"),
+                listOf("set!", "job", listOf("\$x6", "qhd", 0L)),
                 listOf(
-                    "let",
-                    listOf(listOf("nxt", "i64", listOf("load", "i64", listOf("i64->ptr", "job"), 0L))),
-                    listOf("store", "i64", listOf("i64->ptr", "job"), 0L, 0L),
-                    listOf("store", "i64", listOf("i64->ptr", "qhd"), 0L, "nxt"),
-                    listOf("if", listOf("==", "nxt", 0L), listOf("store", "i64", listOf("i64->ptr", "qtl"), 0L, 0L)),
-                    listOf("xadd", "i64", listOf("i64->ptr", "qln"), 0L, -1L)
-                ),
-                listOf("set!", "seq", listOf("load", "i64", listOf("i64->ptr", "qft"), 0L))
-            ),
-            listOf("call-void", "rt_spin_unlock", "qlk"),
-            listOf(
-                "if",
-                listOf("==", "job", 0L),
-                listOf(
-                    "progn",
+                    "\$x12",
+                    "job",
                     listOf(
-                        "impl",
-                        listOf(
-                            "acr-lib",
-                            listOf(
-                                "if",
-                                listOf(
-                                    "!=",
-                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_stopping")), 0L),
-                                    0L
-                                ),
-                                listOf("break")
-                            )
-                        )
+                        "\$x9",
+                        listOf("nxt", listOf("\$x6", "job", 0L)),
+                        listOf("store", "i64", listOf("i64->ptr", "job"), 0L, 0L),
+                        listOf("store", "i64", listOf("i64->ptr", "qhd"), 0L, "nxt"),
+                        listOf("if", listOf("==", "nxt", 0L), listOf("store", "i64", listOf("i64->ptr", "qtl"), 0L, 0L)),
+                        listOf("xadd", "i64", listOf("i64->ptr", "qln"), 0L, -1L)
                     ),
-                    listOf("sys-void", "futex", "qft", 128L, "seq", 0L, 0L, 0L),
-                    listOf("continue")
-                )
-            ),
-            listOf(
-                "let*",
-                listOf(
-                    listOf("jp", "ptr", listOf("i64->ptr", "job")),
-                    listOf("kind", "i64", listOf("load", "i64", "jp", 8L)),
-                    listOf("a0", "i64", listOf("load", "i64", "jp", 16L)),
-                    listOf("a1", "i64", listOf("load", "i64", "jp", 24L)),
-                    listOf("a2", "i64", listOf("load", "i64", "jp", 32L)),
-                    listOf("a3", "i64", listOf("load", "i64", "jp", 40L)),
-                    listOf("a4", "i64", listOf("load", "i64", "jp", 48L)),
-                    listOf("a5", "i64", listOf("load", "i64", "jp", 56L))
+                    listOf("set!", "seq", listOf("\$x6", "qft", 0L))
                 ),
-                listOf("call-void", "rt_acr_ctrl_free", "job"),
+                listOf("call-void", "rt_spin_unlock", "qlk"),
                 listOf(
-                    "if",
-                    listOf("==", "kind", 1L),
+                    "\$x13",
+                    "job",
                     listOf(
-                        "let",
-                        listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
+                        "progn",
                         listOf(
-                            "if",
-                            listOf("and", listOf("!=", "a0", 0L), listOf(">=", "now", 0L)),
+                            "impl",
                             listOf(
-                                "let",
-                                listOf(listOf("dl", "i64", listOf("+", "now", 250000000L))),
-                                listOf("store", "i32", listOf("i64->ptr", "fbuf"), 0L, listOf("trunc", "i32", 2147483650L)),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 4L, "a1"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 12L, "a2"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 20L, "a3"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 28L, "a4"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 36L, 0L),
-                                listOf("call-void", "rt_spin_lock", "a0"),
+                                "acr-lib",
                                 listOf(
-                                    "let",
-                                    listOf(listOf("cfd", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "a0"), 8L))),
+                                    "if",
                                     listOf(
-                                        "if",
-                                        listOf(">=", "cfd", 0L),
-                                        listOf(
-                                            "if",
-                                            listOf("<=", listOf("call", "rt_acr_ctrl_write_exact", "cfd", "fbuf", 44L, "dl"), 0L),
-                                            listOf("sys-void", "shutdown", "cfd", 2L)
-                                        )
-                                    )
-                                ),
-                                listOf("call-void", "rt_spin_unlock", "a0")
+                                        "!=",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_stopping")), 0L),
+                                        0L
+                                    ),
+                                    listOf("break")
+                                )
                             )
                         ),
-                        listOf("if", listOf("!=", "a0", 0L), listOf("call-void", "rt_acr_conn_release", "a0"))
+                        listOf("sys-void", "futex", "qft", 128L, "seq", 0L, 0L, 0L),
+                        listOf("continue")
                     )
                 ),
                 listOf(
-                    "if",
-                    listOf("==", "kind", 2L),
+                    "let*",
                     listOf(
-                        "let",
+                        listOf("jp", "ptr", listOf("i64->ptr", "job")),
                         listOf(
-                            listOf("peer", "i64", listOf("call", "rt_w2p_peer_lookup", "a0")),
-                            listOf("now", "i64", listOf("call", "rt_acr_now_ns"))
-                        ),
+                            "\$x2",
+                            "kind",
+                            listOf("load", "i64", "jp", 8L),
+                            "a0",
+                            listOf("load", "i64", "jp", 16L),
+                            "a1",
+                            listOf("load", "i64", "jp", 24L),
+                            "a2",
+                            listOf("load", "i64", "jp", 32L),
+                            "a3",
+                            listOf("load", "i64", "jp", 40L),
+                            "a4",
+                            listOf("load", "i64", "jp", 48L),
+                            "a5",
+                            listOf("load", "i64", "jp", 56L)
+                        )
+                    ),
+                    listOf("call-void", "rt_acr_ctrl_free", "job"),
+                    listOf(
+                        "if",
+                        listOf("==", "kind", 1L),
                         listOf(
-                            "if",
+                            "let",
+                            listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
                             listOf(
-                                "and",
-                                listOf("!=", "peer", 0L),
-                                listOf(">=", "now", 0L),
-                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L), "a5"),
-                                listOf(">=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L), 0L)
-                            ),
-                            listOf(
-                                "let",
-                                listOf(listOf("dl", "i64", listOf("+", "now", 250000000L))),
-                                listOf("store", "i32", listOf("i64->ptr", "fbuf"), 0L, listOf("trunc", "i32", 2147483651L)),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 4L, "a1"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 12L, "a4"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 20L, "a2"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 28L, "a3"),
-                                listOf("store", "i64", listOf("i64->ptr", "fbuf"), 36L, 0L),
+                                "if",
+                                listOf("and", listOf("!=", "a0", 0L), listOf(">=", "now", 0L)),
                                 listOf(
-                                    "if",
-                                    listOf("==", listOf("call", "rt_acr_node_lock_peer", "peer", "dl"), 0L),
+                                    "\$x9",
+                                    listOf("dl", listOf("+", "now", 250000000L)),
+                                    listOf("store", "i32", listOf("i64->ptr", "fbuf"), 0L, listOf("trunc", "i32", 2147483650L)),
+                                    listOf("\$x3", listOf("i64->ptr", "fbuf"), 4L, "a1", 12L, "a2", 20L, "a3", 28L, "a4", 36L, 0L),
+                                    listOf("call-void", "rt_spin_lock", "a0"),
                                     listOf(
-                                        "let",
-                                        listOf(
-                                            listOf("pfd", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L)),
-                                            listOf("pgen", "i64", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L)),
-                                            listOf("dropped", "i64", 0L)
-                                        ),
+                                        "\$x9",
+                                        listOf("cfd", listOf("load-acq", "i64", listOf("i64->ptr", "a0"), 8L)),
                                         listOf(
                                             "if",
-                                            listOf("and", listOf(">=", "pfd", 0L), listOf("==", "pgen", "a5")),
+                                            listOf(">=", "cfd", 0L),
                                             listOf(
                                                 "if",
-                                                listOf("<", listOf("call", "rt_acr_ctrl_write_exact", "pfd", "fbuf", 44L, "dl"), 0L),
+                                                listOf("<=", listOf("call", "rt_acr_ctrl_write_exact", "cfd", "fbuf", 44L, "dl"), 0L),
+                                                listOf("sys-void", "shutdown", "cfd", 2L)
+                                            )
+                                        )
+                                    ),
+                                    listOf("call-void", "rt_spin_unlock", "a0")
+                                )
+                            ),
+                            listOf("\$x12", "a0", listOf("call-void", "rt_acr_conn_release", "a0"))
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("==", "kind", 2L),
+                        listOf(
+                            "\$x9",
+                            listOf(
+                                "peer",
+                                listOf("call", "rt_w2p_peer_lookup", "a0"),
+                                "now",
+                                listOf("call", "rt_acr_now_ns")
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("!=", "peer", 0L),
+                                    listOf(">=", "now", 0L),
+                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L), "a5"),
+                                    listOf(">=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L), 0L)
+                                ),
+                                listOf(
+                                    "\$x9",
+                                    listOf("dl", listOf("+", "now", 250000000L)),
+                                    listOf("store", "i32", listOf("i64->ptr", "fbuf"), 0L, listOf("trunc", "i32", 2147483651L)),
+                                    listOf("\$x3", listOf("i64->ptr", "fbuf"), 4L, "a1", 12L, "a4", 20L, "a2", 28L, "a3", 36L, 0L),
+                                    listOf(
+                                        "\$x13",
+                                        listOf("call", "rt_acr_node_lock_peer", "peer", "dl"),
+                                        listOf(
+                                            "\$x9",
+                                            listOf(
+                                                "pfd",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L),
+                                                "pgen",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L),
+                                                "dropped",
+                                                0L
+                                            ),
+                                            listOf(
+                                                "if",
+                                                listOf("and", listOf(">=", "pfd", 0L), listOf("==", "pgen", "a5")),
                                                 listOf(
-                                                    "progn",
+                                                    "\$x11",
+                                                    listOf("<", listOf("call", "rt_acr_ctrl_write_exact", "pfd", "fbuf", 44L, "dl"), 0L),
                                                     listOf("call-void", "rt_acr_node_drop_fd_locked", "peer", "pfd"),
                                                     listOf("set!", "dropped", 1L)
                                                 )
-                                            )
-                                        ),
-                                        listOf("call-void", "rt_spin_unlock", listOf("+", "peer", 16L)),
-                                        listOf(
-                                            "if",
-                                            listOf("!=", "dropped", 0L),
-                                            listOf("call-void", "rt_acr_rmon_flush_node_gen", "a0", "a5")
+                                            ),
+                                            listOf("call-void", "rt_spin_unlock", listOf("+", "peer", 16L)),
+                                            listOf("\$x12", "dropped", listOf("call-void", "rt_acr_rmon_flush_node_gen", "a0", "a5"))
                                         )
                                     )
                                 )
@@ -1255,7 +1226,7 @@ private fun xaAcrReactorNodeCtrlWorkerRoutines(): Any? {
                 )
             )
         )
-    ))))
+    )))
 }
 
 // Emit control worker startup, job submission and async down/demonitor sends.
@@ -1278,8 +1249,8 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                 listOf("ret")
             ),
             listOf(
-                "let",
-                listOf(listOf("lk", "i64", listOf("sym-addr", "acr_ctrl_init_lock"))),
+                "\$x9",
+                listOf("lk", listOf("sym-addr", "acr_ctrl_init_lock")),
                 listOf("call-void", "rt_spin_lock", "lk"),
                 listOf(
                     "if",
@@ -1295,10 +1266,12 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                     listOf(
                         "apple",
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf("tc", "i64", listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L)),
-                                listOf("tid_out", "i64", listOf("ptr->i64", listOf("alloca", 8L)))
+                                "tc",
+                                listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L),
+                                "tid_out",
+                                listOf("ptr->i64", listOf("alloca", 8L))
                             ),
                             listOf(
                                 "if",
@@ -1306,7 +1279,7 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                                 listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret"))
                             ),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf(
                                     "<",
                                     listOf(
@@ -1319,22 +1292,21 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                                     ),
                                     0L
                                 ),
-                                listOf(
-                                    "progn",
-                                    listOf("sys-void", "munmap", "tc", 131072L),
-                                    listOf("call-void", "rt_spin_unlock", "lk"),
-                                    listOf("ret")
-                                )
+                                listOf("sys-void", "munmap", "tc", 131072L),
+                                listOf("call-void", "rt_spin_unlock", "lk"),
+                                listOf("ret")
                             )
                         )
                     ),
                     listOf(
                         "android",
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf("tc", "i64", listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L)),
-                                listOf("tid_out", "i64", listOf("ptr->i64", listOf("alloca", 8L)))
+                                "tc",
+                                listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L),
+                                "tid_out",
+                                listOf("ptr->i64", listOf("alloca", 8L))
                             ),
                             listOf(
                                 "if",
@@ -1342,7 +1314,7 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                                 listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret"))
                             ),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf(
                                     "<",
                                     listOf(
@@ -1355,12 +1327,9 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                                     ),
                                     0L
                                 ),
-                                listOf(
-                                    "progn",
-                                    listOf("sys-void", "munmap", "tc", 131072L),
-                                    listOf("call-void", "rt_spin_unlock", "lk"),
-                                    listOf("ret")
-                                )
+                                listOf("sys-void", "munmap", "tc", 131072L),
+                                listOf("call-void", "rt_spin_unlock", "lk"),
+                                listOf("ret")
                             )
                         )
                     ),
@@ -1385,41 +1354,32 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
                                     )
                                 ),
                                 listOf(
-                                    "if",
+                                    "\$x11",
                                     listOf("==", "tc", 0L),
-                                    listOf(
-                                        "progn",
-                                        listOf("sys-void", "munmap", "stk", 524288L),
-                                        listOf("call-void", "rt_spin_unlock", "lk"),
-                                        listOf("ret")
-                                    )
+                                    listOf("sys-void", "munmap", "stk", 524288L),
+                                    listOf("call-void", "rt_spin_unlock", "lk"),
+                                    listOf("ret")
                                 ),
                                 listOf(
-                                    "let",
+                                    "\$x9",
                                     listOf(
+                                        "tid",
                                         listOf(
-                                            "tid",
-                                            "i64",
-                                            listOf(
-                                                "call",
-                                                "rt_clone_thread",
-                                                listOf("sym-addr", "rt_acr_ctrl_worker_entry"),
-                                                0L,
-                                                listOf("+", "stk", 524272L),
-                                                "tc"
-                                            )
+                                            "call",
+                                            "rt_clone_thread",
+                                            listOf("sym-addr", "rt_acr_ctrl_worker_entry"),
+                                            0L,
+                                            listOf("+", "stk", 524272L),
+                                            "tc"
                                         )
                                     ),
                                     listOf(
-                                        "if",
+                                        "\$x11",
                                         listOf("<", "tid", 0L),
-                                        listOf(
-                                            "progn",
-                                            listOf("sys-void", "munmap", "tc", 131072L),
-                                            listOf("sys-void", "munmap", "stk", 524288L),
-                                            listOf("call-void", "rt_spin_unlock", "lk"),
-                                            listOf("ret")
-                                        )
+                                        listOf("sys-void", "munmap", "tc", 131072L),
+                                        listOf("sys-void", "munmap", "stk", 524288L),
+                                        listOf("call-void", "rt_spin_unlock", "lk"),
+                                        listOf("ret")
                                     )
                                 )
                             )
@@ -1434,39 +1394,39 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
             "routine",
             "rt_acr_ctrl_submit",
             listOf(listOf("job", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf("if", listOf("==", "job", 0L), listOf("ret", 0L)),
+            "i64",
+            listOf("\$x13", "job", listOf("ret", 0L)),
             listOf("call-void", "rt_acr_ctrl_ensure"),
             listOf(
-                "if",
-                listOf(
-                    "==",
-                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_ctrl_inited")), 0L),
-                    0L
-                ),
+                "\$x13",
+                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_ctrl_inited")), 0L),
                 listOf("ret", 0L)
             ),
             listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("qlk", "i64", listOf("sym-addr", "acr_ctrl_q_lock")),
-                    listOf("qhd", "i64", listOf("sym-addr", "acr_ctrl_q_head")),
-                    listOf("qtl", "i64", listOf("sym-addr", "acr_ctrl_q_tail")),
-                    listOf("qft", "i64", listOf("sym-addr", "acr_ctrl_q_futex")),
-                    listOf("qln", "i64", listOf("sym-addr", "acr_ctrl_q_len"))
+                    "qlk",
+                    listOf("sym-addr", "acr_ctrl_q_lock"),
+                    "qhd",
+                    listOf("sym-addr", "acr_ctrl_q_head"),
+                    "qtl",
+                    listOf("sym-addr", "acr_ctrl_q_tail"),
+                    "qft",
+                    listOf("sym-addr", "acr_ctrl_q_futex"),
+                    "qln",
+                    listOf("sym-addr", "acr_ctrl_q_len")
                 ),
                 listOf("store", "i64", listOf("i64->ptr", "job"), 0L, 0L),
                 listOf("call-void", "rt_spin_lock", "qlk"),
                 listOf(
-                    "if",
-                    listOf(">=", listOf("load", "i64", listOf("i64->ptr", "qln"), 0L), 16384L),
-                    listOf("progn", listOf("call-void", "rt_spin_unlock", "qlk"), listOf("ret", 0L))
+                    "\$x11",
+                    listOf(">=", listOf("\$x6", "qln", 0L), 16384L),
+                    listOf("call-void", "rt_spin_unlock", "qlk"),
+                    listOf("ret", 0L)
                 ),
                 listOf(
-                    "let",
-                    listOf(listOf("tl", "i64", listOf("load", "i64", listOf("i64->ptr", "qtl"), 0L))),
+                    "\$x9",
+                    listOf("tl", listOf("\$x6", "qtl", 0L)),
                     listOf(
                         "if",
                         listOf("==", "tl", 0L),
@@ -1492,45 +1452,36 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_send_down_async",
-            listOf(
-                listOf("conn", "i64"),
-                listOf("remote_pid", "i64"),
-                listOf("watcher_lid", "i64"),
-                listOf("ref", "i64"),
-                listOf("reason_code", "i64")
-            ),
+            listOf(listOf("\$x7", "conn", "remote_pid", "watcher_lid", "ref", "reason_code")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(listOf("job", "i64", listOf("call", "rt_acr_ctrl_alloc"))),
+                "\$x9",
+                listOf("job", listOf("call", "rt_acr_ctrl_alloc")),
                 listOf(
-                    "if",
-                    listOf("==", "job", 0L),
+                    "\$x13",
+                    "job",
                     listOf(
                         "progn",
-                        listOf("if", listOf("!=", "conn", 0L), listOf("call-void", "rt_acr_conn_release", "conn")),
+                        listOf("\$x12", "conn", listOf("call-void", "rt_acr_conn_release", "conn")),
                         listOf("ret")
                     )
                 ),
                 listOf(
                     "let",
                     listOf(listOf("jp", "ptr", listOf("i64->ptr", "job"))),
-                    listOf("store", "i64", "jp", 8L, 1L),
-                    listOf("store", "i64", "jp", 16L, "conn"),
-                    listOf("store", "i64", "jp", 24L, "remote_pid"),
-                    listOf("store", "i64", "jp", 32L, "watcher_lid"),
-                    listOf("store", "i64", "jp", 40L, "ref"),
-                    listOf("store", "i64", "jp", 48L, "reason_code"),
-                    listOf("store", "i64", "jp", 56L, 0L),
                     listOf(
-                        "if",
-                        listOf("==", listOf("call", "rt_acr_ctrl_submit", "job"), 0L),
+                        "\$x3", "jp", 8L, 1L, 16L, "conn", 24L, "remote_pid", 32L, "watcher_lid",
+                        40L, "ref", 48L, "reason_code", 56L, 0L
+                    ),
+                    listOf(
+                        "\$x13",
+                        listOf("call", "rt_acr_ctrl_submit", "job"),
                         listOf(
                             "progn",
                             listOf("call-void", "rt_acr_ctrl_free", "job"),
-                            listOf("if", listOf("!=", "conn", 0L), listOf("call-void", "rt_acr_conn_release", "conn"))
+                            listOf("\$x12", "conn", listOf("call-void", "rt_acr_conn_release", "conn"))
                         )
                     )
                 )
@@ -1539,34 +1490,24 @@ private fun xaAcrReactorNodeCtrlSubmitRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_send_demon_async",
-            listOf(
-                listOf("raw_pid", "i64"),
-                listOf("dst_node", "i64"),
-                listOf("watcher_node", "i64"),
-                listOf("watcher_lid", "i64"),
-                listOf("ref", "i64"),
-                listOf("conn_gen", "i64")
-            ),
+            listOf(listOf("\$x7", "raw_pid", "dst_node", "watcher_node", "watcher_lid", "ref", "conn_gen")),
             "->",
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(listOf("job", "i64", listOf("call", "rt_acr_ctrl_alloc"))),
-                listOf("if", listOf("==", "job", 0L), listOf("ret")),
+                "\$x9",
+                listOf("job", listOf("call", "rt_acr_ctrl_alloc")),
+                listOf("\$x13", "job", listOf("ret")),
                 listOf(
                     "let",
                     listOf(listOf("jp", "ptr", listOf("i64->ptr", "job"))),
-                    listOf("store", "i64", "jp", 8L, 2L),
-                    listOf("store", "i64", "jp", 16L, "dst_node"),
-                    listOf("store", "i64", "jp", 24L, "raw_pid"),
-                    listOf("store", "i64", "jp", 32L, "watcher_lid"),
-                    listOf("store", "i64", "jp", 40L, "ref"),
-                    listOf("store", "i64", "jp", 48L, "watcher_node"),
-                    listOf("store", "i64", "jp", 56L, "conn_gen"),
                     listOf(
-                        "if",
-                        listOf("==", listOf("call", "rt_acr_ctrl_submit", "job"), 0L),
+                        "\$x3", "jp", 8L, 2L, 16L, "dst_node", 24L, "raw_pid", 32L, "watcher_lid",
+                        40L, "ref", 48L, "watcher_node", 56L, "conn_gen"
+                    ),
+                    listOf(
+                        "\$x13",
+                        listOf("call", "rt_acr_ctrl_submit", "job"),
                         listOf("call-void", "rt_acr_ctrl_free", "job")
                     )
                 )
@@ -1581,34 +1522,28 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_peer_watch_read_hdr",
+            listOf(listOf("\$x7", "fd", "buf", "peer", "my_gen")),
+            "i64",
             listOf(
-                listOf("fd", "i64"),
-                listOf("buf", "i64"),
-                listOf("peer", "i64"),
-                listOf("my_gen", "i64")
-            ),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
-            listOf(
-                "let",
+                "\$x9",
                 listOf(
-                    listOf("off", "i64", 0L),
-                    listOf("dl", "i64", 0L),
-                    listOf("pfd_i", "i64", listOf("ptr->i64", listOf("alloca", 8L))),
-                    listOf("ts_i", "i64", listOf("ptr->i64", listOf("alloca", 16L)))
+                    "off",
+                    0L,
+                    "dl",
+                    0L,
+                    "pfd_i",
+                    listOf("ptr->i64", listOf("alloca", 8L)),
+                    "ts_i",
+                    listOf("ptr->i64", listOf("alloca", 16L))
                 ),
                 listOf(
                     "while",
                     listOf("<", "off", 12L),
                     listOf(
-                        "let",
+                        "\$x9",
                         listOf(
-                            listOf(
-                                "rc",
-                                "i64",
-                                listOf("sys", "recvfrom", "fd", listOf("+", "buf", "off"), listOf("-", 12L, "off"), 64L, 0L, 0L)
-                            )
+                            "rc",
+                            listOf("sys", "recvfrom", "fd", listOf("+", "buf", "off"), listOf("-", 12L, "off"), 64L, 0L, 0L)
                         ),
                         listOf(
                             "if",
@@ -1616,11 +1551,11 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                             listOf(
                                 "progn",
                                 listOf(
-                                    "if",
-                                    listOf("==", "off", 0L),
+                                    "\$x13",
+                                    "off",
                                     listOf(
-                                        "let",
-                                        listOf(listOf("now0", "i64", listOf("call", "rt_acr_now_ns"))),
+                                        "\$x9",
+                                        listOf("now0", listOf("call", "rt_acr_now_ns")),
                                         listOf("if", listOf("<", "now0", 0L), listOf("ret", 0L)),
                                         listOf("set!", "dl", listOf("+", "now0", 5000000000L))
                                     )
@@ -1628,55 +1563,54 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                                 listOf("set!", "off", listOf("+", "off", "rc"))
                             ),
                             listOf(
-                                "if",
+                                "\$x11",
                                 listOf("!=", "rc", -4L),
+                                listOf("if", listOf("or", listOf("==", "rc", 0L), listOf("!=", "rc", -11L)), listOf("ret", 0L)),
                                 listOf(
-                                    "progn",
-                                    listOf("if", listOf("or", listOf("==", "rc", 0L), listOf("!=", "rc", -11L)), listOf("ret", 0L)),
-                                    listOf(
-                                        "if",
-                                        listOf("==", "off", 0L),
-                                        listOf(
-                                            "progn",
-                                            listOf("store", "i64", listOf("i64->ptr", "ts_i"), 0L, 5L),
-                                            listOf("store", "i64", listOf("i64->ptr", "ts_i"), 8L, 0L)
-                                        ),
-                                        listOf(
-                                            "let",
-                                            listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
-                                            listOf("if", listOf("or", listOf("<", "now", 0L), listOf(">=", "now", "dl")), listOf("ret", 0L)),
-                                            listOf(
-                                                "let",
-                                                listOf(listOf("rem", "i64", listOf("-", "dl", "now"))),
-                                                listOf("store", "i64", listOf("i64->ptr", "ts_i"), 0L, listOf("udiv", "rem", 1000000000L)),
-                                                listOf("store", "i64", listOf("i64->ptr", "ts_i"), 8L, listOf("urem", "rem", 1000000000L))
-                                            )
-                                        )
-                                    ),
-                                    listOf("store", "i32", listOf("i64->ptr", "pfd_i"), 0L, listOf("trunc", "i32", "fd")),
-                                    listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 4L, listOf("trunc", "i16", 1L)),
-                                    listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 6L, listOf("trunc", "i16", 0L)),
+                                    "\$x13",
+                                    "off",
+                                    listOf("progn", listOf("\$x3", listOf("i64->ptr", "ts_i"), 0L, 5L, 8L, 0L)),
                                     listOf(
                                         "let",
-                                        listOf(listOf("prc", "i64", listOf("sys", "ppoll", "pfd_i", 1L, "ts_i", 0L, 8L))),
-                                        listOf("if", listOf("==", "prc", -4L), listOf("continue")),
-                                        listOf("if", listOf("<", "prc", 0L), listOf("ret", 0L)),
+                                        listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
+                                        listOf("if", listOf("or", listOf("<", "now", 0L), listOf(">=", "now", "dl")), listOf("ret", 0L)),
+                                        listOf(
+                                            "\$x9",
+                                            listOf("rem", listOf("-", "dl", "now")),
+                                            listOf(
+                                                "\$x3",
+                                                listOf("i64->ptr", "ts_i"),
+                                                0L,
+                                                listOf("udiv", "rem", 1000000000L),
+                                                8L,
+                                                listOf("urem", "rem", 1000000000L)
+                                            )
+                                        )
+                                    )
+                                ),
+                                listOf("store", "i32", listOf("i64->ptr", "pfd_i"), 0L, listOf("trunc", "i32", "fd")),
+                                listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 4L, listOf("trunc", "i16", 1L)),
+                                listOf("store", "i16", listOf("i64->ptr", "pfd_i"), 6L, listOf("trunc", "i16", 0L)),
+                                listOf(
+                                    "\$x9",
+                                    listOf("prc", listOf("sys", "ppoll", "pfd_i", 1L, "ts_i", 0L, 8L)),
+                                    listOf("if", listOf("==", "prc", -4L), listOf("continue")),
+                                    listOf("if", listOf("<", "prc", 0L), listOf("ret", 0L)),
+                                    listOf(
+                                        "if",
+                                        listOf("==", "prc", 0L),
                                         listOf(
                                             "if",
-                                            listOf("==", "prc", 0L),
+                                            listOf("!=", "off", 0L),
+                                            listOf("ret", 0L),
                                             listOf(
                                                 "if",
-                                                listOf("!=", "off", 0L),
-                                                listOf("ret", 0L),
                                                 listOf(
-                                                    "if",
-                                                    listOf(
-                                                        "or",
-                                                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L), "fd"),
-                                                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L), "my_gen")
-                                                    ),
-                                                    listOf("ret", 0L)
-                                                )
+                                                    "or",
+                                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L), "fd"),
+                                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L), "my_gen")
+                                                ),
+                                                listOf("ret", 0L)
                                             )
                                         )
                                     )
@@ -1697,34 +1631,41 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
             listOf("attrs", "noguard"),
             listOf("impl", listOf("acr-lib", listOf("call-void", "rt_acr_lib_thr_forget"))),
             listOf(
-                "let*",
+                "\$x8",
                 listOf(
-                    listOf("my_fd", "i64", listOf("load", "i64", listOf("i64->ptr", "ctx"), 0L)),
-                    listOf("peer", "i64", listOf("load", "i64", listOf("i64->ptr", "ctx"), 8L)),
-                    listOf("peer_nid", "i64", listOf("load", "i64", listOf("i64->ptr", "ctx"), 24L)),
-                    listOf("my_gen", "i64", listOf("load", "i64", listOf("i64->ptr", "ctx"), 32L)),
-                    listOf("hdr_i", "i64", listOf("ptr->i64", listOf("alloca", 16L))),
-                    listOf("body_i", "i64", listOf("ptr->i64", listOf("alloca", 32L)))
+                    "my_fd",
+                    listOf("load", "i64", listOf("i64->ptr", "ctx"), 0L),
+                    "peer",
+                    listOf("load", "i64", listOf("i64->ptr", "ctx"), 8L),
+                    "peer_nid",
+                    listOf("load", "i64", listOf("i64->ptr", "ctx"), 24L),
+                    "my_gen",
+                    listOf("load", "i64", listOf("i64->ptr", "ctx"), 32L),
+                    "hdr_i",
+                    listOf("ptr->i64", listOf("alloca", 16L)),
+                    "body_i",
+                    listOf("ptr->i64", listOf("alloca", 32L))
                 ),
                 listOf("call-void", "rt_acr_conn_release", "ctx"),
                 listOf(
                     "while",
                     listOf("==", 1L, 1L),
                     listOf(
-                        "if",
-                        listOf(
-                            "==",
-                            listOf("call", "rt_acr_peer_watch_read_hdr", "my_fd", "hdr_i", "peer", "my_gen"),
-                            0L
-                        ),
+                        "\$x13",
+                        listOf("call", "rt_acr_peer_watch_read_hdr", "my_fd", "hdr_i", "peer", "my_gen"),
                         listOf("break")
                     ),
                     listOf(
                         "let*",
                         listOf(
                             listOf("hp", "ptr", listOf("i64->ptr", "hdr_i")),
-                            listOf("tag", "i64", listOf("zext", "i64", listOf("load", "i32", "hp", 0L))),
-                            listOf("rpid", "i64", listOf("load", "i64", "hp", 4L))
+                            listOf(
+                                "\$x2",
+                                "tag",
+                                listOf("zext", "i64", listOf("load", "i32", "hp", 0L)),
+                                "rpid",
+                                listOf("load", "i64", "hp", 4L)
+                            )
                         ),
                         listOf(
                             "if",
@@ -1732,20 +1673,21 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                             listOf(
                                 "progn",
                                 listOf(
-                                    "if",
-                                    listOf(
-                                        "==",
-                                        listOf("call", "rt_acr_node_read_exact_dl", "my_fd", "body_i", 32L, 5000000000L),
-                                        0L
-                                    ),
+                                    "\$x13",
+                                    listOf("call", "rt_acr_node_read_exact_dl", "my_fd", "body_i", 32L, 5000000000L),
                                     listOf("break")
                                 ),
                                 listOf(
                                     "let*",
                                     listOf(
                                         listOf("bp", "ptr", listOf("i64->ptr", "body_i")),
-                                        listOf("ref", "i64", listOf("load", "i64", "bp", 8L)),
-                                        listOf("reason", "i64", listOf("load", "i64", "bp", 16L))
+                                        listOf(
+                                            "\$x2",
+                                            "ref",
+                                            listOf("load", "i64", "bp", 8L),
+                                            "reason",
+                                            listOf("load", "i64", "bp", 16L)
+                                        )
                                     ),
                                     listOf("call-void", "rt_acr_rmon_handle_down", "peer_nid", "my_gen", "ref", "rpid", "reason")
                                 )
@@ -1762,8 +1704,8 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                         listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L), "my_gen")
                     ),
                     listOf(
-                        "let",
-                        listOf(listOf("locked", "i64", 0L)),
+                        "\$x9",
+                        listOf("locked", 0L),
                         listOf(
                             "while",
                             listOf("==", "locked", 0L),
@@ -1771,16 +1713,12 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                                 "let",
                                 listOf(listOf("now", "i64", listOf("call", "rt_acr_now_ns"))),
                                 listOf(
-                                    "if",
+                                    "\$x13",
                                     listOf(
-                                        "==",
-                                        listOf(
-                                            "call",
-                                            "rt_acr_node_lock_peer",
-                                            "peer",
-                                            listOf("if", listOf("<", "now", 0L), 1L, listOf("+", "now", 1000000000L))
-                                        ),
-                                        0L
+                                        "call",
+                                        "rt_acr_node_lock_peer",
+                                        "peer",
+                                        listOf("if", listOf("<", "now", 0L), 1L, listOf("+", "now", 1000000000L))
                                     ),
                                     listOf("set!", "locked", 1L),
                                     listOf(
@@ -1796,22 +1734,19 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                             )
                         ),
                         listOf(
-                            "if",
-                            listOf("!=", "locked", 0L),
+                            "\$x12",
+                            "locked",
                             listOf(
                                 "progn",
                                 listOf(
-                                    "if",
+                                    "\$x11",
                                     listOf(
                                         "and",
                                         listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 8L), "my_fd"),
                                         listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "peer"), 32L), "my_gen")
                                     ),
-                                    listOf(
-                                        "progn",
-                                        listOf("call-void", "rt_acr_reactor_del_fd", "my_fd", 0L),
-                                        listOf("store-rel", "i64", listOf("i64->ptr", "peer"), 8L, -1L)
-                                    )
+                                    listOf("call-void", "rt_acr_reactor_del_fd", "my_fd", 0L),
+                                    listOf("store-rel", "i64", listOf("i64->ptr", "peer"), 8L, -1L)
                                 ),
                                 listOf("call-void", "rt_spin_unlock", listOf("+", "peer", 16L))
                             )
@@ -1821,12 +1756,16 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
                 listOf("sys-void", "close", "my_fd"),
                 listOf("call-void", "rt_acr_rmon_flush_node_gen", "peer_nid", "my_gen"),
                 listOf(
-                    "let*",
+                    "\$x8",
                     listOf(
-                        listOf("tc", "i64", listOf("tc-load", "base")),
-                        listOf("sb", "i64", listOf("load", "i64", listOf("i64->ptr", "tc"), 584L)),
-                        listOf("ssz", "i64", listOf("load", "i64", listOf("i64->ptr", "tc"), 592L)),
-                        listOf("tid", "i64", listOf("sys", "gettid"))
+                        "tc",
+                        listOf("tc-load", "base"),
+                        "sb",
+                        listOf("load", "i64", listOf("i64->ptr", "tc"), 584L),
+                        "ssz",
+                        listOf("load", "i64", listOf("i64->ptr", "tc"), 592L),
+                        "tid",
+                        listOf("sys", "gettid")
                     ),
                     listOf(
                         "impl",
@@ -1861,13 +1800,11 @@ private fun xaAcrReactorNodeWatchRoutines(): Any? {
         listOf(
             "routine",
             "rt_acr_node_read_hdr",
-            listOf(listOf("fd", "i64"), listOf("buf", "i64")),
-            "->",
-            listOf("i64"),
-            listOf("attrs", "noguard"),
+            listOf(listOf("\$x7", "fd", "buf")),
+            "i64",
             listOf(
-                "let",
-                listOf(listOf("off", "i64", 0L), listOf("rc", "i64", 0L)),
+                "\$x9",
+                listOf("off", 0L, "rc", 0L),
                 listOf(
                     "while",
                     listOf("<", "off", 12L),
@@ -2317,14 +2254,15 @@ private fun xaAcrReactorNodeConnRoutines(): Any? {
 // Emit the inbound accept loop.
 private fun xaAcrReactorNodeAcceptRoutines(): Any? {
     return listOf(listOf("routine", "rt_acr_node_accept_loop", listOf(listOf("lfd", "i64")), "->", null, listOf("attrs", "noguard"), listOf("impl", listOf("acr-lib", listOf("call-void", "rt_acr_lib_thr_forget"))), listOf(
-        "let",
+        "\$x9",
         listOf(
-            listOf("one_i", "i64", listOf("ptr->i64", listOf("alloca", 4L))),
-            listOf("ts_i", "i64", listOf("ptr->i64", listOf("alloca", 16L)))
+            "one_i",
+            listOf("ptr->i64", listOf("alloca", 4L)),
+            "ts_i",
+            listOf("ptr->i64", listOf("alloca", 16L))
         ),
         listOf("store", "i32", listOf("i64->ptr", "one_i"), 0L, listOf("trunc", "i32", 1L)),
-        listOf("store", "i64", listOf("i64->ptr", "ts_i"), 0L, 0L),
-        listOf("store", "i64", listOf("i64->ptr", "ts_i"), 8L, 50000000L),
+        listOf("\$x3", listOf("i64->ptr", "ts_i"), 0L, 0L, 8L, 50000000L),
         listOf(
             "while",
             listOf("==", 1L, 1L),
@@ -2358,10 +2296,12 @@ private fun xaAcrReactorNodeAcceptRoutines(): Any? {
                     listOf(
                         "apple",
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf("tc", "i64", listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L)),
-                                listOf("tid_out", "i64", listOf("ptr->i64", listOf("alloca", 8L)))
+                                "tc",
+                                listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L),
+                                "tid_out",
+                                listOf("ptr->i64", listOf("alloca", 8L))
                             ),
                             listOf(
                                 "if",
@@ -2373,8 +2313,7 @@ private fun xaAcrReactorNodeAcceptRoutines(): Any? {
                                     listOf("continue")
                                 )
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "tc"), 584L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "tc"), 592L, 0L),
+                            listOf("\$x3", listOf("i64->ptr", "tc"), 584L, 0L, 592L, 0L),
                             listOf(
                                 "if",
                                 listOf(
@@ -2401,10 +2340,12 @@ private fun xaAcrReactorNodeAcceptRoutines(): Any? {
                     listOf(
                         "android",
                         listOf(
-                            "let",
+                            "\$x9",
                             listOf(
-                                listOf("tc", "i64", listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L)),
-                                listOf("tid_out", "i64", listOf("ptr->i64", listOf("alloca", 8L)))
+                                "tc",
+                                listOf("call", "rt_w2p_alloc_thread_tc", 0L, 3L, 0L, 0L, 0L, 0L, 0L),
+                                "tid_out",
+                                listOf("ptr->i64", listOf("alloca", 8L))
                             ),
                             listOf(
                                 "if",
@@ -2416,8 +2357,7 @@ private fun xaAcrReactorNodeAcceptRoutines(): Any? {
                                     listOf("continue")
                                 )
                             ),
-                            listOf("store", "i64", listOf("i64->ptr", "tc"), 584L, 0L),
-                            listOf("store", "i64", listOf("i64->ptr", "tc"), 592L, 0L),
+                            listOf("\$x3", listOf("i64->ptr", "tc"), 584L, 0L, 592L, 0L),
                             listOf(
                                 "if",
                                 listOf(
@@ -2477,22 +2417,18 @@ private fun xaAcrReactorNodeAcceptRoutines(): Any? {
                                         listOf("continue")
                                     )
                                 ),
-                                listOf("store", "i64", listOf("i64->ptr", "tc"), 584L, "stk"),
-                                listOf("store", "i64", listOf("i64->ptr", "tc"), 592L, 2097152L),
+                                listOf("\$x3", listOf("i64->ptr", "tc"), 584L, "stk", 592L, 2097152L),
                                 listOf(
-                                    "let",
+                                    "\$x9",
                                     listOf(
+                                        "tid",
                                         listOf(
-                                            "tid",
-                                            "i64",
-                                            listOf(
-                                                "call",
-                                                "rt_clone_thread",
-                                                listOf("sym-addr", "rt_acr_node_conn_loop"),
-                                                "cfd",
-                                                listOf("+", "stk", 2097136L),
-                                                "tc"
-                                            )
+                                            "call",
+                                            "rt_clone_thread",
+                                            listOf("sym-addr", "rt_acr_node_conn_loop"),
+                                            "cfd",
+                                            listOf("+", "stk", 2097136L),
+                                            "tc"
                                         )
                                     ),
                                     listOf(
@@ -3541,20 +3477,25 @@ private fun xaAcrReactorNodeConnectRoutines(): Any? {
 
 // Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
 fun xaAcrReactorNodeRoutines(): Any? {
-    return xaAcrReactorConcat(
-        listOf(
-            xaAcrReactorNodeHsRoutines(),
-            xaAcrReactorNodeDialRoutines(),
-            xaAcrReactorNodeSendRoutines(),
-            xaAcrReactorNodeCtrlIoRoutines(),
-            xaAcrReactorNodeCtrlWorkerRoutines(),
-            xaAcrReactorNodeCtrlSubmitRoutines(),
-            xaAcrReactorNodeWatchRoutines(),
-            xaAcrReactorNodeConnRoutines(),
-            xaAcrReactorNodeAcceptRoutines(),
-            xaAcrReactorNodeListenRoutines(),
-            xaAcrReactorNodeConnectRoutines()
-        )
+    return xaAirRtW1nExpandList(
+        xaAcrReactorConcat(
+            listOf(
+                xaAcrReactorNodeHsRoutines(),
+                xaAcrReactorNodeDialRoutines(),
+                xaAcrReactorNodeSendRoutines(),
+                xaAcrReactorNodeCtrlIoRoutines(),
+                xaAcrReactorNodeCtrlWorkerRoutines(),
+                xaAcrReactorNodeCtrlSubmitRoutines(),
+                xaAcrReactorNodeWatchRoutines(),
+                xaAcrReactorNodeConnRoutines(),
+                xaAcrReactorNodeAcceptRoutines(),
+                xaAcrReactorNodeListenRoutines(),
+                xaAcrReactorNodeConnectRoutines()
+            )
+        ),
+        null,
+        xaAirRtW1nStmpl(),
+        null
     )
 }
 
