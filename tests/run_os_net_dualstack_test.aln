@@ -574,7 +574,25 @@
          (z16 (mk-v6 0 0 0 0 0 0 0 0))
          (src-carry (mk-v6 65532 0 0 0 0 0 0 0))
          (big-ff (rep-byte 255 0 262144 (strbuf-new 262144)))
-         (csum-carry (ip6/os-net-ipv6-pseudo-checksum src-carry z16 0 big-ff)))
+         (csum-carry (ip6/os-net-ipv6-pseudo-checksum src-carry z16 0 big-ff))
+         (hi 1152921504606846900)
+         (mx 1152921504606846975)
+         (lf-hi (ip6/make-linkfactsv6 1 1 t nil mac-a src6 64 dst6 src6 1500))
+         (nc0 (ip6/os-net-ndp-cache-new nil 1 hi))
+         (np1 (ip6/os-net-ndp-cache-note-pending nc0 dst6 hi))
+         (nc1 (cdr np1))
+         (nc1-sw (ip6/os-net-ndp-cache-sweep nc1 hi))
+         (pend-ok (and (car np1)
+                       (fx= (length (ip6/ndpcache-entries nc1-sw)) 1)
+                       (fx= (ip6/ndpentry-expiry-ms (car (ip6/ndpcache-entries nc1-sw))) mx)))
+         (na-eth (match (ip6/os-net-ndp-build-na-frame mac-a mac-b dst6 src6 dst6) ((res/Ok f) f) ((res/Err _) "")))
+         (na-pay (sub na-eth 14 (len na-eth)))
+         (na-ok (match (ip6/os-net-ipv6-handle-eth-frame lf-hi nc1 mac-b na-pay hi)
+                  ((ip6/Ipv6RxNdpNaResolved _ _ nc2)
+                   (and (equal (ip6/os-net-ndp-cache-lookup lf-hi nc2 dst6 hi) mac-b)
+                        (fx= (length (ip6/ndpcache-entries (ip6/os-net-ndp-cache-sweep nc2 hi))) 1)
+                        (fx= (ip6/ndpentry-expiry-ms (car (ip6/ndpcache-entries nc2))) mx)))
+                  (_ nil))))
     (list
       (ck "D7: os-net-ndp-build-na-frame rejects multicast, ::, ::1, ::ffff:0:0/96 & 64:ff9b::/96 targets"
           (and (res/err-p (ip6/os-net-ndp-build-na-frame mac-b mac-a src6 dst6 mcast6))
@@ -584,7 +602,9 @@
                (res/err-p (ip6/os-net-ndp-build-na-frame mac-b mac-a src6 dst6 nat64))
                (res/ok-p (ip6/os-net-ndp-build-na-frame mac-b mac-a src6 dst6 src6))))
       (ck "D7: os-net-ipv6-pseudo-checksum folds multi-carry accumulator 0x1FFFF0000 to 0xFFFE"
-          (fx= csum-carry 65534)))))
+          (fx= csum-carry 65534))
+      (ck "D7: NDP pending entry expiry saturates at 61-bit FIXNUM_MAX without wraparound eviction" pend-ok)
+      (ck "D7: NDP resolved NA entry expiry saturates at 61-bit FIXNUM_MAX and survives lookup/sweep" na-ok))))
 
 ;; CLI entrypoint: run all 7 dual-stack sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io
