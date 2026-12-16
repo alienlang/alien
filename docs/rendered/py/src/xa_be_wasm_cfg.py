@@ -775,9 +775,10 @@ def xa_be_wasm_scfg_emit_blks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
         a1 = (xa_obj_wasm_end(acc) if al_truthy(close_b) else acc)
         is_lp = al_bool((not (lend.get(bi) is None)))
         sp = (fx.get("mchk-span") if al_truthy(is_lp) else None)
+        fast_p = al_bool((not al_truthy(fx.get("fn-compact"))))
         gh = (
             (lambda gm: (None if (gm is None) else gm.get(bi)))(sp.get("ghoist"))
-            if (al_truthy(is_lp) and (not (sp is None)) and (not al_truthy(xa_be_wasm_o(mc, "compact"))))
+            if (al_truthy(is_lp) and (not (sp is None)) and al_truthy(fast_p))
             else None
         )
         hlst = (
@@ -790,7 +791,7 @@ def xa_be_wasm_scfg_emit_blks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
             if (al_truthy(is_lp) and
                 (gh is None) and
                 (hlst is None) and
-                (not al_truthy(xa_be_wasm_o(mc, "compact"))) and
+                al_truthy(fast_p) and
                 (not (sp is None)) and
                 (inlif.get(bi) is None) and
                 (inlif.get(al_wrap((bi + 1))) is None) and
@@ -2091,20 +2092,24 @@ def xa_be_wasm_inline_mem_p(bi, fx, mc):
                 )(fx.get("in-loop-blks")),
                 lambda: (
                     (
-                        lambda scfg:
-                            (
-                                al_bool((not (scfg is None))) and
-                                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
-                            )
-                    )(fx.get("scfg"))
-                    if al_truthy(fx.get("use-tlim8"))
+                        (
+                            lambda scfg:
+                                (
+                                    al_bool((not (scfg is None))) and
+                                    al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
+                                )
+                        )(fx.get("scfg"))
+                        if al_truthy(fx.get("use-tlim8"))
+                        else None
+                    )
+                    if (not al_truthy(xa_be_wasm_o(mc, "compact")))
                     else None
                 )
             )
             if (not al_truthy(fx.get("rt-p")))
             else None
         )
-        if (not al_truthy(xa_be_wasm_o(mc, "compact")))
+        if (not al_truthy(fx.get("fn-compact")))
         else None
     )
 
@@ -2418,7 +2423,7 @@ def xa_be_wasm_emit_store_opt(ins, bi, ii, fx, mc, acc):
     skip = fx.get("mchk-skip")
     if ((not (skip is None)) and
         (not (skip.get(key) is None)) and
-        (not (al_truthy(xa_be_wasm_o(mc, "compact")) and
+        (not (al_truthy(fx.get("fn-compact")) and
             al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
             al_num_eq(xa_be_wasm_mem_width(mty), 8) and
             (not (xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off)) is None))))):
@@ -2505,9 +2510,9 @@ def xa_be_wasm_emit_storex_opt(ins, bi, ii, fx, mc, acc):
     else:
         return xa_be_wasm_emit_storex_diet(ins, fx, mc, acc)
 
-# Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-# Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-def xa_be_wasm_emit_call_inline(ins, bi, fx, mc, acc):
+# Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+# Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+def xa_be_wasm_emit_call_inline(ins, bi, ii, fx, mc, acc):
     op = str(xa_air_inst_op(ins))
     args = xa_air_inst_args(ins)
     nm = xa_air_v_callee_name(args)
@@ -2519,11 +2524,13 @@ def xa_be_wasm_emit_call_inline(ins, bi, fx, mc, acc):
         al_num_eq(xa_list_len(args), 2) and
         pairp(ds) and
         (tail(ds) is None) and
-        (not al_truthy(xa_be_wasm_o(mc, "compact"))) and
+        (not al_truthy(fx.get("fn-compact"))) and
         (not al_truthy(fx.get("rt-p")))):
         ta = fx.get("ta")
         tb = fx.get("tb")
         b0 = xa_be_wasm_tc_base()
+        caps = mc.get("caps")
+        no_ar = (al_bool((not (caps is None))) and al_bool((caps.get("uses-arena") is None)))
         ns = (b0 + nth(0, xa_air_tc_slot_info("nursery-start")))
         ab = (b0 + nth(0, xa_air_tc_slot_info("arena-base")))
         ne = (b0 + nth(0, xa_air_tc_slot_info("nursery-end")))
@@ -2531,52 +2538,85 @@ def xa_be_wasm_emit_call_inline(ins, bi, fx, mc, acc):
         os = (b0 + nth(0, xa_air_tc_slot_info("old-start")))
         ob = (b0 + nth(0, xa_air_tc_slot_info("old-bump")))
         r0 = xa_be_wasm_op(nth(1, args), 126, None, fx, mc, acc)
-        a_nur = xa_be_wasm_asm(
-            head(r0),
-            ltee(ta),
-            i32(ns),
-            mem(41, 3, 0),
-            op(90),
-            lget(ta),
-            i32(ab),
-            mem(41, 3, 0),
-            ltee(tb),
-            op(90),
-            op(113),
-            lget(ta),
-            i32(ne),
-            mem(41, 3, 0),
-            op(84),
-            op(113)
-        )
-        a_res = (
-            xa_obj_wasm_op(173, a_nur)
-            if al_truthy(in_p)
-            else xa_be_wasm_asm(
-                a_nur,
-                if_(126),
-                i64(1),
-                else_(),
-                lget(tb),
-                i32(ad),
+        a_nur = (
+            xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i32(ns),
                 mem(41, 3, 0),
-                op(132),
-                op(80),
+                op(90),
                 lget(ta),
-                i32(os),
+                i32(ne),
                 mem(41, 3, 0),
+                op(84),
+                op(113)
+            )
+            if al_truthy(no_ar)
+            else xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i32(ns),
+                mem(41, 3, 0),
+                op(90),
+                lget(ta),
+                i32(ab),
+                mem(41, 3, 0),
+                ltee(tb),
                 op(90),
                 op(113),
                 lget(ta),
-                i32(ob),
+                i32(ne),
                 mem(41, 3, 0),
                 op(84),
-                op(113),
-                op(173),
-                end()
+                op(113)
             )
         )
+        a_res = (xa_obj_wasm_op(173, a_nur) if al_truthy(in_p) else (xa_be_wasm_asm(
+            a_nur,
+            if_(126),
+            i64(1),
+            else_(),
+            lget(ta),
+            i32(os),
+            mem(41, 3, 0),
+            op(90),
+            lget(ta),
+            i32(ob),
+            mem(41, 3, 0),
+            op(84),
+            op(113),
+            op(173),
+            end()
+        ) if al_truthy(no_ar) else xa_be_wasm_asm(
+            a_nur,
+            if_(126),
+            i64(1),
+            else_(),
+            lget(tb),
+            i32(ad),
+            mem(41, 3, 0),
+            op(132),
+            op(80),
+            lget(ta),
+            i32(os),
+            mem(41, 3, 0),
+            op(90),
+            op(113),
+            lget(ta),
+            i32(ob),
+            mem(41, 3, 0),
+            op(84),
+            op(113),
+            op(173),
+            end()
+        )))
         return cons(xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, a_res), tail(r0))
+    elif al_equal(op, "call.rt"):
+        fi = xa_be_wasm_emit_ffi_inline(nm, args, ds, bi, ii, fx, mc, acc)
+        if (not (fi is None)):
+            return fi
+        else:
+            return xa_be_wasm_emit_tvec_inline(nm, args, ds, bi, ii, fx, mc, acc)
     else:
         return None
 

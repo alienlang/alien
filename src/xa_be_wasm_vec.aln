@@ -185,7 +185,7 @@
          (heap-pages (xa-be-wasm-init-heap-pages mc))
          (need-pages (fx+ image-pages heap-pages)))
     (cond
-      ((if (fx= heap-pages 0) (fx> image-pages max-pages) (fx>= image-pages max-pages))
+      ((fx> image-pages max-pages)
        (error (cat "xa-be-wasm: static image (" (str image-pages) " pages) meets or exceeds wasm32 memory maximum ("
                    (str max-pages) " pages)")))
       ((fx> need-pages max-pages)
@@ -195,13 +195,16 @@
       (t (list init-pages max-pages imp-mem)))))
 
 ;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-;; nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
+;; nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
 (def xa-be-wasm-init-heap-pages (mc)
-  (let ((caps (get mc "caps")))
-    (if (and (not (null caps)) (null (get caps "uses-heap")) (null (get caps "uses-syms")))
-      0
-      (let ((nb (xa-be-wasm-mg mc "nursery")))
-        (/ (fx+ (fx+ (if (numberp nb) nb 4194304) 135168) 65535) 65536)))))
+  (let* ((caps (get mc "caps"))
+         (use-h (or (null caps) (not (null (get caps "uses-heap")))))
+         (use-s (or (null caps) (not (null (get caps "uses-syms")))))
+         (nb (xa-be-wasm-mg mc "nursery"))
+         (h-b (if use-h (if (numberp nb) nb 4194304) 0))
+         (s-b (if use-s (if (xa-be-wasm-o mc "embedded") 4096 135168) 0))
+         (tot (fx+ h-b s-b)))
+    (if (fx<= tot 0) 0 (/ (fx+ tot 65535) 65536))))
 
 ;; True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 (def xa-be-wasm-env-import-p (imps field)
@@ -541,7 +544,7 @@
          (tail-rev (xa-be-wasm-build-tail-rev mod ref-final))
          (rtdata (xa-be-wasm-flatten-live-blks rt-blks ref-final nil))
          (raw-kept (xa-be-wasm-flatten-live-blks raw-blks ref-final nil))
-         (own-kept (if (get mc3b "mcu-nogc")
+         (own-kept (if (or (get mc3b "mcu-nogc") (xa-be-wasm-o mc3b "compact"))
                      (xa-be-wasm-shake-own-data owndata ref-final (pairp (get mc3b "thunk-ord")) nil)
                      owndata))
          (udata (->> d7
@@ -557,8 +560,12 @@
          (daliases (cdr dd))
          (base (xa-be-wasm-data-base mc3b))
          (p1 (xa-be-wasm-data-pass1 data-all base (map)))
-         (ffi-base (xa-be-wasm-align (if (get mc3b "mcu-nogc") (fx+ (car p1) 4096) (car p1)) 65536))
-         (ffi-limit (+ ffi-base (xa-be-wasm-ffi-size mc3b)))
+         (ffi-sz (xa-be-wasm-ffi-size mc3b))
+         (ffi-base (cond
+                     ((get mc3b "mcu-nogc") (xa-be-wasm-align (fx+ (car p1) 4096) 65536))
+                     ((and (get mc3b "compact-tc") (fx= ffi-sz 0)) (xa-be-wasm-align (car p1) 4096))
+                     (t (xa-be-wasm-align (car p1) 65536))))
+         (ffi-limit (+ ffi-base ffi-sz))
          (mmap-base ffi-limit)
          (amap0 (xa-be-wasm-apply-aliases (map-keys daliases) daliases (cdr p1)))
          (amap (->> amap0
@@ -951,7 +958,7 @@
 
 ;; Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module.
 (def xa-be-wasm-analyze-caps (lmod dm exps exts bclo-flbls)
-  (let* ((m0 (if (pairp exts) (xa-be-wasm-caps-exts exts (put (map) "uses-ffi-cleanup" t)) (map)))
+  (let* ((m0 (if (pairp exts) (xa-be-wasm-caps-exts exts (map)) (map)))
          (m1 (xa-be-wasm-caps-exps exps m0))
          (m2 (xa-be-wasm-caps-flbls bclo-flbls m1))
          (m3 (xa-be-wasm-caps-fns (xa-air-mod-funcs lmod) dm m2)))
@@ -1668,11 +1675,11 @@
          (xa-be-wasm-exps-scalar-only-p exps)
          (xa-be-wasm-fns-no-high-tc-p ufns))))
 
-;; Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
-(def xa-be-wasm-shadow-lo-mc (mc) (if (get mc "mcu-nogc") 8192 (xa-be-wasm-shadow-lo)))
+;; Context-aware lowest shadow-stack address (8 KiB in compact-TC / 1-page MCU mode, 135168 otherwise).
+(def xa-be-wasm-shadow-lo-mc (mc) (if (xa-be-wasm-compact-mem-p mc) 8192 (xa-be-wasm-shadow-lo)))
 
-;; Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
-(def xa-be-wasm-shadow-soft-mc (mc) (if (get mc "mcu-nogc") 12288 (xa-be-wasm-shadow-soft)))
+;; Context-aware soft shadow-stack limit (12 KiB in compact-TC / 1-page MCU mode, 200704 otherwise).
+(def xa-be-wasm-shadow-soft-mc (mc) (if (xa-be-wasm-compact-mem-p mc) 12288 (xa-be-wasm-shadow-soft)))
 
 ;; Inline 61-bit fixnum tagging for scalar MCU export-c params (zero call on the hot path; exact `rt_ffi_*` slow path on overflow).
 (def- xa-be-wasm-mcu-ffi-in-fast (i ty mc acc)
@@ -2318,18 +2325,18 @@
          (xa-be-wasm-shake-own-data (cdr (cdr (cdr xs))) ref-final has-thunks acc))
         (t (xa-be-wasm-shake-own-data (cdr xs) ref-final has-thunks (cons x acc)))))))
 
-;; Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+;; Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`).
 (def xa-be-wasm-init-ffi-arena (mc acc)
-  (if (get mc "mcu-nogc") acc
+  (if (fx<= (xa-be-wasm-ffi-size mc) 0) acc
     (xa-be-wasm-asm acc
       (xa-be-wasm-addr32 "rt_wasm_ffi_extent" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 0) (mem 55 3 0)
       (xa-be-wasm-addr32 "rt_wasm_ffi_base" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_limit" 0) (mem 55 3 8)
       (xa-be-wasm-addr32 "rt_wasm_ffi_free_head" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 16) (mem 55 3 0)
       (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (i64 (- (xa-be-wasm-ffi-size mc) 16)) (mem 55 3 8))))
 
-;; Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+;; Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in compact-TC / MCU mode).
 (def xa-be-wasm-save-state (sv mc acc)
-  (if (get mc "mcu-nogc")
+  (if (xa-be-wasm-compact-mem-p mc)
     (xa-be-wasm-asm acc (gget (xa-be-wasm-g-ssp)) (lset sv) (gget (xa-be-wasm-g-fp)) (lset (fx+ sv 1))
       (i64 0) (lset (fx+ sv 2)) (i64 0) (lset (fx+ sv 3)) (i64 0) (lset (fx+ sv 4)) (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))
     (xa-be-wasm-asm acc
@@ -2340,19 +2347,141 @@
       (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0) (lset (fx+ sv 4))
       (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))))
 
+;; True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
+(def- xa-be-wasm-ctc-safe-callee-p (cn)
+  (and (stringp cn)
+       (xa-set-has cn " rt_w1s_gc_scan_all_roots rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_scan_range_2gen rt_w1s_gc_sweep_syms_2gen rt_w1s_sync_arenas rt_w1s_fut_weak_sweep rt_w1s_sbin_sweep rt_w1s_old_soft_oe rt_w1s_max_heap_cap_tc ")))
+
+;; True when any operand in `ops` is a `var` present in TC-base offset map `tcv`.
+(def- xa-be-wasm-ctc-ops-use-tcv-p (ops tcv)
+  (cond
+    ((null ops) nil)
+    ((and (pairp (car ops)) (eq (xa-air-v-op-tag (car ops)) 'var) (not (null (get tcv (xa-air-v-op-arg1 (car ops)))))) t)
+    (t (xa-be-wasm-ctc-ops-use-tcv-p (cdr ops) tcv))))
+
+;; Verify instructions `i..n-1` of a block never touch TC offsets >= 4096 (allowing folded arena-base/depth loads when arena-free).
+;; Returns updated `tcv` map (`ssa-name -> tc-byte-offset`), or `nil` on any disallowed or unprovable TC access.
+(def- xa-be-wasm-ctc-insts-ok (insts i n tcv)
+  (if (fx>= i n)
+    tcv
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+      (cond
+        ((equal op "l.tc.addr") nil)
+        ((or (equal op "l.tc.load") (equal op "l.tc.store"))
+         (let* ((ty (xa-be-wasm-imm-type args))
+                (rem (if (null ty) args (cdr args)))
+                (sn (if (pairp rem) (xa-air-v-tc-slot-name (car rem)) ""))
+                (sinfo (xa-air-tc-slot-info sn)))
+           (cond
+             ((and (equal op "l.tc.load") (equal sn "base") (not (null dn)))
+              (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n (put tcv dn 0)))
+             ((and (equal op "l.tc.load") (or (equal sn "arena-base") (equal sn "arena-depth") (equal sn "sandbox")))
+              (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv))
+             ((and (pairp sinfo) (numberp (nth 0 sinfo)) (fx>= (nth 0 sinfo) 0) (fx<= (fx+ (nth 0 sinfo) 8) 4096))
+              (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv))
+             (t nil))))
+        ((not (xa-be-wasm-ctc-ops-use-tcv-p args tcv))
+         (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv))
+        ((and (or (equal op "l.copy") (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "h.refine"))
+              (pairp args) (eq (xa-air-v-op-tag (car args)) 'var) (not (null dn)))
+         (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n (put tcv dn (get tcv (xa-air-v-op-arg1 (car args))))))
+        ((and (equal op "l.add") (fx= (xa-list-len args) 2) (not (null dn)))
+         (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+                (v0 (if (eq (xa-air-v-op-tag a0) 'var) (get tcv (xa-air-v-op-arg1 a0)) nil))
+                (v1 (if (eq (xa-air-v-op-tag a1) 'var) (get tcv (xa-air-v-op-arg1 a1)) nil))
+                (k (cond ((and (not (null v0)) (eq (xa-air-v-op-tag a1) 'imm-i)) (fx+ v0 (xa-air-v-op-arg1 a1)))
+                         ((and (not (null v1)) (eq (xa-air-v-op-tag a0) 'imm-i)) (fx+ v1 (xa-air-v-op-arg1 a0)))
+                         (t -1))))
+           (if (and (fx>= k 0) (fx<= k 4096))
+             (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n (put tcv dn k))
+             nil)))
+        ((and (or (equal op "l.load") (equal op "l.store")) (pairp args))
+         (let* ((rem (if (null (xa-be-wasm-imm-type args)) args (cdr args)))
+                (bop (if (pairp rem) (nth 0 rem) nil))
+                (oop (if (and (pairp rem) (pairp (cdr rem))) (nth 1 rem) nil))
+                (bv (if (and (not (null bop)) (eq (xa-air-v-op-tag bop) 'var)) (get tcv (xa-air-v-op-arg1 bop)) nil))
+                (ov (if (and (not (null oop)) (eq (xa-air-v-op-tag oop) 'imm-i)) (xa-air-v-op-arg1 oop) -1)))
+           (if (and (not (null bv)) (fx>= ov 0) (fx<= (fx+ (fx+ bv ov) 8) 4096))
+             (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv)
+             nil)))
+        ((and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+              (xa-be-wasm-ctc-safe-callee-p (xa-air-v-callee-name args)))
+         (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv))
+        (t nil)))))
+
+;; Verify all blocks `bi..nb-1` of one function obey the compact 4 KiB TC invariant.
+(def- xa-be-wasm-ctc-blks-ok (blks bi nb tcv)
+  (if (fx>= bi nb)
+    t
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (insts (xa-air-blk-insts b))
+           (tcv1 (xa-be-wasm-ctc-insts-ok insts 0 (xa-air-v-ninsts insts) tcv)))
+      (if (null tcv1)
+        nil
+        (let* ((tm (xa-air-blk-term b))
+               (top (if (null tm) "" (str (xa-air-term-op tm))))
+               (targs (if (null tm) nil (xa-air-term-args tm)))
+               (tm-ok (or (not (xa-be-wasm-ctc-ops-use-tcv-p targs tcv1))
+                          (and (or (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.rt"))
+                               (xa-be-wasm-ctc-safe-callee-p (xa-air-v-callee-name targs))))))
+          (if tm-ok (xa-be-wasm-ctc-blks-ok blks (fx+ bi 1) nb tcv1) nil))))))
+
+;; Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized).
+(def xa-be-wasm-fns-compact-tc-ok-p (fns)
+  (if (null fns)
+    t
+    (let* ((f (car fns))
+           (nm (str (xa-air-fn-name f)))
+           (blks (xa-air-fn-blocks f)))
+      (if (or (equal nm "rt_w1s_gc_scan_all_roots")
+              (xa-be-wasm-ctc-blks-ok blks 0 (xa-air-v-nblks blks) (map)))
+        (xa-be-wasm-fns-compact-tc-ok-p (cdr fns))
+        nil))))
+
+;; Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
+(def xa-be-wasm-compact-tc-cand-p (td caps ufns)
+  (let ((wo (nth 8 td)))
+    (and (not (null wo)) (not (null (get wo "embedded"))) (null (get wo "stack-kib"))
+         (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
+         (null (get caps "has-ext-bytes")) (null (get caps "has-mut-bytes"))
+         (xa-be-wasm-fns-compact-tc-ok-p ufns))))
+
 ;; True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
 (def- xa-be-wasm-mcu-ok-p (rt-built caps rfns own-fns)
   (and (nth 7 rt-built) (null (get caps "uses-heap")) (null (get caps "uses-syms"))
        (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
        (xa-be-wasm-fns-no-high-tc-p (xa-append-fast rfns own-fns))))
 
-;; Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+;; True when a Wasm module satisfies all compact 4 KiB TC constraints across user and lowered runtime routines.
+(def- xa-be-wasm-ctc-ok-p (rt-built caps rfns own-fns ufns)
+  (and (nth 8 rt-built) (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
+       (null (get caps "has-ext-bytes")) (null (get caps "has-mut-bytes"))
+       (xa-be-wasm-fns-compact-tc-ok-p ufns)
+       (xa-be-wasm-fns-compact-tc-ok-p rfns)
+       (xa-be-wasm-fns-compact-tc-ok-p own-fns)))
+
+;; Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
+;; Returns `(list rt-built mcu-ok ctc-ok)`.
 (def xa-be-wasm-build-rt-checked (td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p)
-  (let* ((r0 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p t))
-         (ok0 (xa-be-wasm-mcu-ok-p r0 (nth 5 r0) (nth 0 r0) (nth 1 r0))))
-    (if (and (nth 7 r0) (not ok0))
-      (cons (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p nil) nil)
-      (cons r0 ok0))))
+  (let* ((ufns (xa-air-mod-funcs lmod2))
+         (r0 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p t t))
+         (ok-m (xa-be-wasm-mcu-ok-p r0 (nth 5 r0) (nth 0 r0) (nth 1 r0)))
+         (ok-c (or ok-m (xa-be-wasm-ctc-ok-p r0 (nth 5 r0) (nth 0 r0) (nth 1 r0) ufns)))
+         (bad-m (and (nth 7 r0) (not ok-m)))
+         (bad-c (and (nth 8 r0) (not ok-c))))
+    (if (or bad-m bad-c)
+      (let* ((r1 (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p
+                   (and (nth 7 r0) (not bad-m)) (and (nth 8 r0) (not bad-c))))
+             (ok-m1 (xa-be-wasm-mcu-ok-p r1 (nth 5 r1) (nth 0 r1) (nth 1 r1)))
+             (ok-c1 (or ok-m1 (xa-be-wasm-ctc-ok-p r1 (nth 5 r1) (nth 0 r1) (nth 1 r1) ufns))))
+        (if (or (and (nth 7 r1) (not ok-m1)) (and (nth 8 r1) (not ok-c1)))
+          (list (xa-be-wasm-build-rt-mode td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p nil nil) nil nil)
+          (list r1 ok-m1 ok-c1)))
+      (list r0 ok-m ok-c))))
 
 ;; Return the inter-procedural no-memory-growth set from `mc`, defaulting to empty (conservative) in unit fixtures.
 (def xa-be-wasm-mc-nogrow (mc) (let ((g (get mc "nogrow"))) (if (null g) (map) g)))

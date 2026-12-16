@@ -1665,8 +1665,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto a1 = al_if(al_truthy(close_b), [&]() { return xa_obj_wasm_end(acc); }, [&]() { return acc; });
     const auto is_lp = (!(al_is_null(al_get(lend, bi))));
     const auto sp = al_if(al_truthy(is_lp), [&]() { return al_get(fx, "mchk-span"); }, [&]() { return nullptr; });
+    const auto fast_p = (!(al_truthy(al_get(fx, "fn-compact"))));
     const auto gh = [&]() -> AlVal {
-      if (al_truthy(is_lp) && (!al_is_null(sp)) && (!(al_truthy(xa_be_wasm_o(mc, "compact"))))) {
+      if (al_truthy(is_lp) && (!al_is_null(sp)) && al_truthy(fast_p)) {
         const auto gm = al_get(sp, "ghoist");
         if (al_is_null(gm)) {
           return nullptr;
@@ -1693,7 +1694,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (al_truthy(is_lp) &&
         al_is_null(gh) &&
         al_is_null(hlst) &&
-        (!(al_truthy(xa_be_wasm_o(mc, "compact")))) &&
+        al_truthy(fast_p) &&
         (!al_is_null(sp)) &&
         al_is_null(al_get(inlif, bi)) &&
         al_is_null(al_get(inlif, al_fx_add(bi, int64_t{1}))) &&
@@ -3587,7 +3588,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 [[nodiscard]] AlVal xa_be_wasm_inline_mem_p(auto bi, auto fx, auto mc) {
   return al_and(
-    (!(al_truthy(xa_be_wasm_o(mc, "compact")))),
+    (!(al_truthy(al_get(fx, "fn-compact")))),
     [&]() -> AlVal {
       return al_and(
         (!(al_truthy(al_get(fx, "rt-p")))),
@@ -3599,16 +3600,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             }(),
             [&]() -> AlVal {
               return al_and(
-                al_get(fx, "use-tlim8"),
+                (!(al_truthy(xa_be_wasm_o(mc, "compact")))),
                 [&]() -> AlVal {
-                  return [&]() -> AlVal {
-                    const auto scfg = al_get(fx, "scfg");
-                    return ((!al_is_null(scfg)) &&
-                      (!(al_truthy(xa_air_v_has_attr_p(
-                        xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
-                        "cold"
-                      )))));
-                  }();
+                  return al_and(
+                    al_get(fx, "use-tlim8"),
+                    [&]() -> AlVal {
+                      return [&]() -> AlVal {
+                        const auto scfg = al_get(fx, "scfg");
+                        return ((!al_is_null(scfg)) &&
+                          (!(al_truthy(xa_air_v_has_attr_p(
+                            xa_air_blk_attrs(xa_air_v_blk_at(al_nth(int64_t{0}, scfg), bi)),
+                            "cold"
+                          )))));
+                      }();
+                    }
+                  );
                 }
               );
             }
@@ -3912,7 +3918,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto skip = al_get(fx, "mchk-skip");
   if ((!al_is_null(skip)) &&
     (!(al_is_null(al_get(skip, key)))) &&
-    (!(al_truthy(xa_be_wasm_o(mc, "compact")) &&
+    (!(al_truthy(al_get(fx, "fn-compact")) &&
       (xa_be_wasm_mem_vt(mty) == int64_t{126}) &&
       (xa_be_wasm_mem_width(mty) == int64_t{8}) &&
       (!al_is_null(xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off))))))) {
@@ -4052,9 +4058,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-/// Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-[[nodiscard]] AlVal xa_be_wasm_emit_call_inline(auto ins, [[maybe_unused]] auto bi, auto fx, auto mc, auto acc) {
+/// Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+/// Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+[[nodiscard]] AlVal xa_be_wasm_emit_call_inline(auto ins, auto bi, auto ii, auto fx, auto mc, auto acc) {
   const auto op = al_str(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
   const auto nm = xa_air_v_callee_name(args);
@@ -4066,11 +4072,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     (xa_list_len(args) == int64_t{2}) &&
     al_is_pair(ds) &&
     al_is_null(al_tail(ds)) &&
-    (!(al_truthy(xa_be_wasm_o(mc, "compact")))) &&
+    (!(al_truthy(al_get(fx, "fn-compact")))) &&
     (!(al_truthy(al_get(fx, "rt-p"))))) {
     const auto ta = al_get(fx, "ta");
     const auto tb = al_get(fx, "tb");
     const auto b0 = xa_be_wasm_tc_base();
+    const auto caps = al_get(mc, "caps");
+    const auto no_ar = ((!al_is_null(caps)) && al_is_null(al_get(caps, "uses-arena")));
     const auto ns = (b0 + al_nth(int64_t{0}, xa_air_tc_slot_info("nursery-start")));
     const auto ab = (b0 + al_nth(int64_t{0}, xa_air_tc_slot_info("arena-base")));
     const auto ne = (b0 + al_nth(int64_t{0}, xa_air_tc_slot_info("nursery-end")));
@@ -4078,27 +4086,62 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto os = (b0 + al_nth(int64_t{0}, xa_air_tc_slot_info("old-start")));
     const auto ob = (b0 + al_nth(int64_t{0}, xa_air_tc_slot_info("old-bump")));
     const auto r0 = xa_be_wasm_op(al_nth(int64_t{1}, args), int64_t{126}, nullptr, fx, mc, acc);
-    const auto a_nur = xa_be_wasm_asm(
-      al_head(r0),
-      ltee(ta),
-      i32(ns),
-      mem(int64_t{41}, int64_t{3}, int64_t{0}),
-      op(int64_t{90}),
-      lget(ta),
-      i32(ab),
-      mem(int64_t{41}, int64_t{3}, int64_t{0}),
-      ltee(tb),
-      op(int64_t{90}),
-      op(int64_t{113}),
-      lget(ta),
-      i32(ne),
-      mem(int64_t{41}, int64_t{3}, int64_t{0}),
-      op(int64_t{84}),
-      op(int64_t{113})
-    );
+    const auto a_nur = [&]() -> AlVal {
+      if (al_truthy(no_ar)) {
+        return xa_be_wasm_asm(
+          al_head(r0),
+          ltee(ta),
+          i32(ns),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          op(int64_t{90}),
+          lget(ta),
+          i32(ne),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          op(int64_t{84}),
+          op(int64_t{113})
+        );
+      } else {
+        return xa_be_wasm_asm(
+          al_head(r0),
+          ltee(ta),
+          i32(ns),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          op(int64_t{90}),
+          lget(ta),
+          i32(ab),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          ltee(tb),
+          op(int64_t{90}),
+          op(int64_t{113}),
+          lget(ta),
+          i32(ne),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          op(int64_t{84}),
+          op(int64_t{113})
+        );
+      }
+    }();
     const auto a_res = [&]() -> AlVal {
       if (al_truthy(in_p)) {
         return xa_obj_wasm_op(int64_t{173}, a_nur);
+      } else if (al_truthy(no_ar)) {
+        return xa_be_wasm_asm(
+          a_nur,
+          if_(int64_t{126}),
+          i64(int64_t{1}),
+          else_(),
+          lget(ta),
+          i32(os),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          op(int64_t{90}),
+          lget(ta),
+          i32(ob),
+          mem(int64_t{41}, int64_t{3}, int64_t{0}),
+          op(int64_t{84}),
+          op(int64_t{113}),
+          op(int64_t{173}),
+          end()
+        );
       } else {
         return xa_be_wasm_asm(
           a_nur,
@@ -4126,6 +4169,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }();
     return al_cons(xa_be_wasm_set(xa_air_v_dst_name(al_head(ds)), int64_t{126}, fx, a_res), al_tail(r0));
+  } else if (al_equal(op, "call.rt")) {
+    const auto fi = xa_be_wasm_emit_ffi_inline(nm, args, ds, bi, ii, fx, mc, acc);
+    if (!al_is_null(fi)) {
+      return fi;
+    } else {
+      return xa_be_wasm_emit_tvec_inline(nm, args, ds, bi, ii, fx, mc, acc);
+    }
   } else {
     return nullptr;
   }

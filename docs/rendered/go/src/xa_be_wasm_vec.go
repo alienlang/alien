@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -452,7 +452,7 @@ func xaBeWasmMemPlan(imagePages any, wasi any, imports any, mc any) any {
 	initPages := func() any { if (imagePages > minPages) { return imagePages }; return minPages }()
 	heapPages := xaBeWasmInitHeapPages(mc)
 	needPages := alWrap((imagePages + heapPages))
-	if alTruthy(func() any { if (heapPages == 0) { return (imagePages > maxPages) }; return (imagePages >= maxPages) }()) {
+	if (imagePages > maxPages) {
 		panic(alCat("xa-be-wasm: static image (", alStr(imagePages), " pages) meets or exceeds wasm32 memory maximum (", alStr(maxPages), " pages)"))
 	} else if (needPages > maxPages) {
 		panic(alCat("xa-be-wasm: wasm32 memory maximum (", alStr(maxPages), " pages) cannot hold the static image (", alStr(imagePages), " pages) plus the runtime startup heap; it needs at least ", alStr(needPages), " pages"))
@@ -462,14 +462,19 @@ func xaBeWasmMemPlan(imagePages any, wasi any, imports any, mc any) any {
 }
 
 // Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-// nursery and the 135168-byte symbol table (0 when proven zero-heap & zero-syms).
+// nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
 func xaBeWasmInitHeapPages(mc any) any {
 	caps := alGet(mc, "caps")
-	if ((!(caps == nil)) && (alGet(caps, "uses-heap") == nil) && (alGet(caps, "uses-syms") == nil)) {
+	useH := ((caps == nil) || (!(alGet(caps, "uses-heap") == nil)))
+	useS := ((caps == nil) || (!(alGet(caps, "uses-syms") == nil)))
+	nb := xaBeWasmMg(mc, "nursery")
+	hB := func() any { if alTruthy(useH) { return func() any { if numberp(nb) { return nb }; return 4194304 }() }; return 0 }()
+	sB := func() any { if alTruthy(useS) { return func() any { if alTruthy(xaBeWasmO(mc, "embedded")) { return 4096 }; return 135168 }() }; return 0 }()
+	tot := alWrap((hB + sB))
+	if (tot <= 0) {
 		return 0
 	} else {
-		nb := xaBeWasmMg(mc, "nursery")
-		return alDiv(alWrap((alWrap((func() any { if numberp(nb) { return nb }; return 4194304 }() + 135168)) + 65535)), 65536)
+		return alDiv(alWrap((tot + 65535)), 65536)
 	}
 }
 
@@ -1103,7 +1108,7 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	tailRev := xaBeWasmBuildTailRev(mod, refFinal)
 	rtdata := xaBeWasmFlattenLiveBlks(rtBlks, refFinal, nil)
 	rawKept := xaBeWasmFlattenLiveBlks(rawBlks, refFinal, nil)
-	ownKept := func() any { if alTruthy(alGet(mc3b, "mcu-nogc")) { return xaBeWasmShakeOwnData(owndata, refFinal, pairp(alGet(mc3b, "thunk-ord")), nil) }; return owndata }()
+	ownKept := func() any { if (alTruthy(alGet(mc3b, "mcu-nogc")) || alTruthy(xaBeWasmO(mc3b, "compact"))) { return xaBeWasmShakeOwnData(owndata, refFinal, pairp(alGet(mc3b, "thunk-ord")), nil) }; return owndata }()
 	udata := func() any {
 		__th_1 := d7
 		__th_2 := xaEmitDataStrs(nth(2, jf), mod, __th_1)
@@ -1119,11 +1124,17 @@ func xaBeWasmLayoutDataShaken(preRecs any, nimp any, exportFidxs any, bcloRefs a
 	daliases := alTail(dd)
 	base := xaBeWasmDataBase(mc3b)
 	p1 := xaBeWasmDataPass1(dataAll, base, map[any]any{})
-	ffiBase := xaBeWasmAlign(
-		func() any { if alTruthy(alGet(mc3b, "mcu-nogc")) { return alWrap((alHead(p1) + 4096)) }; return alHead(p1) }(),
-		65536,
-	)
-	ffiLimit := (ffiBase + xaBeWasmFfiSize(mc3b))
+	ffiSz := xaBeWasmFfiSize(mc3b)
+	ffiBase := func() any {
+		if alTruthy(alGet(mc3b, "mcu-nogc")) {
+			return xaBeWasmAlign(alWrap((alHead(p1) + 4096)), 65536)
+		} else if (alTruthy(alGet(mc3b, "compact-tc")) && (ffiSz == 0)) {
+			return xaBeWasmAlign(alHead(p1), 4096)
+		} else {
+			return xaBeWasmAlign(alHead(p1), 65536)
+		}
+	}()
+	ffiLimit := (ffiBase + ffiSz)
 	mmapBase := ffiLimit
 	amap0 := xaBeWasmApplyAliases(mapKeys(daliases), daliases, alTail(p1))
 	amap := func() any {
@@ -1867,7 +1878,7 @@ func xaBeWasmCapsExts(exts any, m any) any {
 
 // Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module.
 func xaBeWasmAnalyzeCaps(lmod any, dm any, exps any, exts any, bcloFlbls any) any {
-	m0 := func() any { if pairp(exts) { return xaBeWasmCapsExts(exts, alPut(map[any]any{}, "uses-ffi-cleanup", true)) }; return map[any]any{} }()
+	m0 := func() any { if pairp(exts) { return xaBeWasmCapsExts(exts, map[any]any{}) }; return map[any]any{} }()
 	m1 := xaBeWasmCapsExps(exps, m0)
 	m2 := xaBeWasmCapsFlbls(bcloFlbls, m1)
 	m3 := xaBeWasmCapsFns(xaAirModFuncs(lmod), dm, m2)
@@ -3294,18 +3305,18 @@ func xaBeWasmMcuCandP(td any, libP any, caps any, exps any, exts any, bcloFlbls 
 	)
 }
 
-// Context-aware lowest shadow-stack address (8 KiB in 1-page MCU zero-GC mode, 135168 otherwise).
+// Context-aware lowest shadow-stack address (8 KiB in compact-TC / 1-page MCU mode, 135168 otherwise).
 func xaBeWasmShadowLoMc(mc any) any {
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if alTruthy(xaBeWasmCompactMemP(mc)) {
 		return 8192
 	} else {
 		return xaBeWasmShadowLo()
 	}
 }
 
-// Context-aware soft shadow-stack limit (12 KiB in 1-page MCU zero-GC mode, 200704 otherwise).
+// Context-aware soft shadow-stack limit (12 KiB in compact-TC / 1-page MCU mode, 200704 otherwise).
 func xaBeWasmShadowSoftMc(mc any) any {
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if alTruthy(xaBeWasmCompactMemP(mc)) {
 		return 12288
 	} else {
 		return xaBeWasmShadowSoft()
@@ -4637,9 +4648,9 @@ func xaBeWasmShakeOwnData(xs any, refFinal any, hasThunks any, acc any) any {
 	}
 }
 
-// Initialize the host FFI free-list extent header (omitted in 1-page zero-pointer-FFI MCU mode).
+// Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`).
 func xaBeWasmInitFfiArena(mc any, acc any) any {
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if (xaBeWasmFfiSize(mc) <= 0) {
 		return acc
 	} else {
 		return xaBeWasmAsm(
@@ -4660,9 +4671,9 @@ func xaBeWasmInitFfiArena(mc any, acc any) any {
 	}
 }
 
-// Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in MCU zero-GC mode).
+// Save activation state into six i64 locals from sv (skips high-TC arena/ffi/cstr reads in compact-TC / MCU mode).
 func xaBeWasmSaveState(sv any, mc any, acc any) any {
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if alTruthy(xaBeWasmCompactMemP(mc)) {
 		return xaBeWasmAsm(
 			acc,
 			gget(xaBeWasmGSsp()),
@@ -4700,6 +4711,213 @@ func xaBeWasmSaveState(sv any, mc any, acc any) any {
 	}
 }
 
+// True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
+// local
+func xaBeWasmCtcSafeCalleeP(cn any) any {
+	return alAnd(
+		stringp(cn),
+		func() any {
+			return xaSetHas(
+				cn,
+				" rt_w1s_gc_scan_all_roots rt_w1s_gc_scan_all_roots_minor rt_w1s_gc_scan_range_2gen rt_w1s_gc_sweep_syms_2gen rt_w1s_sync_arenas rt_w1s_fut_weak_sweep rt_w1s_sbin_sweep rt_w1s_old_soft_oe rt_w1s_max_heap_cap_tc ",
+			)
+		},
+	)
+}
+
+// True when any operand in `ops` is a `var` present in TC-base offset map `tcv`.
+// local
+func xaBeWasmCtcOpsUseTcvP(ops any, tcv any) any {
+	if (ops == nil) {
+		return nil
+	} else if (pairp(alHead(ops)) &&
+		alEq(xaAirVOpTag(alHead(ops)), alSym("var")) &&
+		(!(alGet(tcv, xaAirVOpArg1(alHead(ops))) == nil))) {
+		return true
+	} else {
+		return xaBeWasmCtcOpsUseTcvP(alTail(ops), tcv)
+	}
+}
+
+// Verify instructions `i..n-1` of a block never touch TC offsets >= 4096 (allowing folded arena-base/depth loads when arena-free).
+// Returns updated `tcv` map (`ssa-name -> tc-byte-offset`), or `nil` on any disallowed or unprovable TC access.
+// local
+func xaBeWasmCtcInstsOk(insts any, i any, n any, tcv any) any {
+	if (i >= n) {
+		return tcv
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		ds := xaAirInstDsts(ins)
+		dn := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		if alEqual(op, "l.tc.addr") {
+			return nil
+		} else if (alEqual(op, "l.tc.load") || alEqual(op, "l.tc.store")) {
+			ty := xaBeWasmImmType(args)
+			rem := func() any { if (ty == nil) { return args }; return alTail(args) }()
+			sn := func() any { if pairp(rem) { return xaAirVTcSlotName(alHead(rem)) }; return "" }()
+			sinfo := xaAirTcSlotInfo(sn)
+			if (alEqual(op, "l.tc.load") && alEqual(sn, "base") && (!(dn == nil))) {
+				return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, alPut(tcv, dn, 0))
+			} else if (alEqual(op, "l.tc.load") &&
+				(alEqual(sn, "arena-base") || alEqual(sn, "arena-depth") || alEqual(sn, "sandbox"))) {
+				return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, tcv)
+			} else if (pairp(sinfo) &&
+				numberp(nth(0, sinfo)) &&
+				(nth(0, sinfo) >= 0) &&
+				(alWrap((nth(0, sinfo) + 8)) <= 4096)) {
+				return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, tcv)
+			} else {
+				return nil
+			}
+		} else if (!(alTruthy(xaBeWasmCtcOpsUseTcvP(args, tcv)))) {
+			return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, tcv)
+		} else if ((alEqual(op, "l.copy") ||
+				alEqual(op, "l.i64.to.ptr") ||
+				alEqual(op, "l.ptr.to.i64") ||
+				alEqual(op, "h.refine")) &&
+			pairp(args) &&
+			alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+			(!(dn == nil))) {
+			return xaBeWasmCtcInstsOk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				alPut(tcv, dn, alGet(tcv, xaAirVOpArg1(alHead(args)))),
+			)
+		} else if (alEqual(op, "l.add") && (xaListLen(args) == 2) && (!(dn == nil))) {
+			a0 := nth(0, args)
+			a1 := nth(1, args)
+			v0 := func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return alGet(tcv, xaAirVOpArg1(a0)) }; return nil }()
+			v1 := func() any { if alEq(xaAirVOpTag(a1), alSym("var")) { return alGet(tcv, xaAirVOpArg1(a1)) }; return nil }()
+			k := func() any {
+				if ((!(v0 == nil)) && alEq(xaAirVOpTag(a1), alSym("imm-i"))) {
+					return alWrap((v0 + xaAirVOpArg1(a1)))
+				} else if ((!(v1 == nil)) && alEq(xaAirVOpTag(a0), alSym("imm-i"))) {
+					return alWrap((v1 + xaAirVOpArg1(a0)))
+				} else {
+					return -1
+				}
+			}()
+			if ((k >= 0) && (k <= 4096)) {
+				return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, alPut(tcv, dn, k))
+			} else {
+				return nil
+			}
+		} else if ((alEqual(op, "l.load") || alEqual(op, "l.store")) && pairp(args)) {
+			rem := func() any { if (xaBeWasmImmType(args) == nil) { return args }; return alTail(args) }()
+			bop := func() any { if pairp(rem) { return nth(0, rem) }; return nil }()
+			oop := func() any { if (pairp(rem) && pairp(alTail(rem))) { return nth(1, rem) }; return nil }()
+			bv := func() any { if ((!(bop == nil)) && alEq(xaAirVOpTag(bop), alSym("var"))) { return alGet(tcv, xaAirVOpArg1(bop)) }; return nil }()
+			ov := func() any { if ((!(oop == nil)) && alEq(xaAirVOpTag(oop), alSym("imm-i"))) { return xaAirVOpArg1(oop) }; return -1 }()
+			if ((!(bv == nil)) && (ov >= 0) && (alWrap((alWrap((bv + ov)) + 8)) <= 4096)) {
+				return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, tcv)
+			} else {
+				return nil
+			}
+		} else if ((alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) &&
+			alTruthy(xaBeWasmCtcSafeCalleeP(xaAirVCalleeName(args)))) {
+			return xaBeWasmCtcInstsOk(insts, alWrap((i + 1)), n, tcv)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Verify all blocks `bi..nb-1` of one function obey the compact 4 KiB TC invariant.
+// local
+func xaBeWasmCtcBlksOk(blks any, bi any, nb any, tcv any) any {
+	if (bi >= nb) {
+		return true
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		insts := xaAirBlkInsts(b)
+		tcv1 := xaBeWasmCtcInstsOk(insts, 0, xaAirVNinsts(insts), tcv)
+		if (tcv1 == nil) {
+			return nil
+		} else {
+			tm := xaAirBlkTerm(b)
+			top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+			targs := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+			tmOk := alOr(
+				(!(alTruthy(xaBeWasmCtcOpsUseTcvP(targs, tcv1)))),
+				func() any {
+					return alAnd(
+						(alEqual(top, "tailcall") || alEqual(top, "tailcall.u") || alEqual(top, "tailcall.rt")),
+						func() any {
+							return xaBeWasmCtcSafeCalleeP(xaAirVCalleeName(targs))
+						},
+					)
+				},
+			)
+			if alTruthy(tmOk) {
+				return xaBeWasmCtcBlksOk(blks, alWrap((bi + 1)), nb, tcv1)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Verify every AIR-L function in `fns` obeys the compact 4 KiB TC invariant (skipping `rt_w1s_gc_scan_all_roots` when specialized).
+func xaBeWasmFnsCompactTcOkP(fns any) any {
+	if (fns == nil) {
+		return true
+	} else {
+		f := alHead(fns)
+		nm := alStr(xaAirFnName(f))
+		blks := xaAirFnBlocks(f)
+		if (alEqual(nm, "rt_w1s_gc_scan_all_roots") ||
+			alTruthy(xaBeWasmCtcBlksOk(blks, 0, xaAirVNblks(blks), map[any]any{}))) {
+			return xaBeWasmFnsCompactTcOkP(alTail(fns))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Pre-RT compact-TC candidate gate for `--wasm-embedded` modules without explicit `--wasm-stack-size`, arenas, or FFI cleanup.
+func xaBeWasmCompactTcCandP(td any, caps any, ufns any) any {
+	wo := nth(8, td)
+	return alAnd(
+		(!(wo == nil)),
+		func() any {
+			return alAnd(
+				(!(alGet(wo, "embedded") == nil)),
+				func() any {
+					return alAnd(
+						(alGet(wo, "stack-kib") == nil),
+						func() any {
+							return alAnd(
+								(alGet(caps, "uses-arena") == nil),
+								func() any {
+									return alAnd(
+										(alGet(caps, "uses-ffi-cleanup") == nil),
+										func() any {
+											return alAnd(
+												(alGet(caps, "has-ext-bytes") == nil),
+												func() any {
+													return alAnd(
+														(alGet(caps, "has-mut-bytes") == nil),
+														func() any {
+															return xaBeWasmFnsCompactTcOkP(ufns)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // True when a Wasm module satisfies all MCU 1-page zero-heap / zero-FFI-arena constraints.
 // local
 func xaBeWasmMcuOkP(rtBuilt any, caps any, rfns any, ownFns any) any {
@@ -4731,8 +4949,46 @@ func xaBeWasmMcuOkP(rtBuilt any, caps any, rfns any, ownFns any) any {
 	)
 }
 
-// Build and verify the Wasm runtime, falling back cleanly to full non-MCU runtime if late MCU verification rejects.
+// True when a Wasm module satisfies all compact 4 KiB TC constraints across user and lowered runtime routines.
+// local
+func xaBeWasmCtcOkP(rtBuilt any, caps any, rfns any, ownFns any, ufns any) any {
+	return alAnd(
+		nth(8, rtBuilt),
+		func() any {
+			return alAnd(
+				(alGet(caps, "uses-arena") == nil),
+				func() any {
+					return alAnd(
+						(alGet(caps, "uses-ffi-cleanup") == nil),
+						func() any {
+							return alAnd(
+								(alGet(caps, "has-ext-bytes") == nil),
+								func() any {
+									return alAnd(
+										(alGet(caps, "has-mut-bytes") == nil),
+										func() any {
+											return alAnd(
+												xaBeWasmFnsCompactTcOkP(ufns),
+												func() any {
+													return alAnd(xaBeWasmFnsCompactTcOkP(rfns), func() any { return xaBeWasmFnsCompactTcOkP(ownFns) })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Build and verify the Wasm runtime, falling back cleanly if late MCU or compact-TC verification rejects.
+// Returns `(list rt-built mcu-ok ctc-ok)`.
 func xaBeWasmBuildRtChecked(td any, lmod2 any, cmod any, dataMap any, bcloFlbls any, bcloRefs0 any, exps any, exts any, caps0 any, libP any) any {
+	ufns := xaAirModFuncs(lmod2)
 	r0 := xaBeWasmBuildRtMode(
 		td,
 		lmod2,
@@ -4745,10 +5001,14 @@ func xaBeWasmBuildRtChecked(td any, lmod2 any, cmod any, dataMap any, bcloFlbls 
 		caps0,
 		libP,
 		true,
+		true,
 	)
-	ok0 := xaBeWasmMcuOkP(r0, nth(5, r0), nth(0, r0), nth(1, r0))
-	if (alTruthy(nth(7, r0)) && (!alTruthy(ok0))) {
-		return alCons(xaBeWasmBuildRtMode(
+	okM := xaBeWasmMcuOkP(r0, nth(5, r0), nth(0, r0), nth(1, r0))
+	okC := alOr(okM, func() any { return xaBeWasmCtcOkP(r0, nth(5, r0), nth(0, r0), nth(1, r0), ufns) })
+	badM := alAnd(nth(7, r0), func() any { return (!alTruthy(okM)) })
+	badC := alAnd(nth(8, r0), func() any { return (!alTruthy(okC)) })
+	if (alTruthy(badM) || alTruthy(badC)) {
+		r1 := xaBeWasmBuildRtMode(
 			td,
 			lmod2,
 			cmod,
@@ -4759,10 +5019,35 @@ func xaBeWasmBuildRtChecked(td any, lmod2 any, cmod any, dataMap any, bcloFlbls 
 			exts,
 			caps0,
 			libP,
-			nil,
-		), nil)
+			alAnd(nth(7, r0), func() any { return (!alTruthy(badM)) }),
+			alAnd(nth(8, r0), func() any { return (!alTruthy(badC)) }),
+		)
+		okM1 := xaBeWasmMcuOkP(r1, nth(5, r1), nth(0, r1), nth(1, r1))
+		okC1 := alOr(okM1, func() any { return xaBeWasmCtcOkP(r1, nth(5, r1), nth(0, r1), nth(1, r1), ufns) })
+		if ((alTruthy(nth(7, r1)) && (!alTruthy(okM1))) || (alTruthy(nth(8, r1)) && (!alTruthy(okC1)))) {
+			return []any{
+				xaBeWasmBuildRtMode(
+					td,
+					lmod2,
+					cmod,
+					dataMap,
+					bcloFlbls,
+					bcloRefs0,
+					exps,
+					exts,
+					caps0,
+					libP,
+					nil,
+					nil,
+				),
+				nil,
+				nil,
+			}
+		} else {
+			return []any{r1, okM1, okC1}
+		}
 	} else {
-		return alCons(r0, ok0)
+		return []any{r0, okM, okC}
 	}
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2842,7 +2842,11 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
     hmod0 = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
     hmod1 = (xa_obj_no_loop_vec_mod(hmod0) if al_truthy(xa_obj_wasm_no_simd_p(td)) else hmod0)
     hmod2 = (
-        xa_obj_add_fn_attr_mod(hmod1, "wasm-compact")
+        (
+            xa_obj_wasm_compact_o2_mod(hmod1)
+            if al_eq(o2_real, True)
+            else xa_obj_add_fn_attr_mod(hmod1, "wasm-compact")
+        )
         if al_truthy(xa_obj_wasm_compact_p(td))
         else hmod1
     )
@@ -2884,6 +2888,180 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
     cmod0b = xa_cmod_upd(cmod0, _data, lam_dacc)
     cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b)
     return [cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
+
+# True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+# local
+def xa_obj_wc_app_call_p(cn):
+    return (
+        al_or(
+            string_eq_at(cn, 0, "rt_b_map_"),
+            lambda: al_or(
+                string_eq_at(cn, 0, "rt_b_str"),
+                lambda: al_or(
+                    string_eq_at(cn, 0, "rt_b_format"),
+                    lambda: al_or(
+                        string_eq_at(cn, 0, "rt_b_parse_"),
+                        lambda: al_or(
+                            string_eq_at(cn, 0, "rt_b_pvec_"),
+                            lambda: al_or(
+                                string_eq_at(cn, 0, "rt_b_bytes_"),
+                                lambda: al_or(
+                                    string_eq_at(cn, 0, "rt_b_print"),
+                                    lambda: al_or(
+                                        string_eq_at(cn, 0, "rt_b_hash_"),
+                                        lambda: al_or(
+                                            string_eq_at(cn, 0, "rt_b_sort"),
+                                            lambda: al_or(
+                                                string_eq_at(cn, 0, "rt_b_read_"),
+                                                lambda: al_or(
+                                                    string_eq_at(cn, 0, "rt_b_write_"),
+                                                    lambda: al_or(
+                                                        string_eq_at(cn, 0, "rt_b_file_"),
+                                                        lambda: al_or(string_eq_at(cn, 0, "rt_b_json_"), lambda: string_eq_at(cn, 0, "rt_strbuf_"))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(cn)
+        else None
+    )
+
+# Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+# local
+def xa_obj_wc_scan_insts(insts, i, n, fnm, rec_p, app_p):
+    if (i >= n):
+        return cons(rec_p, app_p)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        cn = (
+            xa_air_v_callee_name(args)
+            if (al_equal(op, "call") or
+                al_equal(op, "call.u") or
+                al_equal(op, "call.rt") or
+                al_equal(op, "h.call"))
+            else None
+        )
+        return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, (rec_p if al_truthy(rec_p) else (stringp(cn) and al_equal(cn, fnm))), (app_p if al_truthy(app_p) else xa_obj_wc_app_call_p(cn)))
+
+# True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+# local
+def xa_obj_wc_back_edge_p(xs, bi, blkidx):
+    if (xs is None):
+        return None
+    elif (pairp(head(xs)) and
+        al_eq(xa_air_v_op_tag(head(xs)), sym("lbl")) and
+        al_truthy((lambda ti: (numberp(ti) and al_bool((ti <= bi))))(blkidx.get(xa_air_v_op_arg1(head(xs)))))):
+        return True
+    else:
+        return xa_obj_wc_back_edge_p(tail(xs), bi, blkidx)
+
+# Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+# local
+def xa_obj_wc_scan_blks(blks, bi, nb, fnm, blkidx, ninst, lr_p, app_p):
+    if (bi >= nb):
+        return [ninst, lr_p, app_p]
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        is_ = xa_air_blk_insts(b)
+        ni = xa_air_v_ninsts(is_)
+        ir = xa_obj_wc_scan_insts(is_, 0, ni, fnm, lr_p, app_p)
+        tm = xa_air_blk_term(b)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        ta = (None if (tm is None) else xa_air_term_args(tm))
+        tcn = (
+            xa_air_v_callee_name(ta)
+            if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u") or al_equal(top, "tailcall.rt"))
+            else None
+        )
+        lr1 = al_or(
+            head(ir),
+            lambda: (True if (stringp(tcn) and al_equal(tcn, fnm)) else xa_obj_wc_back_edge_p(ta, bi, blkidx))
+        )
+        ap1 = al_or(tail(ir), lambda: xa_obj_wc_app_call_p(tcn))
+        return xa_obj_wc_scan_blks(blks, al_wrap((bi + 1)), nb, fnm, blkidx, al_wrap((ninst + ni)), lr1, ap1)
+
+# Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
+# local
+def xa_obj_wc_count_blks(blks, bi, nb, acc):
+    if (bi >= nb):
+        return acc
+    else:
+        return xa_obj_wc_count_blks(blks, al_wrap((bi + 1)), nb, al_wrap((acc + xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, bi))))))
+
+# Count total AIR-H instructions across `fns`, stopping early once `acc > lim`.
+# local
+def xa_obj_wc_mod_insts(fns, lim, acc):
+    if ((fns is None) or (acc > lim)):
+        return acc
+    else:
+        blks = xa_air_fn_blocks(head(fns))
+        return xa_obj_wc_mod_insts(tail(fns), lim, xa_obj_wc_count_blks(blks, 0, xa_air_v_nblks(blks), acc))
+
+# Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
+# `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+# local
+def xa_obj_wc_cold_optsize_fns(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nb = xa_air_v_nblks(blks)
+        at = xa_air_fn_attrs(fn)
+        st = (
+            xa_obj_wc_scan_blks(blks, 0, nb, str(xa_air_fn_name(fn)), xa_air_fn_blkidx(fn), 0, None, None)
+            if (nb > 0)
+            else [0, None, None]
+        )
+        cold_big = (
+            al_bool((nth(0, st) > 100)) and
+            (
+                al_bool((not al_truthy(nth(1, st)))) and
+                al_bool((not al_truthy(xa_air_v_has_attr_p(at, "opt-size"))))
+            )
+        )
+        nfn = (
+            xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                blks,
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                cons("opt-size", at)
+            )
+            if al_truthy(cold_big)
+            else fn
+        )
+        return xa_obj_wc_cold_optsize_fns(tail(fns), cons(nfn, acc))
+
+# Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
+# `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
+# applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+def xa_obj_wasm_compact_o2_mod(mod):
+    fns = xa_air_mod_funcs(mod)
+    if (xa_obj_wc_mod_insts(fns, 2500, 0) > 2500):
+        return xa_obj_add_fn_attr_mod(mod, "wasm-compact")
+    else:
+        return xa_air_mk_mod(
+            xa_air_mod_name(mod),
+            xa_air_mod_data(mod),
+            xa_obj_wc_cold_optsize_fns(fns, None),
+            xa_air_mod_attrs(mod)
+        )
 
 # Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 # so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.
@@ -3380,7 +3558,7 @@ def xa_obj_cli_wasm_opt(a, rest, opts):
         n = xa_obj_cli_wasm_stack_kib(raw, a)
         return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "stack-kib", n)))
     elif al_equal(k, "embedded"):
-        return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "no-tail-call", True), "compact", True), "strip", True)))
+        return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "no-tail-call", True), "compact", True), "strip", True), "embedded", True)))
     elif (al_equal(k, "no-eh") or
         al_equal(k, "no-simd") or
         al_equal(k, "no-tail-call") or
@@ -3553,7 +3731,17 @@ def xa_compile_air_obj_cli_opts(opts):
         if (al_truthy(xa_tgt_wasm_p(td0b)) and (not (opts.get("debug-comp-dir") is None)))
         else None
     )
-    wo1 = (wo if (wdbg is None) else map_put(({} if (wo is None) else wo), "dbg", wdbg))
+    wo0a = (
+        map_put(wo, "o2", True)
+        if ((not (wo is None)) and al_truthy(xa_tgt_wasm_p(td0b)) and al_eq(opts.get("o2"), True))
+        else wo
+    )
+    wo0 = (
+        map_put(wo0a, "gc-explicit", True)
+        if ((not (wo0a is None)) and (not (opts.get("gc-size") is None)))
+        else wo0a
+    )
+    wo1 = (wo0 if (wdbg is None) else map_put(({} if (wo0 is None) else wo0), "dbg", wdbg))
     td = (xa_append_fast(td0b, [wo1]) if (not (wo1 is None)) else (xa_obj_leaf_twin_td(xa_append_fast(td0b, [adbg]), opts) if (not (adbg is None)) else xa_obj_leaf_twin_td(td0b, opts)))
     _fchk = (
         True
@@ -3573,12 +3761,17 @@ def xa_compile_air_obj_cli_opts(opts):
     o2 = (cons(sym("fs"), opts.get("o2")) if al_truthy(fs_p) else opts.get("o2"))
     contracts = al_bool((not (opts.get("contracts") is None)))
     tc_mode = opts.get("tc")
+    emb_def_nur = (
+        (wo.get("embedded") if (not (wo is None)) else None)
+        if (opts.get("gc-size") is None)
+        else None
+    )
     gcsz = (
         "65536"
         if ((opts.get("gc-size") is None) and (not (wo is None)) and al_truthy(wo.get("compact")))
         else opts.get("gc-size")
     )
-    nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td)
+    nursery_bytes = (16384 if al_truthy(emb_def_nur) else xa_obj_main_nursery_bytes_td(gcsz, td))
     mc_dir = opts.get("mod-cache")
     mc_fp = opts.get("mod-cache-comp-fp")
     forms = (

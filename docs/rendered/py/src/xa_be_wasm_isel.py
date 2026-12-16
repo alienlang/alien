@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -990,9 +990,9 @@ def xa_be_wasm_emit_call_core(nm, cargs, fx, mc, acc):
         r = xa_be_wasm_ops(cargs, pv, fx, mc, acc)
         return [xa_obj_wasm_call(nth(0, info), head(r)), tail(r), xa_be_wasm_info_rvt(info), info]
 
-# Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
+# Lower call / call.u / call.rt: inline hot writable/nursery and primitive FFI probes when eligible, else spill, call, receive, reload.
 def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
-    inl = xa_be_wasm_emit_call_inline(ins, bi, fx, mc, acc)
+    inl = xa_be_wasm_emit_call_inline(ins, bi, ii, fx, mc, acc)
     if (not (inl is None)):
         return inl
     else:
@@ -1703,6 +1703,13 @@ def xa_be_wasm_emit_tc_load(ins, fx, mc, acc):
             mc
         )
     elif ((not al_truthy(has_idx)) and al_equal(sn, "sandbox")):
+        return cons(xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)
+    elif ((not al_truthy(has_idx)) and
+        (al_equal(sn, "arena-base") or al_equal(sn, "arena-depth")) and
+        al_truthy((
+            lambda caps:
+                (al_bool((not (caps is None))) and al_bool((caps.get("uses-arena") is None)))
+        )(mc.get("caps")))):
         return cons(xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)
     else:
         r = xa_be_wasm_tc_addr(sn, (nth(1, rem) if al_truthy(has_idx) else None), fx, mc, acc)
@@ -2494,10 +2501,7 @@ def xa_be_wasm_emit_call_ext(ins, bi, ii, fx, mc, acc):
                     lambda __th_2:
                         (
                             lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        xa_be_wasm_host_leave_tg(fx, mc, __th_4)
-                                )(xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_return", mc), __th_3))
+                                (lambda __th_4: xa_be_wasm_host_leave_tg(fx, mc, __th_4))(xa_be_wasm_host_leave(mc, __th_3))
                         )(xa_obj_wasm_call(nth(0, imp), __th_2))
                 )(xa_be_wasm_host_enter(fx, mc, __th_1))
         )(head(r))
@@ -2528,12 +2532,37 @@ def xa_be_wasm_host_leave_tg(fx, mc, acc):
     else:
         return acc
 
-# Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-# $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-# stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-# rt_wasm_host_return pops the record once the import returns.
+# Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
+# unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+# local
+def xa_be_wasm_host_leave(mc, acc):
+    if al_truthy(xa_be_wasm_has_imp_p(mc)):
+        return xa_be_wasm_asm(
+            acc,
+            gget(xa_be_wasm_g_act()),
+            msize(),
+            gget(xa_be_wasm_g_pages(mc)),
+            op(71),
+            op(114),
+            gget(xa_be_wasm_g_imp_rec()),
+            i64(-1),
+            op(82),
+            op(114),
+            if_(64),
+            call_fn("rt_wasm_host_return", mc),
+            else_(),
+            i64(0),
+            gset(xa_be_wasm_g_imp_rec()),
+            i32(1),
+            gset(xa_be_wasm_g_act()),
+            end()
+        )
+    else:
+        return xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_return", mc), acc)
+
+# Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
+# stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
 def xa_be_wasm_host_enter(fx, mc, acc):
-    ta = fx.get("ta")
     a0 = (
         xa_be_wasm_asm(
             acc,
@@ -2545,50 +2574,51 @@ def xa_be_wasm_host_enter(fx, mc, acc):
         if al_truthy(xa_be_wasm_has_tg_p(mc))
         else acc
     )
-    return xa_be_wasm_asm(
-        a0,
-        gget(xa_be_wasm_g_ssp()),
-        i64(xa_be_wasm_host_rec_size()),
-        op(125),
-        ltee(ta),
-        i64(xa_be_wasm_shadow_soft_mc(mc)),
-        op(83),
-        trap_if("rt_sb_stack_err", mc),
-        lget(ta),
-        gset(xa_be_wasm_g_ssp()),
-        lget(ta),
-        op(167),
-        gget(xa_be_wasm_g_imp_rec()),
-        mem(55, 3, 0),
-        lget(ta),
-        op(167),
-        gget(xa_be_wasm_g_fp()),
-        mem(55, 3, 8),
-        lget(ta),
-        op(167),
-        i32(xa_be_wasm_tc_arena_depth()),
-        mem(41, 3, 0),
-        mem(55, 3, 16),
-        lget(ta),
-        op(167),
-        i32(xa_be_wasm_tc_ffi_top()),
-        mem(41, 3, 0),
-        mem(55, 3, 24),
-        lget(ta),
-        op(167),
-        i32(xa_be_wasm_tc_cstr_top()),
-        mem(41, 3, 0),
-        mem(55, 3, 32),
-        lget(ta),
-        op(167),
-        gget(xa_be_wasm_g_act()),
-        op(173),
-        mem(55, 3, 40),
-        lget(ta),
-        gset(xa_be_wasm_g_imp_rec()),
-        i32(0),
-        gset(xa_be_wasm_g_act())
+    caps = mc.get("caps")
+    cm = xa_be_wasm_compact_mem_p(mc)
+    save_ad = (
+        xa_be_wasm_asm(
+            None,
+            i32(xa_be_wasm_tc_arena_depth()),
+            mem(41, 3, 0),
+            gset(xa_be_wasm_g_fast_ad(mc))
+        )
+        if ((not al_truthy(cm)) and ((caps is None) or (not (caps.get("uses-arena") is None))))
+        else None
     )
+    save_fc = (
+        xa_be_wasm_asm(None, i32(xa_be_wasm_tc_ffi_top()), mem(41, 3, 0), gset(xa_be_wasm_g_fast_fc(mc)))
+        if ((not al_truthy(cm)) and ((caps is None) or (not (caps.get("uses-ffi-cleanup") is None))))
+        else None
+    )
+    save_cs = (
+        xa_be_wasm_asm(None, i32(xa_be_wasm_tc_cstr_top()), mem(41, 3, 0), gset(xa_be_wasm_g_fast_cs(mc)))
+        if (not al_truthy(cm))
+        else None
+    )
+    if al_truthy(xa_be_wasm_has_imp_p(mc)):
+        return xa_be_wasm_asm(
+            a0,
+            gget(xa_be_wasm_g_imp_rec()),
+            op(80),
+            if_(64),
+            gget(xa_be_wasm_g_ssp()),
+            gset(xa_be_wasm_g_fast_ssp(mc)),
+            gget(xa_be_wasm_g_fp()),
+            gset(xa_be_wasm_g_fast_fp(mc)),
+            xa_be_wasm_acc_append(save_ad),
+            xa_be_wasm_acc_append(save_fc),
+            xa_be_wasm_acc_append(save_cs),
+            i64(-1),
+            gset(xa_be_wasm_g_imp_rec()),
+            i32(0),
+            gset(xa_be_wasm_g_act()),
+            else_(),
+            call_fn("__wasm_host_enter_nest", mc),
+            end()
+        )
+    else:
+        return xa_be_wasm_asm(a0, call_fn("__wasm_host_enter_nest", mc))
 
 # Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.
 def xa_be_wasm_wslot_id(sk, fx):

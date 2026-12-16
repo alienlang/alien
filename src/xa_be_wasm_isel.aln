@@ -690,9 +690,9 @@
               (r (xa-be-wasm-ops cargs pv fx mc acc)))
          (list (xa-obj-wasm-call (nth 0 info) (car r)) (cdr r) (xa-be-wasm-info-rvt info) info))))))
 
-;; Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
+;; Lower call / call.u / call.rt: inline hot writable/nursery and primitive FFI probes when eligible, else spill, call, receive, reload.
 (def xa-be-wasm-emit-call (ins bi ii fx mc acc)
-  (let ((inl (xa-be-wasm-emit-call-inline ins bi fx mc acc)))
+  (let ((inl (xa-be-wasm-emit-call-inline ins bi ii fx mc acc)))
     (if (not (null inl))
       inl
       (let* ((args (xa-air-inst-args ins))
@@ -1139,6 +1139,9 @@
       ((and (not has-idx) (equal sn "base"))
        (cons (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx (xa-obj-wasm-i64-const (xa-be-wasm-tc-base) acc)) mc))
       ((and (not has-idx) (equal sn "sandbox"))
+       (cons (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx (xa-obj-wasm-i64-const 0 acc)) mc))
+      ((and (not has-idx) (or (equal sn "arena-base") (equal sn "arena-depth"))
+            (let ((caps (get mc "caps"))) (and (not (null caps)) (null (get caps "uses-arena")))))
        (cons (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx (xa-obj-wasm-i64-const 0 acc)) mc))
       (t (let ((r (xa-be-wasm-tc-addr sn (if has-idx (nth 1 rem) nil) fx mc acc)))
            (cons (xa-be-wasm-set (xa-air-v-dst-name d) (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty mty (car r))) (cdr r)))))))
@@ -1627,7 +1630,7 @@
              (a1 (->> (car r)
                    (xa-be-wasm-host-enter fx mc)
                    (xa-obj-wasm-call (nth 0 imp))
-                   (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_host_return" mc))
+                   (xa-be-wasm-host-leave mc)
                    (xa-be-wasm-host-leave-tg fx mc)))
              (rvt (nth 2 imp))
              (dsts (xa-air-inst-dsts ins))
@@ -1654,29 +1657,50 @@
       (lget (get fx "tc")) (gset (xa-be-wasm-g-tg-state)))
     acc))
 
-;; Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-;; $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-;; stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-;; rt_wasm_host_return pops the record once the import returns.
+;; Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
+;; unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+(def- xa-be-wasm-host-leave (mc acc)
+  (if (xa-be-wasm-has-imp-p mc)
+    (xa-be-wasm-asm acc
+      (gget (xa-be-wasm-g-act))
+      (msize) (gget (xa-be-wasm-g-pages mc)) (op 71) (op 114)
+      (gget (xa-be-wasm-g-imp-rec)) (i64 -1) (op 82) (op 114)
+      (if 64) (call-fn "rt_wasm_host_return" mc)
+      (else) (i64 0) (gset (xa-be-wasm-g-imp-rec)) (i32 1) (gset (xa-be-wasm-g-act)) (end))
+    (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_host_return" mc) acc)))
+
+;; Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
+;; stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
 (def xa-be-wasm-host-enter (fx mc acc)
-  (let* ((ta (get fx "ta"))
-         (a0 (if (xa-be-wasm-has-tg-p mc)
+  (let* ((a0 (if (xa-be-wasm-has-tg-p mc)
                (xa-be-wasm-asm acc
                  (gget (xa-be-wasm-g-tg-ssp)) (lset (get fx "tb"))
                  (gget (xa-be-wasm-g-tg-state)) (lset (get fx "tc")))
-               acc)))
-    (xa-be-wasm-asm a0
-      (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-host-rec-size)) (op 125) (ltee ta)
-      (i64 (xa-be-wasm-shadow-soft-mc mc)) (op 83) (trap-if "rt_sb_stack_err" mc)
-      (lget ta) (gset (xa-be-wasm-g-ssp))
-      (lget ta) (op 167) (gget (xa-be-wasm-g-imp-rec)) (mem 55 3 0)
-      (lget ta) (op 167) (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
-      (lget ta) (op 167) (i32 (xa-be-wasm-tc-arena-depth)) (mem 41 3 0) (mem 55 3 16)
-      (lget ta) (op 167) (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0) (mem 55 3 24)
-      (lget ta) (op 167) (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0) (mem 55 3 32)
-      (lget ta) (op 167) (gget (xa-be-wasm-g-act)) (op 173) (mem 55 3 40)
-      (lget ta) (gset (xa-be-wasm-g-imp-rec))
-      (i32 0) (gset (xa-be-wasm-g-act)))))
+               acc))
+         (caps (get mc "caps"))
+         (cm (xa-be-wasm-compact-mem-p mc))
+         (save-ad (if (and (not cm) (or (null caps) (not (null (get caps "uses-arena")))))
+                    (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-arena-depth)) (mem 41 3 0) (gset (xa-be-wasm-g-fast-ad mc)))
+                    nil))
+         (save-fc (if (and (not cm) (or (null caps) (not (null (get caps "uses-ffi-cleanup")))))
+                    (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0) (gset (xa-be-wasm-g-fast-fc mc)))
+                    nil))
+         (save-cs (if (not cm)
+                    (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0) (gset (xa-be-wasm-g-fast-cs mc)))
+                    nil)))
+    (if (xa-be-wasm-has-imp-p mc)
+      (xa-be-wasm-asm a0
+        (gget (xa-be-wasm-g-imp-rec)) (op 80)
+        (if 64)
+        (gget (xa-be-wasm-g-ssp)) (gset (xa-be-wasm-g-fast-ssp mc))
+        (gget (xa-be-wasm-g-fp)) (gset (xa-be-wasm-g-fast-fp mc))
+        (xa-be-wasm-acc-append save-ad)
+        (xa-be-wasm-acc-append save-fc)
+        (xa-be-wasm-acc-append save-cs)
+        (i64 -1) (gset (xa-be-wasm-g-imp-rec))
+        (i32 0) (gset (xa-be-wasm-g-act))
+        (else) (call-fn "__wasm_host_enter_nest" mc) (end))
+      (xa-be-wasm-asm a0 (call-fn "__wasm_host_enter_nest" mc)))))
 
 ;;; ============================================================================
 ;;; 6. Compact Outlined Slot/Memory Stubs & Extended Bytecode Peepholes
