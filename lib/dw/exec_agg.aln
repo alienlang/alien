@@ -1492,14 +1492,62 @@
       (let ((pr (s/dw-f64-canon-bits x)))
         (cat "F" (str (car pr)) ":" (str (cdr pr))))))
 
-  ;; Canonical hash key for DwValDec64 aligned with dw-val-eq (exact integer -> "I<n>", scale 0..9 -> "D", else "C").
+  ;; Exact 5^k for k in 0..25 (5^25 = 298,023,223,876,953,125 fits in 61-bit fixnum).
+  (def- agg-pow5-i64 ((k i64) (acc i64)) -> i64
+    (if (fx<= k 0) acc (agg-pow5-i64 (fx- k 1) (fx* acc 5))))
+
+  ;; Exact 10^k as arbitrary-precision int for whole Dec64 canonicalization.
+  (def- agg-pow10-int ((k i64) (acc int)) -> int
+    (if (fx<= k 0) acc (agg-pow10-int (fx- k 1) (* acc 10))))
+
+  ;; Factor out all powers of 2 from non-zero i64 m, returning (m_odd . tz) without negating -2^60.
+  (def- agg-strip-pow2 ((m i64) (j i64)) -> (pair i64 i64)
+    (if (fx= (fxand m 1) 0) (agg-strip-pow2 (fx/ m 2) (fx+ j 1)) (cons m j)))
+
+  ;; Scale exact f64 acc by 2^e via exact exponent increments (used for e <= 82).
+  (def- agg-pow2-f64 ((e i64) (acc f64)) -> f64
+    (if (fx<= e 0) acc (agg-pow2-f64 (fx- e 1) (f64* acc 2.0))))
+
+  ;; Shared canonical key for any non-zero whole Dec64(x, sc) with sc <= 0:
+  ;; 61-bit fixnum -> "I<n>", exact IEEE-754 f64 -> agg-f64-key, else stripped "C<sc>:<x>".
+  (def- agg-dec64-whole-key ((x i64) (sc i64)) -> str
+    (cond
+      ((fx= sc 0) (cat "I" (str x)))
+      ((and (fx> sc -1152921504606846976) (fx= (fxmod x 10) 0))
+       (agg-dec64-whole-key (fx/ x 10) (fx- sc 1)))
+      ((fx< sc -22) (cat "C" (str sc) ":" (str x)))
+      (t
+       (let* ((k (fx- 0 sc))
+              (v (if (fx<= k 18) (* x (agg-pow10-int k 1)) 0)))
+         (if (and (fx<= k 18) (fixnump v))
+           (cat "I" (str v))
+           (let* ((pr (agg-strip-pow2 x 0))
+                  (mo (car pr))
+                  (j (cdr pr))
+                  (p5 (agg-pow5-i64 k 1))
+                  (lim (fx/ 9007199254740991 p5)))
+             (if (and (fx>= mo (fx- 0 lim)) (fx<= mo lim))
+               (agg-f64-key (agg-pow2-f64 (fx+ j k) (f64 (fx* mo p5))))
+               (cat "C" (str sc) ":" (str x)))))))))
+
+  ;; Canonical hash key for DwValDec64 across scales, negative scales, large wholes, and exact dyadic f64s (scales 1..25).
   (def- agg-dec64-key ((x i64) (sc i64)) -> str
-    (if (and (fx>= sc 0) (fx<= sc 9))
-      (let ((p (s/dw-dec-scale-pow10 sc)))
-        (if (fx= (fxmod x p) 0)
-          (cat "I" (str (fx/ x p)))
-          (cat "D" (str (* x (s/dw-dec-scale-pow10 (fx- 9 sc)))))))
-      (cat "C" (str sc) ":" (str x))))
+    (cond
+      ((fx= x 0) "I0")
+      ((fx<= sc 0) (agg-dec64-whole-key x sc))
+      (t
+       (let ((r (fxmod x 10)))
+         (cond
+           ((fx= r 0) (agg-dec64-key (fx/ x 10) (fx- sc 1)))
+           ((and (or (fx= r 5) (fx= r -5)) (fx<= sc 25))
+            (let ((p5 (agg-pow5-i64 sc 1)))
+              (if (fx= (fxmod x p5) 0)
+                (let ((q (fx/ x p5)))
+                  (if (and (fx>= q -9007199254740992) (fx<= q 9007199254740992))
+                    (agg-f64-key (f64/ (f64 q) (f64 (fxshl 1 sc))))
+                    (cat "D" (str sc) ":" (str x))))
+                (cat "D" (str sc) ":" (str x)))))
+           (t (cat "D" (str sc) ":" (str x))))))))
 
   ;; Canonical string key for a non-NULL DwVal used by COUNT(DISTINCT).
   (def- distinct-val-key ((v s/DwVal)) -> str

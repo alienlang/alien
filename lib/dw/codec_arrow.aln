@@ -8,7 +8,8 @@
     dw-table->arrow-ipc-file
     dw-table->arrow-ipc-stream
     dw-arrow-ipc->table
-    dw-arrow-ipc-row-count)
+    dw-arrow-ipc-row-count
+    dw-arrow-array-slice->colchunk)
 
   (import result :as res)
   (import arrow_ipc :as aipc)
@@ -28,6 +29,7 @@
       (s/DwTsUs (res/Ok (am/TTimestamp 2 nil)))
       ((s/DwDec64 _) (res/Ok (am/TInt 64 t)))
       (s/DwI32 (res/Ok (am/TInt 32 t)))
+      (s/DwDate32 (res/Ok (am/TDate 0)))
       (s/DwF64 (res/Ok (am/TFloat 2)))
       (s/DwF32 (res/Ok (am/TFloat 1)))
       (s/DwBool (res/Ok (am/TBool)))
@@ -106,7 +108,8 @@
                 (let ((dt (match ty (s/DwTsUs (am/TTimestamp 2 nil)) (_ (am/TInt 64 t)))))
                   (res/Ok (aw/int-array-vec dt d val-l))))
                ((c/ChunkI32 d _)
-                (res/Ok (aw/int-array-vec (am/TInt 32 t) (i32-vec->i64-vec d 0 rows (i64-vec-make rows 0)) val-l)))
+                (let ((dt (match ty (s/DwDate32 (am/TDate 0)) (_ (am/TInt 32 t)))))
+                  (res/Ok (aw/int-array-vec dt (i32-vec->i64-vec d 0 rows (i64-vec-make rows 0)) val-l))))
                ((c/ChunkF64 d _)
                 (res/Ok (aw/float-array-vec 2 d val-l)))
                ((c/ChunkF32 d _)
@@ -208,6 +211,10 @@
          ((and signed (or (fx= bits 8) (fx= bits 16))) (res/Ok (s/DwI32)))
          ((and (not signed) (or (fx= bits 8) (fx= bits 16) (fx= bits 32))) (res/Ok (s/DwI64)))
          (t (res/Err (s/DwErrUnsupported "unsigned 64-bit Arrow int not supported in 61-bit fixnum DwI64")))))
+      ((am/TDate unit)
+       (if (fx= unit 0)
+         (res/Ok (s/DwDate32))
+         (res/Err (s/DwErrUnsupported "Arrow Date64 (unit != 0) unsupported without rescaling"))))
       ((am/TTimestamp unit _)
        (if (fx= unit 2)
          (res/Ok (s/DwTsUs))
@@ -325,8 +332,8 @@
     (match cc ((c/ChunkStrView _ bs _ _) (len bs)) ((c/ChunkBytes _ bs _) (len bs)) (_ 0)))
 
   ;; Convert Arrow Array slice [off..off+n) into validated DwColChunk (bounds-checked bulk memcpy & string byte cap).
-  (def- arrow-array-slice->colchunk ((ty s/DwType) (arr am/Array) (off i64) (n i64) (str-cap i64))
-                                    -> (res/Result c/DwColChunk s/DwErr)
+  (def dw-arrow-array-slice->colchunk ((ty s/DwType) (arr am/Array) (off i64) (n i64) (str-cap i64))
+                                      -> (res/Result c/DwColChunk s/DwErr)
     (if (or (fx< off 0) (fx< n 0) (fx> off (am/array-length arr)) (fx> n (fx- (am/array-length arr) off)))
       (res/Err (s/DwErrCorrupt "arrow array slice exceeds array length"))
       (let ((bm (arrow-valid-bm-slice arr off n))
@@ -350,6 +357,13 @@
                (if (check-i64-fix-loop iv bm 0 n)
                  (res/Ok (c/ChunkI64 (sanitize-i64-nulls iv bm n) bm))
                  (res/Err (s/DwErrOverflow "arrow timestamp exceeds 61-bit fixnum domain"))))))
+          (s/DwDate32
+           (match (am/array-type arr)
+             ((am/TDate 0)
+              (if (not (arrow-buf-ok-p b1 off n 2))
+                (res/Err (s/DwErrCorrupt "arrow date32 buffer out of bounds"))
+                (res/Ok (c/ChunkI32 (bytes-to-i32-vec (am/buf-src b1) (fx+ (am/buf-off b1) (fxshl off 2)) n) bm))))
+             (_ (res/Err (s/DwErrTypeError "arrow date32 column requires Arrow TDate(0) array")))))
           (s/DwI32
            (match (am/array-type arr)
              ((am/TInt 32 t)
@@ -382,7 +396,7 @@
     (if (fx>= ci nc)
       (res/Ok (cons (c/make-dwchunk k acc) rem-bytes))
       (let ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci))))
-        (match (arrow-array-slice->colchunk ty (at cols ci) off k rem-bytes)
+        (match (dw-arrow-array-slice->colchunk ty (at cols ci) off k rem-bytes)
           ((res/Err e) (res/Err e))
           ((res/Ok cc)
            (arrow-slice->chunk sc cols off k (fx+ ci 1) nc (fx- rem-bytes (arrow-col-var-bytes cc)) (pvec-push acc cc)))))))

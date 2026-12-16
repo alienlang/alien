@@ -290,6 +290,8 @@
           ((fx= e 34) (res/Ok (cons 34 (fx+ i 2))))
           ((fx= e 92) (res/Ok (cons 92 (fx+ i 2))))
           ((fx= e 47) (res/Ok (cons 47 (fx+ i 2))))
+          ((fx= e 98) (res/Ok (cons 8 (fx+ i 2))))
+          ((fx= e 102) (res/Ok (cons 12 (fx+ i 2))))
           ((fx= e 110) (res/Ok (cons 10 (fx+ i 2))))
           ((fx= e 114) (res/Ok (cons 13 (fx+ i 2))))
           ((fx= e 116) (res/Ok (cons 9 (fx+ i 2))))
