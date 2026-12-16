@@ -405,7 +405,7 @@ Alien has no mutable variables and no mutable globals. Because user values are s
 
 - Lowered user code emits **zero heap write barriers**; the few runtime routines that store into possibly-old objects use the `l.store.wb` barrier (`rt_rem_slot`).
 - Post-initialization constant globals are moved into **immortal read-only memory** (`0` static const roots scanned during GC). When deep-copying into the perm heap (e.g. AOT `--gc-size 65536` fallback or JIT constant freezing), [`rt_w1s_freeze_val_nolock`](../src/xa_air_rt_w1_sys_gc_b.aln#L1834) walks graphs iteratively with an explicit worklist and tail-continuation in O(1) native stack (no recursion depth cap).
-- A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init; if the process is already multicore (parallel compile), [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L1911) freezes them into the perm heap before top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool worker, or future can hold a constant that a main-thread GC moves.
+- A top-level `--jit-aln` unit builds its quote and bigint constants in the main heap at init; if the process is already multicore (parallel compile), [`rt_w2s_jit_init_freeze`](../src/xa_air_rt_w2_sb.aln#L1428) freezes them into the perm heap before top-level forms run, and otherwise the first `rt_w2p_enter_multicore` freezes them followed by one forced major GC (with `xa-try`'s `sandbox == 3` temporarily cleared across freeze and GC) so no actor, pool worker, or future can hold a constant that a main-thread GC moves.
 
 ### Init Prefix and Static Quote Images
 
@@ -437,7 +437,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 ### 16K Lock-Free SWAR Symbol Table
 
 - Symbol interning ([`rt_intern_buf`](../src/xa_air_rt_core_str.aln#L820)) uses a **lock-free read-only `16,384`-bucket** hash table with **8-byte SWAR ASCII-lowercase** comparison and per-process **keyed `wymix`** hashing ([`rt_hash_seed`](../src/xa_be_a64_prog_a.aln#L216) seeded from `getrandom` for HashDoS resistance). Inserts run under `rt_sym_lock` and publish with release stores, so lock-free lookups on AArch64 see fully initialized symbols ([AIR §8](AIR.md#8-memory-model-and-atomics)).
-- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** stored after the table ([`rt_w2p_sym_young`](../src/xa_air_rt_w2_par.aln#L1981)), so a minor collection sweeps only the marked buckets instead of all `16,384` ([`rt_w2p_sym_sweep_table`](../src/xa_air_rt_w2_par.aln#L2025)); major collections still walk the whole table.
+- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** stored after the table ([`rt_w2p_sym_young`](../src/xa_air_rt_w2_par.aln#L1739)), so a minor collection sweeps only the marked buckets instead of all `16,384` ([`rt_w2p_sym_sweep_table`](../src/xa_air_rt_w2_par.aln#L1776)); major collections still walk the whole table.
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
 
 ### Nestable `xa-try` Runtime Internals

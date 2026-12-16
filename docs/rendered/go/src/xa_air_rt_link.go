@@ -274,9 +274,9 @@ func xaAirRtFullDataFormsPal(pal any) any {
 	)
 }
 
-// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2p routine lists (eager or lazy).
+// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy).
 // local
-func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2pRs any) any {
+func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2sRs any, w2pRs any) any {
 	dlist := xaAirRtFullDataForms()
 	routineLists := []any{
 		xaAirRtCoreRoutines(),
@@ -285,7 +285,7 @@ func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2pRs any) any {
 		xaAirRtW1sRoutines(),
 		xaAirRtW1fRoutines(),
 		xaAirRtW1uRoutines(),
-		xaAirRtW2sRoutines(),
+		w2sRs,
 		w2pRs,
 		xaAirRtPalRoutines(),
 	}
@@ -295,14 +295,20 @@ func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2pRs any) any {
 
 // Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 func xaAirRtFullMergedForms() any {
-	return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines(), xaAirRtW2pRoutines())
+	return xaAirRtFullMergedFormsWith(
+		xaAirRtW1nRoutines(),
+		xaAirRtW1dRoutines(),
+		xaAirRtW2sRoutines(),
+		xaAirRtW2pRoutines(),
+	)
 }
 
-// Lazy variant keeping w1_num, w1_data_bytes, and w2_par compact routine bodies unexpanded until actually reachable.
+// Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable.
 func xaAirRtFullMergedFormsLazy() any {
 	return xaAirRtFullMergedFormsWith(
 		xaAirRtW1nRoutinesLazy(),
 		xaAirRtW1dRoutinesLazy(),
+		xaAirRtW2sRoutinesLazy(),
 		xaAirRtW2pRoutinesLazy(),
 	)
 }
@@ -378,7 +384,7 @@ func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 			xaAirRtW1sRoutines(),
 			xaAirRtW1fRoutines(),
 			xaAirRtW1uRoutines(),
-			xaAirRtW2sRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtW2sRoutinesLazy() }; return xaAirRtW2sRoutines() }(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW2pRoutinesLazy() }; return xaAirRtW2pRoutines() }(),
 			xaAirRtPalRoutines(),
 			xaAirRtPalFfiBmi2Nonx64Stubs(),
