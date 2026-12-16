@@ -390,7 +390,7 @@
             (tmp# (f64+ (f64+ (f64+ (tab-f64 tab# j#) r#)
                               (f64* (f64+ (exp-c tab# 2) (f64* (exp-c tab# 3) r#)) r2#))
                         (f64* (f64* r2# r2#) (f64+ (exp-c tab# 4) (f64* (exp-c tab# 5) r#))))))
-       (f64+ s# (f64* s# tmp#))))
+       (f64+ (f64* s# tmp#) s#)))
 
   ;; Binds s = 2^(top + j/128) and tmp = tail + e^r - 1 for |x| < 707.1 (used by tanh-mid and sigmoid).
   (defmacro exp-scaled (x xt s tmp body)
@@ -482,7 +482,7 @@
             (tmp# (f64+ (f64+ (f64+ (tab-f64 tab# j#) (f64* (exp-c tab# 7) r#))
                               (f64* (f64+ (exp-c tab# 8) (f64* (exp-c tab# 9) r#)) r2#))
                         (f64* (f64* r2# r2#) (f64+ (exp-c tab# 10) (f64* (exp-c tab# 11) r#))))))
-       (f64+ s# (f64* s# tmp#))))
+       (f64+ (f64* s# tmp#) s#)))
 
   ;; Cold edge of 2^(x + xt) for overflow boundary [968, 1024) and subnormal tail (-1075, -968].
   (def- exp2-core ((x f64) (xt f64)) -> f64
