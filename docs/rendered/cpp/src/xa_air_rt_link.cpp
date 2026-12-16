@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 118 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 119 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -566,15 +566,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto w1n_rs, auto w1d_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto w1n_rs, auto w1d_rs, auto w1s_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
   const auto dlist = xa_air_rt_full_data_forms();
   const auto routine_lists = al_list(
     xa_air_rt_core_routines(),
     w1n_rs,
     w1d_rs,
-    xa_air_rt_w1s_routines(),
+    w1s_rs,
     xa_air_rt_w1f_routines(),
     xa_air_rt_w1u_routines(),
     w2s_rs,
@@ -590,17 +590,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_rt_full_merged_forms_with(
     xa_air_rt_w1n_routines(),
     xa_air_rt_w1d_routines(),
+    xa_air_rt_w1s_routines(),
     xa_air_rt_w2s_routines(),
     xa_air_rt_w2p_routines(),
     xa_air_rt_pal_routines()
   );
 }
 
-/// Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 [[nodiscard]] AlVal xa_air_rt_full_merged_forms_lazy() {
   return xa_air_rt_full_merged_forms_with(
     xa_air_rt_w1n_routines_lazy(),
     xa_air_rt_w1d_routines_lazy(),
+    xa_air_rt_w1s_routines_lazy(),
     xa_air_rt_w2s_routines_lazy(),
     xa_air_rt_w2p_routines_lazy(),
     xa_air_rt_pal_routines_lazy()
@@ -681,7 +683,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1d_routines_lazy(); }, [&]() { return xa_air_rt_w1d_routines(); }),
       xa_air_rt_w1d_aead_nonx64_stubs(),
       xa_air_rt_w1d_modexp_nonx64_stubs(),
-      xa_air_rt_w1s_routines(),
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1s_routines_lazy(); }, [&]() { return xa_air_rt_w1s_routines(); }),
       xa_air_rt_w1f_routines(),
       xa_air_rt_w1u_routines(),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w2s_routines_lazy(); }, [&]() { return xa_air_rt_w2s_routines(); }),
@@ -2104,8 +2106,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
-[[nodiscard]] AlVal xa_air_rt_raw_worklist(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl) {
+/// Tail worklist helper threading the lazy-expansion table cache across reachable raw routines.
+// local
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_loop(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto cache) {
   if (al_is_null(wl)) {
     return visited;
   } else {
@@ -2113,37 +2116,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto rest = al_tail(wl);
     const auto ch = al_if(al_is_str(sym), [&]() { return xa_sb_get(sym, alias_m); }, [&]() { return nullptr; });
     if (al_is_null(ch)) {
-      return xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl);
+      return xa_air_rt_raw_worklist_loop(rest, visited, alias_m, body_m, target, bclo_tbl, cache);
     } else {
       const auto cname = al_tail(ch);
       if (!(al_is_null(xa_sb_get(cname, visited)))) {
-        return xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl);
+        return xa_air_rt_raw_worklist_loop(rest, visited, alias_m, body_m, target, bclo_tbl, cache);
       } else {
         const auto visited1 = xa_sb_put(cname, true, visited);
         const auto bh = xa_sb_get(cname, body_m);
-        const auto refs = [&]() -> AlVal {
-          if (al_is_null(bh)) {
-            return nullptr;
-          } else {
-            return xa_air_rt_raw_scan_body(
-              xa_air_rt_w1n_expand_lazy_body(al_tail(bh)),
-              target,
-              bclo_tbl,
-              nullptr
-            );
-          }
-        }();
-        return xa_air_rt_raw_worklist(
-          xa_rev_prepend(refs, rest),
-          visited1,
-          alias_m,
-          body_m,
-          target,
-          bclo_tbl
-        );
+        if (al_is_null(bh)) {
+          return xa_air_rt_raw_worklist_loop(rest, visited1, alias_m, body_m, target, bclo_tbl, cache);
+        } else {
+          const auto bc = xa_air_rt_w1n_expand_lazy_body_cached(al_tail(bh), cache);
+          const auto refs = xa_air_rt_raw_scan_body(al_head(bc), target, bclo_tbl, nullptr);
+          return xa_air_rt_raw_worklist_loop(
+            xa_rev_prepend(refs, rest),
+            visited1,
+            alias_m,
+            body_m,
+            target,
+            bclo_tbl,
+            al_tail(bc)
+          );
+        }
       }
     }
   }
+}
+
+/// Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+[[nodiscard]] AlVal xa_air_rt_raw_worklist(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl) {
+  return xa_air_rt_raw_worklist_loop(wl, visited, alias_m, body_m, target, bclo_tbl, nullptr);
 }
 
 /// Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.

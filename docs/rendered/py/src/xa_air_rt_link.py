@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -143,15 +143,15 @@ def xa_air_rt_full_data_forms_pal(pal):
         None
     )
 
-# Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
+# Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
 # local
-def xa_air_rt_full_merged_forms_with(w1n_rs, w1d_rs, w2s_rs, w2p_rs, pal_rs):
+def xa_air_rt_full_merged_forms_with(w1n_rs, w1d_rs, w1s_rs, w2s_rs, w2p_rs, pal_rs):
     dlist = xa_air_rt_full_data_forms()
     routine_lists = [
         xa_air_rt_core_routines(),
         w1n_rs,
         w1d_rs,
-        xa_air_rt_w1s_routines(),
+        w1s_rs,
         xa_air_rt_w1f_routines(),
         xa_air_rt_w1u_routines(),
         w2s_rs,
@@ -163,11 +163,11 @@ def xa_air_rt_full_merged_forms_with(w1n_rs, w1d_rs, w2s_rs, w2p_rs, pal_rs):
 
 # Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 def xa_air_rt_full_merged_forms():
-    return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
+    return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines(), xa_air_rt_w1s_routines(), xa_air_rt_w2s_routines(), xa_air_rt_w2p_routines(), xa_air_rt_pal_routines())
 
-# Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+# Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 def xa_air_rt_full_merged_forms_lazy():
-    return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
+    return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy(), xa_air_rt_w1s_routines_lazy(), xa_air_rt_w2s_routines_lazy(), xa_air_rt_w2p_routines_lazy(), xa_air_rt_pal_routines_lazy())
 
 # Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 # local
@@ -239,7 +239,7 @@ def xa_air_rt_full_merged_forms_for_opt(target, lazy_p):
             (xa_air_rt_w1d_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w1d_routines()),
             xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1d_modexp_nonx64_stubs(),
-            xa_air_rt_w1s_routines(),
+            (xa_air_rt_w1s_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w1s_routines()),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
             (xa_air_rt_w2s_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w2s_routines()),
@@ -1262,8 +1262,9 @@ def xa_air_rt_raw_build_maps(forms, body_m, alias_m, sigs, err_acc):
     r = xa_air_rt_raw_build_maps_and_lbls(forms, body_m, alias_m, sigs, err_acc, {})
     return [nth(0, r), nth(1, r), nth(2, r), nth(3, r)]
 
-# Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
-def xa_air_rt_raw_worklist(wl, visited, alias_m, body_m, target, bclo_tbl):
+# Tail worklist helper threading the lazy-expansion table cache across reachable raw routines.
+# local
+def xa_air_rt_raw_worklist_loop(wl, visited, alias_m, body_m, target, bclo_tbl, cache):
     if (wl is None):
         return visited
     else:
@@ -1271,20 +1272,24 @@ def xa_air_rt_raw_worklist(wl, visited, alias_m, body_m, target, bclo_tbl):
         rest = tail(wl)
         ch = (xa_sb_get(sym_2, alias_m) if stringp(sym_2) else None)
         if (ch is None):
-            return xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl)
+            return xa_air_rt_raw_worklist_loop(rest, visited, alias_m, body_m, target, bclo_tbl, cache)
         else:
             cname = tail(ch)
             if (not (xa_sb_get(cname, visited) is None)):
-                return xa_air_rt_raw_worklist(rest, visited, alias_m, body_m, target, bclo_tbl)
+                return xa_air_rt_raw_worklist_loop(rest, visited, alias_m, body_m, target, bclo_tbl, cache)
             else:
                 visited1 = xa_sb_put(cname, True, visited)
                 bh = xa_sb_get(cname, body_m)
-                refs = (
-                    None
-                    if (bh is None)
-                    else xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(tail(bh)), target, bclo_tbl, None)
-                )
-                return xa_air_rt_raw_worklist(xa_rev_prepend(refs, rest), visited1, alias_m, body_m, target, bclo_tbl)
+                if (bh is None):
+                    return xa_air_rt_raw_worklist_loop(rest, visited1, alias_m, body_m, target, bclo_tbl, cache)
+                else:
+                    bc = xa_air_rt_w1n_expand_lazy_body_cached(tail(bh), cache)
+                    refs = xa_air_rt_raw_scan_body(head(bc), target, bclo_tbl, None)
+                    return xa_air_rt_raw_worklist_loop(xa_rev_prepend(refs, rest), visited1, alias_m, body_m, target, bclo_tbl, tail(bc))
+
+# Computes transitive reachability directly on raw Alien-S v2 routine bodies before lowering.
+def xa_air_rt_raw_worklist(wl, visited, alias_m, body_m, target, bclo_tbl):
+    return xa_air_rt_raw_worklist_loop(wl, visited, alias_m, body_m, target, bclo_tbl, None)
 
 # Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
 def xa_air_rt_raw_filter_forms(forms, visited, acc):

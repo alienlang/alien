@@ -7228,8 +7228,8 @@ private fun xaAirRtW1dBeamRun(): Any? {
     )
 }
 
-// The f64 beam-block routine bundle.
-private fun xaAirRtW1dBeam(): Any? {
+// The f64 beam-block routine bundle with caller-supplied beam-search and code-scan groups (eager or lazy).
+private fun xaAirRtW1dBeamWith(bsRs: Any?, csRs: Any?): Any? {
     return xaAirRtW1dConcat(
         listOf(
             xaAirRtW1dBeamCore(),
@@ -7238,27 +7238,27 @@ private fun xaAirRtW1dBeam(): Any? {
             xaAirRtW1dBeamSort(),
             xaAirRtW1dBeamPub(),
             xaAirRtW1dBeamStep(),
-            xaAirRtW1dBeamSearchRoutines(),
-            xaAirRtW1dCodeScanRoutines()
+            bsRs,
+            csRs
         )
     )
 }
 
-// Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
-private fun xaAirRtW1dRoutinesWith(bytesRs: Any?, aeadRs: Any?): Any? {
+// Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
+private fun xaAirRtW1dRoutinesWith(mapRs: Any?, sliceRs: Any?, vecRs: Any?, u82dRs: Any?, bytesRs: Any?, beamRs: Any?, cryptoRs: Any?, aeadRs: Any?): Any? {
     val __th_1 = xaAirRtW1dHelperRoutines()
-    val __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1)
-    val __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2)
-    val __th_4 = xaAppendFast(xaAirRtW1dVecMakeRoutines(), __th_3)
+    val __th_2 = xaAppendFast(mapRs, __th_1)
+    val __th_3 = xaAppendFast(sliceRs, __th_2)
+    val __th_4 = xaAppendFast(vecRs, __th_3)
     val __th_5 = xaAppendFast(xaAirRtW1dStrbufFreezeRoutines(), __th_4)
     val __th_6 = xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5)
-    val __th_7 = xaAppendFast(xaAirRtW1dU82dRoutines(), __th_6)
+    val __th_7 = xaAppendFast(u82dRs, __th_6)
     val __th_8 = xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_7)
     val __th_9 = xaAppendFast(bytesRs, __th_8)
     val __th_10 = xaAppendFast(xaAirRtW1dHtmlScanRoutines(), __th_9)
-    val __th_11 = xaAppendFast(xaAirRtW1dBeam(), __th_10)
+    val __th_11 = xaAppendFast(beamRs, __th_10)
     val __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11)
-    val __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12)
+    val __th_13 = xaAppendFast(cryptoRs, __th_12)
     val __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13)
     val __th_15 = xaAppendFast(aeadRs, __th_14)
     return xaAppendFast(
@@ -7287,11 +7287,29 @@ private fun xaAirRtW1dRoutinesWith(bytesRs: Any?, aeadRs: Any?): Any? {
 
 // Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 fun xaAirRtW1dRoutines(): Any? {
-    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines(), xaAirRtW1dAeadRoutines())
+    return xaAirRtW1dRoutinesWith(
+        xaAirRtW1dMapRoutines(),
+        xaAirRtW1dSliceRoutines(),
+        xaAirRtW1dVecMakeRoutines(),
+        xaAirRtW1dU82dRoutines(),
+        xaAirRtW1dBytesRoutines(),
+        xaAirRtW1dBeamWith(xaAirRtW1dBeamSearchRoutines(), xaAirRtW1dCodeScanRoutines()),
+        xaAirRtW1dCryptoRoutines(),
+        xaAirRtW1dAeadRoutines()
+    )
 }
 
-// Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
+// Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 fun xaAirRtW1dRoutinesLazy(): Any? {
-    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy())
+    return xaAirRtW1dRoutinesWith(
+        xaAirRtW1dMapRoutinesLazy(),
+        xaAirRtW1dSliceRoutinesLazy(),
+        xaAirRtW1dVecMakeRoutinesLazy(),
+        xaAirRtW1dU82dRoutinesLazy(),
+        xaAirRtW1dBytesRoutinesLazy(),
+        xaAirRtW1dBeamWith(xaAirRtW1dBeamSearchRoutinesLazy(), xaAirRtW1dCodeScanRoutinesLazy()),
+        xaAirRtW1dCryptoRoutinesLazy(),
+        xaAirRtW1dAeadRoutinesLazy()
+    )
 }
 
