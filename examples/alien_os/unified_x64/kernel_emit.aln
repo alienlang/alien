@@ -299,8 +299,8 @@
   '(;; Queues one block request as a three-descriptor chain (16-byte header, data, status byte): data_op is the
     ;; data address with bit 0 set for a write, `n` bytes (a multiple of 512, at most 1 MiB); -1 on bad arguments.
     (def blk_submit ((q (slice u8 mut)) (qpa i64) (sector i64) (data_op i64) (n i64)) -> i64
-      (if (or (< (len q) K-VQ-LEN) (< qpa 0) (!= (bit-and qpa 1023) 0)) (return -1))
-      (if (or (< n 512) (> n 1048576) (!= (bit-and n 511) 0) (< sector 0) (< data_op 0)) (return -1))
+      (if (or (< (len q) K-VQ-LEN) (<= qpa 0) (!= (bit-and qpa 1023) 0)) (return -1))
+      (if (or (< n 512) (> n 1048576) (!= (bit-and n 511) 0) (< sector 0) (< data_op 512)) (return -1))
       (let* ((op i64 (bit-and data_op 1))
              (data i64 (bit-and data_op -512)))
         (put-u32! q K-VQ-HDR op)
@@ -324,7 +324,7 @@
 
     ;; Posts one buffer as chain head 0, device-writable for receive (rx != 0) or device-readable for transmit.
     (def net_post ((q (slice u8 mut)) (addr i64) (ln i64) (rx i64)) -> i64
-      (if (or (< ln 26) (> ln 4096) (< addr 0)) (return -1))
+      (if (or (< ln 26) (> ln 4096) (<= addr 0)) (return -1))
       (let ((d i64 (call-leaf vq_desc q 0 addr ln (if (= rx 0) 0 2))))
         (if (!= d 0) (return -1))
         (return (call-leaf vq_publish q 0))))
