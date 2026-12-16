@@ -8821,6 +8821,10 @@ function xaAirR3mbVerHdrs(hdrs: unknown, fn: unknown, blocks: readonly unknown[]
         (!(head(outs) === h)) &&
         al_truthy(xaAirVHasAttrP(hat, "loop-header")) &&
         (!(al_truthy(xaAirVHasAttrP(hat, "r3mlb-done")))) &&
+        (!(al_truthy(xaAirVHasAttrP(hat, "lv-bce-fh")))) &&
+        (!(al_truthy(xaAirVHasAttrP(hat, "lv-wfh")))) &&
+        (!(bi.has((hnm + "_lf0")))) &&
+        (!(bi.has((hnm + "_lve0")))) &&
         (!(al_truthy(xaAirVHasAttrP(hat, "cold")))) &&
         (!(al_truthy(xaAirVHasAttrP(hat, "handler")))) &&
         (!it.has(hnm)) &&

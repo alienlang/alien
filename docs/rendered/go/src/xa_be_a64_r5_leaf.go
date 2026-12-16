@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2977,23 +2977,6 @@ func xaBeA64LhIndex(v any, i int64, n int64, lpos any, jcnt any) any {
 	}
 }
 
-// Find the last backedge index `j > h` targeting `lbl`, or -1.
-// local
-func xaBeA64LhLastBe(v any, i int64, n int64, lbl any, best int64) any {
-	if (i >= n) {
-		return best
-	} else {
-		tgt := xaBeA64LhJmpTgt(alVecRef(v, i))
-		return xaBeA64LhLastBe(
-			v,
-			alWrap((i + 1)),
-			n,
-			lbl,
-			func() any { if alEqual(tgt, lbl) { return i }; return best }(),
-		)
-	}
-}
-
 // Return live-in GPR bitmask at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map), failing closed to all-live.
 func xaBeA64LhLiveAt(lbl any, lblM any, linM any) any {
 	if (!(alHas(lblM, lbl))) {
@@ -3019,35 +3002,230 @@ func xaBeA64LhIndexPub(v any, i any, n any, lpos any, jcnt any) any {
 	return xaBeA64LhIndex(v, i, n, lpos, jcnt)
 }
 
-// Scan natural loop slice `v[h..be]`: verify call-free, single-entry (or pure cold diamonds), collect `(def-m touch-m exit-live cands)`.
+// Partition `[h..be]` into basic blocks and return `(cons p2b cyc-blks)` where `cyc-blks` is the set of block ids
+// in `[h..be]` that can reach any branch targeting `hlbl`, or nil if `[h..be]` exceeds 64 blocks.
 // local
-func xaBeA64LhScanLoop(v any, i int64, h int64, be int64, n int64, lpos any, jcnt any, jsrc any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any, defM int64, tchM int64, exM int64, inJcnt any, llist any, cands any) any {
+func xaBeA64LhSplitSlice(v any, i int64, be int64, bid int64, bstart int64, p2b any, bends any) any {
+	if (bid > 64) {
+		return nil
+	} else if (i > be) {
+		if (bstart <= be) {
+			return alCons(p2b, alPut(bends, bid, alCons(bstart, be)))
+		} else {
+			return alCons(p2b, bends)
+		}
+	} else {
+		op := alHead(alVecRef(v, i))
+		isLbl := alEq(op, alSym("lbl"))
+		isEnd := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("ret"), alSym("br"), alSym("brk"):
+				return true
+			default:
+				return nil
+			}
+		}()
+		if (alTruthy(isLbl) && (i > bstart)) {
+			return xaBeA64LhSplitSlice(
+				v,
+				i,
+				be,
+				alWrap((bid + 1)),
+				i,
+				p2b,
+				alPut(bends, bid, alCons(bstart, alWrap((i - 1)))),
+			)
+		} else if alTruthy(isEnd) {
+			return xaBeA64LhSplitSlice(
+				v,
+				alWrap((i + 1)),
+				be,
+				alWrap((bid + 1)),
+				alWrap((i + 1)),
+				alPut(p2b, i, bid),
+				alPut(bends, bid, alCons(bstart, i)),
+			)
+		} else {
+			return xaBeA64LhSplitSlice(v, alWrap((i + 1)), be, bid, bstart, alPut(p2b, i, bid), bends)
+		}
+	}
+}
+
+// Build reverse intra-slice CFG edges `preds-m` (`tbid -> list of pred bids`) and seed worklist of blocks targeting `hlbl`.
+// local
+func xaBeA64LhSlicePreds(v any, bid int64, nb int64, h int64, be int64, hlbl any, lpos any, p2b any, bends any, predsM any, wl any) any {
+	if (bid >= nb) {
+		return alCons(predsM, wl)
+	} else {
+		rg := alGet(bends, bid)
+		e := alTail(rg)
+		ins := alVecRef(v, e)
+		op := alHead(ins)
+		uncond := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("b"), alSym("b-far"), alSym("ret"), alSym("br"), alSym("brk"):
+				return true
+			default:
+				return nil
+			}
+		}()
+		p1 := func() any { if ((!alTruthy(uncond)) && (alWrap((bid + 1)) < nb)) { return alPut(predsM, alWrap((bid + 1)), alCons(bid, func() any { if alHas(predsM, alWrap((bid + 1))) { return alGet(predsM, alWrap((bid + 1))) }; return nil }())) }; return predsM }()
+		tgt := xaBeA64LhJmpTgt(ins)
+		tpos := func() any { if ((!(tgt == nil)) && alHas(lpos, tgt)) { return alGet(lpos, tgt) }; return -1 }()
+		inT := ((tpos >= h) && (tpos <= be))
+		p2 := func() any {
+			if alTruthy(inT) {
+				tb := alGet(p2b, tpos)
+				return alPut(p1, tb, alCons(bid, func() any { if alHas(p1, tb) { return alGet(p1, tb) }; return nil }()))
+			} else {
+				return p1
+			}
+		}()
+		wl1 := func() any { if alEqual(tgt, hlbl) { return alCons(bid, wl) }; return wl }()
+		return xaBeA64LhSlicePreds(v, alWrap((bid + 1)), nb, h, be, hlbl, lpos, p2b, bends, p2, wl1)
+	}
+}
+
+// Backward BFS over intra-slice predecessors returning set of block ids that can reach a backedge to `hlbl`.
+// local
+func xaBeA64LhCycBfs(wl any, predsM any, seen any) any {
+	if (wl == nil) {
+		return seen
+	} else {
+		b := alHead(wl)
+		if alHas(seen, b) {
+			return xaBeA64LhCycBfs(alTail(wl), predsM, seen)
+		} else {
+			return xaBeA64LhCycBfs(
+				xaAppendFast(
+					func() any { if alHas(predsM, b) { return alGet(predsM, b) }; return nil }(),
+					alTail(wl),
+				),
+				predsM,
+				alPut(seen, b, true),
+			)
+		}
+	}
+}
+
+// Compute `(cons p2b cyc-blks)` for `[h..be]` so early-exit-only `ret` blocks do not poison loop-cycle `def-m`.
+// local
+func xaBeA64LhCycleInfo(v any, h int64, be int64, hlbl any, lpos any) any {
+	sp := xaBeA64LhSplitSlice(v, h, be, 0, h, map[any]any{}, map[any]any{})
+	if (sp == nil) {
+		return nil
+	} else {
+		p2b := alHead(sp)
+		bends := alTail(sp)
+		nb := alLen(bends)
+		pr := xaBeA64LhSlicePreds(v, 0, nb, h, be, hlbl, lpos, p2b, bends, map[any]any{}, nil)
+		return alCons(p2b, xaBeA64LhCycBfs(alTail(pr), alHead(pr), map[any]any{}))
+	}
+}
+
+// True when every label in `llist` receives 100% of its jumps from inside `[h..be]`, except optional `ex-lbl` which has +1.
+// local
+func xaBeA64LhEntriesOkP(llist any, jcnt any, inJcnt any, exLbl any) any {
+	if (llist == nil) {
+		return true
+	} else if alTruthy(func() any {
+		l := alHead(llist)
+		tot := func() any { if alHas(jcnt, l) { return alGet(jcnt, l) }; return 0 }()
+		in := func() any { if alHas(inJcnt, l) { return alGet(inJcnt, l) }; return 0 }()
+		want := func() any { if ((!(exLbl == nil)) && alEqual(l, exLbl)) { return alWrap((in + 1)) }; return in }()
+		return (tot == want)
+	}()) {
+		return xaBeA64LhEntriesOkP(alTail(llist), jcnt, inJcnt, exLbl)
+	} else {
+		return nil
+	}
+}
+
+// Find the unique jump index in `xs` outside `[h..be]`, or -1.
+// local
+func xaBeA64LhFindOutJsrc(xs any, h int64, be int64, found int64) any {
+	if (xs == nil) {
+		return found
+	} else {
+		p := alHead(xs)
+		if ((p >= h) && (p <= be)) {
+			return xaBeA64LhFindOutJsrc(alTail(xs), h, be, found)
+		} else if (found >= 0) {
+			return -1
+		} else {
+			return xaBeA64LhFindOutJsrc(alTail(xs), h, be, p)
+		}
+	}
+}
+
+// Scan natural loop slice `v[h..be]`: verify call-free, allow early-exit `ret` blocks outside the cycle,
+// verify single-entry (fallthrough, rotated `b L_test`, single outside jump, or pure cold diamonds),
+// and return `(list def-m touch-m exit-live cands)` (using `all-def-m` whenever the cold-diamond fallback is taken).
+// local
+func xaBeA64LhScanLoop(v any, i int64, h int64, be int64, n int64, lpos any, jcnt any, jsrc any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any, p2b any, cycM any, exLbl any, allowCd any, defM int64, allDefM int64, tchM int64, exM int64, inJcnt any, llist any, cands any) any {
 	if (i > be) {
 		if (!pairp(cands)) {
 			return nil
-		} else if alTruthy(xaBeA64LhSingleEntryP(llist, jcnt, inJcnt)) {
+		} else if alTruthy(xaBeA64LhEntriesOkP(llist, jcnt, inJcnt, exLbl)) {
 			return []any{defM, tchM, exM, cands}
-		} else {
+		} else if alTruthy(allowCd) {
 			cd := xaBeA64LhCheckEntries(v, llist, n, h, be, jcnt, jsrc, lblM, linM, 0, 0, 0)
 			if (cd == nil) {
 				return nil
 			} else {
-				return []any{(defM | nth(1, cd)), (tchM | (nth(0, cd) | nth(1, cd))), (exM | nth(2, cd)), cands}
+				return []any{(allDefM | nth(1, cd)), (tchM | (nth(0, cd) | nth(1, cd))), (exM | nth(2, cd)), cands}
 			}
+		} else {
+			return nil
 		}
 	} else {
 		ins := alVecRef(v, i)
 		op := alHead(ins)
+		inCyc := alHas(cycM, alGet(p2b, i))
 		if alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("bl"), alSym("blr"), alSym("svc"), alSym("brk"), alSym("br"), alSym("ret"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("adr-str-x"), alSym("b-far"):
+			case alSym("bl"), alSym("blr"), alSym("svc"), alSym("brk"), alSym("br"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("adr-str-x"), alSym("b-far"):
 				return true
 			default:
 				return nil
 			}
 		}()) {
 			return nil
+		} else if alEq(op, alSym("ret")) {
+			if alTruthy(inCyc) {
+				return nil
+			} else {
+				rl := func() any { if (alTruthy(singleRetP) && (!alTruthy(rawMvP))) { return 1 }; return 255 }()
+				return xaBeA64LhScanLoop(
+					v,
+					alWrap((i + 1)),
+					h,
+					be,
+					n,
+					lpos,
+					jcnt,
+					jsrc,
+					lblM,
+					linM,
+					callUseM,
+					singleRetP,
+					rawMvP,
+					p2b,
+					cycM,
+					exLbl,
+					allowCd,
+					defM,
+					allDefM,
+					tchM,
+					(exM | rl),
+					inJcnt,
+					llist,
+					cands,
+				)
+			}
 		} else {
 			ud := xaBeA64PeepLiveUd(ins, 0, 0, nil)
 			u := (ud & 536870911)
@@ -3056,7 +3234,8 @@ func xaBeA64LhScanLoop(v any, i int64, h int64, be int64, n int64, lpos any, jcn
 			if (ud == 536870911) {
 				return nil
 			} else {
-				dm1 := (defM | d)
+				dm1 := func() any { if alTruthy(inCyc) { return (defM | d) }; return defM }()
+				adm1 := (allDefM | d)
 				tm1 := (tchM | (u | d))
 				ll1 := func() any { if alEq(op, alSym("lbl")) { return alCons(alHead(alTail(ins)), llist) }; return llist }()
 				tgt := xaBeA64LhJmpTgt(ins)
@@ -3065,7 +3244,8 @@ func xaBeA64LhScanLoop(v any, i int64, h int64, be int64, n int64, lpos any, jcn
 				ij1 := func() any { if alTruthy(inTgt) { return alPut(inJcnt, tgt, alWrap((func() any { if alHas(inJcnt, tgt) { return alGet(inJcnt, tgt) }; return 0 }() + 1))) }; return inJcnt }()
 				ex1 := func() any { if ((!(tgt == nil)) && (!alTruthy(inTgt))) { return (exM | xaBeA64LhLiveAt(tgt, lblM, linM)) }; return exM }()
 				c1 := func() any {
-					if ((alEq(op, alSym("add-i")) || alEq(op, alSym("sub-i"))) &&
+					if (alTruthy(inCyc) &&
+						(alEq(op, alSym("add-i")) || alEq(op, alSym("sub-i"))) &&
 						alEqual(nth(1, ins), 16) &&
 						(nth(2, ins) < 29) &&
 						(!(nth(2, ins) == 16)) &&
@@ -3137,7 +3317,12 @@ func xaBeA64LhScanLoop(v any, i int64, h int64, be int64, n int64, lpos any, jcn
 					callUseM,
 					singleRetP,
 					rawMvP,
+					p2b,
+					cycM,
+					exLbl,
+					allowCd,
 					dm1,
+					adm1,
 					tm1,
 					ex1,
 					ij1,
@@ -3149,24 +3334,9 @@ func xaBeA64LhScanLoop(v any, i int64, h int64, be int64, n int64, lpos any, jcn
 	}
 }
 
-// True when every label inside `[h..be]` receives 100% of its incoming jumps from inside `[h..be]` (single-entry loop).
-// local
-func xaBeA64LhSingleEntryP(llist any, jcnt any, inJcnt any) any {
-	if (llist == nil) {
-		return true
-	} else if alTruthy(func() any {
-		l := alHead(llist)
-		return (func() any { if alHas(jcnt, l) { return alGet(jcnt, l) }; return 0 }() == func() any { if alHas(inJcnt, l) { return alGet(inJcnt, l) }; return 0 }())
-	}()) {
-		return xaBeA64LhSingleEntryP(alTail(llist), jcnt, inJcnt)
-	} else {
-		return nil
-	}
-}
-
 // Build `(key -> reg)` and preheader insns for loop-invariant `(op base disp)` pairs using dead caller-saved GPRs.
 // local
-func xaBeA64LhAssign(cands any, defM any, hLin any, busyM any, tail any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any, r int64, lim int64, km any, pins any) any {
+func xaBeA64LhAssign(cands any, defM any, hLin any, busyM any, tail any, jtail any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any, r int64, lim int64, km any, pins any) any {
 	if ((cands == nil) || (lim <= 0) || (r >= 16)) {
 		return alCons(km, reverse(pins))
 	} else {
@@ -3184,6 +3354,7 @@ func xaBeA64LhAssign(cands any, defM any, hLin any, busyM any, tail any, lblM an
 				hLin,
 				busyM,
 				tail,
+				jtail,
 				lblM,
 				linM,
 				callUseM,
@@ -3195,7 +3366,7 @@ func xaBeA64LhAssign(cands any, defM any, hLin any, busyM any, tail any, lblM an
 				pins,
 			)
 		} else {
-			fr := xaBeA64LhFindFree(r, busyM, tail, lblM, linM, callUseM, singleRetP, rawMvP)
+			fr := xaBeA64LhFindFree(r, busyM, tail, jtail, lblM, linM, callUseM, singleRetP, rawMvP)
 			if (fr < 0) {
 				return alCons(km, reverse(pins))
 			} else {
@@ -3205,6 +3376,7 @@ func xaBeA64LhAssign(cands any, defM any, hLin any, busyM any, tail any, lblM an
 					hLin,
 					(busyM | alWrap(alShl(1, fr))),
 					tail,
+					jtail,
 					lblM,
 					linM,
 					callUseM,
@@ -3220,77 +3392,104 @@ func xaBeA64LhAssign(cands any, defM any, hLin any, busyM any, tail any, lblM an
 	}
 }
 
-// Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail`.
+// Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail` and `jtail`.
 // local
-func xaBeA64LhFindFree(r int64, busyM int64, tail any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any) any {
+func xaBeA64LhFindFree(r int64, busyM int64, tail any, jtail any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any) any {
 	if (r >= 16) {
 		return -1
 	} else if (((busyM & alWrap(alShl(1, r))) == 0) &&
 		((tail == nil) ||
-			alTruthy(xaBeA64PpDeadAfterP(r, tail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32)))) {
+			alTruthy(xaBeA64PpDeadAfterP(r, tail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32))) &&
+		((jtail == nil) ||
+			alTruthy(xaBeA64PpDeadAfterP(r, jtail, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32)))) {
 		return r
 	} else {
-		return xaBeA64LhFindFree(alWrap((r + 1)), busyM, tail, lblM, linM, callUseM, singleRetP, rawMvP)
+		return xaBeA64LhFindFree(alWrap((r + 1)), busyM, tail, jtail, lblM, linM, callUseM, singleRetP, rawMvP)
 	}
 }
 
-// Rewrite loop slice `v[i..be]` replacing hoisted `(add-i/sub-i 16 base disp); (ldr/str-r* rt 16 rm sbit)` in `pos-m` with `xT`.
+// Record `(cand-pos -> hoisted-reg)` entries in `rw-m` for all candidates whose key was assigned in `km`.
 // local
-func xaBeA64LhRwSlice(v any, i int64, be int64, km any, posM any, acc any) any {
-	if (i > be) {
-		return acc
+func xaBeA64LhRecordRw(cands any, km any, rwM any) any {
+	if (cands == nil) {
+		return rwM
 	} else {
-		ins := alVecRef(v, i)
-		op := alHead(ins)
-		if (alHas(posM, i) && (i < be)) {
-			k := alCat(func() any { if alEq(op, alSym("add-i")) { return "+" }; return "-" }(), alCat(alStr(nth(2, ins)), alCat(":", alStr(nth(3, ins)))))
-			nx := alVecRef(v, alWrap((i + 1)))
-			if alHas(km, k) {
-				return xaBeA64LhRwSlice(
-					v,
-					alWrap((i + 2)),
-					be,
-					km,
-					posM,
-					alCons([]any{alHead(nx), nth(1, nx), alGet(km, k), nth(3, nx), nth(4, nx)}, acc),
-				)
-			} else {
-				return xaBeA64LhRwSlice(v, alWrap((i + 1)), be, km, posM, alCons(ins, acc))
-			}
-		} else {
-			return xaBeA64LhRwSlice(v, alWrap((i + 1)), be, km, posM, alCons(ins, acc))
-		}
+		c := alHead(cands)
+		k := alCat(func() any { if alEq(nth(1, c), alSym("add-i")) { return "+" }; return "-" }(), alCat(alStr(nth(2, c)), alCat(":", alStr(nth(3, c)))))
+		return xaBeA64LhRecordRw(
+			alTail(cands),
+			km,
+			func() any { if alHas(km, k) { return alPut(rwM, nth(0, c), alGet(km, k)) }; return rwM }(),
+		)
 	}
 }
 
-// Walk AArch64 IR vector `v`, hoisting loop-invariant `add/sub x16, base, #disp` out of call-free single-entry loops.
+// Classify loop entry shape for header `i` (`(lbl lbl)`) with backedge `be`: returns `(list ins-pos entry-lbl ex-lbl allow-cd jpos)` or nil.
 // local
-func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any, acc any, chg any) any {
-	if (i >= n) {
-		if alTruthy(chg) {
-			return reverse(acc)
+func xaBeA64LhEntryPlan(v any, i int64, be int64, minPos int64, lbl any, lpos any, jsrc any) any {
+	prev := alVecRef(v, alWrap((i - 1)))
+	pop := alHead(prev)
+	prevUncond := func() any {
+		__xar_case_k := pop
+		switch __xar_case_k {
+		case alSym("b"), alSym("b-far"), alSym("ret"), alSym("br"), alSym("brk"):
+			return true
+		default:
+			return nil
+		}
+	}()
+	if (!alTruthy(prevUncond)) {
+		return []any{i, lbl, nil, true, -1}
+	} else if (alEq(pop, alSym("b")) &&
+		alHas(lpos, alHead(alTail(prev))) &&
+		alTruthy(func() any {
+			tp := alGet(lpos, alHead(alTail(prev)))
+			return ((tp > i) && (tp <= be))
+		}()) &&
+		(alWrap((i - 1)) >= minPos)) {
+		return []any{alWrap((i - 1)), alHead(alTail(prev)), alHead(alTail(prev)), nil, -1}
+	} else {
+		jp := func() any { if alHas(jsrc, lbl) { return xaBeA64LhFindOutJsrc(alGet(jsrc, lbl), i, be, -1) }; return -1 }()
+		if ((jp >= minPos) && (jp < i)) {
+			return []any{jp, lbl, lbl, nil, jp}
 		} else {
 			return nil
 		}
+	}
+}
+
+// Find the maximum backedge jump index `p > h` from pre-indexed jump source list `xs`, or -1 in O(deg(lbl)).
+// local
+func xaBeA64LhMaxBe(xs any, h int64, best int64) any {
+	if (xs == nil) {
+		return best
+	} else {
+		p := alHead(xs)
+		return xaBeA64LhMaxBe(
+			alTail(xs),
+			h,
+			func() any { if ((p > h) && (p > best)) { return p }; return best }(),
+		)
+	}
+}
+
+// Walk AArch64 IR vector `v`, planning hoisted `(ins-pos -> pins)` and `(cand-pos -> reg)` rewrites for single-entry loops.
+// local
+func xaBeA64LhWalk(v any, i int64, n int64, minPos int64, lpos any, jcnt any, jsrc any, lblM any, linM any, callUseM any, singleRetP any, rawMvP any, preM any, rwM any) any {
+	if (i >= n) {
+		return alCons(preM, rwM)
 	} else {
 		ins := alVecRef(v, i)
 		op := alHead(ins)
-		if (alEq(op, alSym("lbl")) &&
-			(i > 0) &&
-			alHas(jcnt, alHead(alTail(ins))) &&
-			(!(alTruthy(func() any {
-				__xar_case_k := alHead(alVecRef(v, alWrap((i - 1))))
-				switch __xar_case_k {
-				case alSym("b"), alSym("b-far"), alSym("ret"), alSym("br"), alSym("brk"):
-					return true
-				default:
-					return nil
-				}
-			}())))) {
+		if (alEq(op, alSym("lbl")) && (i > 0) && alHas(jcnt, alHead(alTail(ins)))) {
 			lbl := alHead(alTail(ins))
-			be := xaBeA64LhLastBe(v, alWrap((i + 1)), n, lbl, -1)
+			be := func() any { if alHas(jsrc, lbl) { return xaBeA64LhMaxBe(alGet(jsrc, lbl), i, -1) }; return -1 }()
+			ep := func() any { if (be > i) { return xaBeA64LhEntryPlan(v, i, be, minPos, lbl, lpos, jsrc) }; return nil }()
+			ci := func() any { if (ep == nil) { return nil }; return xaBeA64LhCycleInfo(v, i, be, lbl, lpos) }()
 			sc := func() any {
-				if (be > i) {
+				if (ci == nil) {
+					return nil
+				} else {
 					return xaBeA64LhScanLoop(
 						v,
 						i,
@@ -3305,6 +3504,11 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 						callUseM,
 						singleRetP,
 						rawMvP,
+						alHead(ci),
+						alTail(ci),
+						nth(2, ep),
+						nth(3, ep),
+						0,
 						0,
 						0,
 						0,
@@ -3312,8 +3516,6 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 						nil,
 						nil,
 					)
-				} else {
-					return nil
 				}
 			}()
 			if (sc == nil) {
@@ -3321,6 +3523,7 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 					v,
 					alWrap((i + 1)),
 					n,
+					minPos,
 					lpos,
 					jcnt,
 					jsrc,
@@ -3329,16 +3532,20 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 					callUseM,
 					singleRetP,
 					rawMvP,
-					alCons(ins, acc),
-					chg,
+					preM,
+					rwM,
 				)
 			} else {
+				insPos := nth(0, ep)
+				entryLbl := nth(1, ep)
+				jpos := nth(4, ep)
 				defM := nth(0, sc)
 				tchM := nth(1, sc)
 				exM := nth(2, sc)
 				cands := nth(3, sc)
-				hLin := xaBeA64LhLiveAt(lbl, lblM, linM)
-				busyM := (hLin | (tchM | exM))
+				hLin := xaBeA64LhLiveAt(entryLbl, lblM, linM)
+				ju := func() any { if (jpos >= 0) { return (xaBeA64PeepLiveUd(alVecRef(v, jpos), 0, 0, nil) & 536870911) }; return 0 }()
+				busyM := (hLin | (tchM | (exM | ju)))
 				ftP := (!(alEq(alHead(alVecRef(v, be)), alSym("b"))))
 				tail := func() any {
 					if (alTruthy(ftP) && (alWrap((be + 1)) < n)) {
@@ -3352,12 +3559,25 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 						return nil
 					}
 				}()
+				jtail := func() any {
+					if ((jpos >= 0) && (!(alEq(alHead(alVecRef(v, jpos)), alSym("b")))) && (alWrap((jpos + 1)) < n)) {
+						return xaAirOptLvVecToList(
+							v,
+							alWrap((jpos + 1)),
+							func() any { if (alWrap((jpos + 36)) < n) { return alWrap((jpos + 36)) }; return n }(),
+							nil,
+						)
+					} else {
+						return nil
+					}
+				}()
 				as := xaBeA64LhAssign(
 					reverse(cands),
 					defM,
 					hLin,
 					busyM,
 					tail,
+					jtail,
 					lblM,
 					linM,
 					callUseM,
@@ -3370,11 +3590,12 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 				)
 				km := alHead(as)
 				pins := alTail(as)
-				if (pins == nil) {
+				if ((pins == nil) || alHas(preM, insPos)) {
 					return xaBeA64LhWalk(
 						v,
 						alWrap((i + 1)),
 						n,
+						minPos,
 						lpos,
 						jcnt,
 						jsrc,
@@ -3383,16 +3604,15 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 						callUseM,
 						singleRetP,
 						rawMvP,
-						alCons(ins, acc),
-						chg,
+						preM,
+						rwM,
 					)
 				} else {
-					acc1 := xaRevPrepend(pins, acc)
-					acc2 := xaBeA64LhRwSlice(v, i, be, km, xaAirSroaDefsDsts(cands, map[any]any{}), acc1)
 					return xaBeA64LhWalk(
 						v,
 						alWrap((be + 1)),
 						n,
+						alWrap((be + 1)),
 						lpos,
 						jcnt,
 						jsrc,
@@ -3401,8 +3621,8 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 						callUseM,
 						singleRetP,
 						rawMvP,
-						acc2,
-						true,
+						alPut(preM, insPos, pins),
+						xaBeA64LhRecordRw(cands, km, rwM),
 					)
 				}
 			}
@@ -3411,6 +3631,7 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 				v,
 				alWrap((i + 1)),
 				n,
+				minPos,
 				lpos,
 				jcnt,
 				jsrc,
@@ -3419,9 +3640,32 @@ func xaBeA64LhWalk(v any, i int64, n int64, lpos any, jcnt any, jsrc any, lblM a
 				callUseM,
 				singleRetP,
 				rawMvP,
-				alCons(ins, acc),
-				chg,
+				preM,
+				rwM,
 			)
+		}
+	}
+}
+
+// Emit rewritten AArch64 IR inserting hoisted `pre-m[i]` insns before `v[i]` and rewriting `rw-m[i]` loads/stores.
+// local
+func xaBeA64LhApply(v any, i int64, n int64, preM any, rwM any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		acc1 := func() any { if alHas(preM, i) { return xaRevPrepend(alGet(preM, i), acc) }; return acc }()
+		if (alHas(rwM, i) && (alWrap((i + 1)) < n)) {
+			nx := alVecRef(v, alWrap((i + 1)))
+			return xaBeA64LhApply(
+				v,
+				alWrap((i + 2)),
+				n,
+				preM,
+				rwM,
+				alCons([]any{alHead(nx), nth(1, nx), alGet(rwM, i), nth(3, nx), nth(4, nx)}, acc1),
+			)
+		} else {
+			return xaBeA64LhApply(v, alWrap((i + 1)), n, preM, rwM, alCons(alVecRef(v, i), acc1))
 		}
 	}
 }
@@ -3435,10 +3679,11 @@ func xaBeA64PpHoistBaseOff(ir any, lblM any, linM any, callUseM any, singleRetP 
 	} else {
 		ix := xaBeA64LhIndex(v, 0, n, map[any]any{}, map[any]any{})
 		jsrc := xaBeA64CdJsrc(v, 0, n, map[any]any{})
-		rw := xaBeA64LhWalk(
+		pl := xaBeA64LhWalk(
 			v,
 			0,
 			n,
+			0,
 			alHead(ix),
 			alTail(ix),
 			jsrc,
@@ -3447,13 +3692,13 @@ func xaBeA64PpHoistBaseOff(ir any, lblM any, linM any, callUseM any, singleRetP 
 			callUseM,
 			singleRetP,
 			rawMvP,
-			nil,
-			nil,
+			map[any]any{},
+			map[any]any{},
 		)
-		if (rw == nil) {
+		if (alLen(alHead(pl)) == 0) {
 			return ir
 		} else {
-			return rw
+			return xaBeA64LhApply(v, 0, n, alHead(pl), alTail(pl), nil)
 		}
 	}
 }

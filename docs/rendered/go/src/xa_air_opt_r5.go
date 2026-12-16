@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 223 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5251,6 +5251,120 @@ func xaAirR5aiEbAddNeed(ks any, needM any, vt any, tk any, subM any, dropM any, 
 	}
 }
 
+// Hoist any pure `(l.sar v 3)` in non-cold, non-handler blocks whose source `v` is already defined in `b0`,
+// such as `_r2s_*` untags left behind after `xa-air-r5ai-hoist-eb-fn` hoists `(l.val.bits param)` to `b0`.
+// local
+func xaAirR5aiEbSarIv(iv []any, i int64, n int64, b0Defs any, seenSar any, subM any, dropM any, hIs any) any {
+	if (i >= n) {
+		return []any{seenSar, subM, dropM, hIs}
+	} else {
+		ins := alVecRef(iv, i)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		ok := (alEqual(op, "l.sar") &&
+			pairp(ds) &&
+			(alTail(ds) == nil) &&
+			alEqual(alStr(xaAirVParamType(alHead(ds))), "i64") &&
+			(xaAirInstFacts(ins) == nil) &&
+			(xaAirInstAttrs(ins) == nil) &&
+			(xaListLen(as) == 2) &&
+			alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+			alEqual(nth(1, as), []any{alSym("imm-i"), 3}) &&
+			alHas(b0Defs, xaAirVOpArg1(nth(0, as))))
+		if (!alTruthy(ok)) {
+			return xaAirR5aiEbSarIv(iv, alWrap((i + 1)), n, b0Defs, seenSar, subM, dropM, hIs)
+		} else {
+			srcv := xaAirVOpArg1(nth(0, as))
+			dn := xaAirVDstName(alHead(ds))
+			prev := alGet(seenSar, srcv)
+			if (!(prev == nil)) {
+				return xaAirR5aiEbSarIv(
+					iv,
+					alWrap((i + 1)),
+					n,
+					b0Defs,
+					seenSar,
+					alPut(subM, dn, []any{alSym("var"), prev}),
+					alPut(dropM, dn, true),
+					hIs,
+				)
+			} else {
+				return xaAirR5aiEbSarIv(
+					iv,
+					alWrap((i + 1)),
+					n,
+					b0Defs,
+					alPut(seenSar, srcv, dn),
+					subM,
+					alPut(dropM, dn, true),
+					alCons(ins, hIs),
+				)
+			}
+		}
+	}
+}
+
+// Walk non-entry hot blocks `b..nb-1` (skipping `cold`, `pwf-cold`, and `handler`) collecting hoistable `(l.sar b0_var 3)`.
+// local
+func xaAirR5aiEbSarBlks(blks []any, b int64, nb int64, b0Defs any, seenSar any, subM any, dropM any, hIs any) any {
+	if (b >= nb) {
+		return []any{subM, dropM, reverse(hIs)}
+	} else {
+		blk := alVecRef(blks, b)
+		at := xaAirBlkAttrs(blk)
+		skip := alOr(
+			xaAirVHasAttrP(at, "cold"),
+			func() any {
+				return alOr(xaAirVHasAttrP(at, "pwf-cold"), func() any { return xaAirVHasAttrP(at, "handler") })
+			},
+		)
+		if alTruthy(skip) {
+			return xaAirR5aiEbSarBlks(blks, alWrap((b + 1)), nb, b0Defs, seenSar, subM, dropM, hIs)
+		} else {
+			iv := xaAirBlkInsts(blk)
+			r := xaAirR5aiEbSarIv(iv, 0, alLen(iv), b0Defs, seenSar, subM, dropM, hIs)
+			return xaAirR5aiEbSarBlks(
+				blks,
+				alWrap((b + 1)),
+				nb,
+				b0Defs,
+				nth(0, r),
+				nth(1, r),
+				nth(2, r),
+				nth(3, r),
+			)
+		}
+	}
+}
+
+// Collect `b0` `i64` def names and any existing `(l.sar v 3)` already present in `b0`.
+// local
+func xaAirR5aiEbB0Info(iv []any, i int64, n int64, defs any, sars any) any {
+	if (i >= n) {
+		return alCons(defs, sars)
+	} else {
+		ins := alVecRef(iv, i)
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		dn := func() any { if (pairp(ds) && (alTail(ds) == nil) && alEqual(alStr(xaAirVParamType(alHead(ds))), "i64")) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		d1 := func() any { if (dn == nil) { return defs }; return alPut(defs, dn, true) }()
+		s1 := func() any {
+			if ((!(dn == nil)) &&
+				alEqual(alStr(xaAirInstOp(ins)), "l.sar") &&
+				(xaListLen(as) == 2) &&
+				alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+				alEqual(nth(1, as), []any{alSym("imm-i"), 3})) {
+				return alPut(sars, xaAirVOpArg1(nth(0, as)), dn)
+			} else {
+				return sars
+			}
+		}()
+		return xaAirR5aiEbB0Info(iv, alWrap((i + 1)), n, d1, s1)
+	}
+}
+
+// Hoist repeated `(l.val.bits fix_param)` and entry-sourced `(l.sar v 3)` untags into entry block `b0`.
 // local
 func xaAirR5aiHoistEbFn(fn any) any {
 	blks := xaAirFnBlocks(fn)
@@ -5301,39 +5415,69 @@ func xaAirR5aiHoistEbFn(fn any) any {
 			subM := nth(0, ad)
 			dropM := nth(1, ad)
 			hIs := nth(2, ad)
-			if (alLen(dropM) == 0) {
-				return fn
+			f1 := func() any {
+				if (alLen(dropM) == 0) {
+					return fn
+				} else {
+					b1 := xaAirR6vlRwBlks(blks, 0, nb, subM, dropM, nil)
+					nb0 := alVecRef(b1, 0)
+					iv0 := xaAirBlkInsts(nb0)
+					pe := xaAirR5uaPrefixEnd(iv0, 0, alLen(iv0))
+					niv0 := func() any {
+						if (hIs == nil) {
+							return iv0
+						} else {
+							return xaAirListToVec(
+								xaAppendFast(
+									reverse(xaAirOptGvnPrefix(iv0, 0, pe, nil)),
+									xaAppendFast(hIs, reverse(xaAirOptGvnPrefix(iv0, pe, alLen(iv0), nil))),
+								),
+							)
+						}
+					}()
+					b2 := func() any {
+						if (hIs == nil) {
+							return b1
+						} else {
+							return xaAirR2ApplyEdits(
+								b1,
+								0,
+								nb,
+								alPut(map[any]any{}, 0, xaAirMkBlk(0, b0nm, xaAirBlkParams(nb0), niv0, xaAirBlkTerm(nb0), xaAirBlkAttrs(nb0))),
+								nil,
+							)
+						}
+					}()
+					return xaAirOptRebuildFn(fn, b2)
+				}
+			}()
+			blks2 := xaAirFnBlocks(f1)
+			nb2 := alLen(blks2)
+			b02 := alVecRef(blks2, 0)
+			iv02 := xaAirBlkInsts(b02)
+			b0i := xaAirR5aiEbB0Info(iv02, 0, alLen(iv02), map[any]any{}, map[any]any{})
+			sr := xaAirR5aiEbSarBlks(blks2, 1, nb2, alHead(b0i), alTail(b0i), map[any]any{}, map[any]any{}, nil)
+			if ((alLen(nth(1, sr)) == 0) || (!(alTruthy(xaAirR2uFactsCleanP(f1, blks2, nth(0, sr)))))) {
+				return f1
 			} else {
-				b1 := xaAirR6vlRwBlks(blks, 0, nb, subM, dropM, nil)
-				nb0 := alVecRef(b1, 0)
-				iv0 := xaAirBlkInsts(nb0)
-				pe := xaAirR5uaPrefixEnd(iv0, 0, alLen(iv0))
-				niv0 := func() any {
-					if (hIs == nil) {
-						return iv0
-					} else {
-						return xaAirListToVec(
-							xaAppendFast(
-								reverse(xaAirOptGvnPrefix(iv0, 0, pe, nil)),
-								xaAppendFast(hIs, reverse(xaAirOptGvnPrefix(iv0, pe, alLen(iv0), nil))),
-							),
-						)
-					}
-				}()
-				b2 := func() any {
-					if (hIs == nil) {
-						return b1
+				b3 := xaAirR6vlRwBlks(blks2, 0, nb2, nth(0, sr), nth(1, sr), nil)
+				nb03 := alVecRef(b3, 0)
+				iv03 := xaAirBlkInsts(nb03)
+				niv03 := func() any { if (nth(2, sr) == nil) { return iv03 }; return xaAirListToVec(xaAppendFast(reverse(xaAirOptGvnPrefix(iv03, 0, alLen(iv03), nil)), nth(2, sr))) }()
+				b4 := func() any {
+					if (nth(2, sr) == nil) {
+						return b3
 					} else {
 						return xaAirR2ApplyEdits(
-							b1,
+							b3,
 							0,
-							nb,
-							alPut(map[any]any{}, 0, xaAirMkBlk(0, b0nm, xaAirBlkParams(nb0), niv0, xaAirBlkTerm(nb0), xaAirBlkAttrs(nb0))),
+							nb2,
+							alPut(map[any]any{}, 0, xaAirMkBlk(0, b0nm, xaAirBlkParams(nb03), niv03, xaAirBlkTerm(nb03), xaAirBlkAttrs(nb03))),
 							nil,
 						)
 					}
 				}()
-				return xaAirOptRebuildFn(fn, b2)
+				return xaAirOptRebuildFn(f1, b4)
 			}
 		}
 	}

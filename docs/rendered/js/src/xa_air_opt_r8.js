@@ -1178,7 +1178,7 @@ function xaAirR1OvfWalk(wl, tid, defM, vt, ovfM) {
   }
 }
 
-/** Collect single-pred signed `l.lt` branch facts (`x -> (list (tid . y) ...)`) and overflow guards into `(lt-m . ovf-m)`. */
+/** Collect single-pred signed `<` facts from `l.lt`/`l.gt` (true arm) and `l.ge`/`l.le` (false arm), plus overflow guards. */
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
 function xaAirR1CollectLt(blocks, b, nb, blkidx, predCnt, defM, vt, m8M, swM, ltM, ovfM) {
   if ((b >= nb)) {
@@ -1194,36 +1194,36 @@ function xaAirR1CollectLt(blocks, b, nb, blkidx, predCnt, defM, vt, m8M, swM, lt
         al_bool((xaListLen(tas) === 3n)) &&
         (
           al_eq(xaAirVOpTag(nth(0n, tas)), sym("var")) &&
-          al_eq(xaAirVOpTag(nth(1n, tas)), sym("blk-ref"))
+          (
+            al_eq(xaAirVOpTag(nth(1n, tas)), sym("blk-ref")) &&
+            al_eq(xaAirVOpTag(nth(2n, tas)), sym("blk-ref"))
+          )
         )
       );
       const tid = (al_truthy(ok) ? (blkidx.get(xaAirVOpArg1(nth(1n, tas))) ?? null) : null);
-      if (((tid === null) || (!(al_equal((predCnt.get(tid) ?? null), 1n))))) {
+      const fid = (al_truthy(ok) ? (blkidx.get(xaAirVOpArg1(nth(2n, tas))) ?? null) : null);
+      const tOk = (al_bool((!(tid === null))) && al_equal((predCnt.get(tid) ?? null), 1n));
+      const fOk = (al_bool((!(fid === null))) && al_equal((predCnt.get(fid) ?? null), 1n));
+      if (((!al_truthy(tOk)) && (!al_truthy(fOk)))) {
         return xaAirR1CollectLt(blocks, al_wrap((b + 1n)), nb, blkidx, predCnt, defM, vt, m8M, swM, ltM, ovfM);
       } else {
         const cn = xaAirVOpArg1(nth(0n, tas));
         const ci = (defM.get(cn) ?? null);
-        const ovf1 = xaAirR1OvfWalk([cons(cn, 10n)], tid, defM, vt, ovfM);
+        const ovf1 = (al_truthy(tOk) ? xaAirR1OvfWalk([cons(cn, 10n)], tid, defM, vt, ovfM) : ovfM);
+        const cop = ((ci === null) ? "" : al_str(xaAirInstOp(ci)));
+        const cas = ((ci === null) ? null : xaAirInstArgs(ci));
+        const cat = ((ci === null) ? null : xaAirInstAttrs(ci));
         const lt1 = (
-          ((!(ci === null)) &&
-            al_equal(al_str(xaAirInstOp(ci)), "l.lt") &&
-            (xaListLen(xaAirInstArgs(ci)) === 2n) &&
-            al_eq(xaAirVOpTag(nth(0n, xaAirInstArgs(ci))), sym("var")) &&
-            al_eq(xaAirVOpTag(nth(1n, xaAirInstArgs(ci))), sym("var")))
-            ? (() => {
-              const vx = xaAirVOpArg1(nth(0n, xaAirInstArgs(ci)));
-              const vy = xaAirVOpArg1(nth(1n, xaAirInstArgs(ci)));
-              if ((al_equal(al_str(xaAirVValType(vx, vt)), "i64") &&
-                al_equal(al_str(xaAirVValType(vy, vt)), "i64") &&
-                (m8M.has(vy) || (xaAirR1OpSw([sym("var"), vy], swM) <= 61n)))) {
-                return mapPut(ltM, vx, cons(cons(tid, vy), (ltM.get(vx) ?? null)));
-              } else {
-                return ltM;
-              }
-            })()
+          (al_truthy(tOk) && (xaListLen(cas) === 2n) && (al_equal(cop, "l.lt") || al_equal(cop, "l.gt")))
+            ? xaAirR1LtRec(cop, nth(0n, cas), nth(1n, cas), cat, tid, vt, m8M, swM, ltM)
             : ltM
         );
-        return xaAirR1CollectLt(blocks, al_wrap((b + 1n)), nb, blkidx, predCnt, defM, vt, m8M, swM, lt1, ovf1);
+        const lt2 = (
+          (al_truthy(fOk) && (xaListLen(cas) === 2n) && (al_equal(cop, "l.ge") || al_equal(cop, "l.le")))
+            ? xaAirR1LtRec(cop, nth(0n, cas), nth(1n, cas), cat, fid, vt, m8M, swM, lt1)
+            : lt1
+        );
+        return xaAirR1CollectLt(blocks, al_wrap((b + 1n)), nb, blkidx, predCnt, defM, vt, m8M, swM, lt2, ovf1);
       }
     }
   }
@@ -1282,7 +1282,7 @@ function xaAirR1YhScan(es, b, defM, ovfM, idom, nb, d, best) {
 }
 
 /**
- * True when `v` has a dominating `(l.lt v y)` at block `b` with proven signed headroom `>= k`.
+ * True when `v` has a dominating signed `v < y` at block `b` with proven signed headroom `>= k`.
  * On raw path (`raw-p` true), require `sw(y) <= 61` (never accept `m8-m`-only tagged bounds).
  */
 /** @param {bigint} k @param {bigint} b @param {bigint} nb */
@@ -1294,14 +1294,18 @@ function xaAirR1LtOkP(es, k, b, rawP, swM, defM, ovfM, idom, nb) {
     return (
       al_truthy(xaAirR1DomP(head(head(es)), b, idom, nb))
         ? (
-          (al_bool((!al_truthy(rawP))) || al_bool((xaAirR1OpSw([sym("var"), vy], swM) <= 61n))) &&
-          (
-            al_bool((k === 1n)) ||
-            (
-              (al_bool((!al_truthy(rawP))) && al_bool((xaAirR1OpSw([sym("var"), vy], swM) <= 61n))) ||
-              al_bool((xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3n) >= k))
+          (pairp(vy) && al_eq(head(vy), sym("imm")))
+            ? xaAirR1LtImmOkP(tail(vy), k, rawP)
+            : (
+              (al_bool((!al_truthy(rawP))) || al_bool((xaAirR1OpSw([sym("var"), vy], swM) <= 61n))) &&
+              (
+                al_bool((k === 1n)) ||
+                (
+                  (al_bool((!al_truthy(rawP))) && al_bool((xaAirR1OpSw([sym("var"), vy], swM) <= 61n))) ||
+                  al_bool((xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3n) >= k))
+                )
+              )
             )
-          )
         )
         : null
     );

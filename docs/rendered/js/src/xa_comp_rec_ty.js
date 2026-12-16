@@ -5518,10 +5518,12 @@ function xaAirOptR1Sar3Once(fn) {
   const idom = nth(2n, pri);
   const sc = xaAirR1ScanBlks(blocks, 0n, nb, new Map(), new Map(), new Map(), new Map());
   const inM = xaAirR1CollectIn(blocks, 0n, nb, blkidx, new Map());
-  const p1 = xaAirR1PropBlks(blocks, 0n, nb, new Map(), new Map(), vt);
+  const ur = xaAirR1UcntBlks(blocks, 0n, nb, new Map(), new Map());
+  const m80 = xaAirR1SeedM8Guards(blocks, 0n, nb, blkidx, nth(0n, sc), nth(1n, sc), head(ur), new Map());
+  const p1 = xaAirR1PropBlks(blocks, 0n, nb, new Map(), m80, vt);
   const sw1b = xaAirR1PropBparams(blocks, 0n, nb, inM, head(p1));
   const p2 = xaAirR1PropBlks(blocks, 0n, nb, sw1b, tail(p1), vt);
-  const sw2b = xaAirR1PropBparams(blocks, 0n, nb, inM, head(p2));
+  const sw2b = xaAirR1PropBparams(blocks, 0n, nb, inM, xaAirR1PropBparams(blocks, 0n, nb, inM, head(p2)));
   const lenM = xaAirBpObjlenDefBlk(blocks, 0n, nb, vt, new Map());
   const predCnt = xaAirOptLDpPredCounts(blocks, 0n, nb, blkidx, new Map());
   const ultM = xaAirR1CollectUlt(blocks, 0n, nb, blkidx, predCnt, lenM, new Map());
@@ -5544,7 +5546,6 @@ function xaAirOptR1Sar3Once(fn) {
         new Map()
       )
   );
-  const ur = xaAirR1UcntBlks(blocks, 0n, nb, new Map(), new Map());
   const ctx = [
     nth(0n, sc),
     sw2b,
@@ -5820,8 +5821,8 @@ function xaAirR2S3FactorFn(fn, postP) {
   const vt = xaAirFnValtbl(fn);
   const sc = xaAirR1ScanBlks(blocks, 0n, nb, new Map(), new Map(), new Map(), new Map());
   const inM = xaAirR1CollectIn(blocks, 0n, nb, xaAirFnBlkidx(fn), new Map());
-  const p1 = xaAirR1PropBlks(blocks, 0n, nb, new Map(), new Map(), vt);
-  const sw1b = xaAirR1PropBparams(blocks, 0n, nb, inM, head(p1));
+  const p1 = xaAirR1PropBlks(blocks, 0n, nb, new Map(), xaAirR1SeedM8Guards(blocks, 0n, nb, xaAirFnBlkidx(fn), nth(0n, sc), nth(1n, sc), null, new Map()), vt);
+  const sw1b = xaAirR1PropBparams(blocks, 0n, nb, inM, xaAirR1PropBparams(blocks, 0n, nb, inM, head(p1)));
   const caps = xaAirFnCaps(fn);
   const allowLh = (al_bool((!numberp(caps))) || al_bool(((caps & 512n) === 0n)));
   const cntM = xaAirR2S3fCount(blocks, 0n, nb, nth(0n, sc), (al_truthy(allowLh) ? sw1b : head(p1)), tail(p1), nth(2n, sc), nth(1n, sc), postP, allowLh, new Map());

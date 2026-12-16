@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 202 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5350,7 +5350,12 @@ def xa_air_opt_sf_insts(insts: list[Any], i: int, n: int, valtbl, uses_m, sar3_m
                 al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
                 al_truthy(xa_air_opt_kb_word_p(xa_air_v_op_arg1(a0))) and
                 al_num_eq((xa_air_v_op_arg1(a0) % 8), 0)) else None)))
-            cm1 = map_put(cm_m, d0, [op, (a0 if (nargs is None) else nth(0, nargs)), (a1 if (nargs is None) else nth(1, nargs))])
+            cm1 = map_put(cm_m, d0, [
+                op,
+                (a0 if (nargs is None) else nth(0, nargs)),
+                (a1 if (nargs is None) else nth(1, nargs)),
+                (attrs if (nargs is None) else None)
+            ])
             if (not (nargs is None)):
                 nins = xa_air_mk_inst(dsts, op, nargs, facts, xa_air_inst_src(ins), None)
                 return xa_air_opt_sf_insts(insts, al_wrap((i + 1)), n, valtbl, uses_m, sar3_m, shl0, fit1, fit01, lt_m, ge0_m, cm1, len1, ak1, subst, tid, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
@@ -5358,46 +5363,6 @@ def xa_air_opt_sf_insts(insts: list[Any], i: int, n: int, valtbl, uses_m, sar3_m
                 return xa_air_opt_sf_insts(insts, al_wrap((i + 1)), n, valtbl, uses_m, sar3_m, shl0, fit1, fit01, lt_m, ge0_m, cm1, len1, ak1, subst, tid, kacc, schg)
         else:
             return xa_air_opt_sf_insts(insts, al_wrap((i + 1)), n, valtbl, uses_m, sar3_m, shl0, fit1, fit01, lt_m, ge0_m, cm_m, len1, ak1, subst, tid, kacc, schg)
-
-# Derive `(lt-m . ge0-m)` refinements along single-pred edge `from -> tgt` of `br c T F`.
-# local
-def xa_air_opt_sf_edge_lt(ci, pol, lt_m, ge0_m, f61, len_m, ak_m):
-    if (not pairp(ci)):
-        return cons(lt_m, ge0_m)
-    else:
-        op0 = nth(0, ci)
-        op = (op0 if al_truthy(pol) else xa_air_opt_l_dp_neg_cmp(op0))
-        a = nth(1, ci)
-        b = nth(2, ci)
-        av = (xa_air_v_op_arg1(a) if al_eq(xa_air_v_op_tag(a), sym("var")) else None)
-        bv = (xa_air_v_op_arg1(b) if al_eq(xa_air_v_op_tag(b), sym("var")) else None)
-        if (al_equal(op, "l.lt") and
-            (not (av is None)) and
-            (not (bv is None)) and
-            (av in f61) and
-            (bv in f61)):
-            lt1 = (lt_m if ((av in lt_m) and (lt_m.get(av) >= 1)) else map_put(lt_m, av, 1))
-            g1 = (map_put(ge0_m, bv, True) if (av in ge0_m) else ge0_m)
-            return cons(lt1, g1)
-        elif (al_equal(op, "l.gt") and
-            (not (av is None)) and
-            (not (bv is None)) and
-            (av in f61) and
-            (bv in f61)):
-            lt1 = (lt_m if ((bv in lt_m) and (lt_m.get(bv) >= 1)) else map_put(lt_m, bv, 1))
-            g1 = (map_put(ge0_m, av, True) if (bv in ge0_m) else ge0_m)
-            return cons(lt1, g1)
-        elif (al_equal(op, "l.ult") and (not (av is None)) and (not (bv is None)) and (bv in len_m)):
-            lt1 = (lt_m if ((av in lt_m) and (lt_m.get(av) >= 1)) else map_put(lt_m, av, 1))
-            g1 = map_put(ge0_m, av, True)
-            ak = ak_m.get(av)
-            if (pairp(ak) and (head(ak) in f61)):
-                mx = al_wrap((tail(ak) + 1))
-                return cons((lt1 if ((head(ak) in lt1) and (lt1.get(head(ak)) >= mx)) else map_put(lt1, head(ak), mx)), g1)
-            else:
-                return cons(lt1, g1)
-        else:
-            return cons(lt_m, ge0_m)
 
 # Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 # local
@@ -5413,7 +5378,15 @@ def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, us
         hnd = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), lambda: al_bool((bn in inst_tgts)))
         d = (idom.get(b) if ((b > 0) and (not al_truthy(hnd))) else None)
         inh = (None if al_truthy(hnd) else (edge_m.get(b) if (b in edge_m) else (st_em.get(d) if (not (d is None)) else None)))
-        shl_ok = (nomv if al_truthy(nomv) else al_equal(pred_cnt.get(b), 1))
+        shl_ok = (
+            nomv
+            if al_truthy(nomv)
+            else (
+                True
+                if al_equal(pred_cnt.get(b), 1)
+                else xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-bce-fh")
+            )
+        )
         shl0 = (nth(0, inh) if (al_truthy(shl_ok) and pairp(inh)) else {})
         f61a = (nth(1, inh) if pairp(inh) else f60_seed)
         f60a = (nth(2, inh) if pairp(inh) else f60_seed)
@@ -5511,8 +5484,26 @@ def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, us
                                                                                     if (not (tbi is None))
                                                                                     else None
                                                                                 ))
-                                                                    )(xa_air_opt_sf_edge_lt(ci, None, nth(7, r), nth(8, r), nth(5, r), nth(10, r), nth(11, r)))
-                                                            )(xa_air_opt_sf_edge_lt(ci, True, nth(7, r), nth(8, r), nth(5, r), nth(10, r), nth(11, r)))
+                                                                    )(xa_air_opt_sf_edge_lt_ex(
+                                                                            ci,
+                                                                            None,
+                                                                            nth(7, r),
+                                                                            nth(8, r),
+                                                                            nth(5, r),
+                                                                            nth(4, r),
+                                                                            nth(10, r),
+                                                                            nth(11, r)
+                                                                        ))
+                                                            )(xa_air_opt_sf_edge_lt_ex(
+                                                                    ci,
+                                                                    True,
+                                                                    nth(7, r),
+                                                                    nth(8, r),
+                                                                    nth(5, r),
+                                                                    nth(4, r),
+                                                                    nth(10, r),
+                                                                    nth(11, r)
+                                                                ))
                                                     )((None if (fbn is None) else blkidx.get(fbn)))
                                             )((None if (tbn is None) else blkidx.get(tbn)))
                                     )((

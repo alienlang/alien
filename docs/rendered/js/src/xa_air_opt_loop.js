@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 259 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 258 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2281,15 +2281,6 @@ function xaAirOptLoopHasClenP(cks) {
 }
 
 /**
- * True when a read-only loop (`wf` nil) merits a low short-trip cutoff (`mt = 2`): constant-length LUT checks
- * where eliminating invariant string checks also unlocks LICM hoisting of the LUT decode chain.
- */
-// local
-function xaAirOptLoopLowMtP(cks, wf, lp, iv, fx) {
-  return ((wf === null) ? xaAirOptLoopHasClenP(cks) : null);
-}
-
-/**
  * Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
  * exact strided BCE works on every function regardless of whether its effect set carries `div`.
  */
@@ -2331,7 +2322,7 @@ function xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, trapOk) {
   const c = al_vec_ref(iv, 5n);
   const b0 = xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(al_vec_ref(dk, 3n)), fx);
   const ml = xaAirOptLoopMat(al_vec_ref(iv, 4n), lp, fx, am, tail(b0), 0n);
-  const mt = (((!(wf === null)) && (cks === null) && (fcks === null)) ? 1n : ((!(wf === null)) ? 2n : ((xaListLen(cks) >= 4n) ? 3n : (al_truthy(xaAirOptLoopLowMtP(cks, wf, lp, iv, fx)) ? 2n : 8n))));
+  const mt = (((!(wf === null)) && (cks === null) && (fcks === null)) ? 1n : 2n);
   const le = ((ml === null) ? null : xaAirOptLoopLeff(iv, head(ml), [null, null, tail(ml)], fx, null));
   if (((le === null) || al_truthy(xaAirOptLoopShortTripP(head(le), iv, fx, c, mt)))) {
     return null;
@@ -2364,16 +2355,21 @@ function xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, trapOk) {
       if (numberp(lv)) {
         return al_bool((al_mod(lv, 8n) === 0n));
       } else {
-        return xaAirOptTag0I64P(al_vec_ref(iv, 4n), fx);
+        return xaAirOptTag0LimP(al_vec_ref(iv, 4n), al_vec_ref(iv, 12n), fx);
       }
     })();
+    const b0T0 = (
+      al_equal(head(b0), [sym("imm-i"), 0n])
+        ? true
+        : xaAirOptTagsHasP(xaAirOptLicmFactsOf(al_vec_ref(iv, 1n), al_vec_ref(fx, 2n)), "fix")
+    );
     const t0S8 = (
       al_truthy(pval)
         ? (
           (c === 8n)
             ? (
               (!(al_truthy(al_vec_ref(iv, 13n))))
-                ? ((al_vec_ref(iv, 14n) === 0n) ? (al_equal(head(b0), [sym("imm-i"), 0n]) ? limT0 : null) : null)
+                ? ((al_vec_ref(iv, 14n) === 0n) ? (al_truthy(b0T0) ? limT0 : null) : null)
                 : null
             )
             : null
@@ -2920,11 +2916,11 @@ function xaAirOptLoopBceN(fn, fx, lp, iv, mn) {
 }
 
 /**
- * Versioned region (set . ids): every block the header dominates when that subtree is small (its values are used
- * nowhere else, so cloning it needs no SSA repair), else the loop body plus the terminal exits entered only from it.
+ * Versioned region (set . ids): every block the header dominates when that subtree is small and contains no outside
+ * loop header or prior BCE clone (so cloning needs no SSA repair and never duplicates another loop), else body + sinks.
  */
 function xaAirOptLoopRegion(lp, fx) {
-  const dt = xaAirOptLoopDomtree(al_vec_ref(fx, 4n), al_vec_ref(lp, 0n), fx, new Map(), null, 0n);
+  const dt = xaAirOptLoopDomtree(al_vec_ref(fx, 4n), al_vec_ref(lp, 0n), al_vec_ref(lp, 1n), fx, new Map(), null, 0n);
   if (pairp(dt)) {
     return dt;
   } else {
@@ -2932,18 +2928,30 @@ function xaAirOptLoopRegion(lp, fx) {
   }
 }
 
-/** Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions. */
+/** Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks / 400 insns or if an outside loop is hit. */
 // local
 /** @param {bigint} ni */
-function xaAirOptLoopDomtree(rpo, h, fx, set_2, rev, ni) {
+function xaAirOptLoopDomtree(rpo, h, body, fx, set_2, rev, ni) {
   if (((xaListLen(rev) > 40n) || (ni > 400n))) {
     return null;
   } else if ((rpo === null)) {
     return cons(set_2, reverse(rev));
   } else if (al_truthy(xaAirVDomP(h, head(rpo), al_vec_ref(fx, 5n)))) {
-    return xaAirOptLoopDomtree(tail(rpo), h, fx, mapPut(set_2, head(rpo), true), cons(head(rpo), rev), al_wrap((ni + al_len(xaAirBlkInsts(al_vec_ref(al_vec_ref(fx, 0n), head(rpo)))))));
+    const b = head(rpo);
+    const blk = al_vec_ref(al_vec_ref(fx, 0n), b);
+    const at = xaAirBlkAttrs(blk);
+    if (((!body.has(b)) &&
+      ((al_vec_ref(fx, 6n)).has(b) ||
+        al_truthy(xaAirVHasAttrP(at, "loop-header")) ||
+        al_truthy(xaAirVHasAttrP(at, "lv-bce-fh")) ||
+        al_truthy(xaAirVHasAttrP(at, "lv-wfh")) ||
+        al_truthy(xaAirVHasAttrP(at, "lv-wdisp"))))) {
+      return null;
+    } else {
+      return xaAirOptLoopDomtree(tail(rpo), h, body, fx, mapPut(set_2, b, true), cons(b, rev), al_wrap((ni + al_len(xaAirBlkInsts(blk)))));
+    }
   } else {
-    return xaAirOptLoopDomtree(tail(rpo), h, fx, set_2, rev, ni);
+    return xaAirOptLoopDomtree(tail(rpo), h, body, fx, set_2, rev, ni);
   }
 }
 
@@ -4864,7 +4872,9 @@ function xaAirOptLoopTry(kind, hdrs, fn, fx, done) {
     return null;
   } else {
     const h = head(hdrs);
-    const hn = xaAirBlkName(al_vec_ref(al_vec_ref(fx, 0n), h));
+    const hblk = al_vec_ref(al_vec_ref(fx, 0n), h);
+    const hn = xaAirBlkName(hblk);
+    const hat = xaAirBlkAttrs(hblk);
     const bi = al_vec_ref(fx, 1n);
     const key = (al_str(kind) + (":" + hn));
     const bce = (al_eq(kind, sym("bce")) || (al_eq(kind, sym("mbce")) || al_eq(kind, sym("wbce"))));
@@ -4872,7 +4882,22 @@ function xaAirOptLoopTry(kind, hdrs, fn, fx, done) {
       done.has(key)
         ? true
         : al_or(
-          (al_truthy(bce) ? (al_bool(bi.has((hn + "_lf0"))) || al_bool(bi.has((hn + "_lve0")))) : null),
+          (
+            al_truthy(bce)
+              ? (
+                bi.has((hn + "_lf0"))
+                  ? true
+                  : (
+                    bi.has((hn + "_lve0"))
+                      ? true
+                      : al_or(
+                        xaAirVHasAttrP(hat, "lv-bce-fh"),
+                        () => al_or(xaAirVHasAttrP(hat, "lv-wfh"), () => xaAirVHasAttrP(hat, "r3mlb-done"))
+                      )
+                  )
+              )
+              : null
+          ),
           () => (al_eq(kind, sym("unroll")) && al_bool(bi.has((hn + "_lu0"))))
         )
     );

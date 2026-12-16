@@ -6325,7 +6325,8 @@ private fun xaAirUiv2ApplyHdr(fn: Any?, blocks: List<Any?>, hbid: Long, hname: A
     val tmM = nth(1L, er)
     val tid0 = nth(2L, er)
     val preB = idom[hbid]
-    val hiv = xaAirBlkInsts(blocks[hbid.toInt()])
+    val hblk = blocks[hbid.toInt()]
+    val hiv = xaAirBlkInsts(hblk)
     val hr = run {
         if (bodyKs != null && preB != null && !(preB == hbid)) {
             xaAirUiv2HoistInvFix(
@@ -6337,6 +6338,7 @@ private fun xaAirUiv2ApplyHdr(fn: Any?, blocks: List<Any?>, hbid: Long, hname: A
                 valtbl,
                 idom,
                 shlByP,
+                xaAirUiv2CollectFixOps(hiv, 0L, hiv.size, emptyMap()),
                 tid0,
                 null,
                 emptyMap(),
@@ -6346,9 +6348,50 @@ private fun xaAirUiv2ApplyHdr(fn: Any?, blocks: List<Any?>, hbid: Long, hname: A
             listOf(null, emptyMap(), emptyMap(), tid0)
         }
     }
-    val addM = if ((nth(0L, hr)) == null) addM0 else (addM0 + (preB to xaAppendFast(addM0[preB], reverse(nth(0L, hr)))))
+    val hc = run {
+        if (bodyKs != null && preB != null && !(preB == hbid)) {
+            xaAirUiv2HoistInvCmp(
+                hiv,
+                0L,
+                hiv.size,
+                preB,
+                hbid,
+                valtbl,
+                idom,
+                shlByP,
+                nth(3L, hr),
+                nth(0L, hr),
+                emptyMap(),
+                nth(1L, hr)
+            )
+        } else {
+            listOf(nth(0L, hr), emptyMap(), nth(3L, hr))
+        }
+    }
+    val hsub = nth(1L, hc)
+    val blks0 = run {
+        if (hsub.size == 0L) {
+            blocks
+        } else {
+            xaAirR2ApplyEdits(
+                blocks,
+                0L,
+                nb,
+                (emptyMap() + (hbid to xaAirMkBlk(
+                    hbid,
+                    xaAirBlkName(hblk),
+                    xaAirBlkParams(hblk),
+                    xaAirUiv2SubHiv(hiv, 0L, hiv.size, hsub, null),
+                    xaAirBlkTerm(hblk),
+                    xaAirBlkAttrs(hblk)
+                ))),
+                null
+            )
+        }
+    }
+    val addM = if ((nth(0L, hc)) == null) addM0 else (addM0 + (preB to xaAppendFast(addM0[preB], reverse(nth(0L, hc)))))
     val br = xaAirUiv2RwBlks(
-        blocks,
+        blks0,
         0L,
         nb,
         hbid,
@@ -6359,7 +6402,7 @@ private fun xaAirUiv2ApplyHdr(fn: Any?, blocks: List<Any?>, hbid: Long, hname: A
         addM,
         tmM,
         valtbl,
-        nth(3L, hr),
+        nth(2L, hc),
         nth(1L, hr),
         null
     )
@@ -6369,8 +6412,8 @@ private fun xaAirUiv2ApplyHdr(fn: Any?, blocks: List<Any?>, hbid: Long, hname: A
     return Pair(xaAirOptRebuildFnBi(fn, bv, xaAirFnBlkidx(fn)), f601)
 }
 
-// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
-private fun xaAirUiv2HoistInvFix(iv: List<Any?>, i: Long, n: Long, preB: Long, hbid: Long, valtbl: Any?, idom: Any?, shlByP: Any?, tid: Long, adds: Any?, sub: Any?, qseen: Any?): Any? {
+// Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
+private fun xaAirUiv2HoistInvFix(iv: List<Any?>, i: Long, n: Long, preB: Long, hbid: Long, valtbl: Any?, idom: Any?, shlByP: Any?, fixOps: Any?, tid: Long, adds: Any?, sub: Any?, qseen: Any?): Any? {
     if (i >= n) {
         return listOf(adds, sub, qseen, tid)
     } else {
@@ -6386,7 +6429,21 @@ private fun xaAirUiv2HoistInvFix(iv: List<Any?>, i: Long, n: Long, preB: Long, h
             xaAirVOpTag(`as`.first) == "var" &&
             !shlByP.containsKey(xaAirVOpArg1(`as`.first)))
         if (!(ok != null)) {
-            return xaAirUiv2HoistInvFix(iv, i + 1L, n, preB, hbid, valtbl, idom, shlByP, tid, adds, sub, qseen)
+            return xaAirUiv2HoistInvFix(
+                iv,
+                i + 1L,
+                n,
+                preB,
+                hbid,
+                valtbl,
+                idom,
+                shlByP,
+                fixOps,
+                tid,
+                adds,
+                sub,
+                qseen
+            )
         } else {
             val qn = xaAirVOpArg1(`as`.first)
             val dn = xaAirVDstName(ds.first)
@@ -6401,21 +6458,35 @@ private fun xaAirUiv2HoistInvFix(iv: List<Any?>, i: Long, n: Long, preB: Long, h
                     valtbl,
                     idom,
                     shlByP,
+                    fixOps,
                     tid,
                     adds,
                     (sub + (dn to listOf("var", prev))),
                     qseen
                 )
             } else {
-                val qfs = xaAirVValFacts(qn, valtbl)
                 val qe = xaAirVValEntry(qn, valtbl)
                 val qdef = if (pairp(qe)) nth(3L, qe) else null
-                val inv = ((xaAirVHasFactP(qfs, "fix")) != null &&
-                    numberp(qdef) &&
+                val inv = (numberp(qdef) &&
                     !(qdef == hbid) &&
-                    (xaAirVDomP(qdef, preB, idom)) != null)
+                    (xaAirVDomP(qdef, preB, idom)) != null &&
+                    (fixOps.containsKey(dn) || (xaAirVHasFactP(xaAirVValFacts(qn, valtbl), "fix")) != null))
                 if (!(inv != null)) {
-                    return xaAirUiv2HoistInvFix(iv, i + 1L, n, preB, hbid, valtbl, idom, shlByP, tid, adds, sub, qseen)
+                    return xaAirUiv2HoistInvFix(
+                        iv,
+                        i + 1L,
+                        n,
+                        preB,
+                        hbid,
+                        valtbl,
+                        idom,
+                        shlByP,
+                        fixOps,
+                        tid,
+                        adds,
+                        sub,
+                        qseen
+                    )
                 } else {
                     val f1 = xaAirOptFreshVar("uiv2ib_", tid, valtbl)
                     val bn = f1.first
@@ -6456,6 +6527,7 @@ private fun xaAirUiv2HoistInvFix(iv: List<Any?>, i: Long, n: Long, preB: Long, h
                         valtbl,
                         idom,
                         shlByP,
+                        fixOps,
                         f3.second,
                         Pair(i3, Pair(i2, Pair(i1, adds))),
                         (sub + (dn to listOf("var", sn))),

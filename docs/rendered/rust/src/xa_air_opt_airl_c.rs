@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5107,14 +5107,14 @@ fn xa_air_opt_l_af_eq_walk(nid: Val, scrut: Val, blks: Val, blkidx: Val, ic: Val
             (!(nth(0, eb) == scrut)) ||
             keys.contains_key(nth(1, eb)) ||
             (!((nth(2, nth(2, eb))).is_none())) ||
-            (!((nth(2, nth(3, eb))).is_none()))) {
+            al_truthy(&(xa_air_uiv2_ops_has_p(nth(2, nth(3, eb)), nth(4, eb))))) {
             vec![arms, cids, vec![sym("blk-ref"), xa_air_blk_name(blk), None]]
         } else {
             let nref = nth(3, eb);
             let arms1 = cons(cons(nth(1, eb), nth(2, eb)), arms);
             let cids1 = map_put(cids, nid, true);
             let keys1 = map_put(keys, nth(1, eb), true);
-            let nxt = blkidx.get(nth(1, nref));
+            let nxt = (if (nth(2, nref)).is_none() { blkidx.get(nth(1, nref)) } else { None });
             if nxt.is_none() {
                 vec![arms1, cids1, nref]
             } else {
@@ -5274,7 +5274,7 @@ fn xa_air_opt_l_af_bt_wl(wl: Val, scrut: Val, dref: Val, src: Val, nbid: Val, vk
     }
 }
 
-/// Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`.
+/// Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`.
 // local
 fn xa_air_opt_l_af_bsearch_scan(blks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, fdef: Val, vt: Val, ublk: Val) -> Val {
     if (b >= nb) {
@@ -5293,9 +5293,18 @@ fn xa_air_opt_l_af_bsearch_scan(blks: Val, b: Val, nb: Val, blkidx: Val, ic: Val
                 let arms = nth(0, wk);
                 let cids = nth(1, wk);
                 let dref = nth(2, wk);
-                if ((xa_list_len(arms) >= 5) &&
-                    al_truthy(&(xa_air_opt_l_af_targets_safe_p(arms, dref, cids, blkidx)))) {
-                    vec![b, nth(0, eb), xa_air_opt_l_af_sort_arms(arms, None), dref]
+                let na = xa_list_len(arms);
+                let safe = (if (na >= 3) { xa_air_opt_l_af_targets_safe_p(arms, dref, cids, blkidx) } else { None });
+                let sarms = (if al_truthy(&(safe)) { xa_air_opt_l_af_sort_arms(arms, None) } else { None });
+                let bm = if al_truthy(&(safe)) {
+                    xa_air_opt_l_af_bmask_info(sarms, dref, nth(0, eb), fdef, vt)
+                } else {
+                    None
+                };
+                if (!bm.is_none()) {
+                    vec![b, nth(0, eb), sarms, dref, bm]
+                } else if (al_truthy(&(safe)) && (na >= 5)) {
+                    vec![b, nth(0, eb), sarms, dref, None]
                 } else {
                     xa_air_opt_l_af_bsearch_scan(blks, al_wrap((b + 1)), nb, blkidx, ic, fdef, vt, ublk)
                 }
@@ -5304,11 +5313,12 @@ fn xa_air_opt_l_af_bsearch_scan(blks: Val, b: Val, nb: Val, blkidx: Val, ic: Val
     }
 }
 
+/// Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
 // local
-fn xa_air_opt_l_af_bsearch_fn(fn_: Val) -> Val {
+fn xa_air_opt_l_af_bsearch_iter(fn_: Val, left: i64) -> Val {
     let blks = xa_air_fn_blocks(fn_);
     let nb = blks.len();
-    if (nb < 6) {
+    if ((left <= 0) || (nb < 4)) {
         fn_
     } else {
         let bi = xa_air_fn_blkidx(fn_);
@@ -5322,7 +5332,18 @@ fn xa_air_opt_l_af_bsearch_fn(fn_: Val) -> Val {
         } else {
             let b0 = nth(0, hit);
             let blk = al_vec_ref(blks, b0);
-            let bt = xa_air_opt_l_af_bt_wl(vec![vec![true, b0, xa_air_blk_name(blk), nth(2, hit)]], nth(1, hit), nth(3, hit), xa_air_term_src(xa_air_blk_term(blk)), nb, 0, 0, vt, bi, HashMap::new(), HashMap::new(), None, None, None);
+            let src = xa_air_term_src(xa_air_blk_term(blk));
+            let bm = nth(4, hit);
+            let fa = xa_air_fn_attrs(fn_);
+            let x64_p = (
+                (!(al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-a64"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(fa, "tgt-wasm")))))
+            );
+            let bt = if (!bm.is_none()) {
+                xa_air_opt_l_af_bmask_emit(nth(1, hit), bm, nth(3, hit), src, vt, bi, nb, x64_p)
+            } else {
+                xa_air_opt_l_af_bt_wl(vec![vec![true, b0, xa_air_blk_name(blk), nth(2, hit)]], nth(1, hit), nth(3, hit), src, nb, 0, 0, vt, bi, HashMap::new(), HashMap::new(), None, None, None)
+            };
             let bi0 = xa_air_blk_insts(blk);
             let ni0 = xa_air_list_to_vec(xa_append_fast(reverse(xa_air_l_small_vec_push(bi0, 0, bi0.len(), None)), nth(0, bt)));
             let nblk0 = xa_air_mk_blk(
@@ -5334,10 +5355,21 @@ fn xa_air_opt_l_af_bsearch_fn(fn_: Val) -> Val {
                 xa_air_blk_attrs(blk)
             );
             let base = xa_air_opt_h_merge_blks(blks, 0, nb, map_put(HashMap::new(), b0, nblk0), None);
-            let all_b = xa_air_list_to_vec(xa_append_fast(reverse(xa_air_l_small_vec_push(base, 0, base.len(), None)), reverse(nth(2, bt))));
-            xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(fn_, all_b)))
+            let all_b = if (nth(2, bt)).is_none() {
+                base
+            } else {
+                xa_air_list_to_vec(xa_append_fast(reverse(xa_air_l_small_vec_push(base, 0, base.len(), None)), reverse(nth(2, bt))))
+            };
+            let fn1 = xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(fn_, all_b)));
+            xa_air_opt_l_af_bsearch_iter(fn1, al_wrap((left - 1)))
         }
     }
+}
+
+/// Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
+// local
+fn xa_air_opt_l_af_bsearch_fn(fn_: Val) -> Val {
+    xa_air_opt_l_af_bsearch_iter(fn_, 8)
 }
 
 /// Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).

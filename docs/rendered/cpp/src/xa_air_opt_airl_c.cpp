@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 189 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6872,14 +6872,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!(al_equal(al_nth(int64_t{0}, eb), scrut))) ||
       al_has(keys, al_nth(int64_t{1}, eb)) ||
       (!(al_is_null(al_nth(int64_t{2}, al_nth(int64_t{2}, eb))))) ||
-      (!(al_is_null(al_nth(int64_t{2}, al_nth(int64_t{3}, eb)))))) {
+      al_truthy(xa_air_uiv2_ops_has_p(
+        al_nth(int64_t{2}, al_nth(int64_t{3}, eb)),
+        al_nth(int64_t{4}, eb)
+      ))) {
       return al_list(arms, cids, al_list(al_sym("blk-ref"), xa_air_blk_name(blk), nullptr));
     } else {
       const auto nref = al_nth(int64_t{3}, eb);
       const auto arms1 = al_cons(al_cons(al_nth(int64_t{1}, eb), al_nth(int64_t{2}, eb)), arms);
       const auto cids1 = al_put(cids, nid, true);
       const auto keys1 = al_put(keys, al_nth(int64_t{1}, eb), true);
-      const auto nxt = al_get(blkidx, al_nth(int64_t{1}, nref));
+      const auto nxt = al_if(al_is_null(al_nth(int64_t{2}, nref)), [&]() { return al_get(blkidx, al_nth(int64_t{1}, nref)); }, [&]() { return nullptr; });
       if (al_is_null(nxt)) {
         return al_list(arms1, cids1, nref);
       } else {
@@ -7161,7 +7164,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`.
+/// Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_af_bsearch_scan(auto blks, auto b, auto nb, auto blkidx, auto ic, auto fdef, auto vt, auto ublk) {
   if (b >= nb) {
@@ -7212,9 +7215,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto arms = al_nth(int64_t{0}, wk);
         const auto cids = al_nth(int64_t{1}, wk);
         const auto dref = al_nth(int64_t{2}, wk);
-        if ((xa_list_len(arms) >= int64_t{5}) &&
-          al_truthy(xa_air_opt_l_af_targets_safe_p(arms, dref, cids, blkidx))) {
-          return al_list(b, al_nth(int64_t{0}, eb), xa_air_opt_l_af_sort_arms(arms, nullptr), dref);
+        const auto na = xa_list_len(arms);
+        const auto safe = al_and(
+          (na >= int64_t{3}),
+          [&]() -> AlVal {
+            return xa_air_opt_l_af_targets_safe_p(arms, dref, cids, blkidx);
+          }
+        );
+        const auto sarms = al_if(al_truthy(safe), [&]() { return xa_air_opt_l_af_sort_arms(arms, nullptr); }, [&]() { return nullptr; });
+        const auto bm = al_if(al_truthy(safe), [&]() { return xa_air_opt_l_af_bmask_info(sarms, dref, al_nth(int64_t{0}, eb), fdef, vt); }, [&]() { return nullptr; });
+        if (!al_is_null(bm)) {
+          return al_list(b, al_nth(int64_t{0}, eb), sarms, dref, bm);
+        } else if (al_truthy(safe) && (na >= int64_t{5})) {
+          return al_list(b, al_nth(int64_t{0}, eb), sarms, dref, nullptr);
         } else {
           return xa_air_opt_l_af_bsearch_scan(
             blks,
@@ -7232,11 +7245,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
 // local
-[[nodiscard]] AlVal xa_air_opt_l_af_bsearch_fn(auto fn) {
+[[nodiscard]] AlVal xa_air_opt_l_af_bsearch_iter(auto fn, int64_t left) {
   const auto blks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blks);
-  if (nb < int64_t{6}) {
+  if ((left <= int64_t{0}) || (nb < int64_t{4})) {
     return fn;
   } else {
     const auto bi = xa_air_fn_blkidx(fn);
@@ -7250,22 +7264,42 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       const auto b0 = al_nth(int64_t{0}, hit);
       const auto blk = al_vec_ref(blks, b0);
-      const auto bt = xa_air_opt_l_af_bt_wl(
-        al_list(al_list(true, b0, xa_air_blk_name(blk), al_nth(int64_t{2}, hit))),
-        al_nth(int64_t{1}, hit),
-        al_nth(int64_t{3}, hit),
-        xa_air_term_src(xa_air_blk_term(blk)),
-        nb,
-        int64_t{0},
-        int64_t{0},
-        vt,
-        bi,
-        AlMap{},
-        AlMap{},
-        nullptr,
-        nullptr,
-        nullptr
-      );
+      const auto src = xa_air_term_src(xa_air_blk_term(blk));
+      const auto bm = al_nth(int64_t{4}, hit);
+      const auto fa = xa_air_fn_attrs(fn);
+      const auto x64_p = ((!(al_truthy(xa_air_v_has_attr_p(fa, "tgt-a64")))) &&
+        (!(al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")))));
+      const auto bt = [&]() -> AlVal {
+        if (!al_is_null(bm)) {
+          return xa_air_opt_l_af_bmask_emit(
+            al_nth(int64_t{1}, hit),
+            bm,
+            al_nth(int64_t{3}, hit),
+            src,
+            vt,
+            bi,
+            nb,
+            x64_p
+          );
+        } else {
+          return xa_air_opt_l_af_bt_wl(
+            al_list(al_list(true, b0, xa_air_blk_name(blk), al_nth(int64_t{2}, hit))),
+            al_nth(int64_t{1}, hit),
+            al_nth(int64_t{3}, hit),
+            src,
+            nb,
+            int64_t{0},
+            int64_t{0},
+            vt,
+            bi,
+            AlMap{},
+            AlMap{},
+            nullptr,
+            nullptr,
+            nullptr
+          );
+        }
+      }();
       const auto bi0 = xa_air_blk_insts(blk);
       const auto ni0 = xa_air_list_to_vec(
         xa_append_fast(
@@ -7282,15 +7316,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         xa_air_blk_attrs(blk)
       );
       const auto base = xa_air_opt_h_merge_blks(blks, int64_t{0}, nb, al_put(AlMap{}, b0, nblk0), nullptr);
-      const auto all_b = xa_air_list_to_vec(
-        xa_append_fast(
-          al_reverse(xa_air_l_small_vec_push(base, int64_t{0}, al_len(base), nullptr)),
-          al_reverse(al_nth(int64_t{2}, bt))
-        )
-      );
-      return xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(fn, all_b)));
+      const auto all_b = [&]() -> AlVal {
+        if (al_is_null(al_nth(int64_t{2}, bt))) {
+          return base;
+        } else {
+          return xa_air_list_to_vec(
+            xa_append_fast(
+              al_reverse(xa_air_l_small_vec_push(base, int64_t{0}, al_len(base), nullptr)),
+              al_reverse(al_nth(int64_t{2}, bt))
+            )
+          );
+        }
+      }();
+      const auto fn1 = xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn(fn, all_b)));
+      return xa_air_opt_l_af_bsearch_iter(fn1, al_fx_sub(left, int64_t{1}));
     }
   }
+}
+
+/// Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_af_bsearch_fn(auto fn) {
+  return xa_air_opt_l_af_bsearch_iter(fn, int64_t{8});
 }
 
 /// Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).

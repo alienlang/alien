@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -787,7 +787,7 @@ function xaBeA64CcswColdCalleeP(lbl) {
                     (al_at(lbl, 2n) === 95n)
                       ? xaSetHas(
                         lbl,
-                        " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error rt_b_error_str "
+                        " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_error rt_b_error_str rt_i64_to_val rt_u64_to_val rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64_be rt_ffi_write_i32 rt_ffi_write_i64 rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_read_f32 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
                       )
                       : null
                   )
@@ -799,6 +799,93 @@ function xaBeA64CcswColdCalleeP(lbl) {
       )
       : null
   );
+}
+
+/** True when `ins` is a local-target conditional branch (`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz`) safe after bridge teardown. */
+// local
+function xaBeA64CcswLocalCbrP(ins) {
+  const op = head(ins);
+  if (al_eq(op, sym("bcond"))) {
+    return xaBeX64PeepLocalLblP(nth(2n, ins));
+  } else if ((al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz")))) {
+    return (
+      (nth(1n, ins) >= 0n)
+        ? ((nth(1n, ins) < 29n) ? xaBeX64PeepLocalLblP(nth(2n, ins)) : null)
+        : null
+    );
+  } else if ((al_eq(op, sym("tbz")) || al_eq(op, sym("tbnz")))) {
+    return (
+      (nth(1n, ins) >= 0n)
+        ? ((nth(1n, ins) < 29n) ? xaBeX64PeepLocalLblP(nth(3n, ins)) : null)
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Parse the fallthrough tail after a post-call local conditional branch (`0..4` pure non-fp/sp/lr insns ending in a
+ * local `b` or canonical framed epilogue), returning `(cons (cons 'br2 tail-insns) rest-after)` or nil.
+ */
+// local
+function xaBeA64CcswParseBr2(cbr, xs, post2Rev, m) {
+  if (((xs === null) || (m > 4n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((al_eq(op, sym("b")) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
+      return cons(cons(sym("br2"), cons(cbr, reverse(cons(ins, post2Rev)))), r1);
+    } else if (al_truthy(xaBeA64RcsUsesFpSpLrP(ins))) {
+      const ep = xaBeA64CcswMatchHotEpi(xs, 0n);
+      if ((ep === null)) {
+        return null;
+      } else {
+        return cons(cons(sym("br2"), cons(cbr, reverse(cons(head(ep), post2Rev)))), tail(ep));
+      }
+    } else if (al_truthy((() => {
+      switch (op) {
+        case sym("lbl"):
+        case sym("bl"):
+        case sym("blr"):
+        case sym("br"):
+        case sym("b"):
+        case sym("b-far"):
+        case sym("bcond"):
+        case sym("bcond-far"):
+        case sym("cbz"):
+        case sym("cbz-far"):
+        case sym("cbnz"):
+        case sym("cbnz-far"):
+        case sym("tbz"):
+        case sym("tbz-far"):
+        case sym("tbnz"):
+        case sym("tbnz-far"):
+        case sym("ret"):
+        case sym("brk"):
+        case sym("svc"):
+        case sym("stp-pre"):
+        case sym("ldp-post"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })())) {
+      return null;
+    } else if ((!al_truthy(xaBeA64RcsKnownOpP(op)))) {
+      return null;
+    } else if ((al_eq(op, sym("adr-lbl")) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))) {
+      return null;
+    } else {
+      return xaBeA64CcswParseBr2(cbr, r1, cons(ins, post2Rev), al_wrap((m + 1n)));
+    }
+  }
 }
 
 /** True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`). */
@@ -863,6 +950,23 @@ function xaBeA64CcswParseColdBlk(lbl, xs, seenBl, setupRev, callee, postRev, use
       }
     } else if ((al_truthy(seenBl) && al_eq(op, sym("b")) && al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))) {
       return [sym("cold"), lbl, setupRev, nth(1n, callee), reverse(postRev), ins, usesFp, r1, callee];
+    } else if ((al_truthy(seenBl) && al_truthy(xaBeA64CcswLocalCbrP(ins)))) {
+      const br2 = xaBeA64CcswParseBr2(ins, r1, null, 0n);
+      if ((br2 === null)) {
+        return null;
+      } else {
+        return [
+          sym("cold"),
+          lbl,
+          setupRev,
+          nth(1n, callee),
+          reverse(postRev),
+          head(br2),
+          usesFp,
+          tail(br2),
+          callee
+        ];
+      }
     } else if ((al_truthy(seenBl) &&
       al_equal(ins, [sym("mov-rr"), 31n, 29n]) &&
       pairp(r1) &&
@@ -1053,7 +1157,7 @@ function xaBeA64CcswPartition(xs, prevTerm, nCold, anyFp, acc) {
 function xaBeA64CcswRtArgMask(lbl) {
   const v = xaKvUint(
     lbl,
-    " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 "
+    " rt_neg:1 rt_i64_to_val:1 rt_u64_to_val:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_find_html_special:3 rt_ffi_read_u8:3 rt_ffi_read_i32:3 rt_ffi_read_u32:3 rt_ffi_read_u32_be:3 rt_ffi_read_i64:3 rt_ffi_read_i64_fx:3 rt_ffi_read_u64_be:3 rt_ffi_read_f64:3 rt_ffi_read_f32:3 rt_ffi_ptr_add:3 rt_ffi_crc32c:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_ffi_write_u8:7 rt_ffi_write_i32:7 rt_ffi_write_i64:7 rt_ffi_write_u32_be:7 rt_ffi_write_u64_be:7 rt_ffi_write_f64:7 rt_ffi_write_f32:7 rt_ffi_crc32:7 rt_b_bytes_find_byte:15 rt_b_bytes_find_byte_in:15 "
   );
   if ((v >= 0n)) {
     return v;
@@ -1062,7 +1166,27 @@ function xaBeA64CcswRtArgMask(lbl) {
   }
 }
 
-/** Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s). */
+/** Return external callee argument GPR bitmask for `(b ext_lbl)` tail calls, else 0. */
+// local
+function xaBeA64CcswExtBMask(ins, callUseM) {
+  if ((al_eq(head(ins), sym("b")) && (!(al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))))))) {
+    const tgt = nth(1n, ins);
+    if (((!(callUseM === null)) && callUseM.has(tgt))) {
+      const v = (callUseM.get(tgt) ?? null);
+      if (pairp(v)) {
+        return head(v);
+      } else {
+        return v;
+      }
+    } else {
+      return xaBeA64CcswRtArgMask(tgt);
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/** Collect the 29-bit mask of all GPRs touched across partitioned items (including call and tail-call argument masks). */
 function xaBeA64CcswItemsMask(items, callUseM, mask) {
   if ((items === null)) {
     return mask;
@@ -1087,22 +1211,29 @@ function xaBeA64CcswItemsMask(items, callUseM, mask) {
           : xaBeA64CcswRtArgMask(nth(3n, it))
       );
       const m2 = xaBeA64CcswInsnsMask(nth(4n, it), callUseM, (m1 | (cm | 1n)));
-      return xaBeA64CcswItemsMask(tail(items), callUseM, m2);
+      const tm = nth(5n, it);
+      const m3 = (
+        (pairp(tm) && al_eq(head(tm), sym("br2")))
+          ? xaBeA64CcswInsnsMask(tail(tm), callUseM, m2)
+          : (m2 | xaBeA64CcswExtBMask(tm, callUseM))
+      );
+      return xaBeA64CcswItemsMask(tail(items), callUseM, m3);
     } else {
       const ud = xaBeA64PeepLiveUd(it, 0n, 0n, callUseM);
-      const m1 = (mask | ((ud & 536870911n) | (ud >> 29n)));
+      const m1 = (mask | ((ud & 536870911n) | ((ud >> 29n) | xaBeA64CcswExtBMask(it, callUseM))));
       return xaBeA64CcswItemsMask(tail(items), callUseM, m1);
     }
   }
 }
 
-/** Accumulate 29-bit touched GPR mask over a flat instruction list. */
+/** Accumulate 29-bit touched GPR mask over a flat instruction list (including external tail-call argument masks). */
 function xaBeA64CcswInsnsMask(xs, callUseM, mask) {
   if ((xs === null)) {
     return mask;
   } else {
-    const ud = xaBeA64PeepLiveUd(head(xs), 0n, 0n, callUseM);
-    const m1 = (mask | ((ud & 536870911n) | (ud >> 29n)));
+    const ins = head(xs);
+    const ud = xaBeA64PeepLiveUd(ins, 0n, 0n, callUseM);
+    const m1 = (mask | ((ud & 536870911n) | ((ud >> 29n) | xaBeA64CcswExtBMask(ins, callUseM))));
     return xaBeA64CcswInsnsMask(tail(xs), callUseM, m1);
   }
 }
@@ -1318,12 +1449,12 @@ function xaBeA64CcswEmitLoads(pairs, acc) {
   }
 }
 
-/** Emit `k` nil initializations `(stur-x 16 29 off)` starting at `off` (stepping by -8) onto reversed `acc`. */
+/** Emit `k` nil initializations `(stur-x 16 29 off)` ascending by +8 from `off` (deepest slot up to -16) onto reversed `acc`. */
 function xaBeA64CcswEmitNils(k, off, acc) {
   if ((k <= 0n)) {
     return acc;
   } else {
-    return xaBeA64CcswEmitNils(al_wrap((k - 1n)), al_wrap((off - 8n)), cons([sym("stur-x"), 16n, 29n, off], acc));
+    return xaBeA64CcswEmitNils(al_wrap((k - 1n)), al_wrap((off + 8n)), cons([sym("stur-x"), 16n, 29n, off], acc));
   }
 }
 
@@ -1334,6 +1465,20 @@ function xaBeA64CcswSubstList(xs, remapM, acc) {
   } else {
     const rw = xaBeA64RcsSubstIns(head(xs), remapM);
     return xaBeA64CcswSubstList(tail(xs), remapM, (al_eq(rw, sym("drop")) ? acc : cons(rw, acc)));
+  }
+}
+
+/** Emit a cold bridge terminator (single `b`/`ret` or `'br2` conditional branch + pure tail) onto reversed `acc`. */
+// local
+function xaBeA64CcswEmitTerm(term, remapM, acc) {
+  if ((pairp(term) && al_eq(head(term), sym("br2")))) {
+    if ((al_len(remapM) === 0n)) {
+      return xaRevPrepend(tail(term), acc);
+    } else {
+      return xaBeA64CcswSubstList(tail(term), remapM, acc);
+    }
+  } else {
+    return cons(term, acc);
   }
 }
 
@@ -1352,12 +1497,11 @@ function xaBeA64CcswEmitBridgeA(cb, fr, csGc, csRaw, remapM, liveAfter, acc) {
       : cons(null, -16n)
   );
   const gcSaves = head(gcPr);
-  const nGcUsed = xaListLen(gcSaves);
-  const nNil = (al_truthy(countedP) ? al_wrap((nTot - nGcUsed)) : 0n);
-  const rawOff0 = al_wrap((-16n - al_wrap((8n * nTot))));
+  const padRaw = (al_bool((nTot === 1n)) && (al_bool((gcSaves === null)) && al_bool((!(csRaw === null)))));
+  const rawOff0 = al_wrap(((al_truthy(padRaw) ? -24n : -16n) - al_wrap((8n * nTot))));
   const rawPr = xaBeA64CcswSlotPairs(csRaw, liveAfter, remapM, rawOff0, null);
   const rawSaves = head(rawPr);
-  const totSlots = al_wrap((nTot + xaListLen(rawSaves)));
+  const totSlots = al_wrap((nTot + al_wrap(((al_truthy(padRaw) ? 1n : 0n) + xaListLen(rawSaves)))));
   const frameSz = xaBeA64AlignUp(al_wrap((8n + al_wrap((8n * totSlots)))), 16n);
   const a0 = cons(
     [sym("sub-i"), 31n, 31n, frameSz],
@@ -1366,22 +1510,24 @@ function xaBeA64CcswEmitBridgeA(cb, fr, csGc, csRaw, remapM, liveAfter, acc) {
       cons([sym("stp-pre"), 29n, 30n, 31n, -2n], cons([sym("lbl"), lbl], acc))
     )
   );
-  const a1 = (
+  const __th_1 = (
     (nTot > 0n)
-      ? cons([sym("stur-x"), 16n, 29n, -8n], cons([sym("movz"), 16n, nTot, 0n], a0))
+      ? xaBeA64CcswEmitNils(nTot, al_wrap((-8n * al_wrap((nTot + 1n)))), cons(
+        [sym("movz"), 16n, 7n, 0n],
+        cons([sym("stur-x"), 16n, 29n, -8n], cons([sym("movz"), 16n, nTot, 0n], a0))
+      ))
       : cons([sym("stur-x"), 31n, 29n, -8n], a0)
   );
-  const a2 = xaBeA64CcswEmitSaves(gcSaves, a1);
-  const __th_1 = ((nNil > 0n) ? xaBeA64CcswEmitNils(nNil, tail(gcPr), cons([sym("movz"), 16n, 7n, 0n], a2)) : a2);
-  const __th_2 = xaBeA64CcswEmitSaves(rawSaves, __th_1);
-  const __th_3 = xaBeA64CcswSubstList(setup, remapM, __th_2);
-  const __th_4 = cons(xaBeA64CcswBl(cb, 8n), __th_3);
-  const __th_5 = xaBeA64CcswEmitLoads(gcSaves, __th_4);
-  const __th_6 = xaBeA64CcswEmitLoads(rawSaves, __th_5);
-  const __th_7 = xaBeA64CcswSubstList(post, remapM, __th_6);
-  const __th_8 = cons([sym("mov-rr"), 31n, 29n], __th_7);
-  const __th_9 = cons([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_8);
-  return cons(term, __th_9);
+  const __th_2 = xaBeA64CcswEmitSaves(gcSaves, __th_1);
+  const __th_3 = xaBeA64CcswEmitSaves(rawSaves, __th_2);
+  const __th_4 = xaBeA64CcswSubstList(setup, remapM, __th_3);
+  const __th_5 = cons(xaBeA64CcswBl(cb, 8n), __th_4);
+  const __th_6 = xaBeA64CcswEmitLoads(gcSaves, __th_5);
+  const __th_7 = xaBeA64CcswEmitLoads(rawSaves, __th_6);
+  const __th_8 = xaBeA64CcswSubstList(post, remapM, __th_7);
+  const __th_9 = cons([sym("mov-rr"), 31n, 29n], __th_8);
+  const __th_10 = cons([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_9);
+  return xaBeA64CcswEmitTerm(term, remapM, __th_10);
 }
 
 /**
@@ -1420,7 +1566,7 @@ function xaBeA64CcswEmitItems(items, fr, pro, anyFp, csGc, csRaw, remapM, coldLi
         const a1 = xaRevPrepend(nth(2n, it), a0);
         const a2 = cons(xaBeA64CcswBl(it, 8n), a1);
         const a3 = xaRevPrepend(nth(4n, it), a2);
-        const a4 = cons(nth(5n, it), cons([sym("ldp-post"), 29n, 30n, 31n, 2n], cons([sym("mov-rr"), 31n, 29n], a3)));
+        const a4 = xaBeA64CcswEmitTerm(nth(5n, it), remapM, cons([sym("ldp-post"), 29n, 30n, 31n, 2n], cons([sym("mov-rr"), 31n, 29n], a3)));
         return xaBeA64CcswEmitItems(tail(items), fr, pro, anyFp, csGc, csRaw, remapM, coldLiveM, a4);
       } else {
         const a1 = xaBeA64CcswEmitBridgeA(it, fr, csGc, csRaw, remapM, (coldLiveM.get(nth(1n, it)) ?? null), acc);

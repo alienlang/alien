@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 201 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8061,7 +8061,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto cm1 = al_put(cm_m, d0, al_list(
         op,
         al_if(al_is_null(nargs), [&]() { return a0; }, [&]() { return al_nth(int64_t{0}, nargs); }),
-        al_if(al_is_null(nargs), [&]() { return a1; }, [&]() { return al_nth(int64_t{1}, nargs); })
+        al_if(al_is_null(nargs), [&]() { return a1; }, [&]() { return al_nth(int64_t{1}, nargs); }),
+        al_if(al_is_null(nargs), [&]() { return attrs; }, [&]() { return nullptr; })
       ));
       if (!al_is_null(nargs)) {
         const auto nins = xa_air_mk_inst(dsts, op, nargs, facts, xa_air_inst_src(ins), nullptr);
@@ -8132,50 +8133,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Derive `(lt-m . ge0-m)` refinements along single-pred edge `from -> tgt` of `br c T F`.
-// local
-[[nodiscard]] AlVal xa_air_opt_sf_edge_lt(auto ci, auto pol, auto lt_m, auto ge0_m, auto f61, auto len_m, auto ak_m) {
-  if (!al_is_pair(ci)) {
-    return al_cons(lt_m, ge0_m);
-  } else {
-    const auto op0 = al_nth(int64_t{0}, ci);
-    const auto op = al_if(al_truthy(pol), [&]() { return op0; }, [&]() { return xa_air_opt_l_dp_neg_cmp(op0); });
-    const auto a = al_nth(int64_t{1}, ci);
-    const auto b = al_nth(int64_t{2}, ci);
-    const auto av = al_if(al_eq(xa_air_v_op_tag(a), al_sym("var")), [&]() { return xa_air_v_op_arg1(a); }, [&]() { return nullptr; });
-    const auto bv = al_if(al_eq(xa_air_v_op_tag(b), al_sym("var")), [&]() { return xa_air_v_op_arg1(b); }, [&]() { return nullptr; });
-    if (al_equal(op, "l.lt") &&
-      (!al_is_null(av)) &&
-      (!al_is_null(bv)) &&
-      al_has(f61, av) &&
-      al_has(f61, bv)) {
-      const auto lt1 = al_if((al_has(lt_m, av) && (al_get(lt_m, av) >= int64_t{1})), [&]() { return lt_m; }, [&]() { return al_put(lt_m, av, int64_t{1}); });
-      const auto g1 = al_if(al_has(ge0_m, av), [&]() { return al_put(ge0_m, bv, true); }, [&]() { return ge0_m; });
-      return al_cons(lt1, g1);
-    } else if (al_equal(op, "l.gt") &&
-      (!al_is_null(av)) &&
-      (!al_is_null(bv)) &&
-      al_has(f61, av) &&
-      al_has(f61, bv)) {
-      const auto lt1 = al_if((al_has(lt_m, bv) && (al_get(lt_m, bv) >= int64_t{1})), [&]() { return lt_m; }, [&]() { return al_put(lt_m, bv, int64_t{1}); });
-      const auto g1 = al_if(al_has(ge0_m, bv), [&]() { return al_put(ge0_m, av, true); }, [&]() { return ge0_m; });
-      return al_cons(lt1, g1);
-    } else if (al_equal(op, "l.ult") && (!al_is_null(av)) && (!al_is_null(bv)) && al_has(len_m, bv)) {
-      const auto lt1 = al_if((al_has(lt_m, av) && (al_get(lt_m, av) >= int64_t{1})), [&]() { return lt_m; }, [&]() { return al_put(lt_m, av, int64_t{1}); });
-      const auto g1 = al_put(ge0_m, av, true);
-      const auto ak = al_get(ak_m, av);
-      if (al_is_pair(ak) && al_has(f61, al_head(ak))) {
-        const auto mx = al_fx_add(al_tail(ak), int64_t{1});
-        return al_cons(al_if((al_has(lt1, al_head(ak)) && (al_get(lt1, al_head(ak)) >= mx)), [&]() { return lt1; }, [&]() { return al_put(lt1, al_head(ak), mx); }), g1);
-      } else {
-        return al_cons(lt1, g1);
-      }
-    } else {
-      return al_cons(lt_m, ge0_m);
-    }
-  }
-}
-
 /// Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 // local
 [[nodiscard]] AlVal xa_air_opt_sf_rpo(auto rpo, std::vector<AlVal> blocks, auto blkidx, auto idom, auto pred_cnt, auto valtbl, auto uses_m, auto sar3_m, auto f60_seed, auto nomv, auto inst_tgts, auto inc_m, auto st_em, auto edge_m, auto subst, int64_t tid, auto edits) {
@@ -8205,7 +8162,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return nullptr;
       }
     }();
-    const auto shl_ok = al_or(nomv, [&]() -> AlVal { return al_equal(al_get(pred_cnt, b), int64_t{1}); });
+    const auto shl_ok = al_or(
+      nomv,
+      [&]() -> AlVal {
+        return al_or(
+          al_equal(al_get(pred_cnt, b), int64_t{1}),
+          [&]() -> AlVal {
+            return xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-bce-fh");
+          }
+        );
+      }
+    );
     const auto shl0 = al_if((al_truthy(shl_ok) && al_is_pair(inh)), [&]() { return al_nth(int64_t{0}, inh); }, [&]() { return AlMap{}; });
     const auto f61a = al_if(al_is_pair(inh), [&]() { return al_nth(int64_t{1}, inh); }, [&]() { return f60_seed; });
     const auto f60a = al_if(al_is_pair(inh), [&]() { return al_nth(int64_t{2}, inh); }, [&]() { return f60_seed; });
@@ -8291,21 +8258,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
         const auto fbn = al_if(al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, tas)), al_sym("blk-ref")), [&]() { return al_str(xa_air_v_op_arg1(al_nth(int64_t{2}, tas))); }, [&]() { return nullptr; });
         const auto tbi = al_if(al_is_null(tbn), [&]() { return nullptr; }, [&]() { return al_get(blkidx, tbn); });
         const auto fbi = al_if(al_is_null(fbn), [&]() { return nullptr; }, [&]() { return al_get(blkidx, fbn); });
-        const auto pt = xa_air_opt_sf_edge_lt(
+        const auto pt = xa_air_opt_sf_edge_lt_ex(
           ci,
           true,
           al_nth(int64_t{7}, r),
           al_nth(int64_t{8}, r),
           al_nth(int64_t{5}, r),
+          al_nth(int64_t{4}, r),
           al_nth(int64_t{10}, r),
           al_nth(int64_t{11}, r)
         );
-        const auto pf = xa_air_opt_sf_edge_lt(
+        const auto pf = xa_air_opt_sf_edge_lt_ex(
           ci,
           nullptr,
           al_nth(int64_t{7}, r),
           al_nth(int64_t{8}, r),
           al_nth(int64_t{5}, r),
+          al_nth(int64_t{4}, r),
           al_nth(int64_t{10}, r),
           al_nth(int64_t{11}, r)
         );

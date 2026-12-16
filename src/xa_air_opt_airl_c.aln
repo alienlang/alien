@@ -2744,11 +2744,12 @@
       (list arms cids (list 'blk-ref (xa-air-blk-name blk) nil))
       (let ((eb (xa-air-opt-l-af-eq-br blk nid fdef valtbl ublk t)))
         (if (or (null eb) (not (equal (nth 0 eb) scrut)) (has keys (nth 1 eb))
-                (not (null (nth 2 (nth 2 eb)))) (not (null (nth 2 (nth 3 eb)))))
+                (not (null (nth 2 (nth 2 eb))))
+                (xa-air-uiv2-ops-has-p (nth 2 (nth 3 eb)) (nth 4 eb)))
           (list arms cids (list 'blk-ref (xa-air-blk-name blk) nil))
           (let* ((nref (nth 3 eb)) (arms1 (cons (cons (nth 1 eb) (nth 2 eb)) arms))
                  (cids1 (put cids nid t)) (keys1 (put keys (nth 1 eb) t))
-                 (nxt (get blkidx (nth 1 nref))))
+                 (nxt (if (null (nth 2 nref)) (get blkidx (nth 1 nref)) nil)))
             (if (null nxt)
               (list arms1 cids1 nref)
               (xa-air-opt-l-af-eq-walk nxt scrut blks blkidx ic fdef valtbl ublk keys1 arms1 cids1))))))))
@@ -2830,7 +2831,7 @@
              (let ((nb (xa-air-mk-blk bid bnm nil (xa-air-list-to-vec (list ic)) tm nil)))
                (xa-air-opt-l-af-bt-wl wl1 scrut dref src (fx+ nbid 2) (nth 1 fc) (nth 1 rb) vt blkidx (nth 2 fc) (nth 2 rb) r-insts r-term (cons nb blks-acc))))))))))
 
-;; Try 4A.5 balanced binary search tree conversion on linear `>= 5`-arm `l.eq` chain rooted at `b`.
+;; Try 4A.5 bitmask fold (`>= 3`-arm same-target `span < 64`) or balanced binary tree (`>= 5`-arm) on `l.eq` chain rooted at `b`.
 (def- xa-air-opt-l-af-bsearch-scan (blks b nb blkidx ic fdef vt ublk)
   (if (fx>= b nb)
     nil
@@ -2843,14 +2844,20 @@
             (xa-air-opt-l-af-bsearch-scan blks (fx+ b 1) nb blkidx ic fdef vt ublk)
             (let* ((wk (xa-air-opt-l-af-eq-walk nid (nth 0 eb) blks blkidx ic fdef vt ublk
                          (put (map) (nth 1 eb) t) (list (cons (nth 1 eb) (nth 2 eb))) (put (map) b t)))
-                   (arms (nth 0 wk)) (cids (nth 1 wk)) (dref (nth 2 wk)))
-              (if (and (fx>= (xa-list-len arms) 5) (xa-air-opt-l-af-targets-safe-p arms dref cids blkidx))
-                (list b (nth 0 eb) (xa-air-opt-l-af-sort-arms arms nil) dref)
-                (xa-air-opt-l-af-bsearch-scan blks (fx+ b 1) nb blkidx ic fdef vt ublk)))))))))
+                   (arms (nth 0 wk)) (cids (nth 1 wk)) (dref (nth 2 wk))
+                   (na (xa-list-len arms))
+                   (safe (and (fx>= na 3) (xa-air-opt-l-af-targets-safe-p arms dref cids blkidx)))
+                   (sarms (if safe (xa-air-opt-l-af-sort-arms arms nil) nil))
+                   (bm (if safe (xa-air-opt-l-af-bmask-info sarms dref (nth 0 eb) fdef vt) nil)))
+              (cond
+                ((not (null bm)) (list b (nth 0 eb) sarms dref bm))
+                ((and safe (fx>= na 5)) (list b (nth 0 eb) sarms dref nil))
+                (t (xa-air-opt-l-af-bsearch-scan blks (fx+ b 1) nb blkidx ic fdef vt ublk))))))))))
 
-(def- xa-air-opt-l-af-bsearch-fn (fn)
+;; Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
+(def- xa-air-opt-l-af-bsearch-iter (fn (left i64))
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-    (if (fx< nb 6)
+    (if (or (fx<= left 0) (fx< nb 4))
       fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
              (ic (xa-air-opt-l-ic-incnts blks 0 nb bi (map)))
@@ -2859,16 +2866,28 @@
              (hit (xa-air-opt-l-af-bsearch-scan blks 0 nb bi ic fdef vt ub)))
         (if (null hit)
           fn
-          (let* ((b0 (nth 0 hit)) (blk (vec-ref blks b0))
-                 (bt (xa-air-opt-l-af-bt-wl (list (list t b0 (xa-air-blk-name blk) (nth 2 hit)))
-                       (nth 1 hit) (nth 3 hit) (xa-air-term-src (xa-air-blk-term blk)) nb 0 0 vt bi (map) (map) nil nil nil))
+          (let* ((b0 (nth 0 hit)) (blk (vec-ref blks b0)) (src (xa-air-term-src (xa-air-blk-term blk)))
+                 (bm (nth 4 hit))
+                 (fa (xa-air-fn-attrs fn))
+                 (x64-p (and (not (xa-air-v-has-attr-p fa "tgt-a64")) (not (xa-air-v-has-attr-p fa "tgt-wasm"))))
+                 (bt (if (not (null bm))
+                       (xa-air-opt-l-af-bmask-emit (nth 1 hit) bm (nth 3 hit) src vt bi nb x64-p)
+                       (xa-air-opt-l-af-bt-wl (list (list t b0 (xa-air-blk-name blk) (nth 2 hit)))
+                         (nth 1 hit) (nth 3 hit) src nb 0 0 vt bi (map) (map) nil nil nil)))
                  (bi0 (xa-air-blk-insts blk))
                  (ni0 (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-l-small-vec-push bi0 0 (vec-len bi0) nil)) (nth 0 bt))))
                  (nblk0 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                           ni0 (nth 1 bt) (xa-air-blk-attrs blk)))
                  (base (xa-air-opt-h-merge-blks blks 0 nb (put (map) b0 nblk0) nil))
-                 (all-b (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-l-small-vec-push base 0 (vec-len base) nil)) (reverse (nth 2 bt))))))
-            (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn all-b)))))))))
+                 (all-b (if (null (nth 2 bt))
+                          base
+                          (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-l-small-vec-push base 0 (vec-len base) nil)) (reverse (nth 2 bt))))))
+                 (fn1 (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn all-b)))))
+            (xa-air-opt-l-af-bsearch-iter fn1 (fx- left 1))))))))
+
+;; Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
+(def- xa-air-opt-l-af-bsearch-fn (fn)
+  (xa-air-opt-l-af-bsearch-iter fn 8))
 
 ;; Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
 (def- xa-air-opt-l-af-sink-brcmp-blk (blk)

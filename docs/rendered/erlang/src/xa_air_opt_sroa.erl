@@ -6913,7 +6913,8 @@ xa_air_uiv2_apply_hdr(Fn, Blocks, Hbid, Hname, BodyKs, Sel, Valtbl, Idom, F60M) 
     TmM = al_nth(1, Er),
     Tid0 = al_nth(2, Er),
     PreB = maps:get(Hbid, Idom, nil),
-    Hiv = xa_air_blk_insts(al_at(Blocks, Hbid)),
+    Hblk = al_at(Blocks, Hbid),
+    Hiv = xa_air_blk_insts(Hblk),
     Hr = case ((not (BodyKs =:= nil orelse BodyKs =:= [])) andalso
         (not (PreB =:= nil orelse PreB =:= [])) andalso
         (not (PreB =:= Hbid))) of
@@ -6927,6 +6928,7 @@ xa_air_uiv2_apply_hdr(Fn, Blocks, Hbid, Hname, BodyKs, Sel, Valtbl, Idom, F60M) 
                 Valtbl,
                 Idom,
                 ShlByP,
+                xa_air_uiv2_collect_fix_ops(Hiv, 0, al_len(Hiv), #{}),
                 Tid0,
                 nil,
                 #{},
@@ -6934,12 +6936,51 @@ xa_air_uiv2_apply_hdr(Fn, Blocks, Hbid, Hname, BodyKs, Sel, Valtbl, Idom, F60M) 
             );
         false -> [nil, #{}, #{}, Tid0]
     end,
-    AddM = case al_null(al_nth(0, Hr)) of
+    Hc = case ((not (BodyKs =:= nil orelse BodyKs =:= [])) andalso
+        (not (PreB =:= nil orelse PreB =:= [])) andalso
+        (not (PreB =:= Hbid))) of
+        true ->
+            xa_air_uiv2_hoist_inv_cmp(
+                Hiv,
+                0,
+                al_len(Hiv),
+                PreB,
+                Hbid,
+                Valtbl,
+                Idom,
+                ShlByP,
+                al_nth(3, Hr),
+                al_nth(0, Hr),
+                #{},
+                al_nth(1, Hr)
+            );
+        false -> [al_nth(0, Hr), #{}, al_nth(3, Hr)]
+    end,
+    Hsub = al_nth(1, Hc),
+    Blks0 = case (al_len(Hsub) =:= 0) of
+        true -> Blocks;
+        false ->
+            xa_air_r2_apply_edits(
+                Blocks,
+                0,
+                Nb,
+                al_put(#{}, Hbid, xa_air_mk_blk(
+                    Hbid,
+                    xa_air_blk_name(Hblk),
+                    xa_air_blk_params(Hblk),
+                    xa_air_uiv2_sub_hiv(Hiv, 0, al_len(Hiv), Hsub, nil),
+                    xa_air_blk_term(Hblk),
+                    xa_air_blk_attrs(Hblk)
+                )),
+                nil
+            )
+    end,
+    AddM = case al_null(al_nth(0, Hc)) of
         true -> AddM0;
-        false -> al_put(AddM0, PreB, xa_append_fast(maps:get(PreB, AddM0, nil), lists:reverse(al_nth(0, Hr))))
+        false -> al_put(AddM0, PreB, xa_append_fast(maps:get(PreB, AddM0, nil), lists:reverse(al_nth(0, Hc))))
     end,
     Br = xa_air_uiv2_rw_blks(
-        Blocks,
+        Blks0,
         0,
         Nb,
         Hbid,
@@ -6950,7 +6991,7 @@ xa_air_uiv2_apply_hdr(Fn, Blocks, Hbid, Hname, BodyKs, Sel, Valtbl, Idom, F60M) 
         AddM,
         TmM,
         Valtbl,
-        al_nth(3, Hr),
+        al_nth(2, Hc),
         al_nth(1, Hr),
         nil
     ),
@@ -6962,10 +7003,10 @@ xa_air_uiv2_apply_hdr(Fn, Blocks, Hbid, Hname, BodyKs, Sel, Valtbl, Idom, F60M) 
     end,
     al_cons(xa_air_opt_rebuild_fn_bi(Fn, Bv, xa_air_fn_blkidx(Fn)), F601).
 
-%% Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)`) from `H` to `pre-b` for cmp untagging.
+%% Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 % local
-% -spec xa_air_uiv2_hoist_inv_fix(list(), integer(), integer(), integer(), integer(), any(), any(), any(), integer(), any(), any(), any()) -> any().
-xa_air_uiv2_hoist_inv_fix(Iv, I, N, PreB, Hbid, Valtbl, Idom, ShlByP, Tid, Adds, Sub, Qseen) ->
+% -spec xa_air_uiv2_hoist_inv_fix(list(), integer(), integer(), integer(), integer(), any(), any(), any(), any(), integer(), any(), any(), any()) -> any().
+xa_air_uiv2_hoist_inv_fix(Iv, I, N, PreB, Hbid, Valtbl, Idom, ShlByP, FixOps, Tid, Adds, Sub, Qseen) ->
     case (I >= N) of
         true -> [Adds, Sub, Qseen, Tid];
         false ->
@@ -6991,6 +7032,7 @@ xa_air_uiv2_hoist_inv_fix(Iv, I, N, PreB, Hbid, Valtbl, Idom, ShlByP, Tid, Adds,
                         Valtbl,
                         Idom,
                         ShlByP,
+                        FixOps,
                         Tid,
                         Adds,
                         Sub,
@@ -7011,23 +7053,31 @@ xa_air_uiv2_hoist_inv_fix(Iv, I, N, PreB, Hbid, Valtbl, Idom, ShlByP, Tid, Adds,
                                 Valtbl,
                                 Idom,
                                 ShlByP,
+                                FixOps,
                                 Tid,
                                 Adds,
                                 al_put(Sub, Dn, [var, Prev]),
                                 Qseen
                             );
                         false ->
-                            Qfs = xa_air_v_val_facts(Qn, Valtbl),
                             Qe = xa_air_v_val_entry(Qn, Valtbl),
                             Qdef = case (is_list(Qe) andalso Qe =/= []) of
                                 true -> al_nth(3, Qe);
                                 false -> nil
                             end,
-                            Inv = case al_truthy(xa_air_v_has_fact_p(Qfs, "fix")) of
+                            Inv = case is_number(Qdef) of
                                 true ->
-                                    case is_number(Qdef) of
+                                    case (not (Qdef =:= Hbid)) of
                                         true ->
-                                            case (not (Qdef =:= Hbid)) of true -> xa_air_v_dom_p(Qdef, PreB, Idom); false -> nil end;
+                                            case al_truthy(xa_air_v_dom_p(Qdef, PreB, Idom)) of
+                                                true ->
+                                                    case maps:is_key(Dn, FixOps) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            xa_air_v_has_fact_p(xa_air_v_val_facts(Qn, Valtbl), "fix")
+                                                    end;
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -7043,6 +7093,7 @@ xa_air_uiv2_hoist_inv_fix(Iv, I, N, PreB, Hbid, Valtbl, Idom, ShlByP, Tid, Adds,
                                         Valtbl,
                                         Idom,
                                         ShlByP,
+                                        FixOps,
                                         Tid,
                                         Adds,
                                         Sub,
@@ -7067,6 +7118,7 @@ xa_air_uiv2_hoist_inv_fix(Iv, I, N, PreB, Hbid, Valtbl, Idom, ShlByP, Tid, Adds,
                                         Valtbl,
                                         Idom,
                                         ShlByP,
+                                        FixOps,
                                         al_cdr(F3),
                                         [I3 | [I2 | al_cons(I1, Adds)]],
                                         al_put(Sub, Dn, [var, Sn]),
