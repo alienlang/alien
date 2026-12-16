@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 103 fns, 6 structs | 0 effectful]
+% [Alien pure view (erlang) | 113 fns, 7 structs | 0 effectful]
 -module(acr_h3_qpack).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_encode_str/5, qpack_decode_str/6, qpack_static_count/0, qpack_static_name/1, qpack_static_val/1, qpack_static_entry/1, qpack_static_find/3, make_qpacktable/12, qpacktable_max_cap/1, qpacktable_peer_max_cap/1, qpacktable_cap/1, qpacktable_size/1, qpacktable_insert_count/1, qpacktable_dropped_count/1, qpacktable_known_received/1, qpacktable_max_blocked/1, qpacktable_entries/1, qpacktable_unacked/1, qpacktable_unacked_count/1, qpacktable_huff/1, qpack_entry_size/2, qpack_table_new/2, qpack_table_new_encoder/3, qpack_table_set_cap/2, qpack_table_insert/3, qpack_table_get_abs/2, qpack_table_find/4, qpack_encode_ric/2, qpack_decode_ric/3, qpack_enc_set_cap/1, qpack_enc_insert_name_ref/5, qpack_enc_insert_literal/4, qpack_enc_duplicate/1, qpack_enc_section_ack/1, qpack_enc_stream_cancel/1, qpack_enc_ic_inc/1, qpack_enc_stream_need/2, qpack_apply_encoder_stream/2, qpack_apply_decoder_stream/2, qpack_encode_field_section_static/1, qpack_decode_field_section_static/1, qpack_table_blocked_count/1, qpack_encode_section_stream/4, qpack_encode_section_dyn/3, qpack_decode_section_dyn/2]).
 
@@ -9,8 +9,9 @@
 %% referenced absolute dynamic entry index (>= 0, < ric).
 -record(qpacksecref, {ric, min_ref}).
 
-%% Internal QPACK dynamic table state with O(1) reverse lookup indexes by-name and by-pair.
--record(qpacktableraw, {max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff, by_name, by_pair}).
+%% Internal QPACK dynamic table state with O(1)/O(log d) reverse lookup indexes by-name and by-pair
+%% (indexed starts nil so decoder-only tables pay zero map cost; once t, all inserts maintain maps incrementally).
+-record(qpacktableraw, {max_cap, peer_max_cap, cap, size, insert_count, dropped_count, known_received, max_blocked, entries, unacked, unacked_count, huff, by_name, by_pair, indexed}).
 
 %% Result of applying an encoder or decoder unidirectional stream buffer.
 -record(qpackstreamres, {tbl, rest, err}).
@@ -20,6 +21,10 @@
 
 %% Result of dynamic QPACK field section decoding: status 0 ok, 1 blocked (needs ric), 2 error (512).
 -record(qpackdecres, {status, fields, ric, err}).
+
+%% AVL set of live absolute indices for one (name, value) pair, caching subtree max for O(1) newest lookup
+%% and supporting O(log d) insert-max, delete-min, and bounded predecessor queries (qpack-table-find-upto).
+%% -type idxset() :: {idxempty} | {idxnode, integer(), integer(), integer(), idxset(), idxset()}.
 
 %% Public QPACK dynamic table type alias preserving the 12-argument make-qpacktable and accessor API.
 %% -type qpacktable() :: qpacktableraw().
@@ -679,7 +684,113 @@ qpacksecref_with_ric(Rec, Val) -> Rec#qpacksecref{ric = Val}.
 qpacksecref_min_ref(#qpacksecref{min_ref = Val}) -> Val.
 qpacksecref_with_min_ref(Rec, Val) -> Rec#qpacksecref{min_ref = Val}.
 
-make_qpacktableraw(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownReceived, MaxBlocked, Entries, Unacked, UnackedCount, Huff, ByName, ByPair) -> #qpacktableraw{max_cap = MaxCap, peer_max_cap = PeerMaxCap, cap = Cap, size = Size, insert_count = InsertCount, dropped_count = DroppedCount, known_received = KnownReceived, max_blocked = MaxBlocked, entries = Entries, unacked = Unacked, unacked_count = UnackedCount, huff = Huff, by_name = ByName, by_pair = ByPair}.
+%% Height of an IdxSet AVL node (0 for empty).
+% local
+% -spec idxs_h(idxset()) -> integer().
+idxs_h(S) ->
+    case S of
+        {idxempty} -> 0;
+        {idxnode, H, _, _, _, _} -> H;
+        _ -> nil
+    end.
+
+%% Maximum absolute index stored in an IdxSet in O(1), or -1 when empty.
+% local
+% -spec idxs_mx(idxset()) -> integer().
+idxs_mx(S) ->
+    case S of
+        {idxempty} -> -1;
+        {idxnode, _, _, Mx, _, _} -> Mx;
+        _ -> nil
+    end.
+
+%% True when an IdxSet holds no live absolute indices.
+% local
+% -spec idxs_empty_p(idxset()) -> boolean().
+idxs_empty_p(S) ->
+    case S of
+        {idxempty} -> true;
+        _ -> nil
+    end.
+
+%% Construct an IdxNode from root value v and balanced subtrees l, r.
+% local
+% -spec idxs_mk(integer(), idxset(), idxset()) -> idxset().
+idxs_mk(V, L, R) ->
+    Hl = idxs_h(L),
+    Hr = idxs_h(R),
+    Rm = idxs_mx(R),
+    {idxnode, al_wrap((1 + case (Hl > Hr) of
+    true -> Hl;
+    false -> Hr
+end)), V, case (Rm >= 0) of
+    true -> Rm;
+    false -> V
+end, L, R}.
+
+%% Rebalance an AVL node whose right subtree is at most 2 taller than left (covers insert-max and delete-min).
+% local
+% -spec idxs_bal_r(integer(), idxset(), idxset()) -> idxset().
+idxs_bal_r(V, L, R) ->
+    case (al_wrap((idxs_h(R) - idxs_h(L))) =< 1) of
+        true -> idxs_mk(V, L, R);
+        false ->
+            case R of
+                {idxempty} -> idxs_mk(V, L, R);
+                {idxnode, _, Rv, _, Rl, Rr} -> case (idxs_h(Rl) =< idxs_h(Rr)) of
+                    true -> idxs_mk(Rv, idxs_mk(V, L, Rl), Rr);
+                    false ->
+                        case Rl of
+                            {idxempty} -> idxs_mk(Rv, idxs_mk(V, L, Rl), Rr);
+                            {idxnode, _, Rlv, _, Rll, Rlr} -> idxs_mk(Rlv, idxs_mk(V, L, Rll), idxs_mk(Rv, Rlr, Rr));
+                            _ -> nil
+                        end
+                end;
+                _ -> nil
+            end
+    end.
+
+%% Insert x strictly greater than all keys in s in O(log d) (O(1) on empty).
+% local
+% -spec idxs_ins_max(idxset(), integer()) -> idxset().
+idxs_ins_max(S, X) ->
+    case S of
+        {idxempty} -> {idxnode, 1, X, X, {idxempty}, {idxempty}};
+        {idxnode, _, V, _, L, R} -> idxs_bal_r(V, L, idxs_ins_max(R, X));
+        _ -> nil
+    end.
+
+%% Delete the minimum key from s when it equals abs in O(log d) (O(1) on singleton).
+% local
+% -spec idxs_del_min_eq(idxset(), integer()) -> idxset().
+idxs_del_min_eq(S, Abs) ->
+    case S of
+        {idxempty} -> {idxempty};
+        {idxnode, _, V, _, {idxempty}, R} -> case (V =:= Abs) of
+            true -> R;
+            false -> S
+        end;
+        {idxnode, _, V_1, _, L, R_1} -> idxs_bal_r(V_1, idxs_del_min_eq(L, Abs), R_1);
+        _ -> nil
+    end.
+
+%% Largest key <= max-ref in s, or best (-1 initially), in O(log d) worst case and O(1) when mx <= max-ref.
+% local
+% -spec idxs_pred(idxset(), integer(), integer()) -> integer().
+idxs_pred(S, MaxRef, Best) ->
+    case S of
+        {idxempty} -> Best;
+        {idxnode, _, V, Mx, L, R} -> case (Mx =< MaxRef) of
+            true -> Mx;
+            false -> case (V =< MaxRef) of
+                true -> idxs_pred(R, MaxRef, V);
+                false -> idxs_pred(L, MaxRef, Best)
+            end
+        end;
+        _ -> nil
+    end.
+
+make_qpacktableraw(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownReceived, MaxBlocked, Entries, Unacked, UnackedCount, Huff, ByName, ByPair, Indexed) -> #qpacktableraw{max_cap = MaxCap, peer_max_cap = PeerMaxCap, cap = Cap, size = Size, insert_count = InsertCount, dropped_count = DroppedCount, known_received = KnownReceived, max_blocked = MaxBlocked, entries = Entries, unacked = Unacked, unacked_count = UnackedCount, huff = Huff, by_name = ByName, by_pair = ByPair, indexed = Indexed}.
 qpacktableraw_p(X) -> is_record(X, qpacktableraw).
 qpacktableraw_max_cap(#qpacktableraw{max_cap = Val}) -> Val.
 qpacktableraw_with_max_cap(Rec, Val) -> Rec#qpacktableraw{max_cap = Val}.
@@ -709,48 +820,69 @@ qpacktableraw_by_name(#qpacktableraw{by_name = Val}) -> Val.
 qpacktableraw_with_by_name(Rec, Val) -> Rec#qpacktableraw{by_name = Val}.
 qpacktableraw_by_pair(#qpacktableraw{by_pair = Val}) -> Val.
 qpacktableraw_with_by_pair(Rec, Val) -> Rec#qpacktableraw{by_pair = Val}.
+qpacktableraw_indexed(#qpacktableraw{indexed = Val}) -> Val.
+qpacktableraw_with_indexed(Rec, Val) -> Rec#qpacktableraw{indexed = Val}.
 
-%% Populate reverse lookup maps from an initial entries map in ascending abs-idx order.
+%% Insert abs (strictly greater than existing live indices) for (name, val) into by-pair.
 % local
-% -spec index_entries_loop(#{integer() => qpackentry()}, list(integer()), #{string() => integer()}, #{string() => #{string() => integer()}}) -> {#{string() => integer()}, #{string() => #{string() => integer()}}}.
-index_entries_loop(Entries, Ks, Bn, Bp) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+% -spec qpack_index_pair(#{string() => #{string() => idxset()}}, string(), string(), integer()) -> #{string() => #{string() => idxset()}}.
+qpack_index_pair(Bp, Name, Val, Abs) ->
+    Vm = case maps:is_key(Name, Bp) of
+        true -> maps:get(Name, Bp, nil);
+        false -> #{}
+    end,
+    S0 = case maps:is_key(Val, Vm) of
+        true -> maps:get(Val, Vm, nil);
+        false -> {idxempty}
+    end,
+    al_put(Bp, Name, al_put(Vm, Val, idxs_ins_max(S0, Abs))).
+
+%% Populate reverse lookup maps across contiguous live range [abs..ic) in ascending order in O(N) (no key sort).
+% local
+% -spec qpack_reindex_range(#{integer() => qpackentry()}, integer(), integer(), #{string() => integer()}, #{string() => #{string() => idxset()}}) -> {#{string() => integer()}, #{string() => #{string() => idxset()}}}.
+qpack_reindex_range(Entries, Abs, Ic, Bn, Bp) ->
+    case (Abs >= Ic) of
         true -> al_cons(Bn, Bp);
-        false ->
-            K = al_car(Ks),
-            E = maps:get(K, Entries, nil),
+        false -> case (not maps:is_key(Abs, Entries)) of
+            true -> qpack_reindex_range(Entries, al_wrap((Abs + 1)), Ic, Bn, Bp);
+            false -> E = maps:get(Abs, Entries, nil),
             Nm = qpackentry_name(E),
             Vl = qpackentry_value(E),
-            Vm = case maps:is_key(Nm, Bp) of
-                true -> maps:get(Nm, Bp, nil);
-                false -> #{}
-            end,
-            index_entries_loop(Entries, al_cdr(Ks), al_put(Bn, Nm, K), al_put(Bp, Nm, al_put(Vm, Vl, K)))
+            qpack_reindex_range(
+                Entries,
+                al_wrap((Abs + 1)),
+                Ic,
+                al_put(Bn, Nm, Abs),
+                qpack_index_pair(Bp, Nm, Vl, Abs)
+            )
+        end
     end.
 
-%% Construct a QpackTable from its 12 public fields, building reverse maps if entries is non-empty.
+%% Construct a QpackTable from its 12 public fields, building reverse maps across [dropped-count..insert-count).
 % -spec make_qpacktable(integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), #{integer() => qpackentry()}, #{integer() => list(qpacksecref())}, integer(), acr_huff:hufftable()) -> qpacktable().
 make_qpacktable(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownReceived, MaxBlocked, Entries, Unacked, UnackedCount, Huff) ->
     case (al_len(Entries) =:= 0) of
-        true ->
-            make_qpacktableraw(
-                MaxCap,
-                PeerMaxCap,
-                Cap,
-                Size,
-                InsertCount,
-                DroppedCount,
-                KnownReceived,
-                MaxBlocked,
-                Entries,
-                Unacked,
-                UnackedCount,
-                Huff,
-                #{},
-                #{}
-            );
-        false ->
-            Idx = index_entries_loop(Entries, maps:keys(Entries), #{}, #{}),
+        true -> make_qpacktableraw(
+            MaxCap,
+            PeerMaxCap,
+            Cap,
+            Size,
+            InsertCount,
+            DroppedCount,
+            KnownReceived,
+            MaxBlocked,
+            Entries,
+            Unacked,
+            UnackedCount,
+            Huff,
+            #{},
+            #{},
+            nil
+        );
+        false -> case ((DroppedCount >= 0) andalso
+            (InsertCount >= DroppedCount) andalso
+            (al_len(Entries) =:= al_wrap((InsertCount - DroppedCount)))) of
+            true -> Idx = qpack_reindex_range(Entries, DroppedCount, InsertCount, #{}, #{}),
             make_qpacktableraw(
                 MaxCap,
                 PeerMaxCap,
@@ -765,8 +897,27 @@ make_qpacktable(MaxCap, PeerMaxCap, Cap, Size, InsertCount, DroppedCount, KnownR
                 UnackedCount,
                 Huff,
                 al_car(Idx),
-                al_cdr(Idx)
+                al_cdr(Idx),
+                true
+            );
+            false -> make_qpacktableraw(
+                MaxCap,
+                PeerMaxCap,
+                Cap,
+                Size,
+                InsertCount,
+                DroppedCount,
+                KnownReceived,
+                MaxBlocked,
+                Entries,
+                Unacked,
+                UnackedCount,
+                Huff,
+                #{},
+                #{},
+                nil
             )
+        end
     end.
 
 %% Public field accessors of QpackTable.
@@ -914,7 +1065,8 @@ qpack_table_new(MaxCap, MaxBlocked) ->
         0,
         acr_huff:acr_huff_build_table(),
         #{},
-        #{}
+        #{},
+        nil
     ).
 
 %% Construct an encoder QPACK dynamic table storing peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY
@@ -957,7 +1109,8 @@ qpack_table_new_encoder(PeerMaxCap, EffCap, MaxBlocked) ->
                 0,
                 acr_huff:acr_huff_build_table(),
                 #{},
-                #{}
+                #{},
+                nil
             )
     end.
 
@@ -979,18 +1132,22 @@ table_consistent_p(T) ->
         (Ic >= Dr) andalso
         (al_len(qpacktable_entries(T)) =:= al_wrap((Ic - Dr)))).
 
-%% Remove abs from by-pair when it is still the newest index for (name, value).
+%% Remove evicted abs from by-pair (abs is always the minimum live index in its IdxSet).
 % local
-% -spec qpack_unindex_pair(#{string() => #{string() => integer()}}, string(), string(), integer()) -> #{string() => #{string() => integer()}}.
+% -spec qpack_unindex_pair(#{string() => #{string() => idxset()}}, string(), string(), integer()) -> #{string() => #{string() => idxset()}}.
 qpack_unindex_pair(Bp, Name, Val, Abs) ->
     case (not maps:is_key(Name, Bp)) of
         true -> Bp;
         false ->
             Vm = maps:get(Name, Bp, nil),
-            case (not (al_map_get_or(Vm, Val, -1) =:= Abs)) of
+            case (not maps:is_key(Val, Vm)) of
                 true -> Bp;
                 false ->
-                    Vm1 = maps:remove(Val, Vm),
+                    S1 = idxs_del_min_eq(maps:get(Val, Vm, nil), Abs),
+                    Vm1 = case al_truthy(idxs_empty_p(S1)) of
+                        true -> maps:remove(Val, Vm);
+                        false -> al_put(Vm, Val, S1)
+                    end,
                     case (al_len(Vm1) =:= 0) of
                         true -> maps:remove(Name, Bp);
                         false -> al_put(Bp, Name, Vm1)
@@ -1000,7 +1157,7 @@ qpack_unindex_pair(Bp, Name, Val, Abs) ->
 
 %% Evict oldest entries (lowest absolute indices) until current size <= target-size, keeping reverse maps synced.
 % local
-% -spec evict_loop(#{integer() => qpackentry()}, #{string() => integer()}, #{string() => #{string() => integer()}}, integer(), integer(), integer(), integer()) -> {#{integer() => qpackentry()}, #{string() => integer()}, #{string() => #{string() => integer()}}, integer(), integer()}.
+% -spec evict_loop(#{integer() => qpackentry()}, #{string() => integer()}, #{string() => #{string() => idxset()}}, integer(), integer(), integer(), integer()) -> {#{integer() => qpackentry()}, #{string() => integer()}, #{string() => #{string() => idxset()}}, integer(), integer()}.
 evict_loop(Entries, Bn, Bp, Size, Dropped, Ic, Target) ->
     case ((Size =< Target) orelse (Dropped >= Ic)) of
         true -> {values, Entries, Bn, Bp, case (Size < 0) of
@@ -1033,38 +1190,98 @@ end, Dropped};
         end
     end.
 
-%% Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
-% -spec qpack_table_set_cap(qpacktable(), integer()) -> qpacktable() | nil.
-qpack_table_set_cap(T, NewCap) ->
-    case ((not al_truthy(table_consistent_p(T))) orelse
-        (NewCap < 0) orelse
-        (NewCap > qpacktable_max_cap(T))) of
-        true -> nil;
-        false ->
-            {values, Ents, Bn, Bp, Nsz, Ndr} = evict_loop(
-                qpacktable_entries(T),
-                qpacktableraw_by_name(T),
-                qpacktableraw_by_pair(T),
-                qpacktable_size(T),
-                qpacktable_dropped_count(T),
-                qpacktable_insert_count(T),
-                NewCap
+%% Rebuild reverse maps once in O(N) when encoder-side lookup/encoding touches an unindexed decoder table.
+% local
+% -spec qpack_ensure_indexed(qpacktable()) -> qpacktable().
+qpack_ensure_indexed(Tbl) ->
+    case (al_truthy(qpacktableraw_indexed(Tbl)) orelse (not al_truthy(table_consistent_p(Tbl)))) of
+        true -> Tbl;
+        false -> case (qpacktable_dropped_count(Tbl) >= qpacktable_insert_count(Tbl)) of
+            true -> make_qpacktableraw(
+                qpacktable_max_cap(Tbl),
+                qpacktable_peer_max_cap(Tbl),
+                qpacktable_cap(Tbl),
+                qpacktable_size(Tbl),
+                qpacktable_insert_count(Tbl),
+                qpacktable_dropped_count(Tbl),
+                qpacktable_known_received(Tbl),
+                qpacktable_max_blocked(Tbl),
+                qpacktable_entries(Tbl),
+                qpacktable_unacked(Tbl),
+                qpacktable_unacked_count(Tbl),
+                qpacktable_huff(Tbl),
+                #{},
+                #{},
+                true
+            );
+            false -> Idx = qpack_reindex_range(
+                qpacktable_entries(Tbl),
+                qpacktable_dropped_count(Tbl),
+                qpacktable_insert_count(Tbl),
+                #{},
+                #{}
             ),
             make_qpacktableraw(
-                qpacktable_max_cap(T),
-                qpacktable_peer_max_cap(T),
+                qpacktable_max_cap(Tbl),
+                qpacktable_peer_max_cap(Tbl),
+                qpacktable_cap(Tbl),
+                qpacktable_size(Tbl),
+                qpacktable_insert_count(Tbl),
+                qpacktable_dropped_count(Tbl),
+                qpacktable_known_received(Tbl),
+                qpacktable_max_blocked(Tbl),
+                qpacktable_entries(Tbl),
+                qpacktable_unacked(Tbl),
+                qpacktable_unacked_count(Tbl),
+                qpacktable_huff(Tbl),
+                al_car(Idx),
+                al_cdr(Idx),
+                true
+            )
+        end
+    end.
+
+%% Set active dynamic table capacity (0 <= new-cap <= max-cap), evicting oldest entries as needed.
+% -spec qpack_table_set_cap(qpacktable(), integer()) -> qpacktable() | nil.
+qpack_table_set_cap(Tbl, NewCap) ->
+    case ((not al_truthy(table_consistent_p(Tbl))) orelse
+        (NewCap < 0) orelse
+        (NewCap > qpacktable_max_cap(Tbl))) of
+        true -> nil;
+        false ->
+            Ic = qpacktable_insert_count(Tbl),
+            {values, Ents, Bn, Bp, Nsz, Ndr} = evict_loop(
+                qpacktable_entries(Tbl),
+                qpacktableraw_by_name(Tbl),
+                qpacktableraw_by_pair(Tbl),
+                qpacktable_size(Tbl),
+                qpacktable_dropped_count(Tbl),
+                Ic,
+                NewCap
+            ),
+            Empty = (Ndr >= Ic),
+            make_qpacktableraw(
+                qpacktable_max_cap(Tbl),
+                qpacktable_peer_max_cap(Tbl),
                 NewCap,
                 Nsz,
-                qpacktable_insert_count(T),
+                Ic,
                 Ndr,
-                qpacktable_known_received(T),
-                qpacktable_max_blocked(T),
+                qpacktable_known_received(Tbl),
+                qpacktable_max_blocked(Tbl),
                 Ents,
-                qpacktable_unacked(T),
-                qpacktable_unacked_count(T),
-                qpacktable_huff(T),
-                Bn,
-                Bp
+                qpacktable_unacked(Tbl),
+                qpacktable_unacked_count(Tbl),
+                qpacktable_huff(Tbl),
+                case al_truthy(Empty) of
+                    true -> #{};
+                    false -> Bn
+                end,
+                case al_truthy(Empty) of
+                    true -> #{};
+                    false -> Bp
+                end,
+                qpacktableraw_indexed(Tbl)
             )
     end.
 
@@ -1073,7 +1290,8 @@ qpack_table_set_cap(T, NewCap) ->
 qpack_table_insert(Tb, Name, Value) ->
     qpack_table_insert_x(Tb, Name, Value, true).
 
-%% qpack-table-insert maintaining the encoder-only reverse maps when idx (decoder-side inserts skip them).
+%% qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
+%% stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
 % local
 % -spec qpack_table_insert_x(qpacktable(), string(), string(), boolean()) -> qpacktable() | nil.
 qpack_table_insert_x(T, Name, Value, Idx) ->
@@ -1086,23 +1304,37 @@ qpack_table_insert_x(T, Name, Value, Idx) ->
                 true -> nil;
                 false ->
                     Ic = qpacktable_insert_count(T),
+                    WasIdx = qpacktableraw_indexed(T),
+                    Maint = case Idx of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> WasIdx end,
                     {values, Ents, Bn, Bp, Nsz, Ndr} = evict_loop(
                         qpacktable_entries(T),
-                        qpacktableraw_by_name(T),
-                        qpacktableraw_by_pair(T),
+                        case al_truthy(WasIdx) of
+                            true -> qpacktableraw_by_name(T);
+                            false -> #{}
+                        end,
+                        case al_truthy(WasIdx) of
+                            true -> qpacktableraw_by_pair(T);
+                            false -> #{}
+                        end,
                         qpacktable_size(T),
                         qpacktable_dropped_count(T),
                         Ic,
                         al_wrap((Cap - Esz))
                     ),
                     Ent = make_qpackentry(Ic, Name, Value, Esz),
-                    Bp1 = case al_truthy(Idx) of
-                        true ->
-                            al_put(Bp, Name, al_put(case maps:is_key(Name, Bp) of
-    true -> maps:get(Name, Bp, nil);
-    false -> #{}
-end, Value, Ic));
-                        false -> Bp
+                    Rebuilt = case (al_truthy(Idx) andalso (not al_truthy(WasIdx)) andalso (Ndr < Ic)) of
+                        true -> qpack_reindex_range(Ents, Ndr, Ic, #{}, #{});
+                        false -> al_cons(Bn, Bp)
+                    end,
+                    Bn0 = al_car(Rebuilt),
+                    Bp0 = al_cdr(Rebuilt),
+                    Bn1 = case al_truthy(Maint) of
+                        true -> al_put(Bn0, Name, Ic);
+                        false -> #{}
+                    end,
+                    Bp1 = case al_truthy(Maint) of
+                        true -> qpack_index_pair(Bp0, Name, Value, Ic);
+                        false -> #{}
                     end,
                     make_qpacktableraw(
                         qpacktable_max_cap(T),
@@ -1117,11 +1349,9 @@ end, Value, Ic));
                         qpacktable_unacked(T),
                         qpacktable_unacked_count(T),
                         qpacktable_huff(T),
-                        case al_truthy(Idx) of
-                            true -> al_put(Bn, Name, Ic);
-                            false -> Bn
-                        end,
-                        Bp1
+                        Bn1,
+                        Bp1,
+                        Maint
                     )
             end
     end.
@@ -1153,14 +1383,14 @@ dyn_find_loop(Entries, Abs, Dropped, Name, Value, WantValue) ->
             end
     end.
 
-%% Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1; a table
-%% filled only by decoder-side inserts carries no reverse maps and falls back to the newest-first scan.
+%% Find the newest live dynamic table entry matching name (and value when want-value) in O(1), or -1;
+%% tables with unindexed decoder-side inserts fall back to the newest-first scan.
 % -spec qpack_table_find(qpacktable(), string(), string(), boolean()) -> integer().
 qpack_table_find(T, Name, Value, WantValue) ->
     case (not al_truthy(table_consistent_p(T))) of
         true -> -1;
         false ->
-            Abs = case ((al_len(qpacktableraw_by_name(T)) =:= 0) andalso (al_len(qpacktable_entries(T)) > 0)) of
+            Abs = case (not al_truthy(qpacktableraw_indexed(T))) of
                 true -> dyn_find_loop(
                     qpacktable_entries(T),
                     al_wrap((qpacktable_insert_count(T) - 1)),
@@ -1171,9 +1401,14 @@ qpack_table_find(T, Name, Value, WantValue) ->
                 );
                 false -> case al_truthy(WantValue) of
                     true -> Bp = qpacktableraw_by_pair(T),
-                    case maps:is_key(Name, Bp) of
-                        true -> al_map_get_or(maps:get(Name, Bp, nil), Value, -1);
-                        false -> -1
+                    case (not maps:is_key(Name, Bp)) of
+                        true -> -1;
+                        false ->
+                            Vm = maps:get(Name, Bp, nil),
+                            case maps:is_key(Value, Vm) of
+                                true -> idxs_mx(maps:get(Value, Vm, nil));
+                                false -> -1
+                            end
                     end;
                     false -> al_map_get_or(qpacktableraw_by_name(T), Name, -1)
                 end
@@ -1184,26 +1419,32 @@ qpack_table_find(T, Name, Value, WantValue) ->
             end
     end.
 
-%% Find the newest live dynamic entry <= max-ref matching (name, value), using O(1) by-pair fast path.
+%% Find the newest live dynamic entry <= max-ref matching (name, value) in O(log d) (O(1) when newest <= max-ref)
+%% via the per-pair IdxSet predecessor tree, never scanning unrelated entries on indexed tables.
 % local
 % -spec qpack_table_find_upto(qpacktable(), integer(), string(), string()) -> integer().
 qpack_table_find_upto(Tbl, MaxRef, Name, Value) ->
     Dropped = qpacktable_dropped_count(Tbl),
-    case (MaxRef < Dropped) of
+    case ((not al_truthy(table_consistent_p(Tbl))) orelse (MaxRef < Dropped)) of
         true -> -1;
-        false ->
-            Bp = qpacktableraw_by_pair(Tbl),
-            Abs = case maps:is_key(Name, Bp) of
-                true -> al_map_get_or(maps:get(Name, Bp, nil), Value, -1);
-                false -> -1
-            end,
-            case (Abs < Dropped) of
+        false -> case (not al_truthy(qpacktableraw_indexed(Tbl))) of
+            true -> dyn_find_loop(qpacktable_entries(Tbl), MaxRef, Dropped, Name, Value, true);
+            false -> Bp = qpacktableraw_by_pair(Tbl),
+            case (not maps:is_key(Name, Bp)) of
                 true -> -1;
-                false -> case (Abs =< MaxRef) of
-                    true -> Abs;
-                    false -> dyn_find_loop(qpacktable_entries(Tbl), MaxRef, Dropped, Name, Value, true)
-                end
+                false ->
+                    Vm = maps:get(Name, Bp, nil),
+                    case (not maps:is_key(Value, Vm)) of
+                        true -> -1;
+                        false ->
+                            Abs = idxs_pred(maps:get(Value, Vm, nil), MaxRef, -1),
+                            case ((Abs >= Dropped) andalso (Abs =< MaxRef)) of
+                                true -> Abs;
+                                false -> -1
+                            end
+                    end
             end
+        end
     end.
 
 %% RFC 9204 Section 4.5.1.1 wire encoding of Required Insert Count.
@@ -2087,11 +2328,12 @@ enc_field_dyn(Tbl, Base, Name, Value, UseHuff, CanBlock, MaxAbs, MinAbs) ->
             case (Sexact >= 0) of
                 true -> [Tbl | ["" | al_cons(qpack_encode_int(192, 6, Sexact), Mm)]];
                 false ->
+                    Tbl1 = qpack_ensure_indexed(Tbl),
                     MaxRef = case al_truthy(CanBlock) of
-                        true -> al_wrap((qpacktable_insert_count(Tbl) - 1));
-                        false -> al_wrap((qpacktable_known_received(Tbl) - 1))
+                        true -> al_wrap((qpacktable_insert_count(Tbl1) - 1));
+                        false -> al_wrap((qpacktable_known_received(Tbl1) - 1))
                     end,
-                    Dexact = qpack_table_find_upto(Tbl, MaxRef, Name, Value),
+                    Dexact = qpack_table_find_upto(Tbl1, MaxRef, Name, Value),
                     case (Dexact >= 0) of
                         true ->
                             Line = case (Dexact < Base) of
@@ -2106,14 +2348,14 @@ enc_field_dyn(Tbl, Base, Name, Value, UseHuff, CanBlock, MaxAbs, MinAbs) ->
                                 true -> Dexact;
                                 false -> MinAbs
                             end,
-                            [Tbl | ["" | [Line | al_cons(Nmax, Nmin)]]];
+                            [Tbl1 | ["" | [Line | al_cons(Nmax, Nmin)]]];
                         false ->
                             Esz = qpack_entry_size(Name, Value),
-                            Cap = qpacktable_cap(Tbl),
+                            Cap = qpacktable_cap(Tbl1),
                             Sni = qpack_static_find(Name, "", nil),
                             Lit = enc_lit_field(Sni, Name, Value, UseHuff, Ht),
-                            Already = ((not al_truthy(CanBlock)) andalso (qpack_table_find(Tbl, Name, Value, true) >= 0)),
-                            EvLim = safe_evict_limit(Tbl, MinAbs),
+                            Already = ((not al_truthy(CanBlock)) andalso (qpack_table_find(Tbl1, Name, Value, true) >= 0)),
+                            EvLim = safe_evict_limit(Tbl1, MinAbs),
                             SafeIns = case (not al_truthy(Already)) of
                                 true ->
                                     case (Cap > 0) of
@@ -2121,9 +2363,9 @@ enc_field_dyn(Tbl, Base, Name, Value, UseHuff, CanBlock, MaxAbs, MinAbs) ->
                                             case (Esz =< Cap) of
                                                 true ->
                                                     can_evict_to(
-                                                        qpacktable_entries(Tbl),
-                                                        qpacktable_size(Tbl),
-                                                        qpacktable_dropped_count(Tbl),
+                                                        qpacktable_entries(Tbl1),
+                                                        qpacktable_size(Tbl1),
+                                                        qpacktable_dropped_count(Tbl1),
                                                         EvLim,
                                                         al_wrap((Cap - Esz))
                                                     );
@@ -2134,18 +2376,18 @@ enc_field_dyn(Tbl, Base, Name, Value, UseHuff, CanBlock, MaxAbs, MinAbs) ->
                                 false -> nil
                             end,
                             case (not al_truthy(SafeIns)) of
-                                true -> [Tbl | ["" | al_cons(Lit, Mm)]];
+                                true -> [Tbl1 | ["" | al_cons(Lit, Mm)]];
                                 false ->
                                     Dni = case (Sni >= 0) of
                                         true -> -1;
-                                        false -> qpack_table_find(Tbl, Name, "", nil)
+                                        false -> qpack_table_find(Tbl1, Name, "", nil)
                                     end,
                                     Inst = case (Sni >= 0) of
                                         true -> qpack_enc_insert_name_ref(true, Sni, Value, UseHuff, Ht);
                                         false -> case (Dni >= 0) of
                                             true -> qpack_enc_insert_name_ref(
                                                 nil,
-                                                al_wrap((al_wrap((qpacktable_insert_count(Tbl) - 1)) - Dni)),
+                                                al_wrap((al_wrap((qpacktable_insert_count(Tbl1) - 1)) - Dni)),
                                                 Value,
                                                 UseHuff,
                                                 Ht
@@ -2153,9 +2395,9 @@ enc_field_dyn(Tbl, Base, Name, Value, UseHuff, CanBlock, MaxAbs, MinAbs) ->
                                             false -> qpack_enc_insert_literal(Name, Value, UseHuff, Ht)
                                         end
                                     end,
-                                    T2 = qpack_table_insert(Tbl, Name, Value),
+                                    T2 = qpack_table_insert(Tbl1, Name, Value),
                                     case (T2 =:= nil orelse T2 =:= []) of
-                                        true -> [Tbl | ["" | al_cons(Lit, Mm)]];
+                                        true -> [Tbl1 | ["" | al_cons(Lit, Mm)]];
                                         false -> case (not al_truthy(CanBlock)) of
                                             true -> [T2 | [Inst | al_cons(Lit, Mm)]];
                                             false -> Nabs = al_wrap((qpacktable_insert_count(T2) - 1)),

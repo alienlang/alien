@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 75 fns, 8 structs | 0 effectful]
+// [Alien pure view (cpp) | 77 fns, 8 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -229,6 +229,7 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
     return out;
   } else { (void)x; return R{}; }
 }
+template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
   using R2 = std::decay_t<std::invoke_result_t<F2>>;
@@ -594,10 +595,11 @@ struct HpackCtx {
   std::unordered_map<std::string, int64_t> static_names;
   std::unordered_map<std::string, int64_t> by_name;
   std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair;
+  bool indexed;
 };
 
-[[nodiscard]] inline HpackCtx make_hpackctx(std::unordered_map<int64_t, std::pair<std::string, std::string>> table, int64_t tail, int64_t head, int64_t size, int64_t max_size, int64_t proto_max_size, AlBox<H2HuffTable> huff, int64_t pending_upd, std::unordered_map<std::string, int64_t> static_names, std::unordered_map<std::string, int64_t> by_name, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair) {
-  return HpackCtx{std::move(table), std::move(tail), std::move(head), std::move(size), std::move(max_size), std::move(proto_max_size), std::move(huff), std::move(pending_upd), std::move(static_names), std::move(by_name), std::move(by_pair)};
+[[nodiscard]] inline HpackCtx make_hpackctx(std::unordered_map<int64_t, std::pair<std::string, std::string>> table, int64_t tail, int64_t head, int64_t size, int64_t max_size, int64_t proto_max_size, AlBox<H2HuffTable> huff, int64_t pending_upd, std::unordered_map<std::string, int64_t> static_names, std::unordered_map<std::string, int64_t> by_name, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> by_pair, bool indexed) {
+  return HpackCtx{std::move(table), std::move(tail), std::move(head), std::move(size), std::move(max_size), std::move(proto_max_size), std::move(huff), std::move(pending_upd), std::move(static_names), std::move(by_name), std::move(by_pair), std::move(indexed)};
 }
 
 /// Internal result of decoding an HPACK header block (mirrors HpackDecodeRes).
@@ -1944,7 +1946,8 @@ struct HuffTrieAcc;
     int64_t{-1},
     hpack_index_names(int64_t{61}, {}),
     AlMap{},
-    AlMap{}
+    AlMap{},
+    nullptr
   );
 }
 
@@ -2007,7 +2010,8 @@ struct HuffTrieAcc;
     ctx.pending_upd,
     ctx.static_names,
     bn,
-    bp
+    bp,
+    ctx.indexed
   );
 }
 
@@ -2030,18 +2034,42 @@ struct HuffTrieAcc;
     pend,
     ctx.static_names,
     bn,
-    bp
+    bp,
+    ctx.indexed
   );
 }
 
+/// Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path).
+// local
+[[nodiscard]] std::pair<std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>> hpack_reindex(std::unordered_map<int64_t, std::pair<std::string, std::string>> tbl, int64_t seq, int64_t head, std::unordered_map<std::string, int64_t> bn, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> bp) {
+  if (seq >= head) {
+    return std::pair<std::unordered_map<std::string, int64_t>, std::unordered_map<std::string, std::unordered_map<std::string, int64_t>>>{bn, bp};
+  } else {
+    const auto e = al_get(tbl, seq);
+    const auto nm = al_head(e);
+    const auto vl = al_tail(e);
+    const auto vm = al_if(al_has(bp, nm), [&]() { return al_get(bp, nm); }, [&]() { return AlMap{}; });
+    return hpack_reindex(
+      tbl,
+      al_fx_add(seq, int64_t{1}),
+      head,
+      al_put(bn, nm, seq),
+      al_put(bp, nm, al_put(vm, vl, seq))
+    );
+  }
+}
+
 /// Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
-/// idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+/// maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
+/// already-indexed contexts update incrementally without rebuilding.
 // local
 [[nodiscard]] HpackCtx hpack_insert(HpackCtx ctx, std::string name, std::string val, bool idx) {
   const auto esz = hpack_entry_size(name, val);
   const auto msz = ctx.max_size;
   const auto pmsz = ctx.proto_max_size;
   const auto ht = ctx.huff;
+  const auto was_idx = ctx.indexed;
+  const auto maint = al_or(idx, [&]() -> AlVal { return was_idx; });
   if (esz > msz) {
     return make_hpackctx(
       AlMap{},
@@ -2054,19 +2082,24 @@ struct HuffTrieAcc;
       ctx.pending_upd,
       ctx.static_names,
       AlMap{},
-      AlMap{}
+      AlMap{},
+      was_idx
     );
   } else {
     const auto [tbl, bn, bp, tail, head, sz] = hpack_evict(
       ctx.table,
-      ctx.by_name,
-      ctx.by_pair,
+      al_if(al_truthy(was_idx), [&]() { return ctx.by_name; }, [&]() { return AlMap{}; }),
+      al_if(al_truthy(was_idx), [&]() { return ctx.by_pair; }, [&]() { return AlMap{}; }),
       ctx.tail,
       ctx.head,
       ctx.size,
       al_fx_sub(msz, esz)
     );
-    const auto bp1 = al_if(idx, [&]() { return al_put(bp, name, al_put(al_if(al_has(bp, name), [&]() { return al_get(bp, name); }, [&]() { return AlMap{}; }), val, head)); }, [&]() { return bp; });
+    const auto rebuilt = al_if((idx && (!al_truthy(was_idx)) && (tail < head)), [&]() { return hpack_reindex(tbl, tail, head, {}, {}); }, [&]() { return al_cons(bn, bp); });
+    const auto bn0 = al_head(rebuilt);
+    const auto bp0 = al_tail(rebuilt);
+    const auto bn1 = al_if(al_truthy(maint), [&]() { return al_put(bn0, name, head); }, [&]() { return AlMap{}; });
+    const auto bp1 = al_if(al_truthy(maint), [&]() { return al_put(bp0, name, al_put(al_if(al_has(bp0, name), [&]() { return al_get(bp0, name); }, [&]() { return AlMap{}; }), val, head)); }, [&]() { return AlMap{}; });
     return make_hpackctx(
       al_put(tbl, head, al_cons(name, val)),
       tail,
@@ -2077,8 +2110,9 @@ struct HuffTrieAcc;
       ht,
       ctx.pending_upd,
       ctx.static_names,
-      al_if(idx, [&]() { return al_put(bn, name, head); }, [&]() { return bn; }),
-      bp1
+      bn1,
+      bp1,
+      maint
     );
   }
 }
@@ -2119,33 +2153,61 @@ struct HuffTrieAcc;
   }
 }
 
-/// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
+/// Rebuild reverse lookup maps once in O(N) when encoder-side lookup first touches an unindexed context.
 // local
-[[nodiscard]] std::pair<int64_t, bool> hpack_find_dynamic(HpackCtx ctx, std::string name, std::string val, int64_t first) {
-  const auto head1 = al_fx_sub(ctx.head, int64_t{1});
-  const auto bp = ctx.by_pair;
+[[nodiscard]] HpackCtx hpack_ensure_indexed(HpackCtx ctx) {
+  if (al_truthy(ctx.indexed)) {
+    return ctx;
+  } else {
+    const auto tail = ctx.tail;
+    const auto head = ctx.head;
+    const auto rebuilt = al_if((tail < head), [&]() { return hpack_reindex(ctx.table, tail, head, {}, {}); }, [&]() { return al_cons(AlMap{}, AlMap{}); });
+    return make_hpackctx(
+      ctx.table,
+      tail,
+      head,
+      ctx.size,
+      ctx.max_size,
+      ctx.proto_max_size,
+      ctx.huff,
+      ctx.pending_upd,
+      ctx.static_names,
+      al_head(rebuilt),
+      al_tail(rebuilt),
+      true
+    );
+  }
+}
+
+/// Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
+/// rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
+// local
+[[nodiscard]] std::tuple<int64_t, bool, HpackCtx> hpack_find_dynamic(HpackCtx ctx, std::string name, std::string val, int64_t first) {
+  const auto ctx1 = hpack_ensure_indexed(ctx);
+  const auto head1 = al_fx_sub(ctx1.head, int64_t{1});
+  const auto bp = ctx1.by_pair;
   const auto pseq = al_if(al_has(bp, name), [&]() { return al_map_get_or(al_get(bp, name), val, int64_t{-1}); }, [&]() { return int64_t{-1}; });
   if (pseq >= int64_t{0}) {
-    return std::pair<int64_t, bool>{al_fx_add(int64_t{62}, al_fx_sub(head1, pseq)), true};
+    return std::make_tuple(al_fx_add(int64_t{62}, al_fx_sub(head1, pseq)), true, ctx1);
   } else if (first > int64_t{0}) {
-    return std::pair<int64_t, bool>{first, nullptr};
+    return std::make_tuple(first, false, ctx1);
   } else {
-    const auto nseq = al_map_get_or(ctx.by_name, name, int64_t{-1});
+    const auto nseq = al_map_get_or(ctx1.by_name, name, int64_t{-1});
     if (nseq >= int64_t{0}) {
-      return std::pair<int64_t, bool>{al_fx_add(int64_t{62}, al_fx_sub(head1, nseq)), nullptr};
+      return std::make_tuple(al_fx_add(int64_t{62}, al_fx_sub(head1, nseq)), false, ctx1);
     } else {
-      return std::pair<int64_t, bool>{int64_t{0}, nullptr};
+      return std::make_tuple(int64_t{0}, false, ctx1);
     }
   }
 }
 
-/// Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
+/// Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx).
 // local
-[[nodiscard]] std::pair<int64_t, bool> hpack_find(HpackCtx ctx, std::string name, std::string val) {
+[[nodiscard]] std::tuple<int64_t, bool, HpackCtx> hpack_find(HpackCtx ctx, std::string name, std::string val) {
   const auto first = al_map_get_or(ctx.static_names, name, int64_t{0});
   const auto exact = al_if((first == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return hpack_static_exact(name, val, first); });
   if (exact > int64_t{0}) {
-    return std::pair<int64_t, bool>{exact, true};
+    return std::make_tuple(exact, true, ctx);
   } else {
     return hpack_find_dynamic(ctx, name, val, first);
   }
@@ -2162,7 +2224,7 @@ struct HuffTrieAcc;
   }
 }
 
-/// Encode header list sequentially, threading updated HpackCtx.
+/// Encode header list sequentially, threading updated (and indexed) HpackCtx.
 // local
 [[nodiscard]] std::pair<std::string, HpackCtx> hpack_encode_loop(HpackCtx ctx, std::vector<std::pair<std::string, std::string>> hdrs, bool use_huffman, std::vector<std::string> acc) {
   if (al_list_empty(hdrs)) {
@@ -2171,13 +2233,11 @@ struct HuffTrieAcc;
     const auto h = al_head(hdrs);
     const auto name = al_head(h);
     const auto val = al_tail(h);
-    const auto found = hpack_find(ctx, name, val);
-    const auto idx = al_head(found);
-    const auto exact = al_tail(found);
     const auto ht = ctx.huff;
+    const auto [idx, exact, ctx0] = hpack_find(ctx, name, val);
     if (al_truthy(exact)) {
       const auto wire = acr_h2_hpack_int_encode(idx, int64_t{128}, int64_t{7});
-      return hpack_encode_loop(ctx, al_tail(hdrs), use_huffman, al_cons(wire, acc));
+      return hpack_encode_loop(ctx0, al_tail(hdrs), use_huffman, al_cons(wire, acc));
     } else if (idx > int64_t{0}) {
       const auto chunks = hpack_encode_str(
         ht,
@@ -2185,12 +2245,12 @@ struct HuffTrieAcc;
         use_huffman,
         al_cons(acr_h2_hpack_int_encode(idx, int64_t{64}, int64_t{6}), acc)
       );
-      const auto ctx1 = hpack_insert(ctx, name, val, true);
+      const auto ctx1 = hpack_insert(ctx0, name, val, true);
       return hpack_encode_loop(ctx1, al_tail(hdrs), use_huffman, chunks);
     } else {
       const auto name_chunks = hpack_encode_str(ht, name, use_huffman, al_cons(al_bytes_byte(int64_t{64}), acc));
       const auto chunks = hpack_encode_str(ht, val, use_huffman, name_chunks);
-      const auto ctx1 = hpack_insert(ctx, name, val, true);
+      const auto ctx1 = hpack_insert(ctx0, name, val, true);
       return hpack_encode_loop(ctx1, al_tail(hdrs), use_huffman, chunks);
     }
   }
@@ -2213,7 +2273,8 @@ struct HuffTrieAcc;
       int64_t{-1},
       ctx.static_names,
       ctx.by_name,
-      ctx.by_pair
+      ctx.by_pair,
+      ctx.indexed
     );
     return hpack_encode_loop(
       ctx1,
