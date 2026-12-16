@@ -19,7 +19,7 @@
           site-pool-new site-pool-count site-pool-close-all
           net-live-aosn1-backend-id net-live-aosn1-check-host-ip
           net-live-anet2-dns-answers-ok
-          net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
+          net-live-accept-header net-live-tls-cache-accept net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
           net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
           net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
           net-live-fetch-verified
@@ -534,11 +534,19 @@
     (put (put (put (put (put opts 'client-cert-pem "") 'client-key-pem "") 'client-cert-der "") 'client-key "") 'session-ticket ""))
 
   ;; Scope HTTPS HTTP-cache entries by the active TLS trust policy so cache hits/304 cannot cross pins or CA bundles.
-  (def- tls-cache-accept ((sid i64) (acc str) (opts (map sym str))) -> str
+  ;; Uses length-prefixed NUL-delimited fields so neither ASCII "0" nor raw 0x00 bytes in pin/DER can cause collisions.
+  (def net-live-tls-cache-accept ((sid i64) (acc str) (opts (map sym str))) -> str
     (if (not (= sid (vs/SCHEME-HTTPS)))
       acc
-      (let ((tag (sha256 (cat (get-or opts 'pin "") "\0" (get-or opts 'ca-pem "") "\0"
-                              (get-or opts 'client-cert-pem "") "\0" (get-or opts 'client-cert-der "")))))
+      (let* ((pin (get-or opts 'pin ""))
+             (ca (get-or opts 'ca-pem ""))
+             (cp (get-or opts 'client-cert-pem ""))
+             (cd (get-or opts 'client-cert-der ""))
+             (nul (bytes-byte 0))
+             (tag (sha256 (cat (str (len pin)) ":" pin nul
+                               (str (len ca)) ":" ca nul
+                               (str (len cp)) ":" cp nul
+                               (str (len cd)) ":" cd))))
         (cat acc "|tls:" tag))))
 
   ;; Close the latest TLS connection carried inside an HttpReadEx source on best effort.
@@ -679,7 +687,7 @@
           (res/Err "ERR_TLS_PIN: HTTPS live fetch requires 32-byte 'pin or 'ca-pem (insecure-skip-verify forbidden)"))
          (t
           (let* ((acc (live-accept-header))
-                 (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc (tls-opts-from-pin pinned-tls-pub)))
+                 (cache-acc (net-live-tls-cache-accept (u/safeurl-scheme-id su) acc (tls-opts-from-pin pinned-tls-pub)))
                  (canon (u/safeurl-canonical su))
                  (hit (nc/http-cache-lookup cache top-origin canon cache-acc now-ms)))
             (if (not (null hit))
@@ -1158,7 +1166,7 @@
             (let* ((send-creds? (cors/cors-send-credentials? req-origin targ creds-mode))
                    (eff-tls-opts (if send-creds? tls-opts (tls-opts-without-creds tls-opts)))
                    (acc (live-accept-header))
-                   (cache-acc (tls-cache-accept (u/safeurl-scheme-id su) acc eff-tls-opts))
+                   (cache-acc (net-live-tls-cache-accept (u/safeurl-scheme-id su) acc eff-tls-opts))
                    (canon (u/safeurl-canonical su))
                    (cond-ps (nc/http-cache-conditional-headers cache req-origin canon cache-acc))
                    (eh0 (pairs-to-hdr-map cond-ps (map)))

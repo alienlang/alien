@@ -184,7 +184,8 @@
       (let ((b (byte s i)))
         (if (and (fx= b 92) (fx< (fx+ i 1) end))
           (let* ((nx (byte s (fx+ i 1)))
-                 (out (cond ((fx= nx 110) 10) ((fx= nx 116) 9) ((fx= nx 114) 13) (t nx))))
+                 (out (cond ((fx= nx 110) 10) ((fx= nx 116) 9) ((fx= nx 114) 13)
+                            ((fx= nx 98) 8) ((fx= nx 102) 12) ((fx= nx 118) 11) ((fx= nx 48) 0) (t nx))))
             (unescape-js-str s (fx+ i 2) end (strbuf-push-byte! sb out)))
           (unescape-js-str s (fx+ i 1) end (strbuf-push-byte! sb b))))))
 
