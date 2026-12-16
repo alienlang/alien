@@ -4029,11 +4029,11 @@ function xaBeX64CompactRawFrameEx(ir, airFn, fr, noguardP, hasFpGetP, sysvSelfOk
   const res = (
     ((ir1 === null) ||
       al_truthy(hasFpGetP) ||
-      (xaBeX64FrTier2OutBytes(fr) > 0n) ||
-      al_truthy(xaBeX64Tier2InP(airFn)) ||
       al_truthy(xaBeX64FrCountedP(fr)) ||
       al_truthy(xaBeX64FrFramelessP(fr)) ||
-      (al_truthy(isRtFn) && (!al_truthy(rawOk))))
+      (xaBeX64FrTier2OutBytes(fr) > 0n) ||
+      (al_truthy(isRtFn) && (!al_truthy(rawOk))) ||
+      al_truthy(xaBeX64Tier2InP(airFn)))
       ? ir1
       : (() => {
         const sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, new Map()), null, null, null, null, 0n);
@@ -7304,7 +7304,8 @@ function xaBeX64AvxRewriteIr(xs, irAll, prevLblP, blks, nb, lblToBid, liveInM, r
 function xaBeX64Avx2VecWrap(pair, airFn, fr) {
   const ir = head(pair);
   const cmod = tail(pair);
-  if ((!(al_truthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod))))) {
+  if (((!(al_truthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) ||
+    (!(al_truthy(xaBeX64AvxHasSblkLoopP(ir, null, 0n, null)))))) {
     return pair;
   } else {
     const refM = xaBeX64CollectRefLbls(ir, new Map());

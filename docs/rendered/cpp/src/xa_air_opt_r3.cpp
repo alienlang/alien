@@ -2480,7 +2480,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto f4s = al_if(al_eq(f4, f3u), [&]() { return f4; }, [&]() { return xa_air_opt_r1_sar3_fn_ex(f4, true); });
     const auto f5 = al_if(al_truthy(sz_p), [&]() { return f4s; }, [&]() { return xa_air_opt_r3_ml_loop_fn(f4s); });
     const auto f5b = xa_air_opt_r4_post_fn(f5);
-    const auto f6 = xa_air_opt_r3_order_latch_fn(f5b);
+    const auto f6a = xa_air_opt_r3_order_latch_fn(f5b);
+    const auto f6 = xa_air_r8_sink_call_addk_fn(f6a);
     if (al_eq(f6, fn)) {
       return fn;
     } else {
@@ -7715,7 +7716,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-// local
 [[nodiscard]] AlVal xa_air_r3wg_dom_set(std::vector<AlVal> blocks, [[maybe_unused]] int64_t b, int64_t nb, int64_t b0, auto idom, auto inst_tgts, auto acc, int64_t n) {
   const auto r = xa_air_r3wg_dom_dfs(
     blocks,
@@ -7734,7 +7734,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-// local
 [[nodiscard]] AlVal xa_air_r3wg_dset(auto bids, int64_t b0, int64_t sp, auto blocks, auto dset, auto bset_n) {
   if (al_is_null(bids)) {
     return al_cons(dset, bset_n);
@@ -9958,7 +9957,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-// local
 [[nodiscard]] AlVal xa_air_r3ml_mark_cold(std::vector<AlVal> blocks, int64_t b, int64_t nb, int64_t h, auto flag, int64_t pre, auto npre, auto dset, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));

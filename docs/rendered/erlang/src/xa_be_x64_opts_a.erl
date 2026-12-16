@@ -3150,11 +3150,11 @@ xa_be_x64_compact_raw_frame_ex(Ir, AirFn, Fr, NoguardP, HasFpGetP, SysvSelfOkP) 
     end,
     Res = case ((Ir1 =:= nil orelse Ir1 =:= []) orelse
         al_truthy(HasFpGetP) orelse
-        (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
-        al_truthy(xa_be_x64_tier2_in_p(AirFn)) orelse
         al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
-        (al_truthy(IsRtFn) andalso (not al_truthy(RawOk)))) of
+        (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
+        (al_truthy(IsRtFn) andalso (not al_truthy(RawOk))) orelse
+        al_truthy(xa_be_x64_tier2_in_p(AirFn))) of
         true -> Ir1;
         false ->
             Sc = xa_be_x64_crf_scan(Ir1, xa_be_x64_crf_lbls(Ir1, #{}), nil, nil, nil, nil, 0),
@@ -6906,7 +6906,8 @@ xa_be_x64_avx_rewrite_ir(Xs, IrAll, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMa
 xa_be_x64_avx2_vec_wrap(Pair, AirFn, Fr) ->
     Ir = al_car(Pair),
     Cmod = al_cdr(Pair),
-    case (not al_truthy(xa_be_x64_avx_fn_ok_p(Ir, AirFn, Fr, Cmod))) of
+    case ((not al_truthy(xa_be_x64_avx_fn_ok_p(Ir, AirFn, Fr, Cmod))) orelse
+        (not al_truthy(xa_be_x64_avx_has_sblk_loop_p(Ir, nil, 0, nil)))) of
         true -> Pair;
         false ->
             RefM = xa_be_x64_collect_ref_lbls(Ir, #{}),

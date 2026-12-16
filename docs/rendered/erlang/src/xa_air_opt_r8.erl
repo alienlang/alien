@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 211 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_r22_fn/1, xa_air_r1_collect_lt/11, xa_air_r1_lt_ok_p/9, xa_air_r1_any_dom_s3/6, xa_air_opt_lv_lin_mul/4, xa_air_opt_lv_lin_mul_root/3, xa_air_opt_lv_match_sdiv/2, xa_air_opt_lv_match_fdiv/2, xa_air_opt_lv_match_fmod/3, xa_air_opt_lv_i32_unwrap/1, xa_air_opt_lv_i32_get_iv/2, xa_air_opt_lv_i32_lnames/3, xa_air_opt_lv_sv_small_div/7, xa_air_opt_r8_memloop_fn/1, xa_air_opt_r8_fold_idx_mem_fn/1, xa_air_opt_r8_constprop_index/1, xa_air_opt_r8_constprop_mod/2, xa_air_opt_r8_sink_extract_fn/1, xa_air_opt_r8_cold_ret_fn/1, xa_air_opt_r8_ifconv_inc_fn/1, xa_air_rt_s_sum_atom/2, xa_air_rt_s_sum_atom_p/1, xa_air_rt_s_sum_parts/1, xa_air_rt_s_sum_atoms_for/3, xa_air_rt_s_sum_noovf_p/3, xa_air_rt_s_prop_sum_lb/3, xa_air_rt_s_sum_inbounds_p/5, xa_air_rt_s_lin_sum_atom/2, xa_air_rt_s_post_cmp_sums/3, xa_air_rt_s_elim_sums/2, xa_air_rt_s_sum_has_p/2, xa_air_rt_s_sum3_after_while/5, xa_air_rt_s_while_nonzero_trip/4, xa_air_dt_unsafe_p/3, xa_air_opt_dedup_traps_fn/1]).
+-export([xa_air_opt_r22_fn/1, xa_air_r1_collect_lt/11, xa_air_r1_lt_ok_p/9, xa_air_r1_any_dom_s3/6, xa_air_opt_lv_lin_mul/4, xa_air_opt_lv_lin_mul_root/3, xa_air_opt_lv_match_sdiv/2, xa_air_opt_lv_match_fdiv/2, xa_air_opt_lv_match_fmod/3, xa_air_opt_lv_i32_unwrap/1, xa_air_opt_lv_i32_get_iv/2, xa_air_opt_lv_i32_lnames/3, xa_air_opt_lv_sv_small_div/7, xa_air_opt_r8_memloop_fn/1, xa_air_opt_r8_fold_idx_mem_fn/1, xa_air_opt_r8_constprop_index/1, xa_air_opt_r8_constprop_mod/2, xa_air_opt_r8_sink_extract_fn/1, xa_air_opt_r8_cold_ret_fn/1, xa_air_opt_r8_ifconv_inc_fn/1, xa_air_rt_s_sum_atom/2, xa_air_rt_s_sum_atom_p/1, xa_air_rt_s_sum_parts/1, xa_air_rt_s_sum_atoms_for/3, xa_air_rt_s_sum_noovf_p/3, xa_air_rt_s_prop_sum_lb/3, xa_air_rt_s_sum_inbounds_p/5, xa_air_rt_s_lin_sum_atom/2, xa_air_rt_s_post_cmp_sums/3, xa_air_rt_s_elim_sums/2, xa_air_rt_s_sum_has_p/2, xa_air_rt_s_sum3_after_while/5, xa_air_rt_s_while_nonzero_trip/4, xa_air_dt_unsafe_p/3, xa_air_opt_dedup_traps_fn/1, xa_air_r8_mk/4, xa_air_r8_opstr/1, xa_air_r8_load3_var/2, xa_air_r8_term_edges/4, xa_air_r8_ren_blk/6, xa_air_r8_emit_zand/5, xa_air_r8_fresh_n/5, xa_air_r8_loop_ctx/4, xa_air_r8_hdr_dset/4, xa_air_kd_sec_backs/7, xa_air_opt_kd_sec_bounds/9, xa_air_kd_has_self_tc_p/4, xa_air_kd_param_rng_fact/2, xa_air_kd_merge_b0_seed/2, xa_air_kd_build_mod8_m/5, xa_air_kd_stamp_hdr_rngs/4]).
 
 %% Seed `s61-m` with every `i64` param whose `(range lo hi)` fact lies inside signed 61-bit `[-2^60, 2^60-1]`.
 % local
@@ -2337,22 +2337,21 @@ xa_r8ml_addr(Op, Args, Iv, LdefM) ->
                     Aa = xa_air_inst_args(Ai),
                     case (not (al_str(xa_air_inst_op(Ai)) =:= "l.add")) of
                         true -> nil;
-                        false ->
-                            case ((xa_air_v_op_tag(al_nth(0, Aa)) =:= var) andalso
-                                (xa_air_v_op_arg1(al_nth(0, Aa)) =:= Iv) andalso
-                                (xa_air_v_op_tag(al_nth(1, Aa)) =:= 'imm-i') andalso
-                                (xa_air_v_op_arg1(al_nth(1, Aa)) >= 0) andalso
-                                (xa_air_v_op_arg1(al_nth(1, Aa)) =< 65536)) of
-                                true -> al_cons(Bp_1, xa_air_v_op_arg1(al_nth(1, Aa)));
-                                false -> case ((xa_air_v_op_tag(al_nth(1, Aa)) =:= var) andalso
-                                    (xa_air_v_op_arg1(al_nth(1, Aa)) =:= Iv) andalso
-                                    (xa_air_v_op_tag(al_nth(0, Aa)) =:= 'imm-i') andalso
-                                    (xa_air_v_op_arg1(al_nth(0, Aa)) >= 0) andalso
-                                    (xa_air_v_op_arg1(al_nth(0, Aa)) =< 65536)) of
-                                    true -> al_cons(Bp_1, xa_air_v_op_arg1(al_nth(0, Aa)));
-                                    false -> nil
-                                end
+                        false -> case ((xa_air_v_op_tag(al_nth(0, Aa)) =:= var) andalso
+                            (xa_air_v_op_arg1(al_nth(0, Aa)) =:= Iv) andalso
+                            (xa_air_v_op_tag(al_nth(1, Aa)) =:= 'imm-i') andalso
+                            (xa_air_v_op_arg1(al_nth(1, Aa)) >= 0) andalso
+                            (xa_air_v_op_arg1(al_nth(1, Aa)) =< 65536)) of
+                            true -> al_cons(Bp_1, xa_air_v_op_arg1(al_nth(1, Aa)));
+                            false -> case ((xa_air_v_op_tag(al_nth(1, Aa)) =:= var) andalso
+                                (xa_air_v_op_arg1(al_nth(1, Aa)) =:= Iv) andalso
+                                (xa_air_v_op_tag(al_nth(0, Aa)) =:= 'imm-i') andalso
+                                (xa_air_v_op_arg1(al_nth(0, Aa)) >= 0) andalso
+                                (xa_air_v_op_arg1(al_nth(0, Aa)) =< 65536)) of
+                                true -> al_cons(Bp_1, xa_air_v_op_arg1(al_nth(0, Aa)));
+                                false -> nil
                             end
+                        end
                     end;
                     false -> case ((xa_air_v_op_tag(Bp_1) =:= var) andalso
                         (xa_air_v_op_tag(Of) =:= 'imm-i') andalso
@@ -3710,11 +3709,10 @@ xa_r8ml_has_zero_entry_p(Blocks, I, N, SkipNm, HqNm) ->
             Tm = xa_air_blk_term(Blk),
             case ((xa_air_blk_name(Blk) =:= SkipNm) orelse (Tm =:= nil orelse Tm =:= [])) of
                 true -> xa_r8ml_has_zero_entry_p(Blocks, al_wrap((I + 1)), N, SkipNm, HqNm);
-                false ->
-                    case al_truthy(xa_r8ml_args_has_zero_ref_p(xa_air_term_args(Tm), HqNm)) of
-                        true -> true;
-                        false -> xa_r8ml_has_zero_entry_p(Blocks, al_wrap((I + 1)), N, SkipNm, HqNm)
-                    end
+                false -> case al_truthy(xa_r8ml_args_has_zero_ref_p(xa_air_term_args(Tm), HqNm)) of
+                    true -> true;
+                    false -> xa_r8ml_has_zero_entry_p(Blocks, al_wrap((I + 1)), N, SkipNm, HqNm)
+                end
             end
     end.
 
@@ -3939,7 +3937,7 @@ xa_r8ml_scz_apply(Fn, Blocks, AlI, ViI, CzI) ->
                 xa_air_blk_attrs(Al)
             ),
             Nvis = xa_r8ml_scz_merge_vi(Vis, 0, al_wrap((Nv - 2)), Zis, 0, Nz, LdH, StH, #{}, nil),
-            Nvi = xa_air_mk_blk(
+            _Th1 = xa_air_mk_blk(
                 xa_air_blk_id(Vi),
                 xa_air_blk_name(Vi),
                 xa_air_blk_params(Vi),
@@ -3947,8 +3945,9 @@ xa_r8ml_scz_apply(Fn, Blocks, AlI, ViI, CzI) ->
                 xa_air_blk_term(Cz),
                 xa_air_blk_attrs(Vi)
             ),
-            B1 = vec_set(vec_set(Blocks, AlI, Nal), ViI, Nvi),
-            xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(Fn, B1))
+            _Th2 = vec_set(vec_set(Blocks, AlI, Nal), ViI, _Th1),
+            _Th3 = xa_air_opt_rebuild_fn(Fn, _Th2),
+            xa_air_opt_l_fn_core(_Th3)
     end.
 
 %% Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
@@ -4598,17 +4597,15 @@ xa_r8cp_key(Cnm, Pairs, Acc) ->
 xa_r8cp_subst_map(Ps, K, Pairs, M) ->
     case ((Ps =:= nil orelse Ps =:= []) orelse (Pairs =:= nil orelse Pairs =:= [])) of
         true -> M;
-        false ->
-            case (K =:= al_car(al_car(Pairs))) of
-                true ->
-                    xa_r8cp_subst_map(
-                        al_cdr(Ps),
-                        al_wrap((K + 1)),
-                        al_cdr(Pairs),
-                        al_put(M, xa_air_v_param_name(al_car(Ps)), ['imm-i', al_cdr(al_car(Pairs))])
-                    );
-                false -> xa_r8cp_subst_map(al_cdr(Ps), al_wrap((K + 1)), Pairs, M)
-            end
+        false -> case (K =:= al_car(al_car(Pairs))) of
+            true -> xa_r8cp_subst_map(
+                al_cdr(Ps),
+                al_wrap((K + 1)),
+                al_cdr(Pairs),
+                al_put(M, xa_air_v_param_name(al_car(Ps)), ['imm-i', al_cdr(al_car(Pairs))])
+            );
+            false -> xa_r8cp_subst_map(al_cdr(Ps), al_wrap((K + 1)), Pairs, M)
+        end
     end.
 
 %% Substitute constant parameters across all instructions and terminators of `blocks[b..nb)`.
@@ -6508,6 +6505,849 @@ xa_air_opt_dedup_traps_fn(Fn) ->
             end
     end.
 
+%% Construct a single-dst AIR instruction with no facts/src/attrs.
+xa_air_r8_mk(Vn, Ty, Op, Args) ->
+    xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, nil, nil).
+
+%% Return the string opcode of `ins` without allocating when already a string.
+xa_air_r8_opstr(Ins) ->
+    O = xa_air_inst_op(Ins),
+    case is_list(O) of
+        true -> O;
+        false -> al_str(O)
+    end.
+
+%% Return base var name when `ins` is `(l.load (type i64) (var v) (i 3))` (`no-fa` also requires null facts & 1 dst), else nil.
+xa_air_r8_load3_var(Ins, NoFa) ->
+    As = xa_air_inst_args(Ins),
+    Ds = xa_air_inst_dsts(Ins),
+    case ((xa_air_r8_opstr(Ins) =:= "l.load") andalso
+        (xa_list_len(As) =:= 3) andalso
+        al_null(xa_air_inst_attrs(Ins)) andalso
+        ((not al_truthy(NoFa)) orelse
+            (al_null(xa_air_inst_facts(Ins)) andalso
+                (is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)))) andalso
+        (xa_air_v_op_tag(al_nth(0, As)) =:= 'imm-type') andalso
+        (al_str(xa_air_v_op_arg1(al_nth(0, As))) =:= "i64") andalso
+        (xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
+        (al_nth(2, As) =:= ['imm-i', 3])) of
+        true -> xa_air_v_op_arg1(al_nth(1, As));
+        false -> nil
+    end.
+
+%% Collect terminator edge arg lists targeting `hnm` (tagged `(pb . eargs)` when `pb >= 0`, else bare `eargs`).
+% -spec xa_air_r8_term_edges(any(), any(), integer(), any()) -> any().
+xa_air_r8_term_edges(Ops, Hnm, Pb, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            Tg = xa_air_v_op_tag(O),
+            case ((Tg =:= 'blk-ref') andalso (al_str(xa_air_v_op_arg1(O)) =:= Hnm)) of
+                true -> Ea = xa_air_v_op_arg2(O),
+                xa_air_r8_term_edges(
+                    al_cdr(Ops),
+                    Hnm,
+                    Pb,
+                    al_cons(case (Pb >= 0) of
+                        true -> al_cons(Pb, Ea);
+                        false -> Ea
+                    end, Acc)
+                );
+                false -> case (Tg =:= 'sw-arm') of
+                    true -> xa_air_r8_term_edges(al_cons(al_nth(2, O), al_cdr(Ops)), Hnm, Pb, Acc);
+                    false -> xa_air_r8_term_edges(al_cdr(Ops), Hnm, Pb, Acc)
+                end
+            end
+    end.
+
+%% Rename `blk` with pre-folded instructions `iv1`, suffix `sfx`, and attributes `nat`.
+xa_air_r8_ren_blk(Blk, Iv1, Vren, BsetN, Sfx, Nat) ->
+    Nis = xa_air_r2u_ren_insts(Iv1, 0, al_len(Iv1), Vren, BsetN, "", "", Sfx, nil),
+    Nps = xa_air_r2u_ren_dsts(xa_air_blk_params(Blk), Vren, nil),
+    Tm = xa_air_blk_term(Blk),
+    Ntm = case (Tm =:= nil orelse Tm =:= []) of
+        true -> nil;
+        false ->
+            xa_air_mk_term(
+                xa_air_term_op(Tm),
+                xa_air_r2u_ren_ops(xa_air_term_args(Tm), Vren, BsetN, "", "", Sfx, nil),
+                xa_air_term_src(Tm),
+                xa_air_term_attrs(Tm)
+            )
+    end,
+    xa_air_mk_blk(-1, (al_str(xa_air_blk_name(Blk)) ++ Sfx), Nps, Nis, Ntm, Nat).
+
+%% Emit `z = l.zext i64 cvar; ok = l.and acc-ok z`, returning `(list okn next-id new-acc-is)`.
+% -spec xa_air_r8_emit_zand(any(), any(), integer(), any(), any()) -> any().
+xa_air_r8_emit_zand(Cvar, AccOk, Id, Vt, AccIs) ->
+    Fz = xa_air_opt_fresh_var("_cd_z", Id, Vt),
+    Zn = al_car(Fz),
+    Fa = xa_air_opt_fresh_var("_cd_a", al_cdr(Fz), Vt),
+    An = al_car(Fa),
+    [
+        An,
+        al_cdr(Fa),
+        [xa_air_r8_mk(An, "i64", "l.and", [[var, AccOk], [var, Zn]]) | al_cons(xa_air_r8_mk(Zn, "i64", "l.zext", [['imm-type', "i64"], [var, Cvar]]), AccIs)]
+    ].
+
+%% Allocate `n` fresh SSA names with prefix `pfx` against `vt`: returns `(names-list . next-id)`.
+% -spec xa_air_r8_fresh_n(integer(), any(), integer(), any(), any()) -> any().
+xa_air_r8_fresh_n(N, Pfx, Id, Vt, Acc) ->
+    case (N =< 0) of
+        true -> al_cons(lists:reverse(Acc), Id);
+        false ->
+            F = xa_air_opt_fresh_var(Pfx, Id, Vt),
+            xa_air_r8_fresh_n(al_wrap((N - 1)), Pfx, al_cdr(F), Vt, al_cons(al_car(F), Acc))
+    end.
+
+%% Build shared loop-analysis context `#(bi vt preds-m idom hm hdrs rn it def-m blocks nb pc)` for `r8us`/`r8cd`, else nil.
+% -spec xa_air_r8_loop_ctx(any(), list(), integer(), any()) -> any().
+xa_air_r8_loop_ctx(Fn, Blocks, Nb, NeedPc) ->
+    Bi = xa_air_fn_blkidx(Fn),
+    Vt = xa_air_fn_valtbl(Fn),
+    Pri = xa_air_opt_blks_pri(Blocks, Bi),
+    PredsM = al_nth(0, Pri),
+    Rpo = al_nth(1, Pri),
+    Idom = al_nth(2, Pri),
+    case ((not (xa_list_len(Rpo) =:= Nb)) orelse al_truthy(xa_air_opt_rpo_has_hcase_p(Rpo, Blocks))) of
+        true -> nil;
+        false ->
+            Hm = xa_air_opt_licm_backedges(Rpo, Blocks, Bi, Idom, #{}),
+            Hdrs = xa_air_opt_licm_headers(Rpo, Hm, nil),
+            case (Hdrs =:= nil orelse Hdrs =:= []) of
+                true -> nil;
+                false ->
+                    al_vec([
+                        Bi,
+                        Vt,
+                        PredsM,
+                        Idom,
+                        Hm,
+                        Hdrs,
+                        xa_air_opt_build_rpo_num(Rpo, 0, #{}),
+                        xa_air_dbp_inst_tgts_blks(Blocks, 0, Nb, #{}),
+                        al_nth(0, xa_air_r1_scan_blks(Blocks, 0, Nb, #{}, #{}, #{}, #{})),
+                        Blocks,
+                        Nb,
+                        case al_truthy(NeedPc) of
+                            true -> xa_air_opt_l_dp_pred_counts(Blocks, 0, Nb, Bi, #{});
+                            false -> nil
+                        end
+                    ])
+            end
+    end.
+
+%% Compute `(list body pre ptm dset)` for unvisited non-cold loop header `h > 0` with unique clean preheader, else nil.
+% -spec xa_air_r8_hdr_dset(integer(), list(), any(), integer()) -> any().
+xa_air_r8_hdr_dset(H, Cx, Flag, MaxD) ->
+    Blocks = al_at(Cx, 9),
+    Hat = xa_air_blk_attrs(al_at(Blocks, H)),
+    case ((H =< 0) orelse
+        al_truthy(xa_air_v_has_attr_p(Hat, "cold")) orelse
+        al_truthy(xa_air_v_has_attr_p(Hat, Flag))) of
+        true -> nil;
+        false ->
+            PredsM = al_at(Cx, 2),
+            Body = xa_air_opt_licm_body_wl(maps:get(H, al_at(Cx, 4), nil), al_put(#{}, H, true), PredsM, al_at(Cx, 6)),
+            Pre = xa_air_r8us_find_pre(maps:get(H, PredsM, nil), Body, -1),
+            Ptm = case (Pre >= 0) of
+                true -> xa_air_blk_term(al_at(Blocks, Pre));
+                false -> nil
+            end,
+            case ((Ptm =:= nil orelse Ptm =:= []) orelse (not al_null(xa_air_term_attrs(Ptm)))) of
+                true -> nil;
+                false ->
+                    Dsr = xa_air_r3wg_dom_set(Blocks, 0, al_at(Cx, 10), H, al_at(Cx, 3), al_at(Cx, 7), #{}, 0),
+                    case ((not (Dsr =:= nil orelse Dsr =:= [])) andalso (al_cdr(Dsr) =< MaxD)) of
+                        true -> [Body, Pre, Ptm, al_car(Dsr)];
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Collect all live backedges `(pb . eargs)` targeting header `h` across `rpo`.
+% -spec xa_air_kd_sec_backs(any(), list(), any(), integer(), any(), any(), any()) -> any().
+xa_air_kd_sec_backs(Rpo, Blocks, Rn, Hr, Hnm, LiveM, Acc) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> Acc;
+        false ->
+            Pb = al_car(Rpo),
+            Pr = xa_air_opt_rn_get(Rn, Pb),
+            case ((not maps:is_key(Pb, LiveM)) orelse (Pr =:= nil orelse Pr =:= []) orelse (Pr < Hr)) of
+                true -> xa_air_kd_sec_backs(al_cdr(Rpo), Blocks, Rn, Hr, Hnm, LiveM, Acc);
+                false ->
+                    Tm = xa_air_blk_term(al_at(Blocks, Pb)),
+                    xa_air_kd_sec_backs(
+                        al_cdr(Rpo),
+                        Blocks,
+                        Rn,
+                        Hr,
+                        Hnm,
+                        LiveM,
+                        case (Tm =:= nil orelse Tm =:= []) of
+                            true -> Acc;
+                            false -> xa_air_r8_term_edges(xa_air_term_args(Tm), Hnm, Pb, Acc)
+                        end
+                    )
+            end
+    end.
+
+%% True when `h` dominates every live backedge source `pb` in `backs` (`h == 0` dominates all).
+% local
+% -spec xa_air_kd_sec_dom_ok_p(integer(), any(), any()) -> any().
+xa_air_kd_sec_dom_ok_p(H, Backs, Idom) ->
+    case ((Backs =:= nil orelse Backs =:= []) orelse (H =:= 0)) of
+        true -> true;
+        false -> case (not al_truthy(xa_air_v_dom_p(H, al_car(al_car(Backs)), Idom))) of
+            true -> nil;
+            false -> xa_air_kd_sec_dom_ok_p(H, al_cdr(Backs), Idom)
+        end
+    end.
+
+%% Inspect backedge affine steps for param `(idx, pn)`; returns `(d-min . d-max)` or nil.
+% local
+% -spec xa_air_kd_sec_step(any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_kd_sec_step(Backs, Idx, Pn, MulM, Dmin, Dmax) ->
+    case (Backs =:= nil orelse Backs =:= []) of
+        true ->
+            case (Dmin =:= nil orelse Dmin =:= []) of
+                true -> nil;
+                false -> al_cons(Dmin, Dmax)
+            end;
+        false ->
+            Ea = al_cdr(al_car(Backs)),
+            case (Idx >= xa_list_len(Ea)) of
+                true -> nil;
+                false ->
+                    P = xa_air_opt_kd_aff_of(al_nth(Idx, Ea), MulM),
+                    case ((P =:= nil orelse P =:= []) orelse
+                        (not (al_car(P) =:= Pn)) orelse
+                        (al_cdr(P) < 0) orelse
+                        (al_cdr(P) > 1048576)) of
+                        true -> nil;
+                        false ->
+                            D = al_cdr(P),
+                            xa_air_kd_sec_step(
+                                al_cdr(Backs),
+                                Idx,
+                                Pn,
+                                MulM,
+                                case ((Dmin =:= nil orelse Dmin =:= []) orelse (D < Dmin)) of
+                                    true -> D;
+                                    false -> Dmin
+                                end,
+                                case ((Dmax =:= nil orelse Dmax =:= []) orelse (D > Dmax)) of
+                                    true -> D;
+                                    false -> Dmax
+                                end
+                            )
+                    end
+            end
+    end.
+
+%% Find smallest verified max trip count `M` from any constant-positive-step primary IV of `h`.
+% local
+% -spec xa_air_kd_sec_trips(any(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_air_kd_sec_trips(Params, Idx, FwdJ, SeenJ, Backs, MulM, Best) ->
+    case ((Params =:= nil orelse Params =:= []) orelse
+        (FwdJ =:= nil orelse FwdJ =:= []) orelse
+        (SeenJ =:= nil orelse SeenJ =:= [])) of
+        true -> Best;
+        false ->
+            Pn = xa_air_v_param_name(al_car(Params)),
+            Fj = al_car(FwdJ),
+            Sj = al_car(SeenJ),
+            St = case ((is_list(Fj) andalso Fj =/= []) andalso
+                (al_car(Fj) == al_cdr(Fj)) andalso
+                (is_list(Sj) andalso Sj =/= []) andalso
+                (al_car(Sj) == al_car(Fj)) andalso
+                (al_cdr(Sj) >= al_car(Fj))) of
+                true -> xa_air_kd_sec_step(Backs, Idx, Pn, MulM, nil, nil);
+                false -> nil
+            end,
+            M = case ((is_list(St) andalso St =/= []) andalso
+                (al_car(St) > 0) andalso
+                (al_car(St) == al_cdr(St)) andalso
+                ((al_cdr(Sj) + al_car(St)) =< xa_air_opt_kd_max64())) of
+                true ->
+                    T0 = al_div((al_cdr(Sj) - al_car(Fj)), al_car(St)),
+                    case ((T0 >= 0) andalso (T0 =< 100000000)) of
+                        true -> T0;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_kd_sec_trips(
+                al_cdr(Params),
+                al_wrap((Idx + 1)),
+                al_cdr(FwdJ),
+                al_cdr(SeenJ),
+                Backs,
+                MulM,
+                case ((not (M =:= nil orelse M =:= [])) andalso
+                    ((Best =:= nil orelse Best =:= []) orelse (M < Best))) of
+                    true -> M;
+                    false -> Best
+                end
+            )
+    end.
+
+%% Record tight secondary-IV bounds `p_k in [k0_lo, k0_hi + M * d_max]` for header `h` into `sec-m`.
+% local
+% -spec xa_air_kd_sec_fill(integer(), any(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_air_kd_sec_fill(H, Params, Idx, FwdJ, SeenJ, Backs, MulM, M, SecM) ->
+    case ((Params =:= nil orelse Params =:= []) orelse (FwdJ =:= nil orelse FwdJ =:= [])) of
+        true -> SecM;
+        false ->
+            Pn = xa_air_v_param_name(al_car(Params)),
+            Fj = al_car(FwdJ),
+            Sj = case (is_list(SeenJ) andalso SeenJ =/= []) of
+                true -> al_car(SeenJ);
+                false -> nil
+            end,
+            St = case (is_list(Fj) andalso Fj =/= []) of
+                true -> xa_air_kd_sec_step(Backs, Idx, Pn, MulM, nil, nil);
+                false -> nil
+            end,
+            Nr = case ((is_list(St) andalso St =/= []) andalso (al_cdr(St) > 0)) of
+                true ->
+                    Lo = al_car(Fj),
+                    Hi = (al_cdr(Fj) + (M * al_cdr(St))),
+                    case ((Lo >= (xa_air_opt_kd_min64() + 67108864)) andalso (Hi =< (xa_air_opt_kd_max64() - 67108864))) of
+                        true -> xa_air_opt_kd_mk(Lo, Hi);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Tighter = ((not (Nr =:= nil orelse Nr =:= [])) andalso
+                ((Sj =:= nil orelse Sj =:= []) orelse
+                    (al_cdr(Sj) > al_cdr(Nr)) orelse
+                    (al_car(Sj) < al_car(Nr)))),
+            xa_air_kd_sec_fill(
+                H,
+                al_cdr(Params),
+                al_wrap((Idx + 1)),
+                al_cdr(FwdJ),
+                case (is_list(SeenJ) andalso SeenJ =/= []) of
+                    true -> al_cdr(SeenJ);
+                    false -> nil
+                end,
+                Backs,
+                MulM,
+                M,
+                case al_truthy(Tighter) of
+                    true -> al_put(SecM, (al_str(H) ++ ("#" ++ al_str(Idx))), Nr);
+                    false -> SecM
+                end
+            )
+    end.
+
+%% Walk headers `hdrs` computing proven secondary-IV bounds from verified `wr1`.
+% local
+xa_air_kd_sec_hdrs(Hdrs, Rpo, Blocks, Blkidx, Rn, SpecM, EntrySeed, LiveM, SeenM, PendM, MulM, Idom, Acc) ->
+    case (Hdrs =:= nil orelse Hdrs =:= []) of
+        true -> Acc;
+        false ->
+            H = al_car(Hdrs),
+            Blk = al_at(Blocks, H),
+            Params = xa_air_blk_params(Blk),
+            SeenJ = maps:get(H, SeenM, nil),
+            F0 = maps:get(H, PendM, nil),
+            Fedges = case ((H =:= 0) andalso (not (EntrySeed =:= nil orelse EntrySeed =:= []))) of
+                true -> al_cons(EntrySeed, F0);
+                false -> F0
+            end,
+            Ok0 = ((is_list(Params) andalso Params =/= []) andalso
+                (is_list(SeenJ) andalso SeenJ =/= []) andalso
+                (is_list(Fedges) andalso Fedges =/= []) andalso
+                (not al_truthy(xa_air_opt_kb_any_top_p(Fedges))) andalso
+                (not maps:is_key(H, SpecM)) andalso
+                (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler")))),
+            Hr = case al_truthy(Ok0) of
+                true -> xa_air_opt_rn_get(Rn, H);
+                false -> nil
+            end,
+            Backs = case (Hr =:= nil orelse Hr =:= []) of
+                true -> nil;
+                false -> xa_air_kd_sec_backs(Rpo, Blocks, Rn, Hr, al_str(xa_air_blk_name(Blk)), LiveM, nil)
+            end,
+            Idom1 = case ((is_list(Backs) andalso Backs =/= []) andalso
+                (H > 0) andalso
+                (Idom =:= nil orelse Idom =:= [])) of
+                true -> al_nth(2, xa_air_opt_blks_pri(Blocks, Blkidx));
+                false -> Idom
+            end,
+            case ((Backs =:= nil orelse Backs =:= []) orelse
+                (not al_truthy(xa_air_kd_sec_dom_ok_p(H, Backs, Idom1)))) of
+                true ->
+                    xa_air_kd_sec_hdrs(
+                        al_cdr(Hdrs),
+                        Rpo,
+                        Blocks,
+                        Blkidx,
+                        Rn,
+                        SpecM,
+                        EntrySeed,
+                        LiveM,
+                        SeenM,
+                        PendM,
+                        MulM,
+                        Idom1,
+                        Acc
+                    );
+                false ->
+                    FwdJ = xa_air_opt_kd_join_edges(Params, Fedges, nil),
+                    M = xa_air_kd_sec_trips(Params, 0, FwdJ, SeenJ, Backs, MulM, nil),
+                    xa_air_kd_sec_hdrs(
+                        al_cdr(Hdrs),
+                        Rpo,
+                        Blocks,
+                        Blkidx,
+                        Rn,
+                        SpecM,
+                        EntrySeed,
+                        LiveM,
+                        SeenM,
+                        PendM,
+                        MulM,
+                        Idom1,
+                        case (M =:= nil orelse M =:= []) of
+                            true -> Acc;
+                            false -> xa_air_kd_sec_fill(H, Params, 0, FwdJ, SeenJ, Backs, MulM, M, Acc)
+                        end
+                    )
+            end
+    end.
+
+%% Entry point called by `xa-air-opt-kd-fn-seeded` after `wr1` converges to derive secondary-IV bounds.
+xa_air_opt_kd_sec_bounds(Rpo, Blocks, Blkidx, Rn, BackM, SpecM, Idom, EntrySeed, Wr1) ->
+    xa_air_kd_sec_hdrs(
+        maps:keys(BackM),
+        Rpo,
+        Blocks,
+        Blkidx,
+        Rn,
+        SpecM,
+        EntrySeed,
+        al_nth(3, Wr1),
+        al_nth(4, Wr1),
+        al_nth(6, Wr1),
+        al_nth(8, Wr1),
+        Idom,
+        #{}
+    ).
+
+%% True when any block in `blks[b..nb)` still contains a direct self-`tailcall` to `nm`.
+% -spec xa_air_kd_has_self_tc_p(list(), integer(), integer(), any()) -> any().
+xa_air_kd_has_self_tc_p(Blks, B, Nb, Nm) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Tm = xa_air_blk_term(al_at(Blks, B)),
+            Top = case (Tm =:= nil orelse Tm =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Tm))
+            end,
+            Tas = case (Tm =:= nil orelse Tm =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Tm)
+            end,
+            case (((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) andalso
+                (is_list(Tas) andalso Tas =/= []) andalso
+                (xa_air_v_op_tag(al_car(Tas)) =:= 'imm-sym') andalso
+                (al_str(xa_air_v_op_arg1(al_car(Tas))) =:= Nm)) of
+                true -> true;
+                false -> xa_air_kd_has_self_tc_p(Blks, al_wrap((B + 1)), Nb, Nm)
+            end
+    end.
+
+%% Extract `(lo . hi)` tagged-bits (for `val (fix)`) or raw `i64` interval from parameter fact list `fs`, else nil.
+xa_air_kd_param_rng_fact(Ty, Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Fs)) andalso
+            (al_str(al_car(al_car(Fs))) =:= "range") andalso
+            al_pairp(al_cdr(al_car(Fs))) andalso
+            al_pairp(al_cdr(al_cdr(al_car(Fs))))) of
+            true -> Lo = al_nth(1, al_car(Fs)),
+            Hi = al_nth(2, al_car(Fs)),
+            case ((not is_number(Lo)) orelse
+                is_float(Lo) orelse
+                (not is_number(Hi)) orelse
+                is_float(Hi) orelse
+                (Lo > Hi)) of
+                true -> nil;
+                false -> case ((Ty =:= "val") andalso
+                    al_truthy(xa_air_v_has_fact_p(Fs, "fix")) andalso
+                    (Lo >= -1152921504606846976) andalso
+                    (Hi =< 1152921504606846975)) of
+                    true -> xa_air_opt_kd_mk((Lo * 8), (Hi * 8));
+                    false -> case (Ty =:= "i64") of
+                        true -> xa_air_opt_kd_mk(Lo, Hi);
+                        false -> nil
+                    end
+                end
+            end;
+            false -> xa_air_kd_param_rng_fact(Ty, al_cdr(Fs))
+        end
+    end.
+
+%% Merge block-0 verified `(range lo hi)` parameter facts with optional caller seed tuple `tup`.
+% local
+xa_air_kd_merge_b0_ps(Ps, Tup, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            R0 = xa_air_kd_param_rng_fact(al_str(xa_air_v_param_type(P)), xa_air_v_param_facts(P)),
+            T0 = case (is_list(Tup) andalso Tup =/= []) of
+                true -> al_car(Tup);
+                false -> nil
+            end,
+            M = case (R0 =:= nil orelse R0 =:= []) of
+                true -> T0;
+                false -> case (T0 =:= nil orelse T0 =:= []) of
+                    true -> R0;
+                    false -> xa_air_opt_kd_meet(R0, T0)
+                end
+            end,
+            xa_air_kd_merge_b0_ps(
+                al_cdr(Ps),
+                case (is_list(Tup) andalso Tup =/= []) of
+                    true -> al_cdr(Tup);
+                    false -> nil
+                end,
+                al_cons(M, Acc)
+            )
+    end.
+
+%% Build merged entry-seed interval tuple for block 0 of `fn` from `tup` and block-0 `(range ...)` facts.
+xa_air_kd_merge_b0_seed(Fn, Tup) ->
+    Blks = xa_air_fn_blocks(Fn),
+    case (al_len(Blks) =:= 0) of
+        true -> Tup;
+        false ->
+            Ps = xa_air_blk_params(al_at(Blks, 0)),
+            case (Ps =:= nil orelse Ps =:= []) of
+                true -> nil;
+                false ->
+                    xa_air_kd_merge_b0_ps(
+                        Ps,
+                        case ((is_list(Tup) andalso Tup =/= []) andalso (xa_list_len(Tup) =:= xa_list_len(Ps))) of
+                            true -> Tup;
+                            false -> nil
+                        end,
+                        nil
+                    )
+            end
+    end.
+
+%% Match `(l.add`/`l.sub` `var imm)` step definition for `vn`, returning `(base . imm)` or nil.
+% local
+xa_air_kd_mod_step_def(Vn, DefM) ->
+    Ins = maps:get(Vn, DefM, nil),
+    case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false ->
+            Op = xa_air_r8_opstr(Ins),
+            As = xa_air_inst_args(Ins),
+            case (((Op =:= "l.add") orelse (Op =:= "l.sub")) andalso
+                (is_list(As) andalso As =/= []) andalso
+                al_pairp(al_cdr(As))) of
+                true ->
+                    A0 = al_nth(0, As),
+                    A1 = al_nth(1, As),
+                    case ((xa_air_v_op_tag(A0) =:= var) andalso (xa_air_v_op_tag(A1) =:= 'imm-i')) of
+                        true -> al_cons(xa_air_v_op_arg1(A0), xa_air_v_op_arg1(A1));
+                        false -> case ((Op =:= "l.add") andalso
+                            (xa_air_v_op_tag(A1) =:= var) andalso
+                            (xa_air_v_op_tag(A0) =:= 'imm-i')) of
+                            true -> al_cons(xa_air_v_op_arg1(A1), xa_air_v_op_arg1(A0));
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when every forward/back edge at slot `idx` preserves `0 (mod 8)` for `pn`.
+% local
+% -spec xa_air_kd_param_mod8_edges(any(), integer(), any(), any(), any(), any()) -> any().
+xa_air_kd_param_mod8_edges(Edges, Idx, Pn, DefM, Valtbl, IsBack) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> true;
+        false -> case (Idx >= xa_list_len(al_car(Edges))) of
+            true -> nil;
+            false -> A = al_nth(Idx, al_car(Edges)),
+            Tg = xa_air_v_op_tag(A),
+            Ok = case al_truthy(IsBack) of
+                true ->
+                    case (Tg =:= var) of
+                        true ->
+                            begin
+                                Sd = xa_air_kd_mod_step_def(xa_air_v_op_arg1(A), DefM),
+                                ((is_list(Sd) andalso Sd =/= []) andalso
+                                    (al_car(Sd) =:= Pn) andalso
+                                    is_number(al_cdr(Sd)) andalso
+                                    (not is_float(al_cdr(Sd))) andalso
+                                    (al_mod(al_cdr(Sd), 8) == 0))
+                            end;
+                        false -> nil
+                    end;
+                false ->
+                    case ((Tg =:= 'imm-i') andalso
+                        is_number(xa_air_v_op_arg1(A)) andalso
+                        (not is_float(xa_air_v_op_arg1(A))) andalso
+                        (al_mod(xa_air_v_op_arg1(A), 8) == 0)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (Tg =:= var) of
+                                true ->
+                                    xa_air_opt_tags_has_p(xa_air_v_val_facts(xa_air_v_op_arg1(A), Valtbl), "fix");
+                                false -> nil
+                            end
+                    end
+            end,
+            case al_truthy(Ok) of
+                true -> xa_air_kd_param_mod8_edges(al_cdr(Edges), Idx, Pn, DefM, Valtbl, IsBack);
+                false -> nil
+            end
+        end
+    end.
+
+%% Collect syntactic `(fwd-edges . back-edges)` targeting `hnm` across `rpo`.
+% local
+% -spec xa_air_kd_mod8_collect(any(), list(), any(), integer(), any(), any(), any()) -> any().
+xa_air_kd_mod8_collect(Rpo, Blocks, Rn, Hr, Hnm, Fwd, Back) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> al_cons(Fwd, Back);
+        false ->
+            B = al_car(Rpo),
+            Tm = xa_air_blk_term(al_at(Blocks, B)),
+            Br = xa_air_opt_rn_get(Rn, B),
+            case ((Tm =:= nil orelse Tm =:= []) orelse (Br =:= nil orelse Br =:= [])) of
+                true -> xa_air_kd_mod8_collect(al_cdr(Rpo), Blocks, Rn, Hr, Hnm, Fwd, Back);
+                false ->
+                    IsB = (Br >= Hr),
+                    xa_air_kd_mod8_collect(
+                        al_cdr(Rpo),
+                        Blocks,
+                        Rn,
+                        Hr,
+                        Hnm,
+                        case al_truthy(IsB) of
+                            true -> Fwd;
+                            false -> xa_air_r8_term_edges(xa_air_term_args(Tm), Hnm, -1, Fwd)
+                        end,
+                        case al_truthy(IsB) of
+                            true -> xa_air_r8_term_edges(xa_air_term_args(Tm), Hnm, -1, Back);
+                            false -> Back
+                        end
+                    )
+            end
+    end.
+
+%% Mark `i64` header params of `h` that are unconditionally `0 (mod 8)` into `acc`.
+% local
+% -spec xa_air_kd_mod8_params(any(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_air_kd_mod8_params(Params, Idx, Fwd, Back, DefM, Valtbl, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Params),
+            Pn = xa_air_v_param_name(P),
+            Ok = case (al_str(xa_air_v_param_type(P)) =:= "i64") of
+                true ->
+                    case al_truthy(xa_air_kd_param_mod8_edges(Fwd, Idx, Pn, DefM, Valtbl, nil)) of
+                        true ->
+                            xa_air_kd_param_mod8_edges(Back, Idx, Pn, DefM, Valtbl, true);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_kd_mod8_params(
+                al_cdr(Params),
+                al_wrap((Idx + 1)),
+                Fwd,
+                Back,
+                DefM,
+                Valtbl,
+                case al_truthy(Ok) of
+                    true -> al_put(Acc, ("m8:" ++ Pn), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Scan all loop headers in `hdrs` for unconditionally `0 (mod 8)` unboxed `i64` IV parameters.
+% local
+% -spec xa_air_kd_mod8_hdrs(any(), any(), list(), any(), any(), any(), any()) -> any().
+xa_air_kd_mod8_hdrs(Hdrs, Rpo, Blocks, Rn, DefM, Valtbl, Acc) ->
+    case (Hdrs =:= nil orelse Hdrs =:= []) of
+        true -> Acc;
+        false ->
+            H = al_car(Hdrs),
+            Blk = al_at(Blocks, H),
+            Ps = xa_air_blk_params(Blk),
+            Hr = case ((H > 0) andalso (is_list(Ps) andalso Ps =/= [])) of
+                true -> xa_air_opt_rn_get(Rn, H);
+                false -> nil
+            end,
+            case (Hr =:= nil orelse Hr =:= []) of
+                true -> xa_air_kd_mod8_hdrs(al_cdr(Hdrs), Rpo, Blocks, Rn, DefM, Valtbl, Acc);
+                false ->
+                    Fb = xa_air_kd_mod8_collect(Rpo, Blocks, Rn, Hr, al_str(xa_air_blk_name(Blk)), nil, nil),
+                    Nacc = case (al_pairp(al_car(Fb)) andalso al_pairp(al_cdr(Fb))) of
+                        true -> xa_air_kd_mod8_params(Ps, 0, al_car(Fb), al_cdr(Fb), DefM, Valtbl, Acc);
+                        false -> Acc
+                    end,
+                    xa_air_kd_mod8_hdrs(al_cdr(Hdrs), Rpo, Blocks, Rn, DefM, Valtbl, Nacc)
+            end
+    end.
+
+%% Fast check: true when any non-entry header `h > 0` in `hdrs` carries an `i64` parameter.
+% local
+% -spec xa_air_kd_hdrs_has_i64_p(any(), any(), list()) -> boolean().
+xa_air_kd_hdrs_has_i64_p(Hdrs, Ps, Blocks) ->
+    case (is_list(Ps) andalso Ps =/= []) of
+        true -> case (al_str(xa_air_v_param_type(al_car(Ps))) =:= "i64") of
+            true -> true;
+            false -> xa_air_kd_hdrs_has_i64_p(Hdrs, al_cdr(Ps), Blocks)
+        end;
+        false -> case (Hdrs =:= nil orelse Hdrs =:= []) of
+            true -> nil;
+            false -> case (al_car(Hdrs) > 0) of
+                true -> xa_air_kd_hdrs_has_i64_p(al_cdr(Hdrs), xa_air_blk_params(al_at(Blocks, al_car(Hdrs))), Blocks);
+                false -> xa_air_kd_hdrs_has_i64_p(al_cdr(Hdrs), nil, Blocks)
+            end
+        end
+    end.
+
+%% Build `mod8-m` (`var -> t`) for unboxed `i64` loop-header IVs that are unconditionally multiples of 8.
+% -spec xa_air_kd_build_mod8_m(any(), list(), any(), any(), any()) -> any().
+xa_air_kd_build_mod8_m(Rpo, Blocks, Rn, BackM, Valtbl) ->
+    Hdrs = case (al_len(BackM) =:= 0) of
+        true -> nil;
+        false -> maps:keys(BackM)
+    end,
+    case ((Hdrs =:= nil orelse Hdrs =:= []) orelse
+        (not al_truthy(xa_air_kd_hdrs_has_i64_p(Hdrs, nil, Blocks)))) of
+        true -> #{};
+        false ->
+            xa_air_kd_mod8_hdrs(
+                Hdrs,
+                Rpo,
+                Blocks,
+                Rn,
+                al_nth(0, xa_air_r1_scan_blks(Blocks, 0, al_len(Blocks), #{}, #{}, #{}, #{})),
+                Valtbl,
+                #{}
+            )
+    end.
+
+%% Stamp converged KD `(range lo hi)` facts onto `val (fix)` loop-header params for downstream `dom-prop`.
+% local
+xa_air_kd_stamp_ps(Ps, Vals, Acc, Chg) ->
+    case ((Ps =:= nil orelse Ps =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
+        true -> al_cons(lists:reverse(xa_rev_prepend(Ps, Acc)), Chg);
+        false ->
+            P = al_car(Ps),
+            Rv = al_car(Vals),
+            Fs = xa_air_v_param_facts(P),
+            Ok = case (is_list(Rv) andalso Rv =/= []) of
+                true ->
+                    case (al_str(xa_air_v_param_type(P)) =:= "val") of
+                        true ->
+                            case al_truthy(xa_air_v_has_fact_p(Fs, "fix")) of
+                                true ->
+                                    al_null(xa_air_kd_param_rng_fact("val", Fs));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Lo0 = case al_truthy(Ok) of
+                true -> al_car(Rv);
+                false -> 0
+            end,
+            Hi0 = case al_truthy(Ok) of
+                true -> al_cdr(Rv);
+                false -> 0
+            end,
+            Lo = case al_truthy(Ok) of
+                true ->
+                    case ((Lo0 < 0) andalso (not (al_mod(Lo0, 8) == 0))) of
+                        true -> (al_div(Lo0, 8) - 1);
+                        false -> al_div(Lo0, 8)
+                    end;
+                false -> 0
+            end,
+            Hi = case al_truthy(Ok) of
+                true ->
+                    case ((Hi0 > 0) andalso (not (al_mod(Hi0, 8) == 0))) of
+                        true -> (al_div(Hi0, 8) + 1);
+                        false -> al_div(Hi0, 8)
+                    end;
+                false -> 0
+            end,
+            AddP = case al_truthy(Ok) of
+                true ->
+                    ((Lo =< Hi) andalso
+                        (Lo >= -1152921504606846976) andalso
+                        (Hi =< 1152921504606846975) andalso
+                        ((Lo > -1152921504606846976) orelse (Hi < 1152921504606846975)));
+                false -> nil
+            end,
+            Np = case al_truthy(AddP) of
+                true -> [xa_air_v_param_name(P), xa_air_v_param_type(P), al_cons(["range", Lo, Hi], Fs)];
+                false -> P
+            end,
+            xa_air_kd_stamp_ps(
+                al_cdr(Ps),
+                al_cdr(Vals),
+                al_cons(Np, Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> AddP end
+            )
+    end.
+
+%% Build initial `blks-m` stamping proven `(range ...)` facts onto non-entry loop headers `h > 0`.
+% -spec xa_air_kd_stamp_hdr_rngs(any(), list(), any(), any()) -> any().
+xa_air_kd_stamp_hdr_rngs(Hdrs, Blocks, SeenM, BlksM) ->
+    case (Hdrs =:= nil orelse Hdrs =:= []) of
+        true -> BlksM;
+        false ->
+            H = al_car(Hdrs),
+            Blk = al_at(Blocks, H),
+            Vals = maps:get(H, SeenM, nil),
+            case ((H =< 0) orelse
+                (Vals =:= nil orelse Vals =:= []) orelse
+                al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler"))) of
+                true -> xa_air_kd_stamp_hdr_rngs(al_cdr(Hdrs), Blocks, SeenM, BlksM);
+                false ->
+                    Pr = xa_air_kd_stamp_ps(xa_air_blk_params(Blk), Vals, nil, nil),
+                    xa_air_kd_stamp_hdr_rngs(
+                        al_cdr(Hdrs),
+                        Blocks,
+                        SeenM,
+                        case al_truthy(al_cdr(Pr)) of
+                            true ->
+                                al_put(BlksM, H, xa_air_mk_blk(
+                            xa_air_blk_id(Blk),
+                            xa_air_blk_name(Blk),
+                            al_car(Pr),
+                            xa_air_blk_insts(Blk),
+                            xa_air_blk_term(Blk),
+                            xa_air_blk_attrs(Blk)
+                        ));
+                            false -> BlksM
+                        end
+                    )
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -6522,6 +7362,13 @@ al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     end;
 al_div(A, B) when is_float(A), is_float(B) ->
     A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

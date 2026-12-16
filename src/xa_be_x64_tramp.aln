@@ -2358,7 +2358,10 @@
                          (list ld-ins (list 7 gl))))))
          (l2-stub (if (null l2) nil
                     (let ((ex-l (nth 1 (car after-be))))
-                      (xa-append-fast (list (list 0 l2) (list 4 k1 4611686018427387904))
+                      (xa-append-fast
+                        (if (fx= k2 10)
+                          (list (list 0 l2) (list 4 10 0) (list 4 k1 4611686018427387904))
+                          (list (list 0 l2) (list 4 k1 4611686018427387904)))
                         (xa-append-fast (if (fx> shk 0) (list (list 34 rw shk)) nil)
                           (list st-rv (nth 0 bt0) (nth 1 bt0) (list 5 (nth 1 b20) hdr) (list 7 ex-l)))))))
          (zc-stubs (xa-append-fast (if (not zc-p) nil (list (list 0 t2-l) (list 56 rv k2) (list 7 lt2))) l2-stub))
@@ -2374,6 +2377,12 @@
                (xa-append-fast (if (fx> shk 0) (list (list 34 rw shk)) nil)
                  (cons st-ins bt))))))
     (list after-be (xa-rev-prepend hot-seq acc) (xa-rev-prepend zc-stubs (xa-rev-prepend miss-blk stubs1)))))
+
+;; Push sentinel init for `k1` (plus zero-init for `k2` when `k2 == 10`, preventing MIR closure-env false-read on `r10`).
+(def- xa-be-x64-lc-push-init ((k1 i64) (k2 i64) sent acc)
+  (if (fx= k2 10)
+    (cons (list 4 k1 sent) (cons (list 4 10 0) acc))
+    (cons (list 4 k1 sent) acc)))
 
 ;; Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body.
 (def- xa-be-x64-lc-rw-fn (xs hdr (k1 i64) (k2 i64) lm sm pfx hdr-tail pfx-exits (lp str) (in-hdr bool) (done bool) (prev-op i64) (sid i64) lt-m no-mv-ret-p lv-ctx acc stubs)
@@ -2392,25 +2401,29 @@
                                       (let ((pp (car (cadr acc)))) (or (fx= pp 7) (fx= pp 8) (fx= pp 21) (fx= pp 60)))))))
                 (acc1 (cond
                         ((not fall-p) (cons ins acc))
-                        (has-aln (cons ins (cons (car acc) (cons (list 4 k1 sent) (cdr acc)))))
-                        (t (cons ins (cons (list 4 k1 sent) acc))))))
+                        (has-aln (cons ins (cons (car acc) (xa-be-x64-lc-push-init k1 k2 sent (cdr acc)))))
+                        (t (cons ins (xa-be-x64-lc-push-init k1 k2 sent acc))))))
            (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp (not done) done 0 sid lt-m no-mv-ret-p lv-ctx acc1 stubs)))
         ((and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) hdr))
          (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil done 7 sid lt-m no-mv-ret-p lv-ctx
-           (cons (list 7 hdr) (cons (list 4 k1 sent) acc)) stubs))
+           (cons (list 7 hdr) (xa-be-x64-lc-push-init k1 k2 sent acc)) stubs))
         ((and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) hdr))
-         (if (xa-be-x64-pp-sld-dead-p k1 r1 lt-m no-mv-ret-p lv-ctx)
+         (if (and (xa-be-x64-pp-sld-dead-p k1 r1 lt-m no-mv-ret-p lv-ctx)
+                  (or (not (fx= k2 10)) (xa-be-x64-pp-sld-dead-p 10 r1 lt-m no-mv-ret-p lv-ctx)))
            (let* ((p0 (if (pairp acc) (car acc) nil)) (po (if (null p0) -1 (car p0)))
-                  (fuse-p (or (and (or (fx= po 22) (fx= po 28)) (not (fx= (nth 1 p0) k1)) (not (fx= (nth 2 p0) k1)))
-                              (and (fx= po 10) (not (fx= (nth 1 p0) k1)))))
+                  (fuse-p (or (and (or (fx= po 22) (fx= po 28))
+                                   (not (fx= (nth 1 p0) k1)) (not (fx= (nth 2 p0) k1))
+                                   (or (not (fx= k2 10)) (and (not (fx= (nth 1 p0) 10)) (not (fx= (nth 2 p0) 10)))))
+                              (and (fx= po 10) (not (fx= (nth 1 p0) k1))
+                                   (or (not (fx= k2 10)) (not (fx= (nth 1 p0) 10))))))
                   (acc1 (if fuse-p
-                          (cons (list 5 (nth 1 ins) hdr) (cons p0 (cons (list 4 k1 sent) (cdr acc))))
-                          (cons (list 5 (nth 1 ins) hdr) (cons (list 4 k1 sent) acc)))))
+                          (cons (list 5 (nth 1 ins) hdr) (cons p0 (xa-be-x64-lc-push-init k1 k2 sent (cdr acc))))
+                          (cons (list 5 (nth 1 ins) hdr) (xa-be-x64-lc-push-init k1 k2 sent acc)))))
              (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 sid lt-m no-mv-ret-p lv-ctx acc1 stubs))
            (let ((rl (cat lp "r_" (str sid))))
              (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 (fx+ sid 1) lt-m no-mv-ret-p lv-ctx
                (cons (list 5 (nth 1 ins) rl) acc)
-               (cons (list 7 hdr) (cons (list 4 k1 sent) (cons (list 0 rl) stubs)))))))
+               (cons (list 7 hdr) (xa-be-x64-lc-push-init k1 k2 sent (cons (list 0 rl) stubs)))))))
         ((fx= op 6) (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done 5 sid lt-m no-mv-ret-p lv-ctx (cons (list 5 (nth 1 ins) (nth 2 ins)) acc) stubs))
         ((fx= op 8) (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp nil done 7 sid lt-m no-mv-ret-p lv-ctx (cons (list 7 (nth 1 ins)) acc) stubs))
         (t (xa-be-x64-lc-rw-fn r1 hdr k1 k2 lm sm pfx hdr-tail pfx-exits lp in-hdr done op sid lt-m no-mv-ret-p lv-ctx (cons ins acc) stubs))))))
@@ -2740,7 +2753,7 @@
             (let* ((lt-m (xa-be-x64-pp-dm120-lbl-map ir (map)))
                    (ctx (xa-be-x64-pp-sld-lv-ctx ir no-mv-ret-p lv-ctx)))
               (if (null ctx) ir
-                (let* ((cands (xa-append-fast '(11 10 9 8 6 2 1 0) (xa-be-x64-lc-pro-saved ir 20 nil)))
+                (let* ((cands (xa-append-fast '(11 9 8 6 2 1 0 10) (xa-be-x64-lc-pro-saved ir 20 nil)))
                        (hit (xa-be-x64-lc-find ir bm cands lt-m ref-m no-mv-ret-p ctx)))
                   (if (null hit) ir
                     (let ((lp (xa-be-x64-lc-fresh-pfx (xa-be-x64-pp-fn-tag ir) lt-m ref-m 0)))

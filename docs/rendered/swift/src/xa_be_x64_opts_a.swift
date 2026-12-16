@@ -2800,11 +2800,11 @@ func xaBeX64CompactRawFrameEx(_ ir: Any?, _ airFn: Any?, _ fr: Any?, _ noguardP:
     let res = ({
         if (ir1 == nil ||
             hasFpGetP != nil ||
-            xaBeX64FrTier2OutBytes(fr) > 0 ||
-            xaBeX64Tier2InP(airFn) != nil ||
             xaBeX64FrCountedP(fr) != nil ||
             xaBeX64FrFramelessP(fr) != nil ||
-            (isRtFn != nil && !(rawOk != nil))) {
+            xaBeX64FrTier2OutBytes(fr) > 0 ||
+            (isRtFn != nil && !(rawOk != nil)) ||
+            xaBeX64Tier2InP(airFn) != nil) {
             return ir1
         } else {
             let sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, [:]), nil, nil, nil, nil, 0)
@@ -5813,7 +5813,8 @@ private func xaBeX64AvxRewriteIr(_ xs: Any?, _ irAll: Any?, _ prevLblP: Any?, _ 
 func xaBeX64Avx2VecWrap(_ pair: Any?, _ airFn: Any?, _ fr: Any?) -> Any? {
     let ir = pair.0
     let cmod = pair.1
-    if !((xaBeX64AvxFnOkP(ir, airFn, fr, cmod)) != nil) {
+    if (!((xaBeX64AvxFnOkP(ir, airFn, fr, cmod)) != nil) ||
+        !((xaBeX64AvxHasSblkLoopP(ir, nil, 0, nil)) != nil)) {
         return pair
     } else {
         let refM = xaBeX64CollectRefLbls(ir, [:])

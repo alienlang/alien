@@ -2318,7 +2318,7 @@ export function xaAirOptKbCmpOpP(opstr: unknown, c2: bigint): unknown {
  * decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
  */
 export function xaAirOptKbScanInsts(insts: readonly unknown[], i: bigint, n: bigint, valtbl: unknown, blocks: unknown, flags: bigint): bigint {
-  if ((i >= n)) {
+  if (((i >= n) || (flags === 3n))) {
     return flags;
   } else {
     const ins = al_vec_ref(insts, i);
@@ -2335,7 +2335,7 @@ export function xaAirOptKbScanInsts(insts: readonly unknown[], i: bigint, n: big
         (((c2 === 97n) || (c2 === 115n)) &&
           al_truthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
           al_truthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
-        al_truthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) ||
+        ((c2 === 109n) && al_truthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks))) ||
         (al_truthy(xaAirOptKbCmpOpP(opstr, c2)) &&
           al_truthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)))))) {
       return xaAirOptKbScanInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, (flags | 1n));
@@ -2347,7 +2347,7 @@ export function xaAirOptKbScanInsts(insts: readonly unknown[], i: bigint, n: big
 
 /** xa-air-opt-kb-scan-insts over blocks[b..nb). */
 export function xaAirOptKbScan(blocks: readonly unknown[], b: bigint, nb: bigint, valtbl: unknown, flags: bigint): bigint {
-  if ((b >= nb)) {
+  if (((b >= nb) || (flags === 3n))) {
     return flags;
   } else {
     const insts = xaAirBlkInsts(al_vec_ref(blocks, b));

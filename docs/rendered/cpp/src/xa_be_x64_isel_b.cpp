@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 105 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -940,9 +940,10 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Mark any `vid` that has at least one coalesced SSA name in `ks` NOT proven immediate (`nm-m`) into `bad-v`.
+/// Mark any `vid` in `loc-map` with a `(gc-slot k)` location that has at least one coalesced SSA name in `ks`
+/// NOT proven immediate (`nm-m`) into `bad-v`.
 // local
-[[nodiscard]] AlVal xa_be_x64_imm_bad_vids(auto ks, auto nm_m, auto vmap, auto bad_v) {
+[[nodiscard]] AlVal xa_be_x64_imm_bad_vids(auto ks, auto nm_m, auto vmap, auto loc_map, auto bad_v) {
   if (al_is_null(ks)) {
     return bad_v;
   } else {
@@ -952,20 +953,20 @@ inline std::string al_string_downcase(std::string s) {
         return bad_v;
       } else {
         const auto vid = xa_air_ra_vmap_get(vmap, nm);
-        if (al_is_null(vid)) {
+        if (al_is_null(vid) || (!(al_truthy(xa_air_ra_gc_slot_p(al_get(loc_map, vid)))))) {
           return bad_v;
         } else {
           return al_put(bad_v, vid, true);
         }
       }
     }();
-    return xa_be_x64_imm_bad_vids(al_tail(ks), nm_m, vmap, b1);
+    return xa_be_x64_imm_bad_vids(al_tail(ks), nm_m, vmap, loc_map, b1);
   }
 }
 
-/// Convert `name -> t` map `nm-m` into `vid -> t` via `vmap`, excluding any `vid` in `bad-v` (coalesced with a non-imm name).
+/// Convert `name -> t` map `nm-m` into `vid -> t` via `vmap` for `(gc-slot k)` vids, excluding any `vid` in `bad-v`.
 // local
-[[nodiscard]] AlVal xa_be_x64_imm_to_vids(auto ks, auto vmap, auto bad_v, auto m) {
+[[nodiscard]] AlVal xa_be_x64_imm_to_vids(auto ks, auto vmap, auto loc_map, auto bad_v, auto m) {
   if (al_is_null(ks)) {
     return m;
   } else {
@@ -973,15 +974,25 @@ inline std::string al_string_downcase(std::string s) {
     return xa_be_x64_imm_to_vids(
       al_tail(ks),
       vmap,
+      loc_map,
       bad_v,
-      al_if((al_is_null(vid) || al_has(bad_v, vid)), [&]() { return m; }, [&]() { return al_put(m, vid, true); })
+      [&]() -> AlVal {
+        if (al_is_null(vid) ||
+          al_has(bad_v, vid) ||
+          (!(al_truthy(xa_air_ra_gc_slot_p(al_get(loc_map, vid)))))) {
+          return m;
+        } else {
+          return al_put(m, vid, true);
+        }
+      }()
     );
   }
 }
 
-/// Build `vid -> t` for all `val` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate (`fix`/`bool`/`nil`).
+/// Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
+/// Iterating `(map-keys vmap)` once covers every name with a non-nil `xa-air-ra-vmap-get` entry.
 // local
-[[nodiscard]] AlVal xa_be_x64_imm_vid_map(auto air_fn, auto vmap) {
+[[nodiscard]] AlVal xa_be_x64_imm_vid_map(auto air_fn, auto vmap, auto loc_map) {
   const auto valtbl = xa_air_fn_valtbl(air_fn);
   const auto valord = xa_air_fn_valord(air_fn);
   const auto blks = xa_air_fn_blocks(air_fn);
@@ -989,10 +1000,53 @@ inline std::string al_string_downcase(std::string s) {
   const auto m0 = xa_be_x64_imm_seed_vt(valord, valtbl, AlMap{});
   const auto m1 = xa_be_x64_imm_seed_blks(blks, int64_t{0}, nb, m0);
   const auto m2 = xa_be_x64_imm_prop_loop(blks, nb, xa_air_fn_blkidx(air_fn), m1, int64_t{4});
-  const auto bad0 = xa_be_x64_imm_bad_vids(valord, m2, vmap, AlMap{});
-  const auto bad1 = xa_be_x64_imm_bad_vids(al_map_keys(valtbl), m2, vmap, bad0);
-  const auto bad2 = xa_be_x64_imm_bad_vids(al_map_keys(vmap), m2, vmap, bad1);
-  return xa_be_x64_imm_to_vids(al_map_keys(m2), vmap, bad2, AlMap{});
+  if (al_len(m2) == int64_t{0}) {
+    return AlMap{};
+  } else {
+    const auto bad = xa_be_x64_imm_bad_vids(al_map_keys(vmap), m2, vmap, loc_map, AlMap{});
+    return xa_be_x64_imm_to_vids(al_map_keys(m2), vmap, loc_map, bad, AlMap{});
+  }
+}
+
+/// O(1)-space single-pass pre-check for `xa-be-x64-avx2-vec-wrap`: return true iff `xs` contains at least one
+/// single-block backward-jcc loop matching `xa-be-x64-avx-rewrite-ir` + `xa-be-x64-avx-collect-loop` (`n <= 160`).
+/// Runs only after `xa-be-x64-avx-fn-ok-p` passes, strictly before CFG/liveness construction.
+[[nodiscard]] bool xa_be_x64_avx_has_sblk_loop_p(auto xs, auto cur_lbl, int64_t n, auto prev_lbl_p) {
+  if (al_is_null(xs)) {
+    return false;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if ((op == int64_t{59}) || (op == int64_t{60}) || (op == int64_t{47})) {
+      return false;
+    } else if (op == int64_t{0}) {
+      return xa_be_x64_avx_has_sblk_loop_p(
+        al_tail(xs),
+        al_if(((!al_truthy(prev_lbl_p)) && al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, ins)))), [&]() { return al_nth(int64_t{1}, ins); }, [&]() { return nullptr; }),
+        int64_t{0},
+        true
+      );
+    } else if ((op == int64_t{5}) || (op == int64_t{6})) {
+      if ((!al_is_null(cur_lbl)) &&
+        (n <= int64_t{160}) &&
+        al_equal(al_nth(int64_t{2}, ins), cur_lbl)) {
+        return true;
+      } else {
+        return xa_be_x64_avx_has_sblk_loop_p(al_tail(xs), nullptr, int64_t{0}, nullptr);
+      }
+    } else if ((op == int64_t{7}) || (op == int64_t{8}) || (op == int64_t{9}) || (op == int64_t{21})) {
+      return xa_be_x64_avx_has_sblk_loop_p(al_tail(xs), nullptr, int64_t{0}, nullptr);
+    } else if (!(xa_be_x64_xs_class(op) == int64_t{0})) {
+      return false;
+    } else {
+      return xa_be_x64_avx_has_sblk_loop_p(
+        al_tail(xs),
+        cur_lbl,
+        al_if(al_is_null(cur_lbl), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(n, int64_t{1}); }),
+        nullptr
+      );
+    }
+  }
 }
 
 /// Mark every physical `(gc-slot k)` that is assigned ANY interval across the entire function not proven immediate in `imm-m`.
@@ -1202,7 +1256,7 @@ inline std::string al_string_downcase(std::string s) {
         if (!(xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots, n_gc))) {
           return AlMap{};
         } else {
-          const auto imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
+          const auto imm_m = xa_be_x64_imm_vid_map(air_fn, vmap, loc_map);
           const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
           return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, AlMap{});
         }
@@ -1266,7 +1320,7 @@ inline std::string al_string_downcase(std::string s) {
             } else {
               const auto ivs = xa_air_ra_ivinfo_ivs(ivinfo);
               const auto loc_map = al_at_c<2>(ctx);
-              const auto imm_m = xa_be_x64_imm_vid_map(air_fn, al_at_c<3>(ctx));
+              const auto imm_m = xa_be_x64_imm_vid_map(air_fn, al_at_c<3>(ctx), loc_map);
               const auto nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, AlMap{});
               const auto wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, AlMap{});
               if (al_len(wr_m) == int64_t{0}) {

@@ -2225,7 +2225,7 @@ func xaAirOptKbCmpOpP(_ opstr: Any?, _ c2: Int64) -> Any? {
 /// bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 /// decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 func xaAirOptKbScanInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ blocks: Any?, _ flags: Int64) -> Int64 {
-    if i >= n {
+    if (i >= n || flags == 3) {
         return flags
     } else {
         let ins = insts[Int(i)]
@@ -2241,7 +2241,7 @@ func xaAirOptKbScanInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?,
                 ((c2 == 97 || c2 == 115) &&
                     (xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) != nil &&
                     (xaAirOptKbChainP(insts, i, xaAirInstArgs(ins))) != nil) ||
-                (xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) != nil ||
+                (c2 == 109 && (xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) != nil) ||
                 ((xaAirOptKbCmpOpP(opstr, c2)) != nil &&
                     (xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)) != nil))) {
             return xaAirOptKbScanInsts(insts, i + 1, n, valtbl, blocks, flags | 1)
@@ -2253,7 +2253,7 @@ func xaAirOptKbScanInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?,
 
 /// xa-air-opt-kb-scan-insts over blocks[b..nb).
 func xaAirOptKbScan(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ valtbl: Any?, _ flags: Int64) -> Int64 {
-    if b >= nb {
+    if (b >= nb || flags == 3) {
         return flags
     } else {
         let insts = xaAirBlkInsts(blocks[Int(b)])

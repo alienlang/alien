@@ -2608,7 +2608,7 @@
                         (f2b (if (eq f2 f1) f2 (xa-air-opt-r1-sar3-fn f2)))
                         (f3 (xa-air-opt-r1-untag-use-fn (xa-air-opt-r1-bce-win-fn f2b)))
                         (f3b (if (eq f3 f2b) f3 (xa-air-opt-r1-sar3-fn f3)))
-                        (f4 (xa-air-opt-r1-sink-br-fn (xa-air-opt-r2-post-dom-fn f3b)))
+                        (f4 (xa-air-opt-r1-sink-br-fn (xa-air-kd-post-seed-fn (xa-air-opt-r2-post-dom-fn f3b))))
                         (f5 (xa-air-opt-r1-load2-win-fn f4))
                         (f6 (xa-air-opt-kb-lo32-fn (if (eq f5 f4) f5 (xa-air-opt-r1-sink-br-fn f5))))
                         (f7 (let ((fa (xa-air-fn-attrs f6)))

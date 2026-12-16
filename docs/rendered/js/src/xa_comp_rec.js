@@ -4952,7 +4952,7 @@ function xaAirOptLFnPostRo(fn, roFns) {
           const f2b = (al_eq(f2, f1) ? f2 : xaAirOptR1Sar3Fn(f2));
           const f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b));
           const f3b = (al_eq(f3, f2b) ? f3 : xaAirOptR1Sar3Fn(f3));
-          const f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b));
+          const f4 = xaAirOptR1SinkBrFn(xaAirKdPostSeedFn(xaAirOptR2PostDomFn(f3b)));
           const f5 = xaAirOptR1Load2WinFn(f4);
           const f6 = xaAirOptKbLo32Fn((al_eq(f5, f4) ? f5 : xaAirOptR1SinkBrFn(f5)));
           const f7 = (() => {

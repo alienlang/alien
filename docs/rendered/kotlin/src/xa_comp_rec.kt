@@ -5544,7 +5544,7 @@ fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
                 val f2b = if (f2 == f1) f2 else xaAirOptR1Sar3Fn(f2)
                 val f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
                 val f3b = if (f3 == f2b) f3 else xaAirOptR1Sar3Fn(f3)
-                val f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
+                val f4 = xaAirOptR1SinkBrFn(xaAirKdPostSeedFn(xaAirOptR2PostDomFn(f3b)))
                 val f5 = xaAirOptR1Load2WinFn(f4)
                 val f6 = xaAirOptKbLo32Fn(if (f5 == f4) f5 else xaAirOptR1SinkBrFn(f5))
                 val f7 = run {
