@@ -774,9 +774,12 @@
   (def- parse-comb-go ((s str) (i i64) (n i64) (comb i64) (acc (list (pair i64 str))) (cnt i64)) -> (pair bool (list (pair i64 str)))
     (let ((i0 (trim-lo s i n)))
       (cond
-        ((fx>= i0 n) (cons (not (null acc)) acc))
+        ((fx>= i0 n) (cons (and (not (null acc)) (not (fx= comb 2))) acc))
         ((fx>= cnt (V15-MAX-QSA-SEGS)) (cons nil nil))
-        ((fx= (byte s i0) 62) (parse-comb-go s (fx+ i0 1) n 2 acc cnt))
+        ((fx= (byte s i0) 62)
+         (if (or (null acc) (fx= comb 2))
+           (cons nil nil)
+           (parse-comb-go s (fx+ i0 1) n 2 acc cnt)))
         (t
          (let* ((j (scan-sel-tok s i0 n 0 0))
                 (tok (sub s i0 j)))
@@ -880,8 +883,7 @@
     (let ((sn (len s)))
       (cond
         ((fx> target-len (V15-MAX-STR-OUT)) (res/Err "RangeError: String.pad exceeds 65536 bytes"))
-        ((fx<= target-len sn) (res/Ok s))
+        ((or (fx<= target-len sn) (fx= (len pad-str) 0)) (res/Ok s))
         (t
-         (let* ((ps (if (fx= (len pad-str) 0) " " pad-str))
-                (fill (build-pad-go ps (fx- target-len sn) (strbuf-new (fx- target-len sn)))))
+         (let ((fill (build-pad-go pad-str (fx- target-len sn) (strbuf-new (fx- target-len sn)))))
            (res/Ok (if at-start? (cat fill s) (cat s fill)))))))))

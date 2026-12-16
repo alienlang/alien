@@ -598,20 +598,15 @@
     (let ((pp (parse-params toks (+ pos 1) nil)))
       (and (>= (cdr pp) 0) (equal (tok-sym toks (cdr pp)) "=>"))))
 
-  ;; True when s[i, e) contains at least one ASCII digit.
-  (def- has-digit? ((s str) (i i64) (e i64)) -> bool
-    (cond ((>= i e) nil) ((jdigit? (byte s i)) t) (t (has-digit? s (+ i 1) e))))
-
-  ;; Leading decimal number of s after optional whitespace and sign (`parseFloat` semantics), or NaN.
-  (def str-to-num ((s0 str)) -> f64
-    (let* ((n (len s0))
-           (i0 (skip-jws s0 0 n))
-           (neg (and (< i0 n) (= (byte s0 i0) 45)))
-           (i (if (and (< i0 n) (or (= (byte s0 i0) 45) (= (byte s0 i0) 43))) (+ i0 1) i0))
-           (e (scan-num s0 i n)))
-      (if (or (= e i) (not (has-digit? s0 i e)))
-        (if (= i0 n) 0.0 (f64/ 0.0 0.0))
-        (let ((x (parse-js-num (sub s0 i e)))) (if neg (f64* -1.0 x) x)))))
+  ;; Whole-string ECMA-262 ToNumber for strings (decimal, Infinity, or unsigned 0x/0o/0b, else NaN).
+  (def str-to-num ((s str)) -> f64
+    (let* ((n (len s))
+           (rx (radix-literal s))
+           (r (if (cdr rx) (cons (car rx) n) (num-prefix s 0 n))))
+      (cond
+        ((fx< (cdr r) 0) (if (fx= (js-skip-ws s 0 n) n) 0.0 (f64/ 0.0 0.0)))
+        ((fx= (js-skip-ws s (cdr r) n) n) (car r))
+        (t (f64/ 0.0 0.0)))))
 
   ;; Index after JS whitespace from i.
   (def skip-jws ((s str) (i i64) (n i64)) -> i64

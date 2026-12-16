@@ -180,6 +180,15 @@
                        (parse-class-go s (fx+ (fx+ i 1) w) n s2 nil))))))))
           (t (parse-class-go s (fx+ i 1) n (strbuf-push-byte! sb b) nil))))))
 
+  ;; Reject reversed character-class ranges (e.g. [z-a]) at compile time per ECMA-262 22.2.2.9.1 / Annex B.
+  (def- class-ranges-ok? ((cs str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (bind ((a i64) (i1 i64)) (cs-next-atom cs i n)
+        (if (and (fx< (fx+ i1 1) n) (fx= (byte cs i1) 45))
+          (bind ((b i64) (i2 i64)) (cs-next-atom cs (fx+ i1 1) n)
+            (if (and (fx>= a 0) (fx>= b 0) (fx> a b)) nil (class-ranges-ok? cs i2 n)))
+          (class-ranges-ok? cs i1 n)))))
+
   ;; Parse a single regex atom at pat[i, n) with group nesting depth `d`. Returns Ok (st, atom-start, next-i).
   (def- parse-atom ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt (pair i64 i64)) str)
     (if (fx>= i n) (res/Err "SyntaxError: unexpected end of RegExp")
@@ -200,8 +209,10 @@
              (match (parse-class-go s i0 n (strbuf-new 32) t)
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
-                (match (cst-emit st (make-rxinst 4 0 0 (car pr) neg))
-                  ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (cdr pr))))))))))
+                (if (not (class-ranges-ok? (car pr) 0 (len (car pr))))
+                  (res/Err "SyntaxError: character class range out of order")
+                  (match (cst-emit st (make-rxinst 4 0 0 (car pr) neg))
+                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (cdr pr)))))))))))
           ((fx= b 40)
            (if (fx>= d (RX-MAX-DEPTH))
              (res/Err "SyntaxError: RegExp group nesting limit (8) exceeded")
@@ -551,8 +562,24 @@
       ((fx= b1 83) (not (js-ws? cp)))
       (t nil)))
 
+  ;; Decode one ASCII hex digit byte (`0-9`, `a-f`, `A-F`) into 0..15, or -1 if invalid.
+  (def- hex-dig ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  ;; Decode `k` hex digits at `s[i, i+k)`, or -1 if out of bounds or non-hex.
+  (def- hex-n ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((fx= k 0) acc)
+      ((fx>= i n) -1)
+      (t (let ((d (hex-dig (byte s i))))
+           (if (fx< d 0) -1 (hex-n s (fx+ i 1) n (fx- k 1) (fxor (fxshl acc 4) d)))))))
+
   ;; Decode one character-class atom at `cs[i, n)`: returns `(values code-or-neg-shorthand next-i)`.
   ;; Shorthand classes `\d/\D/\w/\W/\s/\S` return `(- b1)` so they never participate as range endpoints.
+  ;; Handles `\b` (U+0008), `\xHH`, `\uHHHH`, `\cA..\cZ`, control escapes, and UTF-8/identity escapes.
   (def- cs-next-atom ((cs str) (i i64) (n i64)) -> (values i64 i64)
     (let ((b (byte cs i)))
       (if (and (fx= b 92) (fx< (fx+ i 1) n))
@@ -560,6 +587,17 @@
           (cond
             ((or (fx= b1 100) (fx= b1 68) (fx= b1 119) (fx= b1 87) (fx= b1 115) (fx= b1 83))
              (values (fx- 0 b1) (fx+ i 2)))
+            ((fx= b1 98) (values 8 (fx+ i 2)))
+            ((fx= b1 120)
+             (let ((hx (hex-n cs (fx+ i 2) n 2 0)))
+               (if (fx>= hx 0) (values hx (fx+ i 4)) (values 120 (fx+ i 2)))))
+            ((fx= b1 117)
+             (let ((hx (hex-n cs (fx+ i 2) n 4 0)))
+               (if (fx>= hx 0) (values hx (fx+ i 6)) (values 117 (fx+ i 2)))))
+            ((and (fx= b1 99) (fx< (fx+ i 2) n)
+                  (let ((b2 (byte cs (fx+ i 2))))
+                    (or (and (fx>= b2 65) (fx<= b2 90)) (and (fx>= b2 97) (fx<= b2 122)))))
+             (values (fxand (byte cs (fx+ i 2)) 31) (fx+ i 3)))
             ((fx>= (ctl-esc b1) 0) (values (ctl-esc b1) (fx+ i 2)))
             (t
              (let ((w (rx-utf8-cp-len cs (fx+ i 1) n)))
@@ -573,21 +611,22 @@
   (def- match-cs-go ((cs str) (i i64) (n i64) (cp i64) (ic bool)) -> bool
     (if (fx>= i n) nil
       (bind ((a i64) (i1 i64)) (cs-next-atom cs i n)
-        (cond
-          ((fx< a 0)
-           (if (match-shorthand? (fx- 0 a) cp) t (match-cs-go cs i1 n cp ic)))
-          ((and (fx< (fx+ i1 1) n) (fx= (byte cs i1) 45))
-           (bind ((b i64) (i2 i64)) (cs-next-atom cs (fx+ i1 1) n)
-             (if (fx< b 0)
-               ;; Shorthand after `-` (e.g. `[a-\d]`): treat `a`, literal `-`, and shorthand independently.
-               (if (or (fx= cp a) (and ic (fx= (ascii-flip-case cp) a)) (fx= cp 45) (match-shorthand? (fx- 0 b) cp))
-                 t (match-cs-go cs i2 n cp ic))
-               (let ((hit (or (and (fx>= cp a) (fx<= cp b))
-                              (and ic (let ((fc (ascii-flip-case cp))) (and (fx>= fc a) (fx<= fc b)))))))
-                 (if hit t (match-cs-go cs i2 n cp ic))))))
-          (t
-           (if (or (fx= cp a) (and ic (fx= (ascii-flip-case cp) a)))
-             t (match-cs-go cs i1 n cp ic)))))))
+        (if (and (fx< (fx+ i1 1) n) (fx= (byte cs i1) 45))
+          (bind ((b i64) (i2 i64)) (cs-next-atom cs (fx+ i1 1) n)
+            (if (or (fx< a 0) (fx< b 0))
+              ;; Annex B CharacterRangeOrUnion when either endpoint is a shorthand class (e.g. `[\d-z]`, `[a-\d]`):
+              ;; consume all three tokens and match `a`, literal `-`, or `b`.
+              (if (or (fx= cp 45)
+                      (if (fx< a 0) (match-shorthand? (fx- 0 a) cp) (or (fx= cp a) (and ic (fx= (ascii-flip-case cp) a))))
+                      (if (fx< b 0) (match-shorthand? (fx- 0 b) cp) (or (fx= cp b) (and ic (fx= (ascii-flip-case cp) b)))))
+                t (match-cs-go cs i2 n cp ic))
+              (let ((hit (or (and (fx>= cp a) (fx<= cp b))
+                             (and ic (let ((fc (ascii-flip-case cp))) (and (fx>= fc a) (fx<= fc b)))))))
+                (if hit t (match-cs-go cs i2 n cp ic)))))
+          (let ((hit (if (fx< a 0)
+                       (match-shorthand? (fx- 0 a) cp)
+                       (or (fx= cp a) (and ic (fx= (ascii-flip-case cp) a))))))
+            (if hit t (match-cs-go cs i1 n cp ic)))))))
 
   ;; Pike VM thread: current pc and 18 capture slots (s0,e0 .. s8,e8).
   (struct PikeTh (pc i64) (slots (vec i64)))
@@ -824,7 +863,7 @@
                        (seg (if (fx< gi (len gs))
                               (let ((gp (at gs gi)))
                                 (if (and (fx>= (car gp) 0) (fx>= (cdr gp) (car gp))) (sub s (car gp) (cdr gp)) ""))
-                              ""))
+                              (sub repl i (fx+ i 2))))
                        (nl (fx+ out-len (len seg))))
                   (if (fx> nl (RX-MAX-REPLACE-BYTES)) (cons nil (cons nl ""))
                     (expand-repl-go repl (fx+ i 2) rn s m nl (strbuf-push-str! sb seg)))))
