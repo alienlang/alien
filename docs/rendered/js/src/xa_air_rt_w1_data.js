@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 87 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7429,8 +7429,9 @@ function xaAirRtW1dBeam() {
   ]);
 }
 
-/** Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering. */
-function xaAirRtW1dRoutines() {
+/** Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy). */
+// local
+function xaAirRtW1dRoutinesWith(bytesRs) {
   const __th_1 = xaAirRtW1dHelperRoutines();
   const __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1);
   const __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2);
@@ -7439,7 +7440,7 @@ function xaAirRtW1dRoutines() {
   const __th_6 = xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5);
   const __th_7 = xaAppendFast(xaAirRtW1dU82dRoutines(), __th_6);
   const __th_8 = xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_7);
-  const __th_9 = xaAppendFast(xaAirRtW1dBytesRoutines(), __th_8);
+  const __th_9 = xaAppendFast(bytesRs, __th_8);
   const __th_10 = xaAppendFast(xaAirRtW1dHtmlScanRoutines(), __th_9);
   const __th_11 = xaAppendFast(xaAirRtW1dBeam(), __th_10);
   const __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11);
@@ -7456,5 +7457,15 @@ function xaAirRtW1dRoutines() {
     ),
     __th_15
   );
+}
+
+/** Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering. */
+function xaAirRtW1dRoutines() {
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines());
+}
+
+/** Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable. */
+function xaAirRtW1dRoutinesLazy() {
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy());
 }
 

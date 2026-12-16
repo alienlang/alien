@@ -1435,7 +1435,7 @@
     nil
     (let* ((nm (car ks))
            (bh (if (xa-be-wasm-generic-f64-hub-p nm) nil (xa-sb-get nm body-m)))
-           (refs (if (null bh) nil (xa-air-rt-raw-scan-body (cdr bh) td bclo-tbl nil))))
+           (refs (if (null bh) nil (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) td bclo-tbl nil))))
       (if (or (xa-air-v-in-list-p "rt_f64_box" refs) (xa-air-v-in-list-p "rt_w1d_f64_box" refs))
         t
         (xa-be-wasm-raw-has-f64-prod-p (cdr ks) body-m td bclo-tbl)))))
@@ -1648,7 +1648,8 @@
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let* ((nm (xa-air-rt-routine-name f))
                (keep (and (not (null (get vis nm))) (eq (not (null (get ovr-set nm))) want-ovr))))
-          (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr (if keep (cons f acc) acc)))
+          (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr
+            (if keep (cons (xa-air-rt-w1n-expand-if-lazy f) acc) acc)))
         (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr acc)))))
 
 ;; Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
@@ -1928,7 +1929,7 @@
 (def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0 ffi-fix-p mcu-p)
   (let* ((wo (nth 8 td))
          (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
-         (forms (xa-air-rt-full-merged-forms-for td))
+         (forms (xa-air-rt-full-merged-forms-for-lazy td))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-be-wasm-intrinsic-sigs (xa-air-rt-default-sigs)) nil (map)))
          (st0 (list (nth 0 maps) (nth 1 maps) (nth 2 maps) (nth 4 maps) (map) (map)))
          (rt-full-set (nth 0 maps))

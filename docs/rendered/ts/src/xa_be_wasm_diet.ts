@@ -7732,7 +7732,11 @@ function xaBeWasmRawHasF64ProdP(ks: unknown, bodyM: unknown, td: unknown, bcloTb
   } else {
     const nm = head(ks);
     const bh = (al_truthy(xaBeWasmGenericF64HubP(nm)) ? null : xaSbGet(nm, bodyM));
-    const refs = ((bh === null) ? null : xaAirRtRawScanBody(tail(bh), td, bcloTbl, null));
+    const refs = (
+      (bh === null)
+        ? null
+        : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(tail(bh)), td, bcloTbl, null)
+    );
     if ((al_truthy(xaAirVInListP("rt_f64_box", refs)) ||
       al_truthy(xaAirVInListP("rt_w1d_f64_box", refs)))) {
       return true;
@@ -8088,7 +8092,7 @@ function xaBeWasmPickForms(forms: unknown, vis: unknown, ovrSet: unknown, wantOv
         al_bool((!((vis.get(nm) ?? null) === null))) &&
         al_eq(al_bool((!((ovrSet.get(nm) ?? null) === null))), wantOvr)
       );
-      return xaBeWasmPickForms(tail(forms), vis, ovrSet, wantOvr, (al_truthy(keep) ? cons(f, acc) : acc));
+      return xaBeWasmPickForms(tail(forms), vis, ovrSet, wantOvr, (al_truthy(keep) ? cons(xaAirRtW1nExpandIfLazy(f), acc) : acc));
     } else {
       return xaBeWasmPickForms(tail(forms), vis, ovrSet, wantOvr, acc);
     }
@@ -8686,7 +8690,7 @@ export function xaBeWasmBuildRtMode(td: unknown, lmod: unknown, cmod: unknown, d
 function xaBeWasmBuildRtGeneral(td: unknown, cmod: unknown, roots: unknown, ownBase: unknown, bcloRefs0: unknown, bcloTbl: unknown, caps0: unknown, ffiFixP: unknown, mcuP: unknown): unknown {
   const wo = nth(8n, td);
   const compactP = (al_bool((!(wo === null))) && al_bool((!((wo.get("compact") ?? null) === null))));
-  const forms = xaAirRtFullMergedFormsFor(td);
+  const forms = xaAirRtFullMergedFormsForLazy(td);
   const maps = xaAirRtRawBuildMapsAndLbls(
     forms,
     new Map(),

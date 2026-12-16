@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 117 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -566,13 +566,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-[[nodiscard]] AlVal xa_air_rt_full_merged_forms() {
+/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d routine lists (eager or lazy).
+// local
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto w1n_rs, auto w1d_rs) {
   const auto dlist = xa_air_rt_full_data_forms();
   const auto routine_lists = al_list(
     xa_air_rt_core_routines(),
-    xa_air_rt_w1n_routines(),
-    xa_air_rt_w1d_routines(),
+    w1n_rs,
+    w1d_rs,
     xa_air_rt_w1s_routines(),
     xa_air_rt_w1f_routines(),
     xa_air_rt_w1u_routines(),
@@ -582,6 +583,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
   const auto routines = xa_air_rt_merge_routine_groups(routine_lists, nullptr);
   return xa_append_fast(dlist, routines);
+}
+
+/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms() {
+  return xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines());
+}
+
+/// Lazy variant keeping w1_num and w1_data_bytes compact routine bodies unexpanded until actually reachable.
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_lazy() {
+  return xa_air_rt_full_merged_forms_with(
+    xa_air_rt_w1n_routines_lazy(),
+    xa_air_rt_w1d_routines_lazy()
+  );
 }
 
 /// Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -636,8 +650,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
-[[nodiscard]] AlVal xa_air_rt_full_merged_forms_for(auto target) {
+/// Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
+// local
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_for_opt(auto target, auto lazy_p) {
   if (al_truthy(xa_air_rt_target_windows_p(target))) {
     const auto data_list = al_list(
       xa_air_rt_core_data(),
@@ -653,8 +668,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto routine_lists = al_list(
       xa_air_rt_core_routines(),
-      xa_air_rt_w1n_routines(),
-      xa_air_rt_w1d_routines(),
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1n_routines_lazy(); }, [&]() { return xa_air_rt_w1n_routines(); }),
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1d_routines_lazy(); }, [&]() { return xa_air_rt_w1d_routines(); }),
       xa_air_rt_w1d_aead_nonx64_stubs(),
       xa_air_rt_w1d_modexp_nonx64_stubs(),
       xa_air_rt_w1s_routines(),
@@ -670,7 +685,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto routines = xa_air_rt_merge_routine_groups(routine_lists, nullptr);
     return xa_append_fast(dlist, routines);
   } else {
-    const auto f0 = xa_air_rt_full_merged_forms();
+    const auto f0 = al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_full_merged_forms_lazy(); }, [&]() { return xa_air_rt_full_merged_forms(); });
     const auto f1 = [&]() -> AlVal {
       if (al_truthy(xa_air_rt_target_x64_sysv_p(target))) {
         return f0;
@@ -697,6 +712,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_append_fast(f1, xa_air_rt_pal_ffi_bmi2_nonx64_stubs());
     }
   }
+}
+
+/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_for(auto target) {
+  return xa_air_rt_full_merged_forms_for_opt(target, nullptr);
+}
+
+/// Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable.
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_for_lazy(auto target) {
+  return xa_air_rt_full_merged_forms_for_opt(target, true);
 }
 
 /// Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -740,7 +765,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
 [[nodiscard]] AlVal xa_air_rt_full_fn_lbl_map() {
-  return xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(xa_air_rt_full_merged_forms(), AlMap{}));
+  return xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(xa_air_rt_full_merged_forms_lazy(), AlMap{}));
 }
 
 /// Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
@@ -1873,6 +1898,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc);
     } else if (!al_is_pair(form)) {
       return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc);
+    } else if (al_eq(al_head(form), al_sym("xa-lazy-rt"))) {
+      return xa_air_rt_raw_scan_body(
+        xa_obj_wasm_bs(xa_air_rt_w1n_expand_lazy_body(al_list(form)), rem),
+        target,
+        bclo_tbl,
+        acc
+      );
     } else if (!al_truthy(xa_air_proper_list_p(form))) {
       return xa_air_rt_raw_scan_body(
         al_cons(al_head(form), al_cons(al_tail(form), rem)),
@@ -2080,7 +2112,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         const auto visited1 = xa_sb_put(cname, true, visited);
         const auto bh = xa_sb_get(cname, body_m);
-        const auto refs = al_if(al_is_null(bh), [&]() { return nullptr; }, [&]() { return xa_air_rt_raw_scan_body(al_tail(bh), target, bclo_tbl, nullptr); });
+        const auto refs = [&]() -> AlVal {
+          if (al_is_null(bh)) {
+            return nullptr;
+          } else {
+            return xa_air_rt_raw_scan_body(
+              xa_air_rt_w1n_expand_lazy_body(al_tail(bh)),
+              target,
+              bclo_tbl,
+              nullptr
+            );
+          }
+        }();
         return xa_air_rt_raw_worklist(
           xa_rev_prepend(refs, rest),
           visited1,
@@ -2105,7 +2148,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_rt_raw_filter_forms(
         al_tail(forms),
         visited,
-        al_if(al_is_null(xa_sb_get(nm, visited)), [&]() { return acc; }, [&]() { return al_cons(f, acc); })
+        al_if(al_is_null(xa_sb_get(nm, visited)), [&]() { return acc; }, [&]() { return al_cons(xa_air_rt_w1n_expand_if_lazy(f), acc); })
       );
     } else {
       return xa_air_rt_raw_filter_forms(al_tail(forms), visited, al_cons(f, acc));

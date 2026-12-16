@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 65 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -37,6 +37,7 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`. */
 // local
@@ -1111,7 +1112,7 @@ function xaAirRtStandaloneJitAliases(alts, recs, aliases) {
  * for `--lib` objects. Always preserve complete signatures and the original ABI labels.
  */
 function xaAirRtShakenRawFromRefsOpts(target, uRefs, extraRoots, linkMode, index) {
-  const forms = xaAirRtFullMergedFormsFor(target);
+  const forms = xaAirRtFullMergedFormsForLazy(target);
   const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
   const bodyM = nth(0n, maps);
   const aliasM0 = nth(1n, maps);
@@ -1645,192 +1646,23 @@ function xaAirRtJitFilterKeys(xs, acc) {
  * Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
  * every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
  */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirRtSplitSp(s, i, n, acc) {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const sp = stringFind(s, " ", i);
+    const end = ((sp < 0n) ? n : sp);
+    return xaAirRtSplitSp(s, al_wrap((end + 1n)), n, cons(al_sub(s, i, end), acc));
+  }
+}
+
 function xaAirRtJitSymsFrom(lmap) {
   const bclo = xaAirRtBcloTable();
-  const tramps = [
-    "_start",
-    "rt_gc_entry",
-    "rt_x64_wr_slow",
-    "rt_call_clo",
-    "rt_call_clo_vec",
-    "rt_tail_guard",
-    "rt_tail_guard_chk",
-    "rt_b_xa_try",
-    "rt_unwind_return",
-    "rt_bad_ret",
-    "rt_try_catch",
-    "rt_clone_thread",
-    "rt_jit_invoke_tramp",
-    "rt_sb_longjmp",
-    "rt_sha256_blocks_shani",
-    "rt_crc32c_hw",
-    "rt_x64_detect_avx2_fma",
-    "rt_x64_detect_avx512vl_dq",
-    "rt_x64_detect_sse41",
-    "rt_x64_detect_sha_ni",
-    "rt_aead_hw_probe",
-    "rt_aead_aes128_ecb_hw",
-    "rt_aead_aes_ecb_hw",
-    "rt_aead_aes128_cbcmac_hw",
-    "rt_aead_aes128_ctr_hw",
-    "rt_aead_aes128_gcm_hw",
-    "rt_aead_aes256_gcm_hw",
-    "rt_aead_chacha20_avx2",
-    "rt_aead_chacha20_avx512",
-    "rt_aead_aes256_gcm_siv_hw",
-    "rt_argon2_fill_block_avx512",
-    "rt_argon2_fill_block_avx2",
-    "rt_sha512_hw_probe",
-    "rt_sha512_blocks_hw",
-    "rt_sha512_blocks_avx512",
-    "rt_pqc_hw_probe",
-    "rt_keccak4x_hw",
-    "rt_keccak1x_hw",
-    "rt_keccak1x_avx512",
-    "rt_keccak1x_absorb_avx512",
-    "rt_ntt_avx2",
-    "rt_pqmul_avx2",
-    "rt_ecc_hw_probe",
-    "rt_fe25519_mul_hw",
-    "rt_fe25519_sq_hw",
-    "rt_p256_mont_mul_hw",
-    "rt_p256_mont_sq_hw",
-    "rt_fe25519_add_hw",
-    "rt_fe25519_sub_hw",
-    "rt_p256_add_hw",
-    "rt_p256_sub_hw",
-    "rt_p256_dbl_hw",
-    "rt_p256_madd_hw",
-    "rt_fe25519_ed_dbl_hw",
-    "rt_fe25519_ed_add_hw",
-    "rt_ecc_lookup_hw",
-    "rt_p384_mont_mul_hw",
-    "rt_p384_mont_sq_hw",
-    "rt_p384_add_hw",
-    "rt_p384_sub_hw",
-    "rt_p384_lookup_hw",
-    "rt_modexp_hw_probe",
-    "rt_mont_mul_hw",
-    "rt_mont_sqr_hw",
-    "rt_mont_gather_hw",
-    "rt_mont_rmodn_hw",
-    "rt_cons_slow",
-    "rt_f64_xmm0_to_int",
-    "rt_bytes_notstr",
-    "rt_err_i64_r0",
-    "rt_err_i64_r1",
-    "rt_err_i64_r2",
-    "rt_err_i64_r3",
-    "rt_err_i64_r4",
-    "rt_err_i64_r5",
-    "rt_err_i64_r6",
-    "rt_err_i64_r7",
-    "rt_err_i64_r8",
-    "rt_err_i64_r9",
-    "rt_err_i64_r10",
-    "rt_err_i64_r11",
-    "rt_err_i64_r12",
-    "rt_err_i64_r13",
-    "rt_err_i64_r14",
-    "rt_err_i64_r15"
-  ];
-  const globals = [
-    "xa_bss_base",
-    "rt_static_roots_start",
-    "rt_val_t",
-    "rt_val_empty_str",
-    "rt_user_cli_list",
-    "rt_cli_call_args",
-    "rt_static_roots_end",
-    "rt_str_empty",
-    "rt_jit_symtab",
-    "rt_opt_sbworker",
-    "rt_dyn_roots_head",
-    "rt_mut_roots_head",
-    "rt_const_roots_head",
-    "rt_arena_stack",
-    "rt_rem_head",
-    "rt_arena_epoch_gen",
-    "rt_cli_argc",
-    "rt_cli_argv",
-    "rt_cli_envp",
-    "rt_main_stk_limit",
-    "rt_const_frozen",
-    "rt_perm_lock",
-    "rt_perm_ptr",
-    "rt_perm_end",
-    "rt_sym_lock",
-    "rt_sym_buckets",
-    "rt_hash_seed",
-    "rt_semi_size",
-    "rt_multicore_active",
-    "rt_weak_swept",
-    "rt_node_id",
-    "rt_next_local_id",
-    "rt_ffi_handle_next_gen",
-    "rt_actor_lock",
-    "rt_actor_buckets",
-    "rt_mon_fl_lock",
-    "rt_mon_freelist",
-    "rt_msg_slab_lock",
-    "rt_msg_slab_head",
-    "rt_msg_slab_cnt",
-    "rt_xf_blk_lock",
-    "rt_xf_blk_head",
-    "rt_xf_blk_cnt",
-    "rt_dead_thr_lock",
-    "rt_dead_thr_head",
-    "rt_pool_lock",
-    "rt_pool_inited",
-    "rt_pool_nworkers",
-    "rt_pool_wake_seq",
-    "rt_pool_l0_lock",
-    "rt_pool_l0_job",
-    "rt_pool_l0_gen",
-    "rt_pool_l0_done",
-    "rt_pool_l0_scratch",
-    "rt_pool_l0_inline_job",
-    "rt_pool_l1_lock",
-    "rt_pool_l1_job",
-    "rt_pool_l1_done",
-    "rt_pool_l1_helpers",
-    "rt_pool_l1_inline_job",
-    "rt_pool_fut_lock",
-    "rt_pool_fut_ring",
-    "rt_pool_fut_head",
-    "rt_pool_fut_tail",
-    "rt_peer_lock",
-    "rt_peer_buckets",
-    "rt_listen_fd",
-    "rt_listen_port",
-    "rt_tcp_conn_cnt",
-    "rt_remote_pend",
-    "rt_cpend_next",
-    "rt_conn_pend",
-    "rt_hs_next",
-    "rt_hs_slots",
-    "rt_ux_fd_lock",
-    "rt_ux_fd_generation",
-    "rt_unix_fd_tab",
-    "rt_shm_generation",
-    "rt_shm_tab",
-    "rt_proc_lock",
-    "rt_proc_generation",
-    "rt_rl_stdin_poison",
-    "rt_media_hw_flags",
-    "rt_proc_tab",
-    "rt_has_avx2_fma",
-    "rt_has_f16c",
-    "rt_has_sse41",
-    "rt_has_avx512vl_dq",
-    "rt_has_sha_ni",
-    "rt_has_sse42",
-    "rt_mmap_tab",
-    "rt_uring_tab",
-    "rt_slab_pool",
-    "rt_bss_str_cache"
-  ];
-  const all = xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))));
+  const ts = "_start rt_gc_entry rt_x64_wr_slow rt_call_clo rt_call_clo_vec rt_tail_guard rt_tail_guard_chk rt_b_xa_try rt_unwind_return rt_bad_ret rt_try_catch rt_clone_thread rt_jit_invoke_tramp rt_sb_longjmp rt_sha256_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_ntt_avx2 rt_pqmul_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_cons_slow rt_f64_xmm0_to_int rt_bytes_notstr rt_err_i64_r0 rt_err_i64_r1 rt_err_i64_r2 rt_err_i64_r3 rt_err_i64_r4 rt_err_i64_r5 rt_err_i64_r6 rt_err_i64_r7 rt_err_i64_r8 rt_err_i64_r9 rt_err_i64_r10 rt_err_i64_r11 rt_err_i64_r12 rt_err_i64_r13 rt_err_i64_r14 rt_err_i64_r15 xa_bss_base rt_static_roots_start rt_val_t rt_val_empty_str rt_user_cli_list rt_cli_call_args rt_static_roots_end rt_str_empty rt_jit_symtab rt_opt_sbworker rt_dyn_roots_head rt_mut_roots_head rt_const_roots_head rt_arena_stack rt_rem_head rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_sym_buckets rt_hash_seed rt_semi_size rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id rt_ffi_handle_next_gen rt_actor_lock rt_actor_buckets rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head rt_xf_blk_cnt rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_done rt_pool_l0_scratch rt_pool_l0_inline_job rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_l1_inline_job rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_peer_buckets rt_listen_fd rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_conn_pend rt_hs_next rt_hs_slots rt_ux_fd_lock rt_ux_fd_generation rt_unix_fd_tab rt_shm_generation rt_shm_tab rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_proc_tab rt_has_avx2_fma rt_has_f16c rt_has_sse41 rt_has_avx512vl_dq rt_has_sha_ni rt_has_sse42 rt_mmap_tab rt_uring_tab rt_slab_pool rt_bss_str_cache ";
+  const tg = xaAirRtSplitSp(ts, 0n, al_len(ts), null);
+  const all = xaAppendFast(mapKeys(lmap), xaAppendFast(tg, mapKeys(bclo)));
   return xaAirRtJitSymsDedup(xaAirRtJitFilterKeys(all, null), new Map(), null);
 }
 
@@ -2033,7 +1865,7 @@ function xaAirRtRawWorklistIndexed(wl, visited, aliasM, bodyM, target, bcloTbl, 
         } else {
           return cons(head(clo), rest);
         }
-      })() : (al_truthy(deps) ? tail(deps) : xaAirRtRawScanBody(xaSbGetVal(canon, bodyM), target, bcloTbl, rest)));
+      })() : (al_truthy(deps) ? tail(deps) : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(xaSbGetVal(canon, bodyM)), target, bcloTbl, rest)));
       return xaAirRtRawWorklistIndexed(next, visited1, aliasM, bodyM, target, bcloTbl, index);
     }
   }

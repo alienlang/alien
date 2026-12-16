@@ -728,7 +728,7 @@
 
 ;; Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 (def xa-comp-rt-full-fast ()
-  (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-full-merged-forms) nil nil (map))))
+  (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-full-merged-forms-lazy) nil nil (map))))
     (list (nth 0 r) (nth 1 r) nil (nth 2 r))))
 
 ;; Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
@@ -1019,11 +1019,11 @@
               (if collect-bc-p (xa-air-rr-unchunk-loop (nth 2 sr) 0 n nworkers nil) nil)))
           (let* ((cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
                  (tmpl-full (if (null tmpl) nil (xa-comp-tmpl-materialize-all tmpl)))
-                 (full-forms (xa-air-rt-full-merged-forms))
+                 (full-forms (xa-air-rt-full-merged-forms-lazy))
                  (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
                  (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
                  (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-                 (tasks (xa-air-split-chunks-rr (xa-air-rt-named-forms rforms) nworkers id0 10000000 cmodw
+                 (tasks (xa-air-split-chunks-rr (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) nworkers id0 10000000 cmodw
                           flm1 dm1 sigs1 (list target-s bclo-tbl tmpl-full (xa-air-rt-fpre-table))))
                  (res-vec (if (fx= nworkers 1)
                             (vec (xa-air-par-rt-lower-compile-chunk (at tasks 0)))
@@ -1041,11 +1041,11 @@
               (if (null bclo-tbl)
                 nil
                 (xa-air-rr-unchunk-loop (xa-air-rr-chunk-vecs-loop res-vec 0 nil) 0 n nworkers nil))))))
-      (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms) nil))
+      (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms-lazy) nil))
              (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
              (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
              (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-             (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-named-forms rforms) target-s sigs1 bclo-tbl
+             (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) target-s sigs1 bclo-tbl
                     flm1 dm1 cmod sst0 nil (xa-air-ra-target-x64) nil nil)))
         (list (car res) (nth 1 res) (nth 3 res))))))
 

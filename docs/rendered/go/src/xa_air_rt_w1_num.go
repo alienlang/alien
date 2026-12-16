@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -29,6 +29,16 @@ func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
@@ -796,28 +806,46 @@ func xaAirRtW1nZip(keys any, vals any, acc any) any {
 	}
 }
 
-// Look up an integer template id in the numeric template table (fail-closed on unknown id).
+// Populate an O(1) hash map from a numeric template alist.
 // local
-func xaAirRtW1nNumLookup(tid any, tbl any) any {
+func xaAirRtW1nFillNmap(tbl any, m any) any {
 	if (tbl == nil) {
-		panic("xa-air-rt-w1n: unknown numeric template")
-	} else if (alHead(alHead(tbl)) == tid) {
-		return alTail(alHead(tbl))
+		return m
 	} else {
-		return xaAirRtW1nNumLookup(tid, alTail(tbl))
+		e := alHead(tbl)
+		return xaAirRtW1nFillNmap(alTail(tbl), alPut(m, alHead(e), alTail(e)))
 	}
 }
 
-// Look up a symbol shorthand in the symbol template table (returns nil if absent).
+// Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id).
 // local
-func xaAirRtW1nSymLookup(sym any, tbl any) any {
-	if (tbl == nil) {
-		return nil
-	} else if alEq(alHead(alHead(tbl)), sym) {
-		return alTail(alHead(tbl))
+func xaAirRtW1nNumLookup(tid any, nmap any) any {
+	e := alGet(nmap, tid)
+	if (e == nil) {
+		panic("xa-air-rt-w1n: unknown numeric template")
 	} else {
-		return xaAirRtW1nSymLookup(sym, alTail(tbl))
+		return e
 	}
+}
+
+// Populate a hash map from the symbol shorthand table plus built-in $x0..$x16 tags (O(1) lookup).
+// local
+func xaAirRtW1nFillSmap(tbl any, m any) any {
+	if (tbl == nil) {
+		return m
+	} else {
+		e := alHead(tbl)
+		return xaAirRtW1nFillSmap(alTail(tbl), alPut(m, alHead(e), alTail(e)))
+	}
+}
+
+// Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)).
+// local
+func xaAirRtW1nMakeSmap(stbl any) any {
+	return xaAirRtW1nFillSmap(
+		stbl,
+		alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(map[any]any{}, alSym("$x0"), 0), alSym("$x1"), 1), alSym("$x2"), 2), alSym("$x3"), 3), alSym("$x7"), 7), alSym("$x8"), 8), alSym("$x9"), 9), alSym("$x10"), 10), alSym("$x11"), 11), alSym("$x12"), 12), alSym("$x13"), 13), alSym("$x16"), 16),
+	)
 }
 
 // Prepend reversed acc onto tail in tail position.
@@ -935,86 +963,92 @@ func xaAirRtW1nExpChunks(keys any, body any, args any, acc any, rest any) any {
 //   ($x12 x b...) -> (if (!= x 0) b...) | ($x13 x b...) -> (if (== x 0) b...) | ($x16 c a...) -> (if c (tailcall a...))
 //   (tid a...) [tid > 0] -> numeric template tid | (-tid a...) [tid > 0] -> chunk-splice tid
 //   (-101 x) -> w1n-dlen8 | (-102 dst x d) -> w1n-put-d8 | (-103 r out) -> w1n-swar8-binds
-// Expand one macro-head form (hd . args) onto pend as (t . new-pend), or nil if not a shorthand head.
+// Expand one numeric-headed form (hd . args) onto pend.
 // local
-func xaAirRtW1nExpandHd(hd any, args any, pend any, ntbl any, stbl any) any {
-	if numberp(hd) {
-		if (hd == -101) {
-			return alCons(true, alCons(xaAirRtW1nDlen8(alHead(args)), pend))
-		} else if (hd == -102) {
-			return alCons(true, alCons(xaAirRtW1nPutD8(alHead(args), alHead(alTail(args)), alHead(alTail(alTail(args)))), pend))
-		} else if (hd == -103) {
-			return alCons(true, alCons(xaAirRtW1nSwar8Binds(alHead(args), alHead(alTail(args))), pend))
-		} else if (hd > 0) {
-			e := xaAirRtW1nNumLookup(hd, ntbl)
-			return alCons(true, alCons(xaAirRtPalFfiSub(alHead(alTail(e)), xaAirRtW1nZip(alHead(e), args, nil)), pend))
-		} else if (hd < 0) {
-			e := xaAirRtW1nNumLookup(alWrap((0 - hd)), ntbl)
-			return alCons(true, xaAirRtW1nExpChunks(alHead(e), alHead(alTail(e)), args, nil, pend))
-		} else {
-			panic("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body")
-		}
-	} else if alEq(hd, alSym("$x0")) {
-		e := xaAirRtW1nNumLookup(alHead(args), ntbl)
-		return alCons(true, alCons(xaAirRtPalFfiSub(alHead(alTail(e)), xaAirRtW1nZip(alHead(e), alTail(args), nil)), pend))
-	} else if alEq(hd, alSym("$x1")) {
-		e := xaAirRtW1nNumLookup(alHead(args), ntbl)
-		return alCons(true, xaAirRtW1nExpRows(alHead(e), alHead(alTail(e)), alHead(alTail(args)), nil, pend))
-	} else if alEq(hd, alSym("$x2")) {
-		return alCons(true, xaAirRtW1nExpI64Binds(args, nil, pend))
-	} else if alEq(hd, alSym("$x3")) {
-		return alCons(true, xaAirRtW1nExpStores(alHead(args), alTail(args), nil, pend))
-	} else if alEq(hd, alSym("$x7")) {
-		return alCons(true, xaAirRtW1nExpParams(args, nil, pend))
-	} else if alEq(hd, alSym("$x8")) {
-		return alCons(true, alCons(alCons(alSym("let*"), alCons([]any{alCons(alSym("$x2"), alHead(args))}, alTail(args))), pend))
-	} else if alEq(hd, alSym("$x9")) {
-		return alCons(true, alCons(alCons(alSym("let"), alCons([]any{alCons(alSym("$x2"), alHead(args))}, alTail(args))), pend))
-	} else if alEq(hd, alSym("$x10")) {
-		return alCons(true, xaAirRtW1nExpSets(args, nil, pend))
-	} else if alEq(hd, alSym("$x11")) {
-		return alCons(true, alCons([]any{alSym("if"), alHead(args), alCons(alSym("progn"), alTail(args))}, pend))
-	} else if alEq(hd, alSym("$x12")) {
-		return alCons(true, alCons(alCons(alSym("if"), alCons([]any{alSym("!="), alHead(args), 0}, alTail(args))), pend))
-	} else if alEq(hd, alSym("$x13")) {
-		return alCons(true, alCons(alCons(alSym("if"), alCons([]any{alSym("=="), alHead(args), 0}, alTail(args))), pend))
-	} else if alEq(hd, alSym("$x16")) {
-		return alCons(true, alCons([]any{alSym("if"), alHead(args), alCons(alSym("tailcall"), alTail(args))}, pend))
-	} else if symbolp(hd) {
-		e := xaAirRtW1nSymLookup(hd, stbl)
-		if (e == nil) {
-			return nil
-		} else {
-			return alCons(true, alCons(xaAirRtPalFfiSub(alHead(alTail(e)), xaAirRtW1nZip(alHead(e), args, nil)), pend))
-		}
+func xaAirRtW1nExpandNum(hd any, args any, pend any, nvec any) any {
+	if (hd == -101) {
+		return alCons(xaAirRtW1nDlen8(alHead(args)), pend)
+	} else if (hd == -102) {
+		return alCons(xaAirRtW1nPutD8(alHead(args), alHead(alTail(args)), alHead(alTail(alTail(args)))), pend)
+	} else if (hd == -103) {
+		return alCons(xaAirRtW1nSwar8Binds(alHead(args), alHead(alTail(args))), pend)
+	} else if (hd > 0) {
+		e := xaAirRtW1nNumLookup(hd, nvec)
+		return alCons(xaAirRtPalFfiSub(alHead(alTail(e)), xaAirRtW1nZip(alHead(e), args, nil)), pend)
+	} else if (hd < 0) {
+		e := xaAirRtW1nNumLookup(alWrap((0 - hd)), nvec)
+		return xaAirRtW1nExpChunks(alHead(e), alHead(alTail(e)), args, nil, pend)
 	} else {
-		return nil
+		panic("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body")
 	}
 }
 
-// Iterative tail-recursive S-expression walker expanding w1n template shorthands.
+// Expand one symbol-shorthand hit (fixnum tag for built-in $x* or (keys body) pair from stbl) onto pend.
 // local
-func xaAirRtW1nWalk(pend any, done any, stk any, ntbl any, stbl any) any {
+func xaAirRtW1nExpandSym(hit any, args any, pend any, nvec any) any {
+	if pairp(hit) {
+		return alCons(xaAirRtPalFfiSub(alHead(alTail(hit)), xaAirRtW1nZip(alHead(hit), args, nil)), pend)
+	} else {
+		if (hit == 0) {
+			e := xaAirRtW1nNumLookup(alHead(args), nvec)
+			return alCons(xaAirRtPalFfiSub(alHead(alTail(e)), xaAirRtW1nZip(alHead(e), alTail(args), nil)), pend)
+		} else if (hit == 1) {
+			e := xaAirRtW1nNumLookup(alHead(args), nvec)
+			return xaAirRtW1nExpRows(alHead(e), alHead(alTail(e)), alHead(alTail(args)), nil, pend)
+		} else if (hit == 2) {
+			return xaAirRtW1nExpI64Binds(args, nil, pend)
+		} else if (hit == 3) {
+			return xaAirRtW1nExpStores(alHead(args), alTail(args), nil, pend)
+		} else if (hit == 7) {
+			return xaAirRtW1nExpParams(args, nil, pend)
+		} else if (hit == 8) {
+			return alCons(alCons(alSym("let*"), alCons([]any{alCons(alSym("$x2"), alHead(args))}, alTail(args))), pend)
+		} else if (hit == 9) {
+			return alCons(alCons(alSym("let"), alCons([]any{alCons(alSym("$x2"), alHead(args))}, alTail(args))), pend)
+		} else if (hit == 10) {
+			return xaAirRtW1nExpSets(args, nil, pend)
+		} else if (hit == 11) {
+			return alCons([]any{alSym("if"), alHead(args), alCons(alSym("progn"), alTail(args))}, pend)
+		} else if (hit == 12) {
+			return alCons(alCons(alSym("if"), alCons([]any{alSym("!="), alHead(args), 0}, alTail(args))), pend)
+		} else if (hit == 13) {
+			return alCons(alCons(alSym("if"), alCons([]any{alSym("=="), alHead(args), 0}, alTail(args))), pend)
+		} else {
+			return alCons([]any{alSym("if"), alHead(args), alCons(alSym("tailcall"), alTail(args))}, pend)
+		}
+	}
+}
+
+// Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch).
+// local
+func xaAirRtW1nWalk(pend any, done any, stk any, nvec any, smap any) any {
 	if (pend == nil) {
 		res := reverse(done)
 		if (stk == nil) {
 			return res
 		} else {
 			fr := alHead(stk)
-			return xaAirRtW1nWalk(alHead(fr), alCons(res, alTail(fr)), alTail(stk), ntbl, stbl)
+			return xaAirRtW1nWalk(alHead(fr), alCons(res, alTail(fr)), alTail(stk), nvec, smap)
 		}
 	} else {
 		el := alHead(pend)
 		rest := alTail(pend)
 		if pairp(el) {
-			exp := xaAirRtW1nExpandHd(alHead(el), alTail(el), rest, ntbl, stbl)
-			if (!(exp == nil)) {
-				return xaAirRtW1nWalk(alTail(exp), done, stk, ntbl, stbl)
+			hd := alHead(el)
+			if numberp(hd) {
+				return xaAirRtW1nWalk(xaAirRtW1nExpandNum(hd, alTail(el), rest, nvec), done, stk, nvec, smap)
+			} else if symbolp(hd) {
+				hit := alGet(smap, hd)
+				if (hit == nil) {
+					return xaAirRtW1nWalk(el, nil, alCons(alCons(rest, done), stk), nvec, smap)
+				} else {
+					return xaAirRtW1nWalk(xaAirRtW1nExpandSym(hit, alTail(el), rest, nvec), done, stk, nvec, smap)
+				}
 			} else {
-				return xaAirRtW1nWalk(el, nil, alCons(alCons(rest, done), stk), ntbl, stbl)
+				return xaAirRtW1nWalk(el, nil, alCons(alCons(rest, done), stk), nvec, smap)
 			}
 		} else {
-			return xaAirRtW1nWalk(rest, alCons(el, done), stk, ntbl, stbl)
+			return xaAirRtW1nWalk(rest, alCons(el, done), stk, nvec, smap)
 		}
 	}
 }
@@ -1032,14 +1066,14 @@ func xaAirRtW1nNormHdr(r any) any {
 
 // Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
 // local
-func xaAirRtW1nExpandOne(it any, ntbl any, stbl any) any {
+func xaAirRtW1nExpandOne(it any, nvec any, smap any) any {
 	a2 := alHead(alTail(alTail(it)))
 	a3 := alTail(alTail(alTail(it)))
 	r := func() any {
 		if (pairp(a3) && alEq(alHead(a3), alSym("->"))) {
 			return it
 		} else if numberp(a2) {
-			e := xaAirRtW1nNumLookup(a2, ntbl)
+			e := xaAirRtW1nNumLookup(a2, nvec)
 			return xaAirRtW1nNormHdr(
 				xaAirRtPalFfiSub(
 					alHead(alTail(e)),
@@ -1050,20 +1084,173 @@ func xaAirRtW1nExpandOne(it any, ntbl any, stbl any) any {
 			return xaAirRtW1nNormHdr(it)
 		}
 	}()
-	return xaAirRtW1nWalk(r, nil, nil, ntbl, stbl)
+	return xaAirRtW1nWalk(r, nil, nil, nvec, smap)
+}
+
+// Tail-recursive inner loop over compact routine entries using prebuilt O(1) nvec and smap.
+// local
+func xaAirRtW1nExpandLoop(rs any, nvec any, smap any, acc any) any {
+	if (rs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1nExpandLoop(
+			alTail(rs),
+			nvec,
+			smap,
+			alCons(xaAirRtW1nExpandOne(alHead(rs), nvec, smap), acc),
+		)
+	}
 }
 
 // Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
 func xaAirRtW1nExpandList(rs any, ntbl any, stbl any, acc any) any {
+	nvec := xaAirRtW1nFillNmap(ntbl, map[any]any{})
+	smap := xaAirRtW1nMakeSmap(stbl)
+	return xaAirRtW1nExpandLoop(rs, nvec, smap, acc)
+}
+
+// Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
+// local
+func xaAirRtW1nExpParamList(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && alEq(alHead(p), alSym("$x7"))) {
+			return xaAirRtW1nExpParamList(
+				alTail(ps),
+				xaAirRtW1nRevPrepend(xaAirRtW1nExpParams(alTail(p), nil, nil), acc),
+			)
+		} else {
+			return xaAirRtW1nExpParamList(alTail(ps), alCons(p, acc))
+		}
+	}
+}
+
+// Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk.
+// local
+func xaAirRtW1nLazyOne(it any, kind any, nvec any) any {
+	nm := alHead(alTail(it))
+	a2 := alHead(alTail(alTail(it)))
+	a3 := alTail(alTail(alTail(it)))
+	hdr3 := func() any {
+		if (pairp(a3) && alEq(alHead(a3), alSym("->"))) {
+			rets := alHead(alTail(a3))
+			r5 := alTail(alTail(a3))
+			at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
+			return []any{a2, rets, at}
+		} else if numberp(a2) {
+			e := xaAirRtW1nNumLookup(a2, nvec)
+			b := alHead(alTail(e))
+			b2 := alHead(alTail(alTail(b)))
+			b3 := alTail(alTail(alTail(b)))
+			raw3 := func() any {
+				if (pairp(b3) && alEq(alHead(b3), alSym("->"))) {
+					r5 := alTail(alTail(b3))
+					at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
+					return []any{b2, alHead(alTail(b3)), at}
+				} else {
+					return []any{b2, []any{alHead(b3)}, []any{alSym("attrs"), alSym("noguard")}}
+				}
+			}()
+			return xaAirRtPalFfiSub(raw3, xaAirRtW1nZip(alHead(e), alCons(nm, a3), nil))
+		} else {
+			return []any{a2, []any{alHead(a3)}, []any{alSym("attrs"), alSym("noguard")}}
+		}
+	}()
+	ps := xaAirRtW1nExpParamList(alHead(hdr3), nil)
+	rets := alHead(alTail(hdr3))
+	at := alHead(alTail(alTail(hdr3)))
+	ltag := []any{alSym("xa-lazy-rt"), kind, it}
+	if (at == nil) {
+		return []any{alSym("routine"), nm, ps, alSym("->"), rets, ltag}
+	} else {
+		return []any{alSym("routine"), nm, ps, alSym("->"), rets, at, ltag}
+	}
+}
+
+// Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
+// local
+func xaAirRtW1nLazyLoop(rs any, kind any, nvec any, acc any) any {
 	if (rs == nil) {
 		return reverse(acc)
 	} else {
-		return xaAirRtW1nExpandList(
+		return xaAirRtW1nLazyLoop(
 			alTail(rs),
-			ntbl,
-			stbl,
-			alCons(xaAirRtW1nExpandOne(alHead(rs), ntbl, stbl), acc),
+			kind,
+			nvec,
+			alCons(xaAirRtW1nLazyOne(alHead(rs), kind, nvec), acc),
 		)
+	}
+}
+
+// Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
+func xaAirRtW1nLazyList(rs any, kind any, ntbl any, acc any) any {
+	nvec := xaAirRtW1nFillNmap(ntbl, map[any]any{})
+	return xaAirRtW1nLazyLoop(rs, kind, nvec, acc)
+}
+
+// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+func xaAirRtW1nExpandLazyTag(ltag any) any {
+	kind := alHead(alTail(ltag))
+	it := alHead(alTail(alTail(ltag)))
+	ntbl := func() any { if alEq(kind, alSym("w1n")) { return xaAirRtW1nNtbl() }; return xaAirRtW1dBytesNtbl() }()
+	nvec := xaAirRtW1nFillNmap(ntbl, map[any]any{})
+	smap := xaAirRtW1nMakeSmap(xaAirRtW1nStmpl())
+	return xaAirRtW1nExpandOne(it, nvec, smap)
+}
+
+// Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
+// local
+func xaAirRtW1nFormLazyTag(f any) any {
+	if (pairp(f) && alEq(alHead(f), alSym("routine"))) {
+		r5 := alTail(alTail(alTail(alTail(alTail(f)))))
+		if (r5 == nil) {
+			return nil
+		} else {
+			b0 := func() any { if (pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return func() any { if pairp(alTail(r5)) { return alHead(alTail(r5)) }; return nil }() }; return alHead(r5) }()
+			if (pairp(b0) && alEq(alHead(b0), alSym("xa-lazy-rt"))) {
+				return b0
+			} else {
+				return nil
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+func xaAirRtW1nExpandIfLazy(f any) any {
+	lt := xaAirRtW1nFormLazyTag(f)
+	if (lt == nil) {
+		return f
+	} else {
+		return xaAirRtW1nExpandLazyTag(lt)
+	}
+}
+
+// If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+func xaAirRtW1nExpandLazyBody(b any) any {
+	if (pairp(b) && pairp(alHead(b)) && alEq(alHead(alHead(b)), alSym("xa-lazy-rt"))) {
+		full := xaAirRtW1nExpandLazyTag(alHead(b))
+		r5 := alTail(alTail(alTail(alTail(alTail(full)))))
+		if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) {
+			return alTail(r5)
+		} else {
+			return r5
+		}
+	} else {
+		return b
+	}
+}
+
+// Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
+func xaAirRtW1nExpandLazyForms(fs any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1nExpandLazyForms(alTail(fs), alCons(xaAirRtW1nExpandIfLazy(alHead(fs)), acc))
 	}
 }
 
@@ -10364,68 +10551,87 @@ func xaAirRtW1nGrpc13() any {
 	}}
 }
 
+// Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
+func xaAirRtW1nNtbl() any {
+	return append(xaAirRtW1nNtmpl1(), xaAirRtW1nNtmpl2())
+}
+
 // Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes.
 func xaAirRtW1nStmpl() any {
 	return xaAirRtW1nStmpl1()
 }
 
-// Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
-// fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
-func xaAirRtW1nRoutines() any {
-	ntbl := append(xaAirRtW1nNtmpl1(), xaAirRtW1nNtmpl2())
-	stbl := xaAirRtW1nStmpl()
+// Raw compact f64 ops and u64 format routine group for w1_num.
+// local
+func xaAirRtW1nGrpaAll() any {
+	return append(xaAirRtW1nGrpa1(), append(xaAirRtW1nGrpa2(), xaAirRtW1nGrpa3()))
+}
+
+// Raw compact Ryu formatting routine group for w1_num.
+// local
+func xaAirRtW1nGrpbAll() any {
+	return append(xaAirRtW1nGrpb1(), append(xaAirRtW1nGrpb2(), xaAirRtW1nGrpb3()))
+}
+
+// Raw compact float, vector reduction, BLAS, and diet routine group for w1_num.
+// local
+func xaAirRtW1nGrpcAll() any {
 	return append(
-		xaAirRtW1nExpandList(
-			append(xaAirRtW1nGrpa1(), append(xaAirRtW1nGrpa2(), xaAirRtW1nGrpa3())),
-			ntbl,
-			stbl,
-			nil,
-		),
-		alCons(xaAirRtW1nParseFixnumFastRoutine(), alCons(xaAirRtW1nScanDecExpRoutine(), append(
-			xaAirRtW1nExpandList(
-				append(xaAirRtW1nGrpb1(), append(xaAirRtW1nGrpb2(), xaAirRtW1nGrpb3())),
-				ntbl,
-				stbl,
-				nil,
-			),
+		xaAirRtW1nGrpc1(),
+		append(
+			xaAirRtW1nGrpc2(),
 			append(
-				xaAirRtW1nBigRoutines(),
-				xaAirRtW1nExpandList(
+				xaAirRtW1nGrpc3(),
+				append(
+					xaAirRtW1nGrpc4(),
 					append(
-						xaAirRtW1nGrpc1(),
+						xaAirRtW1nGrpc5(),
 						append(
-							xaAirRtW1nGrpc2(),
+							xaAirRtW1nGrpc6(),
 							append(
-								xaAirRtW1nGrpc3(),
+								xaAirRtW1nGrpc7(),
 								append(
-									xaAirRtW1nGrpc4(),
+									xaAirRtW1nGrpc8(),
 									append(
-										xaAirRtW1nGrpc5(),
+										xaAirRtW1nGrpc9(),
 										append(
-											xaAirRtW1nGrpc6(),
-											append(
-												xaAirRtW1nGrpc7(),
-												append(
-													xaAirRtW1nGrpc8(),
-													append(
-														xaAirRtW1nGrpc9(),
-														append(
-															xaAirRtW1nGrpc10(),
-															append(xaAirRtW1nGrpc11(), append(xaAirRtW1nGrpc12(), xaAirRtW1nGrpc13())),
-														),
-													),
-												),
-											),
+											xaAirRtW1nGrpc10(),
+											append(xaAirRtW1nGrpc11(), append(xaAirRtW1nGrpc12(), xaAirRtW1nGrpc13())),
 										),
 									),
 								),
 							),
 						),
 					),
-					ntbl,
-					stbl,
-					nil,
 				),
+			),
+		),
+	)
+}
+
+// Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded).
+func xaAirRtW1nRoutines() any {
+	nvec := xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{})
+	smap := xaAirRtW1nMakeSmap(xaAirRtW1nStmpl())
+	return append(
+		xaAirRtW1nExpandLoop(xaAirRtW1nGrpaAll(), nvec, smap, nil),
+		alCons(xaAirRtW1nParseFixnumFastRoutine(), alCons(xaAirRtW1nScanDecExpRoutine(), append(
+			xaAirRtW1nExpandLoop(xaAirRtW1nGrpbAll(), nvec, smap, nil),
+			append(xaAirRtW1nBigRoutines(), xaAirRtW1nExpandLoop(xaAirRtW1nGrpcAll(), nvec, smap, nil)),
+		))),
+	)
+}
+
+// Lazy Wave 1 Numerics routines: valid AIR headers with (xa-lazy-rt w1n it) bodies expanded only when reachable.
+func xaAirRtW1nRoutinesLazy() any {
+	nvec := xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{})
+	return append(
+		xaAirRtW1nLazyLoop(xaAirRtW1nGrpaAll(), alSym("w1n"), nvec, nil),
+		alCons(xaAirRtW1nParseFixnumFastRoutine(), alCons(xaAirRtW1nScanDecExpRoutine(), append(
+			xaAirRtW1nLazyLoop(xaAirRtW1nGrpbAll(), alSym("w1n"), nvec, nil),
+			append(
+				xaAirRtW1nBigRoutines(),
+				xaAirRtW1nLazyLoop(xaAirRtW1nGrpcAll(), alSym("w1n"), nvec, nil),
 			),
 		))),
 	)

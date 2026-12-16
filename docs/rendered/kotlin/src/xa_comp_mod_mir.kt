@@ -1323,7 +1323,7 @@ fun xaCompRtFullFastLoop(forms: Any?, dataRev: Any?, rformsRev: Any?, keyM: Any?
 
 // Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 fun xaCompRtFullFast(): Any? {
-    val r = xaCompRtFullFastLoop(xaAirRtFullMergedForms(), null, null, emptyMap())
+    val r = xaCompRtFullFastLoop(xaAirRtFullMergedFormsLazy(), null, null, emptyMap())
     return listOf(nth(0L, r), nth(1L, r), null, nth(2L, r))
 }
 
@@ -2131,12 +2131,12 @@ fun xaAirParLowerCompileRt(rforms: Any?, targetS: Any?, sigs: Any?, bcloTbl: Any
         } else {
             val cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
             val tmplFull = if (tmpl == null) null else xaCompTmplMaterializeAll(tmpl)
-            val fullForms = xaAirRtFullMergedForms()
+            val fullForms = xaAirRtFullMergedFormsLazy()
             val sigs1 = if (sigs == null) xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) else sigs
             val flm1 = if (sigs == null) xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, emptyMap())) else fnLblMap
             val dm1 = if (dataMap == null) xaBeX64BuildDataMapLoop(modData, emptyMap()) else dataMap
             val tasks = xaAirSplitChunksRr(
-                xaAirRtNamedForms(rforms),
+                xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), null),
                 nworkers,
                 id0,
                 10000000L,
@@ -2177,12 +2177,12 @@ fun xaAirParLowerCompileRt(rforms: Any?, targetS: Any?, sigs: Any?, bcloTbl: Any
             )
         }
     } else {
-        val fullForms = if (sigs == null) xaAirRtFullMergedForms() else null
+        val fullForms = if (sigs == null) xaAirRtFullMergedFormsLazy() else null
         val sigs1 = if (sigs == null) xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) else sigs
         val flm1 = if (sigs == null) xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, emptyMap())) else fnLblMap
         val dm1 = if (dataMap == null) xaBeX64BuildDataMapLoop(modData, emptyMap()) else dataMap
         val res = xaAirParRtLowerCompileLoop(
-            xaAirRtNamedForms(rforms),
+            xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), null),
             targetS,
             sigs1,
             bcloTbl,

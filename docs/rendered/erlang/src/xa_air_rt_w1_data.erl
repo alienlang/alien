@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 85 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_tmpl_subst/3, xa_air_rt_tmpl_s1/3, xa_air_rt_tmpl_s2/4, xa_air_rt_tmpl_s3/5, xa_air_rt_tmpl_s4/6, xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_crc32c_s8_bytes/0, xa_air_rt_w1d_mask8_bytes/0, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_concat/1, xa_air_rt_w1d_concat_rev/2, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_x64_ew_routine/11, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_routines/0]).
+-export([xa_air_rt_tmpl_subst/3, xa_air_rt_tmpl_s1/3, xa_air_rt_tmpl_s2/4, xa_air_rt_tmpl_s3/5, xa_air_rt_tmpl_s4/6, xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_crc32c_s8_bytes/0, xa_air_rt_w1d_mask8_bytes/0, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_concat/1, xa_air_rt_w1d_concat_rev/2, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_x64_ew_routine/11, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_routines/0, xa_air_rt_w1d_routines_lazy/0]).
 
 %% Look up `key` in parallel lists `keys`/`vals`, returning `(t . val)` or `nil`.
 % local
@@ -5057,8 +5057,9 @@ xa_air_rt_w1d_beam() ->
         ]
     ).
 
-%% Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
-xa_air_rt_w1d_routines() ->
+%% Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+% local
+xa_air_rt_w1d_routines_with(BytesRs) ->
     _Th1 = xa_air_rt_w1d_helper_routines(),
     _Th2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _Th2),
@@ -5067,7 +5068,7 @@ xa_air_rt_w1d_routines() ->
     _Th6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _Th5),
     _Th7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), _Th6),
     _Th8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), _Th8),
+    _Th9 = xa_append_fast(BytesRs, _Th8),
     _Th10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), _Th9),
     _Th11 = xa_append_fast(xa_air_rt_w1d_beam(), _Th10),
     _Th12 = xa_append_fast(xa_air_rt_w1d_rng(), _Th11),
@@ -5091,6 +5092,14 @@ xa_air_rt_w1d_routines() ->
         ),
         _Th15
     ).
+
+%% Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
+xa_air_rt_w1d_routines() ->
+    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines()).
+
+%% Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+xa_air_rt_w1d_routines_lazy() ->
+    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy()).
 
 %% Alien semantics helpers
 
