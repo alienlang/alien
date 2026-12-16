@@ -3182,7 +3182,7 @@ func untrack(active map[AlPid[H3WkCmd]]int64, p AlPid[H3WkCmd]) map[AlPid[H3WkCm
 // local
 // !caps: (!io !actors)
 func connDrain(c q.Quicconn, active map[AlPid[H3WkCmd]]int64, deadline int64, bud H3Budget) bool {
-	if ((alLen(mapKeys(active)) == 0) || (sysTimeNs() >= deadline)) {
+	if ((alLen(active) == 0) || (sysTimeNs() >= deadline)) {
 		return q.quicClose(c, 256, "server shutdown")
 	} else {
 		__xar_msg := alRecvTimeout(50) // recv-match

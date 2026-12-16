@@ -2895,7 +2895,7 @@ untrack(Active, P) ->
 % !caps: (!io !actors)
 % -spec conn_drain(acr_quic:quicconn(), #{pid() => integer()}, integer(), h3budget()) -> boolean().
 conn_drain(C, Active, Deadline, Bud) ->
-    case ((al_len(maps:keys(Active)) =:= 0) orelse (sys_time_ns() >= Deadline)) of
+    case ((al_len(Active) =:= 0) orelse (sys_time_ns() >= Deadline)) of
         true -> acr_quic:quic_close(C, 256, "server shutdown");
         false ->
             receive

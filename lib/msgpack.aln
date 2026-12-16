@@ -445,10 +445,76 @@
   (def- key-order ((es (list (pair MpVal MpVal)))) -> i64
     (if (or (null es) (null (cdr es))) 0
       (let ((c (cmp-val (car (car es)) (car (car (cdr es)))))) (cond ((fx< c 0) (key-order (cdr es))) ((fx= c 0) -1) (t 1)))))
-  ;; Rejects duplicate keys without changing insertion order, using zero-alloc pairwise scans for small maps.
+  ;; O(n) single-pass uniqueness check for homogeneous MStr keys: 1 unique, 0 duplicate, -1 non-MStr seen.
+  (def- unique-strs? ((es (list (pair MpVal MpVal))) (seen (!map str bool))) -> i64
+    (if (null es) 1
+      (match (car (car es))
+        ((MStr s) (if (has seen s) 0 (unique-strs? (cdr es) (put seen s t))))
+        (_ -1))))
+  ;; O(n) single-pass uniqueness check for homogeneous 60-bit fixnum MInt keys: 1 unique, 0 dup, -1 fallback.
+  (def- unique-ints? ((es (list (pair MpVal MpVal))) (seen (!map i64 bool))) -> i64
+    (if (null es) 1
+      (match (car (car es))
+        ((MInt h l)
+         (if (and (fx>= h -134217728) (fx<= h 134217727))
+           (let ((k (fx+ (fxshl h 32) l)))
+             (if (has seen k) 0 (unique-ints? (cdr es) (put seen k t))))
+           -1))
+        (_ -1))))
+  ;; Bijective rank-tagged byte key for any scalar MpVal matching cmp-val equality, or "" for compound/tape keys.
+  (def- scalar-key ((k MpVal)) -> str
+    (match k
+      ((MNil) (bytes-byte 0))
+      ((MBool b) (bytes-byte (if b 2 1)))
+      ((MInt h l)
+       (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32!
+                        (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 10) 3) (if (fx< h 0) 0 1))
+                        (fxand h 4294967295)) l)))
+      ((MFloat w h l)
+       (if (fx= w 4)
+         (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 4) l))
+         (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 9) 5) h) l))))
+      ((MStr s) (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ (string-length s) 1)) 6) s)))
+      ((MBin s) (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ (string-length s) 1)) 7) s)))
+      ((MExt c s)
+       (strbuf-to-str (strbuf-push-str!
+                        (strbuf-push-byte! (strbuf-push-byte! (strbuf-new (fx+ (string-length s) 2)) 10) (fxand c 255)) s)))
+      ((MTime h l ns)
+       (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                        (strbuf-push-byte! (strbuf-new 13) 11) (fxand h 4294967295)) l) ns)))
+      (_ "")))
+  ;; O(n) single-pass uniqueness check for mixed scalar keys: 1 unique, 0 duplicate, -1 compound key seen.
+  (def- unique-scalars? ((es (list (pair MpVal MpVal))) (seen (!map str bool))) -> i64
+    (if (null es) 1
+      (let ((sk (scalar-key (car (car es)))))
+        (cond
+          ((fx= (string-length sk) 0) -1)
+          ((has seen sk) 0)
+          (t (unique-scalars? (cdr es) (put seen sk t)))))))
+  ;; Rejects duplicate keys in O(n) without changing insertion order, falling back to sort-entries for compound keys.
   (def- unique? ((es (list (pair MpVal MpVal))) (n i64)) -> bool
-    (cond ((fx<= n 1) t) ((fx<= n 12) (unique-small? es))
-          (t (let ((order (key-order es))) (cond ((fx= order 0) t) ((fx< order 0) nil) (t (fx= (key-order (sort-entries es n)) 0)))))))
+    (cond
+      ((fx<= n 1) t)
+      ((fx<= n 12) (unique-small? es))
+      (t
+       (let ((order (key-order es)))
+         (cond
+           ((fx= order 0) t)
+           ((fx< order 0) nil)
+           (t
+            (let ((r (match (car (car es))
+                       ((MStr _) (unique-strs? es (map)))
+                       ((MInt _ _) (unique-ints? es (map)))
+                       (_ -1))))
+              (cond
+                ((fx= r 1) t)
+                ((fx= r 0) nil)
+                (t
+                 (let ((r2 (unique-scalars? es (map))))
+                   (cond
+                     ((fx= r2 1) t)
+                     ((fx= r2 0) nil)
+                     (t (fx= (key-order (sort-entries es n)) 0)))))))))))))
   ;; Continuation frames for O(1)-stack bottom-up canonicalization on Wasm32 --wasm-no-tail-call.
   (data CanonK
     (CKArr (rest (list MpVal)) (n i64) (b i64) (k i64) (d i64) (acc (list MpVal)))

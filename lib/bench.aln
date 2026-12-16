@@ -360,14 +360,7 @@
 
   ;; Compute the integer median of a list of integers (middle element for odd length, floor average for even), or nil.
   (def median-i64 ((xs IntList))
-    (if (null xs)
-      nil
-      (let* ((s (s/sort-ints xs))
-             (n (length s))
-             (mid (/ n 2)))
-        (if (= (mod n 2) 1)
-          (nth mid s)
-          (/ (+ (nth (- mid 1) s) (nth mid s)) 2)))))
+    (s/median-i64 xs))
 
   ;; Tail-recursive accumulator computing the minimum integer in xs.
   (def- min-i64-loop ((xs IntList) (cur int)) -> int

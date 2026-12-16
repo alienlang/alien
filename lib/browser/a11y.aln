@@ -75,11 +75,57 @@
     (rect lay/RectQ4)
     (children (list A11yNode)))
 
-  (struct A11yTree
+  ;; Internal A11yTree backing record: dense 0..N-1 node vector for O(1) build/lookup plus optional legacy by-id map.
+  (struct A11yTreeRec
     (root A11yNode)
     (node-count i64)
     (focus-order (vec i64))
-    (by-id (map i64 A11yNode)))
+    (nodes (vec (? A11yNode)))
+    (by-id-opt (? (map i64 A11yNode))))
+
+  ;; Bounded Accessibility Tree preserving the public A11yTree constructor and accessor contracts.
+  (type A11yTree A11yTreeRec)
+
+  ;; Construct an A11yTree with an explicit by-id map (supports arbitrary/non-dense/negative IDs from callers).
+  (def make-a11ytree ((root A11yNode) (node-count i64) (focus-order (vec i64)) (by-id (map i64 A11yNode))) -> A11yTree
+    (make-a11ytreerec root node-count focus-order (vec) by-id))
+
+  ;; True when v is an A11yTree.
+  (def (a11ytree-p a) ((v a)) -> bool (a11ytreerec-p v))
+
+  ;; Root A11yNode of the accessibility tree.
+  (def a11ytree-root ((tree A11yTree)) -> A11yNode (a11ytreerec-root tree))
+
+  ;; Total number of nodes built in the accessibility tree.
+  (def a11ytree-node-count ((tree A11yTree)) -> i64 (a11ytreerec-node-count tree))
+
+  ;; Document-order vector of focusable A11yNode IDs.
+  (def a11ytree-focus-order ((tree A11yTree)) -> (vec i64) (a11ytreerec-focus-order tree))
+
+  ;; Materialize a dense node vector into a legacy (map i64 A11yNode) on demand.
+  (def- nodes-to-map ((ns (vec (? A11yNode))) (i i64) (n i64) (acc (!map i64 A11yNode))) -> (map i64 A11yNode)
+    (if (fx>= i n)
+      acc
+      (let ((nd (at ns i)))
+        (nodes-to-map ns (fx+ i 1) n (if (null nd) acc (put acc i nd))))))
+
+  ;; Return the node map keyed by id (materialized lazily from the dense vector when built by a11y-build-tree).
+  (def a11ytree-by-id ((tree A11yTree)) -> (map i64 A11yNode)
+    (let ((m (a11ytreerec-by-id-opt tree)))
+      (if (not (null m))
+        m
+        (let* ((ns (a11ytreerec-nodes tree))
+               (nc (a11ytreerec-node-count tree))
+               (lim-n (if (fx< nc (len ns)) nc (len ns))))
+          (nodes-to-map ns 0 lim-n (map))))))
+
+  ;; Look up an A11yNode by id in O(1) via dense vector, falling back to by-id-opt for manually built trees.
+  (def- tree-node-by-id ((tree A11yTree) (aid i64)) -> (? A11yNode)
+    (let ((ns (a11ytreerec-nodes tree)))
+      (if (fx> (len ns) 0)
+        (if (and (fx>= aid 0) (fx< aid (len ns))) (at ns aid) nil)
+        (let ((m (a11ytreerec-by-id-opt tree)))
+          (if (and (not (null m)) (has m aid)) (get m aid) nil)))))
 
   (struct FocusState
     (active-id i64)
@@ -169,19 +215,36 @@
         ((fx= k (ast/NK-SELECT)) "Select")
         (t ""))))
 
-  ;; Internal builder accumulator threaded across bounded DFS walk.
+  ;; Internal builder accumulator threaded across bounded DFS walk (dense node table threaded separately as !vec).
   (struct BuildSt
     (next-id i64)
-    (focus-rev (list i64))
-    (by-id (map i64 A11yNode)))
+    (focus-rev (list i64)))
 
   (struct BuildNodeRes
     (node A11yNode)
-    (st BuildSt))
+    (st BuildSt)
+    (nodes (vec (? A11yNode))))
 
   (struct BuildKidsRes
     (kids (list A11yNode))
     (st BuildSt))
+
+  ;; Copy optional node slots [i, n) from src into affine dst in O(1) stack.
+  (def- copy-opt-nodes! ((src (vec (? A11yNode))) (dst (!vec (? A11yNode))) (i i64) (n i64)) -> (!vec (? A11yNode))
+    (if (fx>= i n) dst (copy-opt-nodes! src (vec-set dst i (at src i)) (fx+ i 1) n)))
+
+  ;; Store node `an` at dense slot `id` in affine `by-id`, growing geometrically when needed.
+  (def- by-id-put! ((by-id (!vec (? A11yNode))) (id i64) (an A11yNode)) -> (!vec (? A11yNode))
+    (if (fx< id 0)
+      by-id
+      (let ((cap (len by-id)))
+        (if (fx< id cap)
+          (vec-set by-id id an)
+          (let* ((dcap (if (fx> cap 0) (fxshl cap 1) 32))
+                 (ncap (if (fx> dcap id) dcap (fx+ id 1)))
+                 ((src (vec (? A11yNode))) by-id)
+                 ((grown (!vec (? A11yNode))) (copy-opt-nodes! src (vec-make ncap nil) 0 cap)))
+            (vec-set grown id an))))))
 
   ;; True for the zero-area childless stub layout emits for a media-cond node whose query does not match
   ;; (`display: none`): such a node and its whole subtree are excluded from the Accessibility Tree.
@@ -217,60 +280,65 @@
                   (ast/SENTINEL-ACTION-NONE)))
            (hlvl (kind-heading-level k))
            (st1 (make-buildst (fx+ id 1)
-                  (if foc? (cons id (buildst-focus-rev st)) (buildst-focus-rev st))
-                  (buildst-by-id st)))
+                  (if foc? (cons id (buildst-focus-rev st)) (buildst-focus-rev st))))
            (kids (ast/amlnode-children nd))
            (lkids (lay/layoutbox-children lb)))
       (if (or (null kids) (fx>= depth max-d) (fx>= (buildst-next-id st1) max-n) (not (fx= (len kids) (len lkids))))
         (let ((an (make-a11ynode id role rname nm foc? aid hlvl chk? dis? rc nil)))
-          (A11yLeaf an (make-buildst (buildst-next-id st1) (buildst-focus-rev st1) (put (buildst-by-id st1) id an))))
+          (A11yLeaf an st1))
         (A11yPush (make-a11yframe id role rname nm foc? aid hlvl chk? dis? rc (fx+ depth 1) kids lkids nil) st1))))
 
-  ;; Single-function self-tail-recursive A11yTree builder (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; Single-function self-tail-recursive A11yTree builder threading flat (!vec (? A11yNode)) in O(1) stack on Wasm32.
   (def- build-node-loop ((cur (? A11yNode)) (stk (list A11yFrame)) (title str)
-                         (max-d i64) (max-n i64) (st BuildSt)) -> BuildNodeRes
+                         (max-d i64) (max-n i64) (st BuildSt) (by-id (!vec (? A11yNode)))) -> BuildNodeRes
     (if (not (null cur))
       (if (null stk)
-        (make-buildnoderes cur st)
+        (let (((ns (vec (? A11yNode))) by-id)) (make-buildnoderes cur st ns))
         (let* ((fr (car stk)) (acc1 (cons cur (a11yframe-acc fr)))
                (nds (a11yframe-nds fr)) (lbs (a11yframe-lbs fr)))
           (if (or (null nds) (null lbs) (fx>= (buildst-next-id st) max-n))
-            (let* ((an (make-a11ynode (a11yframe-id fr) (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
+            (let* ((fid (a11yframe-id fr))
+                   (an (make-a11ynode fid (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
                          (a11yframe-foc? fr) (a11yframe-aid fr) (a11yframe-hlvl fr) (a11yframe-chk? fr)
                          (a11yframe-dis? fr) (a11yframe-rc fr) (reverse acc1)))
-                   (st1 (make-buildst (buildst-next-id st) (buildst-focus-rev st) (put (buildst-by-id st) (a11yframe-id fr) an))))
-              (build-node-loop an (cdr stk) title max-d max-n st1))
+                   ((by1 (!vec (? A11yNode))) (by-id-put! by-id fid an)))
+              (build-node-loop an (cdr stk) title max-d max-n st by1))
             (let ((fr1 (make-a11yframe (a11yframe-id fr) (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
                          (a11yframe-foc? fr) (a11yframe-aid fr) (a11yframe-hlvl fr) (a11yframe-chk? fr)
                          (a11yframe-dis? fr) (a11yframe-rc fr) (a11yframe-depth fr) nds lbs acc1)))
-              (build-node-loop nil (cons fr1 (cdr stk)) title max-d max-n st)))))
+              (build-node-loop nil (cons fr1 (cdr stk)) title max-d max-n st by-id)))))
       (let* ((fr (car stk)) (nds (a11yframe-nds fr)) (lbs (a11yframe-lbs fr)))
         (cond
           ((or (null nds) (null lbs) (fx>= (buildst-next-id st) max-n))
-           (let* ((an (make-a11ynode (a11yframe-id fr) (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
+           (let* ((fid (a11yframe-id fr))
+                  (an (make-a11ynode fid (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
                         (a11yframe-foc? fr) (a11yframe-aid fr) (a11yframe-hlvl fr) (a11yframe-chk? fr)
                         (a11yframe-dis? fr) (a11yframe-rc fr) (reverse (a11yframe-acc fr))))
-                  (st1 (make-buildst (buildst-next-id st) (buildst-focus-rev st) (put (buildst-by-id st) (a11yframe-id fr) an))))
-             (build-node-loop an (cdr stk) title max-d max-n st1)))
+                  ((by1 (!vec (? A11yNode))) (by-id-put! by-id fid an)))
+             (build-node-loop an (cdr stk) title max-d max-n st by1)))
           ((media-hidden-box? (car nds) (car lbs))
            (let ((fr1 (make-a11yframe (a11yframe-id fr) (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
                         (a11yframe-foc? fr) (a11yframe-aid fr) (a11yframe-hlvl fr) (a11yframe-chk? fr)
                         (a11yframe-dis? fr) (a11yframe-rc fr) (a11yframe-depth fr) (cdr nds) (cdr lbs) (a11yframe-acc fr))))
-             (build-node-loop nil (cons fr1 (cdr stk)) title max-d max-n st)))
+             (build-node-loop nil (cons fr1 (cdr stk)) title max-d max-n st by-id)))
           (t
            (let ((fr1 (make-a11yframe (a11yframe-id fr) (a11yframe-role fr) (a11yframe-rname fr) (a11yframe-nm fr)
                         (a11yframe-foc? fr) (a11yframe-aid fr) (a11yframe-hlvl fr) (a11yframe-chk? fr)
                         (a11yframe-dis? fr) (a11yframe-rc fr) (a11yframe-depth fr) (cdr nds) (cdr lbs) (a11yframe-acc fr))))
              (match (build-node-head (car nds) (car lbs) title (a11yframe-depth fr) max-d max-n st)
-               ((A11yLeaf an st1) (build-node-loop an (cons fr1 (cdr stk)) title max-d max-n st1))
-               ((A11yPush nfr st1) (build-node-loop nil (cons nfr (cons fr1 (cdr stk))) title max-d max-n st1)))))))))
+               ((A11yLeaf an st1)
+                (build-node-loop an (cons fr1 (cdr stk)) title max-d max-n st1 (by-id-put! by-id (a11ynode-id an) an)))
+               ((A11yPush nfr st1)
+                (build-node-loop nil (cons nfr (cons fr1 (cdr stk))) title max-d max-n st1 by-id)))))))))
 
   ;; Build one A11yNode subtree iteratively (exact parity with pairwise AmlNode / LayoutBox traversal).
   (def- build-node ((nd ast/AmlNode) (lb lay/LayoutBox) (title str)
                     (depth i64) (max-d i64) (max-n i64) (st BuildSt)) -> BuildNodeRes
     (match (build-node-head nd lb title depth max-d max-n st)
-      ((A11yLeaf an st1) (make-buildnoderes an st1))
-      ((A11yPush fr st1) (build-node-loop nil (list fr) title max-d max-n st1))))
+      ((A11yLeaf an st1) (make-buildnoderes an st1 (vec an)))
+      ((A11yPush fr st1)
+       (let ((cap (cond ((fx<= max-n 0) 1) ((fx< max-n 32) max-n) (t 32))))
+         (build-node-loop nil (list fr) title max-d max-n st1 (vec-make cap nil))))))
 
   ;; Build the bounded Accessibility Tree of an audited AmlDoc by walking it together with its LayoutBox tree.
   (def a11y-build-tree ((doc ast/AmlDoc) (lbox lay/LayoutBox) (limits lim/BrowserLimits)) -> A11yTree
@@ -278,10 +346,12 @@
            (title (ast/amlmeta-title (ast/amldoc-meta doc)))
            (res (build-node (ast/amldoc-root doc) lbox title 0
                   (lim/browserlimits-max-depth l) (lim/browserlimits-max-nodes l)
-                  (make-buildst 0 nil (map))))
+                  (make-buildst 0 nil)))
            (st (buildnoderes-st res))
-           (ford (apply vec (reverse (buildst-focus-rev st)))))
-      (make-a11ytree (buildnoderes-node res) (buildst-next-id st) ford (buildst-by-id st))))
+           (ford (apply vec (reverse (buildst-focus-rev st))))
+           (ns (buildnoderes-nodes res))
+           (nc (buildst-next-id st)))
+      (make-a11ytreerec (buildnoderes-node res) nc ford ns (nodes-to-map ns 0 (if (fx< nc (len ns)) nc (len ns)) (map)))))
 
   ;; Initialize keyboard FocusState (unfocused before first Tab press).
   (def a11y-focus-init ((tree A11yTree)) -> FocusState
@@ -312,9 +382,9 @@
          (FocusMoved (make-focusstate (at fo (fx- n 1)) (fx- n 1) t)))
         ((or (equal key "Enter") (equal key "Space"))
          (let ((aid (focusstate-active-id st)))
-           (if (and (fx>= cur 0) (fx< cur n) (fx= (at fo cur) aid) (has (a11ytree-by-id tree) aid))
-             (let ((nd (get (a11ytree-by-id tree) aid)))
-               (if (and (a11ynode-focusable nd) (not (a11ynode-disabled nd)))
+           (if (and (fx>= cur 0) (fx< cur n) (fx= (at fo cur) aid))
+             (let ((nd (tree-node-by-id tree aid)))
+               (if (and (not (null nd)) (a11ynode-focusable nd) (not (a11ynode-disabled nd)))
                  (FocusActivated aid (a11ynode-action-id nd) (a11ynode-role nd))
                  (FocusNone st)))
              (FocusNone st))))
@@ -323,19 +393,21 @@
   ;; Emit high-contrast 2px focus-ring overlay DisplayCmds around the focused A11yNode.
   (def a11y-focus-ring-cmds ((tree A11yTree) (st FocusState) (focus-rgba i64)) -> (list pt/DisplayCmd)
     (let ((aid (focusstate-active-id st)))
-      (if (or (not (focusstate-ring-visible st)) (fx< aid 0) (not (has (a11ytree-by-id tree) aid)))
+      (if (or (not (focusstate-ring-visible st)) (fx< aid 0))
         nil
-        (let* ((nd (get (a11ytree-by-id tree) aid))
-               (rc (a11ynode-rect nd))
-               (x0-raw (fx- (lay/rectq4-x rc) 32))
-               (y0-raw (fx- (lay/rectq4-y rc) 32))
-               (rx (if (fx< x0-raw 0) 0 x0-raw))
-               (ry (if (fx< y0-raw 0) 0 y0-raw))
-               (x1 (fx+ (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 32))
-               (y1 (fx+ (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 32)))
-          (if (or (fx<= (lay/rectq4-w rc) 0) (fx<= (lay/rectq4-h rc) 0) (fx<= x1 rx) (fx<= y1 ry))
+        (let ((nd (tree-node-by-id tree aid)))
+          (if (null nd)
             nil
-            (list (pt/DStrokeRect (lay/make-rectq4 rx ry (fx- x1 rx) (fx- y1 ry)) 32 focus-rgba)))))))
+            (let* ((rc (a11ynode-rect nd))
+                   (x0-raw (fx- (lay/rectq4-x rc) 32))
+                   (y0-raw (fx- (lay/rectq4-y rc) 32))
+                   (rx (if (fx< x0-raw 0) 0 x0-raw))
+                   (ry (if (fx< y0-raw 0) 0 y0-raw))
+                   (x1 (fx+ (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 32))
+                   (y1 (fx+ (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 32)))
+              (if (or (fx<= (lay/rectq4-w rc) 0) (fx<= (lay/rectq4-h rc) 0) (fx<= x1 rx) (fx<= y1 ry))
+                nil
+                (list (pt/DStrokeRect (lay/make-rectq4 rx ry (fx- x1 rx) (fx- y1 ry)) 32 focus-rgba)))))))))
 
   ;; Exact WCAG 2.1 sRGB gamma-2.4 linearization scaled to [0..10000] via 17-knot piecewise linear LUT
   ;; (exact endpoints 0->0, 255->10000; <0.02 contrast-ratio error across all 256 channels!).

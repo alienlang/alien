@@ -472,7 +472,7 @@ enum AcrSwim {
         let m2 = st.members.merging([myId: selfMb]) { _, new in new }
         let st2 = withIncMembers(st, newInc, m2)
         let refuteRumor = SwimRumor(id: myId, nodePid: st.me, status: "alive", incarnation: newInc)
-        let rng2 = gossipToPeers(st2, [refuteRumor], stateCrdtWire(st2), 1 + Int64(mapKeys(m2).count))
+        let rng2 = gossipToPeers(st2, [refuteRumor], stateCrdtWire(st2), 1 + Int64(m2.count))
         return withRng(st2, rng2)
     }
 
@@ -653,7 +653,7 @@ enum AcrSwim {
     private static func retireDead(_ st: SwimState, _ now: Int64) -> SwimState {
         let m = st.members
         let m2 = capDead(dropExpiredDead(mapKeys(m), m, st.id, now, swimDeadRetentionNs(st.cfg)))
-        if Int64(mapKeys(m2).count) == Int64(mapKeys(m).count) {
+        if Int64(m2.count) == Int64(m.count) {
             return st
         } else {
             return withMembers(st, m2)

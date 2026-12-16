@@ -799,16 +799,170 @@
   (def max-i64 ((xs IntList))
     (if (null xs) nil (max-i64-loop (cdr xs) (car xs))))
 
+  ;; Floor base-2 logarithm of positive n for the Introselect depth budget.
+  (def- ilog2-i64 ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) acc (ilog2-i64 (fxshr n 1) (fx+ acc 1))))
+
+  ;; Counts elements of xs while all are 61-bit fixnums, returning -1 if any BigInt is encountered.
+  (def- count-fixnums ((xs IntList) (n i64)) -> i64
+    (cond
+      ((null xs) n)
+      ((fixnump (car xs)) (count-fixnums (cdr xs) (fx+ n 1)))
+      (t -1)))
+
+  ;; Copies fixnum elements of xs into dst[i..n) in one pass.
+  (def- fill-i64-vec ((xs IntList) (v !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs)
+      v
+      (let ((x (car xs)))
+        (fill-i64-vec (cdr xs) (i64-vec-set v i (if (fixnump x) (fx+ x 0) 0)) (fx+ i 1)))))
+
+  ;; Shifts fixnums greater than key right inside v[lo..j] and inserts key.
+  (def- ins-shift-i64 ((v !i64-vec) (lo i64) (j i64) (key i64)) -> !i64-vec
+    (if (fx< j lo)
+      (i64-vec-set v lo key)
+      (let ((vj (i64-vec-ref v j)))
+        (if (fx> vj key)
+          (ins-shift-i64 (i64-vec-set v (fx+ j 1) vj) lo (fx- j 1) key)
+          (i64-vec-set v (fx+ j 1) key)))))
+
+  ;; In-place unboxed insertion sort over fixnum v[lo..hi) in O(1) stack.
+  (def- ins-sort-i64 ((v !i64-vec) (lo i64) (i i64) (hi i64)) -> !i64-vec
+    (if (fx>= i hi)
+      v
+      (let ((key (i64-vec-ref v i))
+            (prev (i64-vec-ref v (fx- i 1))))
+        (if (fx< key prev)
+          (ins-sort-i64 (ins-shift-i64 (i64-vec-set v i prev) lo (fx- i 2) key) lo (fx+ i 1) hi)
+          (ins-sort-i64 v lo (fx+ i 1) hi)))))
+
+  ;; Sifts val down from root within fixnum max-heap v[lo..lo+end) in place.
+  (def- heap-sift-i64 ((v !i64-vec) (lo i64) (root i64) (end i64) (val i64)) -> !i64-vec
+    (let ((left (fx+ (fxshl root 1) 1)))
+      (if (fx>= left end)
+        (i64-vec-set v (fx+ lo root) val)
+        (let* ((right (fx+ left 1))
+               (lv (i64-vec-ref v (fx+ lo left)))
+               (rv (if (fx< right end) (i64-vec-ref v (fx+ lo right)) lv))
+               (use-r (and (fx< right end) (fx> rv lv)))
+               (child (if use-r right left))
+               (cv (if use-r rv lv)))
+          (if (fx> cv val)
+            (heap-sift-i64 (i64-vec-set v (fx+ lo root) cv) lo child end val)
+            (i64-vec-set v (fx+ lo root) val))))))
+
+  ;; Builds a fixnum max-heap over v[lo..lo+m) bottom-up.
+  (def- heap-build-i64 ((v !i64-vec) (lo i64) (i i64) (m i64)) -> !i64-vec
+    (if (fx< i 0) v
+      (let ((val (i64-vec-ref v (fx+ lo i))))
+        (heap-build-i64 (heap-sift-i64 v lo i m val) lo (fx- i 1) m))))
+
+  ;; Drains fixnum max-heap v[lo..lo+end] into ascending order in place.
+  (def- heap-drain-i64 ((v !i64-vec) (lo i64) (end i64)) -> !i64-vec
+    (if (fx<= end 0)
+      v
+      (let* ((top (i64-vec-ref v lo))
+             (last (i64-vec-ref v (fx+ lo end)))
+             ((v1 !i64-vec) (i64-vec-set v (fx+ lo end) top)))
+        (heap-drain-i64 (heap-sift-i64 v1 lo 0 end last) lo (fx- end 1)))))
+
+  ;; In-place O(m log m) Heapsort fallback over fixnum v[lo..lo+m).
+  (def- heapsort-i64 ((v !i64-vec) (lo i64) (m i64)) -> !i64-vec
+    (if (fx<= m 1) v (heap-drain-i64 (heap-build-i64 v lo (fx- (fxshr m 1) 1) m) lo (fx- m 1))))
+
+  ;; Moves the minimum of fixnum v[lo..hi) to v[lo] (k == lo fast path).
+  (def- min-range-i64 ((v !i64-vec) (lo i64) (i i64) (hi i64) (best i64) (bi i64)) -> !i64-vec
+    (if (fx>= i hi)
+      (if (fx= bi lo) v (let ((old (i64-vec-ref v lo))) (i64-vec-set (i64-vec-set v lo best) bi old)))
+      (let ((x (i64-vec-ref v i)))
+        (if (fx< x best) (min-range-i64 v lo (fx+ i 1) hi x i) (min-range-i64 v lo (fx+ i 1) hi best bi)))))
+
+  ;; Moves the maximum of fixnum v[lo..hi1] to v[hi1] (k == hi - 1 fast path).
+  (def- max-range-i64 ((v !i64-vec) (hi1 i64) (i i64) (best i64) (bi i64)) -> !i64-vec
+    (if (fx> i hi1)
+      (if (fx= bi hi1) v (let ((old (i64-vec-ref v hi1))) (i64-vec-set (i64-vec-set v hi1 best) bi old)))
+      (let ((x (i64-vec-ref v i)))
+        (if (fx> x best) (max-range-i64 v hi1 (fx+ i 1) x i) (max-range-i64 v hi1 (fx+ i 1) best bi)))))
+
+  ;; Advances l past fixnums strictly less than pivot (sentinel-bounded).
+  (def- hoare-scan-l-i64 ((v &i64-vec) (l i64) (pivot i64)) -> i64
+    (if (fx< (i64-vec-ref v l) pivot) (hoare-scan-l-i64 v (fx+ l 1) pivot) l))
+
+  ;; Retreats r past fixnums strictly greater than pivot (sentinel-bounded).
+  (def- hoare-scan-r-i64 ((v &i64-vec) (r i64) (pivot i64)) -> i64
+    (if (fx> (i64-vec-ref v r) pivot) (hoare-scan-r-i64 v (fx- r 1) pivot) r))
+
+  ;; Strictly self-tail-recursive Hoare Introselect over fixnum v[lo..hi) placing the k-th smallest at v[k].
+  (def- introselect-i64 ((v !i64-vec) (lo i64) (hi i64) (k i64) (limit i64) (l i64) (r i64) (pivot i64)) -> !i64-vec
+    (if (fx< l 0)
+      (let ((m (fx- hi lo)))
+        (cond
+          ((fx<= m 1) v)
+          ((fx= k lo) (let ((v0 (i64-vec-ref v lo))) (min-range-i64 v lo (fx+ lo 1) hi v0 lo)))
+          ((fx= k (fx- hi 1)) (let ((v0 (i64-vec-ref v lo))) (max-range-i64 v (fx- hi 1) (fx+ lo 1) v0 lo)))
+          ((fx<= m 7) (ins-sort-i64 v lo (fx+ lo 1) hi))
+          ((fx<= limit 0) (heapsort-i64 v lo m))
+          (t
+           (let* ((mid (fx+ lo (fxshr m 1)))
+                  (hi1 (fx- hi 1))
+                  (a (i64-vec-ref v lo))
+                  (b (i64-vec-ref v mid))
+                  (c (i64-vec-ref v hi1))
+                  ((v1 !i64-vec) (if (fx> a b) (i64-vec-set (i64-vec-set v lo b) mid a) v))
+                  (a1 (if (fx> a b) b a))
+                  (b1 (if (fx> a b) a b))
+                  ((v2 !i64-vec) (if (fx> b1 c) (i64-vec-set (i64-vec-set v1 mid c) hi1 b1) v1))
+                  (b2 (if (fx> b1 c) c b1))
+                  ((v3 !i64-vec) (if (fx> a1 b2) (i64-vec-set (i64-vec-set v2 lo b2) mid a1) v2))
+                  (piv (if (fx> a1 b2) a1 b2)))
+             (introselect-i64 v3 lo hi k limit lo hi1 piv)))))
+      (let* ((l1 (hoare-scan-l-i64 v l pivot))
+             (r1 (hoare-scan-r-i64 v r pivot)))
+        (if (fx>= l1 r1)
+          (if (fx<= k r1)
+            (introselect-i64 v lo (fx+ r1 1) k (fx- limit 1) -1 0 0)
+            (introselect-i64 v (fx+ r1 1) hi k (fx- limit 1) -1 0 0))
+          (let ((vl (i64-vec-ref v l1))
+                (vr (i64-vec-ref v r1)))
+            (if (fx= vl vr)
+              (introselect-i64 v lo hi k limit (fx+ l1 1) (fx- r1 1) pivot)
+              (introselect-i64 (i64-vec-set (i64-vec-set v l1 vr) r1 vl)
+                               lo hi k limit (fx+ l1 1) (fx- r1 1) pivot)))))))
+
+  ;; Scans fixnum prefix v[i..end) to find the maximum (lower middle element for even-length Introselect).
+  (def- max-prefix-i64 ((v i64-vec) (i i64) (end i64) (best i64)) -> i64
+    (if (fx>= i end)
+      best
+      (let ((x (i64-vec-ref v i)))
+        (max-prefix-i64 v (fx+ i 1) end (if (fx> x best) x best)))))
+
+  ;; BigInt fallback for median-i64 when any element lies outside the 61-bit fixnum range.
+  (def- median-i64-big ((xs IntList)) -> int
+    (let* ((sorted (sort-ints xs))
+           (n (length sorted))
+           (mid (fxshr n 1)))
+      (if (fx= (fxand n 1) 1)
+        (nth mid sorted)
+        (/ (+ (nth (fx- mid 1) sorted) (nth mid sorted)) 2))))
+
   ;; Computes the median of exact integers xs (floored average of two middle values for even length), or nil if empty.
   (def median-i64 ((xs IntList))
-    (if (null xs)
-      nil
-      (let* ((sorted (sort-ints xs))
-             (n (length sorted))
-             (mid (fxshr n 1)))
-        (if (fx= (fxand n 1) 1)
-          (nth mid sorted)
-          (/ (+ (nth (fx- mid 1) sorted) (nth mid sorted)) 2)))))
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) (car xs))
+      ((null (cddr xs)) (/ (+ (car xs) (cadr xs)) 2))
+      (t
+       (let ((n (count-fixnums xs 0)))
+         (if (fx< n 0)
+           (median-i64-big xs)
+           (let* ((mid (fxshr n 1))
+                  ((v !i64-vec) (fill-i64-vec xs (i64-vec-make n 0) 0))
+                  ((pv i64-vec) (if (fx<= n 7)
+                                  (ins-sort-i64 v 0 1 n)
+                                  (introselect-i64 v 0 n mid (fxshl (ilog2-i64 n 0) 1) -1 0 0))))
+             (if (fx= (fxand n 1) 1)
+               (i64-vec-ref pv mid)
+               (/ (+ (max-prefix-i64 pv 1 mid (i64-vec-ref pv 0)) (i64-vec-ref pv mid)) 2))))))))
 
   ;; Scans xs to find the minimum f64, propagating NaN if encountered.
   (def- min-f64-loop ((xs F64List) (best f64)) -> f64
@@ -842,28 +996,184 @@
   (def max-f64 ((xs F64List)) -> (? f64)
     (if (null xs) nil (max-f64-loop (cdr xs) (car xs))))
 
-  ;; Returns the last element of a non-empty list in O(n) time and O(1) stack.
-  (def- (list-last a) ((xs (list a))) -> a
-    (if (null (cdr xs)) (car xs) (list-last (cdr xs))))
+  ;; Averages two f64 values without intermediate overflow, propagating the later NaN as stable sort-f64s does.
+  (def- avg-f64 ((a f64) (b f64)) -> f64
+    (cond
+      ((not (f64= b b)) b)
+      ((not (f64= a a)) a)
+      ((and (f64< a 1.0e+300) (f64> a -1.0e+300)
+            (f64< b 1.0e+300) (f64> b -1.0e+300))
+       (f64/ (f64+ a b) 2.0))
+      (t (f64+ (f64/ a 2.0) (f64/ b 2.0)))))
+
+  ;; Shifts f64 values greater than key right inside v[lo..j] and inserts key.
+  (def- ins-shift-f64 ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
+    (if (fx< j lo)
+      (f64-vec-set v lo key)
+      (let ((vj (f64-vec-ref v j)))
+        (if (f64> vj key)
+          (ins-shift-f64 (f64-vec-set v (fx+ j 1) vj) lo (fx- j 1) key)
+          (f64-vec-set v (fx+ j 1) key)))))
+
+  ;; In-place unboxed insertion sort over NaN-free v[lo..hi) in O(1) stack.
+  (def- ins-sort-f64 ((v !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      v
+      (let ((key (f64-vec-ref v i))
+            (prev (f64-vec-ref v (fx- i 1))))
+        (if (f64< key prev)
+          (ins-sort-f64 (ins-shift-f64 (f64-vec-set v i prev) lo (fx- i 2) key) lo (fx+ i 1) hi)
+          (ins-sort-f64 v lo (fx+ i 1) hi)))))
+
+  ;; Sifts val down from root within NaN-free max-heap v[lo..lo+end) in place.
+  (def- heap-sift-f64 ((v !f64-vec) (lo i64) (root i64) (end i64) (val f64)) -> !f64-vec
+    (let ((left (fx+ (fxshl root 1) 1)))
+      (if (fx>= left end)
+        (f64-vec-set v (fx+ lo root) val)
+        (let* ((right (fx+ left 1))
+               (lv (f64-vec-ref v (fx+ lo left)))
+               (rv (if (fx< right end) (f64-vec-ref v (fx+ lo right)) lv))
+               (use-r (and (fx< right end) (f64> rv lv)))
+               (child (if use-r right left))
+               (cv (if use-r rv lv)))
+          (if (f64> cv val)
+            (heap-sift-f64 (f64-vec-set v (fx+ lo root) cv) lo child end val)
+            (f64-vec-set v (fx+ lo root) val))))))
+
+  ;; Builds a NaN-free max-heap over v[lo..lo+m) bottom-up.
+  (def- heap-build-f64 ((v !f64-vec) (lo i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx< i 0) v
+      (let ((val (f64-vec-ref v (fx+ lo i))))
+        (heap-build-f64 (heap-sift-f64 v lo i m val) lo (fx- i 1) m))))
+
+  ;; Drains NaN-free max-heap v[lo..lo+end] into ascending order in place.
+  (def- heap-drain-f64 ((v !f64-vec) (lo i64) (end i64)) -> !f64-vec
+    (if (fx<= end 0)
+      v
+      (let* ((top (f64-vec-ref v lo))
+             (last (f64-vec-ref v (fx+ lo end)))
+             ((v1 !f64-vec) (f64-vec-set v (fx+ lo end) top)))
+        (heap-drain-f64 (heap-sift-f64 v1 lo 0 end last) lo (fx- end 1)))))
+
+  ;; In-place O(m log m) Heapsort fallback over NaN-free v[lo..lo+m).
+  (def- heapsort-f64 ((v !f64-vec) (lo i64) (m i64)) -> !f64-vec
+    (if (fx<= m 1) v (heap-drain-f64 (heap-build-f64 v lo (fx- (fxshr m 1) 1) m) lo (fx- m 1))))
+
+  ;; Moves the minimum of NaN-free v[lo..hi) to v[lo] (k == lo fast path).
+  (def- min-range-f64 ((v !f64-vec) (lo i64) (i i64) (hi i64) (best f64) (bi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      (if (fx= bi lo) v (let ((old (f64-vec-ref v lo))) (f64-vec-set (f64-vec-set v lo best) bi old)))
+      (let ((x (f64-vec-ref v i)))
+        (if (f64< x best) (min-range-f64 v lo (fx+ i 1) hi x i) (min-range-f64 v lo (fx+ i 1) hi best bi)))))
+
+  ;; Moves the maximum of NaN-free v[lo..hi1] to v[hi1] (k == hi - 1 fast path).
+  (def- max-range-f64 ((v !f64-vec) (hi1 i64) (i i64) (best f64) (bi i64)) -> !f64-vec
+    (if (fx> i hi1)
+      (if (fx= bi hi1) v (let ((old (f64-vec-ref v hi1))) (f64-vec-set (f64-vec-set v hi1 best) bi old)))
+      (let ((x (f64-vec-ref v i)))
+        (if (f64> x best) (max-range-f64 v hi1 (fx+ i 1) x i) (max-range-f64 v hi1 (fx+ i 1) best bi)))))
+
+  ;; Advances l past NaN-free f64 values strictly less than pivot (sentinel-bounded).
+  (def- hoare-scan-l-f64 ((v &f64-vec) (l i64) (pivot f64)) -> i64
+    (if (f64< (f64-vec-ref v l) pivot) (hoare-scan-l-f64 v (fx+ l 1) pivot) l))
+
+  ;; Retreats r past NaN-free f64 values strictly greater than pivot (sentinel-bounded).
+  (def- hoare-scan-r-f64 ((v &f64-vec) (r i64) (pivot f64)) -> i64
+    (if (f64> (f64-vec-ref v r) pivot) (hoare-scan-r-f64 v (fx- r 1) pivot) r))
+
+  ;; Strictly self-tail-recursive Hoare Introselect over NaN-free v[lo..hi) placing the k-th smallest at v[k].
+  (def- introselect-f64 ((v !f64-vec) (lo i64) (hi i64) (k i64) (limit i64) (l i64) (r i64) (pivot f64)) -> !f64-vec
+    (if (fx< l 0)
+      (let ((m (fx- hi lo)))
+        (cond
+          ((fx<= m 1) v)
+          ((fx= k lo) (let ((v0 (f64-vec-ref v lo))) (min-range-f64 v lo (fx+ lo 1) hi v0 lo)))
+          ((fx= k (fx- hi 1)) (let ((v0 (f64-vec-ref v lo))) (max-range-f64 v (fx- hi 1) (fx+ lo 1) v0 lo)))
+          ((fx<= m 7) (ins-sort-f64 v lo (fx+ lo 1) hi))
+          ((fx<= limit 0) (heapsort-f64 v lo m))
+          (t
+           (let* ((mid (fx+ lo (fxshr m 1)))
+                  (hi1 (fx- hi 1))
+                  (a (f64-vec-ref v lo))
+                  (b (f64-vec-ref v mid))
+                  (c (f64-vec-ref v hi1))
+                  ((v1 !f64-vec) (if (f64> a b) (f64-vec-set (f64-vec-set v lo b) mid a) v))
+                  (a1 (if (f64> a b) b a))
+                  (b1 (if (f64> a b) a b))
+                  ((v2 !f64-vec) (if (f64> b1 c) (f64-vec-set (f64-vec-set v1 mid c) hi1 b1) v1))
+                  (b2 (if (f64> b1 c) c b1))
+                  ((v3 !f64-vec) (if (f64> a1 b2) (f64-vec-set (f64-vec-set v2 lo b2) mid a1) v2))
+                  (piv (if (f64> a1 b2) a1 b2)))
+             (introselect-f64 v3 lo hi k limit lo hi1 piv)))))
+      (let* ((l1 (hoare-scan-l-f64 v l pivot))
+             (r1 (hoare-scan-r-f64 v r pivot)))
+        (if (fx>= l1 r1)
+          (if (fx<= k r1)
+            (introselect-f64 v lo (fx+ r1 1) k (fx- limit 1) -1 0 0.0)
+            (introselect-f64 v (fx+ r1 1) hi k (fx- limit 1) -1 0 0.0))
+          (let ((vl (f64-vec-ref v l1))
+                (vr (f64-vec-ref v r1)))
+            (if (f64= vl vr)
+              (introselect-f64 v lo hi k limit (fx+ l1 1) (fx- r1 1) pivot)
+              (introselect-f64 (f64-vec-set (f64-vec-set v l1 vr) r1 vl)
+                               lo hi k limit (fx+ l1 1) (fx- r1 1) pivot)))))))
+
+  ;; Scans NaN-free prefix v[i..end) to find the maximum (lower middle element for even-length Introselect).
+  (def- max-prefix-f64 ((v f64-vec) (i i64) (end i64) (best f64)) -> f64
+    (if (fx>= i end)
+      best
+      (let ((x (f64-vec-ref v i)))
+        (max-prefix-f64 v (fx+ i 1) end (if (f64> x best) x best)))))
+
+  ;; Counts elements strictly below zero; signed zeros tie in sort-f64s and keep their input order.
+  (def- count-below-zero ((xs F64List) (c i64)) -> i64
+    (if (null xs) c (count-below-zero (cdr xs) (if (f64< (car xs) 0.0) (fx+ c 1) c))))
+
+  ;; Returns the k-th zero of xs in input order: the signed zero stable sort-f64s puts at that tie rank.
+  (def- nth-zero ((xs F64List) (k i64)) -> f64
+    (let ((x (car xs)))
+      (if (f64= x 0.0)
+        (if (fx= k 0) x (nth-zero (cdr xs) (fx- k 1)))
+        (nth-zero (cdr xs) k))))
+
+  ;; Computes the median of a guaranteed NaN-free !f64-vec of length n >= 3 via Hoare Introselect.
+  (def- median-f64-nonan ((v !f64-vec) (n i64) (xs F64List)) -> f64
+    (let* ((mid (fxshr n 1))
+           ((pv f64-vec) (if (fx<= n 7)
+                           (ins-sort-f64 v 0 1 n)
+                           (introselect-f64 v 0 n mid (fxshl (ilog2-i64 n 0) 1) -1 0 0.0))))
+      (if (fx= (fxand n 1) 1)
+        (let ((m (f64-vec-ref pv mid)))
+          (if (f64= m 0.0) (nth-zero xs (fx- mid (count-below-zero xs 0))) m))
+        (let* ((hi-v (f64-vec-ref pv mid))
+               (lo-v (max-prefix-f64 pv 1 mid (f64-vec-ref pv 0))))
+          (if (and (f64= lo-v 0.0) (f64= hi-v 0.0))
+            (let ((nb (count-below-zero xs 0)))
+              (avg-f64 (nth-zero xs (fx- (fx- mid 1) nb)) (nth-zero xs (fx- mid nb))))
+            (avg-f64 lo-v hi-v))))))
+
+  ;; Cold fallback when f64-vec-sum is NaN: propagates the last NaN (sort-f64s order), or selects when +/-inf cancelled.
+  (def- median-f64-check-nan ((v !f64-vec) (i i64) (n i64) (xs F64List)) -> f64
+    (if (fx< i 0)
+      (median-f64-nonan v n xs)
+      (let ((x (f64-vec-ref v i)))
+        (if (f64= x x)
+          (median-f64-check-nan v (fx- i 1) n xs)
+          x))))
 
   ;; Computes the median f64 of xs (propagating NaN if present), or nil if xs is empty.
   (def median-f64 ((xs F64List)) -> (? f64)
-    (if (null xs)
-      nil
-      (let* ((sorted (sort-f64s xs))
-             (last-v (list-last sorted)))
-        (if (not (f64= last-v last-v))
-          last-v
-          (let* ((n (length sorted))
-                 (mid (fxshr n 1)))
-            (if (fx= (fxand n 1) 1)
-              (nth mid sorted)
-              (let ((a (nth (fx- mid 1) sorted))
-                    (b (nth mid sorted)))
-                (if (and (f64< a 1.0e+300) (f64> a -1.0e+300)
-                         (f64< b 1.0e+300) (f64> b -1.0e+300))
-                  (f64/ (f64+ a b) 2.0)
-                  (f64+ (f64/ a 2.0) (f64/ b 2.0))))))))))
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) (car xs))
+      ((null (cddr xs)) (avg-f64 (car xs) (cadr xs)))
+      (t
+       (let* (((v !f64-vec) (f64-vec-from-list xs))
+              (n (f64-vec-len v))
+              (s (f64-vec-sum v)))
+         (if (f64= s s)
+           (median-f64-nonan v n xs)
+           (median-f64-check-nan v (fx- n 1) n xs))))))
 
   ;; ---- Hex encoding & decoding ----
 

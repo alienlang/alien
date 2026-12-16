@@ -632,7 +632,7 @@ function acr_swim__refuteSelf(st, rinc) {
   const m2 = mapPut(acr_swim__swimstateMembers(st), myId, selfMb);
   const st2 = acr_swim__withIncMembers(st, newInc, m2);
   const refuteRumor = acr_swim__makeSwimrumor(myId, acr_swim__swimstateMe(st), sym("alive"), newInc);
-  const rng2 = acr_swim__gossipToPeers(st2, [refuteRumor], acr_swim__stateCrdtWire(st2), al_wrap((1n + al_len(mapKeys(m2)))));
+  const rng2 = acr_swim__gossipToPeers(st2, [refuteRumor], acr_swim__stateCrdtWire(st2), al_wrap((1n + al_len(m2))));
   return acr_swim__withRng(st2, rng2);
 }
 
@@ -835,7 +835,7 @@ function acr_swim__capDead(m) {
 function acr_swim__retireDead(st, now) {
   const m = acr_swim__swimstateMembers(st);
   const m2 = acr_swim__capDead(acr_swim__dropExpiredDead(mapKeys(m), m, acr_swim__swimstateId(st), now, acr_swim__swimDeadRetentionNs(acr_swim__swimstateCfg(st))));
-  if ((al_len(mapKeys(m2)) === al_len(mapKeys(m)))) {
+  if ((al_len(m2) === al_len(m))) {
     return st;
   } else {
     return acr_swim__withMembers(st, m2);

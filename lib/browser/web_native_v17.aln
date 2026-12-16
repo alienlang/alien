@@ -131,7 +131,7 @@
                      (did (at cm 0)) (cw (at cm 1)) (ch (at cm 2))
                      (had? (has bufs cid))
                      (add-b (if had? 0 (fxshl (fx* cw ch) 2))))
-                (if (or (and (not had?) (fx>= (len (map-keys bufs)) 8))
+                (if (or (and (not had?) (fx>= (len bufs) 8))
                         (fx> (fx+ tot-bytes add-b) 8388608))
                   (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn)
                   (let ((cur-res (if had?
@@ -195,7 +195,7 @@
                    (vr (run-scripts-vm scripts r0 lims 0))
                    (r1 (car vr)) (ran (cdr vr))
                    (tx-ov (diff-dom-text (map-keys dom0) dom0 (js/jsrealm-dom r1) (map)))
-                   (has-dom-upd (fx> (len (map-keys tx-ov)) 0))
+                   (has-dom-upd (fx> (len tx-ov) 0))
                    (ops-raw (match (get-or (js/jsrealm-vars r1) " __c2d_ops" (js/JStr "")) ((js/JStr s) s) (_ "")))
                    (c2r (replay-c2d-ops (split-byte ops-raw 10) cmeta (map) 0 0 nil))
                    (bufs (car c2r)) (did-draw (cdr c2r))
