@@ -57,11 +57,22 @@
     (length acc)
     (eo-churn (- k 1) (if (>= (length acc) 64) nil (cons (list k k k k) acc)))))
 
+;; Allocate n live 32 KiB nursery u8-vecs (< YOUNG_MAX) returned alongside the chain so live bytes exceed the
+;; remaining free nursery tail [cur_hp, nursery-end) and exercise rt_w1s_arena_evac_nur rollback followed by
+;; old-gen evacuation + remembered-set OOM rollback (rt_w1s_arena_evac_abort).
+(def- eo-live-pad ((n i64) acc)
+  (if (<= n 0) acc (eo-live-pad (- n 1) (cons (u8-vec-make 32704 0) acc))))
+
 ;; Evacuate a 1200-cell arena list naming y, with the address space full but one page when `limit`: `oom` when the
 ;; evacuation raised the heap OOM, `ok` when it completed with 1200 cells, else the result.
 (def- eo-scenario (y (limit bool)) (!ffi !try)
   (let* ((bufs (if limit (eo-leave-page (eo-fill 268435456 nil)) nil))
-         (r (xa-try (lambda () (eo-count (with-arena (eo-chain 1200 y nil)) y 0))))
+         (r (xa-try (lambda ()
+                      (eo-count
+                        (cdr (with-arena
+                               (let ((lp (if limit (eo-live-pad 520 nil) nil)))
+                                 (cons lp (eo-chain 1200 y nil)))))
+                        y 0))))
          (_f (eo-free bufs)))
     (cond
       ((and (eq (at r 0) 'err) (stringp (at r 1)) (= (string-find (at r 1) "Out of memory" 0) 0)) 'oom)
