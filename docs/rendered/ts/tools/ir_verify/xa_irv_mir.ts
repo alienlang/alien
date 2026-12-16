@@ -3047,36 +3047,39 @@ export function xavAmirIpraNoreturnP(tgt: string): boolean {
             (
               al_equal(tgt, "rt_fatal_str") ||
               (
-                al_equal(tgt, "rt_err_pair") ||
+                al_equal(tgt, "rt_b_error_str") ||
                 (
-                  al_equal(tgt, "rt_err_pair_val") ||
+                  al_equal(tgt, "rt_err_pair") ||
                   (
-                    al_equal(tgt, "rt_err_not_num") ||
+                    al_equal(tgt, "rt_err_pair_val") ||
                     (
-                      al_equal(tgt, "rt_err_not_num_val") ||
+                      al_equal(tgt, "rt_err_not_num") ||
                       (
-                        al_equal(tgt, "rt_err_not_str") ||
+                        al_equal(tgt, "rt_err_not_num_val") ||
                         (
-                          al_equal(tgt, "rt_err_not_str_val") ||
+                          al_equal(tgt, "rt_err_not_str") ||
                           (
-                            al_equal(tgt, "rt_err_not_vec") ||
+                            al_equal(tgt, "rt_err_not_str_val") ||
                             (
-                              al_equal(tgt, "rt_err_arity") ||
+                              al_equal(tgt, "rt_err_not_vec") ||
                               (
-                                al_equal(tgt, "rt_err_notfn") ||
+                                al_equal(tgt, "rt_err_arity") ||
                                 (
-                                  al_equal(tgt, "rt_err_type") ||
+                                  al_equal(tgt, "rt_err_notfn") ||
                                   (
-                                    al_equal(tgt, "rt_err_type_val") ||
+                                    al_equal(tgt, "rt_err_type") ||
                                     (
-                                      al_equal(tgt, "rt_err_i64raw_ovf") ||
+                                      al_equal(tgt, "rt_err_type_val") ||
                                       (
-                                        al_equal(tgt, "rt_err_not_map") ||
+                                        al_equal(tgt, "rt_err_i64raw_ovf") ||
                                         (
-                                          al_equal(tgt, "rt_err_not_slice") ||
+                                          al_equal(tgt, "rt_err_not_map") ||
                                           (
-                                            al_equal(tgt, "rt_err_i32_rng") ||
-                                            (al_equal(tgt, "rt_err_u8_rng") || al_equal(tgt, "rt_err_depth"))
+                                            al_equal(tgt, "rt_err_not_slice") ||
+                                            (
+                                              al_equal(tgt, "rt_err_i32_rng") ||
+                                              (al_equal(tgt, "rt_err_u8_rng") || al_equal(tgt, "rt_err_depth"))
+                                            )
                                           )
                                         )
                                       )
@@ -3686,6 +3689,7 @@ function xavAmirInstsNoTcP(insts: readonly unknown[]): boolean {
       (stringp(tgt) &&
         (al_equal(tgt, "rt_unwind_return") ||
           al_equal(tgt, "rt_b_error") ||
+          al_equal(tgt, "rt_b_error_str") ||
           al_equal(tgt, "rt_b_error_sb") ||
           al_truthy(stringEqAt(tgt, 0n, "rt_sb_")) ||
           al_truthy(stringEqAt(tgt, 0n, "rt_sandbox_")) ||

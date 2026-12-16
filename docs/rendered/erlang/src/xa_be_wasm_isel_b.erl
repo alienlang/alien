@@ -90,7 +90,8 @@ xa_be_wasm_nf_fatal_rt_p(Nm) ->
         (Nm =:= "rt_err_not_num") orelse
         (Nm =:= "rt_err_type") orelse
         (Nm =:= "rt_err_pair") orelse
-        (Nm =:= "rt_wasm_error_str")).
+        (Nm =:= "rt_wasm_error_str") orelse
+        (Nm =:= "rt_b_error_str")).
 
 %% Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 %% Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
@@ -5768,11 +5769,14 @@ xa_be_wasm_exp_params_at(Ps, Si, Li, Fx, Mc, Acc) ->
         true -> Acc;
         false ->
             Ty = al_str(al_cdr(al_car(Ps))),
-            case ((Ty =:= "c-bytes") orelse (Ty =:= "c-mut-bytes")) of
+            case ((Ty =:= "c-bytes") orelse (Ty =:= "c-bytes-view") orelse (Ty =:= "c-mut-bytes")) of
                 true ->
                     Rfn = case (Ty =:= "c-mut-bytes") of
                         true -> "rt_ffi_cmutbytes_to_val";
-                        false -> "rt_ffi_cbytes_to_val"
+                        false -> case (Ty =:= "c-bytes-view") of
+                            true -> "rt_ffi_cbytes_view_to_val";
+                            false -> "rt_ffi_cbytes_to_val"
+                        end
                     end,
                     Push = xa_be_wasm_asm(nil, lget(Li), op(173), lget(al_wrap((Li + 1))), op(173), call_fn(Rfn, Mc)),
                     xa_be_wasm_exp_params_at(
@@ -5805,7 +5809,7 @@ xa_be_wasm_ffi_pvts(Ps, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Ty = al_str(al_cdr(al_car(Ps))),
-            case ((Ty =:= "c-bytes") orelse (Ty =:= "c-mut-bytes")) of
+            case ((Ty =:= "c-bytes") orelse (Ty =:= "c-bytes-view") orelse (Ty =:= "c-mut-bytes")) of
                 true -> xa_be_wasm_ffi_pvts(al_cdr(Ps), [127 | al_cons(127, Acc)]);
                 false -> xa_be_wasm_ffi_pvts(al_cdr(Ps), al_cons(xa_be_wasm_ffi_vt(Ty), Acc))
             end

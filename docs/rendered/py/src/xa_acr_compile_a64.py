@@ -273,7 +273,10 @@ def xa_acr_a64_known_trap_p(lbl):
                                             al_equal(lbl, "rt_sb_cap_err") or
                                             (
                                                 al_equal(lbl, "rt_sandbox_fuel_err") or
-                                                (al_equal(lbl, "rt_b_error") or al_equal(lbl, "rt_unwind_return"))
+                                                (
+                                                    al_equal(lbl, "rt_b_error") or
+                                                    (al_equal(lbl, "rt_b_error_str") or al_equal(lbl, "rt_unwind_return"))
+                                                )
                                             )
                                         )
                                     )

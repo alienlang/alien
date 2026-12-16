@@ -2511,10 +2511,35 @@ xa_air_rt_core_vec_io_part_3() ->
         ]
     ].
 
-%% Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
+%% Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 % local
 xa_air_rt_core_vec_io_part_4() ->
     [
+        [
+            routine,
+            "rt_b_error_str",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['if', ['!=', ['and', ['val->i64', msg], 7], 2], ['set!', msg, [data, "rt_d_msg_error"]]],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', ['tc-load', sandbox], 0],
+                    ['!=', [load, i64, ['i64->ptr', ['+', ['tc-load', base], 63392]], 0], 0]
+                ],
+                [tailcall, "rt_fatal_str", msg]
+            ],
+            ['call-void', "rt_restore_heap_regs"],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+            ['call-void', "rt_write_cstr", 2, msg],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_nl"]],
+            ['call-void', "rt_print_backtrace"],
+            ['sys-void', exit_group, 1],
+            [ret]
+        ],
         [
             routine,
             "rt_b_error",

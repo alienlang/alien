@@ -3566,7 +3566,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_h2l_insts_loop(insts, int64_t{0}, al_len(insts), bvt, blocks, st1)
   );
   const auto sub2 = xa_air_h2l_st_subst(st2);
-  const auto nterm = [&]() -> AlVal {
+  const auto nterm0 = [&]() -> AlVal {
     if (al_is_null(term)) {
       return nullptr;
     } else if (al_len(sub2) == int64_t{0}) {
@@ -3586,6 +3586,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   }();
+  const auto err_pr = xa_air_h2l_maybe_error_str_term(term, nterm0, bvt, blocks, st2);
   return xa_air_h2l_blks_loop(
     blocks,
     al_fx_add(b, int64_t{1}),
@@ -3595,7 +3596,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     up,
     seed,
     xa_air_h2l_st_set_subst(
-      xa_word_u64_close_both(nterm, fp, up, valtbl, blocks, st2),
+      xa_word_u64_close_both(al_head(err_pr), fp, up, valtbl, blocks, al_tail(err_pr)),
       xa_air_h2l_st_subst(st)
     )
   );
@@ -6801,11 +6802,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_v_has_attr_p(fattrs, "wasm-compact");
     }
   );
+  const auto wasm_p = xa_air_v_has_attr_p(fattrs, "tgt-wasm");
   const auto o2_p = [&]() -> AlVal {
-    if (al_truthy(sz_p) && al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) {
+    if (al_truthy(sz_p) && al_truthy(wasm_p)) {
       return al_sym("size-wasm");
     } else if (al_truthy(sz_p)) {
       return al_sym("size");
+    } else if (al_truthy(wasm_p) && al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) {
+      return al_sym("o2-wasm");
     } else if (al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) {
       return true;
     } else {

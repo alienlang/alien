@@ -1594,6 +1594,20 @@ function xaBeWasmDietErrorRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_b_error_str",
+      [[sym("msg"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [
+        sym("if"),
+        [sym("=="), [sym("and"), [sym("val->i64"), sym("msg")], 7n], 2n],
+        [sym("tailcall"), "rt_wasm_error_str", sym("msg")]
+      ],
+      [sym("tailcall"), "rt_wasm_error_str", [sym("data"), "rt_d_msg_error"]]
+    ],
+    [
+      sym("routine"),
       "rt_b_error",
       [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
       sym("->"),
@@ -7887,6 +7901,7 @@ function xaBeWasmExpProots(ps: unknown, acc: unknown): unknown {
       "c-str"(cons("rt_ffi_cstr_to_val", acc)),
       "c-bytes"(cons("rt_ffi_cbytes_to_val", acc)),
       "c-mut-bytes"(cons("rt_ffi_cmutbytes_to_val", acc)),
+      "c-bytes-view"(cons("rt_ffi_cbytes_view_to_val", acc)),
       else_(acc)
     ));
   }

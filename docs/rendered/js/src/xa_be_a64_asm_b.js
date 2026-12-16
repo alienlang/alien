@@ -1584,14 +1584,17 @@ function xaBeA64PeepTrapBlOkP(lbl) {
               () => (
                 al_equal(lbl, "rt_b_error") ||
                 (
-                  al_equal(lbl, "rt_fatal_str") ||
+                  al_equal(lbl, "rt_b_error_str") ||
                   (
-                    al_equal(lbl, "rt_fx_ovf") ||
+                    al_equal(lbl, "rt_fatal_str") ||
                     (
-                      al_equal(lbl, "rt_type_err") ||
+                      al_equal(lbl, "rt_fx_ovf") ||
                       (
-                        al_equal(lbl, "rt_bad_ret") ||
-                        (al_equal(lbl, "rt_error") || al_equal(lbl, "rt_unwind_return"))
+                        al_equal(lbl, "rt_type_err") ||
+                        (
+                          al_equal(lbl, "rt_bad_ret") ||
+                          (al_equal(lbl, "rt_error") || al_equal(lbl, "rt_unwind_return"))
+                        )
                       )
                     )
                   )

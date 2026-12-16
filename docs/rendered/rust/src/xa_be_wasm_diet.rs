@@ -1674,6 +1674,20 @@ fn xa_be_wasm_diet_error_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_b_error_str",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("msg")], 7], 2],
+                vec![sym("tailcall"), "rt_wasm_error_str", sym("msg")]
+            ],
+            vec![sym("tailcall"), "rt_wasm_error_str", vec![sym("data"), "rt_d_msg_error"]]
+        ],
+        vec![
+            sym("routine"),
             "rt_b_error",
             vec![vec![sym("argc"), sym("i64")], vec![sym("argv"), sym("ptr")]],
             sym("->"),
@@ -8463,6 +8477,7 @@ fn xa_be_wasm_exp_proots(ps: Val, acc: Val) -> Val {
             "c-str"(cons("rt_ffi_cstr_to_val", acc)),
             "c-bytes"(cons("rt_ffi_cbytes_to_val", acc)),
             "c-mut-bytes"(cons("rt_ffi_cmutbytes_to_val", acc)),
+            "c-bytes-view"(cons("rt_ffi_cbytes_view_to_val", acc)),
             else_(acc)
         ))
     }

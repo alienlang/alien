@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 199 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8758,5 +8758,106 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto u = xa_air_opt_r5_untag_affine_fn(fn);
   const auto f1 = al_if(al_eq(u, fn), [&]() { return fn; }, [&]() { return xa_air_opt_l_cfg_dce(xa_air_opt_r3_win_guard_fn(xa_air_opt_r4_i32_sar3_fn(xa_air_r2j_loop(u, int64_t{16})))); });
   return xa_air_r8_sink_call_addk_fn(f1);
+}
+
+/// Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+[[nodiscard]] AlVal xa_air_dt_blk_key(auto b) {
+  const auto ps = xa_air_blk_params(b);
+  const auto is = xa_air_blk_insts(b);
+  const auto ni = (al_is_vec(is) ? al_len(is) : int64_t{0});
+  const auto tm = xa_air_blk_term(b);
+  if (al_is_null(tm)) {
+    return nullptr;
+  } else {
+    const auto top = al_str(xa_air_term_op(tm));
+    const auto ta = xa_air_term_args(tm);
+    if (al_is_null(ps)) {
+      if ((ni == int64_t{0}) && al_equal(top, "unreachable")) {
+        return "unr";
+      } else if ((ni == int64_t{0}) &&
+        al_equal(top, "trap") &&
+        (xa_list_len(ta) == int64_t{1}) &&
+        al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym"))) {
+        return al_cat("t0:", al_str(xa_air_v_op_arg1(al_head(ta))));
+      } else if ((ni == int64_t{0}) &&
+        al_equal(top, "trap") &&
+        (xa_list_len(ta) == int64_t{2}) &&
+        al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym")) &&
+        al_equal(al_str(xa_air_v_op_arg1(al_head(ta))), "user") &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ta)), al_sym("imm-data"))) {
+        return al_cat("u1:", al_str(xa_air_v_op_arg1(al_nth(int64_t{1}, ta))));
+      } else if ((ni == int64_t{1}) &&
+        al_equal(top, "trap") &&
+        (xa_list_len(ta) == int64_t{2}) &&
+        al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym")) &&
+        al_equal(al_str(xa_air_v_op_arg1(al_head(ta))), "user") &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ta)), al_sym("var"))) {
+        const auto i0 = al_at_c<0>(is);
+        const auto ds = xa_air_inst_dsts(i0);
+        const auto ia = xa_air_inst_args(i0);
+        if (al_equal(al_str(xa_air_inst_op(i0)), "h.const") &&
+          al_is_pair(ds) &&
+          al_is_null(al_tail(ds)) &&
+          al_equal(al_nth(int64_t{0}, al_head(ds)), xa_air_v_op_arg1(al_nth(int64_t{1}, ta))) &&
+          (xa_list_len(ia) == int64_t{1}) &&
+          al_eq(xa_air_v_op_tag(al_head(ia)), al_sym("imm-data"))) {
+          return al_cat("u1:", al_str(xa_air_v_op_arg1(al_head(ia))));
+        } else {
+          return nullptr;
+        }
+      } else if ((ni == int64_t{1}) && al_equal(top, "unreachable")) {
+        const auto i0 = al_at_c<0>(is);
+        const auto ia = xa_air_inst_args(i0);
+        if (al_equal(al_str(xa_air_inst_op(i0)), "call.rt") &&
+          al_is_null(xa_air_inst_dsts(i0)) &&
+          (xa_list_len(ia) == int64_t{2}) &&
+          al_eq(xa_air_v_op_tag(al_head(ia)), al_sym("imm-sym")) &&
+          al_equal(al_str(xa_air_v_op_arg1(al_head(ia))), "rt_b_error_str") &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ia)), al_sym("imm-data"))) {
+          return al_cat("es:", al_str(xa_air_v_op_arg1(al_nth(int64_t{1}, ia))));
+        } else {
+          return nullptr;
+        }
+      } else if ((ni == int64_t{2}) && al_equal(top, "unreachable")) {
+        const auto i0 = al_at_c<0>(is);
+        const auto ds0 = xa_air_inst_dsts(i0);
+        const auto ia0 = xa_air_inst_args(i0);
+        const auto i1 = al_at_c<1>(is);
+        const auto ia1 = xa_air_inst_args(i1);
+        if (al_equal(al_str(xa_air_inst_op(i0)), "h.const") &&
+          al_is_pair(ds0) &&
+          al_is_null(al_tail(ds0)) &&
+          (xa_list_len(ia0) == int64_t{1}) &&
+          al_eq(xa_air_v_op_tag(al_head(ia0)), al_sym("imm-data")) &&
+          al_equal(al_str(xa_air_inst_op(i1)), "call.rt") &&
+          al_is_null(xa_air_inst_dsts(i1)) &&
+          (xa_list_len(ia1) == int64_t{2}) &&
+          al_eq(xa_air_v_op_tag(al_head(ia1)), al_sym("imm-sym")) &&
+          al_equal(al_str(xa_air_v_op_arg1(al_head(ia1))), "rt_b_error_str") &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ia1)), al_sym("var")) &&
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ia1)), al_nth(int64_t{0}, al_head(ds0)))) {
+          return al_cat("es:", al_str(xa_air_v_op_arg1(al_head(ia0))));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else if (al_is_pair(ps) &&
+      al_is_null(al_tail(ps)) &&
+      al_equal(al_str(al_nth(int64_t{1}, al_head(ps))), "val") &&
+      al_is_null(xa_air_v_param_facts(al_head(ps))) &&
+      (ni == int64_t{0}) &&
+      al_equal(top, "trap") &&
+      (xa_list_len(ta) == int64_t{2}) &&
+      al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym")) &&
+      al_equal(al_str(xa_air_v_op_arg1(al_head(ta))), "i64") &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ta)), al_sym("var")) &&
+      al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ta)), al_nth(int64_t{0}, al_head(ps)))) {
+      return "i64p";
+    } else {
+      return nullptr;
+    }
+  }
 }
 

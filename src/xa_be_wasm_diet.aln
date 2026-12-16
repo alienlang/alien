@@ -1924,6 +1924,7 @@
         ("c-str" (cons "rt_ffi_cstr_to_val" acc))
         ("c-bytes" (cons "rt_ffi_cbytes_to_val" acc))
         ("c-mut-bytes" (cons "rt_ffi_cmutbytes_to_val" acc))
+        ("c-bytes-view" (cons "rt_ffi_cbytes_view_to_val" acc))
         (else acc)))))
 
 ;; Collect exact `rt_ffi_*` param and return marshalers required across all export-c descriptors `exps`.

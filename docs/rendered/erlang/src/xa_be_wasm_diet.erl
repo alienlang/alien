@@ -926,6 +926,16 @@ xa_be_wasm_diet_error_routines() ->
         ],
         [
             routine,
+            "rt_b_error_str",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['if', ['==', ['and', ['val->i64', msg], 7], 2], [tailcall, "rt_wasm_error_str", msg]],
+            [tailcall, "rt_wasm_error_str", [data, "rt_d_msg_error"]]
+        ],
+        [
+            routine,
             "rt_b_error",
             [[argc, i64], [argv, ptr]],
             '->',
@@ -5605,6 +5615,7 @@ xa_be_wasm_exp_proots(Ps, Acc) ->
                     ("c-str")(al_cons("rt_ffi_cstr_to_val", Acc)),
                     ("c-bytes")(al_cons("rt_ffi_cbytes_to_val", Acc)),
                     ("c-mut-bytes")(al_cons("rt_ffi_cmutbytes_to_val", Acc)),
+                    ("c-bytes-view")(al_cons("rt_ffi_cbytes_view_to_val", Acc)),
                     else_(Acc)
                 )
             )

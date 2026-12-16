@@ -2278,7 +2278,11 @@ function xaBeX64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
     } else if (al_equal(opstr, "trap")) {
       return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "unreachable")) {
-      return xaBeX64EmitTrapCall("rt_err_type", fr, st);
+      if ((pairp(head(st)) && al_equal(head(head(st)), [9n, "rt_b_error_str"]))) {
+        return xaBeX64Emit([75n], st);
+      } else {
+        return xaBeX64EmitTrapCall("rt_err_type", fr, st);
+      }
     } else {
       throw new Error(("Unknown AIR terminator: " + opstr));
     }

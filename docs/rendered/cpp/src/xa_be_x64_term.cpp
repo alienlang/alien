@@ -3231,7 +3231,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_equal(opstr, "trap")) {
       return xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st);
     } else if (al_equal(opstr, "unreachable")) {
-      return xa_be_x64_emit_trap_call("rt_err_type", fr, st);
+      if (al_is_pair(al_head(st)) &&
+        al_equal(al_head(al_head(st)), sexp(int64_t{9}, "rt_b_error_str"))) {
+        return xa_be_x64_emit(sexp(int64_t{75}), st);
+      } else {
+        return xa_be_x64_emit_trap_call("rt_err_type", fr, st);
+      }
     } else {
       throw std::runtime_error(al_str(al_cat("Unknown AIR terminator: ", opstr)));
     }

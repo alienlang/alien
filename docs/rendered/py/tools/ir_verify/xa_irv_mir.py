@@ -2214,36 +2214,39 @@ def xav_amir_ipra_noreturn_p(tgt: str) -> bool:
                         (
                             al_equal(tgt, "rt_fatal_str") or
                             (
-                                al_equal(tgt, "rt_err_pair") or
+                                al_equal(tgt, "rt_b_error_str") or
                                 (
-                                    al_equal(tgt, "rt_err_pair_val") or
+                                    al_equal(tgt, "rt_err_pair") or
                                     (
-                                        al_equal(tgt, "rt_err_not_num") or
+                                        al_equal(tgt, "rt_err_pair_val") or
                                         (
-                                            al_equal(tgt, "rt_err_not_num_val") or
+                                            al_equal(tgt, "rt_err_not_num") or
                                             (
-                                                al_equal(tgt, "rt_err_not_str") or
+                                                al_equal(tgt, "rt_err_not_num_val") or
                                                 (
-                                                    al_equal(tgt, "rt_err_not_str_val") or
+                                                    al_equal(tgt, "rt_err_not_str") or
                                                     (
-                                                        al_equal(tgt, "rt_err_not_vec") or
+                                                        al_equal(tgt, "rt_err_not_str_val") or
                                                         (
-                                                            al_equal(tgt, "rt_err_arity") or
+                                                            al_equal(tgt, "rt_err_not_vec") or
                                                             (
-                                                                al_equal(tgt, "rt_err_notfn") or
+                                                                al_equal(tgt, "rt_err_arity") or
                                                                 (
-                                                                    al_equal(tgt, "rt_err_type") or
+                                                                    al_equal(tgt, "rt_err_notfn") or
                                                                     (
-                                                                        al_equal(tgt, "rt_err_type_val") or
+                                                                        al_equal(tgt, "rt_err_type") or
                                                                         (
-                                                                            al_equal(tgt, "rt_err_i64raw_ovf") or
+                                                                            al_equal(tgt, "rt_err_type_val") or
                                                                             (
-                                                                                al_equal(tgt, "rt_err_not_map") or
+                                                                                al_equal(tgt, "rt_err_i64raw_ovf") or
                                                                                 (
-                                                                                    al_equal(tgt, "rt_err_not_slice") or
+                                                                                    al_equal(tgt, "rt_err_not_map") or
                                                                                     (
-                                                                                        al_equal(tgt, "rt_err_i32_rng") or
-                                                                                        (al_equal(tgt, "rt_err_u8_rng") or al_equal(tgt, "rt_err_depth"))
+                                                                                        al_equal(tgt, "rt_err_not_slice") or
+                                                                                        (
+                                                                                            al_equal(tgt, "rt_err_i32_rng") or
+                                                                                            (al_equal(tgt, "rt_err_u8_rng") or al_equal(tgt, "rt_err_depth"))
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -2766,6 +2769,7 @@ def xav_amir_insts_no_tc_p(insts: list[Any]) -> bool:
             (stringp(tgt) and
                 (al_equal(tgt, "rt_unwind_return") or
                     al_equal(tgt, "rt_b_error") or
+                    al_equal(tgt, "rt_b_error_str") or
                     al_equal(tgt, "rt_b_error_sb") or
                     al_truthy(string_eq_at(tgt, 0, "rt_sb_")) or
                     al_truthy(string_eq_at(tgt, 0, "rt_sandbox_")) or

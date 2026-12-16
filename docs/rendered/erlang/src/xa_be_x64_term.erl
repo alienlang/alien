@@ -2539,7 +2539,10 @@ xa_be_x64_lower_term(Bid, Term, NextBid, AirFn, Ctx, St) ->
                                             false -> case (Opstr =:= "trap") of
                                                 true -> xa_be_x64_lower_term_trap(Bid, Args, AirFn, LocMap, Vmap, Fr, DataMap, St);
                                                 false -> case (Opstr =:= "unreachable") of
-                                                    true -> xa_be_x64_emit_trap_call("rt_err_type", Fr, St);
+                                                    true -> case (al_pairp(al_car(St)) andalso (al_car(al_car(St)) =:= [9, "rt_b_error_str"])) of
+                                                        true -> xa_be_x64_emit([75], St);
+                                                        false -> xa_be_x64_emit_trap_call("rt_err_type", Fr, St)
+                                                    end;
                                                     false -> error(("Unknown AIR terminator: " ++ Opstr))
                                                 end
                                             end

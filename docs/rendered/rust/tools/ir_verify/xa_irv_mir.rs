@@ -2459,34 +2459,37 @@ pub fn xav_amir_ipra_noreturn_p(tgt: String) -> bool {
                         (
                             (tgt == "rt_fatal_str") ||
                             (
-                                (tgt == "rt_err_pair") ||
+                                (tgt == "rt_b_error_str") ||
                                 (
-                                    (tgt == "rt_err_pair_val") ||
+                                    (tgt == "rt_err_pair") ||
                                     (
-                                        (tgt == "rt_err_not_num") ||
+                                        (tgt == "rt_err_pair_val") ||
                                         (
-                                            (tgt == "rt_err_not_num_val") ||
+                                            (tgt == "rt_err_not_num") ||
                                             (
-                                                (tgt == "rt_err_not_str") ||
+                                                (tgt == "rt_err_not_num_val") ||
                                                 (
-                                                    (tgt == "rt_err_not_str_val") ||
+                                                    (tgt == "rt_err_not_str") ||
                                                     (
-                                                        (tgt == "rt_err_not_vec") ||
+                                                        (tgt == "rt_err_not_str_val") ||
                                                         (
-                                                            (tgt == "rt_err_arity") ||
+                                                            (tgt == "rt_err_not_vec") ||
                                                             (
-                                                                (tgt == "rt_err_notfn") ||
+                                                                (tgt == "rt_err_arity") ||
                                                                 (
-                                                                    (tgt == "rt_err_type") ||
+                                                                    (tgt == "rt_err_notfn") ||
                                                                     (
-                                                                        (tgt == "rt_err_type_val") ||
+                                                                        (tgt == "rt_err_type") ||
                                                                         (
-                                                                            (tgt == "rt_err_i64raw_ovf") ||
+                                                                            (tgt == "rt_err_type_val") ||
                                                                             (
-                                                                                (tgt == "rt_err_not_map") ||
+                                                                                (tgt == "rt_err_i64raw_ovf") ||
                                                                                 (
-                                                                                    (tgt == "rt_err_not_slice") ||
-                                                                                    ((tgt == "rt_err_i32_rng") || ((tgt == "rt_err_u8_rng") || (tgt == "rt_err_depth")))
+                                                                                    (tgt == "rt_err_not_map") ||
+                                                                                    (
+                                                                                        (tgt == "rt_err_not_slice") ||
+                                                                                        ((tgt == "rt_err_i32_rng") || ((tgt == "rt_err_u8_rng") || (tgt == "rt_err_depth")))
+                                                                                    )
                                                                                 )
                                                                             )
                                                                         )
@@ -3069,6 +3072,7 @@ fn xav_amir_insts_no_tc_p(insts: Vec<Val>) -> bool {
             (stringp(tgt) &&
                 ((tgt == "rt_unwind_return") ||
                     (tgt == "rt_b_error") ||
+                    (tgt == "rt_b_error_str") ||
                     (tgt == "rt_b_error_sb") ||
                     al_truthy(&(string_eq_at(tgt, 0, "rt_sb_"))) ||
                     al_truthy(&(string_eq_at(tgt, 0, "rt_sandbox_"))) ||

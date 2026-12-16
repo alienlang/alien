@@ -1924,7 +1924,11 @@ private fun xaBeA64LowerTermG2(st: Any?, bid: Any?, airFn: Any?, opstr: Any?, ar
             }
         }
         opstr == "unreachable" -> {
-            return xaBeA64EmitTrapCall("rt_err_type", fr, st)
+            if (pairp(st.first) && st.first.first == listOf("bl", "rt_b_error_str")) {
+                return xaBeA64Emit(listOf("brk", 0L), st)
+            } else {
+                return xaBeA64EmitTrapCall("rt_err_type", fr, st)
+            }
         }
         else -> {
             error("Unknown AIR terminator in xa_be_a64: " + opstr)

@@ -63,7 +63,8 @@ private func xaBeWasmNfFatalRtP(_ nm: Any?) -> Any? {
         nm == "rt_err_not_num" ||
         nm == "rt_err_type" ||
         nm == "rt_err_pair" ||
-        nm == "rt_wasm_error_str")
+        nm == "rt_wasm_error_str" ||
+        nm == "rt_b_error_str")
 }
 
 /// Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
@@ -4687,8 +4688,16 @@ func xaBeWasmExpParamsAt(_ ps: Any?, _ si: Any?, _ li: Any?, _ fx: Any?, _ mc: A
         return acc
     } else {
         let ty = String(ps.0.1)
-        if (ty == "c-bytes" || ty == "c-mut-bytes") {
-            let rfn = (ty == "c-mut-bytes" ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val")
+        if (ty == "c-bytes" || ty == "c-bytes-view" || ty == "c-mut-bytes") {
+            let rfn = ({
+                if ty == "c-mut-bytes" {
+                    return "rt_ffi_cmutbytes_to_val"
+                } else if ty == "c-bytes-view" {
+                    return "rt_ffi_cbytes_view_to_val"
+                } else {
+                    return "rt_ffi_cbytes_to_val"
+                }
+            }())
             let push = xaBeWasmAsm(nil, lget(li), op(173), lget(li + 1), op(173), callFn(rfn, mc))
             return xaBeWasmExpParamsAt(ps.1, si + 1, li + 2, fx, mc, xaBeWasmSlotPut(si, push, fx, acc))
         } else {
@@ -4715,7 +4724,7 @@ func xaBeWasmFfiPvts(_ ps: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let ty = String(ps.0.1)
-        if (ty == "c-bytes" || ty == "c-mut-bytes") {
+        if (ty == "c-bytes" || ty == "c-bytes-view" || ty == "c-mut-bytes") {
             return xaBeWasmFfiPvts(ps.1, (127, (127, acc)))
         } else {
             return xaBeWasmFfiPvts(ps.1, (xaBeWasmFfiVt(ty), acc))

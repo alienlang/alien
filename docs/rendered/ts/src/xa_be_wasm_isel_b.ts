@@ -130,7 +130,10 @@ function xaBeWasmNfFatalRtP(nm: unknown): unknown {
       al_equal(nm, "rt_err_not_num") ||
       (
         al_equal(nm, "rt_err_type") ||
-        (al_equal(nm, "rt_err_pair") || al_equal(nm, "rt_wasm_error_str"))
+        (
+          al_equal(nm, "rt_err_pair") ||
+          (al_equal(nm, "rt_wasm_error_str") || al_equal(nm, "rt_b_error_str"))
+        )
       )
     )
   );
@@ -5039,8 +5042,8 @@ export function xaBeWasmExpParamsAt(ps: unknown, si: unknown, li: unknown, fx: u
     return acc;
   } else {
     const ty = al_str(tail(head(ps)));
-    if ((al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes"))) {
-      const rfn = (al_equal(ty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+    if ((al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes"))) {
+      const rfn = (al_equal(ty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : (al_equal(ty, "c-bytes-view") ? "rt_ffi_cbytes_view_to_val" : "rt_ffi_cbytes_to_val"));
       const push = xaBeWasmAsm(null, lget(li), op(173n), lget(al_wrap((li + 1n))), op(173n), callFn(rfn, mc));
       return xaBeWasmExpParamsAt(tail(ps), al_wrap((si + 1n)), al_wrap((li + 2n)), fx, mc, xaBeWasmSlotPut(si, push, fx, acc));
     } else {
@@ -5060,7 +5063,7 @@ export function xaBeWasmFfiPvts(ps: unknown, acc: unknown): unknown {
     return reverse(acc);
   } else {
     const ty = al_str(tail(head(ps)));
-    if ((al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes"))) {
+    if ((al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes"))) {
       return xaBeWasmFfiPvts(tail(ps), cons(127n, cons(127n, acc)));
     } else {
       return xaBeWasmFfiPvts(tail(ps), cons(xaBeWasmFfiVt(ty), acc));

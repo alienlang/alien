@@ -4208,7 +4208,8 @@ private func xaBeX64TcOvfNoreturnP(_ lbl: Any?) -> Any? {
             lbl == "rt_sandbox_fuel_err" ||
             lbl == "rt_gc_oom" ||
             lbl == "rt_fatal_str" ||
-            lbl == "rt_b_error"))
+            lbl == "rt_b_error" ||
+            lbl == "rt_b_error_str"))
 }
 
 /// Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via

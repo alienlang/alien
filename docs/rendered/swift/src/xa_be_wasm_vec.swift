@@ -1527,7 +1527,7 @@ private func xaBeWasmCapsExpParams(_ ps: Any?, _ m: Any?) -> Any? {
                 return (m.merging(["has-big": true]) { _, new in new }).merging(["uses-heap": true]) { _, new in new }
             } else if (ty == "c-str" || ty == "c-bytes") {
                 return m.merging(["uses-heap": true]) { _, new in new }
-            } else if ty == "c-mut-bytes" {
+            } else if (ty == "c-mut-bytes" || ty == "c-bytes-view") {
                 return ((m.merging(["uses-heap": true]) { _, new in new }).merging(["uses-ffi-cleanup": true]) { _, new in new }).merging(["has-mut-bytes": true]) { _, new in new }
             } else {
                 return m

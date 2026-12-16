@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -203,6 +203,7 @@ func xaAirRtPalData() any {
 			"string",
 			"c-mut-bytes: too many active borrowed slices (max 64)\n",
 		},
+		[]any{alSym("data"), "rt_d_mb_ro", "string", "c-bytes-view: read-only view cannot be mutated\n"},
 		[]any{alSym("data"), "rt_d_ffi_bmi2_flags", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
 		[]any{alSym("data"), "rt_d_lib_pagesz", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
 		[]any{alSym("data"), "rt_d_pal_main_stk_top", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
@@ -7483,12 +7484,154 @@ func xaAirRtPalDropFallbackTramp(fns any, acc any) any {
 	}
 }
 
+// Read-only `c-bytes-view` marshaler and reader resolver (shares the 64-slot TC LIFO revocation stack with `mut-bytes`).
+// local
+func xaAirRtPalBytesViewCore() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_cbytes_view_to_val",
+			[]any{[]any{alSym("p"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("v"),
+						alSym("val"),
+						[]any{alSym("call"), "rt_ffi_cmutbytes_to_val", alSym("p"), alSym("n")},
+					},
+					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), []any{alSym("and"), alSym("w"), 7}, 5},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("op"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}}},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							alSym("op"),
+							8,
+							[]any{alSym("or"), []any{alSym("load"), alSym("i64"), alSym("op"), 8}, 64},
+						},
+					},
+				},
+				[]any{alSym("ret"), alSym("v")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_mut_bytes_resolve_ro",
+			[]any{[]any{alSym("v"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("i64"), alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+				[]any{alSym("progn"), []any{alSym("call-void"), "rt_sb_cap_err"}, []any{alSym("ret"), 0, 0}},
+			},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("and"), alSym("w"), 7}, 5},
+					[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), 0, 0}},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{alSym("op"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}}},
+						[]any{
+							alSym("sub"),
+							alSym("i64"),
+							[]any{alSym("and"), []any{alSym("load"), alSym("i64"), alSym("op"), 0}, 248},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("sub"), 96},
+						[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), 0, 0}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("raw_idx"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("op"), 8}},
+							[]any{alSym("gen"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("op"), 16}},
+							[]any{alSym("otc"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("op"), 24}},
+							[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), alSym("otc"), alSym("tc")},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_mb_wrong_thr"}},
+								[]any{alSym("ret"), 0, 0},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("or"),
+								[]any{alSym("=="), alSym("gen"), 0},
+								[]any{alSym("u>="), alSym("raw_idx"), 128},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_mb_revoked"}},
+								[]any{alSym("ret"), 0, 0},
+							},
+						},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("sp"),
+									alSym("ptr"),
+									[]any{
+										alSym("i64->ptr"),
+										[]any{
+											alSym("+"),
+											[]any{alSym("+"), alSym("tc"), 74240},
+											[]any{alSym("*"), []any{alSym("and"), alSym("raw_idx"), 63}, 48},
+										},
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("sp"), 16}, alSym("gen")},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_mb_revoked"}},
+									[]any{alSym("ret"), 0, 0},
+								},
+							},
+							[]any{
+								alSym("ret"),
+								[]any{alSym("load"), alSym("i64"), alSym("sp"), 24},
+								[]any{alSym("load"), alSym("i64"), alSym("sp"), 32},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 // Zero-copy borrowed mutable output slice (`c-mut-bytes` -> `mut-bytes`, subtag 96) with LIFO TC revocation.
 // Slot table at TC+74240..77311 (64 x 48B): {prev_cleanup @0, sz=1 @8, gen @16, base @24, len @32, idx @40};
 // current stack depth at TC+74224. Automatically revoked on export-c return/trap via TC[70064] (ffi-cleanup-top).
 // local
 func xaAirRtPalMutBytesCore() any {
-	return xaAppendFast([]any{
+	return xaAppendFast(xaAirRtPalBytesViewCore(), xaAppendFast([]any{
 		[]any{
 			alSym("routine"),
 			"rt_ffi_cmutbytes_to_val",
@@ -7777,6 +7920,15 @@ func xaAirRtPalMutBytesCore() any {
 						},
 						[]any{
 							alSym("if"),
+							[]any{alSym("!="), []any{alSym("and"), alSym("sidx"), 64}, 0},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_mb_ro"}},
+								[]any{alSym("ret"), 0, 0},
+							},
+						},
+						[]any{
+							alSym("if"),
 							[]any{alSym("or"), []any{alSym("=="), alSym("gen"), 0}, []any{alSym("u>="), alSym("sidx"), 64}},
 							[]any{
 								alSym("progn"),
@@ -7868,7 +8020,7 @@ func xaAirRtPalMutBytesCore() any {
 			[]any{
 				alSym("let-mv"),
 				[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("blen"), alSym("i64")}},
-				[]any{alSym("call"), "rt_mut_bytes_resolve", alSym("v")},
+				[]any{alSym("call"), "rt_mut_bytes_resolve_ro", alSym("v")},
 				[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("shl"), alSym("blen"), 3}}},
 			},
 		},
@@ -7896,7 +8048,7 @@ func xaAirRtPalMutBytesCore() any {
 					[]any{
 						alSym("let-mv"),
 						[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("blen"), alSym("i64")}},
-						[]any{alSym("call"), "rt_mut_bytes_resolve", alSym("v")},
+						[]any{alSym("call"), "rt_mut_bytes_resolve_ro", alSym("v")},
 						[]any{
 							alSym("let"),
 							[]any{[]any{alSym("off"), alSym("i64"), []any{alSym("sar"), alSym("ow"), 3}}},
@@ -7964,7 +8116,7 @@ func xaAirRtPalMutBytesCore() any {
 					[]any{
 						alSym("let-mv"),
 						[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("blen"), alSym("i64")}},
-						[]any{alSym("call"), "rt_mut_bytes_resolve", alSym("v")},
+						[]any{alSym("call"), "rt_mut_bytes_resolve_ro", alSym("v")},
 						[]any{
 							alSym("let"),
 							[]any{[]any{alSym("off"), alSym("i64"), []any{alSym("sar"), alSym("ow"), 3}}},
@@ -7993,7 +8145,7 @@ func xaAirRtPalMutBytesCore() any {
 				},
 			},
 		},
-	))
+	)))
 }
 
 // Checked LE byte/u16/u32/i64 writers and bulk fill/copy on `mut-bytes` (zero heap allocation, nogc).
@@ -8261,7 +8413,7 @@ func xaAirRtPalMutBytesWrite() any {
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("sub"), 96},
-							[]any{alSym("tailcall"), "rt_mut_bytes_resolve", alSym("src")},
+							[]any{alSym("tailcall"), "rt_mut_bytes_resolve_ro", alSym("src")},
 						},
 						[]any{
 							alSym("if"),

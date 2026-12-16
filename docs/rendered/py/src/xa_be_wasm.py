@@ -3755,10 +3755,15 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
         if al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-bytes"))
         else bclo_flbls0
     )
-    bclo_flbls = (
+    bclo_flbls2 = (
         cons("rt_ffi_cmutbytes_to_val", bclo_flbls1)
         if al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-mut-bytes"))
         else bclo_flbls1
+    )
+    bclo_flbls = (
+        cons("rt_ffi_cbytes_view_to_val", bclo_flbls2)
+        if al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-bytes-view"))
+        else bclo_flbls2
     )
     caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls)
     rt_chk = xa_be_wasm_build_rt_checked(
