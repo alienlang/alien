@@ -987,26 +987,27 @@ function xavA64SaStepStore(ins, imap, idx, p0, p1, p2, p3, p4, p5, fp0, fp1, fph
   const dbase = xavA64DynStoreBase(ins);
   if ((dbase >= 0n)) {
     const didx = xavA64DynIndex(ins);
-    const stB = (
-      ((dbase === 31n) ||
-        (dbase === 29n) ||
-        (dbase === 28n) ||
-        (!(((spm | tcm) & xavA64RegBit(dbase, null)) === 0n)))
-        ? 0n
-        : xavA64PGet(dbase, p0, p1, p2, p3, p4, p5)
+    const isSp = (
+      al_bool((dbase === 31n)) ||
+      (al_bool((dbase === 29n)) || al_bool((!((spm & xavA64RegBit(dbase, null)) === 0n))))
     );
-    const stI = (((didx >= 0n) && (didx < 30n)) ? xavA64PGet(didx, p0, p1, p2, p3, p4, p5) : 0n);
+    const isTc = (al_bool((dbase === 28n)) || al_bool((!((tcm & xavA64RegBit(dbase, null)) === 0n))));
+    const stB = ((al_truthy(isSp) || al_truthy(isTc)) ? 0n : xavA64PGet(dbase, p0, p1, p2, p3, p4, p5));
+    const stI0 = (((didx >= 0n) && (didx < 30n)) ? xavA64PGet(didx, p0, p1, p2, p3, p4, p5) : 0n);
+    const stI = (
+      ((!al_truthy(isSp)) &&
+        (!al_truthy(isTc)) &&
+        (!(spOff === null)) &&
+        spOff.has(al_wrap((550n + didx))))
+        ? (stI0 & 1024n)
+        : stI0
+    );
     const stM = (stB | stI);
     const dp = (
       al_truthy(xavA64FpStoreOpP(op))
         ? xavA64FpGet(xavI1(ins), fp0, fp1, fph)
         : xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5)
     );
-    const isSp = (
-      al_bool((dbase === 31n)) ||
-      (al_bool((dbase === 29n)) || al_bool((!((spm & xavA64RegBit(dbase, null)) === 0n))))
-    );
-    const isTc = (al_bool((dbase === 28n)) || al_bool((!((tcm & xavA64RegBit(dbase, null)) === 0n))));
     return [spSa, (al_truthy(isSp) ? (spUnk | dp) : spUnk), (al_truthy(isTc) ? xavA64SaTcOrUnk(tc, dp) : tc), (stM & 3071n)];
   } else {
     const [isSt, base, lo, _hi] = xavA64StoreSpan(ins);
@@ -1141,7 +1142,14 @@ function xavA64SaStepGeneric(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tc
         (!((spm & xavA64RegBit(di, null)) === 0n)))
         ? xavA64SaStkAll(spSa, spUnk)
         : 0n
-    ) | ((al_truthy(tcP) ? (512n | xavA64SaTcOut(tc)) : 0n) | ((al_truthy(xstrB) ? 0n : xavA64PGet(b, p0, p1, p2, p3, p4, p5)) | xavA64PGet(di, p0, p1, p2, p3, p4, p5)))), (al_truthy(tcP) ? 4294967296n : 0n)];
+    ) | ((al_truthy(tcP) ? (512n | xavA64SaTcOut(tc)) : 0n) | ((al_truthy(xstrB) ? 0n : xavA64PGet(b, p0, p1, p2, p3, p4, p5)) | (() => {
+      const dp0 = xavA64PGet(di, p0, p1, p2, p3, p4, p5);
+      if (((!(spOff === null)) && spOff.has(al_wrap((550n + di))))) {
+        return (dp0 & 1024n);
+      } else {
+        return dp0;
+      }
+    })()))), (al_truthy(tcP) ? 4294967296n : 0n)];
   } else {
     return xavA64SaLoadw(b, xavA64LoadOff(ins), w, p0, p1, p2, p3, p4, p5, spm, tcm, tc, spSa, spUnk, spRel, spOff, tcProbe);
   }
@@ -2055,10 +2063,15 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
             ? mapPut(so1a, 393n, d)
             : so1a
         );
-        const so1b = (
-          (al_eq(op, sym("mov-rr")) && al_equal(d, 1n))
-            ? xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r)
-            : so1r
+        const so1b = xavA64SaStepU8idx(
+          op,
+          ins,
+          spOff,
+          (
+            (al_eq(op, sym("mov-rr")) && al_equal(d, 1n))
+              ? xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r)
+              : so1r
+          )
         );
         const so1 = (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1b) : so1b);
         if ((al_truthy(fixnump(d)) && (d >= 0n) && (d < 30n))) {
@@ -2123,7 +2136,12 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
           const tcm1a = (((tcm & 1073741823n) & k) | (268435456n | (tcm & 576460751229681664n)));
           const xk1 = ((d === 0n) ? -281474976710657n : x0k);
           const [so1a, spm1, tcm1] = xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr);
-          const so1 = (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) : so1a);
+          const so1 = xavA64SaStepU8idx(
+            op,
+            ins,
+            spOff,
+            (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) : so1a)
+          );
           const [v0, tr] = xavA64SaLoadw(xavI2(ins), off, w, p0, p1, p2, p3, p4, p5, spm, tcm, tc, spSa, spUnk, spRel, spOff, al_at(fctx, 6n));
           const v = (
             al_truthy(xavA64SaStrLenLdP(op, off, xavI2(ins), al_at(fctx, 8n), spm, tcm, spOff, imap, i))
@@ -2168,7 +2186,12 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
         const stM = ((st1 & 1023n) | (((st1 & 2048n) === 0n) ? 0n : 512n));
         const acc0 = ((stM === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | stM)));
         const acc1 = (((st1 & 2048n) === 0n) ? acc0 : mapPut(acc0, 7n, (al_at(acc0, 7n) | 4294967296n)));
-        const so1 = xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5);
+        const so1 = xavA64SaSpoffUbStore(
+          op,
+          ins,
+          spOff,
+          xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+        );
         return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc1, sp1, su1, spRel, so1, x0k, acc1);
       }
       case sym("bcond"):
@@ -2355,12 +2378,17 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
       }
       default:
       {
-        const [nv, st1, tr1] = xavA64SaStepGeneric(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spRel, spOff, al_at(fctx, 6n), xavA64SaStrPayLdP(op, ins, imap, i, spOff, al_at(fctx, 8n)));
+        const [nv, st1, tr1] = xavA64SaStepGeneric(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spRel, spOff, al_at(fctx, 6n), xavA64SaStrPayLdP(op, ins, imap, i, spOff, al_at(fctx, 8n), al_at(fctx, 1n), al_at(fctx, 10n)));
         const stM = ((st1 & 1023n) | (((st1 & 2048n) === 0n) ? 0n : 512n));
         const trM = (((st1 & 2048n) === 0n) ? tr1 : (tr1 | 4294967296n));
         const acc0 = ((stM === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | stM)));
         const acc1 = ((trM === 0n) ? acc0 : mapPut(acc0, 7n, xavA64SaTrOr(al_at(acc0, 7n), trM)));
-        const so1 = (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, al_at(nv, 15n)) : al_at(nv, 15n));
+        const so1 = xavA64SaStepU8idx(
+          op,
+          ins,
+          spOff,
+          (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, al_at(nv, 15n)) : al_at(nv, 15n))
+        );
         const xk1 = (((xavA64GprWriteMask(ins) & 1n) === 0n) ? x0k : -281474976710657n);
         return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, al_at(nv, 0n), al_at(nv, 1n), al_at(nv, 2n), al_at(nv, 3n), al_at(nv, 4n), al_at(nv, 5n), al_at(nv, 6n), al_at(nv, 7n), al_at(nv, 8n), al_at(nv, 9n), al_at(nv, 10n), al_at(nv, 11n), al_at(nv, 12n), al_at(nv, 13n), al_at(nv, 14n), so1, xk1, acc1);
       }
@@ -2833,11 +2861,7 @@ function xavA64SaSolve(inq, inM, cfg, fctx, acc, fuel) {
               ? mapPut(f1, 9n, (al_at(f1, 9n) | 8796093022208n))
               : f1
           );
-          const f2b = (
-            (al_truthy(isBc) && al_truthy(hasGen) && al_equal(bcc, "ne"))
-              ? xavA64SaEqSmallClear(f2a, imap, head(br), al_wrap((tail(br) - 1n)), true)
-              : f2a
-          );
+          const f2b = ((al_truthy(isBc) && al_truthy(hasGen) && al_equal(bcc, "ne")) ? xavA64SaEqSmallClear(f2a, imap, head(br), al_wrap((tail(br) - 1n)), true) : ((al_truthy(isBc) && al_truthy(member(bcc, ["cs", "hs", "ae", "hi", "a"]))) ? xavA64SaUltSmallClear(f2a, imap, head(br), al_wrap((tail(br) - 1n))) : f2a));
           const f2 = (
             (al_truthy(isBc) && al_truthy(hasGen) && al_equal(bcc, "ne"))
               ? xavA64SaMarkNt5(f2b, imap, head(br), al_wrap((tail(br) - 1n)), true)
@@ -2873,11 +2897,7 @@ function xavA64SaSolve(inq, inM, cfg, fctx, acc, fuel) {
             ? mapPut(stTk0, 9n, (al_at(stTk0, 9n) | 8796093022208n))
             : stTk0
         );
-        const stTk2 = (
-          (al_truthy(isBc) && al_truthy(hasGen) && al_equal(bcc, "eq"))
-            ? xavA64SaEqSmallClear(stTk1, imap, head(br), al_wrap((tail(br) - 1n)), true)
-            : stTk1
-        );
+        const stTk2 = ((al_truthy(isBc) && al_truthy(hasGen) && al_equal(bcc, "eq")) ? xavA64SaEqSmallClear(stTk1, imap, head(br), al_wrap((tail(br) - 1n)), true) : ((al_truthy(isBc) && al_truthy(member(bcc, ["cc", "lo", "b", "ls", "be"]))) ? xavA64SaUltSmallClear(stTk1, imap, head(br), al_wrap((tail(br) - 1n))) : stTk1));
         const stTk3 = (
           (al_truthy(isBc) && al_truthy(hasGen) && al_equal(bcc, "eq"))
             ? xavA64SaMarkNt5(stTk2, imap, head(br), al_wrap((tail(br) - 1n)), true)
@@ -2918,7 +2938,19 @@ function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, retM, hasFp, xlens
     const fp1 = (al_truthy(hasFp) ? 17596482060544n : 0n);
     const fph = (al_truthy(hasFp) ? 4294901760n : 0n);
     const spm0 = xavA64SpmPack(536870912n, 0n, 31n, 0n, 31n);
-    const fctx = [nth(0n, cfg), nth(3n, cfg), sums, cloGen, retM, cloStin, 0n, cloAstin, xlens, fnFl];
+    const fctx = [
+      nth(0n, cfg),
+      nth(3n, cfg),
+      sums,
+      cloGen,
+      retM,
+      cloStin,
+      0n,
+      cloAstin,
+      xlens,
+      fnFl,
+      cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n))
+    ];
     const acc0 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
     const tcm0 = 576460751498117120n;
     const res = (
@@ -2943,7 +2975,19 @@ function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, retM, hasFp, xlens
             (((al_at(res, 1n) | (al_at(res, 2n) | (al_at(res, 3n) | al_at(res, 4n)))) & 550293209600n) === 0n))
             ? (thi | ((tr0 & 8589934336n) | 2199023255552n))
             : (() => {
-              const fctx2 = [nth(0n, cfg), nth(3n, cfg), sums, cloGen, retM, cloStin, 1n, cloAstin, xlens, fnFl];
+              const fctx2 = [
+                nth(0n, cfg),
+                nth(3n, cfg),
+                sums,
+                cloGen,
+                retM,
+                cloStin,
+                1n,
+                cloAstin,
+                xlens,
+                fnFl,
+                cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n))
+              ];
               const acc2 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
               const pr = (
                 (nth(2n, cfg) === 1n)
@@ -2971,7 +3015,19 @@ function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, retM, hasFp, xlens
           ((al_at(res, 5n) & 512n) === 0n)
             ? (tr1 | 1125899906842624n)
             : (() => {
-              const fctx3 = [nth(0n, cfg), nth(3n, cfg), sums, cloGen, retM, cloStin, 2n, cloAstin, xlens, fnFl];
+              const fctx3 = [
+                nth(0n, cfg),
+                nth(3n, cfg),
+                sums,
+                cloGen,
+                retM,
+                cloStin,
+                2n,
+                cloAstin,
+                xlens,
+                fnFl,
+                cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n))
+              ];
               const acc3 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
               const prh = (
                 (nth(2n, cfg) === 1n)

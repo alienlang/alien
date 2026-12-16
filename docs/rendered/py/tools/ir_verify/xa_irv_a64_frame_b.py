@@ -762,21 +762,6 @@ def xav_a64_sa_step_store(ins: list[Any], imap: Any, idx: int, p0: int, p1: int,
     dbase = xav_a64_dyn_store_base(ins)
     if (dbase >= 0):
         didx = xav_a64_dyn_index(ins)
-        st_b = (
-            0
-            if (al_num_eq(dbase, 31) or
-                al_num_eq(dbase, 29) or
-                al_num_eq(dbase, 28) or
-                (not al_num_eq(((spm | tcm) & xav_a64_reg_bit(dbase, None)), 0)))
-            else xav_a64_p_get(dbase, p0, p1, p2, p3, p4, p5)
-        )
-        st_i = (xav_a64_p_get(didx, p0, p1, p2, p3, p4, p5) if ((didx >= 0) and (didx < 30)) else 0)
-        st_m = (st_b | st_i)
-        dp = (
-            xav_a64_fp_get(xav_i1(ins), fp0, fp1, fph)
-            if al_truthy(xav_a64_fp_store_op_p(op))
-            else xav_a64_p_get(xav_i1(ins), p0, p1, p2, p3, p4, p5)
-        )
         is_sp = (
             al_bool(al_num_eq(dbase, 31)) or
             (
@@ -787,6 +772,22 @@ def xav_a64_sa_step_store(ins: list[Any], imap: Any, idx: int, p0: int, p1: int,
         is_tc = (
             al_bool(al_num_eq(dbase, 28)) or
             al_bool((not al_num_eq((tcm & xav_a64_reg_bit(dbase, None)), 0)))
+        )
+        st_b = (0 if (al_truthy(is_sp) or al_truthy(is_tc)) else xav_a64_p_get(dbase, p0, p1, p2, p3, p4, p5))
+        st_i0 = (xav_a64_p_get(didx, p0, p1, p2, p3, p4, p5) if ((didx >= 0) and (didx < 30)) else 0)
+        st_i = (
+            (st_i0 & 1024)
+            if ((not al_truthy(is_sp)) and
+                (not al_truthy(is_tc)) and
+                (not (sp_off is None)) and
+                (al_wrap((550 + didx)) in sp_off))
+            else st_i0
+        )
+        st_m = (st_b | st_i)
+        dp = (
+            xav_a64_fp_get(xav_i1(ins), fp0, fp1, fph)
+            if al_truthy(xav_a64_fp_store_op_p(op))
+            else xav_a64_p_get(xav_i1(ins), p0, p1, p2, p3, p4, p5)
         )
         return (sp_sa, ((sp_unk | dp) if al_truthy(is_sp) else sp_unk), (xav_a64_sa_tc_or_unk(tc, dp) if al_truthy(is_tc) else tc), (st_m & 3071))
     else:
@@ -928,7 +929,10 @@ def xav_a64_sa_step_generic(ins: list[Any], p0: int, p1: int, p2: int, p3: int, 
                         (not al_num_eq((spm & xav_a64_reg_bit(b, None)), 0)) or
                         (not al_num_eq((spm & xav_a64_reg_bit(di, None)), 0)))
                     else 0
-                ) | (((512 | xav_a64_sa_tc_out(tc)) if al_truthy(tc_p) else 0) | ((0 if al_truthy(xstr_b) else xav_a64_p_get(b, p0, p1, p2, p3, p4, p5)) | xav_a64_p_get(di, p0, p1, p2, p3, p4, p5)))), (4294967296 if al_truthy(tc_p) else 0))
+                ) | (((512 | xav_a64_sa_tc_out(tc)) if al_truthy(tc_p) else 0) | ((0 if al_truthy(xstr_b) else xav_a64_p_get(b, p0, p1, p2, p3, p4, p5)) | (
+                    lambda dp0:
+                        ((dp0 & 1024) if ((not (sp_off is None)) and (al_wrap((550 + di)) in sp_off)) else dp0)
+                )(xav_a64_p_get(di, p0, p1, p2, p3, p4, p5))))), (4294967296 if al_truthy(tc_p) else 0))
         )((
                 al_bool(al_num_eq(b, 28)) or
                 (
@@ -1676,10 +1680,15 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                     (not al_num_eq(d, sr)))
                 else so1a
             )
-            so1b = (
-                xav_a64_sa_alu1_spoff(op, imap, i, d, sr, so1r)
-                if (al_eq(op, sym("mov-rr")) and al_equal(d, 1))
-                else so1r
+            so1b = xav_a64_sa_step_u8idx(
+                op,
+                ins,
+                sp_off,
+                (
+                    xav_a64_sa_alu1_spoff(op, imap, i, d, sr, so1r)
+                    if (al_eq(op, sym("mov-rr")) and al_equal(d, 1))
+                    else so1r
+                )
             )
             so1 = (xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1b) if al_truthy(is_ro) else so1b)
             if (al_truthy(fixnump(d)) and (d >= 0) and (d < 30)):
@@ -1740,7 +1749,12 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                 tcm1a = (((tcm & 1073741823) & k) | (268435456 | (tcm & 576460751229681664)))
                 xk1 = (-281474976710657 if al_num_eq(d, 0) else x0k)
                 so1a, spm1, tcm1 = xav_a64_sa_ld_spoff(op, ins, d, off, sp_off, spm1a, tcm1a, has_wr)
-                so1 = (xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1a) if al_truthy(is_ro) else so1a)
+                so1 = xav_a64_sa_step_u8idx(
+                    op,
+                    ins,
+                    sp_off,
+                    (xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, so1a) if al_truthy(is_ro) else so1a)
+                )
                 v0, tr = xav_a64_sa_loadw(xav_i2(ins), off, w, p0, p1, p2, p3, p4, p5, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6))
                 v = (
                     0
@@ -1760,7 +1774,12 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
             st_m = ((st1 & 1023) | (0 if al_num_eq((st1 & 2048), 0) else 512))
             acc0 = (acc if al_num_eq(st_m, 0) else map_put(acc, 5, (al_at(acc, 5) | st_m)))
             acc1 = (acc0 if al_num_eq((st1 & 2048), 0) else map_put(acc0, 7, (al_at(acc0, 7) | 4294967296)))
-            so1 = xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+            so1 = xav_a64_sa_spoff_ub_store(
+                op,
+                ins,
+                sp_off,
+                xav_a64_sa_spoff_store(op, ins, sp_rel, sp_off, spm, tcm, p0, p1, p2, p3, p4, p5)
+            )
             return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc1, sp1, su1, sp_rel, so1, x0k, acc1)
         elif al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbnz")) or al_equal(__xar_case_k, sym("br")):
             return xav_a64_sa_step_branch(fctx, op, ins, s, i, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, x0k, acc)
@@ -1895,15 +1914,20 @@ def xav_a64_sa_blk_step(fctx: list[Any], s: int, i: int, e: int, p0: int, p1: in
                 else tcm
             ), tc, sp_sa, sp_unk, sp_rel, xav_a64_sa_movk_spoff(ins, d, sp_off), xav_a64_sa_step_x0k(op, ins, x0k), acc)
         else:
-            nv, st1, tr1 = xav_a64_sa_step_generic(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6), xav_a64_sa_str_pay_ld_p(op, ins, imap, i, sp_off, al_at(fctx, 8)))
+            nv, st1, tr1 = xav_a64_sa_step_generic(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, sp_sa, sp_unk, sp_rel, sp_off, al_at(fctx, 6), xav_a64_sa_str_pay_ld_p(op, ins, imap, i, sp_off, al_at(fctx, 8), al_at(fctx, 1), al_at(fctx, 10)))
             st_m = ((st1 & 1023) | (0 if al_num_eq((st1 & 2048), 0) else 512))
             tr_m = (tr1 if al_num_eq((st1 & 2048), 0) else (tr1 | 4294967296))
             acc0 = (acc if al_num_eq(st_m, 0) else map_put(acc, 5, (al_at(acc, 5) | st_m)))
             acc1 = (acc0 if al_num_eq(tr_m, 0) else map_put(acc0, 7, xav_a64_sa_tr_or(al_at(acc0, 7), tr_m)))
-            so1 = (
-                xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, al_at(nv, 15))
-                if al_truthy(is_ro)
-                else al_at(nv, 15)
+            so1 = xav_a64_sa_step_u8idx(
+                op,
+                ins,
+                sp_off,
+                (
+                    xav_a64_sa_step_ro_ubnd(op, ins, imap, i, sp_off, al_at(nv, 15))
+                    if al_truthy(is_ro)
+                    else al_at(nv, 15)
+                )
             )
             xk1 = (x0k if al_num_eq((xav_a64_gpr_write_mask(ins) & 1), 0) else -281474976710657)
             return xav_a64_sa_blk_step(fctx, s, al_wrap((i + 1)), e, al_at(nv, 0), al_at(nv, 1), al_at(nv, 2), al_at(nv, 3), al_at(nv, 4), al_at(nv, 5), al_at(nv, 6), al_at(nv, 7), al_at(nv, 8), al_at(nv, 9), al_at(nv, 10), al_at(nv, 11), al_at(nv, 12), al_at(nv, 13), al_at(nv, 14), so1, xk1, acc1)
@@ -2352,11 +2376,7 @@ def xav_a64_sa_solve(inq: list[Any], in_m: dict[Any, Any], cfg: list[Any], fctx:
                                                         if (al_truthy(is_bc) and al_truthy(has_gen) and al_equal(bcc, "ne"))
                                                         else f2b
                                                     ))
-                                        )((
-                                                xav_a64_sa_eq_small_clear(f2a, imap, head(br), al_wrap((tail(br) - 1)), True)
-                                                if (al_truthy(is_bc) and al_truthy(has_gen) and al_equal(bcc, "ne"))
-                                                else f2a
-                                            ))
+                                        )((xav_a64_sa_eq_small_clear(f2a, imap, head(br), al_wrap((tail(br) - 1)), True) if (al_truthy(is_bc) and al_truthy(has_gen) and al_equal(bcc, "ne")) else (xav_a64_sa_ult_small_clear(f2a, imap, head(br), al_wrap((tail(br) - 1))) if (al_truthy(is_bc) and al_truthy(member(bcc, ["cs", "hs", "ae", "hi", "a"]))) else f2a)))
                                 )((
                                         map_put(f1, 9, (al_at(f1, 9) | 8796093022208))
                                         if (al_truthy(is_bc) and
@@ -2393,11 +2413,7 @@ def xav_a64_sa_solve(inq: list[Any], in_m: dict[Any, Any], cfg: list[Any], fctx:
                         al_truthy(xav_a64_sa_edge_nt5_p(imap, head(br), al_wrap((tail(br) - 1)), True)))
                     else st_tk0
                 )
-                st_tk2 = (
-                    xav_a64_sa_eq_small_clear(st_tk1, imap, head(br), al_wrap((tail(br) - 1)), True)
-                    if (al_truthy(is_bc) and al_truthy(has_gen) and al_equal(bcc, "eq"))
-                    else st_tk1
-                )
+                st_tk2 = (xav_a64_sa_eq_small_clear(st_tk1, imap, head(br), al_wrap((tail(br) - 1)), True) if (al_truthy(is_bc) and al_truthy(has_gen) and al_equal(bcc, "eq")) else (xav_a64_sa_ult_small_clear(st_tk1, imap, head(br), al_wrap((tail(br) - 1))) if (al_truthy(is_bc) and al_truthy(member(bcc, ["cc", "lo", "b", "ls", "be"]))) else st_tk1))
                 st_tk3 = (
                     xav_a64_sa_mark_nt5(st_tk2, imap, head(br), al_wrap((tail(br) - 1)), True)
                     if (al_truthy(is_bc) and al_truthy(has_gen) and al_equal(bcc, "eq"))
@@ -2430,7 +2446,19 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
         fp1 = (17596482060544 if al_truthy(has_fp) else 0)
         fph = (4294901760 if al_truthy(has_fp) else 0)
         spm0 = xav_a64_spm_pack(536870912, 0, 31, 0, 31)
-        fctx = [nth(0, cfg), nth(3, cfg), sums, clo_gen, ret_m, clo_stin, 0, clo_astin, xlens, fn_fl]
+        fctx = [
+            nth(0, cfg),
+            nth(3, cfg),
+            sums,
+            clo_gen,
+            ret_m,
+            clo_stin,
+            0,
+            clo_astin,
+            xlens,
+            fn_fl,
+            cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+        ]
         acc0 = [0, 0, 0, 0, 0, 0, -281474976710658, 0]
         tcm0 = 576460751498117120
         res = (
@@ -2483,7 +2511,19 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
                                         )([0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657])
                                     ))
                         )([0, 0, 0, 0, 0, 0, -281474976710658, 0])
-                )([nth(0, cfg), nth(3, cfg), sums, clo_gen, ret_m, clo_stin, 1, clo_astin, xlens, fn_fl])
+                )([
+                        nth(0, cfg),
+                        nth(3, cfg),
+                        sums,
+                        clo_gen,
+                        ret_m,
+                        clo_stin,
+                        1,
+                        clo_astin,
+                        xlens,
+                        fn_fl,
+                        cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+                    ])
             )
             if (al_num_eq((tr0 & 4294967296), 0) and
                 (not al_num_eq(tr8, 0)) and
@@ -2517,7 +2557,19 @@ def xav_a64_sa_eval_fn(cfg: list[Any], sums: dict[Any, Any], clo_gen: int, clo_s
                                         )([0, 0, 0, 0, 0, 0, 0, 0, 0, spm0, 268435456, None, None, 0, 1, None, -281474976710657])
                                     ))
                         )([0, 0, 0, 0, 0, 0, -281474976710658, 0])
-                )([nth(0, cfg), nth(3, cfg), sums, clo_gen, ret_m, clo_stin, 2, clo_astin, xlens, fn_fl])
+                )([
+                        nth(0, cfg),
+                        nth(3, cfg),
+                        sums,
+                        clo_gen,
+                        ret_m,
+                        clo_stin,
+                        2,
+                        clo_astin,
+                        xlens,
+                        fn_fl,
+                        cons(nth(4, cfg), al_at(nth(5, cfg), 0))
+                    ])
             )
             if (al_num_eq((tr0 & 4294967296), 0) and (not al_num_eq(trh, 0)))
             else tr1

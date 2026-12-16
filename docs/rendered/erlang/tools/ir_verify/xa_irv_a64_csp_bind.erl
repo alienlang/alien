@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 190 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_a64_csp_origin/3, xav_a64_sa_alloc_clo_arity/4, xav_a64_sa_ind_call_arity/3, xav_a64_sa_cstin_for/3, xav_a64_sa_ataken_put/3, xav_a64_sa_find_k48/4, xav_a64_sa_t5_pred_kind/1, xav_a64_t5_pred_arg_reg/4, xav_a64_load_reads_hi_p/2, xav_a64_word_merge/5, xav_a64_elig_merge/2, xav_a64_word_mark_loop/10, xav_a64_fp_store_op_p/1, xav_a64_step_words/5, xav_a64_sa_acc_ret/11, xav_a64_sa_resolve_tgt/7, xav_a64_del_disc_consts/1, xav_a64_merge_disc_consts/7, xav_a64_inval_disc_consts/5, xav_a64_st_drop_sa_mask/3, xav_a64_sa_disc_fwd/6, xav_a64_sa_disc_clear/5, xav_a64_st_drop_slot_from_ld/5, xav_a64_consts_slot_inval/3, xav_a64_step_consts_extra/7, xav_a64_sa_ins_blk/2, xav_a64_tcm_nt5_p/2, xav_a64_tcm_set_nt5/3, xav_a64_tcm_join/2, xav_a64_sa_movk_spoff/3, xav_a64_sa_csel_tcm/11, xav_a64_sa_alu1_tcm/7, xav_a64_sa_alu1_spoff/6, xav_a64_step_us/3, xav_a64_sa_ldp_spoff/4, xav_a64_sa_ld_spoff/8, xav_a64_sa_ldp_tcm/7, xav_a64_sa_find_x1_spill/3, xav_a64_sa_call_effect/11, xav_a64_spoff_del/2, xav_a64_spoff_inval_slot/4, xav_a64_spoff_del_mask/2, xav_a64_spoff_join/2, xav_a64_sa_tsink_mask/1, xav_a64_sa_generic_spoff/10, xav_a64_sa_eq_small_clear/5, xav_a64_sa_in_nt5_p/8, xav_a64_sa_merge_x1d/5, xav_a64_st_drop_hi/2, xav_a64_tag_test_info/3, xav_a64_step_sa_ldp/7]).
+-export([xav_a64_csp_origin/3, xav_a64_sa_alloc_clo_arity/4, xav_a64_sa_ind_call_arity/3, xav_a64_sa_cstin_for/3, xav_a64_sa_ataken_put/3, xav_a64_sa_find_k48/4, xav_a64_sa_t5_pred_kind/1, xav_a64_t5_pred_arg_reg/4, xav_a64_load_reads_hi_p/2, xav_a64_word_merge/5, xav_a64_elig_merge/2, xav_a64_word_mark_loop/10, xav_a64_fp_store_op_p/1, xav_a64_step_words/5, xav_a64_sa_acc_ret/11, xav_a64_sa_resolve_tgt/7, xav_a64_del_disc_consts/1, xav_a64_merge_disc_consts/7, xav_a64_inval_disc_consts/5, xav_a64_st_drop_sa_mask/3, xav_a64_sa_disc_fwd/6, xav_a64_sa_disc_clear/5, xav_a64_st_drop_slot_from_ld/5, xav_a64_consts_slot_inval/3, xav_a64_step_consts_extra/7, xav_a64_sa_ins_blk/2, xav_a64_tcm_nt5_p/2, xav_a64_tcm_set_nt5/3, xav_a64_tcm_join/2, xav_a64_sa_movk_spoff/3, xav_a64_sa_csel_tcm/11, xav_a64_sa_alu1_tcm/7, xav_a64_sa_alu1_spoff/6, xav_a64_step_us/3, xav_a64_sa_ldp_spoff/4, xav_a64_sa_ld_spoff/8, xav_a64_sa_ldp_tcm/7, xav_a64_sa_find_x1_spill/3, xav_a64_sa_call_effect/11, xav_a64_spoff_del/2, xav_a64_spoff_inval_slot/4, xav_a64_spoff_del_mask/2, xav_a64_spoff_join/2, xav_a64_sa_tsink_mask/1, xav_a64_sa_generic_spoff/10, xav_a64_sa_ult_small_clear/4, xav_a64_sa_eq_small_clear/5, xav_a64_sa_in_nt5_p/8, xav_a64_sa_merge_x1d/5, xav_a64_st_drop_hi/2, xav_a64_tag_test_info/3, xav_a64_step_sa_ldp/7]).
 
 %% Key of AIR position `(bid, idx)`.
 % local
@@ -5636,6 +5636,8 @@ xav_a64_sa_ldp_spoff(Op, Ins, So0, SpOff) ->
             O2 = al_wrap((O1 + 8)),
             K1 = al_wrap((4000 + O1)),
             K2 = al_wrap((4000 + O2)),
+            U1 = al_wrap((7000 + O1)),
+            U2 = al_wrap((7000 + O2)),
             R1 = xav_i1(Ins),
             R2 = xav_i2(Ins),
             S1 = case (al_truthy(fixnump(R1)) andalso (R1 >= 0) andalso (R1 < 30) andalso maps:is_key(K1, SpOff)) of
@@ -5646,13 +5648,29 @@ xav_a64_sa_ldp_spoff(Op, Ins, So0, SpOff) ->
 end, al_wrap((300 + R1)), maps:get(K1, SpOff, nil));
                 false -> So0
             end,
-            case (al_truthy(fixnump(R2)) andalso (R2 >= 0) andalso (R2 < 30) andalso maps:is_key(K2, SpOff)) of
+            S2 = case (al_truthy(fixnump(R2)) andalso (R2 >= 0) andalso (R2 < 30) andalso maps:is_key(K2, SpOff)) of
                 true ->
                     al_put(case (S1 =:= nil orelse S1 =:= []) of
     true -> #{};
     false -> S1
 end, al_wrap((300 + R2)), maps:get(K2, SpOff, nil));
                 false -> S1
+            end,
+            S3 = case (al_truthy(fixnump(R1)) andalso (R1 >= 0) andalso (R1 < 30) andalso maps:is_key(U1, SpOff)) of
+                true ->
+                    al_put(case (S2 =:= nil orelse S2 =:= []) of
+    true -> #{};
+    false -> S2
+end, al_wrap((500 + R1)), maps:get(U1, SpOff, nil));
+                false -> S2
+            end,
+            case (al_truthy(fixnump(R2)) andalso (R2 >= 0) andalso (R2 < 30) andalso maps:is_key(U2, SpOff)) of
+                true ->
+                    al_put(case (S3 =:= nil orelse S3 =:= []) of
+    true -> #{};
+    false -> S3
+end, al_wrap((500 + R2)), maps:get(U2, SpOff, nil));
+                false -> S3
             end;
         false -> So0
     end.
@@ -5674,7 +5692,7 @@ xav_a64_sa_ld_spoff(Op, Ins, D, Off, SpOff, Spm1a, Tcm1a, HasWr) ->
 end, al_wrap((100 + D)), Off);
         false -> So0
     end,
-    So1 = case (al_truthy(IsX) andalso
+    So1b = case (al_truthy(IsX) andalso
         (Off < 0) andalso
         (Off >= -1000) andalso
         (not (SpOff =:= nil orelse SpOff =:= [])) andalso
@@ -5685,6 +5703,18 @@ end, al_wrap((100 + D)), Off);
     false -> So1a
 end, al_wrap((300 + D)), maps:get(al_wrap((4000 + Off)), SpOff, nil));
         false -> So1a
+    end,
+    So1 = case (al_truthy(IsX) andalso
+        (Off < 0) andalso
+        (Off >= -1000) andalso
+        (not (SpOff =:= nil orelse SpOff =:= [])) andalso
+        maps:is_key(al_wrap((7000 + Off)), SpOff)) of
+        true ->
+            al_put(case (So1b =:= nil orelse So1b =:= []) of
+    true -> #{};
+    false -> So1b
+end, al_wrap((500 + D)), maps:get(al_wrap((7000 + Off)), SpOff, nil));
+        false -> So1b
     end,
     Hit380 = case al_truthy(IsX) of
         true ->
@@ -5891,9 +5921,13 @@ xav_a64_spoff_del(So, R) ->
                 true -> maps:remove(al_wrap((300 + R)), So);
                 false -> So
             end,
-            S0b0 = case maps:is_key(al_wrap((500 + R)), S0a) of
+            S0b0a = case maps:is_key(al_wrap((500 + R)), S0a) of
                 true -> maps:remove(al_wrap((500 + R)), S0a);
                 false -> S0a
+            end,
+            S0b0 = case maps:is_key(al_wrap((550 + R)), S0b0a) of
+                true -> maps:remove(al_wrap((550 + R)), S0b0a);
+                false -> S0b0a
             end,
             S0b1 = case (not maps:is_key(5030, S0b0)) of
                 true -> S0b0;
@@ -5978,12 +6012,17 @@ xav_a64_spoff_inval_slot(So, Lo, Hi, DropAll) ->
         (K < 4000) andalso
         (al_truthy(DropAll) orelse ((al_wrap((K - 4000)) < Hi) andalso (al_wrap((K - 3992)) > Lo)))) of
         true -> maps:remove(K, M);
-        false -> case ((K >= 100) andalso
-            (K < 210) andalso
-            (V < 0) andalso
-            (al_truthy(DropAll) orelse ((V < Hi) andalso (al_wrap((V + 8)) > Lo)))) of
+        false -> case ((K >= 6000) andalso
+            (K < 7000) andalso
+            (al_truthy(DropAll) orelse ((al_wrap((K - 7000)) < Hi) andalso (al_wrap((K - 6992)) > Lo)))) of
             true -> maps:remove(K, M);
-            false -> M
+            false -> case ((K >= 100) andalso
+                (K < 210) andalso
+                (V < 0) andalso
+                (al_truthy(DropAll) orelse ((V < Hi) andalso (al_wrap((V + 8)) > Lo)))) of
+                true -> maps:remove(K, M);
+                false -> M
+            end
         end
     end end, So, So),
             case (al_len(S1) =:= 0) of
@@ -6019,7 +6058,13 @@ xav_a64_spoff_join(A, B) ->
     true -> V;
     false -> Vb
 end);
-                    false -> Acc
+                    false -> case ((K >= 6000) andalso (K < 7000) andalso (V < 2147483648) andalso (Vb < 2147483648)) of
+                        true -> al_put(Acc, K, case (V > Vb) of
+    true -> V;
+    false -> Vb
+end);
+                        false -> Acc
+                    end
                 end
             end
     end end, #{}, A),
@@ -6095,6 +6140,62 @@ end, 380, O1);
                 end
             end;
         false -> SpOff
+    end.
+
+%% Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+%% (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+% -spec xav_a64_sa_ult_small_clear(list(), list(), integer(), integer()) -> list().
+xav_a64_sa_ult_small_clear(St, Imap, S, I0) ->
+    case (I0 < al_wrap((S + 1))) of
+        true -> St;
+        false ->
+            P1 = al_at(Imap, al_wrap((I0 - 1))),
+            case ((al_car(P1) =:= 'cmp-i') andalso
+                al_truthy(fixnump(xav_i1(P1))) andalso
+                (xav_i1(P1) >= 0) andalso
+                (xav_i1(P1) < 30) andalso
+                al_truthy(fixnump(xav_i2(P1))) andalso
+                (xav_i2(P1) >= 0) andalso
+                (xav_i2(P1) < 4096)) of
+                true ->
+                    R = xav_i1(P1),
+                    Ov = xav_a64_p_get(R, al_at(St, 0), al_at(St, 1), al_at(St, 2), al_at(St, 3), al_at(St, 4), al_at(St, 5)),
+                    Nv = (Ov band 1024),
+                    case (Nv =:= Ov) of
+                        true -> St;
+                        false ->
+                            {values, Q0, Q1, Q2, Q3, Q4, Q5} = xav_a64_p_set(
+                                R,
+                                Nv,
+                                al_at(St, 0),
+                                al_at(St, 1),
+                                al_at(St, 2),
+                                al_at(St, 3),
+                                al_at(St, 4),
+                                al_at(St, 5)
+                            ),
+                            al_vec([
+                                Q0,
+                                Q1,
+                                Q2,
+                                Q3,
+                                Q4,
+                                Q5,
+                                al_at(St, 6),
+                                al_at(St, 7),
+                                al_at(St, 8),
+                                al_at(St, 9),
+                                al_at(St, 10),
+                                al_at(St, 11),
+                                al_at(St, 12),
+                                al_at(St, 13),
+                                al_at(St, 14),
+                                al_at(St, 15),
+                                al_at(St, 16)
+                            ])
+                    end;
+                false -> St
+            end
     end.
 
 %% When `eq-p` holds after `(cmp-i r k)` with `0 <= r < 30` and `0 <= k < 4096`, `r` equals small integer `k` and cannot
