@@ -1,0 +1,188 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Regression: zero-copy IEEE ffi-crc32 (direct + first-class apply/funcall, parity vs crc32-ieee-str, streaming,
+;; BigInt seed, traps), rt_w1f_u8_copy_short exact & bidirectional overlapping copy parity across 0..65 B,
+;; FFI base pointer untag hoisting (4-lane & 1-lane), and dual-width AVX2/NEON raw-pointer i64 sum/max/min/xor/and/or
+;; vector reductions (5- & 6-block shapes, multi-page >4KiB, unaligned start, 61-bit replay, latch-trap preservation).
+
+(def- hide (x) (car (list x)))
+(def- try1 (f) (!ffi !try !dyn) (xa-try f))
+
+(def- fill-u8 ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) n
+    (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 11) 255)) (fill-u8 p (fx+ i 1) n))))
+
+(def- fill-i64 ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) n
+    (let ((v (fx- (fxmod (fx* (fx+ i 17) 104729) 2000003) 1000000)))
+      (progn (ffi-write-i64 p (fxshl i 3) v) (fill-i64 p (fx+ i 1) n)))))
+
+(def- chk-crc-lens ((p i64) (ls (list i64))) -> bool !ffi
+  (if (null ls) t
+    (let* ((n (car ls))
+           (s (ffi-read-str p n))
+           (c0 (crc32-ieee-str 0 s 0 n))
+           (f0 (ffi-crc32 p n 0))
+           (c1 (crc32-ieee-str 305419896 s 0 n))
+           (f1 (ffi-crc32 p n 305419896)))
+      (if (and (fx= c0 f0) (fx= c1 f1))
+        (chk-crc-lens p (cdr ls))
+        nil))))
+
+(def- chk-short-copy ((p i64) (n i64)) -> bool !ffi
+  (if (fx> n 65) t
+    (let* ((s (ffi-read-str p n))
+           (ok (and (fx= (len s) n)
+                    (fx= (crc32-ieee-str 0 s 0 n) (ffi-crc32 p n 0)))))
+      (if ok (chk-short-copy p (fx+ n 1)) nil))))
+
+;; Exhaustive bidirectional overlapping u8-vec-copy parity for n = 0..65 (overlap helper parity).
+(def- fill-u8v ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-u8v (u8-vec-set v i (fxand (fx+ (fx* i 29) 7) 255)) (fx+ i 1) n)))
+
+(def- chk-u8v-ovlp ((v u8-vec) (s0 i64) (d0 i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref v (fx+ d0 i)) (fxand (fx+ (fx* (fx+ s0 i) 29) 7) 255))
+     (chk-u8v-ovlp v s0 d0 (fx+ i 1) n))
+    (t nil)))
+
+(def- chk-short-ovlp ((n i64)) -> bool
+  (if (fx> n 65) t
+    (let* ((v0 (fill-u8v (u8-vec-make 128 0) 0 128))
+           (vf (u8-vec-copy v0 3 v0 10 n))
+           (vb (u8-vec-copy v0 10 v0 3 n)))
+      (if (and (chk-u8v-ovlp vf 10 3 0 n) (chk-u8v-ovlp vb 3 10 0 n))
+        (chk-short-ovlp (fx+ n 1)) nil))))
+
+;; Direct non-overlapping affine `!u8-vec` short copy across n = 1..64 B (exercises `rt_w1f_u8_copy_short` directly).
+(def- chk-short-direct ((src u8-vec) (n i64)) -> bool
+  (if (fx> n 64) t
+    (let* (((dst !u8-vec) (u8-vec-make 80 0))
+           (dst2 (u8-vec-copy dst 5 src 7 n))
+           (ok (and (chk-u8v-ovlp dst2 7 5 0 n)
+                    (fx= (u8-vec-ref dst2 4) 0)
+                    (fx= (u8-vec-ref dst2 (fx+ 5 n)) 0))))
+      (if ok (chk-short-direct src (fx+ n 1)) nil))))
+
+(def- ffi-sum-fx ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (ffi-sum-fx p (fx+ i 8) n (fx+ acc (ffi-read-i64-fx p i)))))
+
+(def- ffi-max-fx ((p i64) (i i64) (n i64) (mx i64)) -> i64 !ffi
+  (if (fx>= i n) mx
+    (let ((v (ffi-read-i64-fx p i)))
+      (ffi-max-fx p (fx+ i 8) n (if (fx> v mx) v mx)))))
+
+(def- ffi-min-fx ((p i64) (i i64) (n i64) (mn i64)) -> i64 !ffi
+  (if (fx>= i n) mn
+    (let ((v (ffi-read-i64-fx p i)))
+      (ffi-min-fx p (fx+ i 8) n (if (fx< v mn) v mn)))))
+
+(def- ffi-xor-fx ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (ffi-xor-fx p (fx+ i 8) n (fxxor acc (ffi-read-i64-fx p i)))))
+
+(def- ffi-and-fx ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (ffi-and-fx p (fx+ i 8) n (fxand acc (ffi-read-i64-fx p i)))))
+
+(def- ffi-or-fx ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (ffi-or-fx p (fx+ i 8) n (fxor acc (ffi-read-i64-fx p i)))))
+
+(def- ffi-sum-i64 ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (ffi-sum-i64 p (fx+ i 8) n (fx+ acc (ffi-read-i64 p i)))))
+
+(def- ffi-max-i64 ((p i64) (i i64) (n i64) (mx i64)) -> i64 !ffi
+  (if (fx>= i n) mx
+    (let ((v (ffi-read-i64 p i)))
+      (ffi-max-i64 p (fx+ i 8) n (if (fx> v mx) v mx)))))
+
+(def- ffi-min-i64 ((p i64) (i i64) (n i64) (mn i64)) -> i64 !ffi
+  (if (fx>= i n) mn
+    (let ((v (ffi-read-i64 p i)))
+      (ffi-min-i64 p (fx+ i 8) n (if (fx< v mn) v mn)))))
+
+;; Negative controls: conditional divide-by-zero in latch MUST NOT be dropped by FFI vectorizer!
+(def- ffi-trap-latch-fx ((p i64) (i i64) (n i64) (acc i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n) acc
+    (let ((v (ffi-read-i64-fx p i)))
+      (if (fx= i 16) (fx/ 1 d) 0)
+      (ffi-trap-latch-fx p (fx+ i 8) n (fx+ acc v) d))))
+
+(def- ffi-trap-latch-i64 ((p i64) (i i64) (n i64) (acc i64) (d i64)) -> i64 !ffi
+  (if (fx>= i n) acc
+    (let ((v (ffi-read-i64 p i)))
+      (if (fx= i 16) (fx/ 1 d) 0)
+      (ffi-trap-latch-i64 p (fx+ i 8) n (fx+ acc v) d))))
+
+(def- ffi-sum4 ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc
+    (ffi-sum4 p (fx+ i 32) n
+      (fx+ acc
+        (fx+ (fx+ (ffi-read-i64-fx p i) (ffi-read-i64-fx p (fx+ i 8)))
+             (fx+ (ffi-read-i64-fx p (fx+ i 16)) (ffi-read-i64-fx p (fx+ i 24))))))))
+
+(def- chk-vec-lens ((p i64) (ls (list i64))) -> bool !ffi
+  (if (null ls) t
+    (let* ((n (car ls)) (nb (fxshl n 3))
+           (s1 (ffi-sum-fx p 0 nb 0))
+           (s2 (ffi-sum-i64 p 0 nb 0))
+           (mx (ffi-max-fx p 0 nb -1000000000000))
+           (mn (ffi-min-fx p 0 nb 1000000000000)))
+      (if (and (fx= s1 s2) (or (fx= n 0) (fx>= mx mn)))
+        (chk-vec-lens p (cdr ls))
+        nil))))
+
+(def main () -> any (!ffi !try !dyn)
+  (let* ((pb (ffi-alloc-buf 1024))
+         (_ (fill-u8 pb 0 1024))
+         (crc-ok (chk-crc-lens pb '(0 1 2 3 7 8 15 16 17 31 32 33 40 47 48 49 52 56 60 63 64 65 127 128 255 256 513 1024)))
+         (cpy-ok (and (chk-short-copy pb 0) (chk-short-ovlp 0)
+                      (chk-short-direct (fill-u8v (u8-vec-make 96 0) 0 96) 1)))
+         (fc-fn ffi-crc32)
+         (fc-ok (and (fx= (apply fc-fn (list pb 64 0)) (ffi-crc32 pb 64 0))
+                     (fx= (funcall fc-fn pb 64 77) (ffi-crc32 pb 64 77))))
+         (stream-ok (fx= (ffi-crc32 pb 128 0) (ffi-crc32 (ffi-ptr-add pb 53) 75 (ffi-crc32 pb 53 0))))
+         (bseed-ok (fx= (ffi-crc32 pb 64 305419896) (ffi-crc32 pb 64 (hide (+ 18446744073709551616 305419896)))))
+         (t-null (eq (vec-ref (try1 (lambda () (ffi-crc32 (hide 0) 16 0))) 0) 'err))
+         (t-neg (eq (vec-ref (try1 (lambda () (ffi-crc32 pb (hide -1) 0))) 0) 'err))
+         (t-seed (eq (vec-ref (try1 (lambda () (ffi-crc32 pb 16 (hide "bad")))) 0) 'err))
+         (_ (ffi-free-buf pb 1024))
+         (n 1027) (nb (fxshl n 3)) (pi (ffi-alloc-buf nb))
+         (_ (fill-i64 pi 0 n))
+         (vlen-ok (chk-vec-lens pi '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 64 1024 1027)))
+         ;; Multi-page unaligned start offsets (8, 16, 24 and page-tail 4072, 4080, 4088) must all agree with scalar ref.
+         (mp-ok (and (fx= (ffi-sum-fx pi 8 nb 0) (ffi-sum-i64 pi 8 nb 0))
+                     (fx= (ffi-sum-fx pi 16 nb 0) (ffi-sum-i64 pi 16 nb 0))
+                     (fx= (ffi-sum-fx pi 24 nb 0) (ffi-sum-i64 pi 24 nb 0))
+                     (fx= (ffi-sum-fx pi 4072 nb 0) (ffi-sum-i64 pi 4072 nb 0))
+                     (fx= (ffi-sum-fx pi 4080 nb 0) (ffi-sum-i64 pi 4080 nb 0))
+                     (fx= (ffi-sum-fx pi 4088 nb 0) (ffi-sum-i64 pi 4088 nb 0))
+                     (fx= (ffi-max-fx pi 8 nb -1000000000000) (ffi-max-i64 pi 8 nb -1000000000000))
+                     (fx= (ffi-max-fx pi 4088 nb -1000000000000) (ffi-max-i64 pi 4088 nb -1000000000000))
+                     (fx= (ffi-min-fx pi 24 nb 1000000000000) (ffi-min-i64 pi 24 nb 1000000000000))))
+         (s1 (ffi-sum-fx pi 0 nb 0))
+         (s2 (ffi-sum-i64 pi 0 nb 0))
+         (s4 (ffi-sum4 pi 0 (fxshl 1024 3) 0))
+         (s4-ref (ffi-sum-fx pi 0 (fxshl 1024 3) 0))
+         (s-odd (ffi-sum-fx pi 0 (fx- nb 3) 0))
+         (mx (ffi-max-fx pi 0 nb -1000000000000))
+         (mn (ffi-min-fx pi 0 nb 1000000000000))
+         (mx2 (ffi-max-i64 pi 0 nb -1000000000000))
+         (mn2 (ffi-min-i64 pi 0 nb 1000000000000))
+         (xr (ffi-xor-fx pi 0 nb 0))
+         (an (ffi-and-fx pi 0 nb -1))
+         (orv (ffi-or-fx pi 0 nb 0))
+         (s-un (ffi-sum-fx pi 8 nb 0))
+         (t-lfx (eq (vec-ref (try1 (lambda () (ffi-trap-latch-fx pi 0 nb 0 (hide 0)))) 0) 'err))
+         (t-li64 (eq (vec-ref (try1 (lambda () (ffi-trap-latch-i64 pi 0 nb 0 (hide 0)))) 0) 'err))
+         ;; 61-bit boundary values [-2^60, 2^60-1] stay fast-path exact; 2^60 forces exact scalar replay trap!
+         (_ (ffi-write-i64 pi 80 -1152921504606846976))
+         (_ (ffi-write-i64 pi 88 1152921504606846975))
+         (mxb (ffi-max-fx pi 0 nb -1152921504606846976))
+         (mnb (ffi-min-fx pi 0 nb 1152921504606846975))
+         ;; Write 2^60 into lane 11 -> ffi-sum-fx & ffi-max-i64 MUST replay and trap on 61-bit overflow!
+         (_ (ffi-write-i64 pi 88 1152921504606846976))
+         (t-ovf (eq (vec-ref (try1 (lambda () (ffi-sum-fx pi 0 nb 0))) 0) 'err))
+         (t-ovf2 (eq (vec-ref (try1 (lambda () (ffi-max-i64 pi 0 nb -1152921504606846976))) 0) 'err))
+         (_ (ffi-free-buf pi nb)))
+    (list crc-ok cpy-ok fc-ok stream-ok bseed-ok t-null t-neg t-seed vlen-ok mp-ok
+          (fx= s1 s2) (fx= s4 s4-ref) (fx= mx mx2) (fx= mn mn2)
+          s1 s-odd s-un mx mn xr an orv mxb mnb t-lfx t-li64 t-ovf t-ovf2)))

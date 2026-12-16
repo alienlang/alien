@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -504,7 +504,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 }
 inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 
-[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop_opt2(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto out_p, auto used_out_p, auto acc);
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop_opt2(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto out_p, auto used_out_p, auto align_p, auto acc);
 [[nodiscard]] AlVal xa_be_x64_wide_bcast_bad_p(auto rem, auto d0_ty, auto vmap, auto loc_map);
 [[nodiscard]] AlVal xa_be_x64_wide_mem_bad_p(auto rem, auto ext, auto vmap, auto loc_map);
 [[nodiscard]] AlVal xa_be_x64_wide_spill_loop(auto ns, auto valtbl, auto vmap, auto loc_map);
@@ -2036,7 +2036,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Tail-recursively emit each export's trampoline, emitting shared cold TC/gs helpers only when at least one declined
-/// export actually references them (`used-out-p`).
+/// export actually references them (`used-out-p`). When `align-p` (`--lib -O2` only), 16B-align each export entry.
 [[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop_opt(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto out_p, auto acc) {
   return xa_be_x64_emit_export_c_tramps_loop_opt2(
     exps,
@@ -2046,11 +2046,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     idx,
     out_p,
     nullptr,
+    nullptr,
     acc
   );
 }
 
-[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop_opt2(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto out_p, auto used_out_p, auto acc) {
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop_opt2(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto out_p, auto used_out_p, auto align_p, auto acc) {
   if (al_is_null(exps)) {
     const auto base = xa_obj_flatten_irs_rev(al_reverse(acc), nullptr);
     if (al_truthy(out_p) && al_truthy(used_out_p)) {
@@ -2065,7 +2066,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto d = al_head(exps);
     const auto flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
     const auto lir = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td); });
-    const auto tir = al_if(al_is_null(lir), [&]() { return xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p); }, [&]() { return lir; });
+    const auto tir0 = al_if(al_is_null(lir), [&]() { return xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p); }, [&]() { return lir; });
+    const auto tir = al_if((al_truthy(align_p) && al_is_pair(tir0) && (!(al_equal(al_head(tir0), sexp(int64_t{51}))))), [&]() { return al_cons(sexp(int64_t{51}), tir0); }, [&]() { return tir0; });
     return xa_be_x64_emit_export_c_tramps_loop_opt2(
       al_tail(exps),
       lib_pfx,
@@ -2074,15 +2076,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       idx,
       out_p,
       true,
+      align_p,
       al_cons(tir, acc)
     );
   }
 }
 
-/// Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-/// qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
-/// outlined cold TC save/restore and `gs:` restore helpers across exports.
-[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_td_data(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto lib_p, auto funcs, auto irs, auto mod_data) {
+/// Emit the export-c trampolines of an x86-64 relocatable object for target td, optionally 16B-aligning each export
+/// entry under strict `--lib -O2` (`align-p`).
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_td_data_opt(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto lib_p, auto funcs, auto irs, auto mod_data, auto align_p) {
   const auto out_p = (al_is_pair(exps) && (!((!al_is_null(td)) && al_truthy(xa_tgt_win64_abi_p(td)))));
   const auto idx0 = al_if((al_truthy(lib_p) && al_truthy(xa_be_x64_leaf_target_p(td))), [&]() { return xa_be_x64_leaf_index(funcs, irs, AlMap{}); }, [&]() { return nullptr; });
   const auto md = [&]() -> AlVal {
@@ -2097,13 +2099,29 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     }
   }();
   const auto idx = al_if((al_truthy(idx0) && al_truthy(md)), [&]() { return al_put(idx0, al_sym("xa-leaf-mod-data"), md); }, [&]() { return idx0; });
-  return xa_be_x64_emit_export_c_tramps_loop_opt(
+  return xa_be_x64_emit_export_c_tramps_loop_opt2(
     exps,
     lib_pfx,
     td,
     fn_lbl_map,
     idx,
     out_p,
+    nullptr,
+    align_p,
+    nullptr
+  );
+}
+
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_td_data(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto lib_p, auto funcs, auto irs, auto mod_data) {
+  return xa_be_x64_emit_export_c_tramps_td_data_opt(
+    exps,
+    lib_pfx,
+    td,
+    fn_lbl_map,
+    lib_p,
+    funcs,
+    irs,
+    mod_data,
     nullptr
   );
 }
@@ -2810,6 +2828,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.div") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.xor") ||

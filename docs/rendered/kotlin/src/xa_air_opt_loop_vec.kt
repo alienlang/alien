@@ -5702,13 +5702,25 @@ fun xaAirOptLvTryLoop(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
     val step = if (iv[2] != null) 8L else 1L
     val s1P = iv[5] == step
     val s2P = iv[5] == (2L * step)
+    val s8P = iv[5] == (8L * step)
     val hblk = fx[0][lp[0].toInt()]
     val closed = xaAirOptLoopClosedP(lp[2], lp[0], lp[1], fx[0], fx[1])
     val closedTrap = (closed != null || (xaAirOptLvClosedOrTrapP(lp[2], lp[0], lp[1], fx[0], fx[1])) != null)
     val noMap = xaAirOptLicmTagP(xaAirFnAttrs(fn), "acr-preempt")
     when {
-        !(iv[8] == "add" && (s1P != null || s2P != null) && xaAirOptLvPureBlkP(hblk) != null) -> {
+        !(iv[8] == "add" &&
+            (s1P != null || s2P != null || s8P != null) &&
+            xaAirOptLvPureBlkP(hblk) != null) -> {
             return null
+        }
+        s8P != null -> {
+            if (closedTrap != null &&
+                (xaAirCapAllowedP(xaAirCapBit("ffi"), xaAirFnCaps(fn))) != null &&
+                (xaAirOptLicmTagP(xaAirBlkAttrs(hblk), "lv-bce-fh")) != null) {
+                return xaAirOptLvTryFfiI64Red(fn, fx, lp, iv)
+            } else {
+                return null
+            }
         }
         s2P != null -> {
             val mm2 = if (closed != null) xaAirOptLvMatchFltMm(lp, iv, fx) else null

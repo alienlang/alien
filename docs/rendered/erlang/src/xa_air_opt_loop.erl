@@ -3890,6 +3890,7 @@ xa_air_opt_loop_bce_apply(Fn, Fx, Lp, Iv, Cks, Fcks, Rm, Dk, Cr, Rids, Wf) ->
             Cb3 = xa_air_opt_loop_tag_bce_fh(Cb3d, Fh, nil),
             Dps = xa_air_sroa_param_vars(al_at(Dk, 1), nil),
             Sp = xa_air_opt_loop_split(lists:reverse(al_at(Ms, 0)), al_at(Cr, 2), nil),
+            Fbr = xa_air_opt_loop_fold_ffi_base(Cb3, al_cdr(Sp), Fcks, Fn, Fx, al_at(Cl, 3)),
             Tn = xa_air_opt_loop_fresh_blk(al_at(Dk, 0), "_t", 0, al_at(Fx, 1), al_at(Cl, 3)),
             D0 = xa_air_mk_blk(
                 -1,
@@ -3903,14 +3904,14 @@ xa_air_opt_loop_bce_apply(Fn, Fx, Lp, Iv, Cks, Fcks, Rm, Dk, Cr, Rids, Wf) ->
                 -1,
                 Tn,
                 nil,
-                xa_air_list_to_vec(al_cdr(Sp)),
+                xa_air_list_to_vec(al_cdr(Fbr)),
                 xa_air_mk_term("br", [al_at(Cr, 0), ['blk-ref', Fh, Dps], ['blk-ref', Hn, Dps]], nil, nil),
                 case (Wf =:= nil orelse Wf =:= []) of
                     true -> nil;
                     false -> ["lv-wdisp"]
                 end
             ),
-            [xa_air_opt_loop_assemble(Fn, Fx, Lp, Rm, [D0 | al_cons(D1, Cb3)], al_at(Dk, 0)) | [Hn, Fh]]
+            [xa_air_opt_loop_assemble(Fn, Fx, Lp, Rm, [D0 | al_cons(D1, al_car(Fbr))], al_at(Dk, 0)) | [Hn, Fh]]
     end.
 
 %% True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it

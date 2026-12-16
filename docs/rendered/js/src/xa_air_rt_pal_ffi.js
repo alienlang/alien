@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8403,8 +8403,184 @@ function xaAirRtPalFfiBeF32Routines() {
 
 /**
  * Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
- * Raw compacted FFI scan/JSON/LEB128 tail routines.
+ * Zero-copy hardware-accelerated IEEE CRC32 over foreign buffers (`ffi-crc32`, `rt_ffi_crc32_slow`, `rt_lib_ffi_crc32`).
  */
+// local
+function xaAirRtPalFfiCrc32Routines() {
+  return [
+    [
+      sym("routine"),
+      "rt_ffi_crc32",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")], [sym("sv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      sym("__sb__"),
+      [
+        sym("impl"),
+        [sym("wasm32"), [sym("tailcall"), "rt_ffi_crc32_slow", sym("pv"), sym("nv"), sym("sv")]],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
+              [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]],
+              [sym("ws"), sym("i64"), [sym("val->i64"), sym("sv")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("=="), [sym("and"), [sym("or"), [sym("or"), sym("wp"), sym("wn")], sym("ws")], 7n], 0n],
+                [sym(">"), sym("wp"), 0n],
+                [sym("u<="), sym("wn"), 2147483648n]
+              ],
+              [
+                sym("let"),
+                [
+                  [sym("seed"), sym("i64"), [sym("and"), [sym("sar"), sym("ws"), 3n], 4294967295n]],
+                  [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3n]]
+                ],
+                [
+                  sym("if"),
+                  [sym("=="), sym("n"), 0n],
+                  [sym("ret"), [sym("fix-word"), [sym("shl"), sym("seed"), 3n]]]
+                ],
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("c"),
+                      sym("i64"),
+                      [sym("call"), "rt_crc32_ieee_raw", sym("seed"), [sym("shr"), sym("wp"), 3n], sym("n")]
+                    ]
+                  ],
+                  [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("c"), 4294967295n], 3n]]]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      [sym("tailcall"), "rt_ffi_crc32_slow", sym("pv"), sym("nv"), sym("sv")]
+    ],
+    [
+      sym("routine"),
+      "rt_ffi_crc32_slow",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")], [sym("sv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("p"), sym("i64"), [sym("call"), "rt_ffi_val_to_u64", sym("pv")]],
+          [sym("n"), sym("i64"), [sym("call"), "rt_ffi_val_to_i64", sym("nv")]],
+          [sym("tk"), sym("i64"), [sym("and"), [sym("val->i64"), sym("sv")], 7n]]
+        ],
+        [
+          sym("if"),
+          [sym("and"), [sym("!="), sym("tk"), 0n], [sym("!="), sym("tk"), 6n]],
+          [sym("tailcall"), "rt_w1d_err_not_num_val"]
+        ],
+        [
+          sym("let"),
+          [
+            [
+              sym("seed"),
+              sym("i64"),
+              [
+                sym("and"),
+                [
+                  sym("if"),
+                  [sym("=="), sym("tk"), 0n],
+                  [sym("sar"), [sym("val->i64"), sym("sv")], 3n],
+                  [sym("call"), "rt_w1d_val_to_low_u64", sym("sv")]
+                ],
+                4294967295n
+              ]
+            ]
+          ],
+          [sym("if"), [sym("=="), sym("p"), 0n], sym("__nul__")],
+          [
+            sym("if"),
+            [sym("or"), [sym("<"), sym("n"), 0n], [sym("u>"), sym("n"), 268435456n]],
+            sym("__oob__")
+          ],
+          [sym("if"), [sym(">"), sym("n"), 0n], [sym("call"), "rt_ffi_ptr_add_raw", sym("p"), sym("n")]],
+          [
+            sym("if"),
+            [sym("=="), sym("n"), 0n],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("seed"), 3n]]]
+          ],
+          [
+            sym("ret"),
+            [
+              sym("fix-word"),
+              [
+                sym("shl"),
+                [sym("and"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("p"), sym("n")], 4294967295n],
+                3n
+              ]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_lib_ffi_crc32",
+      [[sym("pv"), sym("val")], [sym("nv"), sym("val")], [sym("sv"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [
+          [sym("wp"), sym("i64"), [sym("val->i64"), sym("pv")]],
+          [sym("wn"), sym("i64"), [sym("val->i64"), sym("nv")]],
+          [sym("ws"), sym("i64"), [sym("val->i64"), sym("sv")]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("!="), [sym("and"), [sym("or"), [sym("or"), sym("wp"), sym("wn")], sym("ws")], 7n], 0n],
+            [sym("<="), sym("wp"), 0n],
+            [sym("u>"), sym("wn"), 2147483648n]
+          ],
+          [sym("ret"), [sym("i64->val"), 15n]]
+        ],
+        [
+          sym("let"),
+          [
+            [sym("seed"), sym("i64"), [sym("and"), [sym("sar"), sym("ws"), 3n], 4294967295n]],
+            [sym("n"), sym("i64"), [sym("shr"), sym("wn"), 3n]]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("n"), 0n],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("seed"), 3n]]]
+          ],
+          [
+            sym("let"),
+            [
+              [
+                sym("c"),
+                sym("i64"),
+                [sym("call"), "rt_crc32_ieee_raw", sym("seed"), [sym("shr"), sym("wp"), 3n], sym("n")]
+              ]
+            ],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("c"), 4294967295n], 3n]]]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines. */
 // local
 function xaAirRtPalFfiScanTailRaw() {
   const __th_1 = xaAirRtPalFfiExpand((() => {
@@ -8420,7 +8596,8 @@ function xaAirRtPalFfiScanTailRaw() {
   })());
   const __th_2 = xaAppendFast(xaAirRtPalFfiJsonLong(), __th_1);
   const __th_3 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiJsonEntry()), __th_2);
-  return xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiScanSlowRoutines()), __th_3);
+  const __th_4 = xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiScanSlowRoutines()), __th_3);
+  return xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCrc32Routines()), __th_4);
 }
 
 /** Assemble FFI scan routines with caller-supplied tail (eager or lazy). */

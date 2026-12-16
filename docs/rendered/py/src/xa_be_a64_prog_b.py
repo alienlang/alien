@@ -1865,10 +1865,13 @@ def xa_be_a64_enc_text_xao_loop(forms, pos, tbl, chs, defs, rels):
                 if stringp(nm)
                 else defs
             ), rels)
-        elif (al_eq(op, sym("align8")) or al_eq(op, sym("align16")) or al_eq(op, sym("align32"))):
+        elif (al_eq(op, sym("align8")) or
+            al_eq(op, sym("align16")) or
+            al_eq(op, sym("align16-pad")) or
+            al_eq(op, sym("align32"))):
             pad = xa_be_a64_align_pad(
                 pos,
-                (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8))
+                (32 if al_eq(op, sym("align32")) else (16 if (al_eq(op, sym("align16")) or al_eq(op, sym("align16-pad"))) else 8))
             )
             if (not al_num_eq((pad & 3), 0)):
                 raise RuntimeError(("Unaligned AArch64 XAO1 code alignment pad: " + str(pad)))
@@ -3838,20 +3841,20 @@ def xa_be_a64_leaf_chk_or_grp(ps, i, ptr56_p, first, slow, acc):
             )
             if (not al_truthy(hit)):
                 return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, first, slow, acc)
+            elif (first is None):
+                return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, i, slow, acc)
+            elif numberp(first):
+                return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons([sym("orr-r"), 9, first, i], acc))
             else:
-                if (first is None):
-                    return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, i, slow, acc)
-                elif numberp(first):
-                    return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons([sym("orr-r"), 9, first, i], acc))
-                else:
-                    return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons([sym("orr-r"), 9, 9, i], acc))
+                return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons([sym("orr-r"), 9, 9, i], acc))
 
 # Reject out-of-range integer/pointer args before touching any incoming C
 # register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 def xa_be_a64_leaf_check_args(ps, i, slow, acc):
-    a0 = xa_be_a64_leaf_chk_or_grp(ps, i, True, None, slow, acc)
-    a1 = xa_be_a64_leaf_chk_or_grp(ps, i, None, None, slow, a0)
-    return xa_be_a64_leaf_check_i64(ps, i, slow, a1)
+    __th_1 = acc
+    __th_2 = xa_be_a64_leaf_chk_or_grp(ps, i, True, None, slow, __th_1)
+    __th_3 = xa_be_a64_leaf_chk_or_grp(ps, i, None, None, slow, __th_2)
+    return xa_be_a64_leaf_check_i64(ps, i, slow, __th_3)
 
 # local
 def xa_be_a64_leaf_check_i64(ps, i, slow, acc):
@@ -3902,7 +3905,7 @@ def xa_be_a64_leaf_first_lbl(ir):
     elif (pairp(head(ir)) and
         al_truthy(xa_be_x64_leaf_in_p(
             head(head(ir)),
-            [sym("align"), sym("align8"), sym("align16"), sym("align32"), sym("p2align")]
+            [sym("align"), sym("align8"), sym("align16"), sym("align16-pad"), sym("align32"), sym("p2align")]
         ))):
         return xa_be_a64_leaf_first_lbl(tail(ir))
     else:
@@ -4056,10 +4059,7 @@ def xa_a64md_probe_ir(lbl):
                                                                                                                                                                                                                                                         lambda __th_31:
                                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                                 lambda __th_32:
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        lambda __th_33:
-                                                                                                                                                                                                                                                                            (lambda __th_34: cons([sym("ret")], __th_34))(cons([sym("str-x"), 31, 28, 224], __th_33))
-                                                                                                                                                                                                                                                                    )(cons([sym("add-i"), 31, 31, 32], __th_32))
+                                                                                                                                                                                                                                                                    (lambda __th_33: cons([sym("ret")], __th_33))(cons([sym("add-i"), 31, 31, 32], __th_32))
                                                                                                                                                                                                                                                             )(cons([sym("lbl"), ".La_md_ret"], __th_31))
                                                                                                                                                                                                                                                     )(cons([sym("movz"), 0, 7, 0], __th_30))
                                                                                                                                                                                                                                             )(cons([sym("tbz"), 11, 4, ".La_md_ret"], __th_29))
@@ -4285,10 +4285,7 @@ def xa_a64md_crc32_ieee_ir(lbl):
                                                                             lambda __th_9:
                                                                                 (
                                                                                     lambda __th_10:
-                                                                                        (
-                                                                                            lambda __th_11:
-                                                                                                (lambda __th_12: cons([sym("ret")], __th_12))(cons([sym("str-x"), 31, 28, 224], __th_11))
-                                                                                        )(cons([sym("ubfm"), 0, 0, 0, 31], __th_10))
+                                                                                        (lambda __th_11: cons([sym("ret")], __th_11))(cons([sym("ubfm"), 0, 0, 0, 31], __th_10))
                                                                                 )(cons([sym("mvn-r"), 0, 0], __th_9))
                                                                         )(cons([sym("ubfm"), 0, 0, 32, 63], __th_8))
                                                                 )(cons([sym("v-umov-d"), 0, 3, 0], __th_7))

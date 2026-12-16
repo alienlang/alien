@@ -1781,6 +1781,7 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_ffi_write_zigzag",
         "rt_ffi_write_zigzag_from",
         "rt_ffi_write_zigzag_array",
+        "rt_ffi_crc32",
         "rt_ffi_crc32c",
         "rt_ffi_find_byte",
         "rt_ffi_write_i32_vec",

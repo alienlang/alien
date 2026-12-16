@@ -4398,6 +4398,18 @@ private func xavPolNegBsxFpxCases() -> [Any] {
                 ]
             ),
             "xfn_fpx_n13@4: numeric SIMD opcode 265 requires proven rt_has_avx512vl_dq guard or byte-grounded CPU feature evidence"
+        ],
+        [
+            "fpx-neg-unguarded-avx2-vpcmpgtq",
+            nil,
+            xavPolDump("xfn_fpx_n14", 0, [[0, "xfn_fpx_n14"], [277, 15, 8, 12], [105], [4, 0, 7], [21]]),
+            "xfn_fpx_n14@1: numeric SIMD opcode 277 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+        ],
+        [
+            "fpx-neg-unguarded-avx2-vpblendvb",
+            nil,
+            xavPolDump("xfn_fpx_n15", 0, [[0, "xfn_fpx_n15"], [278, 0, 15, 8, 12], [105], [4, 0, 7], [21]]),
+            "xfn_fpx_n15@1: numeric SIMD opcode 278 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
         ]
     ]
 }
@@ -4634,20 +4646,27 @@ private func xavPolPosBsxFpxCases() -> [Any] {
             )
         ],
         [
-            "avx2-pos-i32-sub-shift-blend-273-276",
+            "avx2-pos-i32-sub-shift-blend-273-278",
             true,
             xavPolDump(
                 "xfn_avxc_p2",
                 0,
                 [
                     [0, "xfn_avxc_p2"],
+                    [16, 1, "rt_has_avx2_fma"],
+                    [28, 1, 1],
+                    [5, "e", 9107],
                     [113, 8, 8, 8],
                     [113, 12, 12, 12],
                     [273, 15, 8, 12],
                     [274, 15, 15, 7],
                     [275, 0, 15, 5],
                     [276, 15, 0, 12, 170],
+                    [277, 15, 8, 12],
+                    [278, 0, 15, 8, 12],
+                    [278, 15, 8, 8, 15],
                     [105],
+                    [0, 9107],
                     [4, 0, 7],
                     [21]
                 ]
@@ -5977,6 +5996,24 @@ private func xavPolNegBsxNzPrespillCases() -> [Any] {
             true,
             xavPolDump("xfn_avxc_n10", 0, [[0, "xfn_avxc_n10"], [276, 0, 1, 2], [4, 0, 7], [21]]),
             "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
+        ],
+        [
+            "avx2-neg-vpcmpgtq-badreg",
+            true,
+            xavPolDump("xfn_avxc_n11", 0, [[0, "xfn_avxc_n11"], [277, 16, 1, 2], [4, 0, 7], [21]]),
+            "xfn_avxc_n11@1: invalid VEX yyy operand in op 277"
+        ],
+        [
+            "avx2-neg-vpblendvb-badmask",
+            true,
+            xavPolDump("xfn_avxc_n12", 0, [[0, "xfn_avxc_n12"], [278, 0, 1, 2, 16], [4, 0, 7], [21]]),
+            "xfn_avxc_n12@1: invalid vpblendvb operand in op 278"
+        ],
+        [
+            "avx2-neg-vpblendvb-arity4",
+            true,
+            xavPolDump("xfn_avxc_n13", 0, [[0, "xfn_avxc_n13"], [278, 0, 1, 2], [4, 0, 7], [21]]),
+            "xfn_avxc_n13@1: invalid vpblendvb operand in op 278"
         ]
     ]
 }

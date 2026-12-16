@@ -3142,6 +3142,7 @@ pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, 
         let cb3 = xa_air_opt_loop_tag_bce_fh(cb3d, fh, None);
         let dps = xa_air_sroa_param_vars(dk[1], None);
         let sp = xa_air_opt_loop_split(reverse(ms[0]), cr[2], None);
+        let fbr = xa_air_opt_loop_fold_ffi_base(cb3, tail(sp), fcks, fn_, fx, cl[3]);
         let tn = xa_air_opt_loop_fresh_blk(dk[0], "_t", 0, fx[1], cl[3]);
         let d0 = xa_air_mk_blk(
             -1,
@@ -3160,7 +3161,7 @@ pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, 
             -1,
             tn,
             None,
-            xa_air_list_to_vec(tail(sp)),
+            xa_air_list_to_vec(tail(fbr)),
             xa_air_mk_term(
                 "br",
                 vec![cr[0], vec![sym("blk-ref"), fh, dps], vec![sym("blk-ref"), hn, dps]],
@@ -3169,7 +3170,7 @@ pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, 
             ),
             (if wf.is_none() { None } else { vec!["lv-wdisp"] })
         );
-        cons(xa_air_opt_loop_assemble(fn_, fx, lp, rm, cons(d0, cons(d1, cb3)), dk[0]), vec![hn, fh])
+        cons(xa_air_opt_loop_assemble(fn_, fx, lp, rm, cons(d0, cons(d1, head(fbr))), dk[0]), vec![hn, fh])
     }
 }
 

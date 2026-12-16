@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 80 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -188,6 +188,30 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
@@ -1115,13 +1139,67 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
+/// True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
+[[nodiscard]] bool xa_macho_all_nops_p(auto s, int64_t lo, int64_t hi) {
+  if (lo >= hi) {
+    return true;
+  } else if (xa_macho_u32_at(s, lo) == int64_t{3573751839LL}) {
+    return xa_macho_all_nops_p(s, al_fx_add(lo, int64_t{4}), hi);
+  } else {
+    return false;
+  }
+}
+
 /// Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
-[[nodiscard]] AlVal xa_macho_scan_spans(auto s, auto pos, auto end, auto rem_cands, auto cur_start, auto cur_next, auto rem_trels, auto cands_vec, auto prev_w, auto spans) {
+/// Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+/// against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+[[nodiscard]] AlVal xa_macho_scan_spans(auto s, auto pos, auto end, auto rem_cands, auto cur_start, auto cur_next, auto rem_trels, auto cands_vec, auto pad_ends, auto prev_w, auto spans) {
   if (al_fx_add(pos, int64_t{4}) > end) {
     return spans;
   } else {
     const auto hit_cand = (al_is_pair(rem_cands) && (pos == al_head(rem_cands)));
-    const auto spans0 = al_if((al_truthy(hit_cand) && (pos > int64_t{0}) && (!al_truthy(xa_macho_a64_term_p(prev_w)))), [&]() { return al_cons(al_cons(al_fx_sub(pos, int64_t{4}), pos), spans); }, [&]() { return spans; });
+    const auto pad_n = al_if((al_truthy(hit_cand) && (!al_is_null(pad_ends))), [&]() { return al_get(pad_ends, pos); }, [&]() { return nullptr; });
+    const auto pad_ok = al_and(
+      al_is_int(pad_n),
+      [&]() -> AlVal {
+        return al_and(
+          (pad_n > int64_t{0}),
+          [&]() -> AlVal {
+            return al_and(
+              ((pad_n & int64_t{3}) == int64_t{0}),
+              [&]() -> AlVal {
+                return al_and(
+                  (al_fx_sub(pos, pad_n) > cur_start),
+                  [&]() -> AlVal {
+                    return al_and(
+                      (pos >= al_fx_add(pad_n, int64_t{4})),
+                      [&]() -> AlVal {
+                        return al_and(
+                          xa_macho_a64_term_p(xa_macho_u32_at(s, al_fx_sub(pos, al_fx_add(pad_n, int64_t{4})))),
+                          [&]() -> AlVal {
+                            return xa_macho_all_nops_p(s, al_fx_sub(pos, pad_n), al_narrow<int64_t>(pos));
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto spans0 = [&]() -> AlVal {
+      if (al_truthy(hit_cand) &&
+        (pos > int64_t{0}) &&
+        (!al_truthy(xa_macho_a64_term_p(prev_w))) &&
+        (!al_truthy(pad_ok))) {
+        return al_cons(al_cons(al_fx_sub(pos, int64_t{4}), pos), spans);
+      } else {
+        return spans;
+      }
+    }();
     const auto cur_start1 = al_if(al_truthy(hit_cand), [&]() { return al_head(rem_cands); }, [&]() { return cur_start; });
     const auto rem1 = al_if(al_truthy(hit_cand), [&]() { return al_tail(rem_cands); }, [&]() { return rem_cands; });
     const auto cur_next1 = [&]() -> AlVal {
@@ -1149,6 +1227,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       cur_next1,
       rem_tr2,
       cands_vec,
+      pad_ends,
       w,
       spans1
     );
@@ -1386,9 +1465,8 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
-/// Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
-[[nodiscard]] AlVal xa_macho_analyze_text(auto text_str, auto text_sz, auto locals, auto globals, auto trelocs) {
+/// Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`.
+[[nodiscard]] AlVal xa_macho_analyze_text_ex(auto text_str, auto text_sz, auto locals, auto globals, auto trelocs, auto pad_ends) {
   if (text_sz <= int64_t{0}) {
     return al_cons(al_i64_vec_from_list(nullptr), al_i64_vec_from_list(nullptr));
   } else if ((!((text_sz & int64_t{3}) == int64_t{0})) ||
@@ -1414,6 +1492,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
       c_next,
       trel_offs,
       cands_vec,
+      pad_ends,
       int64_t{0},
       nullptr
     );
@@ -1421,6 +1500,11 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
     const auto roots = xa_macho_sweep_roots(cands, spans, int64_t{-1}, nullptr);
     return al_cons(al_i64_vec_from_list(roots), cands_vec);
   }
+}
+
+/// Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
+[[nodiscard]] AlVal xa_macho_analyze_text(auto text_str, auto text_sz, auto locals, auto globals, auto trelocs) {
+  return xa_macho_analyze_text_ex(text_str, text_sz, locals, globals, trelocs, nullptr);
 }
 
 /// Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
@@ -2099,7 +2183,14 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   const auto trelocs_in = xa_obj_b_trelocs(bundle);
   const auto sec_addrs = al_if(al_truthy(has_ro), [&]() { return std::vector<AlVal>{int64_t{0}, ro_addr, data_addr, bss_addr}; }, [&]() { return std::vector<AlVal>{int64_t{0}, data_addr, bss_addr}; });
   const auto sec_szs = al_if(al_truthy(has_ro), [&]() { return std::vector<AlVal>{text_sz, ro_sz, data_sz, bss_sz}; }, [&]() { return std::vector<AlVal>{text_sz, data_sz, bss_sz}; });
-  const auto t_ana = xa_macho_analyze_text(text_str, text_sz, locals_in, globals_in, trelocs_in);
+  const auto t_ana = xa_macho_analyze_text_ex(
+    text_str,
+    text_sz,
+    locals_in,
+    globals_in,
+    trelocs_in,
+    xa_obj_b_pad_ends(bundle)
+  );
   const auto roots_vec = al_head(t_ana);
   const auto cands_vec = al_tail(t_ana);
   const auto rlen = al_len(roots_vec);

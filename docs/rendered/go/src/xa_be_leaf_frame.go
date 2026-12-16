@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -252,6 +252,30 @@ func xaBeLeafCtxDataMap(cSym any, plan any) any {
 // that were compare chains already are unchanged); larger, more numerous or
 // looping switches keep their jump tables (and so the general path), where the chains would cost more than the entry
 // saves. a64-p picks the AArch64 jump-table rule. The clone stays subject to every independent MIR check.
+// CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
+// collapse) on a verified leaf clone before x86-64/AArch64 instruction selection.
+func xaBeLeafCseFn(lfn any) any {
+	if (!(alTruthy(xaBeLeafFnHasOpP(lfn, []any{"l.shr", "l.sar", "l.i64.to.ptr"})))) {
+		return lfn
+	} else {
+		gr := xaAirOptGvnOptAux(
+			xaAirFnBlocks(lfn),
+			xaAirFnBlkidx(lfn),
+			nil,
+			nil,
+			xaAirFnValtbl(lfn),
+			nil,
+			nil,
+		)
+		if alTruthy(nth(1, gr)) {
+			return xaAirOptLCfgDce(xaAirOptRebuildFn(lfn, nth(0, gr)))
+		} else {
+			return lfn
+		}
+	}
+}
+
+// Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`.
 func xaBeLeafNojtFn(lfn any, a64P any) any {
 	if (xaBeLeafNojtArms(xaAirFnBlocks(lfn), 0, xaAirFnValtbl(lfn), a64P, 0) > xaBeLeafNojtMaxArms()) {
 		return lfn
@@ -3953,7 +3977,7 @@ func xaBeX64LeafUTryOptU(d any, flbl any, idx any, td any, untagP any, pu any) a
 		if (u == nil) {
 			return nil
 		} else {
-			lfn := nth(0, u)
+			lfn := xaBeLeafCseFn(nth(0, u))
 			tags := nth(1, u)
 			wits := nth(2, u)
 			mdata := xaBeLeafIdxModData(idx)

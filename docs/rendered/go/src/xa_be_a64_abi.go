@@ -554,7 +554,9 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				alEqual(rtName, "rt_equal_bool") ||
 				alEqual(rtName, "rt_ffi_crc32c")) {
 				return 2
-			} else if (alEqual(rtName, "rt_b_map_fold") || alEqual(rtName, "rt_ryu_format")) {
+			} else if (alEqual(rtName, "rt_b_map_fold") ||
+				alEqual(rtName, "rt_ryu_format") ||
+				alEqual(rtName, "rt_ffi_crc32")) {
 				return 3
 			} else {
 				return -1

@@ -4730,7 +4730,19 @@ function xaAirH2lLowerArithOrRt(ins: unknown, op: unknown, dsts: unknown, origAr
     } else if ((!(gai === null))) {
       return xaAirH2lEmitGenArith(gai, nth(0n, args), nth(1n, args), dst, kfix0, kfix1, aConst, bConst, st0);
     } else if ((!(gci === null))) {
-      return xaAirH2lEmitGenCmp(gci, nth(0n, args), nth(1n, args), dst, kfix0, kfix1, aConst, bConst, st0);
+      return xaAirH2lEmitGenCmp(
+        gci,
+        nth(0n, args),
+        nth(1n, args),
+        dst,
+        kfix0,
+        kfix1,
+        aConst,
+        bConst,
+        valtbl,
+        blocks,
+        st0
+      );
     } else if ((al_equal(op, "h.div") || al_equal(op, "h.mod"))) {
       return xaAirH2lEmitGenDivmod(
         al_equal(op, "h.div"),

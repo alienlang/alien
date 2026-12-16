@@ -1869,13 +1869,13 @@ func xaBeA64EncTextXaoLoop(_ forms: Any?, _ pos: Any?, _ tbl: Any?, _ chs: Any?,
                 }()),
                 rels
             )
-        } else if (op == "align8" || op == "align16" || op == "align32") {
+        } else if (op == "align8" || op == "align16" || op == "align16-pad" || op == "align32") {
             let pad = xaBeA64AlignPad(
                 pos,
                 ({
                     if op == "align32" {
                         return 32
-                    } else if op == "align16" {
+                    } else if (op == "align16" || op == "align16-pad") {
                         return 16
                     } else {
                         return 8
@@ -3623,14 +3623,12 @@ private func xaBeA64LeafChkOrGrp(_ ps: Any?, _ i: Any?, _ ptr56P: Any?, _ first:
             let hit = (ptr56P != nil ? (fty == "leaf-ptr56" || fty == "leaf-rawptr56") : (fty == "u64" || fty == "c-ptr"))
             if !(hit != nil) {
                 return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, first, slow, acc)
+            } else if first == nil {
+                return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, i, slow, acc)
+            } else if numberp(first) {
+                return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, "many", slow, (["orr-r", 9, first, i], acc))
             } else {
-                if first == nil {
-                    return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, i, slow, acc)
-                } else if numberp(first) {
-                    return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, "many", slow, (["orr-r", 9, first, i], acc))
-                } else {
-                    return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, "many", slow, (["orr-r", 9, 9, i], acc))
-                }
+                return xaBeA64LeafChkOrGrp(ps.1, i + 1, ptr56P, "many", slow, (["orr-r", 9, 9, i], acc))
             }
         }
     }
@@ -3639,9 +3637,10 @@ private func xaBeA64LeafChkOrGrp(_ ps: Any?, _ i: Any?, _ ptr56P: Any?, _ first:
 /// Reject out-of-range integer/pointer args before touching any incoming C
 /// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 func xaBeA64LeafCheckArgs(_ ps: Any?, _ i: Any?, _ slow: Any?, _ acc: Any?) -> Any? {
-    let a0 = xaBeA64LeafChkOrGrp(ps, i, true, nil, slow, acc)
-    let a1 = xaBeA64LeafChkOrGrp(ps, i, nil, nil, slow, a0)
-    return xaBeA64LeafCheckI64(ps, i, slow, a1)
+    let __th_1 = acc
+    let __th_2 = xaBeA64LeafChkOrGrp(ps, i, true, nil, slow, __th_1)
+    let __th_3 = xaBeA64LeafChkOrGrp(ps, i, nil, nil, slow, __th_2)
+    return xaBeA64LeafCheckI64(ps, i, slow, __th_3)
 }
 
 private func xaBeA64LeafCheckI64(_ ps: Any?, _ i: Any?, _ slow: Any?, _ acc: Any?) -> Any? {
@@ -3698,7 +3697,7 @@ func xaBeA64LeafFirstLbl(_ ir: Any?) -> Any? {
     } else if (pairp(ir.0) && ir.0.0 == "lbl" && stringp(nth(1, ir.0))) {
         return nth(1, ir.0)
     } else if (pairp(ir.0) &&
-        (xaBeX64LeafInP(ir.0.0, ["align", "align8", "align16", "align32", "p2align"])) != nil) {
+        (xaBeX64LeafInP(ir.0.0, ["align", "align8", "align16", "align16-pad", "align32", "p2align"])) != nil) {
         return xaBeA64LeafFirstLbl(ir.1)
     } else {
         return nil
@@ -3831,8 +3830,7 @@ private func xaA64mdProbeIr(_ lbl: Any?) -> Any? {
             let __th_31 = (["movz", 0, 7, 0], __th_30)
             let __th_32 = (["lbl", ".La_md_ret"], __th_31)
             let __th_33 = (["add-i", 31, 31, 32], __th_32)
-            let __th_34 = (["str-x", 31, 28, 224], __th_33)
-            return (["ret"], __th_34)
+            return (["ret"], __th_33)
         }())
     )
 }
@@ -3955,8 +3953,7 @@ private func xaA64mdCrc32IeeeIr(_ lbl: Any?) -> Any? {
             let __th_9 = (["ubfm", 0, 0, 32, 63], __th_8)
             let __th_10 = (["mvn-r", 0, 0], __th_9)
             let __th_11 = (["ubfm", 0, 0, 0, 31], __th_10)
-            let __th_12 = (["str-x", 31, 28, 224], __th_11)
-            return (["ret"], __th_12)
+            return (["ret"], __th_11)
         }())
     )
 }

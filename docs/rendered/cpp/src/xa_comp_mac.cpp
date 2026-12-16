@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 204 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -652,6 +652,16 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
 [[nodiscard]] AlVal xa_cmod_opt_size_p(auto mod) {
   const auto o2 = xa_cmod_xcmo2(mod);
   return al_eq(al_if(al_is_pair(o2), [&]() { return al_head(o2); }, [&]() { return o2; }), al_sym("size"));
+}
+
+/// Reports whether strict `-O2` (excluding `-O0`, `-O1`, and `-Os`) is enabled on `mod`.
+[[nodiscard]] AlVal xa_cmod_o2_strict_p(auto mod) {
+  return al_and(
+    (!al_is_null(mod)),
+    [&]() -> AlVal {
+      return al_and(xa_cmod_o2_p(mod), [&]() -> AlVal { return (!al_truthy(xa_cmod_opt_size_p(mod))); });
+    }
+  );
 }
 
 /// Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple.
@@ -1576,7 +1586,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     (al_string_find(name, ":", int64_t{0}) >= int64_t{0})) {
     return nullptr;
   } else {
-    const auto tbl = " null-ptr:0 ptr-null?:1 ptr-add:2 read-bytes:2 read-bytes-into!:3 write-bytes:3 crc32c:2 xxh64:3 find-byte:4 read-str:2 read-cstr:2 read-i64:2 read-i64-fx:2 write-i64:3 read-i32:2 read-u32:2 write-i32:3 read-f64:2 write-f64:3 read-f32:2 write-f32:3 read-u32-be:2 write-u32-be:3 read-u64-be:2 write-u64-be:3 alloc-buf:1 free-buf:2 state-get:0 state-set:1 handle-new:1 handle-get:1 handle-set:2 handle-take:1 handle-put:2 handle-poison:1 handle-free:1 handle-valid-p:1 ext-bytes-wrap:1 secret-alloc:1 zeroize!:2 read-u8:2 write-u8:3 memcpy:3 find-json-special:3 skip-json-ws:3 memset:3 span-eq:3 copy-at:5 scan-copy-json-str:6 parse-i64-to:5 parse-f64-to:5 memeq:5 read-leb128-to:5 read-zigzag-to:5 read-zigzag-array:5 write-leb128:4 write-zigzag:4 write-i64-dec:4 write-zigzag-from:5 write-zigzag-array:5 read-f64-vec:2 read-f64-vec-into!:3 write-f64-vec:3 read-i64-vec:2 write-i64-vec:3 read-i32-vec:2 read-i32-vec-into!:3 write-i32-vec:3 f64-dot-ptr:3 f64-dot-norm-ptr:3 ";
+    const auto tbl = " null-ptr:0 ptr-null?:1 ptr-add:2 read-bytes:2 read-bytes-into!:3 write-bytes:3 crc32:3 crc32c:2 xxh64:3 find-byte:4 read-str:2 read-cstr:2 read-i64:2 read-i64-fx:2 write-i64:3 read-i32:2 read-u32:2 write-i32:3 read-f64:2 write-f64:3 read-f32:2 write-f32:3 read-u32-be:2 write-u32-be:3 read-u64-be:2 write-u64-be:3 alloc-buf:1 free-buf:2 state-get:0 state-set:1 handle-new:1 handle-get:1 handle-set:2 handle-take:1 handle-put:2 handle-poison:1 handle-free:1 handle-valid-p:1 ext-bytes-wrap:1 secret-alloc:1 zeroize!:2 read-u8:2 write-u8:3 memcpy:3 find-json-special:3 skip-json-ws:3 memset:3 span-eq:3 copy-at:5 scan-copy-json-str:6 parse-i64-to:5 parse-f64-to:5 memeq:5 read-leb128-to:5 read-zigzag-to:5 read-zigzag-array:5 write-leb128:4 write-zigzag:4 write-i64-dec:4 write-zigzag-from:5 write-zigzag-array:5 read-f64-vec:2 read-f64-vec-into!:3 write-f64-vec:3 read-i64-vec:2 write-i64-vec:3 read-i32-vec:2 read-i32-vec-into!:3 write-i32-vec:3 f64-dot-ptr:3 f64-dot-norm-ptr:3 ";
     const auto pat = al_cat(" ", al_cat(al_sub(name, int64_t{4}, al_len(name)), ":"));
     const auto pos = al_string_find(tbl, pat, int64_t{0});
     if (pos >= int64_t{0}) {
@@ -4239,7 +4249,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
   } else if (al_truthy(xa_typ_arity_ok_p(
     xa_kv_code(
       hname,
-      " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-sha256:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 ffi-hmac-sha256:6 ffi-chacha20-hp-mask:6 ffi-chacha20-block:7 ffi-chacha20-xor:9 "
+      " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 ffi-crc32:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-sha256:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 ffi-hmac-sha256:6 ffi-chacha20-hp-mask:6 ffi-chacha20-block:7 ffi-chacha20-xor:9 "
     ),
     argc
   ))) {

@@ -341,8 +341,11 @@ def xa_air_opt_l_fmm_def(insts, i: int, c):
     else:
         ins = al_vec_ref(insts, i)
         ds = xa_air_inst_dsts(ins)
-        if (pairp(ds) and al_equal(str(head(head(ds))), str(c))):
-            if al_equal(str(xa_air_inst_op(ins)), "l.fcmp"):
+        d0 = (head(head(ds)) if pairp(ds) else None)
+        if ((not (d0 is None)) and
+            al_equal((d0 if stringp(d0) else str(d0)), (c if stringp(c) else str(c)))):
+            op = xa_air_inst_op(ins)
+            if al_equal((op if stringp(op) else str(op)), "l.fcmp"):
                 return ins
             else:
                 return None
@@ -931,8 +934,8 @@ def xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl):
         if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
         else None
     )
-    shp = (
-        xa_air_opt_l_fmm_shape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+    insts = (
+        xa_air_blk_insts(blk)
         if (pairp(targs) and
             al_num_eq(xa_list_len(targs), 3) and
             al_eq(xa_air_v_op_tag(nth(0, targs)), sym("var")) and
@@ -940,10 +943,9 @@ def xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl):
             al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref")))
         else None
     )
-    insts = xa_air_blk_insts(blk)
     ci = (
         None
-        if (shp is None)
+        if (insts is None)
         else xa_air_opt_l_fmm_def(insts, al_wrap((al_len(insts) - 1)), xa_air_v_op_arg1(nth(0, targs)))
     )
     cargs = (None if (ci is None) else xa_air_inst_args(ci))
@@ -952,9 +954,14 @@ def xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl):
         if ((ci is None) or (not al_num_eq(xa_list_len(cargs), 3)))
         else xa_air_opt_l_fmm_pred(cargs)
     )
-    tv = (None if (pred is None) else xa_air_opt_l_fmm_at(nth(3, shp), nth(5, shp)))
-    fv = (None if (pred is None) else xa_air_opt_l_fmm_at(nth(4, shp), nth(5, shp)))
-    if ((not (pred is None)) and
+    shp = (
+        None
+        if (pred is None)
+        else xa_air_opt_l_fmm_shape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+    )
+    tv = (None if (shp is None) else xa_air_opt_l_fmm_at(nth(3, shp), nth(5, shp)))
+    fv = (None if (shp is None) else xa_air_opt_l_fmm_at(nth(4, shp), nth(5, shp)))
+    if ((not (shp is None)) and
         al_eq(xa_air_v_op_tag(tv), sym("var")) and
         al_eq(xa_air_v_op_tag(fv), sym("var")) and
         al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(tv, valtbl), "f64")) and
@@ -1010,18 +1017,19 @@ def xa_air_opt_l_fmm_fresh(n: int, valtbl, blkidx):
     else:
         return cons(nm, n)
 
-# Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+# Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 def xa_air_opt_l_fmm_scan(blocks, b: int, nb: int, valtbl, blkidx, n: int, acc, changed):
     if (b >= nb):
-        return cons(reverse(acc), changed)
+        return cons((reverse(acc) if al_truthy(changed) else None), changed)
     else:
         blk = al_vec_ref(blocks, b)
         m = xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl)
         if (m is None):
-            return xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, n, cons(blk, acc), changed)
+            return xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, n, (cons(blk, acc) if al_truthy(changed) else acc), changed)
         else:
             nr = xa_air_opt_l_fmm_fresh(n, valtbl, blkidx)
-            return xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1)), cons(xa_air_opt_l_fmm_rewrite(blk, m, head(nr)), acc), True)
+            pfx = (acc if al_truthy(changed) else xa_air_opt_ci64_blk_pfx(blocks, 0, b, None))
+            return xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1)), cons(xa_air_opt_l_fmm_rewrite(blk, m, head(nr)), pfx), True)
 
 # Fuses every branchy f64 min/max `br` of `fn` into l.fmin / l.fmax. It runs on the cleaned CFG (after
 # xa-air-opt-l-fn-core: threaded joins, no dead arm code); a rewrite only drops edges (a duplicate one, or the edges to

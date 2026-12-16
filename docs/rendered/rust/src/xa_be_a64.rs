@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2196,7 +2196,7 @@ pub fn xa_be_a64_form_size(form: Val, pos: Val) -> Val {
         0
     } else if __xar_case_k == sym("align8") {
         xa_be_a64_align_pad(pos, 8)
-    } else if __xar_case_k == sym("align16") {
+    } else if __xar_case_k == sym("align16") || __xar_case_k == sym("align16-pad") {
         xa_be_a64_align_pad(pos, 16)
     } else if __xar_case_k == sym("align32") {
         xa_be_a64_align_pad(pos, 32)
@@ -2237,8 +2237,8 @@ pub fn xa_be_a64_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, lbl
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
             xa_be_a64_layout_loop(tail(forms), pos, vbase, cons(head(tail(form)), pending), lbls)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align16-pad") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if (al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) { 16 } else { 8 }) }));
             xa_be_a64_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, lbls)
         } else if __xar_case_k == sym("u64") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") || __xar_case_k == sym("bytes") || __xar_case_k == sym("zeros") {
             let sz = xa_be_a64_form_size(form, pos);
@@ -2360,8 +2360,8 @@ pub fn xa_be_a64_encode_loop_ex(forms: Val, pos: Val, vbase: Val, lbls: Val, cod
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
             xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align16-pad") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if (al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) { 16 } else { 8 }) }));
             xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, if (al_truthy(&(code_p)) && ((pad & 3) == 0)) {
                 xa_be_a64_push_nops_enc((pad >> 2), acc)
             } else {
@@ -2737,8 +2737,8 @@ fn xa_be_a64_obj_encode_code_loop(forms: Val, pos: Val, oenv: Val, bytes_acc: Va
             let __xar_case_k = op;
             if __xar_case_k == sym("lbl") {
                 xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
-            } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
-                let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
+            } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align16-pad") || __xar_case_k == sym("align32") {
+                let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if (al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) { 16 } else { 8 }) }));
                 xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, if ((pad & 3) == 0) {
                     xa_be_a64_push_nops_enc((pad >> 2), bytes_acc)
                 } else {
@@ -3147,6 +3147,25 @@ pub fn xa_be_a64_init_program_qs(cmod: Val, sq: Val, top_fn: Val, fn_lbl_map: Va
     cons(mod2, xa_append_fast(tail(ipr), xa_be_a64_qs_routines_ir()))
 }
 
+/// Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
+/// Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
+// local
+fn xa_be_a64_collect_pad_ends(forms: Val, pos: i64, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        let op = head(f);
+        let sz = xa_be_a64_form_size(f, pos);
+        let acc1 = if (al_eq(op, sym("align16-pad")) && (pos > 0) && (sz > 0)) {
+            map_put((if acc.is_none() { HashMap::new() } else { acc }), al_wrap((pos + sz)), sz)
+        } else {
+            acc
+        };
+        xa_be_a64_collect_pad_ends(tail(forms), al_wrap((pos + sz)), acc1)
+    }
+}
+
 /// Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 pub fn xa_be_a64_emit_obj_bundle(code_forms0: Val, data_forms0: Val, bss_size0: Val, global_defs: Val, ext_syms: Val, tgt_desc: Val, opts: Val) -> Val {
     let dsplit = xa_rt_bss_split(data_forms0, sym("lbl"), sym("zeros"));
@@ -3199,7 +3218,8 @@ pub fn xa_be_a64_emit_obj_bundle(code_forms0: Val, data_forms0: Val, bss_size0: 
     let lib_pfx = xa_be_a64_obj_opt(opts, sym("lib-pfx"), "");
     let minos = xa_be_a64_obj_opt(opts, sym("minos"), 0);
     let sdk = xa_be_a64_obj_opt(opts, sym("sdk"), 0);
-    xa_obj_mk_bundle(
+    let pad_ends = (if al_truthy(&(apple_p)) { xa_be_a64_collect_pad_ends(wcode, 0, None) } else { None });
+    let bundle = xa_obj_mk_bundle(
         "aarch64",
         os,
         obj_fmt,
@@ -3215,6 +3235,7 @@ pub fn xa_be_a64_emit_obj_bundle(code_forms0: Val, data_forms0: Val, bss_size0: 
         local_defs,
         resolved_globals,
         all_exts
-    )
+    );
+    xa_obj_set_pad_ends(bundle, pad_ends)
 }
 

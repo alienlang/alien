@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3206,6 +3206,7 @@ export function xaBeA64FormSize(form: unknown, pos: unknown): unknown {
       return xaBeA64AlignPad(pos, 8n);
     }
     case sym("align16"):
+    case sym("align16-pad"):
     {
       return xaBeA64AlignPad(pos, 16n);
     }
@@ -3279,9 +3280,10 @@ export function xaBeA64LayoutLoop(forms: unknown, pos: unknown, vbase: unknown, 
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align16-pad"):
       case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n)));
         return xaBeA64LayoutLoop(tail(forms), al_wrap((pos + pad)), vbase, pending, lbls);
       }
       case sym("u64"):
@@ -3437,9 +3439,10 @@ export function xaBeA64EncodeLoopEx(forms: unknown, pos: unknown, vbase: unknown
       }
       case sym("align8"):
       case sym("align16"):
+      case sym("align16-pad"):
       case sym("align32"):
       {
-        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+        const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n)));
         return xaBeA64EncodeLoopEx(tail(forms), (pos + pad), vbase, lbls, codeP, (
           (al_truthy(codeP) && ((pad & 3n) === 0n))
             ? xaBeA64PushNopsEnc((pad >> 2n), acc)
@@ -3870,9 +3873,10 @@ function xaBeA64ObjEncodeCodeLoop(forms: unknown, pos: unknown, oenv: unknown, b
         }
         case sym("align8"):
         case sym("align16"):
+        case sym("align16-pad"):
         case sym("align32"):
         {
-          const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+          const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n)));
           return xaBeA64ObjEncodeCodeLoop(tail(forms), al_wrap((pos + pad)), oenv, (
             ((pad & 3n) === 0n)
               ? xaBeA64PushNopsEnc((pad >> 2n), bytesAcc)
@@ -4314,6 +4318,27 @@ export function xaBeA64InitProgramQs(cmod: unknown, sq: unknown, topFn: unknown,
   return cons(mod2, xaAppendFast(tail(ipr), xaBeA64QsRoutinesIr()));
 }
 
+/**
+ * Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
+ * Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
+ */
+// local
+function xaBeA64CollectPadEnds(forms: unknown, pos: bigint, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const op = head(f);
+    const sz = xaBeA64FormSize(f, pos);
+    const acc1 = (
+      (al_eq(op, sym("align16-pad")) && (pos > 0n) && (sz > 0n))
+        ? mapPut(((acc === null) ? new Map() : acc), al_wrap((pos + sz)), sz)
+        : acc
+    );
+    return xaBeA64CollectPadEnds(tail(forms), al_wrap((pos + sz)), acc1);
+  }
+}
+
 /** Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters. */
 export function xaBeA64EmitObjBundle(codeForms0: unknown, dataForms0: unknown, bssSize0: unknown, globalDefs: unknown, extSyms: unknown, tgtDesc: unknown, opts: unknown): unknown {
   const dsplit = xaRtBssSplit(dataForms0, sym("lbl"), sym("zeros"));
@@ -4358,7 +4383,8 @@ export function xaBeA64EmitObjBundle(codeForms0: unknown, dataForms0: unknown, b
   const libPfx = xaBeA64ObjOpt(opts, sym("lib-pfx"), "");
   const minos = xaBeA64ObjOpt(opts, sym("minos"), 0n);
   const sdk = xaBeA64ObjOpt(opts, sym("sdk"), 0n);
-  return xaObjMkBundle(
+  const padEnds = (al_truthy(appleP) ? xaBeA64CollectPadEnds(wcode, 0n, null) : null);
+  const bundle = xaObjMkBundle(
     "aarch64",
     os,
     objFmt,
@@ -4375,5 +4401,6 @@ export function xaBeA64EmitObjBundle(codeForms0: unknown, dataForms0: unknown, b
     resolvedGlobals,
     allExts
   );
+  return xaObjSetPadEnds(bundle, padEnds);
 }
 

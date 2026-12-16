@@ -1915,13 +1915,14 @@
              (cb3 (xa-air-opt-loop-tag-bce-fh cb3d fh nil))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
              (sp (xa-air-opt-loop-split (reverse (vec-ref ms 0)) (vec-ref cr 2) nil))
+             (fbr (xa-air-opt-loop-fold-ffi-base cb3 (cdr sp) fcks fn fx (vec-ref cl 3)))
              (tn (xa-air-opt-loop-fresh-blk (vec-ref dk 0) "_t" 0 (vec-ref fx 1) (vec-ref cl 3)))
              (d0 (xa-air-mk-blk -1 (vec-ref dk 0) (vec-ref dk 1) (xa-air-list-to-vec (car sp))
                    (xa-air-mk-term "br" (list (vec-ref cr 1) (list 'blk-ref hn dps) (list 'blk-ref tn nil)) nil nil) nil))
-             (d1 (xa-air-mk-blk -1 tn nil (xa-air-list-to-vec (cdr sp))
+             (d1 (xa-air-mk-blk -1 tn nil (xa-air-list-to-vec (cdr fbr))
                    (xa-air-mk-term "br" (list (vec-ref cr 0) (list 'blk-ref fh dps) (list 'blk-ref hn dps)) nil nil)
                    (if (null wf) nil (list "lv-wdisp")))))
-        (cons (xa-air-opt-loop-assemble fn fx lp rm (cons d0 (cons d1 cb3)) (vec-ref dk 0)) (list hn fh))))))
+        (cons (xa-air-opt-loop-assemble fn fx lp rm (cons d0 (cons d1 (car fbr))) (vec-ref dk 0)) (list hn fh))))))
 
 ;;; ============================================================================
 ;;; 7b. Length-Stable Vectors & Writable Versioning

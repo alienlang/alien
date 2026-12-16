@@ -977,7 +977,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_equal_bool") ||
             al_equal(rt_name, "rt_ffi_crc32c")) {
             return int64_t{2};
-          } else if (al_equal(rt_name, "rt_b_map_fold") || al_equal(rt_name, "rt_ryu_format")) {
+          } else if (al_equal(rt_name, "rt_b_map_fold") ||
+            al_equal(rt_name, "rt_ryu_format") ||
+            al_equal(rt_name, "rt_ffi_crc32")) {
             return int64_t{3};
           } else {
             return int64_t{-1};

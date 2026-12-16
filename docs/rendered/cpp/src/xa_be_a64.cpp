@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 126 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3062,7 +3062,7 @@ template <typename A = AlVal>
     return int64_t{0};
   } else if (al_equal(xar_case_k, al_sym("align8"))) {
     return xa_be_a64_align_pad(pos, int64_t{8});
-  } else if (al_equal(xar_case_k, al_sym("align16"))) {
+  } else if (al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align16-pad"))) {
     return xa_be_a64_align_pad(pos, int64_t{16});
   } else if (al_equal(xar_case_k, al_sym("align32"))) {
     return xa_be_a64_align_pad(pos, int64_t{32});
@@ -3102,13 +3102,13 @@ template <typename A = AlVal>
         al_cons(al_head(al_tail(form)), pending),
         lbls
       );
-    } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align32"))) {
+    } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align16-pad")) || al_equal(xar_case_k, al_sym("align32"))) {
       const auto pad = xa_be_a64_align_pad(
         pos,
         [&]() -> AlVal {
           if (al_eq(op, al_sym("align32"))) {
             return int64_t{32};
-          } else if (al_eq(op, al_sym("align16"))) {
+          } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
             return int64_t{16};
           } else {
             return int64_t{8};
@@ -3280,13 +3280,13 @@ template <typename A = AlVal>
     const auto xar_case_k = op;
     if (al_equal(xar_case_k, al_sym("lbl"))) {
       return xa_be_a64_encode_loop_ex(al_tail(forms), pos, vbase, lbls, code_p, acc);
-    } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align32"))) {
+    } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align16-pad")) || al_equal(xar_case_k, al_sym("align32"))) {
       const auto pad = xa_be_a64_align_pad(
         pos,
         [&]() -> AlVal {
           if (al_eq(op, al_sym("align32"))) {
             return int64_t{32};
-          } else if (al_eq(op, al_sym("align16"))) {
+          } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
             return int64_t{16};
           } else {
             return int64_t{8};
@@ -3906,13 +3906,13 @@ template <typename A = AlVal>
       const auto xar_case_k = op;
       if (al_equal(xar_case_k, al_sym("lbl"))) {
         return xa_be_a64_obj_encode_code_loop(al_tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st);
-      } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align32"))) {
+      } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align16-pad")) || al_equal(xar_case_k, al_sym("align32"))) {
         const auto pad = xa_be_a64_align_pad(
           pos,
           [&]() -> AlVal {
             if (al_eq(op, al_sym("align32"))) {
               return int64_t{32};
-            } else if (al_eq(op, al_sym("align16"))) {
+            } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
               return int64_t{16};
             } else {
               return int64_t{8};
@@ -4600,6 +4600,21 @@ template <typename A = AlVal>
   return al_cons(mod2, xa_append_fast(al_tail(ipr), xa_be_a64_qs_routines_ir()));
 }
 
+/// Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
+/// Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
+// local
+[[nodiscard]] AlVal xa_be_a64_collect_pad_ends(auto forms, int64_t pos, auto acc) {
+  if (al_is_null(forms)) {
+    return acc;
+  } else {
+    const auto f = al_head(forms);
+    const auto op = al_head(f);
+    const auto sz = xa_be_a64_form_size(f, pos);
+    const auto acc1 = al_if((al_eq(op, al_sym("align16-pad")) && (pos > int64_t{0}) && (sz > int64_t{0})), [&]() { return al_put(al_if(al_is_null(acc), [&]() { return AlMap{}; }, [&]() { return acc; }), al_fx_add(pos, sz), sz); }, [&]() { return acc; });
+    return xa_be_a64_collect_pad_ends(al_tail(forms), al_fx_add(pos, sz), acc1);
+  }
+}
+
 /// Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 [[nodiscard]] AlVal xa_be_a64_emit_obj_bundle(auto code_forms0, auto data_forms0, auto bss_size0, auto global_defs, auto ext_syms, auto tgt_desc, auto opts) {
   const auto dsplit = xa_rt_bss_split(data_forms0, al_sym("lbl"), al_sym("zeros"));
@@ -4697,7 +4712,8 @@ template <typename A = AlVal>
   const auto lib_pfx = xa_be_a64_obj_opt(opts, al_sym("lib-pfx"), "");
   const auto minos = xa_be_a64_obj_opt(opts, al_sym("minos"), int64_t{0});
   const auto sdk = xa_be_a64_obj_opt(opts, al_sym("sdk"), int64_t{0});
-  return xa_obj_mk_bundle(
+  const auto pad_ends = al_if(al_truthy(apple_p), [&]() { return xa_be_a64_collect_pad_ends(wcode, int64_t{0}, nullptr); }, [&]() { return nullptr; });
+  const auto bundle = xa_obj_mk_bundle(
     "aarch64",
     os,
     obj_fmt,
@@ -4714,5 +4730,6 @@ template <typename A = AlVal>
     resolved_globals,
     all_exts
   );
+  return xa_obj_set_pad_ends(bundle, pad_ends);
 }
 

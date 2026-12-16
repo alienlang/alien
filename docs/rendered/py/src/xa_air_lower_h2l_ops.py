@@ -5064,7 +5064,19 @@ def xa_air_h2l_lower_arith_or_rt(ins, op, dsts, orig_args, args, facts, src, att
         elif (not (gai is None)):
             return xa_air_h2l_emit_gen_arith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
         elif (not (gci is None)):
-            return xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
+            return xa_air_h2l_emit_gen_cmp(
+                gci,
+                nth(0, args),
+                nth(1, args),
+                dst,
+                kfix0,
+                kfix1,
+                a_const,
+                b_const,
+                valtbl,
+                blocks,
+                st0
+            )
         elif (al_equal(op, "h.div") or al_equal(op, "h.mod")):
             return xa_air_h2l_emit_gen_divmod(
                 al_equal(op, "h.div"),

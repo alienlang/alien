@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1924,7 +1924,7 @@ def xa_be_a64_form_size(form, pos):
         return 0
     elif al_equal(__xar_case_k, sym("align8")):
         return xa_be_a64_align_pad(pos, 8)
-    elif al_equal(__xar_case_k, sym("align16")):
+    elif al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align16-pad")):
         return xa_be_a64_align_pad(pos, 16)
     elif al_equal(__xar_case_k, sym("align32")):
         return xa_be_a64_align_pad(pos, 32)
@@ -1958,8 +1958,8 @@ def xa_be_a64_layout_loop(forms, pos, vbase, pending, lbls):
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("lbl")):
             return xa_be_a64_layout_loop(tail(forms), pos, vbase, cons(head(tail(form)), pending), lbls)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
-            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align16-pad")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if (al_eq(op, sym("align16")) or al_eq(op, sym("align16-pad"))) else 8)))
             return xa_be_a64_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, lbls)
         elif al_equal(__xar_case_k, sym("u64")) or al_equal(__xar_case_k, sym("u64-lbl")) or al_equal(__xar_case_k, sym("addr")) or al_equal(__xar_case_k, sym("bytes")) or al_equal(__xar_case_k, sym("zeros")):
             sz = xa_be_a64_form_size(form, pos)
@@ -2042,8 +2042,8 @@ def xa_be_a64_encode_loop_ex(forms, pos, vbase, lbls, code_p, acc):
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("lbl")):
             return xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
-            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align16-pad")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if (al_eq(op, sym("align16")) or al_eq(op, sym("align16-pad"))) else 8)))
             return xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, (
                 xa_be_a64_push_nops_enc((pad >> 2), acc)
                 if (al_truthy(code_p) and al_num_eq((pad & 3), 0))
@@ -2371,8 +2371,8 @@ def xa_be_a64_obj_encode_code_loop(forms, pos, oenv, bytes_acc, trels_acc, ext_s
             __xar_case_k = op
             if al_equal(__xar_case_k, sym("lbl")):
                 return xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
-            elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
-                pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
+            elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align16-pad")) or al_equal(__xar_case_k, sym("align32")):
+                pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if (al_eq(op, sym("align16")) or al_eq(op, sym("align16-pad"))) else 8)))
                 return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, (
                     xa_be_a64_push_nops_enc((pad >> 2), bytes_acc)
                     if al_num_eq((pad & 3), 0)
@@ -2736,6 +2736,23 @@ def xa_be_a64_init_program_qs(cmod, sq, top_fn, fn_lbl_map):
     mod2 = xa_be_a64_cmod_set_data(mod1, xa_rev_prepend(qs_data, xa_cmod_xcmdata(mod1)))
     return cons(mod2, xa_append_fast(tail(ipr), xa_be_a64_qs_routines_ir()))
 
+# Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
+# Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
+# local
+def xa_be_a64_collect_pad_ends(forms, pos: int, acc):
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        op = head(f)
+        sz = xa_be_a64_form_size(f, pos)
+        acc1 = (
+            map_put(({} if (acc is None) else acc), al_wrap((pos + sz)), sz)
+            if (al_eq(op, sym("align16-pad")) and (pos > 0) and (sz > 0))
+            else acc
+        )
+        return xa_be_a64_collect_pad_ends(tail(forms), al_wrap((pos + sz)), acc1)
+
 # Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 def xa_be_a64_emit_obj_bundle(code_forms0, data_forms0, bss_size0, global_defs, ext_syms, tgt_desc, opts):
     dsplit = xa_rt_bss_split(data_forms0, sym("lbl"), sym("zeros"))
@@ -2788,7 +2805,8 @@ def xa_be_a64_emit_obj_bundle(code_forms0, data_forms0, bss_size0, global_defs, 
     lib_pfx = xa_be_a64_obj_opt(opts, sym("lib-pfx"), "")
     minos = xa_be_a64_obj_opt(opts, sym("minos"), 0)
     sdk = xa_be_a64_obj_opt(opts, sym("sdk"), 0)
-    return xa_obj_mk_bundle(
+    pad_ends = (xa_be_a64_collect_pad_ends(wcode, 0, None) if al_truthy(apple_p) else None)
+    bundle = xa_obj_mk_bundle(
         "aarch64",
         os,
         obj_fmt,
@@ -2805,4 +2823,5 @@ def xa_be_a64_emit_obj_bundle(code_forms0, data_forms0, bss_size0, global_defs, 
         resolved_globals,
         all_exts
     )
+    return xa_obj_set_pad_ends(bundle, pad_ends)
 

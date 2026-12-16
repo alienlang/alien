@@ -5939,19 +5939,47 @@ xa_air_m4b_l_op_mask_insts(Insts, I, N, M) ->
         true -> M;
         false ->
             Op = al_str(xa_air_inst_op(al_at(Insts, I))),
-            Bit = case (Op =:= "l.sar") of
-                true -> 4;
-                false -> case (Op =:= "l.ult") of
-                    true -> 8;
-                    false -> case (Op =:= "l.loadx") of
-                        true -> 16;
-                        false -> case (Op =:= "l.load") of
-                            true -> 128;
-                            false -> case ((Op =:= "l.or") orelse (Op =:= "l.xor") orelse (Op =:= "l.trunc")) of
-                                true -> 256;
-                                false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv")) of
+            C0 = case (al_len(Op) >= 4) of
+                true -> al_at(Op, 0);
+                false -> 0
+            end,
+            C2 = case (al_len(Op) >= 4) of
+                true -> al_at(Op, 2);
+                false -> 0
+            end,
+            Bit = case (C0 =:= 104) of
+                true -> case ((C2 =:= 102) andalso ((Op =:= "h.f64.box") orelse (Op =:= "h.f64.unbox"))) of
+                    true -> 32;
+                    false -> 0
+                end;
+                false -> case (not (C0 =:= 108)) of
+                    true -> 0;
+                    false -> case (C2 =:= 115) of
+                        true -> case (Op =:= "l.sar") of
+                            true -> 4;
+                            false -> case (Op =:= "l.sdiv") of
+                                true -> 64;
+                                false -> 0
+                            end
+                        end;
+                        false -> case (C2 =:= 117) of
+                            true -> case (Op =:= "l.ult") of
+                                true -> 8;
+                                false -> case (Op =:= "l.udiv") of
                                     true -> 64;
-                                    false -> case ((Op =:= "l.fcmp") orelse
+                                    false -> 0
+                                end
+                            end;
+                            false -> case (C2 =:= 108) of
+                                true -> case (Op =:= "l.load") of
+                                    true -> 128;
+                                    false -> case (Op =:= "l.loadx") of
+                                        true -> 16;
+                                        false -> 0
+                                    end
+                                end;
+                                false -> case (C2 =:= 102) of
+                                    true -> case ((Op =:= "l.fcmp") orelse
                                         (Op =:= "l.fmin") orelse
                                         (Op =:= "l.fmax") orelse
                                         (Op =:= "l.fsub") orelse
@@ -5963,10 +5991,15 @@ xa_air_m4b_l_op_mask_insts(Insts, I, N, M) ->
                                         (Op =:= "l.fsqrt") orelse
                                         (Op =:= "l.ffloor") orelse
                                         (Op =:= "l.fceil") orelse
-                                        (Op =:= "l.ftrunc") orelse
-                                        (Op =:= "h.f64.box") orelse
-                                        (Op =:= "h.f64.unbox")) of
+                                        (Op =:= "l.ftrunc")) of
                                         true -> 32;
+                                        false -> 0
+                                    end;
+                                    false -> case (((C2 =:= 111) andalso (Op =:= "l.or")) orelse
+                                        ((C2 =:= 120) andalso (Op =:= "l.xor")) orelse
+                                        ((C2 =:= 116) andalso (Op =:= "l.trunc")) orelse
+                                        ((C2 =:= 98) andalso (Op =:= "l.bswap"))) of
+                                        true -> 256;
                                         false -> 0
                                     end
                                 end

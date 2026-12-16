@@ -420,8 +420,10 @@ function xaAirOptLFmmDef(insts, i, c) {
   } else {
     const ins = al_vec_ref(insts, i);
     const ds = xaAirInstDsts(ins);
-    if ((pairp(ds) && al_equal(al_str(head(head(ds))), al_str(c)))) {
-      if (al_equal(al_str(xaAirInstOp(ins)), "l.fcmp")) {
+    const d0 = (pairp(ds) ? head(head(ds)) : null);
+    if (((!(d0 === null)) && al_equal((stringp(d0) ? d0 : al_str(d0)), (stringp(c) ? c : al_str(c))))) {
+      const op = xaAirInstOp(ins);
+      if (al_equal((stringp(op) ? op : al_str(op)), "l.fcmp")) {
         return ins;
       } else {
         return null;
@@ -1150,26 +1152,30 @@ function xaAirOptLFmmMemCarriedP(blocks, blkidx, valtbl, dst, x, y) {
 function xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl) {
   const term = xaAirBlkTerm(blk);
   const targs = (((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "br")) ? xaAirTermArgs(term) : null);
-  const shp = (
+  const insts = (
     (pairp(targs) &&
       (xaListLen(targs) === 3n) &&
       al_eq(xaAirVOpTag(nth(0n, targs)), sym("var")) &&
       al_eq(xaAirVOpTag(nth(1n, targs)), sym("blk-ref")) &&
       al_eq(xaAirVOpTag(nth(2n, targs)), sym("blk-ref")))
-      ? xaAirOptLFmmShape(nth(1n, targs), nth(2n, targs), term, blocks, blkidx)
+      ? xaAirBlkInsts(blk)
       : null
   );
-  const insts = xaAirBlkInsts(blk);
   const ci = (
-    (shp === null)
+    (insts === null)
       ? null
       : xaAirOptLFmmDef(insts, al_wrap((al_len(insts) - 1n)), xaAirVOpArg1(nth(0n, targs)))
   );
   const cargs = ((ci === null) ? null : xaAirInstArgs(ci));
   const pred = (((ci === null) || (!(xaListLen(cargs) === 3n))) ? null : xaAirOptLFmmPred(cargs));
-  const tv = ((pred === null) ? null : xaAirOptLFmmAt(nth(3n, shp), nth(5n, shp)));
-  const fv = ((pred === null) ? null : xaAirOptLFmmAt(nth(4n, shp), nth(5n, shp)));
-  if (((!(pred === null)) &&
+  const shp = (
+    (pred === null)
+      ? null
+      : xaAirOptLFmmShape(nth(1n, targs), nth(2n, targs), term, blocks, blkidx)
+  );
+  const tv = ((shp === null) ? null : xaAirOptLFmmAt(nth(3n, shp), nth(5n, shp)));
+  const fv = ((shp === null) ? null : xaAirOptLFmmAt(nth(4n, shp), nth(5n, shp)));
+  if (((!(shp === null)) &&
     al_eq(xaAirVOpTag(tv), sym("var")) &&
     al_eq(xaAirVOpTag(fv), sym("var")) &&
     al_truthy(xaAirVTypeIsP(xaAirVOpType(tv, valtbl), "f64")) &&
@@ -1234,19 +1240,20 @@ function xaAirOptLFmmFresh(n, valtbl, blkidx) {
   }
 }
 
-/** Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`. */
+/** Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged). */
 /** @param {bigint} b @param {bigint} nb @param {bigint} n */
 function xaAirOptLFmmScan(blocks, b, nb, valtbl, blkidx, n, acc, changed) {
   if ((b >= nb)) {
-    return cons(reverse(acc), changed);
+    return cons((al_truthy(changed) ? reverse(acc) : null), changed);
   } else {
     const blk = al_vec_ref(blocks, b);
     const m = xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl);
     if ((m === null)) {
-      return xaAirOptLFmmScan(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, n, cons(blk, acc), changed);
+      return xaAirOptLFmmScan(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, n, (al_truthy(changed) ? cons(blk, acc) : acc), changed);
     } else {
       const nr = xaAirOptLFmmFresh(n, valtbl, blkidx);
-      return xaAirOptLFmmScan(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1n)), cons(xaAirOptLFmmRewrite(blk, m, head(nr)), acc), true);
+      const pfx = (al_truthy(changed) ? acc : xaAirOptCi64BlkPfx(blocks, 0n, b, null));
+      return xaAirOptLFmmScan(blocks, al_wrap((b + 1n)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1n)), cons(xaAirOptLFmmRewrite(blk, m, head(nr)), pfx), true);
     }
   }
 }

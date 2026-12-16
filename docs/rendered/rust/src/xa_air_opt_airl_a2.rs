@@ -841,176 +841,32 @@ pub fn xa_air_opt_l_cfg_dce(fn_: Val) -> Val {
 /// Every folded predicate becomes a compile-time b1 constant without extending any SSA live range (MIR Rule R1).
 /// True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 pub fn xa_air_opt_l_sbpos_rt_gated_p(rtn: Val) -> Val {
-    (
-        (rtn == "rt_ffi_find_json_special") ||
-        (
-            (rtn == "rt_ffi_skip_json_ws") ||
-            (
-                (rtn == "rt_ffi_span_eq") ||
-                (
-                    (rtn == "rt_ffi_memeq") ||
-                    (
-                        (rtn == "rt_ffi_copy_at") ||
-                        (
-                            (rtn == "rt_ffi_memcpy") ||
-                            (
-                                (rtn == "rt_ffi_memset") ||
-                                (
-                                    (rtn == "rt_ffi_read_u8") ||
-                                    (
-                                        (rtn == "rt_ffi_write_u8") ||
-                                        (
-                                            (rtn == "rt_ffi_read_i64") ||
-                                            (
-                                                (rtn == "rt_ffi_read_i64_fx") ||
-                                                (
-                                                    (rtn == "rt_ffi_write_i64") ||
-                                                    (
-                                                        (rtn == "rt_ffi_read_i32") ||
-                                                        (
-                                                            (rtn == "rt_ffi_read_u32") ||
-                                                            (
-                                                                (rtn == "rt_ffi_write_i32") ||
-                                                                (
-                                                                    (rtn == "rt_ffi_read_u32_be") ||
-                                                                    (
-                                                                        (rtn == "rt_ffi_write_u32_be") ||
-                                                                        (
-                                                                            (rtn == "rt_ffi_read_u64_be") ||
-                                                                            (
-                                                                                (rtn == "rt_ffi_write_u64_be") ||
-                                                                                (
-                                                                                    (rtn == "rt_ffi_read_f64") ||
-                                                                                    (
-                                                                                        (rtn == "rt_ffi_write_f64") ||
-                                                                                        (
-                                                                                            (rtn == "rt_ffi_read_f32") ||
-                                                                                            (
-                                                                                                (rtn == "rt_ffi_write_f32") ||
-                                                                                                (
-                                                                                                    (rtn == "rt_ffi_f64_dot_ptr_u") ||
-                                                                                                    (
-                                                                                                        (rtn == "rt_ffi_parse_f64_to") ||
-                                                                                                        (
-                                                                                                            (rtn == "rt_ffi_scan_copy_json_str") ||
-                                                                                                            (
-                                                                                                                (rtn == "rt_ffi_parse_i64_to") ||
-                                                                                                                (
-                                                                                                                    (rtn == "rt_ffi_read_leb128_to") ||
-                                                                                                                    (
-                                                                                                                        (rtn == "rt_ffi_read_zigzag_to") ||
-                                                                                                                        (
-                                                                                                                            (rtn == "rt_ffi_read_zigzag_array") ||
-                                                                                                                            (
-                                                                                                                                (rtn == "rt_ffi_write_leb128") ||
-                                                                                                                                (
-                                                                                                                                    (rtn == "rt_ffi_write_zigzag") ||
-                                                                                                                                    (
-                                                                                                                                        (rtn == "rt_ffi_write_zigzag_from") ||
-                                                                                                                                        (
-                                                                                                                                            (rtn == "rt_ffi_write_zigzag_array") ||
-                                                                                                                                            (
-                                                                                                                                                (rtn == "rt_ffi_write_bytes") ||
-                                                                                                                                                (
-                                                                                                                                                    (rtn == "rt_ffi_write_i64_dec") ||
-                                                                                                                                                    (
-                                                                                                                                                        (rtn == "rt_ffi_crc32c") ||
-                                                                                                                                                        ((rtn == "rt_ffi_xxh64") || ((rtn == "rt_ffi_find_byte") || (rtn == "rt_ffi_write_i32_vec")))
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+    if stringp(rtn) {
+        if al_truthy(&(string_eq_at(rtn, 0, "rt_ffi_"))) {
+            xa_set_has(
+                rtn,
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
             )
-        )
-    )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 pub fn xa_air_opt_l_sbpos_rt_pure_p(rtn: Val) -> Val {
     al_or(
         xa_air_opt_l_sbpos_rt_gated_p(rtn),
-        || (
-            (rtn == "rt_b_bytes_find_json_special") ||
-            (
-                (rtn == "rt_b_bytes_skip_json_ws") ||
-                (
-                    (rtn == "rt_b_bytes_find_byte") ||
-                    (
-                        (rtn == "rt_b_bytes_find_byte_in") ||
-                        (
-                            (rtn == "rt_b_bytes_find_html_special") ||
-                            (
-                                (rtn == "rt_b_bytes_u32_at") ||
-                                (
-                                    (rtn == "rt_b_string_eq_at") ||
-                                    (
-                                        (rtn == "rt_b_str_eq") ||
-                                        (
-                                            (rtn == "rt_b_char_code_at") ||
-                                            (
-                                                (rtn == "rt_add2") ||
-                                                (
-                                                    (rtn == "rt_sub2") ||
-                                                    (
-                                                        (rtn == "rt_mul2") ||
-                                                        (
-                                                            (rtn == "rt_add2_fold") ||
-                                                            (
-                                                                (rtn == "rt_sub2_fold") ||
-                                                                (
-                                                                    (rtn == "rt_mul2_fold") ||
-                                                                    (
-                                                                        (rtn == "rt_b_lt") ||
-                                                                        (
-                                                                            (rtn == "rt_b_le") ||
-                                                                            ((rtn == "rt_b_gt") || ((rtn == "rt_b_ge") || ((rtn == "rt_b_eq") || (rtn == "rt_f64_unbox"))))
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+        || if stringp(rtn) {
+            xa_set_has(
+                rtn,
+                " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox "
             )
-        )
+        } else {
+            None
+        }
     )
 }
 
@@ -1297,31 +1153,12 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
         (rtn == "rt_ffi_read_zigzag_array")) {
         let m1 = map_put(nz_m, p1, true);
         xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, 4))
-    } else if ((rtn == "rt_ffi_read_u8") ||
-        (rtn == "rt_ffi_write_u8") ||
-        (rtn == "rt_ffi_read_i64") ||
-        (rtn == "rt_ffi_read_i64_fx") ||
-        (rtn == "rt_ffi_write_i64") ||
-        (rtn == "rt_ffi_read_i32") ||
-        (rtn == "rt_ffi_read_u32") ||
-        (rtn == "rt_ffi_write_i32") ||
-        (rtn == "rt_ffi_read_u32_be") ||
-        (rtn == "rt_ffi_write_u32_be") ||
-        (rtn == "rt_ffi_read_u64_be") ||
-        (rtn == "rt_ffi_write_u64_be") ||
-        (rtn == "rt_ffi_read_f64") ||
-        (rtn == "rt_ffi_write_f64") ||
-        (rtn == "rt_ffi_read_f32") ||
-        (rtn == "rt_ffi_write_f32") ||
-        (rtn == "rt_ffi_write_leb128") ||
-        (rtn == "rt_ffi_write_zigzag") ||
-        (rtn == "rt_ffi_write_bytes") ||
-        (rtn == "rt_ffi_write_i64_dec") ||
-        (rtn == "rt_ffi_crc32c") ||
-        (rtn == "rt_ffi_xxh64") ||
-        (rtn == "rt_ffi_find_byte") ||
-        (rtn == "rt_ffi_write_i32_vec") ||
-        (rtn == "rt_ffi_ptr_add")) {
+    } else if (stringp(rtn) &&
+        al_truthy(&(string_eq_at(rtn, 0, "rt_ffi_"))) &&
+        al_truthy(&(xa_set_has(
+            rtn,
+            " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+        )))) {
         map_put(nz_m, p1, true)
     } else {
         nz_m
@@ -1330,67 +1167,18 @@ pub fn xa_air_opt_l_sbpos_rt_nz_args(rtn: Val, args: Val, zero_m: Val, nz_m: Val
 
 /// True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 pub fn xa_air_opt_l_sbpos_rt_fix_ret_p(rtn: Val) -> Val {
-    (
-        (rtn == "rt_ffi_read_u8") ||
-        (
-            (rtn == "rt_ffi_read_i64_fx") ||
-            (
-                (rtn == "rt_ffi_read_i32") ||
-                (
-                    (rtn == "rt_ffi_read_u32") ||
-                    (
-                        (rtn == "rt_ffi_read_u32_be") ||
-                        (
-                            (rtn == "rt_ffi_scan_copy_json_str") ||
-                            (
-                                (rtn == "rt_ffi_parse_i64_to") ||
-                                (
-                                    (rtn == "rt_ffi_parse_f64_to") ||
-                                    (
-                                        (rtn == "rt_ffi_read_leb128_to") ||
-                                        (
-                                            (rtn == "rt_ffi_read_zigzag_to") ||
-                                            (
-                                                (rtn == "rt_ffi_read_zigzag_array") ||
-                                                (
-                                                    (rtn == "rt_ffi_write_leb128") ||
-                                                    (
-                                                        (rtn == "rt_ffi_write_zigzag") ||
-                                                        (
-                                                            (rtn == "rt_ffi_write_zigzag_from") ||
-                                                            (
-                                                                (rtn == "rt_ffi_write_zigzag_array") ||
-                                                                (
-                                                                    (rtn == "rt_ffi_write_bytes") ||
-                                                                    (
-                                                                        (rtn == "rt_ffi_write_i64_dec") ||
-                                                                        (
-                                                                            (rtn == "rt_ffi_crc32c") ||
-                                                                            (
-                                                                                (rtn == "rt_ffi_find_byte") ||
-                                                                                (
-                                                                                    (rtn == "rt_ffi_write_i32_vec") ||
-                                                                                    ((rtn == "rt_ffi_find_json_special") || (rtn == "rt_ffi_skip_json_ws"))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+    if stringp(rtn) {
+        if al_truthy(&(string_eq_at(rtn, 0, "rt_ffi_"))) {
+            xa_set_has(
+                rtn,
+                " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
             )
-        )
-    )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never

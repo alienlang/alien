@@ -5237,6 +5237,7 @@ pub fn xa_air_opt_lv_try_loop(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
     let step = (if al_truthy(&(iv[2])) { 8 } else { 1 });
     let s1_p = (iv[5] == step);
     let s2_p = (iv[5] == al_wrap((2 * step)));
+    let s8_p = (iv[5] == al_wrap((8 * step)));
     let hblk = al_vec_ref(fx[0], lp[0]);
     let closed = xa_air_opt_loop_closed_p(lp[2], lp[0], lp[1], fx[0], fx[1]);
     let closed_trap = if al_truthy(&(closed)) {
@@ -5246,9 +5247,17 @@ pub fn xa_air_opt_lv_try_loop(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
     };
     let no_map = xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn_), "acr-preempt");
     if (!(al_eq(iv[8], sym("add")) &&
-        (al_truthy(&(s1_p)) || al_truthy(&(s2_p))) &&
+        (al_truthy(&(s1_p)) || al_truthy(&(s2_p)) || al_truthy(&(s8_p))) &&
         al_truthy(&(xa_air_opt_lv_pure_blk_p(hblk))))) {
         None
+    } else if al_truthy(&(s8_p)) {
+        if (al_truthy(&(closed_trap)) &&
+            al_truthy(&(xa_air_cap_allowed_p(xa_air_cap_bit("ffi"), xa_air_fn_caps(fn_)))) &&
+            al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(hblk), "lv-bce-fh")))) {
+            xa_air_opt_lv_try_ffi_i64_red(fn_, fx, lp, iv)
+        } else {
+            None
+        }
     } else if al_truthy(&(s2_p)) {
         let mm2 = (if al_truthy(&(closed)) { xa_air_opt_lv_match_flt_mm(lp, iv, fx) } else { None });
         if (!mm2.is_none()) {

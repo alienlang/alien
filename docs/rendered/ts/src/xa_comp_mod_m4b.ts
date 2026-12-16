@@ -4894,21 +4894,28 @@ function xaAirM4bLOpMaskInsts(insts: readonly unknown[], i: bigint, n: bigint, m
     return m;
   } else {
     const op = al_str(xaAirInstOp(al_vec_ref(insts, i)));
-    const bit = (al_equal(op, "l.sar") ? 4n : (al_equal(op, "l.ult") ? 8n : (al_equal(op, "l.loadx") ? 16n : (al_equal(op, "l.load") ? 128n : ((al_equal(op, "l.or") || al_equal(op, "l.xor") || al_equal(op, "l.trunc")) ? 256n : ((al_equal(op, "l.sdiv") || al_equal(op, "l.udiv")) ? 64n : ((al_equal(op, "l.fcmp") ||
-      al_equal(op, "l.fmin") ||
-      al_equal(op, "l.fmax") ||
-      al_equal(op, "l.fsub") ||
-      al_equal(op, "l.fneg") ||
-      al_equal(op, "l.fabs") ||
-      al_equal(op, "l.fadd") ||
-      al_equal(op, "l.fmul") ||
-      al_equal(op, "l.fdiv") ||
-      al_equal(op, "l.fsqrt") ||
-      al_equal(op, "l.ffloor") ||
-      al_equal(op, "l.fceil") ||
-      al_equal(op, "l.ftrunc") ||
-      al_equal(op, "h.f64.box") ||
-      al_equal(op, "h.f64.unbox")) ? 32n : 0n)))))));
+    const c0 = ((al_len(op) >= 4n) ? al_at(op, 0n) : 0n);
+    const c2 = ((al_len(op) >= 4n) ? al_at(op, 2n) : 0n);
+    const bit = ((c0 === 104n) ? (((c2 === 102n) && (al_equal(op, "h.f64.box") || al_equal(op, "h.f64.unbox"))) ? 32n : 0n) : ((!(c0 === 108n)) ? 0n : ((c2 === 115n) ? (al_equal(op, "l.sar") ? 4n : (al_equal(op, "l.sdiv") ? 64n : 0n)) : ((c2 === 117n) ? (al_equal(op, "l.ult") ? 8n : (al_equal(op, "l.udiv") ? 64n : 0n)) : ((c2 === 108n) ? (al_equal(op, "l.load") ? 128n : (al_equal(op, "l.loadx") ? 16n : 0n)) : ((c2 === 102n) ? (
+      (al_equal(op, "l.fcmp") ||
+        al_equal(op, "l.fmin") ||
+        al_equal(op, "l.fmax") ||
+        al_equal(op, "l.fsub") ||
+        al_equal(op, "l.fneg") ||
+        al_equal(op, "l.fabs") ||
+        al_equal(op, "l.fadd") ||
+        al_equal(op, "l.fmul") ||
+        al_equal(op, "l.fdiv") ||
+        al_equal(op, "l.fsqrt") ||
+        al_equal(op, "l.ffloor") ||
+        al_equal(op, "l.fceil") ||
+        al_equal(op, "l.ftrunc"))
+        ? 32n
+        : 0n
+    ) : ((((c2 === 111n) && al_equal(op, "l.or")) ||
+      ((c2 === 120n) && al_equal(op, "l.xor")) ||
+      ((c2 === 116n) && al_equal(op, "l.trunc")) ||
+      ((c2 === 98n) && al_equal(op, "l.bswap"))) ? 256n : 0n)))))));
     return xaAirM4bLOpMaskInsts(insts, al_wrap((i + 1n)), n, (m | bit));
   }
 }

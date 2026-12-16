@@ -1881,14 +1881,10 @@ private func xaBeX64R1wPreservesVk1P(_ ins: Any?, _ okVal: Any?, _ okI64: Any?, 
 /// unconditionally assigns `vkind = 1, nfx = 0` to its `"val"` return in `rax`.
 private func xaBeX64R1wRtVk1P(_ tgt: Any?) -> Any? {
     return (stringp(tgt) &&
-        ({
-            switch tgt {
-            case "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_find_byte_in", "rt_b_bytes_find_html_special", "rt_b_len", "rt_b_vec_len", "rt_b_str_len", "rt_b_map_len", "rt_b_at", "rt_b_vec_ref", "rt_b_car", "rt_b_cdr", "rt_b_nth", "rt_b_map_get", "rt_b_map_get_id_sub", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_b_map_get_str_sub", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_add2_fold", "rt_sub2_fold", "rt_mul2_fold", "rt_i64_to_val", "rt_u64_to_val", "rt_str_range_to_sym", "rt_str_range_to_str":
-                return true
-            default:
-                return nil
-            }
-        }()) != nil)
+        (xaSetHas(
+            tgt,
+            " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
+        )) != nil)
 }
 
 /// True when string `s` ends with `"$f64"` (f64-ABI callee whose `ret-vk` is raw `2` in `xav-amir-call-post-st`).
@@ -2670,10 +2666,10 @@ private func xaBeX64R1wPostRaFix(_ airFn: Any?, _ mir: Any?, _ ra: Any?, _ fastR
 /// (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 /// unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 func xaBeX64RaRematCore(_ airFn00: Any?, _ fastRaP: Any?, _ checkP: Any?, _ target: Any?, _ nogcFns: Any?, _ ipraM: Any?, _ fnLblMap: Any?) -> Any? {
-    let airFn0a = xaAirLR1wFn(airFn00)
+    let airFn0a = xaAirLR1wFnEx(airFn00, !(fastRaP != nil))
     let airFn0 = xaBeX64VsibFoldFn(airFn0a)
     let airFn1 = (fastRaP != nil ? airFn0 : xaAirRaRematPresplit(airFn0, target))
-    let airFn = (airFn1 == airFn0a ? airFn1 : xaAirLR1wFn(airFn1))
+    let airFn = (airFn1 == airFn0a ? airFn1 : xaAirLR1wFnEx(airFn1, !(fastRaP != nil)))
     let r0 = xaBeX64RaRematOnce(airFn, fastRaP, checkP, target, nogcFns, ipraM)
     return xaBeX64R1wPostRaFix(
         nth(0, r0),

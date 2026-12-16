@@ -929,6 +929,16 @@ func xavAmirCheckAvx2Lane(ins any, fnName string, idx int64, op int64, alen int6
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid vpblendd operand in op 276")
 		}
+	} else if (op == 278) {
+		if ((alen == 5) &&
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			alTruthy(xavRegOkP(xavI2(ins))) &&
+			alTruthy(xavRegOkP(xavI3(ins))) &&
+			alTruthy(xavRegOkP(xavI4(ins)))) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid vpblendvb operand in op 278")
+		}
 	} else if ((alen == 4) &&
 		alTruthy(xavRegOkP(xavI1(ins))) &&
 		alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -953,12 +963,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 276) ||
+			(op > 278) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..276: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..278: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -997,7 +1007,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				return xavCheckFpxInst(ins, fnName, idx, op, alen)
 			case 217, 218, 219, 220, 221, 222, 223, 224:
 				return xavCheckFpxInst(ins, fnName, idx, op, alen)
-			case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252, 264, 268, 269, 273:
+			case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252, 264, 268, 269, 273, 277:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1159,7 +1169,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid SSE/SSSE3 xxi imm8 operand in op ", alStr(op))
 				}
-			case 257, 258, 270, 276:
+			case 257, 258, 270, 276, 278:
 				return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen)
 			case 161, 162:
 				if ((alen == 4) &&
@@ -1417,8 +1427,8 @@ func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localL
 	}
 }
 
-// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
-// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
+// True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`),
+// F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 // local
 func xavAmirHasFpxOpP(insts []any) bool {
 	if (insts == nil) {
@@ -1437,7 +1447,9 @@ func xavAmirHasFpxOpP(insts []any) bool {
 			(op == 226) ||
 			(op == 262) ||
 			(op == 264) ||
-			(op == 265))
+			(op == 265) ||
+			(op == 277) ||
+			(op == 278))
 	}()) {
 		return true
 	} else {
@@ -1526,7 +1538,7 @@ func xavFpxSmKill(sm map[any]any, ks []any, wdisp int64, acc map[any]any) map[an
 func xavFpxKeepFlagsP(op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142, 259, 273, 274, 275, 276:
+	case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142, 259, 273, 274, 275, 276, 277, 278:
 		return true
 	default:
 		return nil
@@ -1538,7 +1550,7 @@ func xavFpxKeepFlagsP(op int64) bool {
 func xavFpxKeepSmP(op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276:
+	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278:
 		return true
 	default:
 		return nil
@@ -1771,8 +1783,8 @@ func xavAmirFpxWl(wl []any, iv []any, n int64, l2i map[any]any, jtIdxs []any, st
 	}
 }
 
-// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
-// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
+// Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278`), F16C (`225/226`),
+// SSE4.1 (`262`), and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 // local
 func xavAmirFpxCheckSites(iv []any, states []any, i int64, n int64, fnName string) *string {
 	if (i >= n) {
@@ -1787,7 +1799,9 @@ func xavAmirFpxCheckSites(iv []any, states []any, i int64, n int64, fnName strin
 				(op == 175) ||
 				(op == 176) ||
 				(op == 215) ||
-				(op == 216)) {
+				(op == 216) ||
+				(op == 277) ||
+				(op == 278)) {
 				return 1
 			} else if ((op == 225) || (op == 226)) {
 				return 2
@@ -2597,7 +2611,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 276) ||
+			(op > 278) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||

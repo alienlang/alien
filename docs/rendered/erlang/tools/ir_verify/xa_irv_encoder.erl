@@ -525,7 +525,9 @@ xav_gen_fpx_ops(Acc) ->
     _Th38 = xav_gen_cross(274, [R, R, [0, 1, 2, 7, 12, 16, 24, 31]], _Th37),
     _Th39 = xav_gen_cross(275, [R, R, [0, 1, 2, 7, 12, 16, 24, 31]], _Th38),
     _Th40 = xav_gen_cross(276, [R, R, R, [0, 1, 85, 170, 255]], _Th39),
-    ([[227], [228], [229], [230], [231], [232], [233], [234], [237], [243], [244]] ++ _Th40).
+    _Th41 = xav_gen_cross(277, Rrr, _Th40),
+    _Th42 = xav_gen_cross(278, [R, R, R, [0, 7, 8, 15]], _Th41),
+    ([[227], [228], [229], [230], [231], [232], [233], [234], [237], [243], [244]] ++ _Th42).
 
 %% Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 %% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -1356,14 +1358,14 @@ xav_check_fpx_encoding(Comp, Td) ->
             end
     end.
 
-%% Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..276 against exact VEX bytes.
+%% Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..278 against exact VEX bytes.
 % local
 % !caps: (!fs !exec)
 % -spec xav_check_avx2_int_encoding(string(), string()) -> {boolean(), string()}.
 xav_check_avx2_int_encoding(Comp, Td) ->
     Path = xav_path_join(Td, "enc_avx2_int.elf"),
-    Args = ("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) " ++ "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) " ++ "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) " ++ "(268 15 8 12) (269 0 15 8) (270 10 4 10 1) (271 13 10) (272 13 10) " ++ "(273 15 8 12) (274 15 8 7) (275 0 15 5) (276 15 8 12 170) (21)) ((46 1)) 0)"),
-    Hex = ("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720" ++ "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8" ++ "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea" ++ "c4413dfafcc4c10572d007c4c17d72f705c4433d02fcaac3"),
+    Args = ("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) " ++ "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) " ++ "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) " ++ "(268 15 8 12) (269 0 15 8) (270 10 4 10 1) (271 13 10) (272 13 10) " ++ "(273 15 8 12) (274 15 8 7) (275 0 15 5) (276 15 8 12 170) " ++ "(277 15 8 12) (278 0 15 8 12) (278 15 8 8 15) (21)) ((46 1)) 0)"),
+    Hex = ("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720" ++ "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8" ++ "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea" ++ "c4413dfafcc4c10572d007c4c17d72f705c4433d02fcaa" ++ "c4423d37fcc4c3054cc0c0c4433d4cf8f0c3"),
     {values, Ok, Msg} = xav_run_cmd(
         [Comp, "--call", "xa-emit-elf-packed", "--args", Args, "--out-elf", Path],
         "AVX2 integer x86 encoder fixture"
@@ -1372,7 +1374,7 @@ xav_check_avx2_int_encoding(Comp, Td) ->
         true -> {values, nil, Msg};
         false ->
             Raw = read_file(Path),
-            case ((al_len(Raw) >= 307) andalso al_truthy(xav_enc_hex_at_p(Raw, 192, Hex, 0))) of
+            case ((al_len(Raw) >= 324) andalso al_truthy(xav_enc_hex_at_p(Raw, 192, Hex, 0))) of
                 true -> {values, true, "avx2_int_bytes=OK"};
                 false -> {values, nil, "AVX2 integer x86 fixture: text bytes differ"}
             end

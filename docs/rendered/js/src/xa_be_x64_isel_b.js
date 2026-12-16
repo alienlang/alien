@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 104 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2865,8 +2865,22 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
         return 268n;
       } else if (al_equal(ety, "i32")) {
         return 269n;
+      } else if (al_equal(ety, "i64")) {
+        return 277n;
       } else if (al_equal(ety, "f64")) {
         return sym("vcmpgtpd");
+      } else {
+        return null;
+      }
+    } else if (al_equal(opstr, "v.min")) {
+      if (al_equal(ety, "i64")) {
+        return sym("vpminsq");
+      } else {
+        return null;
+      }
+    } else if (al_equal(opstr, "v.max")) {
+      if (al_equal(ety, "i64")) {
+        return sym("vpmaxsq");
       } else {
         return null;
       }
@@ -2887,6 +2901,37 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
     return xaBeX64VBinopOpc16(opstr, ety);
   } else {
     return null;
+  }
+}
+
+/**
+ * Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+ * Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+ * when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+ */
+// local
+function xaBeX64VFastI64Minmax(minP, dx, ax, bx, fr, st) {
+  const ca = (al_truthy(minP) ? bx : ax);
+  const cb = (al_truthy(minP) ? ax : bx);
+  if (((!(dx === ax)) && (!(dx === bx)))) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([277n, dx, ca, cb], __th_1);
+    return xaBeX64Emit([278n, dx, bx, ax, dx], __th_2);
+  } else {
+    const t0 = xaBeX64PickXmmTemp(fr, [dx, ax, bx]);
+    const f0 = xaBeX64XmmFreeP(fr, t0);
+    const tmp3 = xaBeX64FrTmp3(fr);
+    const s0 = (al_truthy(f0) ? st : xaBeX64Emit([128n, 5n, tmp3, t0], st));
+    const s1 = (() => {
+      const __th_1 = s0;
+      const __th_2 = xaBeX64Emit([277n, t0, ca, cb], __th_1);
+      return xaBeX64Emit([278n, dx, bx, ax, t0], __th_2);
+    })();
+    if (al_truthy(f0)) {
+      return s1;
+    } else {
+      return xaBeX64Emit([127n, t0, 5n, tmp3], s1);
+    }
   }
 }
 
@@ -2920,6 +2965,10 @@ function xaBeX64VFastBinop(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, 
       return xaBeX64Emit([270n, dx, ax, bx, 0n], st);
     } else if (al_eq(opc, sym("vcmpgtpd"))) {
       return xaBeX64Emit([270n, dx, bx, ax, 1n], st);
+    } else if (al_eq(opc, sym("vpmaxsq"))) {
+      return xaBeX64VFastI64Minmax(null, dx, ax, bx, fr, st);
+    } else if (al_eq(opc, sym("vpminsq"))) {
+      return xaBeX64VFastI64Minmax(true, dx, ax, bx, fr, st);
     } else {
       return xaBeX64Emit([opc, dx, ax, bx], st);
     }

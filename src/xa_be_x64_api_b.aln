@@ -1105,17 +1105,7 @@
 ;; unconditionally assigns `vkind = 1, nfx = 0` to its `"val"` return in `rax`.
 (def- xa-be-x64-r1w-rt-vk1-p (tgt)
   (and (stringp tgt)
-       (case tgt
-         (("rt_b_bytes_skip_ws" "rt_b_bytes_scan_atom" "rt_b_bytes_find_byte"
-           "rt_b_bytes_find_byte_in" "rt_b_bytes_find_html_special"
-           "rt_b_len" "rt_b_vec_len" "rt_b_str_len" "rt_b_map_len"
-           "rt_b_at" "rt_b_vec_ref" "rt_b_car" "rt_b_cdr" "rt_b_nth"
-           "rt_b_map_get" "rt_b_map_get_id_sub" "rt_b_map_get_sym_raw"
-           "rt_b_map_has_sym_raw" "rt_b_map_get_str_sub"
-           "rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2" "rt_neg"
-           "rt_add2_fold" "rt_sub2_fold" "rt_mul2_fold"
-           "rt_i64_to_val" "rt_u64_to_val" "rt_str_range_to_sym" "rt_str_range_to_str") t)
-         (else nil))))
+       (xa-set-has tgt " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c ")))
 
 ;; True when string `s` ends with `"$f64"` (f64-ABI callee whose `ret-vk` is raw `2` in `xav-amir-call-post-st`).
 (def- xa-be-x64-r1w-f64abi-p (s)
@@ -1584,10 +1574,10 @@
 ;; (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 ;; unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 (def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (let* ((air-fn0a (xa-air-l-r1w-fn air-fn00))
+  (let* ((air-fn0a (xa-air-l-r1w-fn-ex air-fn00 (not fast-ra-p)))
          (air-fn0 (xa-be-x64-vsib-fold-fn air-fn0a))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
-         (air-fn (if (eq air-fn1 air-fn0a) air-fn1 (xa-air-l-r1w-fn air-fn1)))
+         (air-fn (if (eq air-fn1 air-fn0a) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
          (r0 (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m)))
     (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
 

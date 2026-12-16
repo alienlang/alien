@@ -394,12 +394,26 @@
            spans)))
       (t spans))))
 
+;; True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`).
+(def xa-macho-all-nops-p (s (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (xa-macho-u32-at s lo) 3573751839) (xa-macho-all-nops-p s (fx+ lo 4) hi))
+    (t nil)))
+
 ;; Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
-(def xa-macho-scan-spans (s pos end rem-cands cur-start cur-next rem-trels cands-vec prev-w spans)
+;; Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+;; against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+(def xa-macho-scan-spans (s pos end rem-cands cur-start cur-next rem-trels cands-vec pad-ends prev-w spans)
   (if (fx> (fx+ pos 4) end)
     spans
     (let* ((hit-cand (and (pairp rem-cands) (fx= pos (car rem-cands))))
-           (spans0 (if (and hit-cand (fx> pos 0) (not (xa-macho-a64-term-p prev-w)))
+           (pad-n (if (and hit-cand (not (null pad-ends))) (get pad-ends pos) nil))
+           (pad-ok (and (numberp pad-n) (fx> pad-n 0) (fx= (fxand pad-n 3) 0)
+                        (fx> (fx- pos pad-n) cur-start) (fx>= pos (fx+ pad-n 4))
+                        (xa-macho-a64-term-p (xa-macho-u32-at s (fx- pos (fx+ pad-n 4))))
+                        (xa-macho-all-nops-p s (fx- pos pad-n) pos)))
+           (spans0 (if (and hit-cand (fx> pos 0) (not (xa-macho-a64-term-p prev-w)) (not pad-ok))
                      (cons (cons (fx- pos 4) pos) spans)
                      spans))
            (cur-start1 (if hit-cand (car rem-cands) cur-start))
@@ -412,7 +426,7 @@
            (spans1 (if has-trel
                      spans0
                      (xa-macho-scan-word-span w pos end cur-start1 cur-next1 cands-vec spans0))))
-      (xa-macho-scan-spans s (fx+ pos 4) end rem1 cur-start1 cur-next1 rem-tr2 cands-vec w spans1))))
+      (xa-macho-scan-spans s (fx+ pos 4) end rem1 cur-start1 cur-next1 rem-tr2 cands-vec pad-ends w spans1))))
 
 ;; Advance sorted spans whose lo < c and return (remaining-spans . updated-max-hi).
 (def xa-macho-adv-spans (spans c max-hi)
@@ -519,9 +533,8 @@
      t)
     (t (xa-macho-has-unaligned-text-p (cdr defs)))))
 
-;; Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
-;; Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
-(def xa-macho-analyze-text (text-str text-sz locals globals trelocs)
+;; Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`.
+(def xa-macho-analyze-text-ex (text-str text-sz locals globals trelocs pad-ends)
   (cond
     ((fx<= text-sz 0) (cons (i64-vec-from-list nil) (i64-vec-from-list nil)))
     ((or (not (fx= (fxand text-sz 3) 0))
@@ -535,10 +548,14 @@
             (cands-vec (i64-vec-from-list cands))
             (trel-offs (xa-macho-sort-ints-asc (xa-macho-collect-trel-offs trelocs nil)))
             (c-next (if (pairp (cdr cands)) (cadr cands) text-sz))
-            (spans0 (xa-macho-scan-spans text-str 0 text-sz (cdr cands) 0 c-next trel-offs cands-vec 0 nil))
+            (spans0 (xa-macho-scan-spans text-str 0 text-sz (cdr cands) 0 c-next trel-offs cands-vec pad-ends 0 nil))
             (spans (xa-macho-sort-spans-asc spans0))
             (roots (xa-macho-sweep-roots cands spans -1 nil)))
        (cons (i64-vec-from-list roots) cands-vec)))))
+
+;; Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word).
+(def xa-macho-analyze-text (text-str text-sz locals globals trelocs)
+  (xa-macho-analyze-text-ex text-str text-sz locals globals trelocs nil))
 
 ;; Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4).
 (def xa-macho-pos-key (ord off)
@@ -933,7 +950,7 @@
          (trelocs-in (xa-obj-b-trelocs bundle))
          (sec-addrs (if has-ro (vec 0 ro-addr data-addr bss-addr) (vec 0 data-addr bss-addr)))
          (sec-szs (if has-ro (vec text-sz ro-sz data-sz bss-sz) (vec text-sz data-sz bss-sz)))
-         (t-ana (xa-macho-analyze-text text-str text-sz locals-in globals-in trelocs-in))
+         (t-ana (xa-macho-analyze-text-ex text-str text-sz locals-in globals-in trelocs-in (xa-obj-b-pad-ends bundle)))
          (roots-vec (car t-ana))
          (cands-vec (cdr t-ana))
          (rlen (i64-vec-len roots-vec))

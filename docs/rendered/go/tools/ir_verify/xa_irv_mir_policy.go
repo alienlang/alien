@@ -845,6 +845,7 @@ func xavAmirRtFfiAllowP(lbl string) bool {
 				alEqual(lbl, "rt_ffi_cleanup_unwind") ||
 				alEqual(lbl, "rt_ffi_clear_last_err") ||
 				alEqual(lbl, "rt_ffi_copy_at") ||
+				alEqual(lbl, "rt_ffi_crc32") ||
 				alEqual(lbl, "rt_ffi_crc32c") ||
 				alEqual(lbl, "rt_ffi_cstr_to_val"))
 		case 101:
@@ -1979,6 +1980,8 @@ func xavAmirRtArityFfi(nm string) int64 {
 				return 0
 			} else if (alEqual(nm, "rt_ffi_cleanup_unwind") || alEqual(nm, "rt_ffi_cstr_to_val")) {
 				return 1
+			} else if alEqual(nm, "rt_ffi_crc32") {
+				return 3
 			} else if alEqual(nm, "rt_ffi_crc32c") {
 				return 2
 			} else if alEqual(nm, "rt_ffi_copy_at") {

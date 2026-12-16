@@ -591,6 +591,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_cleanup_unwind" ||
                 lbl == "rt_ffi_clear_last_err" ||
                 lbl == "rt_ffi_copy_at" ||
+                lbl == "rt_ffi_crc32" ||
                 lbl == "rt_ffi_crc32c" ||
                 lbl == "rt_ffi_cstr_to_val")
         case 101:
@@ -1695,6 +1696,8 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 return 0
             } else if (nm == "rt_ffi_cleanup_unwind" || nm == "rt_ffi_cstr_to_val") {
                 return 1
+            } else if nm == "rt_ffi_crc32" {
+                return 3
             } else if nm == "rt_ffi_crc32c" {
                 return 2
             } else if nm == "rt_ffi_copy_at" {

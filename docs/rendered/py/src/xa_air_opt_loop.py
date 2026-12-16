@@ -2716,6 +2716,7 @@ def xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf):
         cb3 = xa_air_opt_loop_tag_bce_fh(cb3d, fh, None)
         dps = xa_air_sroa_param_vars(dk[1], None)
         sp = xa_air_opt_loop_split(reverse(ms[0]), cr[2], None)
+        fbr = xa_air_opt_loop_fold_ffi_base(cb3, tail(sp), fcks, fn, fx, cl[3])
         tn = xa_air_opt_loop_fresh_blk(dk[0], "_t", 0, fx[1], cl[3])
         d0 = xa_air_mk_blk(
             -1,
@@ -2729,11 +2730,11 @@ def xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf):
             -1,
             tn,
             None,
-            xa_air_list_to_vec(tail(sp)),
+            xa_air_list_to_vec(tail(fbr)),
             xa_air_mk_term("br", [cr[0], [sym("blk-ref"), fh, dps], [sym("blk-ref"), hn, dps]], None, None),
             (None if (wf is None) else ["lv-wdisp"])
         )
-        return cons(xa_air_opt_loop_assemble(fn, fx, lp, rm, cons(d0, cons(d1, cb3)), dk[0]), [hn, fh])
+        return cons(xa_air_opt_loop_assemble(fn, fx, lp, rm, cons(d0, cons(d1, head(fbr))), dk[0]), [hn, fh])
 
 # True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it
 # stores in place and returns its vector, returns a copy of the same length, or raises.

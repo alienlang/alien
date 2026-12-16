@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -657,14 +657,59 @@ function xaMachoScanWordSpan(w, pos, end, curStart, curNext, candsVec, spans) {
   }
 }
 
-/** Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans. */
-function xaMachoScanSpans(s, pos, end, remCands, curStart, curNext, remTrels, candsVec, prevW, spans) {
+/** True when every 4-byte word in `[lo, hi)` of `s` is an AArch64 `NOP` (`0xD503201F`). */
+/** @param {bigint} lo @param {bigint} hi @returns {boolean} */
+function xaMachoAllNopsP(s, lo, hi) {
+  if ((lo >= hi)) {
+    return true;
+  } else if ((xaMachoU32At(s, lo) === 3573751839n)) {
+    return xaMachoAllNopsP(s, al_wrap((lo + 4n)), hi);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Scan __TEXT,__text in Pass 1 to collect fall-through and cross-candidate non-relocatable merge spans.
+ * Optional `pad-ends` (`{entry_off -> pad_bytes}`) carries compiler-proven dead `(align16-pad)` spans, re-checked
+ * against `cur-start`, a preceding terminator word, and exact `NOP` bytes before suppressing a fall-through edge.
+ */
+function xaMachoScanSpans(s, pos, end, remCands, curStart, curNext, remTrels, candsVec, padEnds, prevW, spans) {
   if ((al_wrap((pos + 4n)) > end)) {
     return spans;
   } else {
     const hitCand = (pairp(remCands) && al_bool((pos === head(remCands))));
+    const padN = ((al_truthy(hitCand) && (!(padEnds === null))) ? (padEnds.get(pos) ?? null) : null);
+    const padOk = (
+      numberp(padN)
+        ? (
+          (padN > 0n)
+            ? (
+              ((padN & 3n) === 0n)
+                ? (
+                  (al_wrap((pos - padN)) > curStart)
+                    ? (
+                      (pos >= al_wrap((padN + 4n)))
+                        ? (
+                          al_truthy(xaMachoA64TermP(xaMachoU32At(s, al_wrap((pos - al_wrap((padN + 4n)))))))
+                            ? xaMachoAllNopsP(s, al_wrap((pos - padN)), pos)
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
     const spans0 = (
-      (al_truthy(hitCand) && (pos > 0n) && (!al_truthy(xaMachoA64TermP(prevW))))
+      (al_truthy(hitCand) &&
+        (pos > 0n) &&
+        (!al_truthy(xaMachoA64TermP(prevW))) &&
+        (!al_truthy(padOk)))
         ? cons(cons(al_wrap((pos - 4n)), pos), spans)
         : spans
     );
@@ -680,7 +725,7 @@ function xaMachoScanSpans(s, pos, end, remCands, curStart, curNext, remTrels, ca
         ? spans0
         : xaMachoScanWordSpan(w, pos, end, curStart1, curNext1, candsVec, spans0)
     );
-    return xaMachoScanSpans(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, remTr2, candsVec, w, spans1);
+    return xaMachoScanSpans(s, al_wrap((pos + 4n)), end, rem1, curStart1, curNext1, remTr2, candsVec, padEnds, w, spans1);
   }
 }
 
@@ -815,11 +860,8 @@ function xaMachoHasUnalignedTextP(defs) {
   }
 }
 
-/**
- * Analyze __TEXT,__text to compute safe MH_SUBSECTIONS_VIA_SYMBOLS atom roots as flat i64-vecs (zero HAMT churn).
- * Fails closed to root 0 only (with no BRANCH26 synthesis) if __text size or any text symbol is not 4-byte aligned.
- */
-function xaMachoAnalyzeText(textStr, textSz, locals, globals, trelocs) {
+/** Analyze __TEXT,__text with optional compiler-proven dead `(align16-pad)` map `pad-ends`. */
+function xaMachoAnalyzeTextEx(textStr, textSz, locals, globals, trelocs, padEnds) {
   if ((textSz <= 0n)) {
     return cons([...null], [...null]);
   } else if (((!((textSz & 3n) === 0n)) ||
@@ -832,11 +874,16 @@ function xaMachoAnalyzeText(textStr, textSz, locals, globals, trelocs) {
     const candsVec = [...cands];
     const trelOffs = xaMachoSortIntsAsc(xaMachoCollectTrelOffs(trelocs, null));
     const cNext = (pairp(tail(cands)) ? head(tail(cands)) : textSz);
-    const spans0 = xaMachoScanSpans(textStr, 0n, textSz, tail(cands), 0n, cNext, trelOffs, candsVec, 0n, null);
+    const spans0 = xaMachoScanSpans(textStr, 0n, textSz, tail(cands), 0n, cNext, trelOffs, candsVec, padEnds, 0n, null);
     const spans = xaMachoSortSpansAsc(spans0);
     const roots = xaMachoSweepRoots(cands, spans, -1n, null);
     return cons([...roots], candsVec);
   }
+}
+
+/** Analyze __TEXT,__text without explicit padding provenance (strictly conservative on every NOP word). */
+function xaMachoAnalyzeText(textStr, textSz, locals, globals, trelocs) {
+  return xaMachoAnalyzeTextEx(textStr, textSz, locals, globals, trelocs, null);
 }
 
 /** Encode a (section-ordinal, section-offset) pair into a unique non-negative integer key (3 bits for ord 1..4). */
@@ -1347,7 +1394,7 @@ function xaObjMachoEmit(bundle0) {
   const trelocsIn = xaObjBTrelocs(bundle);
   const secAddrs = (al_truthy(hasRo) ? [0n, roAddr, dataAddr, bssAddr] : [0n, dataAddr, bssAddr]);
   const secSzs = (al_truthy(hasRo) ? [textSz, roSz, dataSz, bssSz] : [textSz, dataSz, bssSz]);
-  const tAna = xaMachoAnalyzeText(textStr, textSz, localsIn, globalsIn, trelocsIn);
+  const tAna = xaMachoAnalyzeTextEx(textStr, textSz, localsIn, globalsIn, trelocsIn, xaObjBPadEnds(bundle));
   const rootsVec = head(tAna);
   const candsVec = tail(tAna);
   const rlen = al_len(rootsVec);

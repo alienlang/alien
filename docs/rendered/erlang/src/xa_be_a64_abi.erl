@@ -352,7 +352,9 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                             (RtName =:= "rt_equal_bool") orelse
                                                             (RtName =:= "rt_ffi_crc32c")) of
                                                             true -> 2;
-                                                            false -> case ((RtName =:= "rt_b_map_fold") orelse (RtName =:= "rt_ryu_format")) of
+                                                            false -> case ((RtName =:= "rt_b_map_fold") orelse
+                                                                (RtName =:= "rt_ryu_format") orelse
+                                                                (RtName =:= "rt_ffi_crc32")) of
                                                                 true -> 3;
                                                                 false -> -1
                                                             end

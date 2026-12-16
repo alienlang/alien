@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 202 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 206 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -559,6 +559,78 @@ export function xaObjFlattenIrsRev(irs: unknown, acc: unknown): unknown {
   }
 }
 
+/** True when MIR instruction `ins` is a zero-byte DWARF debug label (`xdbg_*`), excluded from `-g`-invariant sizing. */
+// local
+function xaObjIrDbgLblP(ins: unknown, a64P: unknown): unknown {
+  return (
+    pairp(ins)
+      ? (
+        al_truthy((al_truthy(a64P) ? al_eq(head(ins), sym("lbl")) : al_equal(head(ins), 0n)))
+          ? (
+            pairp(tail(ins)) &&
+            (
+              stringp(nth(1n, ins)) &&
+              (al_bool((al_len(nth(1n, ins)) >= 5n)) && al_equal(al_sub((nth(1n, ins)), 0n, 5n), "xdbg_"))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when `ir` has at most `rem` non-debug instructions (invariant under `-g`). */
+// local
+function xaObjIrCompactP(ir: unknown, a64P: unknown, rem: bigint): boolean {
+  if ((ir === null)) {
+    return true;
+  } else if (al_truthy(xaObjIrDbgLblP(head(ir), a64P))) {
+    return xaObjIrCompactP(tail(ir), a64P, rem);
+  } else if ((rem <= 0n)) {
+    return null;
+  } else {
+    return xaObjIrCompactP(tail(ir), a64P, al_wrap((rem - 1n)));
+  }
+}
+
+/**
+ * Prepend 16B alignment (`(51)` on x86-64, `(align16-pad)` on AArch64 emitting `nop`s with explicit Mach-O pad provenance)
+ * to compact (<=48 non-debug insns) or entry-loop user functions right before final `.text` flattening (strict `--lib -O2`).
+ */
+// local
+function xaObjAlignUirsLibO2(funcs: unknown, uIrs: unknown, a64P: unknown, acc: unknown): unknown {
+  if (((funcs === null) || (uIrs === null))) {
+    if ((uIrs === null)) {
+      return reverse(acc);
+    } else {
+      return xaRevPrepend(acc, uIrs);
+    }
+  } else {
+    const fbs = xaAirFnBlocks(head(funcs));
+    const ir = head(uIrs);
+    const need = al_or(
+      (
+        (xaAirVNblks(fbs) > 0n)
+          ? xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(fbs, 0n)), "loop-header")
+          : null
+      ),
+      () => xaObjIrCompactP(ir, a64P, 48n)
+    );
+    const aop = (al_truthy(a64P) ? [sym("align16-pad")] : [51n]);
+    const ir1 = ((al_truthy(need) && pairp(ir) && (!(al_equal(head(ir), aop)))) ? cons(aop, ir) : ir);
+    return xaObjAlignUirsLibO2(tail(funcs), tail(uIrs), a64P, cons(ir1, acc));
+  }
+}
+
+/** Apply `xa-obj-align-uirs-lib-o2` iff `lib-p` and strict `-O2` are active on `cmod0`. */
+export function xaObjAlignUirsIf(libP: unknown, cmod0: unknown, lmod1: unknown, uIrs: unknown, a64P: unknown): unknown {
+  if ((al_truthy(libP) && al_truthy(xaCmodO2StrictP(cmod0)))) {
+    return xaObjAlignUirsLibO2(xaAirModFuncs(lmod1), uIrs, a64P, null);
+  } else {
+    return uIrs;
+  }
+}
+
 /**
  * Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
  * A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
@@ -674,8 +746,11 @@ export function xaObjA64IrUsesBlP(ir: unknown, sym_2: unknown): unknown {
   }
 }
 
-/** Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry. */
-export function xaObjA64EmitTrampsIndexedLoop(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, lseP: unknown, outP: unknown, acc: unknown): unknown {
+/**
+ * Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
+ * When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry.
+ */
+export function xaObjA64EmitTrampsIndexedLoop(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, lseP: unknown, outP: unknown, alignP: unknown, acc: unknown): unknown {
   if ((exps === null)) {
     const base = xaObjFlattenIrsRev(reverse(acc), null);
     if ((al_eq(outP, sym("size")) && al_truthy(xaObjA64IrUsesBlP(base, "__xa_a64_tramp_enter_os")))) {
@@ -691,7 +766,13 @@ export function xaObjA64EmitTrampsIndexedLoop(exps: unknown, libPfx: unknown, tg
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
     const tir = xaBeA64EmitExportCTrampLblOptsLseOut(d, libPfx, tgtDesc, flbl, libP, lseP, outP);
-    return xaObjA64EmitTrampsIndexedLoop(tail(exps), libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, cons(xaBeA64LeafTrampTd(d, flbl, idx, tir, tgtDesc), acc));
+    const lir = xaBeA64LeafTrampTd(d, flbl, idx, tir, tgtDesc);
+    const lir1 = (
+      (al_truthy(alignP) && pairp(lir) && (!(al_equal(head(lir), [sym("align16-pad")]))))
+        ? cons([sym("align16-pad")], lir)
+        : lir
+    );
+    return xaObjA64EmitTrampsIndexedLoop(tail(exps), libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, alignP, cons(lir1, acc));
   }
 }
 
@@ -701,13 +782,16 @@ export function xaObjA64EmitTrampsIndexedLoop(exps: unknown, libPfx: unknown, tg
  */
 export function xaObjA64EmitTrampsIndexed(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, lseP: unknown, acc: unknown): unknown {
   const outP = (pairp(exps) && al_bool((!al_truthy(xaObjLeafShortCatchP(tgtDesc)))));
-  return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc);
+  return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, null, acc);
 }
 
-/** Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`. */
-export function xaObjA64EmitTrampsIndexedSize(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, lseP: unknown, sizeP: unknown, acc: unknown): unknown {
+/**
+ * Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os` and
+ * 16B-aligns export entries under strict `--lib -O2` (`align-p`).
+ */
+export function xaObjA64EmitTrampsIndexedSize(exps: unknown, libPfx: unknown, tgtDesc: unknown, fnLblMap: unknown, libP: unknown, idx: unknown, lseP: unknown, sizeP: unknown, alignP: unknown, acc: unknown): unknown {
   const outP = (((!pairp(exps)) || al_truthy(xaObjLeafShortCatchP(tgtDesc))) ? null : (al_truthy(sizeP) ? sym("size") : true));
-  return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc);
+  return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, alignP, acc);
 }
 
 /**
@@ -1118,7 +1202,8 @@ function xaObjA64CollectRefLbls(forms: unknown, m: unknown): unknown {
       al_eq(op, sym("u64")) ||
       al_eq(op, sym("zeros")) ||
       al_eq(op, sym("align8")) ||
-      al_eq(op, sym("align16")))) {
+      al_eq(op, sym("align16")) ||
+      al_eq(op, sym("align16-pad")))) {
       return xaObjA64CollectRefLbls(tail(forms), m);
     } else if (pairp(f)) {
       return xaObjA64CollectRefLbls(tail(forms), xaObjAddStrOps(tail(f), m));
@@ -1929,7 +2014,8 @@ export function xaObjX64ExpTrampsRo(exps: unknown, libPfx: unknown, tgtDesc: unk
       ? xaBeLeafModDataPack(xaAirModData(lmod1))
       : null
   );
-  const expIr = xaBeX64EmitExportCTrampsTdData(
+  const alignP = (al_truthy(libP) ? xaCmodO2StrictP(cmod) : null);
+  const expIr = xaBeX64EmitExportCTrampsTdDataOpt(
     exps,
     libPfx,
     tgtDesc,
@@ -1937,7 +2023,8 @@ export function xaObjX64ExpTrampsRo(exps: unknown, libPfx: unknown, tgtDesc: unk
     libP,
     (al_truthy(skipLeaf) ? null : xaAirModFuncs(lmod1)),
     (al_truthy(skipLeaf) ? null : uIrs),
-    expMd
+    expMd,
+    alignP
   );
   return cons(expIr, (al_truthy(expMd) ? xaBeLeafCmodAddRo(expIr, expMd, cmod, "x86-64") : cmod));
 }
@@ -1993,6 +2080,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     const expPr = xaObjX64ExpTrampsRo(exps, libPfx, tgtDesc, fnLblMap, libP, lmod1, uIrs, xaAirVHasAttrP(xaAirModAttrs(lmod), "opt-o0"), cmod2);
     const expIr = head(expPr);
     const cmod2_2 = tail(expPr);
+    const uIrs_2 = xaObjAlignUirsIf(libP, cmod0, lmod1, uIrs, null);
     const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
     const saP = xaObjSaAnchorP(libP, exps, cbs);
     const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
@@ -2016,7 +2104,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
     const irRefs = (
       al_truthy(usesJitP)
         ? null
-        : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs)))), new Map(), null)
+        : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs_2)))), new Map(), null)
     );
     const ebRoots = (al_truthy(ebP) ? xaFfiEbRtRoots() : null);
     const qsP = (al_truthy(coffP) ? al_bool((!al_truthy(xaCmodSandboxP(cmod2_2)))) : null);
@@ -2040,7 +2128,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       (!al_truthy(usesJitP)) &&
       ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")) &&
       al_truthy(xaAirM4bTmplHaveP()))) {
-      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc));
+      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs_2, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc));
     } else {
       const rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, null, linkMode);
       const rtMod = head(rtPr);
@@ -2080,7 +2168,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
             const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
             const __th_6 = xaObjX64CollectRefLbls(initIr, __th_5);
             const __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6);
-            const __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+            const __th_8 = xaObjX64IrsCollectRefLbls(uIrs_2, __th_7);
             return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8);
           })()
           : null
@@ -2105,7 +2193,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
         const __th_6 = xaObjX64CollectRefLbls(initIr, __th_5);
         const __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6);
-        const __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+        const __th_8 = xaObjX64IrsCollectRefLbls(uIrs_2, __th_7);
         return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8);
       })();
       const trampBase = xaObjX64TrampsShaken(tcR15P, androidP, win64P, (al_truthy(libP) ? libP : hasFfi), usesJitP, xaObjA64HasFnP(rtFns, "rt_gc_run"), xaRtFfiBmi2NeededPFns(rtFns), preRefs, tail(pswap));
@@ -2128,7 +2216,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
         xaAppendFast(trampBase, cstubs),
         pthrIr,
         xaObjFlattenIrsRev(rtIrs, null),
-        xaObjFlattenIrsRev(uIrs, null),
+        xaObjFlattenIrsRev(uIrs_2, null),
         initIr
       ], null);
       const ncode = xaNormInsts(codeAll);
@@ -2414,7 +2502,12 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
         ? mapPut(expIdx0, sym("xa-leaf-mod-data"), expMd)
         : expIdx0
     );
-    const expIr = xaObjA64EmitTrampsIndexedSize(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, xaBeA64UseLseP(cmod0), xaObjLmodOptSizeP(lmod1), null);
+    const expIr = xaObjA64EmitTrampsIndexedSize(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, xaBeA64UseLseP(cmod0), xaObjLmodOptSizeP(lmod1), (al_truthy(libP) ? xaCmodO2StrictP(cmod0) : null), null);
+    const uIrs_2 = (
+      (al_truthy(libP) && al_truthy(xaCmodO2StrictP(cmod0)))
+        ? xaObjAlignUirsLibO2(xaAirModFuncs(lmod1), uIrs, true, null)
+        : uIrs
+    );
     const cmod2_2 = (al_truthy(expMd) ? xaBeLeafCmodAddRo(expIr, expMd, cmod2, "aarch64") : cmod2);
     const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0));
     const saP = xaObjSaAnchorP(libP, exps, cbs);
@@ -2434,7 +2527,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
     const irRefs = (
       al_truthy(usesJitP)
         ? null
-        : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr, cons(cbIr, uIrs))), new Map(), null)
+        : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr, cons(cbIr, uIrs_2))), new Map(), null)
     );
     const ebRoots = (al_truthy(ebP) ? xaFfiEbRtRoots() : null);
     const extraRoots = xaAppendFast(
@@ -2475,7 +2568,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
     const tRefs = (
       al_truthy(usesJitP)
         ? null
-        : xaObjA64IrsCollectRefLbls(rtIrs, xaObjA64IrsCollectRefLbls(uIrs, new Map()))
+        : xaObjA64IrsCollectRefLbls(rtIrs, xaObjA64IrsCollectRefLbls(uIrs_2, new Map()))
     );
     const bcloRefs = (
       al_truthy(usesJitP)
@@ -2551,7 +2644,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
       trampIr,
       pthrIr,
       xaObjFlattenIrsRev(rtIrs, null),
-      xaObjFlattenIrsRev(uIrs, null),
+      xaObjFlattenIrsRev(uIrs_2, null),
       initIr
     ], null);
     const rtDataPal = xaBeA64RtDataPal(appleP);

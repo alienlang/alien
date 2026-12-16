@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4089,8 +4089,22 @@ inline std::string al_string_downcase(std::string s) {
         return int64_t{268};
       } else if (al_equal(ety, "i32")) {
         return int64_t{269};
+      } else if (al_equal(ety, "i64")) {
+        return int64_t{277};
       } else if (al_equal(ety, "f64")) {
         return al_sym("vcmpgtpd");
+      } else {
+        return nullptr;
+      }
+    } else if (al_equal(opstr, "v.min")) {
+      if (al_equal(ety, "i64")) {
+        return al_sym("vpminsq");
+      } else {
+        return nullptr;
+      }
+    } else if (al_equal(opstr, "v.max")) {
+      if (al_equal(ety, "i64")) {
+        return al_sym("vpmaxsq");
       } else {
         return nullptr;
       }
@@ -4111,6 +4125,35 @@ inline std::string al_string_downcase(std::string s) {
     return xa_be_x64_v_binop_opc_16(opstr, ety);
   } else {
     return nullptr;
+  }
+}
+
+/// Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+/// Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+/// when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+// local
+[[nodiscard]] AlVal xa_be_x64_v_fast_i64_minmax(auto min_p, auto dx, auto ax, auto bx, auto fr, auto st) {
+  const auto ca = al_if(al_truthy(min_p), [&]() { return bx; }, [&]() { return ax; });
+  const auto cb = al_if(al_truthy(min_p), [&]() { return ax; }, [&]() { return bx; });
+  if ((!(dx == ax)) && (!(dx == bx))) {
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{277}, dx, ca, cb), _x_th_1);
+    return xa_be_x64_emit(al_list(int64_t{278}, dx, bx, ax, dx), _x_th_2);
+  } else {
+    const auto t0 = xa_be_x64_pick_xmm_temp(fr, al_list(dx, ax, bx));
+    const auto f0 = xa_be_x64_xmm_free_p(fr, t0);
+    const auto tmp3 = xa_be_x64_fr_tmp3(fr);
+    const auto s0 = al_if(al_truthy(f0), [&]() { return st; }, [&]() { return xa_be_x64_emit(al_list(int64_t{128}, int64_t{5}, tmp3, t0), st); });
+    const auto s1 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = s0;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{277}, t0, ca, cb), _x_th_1);
+      return xa_be_x64_emit(al_list(int64_t{278}, dx, bx, ax, t0), _x_th_2);
+    }();
+    if (al_truthy(f0)) {
+      return s1;
+    } else {
+      return xa_be_x64_emit(al_list(int64_t{127}, t0, int64_t{5}, tmp3), s1);
+    }
   }
 }
 
@@ -4144,6 +4187,10 @@ inline std::string al_string_downcase(std::string s) {
       return xa_be_x64_emit(al_list(int64_t{270}, dx, ax, bx, int64_t{0}), st);
     } else if (al_eq(opc, al_sym("vcmpgtpd"))) {
       return xa_be_x64_emit(al_list(int64_t{270}, dx, bx, ax, int64_t{1}), st);
+    } else if (al_eq(opc, al_sym("vpmaxsq"))) {
+      return xa_be_x64_v_fast_i64_minmax(nullptr, dx, ax, bx, fr, st);
+    } else if (al_eq(opc, al_sym("vpminsq"))) {
+      return xa_be_x64_v_fast_i64_minmax(true, dx, ax, bx, fr, st);
     } else {
       return xa_be_x64_emit(al_list(opc, dx, ax, bx), st);
     }
