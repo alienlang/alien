@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 31 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6877,14 +6877,134 @@ function xaAirRtW1dHamtAWith(p01: unknown, p16: unknown): unknown {
   );
 }
 
+/** Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells. */
+// local
+function xaAirRtW1dHamtAHdrMap(): unknown {
+  return xaAirRtW1nIndexTmpls(
+    [
+      [sym("alloc-s"), sym("arg0"), [sym("val")], [sym("attrs"), sym("noguard")]],
+      [sym("alloc-f"), sym("arg0"), [sym("val")], [sym("attrs"), sym("noguard")]],
+      [sym("str-leaf"), sym("arg0"), [sym("val")], [sym("attrs"), sym("noguard")]],
+      [
+        sym("map-str"),
+        [[sym("root"), sym("val")], [sym("k"), sym("val")]],
+        [sym("val")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [
+        sym("map-str-sub"),
+        [[sym("node"), sym("val")], [sym("k"), sym("val")], [sym("h0"), sym("i64")]],
+        [sym("val")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [sym("no-nan"), [[sym("hn"), sym("val")]], [sym("i64")], [sym("attrs"), sym("noguard")]],
+      [sym("no-nan-sb"), [[sym("hn"), sym("val")]], [sym("i64")], [sym("attrs"), sym("noguard")]],
+      [
+        sym("hnode-eq"),
+        [
+          [sym("hn1"), sym("val")],
+          [sym("hn2"), sym("val")],
+          [sym("rem"), sym("i64")],
+          [sym("slim"), sym("i64")]
+        ],
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [
+        sym("hnode-eq-sb"),
+        [
+          [sym("hn1"), sym("val")],
+          [sym("hn2"), sym("val")],
+          [sym("rem"), sym("i64")],
+          [sym("slim"), sym("i64")]
+        ],
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [
+        sym("map-raw"),
+        [[sym("m"), sym("val")], [sym("k"), sym("val")]],
+        [sym("val")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [
+        sym("map-chk"),
+        [[sym("m"), sym("val")], [sym("k"), sym("val")]],
+        [sym("val")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [
+        sym("map-sym"),
+        [[sym("m"), sym("val")], [sym("k"), sym("val")]],
+        [sym("val")],
+        [sym("attrs"), sym("noguard")]
+      ],
+      [
+        sym("map-id-sub"),
+        [[sym("node"), sym("val")], [sym("k"), sym("val")], [sym("h0"), sym("i64")]],
+        [sym("val")],
+        [sym("attrs"), sym("noguard")]
+      ]
+    ],
+    new Map()
+  );
+}
+
+/** Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand. */
+export function xaAirRtW1dHamtATmplsCtx(): unknown {
+  const fg = xaAirRtW1dHamtAFrags();
+  const fk = head(fg);
+  const fv = [tail(fg)];
+  const t0 = xaAirRtW1dConcat([xaAirRtW1dHamtATmpls1(), xaAirRtW1dHamtATmpls2()]);
+  const t1 = head(xaAirRtSubRows(t0, fk, fv, null));
+  const tmpls = head(xaAirRtSubRows(t1, fk, fv, null));
+  return [xaAirRtW1nIndexTmpls(tmpls, new Map()), fk, fv];
+}
+
+/** Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup). */
+export function xaAirRtW1dHamtAExpandOne(it: unknown, ctx: unknown, isP03: unknown): unknown {
+  const it1 = (al_truthy(isP03) ? head(xaAirRtSubRows(it, nth(1n, ctx), nth(2n, ctx), null)) : it);
+  if (al_eq(nth(3n, it1), sym("->"))) {
+    return it1;
+  } else {
+    const e = ((nth(0n, ctx)).get(nth(2n, it1)) ?? null);
+    if ((e === null)) {
+      throw new Error("xa-air-rt-w1d-hamt-a-find: unknown template");
+    }
+    return head(xaAirRtSubRows(nth(2n, e), nth(1n, e), [cons(nth(1n, it1), tail(tail(tail(it1))))], null));
+  }
+}
+
 /** Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded). */
 export function xaAirRtW1dHamtARoutines(): unknown {
   return xaAirRtW1dHamtAWith(xaAirRtW1nExpandList(xaAirRtW1dHamtPart01(), null, xaAirRtW1nStmpl(), null), xaAirRtW1nExpandList(xaAirRtW1dHamtPart16(), null, xaAirRtW1nStmpl(), null));
 }
 
-/** Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable. */
+/** Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy. */
 export function xaAirRtW1dHamtARoutinesLazy(): unknown {
-  return xaAirRtW1dHamtAWith(xaAirRtW1nLazyList(xaAirRtW1dHamtPart01(), sym("w2p"), null, null), xaAirRtW1nLazyList(xaAirRtW1dHamtPart16(), sym("w2p"), null, null));
+  const hm = xaAirRtW1dHamtAHdrMap();
+  return xaAirRtW1dConcat(
+    [
+      xaAirRtW1nLazyList(xaAirRtW1dHamtPart01(), sym("w2p"), null, null),
+      [xaAirRtW1dHashDForm(), xaAirRtW1dHashDPackForm()],
+      xaAirRtW1nLazyTmplParts([xaAirRtW1dHamtPart02()], null, sym("hamt-a"), hm, null),
+      xaAirRtW1nLazyTmplParts([xaAirRtW1dHamtPart03()], null, sym("hamt-a3"), null, null),
+      xaAirRtW1nLazyTmplParts(
+        [
+          xaAirRtW1dHamtPart05(),
+          xaAirRtW1dHamtPart06(),
+          xaAirRtW1dHamtPart08(),
+          xaAirRtW1dHamtPart11(),
+          xaAirRtW1dHamtPart12()
+        ],
+        null,
+        sym("hamt-a"),
+        hm,
+        null
+      ),
+      xaAirRtW1nLazyList(xaAirRtW1dHamtPart16(), sym("w2p"), null, null)
+    ]
+  );
 }
 
 /** Pure 4-arg `(ext-bytes-f32-beam-search q eb meta s)` copying & FBIP in-place builtin entrypoints. */

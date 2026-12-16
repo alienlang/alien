@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1110,39 +1110,147 @@ pub fn xa_air_rt_w1n_lazy_list(rs: Val, kind: Val, ntbl: Val, acc: Val) -> Val {
     xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
 }
 
-/// Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
-/// Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+/// Index an alist of `(key ...)` template entries into an expected O(1) symbol-keyed map.
+pub fn xa_air_rt_w1n_index_tmpls(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        xa_air_rt_w1n_index_tmpls(tail(xs), map_put(m, head(head(xs)), head(xs)))
+    }
+}
+
+/// Build a lazy routine shell preserving exact `params`, `rets`, and optional `(attrs ...)`.
+// local
+fn xa_air_rt_w1n_make_shell(nm: Val, params: Val, rets: Val, attrs: Val, kind: Val, it: Val) -> Val {
+    let tag = vec![sym("xa-lazy-rt"), kind, it];
+    if attrs.is_none() {
+        vec![sym("routine"), nm, params, sym("->"), rets, tag]
+    } else {
+        vec![sym("routine"), nm, params, sym("->"), rets, attrs, tag]
+    }
+}
+
+/// Public helper wrapping template-based routine parts (hamt-a, hamt-b, pvec) as lazy AIR shells
+/// with exact `(params -> rets)` and `(attrs ...)` preserved from `hdr-m` (or from `it` when `hdr-m` is nil).
+pub fn xa_air_rt_w1n_lazy_tmpl_parts(parts: Val, items: Val, kind: Val, hdr_m: Val, acc: Val) -> Val {
+    if (!items.is_none()) {
+        let it = head(items);
+        let r = if al_eq(nth(3, it), sym("->")) {
+            if hdr_m.is_none() {
+                {
+                    let r5 = tail(tail(tail(tail(tail(it)))));
+                    let at = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+                        head(r5)
+                    } else {
+                        None
+                    };
+                    xa_air_rt_w1n_make_shell(nth(1, it), nth(2, it), nth(4, it), at, kind, it)
+                }
+            } else {
+                it
+            }
+        } else {
+            {
+                let h = hdr_m.get(nth(2, it));
+                let _ = if h.is_none() {
+                    panic!("{}", "xa-air-rt-w1n-lazy-tmpl-parts: unknown template")
+                } else {
+                    None
+                };
+                let p0 = nth(1, h);
+                let ps = (if al_eq(p0, sym("arg0")) { nth(3, it) } else { (if (pairp(p0) && al_eq(head(p0), sym("app-p3"))) { append(tail(p0), vec![nth(3, it)]) } else { (if (pairp(p0) && al_eq(head(p0), sym("app-ev"))) { append(tail(p0), vec![vec![nth(3, it), sym("val")]]) } else { p0 }) }) });
+                xa_air_rt_w1n_make_shell(nth(1, it), ps, nth(2, h), nth(3, h), kind, it)
+            }
+        };
+        xa_air_rt_w1n_lazy_tmpl_parts(parts, tail(items), kind, hdr_m, cons(r, acc))
+    } else if parts.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1n_lazy_tmpl_parts(tail(parts), head(parts), kind, hdr_m, acc)
+    }
+}
+
+/// Expand a single `(xa-lazy-rt kind it)` for `$x*` / `ffi` kinds with expected O(1) map cache (zero hit pair allocs).
+// local
+fn xa_air_rt_w1n_expand_x_cached(kind: Val, it: Val, cm: Val) -> Val {
+    let s0 = cm.get("smap");
+    let smap1 = (if s0.is_none() { xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) } else { s0 });
+    let cm1 = (if s0.is_none() { map_put(cm, "smap", smap1) } else { cm });
+    let src = (if al_eq(kind, sym("ffi")) { xa_air_rt_pal_ffi_expand(it) } else { it });
+    if al_eq(kind, sym("w1n")) {
+        let v0 = cm1.get("w1n");
+        if v0.is_none() {
+            let v1 = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), HashMap::new());
+            cons(xa_air_rt_w1n_expand_one(src, v1, smap1), map_put(cm1, "w1n", v1))
+        } else {
+            cons(xa_air_rt_w1n_expand_one(src, v0, smap1), cm1)
+        }
+    } else if al_eq(kind, sym("w1d")) {
+        let v0 = cm1.get("w1d");
+        if v0.is_none() {
+            let v1 = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), HashMap::new());
+            cons(xa_air_rt_w1n_expand_one(src, v1, smap1), map_put(cm1, "w1d", v1))
+        } else {
+            cons(xa_air_rt_w1n_expand_one(src, v0, smap1), cm1)
+        }
+    } else if (al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) {
+        let v0 = cm1.get("emp");
+        if v0.is_none() {
+            let v1 = HashMap::new();
+            cons(xa_air_rt_w1n_expand_one(src, v1, smap1), map_put(cm1, "emp", v1))
+        } else {
+            cons(xa_air_rt_w1n_expand_one(src, v0, smap1), cm1)
+        }
+    } else {
+        panic!("{}", "xa-air-rt-w1n: unknown lazy routine kind");
+    }
+}
+
+/// Expand a single (xa-lazy-rt kind it) marker with an immutable map cache.
+/// Returns `(expanded-form . updated-cache)`, indexing each lookup table at most once (zero throwaway pairs on hits).
 pub fn xa_air_rt_w1n_expand_lazy_tag_cached(ltag: Val, cache: Val) -> Val {
     let kind = head(tail(ltag));
     let it = head(tail(tail(ltag)));
-    let smap0 = (if cache.is_none() { None } else { head(cache) });
-    let w1n0 = (if cache.is_none() { None } else { head(tail(cache)) });
-    let w1d0 = (if cache.is_none() { None } else { head(tail(tail(cache))) });
-    let emp0 = (if cache.is_none() { None } else { head(tail(tail(tail(cache)))) });
-    let w1f0 = (if cache.is_none() { None } else { head(tail(tail(tail(tail(cache))))) });
+    let cm = (if cache.is_none() { HashMap::new() } else { cache });
     if al_eq(kind, sym("w1f")) {
-        let w1f1 = (if w1f0.is_none() { xa_air_rt_w1f_tmpls() } else { w1f0 });
-        cons(xa_air_rt_w1f_expand_one(it, w1f1), vec![smap0, w1n0, w1d0, emp0, w1f1])
+        let v0 = cm.get("w1f");
+        if v0.is_none() {
+            let v1 = xa_air_rt_w1f_tmpls();
+            cons(xa_air_rt_w1f_expand_one(it, v1), map_put(cm, "w1f", v1))
+        } else {
+            cons(xa_air_rt_w1f_expand_one(it, v0), cm)
+        }
+    } else if (al_eq(kind, sym("hamt-a")) || al_eq(kind, sym("hamt-a3"))) {
+        let v0 = cm.get("hamt-a");
+        let p3 = al_eq(kind, sym("hamt-a3"));
+        if v0.is_none() {
+            let v1 = xa_air_rt_w1d_hamt_a_tmpls_ctx();
+            cons(xa_air_rt_w1d_hamt_a_expand_one(it, v1, p3), map_put(cm, "hamt-a", v1))
+        } else {
+            cons(xa_air_rt_w1d_hamt_a_expand_one(it, v0, p3), cm)
+        }
+    } else if al_eq(kind, sym("hamt-b")) {
+        let v0 = cm.get("hamt-b");
+        if v0.is_none() {
+            let v1 = xa_air_rt_w1d_hamt_b_tmpls();
+            cons(xa_air_rt_w1d_hamt_b_expand_one(it, v1), map_put(cm, "hamt-b", v1))
+        } else {
+            cons(xa_air_rt_w1d_hamt_b_expand_one(it, v0), cm)
+        }
+    } else if al_eq(kind, sym("pvec")) {
+        let v0 = cm.get("pvec");
+        if v0.is_none() {
+            let v1 = xa_air_rt_w1d_pvec_tmpls();
+            cons(xa_air_rt_w1d_pvec_expand_one(it, v1), map_put(cm, "pvec", v1))
+        } else {
+            cons(xa_air_rt_w1d_pvec_expand_one(it, v0), cm)
+        }
+    } else if al_eq(kind, sym("parse-one")) {
+        cons(head(xa_std_parse_lisp(it)), cm)
+    } else if al_eq(kind, sym("x64-ew")) {
+        cons(xa_air_rt_w1d_x64_ew_expand_one(it), cm)
     } else {
-        let smap1 = (if smap0.is_none() { xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) } else { smap0 });
-        let w1n1 = if (al_eq(kind, sym("w1n")) && w1n0.is_none()) {
-            xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), HashMap::new())
-        } else {
-            w1n0
-        };
-        let w1d1 = if (al_eq(kind, sym("w1d")) && w1d0.is_none()) {
-            xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), HashMap::new())
-        } else {
-            w1d0
-        };
-        let emp1 = if ((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) && emp0.is_none()) {
-            HashMap::new()
-        } else {
-            emp0
-        };
-        let nvec = (if al_eq(kind, sym("w1n")) { w1n1 } else { (if al_eq(kind, sym("w1d")) { w1d1 } else { (if (al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) { emp1 } else { panic!("{}", "xa-air-rt-w1n: unknown lazy routine kind") }) }) });
-        let src = (if al_eq(kind, sym("ffi")) { xa_air_rt_pal_ffi_expand(it) } else { it });
-        cons(xa_air_rt_w1n_expand_one(src, nvec, smap1), vec![smap1, w1n1, w1d1, emp1, w1f0])
+        xa_air_rt_w1n_expand_x_cached(kind, it, cm)
     }
 }
 

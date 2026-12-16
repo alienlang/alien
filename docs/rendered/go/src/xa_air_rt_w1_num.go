@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1214,37 +1214,147 @@ func xaAirRtW1nLazyList(rs any, kind any, ntbl any, acc any) any {
 	return xaAirRtW1nLazyLoop(rs, kind, nvec, acc)
 }
 
-// Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
-// Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+// Index an alist of `(key ...)` template entries into an expected O(1) symbol-keyed map.
+func xaAirRtW1nIndexTmpls(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		return xaAirRtW1nIndexTmpls(alTail(xs), alPut(m, alHead(alHead(xs)), alHead(xs)))
+	}
+}
+
+// Build a lazy routine shell preserving exact `params`, `rets`, and optional `(attrs ...)`.
+// local
+func xaAirRtW1nMakeShell(nm any, params any, rets any, attrs any, kind any, it any) any {
+	tag := []any{alSym("xa-lazy-rt"), kind, it}
+	if (attrs == nil) {
+		return []any{alSym("routine"), nm, params, alSym("->"), rets, tag}
+	} else {
+		return []any{alSym("routine"), nm, params, alSym("->"), rets, attrs, tag}
+	}
+}
+
+// Public helper wrapping template-based routine parts (hamt-a, hamt-b, pvec) as lazy AIR shells
+// with exact `(params -> rets)` and `(attrs ...)` preserved from `hdr-m` (or from `it` when `hdr-m` is nil).
+func xaAirRtW1nLazyTmplParts(parts any, items any, kind any, hdrM any, acc any) any {
+	if (!(items == nil)) {
+		it := alHead(items)
+		r := func() any {
+			if alEq(nth(3, it), alSym("->")) {
+				if (hdrM == nil) {
+					r5 := alTail(alTail(alTail(alTail(alTail(it)))))
+					at := func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alHead(r5) }; return nil }()
+					return xaAirRtW1nMakeShell(nth(1, it), nth(2, it), nth(4, it), at, kind, it)
+				} else {
+					return it
+				}
+			} else {
+				h := alGet(hdrM, nth(2, it))
+				_ = func() any { if (h == nil) { return func() any { panic("xa-air-rt-w1n-lazy-tmpl-parts: unknown template") }() }; return nil }()
+				p0 := nth(1, h)
+				ps := func() any {
+					if alEq(p0, alSym("arg0")) {
+						return nth(3, it)
+					} else if (pairp(p0) && alEq(alHead(p0), alSym("app-p3"))) {
+						return append(alTail(p0), []any{nth(3, it)})
+					} else if (pairp(p0) && alEq(alHead(p0), alSym("app-ev"))) {
+						return append(alTail(p0), []any{[]any{nth(3, it), alSym("val")}})
+					} else {
+						return p0
+					}
+				}()
+				return xaAirRtW1nMakeShell(nth(1, it), ps, nth(2, h), nth(3, h), kind, it)
+			}
+		}()
+		return xaAirRtW1nLazyTmplParts(parts, alTail(items), kind, hdrM, alCons(r, acc))
+	} else if (parts == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtW1nLazyTmplParts(alTail(parts), alHead(parts), kind, hdrM, acc)
+	}
+}
+
+// Expand a single `(xa-lazy-rt kind it)` for `$x*` / `ffi` kinds with expected O(1) map cache (zero hit pair allocs).
+// local
+func xaAirRtW1nExpandXCached(kind any, it any, cm any) any {
+	s0 := alGet(cm, "smap")
+	smap1 := func() any { if (s0 == nil) { return xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) }; return s0 }()
+	cm1 := func() any { if (s0 == nil) { return alPut(cm, "smap", smap1) }; return cm }()
+	src := func() any { if alEq(kind, alSym("ffi")) { return xaAirRtPalFfiExpand(it) }; return it }()
+	if alEq(kind, alSym("w1n")) {
+		v0 := alGet(cm1, "w1n")
+		if (v0 == nil) {
+			v1 := xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{})
+			return alCons(xaAirRtW1nExpandOne(src, v1, smap1), alPut(cm1, "w1n", v1))
+		} else {
+			return alCons(xaAirRtW1nExpandOne(src, v0, smap1), cm1)
+		}
+	} else if alEq(kind, alSym("w1d")) {
+		v0 := alGet(cm1, "w1d")
+		if (v0 == nil) {
+			v1 := xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), map[any]any{})
+			return alCons(xaAirRtW1nExpandOne(src, v1, smap1), alPut(cm1, "w1d", v1))
+		} else {
+			return alCons(xaAirRtW1nExpandOne(src, v0, smap1), cm1)
+		}
+	} else if (alEq(kind, alSym("w2p")) || alEq(kind, alSym("ffi"))) {
+		v0 := alGet(cm1, "emp")
+		if (v0 == nil) {
+			v1 := map[any]any{}
+			return alCons(xaAirRtW1nExpandOne(src, v1, smap1), alPut(cm1, "emp", v1))
+		} else {
+			return alCons(xaAirRtW1nExpandOne(src, v0, smap1), cm1)
+		}
+	} else {
+		panic("xa-air-rt-w1n: unknown lazy routine kind")
+	}
+}
+
+// Expand a single (xa-lazy-rt kind it) marker with an immutable map cache.
+// Returns `(expanded-form . updated-cache)`, indexing each lookup table at most once (zero throwaway pairs on hits).
 func xaAirRtW1nExpandLazyTagCached(ltag any, cache any) any {
 	kind := alHead(alTail(ltag))
 	it := alHead(alTail(alTail(ltag)))
-	smap0 := func() any { if (cache == nil) { return nil }; return alHead(cache) }()
-	w1n0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(cache)) }()
-	w1d0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(cache))) }()
-	emp0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(alTail(cache)))) }()
-	w1f0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(alTail(alTail(cache))))) }()
+	cm := func() any { if (cache == nil) { return map[any]any{} }; return cache }()
 	if alEq(kind, alSym("w1f")) {
-		w1f1 := func() any { if (w1f0 == nil) { return xaAirRtW1fTmpls() }; return w1f0 }()
-		return alCons(xaAirRtW1fExpandOne(it, w1f1), []any{smap0, w1n0, w1d0, emp0, w1f1})
+		v0 := alGet(cm, "w1f")
+		if (v0 == nil) {
+			v1 := xaAirRtW1fTmpls()
+			return alCons(xaAirRtW1fExpandOne(it, v1), alPut(cm, "w1f", v1))
+		} else {
+			return alCons(xaAirRtW1fExpandOne(it, v0), cm)
+		}
+	} else if (alEq(kind, alSym("hamt-a")) || alEq(kind, alSym("hamt-a3"))) {
+		v0 := alGet(cm, "hamt-a")
+		p3 := alEq(kind, alSym("hamt-a3"))
+		if (v0 == nil) {
+			v1 := xaAirRtW1dHamtATmplsCtx()
+			return alCons(xaAirRtW1dHamtAExpandOne(it, v1, p3), alPut(cm, "hamt-a", v1))
+		} else {
+			return alCons(xaAirRtW1dHamtAExpandOne(it, v0, p3), cm)
+		}
+	} else if alEq(kind, alSym("hamt-b")) {
+		v0 := alGet(cm, "hamt-b")
+		if (v0 == nil) {
+			v1 := xaAirRtW1dHamtBTmpls()
+			return alCons(xaAirRtW1dHamtBExpandOne(it, v1), alPut(cm, "hamt-b", v1))
+		} else {
+			return alCons(xaAirRtW1dHamtBExpandOne(it, v0), cm)
+		}
+	} else if alEq(kind, alSym("pvec")) {
+		v0 := alGet(cm, "pvec")
+		if (v0 == nil) {
+			v1 := xaAirRtW1dPvecTmpls()
+			return alCons(xaAirRtW1dPvecExpandOne(it, v1), alPut(cm, "pvec", v1))
+		} else {
+			return alCons(xaAirRtW1dPvecExpandOne(it, v0), cm)
+		}
+	} else if alEq(kind, alSym("parse-one")) {
+		return alCons(alHead(xaStdParseLisp(it)), cm)
+	} else if alEq(kind, alSym("x64-ew")) {
+		return alCons(xaAirRtW1dX64EwExpandOne(it), cm)
 	} else {
-		smap1 := func() any { if (smap0 == nil) { return xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) }; return smap0 }()
-		w1n1 := func() any { if (alEq(kind, alSym("w1n")) && (w1n0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{}) }; return w1n0 }()
-		w1d1 := func() any { if (alEq(kind, alSym("w1d")) && (w1d0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), map[any]any{}) }; return w1d0 }()
-		emp1 := func() any { if ((alEq(kind, alSym("w2p")) || alEq(kind, alSym("ffi"))) && (emp0 == nil)) { return map[any]any{} }; return emp0 }()
-		nvec := func() any {
-			if alEq(kind, alSym("w1n")) {
-				return w1n1
-			} else if alEq(kind, alSym("w1d")) {
-				return w1d1
-			} else if (alEq(kind, alSym("w2p")) || alEq(kind, alSym("ffi"))) {
-				return emp1
-			} else {
-				panic("xa-air-rt-w1n: unknown lazy routine kind")
-			}
-		}()
-		src := func() any { if alEq(kind, alSym("ffi")) { return xaAirRtPalFfiExpand(it) }; return it }()
-		return alCons(xaAirRtW1nExpandOne(src, nvec, smap1), []any{smap1, w1n1, w1d1, emp1, w1f0})
+		return xaAirRtW1nExpandXCached(kind, it, cm)
 	}
 }
 

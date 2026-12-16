@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2232,113 +2232,311 @@ function xaAirRtW1dX64SubstWalk(stk, from, to_2) {
   }
 }
 
-/**
- * Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) behind the f64/f32/i32 vector add/mul/
- * scale lane routines.
- */
-function xaAirRtW1dX64EwRoutines() {
+/** Static parameter specs for the 12 generated x86-64 elementwise SIMD kernels. */
+// local
+function xaAirRtW1dX64EwSpecs() {
   return [
-    xaAirRtW1dX64EwRoutine("rt_w1x_f64_add_avx", sym("vadd"), [sym("vec"), sym("f64"), 4n], 32n, 4n, 2n, 3n, 8n, null, [
-      sym("store"),
-      sym("f64"),
-      sym("d"),
-      0n,
-      [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f64_add_sse", sym("vadd"), [sym("vec"), sym("f64"), 2n], 16n, 3n, 1n, 1n, 8n, null, [
-      sym("store"),
-      sym("f64"),
-      sym("d"),
-      0n,
-      [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f64_mul_avx", sym("vmul"), [sym("vec"), sym("f64"), 4n], 32n, 4n, 2n, 3n, 8n, null, [
-      sym("store"),
-      sym("f64"),
-      sym("d"),
-      0n,
-      [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f64_mul_sse", sym("vmul"), [sym("vec"), sym("f64"), 2n], 16n, 3n, 1n, 1n, 8n, null, [
-      sym("store"),
-      sym("f64"),
-      sym("d"),
-      0n,
-      [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f64_scale_avx", sym("vmul"), [sym("vec"), sym("f64"), 4n], 32n, 4n, 2n, 3n, 8n, sym("sc"), [
-      sym("store"),
-      sym("f64"),
-      sym("d"),
-      0n,
-      [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], sym("sc")]
-    ], null),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f64_scale_sse", sym("vmul"), [sym("vec"), sym("f64"), 2n], 16n, 3n, 1n, 1n, 8n, sym("sc"), [
-      sym("store"),
-      sym("f64"),
-      sym("d"),
-      0n,
-      [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], sym("sc")]
-    ], null),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f32_add_avx", sym("vadd"), [sym("vec"), sym("f32"), 8n], 32n, 5n, 3n, 7n, 4n, null, [
-      sym("store"),
-      sym("f32"),
-      sym("d"),
-      0n,
-      [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("load"), sym("f32"), sym("y"), 0n]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f32_add_sse", sym("vadd"), [sym("vec"), sym("f32"), 4n], 16n, 4n, 2n, 3n, 4n, null, [
-      sym("store"),
-      sym("f32"),
-      sym("d"),
-      0n,
-      [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("load"), sym("f32"), sym("y"), 0n]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f32_scale_avx", sym("vmul"), [sym("vec"), sym("f32"), 8n], 32n, 5n, 3n, 7n, 4n, [sym("f64->f32"), sym("sc")], [
-      sym("store"),
-      sym("f32"),
-      sym("d"),
-      0n,
-      [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("f64->f32"), sym("sc")]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_f32_scale_sse", sym("vmul"), [sym("vec"), sym("f32"), 4n], 16n, 4n, 2n, 3n, 4n, [sym("f64->f32"), sym("sc")], [
-      sym("store"),
-      sym("f32"),
-      sym("d"),
-      0n,
-      [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("f64->f32"), sym("sc")]]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_i32_add_avx", sym("vadd"), [sym("vec"), sym("i32"), 8n], 32n, 5n, 3n, 7n, 4n, null, [
-      sym("store"),
-      sym("i32"),
-      sym("d"),
-      0n,
+    [
+      "rt_w1x_f64_add_avx",
+      sym("vadd"),
+      [sym("vec"), sym("f64"), 4n],
+      32n,
+      4n,
+      2n,
+      3n,
+      8n,
+      null,
       [
-        sym("trunc"),
-        sym("i32"),
-        [
-          sym("+"),
-          [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0n]],
-          [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0n]]
-        ]
-      ]
-    ], true),
-    xaAirRtW1dX64EwRoutine("rt_w1x_i32_add_sse", sym("vadd"), [sym("vec"), sym("i32"), 4n], 16n, 4n, 2n, 3n, 4n, null, [
-      sym("store"),
-      sym("i32"),
-      sym("d"),
-      0n,
+        sym("store"),
+        sym("f64"),
+        sym("d"),
+        0n,
+        [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f64_add_sse",
+      sym("vadd"),
+      [sym("vec"), sym("f64"), 2n],
+      16n,
+      3n,
+      1n,
+      1n,
+      8n,
+      null,
       [
-        sym("trunc"),
+        sym("store"),
+        sym("f64"),
+        sym("d"),
+        0n,
+        [sym("fadd"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f64_mul_avx",
+      sym("vmul"),
+      [sym("vec"), sym("f64"), 4n],
+      32n,
+      4n,
+      2n,
+      3n,
+      8n,
+      null,
+      [
+        sym("store"),
+        sym("f64"),
+        sym("d"),
+        0n,
+        [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f64_mul_sse",
+      sym("vmul"),
+      [sym("vec"), sym("f64"), 2n],
+      16n,
+      3n,
+      1n,
+      1n,
+      8n,
+      null,
+      [
+        sym("store"),
+        sym("f64"),
+        sym("d"),
+        0n,
+        [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], [sym("load"), sym("f64"), sym("y"), 0n]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f64_scale_avx",
+      sym("vmul"),
+      [sym("vec"), sym("f64"), 4n],
+      32n,
+      4n,
+      2n,
+      3n,
+      8n,
+      sym("sc"),
+      [
+        sym("store"),
+        sym("f64"),
+        sym("d"),
+        0n,
+        [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], sym("sc")]
+      ],
+      null
+    ],
+    [
+      "rt_w1x_f64_scale_sse",
+      sym("vmul"),
+      [sym("vec"), sym("f64"), 2n],
+      16n,
+      3n,
+      1n,
+      1n,
+      8n,
+      sym("sc"),
+      [
+        sym("store"),
+        sym("f64"),
+        sym("d"),
+        0n,
+        [sym("fmul"), [sym("load"), sym("f64"), sym("x"), 0n], sym("sc")]
+      ],
+      null
+    ],
+    [
+      "rt_w1x_f32_add_avx",
+      sym("vadd"),
+      [sym("vec"), sym("f32"), 8n],
+      32n,
+      5n,
+      3n,
+      7n,
+      4n,
+      null,
+      [
+        sym("store"),
+        sym("f32"),
+        sym("d"),
+        0n,
+        [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("load"), sym("f32"), sym("y"), 0n]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f32_add_sse",
+      sym("vadd"),
+      [sym("vec"), sym("f32"), 4n],
+      16n,
+      4n,
+      2n,
+      3n,
+      4n,
+      null,
+      [
+        sym("store"),
+        sym("f32"),
+        sym("d"),
+        0n,
+        [sym("f32-add"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("load"), sym("f32"), sym("y"), 0n]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f32_scale_avx",
+      sym("vmul"),
+      [sym("vec"), sym("f32"), 8n],
+      32n,
+      5n,
+      3n,
+      7n,
+      4n,
+      [sym("f64->f32"), sym("sc")],
+      [
+        sym("store"),
+        sym("f32"),
+        sym("d"),
+        0n,
+        [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("f64->f32"), sym("sc")]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_f32_scale_sse",
+      sym("vmul"),
+      [sym("vec"), sym("f32"), 4n],
+      16n,
+      4n,
+      2n,
+      3n,
+      4n,
+      [sym("f64->f32"), sym("sc")],
+      [
+        sym("store"),
+        sym("f32"),
+        sym("d"),
+        0n,
+        [sym("f32-mul"), [sym("load"), sym("f32"), sym("x"), 0n], [sym("f64->f32"), sym("sc")]]
+      ],
+      true
+    ],
+    [
+      "rt_w1x_i32_add_avx",
+      sym("vadd"),
+      [sym("vec"), sym("i32"), 8n],
+      32n,
+      5n,
+      3n,
+      7n,
+      4n,
+      null,
+      [
+        sym("store"),
         sym("i32"),
+        sym("d"),
+        0n,
         [
-          sym("+"),
-          [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0n]],
-          [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0n]]
+          sym("trunc"),
+          sym("i32"),
+          [
+            sym("+"),
+            [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0n]],
+            [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0n]]
+          ]
         ]
-      ]
-    ], true)
+      ],
+      true
+    ],
+    [
+      "rt_w1x_i32_add_sse",
+      sym("vadd"),
+      [sym("vec"), sym("i32"), 4n],
+      16n,
+      4n,
+      2n,
+      3n,
+      4n,
+      null,
+      [
+        sym("store"),
+        sym("i32"),
+        sym("d"),
+        0n,
+        [
+          sym("trunc"),
+          sym("i32"),
+          [
+            sym("+"),
+            [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("x"), 0n]],
+            [sym("sext"), sym("i64"), [sym("load"), sym("i32"), sym("y"), 0n]]
+          ]
+        ]
+      ],
+      true
+    ]
   ];
+}
+
+/** Public helper expanding one x86-64 elementwise SIMD kernel spec on demand. */
+function xaAirRtW1dX64EwExpandOne(s) {
+  return xaAirRtW1dX64EwRoutine(nth(0n, s), nth(1n, s), nth(2n, s), nth(3n, s), nth(4n, s), nth(5n, s), nth(6n, s), nth(7n, s), nth(8n, s), nth(9n, s), nth(10n, s));
+}
+
+/** Eagerly expand x86-64 elementwise kernel specs into AIR routines. */
+// local
+function xaAirRtW1dX64EwLoop(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1dX64EwLoop(tail(xs), cons(xaAirRtW1dX64EwExpandOne(head(xs)), acc));
+  }
+}
+
+/** Wrap x86-64 elementwise kernel specs as lazy `'x64-ew` routine shells preserving exact ABI headers. */
+// local
+function xaAirRtW1dX64EwLazyLoop(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(xs);
+    const bcast = nth(8n, s);
+    const retRes = nth(10n, s);
+    const basePs = (
+      al_truthy(bcast)
+        ? [[sym("dp"), sym("i64")], [sym("xp"), sym("i64")], [sym("n"), sym("i64")], [sym("sc"), sym("f64")]]
+        : [[sym("dp"), sym("i64")], [sym("xp"), sym("i64")], [sym("yp"), sym("i64")], [sym("n"), sym("i64")]]
+    );
+    const ps = (al_truthy(retRes) ? append(basePs, [[sym("res"), sym("val")]]) : basePs);
+    const rets = (al_truthy(retRes) ? [sym("val")] : null);
+    return xaAirRtW1dX64EwLazyLoop(tail(xs), cons(
+      [
+        sym("routine"),
+        head(s),
+        ps,
+        sym("->"),
+        rets,
+        [sym("attrs"), sym("noguard")],
+        [sym("xa-lazy-rt"), sym("x64-ew"), s]
+      ],
+      acc
+    ));
+  }
+}
+
+/** Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded. */
+function xaAirRtW1dX64EwRoutines() {
+  return xaAirRtW1dX64EwLoop(xaAirRtW1dX64EwSpecs(), null);
+}
+
+/** Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable. */
+function xaAirRtW1dX64EwRoutinesLazy() {
+  return xaAirRtW1dX64EwLazyLoop(xaAirRtW1dX64EwSpecs(), null);
 }
 
 /** Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged. */
@@ -6103,10 +6301,10 @@ function xaAirRtW1dSimdFilterI32b() {
 
 /**
  * Assembles all register-resident SIMD kernels behind the vector, equality, fill, and byte-scan primitives.
- * Raw compacted x64 SIMD tail routines (after share-x64-arms).
+ * Raw compacted x64 SIMD prefix routines before mask-f64 (after share-x64-arms).
  */
 // local
-function xaAirRtW1dX64SimdTailRaw() {
+function xaAirRtW1dX64SimdHeadRaw() {
   return xaAirRtW1dShareX64Arms(xaAirRtW1dA64Shared(), xaAirRtW1dConcat([
     xaAirRtW1dSimdPart0106(),
     xaAirRtW1dSimdPart07(),
@@ -6116,27 +6314,34 @@ function xaAirRtW1dX64SimdTailRaw() {
     xaAirRtW1dSimdPart09(),
     xaAirRtW1dSimdFilterI32(),
     xaAirRtW1dSimdCmpBytes(),
-    xaAirRtW1dSimdFilterI32b(),
-    xaAirRtW1dSimdMaskF64(),
-    xaAirRtW1dSimdExtraA(),
-    xaAirRtW1dSimdExtraB()
+    xaAirRtW1dSimdFilterI32b()
   ]), null);
 }
 
-/** Public export assembling x64 SIMD routines (eagerly expanded). */
-function xaAirRtW1dX64SimdRoutines() {
-  return xaAppendFast(
-    xaAirRtW1dX64EwRoutines(),
-    xaAirRtW1nExpandList(xaAirRtW1dX64SimdTailRaw(), null, xaAirRtW1nStmpl(), null)
-  );
+/** Raw compacted x64 SIMD suffix routines after mask-f64. */
+// local
+function xaAirRtW1dX64SimdExtraRaw() {
+  return xaAppendFast(xaAirRtW1dSimdExtraA(), xaAirRtW1dSimdExtraB());
 }
 
-/** Lazy x64 SIMD routines keeping compacted tail bodies unexpanded until reachable. */
-function xaAirRtW1dX64SimdRoutinesLazy() {
-  return xaAppendFast(
+/** Public export assembling x64 SIMD routines in exact template order (eagerly expanded). */
+function xaAirRtW1dX64SimdRoutines() {
+  return xaAirRtW1dConcat([
     xaAirRtW1dX64EwRoutines(),
-    xaAirRtW1nLazyList(xaAirRtW1dX64SimdTailRaw(), sym("w2p"), null, null)
-  );
+    xaAirRtW1nExpandList(xaAirRtW1dX64SimdHeadRaw(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtW1dSimdMaskF64(),
+    xaAirRtW1nExpandList(xaAirRtW1dX64SimdExtraRaw(), null, xaAirRtW1nStmpl(), null)
+  ]);
+}
+
+/** Lazy x64 SIMD routines keeping ew, head, mask-f64, and extra bodies unexpanded until reachable (exact order). */
+function xaAirRtW1dX64SimdRoutinesLazy() {
+  return xaAirRtW1dConcat([
+    xaAirRtW1dX64EwRoutinesLazy(),
+    xaAirRtW1nLazyList(xaAirRtW1dX64SimdHeadRaw(), sym("w2p"), null, null),
+    xaAirRtW1nLazyList(xaAirRtW1dSimdMaskF64Raw(), sym("w1d"), xaAirRtW1dBytesNtbl(), null),
+    xaAirRtW1nLazyList(xaAirRtW1dX64SimdExtraRaw(), sym("w2p"), null, null)
+  ]);
 }
 
 /** Maps f64 symbol `v` to its signed-orderable raw bit representation (NaN last). */
@@ -7231,13 +7436,13 @@ function xaAirRtW1dBeamWith(brRs, bsRs, csRs) {
 
 /** Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups. */
 // local
-function xaAirRtW1dRoutinesWith(hlpRs, mapRs, sliceRs, vecRs, u82dRs, simdRs, bytesRs, beamRs, cryptoRs, aeadRs) {
+function xaAirRtW1dRoutinesWith(hlpRs, mapRs, sliceRs, vecRs, pvecRs, u82dRs, simdRs, bytesRs, beamRs, cryptoRs, aeadRs) {
   const __th_1 = hlpRs;
   const __th_2 = xaAppendFast(mapRs, __th_1);
   const __th_3 = xaAppendFast(sliceRs, __th_2);
   const __th_4 = xaAppendFast(vecRs, __th_3);
   const __th_5 = xaAppendFast(xaAirRtW1dStrbufFreezeRoutines(), __th_4);
-  const __th_6 = xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5);
+  const __th_6 = xaAppendFast(pvecRs, __th_5);
   const __th_7 = xaAppendFast(u82dRs, __th_6);
   const __th_8 = xaAppendFast(simdRs, __th_7);
   const __th_9 = xaAppendFast(bytesRs, __th_8);
@@ -7261,11 +7466,11 @@ function xaAirRtW1dRoutinesWith(hlpRs, mapRs, sliceRs, vecRs, u82dRs, simdRs, by
 
 /** Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering. */
 function xaAirRtW1dRoutines() {
-  return xaAirRtW1dRoutinesWith(xaAirRtW1dHelperRoutines(), xaAirRtW1dMapRoutines(), xaAirRtW1dSliceRoutines(), xaAirRtW1dVecMakeRoutines(), xaAirRtW1dU82dRoutines(), xaAirRtW1dX64SimdRoutines(), xaAirRtW1dBytesRoutines(), xaAirRtW1dBeamWith(xaAirRtW1nExpandList(xaAirRtW1dBeamRun(), null, xaAirRtW1nStmpl(), null), xaAirRtW1dBeamSearchRoutines(), xaAirRtW1dCodeScanRoutines()), xaAirRtW1dCryptoRoutines(), xaAirRtW1dAeadRoutines());
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dHelperRoutines(), xaAirRtW1dMapRoutines(), xaAirRtW1dSliceRoutines(), xaAirRtW1dVecMakeRoutines(), xaAirRtW1dPvecRoutines(), xaAirRtW1dU82dRoutines(), xaAirRtW1dX64SimdRoutines(), xaAirRtW1dBytesRoutines(), xaAirRtW1dBeamWith(xaAirRtW1nExpandList(xaAirRtW1dBeamRun(), null, xaAirRtW1nStmpl(), null), xaAirRtW1dBeamSearchRoutines(), xaAirRtW1dCodeScanRoutines()), xaAirRtW1dCryptoRoutines(), xaAirRtW1dAeadRoutines());
 }
 
 /** Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable. */
 function xaAirRtW1dRoutinesLazy() {
-  return xaAirRtW1dRoutinesWith(xaAirRtW1dHelperRoutinesLazy(), xaAirRtW1dMapRoutinesLazy(), xaAirRtW1dSliceRoutinesLazy(), xaAirRtW1dVecMakeRoutinesLazy(), xaAirRtW1dU82dRoutinesLazy(), xaAirRtW1dX64SimdRoutinesLazy(), xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dBeamWith(xaAirRtW1nLazyList(xaAirRtW1dBeamRun(), sym("w2p"), null, null), xaAirRtW1dBeamSearchRoutinesLazy(), xaAirRtW1dCodeScanRoutinesLazy()), xaAirRtW1dCryptoRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy());
+  return xaAirRtW1dRoutinesWith(xaAirRtW1dHelperRoutinesLazy(), xaAirRtW1dMapRoutinesLazy(), xaAirRtW1dSliceRoutinesLazy(), xaAirRtW1dVecMakeRoutinesLazy(), xaAirRtW1dPvecRoutinesLazy(), xaAirRtW1dU82dRoutinesLazy(), xaAirRtW1dX64SimdRoutinesLazy(), xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dBeamWith(xaAirRtW1nLazyList(xaAirRtW1dBeamRun(), sym("w2p"), null, null), xaAirRtW1dBeamSearchRoutinesLazy(), xaAirRtW1dCodeScanRoutinesLazy()), xaAirRtW1dCryptoRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy());
 }
 

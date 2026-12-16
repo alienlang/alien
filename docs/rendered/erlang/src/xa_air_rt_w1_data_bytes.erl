@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 35 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_f32_red_x64/3, xa_air_rt_w1d_bytes_ntbl/0, xa_air_rt_w1d_simd_mask_f64/0, xa_air_rt_w1d_bytes_routines/0, xa_air_rt_w1d_bytes_routines_lazy/0]).
+-export([xa_air_rt_w1d_f32_red_x64/3, xa_air_rt_w1d_bytes_ntbl/0, xa_air_rt_w1d_simd_mask_f64_raw/0, xa_air_rt_w1d_simd_mask_f64/0, xa_air_rt_w1d_bytes_routines/0, xa_air_rt_w1d_bytes_routines_lazy/0]).
 
 %% Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 %% canonical order (x86-64 form), emitting `vzeroupper` before 128-bit SSE `vadd`/`fadd` to avoid AVX-SSE stalls.
@@ -6866,6 +6866,10 @@ xa_air_rt_w1d_bytes_ntbl() ->
 % local
 xa_air_rt_w1d_bgrp_all() ->
     (xa_air_rt_w1d_bgrp_1() ++ (xa_air_rt_w1d_bgrp_2() ++ (xa_air_rt_w1d_bgrp_3() ++ (xa_air_rt_w1d_bgrp_4() ++ (xa_air_rt_w1d_bgrp_5() ++ (xa_air_rt_w1d_bgrp_6() ++ (xa_air_rt_w1d_bgrp_7() ++ (xa_air_rt_w1d_bgrp_8() ++ (xa_air_rt_w1d_bgrp_9() ++ (xa_air_rt_w1d_bgrp_10() ++ (xa_air_rt_w1d_bgrp_11() ++ (xa_air_rt_w1d_bgrp_12() ++ (xa_air_rt_w1d_bgrp_13() ++ (xa_air_rt_w1d_bgrp_14() ++ (xa_air_rt_w1d_bgrp_15() ++ (xa_air_rt_w1d_bgrp_16() ++ (xa_air_rt_w1d_bgrp_17() ++ (xa_air_rt_w1d_bgrp_18() ++ (xa_air_rt_w1d_bgrp_19() ++ (xa_air_rt_w1d_bgrp_20() ++ (xa_air_rt_w1d_bgrp_21() ++ (xa_air_rt_w1d_bgrp_22() ++ xa_air_rt_w1d_bgrp_23())))))))))))))))))))))).
+
+%% Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy.
+xa_air_rt_w1d_simd_mask_f64_raw() ->
+    xa_air_rt_w1d_mgrp_1().
 
 %% SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
 xa_air_rt_w1d_simd_mask_f64() ->
