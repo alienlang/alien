@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -962,14 +962,33 @@ def xa_air_rt_w1n_lazy_list(rs, kind, ntbl, acc):
     nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
     return xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
 
-# Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
-def xa_air_rt_w1n_expand_lazy_tag(ltag):
+# Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+# Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+def xa_air_rt_w1n_expand_lazy_tag_cached(ltag, cache):
     kind = head(tail(ltag))
     it = head(tail(tail(ltag)))
-    ntbl = (xa_air_rt_w1n_ntbl() if al_eq(kind, sym("w1n")) else (xa_air_rt_w1d_bytes_ntbl() if al_eq(kind, sym("w1d")) else (None if al_eq(kind, sym("w2p")) else raise_err("xa-air-rt-w1n: unknown lazy routine kind"))))
-    nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
-    smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl())
-    return xa_air_rt_w1n_expand_one(it, nvec, smap)
+    smap0 = (None if (cache is None) else head(cache))
+    w1n0 = (None if (cache is None) else head(tail(cache)))
+    w1d0 = (None if (cache is None) else head(tail(tail(cache))))
+    emp0 = (None if (cache is None) else head(tail(tail(tail(cache)))))
+    smap1 = (xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) if (smap0 is None) else smap0)
+    w1n1 = (
+        xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), {})
+        if (al_eq(kind, sym("w1n")) and (w1n0 is None))
+        else w1n0
+    )
+    w1d1 = (
+        xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), {})
+        if (al_eq(kind, sym("w1d")) and (w1d0 is None))
+        else w1d0
+    )
+    emp1 = ({} if (al_eq(kind, sym("w2p")) and (emp0 is None)) else emp0)
+    nvec = (w1n1 if al_eq(kind, sym("w1n")) else (w1d1 if al_eq(kind, sym("w1d")) else (emp1 if al_eq(kind, sym("w2p")) else raise_err("xa-air-rt-w1n: unknown lazy routine kind"))))
+    return cons(xa_air_rt_w1n_expand_one(it, nvec, smap1), [smap1, w1n1, w1d1, emp1])
+
+# Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+def xa_air_rt_w1n_expand_lazy_tag(ltag):
+    return head(xa_air_rt_w1n_expand_lazy_tag_cached(ltag, None))
 
 # Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
 # local
@@ -999,24 +1018,40 @@ def xa_air_rt_w1n_expand_if_lazy(f):
     else:
         return xa_air_rt_w1n_expand_lazy_tag(lt)
 
+# Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
+def xa_air_rt_w1n_expand_lazy_body_cached(b, cache):
+    if (pairp(b) and pairp(head(b)) and al_eq(head(head(b)), sym("xa-lazy-rt"))):
+        res = xa_air_rt_w1n_expand_lazy_tag_cached(head(b), cache)
+        full = head(res)
+        r5 = tail(tail(tail(tail(tail(full)))))
+        return cons(
+            (tail(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else r5),
+            tail(res)
+        )
+    else:
+        return cons(b, cache)
+
 # If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
 def xa_air_rt_w1n_expand_lazy_body(b):
-    if (pairp(b) and pairp(head(b)) and al_eq(head(head(b)), sym("xa-lazy-rt"))):
-        full = xa_air_rt_w1n_expand_lazy_tag(head(b))
-        r5 = tail(tail(tail(tail(tail(full)))))
-        if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))):
-            return tail(r5)
-        else:
-            return r5
-    else:
-        return b
+    return head(xa_air_rt_w1n_expand_lazy_body_cached(b, None))
 
-# Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
-def xa_air_rt_w1n_expand_lazy_forms(fs, acc):
+# Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand.
+# local
+def xa_air_rt_w1n_expand_lazy_forms_loop(fs, acc, cache):
     if (fs is None):
         return reverse(acc)
     else:
-        return xa_air_rt_w1n_expand_lazy_forms(tail(fs), cons(xa_air_rt_w1n_expand_if_lazy(head(fs)), acc))
+        f = head(fs)
+        lt = xa_air_rt_w1n_form_lazy_tag(f)
+        if (lt is None):
+            return xa_air_rt_w1n_expand_lazy_forms_loop(tail(fs), cons(f, acc), cache)
+        else:
+            res = xa_air_rt_w1n_expand_lazy_tag_cached(lt, cache)
+            return xa_air_rt_w1n_expand_lazy_forms_loop(tail(fs), cons(head(res), acc), tail(res))
+
+# Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
+def xa_air_rt_w1n_expand_lazy_forms(fs, acc):
+    return xa_air_rt_w1n_expand_lazy_forms_loop(fs, acc, None)
 
 # Numeric AIR routine/sub-form templates (part 1).
 # local
