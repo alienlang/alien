@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 187 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_a64_csp_origin/3, xav_a64_sa_alloc_clo_arity/4, xav_a64_sa_ind_call_arity/3, xav_a64_sa_cstin_for/3, xav_a64_sa_ataken_put/3, xav_a64_sa_find_k48/4, xav_a64_sa_t5_pred_kind/1, xav_a64_t5_pred_arg_reg/4, xav_a64_load_reads_hi_p/2, xav_a64_word_merge/5, xav_a64_elig_merge/2, xav_a64_word_mark_loop/10, xav_a64_fp_store_op_p/1, xav_a64_step_words/5, xav_a64_sa_acc_ret/11, xav_a64_sa_resolve_tgt/7, xav_a64_del_disc_consts/1, xav_a64_merge_disc_consts/7, xav_a64_inval_disc_consts/5, xav_a64_st_drop_sa_mask/3, xav_a64_sa_disc_fwd/6, xav_a64_sa_disc_clear/5, xav_a64_st_drop_slot_from_ld/5, xav_a64_consts_slot_inval/3, xav_a64_step_consts_extra/7, xav_a64_sa_ins_blk/2, xav_a64_tcm_nt5_p/2, xav_a64_tcm_set_nt5/3, xav_a64_tcm_join/2, xav_a64_sa_movk_spoff/3, xav_a64_sa_csel_tcm/11, xav_a64_sa_alu1_tcm/7, xav_a64_sa_alu1_spoff/6, xav_a64_step_us/3, xav_a64_sa_ldp_spoff/4, xav_a64_sa_ld_spoff/8, xav_a64_sa_ldp_tcm/7, xav_a64_sa_find_x1_spill/3, xav_a64_sa_call_effect/11, xav_a64_spoff_del/2, xav_a64_spoff_inval_slot/4, xav_a64_spoff_del_mask/2, xav_a64_spoff_join/2, xav_a64_sa_tsink_mask/1, xav_a64_sa_generic_spoff/10, xav_a64_sa_ult_small_clear/4, xav_a64_sa_eq_small_clear/5, xav_a64_sa_in_nt5_p/8, xav_a64_sa_merge_x1d/5, xav_a64_st_drop_hi/2, xav_a64_tag_test_info/3, xav_a64_step_sa_ldp/7]).
+-export([xav_a64_csp_origin/3, xav_a64_sa_alloc_clo_arity/4, xav_a64_sa_ind_call_arity/3, xav_a64_sa_cstin_for/3, xav_a64_sa_ataken_put/3, xav_a64_sa_find_k48/4, xav_a64_sa_t5_pred_kind/1, xav_a64_t5_pred_arg_reg/4, xav_a64_load_reads_hi_p/2, xav_a64_word_merge/5, xav_a64_elig_merge/2, xav_a64_word_mark_loop/10, xav_a64_fp_store_op_p/1, xav_a64_step_words/5, xav_a64_sa_acc_ret/11, xav_a64_sa_resolve_tgt/8, xav_a64_del_disc_consts/1, xav_a64_merge_disc_consts/7, xav_a64_inval_disc_consts/5, xav_a64_st_drop_sa_mask/3, xav_a64_sa_disc_fwd/6, xav_a64_sa_disc_clear/5, xav_a64_st_drop_slot_from_ld/5, xav_a64_consts_slot_inval/3, xav_a64_step_consts_extra/7, xav_a64_sa_ins_blk/2, xav_a64_tcm_nt5_p/2, xav_a64_tcm_set_nt5/3, xav_a64_tcm_join/2, xav_a64_sa_movk_spoff/3, xav_a64_sa_csel_tcm/11, xav_a64_sa_alu1_tcm/7, xav_a64_sa_alu1_spoff/6, xav_a64_step_us/3, xav_a64_sa_ldp_spoff/4, xav_a64_sa_ld_spoff/8, xav_a64_sa_call_effect/11, xav_a64_spoff_del/2, xav_a64_spoff_inval_slot/4, xav_a64_spoff_del_mask/2, xav_a64_spoff_join/2, xav_a64_sa_ult_small_clear/4, xav_a64_sa_eq_small_clear/5, xav_a64_sa_in_nt5_p/8, xav_a64_sa_merge_x1d/5, xav_a64_st_drop_hi/2, xav_a64_tag_test_info/3, xav_a64_step_sa_ldp/7]).
 
 %% Key of AIR position `(bid, idx)`.
 % local
@@ -4525,7 +4525,7 @@ xav_a64_sa_acc_ret(P0, P1, Fp0, Fp1, Fph, Tc, X0k, X0Nt5, X1Nt5, RetM, Acc) ->
                 true -> Meta0;
                 false -> (Meta0 bor al_wrap(((Tco band 1023) bsl 10)))
             end,
-            al_vec([Gn18, G08, G18, F00, F10, Meta1, Ek1, Tcr0]);
+            al_vec([Gn18, G08, G18, F00, F10, Meta1, Ek1, Tcr0, al_at(Acc, 8), al_at(Acc, 9)]);
         false ->
             {values, Gn9, F01, F11} = xav_a64_sa_acc_fp(0, (Fp0 band 4095), Gn8, F00, F10),
             {values, Gn10, F02, F12} = xav_a64_sa_acc_fp(1, ((Fp0 bsr 12) band 4095), Gn9, F01, F11),
@@ -4536,7 +4536,7 @@ xav_a64_sa_acc_ret(P0, P1, Fp0, Fp1, Fph, Tc, X0k, X0Nt5, X1Nt5, RetM, Acc) ->
             {values, Gn15, F07, F17} = xav_a64_sa_acc_fp(6, ((Fp1 bsr 12) band 4095), Gn14, F06, F16),
             {values, Gn16, F08, F18} = xav_a64_sa_acc_fp(7, ((Fp1 bsr 24) band 4095), Gn15, F07, F17),
             Fg = (Fph band 65535),
-            Fi = (Fph bsr 16),
+            Fi = ((Fph bsr 16) band 65535),
             Up = ((Fp1 bsr 36) band 4095),
             Gn17 = case ((not (Fg =:= 0)) andalso (not ((Up band 1024) =:= 0))) of
                 true -> (Gn16 bor al_wrap((Fg bsl 24)));
@@ -4558,13 +4558,13 @@ end),
     false -> Fg
 end bor Fi),
             Meta1_1 = (Meta0 bor (al_wrap(((Tco band 1023) bsl 10)) bor (al_wrap((FhiPt bsl 20)) bor al_wrap((FhiM bsl 30))))),
-            al_vec([Gn18_1, G08, G18, F08, F18, Meta1_1, Ek1, Tcr0])
+            al_vec([Gn18_1, G08, G18, F08, F18, Meta1_1, Ek1, Tcr0, al_at(Acc, 8), al_at(Acc, 9)])
     end.
 
 %% Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-%% `clo-gen`/`clo-stin`).
-% -spec xav_a64_sa_resolve_tgt(any(), map(), integer(), integer(), xai_int_int_map(), any(), integer()) -> {boolean(), any(), integer()}.
-xav_a64_sa_resolve_tgt(Tgt, Sums, CloGen, CloStin, CloAstin, Imap, Idx) ->
+%% `clo-gen`/`clo-stin`/`clo-cs`).
+% -spec xav_a64_sa_resolve_tgt(any(), map(), integer(), integer(), xai_int_int_map(), integer(), any(), integer()) -> {boolean(), list() | nil, integer()}.
+xav_a64_sa_resolve_tgt(Tgt, Sums, CloGen, CloStin, CloAstin, CloCs, Imap, Idx) ->
     Ar = case ((is_tuple(Imap) andalso element(1, Imap) =:= al_vec) andalso (Tgt =:= "rt_call_clo")) of
         true -> K = xav_a64_sa_find_movz(
             Imap,
@@ -4618,7 +4618,9 @@ xav_a64_sa_resolve_tgt(Tgt, Sums, CloGen, CloStin, CloAstin, Imap, Idx) ->
         case ((Cs band 512) =:= 0) of
             true -> 0;
             false -> 8589934591
-        end
+        end,
+        561850441793536,
+        CloCs
     ]),
     case (not is_list(Tgt)) of
         true -> {values, nil, IndSv, 0};
@@ -5741,64 +5743,16 @@ end, al_wrap((500 + D)), maps:get(al_wrap((7000 + Off)), SpOff, nil));
     end,
     {values, So1, Spm1, Tcm1}.
 
-%% Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
-% -spec xav_a64_sa_ldp_tcm(atom(), integer(), integer(), integer(), integer(), any(), integer()) -> integer().
-xav_a64_sa_ldp_tcm(Op, R1, R2, B, Off, SpOff, Tcm0) ->
-    T1 = xav_a64_tcm_set_nt5(xav_a64_tcm_set_nt5(Tcm0, R1, nil), R2, nil),
-    case ((Op =:= 'ldp-off') andalso
-        (B =:= 29) andalso
-        (not (SpOff =:= nil orelse SpOff =:= [])) andalso
-        maps:is_key(380, SpOff)) of
-        true ->
-            case (maps:get(380, SpOff, nil) =:= Off) of
-                true -> xav_a64_tcm_set_nt5(T1, R1, true);
-                false -> case (maps:get(380, SpOff, nil) =:= al_wrap((Off + 8))) of
-                    true -> xav_a64_tcm_set_nt5(T1, R2, true);
-                    false -> T1
-                end
-            end;
-        false -> T1
-    end.
-
-%% Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
-%% matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
-% -spec xav_a64_sa_find_x1_spill(list(), integer(), integer()) -> integer().
-xav_a64_sa_find_x1_spill(Imap, S, J) ->
-    case (J < S) of
-        true -> 0;
-        false ->
-            Ins = al_at(Imap, J),
-            Op = al_car(Ins),
-            case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso
-                (xav_i1(Ins) =:= 1) andalso
-                (xav_i2(Ins) =:= 29) andalso
-                al_truthy(fixnump(xav_i3(Ins))) andalso
-                (xav_i3(Ins) < 0)) of
-                true -> xav_i3(Ins);
-                false -> case ((Op =:= lbl) orelse
-                    (Op =:= bl) orelse
-                    (Op =:= blr) orelse
-                    (Op =:= b) orelse
-                    (Op =:= br) orelse
-                    (Op =:= ret)) of
-                    true -> 0;
-                    false -> case (not ((xav_a64_gpr_write_mask(Ins) band 2) =:= 0)) of
-                        true -> 0;
-                        false -> xav_a64_sa_find_x1_spill(Imap, S, al_wrap((J - 1)))
-                    end
-                end
-            end
-    end.
-
 %% Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
 %% `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
 % -spec xav_a64_sa_call_effect(any(), integer(), integer(), integer(), integer(), integer(), integer(), any(), boolean(), integer(), integer()) -> {integer(), integer(), integer(), integer(), integer(), any(), integer(), integer()}.
 xav_a64_sa_call_effect(Sv, RtPm, P0, P1, Fp0, Fp1, Fph, Tc, StagedP, SpStaged, TcProbe) ->
     D815 = (Fp1 band 1152640029630136320),
+    Fph815 = (Fph band 281470681743360),
     case (not (RtPm =:= 0)) of
-        true -> {values, xav_a64_sa_apply_dep(RtPm, P0, P1, 0, 0), 0, 0, D815, 0, Tc, 0, 0};
+        true -> {values, xav_a64_sa_apply_dep(RtPm, P0, P1, 0, 0), 0, 0, D815, Fph815, Tc, 0, 0};
         false -> case (Sv =:= nil orelse Sv =:= []) of
-            true -> {values, 0, 0, 0, D815, 0, Tc, 0, 0};
+            true -> {values, 0, 0, 0, D815, Fph815, Tc, 0, 0};
             false -> Afp = xav_a64_fp_caller_union(Fp0, Fp1, Fph),
             TrRaw = case (al_len(Sv) >= 8) of
                 true -> al_at(Sv, 7);
@@ -5891,10 +5845,10 @@ end bor xav_a64_sa_apply_dep(((F1 bsr 30) band 1023), P0, P1, Afp, Atc)),
     true -> 0;
     false -> 1024
 end bor FhiP),
-            Nfph = (FhiG bor case (FhiP =:= 0) of
+            Nfph = (Fph815 bor (FhiG bor case (FhiP =:= 0) of
     true -> 0;
     false -> FhiM
-end),
+end)),
             Nfp1 = (D5 bor (al_wrap((D6 bsl 12)) bor (al_wrap((D7 bsl 24)) bor (al_wrap((FhiV bsl 36)) bor D815)))),
             Tcv = (case ((Gen band 1099511627776) =:= 0) of
     true -> 0;
@@ -6003,14 +5957,23 @@ end);
     end end, S3, S3);
                 false -> S3
             end,
-            case (al_len(S4) =:= 0) of
-                true -> nil;
+            S5 = case maps:is_key(395, S4) of
+                true ->
+                    Sh = (maps:get(395, S4, nil) band (xav_bit(R) bxor 8589934591)),
+                    case (Sh =:= 0) of
+                        true -> maps:remove(395, S4);
+                        false -> al_put(S4, 395, Sh)
+                    end;
                 false -> S4
+            end,
+            case (al_len(S5) =:= 0) of
+                true -> nil;
+                false -> S5
             end
     end.
 
-%% Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
-%% overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+%% Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+%% and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
 % -spec xav_a64_spoff_inval_slot(any(), integer(), integer(), boolean()) -> any().
 xav_a64_spoff_inval_slot(So, Lo, Hi, DropAll) ->
     case (So =:= nil orelse So =:= []) of
@@ -6024,12 +5987,19 @@ xav_a64_spoff_inval_slot(So, Lo, Hi, DropAll) ->
             (K < 7000) andalso
             (al_truthy(DropAll) orelse ((al_wrap((K - 7000)) < Hi) andalso (al_wrap((K - 6992)) > Lo)))) of
             true -> maps:remove(K, M);
-            false -> case ((K >= 100) andalso
-                (K < 210) andalso
-                (V < 0) andalso
-                (al_truthy(DropAll) orelse ((V < Hi) andalso (al_wrap((V + 8)) > Lo)))) of
+            false -> case ((not al_truthy(DropAll)) andalso
+                (K >= 7000) andalso
+                (K < 8000) andalso
+                (Lo =< al_wrap((K - 8000))) andalso
+                (Hi >= al_wrap((K - 7992)))) of
                 true -> maps:remove(K, M);
-                false -> M
+                false -> case ((K >= 100) andalso
+                    (K < 210) andalso
+                    (V < 0) andalso
+                    (al_truthy(DropAll) orelse ((V < Hi) andalso (al_wrap((V + 8)) > Lo)))) of
+                    true -> maps:remove(K, M);
+                    false -> M
+                end
             end
         end
     end end, So, So),
@@ -6049,13 +6019,23 @@ xav_a64_spoff_del_mask(So, Wm) ->
             xav_a64_spoff_del_mask(xav_a64_spoff_del(So, R), (Wm band al_wrap((Wm - 1))))
     end.
 
-%% Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+%% Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+%% bit-OR on `395`, and union on `7000..7999` shifted frame slots.
 xav_a64_spoff_join(A, B) ->
     case (A =:= B) of
         true -> A;
-        false -> case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
-            true -> nil;
-            false -> M = al_map_fold(fun(Acc, K, V) -> case (not maps:is_key(K, B)) of
+        false ->
+            Sh = (case (A =:= nil orelse A =:= []) of
+    true -> 0;
+    false -> al_map_get_or(A, 395, 0)
+end bor case (B =:= nil orelse B =:= []) of
+    true -> 0;
+    false -> al_map_get_or(B, 395, 0)
+end),
+            M0 = case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+                true -> #{};
+                false ->
+                    al_map_fold(fun(Acc, K, V) -> case ((K =:= 395) orelse ((K >= 7000) andalso (K < 8000)) orelse (not maps:is_key(K, B))) of
         true -> Acc;
         false ->
             Vb = maps:get(K, B, nil),
@@ -6075,79 +6055,32 @@ end);
                     end
                 end
             end
-    end end, #{}, A),
+    end end, #{}, A)
+            end,
+            M1 = case ((A =:= nil orelse A =:= []) orelse ((Sh band 4294967296) =:= 0)) of
+                true -> M0;
+                false ->
+                    al_map_fold(fun(Acc_1, K_1, V_1) -> case ((K_1 >= 7000) andalso (K_1 < 8000)) of
+        true -> al_put(Acc_1, K_1, V_1);
+        false -> Acc_1
+    end end, M0, A)
+            end,
+            M2 = case ((B =:= nil orelse B =:= []) orelse ((Sh band 4294967296) =:= 0)) of
+                true -> M1;
+                false ->
+                    al_map_fold(fun(Acc_2, K_2, V_2) -> case ((K_2 >= 7000) andalso (K_2 < 8000)) of
+        true -> al_put(Acc_2, K_2, V_2);
+        false -> Acc_2
+    end end, M1, B)
+            end,
+            M = case (Sh =:= 0) of
+                true -> M2;
+                false -> al_put(M2, 395, Sh)
+            end,
             case (al_len(M) =:= 0) of
                 true -> nil;
                 false -> M
             end
-        end
-    end.
-
-%% Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-%% probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
-% -spec xav_a64_sa_tsink_mask(integer()) -> integer().
-xav_a64_sa_tsink_mask(Tr) ->
-    Lo = case (not ((Tr band 2199023255552) =:= 0)) of
-        true -> ((Tr bsr 33) band 255);
-        false -> (Tr band 255)
-    end,
-    Hi = case (not ((Tr band 1125899906842624) =:= 0)) of
-        true -> al_wrap((((Tr bsr 42) band 255) bsl 8));
-        false -> (Tr band 65280)
-    end,
-    Hn = al_wrap((((Tr bsr 51) band 255) bsl 51)),
-    (Lo bor (Hi bor (Hn bor (Tr band 8589869056)))).
-
-%% Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
-%% the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
-% -spec xav_a64_sa_generic_spoff(atom(), list(), any(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> any().
-xav_a64_sa_generic_spoff(Op, Ins, SpOff, Tcm, P0, P1, P2, P3, P4, P5) ->
-    case ((Op =:= 'stp-off') andalso
-        (xav_i3(Ins) =:= 29) andalso
-        al_truthy(fixnump(xav_i4(Ins))) andalso
-        (xav_i4(Ins) < 0)) of
-        true ->
-            O1 = al_wrap((8 * xav_i4(Ins))),
-            O2 = al_wrap((O1 + 8)),
-            R1 = xav_i1(Ins),
-            R2 = xav_i2(Ins),
-            K2 = case al_truthy(fixnump(R2)) of
-                true ->
-                    case al_truthy(xav_a64_tcm_nt5_p(Tcm, R2)) of
-                        true ->
-                            (not ((xav_a64_p_get(R2, P0, P1, P2, P3, P4, P5) band 1024) =:= 0));
-                        false -> nil
-                    end;
-                false -> nil
-            end,
-            K1 = case al_truthy(fixnump(R1)) of
-                true ->
-                    case al_truthy(xav_a64_tcm_nt5_p(Tcm, R1)) of
-                        true ->
-                            (not ((xav_a64_p_get(R1, P0, P1, P2, P3, P4, P5) band 1024) =:= 0));
-                        false -> nil
-                    end;
-                false -> nil
-            end,
-            case al_truthy(K2) of
-                true -> al_put(case (SpOff =:= nil orelse SpOff =:= []) of
-    true -> #{};
-    false -> SpOff
-end, 380, O2);
-                false -> case al_truthy(K1) of
-                    true -> al_put(case (SpOff =:= nil orelse SpOff =:= []) of
-    true -> #{};
-    false -> SpOff
-end, 380, O1);
-                    false -> case ((not (SpOff =:= nil orelse SpOff =:= [])) andalso
-                        maps:is_key(380, SpOff) andalso
-                        ((maps:get(380, SpOff, nil) =:= O1) orelse (maps:get(380, SpOff, nil) =:= O2))) of
-                        true -> maps:remove(380, SpOff);
-                        false -> SpOff
-                    end
-                end
-            end;
-        false -> SpOff
     end.
 
 %% Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge

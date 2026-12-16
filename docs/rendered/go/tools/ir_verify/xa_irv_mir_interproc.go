@@ -5262,11 +5262,13 @@ func xavA64TcfHasSaP(tcf XaiIntIntMap) bool {
 			}, nil, tcf))))
 }
 
-// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 func xavA64SaSinkMsg(hit int64, who string, fnName string, idx int64) string {
 	return alCat(fnName, "@", alStr(idx), ": forbidden static code/data label address passed in ", func() any {
 		if (!((hit & 255) == 0)) {
 			return alCat("x", alStr(xavA64FirstBit((hit & 255), 0)))
+		} else if (!((hit & 267911168) == 0)) {
+			return alCat("x", alStr(xavA64FirstBit((hit & 267911168), 0)))
 		} else if (!((hit & 256) == 0)) {
 			return "fp"
 		} else {
@@ -5448,7 +5450,7 @@ func xavA64PSetMask(wm int64, v int64, p0 int64, p1 int64, p2 int64, p3 int64, p
 	}
 }
 
-// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 func xavA64FpGet(d int64, fp0 int64, fp1 int64, fph int64) int64 {
 	if ((d < 0) || (d >= 32)) {
 		return 0
@@ -5457,7 +5459,7 @@ func xavA64FpGet(d int64, fp0 int64, fp1 int64, fph int64) int64 {
 	} else if (d < 8) {
 		return (alShr(fp1, alWrap((alWrap((d - 5)) * 12))) & 4095)
 	} else if (d < 16) {
-		return (alShr(fp1, 48) & 4095)
+		return (func() any { if ((fph & xavBit(alWrap((d + 24)))) == 0) { return 0 }; return (alShr(fp1, 48) & 4095) }() | func() any { if ((fph & xavBit(alWrap((d + 32)))) == 0) { return 0 }; return 256 }())
 	} else {
 		return (func() any { if ((fph & xavBit(alWrap((d - 16)))) == 0) { return 0 }; return (alShr(fp1, 36) & 4095) }() | func() any { if ((fph & xavBit(d)) == 0) { return 0 }; return 256 }())
 	}
@@ -5482,13 +5484,18 @@ func xavA64FpSet(d int64, v int64, fp0 int64, fp1 int64, fph int64) (int64, int6
 	} else if (d < 8) {
 		return fp0, xavA64PPutW(fp1, alWrap((d - 5)), v), fph
 	} else if (d < 16) {
-		return fp0, (fp1 | alWrap(alShl((v & 4095), 48))), fph
+		gb := xavBit(alWrap((d + 24)))
+		h0 := (fph & (xavBit(alWrap((d + 32))) ^ 281474976710655))
+		if (v == 0) {
+			return fp0, fp1, (h0 & (gb ^ 281474976710655))
+		} else {
+			return fp0, (fp1 | alWrap(alShl((v & 4095), 48))), (h0 | gb)
+		}
 	} else {
 		gb := xavBit(alWrap((d - 16)))
-		ib := xavBit(d)
-		h0 := (fph & (ib ^ 4294967295))
+		h0 := (fph & (xavBit(d) ^ 281474976710655))
 		if (v == 0) {
-			return fp0, fp1, (h0 & (gb ^ 4294967295))
+			return fp0, fp1, (h0 & (gb ^ 281474976710655))
 		} else {
 			return fp0, (fp1 | alWrap(alShl((v & 4095), 36))), (h0 | gb)
 		}
@@ -5506,9 +5513,9 @@ func xavA64FpSetMask(dm int64, v int64, fp0 int64, fp1 int64, fph int64) (int64,
 	}
 }
 
-// Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+// Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 func xavA64FpCallerUnion(fp0 int64, fp1 int64, fph int64) int64 {
-	return ((fp0 & 4095) | ((alShr(fp0, 12) & 4095) | ((alShr(fp0, 24) & 4095) | ((alShr(fp0, 36) & 4095) | ((alShr(fp0, 48) & 4095) | ((fp1 & 4095) | ((alShr(fp1, 12) & 4095) | ((alShr(fp1, 24) & 4095) | (func() any { if ((fph & 65535) == 0) { return 0 }; return (alShr(fp1, 36) & 4095) }() | func() any { if (alShr(fph, 16) == 0) { return 0 }; return 256 }())))))))))
+	return ((fp0 & 4095) | ((alShr(fp0, 12) & 4095) | ((alShr(fp0, 24) & 4095) | ((alShr(fp0, 36) & 4095) | ((alShr(fp0, 48) & 4095) | ((fp1 & 4095) | ((alShr(fp1, 12) & 4095) | ((alShr(fp1, 24) & 4095) | (func() any { if ((fph & 65535) == 0) { return 0 }; return (alShr(fp1, 36) & 4095) }() | (func() any { if ((alShr(fph, 32) & 255) == 0) { return 0 }; return (alShr(fp1, 48) & 4095) }() | func() any { if (((alShr(fph, 16) & 65535) | (alShr(fph, 40) & 255)) == 0) { return 0 }; return 256 }()))))))))))
 }
 
 // Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.

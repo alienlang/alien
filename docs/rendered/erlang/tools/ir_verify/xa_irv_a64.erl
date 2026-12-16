@@ -1386,12 +1386,18 @@ end),
                         false -> xav_a64_map_eq_inter_loop(maps:keys(al_at(A, 13)), al_at(A, 13), al_at(B, 13), #{})
                     end
                 end,
-                Consts = xav_a64_merge_disc_consts(
-                    Consts0,
+                Consts = xav_a64_merge_oc_consts(
+                    xav_a64_merge_disc_consts(
+                        Consts0,
+                        al_at(A, 13),
+                        al_at(B, 13),
+                        al_at(A, 23),
+                        al_at(B, 23),
+                        al_at(A, 25),
+                        al_at(B, 25)
+                    ),
                     al_at(A, 13),
                     al_at(B, 13),
-                    al_at(A, 23),
-                    al_at(B, 23),
                     al_at(A, 25),
                     al_at(B, 25)
                 ),
@@ -2172,17 +2178,16 @@ end);
                 is_list(xav_i2(Ins)) andalso
                 al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xba_dfk_"))) of
                 true -> al_put(C0, xav_i1(Ins), -281474976710667);
-                false -> case (al_truthy(RoP) andalso
-                    (Op =:= 'adr-lbl-add') andalso
+                false -> case ((Op =:= 'adr-lbl-add') andalso
                     (xav_i1(Ins) < 31) andalso
                     (xav_i3(Ins) =:= 2) andalso
                     is_list(xav_i2(Ins)) andalso
                     al_truthy(xav_amir_user_ns_p(xav_i2(Ins), "xstr_"))) of
                     true -> Bl = al_map_get_or(Xlens, xav_i2(Ins), -1),
-                    case ((Bl > 0) andalso (Bl =< 16777215)) of
-                        true -> al_put(C0, xav_i1(Ins), al_wrap((-281474976720000 - Bl)));
-                        false -> xav_a64_del_mask_loop(C0, Wmask, 0)
-                    end;
+                    al_put(C0, xav_i1(Ins), case ((Bl >= 0) andalso (Bl =< 16777215)) of
+    true -> al_wrap((-281474976720000 - Bl));
+    false -> -281474976710668
+end);
                     false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
                         (xav_i1(Ins) < 31) andalso
                         (xav_i2(Ins) < 31) andalso

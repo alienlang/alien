@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4120,7 +4120,7 @@ pub fn xav_a64_sa_acc_ret(p0: i64, p1: i64, fp0: i64, fp1: i64, fph: i64, tc: Va
     if ((fp0 == 0) && (fp1 == 0) && (fph == 0)) {
         let gn18 = (if ((tco & 1024) == 0) { gn8 } else { (gn8 | 1099511627776) });
         let meta1 = (if ((tco & 1023) == 0) { meta0 } else { (meta0 | al_wrap(((tco & 1023) << 10))) });
-        vec![gn18, g08, g18, f00, f10, meta1, ek1, tcr0]
+        vec![gn18, g08, g18, f00, f10, meta1, ek1, tcr0, al_at(acc, 8), al_at(acc, 9)]
     } else {
         let (gn9, f01, f11) = xav_a64_sa_acc_fp(0, (fp0 & 4095), gn8, f00, f10);
         let (gn10, f02, f12) = xav_a64_sa_acc_fp(1, ((fp0 >> 12) & 4095), gn9, f01, f11);
@@ -4131,20 +4131,20 @@ pub fn xav_a64_sa_acc_ret(p0: i64, p1: i64, fp0: i64, fp1: i64, fph: i64, tc: Va
         let (gn15, f07, f17) = xav_a64_sa_acc_fp(6, ((fp1 >> 12) & 4095), gn14, f06, f16);
         let (gn16, f08, f18) = xav_a64_sa_acc_fp(7, ((fp1 >> 24) & 4095), gn15, f07, f17);
         let fg = (fph & 65535);
-        let fi = (fph >> 16);
+        let fi = ((fph >> 16) & 65535);
         let up = ((fp1 >> 36) & 4095);
         let gn17 = (if ((!(fg == 0)) && (!((up & 1024) == 0))) { (gn16 | al_wrap((fg << 24))) } else { gn16 });
         let gn18 = (if ((tco & 1024) == 0) { gn17 } else { (gn17 | 1099511627776) });
         let fhi_pt = ((if (fg == 0) { 0 } else { (up & 1023) }) | (if (fi == 0) { 0 } else { 256 }));
         let fhi_m = ((if ((up & 1023) == 0) { 0 } else { fg }) | fi);
         let meta1 = (meta0 | (al_wrap(((tco & 1023) << 10)) | (al_wrap((fhi_pt << 20)) | al_wrap((fhi_m << 30)))));
-        vec![gn18, g08, g18, f08, f18, meta1, ek1, tcr0]
+        vec![gn18, g08, g18, f08, f18, meta1, ek1, tcr0, al_at(acc, 8), al_at(acc, 9)]
     }
 }
 
 /// Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-/// `clo-gen`/`clo-stin`).
-pub fn xav_a64_sa_resolve_tgt(tgt: Val, sums: HashMap<Val, Val>, clo_gen: i64, clo_stin: i64, clo_astin: XaiIntIntMap, imap: Val, idx: i64) -> (bool, Val, i64) {
+/// `clo-gen`/`clo-stin`/`clo-cs`).
+pub fn xav_a64_sa_resolve_tgt(tgt: Val, sums: HashMap<Val, Val>, clo_gen: i64, clo_stin: i64, clo_astin: XaiIntIntMap, clo_cs: i64, imap: Val, idx: i64) -> (bool, Option<Vec<Val>>, i64) {
     let ar = (if (vecp(imap) && (tgt == "rt_call_clo")) { {
         let k = xav_a64_sa_find_movz(
             imap,
@@ -4171,7 +4171,18 @@ pub fn xav_a64_sa_resolve_tgt(tgt: Val, sums: HashMap<Val, Val>, clo_gen: i64, c
         }
     } } else { (if (vecp(imap) && (tgt == "rt_tail_guard")) { xav_a64_sa_ind_call_arity(imap, al_wrap((idx - 1)), (if (al_wrap((idx - 16)) > 0) { al_wrap((idx - 16)) } else { 0 })) } else { -1 }) }) });
     let cs = xav_a64_sa_cstin_for(clo_stin, clo_astin, ar);
-    let ind_sv = vec![clo_gen, 0, 0, 0, 0, cs, -281474976710657, (if ((cs & 512) == 0) { 0 } else { 8589934591 })];
+    let ind_sv = vec![
+        clo_gen,
+        0,
+        0,
+        0,
+        0,
+        cs,
+        -281474976710657,
+        (if ((cs & 512) == 0) { 0 } else { 8589934591 }),
+        561850441793536,
+        clo_cs
+    ];
     if (!stringp(tgt)) {
         (None, ind_sv, 0)
     } else if ((tgt == "rt_call_clo") || (tgt == "rt_b_funcall") || (tgt == "rt_b_apply")) {
@@ -5109,59 +5120,15 @@ pub fn xav_a64_sa_ld_spoff(op: Symbol, ins: Vec<Val>, d: i64, off: i64, sp_off: 
     (so1, spm1, tcm1)
 }
 
-/// Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
-pub fn xav_a64_sa_ldp_tcm(op: Symbol, r1: i64, r2: i64, b: i64, off: i64, sp_off: Val, tcm0: i64) -> i64 {
-    let t1 = xav_a64_tcm_set_nt5(xav_a64_tcm_set_nt5(tcm0, r1, None), r2, None);
-    if (al_eq(op, sym("ldp-off")) && (b == 29) && (!sp_off.is_none()) && sp_off.contains_key(380)) {
-        if (sp_off.get(380) == off) {
-            xav_a64_tcm_set_nt5(t1, r1, true)
-        } else if (sp_off.get(380) == al_wrap((off + 8))) {
-            xav_a64_tcm_set_nt5(t1, r2, true)
-        } else {
-            t1
-        }
-    } else {
-        t1
-    }
-}
-
-/// Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
-/// matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
-pub fn xav_a64_sa_find_x1_spill(imap: Vec<Val>, s: i64, j: i64) -> i64 {
-    if (j < s) {
-        0
-    } else {
-        let ins = al_at(imap, j);
-        let op = head(ins);
-        if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
-            (xav_i1(ins) == 1) &&
-            (xav_i2(ins) == 29) &&
-            al_truthy(&(fixnump(xav_i3(ins)))) &&
-            (xav_i3(ins) < 0)) {
-            xav_i3(ins)
-        } else if (al_eq(op, sym("lbl")) ||
-            al_eq(op, sym("bl")) ||
-            al_eq(op, sym("blr")) ||
-            al_eq(op, sym("b")) ||
-            al_eq(op, sym("br")) ||
-            al_eq(op, sym("ret"))) {
-            0
-        } else if (!((xav_a64_gpr_write_mask(ins) & 2) == 0)) {
-            0
-        } else {
-            xav_a64_sa_find_x1_spill(imap, s, al_wrap((j - 1)))
-        }
-    }
-}
-
 /// Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
 /// `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
 pub fn xav_a64_sa_call_effect(sv: Val, rt_pm: i64, p0: i64, p1: i64, fp0: i64, fp1: i64, fph: i64, tc: Val, staged_p: bool, sp_staged: i64, tc_probe: i64) -> (i64, i64, i64, i64, i64, Val, i64, i64) {
     let d815 = (fp1 & 1152640029630136320);
+    let fph815 = (fph & 281470681743360);
     if (!(rt_pm == 0)) {
-        (xav_a64_sa_apply_dep(rt_pm, p0, p1, 0, 0), 0, 0, d815, 0, tc, 0, 0)
+        (xav_a64_sa_apply_dep(rt_pm, p0, p1, 0, 0), 0, 0, d815, fph815, tc, 0, 0)
     } else if sv.is_none() {
-        (0, 0, 0, d815, 0, tc, 0, 0)
+        (0, 0, 0, d815, fph815, tc, 0, 0)
     } else {
         let afp = xav_a64_fp_caller_union(fp0, fp1, fph);
         let tr_raw = (if (sv.len() >= 8) { al_at(sv, 7) } else { 8589934591 });
@@ -5198,7 +5165,7 @@ pub fn xav_a64_sa_call_effect(sv: Val, rt_pm: i64, p0: i64, p1: i64, fp0: i64, f
         let fhi_m = ((meta >> 30) & 65535);
         let fhi_p = xav_a64_sa_apply_dep(((meta >> 20) & 1023), p0, p1, afp, atc);
         let fhi_v = ((if (fhi_g == 0) { 0 } else { 1024 }) | fhi_p);
-        let nfph = (fhi_g | (if (fhi_p == 0) { 0 } else { fhi_m }));
+        let nfph = (fph815 | (fhi_g | (if (fhi_p == 0) { 0 } else { fhi_m })));
         let nfp1 = (d5 | (al_wrap((d6 << 12)) | (al_wrap((d7 << 24)) | (al_wrap((fhi_v << 36)) | d815))));
         let tcv = ((if ((gen & 1099511627776) == 0) { 0 } else { 1024 }) | xav_a64_sa_apply_dep(((meta >> 10) & 1023), p0, p1, afp, atc));
         let ntc = xav_a64_sa_tc_or_unk(tc, tcv);
@@ -5281,16 +5248,28 @@ pub fn xav_a64_spoff_del(so: Val, r: i64) -> Val {
         } else {
             s3
         };
-        if (s4.len() == 0) {
-            None
+        let s5 = if s4.contains_key(395) {
+            {
+                let sh = (s4.get(395) & (xav_bit(r) ^ 8589934591));
+                if (sh == 0) {
+                    map_del(s4, 395)
+                } else {
+                    map_put(s4, 395, sh)
+                }
+            }
         } else {
             s4
+        };
+        if (s5.len() == 0) {
+            None
+        } else {
+            s5
         }
     }
 }
 
-/// Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
-/// overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+/// Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+/// and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
 pub fn xav_a64_spoff_inval_slot(so: Val, lo: i64, hi: i64, drop_all: bool) -> Val {
     if so.is_none() {
         None
@@ -5303,6 +5282,12 @@ pub fn xav_a64_spoff_inval_slot(so: Val, lo: i64, hi: i64, drop_all: bool) -> Va
             } else if ((k >= 6000) &&
                 (k < 7000) &&
                 (al_truthy(&(drop_all)) || ((al_wrap((k - 7000)) < hi) && (al_wrap((k - 6992)) > lo)))) {
+                map_del(m, k)
+            } else if ((!al_truthy(&(drop_all))) &&
+                (k >= 7000) &&
+                (k < 8000) &&
+                (lo <= al_wrap((k - 8000))) &&
+                (hi >= al_wrap((k - 7992)))) {
                 map_del(m, k)
             } else if ((k >= 100) &&
                 (k < 210) &&
@@ -5331,92 +5316,61 @@ pub fn xav_a64_spoff_del_mask(so: Val, wm: i64) -> Val {
     }
 }
 
-/// Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+/// Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+/// bit-OR on `395`, and union on `7000..7999` shifted frame slots.
 pub fn xav_a64_spoff_join(a: Val, b: Val) -> Val {
     if al_eq(a, b) {
         a
-    } else if (a.is_none() || b.is_none()) {
-        None
     } else {
-        let m = al_map_fold((|acc: HashMap<Val, Val>, k: i64, v: i64| -> HashMap<Val, Val> {
-            if (!b.contains_key(k)) {
-                acc
-            } else {
-                let vb = b.get(k);
-                if (vb == v) {
+        let sh = ((if a.is_none() { 0 } else { al_map_get_or(a, 395, 0) }) | (if b.is_none() { 0 } else { al_map_get_or(b, 395, 0) }));
+        let m0 = if (a.is_none() || b.is_none()) {
+            HashMap::new()
+        } else {
+            al_map_fold((|acc: HashMap<Val, Val>, k: i64, v: i64| -> HashMap<Val, Val> {
+                if ((k == 395) || ((k >= 7000) && (k < 8000)) || (!b.contains_key(k))) {
+                    acc
+                } else {
+                    let vb = b.get(k);
+                    if (vb == v) {
+                        map_put(acc, k, v)
+                    } else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
+                        map_put(acc, k, (if (v > vb) { v } else { vb }))
+                    } else if ((k >= 6000) && (k < 7000) && (v < 2147483648) && (vb < 2147483648)) {
+                        map_put(acc, k, (if (v > vb) { v } else { vb }))
+                    } else {
+                        acc
+                    }
+                }
+            }), HashMap::new(), a)
+        };
+        let m1 = if (a.is_none() || ((sh & 4294967296) == 0)) {
+            m0
+        } else {
+            al_map_fold((|acc: HashMap<Val, Val>, k: i64, v: i64| -> HashMap<Val, Val> {
+                if ((k >= 7000) && (k < 8000)) {
                     map_put(acc, k, v)
-                } else if ((k >= 500) && (k < 530) && (v < 2147483648) && (vb < 2147483648)) {
-                    map_put(acc, k, (if (v > vb) { v } else { vb }))
-                } else if ((k >= 6000) && (k < 7000) && (v < 2147483648) && (vb < 2147483648)) {
-                    map_put(acc, k, (if (v > vb) { v } else { vb }))
                 } else {
                     acc
                 }
-            }
-        }), HashMap::new(), a);
+            }), m0, a)
+        };
+        let m2 = if (b.is_none() || ((sh & 4294967296) == 0)) {
+            m1
+        } else {
+            al_map_fold((|acc: HashMap<Val, Val>, k: i64, v: i64| -> HashMap<Val, Val> {
+                if ((k >= 7000) && (k < 8000)) {
+                    map_put(acc, k, v)
+                } else {
+                    acc
+                }
+            }), m1, b)
+        };
+        let m = (if (sh == 0) { m2 } else { map_put(m2, 395, sh) });
         if (m.len() == 0) {
             None
         } else {
             m
         }
-    }
-}
-
-/// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-/// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
-pub fn xav_a64_sa_tsink_mask(tr: i64) -> i64 {
-    let lo = (if (!((tr & 2199023255552) == 0)) { ((tr >> 33) & 255) } else { (tr & 255) });
-    let hi = if (!((tr & 1125899906842624) == 0)) {
-        al_wrap((((tr >> 42) & 255) << 8))
-    } else {
-        (tr & 65280)
-    };
-    let hn = al_wrap((((tr >> 51) & 255) << 51));
-    (lo | (hi | (hn | (tr & 8589869056))))
-}
-
-/// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
-/// the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
-pub fn xav_a64_sa_generic_spoff(op: Symbol, ins: Vec<Val>, sp_off: Val, tcm: i64, p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64) -> Val {
-    if (al_eq(op, sym("stp-off")) &&
-        (xav_i3(ins) == 29) &&
-        al_truthy(&(fixnump(xav_i4(ins)))) &&
-        (xav_i4(ins) < 0)) {
-        let o1 = al_wrap((8 * xav_i4(ins)));
-        let o2 = al_wrap((o1 + 8));
-        let r1 = xav_i1(ins);
-        let r2 = xav_i2(ins);
-        let k2 = if al_truthy(&(fixnump(r2))) {
-            if al_truthy(&(xav_a64_tcm_nt5_p(tcm, r2))) {
-                (!((xav_a64_p_get(r2, p0, p1, p2, p3, p4, p5) & 1024) == 0))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let k1 = if al_truthy(&(fixnump(r1))) {
-            if al_truthy(&(xav_a64_tcm_nt5_p(tcm, r1))) {
-                (!((xav_a64_p_get(r1, p0, p1, p2, p3, p4, p5) & 1024) == 0))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if al_truthy(&(k2)) {
-            map_put((if sp_off.is_none() { HashMap::new() } else { sp_off }), 380, o2)
-        } else if al_truthy(&(k1)) {
-            map_put((if sp_off.is_none() { HashMap::new() } else { sp_off }), 380, o1)
-        } else if ((!sp_off.is_none()) &&
-            sp_off.contains_key(380) &&
-            ((sp_off.get(380) == o1) || (sp_off.get(380) == o2))) {
-            map_del(sp_off, 380)
-        } else {
-            sp_off
-        }
-    } else {
-        sp_off
     }
 }
 

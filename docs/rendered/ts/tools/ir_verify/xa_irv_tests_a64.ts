@@ -1,8 +1,11 @@
-// [Alien pure view (ts) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 38 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Build a 5-element AArch64 MIR dump fixture (no jump-table metadata). */
 // local
@@ -4079,6 +4082,1460 @@ export function xavA64NegR1074Cases(): readonly unknown[] {
         ]
       ],
       "forbidden static code/data label address passed in x0 to xfn_r1074sn (stores through parameter)"
+    ]
+  ];
+}
+
+/** Find index of the first `bl` instruction in `insts` (or `0` if absent). */
+// local
+function xavA64FindBlIdx(insts: readonly unknown[], i: bigint): bigint {
+  if ((!pairp(insts))) {
+    return 0n;
+  } else if ((pairp(head(insts)) && al_eq(head(head(insts)), sym("bl")))) {
+    return i;
+  } else {
+    return xavA64FindBlIdx(tail(insts), al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Build a 2- or 3-function `-v2` AIR-backed AArch64 dump for `sa` object-cleansing & `bcs` CFG soundness pins
+ * with caller counted GC slot count `c-ngc`.
+ */
+export function xavA64V2SaOcDumpNgc(sval: string, cNgc: bigint, cInsts: readonly unknown[], cBl: bigint, gInsts: readonly unknown[], wInsts: readonly unknown[]): readonly unknown[] {
+  const cn = xavListLen(cInsts);
+  const gn = xavListLen(gInsts);
+  const hasW = pairp(wInsts);
+  const wn = (al_truthy(hasW) ? xavListLen(wInsts) : 0n);
+  const gBl = (al_truthy(hasW) ? xavA64FindBlIdx(gInsts, 0n) : 0n);
+  const afns = append(
+    [
+      [sym("data"), sym("str_0"), sym("string")],
+      [
+        sym("func"),
+        sym("xfn_oc_c"),
+        [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs")],
+        [
+          sym("block"),
+          sym("b0"),
+          [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+          [sym("="), [sym("v0"), sym("val")], [sym("h.const"), [sym("data"), sym("str_0")]]],
+          [
+            sym("="),
+            [sym("v1"), sym("val")],
+            [sym("call"), [sym("sym"), sym("xfn_oc_g")], sym("v0"), sym("b")]
+          ],
+          [sym("ret"), sym("v1")]
+        ]
+      ],
+      [
+        sym("func"),
+        sym("xfn_oc_g"),
+        [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs")],
+        (
+          al_truthy(hasW)
+            ? [
+              sym("block"),
+              sym("b0"),
+              [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+              [
+                sym("="),
+                [sym("v1"), sym("val")],
+                [sym("call"), [sym("sym"), sym("xfn_oc_w")], sym("a"), sym("b")]
+              ],
+              [sym("ret"), sym("v1")]
+            ]
+            : [sym("block"), sym("b0"), [[sym("a"), sym("val")], [sym("b"), sym("val")]], [sym("ret"), sym("a")]]
+        )
+      ]
+    ],
+    (
+      al_truthy(hasW)
+        ? [
+          [
+            sym("func"),
+            sym("xfn_oc_w"),
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs")],
+            [sym("block"), sym("b0"), [[sym("a"), sym("val")], [sym("b"), sym("val")]], [sym("ret"), sym("a")]]
+          ]
+        ]
+        : null
+    )
+  );
+  const lmod = cons(
+    sym("air-module"),
+    cons(sym("m"), cons([sym("data"), sym("str_0"), sym("string"), sval], tail(afns)))
+  );
+  const t2 = [
+    sym("tier2-v1"),
+    [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+    [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+    0n,
+    0n,
+    [sym("entry-copy"), 0n, 0n],
+    [sym("calls")]
+  ];
+  const feC = [
+    "xfn_oc_c",
+    cNgc,
+    32n,
+    true,
+    cInsts,
+    null,
+    [
+      sym("ev"),
+      1n,
+      [
+        sym("csp-v1"),
+        cNgc,
+        ((cNgc > 0n) ? 5n : -1n),
+        [
+          sym("imap"),
+          [sym("fn"), sym("xfn_oc_c")],
+          [0n, 0n, sym("main"), 0n, cBl],
+          [0n, 1n, sym("main"), cBl, al_wrap((cn - 1n))],
+          [0n, 2n, sym("main"), al_wrap((cn - 1n)), cn]
+        ],
+        [sym("def")],
+        [sym("use")],
+        [sym("calls"), [cBl, [sym("air"), 0n, 1n, sym("main")], 0n]]
+      ],
+      t2
+    ]
+  ];
+  const feG = [
+    "xfn_oc_g",
+    0n,
+    32n,
+    true,
+    gInsts,
+    null,
+    [
+      sym("ev"),
+      1n,
+      [
+        sym("csp-v1"),
+        0n,
+        -1n,
+        (
+          al_truthy(hasW)
+            ? [
+              sym("imap"),
+              [sym("fn"), sym("xfn_oc_g")],
+              [0n, 0n, sym("main"), 0n, al_wrap((gn - 1n))],
+              [0n, 1n, sym("main"), al_wrap((gn - 1n)), gn]
+            ]
+            : [sym("imap"), [sym("fn"), sym("xfn_oc_g")], [0n, 0n, sym("main"), 0n, gn]]
+        ),
+        [sym("def")],
+        [sym("use")],
+        (
+          al_truthy(hasW)
+            ? [sym("calls"), [gBl, [sym("air"), 0n, 0n, sym("main")], 0n]]
+            : [sym("calls")]
+        )
+      ],
+      t2
+    ]
+  ];
+  const feW = (
+    al_truthy(hasW)
+      ? [
+        [
+          "xfn_oc_w",
+          0n,
+          32n,
+          true,
+          wInsts,
+          null,
+          [
+            sym("ev"),
+            1n,
+            [
+              sym("csp-v1"),
+              0n,
+              -1n,
+              [sym("imap"), [sym("fn"), sym("xfn_oc_w")], [0n, 0n, sym("main"), 0n, wn]],
+              [sym("def")],
+              [sym("use")],
+              [sym("calls")]
+            ],
+            t2
+          ]
+        ]
+      ]
+      : null
+  );
+  return [sym("xa-air-a64-mir-dump-v2"), "a64-test", null, lmod, cons(feC, cons(feG, feW))];
+}
+
+/** Build a 2- or 3-function `-v2` AIR-backed AArch64 dump (`c-ngc = 0`) for `sa` object-cleansing & `bcs` pins. */
+export function xavA64V2SaOcDump(sval: string, cInsts: readonly unknown[], cBl: bigint, gInsts: readonly unknown[], wInsts: readonly unknown[]): readonly unknown[] {
+  return xavA64V2SaOcDumpNgc(sval, 0n, cInsts, cBl, gInsts, wInsts);
+}
+
+/**
+ * Negative AArch64 fixtures sealing `XZR` (reg 31) vs `SP` misclassification in `sa-step-alu2` and callee-saved
+ * `x19`/`d8` static-pointer smuggling across `bl` (direct, `off == 6` cleansing, shifted string, and transitive).
+ */
+export function xavA64NegSaOcXzrCsCases(): readonly unknown[] {
+  const cStr = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cX19CloSt = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 16n],
+    [sym("movz"), 16n, 1n, 0n],
+    [sym("stp-off"), 19n, 16n, 29n, -2n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("adr-lbl-add"), 19n, "xclo_oc_g", 4n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("ldur-x"), 19n, 29n, -16n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cX19CloRt = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 16n],
+    [sym("movz"), 16n, 1n, 0n],
+    [sym("stp-off"), 19n, 16n, 29n, -2n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("adr-lbl-add"), 19n, "xclo_oc_g", 4n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("ldur-x"), 19n, 29n, -16n],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cX19ShRt = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 16n],
+    [sym("movz"), 16n, 1n, 0n],
+    [sym("stp-off"), 19n, 16n, 29n, -2n],
+    [sym("adr-lbl-add"), 19n, "xstr_0", 2n],
+    [sym("add-i"), 19n, 19n, 16n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("ldur-x"), 19n, 29n, -16n],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cD8CloSt = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 16n],
+    [sym("stur-d"), 8n, 29n, -16n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("adr-lbl-add"), 2n, "xclo_oc_g", 4n],
+    [sym("fmov-dx"), 8n, 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("ldur-d"), 8n, 29n, -16n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cD8CloRt = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("sub-i"), 31n, 31n, 16n],
+    [sym("stur-d"), 8n, 29n, -16n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("adr-lbl-add"), 2n, "xclo_oc_g", 4n],
+    [sym("fmov-dx"), 8n, 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("ldur-d"), 8n, 29n, -16n],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  return [
+    [
+      "a64-neg-sa-oc-xzr-orr-shift",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("orr-r"), 0n, 31n, 1n],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-xzr-csel-shift",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("cmp-i"), 1n, 0n],
+        [sym("csel"), 0n, 1n, 31n, "eq"],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-xzr-orr-clo-off6",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("orr-r"), 1n, 31n, 0n],
+        [sym("ldur-x"), 2n, 1n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 2n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-xzr-orr-load14",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [[sym("lbl"), "xfn_oc_g"], [sym("orr-r"), 1n, 31n, 0n], [sym("ldur-x"), 0n, 1n, 14n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-x19-clo-off6-store",
+      true,
+      xavA64V2SaOcDumpNgc("hello", 1n, cX19CloSt, 8n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 1n, 19n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x19 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-x19-clo-off6-ret",
+      true,
+      xavA64V2SaOcDumpNgc("hello", 1n, cX19CloRt, 8n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 19n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-x19-shift-str-off6",
+      true,
+      xavA64V2SaOcDumpNgc("hello", 1n, cX19ShRt, 8n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 19n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-x19-plain-store",
+      true,
+      xavA64V2SaOcDumpNgc("hello", 1n, [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("movz"), 16n, 1n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("adr-lbl-add"), 19n, "xstr_0", 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 7n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 19n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x19 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-x19-transitive-ret",
+      true,
+      xavA64V2SaOcDumpNgc("hello", 1n, cX19ShRt, 8n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [[sym("lbl"), "xfn_oc_w"], [sym("ldur-x"), 0n, 19n, 6n], [sym("ret")]]),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-d8-clo-off6-store",
+      true,
+      xavA64V2SaOcDump("hello", cD8CloSt, 8n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("fmov-xd"), 1n, 8n],
+        [sym("ldur-x"), 2n, 1n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 2n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in fp to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-d8-clo-off6-ret",
+      true,
+      xavA64V2SaOcDump("hello", cD8CloRt, 8n, [[sym("lbl"), "xfn_oc_g"], [sym("fmov-xd"), 1n, 8n], [sym("ldur-x"), 0n, 1n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-d8-shift-str-off6",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("stur-d"), 8n, 29n, -16n],
+        [sym("adr-lbl-add"), 2n, "xstr_0", 2n],
+        [sym("add-i"), 2n, 2n, 16n],
+        [sym("fmov-dx"), 8n, 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("ldur-d"), 8n, 29n, -16n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 8n, [[sym("lbl"), "xfn_oc_g"], [sym("fmov-xd"), 1n, 8n], [sym("ldur-x"), 0n, 1n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ]
+  ];
+}
+
+/**
+ * Negative AArch64 mutant-kill fixtures pinning per-slot shift spills, FP-store spills, TC shift roundtrips,
+ * `bcs` frame-alias and post-`cmp` slot overwrites, `alu1-sp-p` XZR handling, and FP/TC `oc-ret` return lanes.
+ */
+export function xavA64NegSaOcMutCases(): readonly unknown[] {
+  const cStr = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cStrWr = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  return [
+    [
+      "a64-neg-sa-oc-shift-spill-reload",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("cbz"), 1n, ".Lm"],
+        [sym("add-i"), 2n, 0n, 16n],
+        [sym("stur-x"), 2n, 29n, -16n],
+        [sym("b"), ".Lm2"],
+        [sym("lbl"), ".Lm"],
+        [sym("stur-x"), 0n, 29n, -16n],
+        [sym("lbl"), ".Lm2"],
+        [sym("ldur-x"), 1n, 29n, -16n],
+        [sym("ldur-x"), 0n, 1n, 6n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-fp-stur-d-shift",
+      true,
+      xavA64V2SaOcDump("hello", cStrWr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("fmov-dx"), 3n, 1n],
+        [sym("stur-d"), 3n, 29n, -16n],
+        [sym("ldur-x"), 4n, 29n, -16n],
+        [sym("ldur-x"), 2n, 4n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 2n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-fp-stp-d-off-shift",
+      true,
+      xavA64V2SaOcDump("hello", cStrWr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 64n],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("fmov-dx"), 3n, 1n],
+        [sym("movz"), 1n, 0n, 0n],
+        [sym("stp-d-off"), 6n, 3n, 29n, -4n],
+        [sym("ldur-x"), 4n, 29n, -24n],
+        [sym("ldur-x"), 2n, 4n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 2n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-fp-str-d-tc-shift",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("fmov-dx"), 3n, 1n],
+        [sym("movz"), 1n, 0n, 0n],
+        [sym("str-d"), 3n, 28n, 512n],
+        [sym("ldr-x"), 4n, 28n, 512n],
+        [sym("ldur-x"), 0n, 4n, 6n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-fp-stp-q-off-shift",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 64n],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("fmov-dx"), 3n, 1n],
+        [sym("movz"), 1n, 0n, 0n],
+        [sym("stp-q-off"), 6n, 3n, 29n, -3n],
+        [sym("ldur-x"), 4n, 29n, -32n],
+        [sym("ldur-x"), 0n, 4n, 6n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-alu1-xzr-orr-bm",
+      true,
+      xavA64V2SaOcDump("hello", cStrWr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("orr-bm"), 2n, 31n, 0n, 0n],
+        [sym("add-r"), 1n, 0n, 2n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-shift-tc-roundtrip",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("ldr-x"), 1n, 28n, 232n],
+        [sym("ldur-x"), 0n, 1n, 6n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [
+        [sym("lbl"), "xfn_oc_w"],
+        [sym("add-i"), 1n, 0n, 16n],
+        [sym("str-x"), 1n, 28n, 232n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-frame-alias-clob-len",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("stur-x"), 2n, 29n, -16n],
+        [sym("sub-i"), 5n, 29n, 16n],
+        [sym("movz"), 6n, 65535n, 0n],
+        [sym("str-x"), 6n, 5n, 0n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("ldur-x"), 2n, 29n, -16n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rb"), 0n, 3n, 1n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-rlen-slot-written-after-cmp",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 6n, 65535n, 0n],
+        [sym("stur-x"), 6n, 29n, -16n],
+        [sym("ldur-x"), 2n, 29n, -16n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldur-x"), 5n, 0n, 6n],
+        [sym("stur-x"), 5n, 29n, -16n],
+        [sym("ldr-rb"), 0n, 3n, 1n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-off6-fp-ret",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("fmov-xd"), 1n, 0n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 1n, 0n, 6n],
+        [sym("fmov-dx"), 0n, 1n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x1"
+    ],
+    [
+      "a64-neg-sa-oc-off6-tc-ret",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("ldr-x"), 1n, 28n, 232n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 1n, 0n, 6n],
+        [sym("str-x"), 1n, 28n, 232n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x1"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-rstr-clob-before-base",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("add-i"), 4n, 1n, 0n],
+        [sym("ldur-x"), 2n, 1n, 6n],
+        [sym("add-i"), 1n, 0n, 0n],
+        [sym("add-i"), 1n, 1n, 14n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rb"), 0n, 1n, 4n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ]
+  ];
+}
+
+/** Positive AArch64 fixtures for `sa` object-cleansing (`xstr_* + 2`, CFG merges, and `cbor`/`os_wm` local-check controls). */
+export function xavA64PosSaOcCases(): readonly unknown[] {
+  return [
+    [
+      "a64-pos-sa-oc-off6-verified-xstr",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 4n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 0n, 6n], [sym("ret")]], null)
+    ],
+    [
+      "a64-pos-sa-oc-bcs-valid-inbounds",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rb"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null)
+    ],
+    [
+      "a64-pos-sa-oc-empty-xstr",
+      true,
+      xavA64V2SaOcDump("", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 4n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 0n, 6n], [sym("ret")]], null)
+    ],
+    [
+      "a64-pos-sa-oc-merge-xstr-clean",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("cbz"), 1n, ".Lm"],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("lbl"), ".Lm"],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 6n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 0n, 6n], [sym("ret")]], null)
+    ],
+    [
+      "a64-pos-sa-oc-local-len-unrelated-wr",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("cmp-i"), 2n, 0n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [[sym("lbl"), "xfn_oc_w"], [sym("movz"), 0n, 7n, 0n], [sym("ret")]])
+    ],
+    [
+      "a64-pos-sa-oc-x19-d8-save-restore",
+      true,
+      xavA64V2SaOcDumpNgc("hello", 1n, [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 16n],
+        [sym("movz"), 16n, 1n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("adr-lbl-add"), 19n, "xstr_0", 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 7n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("stur-x"), 19n, 29n, -16n],
+        [sym("stur-d"), 8n, 29n, -24n],
+        [sym("movz"), 19n, 7n, 0n],
+        [sym("fmov-dd"), 8n, 0n],
+        [sym("fadd-d"), 0n, 8n, 0n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("ldur-d"), 8n, 29n, -24n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], null)
+    ]
+  ];
+}
+
+/** Negative AArch64 fixtures sealing `off == 6`/`off == 3` object-cleansing bypasses and `bcs` CFG spoofing. */
+export function xavA64NegSaOcCases(): readonly unknown[] {
+  const cClo = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  const cStr = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  return [
+    [
+      "a64-neg-sa-oc-off6-clo-arg",
+      true,
+      xavA64V2SaOcDump("hello", cClo, 5n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 0n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-off6-callee-store",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 1n, 0n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-off6-callee-call-store",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [
+        [sym("lbl"), "xfn_oc_w"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ]),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-clo-arg",
+      true,
+      xavA64V2SaOcDump("hello", cClo, 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("add-i"), 4n, 1n, 7n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rx"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-dead-len",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("and-bm"), 6n, 0n, 0n, 2n],
+        [sym("cmp-i"), 6n, 2n],
+        [sym("bcond"), "ne", ".Le"],
+        [sym("movz"), 2n, 65535n, 0n],
+        [sym("b"), ".Lgo"],
+        [sym("lbl"), ".Ldead"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("lbl"), ".Lgo"],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("add-i"), 4n, 1n, 7n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rx"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-dead-base",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("and-bm"), 6n, 0n, 0n, 2n],
+        [sym("cmp-i"), 6n, 2n],
+        [sym("bcond"), "ne", ".Le"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("adr-lbl-add"), 3n, "xclo_oc_g", 4n],
+        [sym("b"), ".Lgo"],
+        [sym("lbl"), ".Ldead"],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("lbl"), ".Lgo"],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("add-i"), 4n, 1n, 7n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rx"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-br-to-load",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("and-bm"), 6n, 0n, 0n, 2n],
+        [sym("cmp-i"), 6n, 2n],
+        [sym("bcond"), "ne", ".Le"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Lld"],
+        [sym("lbl"), ".Lld"],
+        [sym("ldr-rb"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-rstr-overwrite",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 2n, 1n, 6n],
+        [sym("mov-rr"), 1n, 0n],
+        [sym("add-i"), 3n, 1n, 14n],
+        [sym("movz"), 4n, 100n, 0n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rb"), 0n, 3n, 4n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-loop-clob-len",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("lbl"), ".Llp"],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rb"), 5n, 3n, 1n, 0n],
+        [sym("movz"), 2n, 65535n, 0n],
+        [sym("cbnz"), 5n, ".Llp"],
+        [sym("mov-rr"), 0n, 5n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-shifted-tag2-arg",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("add-i"), 0n, 0n, 16n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("and-bm"), 1n, 0n, 0n, 2n],
+        [sym("cmp-i"), 1n, 2n],
+        [sym("bcond"), "ne", ".Le"],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-shifted-tag5-arg",
+      true,
+      xavA64V2SaOcDump("8hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("add-i"), 0n, 0n, 19n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 5n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("and-bm"), 1n, 0n, 0n, 2n],
+        [sym("cmp-i"), 1n, 5n],
+        [sym("bcond"), "ne", ".Le"],
+        [sym("ldur-x"), 1n, 0n, -5n],
+        [sym("and-bm"), 1n, 1n, 61n, 4n],
+        [sym("cmp-i"), 1n, 56n],
+        [sym("bcond"), "ne", ".Le"],
+        [sym("ldur-x"), 2n, 0n, 3n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("stur-x"), 5n, 2n, 3n],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-callee-shift-madd",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("movz"), 2n, 1n, 0n],
+        [sym("movz"), 3n, 16n, 0n],
+        [sym("madd"), 0n, 0n, 2n, 3n],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-local-gen-clo",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("adr-lbl-add"), 1n, "xclo_oc_g", 4n],
+        [sym("ldur-x"), 0n, 1n, 6n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ]
+  ];
+}
+
+/**
+ * Negative AArch64 fixtures sealing transitive callee shift laundering, `bcs` rlen/rstr/cond-branch bypasses,
+ * `xclo` clean-merge promotion, 1-src ALU shift, and sole-predecessor late-length spoofing.
+ */
+export function xavA64NegSaOcBcsCases(): readonly unknown[] {
+  const cStr = [
+    [sym("lbl"), "xfn_oc_c"],
+    [sym("stp-pre"), 29n, 30n, 31n, -2n],
+    [sym("mov-rr"), 29n, 31n],
+    [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+    [sym("bl"), "xfn_oc_g"],
+    [sym("movz"), 5n, 7n, 0n],
+    [sym("str-x"), 5n, 0n, 0n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("mov-rr"), 31n, 29n],
+    [sym("ldp-post"), 29n, 30n, 31n, 2n],
+    [sym("ret")]
+  ];
+  return [
+    [
+      "a64-neg-sa-oc-callee-ret-shift-addi",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [[sym("lbl"), "xfn_oc_w"], [sym("add-i"), 0n, 0n, 16n], [sym("ret")]]),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-callee-ret-shift-ubfm-store",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 0n, "xstr_0", 2n],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("ldur-x"), 1n, 0n, 6n],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 1n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [[sym("lbl"), "xfn_oc_w"], [sym("ubfm"), 0n, 0n, 1n, 63n], [sym("ret")]]),
+      "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+    ],
+    [
+      "a64-neg-sa-oc-shift-through-id-callee",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("add-i"), 0n, 0n, 16n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [[sym("lbl"), "xfn_oc_w"], [sym("ret")]]),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-callee-ret-heap-load",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("bl"), "xfn_oc_w"],
+        [sym("ldur-x"), 0n, 0n, 6n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], [[sym("lbl"), "xfn_oc_w"], [sym("ldur-x"), 0n, 0n, 16n], [sym("ret")]]),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-rlen-reloaded-after-cmp",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("movz"), 2n, 65535n, 0n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("add-i"), 4n, 1n, 7n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("ldr-rx"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-rstr-swap-after-base",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("add-i"), 4n, 1n, 0n],
+        [sym("add-i"), 3n, 0n, 14n],
+        [sym("mov-rr"), 0n, 1n],
+        [sym("ldur-x"), 2n, 0n, 6n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("add-i"), 5n, 4n, 7n],
+        [sym("cmp-r"), 5n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rx"), 0n, 3n, 4n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-cbz-skip-entry",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("add-i"), 4n, 1n, 0n],
+        [sym("mov-rr"), 6n, 0n],
+        [sym("mov-rr"), 3n, 0n],
+        [sym("movz"), 2n, 65535n, 0n],
+        [sym("cbz"), 1n, ".Lx"],
+        [sym("ldur-x"), 2n, 6n, 6n],
+        [sym("add-i"), 3n, 6n, 14n],
+        [sym("b"), ".Le"],
+        [sym("lbl"), ".Lx"],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("add-i"), 5n, 4n, 7n],
+        [sym("cmp-r"), 5n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rx"), 0n, 3n, 4n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-merge-clo-clean-off6",
+      true,
+      xavA64V2SaOcDump("hello", [
+        [sym("lbl"), "xfn_oc_c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("adr-lbl-add"), 2n, "xstr_0", 2n],
+        [sym("cbz"), 1n, ".Lm"],
+        [sym("adr-lbl-add"), 0n, "xclo_oc_g", 4n],
+        [sym("lbl"), ".Lm"],
+        [sym("bl"), "xfn_oc_g"],
+        [sym("movz"), 5n, 7n, 0n],
+        [sym("str-x"), 5n, 0n, 0n],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ], 7n, [[sym("lbl"), "xfn_oc_g"], [sym("ldur-x"), 0n, 0n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-callee-shift-addi",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [[sym("lbl"), "xfn_oc_g"], [sym("add-i"), 0n, 0n, 16n], [sym("ldur-x"), 0n, 0n, 6n], [sym("ret")]], null),
+      "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-sa-oc-bcs-sole-br-late-len",
+      true,
+      xavA64V2SaOcDump("hello", cStr, 4n, [
+        [sym("lbl"), "xfn_oc_g"],
+        [sym("mov-rr"), 6n, 0n],
+        [sym("movz"), 2n, 65535n, 0n],
+        [sym("add-i"), 3n, 6n, 14n],
+        [sym("cmp-r"), 1n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("b"), ".Lld"],
+        [sym("lbl"), ".Lld"],
+        [sym("ldur-x"), 2n, 6n, 6n],
+        [sym("add-i"), 4n, 1n, 3n],
+        [sym("cmp-r"), 4n, 2n],
+        [sym("bcond"), "cs", ".Le"],
+        [sym("ldr-rw"), 0n, 3n, 1n, 0n],
+        [sym("ret")],
+        [sym("lbl"), ".Le"],
+        [sym("movz"), 0n, 7n, 0n],
+        [sym("ret")]
+      ], null),
+      "forbidden store through static code/data label address x0"
     ]
   ];
 }

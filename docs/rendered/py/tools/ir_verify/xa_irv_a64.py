@@ -1396,12 +1396,18 @@ def xav_a64_st_merge(a: list[Any], b: list[Any], fn_name: str, blk: int) -> tupl
         cs_saves = (al_at(a, 5) if al_eq(al_at(a, 5), al_at(b, 5)) else ({} if (al_num_eq(al_len(al_at(a, 5)), 0) or al_num_eq(al_len(al_at(b, 5)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 5)), al_at(a, 5), al_at(b, 5), {})))
         hp_pre = xav_a64_hp_pre_merge(al_at(a, 8), al_at(b, 8))
         consts0 = (al_at(a, 13) if al_eq(al_at(a, 13), al_at(b, 13)) else ({} if (al_num_eq(al_len(al_at(a, 13)), 0) or al_num_eq(al_len(al_at(b, 13)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 13)), al_at(a, 13), al_at(b, 13), {})))
-        consts = xav_a64_merge_disc_consts(
-            consts0,
+        consts = xav_a64_merge_oc_consts(
+            xav_a64_merge_disc_consts(
+                consts0,
+                al_at(a, 13),
+                al_at(b, 13),
+                al_at(a, 23),
+                al_at(b, 23),
+                al_at(a, 25),
+                al_at(b, 25)
+            ),
             al_at(a, 13),
             al_at(b, 13),
-            al_at(a, 23),
-            al_at(b, 23),
             al_at(a, 25),
             al_at(b, 25)
         )
@@ -2104,17 +2110,13 @@ def xav_a64_step_consts(ins: list[Any], consts: XaiIntIntMap, wmask: int, fn_ent
         stringp(xav_i2(ins)) and
         al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xba_dfk_"))):
         return map_put(c0, xav_i1(ins), -281474976710667)
-    elif (al_truthy(ro_p) and
-        al_eq(op, sym("adr-lbl-add")) and
+    elif (al_eq(op, sym("adr-lbl-add")) and
         (xav_i1(ins) < 31) and
         al_equal(xav_i3(ins), 2) and
         stringp(xav_i2(ins)) and
         al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xstr_"))):
         bl = al_map_get_or(xlens, xav_i2(ins), -1)
-        if ((bl > 0) and (bl <= 16777215)):
-            return map_put(c0, xav_i1(ins), al_wrap((-281474976720000 - bl)))
-        else:
-            return xav_a64_del_mask_loop(c0, wmask, 0)
+        return map_put(c0, xav_i1(ins), (al_wrap((-281474976720000 - bl)) if ((bl >= 0) and (bl <= 16777215)) else -281474976710668))
     elif ((al_eq(op, sym("add-i")) or al_eq(op, sym("add-i12"))) and
         (xav_i1(ins) < 31) and
         (xav_i2(ins) < 31) and

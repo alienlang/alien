@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 187 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4434,7 +4434,7 @@ function xavA64SaAccRet(p0, p1, fp0, fp1, fph, tc, x0k, x0Nt5, x1Nt5, retM, acc)
   if (((fp0 === 0n) && (fp1 === 0n) && (fph === 0n))) {
     const gn18 = (((tco & 1024n) === 0n) ? gn8 : (gn8 | 1099511627776n));
     const meta1 = (((tco & 1023n) === 0n) ? meta0 : (meta0 | al_wrap(((tco & 1023n) << 10n))));
-    return [gn18, g08, g18, f00, f10, meta1, ek1, tcr0];
+    return [gn18, g08, g18, f00, f10, meta1, ek1, tcr0, al_at(acc, 8n), al_at(acc, 9n)];
   } else {
     const [gn9, f01, f11] = xavA64SaAccFp(0n, (fp0 & 4095n), gn8, f00, f10);
     const [gn10, f02, f12] = xavA64SaAccFp(1n, ((fp0 >> 12n) & 4095n), gn9, f01, f11);
@@ -4445,23 +4445,23 @@ function xavA64SaAccRet(p0, p1, fp0, fp1, fph, tc, x0k, x0Nt5, x1Nt5, retM, acc)
     const [gn15, f07, f17] = xavA64SaAccFp(6n, ((fp1 >> 12n) & 4095n), gn14, f06, f16);
     const [gn16, f08, f18] = xavA64SaAccFp(7n, ((fp1 >> 24n) & 4095n), gn15, f07, f17);
     const fg = (fph & 65535n);
-    const fi = (fph >> 16n);
+    const fi = ((fph >> 16n) & 65535n);
     const up = ((fp1 >> 36n) & 4095n);
     const gn17 = (((!(fg === 0n)) && (!((up & 1024n) === 0n))) ? (gn16 | al_wrap((fg << 24n))) : gn16);
     const gn18 = (((tco & 1024n) === 0n) ? gn17 : (gn17 | 1099511627776n));
     const fhiPt = (((fg === 0n) ? 0n : (up & 1023n)) | ((fi === 0n) ? 0n : 256n));
     const fhiM = ((((up & 1023n) === 0n) ? 0n : fg) | fi);
     const meta1 = (meta0 | (al_wrap(((tco & 1023n) << 10n)) | (al_wrap((fhiPt << 20n)) | al_wrap((fhiM << 30n)))));
-    return [gn18, g08, g18, f08, f18, meta1, ek1, tcr0];
+    return [gn18, g08, g18, f08, f18, meta1, ek1, tcr0, al_at(acc, 8n), al_at(acc, 9n)];
   }
 }
 
 /**
  * Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
- * `clo-gen`/`clo-stin`).
+ * `clo-gen`/`clo-stin`/`clo-cs`).
  */
-/** @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloGen @param {bigint} cloStin @param {XaiIntIntMap} cloAstin @param {bigint} idx @returns {[boolean, unknown, bigint]} */
-function xavA64SaResolveTgt(tgt, sums, cloGen, cloStin, cloAstin, imap, idx) {
+/** @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloGen @param {bigint} cloStin @param {XaiIntIntMap} cloAstin @param {bigint} cloCs @param {bigint} idx @returns {[boolean, (readonly unknown[] | null), bigint]} */
+function xavA64SaResolveTgt(tgt, sums, cloGen, cloStin, cloAstin, cloCs, imap, idx) {
   const ar = ((vecp(imap) && al_equal(tgt, "rt_call_clo")) ? (() => {
     const k = xavA64SaFindMovz(
       imap,
@@ -4488,7 +4488,18 @@ function xavA64SaResolveTgt(tgt, sums, cloGen, cloStin, cloAstin, imap, idx) {
     }
   })() : ((vecp(imap) && al_equal(tgt, "rt_tail_guard")) ? xavA64SaIndCallArity(imap, al_wrap((idx - 1n)), ((al_wrap((idx - 16n)) > 0n) ? al_wrap((idx - 16n)) : 0n)) : -1n)));
   const cs = xavA64SaCstinFor(cloStin, cloAstin, ar);
-  const indSv = [cloGen, 0n, 0n, 0n, 0n, cs, -281474976710657n, (((cs & 512n) === 0n) ? 0n : 8589934591n)];
+  const indSv = [
+    cloGen,
+    0n,
+    0n,
+    0n,
+    0n,
+    cs,
+    -281474976710657n,
+    (((cs & 512n) === 0n) ? 0n : 8589934591n),
+    561850441793536n,
+    cloCs
+  ];
   if ((!stringp(tgt))) {
     return [null, indSv, 0n];
   } else if ((al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_b_funcall") || al_equal(tgt, "rt_b_apply"))) {
@@ -5517,55 +5528,6 @@ function xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr) {
   return [so1, spm1, tcm1];
 }
 
-/** Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`. */
-/** @param {string} op @param {bigint} r1 @param {bigint} r2 @param {bigint} b @param {bigint} off @param {bigint} tcm0 @returns {bigint} */
-function xavA64SaLdpTcm(op, r1, r2, b, off, spOff, tcm0) {
-  const t1 = xavA64TcmSetNt5(xavA64TcmSetNt5(tcm0, r1, null), r2, null);
-  if ((al_eq(op, sym("ldp-off")) && al_equal(b, 29n) && (!(spOff === null)) && spOff.has(380n))) {
-    if (((spOff.get(380n) ?? null) === off)) {
-      return xavA64TcmSetNt5(t1, r1, true);
-    } else if (((spOff.get(380n) ?? null) === al_wrap((off + 8n)))) {
-      return xavA64TcmSetNt5(t1, r2, true);
-    } else {
-      return t1;
-    }
-  } else {
-    return t1;
-  }
-}
-
-/**
- * Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
- * matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
- */
-/** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} j @returns {bigint} */
-function xavA64SaFindX1Spill(imap, s, j) {
-  if ((j < s)) {
-    return 0n;
-  } else {
-    const ins = al_at(imap, j);
-    const op = head(ins);
-    if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
-      al_equal(xavI1(ins), 1n) &&
-      al_equal(xavI2(ins), 29n) &&
-      al_truthy(fixnump(xavI3(ins))) &&
-      (xavI3(ins) < 0n))) {
-      return xavI3(ins);
-    } else if ((al_eq(op, sym("lbl")) ||
-      al_eq(op, sym("bl")) ||
-      al_eq(op, sym("blr")) ||
-      al_eq(op, sym("b")) ||
-      al_eq(op, sym("br")) ||
-      al_eq(op, sym("ret")))) {
-      return 0n;
-    } else if ((!((xavA64GprWriteMask(ins) & 2n) === 0n))) {
-      return 0n;
-    } else {
-      return xavA64SaFindX1Spill(imap, s, al_wrap((j - 1n)));
-    }
-  }
-}
-
 /**
  * Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
  * `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
@@ -5573,10 +5535,11 @@ function xavA64SaFindX1Spill(imap, s, j) {
 /** @param {bigint} rtPm @param {bigint} p0 @param {bigint} p1 @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @param {boolean} stagedP @param {bigint} spStaged @param {bigint} tcProbe @returns {[bigint, bigint, bigint, bigint, bigint, unknown, bigint, bigint]} */
 function xavA64SaCallEffect(sv, rtPm, p0, p1, fp0, fp1, fph, tc, stagedP, spStaged, tcProbe) {
   const d815 = (fp1 & 1152640029630136320n);
+  const fph815 = (fph & 281470681743360n);
   if ((!(rtPm === 0n))) {
-    return [xavA64SaApplyDep(rtPm, p0, p1, 0n, 0n), 0n, 0n, d815, 0n, tc, 0n, 0n];
+    return [xavA64SaApplyDep(rtPm, p0, p1, 0n, 0n), 0n, 0n, d815, fph815, tc, 0n, 0n];
   } else if ((sv === null)) {
-    return [0n, 0n, 0n, d815, 0n, tc, 0n, 0n];
+    return [0n, 0n, 0n, d815, fph815, tc, 0n, 0n];
   } else {
     const afp = xavA64FpCallerUnion(fp0, fp1, fph);
     const trRaw = ((al_len(sv) >= 8n) ? al_at(sv, 7n) : 8589934591n);
@@ -5613,7 +5576,7 @@ function xavA64SaCallEffect(sv, rtPm, p0, p1, fp0, fp1, fph, tc, stagedP, spStag
     const fhiM = ((meta >> 30n) & 65535n);
     const fhiP = xavA64SaApplyDep(((meta >> 20n) & 1023n), p0, p1, afp, atc);
     const fhiV = (((fhiG === 0n) ? 0n : 1024n) | fhiP);
-    const nfph = (fhiG | ((fhiP === 0n) ? 0n : fhiM));
+    const nfph = (fph815 | (fhiG | ((fhiP === 0n) ? 0n : fhiM)));
     const nfp1 = (d5 | (al_wrap((d6 << 12n)) | (al_wrap((d7 << 24n)) | (al_wrap((fhiV << 36n)) | d815))));
     const tcv = ((((gen & 1099511627776n) === 0n) ? 0n : 1024n) | xavA64SaApplyDep(((meta >> 10n) & 1023n), p0, p1, afp, atc));
     const ntc = xavA64SaTcOrUnk(tc, tcv);
@@ -5687,17 +5650,29 @@ function xavA64SpoffDel(so, r) {
         }), s3, s3)
         : s3
     );
-    if ((al_len(s4) === 0n)) {
+    const s5 = (
+      s4.has(395n)
+        ? (() => {
+          const sh = ((s4.get(395n) ?? null) & (xavBit(r) ^ 8589934591n));
+          if ((sh === 0n)) {
+            return mapDel(s4, 395n);
+          } else {
+            return mapPut(s4, 395n, sh);
+          }
+        })()
+        : s4
+    );
+    if ((al_len(s5) === 0n)) {
       return null;
     } else {
-      return s4;
+      return s5;
     }
   }
 }
 
 /**
- * Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
- * overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+ * Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+ * and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
  */
 /** @param {bigint} lo @param {bigint} hi @param {boolean} dropAll */
 function xavA64SpoffInvalSlot(so, lo, hi, dropAll) {
@@ -5712,6 +5687,12 @@ function xavA64SpoffInvalSlot(so, lo, hi, dropAll) {
       } else if (((k >= 6000n) &&
         (k < 7000n) &&
         (al_truthy(dropAll) || ((al_wrap((k - 7000n)) < hi) && (al_wrap((k - 6992n)) > lo))))) {
+        return mapDel(m, k);
+      } else if (((!al_truthy(dropAll)) &&
+        (k >= 7000n) &&
+        (k < 8000n) &&
+        (lo <= al_wrap((k - 8000n))) &&
+        (hi >= al_wrap((k - 7992n))))) {
         return mapDel(m, k);
       } else if (((k >= 100n) &&
         (k < 210n) &&
@@ -5741,94 +5722,63 @@ function xavA64SpoffDelMask(so, wm) {
   }
 }
 
-/** Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds. */
+/**
+ * Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+ * bit-OR on `395`, and union on `7000..7999` shifted frame slots.
+ */
 function xavA64SpoffJoin(a, b) {
   if (al_eq(a, b)) {
     return a;
-  } else if (((a === null) || (b === null))) {
-    return null;
   } else {
-    const m = al_map_fold(((acc, k, v) => {
-      if ((!b.has(k))) {
-        return acc;
-      } else {
-        const vb = (b.get(k) ?? null);
-        if ((vb === v)) {
-          return mapPut(acc, k, v);
-        } else if (((k >= 500n) && (k < 530n) && (v < 2147483648n) && (vb < 2147483648n))) {
-          return mapPut(acc, k, ((v > vb) ? v : vb));
-        } else if (((k >= 6000n) && (k < 7000n) && (v < 2147483648n) && (vb < 2147483648n))) {
-          return mapPut(acc, k, ((v > vb) ? v : vb));
-        } else {
-          return acc;
-        }
-      }
-    }), new Map(), a);
+    const sh = (((a === null) ? 0n : al_map_get_or(a, 395n, 0n)) | ((b === null) ? 0n : al_map_get_or(b, 395n, 0n)));
+    const m0 = (
+      ((a === null) || (b === null))
+        ? new Map()
+        : al_map_fold(((acc, k, v) => {
+          if (((k === 395n) || ((k >= 7000n) && (k < 8000n)) || (!b.has(k)))) {
+            return acc;
+          } else {
+            const vb = (b.get(k) ?? null);
+            if ((vb === v)) {
+              return mapPut(acc, k, v);
+            } else if (((k >= 500n) && (k < 530n) && (v < 2147483648n) && (vb < 2147483648n))) {
+              return mapPut(acc, k, ((v > vb) ? v : vb));
+            } else if (((k >= 6000n) && (k < 7000n) && (v < 2147483648n) && (vb < 2147483648n))) {
+              return mapPut(acc, k, ((v > vb) ? v : vb));
+            } else {
+              return acc;
+            }
+          }
+        }), new Map(), a)
+    );
+    const m1 = (
+      ((a === null) || ((sh & 4294967296n) === 0n))
+        ? m0
+        : al_map_fold(((acc, k, v) => {
+          if (((k >= 7000n) && (k < 8000n))) {
+            return mapPut(acc, k, v);
+          } else {
+            return acc;
+          }
+        }), m0, a)
+    );
+    const m2 = (
+      ((b === null) || ((sh & 4294967296n) === 0n))
+        ? m1
+        : al_map_fold(((acc, k, v) => {
+          if (((k >= 7000n) && (k < 8000n))) {
+            return mapPut(acc, k, v);
+          } else {
+            return acc;
+          }
+        }), m1, b)
+    );
+    const m = ((sh === 0n) ? m2 : mapPut(m2, 395n, sh));
     if ((al_len(m) === 0n)) {
       return null;
     } else {
       return m;
     }
-  }
-}
-
-/**
- * Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
- * probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
- */
-/** @param {bigint} tr @returns {bigint} */
-function xavA64SaTsinkMask(tr) {
-  const lo = ((!((tr & 2199023255552n) === 0n)) ? ((tr >> 33n) & 255n) : (tr & 255n));
-  const hi = ((!((tr & 1125899906842624n) === 0n)) ? al_wrap((((tr >> 42n) & 255n) << 8n)) : (tr & 65280n));
-  const hn = al_wrap((((tr >> 51n) & 255n) << 51n));
-  return (lo | (hi | (hn | (tr & 8589869056n))));
-}
-
-/**
- * Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
- * the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
- */
-/** @param {string} op @param {readonly unknown[]} ins @param {bigint} tcm @param {bigint} p0 @param {bigint} p1 @param {bigint} p2 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 */
-function xavA64SaGenericSpoff(op, ins, spOff, tcm, p0, p1, p2, p3, p4, p5) {
-  if ((al_eq(op, sym("stp-off")) &&
-    al_equal(xavI3(ins), 29n) &&
-    al_truthy(fixnump(xavI4(ins))) &&
-    (xavI4(ins) < 0n))) {
-    const o1 = al_wrap((8n * xavI4(ins)));
-    const o2 = al_wrap((o1 + 8n));
-    const r1 = xavI1(ins);
-    const r2 = xavI2(ins);
-    const k2 = (
-      al_truthy(fixnump(r2))
-        ? (
-          al_truthy(xavA64TcmNt5P(tcm, r2))
-            ? al_bool((!((xavA64PGet(r2, p0, p1, p2, p3, p4, p5) & 1024n) === 0n)))
-            : null
-        )
-        : null
-    );
-    const k1 = (
-      al_truthy(fixnump(r1))
-        ? (
-          al_truthy(xavA64TcmNt5P(tcm, r1))
-            ? al_bool((!((xavA64PGet(r1, p0, p1, p2, p3, p4, p5) & 1024n) === 0n)))
-            : null
-        )
-        : null
-    );
-    if (al_truthy(k2)) {
-      return mapPut(((spOff === null) ? new Map() : spOff), 380n, o2);
-    } else if (al_truthy(k1)) {
-      return mapPut(((spOff === null) ? new Map() : spOff), 380n, o1);
-    } else if (((!(spOff === null)) &&
-      spOff.has(380n) &&
-      (((spOff.get(380n) ?? null) === o1) || ((spOff.get(380n) ?? null) === o2)))) {
-      return mapDel(spOff, 380n);
-    } else {
-      return spOff;
-    }
-  } else {
-    return spOff;
   }
 }
 

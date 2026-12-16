@@ -6416,11 +6416,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }, nullptr, tcf))));
 }
 
-/// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`.
+/// Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`.
 [[nodiscard]] std::string xav_a64_sa_sink_msg(int64_t hit, std::string who, std::string fn_name, int64_t idx) {
   return al_cat(fn_name, "@", al_str(idx), ": forbidden static code/data label address passed in ", [&]() -> AlVal {
     if (!((hit & int64_t{255}) == int64_t{0})) {
       return al_cat("x", al_str(xav_a64_first_bit((hit & int64_t{255}), int64_t{0})));
+    } else if (!((hit & int64_t{267911168}) == int64_t{0})) {
+      return al_cat("x", al_str(xav_a64_first_bit((hit & int64_t{267911168}), int64_t{0})));
     } else if (!((hit & int64_t{256}) == int64_t{0})) {
       return "fp";
     } else {
@@ -6604,7 +6606,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`.
+/// Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`).
 [[nodiscard]] int64_t xav_a64_fp_get(int64_t d, int64_t fp0, int64_t fp1, int64_t fph) {
   if ((d < int64_t{0}) || (d >= int64_t{32})) {
     return int64_t{0};
@@ -6613,7 +6615,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (d < int64_t{8}) {
     return (al_shr(fp1, al_fx_mul(al_fx_sub(d, int64_t{5}), int64_t{12})) & int64_t{4095});
   } else if (d < int64_t{16}) {
-    return (al_shr(fp1, int64_t{48}) & int64_t{4095});
+    return (al_if(((fph & xav_bit(al_fx_add(d, int64_t{24}))) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (al_shr(fp1, int64_t{48}) & int64_t{4095}); }) | (((fph & xav_bit(al_fx_add(d, int64_t{32}))) == int64_t{0}) ? int64_t{0} : int64_t{256}));
   } else {
     return (al_if(((fph & xav_bit(al_fx_sub(d, int64_t{16}))) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (al_shr(fp1, int64_t{36}) & int64_t{4095}); }) | (((fph & xav_bit(d)) == int64_t{0}) ? int64_t{0} : int64_t{256}));
   }
@@ -6644,13 +6646,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (d < int64_t{8}) {
     return std::make_tuple(fp0, xav_a64_p_put_w(fp1, al_fx_sub(d, int64_t{5}), v), fph);
   } else if (d < int64_t{16}) {
-    return std::make_tuple(fp0, (fp1 | al_shl((v & int64_t{4095}), int64_t{48})), fph);
+    const auto gb = xav_bit(al_fx_add(d, int64_t{24}));
+    const auto h0 = (fph & (xav_bit(al_fx_add(d, int64_t{32})) ^ int64_t{281474976710655LL}));
+    if (v == int64_t{0}) {
+      return std::make_tuple(fp0, fp1, (h0 & (gb ^ int64_t{281474976710655LL})));
+    } else {
+      return std::make_tuple(fp0, (fp1 | al_shl((v & int64_t{4095}), int64_t{48})), (h0 | gb));
+    }
   } else {
     const auto gb = xav_bit(al_fx_sub(d, int64_t{16}));
-    const auto ib = xav_bit(d);
-    const auto h0 = (fph & (ib ^ int64_t{4294967295LL}));
+    const auto h0 = (fph & (xav_bit(d) ^ int64_t{281474976710655LL}));
     if (v == int64_t{0}) {
-      return std::make_tuple(fp0, fp1, (h0 & (gb ^ int64_t{4294967295LL})));
+      return std::make_tuple(fp0, fp1, (h0 & (gb ^ int64_t{281474976710655LL})));
     } else {
       return std::make_tuple(fp0, (fp1 | al_shl((v & int64_t{4095}), int64_t{36})), (h0 | gb));
     }
@@ -6668,9 +6675,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee.
+/// Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee.
 [[nodiscard]] int64_t xav_a64_fp_caller_union(int64_t fp0, int64_t fp1, int64_t fph) {
-  return ((fp0 & int64_t{4095}) | ((al_shr(fp0, int64_t{12}) & int64_t{4095}) | ((al_shr(fp0, int64_t{24}) & int64_t{4095}) | ((al_shr(fp0, int64_t{36}) & int64_t{4095}) | ((al_shr(fp0, int64_t{48}) & int64_t{4095}) | ((fp1 & int64_t{4095}) | ((al_shr(fp1, int64_t{12}) & int64_t{4095}) | ((al_shr(fp1, int64_t{24}) & int64_t{4095}) | (al_if(((fph & int64_t{65535}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (al_shr(fp1, int64_t{36}) & int64_t{4095}); }) | ((al_shr(fph, int64_t{16}) == int64_t{0}) ? int64_t{0} : int64_t{256}))))))))));
+  return ((fp0 & int64_t{4095}) | ((al_shr(fp0, int64_t{12}) & int64_t{4095}) | ((al_shr(fp0, int64_t{24}) & int64_t{4095}) | ((al_shr(fp0, int64_t{36}) & int64_t{4095}) | ((al_shr(fp0, int64_t{48}) & int64_t{4095}) | ((fp1 & int64_t{4095}) | ((al_shr(fp1, int64_t{12}) & int64_t{4095}) | ((al_shr(fp1, int64_t{24}) & int64_t{4095}) | (al_if(((fph & int64_t{65535}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (al_shr(fp1, int64_t{36}) & int64_t{4095}); }) | (al_if(((al_shr(fph, int64_t{32}) & int64_t{255}) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return (al_shr(fp1, int64_t{48}) & int64_t{4095}); }) | ((((al_shr(fph, int64_t{16}) & int64_t{65535}) | (al_shr(fph, int64_t{40}) & int64_t{255})) == int64_t{0}) ? int64_t{0} : int64_t{256})))))))))));
 }
 
 /// Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance.

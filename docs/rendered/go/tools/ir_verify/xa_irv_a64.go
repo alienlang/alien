@@ -1554,12 +1554,18 @@ func xavA64StMerge(a []any, b []any, fnName string, blk int64) (bool, []any, str
 				return xavA64MapEqInterLoop(mapKeys(alAt(a, 13)), alAt(a, 13), alAt(b, 13), map[any]any{})
 			}
 		}()
-		consts := xavA64MergeDiscConsts(
-			consts0,
+		consts := xavA64MergeOcConsts(
+			xavA64MergeDiscConsts(
+				consts0,
+				alAt(a, 13),
+				alAt(b, 13),
+				alAt(a, 23),
+				alAt(b, 23),
+				alAt(a, 25),
+				alAt(b, 25),
+			),
 			alAt(a, 13),
 			alAt(b, 13),
-			alAt(a, 23),
-			alAt(b, 23),
 			alAt(a, 25),
 			alAt(b, 25),
 		)
@@ -2313,18 +2319,13 @@ func xavA64StepConsts(ins []any, consts XaiIntIntMap, wmask int64, fnEntries Xai
 		stringp(xavI2(ins)) &&
 		alTruthy(xavAmirUserNsP(xavI2(ins), "xba_dfk_"))) {
 		return alNarrow[XaiIntIntMap](alPut(c0, xavI1(ins), -281474976710667))
-	} else if (alTruthy(roP) &&
-		alEq(op, alSym("adr-lbl-add")) &&
+	} else if (alEq(op, alSym("adr-lbl-add")) &&
 		(xavI1(ins) < 31) &&
 		alEqual(xavI3(ins), 2) &&
 		stringp(xavI2(ins)) &&
 		alTruthy(xavAmirUserNsP(xavI2(ins), "xstr_"))) {
 		bl := alMapGetOr(xlens, xavI2(ins), -1)
-		if ((bl > 0) && (bl <= 16777215)) {
-			return alNarrow[XaiIntIntMap](alPut(c0, xavI1(ins), alWrap((-281474976720000 - bl))))
-		} else {
-			return xavA64DelMaskLoop(c0, wmask, 0)
-		}
+		return alNarrow[XaiIntIntMap](alPut(c0, xavI1(ins), func() any { if ((bl >= 0) && (bl <= 16777215)) { return alWrap((-281474976720000 - bl)) }; return -281474976710668 }()))
 	} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) &&
 		(xavI1(ins) < 31) &&
 		(xavI2(ins) < 31) &&

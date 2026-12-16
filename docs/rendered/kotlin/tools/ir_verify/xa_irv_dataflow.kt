@@ -4291,9 +4291,12 @@ fun xavA64XstrPayRem(c: Long): Long {
     }
 }
 
-// True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+// True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots.
 fun xavA64RoMarkP(v: Long): Boolean {
     return (v == -281474976710667L ||
+        v == -281474976710668L ||
+        v == -281474976710669L ||
+        v == -281474976720000L ||
         xavA64ScloMarkP(v) ||
         xavA64XstrBaseLen(v) > 0L ||
         xavA64XstrPayRem(v) > 0L)
@@ -5519,7 +5522,7 @@ fun xavA64SaSumUsed8(sv: List<Any?>): Long {
     return u3 or ((f1 and 255L) or (((f1 shr 10L) and 255L) or (((f1 shr 20L) and 255L) or ((f1 shr 30L) and 255L))))
 }
 
-// Exact equality of two 8-element function summaries.
+// Exact equality of two 10-element function summaries.
 fun xavA64SaSumEqP(a: List<Any?>, b: List<Any?>): Boolean {
     return (a[0] == b[0] &&
         a[1] == b[1] &&
@@ -5528,12 +5531,22 @@ fun xavA64SaSumEqP(a: List<Any?>, b: List<Any?>): Boolean {
         a[4] == b[4] &&
         a[5] == b[5] &&
         a[6] == b[6] &&
-        a[7] == b[7])
+        a[7] == b[7] &&
+        a[8] == b[8] &&
+        a[9] == b[9])
 }
 
-// True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+// True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 fun xavA64SaSumZeroP(s: List<Any?>): Boolean {
-    return (s[0] == 0L && s[1] == 0L && s[2] == 0L && s[3] == 0L && s[4] == 0L && s[5] == 0L && s[7] == 0L)
+    return (s[0] == 0L &&
+        s[1] == 0L &&
+        s[2] == 0L &&
+        s[3] == 0L &&
+        s[4] == 0L &&
+        s[5] == 0L &&
+        s[7] == 0L &&
+        s[8] == 0L &&
+        s[9] == 0L)
 }
 
 // Enqueue callers `cs` not yet in `fpfns` onto FIFO tail `qb`.

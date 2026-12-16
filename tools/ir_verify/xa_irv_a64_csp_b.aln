@@ -2749,3 +2749,176 @@
                  (if (and (stringp v) (not (has skip rt))) (put m rt 'tag0) m))))
             (t m)))
         m))))
+
+;; True when `ins` names a callee-saved/high GPR in `19..27` or calls a target whose `sv[9]` (`cs`) summary is non-zero.
+(def- xav-a64-sa-ins-cs-p ((ins list) (sums map) (clo-cs i64)) -> bool
+  (let* ((op (car ins))
+         (a1 (xav-i1 ins)) (a2 (xav-i2 ins)) (a3 (xav-i3 ins)))
+    (cond
+      ((or (and (fixnump a1) (fx>= a1 19) (fx<= a1 27))
+           (and (fixnump a2) (fx>= a2 19) (fx<= a2 27))
+           (and (fixnump a3) (fx>= a3 19) (fx<= a3 27)))
+       t)
+      ((case op ((blr br) t) (else nil)) (not (fx= clo-cs 0)))
+      ((case op ((bl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far) t) (else nil))
+       (let ((tg (case op ((bl b b-far) a1) ((tbz tbz-far tbnz tbnz-far) a3) (else a2))))
+         (cond
+           ((not (stringp tg)) nil)
+           ((or (equal tg "rt_call_clo") (equal tg "rt_b_funcall") (equal tg "rt_b_apply") (equal tg "rt_tail_guard"))
+            (not (fx= clo-cs 0)))
+           (t (let ((sv (get-or sums tg nil)))
+                (and (vecp sv) (fx>= (vec-len sv) 10) (not (fx= (at sv 9) 0))))))))
+      (t nil))))
+
+;; True when any instruction in `imap[i..n)` may read `x19..x27` or invoke a callee with non-zero `sv[9]` (`cs`) summary.
+(def xav-a64-sa-may-use-cs-p ((imap vec) (i i64) (n i64) (sums map) (clo-cs i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xav-a64-sa-ins-cs-p (at imap i) sums clo-cs) t)
+    (t (xav-a64-sa-may-use-cs-p imap (fx+ i 1) n sums clo-cs))))
+
+;; Pack 57-bit `sv[9]` callee-saved GPR (`x19..x27`, bits `0..8`) summary from normal `res-cs` and `no-oc` probe `rno-cs`.
+(def xav-a64-sa-pack-cs ((res-cs vec) (rno-cs vec)) -> i64
+  (let* ((ret-g (fxand (xav-a64-sa-sum-p10-union (at res-cs 1) (at res-cs 2)) 511))
+         (ret-f (fxand (fxor (xav-a64-sa-sum-p10-union (at res-cs 3) (at res-cs 4))
+                         (fxand (fxshr (at res-cs 5) 20) 1023)) 511))
+         (ret-tc (fxand (fxshr (at res-cs 5) 10) 511))
+         (cs-ret (fxor ret-g (fxor ret-f ret-tc)))
+         (cs-stin (fxand (at res-cs 5) 511))
+         (oc0 (at res-cs 8))
+         (oc-s0 (fxand oc0 511))
+         (oc-v0 (fxand (fxshr oc0 10) 511))
+         (oc-all (fxor oc-s0 oc-v0))
+         (oc-wr (if (fx= oc-all 0) 0 (fxand (fxand (at rno-cs 5) 511) oc-all)))
+         (rg-no (if (fx= oc-all 0) 0 (fxand (xav-a64-sa-sum-p10-union (at rno-cs 1) (at rno-cs 2)) 511)))
+         (rf-no (if (fx= oc-all 0) 0
+                  (fxand (fxor (xav-a64-sa-sum-p10-union (at rno-cs 3) (at rno-cs 4))
+                           (fxand (fxshr (at rno-cs 5) 20) 1023)) 511)))
+         (rtc-no (if (fx= oc-all 0) 0 (fxand (fxshr (at rno-cs 5) 10) 511)))
+         (oc-ret (if (fx= oc-all 0) 0 (fxand (fxor rg-no (fxor rf-no rtc-no)) oc-all)))
+         (keep (fxor oc-wr oc-ret))
+         (oc-s (fxand oc-s0 keep))
+         (oc-v (fxand oc-v0 keep))
+         (rfp (if (fx= (fxor ret-f (fxand rf-no oc-all)) 0) 0 18014398509481984))
+         (rtc (if (fx= (fxor ret-tc (fxand rtc-no oc-all)) 0) 0 36028797018963968))
+         (rsh (if (and (not (fx= cs-ret 0)) (not (fx= (fxand (fxshr oc0 40) 511) 0))) 72057594037927936 0)))
+    (fxor cs-ret
+      (fxor (fxshl cs-stin 9)
+        (fxor (fxshl oc-s 18)
+          (fxor (fxshl oc-v 27)
+            (fxor (fxshl oc-wr 36)
+              (fxor (fxshl oc-ret 45) (fxor rfp (fxor rtc rsh))))))))))
+
+;; Fold callee `sv[9]` across caller's `x19..x27` (`k = 0..8`), returning `(values bwr bret ns nv out-sh mv-hit)`.
+(def- xav-a64-sa-call-cs-loop ((k i64) (cs9 i64) (p3 i64) (p4 i64) (p5 i64) (sp-off (? xai-int-int-map))
+                               (no-oc bool) (bwr i64) (bret i64) (ns i64) (nv i64) (osh i64) (mvh bool))
+  -> (values i64 i64 i64 i64 i64 bool)
+  (if (fx>= k 9)
+    (values bwr bret ns nv osh mvh)
+    (let* ((r (fx+ 19 k))
+           (kb (xav-bit k))
+           (pr (xav-a64-p-get r 0 0 0 p3 p4 p5)))
+      (if (fx= pr 0)
+        (xav-a64-sa-call-cs-loop (fx+ k 1) cs9 p3 p4 p5 sp-off no-oc bwr bret ns nv osh mvh)
+        (let* ((in-ret (not (fx= (fxand cs9 kb) 0)))
+               (in-st (not (fx= (fxand (fxshr cs9 9) kb) 0)))
+               (in-s (not (fx= (fxand (fxshr cs9 18) kb) 0)))
+               (in-v (not (fx= (fxand (fxshr cs9 27) kb) 0)))
+               (in-owr (not (fx= (fxand (fxshr cs9 36) kb) 0)))
+               (in-oret (not (fx= (fxand (fxshr cs9 45) kb) 0)))
+               (p10 (fxand pr 1023))
+               (mv-p (not (fx= (fxand pr 2048) 0)))
+               (gen-p (not (fx= (fxand pr 1024) 0)))
+               (ck (if (null sp-off) 0 (get-or sp-off (fx+ 300 r) 0)))
+               (rsh-in (xav-a64-sa-reg-shifted-p sp-off r))
+               (gen-bad (and gen-p (or (and in-s (not (xav-a64-sa-str-base-mark-p ck)))
+                                       (and in-v (not (xav-a64-sa-vec-base-mark-p ck))))))
+               (sh-p (and (not (fx= p10 0)) (or no-oc rsh-in)))
+               (bk (fxor (if gen-bad 1024 0) (if sh-p p10 0)))
+               (bwr1 (fxor bwr (fxor (if in-st (fxor p10 (if mv-p 512 0)) 0)
+                                 (if (and (or in-s in-v) in-owr) (fxand bk 1023) 0))))
+               (bret1 (fxor bret (fxor (if in-ret pr 0)
+                                   (if (and (or in-s in-v) in-oret) bk 0))))
+               (ns1 (if (and (not no-oc) in-s (or in-owr in-oret) (not sh-p)) (fxor ns p10) ns))
+               (nv1 (if (and (not no-oc) in-v (or in-owr in-oret) (not sh-p)) (fxor nv p10) nv))
+               (osh1 (if (and in-ret (or rsh-in (not (fx= (fxand cs9 72057594037927936) 0))))
+                       (fxor osh (fxor 255 (if (fx= (fxand cs9 36028797018963968) 0) 0 256)))
+                       osh))
+               (mvh1 (or mvh (and in-st mv-p))))
+          (xav-a64-sa-call-cs-loop (fx+ k 1) cs9 p3 p4 p5 sp-off no-oc bwr1 bret1 ns1 nv1 osh1 mvh1))))))
+
+;; Propagate callee `sv[9]` (`x19..x27` implicit-arg contract) in summary pass, returning `(values np0 np1 nfp0 nfp1 ntc acc osh)`.
+(def xav-a64-sa-call-cs ((sv (? vec)) (p3 i64) (p4 i64) (p5 i64) (sp-off (? xai-int-int-map))
+                         (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (ntc (? (pair xai-int-int-map i64)))
+                         (no-oc bool) (acc vec))
+  -> (values i64 i64 i64 i64 (? (pair xai-int-int-map i64)) vec i64)
+  (if (or (null sv) (fx< (vec-len sv) 10) (fx= (at sv 9) 0) (and (fx= p3 0) (fx= p4 0) (fx= p5 0)))
+    (values np0 np1 nfp0 nfp1 ntc acc 0)
+    (let ((cs9 (at sv 9)))
+      (bind (bwr bret ns nv osh mvh) (xav-a64-sa-call-cs-loop 0 cs9 p3 p4 p5 sp-off no-oc 0 0 0 0 0 nil)
+        (let* ((p5w (if (fx= bret 0) 0 (fxor bret (fxor (fxshl bret 12) (fxor (fxshl bret 24) (fxor (fxshl bret 36) (fxshl bret 48)))))))
+               (p3w (if (fx= bret 0) 0 (fxor bret (fxor (fxshl bret 12) (fxshl bret 24)))))
+               (t0 (if (fx= bret 0) np0 (fxor np0 p5w)))
+               (t1 (if (fx= bret 0) np1 (fxor np1 p3w)))
+               (tfp0 (if (and (not (fx= bret 0)) (not (fx= (fxand cs9 18014398509481984) 0))) (fxor nfp0 p5w) nfp0))
+               (tfp1 (if (and (not (fx= bret 0)) (not (fx= (fxand cs9 18014398509481984) 0))) (fxor nfp1 p3w) nfp1))
+               (ttc (if (and (not (fx= bret 0)) (not (fx= (fxand cs9 36028797018963968) 0))) (xav-a64-sa-tc-or-unk ntc bret) ntc))
+               (acc0 (if (fx= bwr 0) acc (put acc 5 (fxor (at acc 5) bwr))))
+               (acc0b (if mvh (put acc0 7 (fxor (at acc0 7) 4294967296)) acc0))
+               (noc (if no-oc 0 (fxor ns (fxshl nv 10))))
+               (acc1 (if (fx= noc 0) acc0b (put acc0b 8 (fxor (at acc0b 8) noc)))))
+          (values t0 t1 tfp0 tfp1 ttc acc1 osh))))))
+
+;; Loop over `x19..x27` (`k = 0..8`) returning 9-bit mask of tainted registers violating `oc-s`/`oc-v` in `consts`.
+(def- xav-a64-sa-cs-oc-bad-loop ((k i64) (sa-cs i64) (oc-s i64) (oc-v i64) (consts xai-int-int-map) (bad i64)) -> i64
+  (if (fx>= k 9)
+    bad
+    (let ((kb (xav-bit k)))
+      (if (fx= (fxand sa-cs kb) 0)
+        (xav-a64-sa-cs-oc-bad-loop (fx+ k 1) sa-cs oc-s oc-v consts bad)
+        (let* ((ck (get-or consts (fx+ 19 k) 0))
+               (fail (or (and (not (fx= (fxand oc-s kb) 0)) (not (xav-a64-sa-str-base-mark-p ck)))
+                         (and (not (fx= (fxand oc-v kb) 0)) (not (xav-a64-sa-vec-base-mark-p ck))))))
+          (xav-a64-sa-cs-oc-bad-loop (fx+ k 1) sa-cs oc-s oc-v consts (if fail (fxor bad kb) bad)))))))
+
+;; Return bits `19..27` of `x19..x27` violating direct store-sink (`cs-stin`) or `cs-oc-wr` of `cs9` in main pass `st`.
+(def xav-a64-sa-cs-bad-store-word ((cs9 i64) (st vec)) -> i64
+  (if (fx= cs9 0)
+    0
+    (let* ((sa-raw (at st 25))
+           (sa-cs (fxand (fxshr (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)) 19) 511)))
+      (if (fx= sa-cs 0)
+        0
+        (let* ((h0 (fxand sa-cs (fxand (fxshr cs9 9) 511)))
+               (oc-wr (fxand (fxshr cs9 36) 511))
+               (h1 (if (fx= oc-wr 0) 0
+                     (fxand (xav-a64-sa-cs-oc-bad-loop 0 sa-cs (fxand (fxshr cs9 18) 511)
+                              (fxand (fxshr cs9 27) 511) (at st 13) 0) oc-wr))))
+          (fxshl (fxor h0 h1) 19))))))
+
+;; Wrapper around `xav-a64-sa-cs-bad-store-word` extracting `sv[9]` from nullable summary `sv`.
+(def xav-a64-sa-cs-bad-store ((sv (? vec)) (st vec)) -> i64
+  (if (and (vecp sv) (fx>= (vec-len sv) 10)) (xav-a64-sa-cs-bad-store-word (at sv 9) st) 0))
+
+;; Override `xav-a64-call-sa-pack` result `pack` when caller's tainted `x19..x27` hits `cs-ret` or violates `cs-oc-ret` in `cs9`.
+(def xav-a64-sa-cs-pack-word ((cs9 i64) (st vec) (pack i64)) -> i64
+  (if (fx= cs9 0)
+    pack
+    (let* ((sa-raw (at st 25))
+           (sa-cs (fxand (fxshr (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)) 19) 511)))
+      (if (fx= sa-cs 0)
+        pack
+        (let* ((h0 (fxand sa-cs (fxand cs9 511)))
+               (oc-ret (fxand (fxshr cs9 45) 511))
+               (h1 (if (or (not (fx= h0 0)) (fx= oc-ret 0)) 0
+                     (fxand (xav-a64-sa-cs-oc-bad-loop 0 sa-cs (fxand (fxshr cs9 18) 511)
+                              (fxand (fxshr cs9 27) 511) (at st 13) 0) oc-ret))))
+          (if (fx= (fxor h0 h1) 0)
+            pack
+            (let ((fp-b (if (fx= (fxand cs9 18014398509481984) 0) 0 (fxshl 4294902015 8)))
+                  (tc-b (if (fx= (fxand cs9 36028797018963968) 0) 0 1099511627776)))
+              (fxor (fxand pack 1152914907537080319) (fxor 255 (fxor fp-b tc-b))))))))))
+
+;; Wrapper around `xav-a64-sa-cs-pack-word` extracting `sv[9]` from nullable summary `sv`.
+(def xav-a64-sa-cs-pack ((sv (? vec)) (st vec) (pack i64)) -> i64
+  (if (and (vecp sv) (fx>= (vec-len sv) 10)) (xav-a64-sa-cs-pack-word (at sv 9) st pack) pack))
