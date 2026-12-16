@@ -311,7 +311,7 @@
   (struct SpHdrs (pages i64) (need i64) (raw-tot i64) (spans (list SnappySpan)))
 
   ;; Pre-scans all page headers of a required Snappy/LZ4_RAW PLAIN chunk without decompressing, enforcing exact budget
-  ;; and Snappy's 32x expansion-ratio bomb guard (raw <= 32 * (size - 1) for Snappy; raw <= rmax for LZ4_RAW).
+  ;; and codec expansion-ratio bomb guards (raw <= 32 * (size - 1) for Snappy; raw <= 255 * size for LZ4_RAW).
   (def- scan-sp-headers ((s str) (p i64) (end i64) (cnt i64) (tw i64) (codec i64) (pmax i64) (rmax i64)
                          (entries i64) (pages i64) (raw-tot i64) (acc (list SnappySpan))) -> (? SpHdrs)
     (cond
@@ -327,7 +327,8 @@
           (let* ((q (car hd)) (h (cdr hd)) (kind (m/i32-field h 1)) (raw (m/i32-field h 2))
                  (size (m/i32-field h 3)) (e (fx+ q size)))
             (if (or (fx<= raw 0) (fx<= size 0) (fx> e end) (fx> raw (w/string-limit))
-                    (and (fx= codec 1) (or (fx<= size 1) (fx> raw (fx* 32 (fx- size 1))))))
+                    (and (fx= codec 1) (or (fx<= size 1) (fx> raw (fx* 32 (fx- size 1)))))
+                    (and (fx= codec 7) (fx> raw (fx* 255 size))))
               nil
               (let ((n (sp-page-n s q e raw kind h tw)))
                 (if (or (fx< n 0) (fx> (fx+ raw-tot raw) rmax)) nil

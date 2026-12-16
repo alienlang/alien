@@ -7,6 +7,7 @@
 (import parquet_delta :as pd)
 (import parquet_bits :as pb_bits)
 (import parquet_bytes :as pby)
+(import parquet_pages :as pp)
 (import parquet_write :as pw)
 (import thrift_compact :as tc)
 (import columnar_wire :as w)
@@ -618,6 +619,31 @@
          (rej5 (match (pq/open f5) ((r/Ok f) (r/err-p (pq/read f))) ((r/Err _) nil))))
     (and (read-four-ints-ok? f1) (read-four-ints-ok? f2) rej3 rej4 rej5)))
 
+;; Runs n iterations of try-snappy-plain-chunk on a forged LZ4_RAW bomb to verify upfront 255x header rejection.
+(def- lz4-raw-bomb-loop ((s str) (chk m/Chunk) (bg pp/Budget) (n i64)) -> bool
+  (or (fx<= n 0)
+      (and (null (pp/try-snappy-plain-chunk s chk bg 8))
+           (lz4-raw-bomb-loop s chk bg (fx- n 1)))))
+
+;; Regression: forged 2-page LZ4_RAW bomb (valid 80 B page 0 + 1 B page 1 claiming 16 MB raw) must be rejected in
+;; scan-sp-headers before allocating the chunk buffer across 2,048 calls within 150 ms.
+(def- lz4-raw-plain-bomb-ok? () -> bool !io
+  (let* ((z0 (cat (bytes-byte 31) (bytes-byte 0) (bytes-byte 1) (bytes-byte 0)
+                  (bytes-byte 55) (bytes-byte 80) (rep (bytes-byte 0) 5)))
+         (pg0 (page-v1-comp 10 80 z0))
+         (pg1 (page-v1-comp 2000000 16000000 (bytes-byte 255)))
+         (chunk-bytes (cat pg0 pg1))
+         (leaf (m/make-leaf (list "z") 0 2 0 0 0 (m/NoLogical) -1 -1))
+         (stats (m/make-stats nil nil nil nil nil))
+         (bg (pp/make-budget 67108864 65536 33554431))
+         (chk0 (m/make-chunk leaf 7 10 0 (len pg0) 0 -1 80 stats (list 0) 0))
+         (pg0-ok (not (null (pp/try-snappy-plain-chunk pg0 chk0 bg 8))))
+         (chk (m/make-chunk leaf 7 2000010 0 (len chunk-bytes) 0 -1 16000080 stats (list 0) 0))
+         (t0 (sys-time-ns))
+         (bomb-ok (lz4-raw-bomb-loop chunk-bytes chk bg 2048))
+         (dt (fx- (sys-time-ns) t0)))
+    (and pg0-ok bomb-ok (fx< dt 150000000))))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -645,4 +671,5 @@
     ((not (legacy-count-wrap-ok?)) "FAIL: legacy-scan-ok? 61-bit count*width wrap")
     ((not (version-pad-and-dict-only-ok?)) "FAIL: parquet_meta version-number or dict-only stats")
     ((not (lz4-hadoop-subchunks-ok?)) "FAIL: parquet_pages multi-sub-chunk Hadoop LZ4")
+    ((not (lz4-raw-plain-bomb-ok?)) "FAIL: multi-page LZ4_RAW PLAIN 255x pre-alloc bomb")
     (t "ALL_TESTS_PASSED")))
