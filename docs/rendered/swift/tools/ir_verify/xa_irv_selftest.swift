@@ -3437,7 +3437,8 @@ func xavAirMirPositiveTests() -> Any? {
             xavAirMirPosGroup09(),
             xavAirMirPosGroup10(),
             xavAirMirPosNilm(),
-            xavAirMirPosStrEq()
+            xavAirMirPosStrEq(),
+            xavAirMirPosOrSpill()
         ],
         nil
     )
@@ -4681,7 +4682,8 @@ func xavAirNegExpected() -> XaiStrPairList {
             xavAirNegExpectedSoundness(),
             xavAirNegExpectedLeaf(),
             xavAirNegNilmExpected(),
-            xavAirNegStrEqExpected()
+            xavAirNegStrEqExpected(),
+            xavAirNegOrSpillExpected()
         ],
         nil
     )
@@ -4946,7 +4948,7 @@ private func xavStV2DumpErr(_ rtTbls: [Any]) -> String? {
 /// defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 /// check of xav-st-suite-integrity-err) turns into a self-test failure.
 private func xavAirMirPosCount() -> Int64 {
-    return 128
+    return 132
 }
 
 /// First string of `xs` already in `seen` (a repeated fixture name), or nil.

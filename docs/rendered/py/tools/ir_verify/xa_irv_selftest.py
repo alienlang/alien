@@ -1422,7 +1422,8 @@ def xav_air_mir_positive_tests():
             xav_air_mir_pos_group_09(),
             xav_air_mir_pos_group_10(),
             xav_air_mir_pos_nilm(),
-            xav_air_mir_pos_str_eq()
+            xav_air_mir_pos_str_eq(),
+            xav_air_mir_pos_or_spill()
         ],
         None
     )
@@ -5357,7 +5358,8 @@ def xav_air_neg_expected() -> XaiStrPairList:
             xav_air_neg_expected_soundness(),
             xav_air_neg_expected_leaf(),
             xav_air_neg_nilm_expected(),
-            xav_air_neg_str_eq_expected()
+            xav_air_neg_str_eq_expected(),
+            xav_air_neg_or_spill_expected()
         ],
         None
     )
@@ -5606,7 +5608,7 @@ def xav_st_v2_dump_err(rt_tbls: list[Any]) -> str | None:
 # check of xav-st-suite-integrity-err) turns into a self-test failure.
 # local
 def xav_air_mir_pos_count() -> int:
-    return 128
+    return 132
 
 # First string of `xs` already in `seen` (a repeated fixture name), or nil.
 # local
