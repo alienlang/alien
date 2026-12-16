@@ -259,35 +259,81 @@
   (def- dec-pow10-f64 ((sc i64) (acc f64)) -> f64
     (if (fx<= sc 0) acc (dec-pow10-f64 (fx- sc 1) (f64* acc 10.0))))
 
-  ;; Canonicalize DwValDec64 by stripping trailing fractional zeros so numerically equal scales share one key.
+  ;; Exact 5^k for k in 0..25 (5^25 = 298,023,223,876,953,125 fits in 61-bit fixnum).
+  (def- dec-pow5-i64 ((k i64) (acc i64)) -> i64
+    (if (fx<= k 0) acc (dec-pow5-i64 (fx- k 1) (fx* acc 5))))
+
+  ;; Exact 10^k as arbitrary-precision int for whole Dec64 canonicalization.
+  (def- dec-pow10-int ((k i64) (acc int)) -> int
+    (if (fx<= k 0) acc (dec-pow10-int (fx- k 1) (* acc 10))))
+
+  ;; Factor out all powers of 2 from non-zero i64 m, returning (m_odd . tz) without negating -2^60.
+  (def- dec-strip-pow2 ((m i64) (j i64)) -> (pair i64 i64)
+    (if (fx= (fxand m 1) 0) (dec-strip-pow2 (fx/ m 2) (fx+ j 1)) (cons m j)))
+
+  ;; Scale exact f64 acc by 2^e via exact exponent increments (used for e <= 82).
+  (def- dec-pow2-f64 ((e i64) (acc f64)) -> f64
+    (if (fx<= e 0) acc (dec-pow2-f64 (fx- e 1) (f64* acc 2.0))))
+
+  ;; Canonical exact hash key for a non-NULL float aligned with dw-val-eq (fast shortest-roundtrip string).
+  (def- f64-canon-key ((x f64)) -> str
+    (let ((c (s/dw-f64-canon x)))
+      (if (and (s/dw-f64-finite-p c)
+               (not (f64< c -1152921504606846976.0)) (f64< c 1152921504606846976.0)
+               (f64= (f64 (f64->int c)) c))
+        (cat "I" (str (f64->int c)))
+        (cat "F" (str c)))))
+
+  ;; Shared canonical key for any non-zero whole Dec64(m, sc) with sc <= 0:
+  ;; 61-bit fixnum -> "I<n>", exact IEEE-754 f64 -> f64-canon-key, else stripped "C<sc>:<m>".
+  (def- dec-whole-key ((m i64) (sc i64)) -> str
+    (cond
+      ((fx= sc 0) (cat "I" (str m)))
+      ((and (fx> sc -1152921504606846976) (fx= (fxmod m 10) 0))
+       (dec-whole-key (fx/ m 10) (fx- sc 1)))
+      ((fx< sc -22) (cat "C" (str sc) ":" (str m)))
+      (t
+       (let* ((k (fx- 0 sc))
+              (v (if (fx<= k 18) (* m (dec-pow10-int k 1)) 0)))
+         (if (and (fx<= k 18) (fixnump v))
+           (cat "I" (str v))
+           (let* ((pr (dec-strip-pow2 m 0))
+                  (mo (car pr))
+                  (j (cdr pr))
+                  (p5 (dec-pow5-i64 k 1))
+                  (lim (fx/ 9007199254740991 p5)))
+             (if (and (fx>= mo (fx- 0 lim)) (fx<= mo lim))
+               (f64-canon-key (dec-pow2-f64 (fx+ j k) (f64 (fx* mo p5))))
+               (cat "C" (str sc) ":" (str m)))))))))
+
+  ;; Canonicalize DwValDec64 across scales, negative scales, large wholes, and exact dyadic f64s (scales 1..25).
   (def- dec-canon-key ((m i64) (sc i64)) -> str
     (cond
       ((fx= m 0) "I0")
-      ((and (fx> sc 0) (fx= (fxmod m 10) 0)) (dec-canon-key (fx/ m 10) (fx- sc 1)))
-      ((fx<= sc 0) (cat "I" (str m)))
-      (t (cat "D" (str sc) ":" (str m)))))
+      ((fx<= sc 0) (dec-whole-key m sc))
+      (t
+       (let ((r (fxmod m 10)))
+         (cond
+           ((fx= r 0) (dec-canon-key (fx/ m 10) (fx- sc 1)))
+           ((and (or (fx= r 5) (fx= r -5)) (fx<= sc 25))
+            (let ((p5 (dec-pow5-i64 sc 1)))
+              (if (fx= (fxmod m p5) 0)
+                (let ((q (fx/ m p5)))
+                  (if (and (fx>= q -9007199254740992) (fx<= q 9007199254740992))
+                    (f64-canon-key (f64/ (f64 q) (f64 (fxshl 1 sc))))
+                    (cat "D" (str sc) ":" (str m))))
+                (cat "D" (str sc) ":" (str m)))))
+           (t (cat "D" (str sc) ":" (str m))))))))
 
-  ;; Canonical exact value key for DISTINCT / UNION / INTERSECT / EXCEPT (exact 61-bit I64, Dec64 & integral F64 parity).
+  ;; Canonical exact value key for DISTINCT / UNION / INTERSECT / EXCEPT (exact 61-bit I64, Dec64 & F64 parity).
   (def- val-canon-key ((v s/DwVal)) -> str
     (match v
       (s/DwValNull "N")
       ((s/DwValBool b) (if b "B1" "B0"))
       ((s/DwValI32 x) (cat "I" (str x)))
       ((s/DwValI64 x) (cat "I" (str x)))
-      ((s/DwValF32 x)
-       (let ((c (s/dw-f64-canon x)))
-         (if (and (s/dw-f64-finite-p c)
-                  (not (f64< c -1152921504606846976.0)) (f64< c 1152921504606846976.0)
-                  (f64= (f64 (f64->int c)) c))
-           (cat "I" (str (f64->int c)))
-           (cat "F" (str c)))))
-      ((s/DwValF64 x)
-       (let ((c (s/dw-f64-canon x)))
-         (if (and (s/dw-f64-finite-p c)
-                  (not (f64< c -1152921504606846976.0)) (f64< c 1152921504606846976.0)
-                  (f64= (f64 (f64->int c)) c))
-           (cat "I" (str (f64->int c)))
-           (cat "F" (str c)))))
+      ((s/DwValF32 x) (f64-canon-key x))
+      ((s/DwValF64 x) (f64-canon-key x))
       ((s/DwValDec64 m sc) (dec-canon-key m sc))
       ((s/DwValStr st) (cat "S" (str (len st)) ":" st))
       ((s/DwValBytes bs) (cat "X" (str (len bs)) ":" bs))))
@@ -389,7 +435,13 @@
       ((s/DwValI64 x) (f64 x))
       ((s/DwValF32 x) x)
       ((s/DwValF64 x) x)
-      ((s/DwValDec64 m sc) (f64/ (f64 m) (dec-pow10-f64 sc 1.0)))
+      ((s/DwValDec64 m sc)
+       (cond
+         ((fx= m 0) 0.0)
+         ((fx< sc -308) (f64* (f64 m) (dec-pow10-f64 309 1.0)))
+         ((fx< sc 0) (f64* (f64 m) (dec-pow10-f64 (fx- 0 sc) 1.0)))
+         ((fx> sc 308) (f64/ (f64 m) (dec-pow10-f64 309 1.0)))
+         (t (f64/ (f64 m) (dec-pow10-f64 sc 1.0)))))
       (_ nil)))
 
   ;; Checked window frame aggregation: exact IntSum117 with overflow check for integer WinSum, f64 for floats/Avg!
