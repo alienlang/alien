@@ -10144,9 +10144,9 @@ func xaAirRtW1dBeamRun() any {
 	}
 }
 
-// The f64 beam-block routine bundle.
+// The f64 beam-block routine bundle with caller-supplied beam-search and code-scan groups (eager or lazy).
 // local
-func xaAirRtW1dBeam() any {
+func xaAirRtW1dBeamWith(bsRs any, csRs any) any {
 	return xaAirRtW1dConcat(
 		[]any{
 			xaAirRtW1dBeamCore(),
@@ -10155,28 +10155,28 @@ func xaAirRtW1dBeam() any {
 			xaAirRtW1dBeamSort(),
 			xaAirRtW1dBeamPub(),
 			xaAirRtW1dBeamStep(),
-			xaAirRtW1dBeamSearchRoutines(),
-			xaAirRtW1dCodeScanRoutines(),
+			bsRs,
+			csRs,
 		},
 	)
 }
 
-// Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
+// Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 // local
-func xaAirRtW1dRoutinesWith(bytesRs any, aeadRs any) any {
+func xaAirRtW1dRoutinesWith(mapRs any, sliceRs any, vecRs any, u82dRs any, bytesRs any, beamRs any, cryptoRs any, aeadRs any) any {
 	__th_1 := xaAirRtW1dHelperRoutines()
-	__th_2 := xaAppendFast(xaAirRtW1dMapRoutines(), __th_1)
-	__th_3 := xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2)
-	__th_4 := xaAppendFast(xaAirRtW1dVecMakeRoutines(), __th_3)
+	__th_2 := xaAppendFast(mapRs, __th_1)
+	__th_3 := xaAppendFast(sliceRs, __th_2)
+	__th_4 := xaAppendFast(vecRs, __th_3)
 	__th_5 := xaAppendFast(xaAirRtW1dStrbufFreezeRoutines(), __th_4)
 	__th_6 := xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5)
-	__th_7 := xaAppendFast(xaAirRtW1dU82dRoutines(), __th_6)
+	__th_7 := xaAppendFast(u82dRs, __th_6)
 	__th_8 := xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_7)
 	__th_9 := xaAppendFast(bytesRs, __th_8)
 	__th_10 := xaAppendFast(xaAirRtW1dHtmlScanRoutines(), __th_9)
-	__th_11 := xaAppendFast(xaAirRtW1dBeam(), __th_10)
+	__th_11 := xaAppendFast(beamRs, __th_10)
 	__th_12 := xaAppendFast(xaAirRtW1dRng(), __th_11)
-	__th_13 := xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12)
+	__th_13 := xaAppendFast(cryptoRs, __th_12)
 	__th_14 := xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13)
 	__th_15 := xaAppendFast(aeadRs, __th_14)
 	return xaAppendFast(
@@ -10205,11 +10205,29 @@ func xaAirRtW1dRoutinesWith(bytesRs any, aeadRs any) any {
 
 // Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 func xaAirRtW1dRoutines() any {
-	return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines(), xaAirRtW1dAeadRoutines())
+	return xaAirRtW1dRoutinesWith(
+		xaAirRtW1dMapRoutines(),
+		xaAirRtW1dSliceRoutines(),
+		xaAirRtW1dVecMakeRoutines(),
+		xaAirRtW1dU82dRoutines(),
+		xaAirRtW1dBytesRoutines(),
+		xaAirRtW1dBeamWith(xaAirRtW1dBeamSearchRoutines(), xaAirRtW1dCodeScanRoutines()),
+		xaAirRtW1dCryptoRoutines(),
+		xaAirRtW1dAeadRoutines(),
+	)
 }
 
-// Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
+// Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 func xaAirRtW1dRoutinesLazy() any {
-	return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy())
+	return xaAirRtW1dRoutinesWith(
+		xaAirRtW1dMapRoutinesLazy(),
+		xaAirRtW1dSliceRoutinesLazy(),
+		xaAirRtW1dVecMakeRoutinesLazy(),
+		xaAirRtW1dU82dRoutinesLazy(),
+		xaAirRtW1dBytesRoutinesLazy(),
+		xaAirRtW1dBeamWith(xaAirRtW1dBeamSearchRoutinesLazy(), xaAirRtW1dCodeScanRoutinesLazy()),
+		xaAirRtW1dCryptoRoutinesLazy(),
+		xaAirRtW1dAeadRoutinesLazy(),
+	)
 }
 

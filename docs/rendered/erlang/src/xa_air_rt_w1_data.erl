@@ -5041,9 +5041,9 @@ xa_air_rt_w1d_beam_run() ->
         ]
     ].
 
-%% The f64 beam-block routine bundle.
+%% The f64 beam-block routine bundle with caller-supplied beam-search and code-scan groups (eager or lazy).
 % local
-xa_air_rt_w1d_beam() ->
+xa_air_rt_w1d_beam_with(BsRs, CsRs) ->
     xa_air_rt_w1d_concat(
         [
             xa_air_rt_w1d_beam_core(),
@@ -5052,27 +5052,27 @@ xa_air_rt_w1d_beam() ->
             xa_air_rt_w1d_beam_sort(),
             xa_air_rt_w1d_beam_pub(),
             xa_air_rt_w1d_beam_step(),
-            xa_air_rt_w1d_beam_search_routines(),
-            xa_air_rt_w1d_code_scan_routines()
+            BsRs,
+            CsRs
         ]
     ).
 
-%% Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
+%% Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 % local
-xa_air_rt_w1d_routines_with(BytesRs, AeadRs) ->
+xa_air_rt_w1d_routines_with(MapRs, SliceRs, VecRs, U82dRs, BytesRs, BeamRs, CryptoRs, AeadRs) ->
     _Th1 = xa_air_rt_w1d_helper_routines(),
-    _Th2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_w1d_vec_make_routines(), _Th3),
+    _Th2 = xa_append_fast(MapRs, _Th1),
+    _Th3 = xa_append_fast(SliceRs, _Th2),
+    _Th4 = xa_append_fast(VecRs, _Th3),
     _Th5 = xa_append_fast(xa_air_rt_w1d_strbuf_freeze_routines(), _Th4),
     _Th6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), _Th6),
+    _Th7 = xa_append_fast(U82dRs, _Th6),
     _Th8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _Th7),
     _Th9 = xa_append_fast(BytesRs, _Th8),
     _Th10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_w1d_beam(), _Th10),
+    _Th11 = xa_append_fast(BeamRs, _Th10),
     _Th12 = xa_append_fast(xa_air_rt_w1d_rng(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th12),
+    _Th13 = xa_append_fast(CryptoRs, _Th12),
     _Th14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th13),
     _Th15 = xa_append_fast(AeadRs, _Th14),
     xa_append_fast(
@@ -5095,11 +5095,32 @@ xa_air_rt_w1d_routines_with(BytesRs, AeadRs) ->
 
 %% Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 xa_air_rt_w1d_routines() ->
-    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines(), xa_air_rt_w1d_aead_routines()).
+    xa_air_rt_w1d_routines_with(
+        xa_air_rt_w1d_map_routines(),
+        xa_air_rt_w1d_slice_routines(),
+        xa_air_rt_w1d_vec_make_routines(),
+        xa_air_rt_w1d_u8_2d_routines(),
+        xa_air_rt_w1d_bytes_routines(),
+        xa_air_rt_w1d_beam_with(xa_air_rt_w1d_beam_search_routines(), xa_air_rt_w1d_code_scan_routines()),
+        xa_air_rt_w1d_crypto_routines(),
+        xa_air_rt_w1d_aead_routines()
+    ).
 
-%% Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
+%% Lazy Wave 1 Data routines keeping compacted routine bodies unexpanded until actually reachable.
 xa_air_rt_w1d_routines_lazy() ->
-    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy(), xa_air_rt_w1d_aead_routines_lazy()).
+    xa_air_rt_w1d_routines_with(
+        xa_air_rt_w1d_map_routines_lazy(),
+        xa_air_rt_w1d_slice_routines_lazy(),
+        xa_air_rt_w1d_vec_make_routines_lazy(),
+        xa_air_rt_w1d_u8_2d_routines_lazy(),
+        xa_air_rt_w1d_bytes_routines_lazy(),
+        xa_air_rt_w1d_beam_with(
+            xa_air_rt_w1d_beam_search_routines_lazy(),
+            xa_air_rt_w1d_code_scan_routines_lazy()
+        ),
+        xa_air_rt_w1d_crypto_routines_lazy(),
+        xa_air_rt_w1d_aead_routines_lazy()
+    ).
 
 %% Alien semantics helpers
 

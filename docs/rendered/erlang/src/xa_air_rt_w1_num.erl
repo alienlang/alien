@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag_cached/2, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body_cached/2, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
 
@@ -798,6 +798,19 @@ xa_air_rt_w1n_expand_list(Rs, Ntbl, Stbl, Acc) ->
     Smap = xa_air_rt_w1n_make_smap(Stbl),
     xa_air_rt_w1n_expand_loop(Rs, Nvec, Smap, Acc).
 
+%% Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation).
+% local
+xa_air_rt_w1n_params_has_x7_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso (al_car(P) =:= '$x7')) of
+                true -> true;
+                false -> xa_air_rt_w1n_params_has_x7_p(al_cdr(Ps))
+            end
+    end.
+
 %% Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
 % local
 xa_air_rt_w1n_exp_param_list(Ps, Acc) ->
@@ -821,44 +834,65 @@ xa_air_rt_w1n_lazy_one(It, Kind, Nvec) ->
     Nm = al_car(al_cdr(It)),
     A2 = al_car(al_cdr(al_cdr(It))),
     A3 = al_cdr(al_cdr(al_cdr(It))),
-    Hdr3 = case ((is_list(A3) andalso A3 =/= []) andalso (al_car(A3) =:= '->')) of
-        true -> Rets = al_car(al_cdr(A3)),
-        R5 = al_cdr(al_cdr(A3)),
-        At = case ((is_list(R5) andalso R5 =/= []) andalso
-            al_pairp(al_car(R5)) andalso
-            (al_car(al_car(R5)) =:= attrs)) of
-            true -> al_car(R5);
-            false -> nil
-        end,
-        [A2, Rets, At];
-        false -> case is_number(A2) of
-            true -> E = xa_air_rt_w1n_num_lookup(A2, Nvec),
-            B = al_car(al_cdr(E)),
-            B2 = al_car(al_cdr(al_cdr(B))),
-            B3 = al_cdr(al_cdr(al_cdr(B))),
-            Raw3 = case ((is_list(B3) andalso B3 =/= []) andalso (al_car(B3) =:= '->')) of
-                true ->
-                    R5_1 = al_cdr(al_cdr(B3)),
-                    At_1 = case ((is_list(R5_1) andalso R5_1 =/= []) andalso
-                        al_pairp(al_car(R5_1)) andalso
-                        (al_car(al_car(R5_1)) =:= attrs)) of
-                        true -> al_car(R5_1);
-                        false -> nil
-                    end,
-                    [B2, al_car(al_cdr(B3)), At_1];
-                false -> [B2, [al_car(B3)], [attrs, noguard]]
+    case ((is_list(A3) andalso A3 =/= []) andalso (al_car(A3) =:= '->')) of
+        true ->
+            Rets = al_car(al_cdr(A3)),
+            R5 = al_cdr(al_cdr(A3)),
+            At = case ((is_list(R5) andalso R5 =/= []) andalso
+                al_pairp(al_car(R5)) andalso
+                (al_car(al_car(R5)) =:= attrs)) of
+                true -> al_car(R5);
+                false -> nil
             end,
-            xa_air_rt_pal_ffi_sub(Raw3, xa_air_rt_w1n_zip(al_car(E), al_cons(Nm, A3), nil));
-            false -> [A2, [al_car(A3)], [attrs, noguard]]
-        end
-    end,
-    Ps = xa_air_rt_w1n_exp_param_list(al_car(Hdr3), nil),
-    Rets_1 = al_car(al_cdr(Hdr3)),
-    At_2 = al_car(al_cdr(al_cdr(Hdr3))),
-    Ltag = ['xa-lazy-rt', Kind, It],
-    case (At_2 =:= nil orelse At_2 =:= []) of
-        true -> [routine, Nm, Ps, '->', Rets_1, Ltag];
-        false -> [routine, Nm, Ps, '->', Rets_1, At_2, Ltag]
+            Ps = case al_truthy(xa_air_rt_w1n_params_has_x7_p(A2)) of
+                true -> xa_air_rt_w1n_exp_param_list(A2, nil);
+                false -> A2
+            end,
+            Ltag = ['xa-lazy-rt', Kind, It],
+            case (At =:= nil orelse At =:= []) of
+                true -> [routine, Nm, Ps, '->', Rets, Ltag];
+                false -> [routine, Nm, Ps, '->', Rets, At, Ltag]
+            end;
+        false ->
+            Hdr3 = case is_number(A2) of
+                true ->
+                    E = xa_air_rt_w1n_num_lookup(
+                        A2,
+                        case (Nvec =:= nil orelse Nvec =:= []) of
+                            true -> #{};
+                            false -> Nvec
+                        end
+                    ),
+                    B = al_car(al_cdr(E)),
+                    B2 = al_car(al_cdr(al_cdr(B))),
+                    B3 = al_cdr(al_cdr(al_cdr(B))),
+                    Raw3 = case ((is_list(B3) andalso B3 =/= []) andalso (al_car(B3) =:= '->')) of
+                        true ->
+                            R5_1 = al_cdr(al_cdr(B3)),
+                            At_1 = case ((is_list(R5_1) andalso R5_1 =/= []) andalso
+                                al_pairp(al_car(R5_1)) andalso
+                                (al_car(al_car(R5_1)) =:= attrs)) of
+                                true -> al_car(R5_1);
+                                false -> nil
+                            end,
+                            [B2, al_car(al_cdr(B3)), At_1];
+                        false -> [B2, [al_car(B3)], [attrs, noguard]]
+                    end,
+                    xa_air_rt_pal_ffi_sub(Raw3, xa_air_rt_w1n_zip(al_car(E), al_cons(Nm, A3), nil));
+                false -> [A2, [al_car(A3)], [attrs, noguard]]
+            end,
+            P0 = al_car(Hdr3),
+            Ps_1 = case al_truthy(xa_air_rt_w1n_params_has_x7_p(P0)) of
+                true -> xa_air_rt_w1n_exp_param_list(P0, nil);
+                false -> P0
+            end,
+            Rets_1 = al_car(al_cdr(Hdr3)),
+            At_2 = al_car(al_cdr(al_cdr(Hdr3))),
+            Ltag_1 = ['xa-lazy-rt', Kind, It],
+            case (At_2 =:= nil orelse At_2 =:= []) of
+                true -> [routine, Nm, Ps_1, '->', Rets_1, Ltag_1];
+                false -> [routine, Nm, Ps_1, '->', Rets_1, At_2, Ltag_1]
+            end
     end.
 
 %% Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
@@ -877,7 +911,10 @@ xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc) ->
 
 %% Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
 xa_air_rt_w1n_lazy_list(Rs, Kind, Ntbl, Acc) ->
-    Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
+    Nvec = case (Ntbl =:= nil orelse Ntbl =:= []) of
+        true -> nil;
+        false -> xa_air_rt_w1n_fill_nmap(Ntbl, #{})
+    end,
     xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc).
 
 %% Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.

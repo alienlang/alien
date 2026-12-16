@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1s_os_io_routines/0, xa_air_rt_w1s_unix_routines/0]).
+-export([xa_air_rt_w1s_os_io_routines/0, xa_air_rt_w1s_os_io_routines_lazy/0, xa_air_rt_w1s_unix_routines/0, xa_air_rt_w1s_unix_routines_lazy/0]).
 
 %% Piece 1 of the oversized `rt_b_sys_exec` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-b-sys-exec-form.
 % local
@@ -660,22 +660,17 @@ xa_air_rt_w1s_os_io_routines_part_01() ->
                 [[w, i64, ['val->i64', s]]],
                 ['if', ['!=', ['and', w, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret]]],
                 [
-                    'let*',
-                    [
-                        [obj, i64, ['-', w, 2]],
-                        [slen, i64, [load, i64, ['i64->ptr', obj], 8]],
-                        [base, i64, ['+', obj, 16]],
-                        [i, i64, 0]
-                    ],
+                    '$x8',
+                    [obj, ['-', w, 2], slen, [load, i64, ['i64->ptr', obj], 8], base, ['+', obj, 16], i, 0],
                     [
                         while,
                         ['<=', ['+', i, 8], slen],
                         [
-                            'let',
-                            [[q, i64, [load, i64, ['i64->ptr', ['+', base, i]], 0]]],
+                            '$x9',
+                            [q, ['$x6', ['+', base, i], 0]],
                             [
-                                'if',
-                                ['!=', ['and', ['and', ['-', q, 72340172838076673], ['xor', q, -1]], -9187201950435737472], 0],
+                                '$x12',
+                                ['and', ['and', ['-', q, 72340172838076673], ['xor', q, -1]], -9187201950435737472],
                                 [progn, ['call-void', "rt_w1s_io_err"], [ret]]
                             ]
                         ],
@@ -684,29 +679,17 @@ xa_air_rt_w1s_os_io_routines_part_01() ->
                     [
                         while,
                         ['<', i, slen],
-                        [
-                            'if',
-                            ['==', [zext, i64, [load, i8, ['i64->ptr', base], i]], 0],
-                            [progn, ['call-void', "rt_w1s_io_err"], [ret]]
-                        ],
+                        ['$x13', ['$x5', ['i64->ptr', base], i], [progn, ['call-void', "rt_w1s_io_err"], [ret]]],
                         ['set!', i, ['+', i, 1]]
                     ]
                 ]
             ]
         ],
-        [
-            routine,
-            "rt_w1s_file_str_storage",
-            [[sz, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [tailcall, "rt_w1s_pfree_large_alloc", sz]
-        ],
+        [routine, "rt_w1s_file_str_storage", [[sz, i64]], i64, [tailcall, "rt_w1s_pfree_large_alloc", sz]],
         [
             routine,
             "rt_w1s_str_alloc_large",
-            [[nbytes, i64], [file_snapshot, i64]],
+            [['$x7', nbytes, file_snapshot]],
             '->',
             [val],
             [
@@ -718,24 +701,24 @@ xa_air_rt_w1s_os_io_routines_part_01() ->
             [
                 'let*',
                 [
-                    [totb, i64, ['and', ['+', nbytes, 24], -8]],
                     [
+                        '$x2',
+                        totb,
+                        ['and', ['+', nbytes, 24], -8],
                         p,
-                        i64,
-                        ['if', ['!=', file_snapshot, 0], [call, "rt_w1s_file_str_storage", totb], [call, "rt_alloc", totb]]
+                        ['$x12', file_snapshot, [call, "rt_w1s_file_str_storage", totb], [call, "rt_alloc", totb]]
                     ],
                     [pp, ptr, ['i64->ptr', p]]
                 ],
-                [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
-                [store, i64, pp, 8, nbytes],
-                [store, i8, pp, ['+', 16, nbytes], [trunc, i8, 0]],
+                ['$x3', pp, 0, ['or', [shl, totb, 8], 16], 8, nbytes],
+                ['$x4', pp, ['+', 16, nbytes], 0],
                 [ret, ['i64->val', ['or', p, 2]]]
             ]
         ],
         [
             routine,
             "rt_w1s_str_from_buf",
-            [[buf, i64], [n, i64]],
+            [['$x7', buf, n]],
             '->',
             [val],
             ['if', ['<=', n, 0], [ret, [data, "rt_d_empty"]]],
@@ -768,10 +751,8 @@ xa_air_rt_w1s_os_io_routines_part_01() ->
         [
             routine,
             "rt_w1s_write_all_chk",
-            [[fd, i64], [buf, i64], [n, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, buf, n]],
+            i64,
             [
                 'let',
                 [[off, i64, 0]],
@@ -793,10 +774,8 @@ xa_air_rt_w1s_os_io_routines_part_01() ->
             routine,
             "rt_w1s_out_oflags",
             [[sb, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            ['if', ['==', sb, 2], [ret, 526913]],
+            i64,
+            ['$x14', ['==', sb, 2], 526913],
             [impl, ['linux-kernel', [ret, 524353]], [portable, [ret, 524865]]]
         ]
     ].
@@ -808,23 +787,16 @@ xa_air_rt_w1s_os_io_routines_part_02() ->
         [
             routine,
             "rt_w1s_trunc_tail",
-            [[fd, i64], [n, i64], [wrc, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, n, wrc]],
+            i64,
             [
                 impl,
                 [
                     'linux-kernel',
                     [
-                        'if',
-                        ['!=', wrc, 0],
-                        [
-                            'let',
-                            [[zrc, i64, -4]],
-                            [while, ['==', zrc, -4], ['set!', zrc, [sys, ftruncate, fd, 0]]],
-                            [ret, wrc]
-                        ]
+                        '$x12',
+                        wrc,
+                        ['$x9', [zrc, -4], [while, ['==', zrc, -4], ['set!', zrc, [sys, ftruncate, fd, 0]]], [ret, wrc]]
                     ],
                     [
                         'let',
@@ -845,16 +817,11 @@ xa_air_rt_w1s_os_io_routines_part_02() ->
         [
             routine,
             "rt_w1s_mmap_anon",
-            [[nbytes, i64], [noreserve, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', nbytes, noreserve]],
+            i64,
             [
-                'let*',
-                [
-                    [flags, i64, ['if', ['!=', noreserve, 0], 16418, 34]],
-                    [m, i64, [sys, mmap, 0, nbytes, 3, flags, -1, 0]]
-                ],
+                '$x8',
+                [flags, ['$x12', noreserve, 16418, 34], m, [sys, mmap, 0, nbytes, 3, flags, -1, 0]],
                 ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, -1]],
                 [ret, m]
             ]
@@ -862,10 +829,8 @@ xa_air_rt_w1s_os_io_routines_part_02() ->
         [
             routine,
             "rt_w1s_grow_buf",
-            [[old_p, i64], [used, i64], [cap, i64], [other_cap, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', old_p, used, cap, other_cap]],
+            i64,
             [
                 'let',
                 [[ncap, i64, [shl, cap, 1]]],
@@ -874,16 +839,19 @@ xa_air_rt_w1s_os_io_routines_part_02() ->
                     'if',
                     ['==', ['tc-load', sandbox], 2],
                     [
-                        'let*',
+                        '$x8',
                         [
-                            [tc, i64, ['tc-load', base]],
-                            [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
-                            [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                            tc,
+                            ['tc-load', base],
+                            used_sb,
+                            ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]],
+                            mlft,
+                            [load, i64, ['i64->ptr', ['+', tc, 336]], 0]
                         ],
                         ['if', ['u>', used_sb, mlft], [ret, -2]],
                         [
-                            'let',
-                            [['rem', i64, ['-', mlft, used_sb]]],
+                            '$x9',
+                            ['rem', ['-', mlft, used_sb]],
                             [
                                 'if',
                                 ['or', ['u>', ncap, 'rem'], ['u>', other_cap, 'rem'], ['u>', ['+', ncap, other_cap], 'rem']],
@@ -913,52 +881,43 @@ xa_air_rt_w1s_os_io_routines_part_02() ->
                 [[tc, i64, ['tc-load', base]], [sbuf, ptr, [alloca, 4096]], [off, i64, 0]],
                 [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, ['+', fd, 1]],
                 [
-                    'let',
-                    [[sb_i, i64, ['ptr->i64', sbuf]]],
+                    '$x9',
+                    [sb_i, ['ptr->i64', sbuf]],
                     [
                         while,
                         ['<', off, 4096],
                         [
-                            'let',
-                            [[rc, i64, [sys, read, fd, ['+', sb_i, off], ['-', 4096, off]]]],
+                            '$x9',
+                            [rc, [sys, read, fd, ['+', sb_i, off], ['-', 4096, off]]],
                             ['if', ['==', rc, -4], [continue]],
                             [
-                                'if',
+                                '$x11',
                                 ['<', rc, 0],
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
-                                    ['sys-void', close, fd],
-                                    ['call-void', "rt_w1s_io_err"],
-                                    [ret, [nil]]
-                                ]
+                                [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
+                                ['sys-void', close, fd],
+                                ['call-void', "rt_w1s_io_err"],
+                                [ret, [nil]]
                             ],
                             [
-                                'if',
+                                '$x11',
                                 ['==', rc, 0],
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
-                                    ['sys-void', close, fd],
-                                    ['if', ['==', off, 0], [ret, [data, "rt_d_empty"]], [ret, [call, "rt_w1s_str_from_buf", sb_i, off]]]
-                                ]
+                                [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
+                                ['sys-void', close, fd],
+                                ['if', ['==', off, 0], [ret, [data, "rt_d_empty"]], [ret, [call, "rt_w1s_str_from_buf", sb_i, off]]]
                             ],
                             ['set!', off, ['+', off, rc]]
                         ]
                     ],
                     [
-                        'let',
-                        [[m, i64, [call, "rt_w1s_mmap_anon", 67112960, 1]]],
+                        '$x9',
+                        [m, [call, "rt_w1s_mmap_anon", 67112960, 1]],
                         [
-                            'if',
+                            '$x11',
                             ['<=', m, 0],
-                            [
-                                progn,
-                                [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
-                                ['sys-void', close, fd],
-                                ['call-void', "rt_w1s_io_err"],
-                                [ret, [nil]]
-                            ]
+                            [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
+                            ['sys-void', close, fd],
+                            ['call-void', "rt_w1s_io_err"],
+                            [ret, [nil]]
                         ],
                         [store, i64, ['i64->ptr', ['+', tc, 88]], 0, m],
                         [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 67112960],
@@ -967,42 +926,39 @@ xa_air_rt_w1s_os_io_routines_part_02() ->
                             while,
                             ['==', 1, 1],
                             [
-                                'let*',
+                                '$x8',
                                 [
-                                    ['rem', i64, ['-', 67108865, off]],
-                                    [chunk, i64, ['if', ['>', 'rem', 65536], 65536, 'rem']],
-                                    [rc, i64, [sys, read, fd, ['+', m, off], chunk]]
+                                    'rem',
+                                    ['-', 67108865, off],
+                                    chunk,
+                                    ['if', ['>', 'rem', 65536], 65536, 'rem'],
+                                    rc,
+                                    [sys, read, fd, ['+', m, off], chunk]
                                 ],
                                 ['if', ['==', rc, -4], [continue]],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['<', rc, 0],
-                                    [
-                                        progn,
-                                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
-                                        ['sys-void', munmap, m, 67112960],
-                                        ['sys-void', close, fd],
-                                        ['call-void', "rt_w1s_io_err"],
-                                        [ret, [nil]]
-                                    ]
+                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
+                                    ['sys-void', munmap, m, 67112960],
+                                    ['sys-void', close, fd],
+                                    ['call-void', "rt_w1s_io_err"],
+                                    [ret, [nil]]
                                 ],
                                 ['if', ['==', rc, 0], [break]],
                                 ['set!', off, ['+', off, rc]],
                                 [
-                                    'if',
+                                    '$x11',
                                     ['>', off, 67108864],
-                                    [
-                                        progn,
-                                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
-                                        [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
-                                        ['sys-void', munmap, m, 67112960],
-                                        ['sys-void', close, fd],
-                                        ['call-void', "rt_fatal_str", [data, "rt_d_w1s_rf_toolarge"]],
-                                        [ret, [nil]]
-                                    ]
+                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, 0],
+                                    ['sys-void', munmap, m, 67112960],
+                                    ['sys-void', close, fd],
+                                    ['call-void', "rt_fatal_str", [data, "rt_d_w1s_rf_toolarge"]],
+                                    [ret, [nil]]
                                 ]
                             ]
                         ],
@@ -2266,19 +2222,16 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
             ['call-void', "rt_w1s_str_check_no_nul", src],
             ['call-void', "rt_w1s_str_check_no_nul", dst],
             [
-                'let',
+                '$x9',
                 [
+                    rc,
                     [
-                        rc,
-                        i64,
-                        [
-                            sys,
-                            renameat,
-                            -100,
-                            ['+', ['-', ['val->i64', src], 2], 16],
-                            -100,
-                            ['+', ['-', ['val->i64', dst], 2], 16]
-                        ]
+                        sys,
+                        renameat,
+                        -100,
+                        ['+', ['-', ['val->i64', src], 2], 16],
+                        -100,
+                        ['+', ['-', ['val->i64', dst], 2], 16]
                     ]
                 ],
                 [ret, ['if', ['==', rc, 0], ['$alien:sym:true'], [nil]]]
@@ -2293,8 +2246,8 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
             ['call-void', "rt_w1s_chk_cap", 4],
             ['call-void', "rt_w1s_str_check_no_nul", path],
             [
-                'let',
-                [[rc, i64, [sys, unlinkat, -100, ['+', ['-', ['val->i64', path], 2], 16], 0]]],
+                '$x9',
+                [rc, [sys, unlinkat, -100, ['+', ['-', ['val->i64', path], 2], 16], 0]],
                 [ret, ['if', ['==', rc, 0], ['$alien:sym:true'], [nil]]]
             ]
         ],
@@ -2308,22 +2261,24 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
             ['call-void', "rt_w1s_str_check_no_nul", path],
             [impl, [apple, [tailcall, "rt_pal_dir_list", ['+', ['-', ['val->i64', path], 2], 16]]], [portable]],
             [
-                'let*',
+                '$x8',
                 [
-                    [oflags, i64, ['if', ['==', ['arch-id'], 1], 540672, 589824]],
-                    [fd, i64, [sys, openat, -100, ['+', ['-', ['val->i64', path], 2], 16], oflags, 0]]
+                    oflags,
+                    ['if', ['==', ['arch-id'], 1], 540672, 589824],
+                    fd,
+                    [sys, openat, -100, ['+', ['-', ['val->i64', path], 2], 16], oflags, 0]
                 ],
                 ['if', ['<', fd, 0], [ret, [nil]]],
                 [
                     'let',
-                    [[tc, i64, ['tc-load', base]], [buf_i, i64, ['ptr->i64', [alloca, 4096]]], [acc, val, [nil]]],
+                    [['$x2', tc, ['tc-load', base], buf_i, ['ptr->i64', [alloca, 4096]]], [acc, val, [nil]]],
                     [store, i64, ['i64->ptr', ['+', tc, 65520]], 0, ['+', fd, 1]],
                     [
                         while,
                         ['==', 1, 1],
                         [
-                            'let',
-                            [[nread, i64, [sys, getdents64, fd, buf_i, 4096]]],
+                            '$x9',
+                            [nread, [sys, getdents64, fd, buf_i, 4096]],
                             ['if', ['==', nread, -4], [continue]],
                             ['if', ['<=', nread, 0], [break]],
                             [
@@ -2333,22 +2288,22 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
                                     while,
                                     ['<', pos, nread],
                                     [
-                                        'let*',
+                                        '$x8',
                                         [
-                                            [ent, i64, ['+', buf_i, pos]],
-                                            [b0, i64, [zext, i64, [load, i8, ['i64->ptr', ent], 16]]],
-                                            [b1, i64, [zext, i64, [load, i8, ['i64->ptr', ent], 17]]],
-                                            [reclen, i64, ['or', b0, [shl, b1, 8]]]
+                                            ent,
+                                            ['+', buf_i, pos],
+                                            b0,
+                                            [zext, i64, [load, i8, ['i64->ptr', ent], 16]],
+                                            b1,
+                                            [zext, i64, [load, i8, ['i64->ptr', ent], 17]],
+                                            reclen,
+                                            ['or', b0, [shl, b1, 8]]
                                         ],
                                         ['if', ['<=', reclen, 0], [break]],
                                         ['set!', pos, ['+', pos, reclen]],
                                         [
-                                            'let*',
-                                            [
-                                                [name_p, i64, ['+', ent, 19]],
-                                                [c0, i64, [zext, i64, [load, i8, ['i64->ptr', name_p], 0]]],
-                                                [skip, i64, 0]
-                                            ],
+                                            '$x8',
+                                            [name_p, ['+', ent, 19], c0, [zext, i64, [load, i8, ['i64->ptr', name_p], 0]], skip, 0],
                                             [
                                                 'if',
                                                 ['==', c0, 46],
@@ -2419,51 +2374,51 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
         [
             routine,
             "rt_w1s_exec_fail_text",
-            [[buf, i64], [cap, i64], [cmd0, i64]],
+            [['$x7', buf, cap, cmd0]],
             '->',
             [i64],
             [attrs, noguard, 'no-tc'],
             [
-                'let',
-                [[clen, i64, 0], [has_slash, i64, 0], [n, i64, 0]],
+                '$x9',
+                [clen, 0, has_slash, 0, n, 0],
                 [
                     while,
                     ['<', clen, 4096],
                     [
-                        'let',
-                        [[c, i64, [zext, i64, [load, i8, ['i64->ptr', cmd0], clen]]]],
+                        '$x9',
+                        [c, [zext, i64, [load, i8, ['i64->ptr', cmd0], clen]]],
                         ['if', ['==', c, 0], [break]],
                         ['if', ['==', c, 47], ['set!', has_slash, 1]]
                     ],
                     ['set!', clen, ['+', clen, 1]]
                 ],
                 [
-                    'let*',
+                    '$x8',
                     [
-                        [pre, i64, ['-', ['val->i64', [data, "rt_d_w1s_sexec_pre"]], 2]],
+                        pre,
+                        ['-', ['val->i64', [data, "rt_d_w1s_sexec_pre"]], 2],
+                        post,
                         [
-                            post,
-                            i64,
+                            '-',
                             [
-                                '-',
-                                [
-                                    'val->i64',
-                                    ['if', ['!=', has_slash, 0], [data, "rt_d_w1s_sexec_post2"], [data, "rt_d_w1s_sexec_post"]]
-                                ],
-                                2
-                            ]
+                                'val->i64',
+                                ['if', ['!=', has_slash, 0], [data, "rt_d_w1s_sexec_post2"], [data, "rt_d_w1s_sexec_post"]]
+                            ],
+                            2
                         ],
-                        [prel, i64, [load, i64, ['i64->ptr', pre], 8]],
-                        [postl, i64, [load, i64, ['i64->ptr', post], 8]]
+                        prel,
+                        ['$x6', pre, 8],
+                        postl,
+                        ['$x6', post, 8]
                     ],
-                    ['if', ['>', ['+', ['+', prel, clen], ['+', postl, 1]], cap], [ret, 0]],
+                    ['$x14', ['>', ['$x40', prel, clen, ['+', postl, 1]], cap], 0],
                     [memcpy, ['i64->ptr', buf], ['i64->ptr', ['+', pre, 16]], prel],
                     ['set!', n, prel],
                     [memcpy, ['i64->ptr', ['+', buf, n]], ['i64->ptr', cmd0], clen],
-                    ['set!', n, ['+', n, clen]],
+                    ['$x23', n, clen],
                     [memcpy, ['i64->ptr', ['+', buf, n]], ['i64->ptr', ['+', post, 16]], postl],
-                    ['set!', n, ['+', n, postl]],
-                    [store, i8, ['i64->ptr', ['+', buf, n]], 0, [trunc, i8, 10]],
+                    ['$x23', n, postl],
+                    ['$x4', ['i64->ptr', ['+', buf, n]], 0, 10],
                     [ret, ['+', n, 1]]
                 ]
             ]
@@ -2471,22 +2426,14 @@ xa_air_rt_w1s_os_io_routines_part_11() ->
         [
             routine,
             "rt_w1s_exec_try_pfx",
-            [[pfx, val], [cmd_cstr, i64], [pbuf, i64], [av_ptr, i64], [envp, i64]],
+            [[pfx, val], ['$x7', cmd_cstr, pbuf, av_ptr, envp]],
             '->',
             nil,
             [attrs, noguard],
             [
-                'let*',
-                [
-                    [po, i64, ['-', ['val->i64', pfx], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [clen, i64, 0]
-                ],
-                [
-                    while,
-                    ['!=', [zext, i64, [load, i8, ['i64->ptr', cmd_cstr], clen]], 0],
-                    ['set!', clen, ['+', clen, 1]]
-                ],
+                '$x8',
+                [po, ['-', ['val->i64', pfx], 2], plen, [load, i64, ['i64->ptr', po], 8], clen, 0],
+                [while, ['!=', ['$x5', ['i64->ptr', cmd_cstr], clen], 0], ['set!', clen, ['+', clen, 1]]],
                 ['if', ['u>=', ['+', plen, clen, 1], 512], [ret]],
                 [memcpy, ['i64->ptr', pbuf], ['i64->ptr', ['+', po, 16]], plen],
                 [memcpy, ['i64->ptr', ['+', pbuf, plen]], ['i64->ptr', cmd_cstr], ['+', clen, 1]],
@@ -2569,10 +2516,11 @@ xa_air_rt_w1s_os_io_routines_part_12() ->
 ] | [xa_air_rt_w1s_rt_b_sys_exec_form()]].
 
 %% Assembles the os-io-routines Alien-S v2 routine bundle by appending its 12 decomposed parts.
-xa_air_rt_w1s_os_io_routines() ->
+%% Assemble os-io-routines with caller-supplied compacted parts 01+02 and 11 (eager or lazy).
+% local
+xa_air_rt_w1s_os_io_with(P0102, P11) ->
     append(
-        xa_air_rt_w1s_os_io_routines_part_01(),
-        xa_air_rt_w1s_os_io_routines_part_02(),
+        P0102,
         xa_air_rt_w1s_os_io_routines_part_03(),
         xa_air_rt_w1s_os_io_routines_part_04(),
         xa_air_rt_w1s_os_io_routines_part_05(),
@@ -2581,8 +2529,32 @@ xa_air_rt_w1s_os_io_routines() ->
         xa_air_rt_w1s_os_io_routines_part_08(),
         xa_air_rt_w1s_os_io_routines_part_09(),
         xa_air_rt_w1s_os_io_routines_part_10(),
-        xa_air_rt_w1s_os_io_routines_part_11(),
+        P11,
         xa_air_rt_w1s_os_io_routines_part_12()
+    ).
+
+%% Assembles the os-io-routines Alien-S v2 routine bundle (eagerly expanded).
+xa_air_rt_w1s_os_io_routines() ->
+    xa_air_rt_w1s_os_io_with(
+        xa_air_rt_w1n_expand_list(
+            (xa_air_rt_w1s_os_io_routines_part_01() ++ xa_air_rt_w1s_os_io_routines_part_02()),
+            nil,
+            xa_air_rt_w1n_stmpl(),
+            nil
+        ),
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1s_os_io_routines_part_11(), nil, xa_air_rt_w1n_stmpl(), nil)
+    ).
+
+%% Lazy os-io-routines keeping only compacted parts unexpanded until reachable.
+xa_air_rt_w1s_os_io_routines_lazy() ->
+    xa_air_rt_w1s_os_io_with(
+        xa_air_rt_w1n_lazy_list(
+            (xa_air_rt_w1s_os_io_routines_part_01() ++ xa_air_rt_w1s_os_io_routines_part_02()),
+            w2p,
+            nil,
+            nil
+        ),
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_os_io_routines_part_11(), w2p, nil, nil)
     ).
 
 %% Part 1 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 8 routines.
@@ -2594,16 +2566,17 @@ xa_air_rt_w1s_unix_routines_part_01() ->
             routine,
             "rt_w1s_sb_fits",
             [[need, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             ['if', ['!=', ['tc-load', sandbox], 2], [ret, 1]],
             [
-                'let*',
+                '$x8',
                 [
-                    [tc, i64, ['tc-load', base]],
-                    [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
-                    [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                    tc,
+                    ['tc-load', base],
+                    used_sb,
+                    ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]],
+                    mlft,
+                    [load, i64, ['i64->ptr', ['+', tc, 336]], 0]
                 ],
                 [ret, ['if', ['or', ['u>', used_sb, mlft], ['u>', need, ['-', mlft, used_sb]]], 0, 1]]
             ]
@@ -2648,9 +2621,7 @@ xa_air_rt_w1s_unix_routines_part_01() ->
             routine,
             "rt_w1s_ux_fd_publish",
             [[fd, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
+            val,
             [
                 'if',
                 ['or', ['<', fd, 0], ['u>=', fd, 4096]],
@@ -2661,15 +2632,17 @@ xa_air_rt_w1s_unix_routines_part_01() ->
                 'let*',
                 [[gp, ptr, ['i64->ptr', ['sym-addr', "rt_ux_fd_generation"]]], [gen, i64, [load, i64, gp, 0]]],
                 [
-                    'if',
+                    '$x11',
                     ['u>=', gen, 281474976710655],
-                    [progn, ['call-void', "rt_w1s_ux_unlock"], ['sys-void', close, fd], [ret, [nil]]]
+                    ['call-void', "rt_w1s_ux_unlock"],
+                    ['sys-void', close, fd],
+                    [ret, [nil]]
                 ],
                 ['set!', gen, ['+', gen, 1]],
                 [store, i64, gp, 0, gen],
                 [
-                    'let',
-                    [[handle, i64, ['or', [shl, gen, 12], fd]]],
+                    '$x9',
+                    [handle, ['or', [shl, gen, 12], fd]],
                     [storex, i64, ['i64->ptr', ['sym-addr', "rt_unix_fd_tab"]], fd, 8, 0, handle],
                     ['call-void', "rt_w1s_ux_unlock"],
                     [ret, ['fix-word', [shl, handle, 3]]]
@@ -2679,22 +2652,20 @@ xa_air_rt_w1s_unix_routines_part_01() ->
         [
             routine,
             "rt_w1s_ux_fd_get",
-            [[handle_i, i64], [remove_p, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', handle_i, remove_p]],
+            i64,
             ['if', ['<', handle_i, 4096], [ret, -1]],
             [
-                'let',
-                [[fd, i64, ['and', handle_i, 4095]]],
+                '$x9',
+                [fd, ['and', handle_i, 4095]],
                 ['call-void', "rt_w1s_ux_lock"],
                 [
                     'let*',
                     [[tab, ptr, ['i64->ptr', ['sym-addr', "rt_unix_fd_tab"]]], [cur, i64, [loadx, i64, tab, fd, 8, 0]]],
-                    ['if', ['!=', cur, handle_i], [progn, ['call-void', "rt_w1s_ux_unlock"], [ret, -1]]],
+                    ['$x11', ['!=', cur, handle_i], ['call-void', "rt_w1s_ux_unlock"], [ret, -1]],
                     [
-                        'if',
-                        ['!=', remove_p, 0],
+                        '$x12',
+                        remove_p,
                         [progn, [storex, i64, tab, fd, 8, 0, 0], ['call-void', "rt_w1s_ux_unlock"], [ret, fd]],
                         ['let', [[dupfd, i64, [sys, fcntl, fd, 1030, 0]]], ['call-void', "rt_w1s_ux_unlock"], [ret, dupfd]]
                     ]
@@ -2711,8 +2682,8 @@ xa_air_rt_w1s_unix_routines_part_01() ->
             [memset, ['i64->ptr', addr], 0, 112],
             [store, i16, ['i64->ptr', addr], 0, [trunc, i16, 1]],
             [
-                'let*',
-                [[po, i64, ['-', ['val->i64', path], 2]], [slen, i64, [load, i64, ['i64->ptr', po], 8]]],
+                '$x8',
+                [po, ['-', ['val->i64', path], 2], slen, [load, i64, ['i64->ptr', po], 8]],
                 ['if', ['>', slen, 0], [memcpy, ['i64->ptr', ['+', addr, 2]], ['i64->ptr', ['+', po, 16]], slen]]
             ]
         ],
@@ -2720,9 +2691,7 @@ xa_air_rt_w1s_unix_routines_part_01() ->
             routine,
             "rt_w1s_now_ns",
             nil,
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             [
                 'let*',
                 [[ts, ptr, [alloca, 16]], [rc, i64, [sys, clock_gettime, 1, ['ptr->i64', ts]]]],
@@ -2733,18 +2702,15 @@ xa_air_rt_w1s_unix_routines_part_01() ->
         [
             routine,
             "rt_w1s_ppoll_fd",
-            [[fd, i64], [events, i64], [tmo_ns, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', fd, events, tmo_ns]],
+            i64,
             [
                 'let',
                 [[pfd, ptr, [alloca, 8]], [ts, ptr, [alloca, 16]]],
                 [store, i32, pfd, 0, [trunc, i32, fd]],
                 [store, i16, pfd, 4, [trunc, i16, events]],
                 [store, i16, pfd, 6, [trunc, i16, 0]],
-                [store, i64, ts, 0, [sdiv, tmo_ns, 1000000000]],
-                [store, i64, ts, 8, [srem, tmo_ns, 1000000000]],
+                ['$x3', ts, 0, [sdiv, tmo_ns, 1000000000], 8, [srem, tmo_ns, 1000000000]],
                 [ret, [sys, ppoll, ['ptr->i64', pfd], 1, ['ptr->i64', ts], 0, 8]]
             ]
         ]
@@ -3154,16 +3120,16 @@ xa_air_rt_w1s_unix_routines_part_04() ->
             [val],
             ['call-void', "rt_w1s_ux_sb_chk"],
             [
-                'let',
-                [[mw, i64, ['val->i64', max_bytes]], [tw, i64, ['val->i64', timeout_ms]]],
+                '$x9',
+                [mw, ['val->i64', max_bytes], tw, ['val->i64', timeout_ms]],
                 [
                     'if',
                     ['or', ['!=', ['and', mw, 7], 0], ['!=', ['and', tw, 7], 0]],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
                 [
-                    'let',
-                    [[mb, i64, [sar, mw, 3]], [tm, i64, [sar, tw, 3]]],
+                    '$x9',
+                    [mb, [sar, mw, 3], tm, [sar, tw, 3]],
                     [
                         'if',
                         ['or', ['<', mb, 1], ['>', mb, 16777216], ['<', tm, 1], ['>', tm, 60000]],
@@ -3181,8 +3147,8 @@ xa_air_rt_w1s_unix_routines_part_04() ->
             [val],
             ['call-void', "rt_w1s_ux_sb_chk"],
             [
-                'let',
-                [[hw, i64, ['val->i64', h]], [sw, i64, ['val->i64', s]]],
+                '$x9',
+                [hw, ['val->i64', h], sw, ['val->i64', s]],
                 ['if', ['!=', ['and', hw, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
                 ['if', ['!=', ['and', sw, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
                 [
@@ -3190,23 +3156,17 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                     [[fd, i64, [call, "rt_w1s_ux_fd_get", [sar, hw, 3], 0]]],
                     ['if', ['<', fd, 0], [ret, [nil]]],
                     [
-                        'let*',
-                        [
-                            [so, i64, ['-', sw, 2]],
-                            [slen, i64, [load, i64, ['i64->ptr', so], 8]],
-                            [p, i64, ['+', so, 16]],
-                            ['rem', i64, slen],
-                            [ok, i64, 1]
-                        ],
+                        '$x8',
+                        [so, ['-', sw, 2], slen, [load, i64, ['i64->ptr', so], 8], p, ['+', so, 16], 'rem', slen, ok, 1],
                         [
                             while,
                             ['>', 'rem', 0],
                             [
-                                'let',
-                                [[rc, i64, [sys, sendto, fd, p, 'rem', 16384, 0, 0]]],
+                                '$x9',
+                                [rc, [sys, sendto, fd, p, 'rem', 16384, 0, 0]],
                                 ['if', ['==', rc, -4], [continue]],
                                 ['if', ['<=', rc, 0], [progn, ['set!', ok, 0], [break]]],
-                                ['set!', p, ['+', p, rc]],
+                                ['$x23', p, rc],
                                 ['set!', 'rem', ['-', 'rem', rc]]
                             ]
                         ],
@@ -3224,8 +3184,8 @@ xa_air_rt_w1s_unix_routines_part_04() ->
             [val],
             ['call-void', "rt_w1s_ux_sb_chk"],
             [
-                'let',
-                [[hw, i64, ['val->i64', h]], [sw, i64, ['val->i64', s]], [tw, i64, ['val->i64', timeout_ms]]],
+                '$x9',
+                [hw, ['val->i64', h], sw, ['val->i64', s], tw, ['val->i64', timeout_ms]],
                 [
                     'if',
                     ['or', ['!=', ['and', hw, 7], 0], ['!=', ['and', tw, 7], 0]],
@@ -3245,8 +3205,8 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                             [[now, i64, [call, "rt_w1s_now_ns"]]],
                             ['if', ['<', now, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                             [
-                                'let',
-                                [[deadline, i64, 0]],
+                                '$x9',
+                                [deadline, 0],
                                 [
                                     'let-mv',
                                     [[dl, i64], [ovf, b1]],
@@ -3255,35 +3215,30 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                                     ['set!', deadline, dl]
                                 ],
                                 [
-                                    'let*',
-                                    [
-                                        [so, i64, ['-', sw, 2]],
-                                        ['rem', i64, [load, i64, ['i64->ptr', so], 8]],
-                                        [p, i64, ['+', so, 16]],
-                                        [ok, i64, 1]
-                                    ],
+                                    '$x8',
+                                    [so, ['-', sw, 2], 'rem', [load, i64, ['i64->ptr', so], 8], p, ['+', so, 16], ok, 1],
                                     [
                                         while,
                                         ['>', 'rem', 0],
                                         [
-                                            'let',
-                                            [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                            '$x9',
+                                            [left, ['-', deadline, [call, "rt_w1s_now_ns"]]],
                                             ['if', ['<=', left, 0], [progn, ['set!', ok, 0], [break]]]
                                         ],
                                         [
-                                            'let',
-                                            [[rc, i64, [sys, sendto, fd, p, 'rem', 16448, 0, 0]]],
+                                            '$x9',
+                                            [rc, [sys, sendto, fd, p, 'rem', 16448, 0, 0]],
                                             ['if', ['==', rc, -4], [continue]],
                                             [
                                                 'if',
                                                 ['==', rc, -11],
                                                 [
-                                                    'let',
-                                                    [[left, i64, ['-', deadline, [call, "rt_w1s_now_ns"]]]],
+                                                    '$x9',
+                                                    [left, ['-', deadline, [call, "rt_w1s_now_ns"]]],
                                                     ['if', ['<=', left, 0], [progn, ['set!', ok, 0], [break]]],
                                                     [
-                                                        'let',
-                                                        [[prc, i64, [call, "rt_w1s_ppoll_fd", fd, 4, left]]],
+                                                        '$x9',
+                                                        [prc, [call, "rt_w1s_ppoll_fd", fd, 4, left]],
                                                         ['if', ['or', ['==', prc, -4], ['>', prc, 0]], [continue]],
                                                         ['set!', ok, 0],
                                                         [break]
@@ -3291,7 +3246,7 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                                                 ]
                                             ],
                                             ['if', ['<=', rc, 0], [progn, ['set!', ok, 0], [break]]],
-                                            ['set!', p, ['+', p, rc]],
+                                            ['$x23', p, rc],
                                             ['set!', 'rem', ['-', 'rem', rc]]
                                         ]
                                     ],
@@ -3316,8 +3271,8 @@ xa_air_rt_w1s_unix_routines_part_04() ->
                 [[hw, i64, ['val->i64', h]]],
                 ['if', ['!=', ['and', hw, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
                 [
-                    'let',
-                    [[fd, i64, [call, "rt_w1s_ux_fd_get", [sar, hw, 3], 1]]],
+                    '$x9',
+                    [fd, [call, "rt_w1s_ux_fd_get", [sar, hw, 3], 1]],
                     ['if', ['<', fd, 0], [ret, [nil]]],
                     ['sys-void', close, fd],
                     [ret, ['$alien:sym:true']]
@@ -3337,7 +3292,7 @@ xa_air_rt_w1s_unix_routines_part_04() ->
         [
             routine,
             "rt_w1s_shm_unmap",
-            [[base, i64], [sz, i64], [fd1, i64]],
+            [['$x7', base, sz, fd1]],
             '->',
             nil,
             [attrs, noguard],
@@ -3354,9 +3309,7 @@ xa_air_rt_w1s_unix_routines_part_05() ->
             routine,
             "rt_w1s_shm_peer_dead",
             [[fd1, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             ['if', ['<=', fd1, 0], [ret, 0]],
             [
                 impl,
@@ -3364,9 +3317,9 @@ xa_air_rt_w1s_unix_routines_part_05() ->
                 [
                     portable,
                     [
-                        'let',
-                        [[rc, i64, [sys, flock, ['-', fd1, 1], 5]]],
-                        ['if', ['==', rc, 0], [progn, ['sys-void', flock, ['-', fd1, 1], 8], [ret, 1]]],
+                        '$x9',
+                        [rc, [sys, flock, ['-', fd1, 1], 5]],
+                        ['$x11', ['==', rc, 0], ['sys-void', flock, ['-', fd1, 1], 8], [ret, 1]],
                         [ret, 0]
                     ]
                 ]
@@ -3375,7 +3328,7 @@ xa_air_rt_w1s_unix_routines_part_05() ->
         [
             routine,
             "rt_w1s_shm_release",
-            [[idx, i64], [poison, i64]],
+            [['$x7', idx, poison]],
             '->',
             nil,
             [attrs, noguard],
@@ -3387,16 +3340,16 @@ xa_air_rt_w1s_unix_routines_part_05() ->
                     [st, i64, [load, i64, sp, 24]]
                 ],
                 [
-                    'if',
-                    ['!=', ['and', st, 1], 0],
+                    '$x12',
+                    ['and', st, 1],
                     [
-                        'let',
-                        [[base, i64, [load, i64, sp, 8]], [sz, i64, [load, i64, sp, 16]], [fd1, i64, [load, i64, sp, 48]]],
+                        '$x9',
+                        [base, [load, i64, sp, 8], sz, [load, i64, sp, 16], fd1, [load, i64, sp, 48]],
                         [memset, sp, 0, 64],
                         ['call-void', "rt_w1s_ux_unlock"],
                         ['call-void', "rt_w1s_shm_unmap", base, sz, fd1]
                     ],
-                    [progn, [store, i64, sp, 24, ['if', ['!=', poison, 0], 4, 0]], ['call-void', "rt_w1s_ux_unlock"]]
+                    [progn, [store, i64, sp, 24, ['$x12', poison, 4, 0]], ['call-void', "rt_w1s_ux_unlock"]]
                 ]
             ]
         ]
@@ -3405,146 +3358,167 @@ xa_air_rt_w1s_unix_routines_part_05() ->
 %% Part 6 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 1 routines.
 % local
 xa_air_rt_w1s_unix_routines_part_06() ->
-    [[routine, "rt_b_shm_ring_attach", [[path, val]], '->', [val], ['call-void', "rt_w1s_shm_sb_chk"], ['let', [[w, i64, ['val->i64', path]]], ['if', ['!=', ['and', w, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]], [
-        'let',
-        [[slen, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]]],
-        ['if', ['<', slen, 1], [ret, [nil]]],
-        ['call-void', "rt_w1s_str_check_no_nul", path],
+    [[routine, "rt_b_shm_ring_attach", [[path, val]], '->', [val], ['call-void', "rt_w1s_shm_sb_chk"], ['let', [[w, i64, ['val->i64', path]]], ['if', ['!=', ['and', w, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]], ['let', [[slen, i64, [load, i64, ['i64->ptr', ['-', w, 2]], 8]]], ['if', ['<', slen, 1], [ret, [nil]]], ['call-void', "rt_w1s_str_check_no_nul", path], [
+        impl,
+        [apple, [ret, [nil]]],
         [
-            impl,
-            [apple, [ret, [nil]]],
+            portable,
             [
-                portable,
+                '$x9',
                 [
-                    'let',
+                    oflags,
+                    ['if', ['==', ['arch-id'], 0], 655362, 557058],
+                    p_cstr,
+                    ['+', ['-', ['val->i64', path], 2], 16],
+                    fd,
+                    -4
+                ],
+                [while, ['==', fd, -4], ['set!', fd, [sys, openat, -100, p_cstr, oflags, 0]]],
+                ['if', ['<', fd, 0], [ret, [nil]]],
+                [
+                    'let*',
+                    [[stb, ptr, [alloca, 48]], [src, i64, [call, "rt_w1s_stat_fd", fd, stb]]],
+                    ['if', ['<', src, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                     [
-                        [oflags, i64, ['if', ['==', ['arch-id'], 0], 655362, 557058]],
-                        [p_cstr, i64, ['+', ['-', ['val->i64', path], 2], 16]],
-                        [fd, i64, -4]
-                    ],
-                    [while, ['==', fd, -4], ['set!', fd, [sys, openat, -100, p_cstr, oflags, 0]]],
-                    ['if', ['<', fd, 0], [ret, [nil]]],
-                    [
-                        'let*',
-                        [[stb, ptr, [alloca, 48]], [src, i64, [call, "rt_w1s_stat_fd", fd, stb]]],
-                        ['if', ['<', src, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
+                        '$x9',
+                        [mode, [load, i64, stb, 0], fsize, [load, i64, stb, 8]],
                         [
-                            'let',
-                            [[mode, i64, [load, i64, stb, 0]], [fsize, i64, [load, i64, stb, 8]]],
+                            'if',
+                            ['or', ['!=', ['and', mode, 61440], 32768], ['<', fsize, 65536], ['>', fsize, 268435456]],
+                            [progn, ['sys-void', close, fd], [ret, [nil]]]
+                        ],
+                        [
+                            '$x9',
+                            [base, [sys, mmap, 0, fsize, 3, 1, fd, 0]],
+                            ['if', ['or', ['<=', base, 0], ['u>', base, -4096]], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                             [
-                                'if',
-                                ['or', ['!=', ['and', mode, 61440], 32768], ['<', fsize, 65536], ['>', fsize, 268435456]],
-                                [progn, ['sys-void', close, fd], [ret, [nil]]]
-                            ],
-                            [
-                                'let',
-                                [[base, i64, [sys, mmap, 0, fsize, 3, 1, fd, 0]]],
-                                ['if', ['or', ['<=', base, 0], ['u>', base, -4096]], [progn, ['sys-void', close, fd], [ret, [nil]]]],
+                                'let*',
                                 [
-                                    'let*',
+                                    [bp, ptr, ['i64->ptr', base]],
                                     [
-                                        [bp, ptr, ['i64->ptr', base]],
-                                        [m_lo, i64, [zext, i64, [load, i32, bp, 0]]],
-                                        [m_hi, i64, [zext, i64, [load, i32, bp, 4]]],
-                                        [ver, i64, [zext, i64, [load, i32, bp, 8]]],
-                                        [hflags, i64, [zext, i64, ['load-acq', i32, bp, 12]]],
-                                        [req_off, i64, [zext, i64, [load, i32, bp, 16]]],
-                                        [req_cap, i64, [zext, i64, [load, i32, bp, 20]]],
-                                        [resp_off, i64, [zext, i64, [load, i32, bp, 24]]],
-                                        [resp_cap, i64, [zext, i64, [load, i32, bp, 28]]],
-                                        [rq_seq, i64, [zext, i64, ['load-acq', i32, bp, 32]]],
-                                        [rs_seq, i64, [zext, i64, ['load-acq', i32, bp, 44]]],
-                                        [req_end, i64, ['+', req_off, req_cap]],
-                                        [resp_end, i64, ['+', resp_off, resp_cap]]
+                                        '$x2',
+                                        m_lo,
+                                        [zext, i64, [load, i32, bp, 0]],
+                                        m_hi,
+                                        ['$x29', bp, 4],
+                                        ver,
+                                        ['$x29', bp, 8],
+                                        hflags,
+                                        [zext, i64, ['load-acq', i32, bp, 12]],
+                                        req_off,
+                                        ['$x29', bp, 16],
+                                        req_cap,
+                                        [zext, i64, [load, i32, bp, 20]],
+                                        resp_off,
+                                        ['$x29', bp, 24],
+                                        resp_cap,
+                                        ['$x29', bp, 28],
+                                        rq_seq,
+                                        [zext, i64, ['load-acq', i32, bp, 32]],
+                                        rs_seq,
+                                        [zext, i64, ['load-acq', i32, bp, 44]],
+                                        req_end,
+                                        ['+', req_off, req_cap],
+                                        resp_end,
+                                        ['+', resp_off, resp_cap]
+                                    ]
+                                ],
+                                [
+                                    '$x11',
+                                    [
+                                        'or',
+                                        ['!=', m_lo, 1313620312],
+                                        ['!=', m_hi, 827148371],
+                                        ['!=', ver, 2],
+                                        ['!=', ['and', hflags, 1], 0],
+                                        ['!=', rs_seq, rq_seq],
+                                        ['u>', rq_seq, 2147483647],
+                                        ['<', req_off, 64],
+                                        ['!=', ['and', req_off, 63], 0],
+                                        ['<', req_cap, 4096],
+                                        ['>', req_end, fsize],
+                                        ['<', resp_off, 64],
+                                        ['!=', ['and', resp_off, 63], 0],
+                                        ['<', resp_cap, 4096],
+                                        ['>', resp_end, fsize],
+                                        ['and', ['>', req_end, resp_off], ['>', resp_end, req_off]]
                                     ],
+                                    ['sys-void', munmap, base, fsize],
+                                    ['sys-void', close, fd],
+                                    [ret, [nil]]
+                                ],
+                                [
+                                    '$x9',
+                                    [fd1, 0],
+                                    ['$x12', ['and', hflags, 2], ['set!', fd1, ['+', fd, 1]], ['sys-void', close, fd]],
                                     [
-                                        'if',
-                                        [
-                                            'or',
-                                            ['!=', m_lo, 1313620312],
-                                            ['!=', m_hi, 827148371],
-                                            ['!=', ver, 2],
-                                            ['!=', ['and', hflags, 1], 0],
-                                            ['!=', rs_seq, rq_seq],
-                                            ['u>', rq_seq, 2147483647],
-                                            ['<', req_off, 64],
-                                            ['!=', ['and', req_off, 63], 0],
-                                            ['<', req_cap, 4096],
-                                            ['>', req_end, fsize],
-                                            ['<', resp_off, 64],
-                                            ['!=', ['and', resp_off, 63], 0],
-                                            ['<', resp_cap, 4096],
-                                            ['>', resp_end, fsize],
-                                            ['and', ['>', req_end, resp_off], ['>', resp_end, req_off]]
-                                        ],
-                                        [progn, ['sys-void', munmap, base, fsize], ['sys-void', close, fd], [ret, [nil]]]
+                                        '$x12',
+                                        [call, "rt_w1s_shm_peer_dead", fd1],
+                                        [progn, ['call-void', "rt_w1s_shm_unmap", base, fsize, fd1], [ret, [nil]]]
                                     ],
+                                    ['call-void', "rt_w1s_ux_lock"],
                                     [
-                                        'let',
-                                        [[fd1, i64, 0]],
-                                        ['if', ['!=', ['and', hflags, 2], 0], ['set!', fd1, ['+', fd, 1]], ['sys-void', close, fd]],
+                                        '$x9',
+                                        [tab, ['sym-addr', "rt_shm_tab"], idx, -1, i, 0],
                                         [
-                                            'if',
-                                            ['!=', [call, "rt_w1s_shm_peer_dead", fd1], 0],
-                                            [progn, ['call-void', "rt_w1s_shm_unmap", base, fsize, fd1], [ret, [nil]]]
-                                        ],
-                                        ['call-void', "rt_w1s_ux_lock"],
-                                        [
-                                            'let',
-                                            [[tab, i64, ['sym-addr', "rt_shm_tab"]], [idx, i64, -1], [i, i64, 0]],
+                                            while,
+                                            ['<', i, 32],
                                             [
-                                                while,
-                                                ['<', i, 32],
+                                                'let',
+                                                [[ep, ptr, ['i64->ptr', ['+', tab, [shl, i, 6]]]]],
                                                 [
-                                                    'let',
-                                                    [[ep, ptr, ['i64->ptr', ['+', tab, [shl, i, 6]]]]],
-                                                    [
-                                                        'if',
-                                                        ['and', ['==', [load, i64, ep, 0], 0], ['==', [load, i64, ep, 24], 0]],
-                                                        [progn, ['set!', idx, i], [break]]
-                                                    ]
-                                                ],
-                                                ['set!', i, ['+', i, 1]]
-                                            ],
-                                            [
-                                                'if',
-                                                ['<', idx, 0],
-                                                [
-                                                    progn,
-                                                    ['call-void', "rt_w1s_ux_unlock"],
-                                                    ['call-void', "rt_w1s_shm_unmap", base, fsize, fd1],
-                                                    [ret, [nil]]
+                                                    '$x11',
+                                                    ['and', ['==', [load, i64, ep, 0], 0], ['==', [load, i64, ep, 24], 0]],
+                                                    ['set!', idx, i],
+                                                    [break]
                                                 ]
                                             ],
+                                            ['set!', i, ['+', i, 1]]
+                                        ],
+                                        [
+                                            '$x11',
+                                            ['<', idx, 0],
+                                            ['call-void', "rt_w1s_ux_unlock"],
+                                            ['call-void', "rt_w1s_shm_unmap", base, fsize, fd1],
+                                            [ret, [nil]]
+                                        ],
+                                        [
+                                            'let*',
+                                            [[gp, ptr, ['i64->ptr', ['sym-addr', "rt_shm_generation"]]], [gen, i64, [load, i64, gp, 0]]],
                                             [
-                                                'let*',
-                                                [[gp, ptr, ['i64->ptr', ['sym-addr', "rt_shm_generation"]]], [gen, i64, [load, i64, gp, 0]]],
+                                                '$x11',
+                                                ['u>=', gen, 18014398509481983],
+                                                ['call-void', "rt_w1s_ux_unlock"],
+                                                ['call-void', "rt_w1s_shm_unmap", base, fsize, fd1],
+                                                [ret, [nil]]
+                                            ],
+                                            ['set!', gen, ['+', gen, 1]],
+                                            [store, i64, gp, 0, gen],
+                                            [
+                                                'let',
+                                                [[handle, i64, ['$x28', gen, 5, idx]], [sp, ptr, ['i64->ptr', ['+', tab, [shl, idx, 6]]]]],
                                                 [
-                                                    'if',
-                                                    ['u>=', gen, 18014398509481983],
-                                                    [
-                                                        progn,
-                                                        ['call-void', "rt_w1s_ux_unlock"],
-                                                        ['call-void', "rt_w1s_shm_unmap", base, fsize, fd1],
-                                                        [ret, [nil]]
-                                                    ]
+                                                    '$x3',
+                                                    sp,
+                                                    0,
+                                                    handle,
+                                                    8,
+                                                    base,
+                                                    16,
+                                                    fsize,
+                                                    24,
+                                                    0,
+                                                    32,
+                                                    ['$x20', req_off, req_cap, 32],
+                                                    40,
+                                                    ['$x20', resp_off, resp_cap, 32],
+                                                    48,
+                                                    fd1,
+                                                    56,
+                                                    0
                                                 ],
-                                                ['set!', gen, ['+', gen, 1]],
-                                                [store, i64, gp, 0, gen],
-                                                [
-                                                    'let',
-                                                    [[handle, i64, ['or', [shl, gen, 5], idx]], [sp, ptr, ['i64->ptr', ['+', tab, [shl, idx, 6]]]]],
-                                                    [store, i64, sp, 0, handle],
-                                                    [store, i64, sp, 8, base],
-                                                    [store, i64, sp, 16, fsize],
-                                                    [store, i64, sp, 24, 0],
-                                                    [store, i64, sp, 32, ['or', req_off, [shl, req_cap, 32]]],
-                                                    [store, i64, sp, 40, ['or', resp_off, [shl, resp_cap, 32]]],
-                                                    [store, i64, sp, 48, fd1],
-                                                    [store, i64, sp, 56, 0],
-                                                    ['call-void', "rt_w1s_ux_unlock"],
-                                                    [ret, ['fix-word', [shl, handle, 3]]]
-                                                ]
+                                                ['call-void', "rt_w1s_ux_unlock"],
+                                                [ret, ['fix-word', [shl, handle, 3]]]
                                             ]
                                         ]
                                     ]
@@ -3555,7 +3529,7 @@ xa_air_rt_w1s_unix_routines_part_06() ->
                 ]
             ]
         ]
-    ]]]].
+    ]]]]].
 
 %% Part 7 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 4 routines.
 % local
@@ -3564,15 +3538,13 @@ xa_air_rt_w1s_unix_routines_part_07() ->
         [
             routine,
             "rt_w1s_shm_classify",
-            [[bp, ptr], [want, i64], [rs, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [[bp, ptr], ['$x7', want, rs]],
+            i64,
             ['if', ['==', ['and', rs, 2147483647], want], [ret, 1]],
-            ['if', ['!=', ['and', rs, 2147483648], 0], [ret, 2]],
+            ['$x12', ['and', rs, 2147483648], [ret, 2]],
             [
-                'if',
-                ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0],
+                '$x12',
+                ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1],
                 [
                     'if',
                     ['==', ['and', [zext, i64, ['load-acq', i32, bp, 44]], 2147483647], want],
@@ -3586,9 +3558,7 @@ xa_air_rt_w1s_unix_routines_part_07() ->
             routine,
             "rt_w1s_shm_deadline",
             [[tmo, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            i64,
             ['if', ['<=', tmo, 0], [ret, -1]],
             [
                 'let',
@@ -3610,37 +3580,33 @@ xa_air_rt_w1s_unix_routines_part_07() ->
             [i64],
             ['call-void', "rt_w1s_shm_sb_chk"],
             [
-                'let',
-                [[hw, i64, ['val->i64', h]], [rw, i64, ['val->i64', req]], [tw, i64, ['val->i64', timeout_ms]]],
+                '$x9',
+                [hw, ['val->i64', h], rw, ['val->i64', req], tw, ['val->i64', timeout_ms]],
                 [
                     'if',
                     ['or', ['!=', ['and', hw, 7], 0], ['!=', ['and', tw, 7], 0]],
                     [progn, ['call-void', "rt_err_not_num"], [ret, -1]]
                 ],
-                ['if', ['!=', ['and', rw, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, -1]]],
+                ['$x11', ['!=', ['and', rw, 7], 2], ['call-void', "rt_err_not_str"], [ret, -1]],
                 [
-                    'let',
-                    [[hi, i64, [sar, hw, 3]], [tmo, i64, [sar, tw, 3]], [ro, i64, ['-', rw, 2]]],
+                    '$x9',
+                    [hi, [sar, hw, 3], tmo, [sar, tw, 3], ro, ['-', rw, 2]],
                     ['if', ['or', ['<', hi, 32], ['<', tmo, 0], ['>', tmo, 3600000]], [ret, -1]],
                     [
-                        'let',
-                        [
-                            [idx, i64, ['and', hi, 31]],
-                            [rlen, i64, [load, i64, ['i64->ptr', ro], 8]],
-                            [base, i64, 0],
-                            [reqw, i64, 0]
-                        ],
+                        '$x9',
+                        [idx, ['and', hi, 31], rlen, ['$x6', ro, 8], base, 0, reqw, 0],
                         ['call-void', "rt_w1s_ux_lock"],
                         [
                             'let',
                             [[sp, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_shm_tab"], [shl, idx, 6]]]]],
                             [
-                                'if',
+                                '$x11',
                                 ['or', ['!=', [load, i64, sp, 0], hi], ['!=', [load, i64, sp, 24], 0]],
-                                [progn, ['call-void', "rt_w1s_ux_unlock"], [ret, -1]]
+                                ['call-void', "rt_w1s_ux_unlock"],
+                                [ret, -1]
                             ],
                             ['set!', reqw, [load, i64, sp, 32]],
-                            ['if', ['u>', rlen, [shr, reqw, 32]], [progn, ['call-void', "rt_w1s_ux_unlock"], [ret, -1]]],
+                            ['$x11', ['u>', rlen, [shr, reqw, 32]], ['call-void', "rt_w1s_ux_unlock"], [ret, -1]],
                             [store, i64, sp, 24, 2],
                             ['set!', base, [load, i64, sp, 8]],
                             ['call-void', "rt_w1s_ux_unlock"],
@@ -3648,18 +3614,18 @@ xa_air_rt_w1s_unix_routines_part_07() ->
                                 'let*',
                                 [
                                     [bp, ptr, ['i64->ptr', base]],
-                                    [cur_req, i64, [zext, i64, ['load-acq', i32, bp, 32]]],
-                                    [rs, i64, [zext, i64, ['load-acq', i32, bp, 44]]]
+                                    ['$x2', cur_req, [zext, i64, ['load-acq', i32, bp, 32]], rs, [zext, i64, ['load-acq', i32, bp, 44]]]
                                 ],
                                 [
-                                    'if',
+                                    '$x11',
                                     [
                                         'or',
                                         ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 12]], 1], 0],
                                         ['u>', cur_req, 2147483647],
                                         ['!=', rs, cur_req]
                                     ],
-                                    [progn, ['call-void', "rt_w1s_shm_release", idx, 1], [ret, -1]]
+                                    ['call-void', "rt_w1s_shm_release", idx, 1],
+                                    [ret, -1]
                                 ],
                                 [
                                     'if',
@@ -3668,14 +3634,14 @@ xa_air_rt_w1s_unix_routines_part_07() ->
                                 ],
                                 ['store-rel', i32, bp, 36, [trunc, i32, rlen]],
                                 [
-                                    'let',
-                                    [[new_req, i64, ['and', ['+', cur_req, 1], 2147483647]]],
+                                    '$x9',
+                                    [new_req, ['and', ['+', cur_req, 1], 2147483647]],
                                     [store, i64, sp, 56, new_req],
                                     ['store-rel', i32, bp, 32, [trunc, i32, new_req]],
                                     [fence],
                                     [
-                                        'if',
-                                        ['!=', [zext, i64, ['load-acq', i32, bp, 40]], 0],
+                                        '$x12',
+                                        [zext, i64, ['load-acq', i32, bp, 40]],
                                         ['sys-void', futex, ['+', base, 32], 1, 1, 0, 0, 0]
                                     ],
                                     [ret, idx]
@@ -3689,44 +3655,45 @@ xa_air_rt_w1s_unix_routines_part_07() ->
         [
             routine,
             "rt_w1s_shm_call_wait",
-            [[idx, i64], [spin_iters, i64], [deadline_ns, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+            [['$x7', idx, spin_iters, deadline_ns]],
+            i64,
             [
                 'let*',
                 [
                     [sp, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_shm_tab"], [shl, idx, 6]]]],
-                    [base, i64, [load, i64, sp, 8]],
-                    [fd1, i64, [load, i64, sp, 48]],
-                    [want, i64, [load, i64, sp, 56]],
+                    ['$x2', base, [load, i64, sp, 8], fd1, [load, i64, sp, 48], want, [load, i64, sp, 56]],
                     [bp, ptr, ['i64->ptr', base]],
                     [ts, ptr, [alloca, 16]],
-                    [fast_lim, i64, ['if', ['and', ['>=', deadline_ns, 0], ['>', spin_iters, 1024]], 1024, spin_iters]],
-                    [spin, i64, 0]
+                    [
+                        '$x2',
+                        fast_lim,
+                        ['if', ['and', ['>=', deadline_ns, 0], ['>', spin_iters, 1024]], 1024, spin_iters],
+                        spin,
+                        0
+                    ]
                 ],
                 [
                     while,
                     ['<', spin, fast_lim],
                     [
-                        'let',
-                        [[s0, i64, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]]],
-                        ['if', ['!=', s0, 0], [ret, s0]]
+                        '$x9',
+                        [s0, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]],
+                        ['$x14', ['!=', s0, 0], s0]
                     ],
                     ['spin-hint'],
-                    ['set!', spin, ['+', spin, 1]]
+                    ['$x23', spin, 1]
                 ],
                 [
-                    'let',
-                    [[s1, i64, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]]],
-                    ['if', ['or', ['!=', s1, 0], ['<', deadline_ns, 0]], [ret, s1]]
+                    '$x9',
+                    [s1, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]],
+                    ['$x14', ['or', ['!=', s1, 0], ['<', deadline_ns, 0]], s1]
                 ],
                 [
                     'if',
                     ['>=', spin_iters, 4000],
                     [
-                        'let',
-                        [[t0, i64, [call, "rt_w1s_now_ns"]]],
+                        '$x9',
+                        [t0, [call, "rt_w1s_now_ns"]],
                         [
                             'if',
                             ['>=', t0, 0],
@@ -3739,11 +3706,8 @@ xa_air_rt_w1s_unix_routines_part_07() ->
                                     [[spin_dl, i64], [ovf, b1]],
                                     ['add-ovf', t0, 4000000],
                                     [
-                                        'let',
-                                        [
-                                            [cap_dl, i64, ['if', ['or', ovf, ['>=', spin_dl, deadline_ns]], deadline_ns, spin_dl]],
-                                            [keep, i64, 1]
-                                        ],
+                                        '$x9',
+                                        [cap_dl, ['if', ['or', ovf, ['>=', spin_dl, deadline_ns]], deadline_ns, spin_dl], keep, 1],
                                         [
                                             while,
                                             ['==', keep, 1],
@@ -3754,17 +3718,17 @@ xa_air_rt_w1s_unix_routines_part_07() ->
                                                     while,
                                                     ['<', k, 1024],
                                                     [
-                                                        'let',
-                                                        [[sk, i64, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]]],
-                                                        ['if', ['!=', sk, 0], [ret, sk]]
+                                                        '$x9',
+                                                        [sk, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]],
+                                                        ['$x12', sk, [ret, sk]]
                                                     ],
                                                     ['spin-hint'],
                                                     ['set!', k, ['+', k, 1]]
                                                 ]
                                             ],
                                             [
-                                                'let',
-                                                [[tn, i64, [call, "rt_w1s_now_ns"]]],
+                                                '$x9',
+                                                [tn, [call, "rt_w1s_now_ns"]],
                                                 [
                                                     'if',
                                                     ['<', tn, 0],
@@ -3790,38 +3754,31 @@ xa_air_rt_w1s_unix_routines_part_07() ->
                     ['store-rel', i32, bp, 52, [trunc, i32, 1]],
                     [fence],
                     [
-                        'let*',
-                        [
-                            [rs, i64, [zext, i64, ['load-acq', i32, bp, 44]]],
-                            [s2, i64, [call, "rt_w1s_shm_classify", bp, want, rs]]
-                        ],
-                        ['if', ['!=', s2, 0], [progn, ['store-rel', i32, bp, 52, [trunc, i32, 0]], [ret, s2]]],
+                        '$x8',
+                        [rs, [zext, i64, ['load-acq', i32, bp, 44]], s2, [call, "rt_w1s_shm_classify", bp, want, rs]],
+                        ['$x12', s2, [progn, ['store-rel', i32, bp, 52, [trunc, i32, 0]], [ret, s2]]],
                         [
                             'let',
                             [[now, i64, [call, "rt_w1s_now_ns"]]],
                             [
-                                'if',
+                                '$x11',
                                 ['or', ['<', now, 0], ['>=', now, deadline_ns]],
-                                [
-                                    progn,
-                                    ['store-rel', i32, bp, 52, [trunc, i32, 0]],
-                                    [ret, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]]
-                                ]
+                                ['store-rel', i32, bp, 52, [trunc, i32, 0]],
+                                [ret, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]]
                             ],
                             [
-                                'let',
-                                [[slice, i64, ['-', deadline_ns, now]]],
-                                ['if', ['>', slice, 100000000], ['set!', slice, 100000000]],
-                                [store, i64, ts, 0, [sdiv, slice, 1000000000]],
-                                [store, i64, ts, 8, [srem, slice, 1000000000]],
+                                '$x9',
+                                [slice, ['-', deadline_ns, now]],
+                                ['$x15', ['>', slice, 100000000], slice, 100000000],
+                                ['$x3', ts, 0, [sdiv, slice, 1000000000], 8, [srem, slice, 1000000000]],
                                 ['sys-void', futex, ['+', base, 44], 0, rs, ['ptr->i64', ts], 0, 0],
                                 ['store-rel', i32, bp, 52, [trunc, i32, 0]],
                                 [
-                                    'let',
-                                    [[s3, i64, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]]],
-                                    ['if', ['!=', s3, 0], [ret, s3]]
+                                    '$x9',
+                                    [s3, [call, "rt_w1s_shm_classify", bp, want, [zext, i64, ['load-acq', i32, bp, 44]]]],
+                                    ['$x12', s3, [ret, s3]]
                                 ],
-                                ['if', ['!=', [call, "rt_w1s_shm_peer_dead", fd1], 0], [ret, 3]]
+                                ['$x12', [call, "rt_w1s_shm_peer_dead", fd1], [ret, 3]]
                             ]
                         ]
                     ]
@@ -3838,25 +3795,24 @@ xa_air_rt_w1s_unix_routines_part_08() ->
         [
             routine,
             "rt_w1s_shm_call_finish",
-            [[hi, i64], [idx, i64], [st, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            ['if', ['!=', st, 1], [progn, ['call-void', "rt_w1s_shm_release", idx, 1], [ret, [nil]]]],
+            [['$x7', hi, idx, st]],
+            val,
+            ['$x11', ['!=', st, 1], ['call-void', "rt_w1s_shm_release", idx, 1], [ret, [nil]]],
             [
-                'let*',
+                '$x8',
                 [
-                    [ent, i64, ['+', ['sym-addr', "rt_shm_tab"], [shl, idx, 6]]],
-                    [base, i64, [load, i64, ['i64->ptr', ent], 8]],
-                    [want, i64, [load, i64, ['i64->ptr', ent], 56]],
-                    [respw, i64, [load, i64, ['i64->ptr', ent], 40]],
-                    [rlen, i64, [zext, i64, ['load-acq', i32, ['i64->ptr', base], 48]]]
+                    ent,
+                    ['+', ['sym-addr', "rt_shm_tab"], [shl, idx, 6]],
+                    base,
+                    [load, i64, ['i64->ptr', ent], 8],
+                    want,
+                    ['$x6', ent, 56],
+                    respw,
+                    ['$x6', ent, 40],
+                    rlen,
+                    [zext, i64, ['load-acq', i32, ['i64->ptr', base], 48]]
                 ],
-                [
-                    'if',
-                    ['u>', rlen, [shr, respw, 32]],
-                    [progn, ['call-void', "rt_w1s_shm_release", idx, 1], [ret, [nil]]]
-                ],
+                ['$x11', ['u>', rlen, [shr, respw, 32]], ['call-void', "rt_w1s_shm_release", idx, 1], [ret, [nil]]],
                 ['call-void', "rt_w1s_shm_release", idx, 0],
                 ['if', ['==', rlen, 0], [ret, [data, "rt_d_empty"]]],
                 [
@@ -3877,18 +3833,20 @@ xa_air_rt_w1s_unix_routines_part_08() ->
                     ],
                     ['call-void', "rt_w1s_ux_lock"],
                     [
-                        'if',
+                        '$x11',
                         ['or', ['!=', [load, i64, sp, 0], hi], ['!=', [load, i64, sp, 24], 0]],
-                        [progn, ['call-void', "rt_w1s_ux_unlock"], [ret, [nil]]]
+                        ['call-void', "rt_w1s_ux_unlock"],
+                        [ret, [nil]]
                     ],
                     [
-                        'if',
+                        '$x11',
                         [
                             'or',
                             ['!=', [zext, i64, ['load-acq', i32, bp, 32]], want],
                             ['!=', ['and', [zext, i64, ['load-acq', i32, bp, 44]], 2147483647], want]
                         ],
-                        [progn, ['call-void', "rt_w1s_ux_unlock"], [ret, [nil]]]
+                        ['call-void', "rt_w1s_ux_unlock"],
+                        [ret, [nil]]
                     ],
                     [store, i64, sp, 24, 2],
                     ['call-void', "rt_w1s_ux_unlock"],
@@ -3914,21 +3872,21 @@ xa_air_rt_w1s_unix_routines_part_08() ->
                 [[idx, i64, [call, "rt_w1s_shm_call_begin", h, req, timeout_ms]]],
                 ['if', ['<', idx, 0], [ret, [nil]]],
                 [
-                    'let',
-                    [[st, i64, [call, "rt_w1s_shm_call_wait", idx, 256, -1]]],
+                    '$x9',
+                    [st, [call, "rt_w1s_shm_call_wait", idx, 256, -1]],
                     [
-                        'if',
-                        ['==', st, 0],
+                        '$x13',
+                        st,
                         [
-                            'let',
-                            [[tmo, i64, [sar, ['val->i64', timeout_ms], 3]]],
+                            '$x9',
+                            [tmo, [sar, ['val->i64', timeout_ms], 3]],
                             [
                                 'if',
                                 ['<=', tmo, 0],
                                 ['set!', st, [call, "rt_w1s_shm_call_wait", idx, 3744, -1]],
                                 [
-                                    'let',
-                                    [[dl, i64, [call, "rt_w1s_shm_deadline", tmo]]],
+                                    '$x9',
+                                    [dl, [call, "rt_w1s_shm_deadline", tmo]],
                                     ['set!', st, [call, "rt_w1s_shm_call_wait", idx, 4000, dl]]
                                 ]
                             ]
@@ -3954,34 +3912,33 @@ xa_air_rt_w1s_unix_routines_part_08() ->
                     [[hi, i64, [sar, hw, 3]]],
                     ['if', ['<', hi, 32], [ret, [nil]]],
                     [
-                        'let',
-                        [[idx, i64, ['and', hi, 31]]],
+                        '$x9',
+                        [idx, ['and', hi, 31]],
                         ['call-void', "rt_w1s_ux_lock"],
                         [
                             'let*',
                             [
                                 [sp, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_shm_tab"], [shl, idx, 6]]]],
-                                [cur, i64, [load, i64, sp, 0]],
-                                [st, i64, [load, i64, sp, 24]]
+                                ['$x2', cur, [load, i64, sp, 0], st, [load, i64, sp, 24]]
                             ],
                             [
-                                'if',
+                                '$x11',
                                 ['or', ['!=', cur, hi], ['!=', ['and', st, 1], 0]],
-                                [progn, ['call-void', "rt_w1s_ux_unlock"], [ret, [nil]]]
+                                ['call-void', "rt_w1s_ux_unlock"],
+                                [ret, [nil]]
                             ],
                             [
-                                'if',
-                                ['!=', ['and', st, 2], 0],
+                                '$x12',
+                                ['and', st, 2],
                                 [
                                     progn,
-                                    [store, i64, sp, 0, 0],
-                                    [store, i64, sp, 24, ['or', st, 1]],
+                                    ['$x3', sp, 0, 0, 24, ['or', st, 1]],
                                     ['call-void', "rt_w1s_ux_unlock"],
                                     [ret, ['$alien:sym:true']]
                                 ],
                                 [
-                                    'let',
-                                    [[base, i64, [load, i64, sp, 8]], [sz, i64, [load, i64, sp, 16]], [fd1, i64, [load, i64, sp, 48]]],
+                                    '$x9',
+                                    [base, [load, i64, sp, 8], sz, [load, i64, sp, 16], fd1, [load, i64, sp, 48]],
                                     [memset, sp, 0, 64],
                                     ['call-void', "rt_w1s_ux_unlock"],
                                     ['call-void', "rt_w1s_shm_unmap", base, sz, fd1],
@@ -3996,16 +3953,34 @@ xa_air_rt_w1s_unix_routines_part_08() ->
     ].
 
 %% Assembles the unix-routines Alien-S v2 routine bundle by appending its 8 decomposed parts.
-xa_air_rt_w1s_unix_routines() ->
+%% Raw compacted unix parts 04..08.
+% local
+xa_air_rt_w1s_unix_tail_raw() ->
     append(
-        xa_air_rt_w1s_unix_routines_part_01(),
-        xa_air_rt_w1s_unix_routines_part_02(),
-        xa_air_rt_w1s_unix_routines_part_03(),
         xa_air_rt_w1s_unix_routines_part_04(),
         xa_air_rt_w1s_unix_routines_part_05(),
         xa_air_rt_w1s_unix_routines_part_06(),
         xa_air_rt_w1s_unix_routines_part_07(),
         xa_air_rt_w1s_unix_routines_part_08()
+    ).
+
+%% Assemble unix-routines with caller-supplied compacted part-01 and parts 04..08 (eager or lazy).
+% local
+xa_air_rt_w1s_unix_with(P01, Tail) ->
+    append(P01, xa_air_rt_w1s_unix_routines_part_02(), xa_air_rt_w1s_unix_routines_part_03(), Tail).
+
+%% Assembles the unix-routines Alien-S v2 routine bundle (eagerly expanded).
+xa_air_rt_w1s_unix_routines() ->
+    xa_air_rt_w1s_unix_with(
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1s_unix_routines_part_01(), nil, xa_air_rt_w1n_stmpl(), nil),
+        xa_air_rt_w1n_expand_list(xa_air_rt_w1s_unix_tail_raw(), nil, xa_air_rt_w1n_stmpl(), nil)
+    ).
+
+%% Lazy unix-routines keeping only compacted parts unexpanded until reachable.
+xa_air_rt_w1s_unix_routines_lazy() ->
+    xa_air_rt_w1s_unix_with(
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_unix_routines_part_01(), w2p, nil, nil),
+        xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_unix_tail_raw(), w2p, nil, nil)
     ).
 
 %% Alien semantics helpers
