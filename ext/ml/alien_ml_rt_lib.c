@@ -829,8 +829,12 @@ static RtFfiState *ffi_create_impl(const char *backend, int32_t explicit_device_
                 rc = ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_VULKAN UNAVAILABLE: %s", errbuf);
             else if (vk != RT_VULKAN_OK)
                 rc = ffi_fail(RT_FFI_E_INIT, "ERR_VULKAN: %s", errbuf);
-        } else if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
-            rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT cuda init failed: %s", errbuf);
+        } else if (!cpu) {
+            RtCudaInitStatus cu_rc = rt_cuda_init_ex(st, cuda || device_set, device_id, errbuf, sizeof(errbuf));
+            if (cu_rc == RT_CUDA_INIT_UNAVAILABLE)
+                rc = ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_CUDA UNAVAILABLE: %s", errbuf);
+            else if (cu_rc != RT_CUDA_INIT_OK)
+                rc = ffi_fail(RT_FFI_E_INIT, "ERR_CUDA_INIT_FAIL: %s", errbuf);
         }
 #if defined(ALIEN_ML_WITH_VULKAN) && !defined(__APPLE__)
         if (rc == RT_FFI_OK && !cpu && !cuda && !vulkan && !device_set && !st->is_cuda && !st->deterministic)
