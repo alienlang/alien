@@ -1687,7 +1687,184 @@
 (def xa-air-opt-kb-selftest ()
   (append (xa-air-opt-kb-selftest-core)
     (append (xa-air-opt-kb-f64-selftest)
-      (append (xa-air-opt-ci64-selftest) (xa-air-opt-p2-audit-selftest)))))
+      (append (xa-air-opt-ci64-selftest)
+        (append (xa-air-opt-p2-audit-selftest) (xa-air-opt-lo32-selftest))))))
+
+;; AIR-L fixture for `xa-air-opt-kb-lo32-fn`: positive rotate/mask/sar-shl3 rewrites and negative soundness controls.
+(def- xa-air-opt-lo32-st-src ()
+  (cat
+    "(air-module lo32_st\n"
+    "  (func lo32_rot_u32 ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (s1 i64) (l.shl a (i 15)))\n"
+    "      (= (s2 i64) (l.shr a (i 17)))\n"
+    "      (= (o1 i64) (l.or s1 s2))\n"
+    "      (= (m1 i64) (l.mul o1 (i 461845907)))\n"
+    "      (= (z1 i64) (l.and m1 (i 4294967295)))\n"
+    "      (= (t1 i64) (l.shl z1 (i 3)))\n"
+    "      (= (u1 i64) (l.sar t1 (i 3)))\n"
+    "      (= (t2 i64) (l.shl u1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t2) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_rot_mshl ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (s1 i64) (l.shl a (i 13)))\n"
+    "      (= (ms1 i64) (l.and s1 (i 4294967295)))\n"
+    "      (= (s2 i64) (l.shr a (i 19)))\n"
+    "      (= (o1 i64) (l.or ms1 s2))\n"
+    "      (= (t1 i64) (l.shl o1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_dirty ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (s1 i64) (l.shl w (i 15)))\n"
+    "      (= (s2 i64) (l.shr w (i 17)))\n"
+    "      (= (o1 i64) (l.or s1 s2))\n"
+    "      (= (z1 i64) (l.and o1 (i 4294967295)))\n"
+    "      (= (t1 i64) (l.shl z1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_obshi ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (s1 i64) (l.shl a (i 15)))\n"
+    "      (= (s2 i64) (l.shr a (i 17)))\n"
+    "      (= (o1 i64) (l.or s1 s2))\n"
+    "      (= (hi i64) (l.shr o1 (i 32)))\n"
+    "      (= (t1 i64) (l.shl hi (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_negmask ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (b i64) (l.and a (i -8)))\n"
+    "      (= (r val) (l.fix.word b) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_noncomp ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (s1 i64) (l.shl a (i 15)))\n"
+    "      (= (s2 i64) (l.shr a (i 18)))\n"
+    "      (= (o1 i64) (l.or s1 s2))\n"
+    "      (= (z1 i64) (l.and o1 (i 4294967295)))\n"
+    "      (= (t1 i64) (l.shl z1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_or_fact ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (s1 i64) (l.shl a (i 15)))\n"
+    "      (= (s2 i64) (l.shr a (i 17)))\n"
+    "      (= (o1 i64) (l.or s1 s2) (facts (range 70368744177664 140737488355327)))\n"
+    "      (= (y i64) (l.mul o1 (i 3)))\n"
+    "      (= (z1 i64) (l.and y (i 4294967295)))\n"
+    "      (= (t1 i64) (l.shl z1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_add_fact ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 4294967295)))\n"
+    "      (= (y i64) (l.add a (i 16)) (facts (range 16 4294967311)))\n"
+    "      (= (z1 i64) (l.and y (i 4294967295)))\n"
+    "      (= (t1 i64) (l.shl z1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_hcase ((x val (fix)) (c i64)) -> (val)\n"
+    "    (attrs (effects read trap) loop-opt)\n"
+    "    (block entry ((x val (fix)) (c i64))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (m i64) (l.and w (i 4294967295)))\n"
+    "      (= (rc val) (h.case x (foo (arm1)) (default (arm1))))\n"
+    "      (ret rc))\n"
+    "    (block arm1 ()\n"
+    "      (= (q i64) (l.shr m c))\n"
+    "      (= (t1 i64) (l.shl q (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func lo32_neg_lenfact ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (m i64) (l.and w (i 4294967295)))\n"
+    "      (= (y i64) (l.add m (i 0)) (facts (len-of m)))\n"
+    "      (= (z1 i64) (l.and y (i 4294967295)))\n"
+    "      (= (t1 i64) (l.shl z1 (i 3)))\n"
+    "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
+    "      (ret r))))\n"))
+
+;; Apply `xa-air-opt-kb-lo32-fn` across a function list.
+(def- xa-air-opt-lo32-st-fns (fns acc)
+  (if (null fns) (reverse acc) (xa-air-opt-lo32-st-fns (cdr fns) (cons (xa-air-opt-kb-lo32-fn (car fns)) acc))))
+
+;; Self-test for `xa-air-opt-kb-lo32-fn`, bounded variable `l.shl`, and `l.rotr32` known-bits transfers.
+(def xa-air-opt-lo32-selftest ()
+  (let* ((av-b (xa-air-opt-kb-mk nil 0 7 0 7))
+         (av-bad (xa-air-opt-kb-mk nil 0 63 0 61))
+         (av-sh (xa-air-opt-kb-binop "l.shl" '(imm-i 8) '(var "b") (put (map) "b" av-b)))
+         (av-sh-bad (xa-air-opt-kb-binop "l.shl" '(imm-i 8) '(var "b") (put (map) "b" av-bad)))
+         (av-r1 (xa-air-opt-kb-xfer "l.rotr32" '((imm-i 305419896) (imm-i 8)) (map) (map) (map) (map)))
+         (av-r2 (xa-air-opt-kb-xfer "l.rotr32" '((var "x") (imm-i 8)) (map) (map) (map) (map)))
+         (pr (xa-air-parse-str (xa-air-opt-lo32-st-src))))
+    (if (xa-air-err-p pr)
+      (list "lo32-parse")
+      (let* ((m0 (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                   (xa-air-opt-lo32-st-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
+        (xa-air-opt-licm-st-fails
+          (list
+            (xa-air-opt-kb-st-check (and (pairp av-sh) (= (xa-air-opt-kb-m av-sh) 2040)
+                                         (= (xa-air-opt-kb-lo av-sh) 8) (= (xa-air-opt-kb-hi av-sh) 1024))
+              "kb-shl-var-exact")
+            (xa-air-opt-kb-st-check (null av-sh-bad) "kb-shl-var-rejects-gt60")
+            (xa-air-opt-kb-st-check (and (pairp av-r1) (= (xa-air-opt-kb-const av-r1) 2014458966))
+              "kb-rotr32-const")
+            (xa-air-opt-kb-st-check (and (pairp av-r2) (= (xa-air-opt-kb-m av-r2) 4294967295)
+                                         (= (xa-air-opt-kb-lo av-r2) 0) (= (xa-air-opt-kb-hi av-r2) 4294967295))
+              "kb-rotr32-range")
+            (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "lo32-in-verify")
+            (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m1)))) "lo32-out-verify")
+            (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m1 "lo32_rot_u32" "l.rotr32") 1)
+                                         (fx= (xa-air-opt-kb-st-ops m1 "lo32_rot_u32" "l.and") 1)
+                                         (fx= (xa-air-opt-kb-st-ops m1 "lo32_rot_u32" "l.sar") 0))
+              "lo32-rot-and-sar-shl3")
+            (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-st-ops m1 "lo32_rot_mshl" "l.rotr32") 1)
+                                         (fx= (xa-air-opt-kb-st-ops m1 "lo32_rot_mshl" "l.and") 0))
+              "lo32-rot-masked-shl")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_dirty" "l.rotr32") 0)
+              "lo32-neg-dirty-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_obshi" "l.rotr32") 0)
+              "lo32-neg-obshi-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_negmask" "l.and") 2)
+              "lo32-neg-negmask-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_noncomp" "l.rotr32") 0)
+              "lo32-neg-noncomp-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_or_fact" "l.rotr32") 0)
+              "lo32-neg-or-fact-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_add_fact" "l.and") 2)
+              "lo32-neg-add-fact-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_hcase" "l.and") 1)
+              "lo32-neg-hcase-stays")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m1 "lo32_neg_lenfact" "l.and") 2)
+              "lo32-neg-lenfact-stays"))
+          nil)))))
 
 ;; Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
 (def xa-air-opt-kb-selftest-core ()

@@ -4503,7 +4503,7 @@ func xaAirOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
                 let f3b = (f3 == f2b ? f3 : xaAirOptR1Sar3Fn(f3))
                 let f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
                 let f5 = xaAirOptR1Load2WinFn(f4)
-                let f6 = (f5 == f4 ? f5 : xaAirOptR1SinkBrFn(f5))
+                let f6 = xaAirOptKbLo32Fn((f5 == f4 ? f5 : xaAirOptR1SinkBrFn(f5)))
                 let f7 = ({
                     let fa = xaAirFnAttrs(f6)
                     if ((xaAirVHasAttrP(fa, "tgt-wasm")) != nil || (xaAirVHasAttrP(fa, "opt-size")) != nil) {

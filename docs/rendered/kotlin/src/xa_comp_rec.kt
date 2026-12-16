@@ -5545,7 +5545,7 @@ fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
                 val f3b = if (f3 == f2b) f3 else xaAirOptR1Sar3Fn(f3)
                 val f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
                 val f5 = xaAirOptR1Load2WinFn(f4)
-                val f6 = if (f5 == f4) f5 else xaAirOptR1SinkBrFn(f5)
+                val f6 = xaAirOptKbLo32Fn(if (f5 == f4) f5 else xaAirOptR1SinkBrFn(f5))
                 val f7 = run {
                     val fa = xaAirFnAttrs(f6)
                     if ((xaAirVHasAttrP(fa, "tgt-wasm")) != null || (xaAirVHasAttrP(fa, "opt-size")) != null) {

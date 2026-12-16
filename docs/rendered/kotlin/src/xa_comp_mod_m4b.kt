@@ -5245,7 +5245,7 @@ fun xaAirM4bOptLFnPre(fn0: Any?): Any? {
         val f2a = if (cyc != null) xaAirOptLHoistImm64Fn(xaAirOptLUnrollScanFn(f2)) else f2
         return xaAirOptLCseImm64Fn(f2a)
     } else {
-        val fa1 = if ((pm and 260L) == 0L) f00 else xaAirOptLBswapFn(f00)
+        val fa1 = xaAirOptKbLo32Fn(if ((pm and 260L) == 0L) f00 else xaAirOptLBswapFn(f00))
         val fa2 = xaAirOptLicmSinkFn(fa1)
         val fa3 = xaAirOptLUnswitchFn(fa2)
         val fa4 = if (fa3 == f00 && ((pm and 8L) == 0L || (pm and 128L) == 0L)) fa3 else xaAirOptLStrBypassFn(fa3)
@@ -5266,16 +5266,16 @@ fun xaAirM4bOptLFnPre(fn0: Any?): Any? {
         }
         when {
             (xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != null -> {
-                val f4 = xaAirOptLO2PostPre(xaAirOptLO2Pre(f2))
+                val f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptLO2Pre(f2)))
                 return xaAirOptLCseImm64Fn(if (cyc != null) xaAirOptLHoistImm64Fn(f4) else f4)
             }
             cyc != null -> {
-                return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+                return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))))))
             }
             else -> {
                 val f2p = if (f2 == f00 && (pm and 40L) == 0L) f2 else xaAirOptLO2Pre(f2)
                 val f2b = if (f2p == f00 && (pm and 8L) == 0L) f2p else xaAirOptBwFn(f2p)
-                return xaAirOptLCseImm64Fn(xaAirOptLO2PostPre(f2b))
+                return xaAirOptLCseImm64Fn(xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f2b)))
             }
         }
     }
@@ -5340,7 +5340,7 @@ fun xaAirM4bOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
             val q14 = xaAirOptR2PostDomFn(q13)
             val q15 = xaAirOptR1SinkBrFn(q14)
             val q16 = if (q15 == q6 && (qm and 16L) == 0L) q15 else xaAirOptR1Load2WinFn(q15)
-            val q17 = if (q15 == q14 && q16 == q15) q16 else xaAirOptR1SinkBrFn(q16)
+            val q17 = xaAirOptKbLo32Fn(if (q15 == q14 && q16 == q15) q16 else xaAirOptR1SinkBrFn(q16))
             val q17b = run {
                 val fa = xaAirFnAttrs(q17)
                 if (!(cyc != null) ||

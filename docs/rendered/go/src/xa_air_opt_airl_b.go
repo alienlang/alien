@@ -5311,7 +5311,7 @@ func xaAirOptLKindGuardFold(fn any) any {
 // W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 func xaAirOptLFnPre(fn0 any) any {
 	wasmP := xaAirVHasAttrP(xaAirFnAttrs(fn0), "tgt-wasm")
-	f0 := xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))))
+	f0 := xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptKbLo32Fn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))))
 	f1 := xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
 	caps1 := xaAirFnCaps(f1)
 	f2 := func() any {
@@ -5325,7 +5325,7 @@ func xaAirOptLFnPre(fn0 any) any {
 		}
 	}()
 	f3 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) { return xaAirOptLO2Pre(f2) }; return xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))) }()
-	f4 := xaAirOptLO2PostPre(f3)
+	f4 := xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f3))
 	if alTruthy(wasmP) {
 		return f4
 	} else {

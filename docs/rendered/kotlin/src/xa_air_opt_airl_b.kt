@@ -5245,7 +5245,7 @@ fun xaAirOptLKindGuardFold(fn: Any?): Any? {
 // W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 fun xaAirOptLFnPre(fn0: Any?): Any? {
     val wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn0), "tgt-wasm")
-    val f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))))
+    val f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptKbLo32Fn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))))
     val f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
     val caps1 = xaAirFnCaps(f1)
     val f2 = run {
@@ -5259,7 +5259,7 @@ fun xaAirOptLFnPre(fn0: Any?): Any? {
         }
     }
     val f3 = if ((xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) != null) xaAirOptLO2Pre(f2) else xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))
-    val f4 = xaAirOptLO2PostPre(f3)
+    val f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f3))
     if (wasmP != null) {
         return f4
     } else {
