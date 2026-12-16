@@ -146,7 +146,11 @@
     (let ((px (css-len-px raw 16 -1)))
       (if (fx= px (css-len-none)) -1 (fxshl px 4))))
 
-  (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str (css-resolve-var val vars))
+  ;; Resolve var() against already-resolved legacy custom properties (table is acyclic; skips full Tarjan per call).
+  (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
+    (if (or (fx< (len val) 6) (fx< (bytes-find-byte val 0 40) 0))
+      val
+      (cc/css-resolve-var-cyc val vars (map "" 1))))
   ;; Set only top or left margin/offset without clobbering the other 3 margins.
   (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
     (style-with-box4 st nil mt (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st)

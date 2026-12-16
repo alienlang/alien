@@ -321,6 +321,16 @@
       ((not (fx= (f32-vec-len (vec-ref qs i)) dim)) nil)
       (t (all-dim-ok qs dim (fx+ i 1) n))))
 
+  ;; Fill lanes i..n-1 of dst with their identity index i (materializing empty FlatVecIndex ids on insert).
+  (def- i64-fill-iota ((i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (i64-fill-iota (fx+ i 1) n (i64-vec-set dst i i))))
+
+  ;; Grow a FlatVecIndex id vector of n entries to cap lanes, materializing identity ids 0..n-1 when ids is empty.
+  (def- flat-ids-grow ((ids i64-vec) (n i64) (cap i64)) -> !i64-vec
+    (if (fx= (i64-vec-len ids) 0)
+      (i64-fill-iota 0 n (i64-vec-make cap 0))
+      (i64-copy-loop ids 0 n (i64-vec-make cap 0))))
+
   ;; Insert a vector with the given external id (persistent; capacity doubles when full; ignores wrong-dim vectors).
   (def flat-vec-insert ((idx FlatVecIndex) (id i64) (v f32-vec)) -> FlatVecIndex
     (if (or (not (flat-index-ok? idx)) (not (fx= (f32-vec-len v) (flatvecindex-dim idx))))
@@ -333,7 +343,7 @@
           (flatvecindex-ns idx) (flatvecindex-ds idx) (fx+ n 1) cap
           (slab-push mc (flatvecindex-flat idx) (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) n cap pv)
           (f64-vec-set (f64-vec-grow (flatvecindex-norms idx) n cap) n (metric-norm mc pv))
-          (i64-vec-set (i64-vec-grow (flatvecindex-ids idx) n cap) n id)))))
+          (i64-vec-set (flat-ids-grow (flatvecindex-ids idx) n cap) n id)))))
 
   ;; Return the number of vectors in the flat index.
   (def flat-vec-count ((idx FlatVecIndex)) -> i64
