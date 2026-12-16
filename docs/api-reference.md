@@ -478,7 +478,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L56):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L783)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L854)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L60):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -793,19 +793,19 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 **Scalar `f64` (`12`)**:
 
-- **[`f64`](../src/xa_air_rt_w1_num.aln#L1548):**
+- **[`f64`](../src/xa_air_rt_w1_num.aln#L1216):**
   - **Signature:** `(f64 x)`
   - **Cap:** `pure`
-  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1959)).
-- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L1528):**
+  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1551)).
+- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L1196):**
   - **Signature:** `(f64->int x)`
   - **Cap:** `pure`
   - **Description:** Convert `f64` to exact integer (truncation toward zero).
-- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1814):**
+- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1406):**
   - **Signature:** `(f64->str x)`
   - **Cap:** `pure`
-  - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1292)).
-- **[`f64p`](../src/xa_air_rt_w1_num.aln#L1519):**
+  - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1012)).
+- **[`f64p`](../src/xa_air_rt_w1_num.aln#L1187):**
   - **Signature:** `(f64p x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an `f64`.
@@ -825,19 +825,19 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Signature:** `(f64/ a b)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 division.
-- **[`f64sqrt`](../src/xa_air_rt_w1_num.aln#L1524):**
+- **[`f64sqrt`](../src/xa_air_rt_w1_num.aln#L1192):**
   - **Signature:** `(f64sqrt x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 square root (`sqrtsd` on x86-64, `fsqrt` on AArch64, `f64.sqrt` on Wasm32).
-- **[`f64-floor`](../src/xa_air_rt_w1_num.aln#L1525):**
+- **[`f64-floor`](../src/xa_air_rt_w1_num.aln#L1193):**
   - **Signature:** `(f64-floor x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward negative infinity (CPUID-gated SSE4.1 `roundsd` imm `0x09` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintm` on AArch64; `f64.floor` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f64-ceil`](../src/xa_air_rt_w1_num.aln#L1526):**
+- **[`f64-ceil`](../src/xa_air_rt_w1_num.aln#L1194):**
   - **Signature:** `(f64-ceil x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward positive infinity (CPUID-gated SSE4.1 `roundsd` imm `0x0A` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintp` on AArch64; `f64.ceil` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
-- **[`f64-trunc`](../src/xa_air_rt_w1_num.aln#L1527):**
+- **[`f64-trunc`](../src/xa_air_rt_w1_num.aln#L1195):**
   - **Signature:** `(f64-trunc x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward zero (CPUID-gated SSE4.1 `roundsd` imm `0x0B` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintz` on AArch64; `f64.trunc` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
@@ -997,11 +997,11 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 - **Errors:** `f64->bits` raises `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`.
 - **Inline codegen & proof status:** `-O1`/`-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`), calling runtime only to box BigInts `>= 2^60` and feeding `bits->f64` unboxed to float ops ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject both.
 
-- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L2328):**
+- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1879):**
   - **Signature:** `(f64->bits x)`
   - **Cap:** `pure`
   - **Description:** The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`.
-- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L2336):**
+- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1887):**
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
