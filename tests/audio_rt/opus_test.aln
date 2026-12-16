@@ -395,10 +395,37 @@
          (is-err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-ser))))
          (is-err-p (ogg/ogg-demux-opus (cat p0 (cat pt1 (cat pt2 (cat pt3 (cat pt4 pt5)))))))
          (is-err-p (ogg/ogg-trim-bounds (fx+ (ogg/AUDIO-RT-MAX-FRAMES) 1) 0 -1))
-         ;; Granule >= 2^59 and oversized vendor (> 65009 B) rejected fail-closed before allocation.
+         ;; Granule >= 2^59 and oversized vendor (> 65008 B) rejected fail-closed before allocation.
          (is-err-p (ogg/ogg-build-page tb 4 576460752303423488 1 2 (list dummy-pkt)))
+         (match (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65008 65) (list dummy-pkt) -1)
+           ((res/Ok _) t) (_ nil))
+         (match (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65009 65) (list dummy-pkt) -1)
+           ((res/Err e) (equal e "opus_ogg: vendor string exceeds single Ogg page")) (_ nil))
          (is-err-p (ogg/ogg-mux-opus 1 120 48000 0 1 (mk-bytes 65010 65) (list dummy-pkt) -1))
-         (is-err-p (ogg/ogg-mux-opus 1 120 48000 0 1 "v" (list dummy-pkt) 576460752303357952)))))
+         (is-err-p (ogg/ogg-mux-opus 1 120 48000 0 1 "v" (list dummy-pkt) 576460752303357952))
+         (ogg-encode-max-frames-ok))))
+
+;; Verify opus-encode-ogg enforces tot-fr <= AUDIO-RT-MAX-FRAMES - pre-skip across CELT/Hybrid/SILK so streams decode cleanly.
+(def- ogg-encode-max-frames-ok () -> bool
+  (let ((pcm1 (f64-vec-make 1 0.0))
+        (cap (ogg/AUDIO-RT-MAX-FRAMES))
+        (err-cap "opus: Ogg encode frame count out of 1..(AUDIO-RT-MAX-FRAMES - pre-skip)")
+        (err-buf "opus: PCM buffer shorter than tot_fr * channels"))
+    (and (ogg-encode-cap-mode-ok (toc/ModeCelt) (toc/BwFb) 120 cap pcm1 err-cap err-buf)
+         (ogg-encode-cap-mode-ok (toc/ModeHybrid) (toc/BwFb) 53 cap pcm1 err-cap err-buf)
+         (ogg-encode-cap-mode-ok (toc/ModeSilk) (toc/BwWb) 312 cap pcm1 err-cap err-buf))))
+
+;; Verify exact boundary (cap - pre-skip) passes frame-count check and (cap - pre-skip + 1) fails closed.
+(def- ogg-encode-cap-mode-ok ((mode toc/OpusMode) (bw toc/OpusBw) (ps i64) (cap i64)
+                              (pcm1 f64-vec) (err-cap str) (err-buf str)) -> bool
+  (match (opus/opus-encoder-new 1 mode bw 32000)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (let ((max-fr (fx- cap ps)))
+       (and (match (opus/opus-encode-ogg enc pcm1 (fx+ max-fr 1) 1 "v")
+              ((res/Err e) (equal e err-cap)) (_ nil))
+            (match (opus/opus-encode-ogg enc pcm1 max-fr 1 "v")
+              ((res/Err e) (equal e err-buf)) (_ nil)))))))
 
 ;; ===========================================================================
 ;; Group 5: 12 Audited Opus DSP Hot Kernels (IR + 4-Backend Audits + `sched` Math)
