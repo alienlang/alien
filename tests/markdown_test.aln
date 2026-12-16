@@ -814,6 +814,149 @@
       (check (not (mdt/safe-simple-url-range? "https:///evil" 0 13)) "safe-simple-url-range? rejects https:///")
       (check (not (mdt/safe-simple-url-range? "http:///evil" 0 12)) "safe-simple-url-range? rejects http:///"))))
 
+;; Helper asserting both streaming md-to-html and full md-parse + md-render-html produce want.
+(def- check-html-parity ((src str) (want str) (label str)) -> bool
+  (let* ((g1 (ok-html (md/md-to-html src) (cat label " [stream]")))
+         (g2 (ok-html (md/md-render-html (ok-ast (md/md-parse src) (cat label " [parse]"))) (cat label " [ast]"))))
+    (and (check (equal g1 want) (cat label " [stream]\n  want: " (format-sexp want) "\n  got:  " (format-sexp g1)))
+         (check (equal g2 want) (cat label " [ast]\n  want: " (format-sexp want) "\n  got:  " (format-sexp g2))))))
+
+;; Regression: CommonMark 4.7 multiline link reference labels and multiline link reference titles.
+(def- t-multiline-ref-defs () -> bool
+  (let ((over-lbl (cat "[" (rep-md-s "a" 500 (strbuf-new 512)) "\n" (rep-md-s "b" 500 (strbuf-new 512)) "]: /url")))
+    (and
+      (check-html-parity "[foo   bar]\n\n[foo\nbar]: /url"
+        "<p><a href=\"/url\">foo   bar</a></p>\n" "multiline ref label 2 lines")
+      (check-html-parity "[foo bar baz]\n\n[foo\n  bar\nbaz]: /url"
+        "<p><a href=\"/url\">foo bar baz</a></p>\n" "multiline ref label 3 lines")
+      (check-html-parity "[\nfoo\n]: /url\n\n[foo]"
+        "<p><a href=\"/url\">foo</a></p>\n" "multiline ref label with empty first line")
+      (check-html-parity "[foo\\]\nbar]: /url\n\n[foo\\] bar]"
+        "<p><a href=\"/url\">foo] bar</a></p>\n" "multiline ref label with escaped rbracket")
+      (check-html-parity "[foo\nbar]:\n/url\n\n[foo bar]"
+        "<p><a href=\"/url\">foo bar</a></p>\n" "multiline ref label with next-line dest")
+      (check-html-parity "[foo\nbar]: /url\n\"t1\nt2\"\n\n[foo bar]"
+        "<p><a href=\"/url\" title=\"t1\nt2\">foo bar</a></p>\n" "multiline ref label with multiline title")
+      (check-html-parity "[a]\n\n[a]: /url \"t1\nt2\""
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "same-line double-quoted multiline title")
+      (check-html-parity "[a]\n\n[a]: /url 't1\nt2'"
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "same-line single-quoted multiline title")
+      (check-html-parity "[a]\n\n[a]: /url (t1\nt2)"
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "same-line parenthesized multiline title")
+      (check-html-parity "[a]\n\n[a]: /url (t1\n(t2)"
+        "<p>[a]</p>\n<p>[a]: /url (t1\n(t2)</p>\n" "nested lparen in multiline paren title fails ref-def")
+      (check-html-parity "[a]\n\n[a]: /url \"t1\nt2\" junk"
+        "<p>[a]</p>\n<p>[a]: /url &quot;t1\nt2&quot; junk</p>\n" "same-line multiline title trailing junk fails ref-def")
+      (check-html-parity "[a]\n\n[a]: /url\n\"t1\nt2\""
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "next-line multiline title")
+      (check-html-parity "[a]\n\n[a]: /url\n  \"t1\n  t2\""
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "next-line indented multiline title strips continuation indent")
+      (check-html-parity "[a]\n\n[a]: /url\n\t\"t1\n\tt2\""
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "next-line tab-indented multiline title strips continuation tab")
+      (check-html-parity "[a]\n\n[a]: /url \"t1\n  t2\""
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "same-line multiline title strips continuation spaces")
+      (check-html-parity "[a]\n\n[a]: /url \"t1\n\tt2\""
+        "<p><a href=\"/url\" title=\"t1\nt2\">a</a></p>\n" "same-line multiline title strips continuation tab")
+      (check-html-parity "[a]\n\n[a]: /url\n\"t1\nt2\" junk"
+        "<p><a href=\"/url\">a</a></p>\n<p>&quot;t1\nt2&quot; junk</p>\n" "next-line multiline title trailing junk keeps dest-only ref")
+      (check-html-parity "[a]: /url \"t1\\\"\nt2\"\n\n[a]"
+        "<p><a href=\"/url\" title=\"t1&quot;\nt2\">a</a></p>\n" "multiline title with escaped quote")
+      (check-html-parity "[a]: /url \"\nt2\"\n\n[a]"
+        "<p><a href=\"/url\" title=\"\nt2\">a</a></p>\n" "multiline title with empty first line")
+      (check-html-parity "[foo\n\nbar]: /url\n\n[foo bar]"
+        "<p>[foo</p>\n<p>bar]: /url</p>\n<p>[foo bar]</p>\n" "blank line inside ref label invalid")
+      (check-html-parity "[a]: /url\n\"t1\n\nt2\"\n\n[a]"
+        "<p>&quot;t1</p>\n<p>t2&quot;</p>\n<p><a href=\"/url\">a</a></p>\n" "blank line inside next-line title keeps dest-only ref")
+      (check-html-parity "[foo\n[bar]: /url\n\n[foo [bar]"
+        "<p>[foo\n[bar]: /url</p>\n<p>[foo [bar]</p>\n" "unescaped lbracket inside multiline ref label invalid")
+      (check-html-parity "[foo\nbar]\n: /url\n\n[foo bar]"
+        "<p>[foo\nbar]\n: /url</p>\n<p>[foo bar]</p>\n" "colon on following line invalid")
+      (check-html-parity over-lbl (cat "<p>" over-lbl "</p>\n") "multiline ref label over 999 bytes rejected")
+      (check-html-parity "[foo bar]\n\n```\n[foo\nbar]: https://evil.com\n```"
+        "<p>[foo bar]</p>\n<pre><code>[foo\nbar]: https://evil.com\n</code></pre>\n" "multiline ref label in code fence ignored")
+      (check-html-parity "Hello\n[foo\nbar]: /url\n\n[foo bar]"
+        "<p>Hello\n[foo\nbar]: /url</p>\n<p>[foo bar]</p>\n" "multiline ref label cannot interrupt paragraph")
+      (check-html-parity "> [foo\n> bar]: /url\n\n[foo bar]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\">foo bar</a></p>\n" "multiline ref label inside blockquote")
+      (check-html-parity "> [foo\nbar]: /url\n\n[foo bar]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\">foo bar</a></p>\n" "lazy continuation line closes blockquote ref label")
+      (check-html-parity "> [foo]:\n/url\n\n[foo]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\">foo</a></p>\n" "lazy continuation line supplies blockquote ref dest")
+      (check-html-parity "> [foo]: /url\n\"t\"\n\n[foo]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\" title=\"t\">foo</a></p>\n" "lazy continuation line supplies blockquote ref title")
+      (check-html-parity "- [foo]: /url\n\"t\"\n\n[foo]"
+        "<ul>\n<li></li>\n</ul>\n<p><a href=\"/url\" title=\"t\">foo</a></p>\n" "lazy continuation line supplies list ref title")
+      (check-html-parity "> [foo]: /url\n\"t1\nt2\"\n\n[foo]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\" title=\"t1\nt2\">foo</a></p>\n" "lazy continuation supplies multiline blockquote ref title")
+      (check-html-parity "> [foo]:\n/url\n\"t\"\n\n[foo]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\" title=\"t\">foo</a></p>\n" "lazy continuation supplies blockquote ref dest and title")
+      (check-html-parity "> [foo\nbar]:\n/url\n\n[foo bar]"
+        "<blockquote>\n</blockquote>\n<p><a href=\"/url\">foo bar</a></p>\n" "lazy continuation supplies blockquote multiline label and dest"))))
+
+;; Regression: paragraph-interrupting lines abort multiline ref-defs and boundary/mutant cases hold.
+(def- t-multiline-ref-defs-interrupts () -> bool
+  (let* ((a499 (rep-md-s "a" 499 (strbuf-new 512)))
+         (b499 (rep-md-s "b" 499 (strbuf-new 512)))
+         (a500 (rep-md-s "a" 500 (strbuf-new 512)))
+         (a998 (rep-md-s "a" 998 (strbuf-new 1024)))
+         (a999 (rep-md-s "a" 999 (strbuf-new 1024)))
+         (a332 (rep-md-s "a" 332 (strbuf-new 384)))
+         (a333 (rep-md-s "a" 333 (strbuf-new 384)))
+         (b333 (rep-md-s "b" 333 (strbuf-new 384)))
+         (c332 (rep-md-s "c" 332 (strbuf-new 384)))
+         (t50 (rep-md-s "t" 50 (strbuf-new 64)))
+         (t64 (rep-md-s "t" 64 (strbuf-new 64)))
+         (lbl-1000 (cat "[" a500 "\n" b499 "]: /url"))
+         (lbl-999-nl (cat "[" a999 "\n]: /url"))
+         (lbl-3-1000 (cat "[" a333 "\n" b333 "\n" c332 "]: /url")))
+    (and
+      (check-html-parity "[foo\n***\n]: /url"
+        "<p>[foo</p>\n<hr />\n<p>]: /url</p>\n" "thematic break interrupts multiline ref label")
+      (check-html-parity "Intro\n\n[foo\n# h\n]: /url\n\n# h\n\nmore"
+        "<p>Intro</p>\n<p>[foo</p>\n<h1>h</h1>\n<p>]: /url</p>\n<h1>h</h1>\n<p>more</p>\n"
+        "ATX heading interrupts multiline ref label")
+      (check-html-parity "[a]: /url \"t1\n# heading\""
+        "<p>[a]: /url &quot;t1</p>\n<h1>heading&quot;</h1>\n" "ATX heading interrupts same-line multiline title")
+      (check-html-parity "[a]\n\n[a]: /url \"t1\n# heading\""
+        "<p>[a]</p>\n<p>[a]: /url &quot;t1</p>\n<h1>heading&quot;</h1>\n" "interrupted same-line multiline title does not define ref")
+      (check-html-parity "[foo]: /url\n\"t1\n~~~\n\""
+        "<p>&quot;t1</p>\n<pre><code>&quot;\n</code></pre>\n" "code fence interrupts next-line multiline title")
+      (check-html-parity "[foo]\n\n[foo]: /url\n\"t1\n~~~\n\""
+        "<p><a href=\"/url\">foo</a></p>\n<p>&quot;t1</p>\n<pre><code>&quot;\n</code></pre>\n"
+        "code fence interrupt preserves dest-only ref without title")
+      (check-html-parity "[foo\n- \n]: /url"
+        "<h2>[foo</h2>\n<p>]: /url</p>\n" "dash underline interrupts multiline ref label")
+      (check-html-parity "[foo\n- item\n]: /url"
+        "<p>[foo</p>\n<ul>\n<li>item\n]: /url</li>\n</ul>\n" "list item interrupts multiline ref label")
+      (check-html-parity "[foo\n> bq\n]: /url"
+        "<p>[foo</p>\n<blockquote>\n<p>bq\n]: /url</p>\n</blockquote>\n" "blockquote interrupts multiline ref label")
+      (check-html-parity "[foo\n===\n]: /url"
+        "<h1>[foo</h1>\n<p>]: /url</p>\n" "Setext underline interrupts multiline ref label")
+      (check-html-parity "[foo]:\n***\n\n[foo]"
+        "<p>[foo]:</p>\n<hr />\n<p>[foo]</p>\n" "thematic break interrupts next-line ref dest")
+      (check-html-parity "[foo]:\n# h\n\n[foo]"
+        "<p>[foo]:</p>\n<h1>h</h1>\n<p>[foo]</p>\n" "ATX heading interrupts next-line ref dest")
+      (check-html-parity (cat "[" a499 "\n" b499 "]: /url\n\n[" a499 " " b499 "]")
+        (cat "<p><a href=\"/url\">" a499 " " b499 "</a></p>\n") "exact 999-byte multiline ref label accepted")
+      (check-html-parity lbl-1000 (cat "<p>" lbl-1000 "</p>\n") "exact 1000-byte multiline ref label rejected")
+      (check-html-parity (cat "[" a998 "\n]: /url\n\n[" a998 "]")
+        (cat "<p><a href=\"/url\">" a998 "</a></p>\n") "exact 998+nl=999-byte multiline ref label accepted")
+      (check-html-parity lbl-999-nl (cat "<p>" lbl-999-nl "</p>\n") "exact 999+nl=1000-byte multiline ref label rejected")
+      (check-html-parity (cat "[" a332 "\n" b333 "\n" c332 "]: /url\n\n[" a332 " " b333 " " c332 "]")
+        (cat "<p><a href=\"/url\">" a332 " " b333 " " c332 "</a></p>\n") "3-line exact 999-byte multiline ref label accepted")
+      (check-html-parity lbl-3-1000 (cat "<p>" lbl-3-1000 "</p>\n") "3-line exact 1000-byte multiline ref label rejected")
+      (check-html-parity "[\n]: /url" "<p>[\n]: /url</p>\n" "whitespace-only multiline ref label rejected")
+      (check-html-parity "[  \n  ]: /url" "<p>[<br />\n]: /url</p>\n" "spaces-only multiline ref label rejected")
+      (check-html-parity "[foo\n[bar\nbaz]: /url"
+        "<p>[foo\n[bar\nbaz]: /url</p>\n" "nested lbracket on middle continuation line rejected")
+      (check-html-parity "[foo\nbar\\[\nbaz]: /url\n\n[foo bar\\[ baz]"
+        "<p><a href=\"/url\">foo bar[ baz</a></p>\n" "escaped lbracket on middle continuation line accepted")
+      (check-html-parity (cat "[a]\n\n[a]: /url \"" t64 "\n" t64 "\"")
+        (cat "<p><a href=\"/url\" title=\"" t64 "\n" t64 "\">a</a></p>\n") "129-byte 2-line multiline title accepted")
+      (check-html-parity (cat "[a]\n\n[a]: /url \"" t50 "\n  " t50 "\n  " t50 "\"")
+        (cat "<p><a href=\"/url\" title=\"" t50 "\n" t50 "\n" t50 "\">a</a></p>\n")
+        "152-byte 3-line indented multiline title accepted"))))
+
 ;; Entry point: runs all CommonMark + GFM regression checks.
 (def main () -> str
   (if (and (test-autolink-nesting)
@@ -836,6 +979,8 @@
            (t-direct-stream-regressions)
            (t-stream-review-regressions)
            (t-autolink-fast-path-regressions)
-           (t-safe-simple-url-cap))
+           (t-safe-simple-url-cap)
+           (t-multiline-ref-defs)
+           (t-multiline-ref-defs-interrupts))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))
