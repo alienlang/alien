@@ -378,7 +378,7 @@
                                                                     (cat (bytes-u32 0) (bytes-u32 1065353216))))))))
            (probe-dec (pt/parse-safetensors probe-bytes)))
       (cond
-        ((not (fx= (len (map-keys (pt/ptcheckpoint-tensors pt-ckpt))) (len (map-keys flat-w))))
+        ((not (fx= (len (pt/ptcheckpoint-tensors pt-ckpt)) (len flat-w)))
          (error "soak_chaos_rt: pt_import tensor count mismatch"))
         ((eq (car probe-dec) 'err)
          (error (cat "soak_chaos_rt: safetensors encode/parse probe failed: " (str (cdr probe-dec)))))
@@ -497,7 +497,7 @@
              (ev2 (must-ok "soak-eval2" (eval-live-batch! sess (nth 1 ev1) (list req-all) 16)))
              (eval-us (ns->us (fx- (sys-time-ns) t0)))
              (m-cur (nth 1 ev2))
-             (n-new (len (map-keys (livemodel-plan-cache m-cur))))
+             (n-new (len (livemodel-plan-cache m-cur)))
              (samp (sample-soak-metrics! sess m-cur cycle eval-us)))
         (soak-cycles-loop! sess cfg next-p next-opt batch m-cur tmpdir
                            (fx+ cycle 1) max-cycles
@@ -517,7 +517,7 @@
            (w1 (must-ok "soak-warm1" (eval-live-batch! sess m0 (list req1) 16)))
            (w2 (must-ok "soak-warm2" (eval-live-batch! sess (nth 1 w1) (list req-all) 16)))
            (m-warm (nth 1 w2))
-           (p-init (len (map-keys (livemodel-plan-cache m-warm))))
+           (p-init (len (livemodel-plan-cache m-warm)))
            (base (sample-soak-metrics! sess m-warm 0 0))
            (res (soak-cycles-loop! sess cfg params opt-st batch m-warm tmpdir 1 cycles p-init 0 nil))
            (f-last (int (must-ok "soak-free-final" (free-live-model! sess (nth 0 res)))))

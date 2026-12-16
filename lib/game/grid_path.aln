@@ -16,30 +16,37 @@
   (def- in-bounds? ((w i64) (h i64) (x i64) (y i64)) -> bool
     (and (fx>= x 0) (fx< x w) (fx>= y 0) (fx< y h)))
 
-  (def- try-enq ((w i64) (h i64) (cells u8-vec) (cur i64) (nx i64) (ny i64)
-                 (par i32-vec) (q i32-vec) (tail i64)) -> (values i32-vec i32-vec i64)
+  ;; Enqueue walkable unvisited neighbor (nx, ny) into packed affine workspace buf:
+  ;; slots [0..n) = parent table, [n..2n) = BFS queue, slot [2n] = queue tail.
+  (def- try-enq ((w i64) (h i64) (n i64) (cells u8-vec) (cur i64) (nx i64) (ny i64)
+                 (buf !i32-vec)) -> !i32-vec
     (if (not (in-bounds? w h nx ny))
-      (values par q tail)
+      buf
       (let ((ni (fx+ (fx* ny w) nx)))
-        (if (and (fx= (u8-vec-ref cells ni) 0) (fx= (i32-vec-ref par ni) -1))
-          (values (i32-vec-set par ni cur) (i32-vec-set q tail ni) (fx+ tail 1))
-          (values par q tail)))))
+        (if (and (fx= (u8-vec-ref cells ni) 0) (fx= (i32-vec-ref buf ni) -1))
+          (let* ((tail-idx (fxshl n 1))
+                 (tail (i32-vec-ref buf tail-idx))
+                 ((b1 !i32-vec) (i32-vec-set buf ni cur))
+                 ((b2 !i32-vec) (i32-vec-set b1 (fx+ n tail) ni)))
+            (i32-vec-set b2 tail-idx (fx+ tail 1)))
+          buf))))
 
   ;; Reverse BFS starting at goal (tx, ty) until start index si is discovered or queue empties.
-  ;; Because BFS expands outward from the goal, par[si] directly holds the next step toward goal.
-  (def- bfs-loop ((w i64) (h i64) (cells u8-vec) (si i64)
-                  (par i32-vec) (q i32-vec) (head i64) (tail i64)) -> (values bool i32-vec)
-    (if (fx>= head tail)
-      (values nil par)
-      (let ((cur (i32-vec-ref q head)))
+  ;; Returns par[si] (the next cell index toward goal) on success, or -1 if unreachable.
+  (def- bfs-loop ((w i64) (h i64) (n i64) (cells u8-vec) (si i64)
+                  (buf !i32-vec) (head i64)) -> i64
+    (if (fx>= head (i32-vec-ref buf (fxshl n 1)))
+      -1
+      (let ((cur (i32-vec-ref buf (fx+ n head))))
         (if (fx= cur si)
-          (values t par)
-          (let ((cx (fxmod cur w)) (cy (fx/ cur w)))
-            (mv-let (p1 q1 t1) (try-enq w h cells cur cx (fx- cy 1) par q tail)
-              (mv-let (p2 q2 t2) (try-enq w h cells cur cx (fx+ cy 1) p1 q1 t1)
-                (mv-let (p3 q3 t3) (try-enq w h cells cur (fx- cx 1) cy p2 q2 t2)
-                  (mv-let (p4 q4 t4) (try-enq w h cells cur (fx+ cx 1) cy p3 q3 t3)
-                    (bfs-loop w h cells si p4 q4 (fx+ head 1) t4))))))))))
+          (i32-vec-ref buf si)
+          (let* ((cx (fxmod cur w))
+                 (cy (fx/ cur w))
+                 ((b1 !i32-vec) (try-enq w h n cells cur cx (fx- cy 1) buf))
+                 ((b2 !i32-vec) (try-enq w h n cells cur cx (fx+ cy 1) b1))
+                 ((b3 !i32-vec) (try-enq w h n cells cur (fx- cx 1) cy b2))
+                 ((b4 !i32-vec) (try-enq w h n cells cur (fx+ cx 1) cy b3)))
+            (bfs-loop w h n cells si b4 (fx+ head 1)))))))
 
   ;; Compute exact shortest-path next cardinal cell (nx, ny) from (sx, sy) toward (tx, ty).
   ;; Returns (values found nx ny).
@@ -59,13 +66,14 @@
           ((fx= si ti)
            (values t sx sy))
           (t
-           (let* ((par (i32-vec-set (i32-vec-make n -1) ti ti))
-                  (q (i32-vec-set (i32-vec-make n 0) 0 ti)))
-             (mv-let (ok p-fin) (bfs-loop w h cells si par q 0 1)
-               (if (not ok)
-                 (values nil sx sy)
-                 (let ((nxt (i32-vec-ref p-fin si)))
-                   (values t (fxmod nxt w) (fx/ nxt w)))))))))))
+           (let* (((b0 !i32-vec) (i32-vec-make (fx+ (fxshl n 1) 1) -1))
+                  ((b1 !i32-vec) (i32-vec-set b0 ti ti))
+                  ((b2 !i32-vec) (i32-vec-set b1 n ti))
+                  ((b3 !i32-vec) (i32-vec-set b2 (fxshl n 1) 1))
+                  (nxt (bfs-loop w h n cells si b3 0)))
+             (if (fx< nxt 0)
+               (values nil sx sy)
+               (values t (fxmod nxt w) (fx/ nxt w)))))))))
 
   ;; True when a valid 4-connected walkable path connects (sx, sy) to (tx, ty).
   (def grid-bfs-reachable? ((w i64) (h i64) (cells u8-vec)

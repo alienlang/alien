@@ -245,6 +245,7 @@
            ((sb3 !strbuf) (push-contract-slots mins maxs defs 0 n sb2)))
       (strbuf-to-str sb3)))
 
+  ;; Validate one 1,544-byte AGPC contract's 64 (lo, hi, default) slots without per-slot strbuf allocation.
   (def- valid-contract-slots? ((c str) (i i64)) -> bool
     (if (fx>= i 64)
       t
@@ -252,7 +253,9 @@
              (lo (bytes-f64-at c off))
              (hi (bytes-f64-at c (fx+ off 8)))
              (dv (bytes-f64-at c (fx+ off 16))))
-        (if (and (ag-f64-canonical? lo) (ag-f64-canonical? hi) (ag-f64-canonical? dv)
+        (if (and (gguard/agmp-sanitize-f64-unchanged? (bytes-u32-at c (fx+ off 4)) (bytes-u32-at c off))
+                 (gguard/agmp-sanitize-f64-unchanged? (bytes-u32-at c (fx+ off 12)) (bytes-u32-at c (fx+ off 8)))
+                 (gguard/agmp-sanitize-f64-unchanged? (bytes-u32-at c (fx+ off 20)) (bytes-u32-at c (fx+ off 16)))
                  (not (f64> lo hi)) (not (f64< dv lo)) (not (f64> dv hi)))
           (valid-contract-slots? c (fx+ i 1))
           nil))))
@@ -394,17 +397,20 @@
          (ag-param-contract-valid? contract)
          (validate-params-loop params contract 0)))
 
+  ;; Parse and validate 64 AGOV f64 parameter slots in-place using affine !f64-vec.
   (def- parse-agov-params ((buf str) (off i64) (i i64) (strict-canon bool)
-                           (contract str) (v f64-vec)) -> (r/Option f64-vec)
+                           (contract str) (v !f64-vec)) -> (r/Option f64-vec)
     (if (fx>= i 64)
       (r/Some v)
-      (let* ((raw (bytes-f64-at buf (fx+ off (fx* i 8))))
+      (let* ((p (fx+ off (fx* i 8)))
+             (raw (bytes-f64-at buf p))
              (coff (fx+ 8 (fx* i 24)))
              (lo (bytes-f64-at contract coff))
              (hi (bytes-f64-at contract (fx+ coff 8))))
         (cond
           (strict-canon
-           (if (and (ag-f64-canonical? raw) (not (f64< raw lo)) (not (f64> raw hi)))
+           (if (and (gguard/agmp-sanitize-f64-unchanged? (bytes-u32-at buf (fx+ p 4)) (bytes-u32-at buf p))
+                    (not (f64< raw lo)) (not (f64> raw hi)))
              (parse-agov-params buf off (fx+ i 1) strict-canon contract (f64-vec-set v i raw))
              (r/None)))
           ((not (fast-finite? raw)) (r/None))
@@ -607,23 +613,26 @@
             (sub buf off end))))))
 
   ;; Zero-Option binary unpack/pack helpers shared across games to avoid per-field ADT match bloat.
-  (def- read-u8-loop ((b str) (off i64) (i i64) (n i64) (mx i64) (v u8-vec)) -> u8-vec
+  (def- read-u8-loop ((b str) (off i64) (i i64) (n i64) (mx i64) (v !u8-vec)) -> u8-vec
     (if (fx>= i n) v
       (let ((x (byte b (fx+ off i))))
         (if (fx> x mx) (u8-vec-make 0 0)
           (read-u8-loop b off (fx+ i 1) n mx (u8-vec-set v i x))))))
 
+  ;; Checked u8-vec reader: verifies 0 <= off <= len, 0 <= n <= len-off, and bytes <= mx; returns empty vec on failure.
   (def ag-read-u8-vec-chk ((b str) (off i64) (n i64) (mx i64)) -> u8-vec
     (let ((blen (len b)))
       (if (or (fx< off 0) (fx< n 0) (fx> off blen) (fx> n (fx- blen off)))
         (u8-vec-make 0 0)
         (read-u8-loop b off 0 n mx (u8-vec-make n 0)))))
 
-  (def- read-f64-loop ((b str) (off i64) (i i64) (n i64) (lo f64) (hi f64) (v f64-vec)) -> f64-vec
+  ;; Fill affine !f64-vec from canonical LE f64 bytes in [lo, hi], returning empty vec on any invalid element.
+  (def- read-f64-loop ((b str) (off i64) (i i64) (n i64) (lo f64) (hi f64) (v !f64-vec)) -> f64-vec
     (if (fx>= i n) v
       (let* ((p (fx+ off (fx* i 8)))
              (x (bytes-f64-at b p)))
-        (if (or (not (ag-f64-canonical? x)) (f64< x lo) (f64> x hi))
+        (if (or (not (gguard/agmp-sanitize-f64-unchanged? (bytes-u32-at b (fx+ p 4)) (bytes-u32-at b p)))
+                (f64< x lo) (f64> x hi))
           (f64-vec-make 0 0.0)
           (read-f64-loop b off (fx+ i 1) n lo hi (f64-vec-set v i x))))))
 

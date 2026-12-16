@@ -493,7 +493,7 @@
   ;; Marker ids e depends on when enumerating them fits the caps, else nil.
   (def- uvar-enum-ids ((st BankState) (e any)) -> any
     (let ((deps (uvar-deps st e (map))))
-      (if (or (eq deps 'unknown) (fx= (length (map-keys deps)) 0))
+      (if (or (eq deps 'unknown) (fx= (len deps) 0))
         nil
         (let* ((ids (map-keys deps))
                (c (uvar-combos st ids 1)))
@@ -636,7 +636,7 @@
                ((h0 (!i64-vec 32)) (i64-vec-make 32 0))
                (r (union-words-loop lvs lvs l0 l0 l1 eb (map) h0))
                (wdeg (min2 (fx- l1 l0) (vgpu/bank-hist-degree (nth 1 r))))
-               (wsame (and (fx= (length (map-keys (nth 0 r))) 1) (fx> (fx- l1 l0) 1))))
+               (wsame (and (fx= (len (nth 0 r)) 1) (fx> (fx- l1 l0) 1))))
           (union-warp-loop lvs (fx+ w 1) n eb (max2 deg wdeg) (and bcast wsame))))))
 
   ;; Folds the bank analysis over each uniform assignment env, taking for each the union over the free ids

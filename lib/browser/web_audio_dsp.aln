@@ -155,9 +155,13 @@
   (def- clamp64 ((x f64) (lo f64) (hi f64)) -> f64
     (cond ((not (finite-p x)) lo) ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
 
-  ;; Smallest power of two >= `n` starting at `p`.
+  ;; Smallest power of two >= `n` starting at power-of-two floor `p` (O(1) via i64-clz, clamped to 2^59).
   (def- next-pow2 ((n i64) (p i64)) -> i64
-    (if (fx>= p n) p (next-pow2 n (fx* p 2))))
+    (cond
+      ((fx<= n p) p)
+      ((fx<= n 1) 1)
+      ((fx> n 576460752303423488) 576460752303423488)
+      (t (fxshl 1 (fx- 64 (i64-clz (fx- n 1)))))))
 
   ;; True when all floats in `xs` are finite.
   (def- all-finite-p ((xs (list f64))) -> bool

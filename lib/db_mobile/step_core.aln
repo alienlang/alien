@@ -705,7 +705,7 @@
     (let* ((pub (en/engine-published-lsn eng1))
            (df (en/engine-durable-frontier eng1))
            (stm (ss/corestate-staged-tids st))
-           (dr (drain-staged stm (cd/sort-i64 (map-keys stm) nil) pub nil nil nil (ss/corestate-sync-rep st)))
+           (dr (drain-staged stm (map-keys stm) pub nil nil nil (ss/corestate-sync-rep st)))
            (rem-m (car dr))
            (tids (car (cdr dr)))
            (pub-ops (car (cdr (cdr dr))))
@@ -723,7 +723,7 @@
              (cond
                ((and grp-conf (not (null srep0)))
                 (match (sy/sync-confirm-group srep0) ((res/Ok r) r) ((res/Err _) srep0)))
-               ((null (map-keys rem-m)) rep1)
+               ((fx= (len rem-m) 0) rep1)
                (t srep0)))
            (pglsn1 (if (and (fx> pglsn 0) (fx>= df pglsn)) 0 pglsn))
            (reg1 (if (null tids) (ss/corestate-live st) (lv/live-invalidate-tables (ss/corestate-live st) pub tids)))

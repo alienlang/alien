@@ -1226,7 +1226,7 @@
              ((and (eq (nodestate-role ns0) 'candidate) (fx= tm (nodestate-term ns0)) granted)
               (let* ((vs (put (nodestate-votes ns0) from-id t))
                      (ns1 (nodestate-with-votes ns0 vs)))
-                (if (majority-p (length (map-keys vs)) n) (become-leader ns1 core-pid) ns1)))
+                (if (majority-p (len vs) n) (become-leader ns1 core-pid) ns1)))
              (t ns0)))
           ((AEResp tm ok midx _ rnd)
            (cond

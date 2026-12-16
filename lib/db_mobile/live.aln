@@ -310,6 +310,6 @@
   (def live-finish-close ((reg LiveRegistry)) -> (res/Result CloseResult LiveErr)
     (if (or (not (liveregistry-closing reg)) (liveregistry-closed reg))
       (res/Err (LiveInvalidState))
-      (let* ((dropped (sort-uniq-small (map-keys (liveregistry-subs reg)) nil))
+      (let* ((dropped (map-keys (liveregistry-subs reg)))
              (reg1 (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg) t t 0 (map))))
         (res/Ok (make-closeresult reg1 dropped))))))

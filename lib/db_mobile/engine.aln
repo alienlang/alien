@@ -257,7 +257,7 @@
       (if (fx< b 0) -1 (cd/add-u60 b live-bytes))))
   ;; Exact conservative checkpoint segment byte estimate for snap under seg-format (1=ADMS v1, 2=ADMS v2).
   (def snap-ckpt-est-for-fmt ((snap DbSnap) (seg-fmt i64)) -> i64
-    (let ((base (snap-ckpt-est-parts (len (dbsnap-schema-bytes snap)) (len (map-keys (dbsnap-tables snap)))
+    (let ((base (snap-ckpt-est-parts (len (dbsnap-schema-bytes snap)) (len (dbsnap-tables snap))
                                      (dbsnap-total-live-bytes snap))))
       (if (or (fx< base 0) (not (fx= seg-fmt 2))) base (cd/add-u60 base (sg/adms-v2-extra-bytes base)))))
   ;; Exact conservative ADMS v1 checkpoint segment byte estimate for snap (never undercharges multi-table schemas).
@@ -267,7 +267,7 @@
     (if (null tids) acc
       (let* ((ts (get tbls (car tids))) (vw (tablesnap-seg-view ts))
              (tb0 (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
-                    (let ((d1 (cd/add-u60 (tablesnap-delta-bytes ts) (fx* (len (map-keys (tablesnap-tombstones ts))) 24))))
+                    (let ((d1 (cd/add-u60 (tablesnap-delta-bytes ts) (fx* (len (tablesnap-tombstones ts)) 24))))
                       (if (fx< d1 0) -1 (cd/add-u60 (rsv/row-seg-heap-bytes vw) d1)))
                     (let* ((ov (if (null vw) 0 (vv/vv-heap-overhead (rsv/rowsegview-vv vw))))
                            (b0 (cd/add-u60 (tablesnap-live-bytes ts) (tablesnap-pinned-seg-bytes ts))))
@@ -1246,7 +1246,7 @@
                 (est0 (snap-ckpt-est-for-fmt dsnap eff-fmt))
                 (pinned0 (if (fx= cut (engine-published-lsn eng)) 0 (dbsnap-total-live-bytes dsnap)))
                 (pre-pk (if (fx< est0 0) -1 (cd/add-u60 pinned0 est0)))
-                (tids (cd/sort-i64 (map-keys (dbsnap-tables dsnap)) nil))
+                (tids (map-keys (dbsnap-tables dsnap)))
                 (srcs (build-ckpt-srcs tids (dbsnap-tables dsnap) nil)))
            (if (or (fx< est0 0) (fx< pre-pk 0))
              (vv/make-vblkresult vc0 nil nil (res/Err (EngAdmitCapacityExceeded)))
@@ -1638,7 +1638,7 @@
                                     (fx- (len adsc-b) (len (dbsnap-schema-bytes snap))) 0))
                         (peak-delta (if non-empty (cd/add-u60 est-new-tbl sch-grow) sch-grow))
                         (post-ckpt0 (if (fx< est-new-tot 0) -1
-                                      (snap-ckpt-est-parts (len adsc-b) (len (map-keys tbls)) est-new-tot)))
+                                      (snap-ckpt-est-parts (len adsc-b) (len tbls) est-new-tot)))
                         (post-ckpt (if (or (fx< post-ckpt0 0) (not (fx= (engine-seg-format eng) 2)))
                                      post-ckpt0 (cd/add-u60 post-ckpt0 (sg/adms-v2-extra-bytes post-ckpt0))))
                         (lsn (engine-next-lsn eng)))
@@ -1977,7 +1977,7 @@
                  (tid (cd/admmpayload-target-tid admm)) (rf (cd/admmpayload-rebuild-flag admm))
                  (mts (cd/adscpayload-tables sc)))
             (if (or (not (fx= (cd/adscpayload-schema-version sc) (fx+ (dbsnap-schema-version cur) 1)))
-                    (not (fx= (len mts) (len (map-keys old-tbls)))) (not (has old-tbls tid)))
+                    (not (fx= (len mts) (len old-tbls))) (not (has old-tbls tid)))
               (res/Err (EngSchemaErr))
               (match (replay-mig-tables mts old-tbls tid (cd/adscpayload-schema-version sc) (map) 0 0 nil nil
                                         (engine-vcache eng))

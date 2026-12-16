@@ -784,7 +784,118 @@
            (loss-i2q (ops/t-cross-entropy (ten/t-contiguous (ten/t-transpose logits 0 1)) targets -100)))
       (cast-if-needed (ops/t-mul (ten/tensor-full '() acc-dt 0.5) (ops/t-add loss-q2i loss-i2q)) dt)))
 
+  ;; Returns t iff every leaf of the tensors in work is pure-buf (no symbolic, rt-handle, or autograd tag-leaf).
+  (def- pure-tensor-dag-p ((work (list ten/Tensor)) (seen any)) -> bool
+    (if (null work)
+      t
+      (let* ((x (car work))
+             (rest (cdr work))
+             (key (cons (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
+        (cond
+          ((has seen key) (pure-tensor-dag-p rest seen))
+          ((ten/tensor-is-pure-p x) (pure-tensor-dag-p rest (put seen key t)))
+          ((or (ten/tensor-is-symbolic-p x) (ten/tensor-is-rt-p x)) nil)
+          (t
+           (let ((node (ten/tensor-node x)))
+             (if (and (pairp node) (eq (car node) 'op))
+               (pure-tensor-dag-p (append (car (cdr (cdr node))) rest) (put seen key t))
+               nil)))))))
+
+  ;; Returns t iff (va, ia) ranks strictly ahead of (vb, ib) under descending stable argsort
+  ;; (NaN first, then larger value, then smaller index on ties).
+  (def- topk-better-p ((va f64) (ia i64) (vb f64) (ib i64)) -> bool
+    (let ((na (num/f64-nan-p va))
+          (nb (num/f64-nan-p vb)))
+      (cond
+        ((not (eq na nb)) na)
+        ((and (not na) (not (f64= va vb))) (f64> va vb))
+        (t (fx< ia ib)))))
+
+  ;; Converts one realized pure-buf element to f64.
+  (def- pure-elem-f64 ((v any)) -> f64
+    (if (f64p v) v (f64 v)))
+
+  ;; Self-tail-recursive size-K min-heap top-K selector over row [row-off, row-off + n) of pv.
+  ;; Keeps the worst of the K best entries at root 0; modes: 0=seed, 1=heapify, 2=scan, 3=extract.
+  (def- topk-row-loop ((pv any) (row-off i64) (n i64) (k i64)
+                       (hv !f64-vec) (hi !i64-vec)
+                       (mode i64) (idx i64) (hsz i64) (si i64)) -> (pair f64-vec i64-vec)
+    (cond
+      ((fx>= si 0)
+       (let ((l (fx+ (fxshl si 1) 1)))
+         (if (fx>= l hsz)
+           (topk-row-loop pv row-off n k hv hi mode idx hsz -1)
+           (let* ((r (fx+ l 1))
+                  (v0 (f64-vec-ref hv si))
+                  (i0 (i64-vec-ref hi si))
+                  (vl (f64-vec-ref hv l))
+                  (il (i64-vec-ref hi l))
+                  (w1 (if (topk-better-p v0 i0 vl il) l si))
+                  (vw1 (if (fx= w1 l) vl v0))
+                  (iw1 (if (fx= w1 l) il i0))
+                  (w2 (if (and (fx< r hsz) (topk-better-p vw1 iw1 (f64-vec-ref hv r) (i64-vec-ref hi r))) r w1)))
+             (if (fx= w2 si)
+               (topk-row-loop pv row-off n k hv hi mode idx hsz -1)
+               (let* ((vw2 (f64-vec-ref hv w2))
+                      (iw2 (i64-vec-ref hi w2))
+                      ((hv1 !f64-vec) (f64-vec-set (f64-vec-set hv si vw2) w2 v0))
+                      ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi si iw2) w2 i0)))
+                 (topk-row-loop pv row-off n k hv1 hi1 mode idx hsz w2)))))))
+      ((fx= mode 0)
+       (if (fx< idx k)
+         (let* ((v (pure-elem-f64 (pvec-ref pv (fx+ row-off idx))))
+                ((hv1 !f64-vec) (f64-vec-set hv idx v))
+                ((hi1 !i64-vec) (i64-vec-set hi idx idx)))
+           (topk-row-loop pv row-off n k hv1 hi1 0 (fx+ idx 1) k -1))
+         (topk-row-loop pv row-off n k hv hi 1 (fx- (fxshr k 1) 1) k -1)))
+      ((fx= mode 1)
+       (if (fx>= idx 0)
+         (topk-row-loop pv row-off n k hv hi 1 (fx- idx 1) k idx)
+         (topk-row-loop pv row-off n k hv hi 2 k k -1)))
+      ((fx= mode 2)
+       (if (fx< idx n)
+         (let ((vj (pure-elem-f64 (pvec-ref pv (fx+ row-off idx))))
+               (r0 (f64-vec-ref hv 0)))
+           (cond
+             ((and (f64= vj vj) (f64= r0 r0) (not (f64> vj r0)))
+              (topk-row-loop pv row-off n k hv hi 2 (fx+ idx 1) k -1))
+             ((topk-better-p vj idx r0 (i64-vec-ref hi 0))
+              (let (((hv1 !f64-vec) (f64-vec-set hv 0 vj))
+                    ((hi1 !i64-vec) (i64-vec-set hi 0 idx)))
+                (topk-row-loop pv row-off n k hv1 hi1 2 (fx+ idx 1) k 0)))
+             (t (topk-row-loop pv row-off n k hv hi 2 (fx+ idx 1) k -1))))
+         (topk-row-loop pv row-off n k hv hi 3 (fx- k 1) k -1)))
+      (t
+       (if (fx> idx 0)
+         (let* ((v0 (f64-vec-ref hv 0))
+                (i0 (i64-vec-ref hi 0))
+                (ve (f64-vec-ref hv idx))
+                (ie (i64-vec-ref hi idx))
+                ((hv1 !f64-vec) (f64-vec-set (f64-vec-set hv 0 ve) idx v0))
+                ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi 0 ie) idx i0)))
+           (topk-row-loop pv row-off n k hv1 hi1 3 (fx- idx 1) idx 0))
+         (cons hv hi)))))
+
+  ;; Prepends k elements from a row's selected score/index vectors onto reversed row-major accumulators.
+  (def- topk-append-row ((hv f64-vec) (hi i64-vec) (i i64) (k i64)
+                         (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
+    (if (fx>= i k)
+      (cons rev-s rev-i)
+      (topk-append-row hv hi (fx+ i 1) k (cons (f64-vec-ref hv i) rev-s) (cons (i64-vec-ref hi i) rev-i))))
+
+  ;; Runs O(N + K log K) min-heap top-K selection across all Q score rows.
+  (def- topk-rows-loop ((pv any) (qi i64) (q i64) (n i64) (k i64)
+                        (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
+    (if (fx>= qi q)
+      (cons (reverse rev-s) (reverse rev-i))
+      (let* (((hv0 !f64-vec) (f64-vec-make k 0.0))
+             ((hi0 !i64-vec) (i64-vec-make k 0))
+             (sel (topk-row-loop pv (fx* qi n) n k hv0 hi0 0 0 k -1))
+             (acc (topk-append-row (car sel) (cdr sel) 0 k rev-s rev-i)))
+        (topk-rows-loop pv (fx+ qi 1) q n k (car acc) (cdr acc)))))
+
   ;; Computes exact top-K dot-product retrieval returning (top-scores . top-indices) of shape [Q, min(k, N)].
+  ;; Uses an O(Q * (N + K log K)) size-K min-heap on pure tensors and preserves lazy DAG ops for symbolic/rt/AD.
   (def topk-dot-retrieve ((query-embs ten/Tensor) (corpus-embs ten/Tensor)
                           (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((qsh (ten/tensor-shape query-embs))
@@ -803,20 +914,37 @@
          (let* ((q (car qsh))
                 (n (car csh))
                 (k-eff (if (fx> k n) n k)))
-           (if (or (fx= q 0) (fx= k-eff 0))
-             (cons (ten/tensor-zeros (list q k-eff) dt)
-                   (ten/tensor-zeros (list q k-eff) 'i64))
-             (let* ((scores (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1)))
-                    ;; t-argsort only sorts f32/f64; widening f16/bf16 scores to f32 is exact, so ranks and ties are kept.
-                    (sort-keys (if (or (eq dt 'f16) (eq dt 'bf16)) (ops/t-cast scores 'f32) scores))
-                    (sorted-idx (ops/t-argsort sort-keys -1 t))
-                    (top-idx (ten/t-contiguous (ten/t-slice sorted-idx -1 0 k-eff)))
-                    (row-offs (ops/t-mul (ten/t-unsqueeze (ten/tensor-arange q 'i64) 1)
-                                         (ten/tensor-full '() 'i64 n)))
-                    (flat-idx (ops/t-add row-offs top-idx))
-                    (flat-scores (ten/t-reshape scores (list (fx* q n) 1)))
-                    (top-scores (ten/t-squeeze (ops/t-embedding flat-scores flat-idx) -1)))
-               (cons top-scores top-idx))))))))
+           (cond
+             ((or (fx= q 0) (fx= k-eff 0))
+              (cons (ten/tensor-zeros (list q k-eff) dt)
+                    (ten/tensor-zeros (list q k-eff) 'i64)))
+             ((pure-tensor-dag-p (list query-embs corpus-embs) (map))
+              (let* ((scores0 (ten/ml-eval-pure (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1))))
+                     (scores (if (and (ten/tensor-contiguous-p scores0) (fx= (ten/tensor-offset scores0) 0))
+                               scores0
+                               (ten/ml-eval-pure (ten/t-contiguous scores0))))
+                     (pv (car (cdr (ten/tensor-storage scores))))
+                     (res (topk-rows-loop pv 0 q n k-eff nil nil))
+                     (out-sh (list q k-eff))
+                     (top-idx (ten/tensor-from-i64-list out-sh (cdr res)))
+                     (top-scores
+                       (cond
+                         ((eq dt 'f64) (ten/tensor-from-f64-list out-sh (car res)))
+                         ((eq dt 'f32) (ten/tensor-from-f32-list out-sh (car res)))
+                         (t (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list out-sh (car res)) dt))))))
+                (cons top-scores top-idx)))
+             (t
+              (let* ((scores (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1)))
+                     ;; t-argsort only sorts f32/f64; widening f16/bf16 scores to f32 is exact, so ranks and ties are kept.
+                     (sort-keys (if (or (eq dt 'f16) (eq dt 'bf16)) (ops/t-cast scores 'f32) scores))
+                     (sorted-idx (ops/t-argsort sort-keys -1 t))
+                     (top-idx (ten/t-contiguous (ten/t-slice sorted-idx -1 0 k-eff)))
+                     (row-offs (ops/t-mul (ten/t-unsqueeze (ten/tensor-arange q 'i64) 1)
+                                          (ten/tensor-full '() 'i64 n)))
+                     (flat-idx (ops/t-add row-offs top-idx))
+                     (flat-scores (ten/t-reshape scores (list (fx* q n) 1)))
+                     (top-scores (ten/t-squeeze (ops/t-embedding flat-scores flat-idx) -1)))
+                (cons top-scores top-idx)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Online Ranking & Calibration Metrics (Pure, f64-accumulated)

@@ -372,34 +372,130 @@
                                        (servepool-padded-rows-total pool)
                                        (list lat-us) rev-back cnt))))))))
 
-  ;; Merges two ascending f64 lists into one ascending list.
-  (def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+  ;; Copies two latency lists into an affine !f64-vec in one pass without intermediate list append.
+  (def- fill-two-f64v ((xs (list f64)) (ys (list f64)) (v !f64-vec) (i i64)) -> !f64-vec
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((not (f64> (car a) (car b))) (merge-f64 (cdr a) b (cons (car a) acc)))
-      (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+      ((not (null xs))
+       (let (((v1 !f64-vec) (f64-vec-set v i (car xs))))
+         (fill-two-f64v (cdr xs) ys v1 (fx+ i 1))))
+      ((not (null ys))
+       (let (((v1 !f64-vec) (f64-vec-set v i (car ys))))
+         (fill-two-f64v nil (cdr ys) v1 (fx+ i 1))))
+      (t v)))
 
-  ;; Splits a list into two halves for bottom-up/top-down merge sort.
-  (def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
-    (if (null xs)
-      (cons a b)
-      (split-f64 (cdr xs) b (cons (car xs) a))))
+  ;; Sums all n elements of an f64-vec.
+  (def- sum-f64-vec ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (sum-f64-vec v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
 
-  ;; Sorts a list of finite f64 values in ascending order.
-  (def- sort-f64 ((xs (list f64))) -> (list f64)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((sp (split-f64 xs nil nil)))
-        (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
+  ;; Finds the maximum finite value over [i, hi] of an f64-vec in one linear pass.
+  (def- max-f64-range ((v f64-vec) (i i64) (hi i64) (best f64)) -> f64
+    (if (fx> i hi)
+      best
+      (let ((x (f64-vec-ref v i)))
+        (max-f64-range v (fx+ i 1) hi (if (f64> x best) x best)))))
 
-  ;; Copies a list of f64 values into a packed f64-vec while summing all values.
-  (def- fill-sorted-f64v ((xs (list f64)) (v !f64-vec) (i i64) (sum f64)) -> (pair f64-vec f64)
-    (if (null xs)
-      (cons v sum)
-      (let* ((x (car xs))
-             ((v1 !f64-vec) (put v i x)))
-        (fill-sorted-f64v (cdr xs) v1 (fx+ i 1) (f64+ sum x)))))
+  ;; Swaps two lanes of an affine !f64-vec in place.
+  (def- swap-f64! ((v !f64-vec) (a i64) (b i64)) -> !f64-vec
+    (if (fx= a b)
+      v
+      (let* ((va (f64-vec-ref v a))
+             (vb (f64-vec-ref v b))
+             ((v1 !f64-vec) (f64-vec-set v a vb)))
+        (f64-vec-set v1 b va))))
+
+  ;; Shifts elements > key right by one slot within [lo, j] for insertion sort.
+  (def- ins-shift-f64! ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
+    (if (or (fx< j lo) (not (f64> (f64-vec-ref v j) key)))
+      (f64-vec-set v (fx+ j 1) key)
+      (let* ((vj (f64-vec-ref v j))
+             ((v1 !f64-vec) (f64-vec-set v (fx+ j 1) vj)))
+        (ins-shift-f64! v1 lo (fx- j 1) key))))
+
+  ;; Sorts small subarray [lo, hi] ascending in place via insertion sort.
+  (def- ins-sort-f64! ((v !f64-vec) (lo i64) (hi i64) (i i64)) -> !f64-vec
+    (if (fx> i hi)
+      v
+      (let* ((vi (f64-vec-ref v i))
+             ((v1 !f64-vec) (ins-shift-f64! v lo (fx- i 1) vi)))
+        (ins-sort-f64! v1 lo hi (fx+ i 1)))))
+
+  ;; Sifts element i down within a max-heap over [base, base + sz) in place.
+  (def- heap-sift-f64! ((v !f64-vec) (base i64) (sz i64) (i i64)) -> !f64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        v
+        (let* ((r (fx+ l 1))
+               (bi (fx+ base i))
+               (bl (fx+ base l))
+               (vi (f64-vec-ref v bi))
+               (vl (f64-vec-ref v bl))
+               (m1 (if (f64> vl vi) l i))
+               (vm1 (if (fx= m1 l) vl vi))
+               (m2 (if (and (fx< r sz) (f64> (f64-vec-ref v (fx+ base r)) vm1)) r m1)))
+          (if (fx= m2 i)
+            v
+            (let (((v1 !f64-vec) (swap-f64! v bi (fx+ base m2))))
+              (heap-sift-f64! v1 base sz m2)))))))
+
+  ;; Builds a max-heap bottom-up over [base, base + sz) in place.
+  (def- heap-build-f64! ((v !f64-vec) (base i64) (sz i64) (i i64)) -> !f64-vec
+    (if (fx< i 0)
+      v
+      (let (((v1 !f64-vec) (heap-sift-f64! v base sz i)))
+        (heap-build-f64! v1 base sz (fx- i 1)))))
+
+  ;; Drains a max-heap over [base, base + end] into ascending order in place.
+  (def- heap-drain-f64! ((v !f64-vec) (base i64) (end i64)) -> !f64-vec
+    (if (fx<= end 0)
+      v
+      (let* (((v1 !f64-vec) (swap-f64! v base (fx+ base end)))
+             ((v2 !f64-vec) (heap-sift-f64! v1 base end 0)))
+        (heap-drain-f64! v2 base (fx- end 1)))))
+
+  ;; Worst-case O(N log N) heapsort fallback over [base, base + sz) for Introselect depth exhaustion.
+  (def- heapsort-range-f64! ((v !f64-vec) (base i64) (sz i64)) -> !f64-vec
+    (if (fx<= sz 1)
+      v
+      (let (((v1 !f64-vec) (heap-build-f64! v base sz (fx- (fxshr sz 1) 1))))
+        (heap-drain-f64! v1 base (fx- sz 1)))))
+
+  ;; Computes the median of three finite f64 values.
+  (def- median3-f64 ((a f64) (b f64) (c f64)) -> f64
+    (cond
+      ((f64< a b) (cond ((f64< b c) b) ((f64< a c) c) (t a)))
+      ((f64< a c) a)
+      ((f64< b c) c)
+      (t b)))
+
+  ;; Self-tail-recursive 3-way Introselect partitioning [lo, hi] so v[0..k-1] <= v[k] <= v[k+1..hi].
+  ;; Uses i < 0 to start a new partition step and i >= 0 to advance the Dutch National Flag scan.
+  (def- introselect-f64! ((v !f64-vec) (lo i64) (hi i64) (k i64) (depth i64)
+                          (piv f64) (lt i64) (i i64) (gt i64)) -> !f64-vec
+    (cond
+      ((fx< i 0)
+       (cond
+         ((fx<= (fx- hi lo) 16) (ins-sort-f64! v lo hi (fx+ lo 1)))
+         ((fx<= depth 0) (heapsort-range-f64! v lo (fx+ (fx- hi lo) 1)))
+         (t
+          (let ((p (median3-f64 (f64-vec-ref v lo)
+                                (f64-vec-ref v (fx+ lo (fxshr (fx- hi lo) 1)))
+                                (f64-vec-ref v hi))))
+            (introselect-f64! v lo hi k depth p lo lo hi)))))
+      ((fx> i gt)
+       (cond
+         ((fx< k lt) (introselect-f64! v lo (fx- lt 1) k (fx- depth 1) 0.0 0 -1 0))
+         ((fx> k gt) (introselect-f64! v (fx+ gt 1) hi k (fx- depth 1) 0.0 0 -1 0))
+         (t v)))
+      (t
+       (let ((xi (f64-vec-ref v i)))
+         (cond
+           ((f64< xi piv)
+            (let (((v1 !f64-vec) (swap-f64! v lt i)))
+              (introselect-f64! v1 lo hi k depth piv (fx+ lt 1) (fx+ i 1) gt)))
+           ((f64> xi piv)
+            (let (((v1 !f64-vec) (swap-f64! v i gt)))
+              (introselect-f64! v1 lo hi k depth piv lt i (fx- gt 1))))
+           (t (introselect-f64! v lo hi k depth piv lt (fx+ i 1) gt)))))))
 
   ;; Computes nearest-rank percentile index in [0, n - 1] for integer percentage pct (1..100).
   (def- pct-index ((n i64) (pct i64)) -> i64
@@ -411,22 +507,51 @@
         ((fx>= idx n) (fx- n 1))
         (t idx))))
 
-  ;; Computes exact p50, p95, p99, mean_us, and serial_qps (1e6 / mean_us) over retained ring samples.
+  ;; Computes exact p50, p95, p99, mean_us, and serial_qps (1e6 / mean_us) in O(N) via in-place Introselect.
   (def serve-pool-latency-stats ((pool ServePool)) -> (pair sym any)
-    (let* ((xs (append (servepool-latencies-us pool) (servepool-lat-back pool)))
-           (n (length xs)))
-      (if (fx<= n 0)
-        (cons 'err "serve-pool-latency-stats: no latency samples recorded")
-        (let* ((sorted (sort-f64 xs))
-               (packed (fill-sorted-f64v sorted (f64-vec-make n 0.0) 0 0.0))
-               (sv (car packed))
-               (sum (cdr packed))
-               (mean (f64/ sum (f64 n)))
-               (p50 (at sv (pct-index n 50)))
-               (p95 (at sv (pct-index n 95)))
-               (p99 (at sv (pct-index n 99)))
-               (serial-qps (if (f64> mean 0.0) (f64/ 1000000.0 mean) 0.0)))
-          (cons 'ok (make-servepoollatencystats n p50 p95 p99 mean serial-qps))))))
+    (let* ((front (servepool-latencies-us pool))
+           (back (servepool-lat-back pool))
+           (n (fx+ (length front) (length back))))
+      (cond
+        ((fx<= n 0)
+         (cons 'err "serve-pool-latency-stats: no latency samples recorded"))
+        ((fx= n 1)
+         (let* ((v0 (if (null front) (car back) (car front)))
+                (serial-qps (if (f64> v0 0.0) (f64/ 1000000.0 v0) 0.0)))
+           (cons 'ok (make-servepoollatencystats 1 v0 v0 v0 v0 serial-qps))))
+        (t
+         (let* (((v0 !f64-vec) (fill-two-f64v front back (f64-vec-make n 0.0) 0))
+                (hi (fx- n 1))
+                (i50 (pct-index n 50))
+                (i95 (pct-index n 95))
+                (i99 (pct-index n 99))
+                (d0 (fx* 2 (fx- 64 (i64-clz n))))
+                ((v1 !f64-vec) (introselect-f64! v0 0 hi i50 d0 0.0 0 -1 0))
+                (p50 (f64-vec-ref v1 i50))
+                (r1 (fx+ i50 1)))
+           (cond
+             ((fx= i95 hi)
+              (let* ((fv v1)
+                     (p95 (if (fx= i95 i50) p50 (max-f64-range fv r1 hi (f64-vec-ref fv r1))))
+                     (mean (f64/ (sum-f64-vec fv 0 n 0.0) (f64 n)))
+                     (serial-qps (if (f64> mean 0.0) (f64/ 1000000.0 mean) 0.0)))
+                (cons 'ok (make-servepoollatencystats n p50 p95 p95 mean serial-qps))))
+             (t
+              (let* (((v2 !f64-vec) (if (fx= i95 i50) v1 (introselect-f64! v1 r1 hi i95 d0 0.0 0 -1 0)))
+                     (p95 (f64-vec-ref v2 i95))
+                     (r2 (fx+ i95 1))
+                     ((v3 !f64-vec)
+                      (cond
+                        ((or (fx= i99 i95) (fx= i99 hi)) v2)
+                        (t (introselect-f64! v2 r2 hi i99 d0 0.0 0 -1 0))))
+                     (fv v3)
+                     (p99 (cond
+                            ((fx= i99 i95) p95)
+                            ((fx= i99 hi) (max-f64-range fv r2 hi (f64-vec-ref fv r2)))
+                            (t (f64-vec-ref fv i99))))
+                     (mean (f64/ (sum-f64-vec fv 0 n 0.0) (f64 n)))
+                     (serial-qps (if (f64> mean 0.0) (f64/ 1000000.0 mean) 0.0)))
+                (cons 'ok (make-servepoollatencystats n p50 p95 p99 mean serial-qps))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-Pad Request Packing & Active Output Slicing Helpers

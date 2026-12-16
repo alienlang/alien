@@ -35,11 +35,12 @@
   ;; 2 * pi in f64.
   (def- two-pi () -> f64 6.283185307179586476925286766559)
 
-  ;; Smallest power of two >= n (at least 1), rejecting n > 2^59 so doubling cannot wrap 61-bit fixnums.
+  ;; Smallest power of two >= n (at least p), rejecting n > 2^59 so shift cannot wrap 61-bit fixnums.
   (def- next-pow2 ((n i64) (p i64)) -> i64
     (cond
       ((fx> n 576460752303423488) (error "audio_rt.nodes_spectral: next-pow2 input exceeds 2^59"))
       ((fx>= p n) p)
+      ((fx= p 1) (fxshl 1 (fx- 64 (i64-clz (fx- n 1)))))
       (t (next-pow2 n (fx* p 2)))))
 
   ;; Guarded + denormal-flushed expression (`TF32` or `TF32x4`) for §5.3 state stores.
