@@ -341,64 +341,11 @@ fn xa_be_wasm_diet_gc_hooks(uses_syms: Val, rt_set: Val, compact_p: Val, emb_p: 
                 vec![sym("ret"), vec![sym("shl"), sym("req"), 2]]
             ]
         },
-        vec![
-            sym("routine"),
-            "rt_w1s_old_keep",
-            vec![
-                vec![sym("new_sz"), sym("i64")],
-                vec![sym("live_o"), sym("i64")],
-                vec![sym("req"), sym("i64")],
-                vec![sym("young"), sym("i64")]
-            ],
-            sym("->"),
-            vec![sym("i64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("nsz"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]],
-                    vec![
-                        sym("yz"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("u>"), sym("young"), sym("nsz")], sym("young"), sym("nsz")]
-                    ],
-                    vec![
-                        sym("k0"),
-                        sym("i64"),
-                        vec![
-                            sym("+"),
-                            vec![sym("+"), vec![sym("shl"), sym("live_o"), 1], vec![sym("call"), "rt_w1s_req_room", sym("req")]],
-                            4096
-                        ]
-                    ],
-                    vec![sym("semi"), sym("i64"), vec![sym("tc-load"), sym("semi-size")]],
-                    vec![
-                        sym("k1"),
-                        sym("i64"),
-                        vec![
-                            sym("+"),
-                            vec![sym("if"), vec![sym("u>"), sym("semi"), sym("k0")], sym("semi"), sym("k0")],
-                            sym("yz")
-                        ]
-                    ],
-                    vec![sym("keep0"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("k1"), 4095], -4096]],
-                    vec![
-                        sym("min_k"),
-                        sym("i64"),
-                        vec![sym("and"), vec![sym("+"), vec![sym("+"), sym("live_o"), sym("req")], 4095], -4096]
-                    ],
-                    vec![
-                        sym("keep"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("u<"), sym("keep0"), sym("min_k")], sym("min_k"), sym("keep0")]
-                    ]
-                ],
-                vec![
-                    sym("ret"),
-                    vec![sym("if"), vec![sym("u<"), sym("keep"), sym("new_sz")], sym("keep"), sym("new_sz")]
-                ]
-            ]
-        ]
+        vec![sym("routine"), "rt_w1s_old_keep", vec![vec![sym("new_sz"), sym("i64")], vec![sym("live_o"), sym("i64")], vec![sym("req"), sym("i64")], vec![sym("young"), sym("i64")]], sym("->"), vec![sym("i64")], vec![sym("attrs"), sym("noguard")], vec![sym("let*"), vec![vec![sym("nsz"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]], vec![sym("yz"), sym("i64"), vec![sym("if"), vec![sym("u>"), sym("young"), sym("nsz")], sym("young"), sym("nsz")]], vec![sym("k0"), sym("i64"), vec![sym("+"), vec![sym("+"), if al_truthy(&(emb_p)) {
+            vec![sym("+"), sym("live_o"), vec![sym("shr"), sym("live_o"), 1]]
+        } else {
+            vec![sym("shl"), sym("live_o"), 1]
+        }, vec![sym("call"), "rt_w1s_req_room", sym("req")]], 4096]], vec![sym("semi"), sym("i64"), vec![sym("tc-load"), sym("semi-size")]], vec![sym("k1"), sym("i64"), vec![sym("+"), vec![sym("if"), vec![sym("u>"), sym("semi"), sym("k0")], sym("semi"), sym("k0")], sym("yz")]], vec![sym("keep0"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("k1"), 4095], -4096]], vec![sym("min_k"), sym("i64"), vec![sym("and"), vec![sym("+"), vec![sym("+"), sym("live_o"), sym("req")], 4095], -4096]], vec![sym("keep"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("keep0"), sym("min_k")], sym("min_k"), sym("keep0")]]], vec![sym("ret"), vec![sym("if"), vec![sym("u<"), sym("keep"), sym("new_sz")], sym("keep"), sym("new_sz")]]]]
     ];
     if (!rt_set.get("rt_w1s_gc_scan_major_loop").is_none()) {
         cons(
@@ -6942,54 +6889,146 @@ fn xa_be_wasm_diet_compact_gc_run(emb_p: Val, adapt_p: Val) -> Val {
     } else {
         vec![sym("+"), vec![sym("tc-load"), sym("semi-size")], sym("nsz")]
     };
-    let adapt_nur = if al_truthy(&(adapt_p)) {
+    let nur_cap = (if al_truthy(&(emb_p)) { 262144 } else { 2097152 });
+    let nur_tn = if al_truthy(&(emb_p)) {
+        vec![sym("and"), vec![sym("+"), vec![sym("shr"), sym("live_o"), 1], 65535], -65536]
+    } else {
+        vec![sym("and"), vec![sym("+"), vec![sym("shl"), sym("live_o"), 2], 65535], -65536]
+    };
+    let extra_e = if al_truthy(&(emb_p)) {
+        vec![
+            sym("if"),
+            vec![sym(">"), sym("maj_req"), 1],
+            sym("maj_req"),
+            vec![sym("if"), vec![sym("<"), sym("maj_req"), 0], vec![sym("-"), 0, sym("maj_req")], 0]
+        ]
+    } else {
+        vec![sym("if"), vec![sym(">"), sym("maj_req"), 1], sym("maj_req"), 0]
+    };
+    let need_e = if al_truthy(&(emb_p)) {
+        vec![
+            sym("+"),
+            vec![
+                sym("if"),
+                vec![sym("and"), vec![sym(">"), sym("maj_req"), 1], vec![sym("u>="), sym("copy_sz"), 1048576]],
+                vec![
+                    sym("if"),
+                    vec![sym("u>"), sym("extra_need"), sym("copy_sz")],
+                    sym("extra_need"),
+                    sym("copy_sz")
+                ],
+                vec![sym("+"), sym("copy_sz"), sym("extra_need")]
+            ],
+            4096
+        ]
+    } else {
+        vec![sym("+"), vec![sym("+"), sym("copy_sz"), sym("extra_need")], 4096]
+    };
+    let emb_retry = if al_truthy(&(emb_p)) {
         vec![
             vec![
                 sym("if"),
                 vec![
                     sym("and"),
-                    vec![sym("!="), sym("ns"), 0],
-                    vec![sym("u>="), sym("live_o"), 131072],
-                    vec![sym("u<"), vec![sym("-"), sym("ne"), sym("ns")], 2097152]
+                    vec![sym(">"), sym("maj_req"), 1],
+                    vec![sym("u>"), vec![sym("+"), sym("live_o"), sym("extra_need")], sym("new_sz")]
                 ],
                 vec![
                     sym("let"),
-                    vec![
-                        vec![
-                            sym("tn"),
-                            sym("i64"),
-                            vec![sym("and"), vec![sym("+"), vec![sym("shl"), sym("live_o"), 2], 65535], -65536]
-                        ]
-                    ],
-                    vec![sym("if"), vec![sym("u>"), sym("tn"), 2097152], vec![sym("set!"), sym("tn"), 2097152]],
+                    vec![vec![sym("kp"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("live_o"), 4095], -4096]]],
                     vec![
                         sym("if"),
-                        vec![sym("u>"), sym("tn"), vec![sym("-"), sym("ne"), sym("ns")]],
+                        vec![sym("u<"), sym("kp"), sym("new_sz")],
                         vec![
-                            sym("let"),
-                            vec![vec![sym("mn"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("tn"), 3, 34, -1, 0]]],
+                            sym("progn"),
                             vec![
-                                sym("if"),
-                                vec![sym("and"), vec![sym(">"), sym("mn"), 0], vec![sym("u<="), sym("mn"), -4096]],
-                                vec![
-                                    sym("progn"),
-                                    vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]],
-                                    vec![sym("set!"), sym("ns"), sym("mn")],
-                                    vec![sym("set!"), sym("ne"), vec![sym("+"), sym("mn"), sym("tn")]],
-                                    vec![sym("tc-store"), sym("nursery-start"), sym("mn")],
-                                    vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("mn"), sym("tn")]],
-                                    vec![sym("tc-store"), sym("nursery-size"), sym("tn")]
-                                ]
-                            ]
+                                sym("sys-void"),
+                                sym("munmap"),
+                                vec![sym("+"), sym("new_old"), sym("kp")],
+                                vec![sym("-"), sym("new_sz"), sym("kp")]
+                            ],
+                            vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("new_old"), sym("kp")]]
                         ]
-                    ]
+                    ],
+                    vec![sym("tc-store"), sym("is-major"), vec![sym("-"), 0, sym("extra_need")]],
+                    vec![sym("tailcall"), "rt_gc_run"]
                 ]
             ]
         ]
     } else {
         None
     };
-    vec![vec![sym("routine"), "rt_gc_run", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("let*"), vec![vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]], vec![sym("ns"), sym("i64"), vec![sym("tc-load"), sym("nursery-start")]], vec![sym("ne"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]], vec![sym("sz0"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]], vec![sym("nsz"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("sz0"), 0], vec![sym("if"), vec![sym("u>"), sym("ne"), sym("ns")], vec![sym("-"), sym("ne"), sym("ns")], min_g], sym("sz0")]], vec![sym("cur_hp"), sym("i64"), vec![sym("hp-get")]], vec![sym("used_n"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>="), sym("cur_hp"), sym("ns")]], vec![sym("-"), sym("cur_hp"), sym("ns")], 0]], vec![sym("os"), sym("i64"), vec![sym("tc-load"), sym("old-start")]], vec![sym("oe"), sym("i64"), vec![sym("tc-load"), sym("old-end")]], vec![sym("ob"), sym("i64"), vec![sym("tc-load"), sym("old-bump")]], vec![sym("alt_s"), sym("i64"), vec![sym("tc-load"), sym("old-alt-start")]], vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]], vec![sym("maj_req"), sym("i64"), vec![sym("tc-load"), sym("is-major")]]], vec![sym("tc-store"), sym("is-major"), 0], vec![sym("tc-store"), sym("gc-bytes-alloc"), vec![sym("+"), vec![sym("tc-load"), sym("gc-bytes-alloc")], sym("used_n")]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("os"), 0], vec![sym("!="), sym("ns"), 0], vec![sym("=="), sym("maj_req"), 0]], vec![sym("let*"), vec![vec![sym("isz"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("nsz"), min_g], min_g, sym("nsz")]], vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]], vec![sym("if"), vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]], vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]], vec![sym("tc-store"), sym("old-start"), sym("m")], vec![sym("tc-store"), sym("old-bump"), sym("m")], vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("m"), sym("isz")]], vec![sym("if"), vec![sym("=="), vec![sym("tc-load"), sym("semi-size")], 0], vec![sym("tc-store"), sym("semi-size"), sym("isz")]], vec![sym("set!"), sym("os"), sym("m")], vec![sym("set!"), sym("ob"), sym("m")], vec![sym("set!"), sym("oe"), vec![sym("+"), sym("m"), sym("isz")]]]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("os"), 0], vec![sym("=="), sym("ns"), 0]], vec![sym("let"), vec![vec![sym("to_s"), sym("i64"), sym("alt_s")], vec![sym("to_e"), sym("i64"), sym("alt_e")]], vec![sym("if"), vec![sym("or"), vec![sym("=="), sym("to_s"), 0], vec![sym("u<"), vec![sym("-"), sym("to_e"), sym("to_s")], sym("nsz")]], vec![sym("progn"), vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("to_s"), 0], vec![sym("u>"), sym("to_e"), sym("to_s")]], vec![sym("sys-void"), sym("munmap"), sym("to_s"), vec![sym("-"), sym("to_e"), sym("to_s")]]], vec![sym("let"), vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("nsz"), 3, 34, -1, 0]]], vec![sym("if"), vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]], vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]], vec![sym("set!"), sym("to_s"), sym("m")], vec![sym("set!"), sym("to_e"), vec![sym("+"), sym("m"), sym("nsz")]]]]], vec![sym("tc-store"), sym("nursery-start"), sym("to_s")], vec![sym("tc-store"), sym("nursery-end"), sym("to_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("to_e"), sym("to_s")]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], vec![sym("tc-store"), sym("old-bump"), 0], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-minor-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]], vec![sym("tc-store"), sym("gc-bytes-live"), 0], vec![sym("hp-set"), sym("to_s")], vec![sym("hl-set"), sym("to_e")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("to_s")], vec![sym("ret")]]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("maj_req"), 0], vec![sym("!="), sym("ns"), 0], vec![sym("!="), sym("os"), 0], vec![sym("u<="), vec![sym("+"), sym("ob"), sym("used_n")], sym("oe")]], vec![sym("let"), vec![vec![sym("to_slot"), sym("i64"), vec![sym("+"), sym("tc"), 56]], vec![sym("scan_s"), sym("i64"), sym("ob")], vec![sym("nsz_cur"), sym("i64"), vec![sym("if"), vec![sym("u>"), sym("ne"), sym("ns")], vec![sym("-"), sym("ne"), sym("ns")], 0]]], vec![sym("call-void"), "rt_w1s_gc_scan_all_roots", sym("tc"), sym("ns"), sym("ne"), 0, 0, sym("to_slot"), 0, 1], vec![sym("let"), vec![vec![sym("new_ob"), sym("i64"), vec![sym("call"), "rt_w1s_gc_scan_major_loop", sym("scan_s"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("to_slot")], 0], sym("ns"), sym("nsz_cur"), 0, 0]]], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("to_slot")], 0, sym("new_ob")], vec![sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), 0, 0, 0], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-minor-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]], vec![sym("tc-store"), sym("gc-bytes-live"), vec![sym("-"), sym("new_ob"), sym("os")]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("alt_s"), 0], vec![sym("!="), sym("alt_s"), sym("os")], vec![sym("u>"), sym("alt_e"), sym("alt_s")]], vec![sym("progn"), vec![sym("if"), vec![sym("u>"), vec![sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")], vec![sym("progn"), vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]], vec![sym("set!"), sym("ns"), sym("alt_s")], vec![sym("set!"), sym("ne"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-start"), sym("alt_s")], vec![sym("tc-store"), sym("nursery-end"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0]]], vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")], vec![sym("ret")]]]], vec![sym("let*"), vec![vec![sym("old_used"), sym("i64"), vec![sym("if"), vec![sym("u>="), sym("ob"), sym("os")], vec![sym("-"), sym("ob"), sym("os")], 0]], vec![sym("extra_need"), sym("i64"), vec![sym("if"), vec![sym(">"), sym("maj_req"), 1], sym("maj_req"), 0]], vec![sym("need"), sym("i64"), vec![sym("+"), vec![sym("+"), vec![sym("+"), sym("old_used"), sym("used_n")], sym("extra_need")], 4096]], vec![sym("min_sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("need"), 4095], -4096]], vec![sym("s0"), sym("i64"), s0_expr], vec![sym("new_sz"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("s0"), min_g], min_g, sym("s0")]], vec![sym("new_old"), sym("i64"), 0]], vec![sym("while"), vec![sym("and"), vec![sym("u<"), sym("new_sz"), sym("min_sz")], vec![sym("u<"), sym("new_sz"), 1073741824]], vec![sym("set!"), sym("new_sz"), vec![sym("shl"), sym("new_sz"), 1]]], vec![sym("if"), vec![sym("u<"), sym("new_sz"), sym("min_sz")], vec![sym("set!"), sym("new_sz"), sym("min_sz")]], vec![sym("if"), vec![sym("and"), vec![sym(">"), sym("extra_need"), 0], vec![sym("u>"), sym("new_sz"), vec![sym("+"), sym("min_sz"), sym("nsz")]]], vec![sym("set!"), sym("new_sz"), vec![sym("and"), vec![sym("+"), vec![sym("+"), sym("min_sz"), sym("nsz")], 4095], -4096]]], vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]], vec![sym("if"), vec![sym("and"), vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]], vec![sym("u<"), sym("min_sz"), sym("new_sz")]], vec![sym("progn"), vec![sym("set!"), sym("new_sz"), sym("min_sz")], vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]]]], vec![sym("if"), vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]], vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]], vec![sym("let*"), vec![vec![sym("tmp"), sym("ptr"), vec![sym("alloca"), 8]], vec![sym("to_slot"), sym("i64"), vec![sym("ptr->i64"), sym("tmp")]], vec![sym("nsz_cur"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), sym("ne"), sym("ns")]], vec![sym("-"), sym("ne"), sym("ns")], 0]], vec![sym("osz_cur"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]], vec![sym("-"), sym("oe"), sym("os")], 0]]], vec![sym("store"), sym("i64"), sym("tmp"), 0, sym("new_old")], vec![sym("call-void"), "rt_w1s_gc_scan_all_roots", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), sym("to_slot"), 1, 0], vec![sym("let*"), vec![vec![sym("final_to"), sym("i64"), vec![sym("call"), "rt_w1s_gc_scan_major_loop", sym("new_old"), vec![sym("load"), sym("i64"), sym("tmp"), 0], sym("ns"), sym("nsz_cur"), sym("os"), sym("osz_cur")]], vec![sym("live_o"), sym("i64"), vec![sym("-"), sym("final_to"), sym("new_old")]], vec![sym("s_need"), sym("i64"), vec![sym("shl"), sym("live_o"), 1]], vec![sym("s_cur"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("nsz"), min_g], min_g, sym("nsz")]]], vec![sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), 1], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]], vec![sym("sys-void"), sym("munmap"), sym("os"), vec![sym("-"), sym("oe"), sym("os")]]], vec![sym("tc-store"), sym("old-start"), sym("new_old")], vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("new_old"), sym("new_sz")]], vec![sym("tc-store"), sym("old-bump"), sym("final_to")], vec![sym("while"), vec![sym("and"), vec![sym("u<="), sym("s_cur"), sym("s_need")], vec![sym("u<"), sym("s_cur"), 1073741824]], vec![sym("set!"), sym("s_cur"), vec![sym("shl"), sym("s_cur"), 1]]], vec![sym("tc-store"), sym("semi-size"), sym("s_cur")], vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_o")], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-major-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-major-cnt")], 1]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("alt_s"), 0], vec![sym("!="), sym("alt_s"), sym("os")], vec![sym("u>"), sym("alt_e"), sym("alt_s")]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), vec![sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")]], vec![sym("progn"), vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]], vec![sym("set!"), sym("ns"), sym("alt_s")], vec![sym("set!"), sym("ne"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-start"), sym("alt_s")], vec![sym("tc-store"), sym("nursery-end"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], unquote_splicing(adapt_nur), vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("progn"), vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]]], vec![sym("call-void"), "rt_w1s_old_trim", sym("new_old"), sym("new_sz"), sym("live_o"), sym("extra_need"), vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("-"), sym("ne"), sym("ns")], 0]]]]]]]]
+    let new_sz_grow = if al_truthy(&(emb_p)) {
+        vec![
+            vec![
+                sym("if"),
+                vec![sym("u<"), sym("new_sz"), sym("min_sz")],
+                vec![sym("set!"), sym("new_sz"), sym("min_sz")]
+            ]
+        ]
+    } else {
+        vec![
+            vec![
+                sym("while"),
+                vec![
+                    sym("and"),
+                    vec![sym("u<"), sym("new_sz"), sym("min_sz")],
+                    vec![sym("u<"), sym("new_sz"), 1073741824]
+                ],
+                vec![sym("set!"), sym("new_sz"), vec![sym("shl"), sym("new_sz"), 1]]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("u<"), sym("new_sz"), sym("min_sz")],
+                vec![sym("set!"), sym("new_sz"), sym("min_sz")]
+            ]
+        ]
+    };
+    let semi_upd = if al_truthy(&(emb_p)) {
+        vec![
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("es"),
+                        sym("i64"),
+                        vec![
+                            sym("and"),
+                            vec![
+                                sym("+"),
+                                vec![sym("+"), vec![sym("+"), sym("live_o"), vec![sym("shr"), sym("live_o"), 1]], 65536],
+                                4095
+                            ],
+                            -4096
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("u>"), sym("es"), sym("s_cur")],
+                    vec![sym("set!"), sym("s_cur"), sym("es")]
+                ]
+            ]
+        ]
+    } else {
+        vec![
+            vec![
+                sym("while"),
+                vec![
+                    sym("and"),
+                    vec![sym("u<="), sym("s_cur"), sym("s_need")],
+                    vec![sym("u<"), sym("s_cur"), 1073741824]
+                ],
+                vec![sym("set!"), sym("s_cur"), vec![sym("shl"), sym("s_cur"), 1]]
+            ]
+        ]
+    };
+    let adapt_nur = if al_truthy(&(adapt_p)) {
+        vec![vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>="), sym("live_o"), 131072], vec![sym("u<"), vec![sym("-"), sym("ne"), sym("ns")], nur_cap]], vec![sym("let"), vec![vec![sym("tn"), sym("i64"), nur_tn]], vec![sym("if"), vec![sym("u>"), sym("tn"), nur_cap], vec![sym("set!"), sym("tn"), nur_cap]], vec![sym("if"), vec![sym("u>"), sym("tn"), vec![sym("-"), sym("ne"), sym("ns")]], vec![sym("let"), vec![vec![sym("mn"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("tn"), 3, 34, -1, 0]]], vec![sym("if"), vec![sym("and"), vec![sym(">"), sym("mn"), 0], vec![sym("u<="), sym("mn"), -4096]], vec![sym("progn"), vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]], vec![sym("set!"), sym("ns"), sym("mn")], vec![sym("set!"), sym("ne"), vec![sym("+"), sym("mn"), sym("tn")]], vec![sym("tc-store"), sym("nursery-start"), sym("mn")], vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("mn"), sym("tn")]], vec![sym("tc-store"), sym("nursery-size"), sym("tn")]]]]]]]]
+    } else {
+        None
+    };
+    vec![vec![sym("routine"), "rt_gc_run", None, sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("let*"), vec![vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]], vec![sym("ns"), sym("i64"), vec![sym("tc-load"), sym("nursery-start")]], vec![sym("ne"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]], vec![sym("sz0"), sym("i64"), vec![sym("tc-load"), sym("nursery-size")]], vec![sym("nsz"), sym("i64"), vec![sym("if"), vec![sym("=="), sym("sz0"), 0], vec![sym("if"), vec![sym("u>"), sym("ne"), sym("ns")], vec![sym("-"), sym("ne"), sym("ns")], min_g], sym("sz0")]], vec![sym("cur_hp"), sym("i64"), vec![sym("hp-get")]], vec![sym("used_n"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>="), sym("cur_hp"), sym("ns")]], vec![sym("-"), sym("cur_hp"), sym("ns")], 0]], vec![sym("os"), sym("i64"), vec![sym("tc-load"), sym("old-start")]], vec![sym("oe"), sym("i64"), vec![sym("tc-load"), sym("old-end")]], vec![sym("ob"), sym("i64"), vec![sym("tc-load"), sym("old-bump")]], vec![sym("alt_s"), sym("i64"), vec![sym("tc-load"), sym("old-alt-start")]], vec![sym("alt_e"), sym("i64"), vec![sym("tc-load"), sym("old-alt-end")]], vec![sym("maj_req"), sym("i64"), vec![sym("tc-load"), sym("is-major")]]], vec![sym("tc-store"), sym("is-major"), 0], vec![sym("tc-store"), sym("gc-bytes-alloc"), vec![sym("+"), vec![sym("tc-load"), sym("gc-bytes-alloc")], sym("used_n")]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("os"), 0], vec![sym("!="), sym("ns"), 0], vec![sym("=="), sym("maj_req"), 0]], vec![sym("let*"), vec![vec![sym("isz"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("nsz"), min_g], min_g, sym("nsz")]], vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]], vec![sym("if"), vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]], vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]], vec![sym("tc-store"), sym("old-start"), sym("m")], vec![sym("tc-store"), sym("old-bump"), sym("m")], vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("m"), sym("isz")]], vec![sym("if"), vec![sym("=="), vec![sym("tc-load"), sym("semi-size")], 0], vec![sym("tc-store"), sym("semi-size"), sym("isz")]], vec![sym("set!"), sym("os"), sym("m")], vec![sym("set!"), sym("ob"), sym("m")], vec![sym("set!"), sym("oe"), vec![sym("+"), sym("m"), sym("isz")]]]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("os"), 0], vec![sym("=="), sym("ns"), 0]], vec![sym("let"), vec![vec![sym("to_s"), sym("i64"), sym("alt_s")], vec![sym("to_e"), sym("i64"), sym("alt_e")]], vec![sym("if"), vec![sym("or"), vec![sym("=="), sym("to_s"), 0], vec![sym("u<"), vec![sym("-"), sym("to_e"), sym("to_s")], sym("nsz")]], vec![sym("progn"), vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("to_s"), 0], vec![sym("u>"), sym("to_e"), sym("to_s")]], vec![sym("sys-void"), sym("munmap"), sym("to_s"), vec![sym("-"), sym("to_e"), sym("to_s")]]], vec![sym("let"), vec![vec![sym("m"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, sym("nsz"), 3, 34, -1, 0]]], vec![sym("if"), vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]], vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]], vec![sym("set!"), sym("to_s"), sym("m")], vec![sym("set!"), sym("to_e"), vec![sym("+"), sym("m"), sym("nsz")]]]]], vec![sym("tc-store"), sym("nursery-start"), sym("to_s")], vec![sym("tc-store"), sym("nursery-end"), sym("to_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("to_e"), sym("to_s")]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], vec![sym("tc-store"), sym("old-bump"), 0], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-minor-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]], vec![sym("tc-store"), sym("gc-bytes-live"), 0], vec![sym("hp-set"), sym("to_s")], vec![sym("hl-set"), sym("to_e")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("to_s")], vec![sym("ret")]]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("maj_req"), 0], vec![sym("!="), sym("ns"), 0], vec![sym("!="), sym("os"), 0], vec![sym("u<="), vec![sym("+"), sym("ob"), sym("used_n")], sym("oe")]], vec![sym("let"), vec![vec![sym("to_slot"), sym("i64"), vec![sym("+"), sym("tc"), 56]], vec![sym("scan_s"), sym("i64"), sym("ob")], vec![sym("nsz_cur"), sym("i64"), vec![sym("if"), vec![sym("u>"), sym("ne"), sym("ns")], vec![sym("-"), sym("ne"), sym("ns")], 0]]], vec![sym("call-void"), "rt_w1s_gc_scan_all_roots", sym("tc"), sym("ns"), sym("ne"), 0, 0, sym("to_slot"), 0, 1], vec![sym("let"), vec![vec![sym("new_ob"), sym("i64"), vec![sym("call"), "rt_w1s_gc_scan_major_loop", sym("scan_s"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("to_slot")], 0], sym("ns"), sym("nsz_cur"), 0, 0]]], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("to_slot")], 0, sym("new_ob")], vec![sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), 0, 0, 0], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-minor-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-minor-cnt")], 1]], vec![sym("tc-store"), sym("gc-bytes-live"), vec![sym("-"), sym("new_ob"), sym("os")]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("alt_s"), 0], vec![sym("!="), sym("alt_s"), sym("os")], vec![sym("u>"), sym("alt_e"), sym("alt_s")]], vec![sym("progn"), vec![sym("if"), vec![sym("u>"), vec![sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")], vec![sym("progn"), vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]], vec![sym("set!"), sym("ns"), sym("alt_s")], vec![sym("set!"), sym("ne"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-start"), sym("alt_s")], vec![sym("tc-store"), sym("nursery-end"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0]]], vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")], vec![sym("ret")]]]], vec![sym("let*"), vec![vec![sym("old_used"), sym("i64"), vec![sym("if"), vec![sym("u>="), sym("ob"), sym("os")], vec![sym("-"), sym("ob"), sym("os")], 0]], vec![sym("copy_sz"), sym("i64"), vec![sym("+"), sym("old_used"), sym("used_n")]], vec![sym("extra_need"), sym("i64"), extra_e], vec![sym("need"), sym("i64"), need_e], vec![sym("min_sz"), sym("i64"), vec![sym("and"), vec![sym("+"), sym("need"), 4095], -4096]], vec![sym("s0"), sym("i64"), s0_expr], vec![sym("new_sz"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("s0"), min_g], min_g, sym("s0")]], vec![sym("new_old"), sym("i64"), 0]], unquote_splicing(new_sz_grow), vec![sym("if"), vec![sym("and"), vec![sym(">"), sym("extra_need"), 0], vec![sym("u>"), sym("new_sz"), vec![sym("+"), sym("min_sz"), sym("nsz")]]], vec![sym("set!"), sym("new_sz"), vec![sym("and"), vec![sym("+"), vec![sym("+"), sym("min_sz"), sym("nsz")], 4095], -4096]]], vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]], vec![sym("if"), vec![sym("and"), vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]], vec![sym("u<"), sym("min_sz"), sym("new_sz")]], vec![sym("progn"), vec![sym("set!"), sym("new_sz"), sym("min_sz")], vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]]]], vec![sym("if"), vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]], vec![sym("progn"), vec![sym("call-void"), "rt_gc_oom"], vec![sym("ret")]]], vec![sym("let*"), vec![vec![sym("tmp"), sym("ptr"), vec![sym("alloca"), 8]], vec![sym("to_slot"), sym("i64"), vec![sym("ptr->i64"), sym("tmp")]], vec![sym("nsz_cur"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), sym("ne"), sym("ns")]], vec![sym("-"), sym("ne"), sym("ns")], 0]], vec![sym("osz_cur"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]], vec![sym("-"), sym("oe"), sym("os")], 0]]], vec![sym("store"), sym("i64"), sym("tmp"), 0, sym("new_old")], vec![sym("call-void"), "rt_w1s_gc_scan_all_roots", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), sym("to_slot"), 1, 0], vec![sym("let*"), vec![vec![sym("final_to"), sym("i64"), vec![sym("call"), "rt_w1s_gc_scan_major_loop", sym("new_old"), vec![sym("load"), sym("i64"), sym("tmp"), 0], sym("ns"), sym("nsz_cur"), sym("os"), sym("osz_cur")]], vec![sym("live_o"), sym("i64"), vec![sym("-"), sym("final_to"), sym("new_old")]], vec![sym("s_need"), sym("i64"), vec![sym("shl"), sym("live_o"), 1]], vec![sym("s_cur"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("nsz"), min_g], min_g, sym("nsz")]]], vec![sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), 1], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]], vec![sym("sys-void"), sym("munmap"), sym("os"), vec![sym("-"), sym("oe"), sym("os")]]], vec![sym("tc-store"), sym("old-start"), sym("new_old")], vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("new_old"), sym("new_sz")]], vec![sym("tc-store"), sym("old-bump"), sym("final_to")], unquote_splicing(semi_upd), vec![sym("tc-store"), sym("semi-size"), sym("s_cur")], vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_o")], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-major-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-major-cnt")], 1]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("alt_s"), 0], vec![sym("!="), sym("alt_s"), sym("os")], vec![sym("u>"), sym("alt_e"), sym("alt_s")]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), vec![sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")]], vec![sym("progn"), vec![sym("sys-void"), sym("munmap"), sym("ns"), vec![sym("-"), sym("ne"), sym("ns")]], vec![sym("set!"), sym("ns"), sym("alt_s")], vec![sym("set!"), sym("ne"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-start"), sym("alt_s")], vec![sym("tc-store"), sym("nursery-end"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], unquote_splicing(adapt_nur), vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("progn"), vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]]], unquote_splicing(emb_retry), vec![sym("call-void"), "rt_w1s_old_trim", sym("new_old"), sym("new_sz"), sym("live_o"), sym("extra_need"), vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("-"), sym("ne"), sym("ns")], 0]]]]]]]]
 }
 
 /// Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
