@@ -31,7 +31,7 @@
           ModelWeights make-modelweights modelweights-p
           modelweights-arch modelweights-cfg modelweights-quant-mode
           modelweights-fp-handles modelweights-q-weights modelweights-owns-handles
-          modelweights-uploaded
+          modelweights-uploaded infer-ensure-lm-head-f16!
           LoraAdapterWeights make-loraadapterweights loraadapterweights-p
           loraadapterweights-lora-cfg loraadapterweights-handles loraadapterweights-owns-handles
           loraadapterweights-uploaded
@@ -658,7 +658,7 @@
                   (bind-weights-quant! sess cfg ks params quant-mode owns-handles fp-acc q-acc created2 k h n kk qs)))
               (bind-weights-keep-fp! sess cfg ks params quant-mode owns-handles fp-acc q-acc created2 k h)))))))
 
-  ;; Keeps handle as fp32, epoch-pins it, and continues the loop (rolling back created handles on failure).
+  ;; Keeps handle as fp32, epoch-pins it, and continues the binding loop.
   (def- bind-weights-keep-fp! ((sess rt/RtSession) (cfg InferModelConfig)
                                (ks (list str)) (params (map str ten/Tensor))
                                (quant-mode sym) (owns-handles bool)
@@ -669,6 +669,30 @@
         (rollback-handles! sess created rk)
         (bind-weights-loop sess cfg (cdr ks) params quant-mode owns-handles
                            (put fp-acc k h) q-acc created))))
+
+  ;; Lazily casts and pins an fp16 lm_head cache for ggml Llama draft engines on first speculative use,
+  ;; keeping standalone non-spec engines free of the extra ~0.5 GiB allocation.
+  (def infer-ensure-lm-head-f16! ((sess rt/RtSession) (mw ModelWeights)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cfg (modelweights-cfg mw))
+           (fp (modelweights-fp-handles mw))
+           (qm (modelweights-quant-mode mw))
+           (emb-h (map-get-or fp "model.embed_tokens.weight" 0)))
+      (if (not (and (equal (rt/rtsession-backend sess) "cpu")
+                    (quant/quant-ggml-scheme-p qm) (eq (modelweights-arch mw) 'llama)
+                    (infermodelconfig-tie-embeddings cfg) (fx> emb-h 0)
+                    (not (has fp "lm_head.f16"))))
+        (ok mw)
+        (let ((rc (rt/rt-cast sess 'f16 emb-h)))
+          (if (not (ok-p rc))
+            rc
+            (let* ((fh (cdr rc))
+                   (rk (rt/rt-epoch-keep! sess fh)))
+              (if (not (ok-p rk))
+                (let ((_f (rt/rt-free sess fh))) rk)
+                (ok (make-modelweights (modelweights-arch mw) cfg qm
+                                       (put fp "lm_head.f16" fh) (modelweights-q-weights mw)
+                                       (modelweights-owns-handles mw)
+                                       (put (modelweights-uploaded mw) fh t))))))))))
 
   ;; Quantizes a weight, epoch-pins both handles, and continues the loop (rolling back created handles, the new
   ;; quantized pair included, on failure).
@@ -1146,13 +1170,14 @@
   (def- opt-href ((mw ModelWeights) (k str)) -> str
     (let ((h (mw-h mw k))) (if (fx= h 0) "" (href h))))
 
-  ;; Renders the lm_head projection over weight key k ([vocab, d]): QGEMM over its packed weights when
-  ;; quantized, else GEMM over the fp32 weight (h:0 when missing).
+  ;; Renders the lm_head projection over weight key k ([vocab, d]): QGEMM over an explicit lm_head
+  ;; quantized weight (or k's quantized weight) when present, else GEMM over the fp32 weight.
   (def- lm-plan ((mw ModelWeights) (k str)) -> ProjPlan
     (let* ((cfg (modelweights-cfg mw))
            (v (infermodelconfig-vocab-size cfg))
            (d (infermodelconfig-d-model cfg))
-           (qw (mw-qw mw k)))
+           (qw0 (mw-qw mw "lm_head.weight"))
+           (qw (if (null qw0) (mw-qw mw k) qw0)))
       (if (null qw)
         (make-projplan "GEMM " (cat " " (href (mw-h mw k)) " ") (cat " " (str v) " " (str d) " 0 1") d v "" k)
         (make-projplan (cat "QGEMM " (symbol-to-string (quant/quant-run-mode (modelweights-quant-mode mw) qw)) " ")
