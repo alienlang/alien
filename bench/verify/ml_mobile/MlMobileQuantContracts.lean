@@ -589,9 +589,9 @@ end
   | none, u => u
 
 @[simp] def aCons (h t : AVal) : AVal := AVal.pair h t
-@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil
+@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | AVal.nil => AVal.nil | x => aUnmodelled "car-type" x
 @[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err "list-head-or"
-@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil
+@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | AVal.nil => AVal.nil | x => aUnmodelled "cdr-type" x
 @[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)
 @[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)
 @[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)
@@ -711,20 +711,41 @@ def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   | AVal.err e, _ => AVal.err e
   | AVal.vec xs, AVal.int i =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)
-  | AVal.rawStruct _ tag fs, AVal.int i =>
+    if ridx < 0 then aUnmodelled "vec-ref-oob" (AVal.pair (AVal.vec xs) (AVal.int i))
+    else match xs[ridx.toNat]? with
+      | some x => x
+      | none => aUnmodelled "vec-ref-oob" (AVal.pair (AVal.vec xs) (AVal.int i))
+  | AVal.rawStruct k tag fs, AVal.int i =>
     let xs := AVal.sym tag :: fs
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)
-  | _, _ => AVal.nil
-@[simp] def aVecRef (v i : AVal) : AVal :=
-  match aVecRaw v i with
-  | AVal.err _ => aUnmodelled "vec-ref-err" (AVal.pair v i)
-  | x => x
+    if ridx < 0 then aUnmodelled "vec-ref-oob" (AVal.pair (AVal.rawStruct k tag fs) (AVal.int i))
+    else match xs[ridx.toNat]? with
+      | some x => x
+      | none => aUnmodelled "vec-ref-oob" (AVal.pair (AVal.rawStruct k tag fs) (AVal.int i))
+  | v, i => aUnmodelled "vec-ref-type" (AVal.pair v i)
+@[simp] def aVecRef : AVal -> AVal -> AVal
+  | AVal.err e, i => aUnmodelled "vec-ref-err" (AVal.pair (AVal.err e) i)
+  | AVal.vec xs, AVal.int i =>
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then aUnmodelled "vec-ref-oob" (AVal.pair (AVal.vec xs) (AVal.int i))
+    else match xs[ridx.toNat]? with
+      | some (AVal.err _) => aUnmodelled "vec-ref-err" (AVal.pair (AVal.vec xs) (AVal.int i))
+      | some x => x
+      | none => aUnmodelled "vec-ref-oob" (AVal.pair (AVal.vec xs) (AVal.int i))
+  | AVal.rawStruct k tag fs, AVal.int i =>
+    let xs := AVal.sym tag :: fs
+    let ridx := if i < 0 then i + Int.ofNat xs.length else i
+    if ridx < 0 then aUnmodelled "vec-ref-oob" (AVal.pair (AVal.rawStruct k tag fs) (AVal.int i))
+    else match xs[ridx.toNat]? with
+      | some (AVal.err _) => aUnmodelled "vec-ref-err" (AVal.pair (AVal.rawStruct k tag fs) (AVal.int i))
+      | some x => x
+      | none => aUnmodelled "vec-ref-oob" (AVal.pair (AVal.rawStruct k tag fs) (AVal.int i))
+  | v, i => aUnmodelled "vec-ref-type" (AVal.pair v i)
 @[simp] def aPatDataTag (sv : AVal) (tag : String) : Option Bool :=
-  match aVecRaw sv (AVal.int 0) with
+  match sv with
+  | AVal.vec (AVal.err t :: _) => if aIsDataTagStr t then some (decide (t = tag)) else some false
+  | AVal.vec (AVal.int _ :: _) => none
   | AVal.err t => if aIsDataTagStr t then some (decide (t = tag)) else some false
-  | AVal.int _ => none
   | _ => some false
 @[simp] def aVecGetOr (v i d : AVal) : AVal :=
   match v, i with
@@ -790,19 +811,19 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aVecSet : AVal -> AVal -> AVal -> AVal
   | AVal.vec xs, AVal.int i, v =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)
+    if ridx < 0 || ridx >= Int.ofNat xs.length then aUnmodelled "vec-set-oob" (AVal.pair (AVal.vec xs) (AVal.pair (AVal.int i) v))
+    else AVal.vec (xs.set ridx.toNat v)
   | AVal.rawStruct k tag fs, AVal.int i, v =>
     let n := fs.length + 1
     let ridx := if i < 0 then i + Int.ofNat n else i
-    if ridx < 0 || ridx >= Int.ofNat n then AVal.err "oob"
+    if ridx < 0 || ridx >= Int.ofNat n then aUnmodelled "vec-set-oob" (AVal.pair (AVal.rawStruct k tag fs) (AVal.pair (AVal.int i) v))
     else if ridx == 0 then AVal.vec (v :: fs)
     else
       let fs' := fs.set (ridx - 1).toNat v
       if k == 0 && aIn64 v then AVal.rawStruct 0 tag fs'
       else if k == 1 && aIsFloat v then AVal.rawStruct 1 tag fs'
       else AVal.vec (AVal.sym tag :: fs')
-  | AVal.rawStruct _ _ _, _, _ => AVal.err "oob"
-  | x, _, _ => x
+  | x, i, v => aUnmodelled "vec-set-type" (AVal.pair x (AVal.pair i v))
 @[simp] def aIsStr : AVal -> Bool | AVal.str _ => true | _ => false
 @[simp] def aIsSym : AVal -> Bool | AVal.sym _ => true | _ => false
 @[simp] def aIsPair : AVal -> Bool | AVal.pair _ _ => true | _ => false
@@ -867,16 +888,16 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aI64VecRef : AVal -> AVal -> AVal
   | AVal.i64vec xs, AVal.int i =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil
+    if ridx < 0 then aUnmodelled "i64-vec-ref-oob" (AVal.pair (AVal.i64vec xs) (AVal.int i))
     else match xs[ridx.toNat]? with
       | some v => AVal.int v
-      | none => AVal.nil
-  | _, _ => AVal.err "type"
+      | none => aUnmodelled "i64-vec-ref-oob" (AVal.pair (AVal.i64vec xs) (AVal.int i))
+  | v, i => aUnmodelled "i64-vec-ref-type" (AVal.pair v i)
 @[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal
   | AVal.i64vec xs, AVal.int i, AVal.int v =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)
-  | x, _, _ => x
+    if ridx < 0 || ridx >= Int.ofNat xs.length then aUnmodelled "i64-vec-set-oob" (AVal.pair (AVal.i64vec xs) (AVal.pair (AVal.int i) (AVal.int v))) else AVal.i64vec (xs.set ridx.toNat v)
+  | x, i, v => aUnmodelled "i64-vec-set-type" (AVal.pair x (AVal.pair i v))
 @[simp] def aSumInts : List Int -> Int
   | [] => 0
   | n :: rest => n + aSumInts rest
@@ -900,16 +921,16 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aF64VecRef : AVal -> AVal -> AVal
   | AVal.f64vec xs, AVal.int i =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil
+    if ridx < 0 then aUnmodelled "f64-vec-ref-oob" (AVal.pair (AVal.f64vec xs) (AVal.int i))
     else match xs[ridx.toNat]? with
       | some b => AVal.float b
-      | none => AVal.nil
-  | _, _ => AVal.err "type"
+      | none => aUnmodelled "f64-vec-ref-oob" (AVal.pair (AVal.f64vec xs) (AVal.int i))
+  | v, i => aUnmodelled "f64-vec-ref-type" (AVal.pair v i)
 @[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal
   | AVal.f64vec xs, AVal.int i, v =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))
-  | x, _, _ => x
+    if ridx < 0 || ridx >= Int.ofNat xs.length then aUnmodelled "f64-vec-set-oob" (AVal.pair (AVal.f64vec xs) (AVal.pair (AVal.int i) v)) else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))
+  | x, i, v => aUnmodelled "f64-vec-set-type" (AVal.pair x (AVal.pair i v))
 -- Round an integer's magnitude directly to f32, using the significand's low bit for ties.
 @[simp] def aIntToF32Bits (n : Int) : UInt32 :=
   let mag := n.natAbs
@@ -943,16 +964,16 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aF32VecRef : AVal -> AVal -> AVal
   | AVal.f32vec xs, AVal.int i =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil
+    if ridx < 0 then aUnmodelled "f32-vec-ref-oob" (AVal.pair (AVal.f32vec xs) (AVal.int i))
     else match xs[ridx.toNat]? with
       | some b => AVal.float (Float32.ofBits b).toFloat.toBits
-      | none => AVal.nil
-  | _, _ => AVal.err "type"
+      | none => aUnmodelled "f32-vec-ref-oob" (AVal.pair (AVal.f32vec xs) (AVal.int i))
+  | v, i => aUnmodelled "f32-vec-ref-type" (AVal.pair v i)
 @[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal
   | AVal.f32vec xs, AVal.int i, v =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))
-  | x, _, _ => x
+    if ridx < 0 || ridx >= Int.ofNat xs.length then aUnmodelled "f32-vec-set-oob" (AVal.pair (AVal.f32vec xs) (AVal.pair (AVal.int i) v)) else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))
+  | x, i, v => aUnmodelled "f32-vec-set-type" (AVal.pair x (AVal.pair i v))
 @[simp] def aF32VecAdd : AVal -> AVal -> AVal
   | AVal.f32vec xs, AVal.f32vec ys =>
     if xs.length != ys.length then AVal.err "pvec-len"
@@ -983,16 +1004,16 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aI32VecRef : AVal -> AVal -> AVal
   | AVal.i32vec xs, AVal.int i =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil
+    if ridx < 0 then aUnmodelled "i32-vec-ref-oob" (AVal.pair (AVal.i32vec xs) (AVal.int i))
     else match xs[ridx.toNat]? with
       | some v => AVal.int (aI32Wrap v)
-      | none => AVal.nil
-  | _, _ => AVal.err "type"
+      | none => aUnmodelled "i32-vec-ref-oob" (AVal.pair (AVal.i32vec xs) (AVal.int i))
+  | v, i => aUnmodelled "i32-vec-ref-type" (AVal.pair v i)
 @[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal
   | AVal.i32vec xs, AVal.int i, AVal.int v =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))
-  | x, _, _ => x
+    if ridx < 0 || ridx >= Int.ofNat xs.length then aUnmodelled "i32-vec-set-oob" (AVal.pair (AVal.i32vec xs) (AVal.pair (AVal.int i) (AVal.int v))) else if v < -2147483648 || v > 2147483647 then aUnmodelled "i32-vec-set-range" (AVal.pair (AVal.i32vec xs) (AVal.pair (AVal.int i) (AVal.int v))) else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))
+  | x, i, v => aUnmodelled "i32-vec-set-type" (AVal.pair x (AVal.pair i v))
 @[simp] def aI32VecAdd : AVal -> AVal -> AVal
   | AVal.i32vec xs, AVal.i32vec ys =>
     if xs.length != ys.length then AVal.err "pvec-len"
@@ -1016,16 +1037,16 @@ def aIsUnmodelledTag (tag : String) (v : AVal) : Bool := AValModel.isUnmodelledT
 @[simp] def aU8VecRef : AVal -> AVal -> AVal
   | AVal.u8vec xs, AVal.int i =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.nil
+    if ridx < 0 then aUnmodelled "u8-vec-ref-oob" (AVal.pair (AVal.u8vec xs) (AVal.int i))
     else match xs[ridx.toNat]? with
       | some v => AVal.int (aU8Wrap v)
-      | none => AVal.nil
-  | _, _ => AVal.err "type"
+      | none => aUnmodelled "u8-vec-ref-oob" (AVal.pair (AVal.u8vec xs) (AVal.int i))
+  | v, i => aUnmodelled "u8-vec-ref-type" (AVal.pair v i)
 @[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal
   | AVal.u8vec xs, AVal.int i, AVal.int v =>
     let ridx := if i < 0 then i + Int.ofNat xs.length else i
-    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))
-  | x, _, _ => x
+    if ridx < 0 || ridx >= Int.ofNat xs.length then aUnmodelled "u8-vec-set-oob" (AVal.pair (AVal.u8vec xs) (AVal.pair (AVal.int i) (AVal.int v))) else if v < 0 || v > 255 then aUnmodelled "u8-vec-set-range" (AVal.pair (AVal.u8vec xs) (AVal.pair (AVal.int i) (AVal.int v))) else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))
+  | x, i, v => aUnmodelled "u8-vec-set-type" (AVal.pair x (AVal.pair i v))
 @[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int
   | [] => -1
   | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs
@@ -1414,7 +1435,7 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
   | AVal.nil, AVal.int _ => AVal.nil
 -- Map indexing differs across runtimes. Preserve both operands in the model-dependent result.
   | AVal.map kvs, k => aUnmodelled "at-map" (AVal.pair (AVal.map kvs) k)
-  | _, _ => AVal.err "type"
+  | x, i => aUnmodelled "at-type" (AVal.pair x i)
 @[simp] def aPut : AVal -> AVal -> AVal -> AVal
   | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v
   | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v
@@ -1424,7 +1445,7 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
   | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v
   | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v
   | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v
-  | _, k, v => AVal.map [(k, v)]
+  | x, k, v => aUnmodelled "put-type" (AVal.pair x (AVal.pair k v))
 -- Runtime printer (str of compound values). Escapes only \t \n \r " \ inside strings; (quote x) prints as 'x;
 -- vectors print without a fixed depth cutoff (bounded by runtime stack trap); typed vectors / maps print as #<kind:N>.
 @[simp] def aEscList : List Char -> List Char
@@ -1738,7 +1759,7 @@ theorem aAllVec_ref (P : AVal -> Bool) (v : AVal) (i : Int)
     have hlt : i.toNat < xs.length := by omega
     have hget : xs[i.toNat]? = some xs[i.toNat] := List.getElem?_eq_getElem hlt
     have hp : P xs[i.toNat] = true := aAllElems_getElemOpt P xs i.toNat xs[i.toNat] hv hget
-    simp only [aVecRef, aVecRaw, Int.not_lt.mpr hlo, ↓reduceIte, hget, Option.getD_some]
+    simp only [aVecRef, Int.not_lt.mpr hlo, ↓reduceIte, hget]
     generalize hxv : xs[i.toNat] = x at hp ⊢
     cases x with
     | err e => rw [hnoerr e] at hp; contradiction
@@ -1765,26 +1786,28 @@ theorem aAllVec_getOr (P : AVal -> Bool) (v d : AVal) (i : Int)
         | _ => exact hp
   | _ => simp [aAllVec] at hv
 theorem aAllVec_set (P : AVal -> Bool) (v x : AVal) (i : Int)
-    (hv : aAllVec P v = true) (hx : P x = true) :
+    (hv : aAllVec P v = true) (hx : P x = true)
+    (hlo : 0 ≤ i) (hhi : i < aUnboxInt (aVecLen v)) :
     aAllVec P (aVecSet v (AVal.int i) x) = true := by
   cases v with
   | vec xs =>
     simp only [aAllVec] at hv
-    simp only [aVecSet]
-    generalize hr : (if i < 0 then i + Int.ofNat xs.length else i) = ridx
-    by_cases hneg : ridx < 0
-    case pos => simp [hneg, hv]
-    case neg => simp only [hneg, ↓reduceIte, aAllVec]; exact aAllElems_set P xs _ x hv hx
+    simp only [aVecLen, aUnboxInt] at hhi
+    have hnotlt : ¬ (i < 0) := by omega
+    have hnotge : ¬ (i ≥ Int.ofNat xs.length) := by rw [Int.ofNat_eq_natCast]; omega
+    simp only [aVecSet, hnotlt, hnotge, decide_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte, aAllVec]
+    exact aAllElems_set P xs _ x hv hx
   | _ => simp [aAllVec] at hv
 theorem aVecLen_set_vec (P : AVal -> Bool) (v x : AVal) (i : Int)
-    (hv : aAllVec P v = true) : aVecLen (aVecSet v (AVal.int i) x) = aVecLen v := by
+    (hv : aAllVec P v = true)
+    (hlo : 0 ≤ i) (hhi : i < aUnboxInt (aVecLen v)) :
+    aVecLen (aVecSet v (AVal.int i) x) = aVecLen v := by
   cases v with
   | vec xs =>
-    simp only [aVecSet]
-    generalize hr : (if i < 0 then i + Int.ofNat xs.length else i) = ridx
-    by_cases hneg : ridx < 0
-    case pos => simp [hneg]
-    case neg => simp [hneg, aVecLen]
+    simp only [aVecLen, aUnboxInt] at hhi
+    have hnotlt : ¬ (i < 0) := by omega
+    have hnotge : ¬ (i ≥ Int.ofNat xs.length) := by rw [Int.ofNat_eq_natCast]; omega
+    simp only [aVecSet, hnotlt, hnotge, decide_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte, aVecLen, List.length_set]
   | _ => simp [aAllVec] at hv
 theorem aMapHasList_remove_imp (k x : AVal) (kvs : List (AVal × AVal))
     (h : aMapHasList x (aMapRemoveList k kvs) = true) : aMapHasList x kvs = true := by

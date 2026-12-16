@@ -1088,7 +1088,7 @@ export function xafCollectScopeDefs(items: unknown, topdefs: unknown, mcnts: unk
         const sn = xafTypeHdrName(hdrNd);
         const t2 = ((sn === null) ? topdefs : xafAddStructFormDefs(sn, hdrNd, tail(tail(xs)), topdefs));
         return xafCollectScopeDefs(tail(items), t2, mcnts);
-      } else if ((al_equal(hn, "newtype") && pairp(tail(xs)))) {
+      } else if (((al_equal(hn, "newtype") || al_equal(hn, "macros/newtype")) && pairp(tail(xs)))) {
         const sn = xafTypeHdrName(xafItemNode(head(tail(xs))));
         const t2 = ((sn === null) ? topdefs : xafT21aAddNewtypeDefs(sn, tail(tail(xs)), topdefs));
         return xafCollectScopeDefs(tail(items), t2, mcnts);

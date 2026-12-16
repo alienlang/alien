@@ -1254,18 +1254,42 @@ inline std::string al_string_downcase(std::string s) {
               }()
             );
           } else {
-            const auto ek = al_if((al_is_pair(exp_k) && al_eq(al_head(exp_k), al_sym("vec"))), [&]() { return al_tail(exp_k); }, [&]() { return xan_strip_utd(vk); });
+            const auto has_exp = (al_is_pair(exp_k) && al_eq(al_head(exp_k), al_sym("vec")));
+            const auto ek = al_if(al_truthy(has_exp), [&]() { return al_tail(exp_k); }, [&]() { return xan_strip_utd(vk); });
             const auto rk = al_cons(al_sym("vec"), ek);
-            const auto s2 = xan_t18_mark_utd_elem(s1, vid, vk);
-            const auto ar = xan_st_app(s2, "vec-make", al_sym("vec-make"), al_list(nid, vid), rk);
-            const auto lr = xan_st_vlen(al_tail(ar), al_head(ar));
-            const auto s3 = xan_st_add_eq_int(al_tail(lr), xan_lin_sub(xan_lin_var(al_head(lr)), xan_lin_var(nid)));
-            return xan_t18_eval_vec_make_brs(
-              al_tail(brs),
-              exp_k,
-              genv,
-              al_cons(std::vector<AlVal>{al_head(ar), rk, s3}, acc)
-            );
+            if (al_truthy(has_exp) && (!(al_truthy(xan_kind_guard_compat_p(vk, ek, true))))) {
+              return al_cons(nullptr, al_cat("vec-make element type mismatch: expected ", al_str(ek), ", got ", al_str(vk)));
+            } else {
+              return xan_let_ok(
+                (s1b(
+                  [&]() -> AlVal {
+                    if ((al_eq(vk, al_sym("int")) &&
+                        ((!al_truthy(has_exp)) ||
+                          al_eq(ek, al_sym("int")) ||
+                          al_truthy(xan_kind_opt_or_union_has_int_p(ek)))) ||
+                      (al_eq(vk, al_sym("exint")) &&
+                        al_truthy(has_exp) &&
+                        (al_eq(ek, al_sym("int")) || al_truthy(xan_kind_opt_or_union_has_int_p(ek))))) {
+                      return xan_vc_prove_range(s1, vid, xan_fx_min(), xan_fx_max(), "vec-make i64 fix61");
+                    } else {
+                      return al_cons(true, s1);
+                    }
+                  }()
+                ))(),
+                [&]() -> AlVal {
+                  const auto s2 = xan_t18_mark_utd_elem(s1b, vid, vk);
+                  const auto ar = xan_st_app(s2, "vec-make", al_sym("vec-make"), al_list(nid, vid), rk);
+                  const auto lr = xan_st_vlen(al_tail(ar), al_head(ar));
+                  const auto s3 = xan_st_add_eq_int(al_tail(lr), xan_lin_sub(xan_lin_var(al_head(lr)), xan_lin_var(nid)));
+                  return xan_t18_eval_vec_make_brs(
+                    al_tail(brs),
+                    exp_k,
+                    genv,
+                    al_cons(std::vector<AlVal>{al_head(ar), rk, s3}, acc)
+                  );
+                }()
+              );
+            }
           }
         }()
       );
@@ -2311,7 +2335,15 @@ inline std::string al_string_downcase(std::string s) {
       return al_cons(nullptr, "vec-make requires 2 args");
     } else {
       const auto ref_k = al_if((al_is_pair(exp_k) && al_eq(al_head(exp_k), al_sym("vec"))), [&]() { return xan_t18_ref_container_elem_ref(exp_k); }, [&]() { return nullptr; });
-      const auto ek = al_if(al_is_null(ref_k), [&]() { return nullptr; }, [&]() { return xan_t12_ref_k_base(ref_k); });
+      const auto ek = [&]() -> AlVal {
+        if (!al_is_null(ref_k)) {
+          return xan_t12_ref_k_base(ref_k);
+        } else if (al_is_pair(exp_k) && al_eq(al_head(exp_k), al_sym("vec"))) {
+          return al_tail(exp_k);
+        } else {
+          return nullptr;
+        }
+      }();
       return xan_let_ok(
         (ar(xan_vc_eval_args_typed(args, al_list(al_sym("int"), ek), env, st, genv)))(),
         xan_t18_eval_vec_make_brs(ar, exp_k, genv, nullptr)

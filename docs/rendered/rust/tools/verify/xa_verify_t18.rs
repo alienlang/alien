@@ -681,13 +681,38 @@ fn xan_t18_eval_vec_make_brs(brs: Val, exp_k: Val, genv: Val, acc: Val) -> Val {
                     )
                 } else {
                     {
-                        let ek = (if (pairp(exp_k) && al_eq(head(exp_k), sym("vec"))) { tail(exp_k) } else { xan_strip_utd(vk) });
+                        let has_exp = (pairp(exp_k) && al_eq(head(exp_k), sym("vec")));
+                        let ek = (if al_truthy(&(has_exp)) { tail(exp_k) } else { xan_strip_utd(vk) });
                         let rk = cons(sym("vec"), ek);
-                        let s2 = xan_t18_mark_utd_elem(s1, vid, vk);
-                        let ar = xan_st_app(s2, "vec-make", sym("vec-make"), vec![nid, vid], rk);
-                        let lr = xan_st_vlen(tail(ar), head(ar));
-                        let s3 = xan_st_add_eq_int(tail(lr), xan_lin_sub(xan_lin_var(head(lr)), xan_lin_var(nid)));
-                        xan_t18_eval_vec_make_brs(tail(brs), exp_k, genv, cons(vec![head(ar), rk, s3], acc))
+                        if (al_truthy(&(has_exp)) && (!(al_truthy(&(xan_kind_guard_compat_p(vk, ek, true)))))) {
+                            cons(
+                                None,
+                                concat("vec-make element type mismatch: expected ", ek.to_string(), ", got ", vk.to_string())
+                            )
+                        } else {
+                            xan_let_ok(
+                                (s1b(
+                                    if ((al_eq(vk, sym("int")) &&
+                                                ((!al_truthy(&(has_exp))) ||
+                                                    al_eq(ek, sym("int")) ||
+                                                    al_truthy(&(xan_kind_opt_or_union_has_int_p(ek))))) ||
+                                            (al_eq(vk, sym("exint")) &&
+                                                al_truthy(&(has_exp)) &&
+                                                (al_eq(ek, sym("int")) || al_truthy(&(xan_kind_opt_or_union_has_int_p(ek)))))) {
+                                        xan_vc_prove_range(s1, vid, xan_fx_min(), xan_fx_max(), "vec-make i64 fix61")
+                                    } else {
+                                        cons(true, s1)
+                                    }
+                                ))(),
+                                {
+                                    let s2 = xan_t18_mark_utd_elem(s1b, vid, vk);
+                                    let ar = xan_st_app(s2, "vec-make", sym("vec-make"), vec![nid, vid], rk);
+                                    let lr = xan_st_vlen(tail(ar), head(ar));
+                                    let s3 = xan_st_add_eq_int(tail(lr), xan_lin_sub(xan_lin_var(head(lr)), xan_lin_var(nid)));
+                                    xan_t18_eval_vec_make_brs(tail(brs), exp_k, genv, cons(vec![head(ar), rk, s3], acc))
+                                }
+                            )
+                        }
                     }
                 }
             )
@@ -1542,7 +1567,7 @@ pub fn xan_t18_eval_op(hd: Val, args: Val, alen: Val, env: Val, st: Val, genv: V
             } else {
                 None
             };
-            let ek = (if ref_k.is_none() { None } else { xan_t12_ref_k_base(ref_k) });
+            let ek = (if (!ref_k.is_none()) { xan_t12_ref_k_base(ref_k) } else { (if (pairp(exp_k) && al_eq(head(exp_k), sym("vec"))) { tail(exp_k) } else { None }) });
             xan_let_ok(
                 (ar(xan_vc_eval_args_typed(args, vec![sym("int"), ek], env, st, genv)))(),
                 xan_t18_eval_vec_make_brs(ar, exp_k, genv, None)

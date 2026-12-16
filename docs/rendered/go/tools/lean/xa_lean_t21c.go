@@ -1338,7 +1338,7 @@ func xalT21cTypedExpr(hd AlSym, args any, alen int64, vt any, tsigs any, tenv an
 	}
 }
 
-// Infer the vector kind of a simple expression during the standalone safety audit.
+// Infer the packed-vector kind of an expression during the standalone safety audit.
 // local
 func xalT21cAuditVecKind(e any, vt any) any {
 	if symbolp(e) {
@@ -1373,8 +1373,19 @@ func xalT21cAuditVecKind(e any, vt any) any {
 			alEq(h, alSym("f64-vec-from-list")) ||
 			alEq(h, alSym("f64-vec-set"))) {
 			return alSym("f64vec")
-		} else if (alTruthy(xalT21cVecxOpP(h)) && pairp(alTail(e))) {
+		} else if ((alEq(h, alSym("put")) || alTruthy(xalT21cVecxOpP(h))) && pairp(alTail(e))) {
 			return xalT21cAuditVecKind(alHead(alTail(e)), vt)
+		} else if (alEq(h, alSym("progn")) && pairp(alTail(e))) {
+			return xalT21cAuditVecKind(alHead(reverse(alTail(e))), vt)
+		} else if (alEq(h, alSym("if")) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) {
+			kt := xalT21cAuditVecKind(nth(2, e), vt)
+			if (!(kt == nil)) {
+				return kt
+			} else if pairp(alTail(alTail(alTail(e)))) {
+				return xalT21cAuditVecKind(nth(3, e), vt)
+			} else {
+				return nil
+			}
 		} else {
 			return nil
 		}

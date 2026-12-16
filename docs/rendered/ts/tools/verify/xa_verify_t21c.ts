@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 56 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -785,30 +785,60 @@ export function xanT21cVecxOpP(op: unknown): unknown {
 }
 
 /**
- * Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
- * Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+ * Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+ * Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+ * the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
  */
 // local
-function xanT21cVecFam(k: unknown, expK: unknown, op: unknown): unknown {
+function xanT21cVecFam(vid: unknown, k: unknown, st: unknown, expK: unknown, op: unknown, checkEmpty: unknown): unknown {
   if (al_eq(k, sym("i64vec"))) {
-    return cons(true, [sym("i64vec"), xanI64vecCap(), sym("i64vec"), sym("int"), null]);
+    return cons(true, [sym("i64vec"), xanI64vecCap(), sym("i64vec"), sym("int"), null, st]);
   } else if (al_eq(k, sym("i32vec"))) {
-    return cons(true, [sym("i32vec"), xanI32vecCap(), sym("i32vec"), sym("int"), null]);
+    return cons(true, [sym("i32vec"), xanI32vecCap(), sym("i32vec"), sym("int"), null, st]);
   } else if (al_eq(k, sym("u8vec"))) {
-    return cons(true, [sym("u8vec"), xanU8vecCap(), sym("u8vec"), sym("int"), null]);
+    return cons(true, [sym("u8vec"), xanU8vecCap(), sym("u8vec"), sym("int"), null, st]);
   } else if (al_eq(k, sym("f32vec"))) {
-    return cons(true, [sym("f32vec"), xanF32vecCap(), sym("f32vec"), sym("float"), null]);
+    return cons(true, [sym("f32vec"), xanF32vecCap(), sym("f32vec"), sym("float"), null, st]);
   } else if (al_eq(k, sym("f64vec"))) {
     return xanT21cC10(al_str(op), "f64-vec is an unmodelled float lane");
   } else if ((pairp(k) && al_eq(head(k), sym("vec")))) {
-    return cons(true, [sym("vec"), 33554432n, k, tail(k), xanT18RefContainerElemRef(k)]);
-  } else if ((al_truthy(xanTupleKindP(k)) && al_truthy(xanAllKindsEqualP(tail(k))))) {
+    return cons(true, [sym("vec"), 33554432n, k, tail(k), xanT18RefContainerElemRef(k), st]);
+  } else if ((al_truthy(xanTupleKindP(k)) && pairp(tail(k)) && al_truthy(xanAllKindsEqualP(tail(k))))) {
     const ek = head(tail(k));
-    return cons(true, [sym("vec"), 33554432n, cons(sym("vec"), ek), ek, null]);
+    return cons(true, [sym("vec"), 33554432n, cons(sym("vec"), ek), ek, null, st]);
   } else if ((al_eq(k, sym("vec")) && pairp(expK) && al_eq(head(expK), sym("vec")))) {
-    return cons(true, [sym("vec"), 33554432n, expK, tail(expK), xanT18RefContainerElemRef(expK)]);
+    if (al_truthy(checkEmpty)) {
+      const lr = xanStVlen(st, vid);
+      const pr = xanVcProveLe(
+        tail(lr),
+        xanLinVar(head(lr)),
+        (al_str(op) + " requires empty vec to promote unparameterized vec")
+      );
+      if (al_truthy(head(pr))) {
+        return cons(true, [sym("vec"), 33554432n, expK, tail(expK), xanT18RefContainerElemRef(expK), tail(pr)]);
+      } else {
+        return cons(null, (al_str(op) + " cannot promote non-empty unparameterized vec to " + al_str(expK)));
+      }
+    } else {
+      return cons(true, [sym("vec"), 33554432n, expK, tail(expK), xanT18RefContainerElemRef(expK), st]);
+    }
   } else {
     return cons(null, (al_str(op) + " requires a modelled vector family, got " + al_str(k)));
+  }
+}
+
+/** Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`. */
+// local
+function xanT21cCheckUnparamEmptyRes(op: unknown, vk: unknown, expK: unknown, st: unknown, resLenLin: unknown): unknown {
+  if (al_eq(vk, sym("vec"))) {
+    const pr = xanVcProveLe(st, resLenLin, (al_str(op) + " requires empty result to promote unparameterized vec"));
+    if (al_truthy(head(pr))) {
+      return pr;
+    } else {
+      return cons(null, (al_str(op) + " cannot promote non-empty unparameterized vec to " + al_str(expK)));
+    }
+  } else {
+    return cons(true, st);
   }
 }
 
@@ -822,7 +852,7 @@ function xanT21cVlenOf(st: unknown, vid: unknown, k: unknown): unknown {
 // local
 function xanT21cAppendOne(aId: unknown, bId: unknown, ka: unknown, kb: unknown, st: unknown, expK: unknown): unknown {
   return xanLetOk(
-    (fa(xanT21cVecFam(ka, expK, sym("vec-append"))))(fb(xanT21cVecFam(kb, expK, sym("vec-append")))),
+    (fa(xanT21cVecFam(aId, ka, st, expK, sym("vec-append"), true)))(fb(xanT21cVecFam(bId, kb, al_at(fa, 5n), expK, sym("vec-append"), true))),
     ((!(al_eq(al_at(fa, 0n), al_at(fb, 0n)))) ? cons(
       null,
       ("vec-append family mismatch: " + al_str(al_at(fa, 0n)) + " vs " + al_str(al_at(fb, 0n)))
@@ -832,7 +862,7 @@ function xanT21cAppendOne(aId: unknown, bId: unknown, ka: unknown, kb: unknown, 
     ) : (() => {
       const cap = al_at(fa, 1n);
       const rk = al_at(fa, 2n);
-      const la = xanT21cVlenOf(st, aId, ka);
+      const la = xanT21cVlenOf(al_at(fb, 5n), aId, ka);
       const lb = xanT21cVlenOf(tail(la), bId, kb);
       const sumLe = xanLinAdd(xanLinAdd(xanLinVar(head(la)), xanLinVar(head(lb))), xanLinConst((0n - cap)));
       return xanLetOk(
@@ -901,14 +931,14 @@ function xanT21cPushElemVc(st: unknown, fam: unknown, ek: unknown, refK: unknown
 // local
 function xanT21cPushOne(vId: unknown, xId: unknown, vk: unknown, xk: unknown, st: unknown, expK: unknown, genv: unknown): unknown {
   return xanLetOk(
-    (fv(xanT21cVecFam(vk, expK, sym("vec-push"))))(),
+    (fv(xanT21cVecFam(vId, vk, st, expK, sym("vec-push"), true)))(),
     (() => {
       const fam = al_at(fv, 0n);
       const cap = al_at(fv, 1n);
       const rk = al_at(fv, 2n);
       const ek = al_at(fv, 3n);
       const refK = al_at(fv, 4n);
-      const lv = xanT21cVlenOf(st, vId, vk);
+      const lv = xanT21cVlenOf(al_at(fv, 5n), vId, vk);
       const szLe = xanLinAdd(xanLinVar(head(lv)), xanLinConst((1n - cap)));
       return xanLetOk(
         (r1(xanVcProveLe(tail(lv), szLe, ("vec-push result length <= max-len (" + al_str(cap) + ")"))))(r2(xanT21cPushElemVc(r1, fam, ek, refK, xId, xk, genv))),
@@ -932,25 +962,27 @@ function xanT21cPushOne(vId: unknown, xId: unknown, vk: unknown, xk: unknown, st
 // local
 function xanT21cSubOne(vId: unknown, loId: unknown, hiId: unknown, vk: unknown, lok: unknown, hik: unknown, st: unknown, expK: unknown): unknown {
   return xanLetOk(
-    (fv(xanT21cVecFam(vk, expK, sym("vec-sub"))))(),
+    (fv(xanT21cVecFam(vId, vk, st, expK, sym("vec-sub"), null)))(),
     (
       (!(al_truthy(xanT21cIntKP(lok)) && al_truthy(xanT21cIntKP(hik))))
         ? cons(null, ("vec-sub requires int bounds, got " + al_str(lok) + " and " + al_str(hik)))
         : (() => {
           const fam = al_at(fv, 0n);
           const rk = al_at(fv, 2n);
-          const lv = xanT21cVlenOf(st, vId, vk);
+          const lv = xanT21cVlenOf(al_at(fv, 5n), vId, vk);
           const lid = head(lv);
+          const resLen = xanLinDiff(hiId, loId);
           return xanLetOk(
             (r1(xanVcProveLe(tail(lv), xanLinVarC(loId, -1n), "vec-sub lo >= 0")))(
               r2(xanVcProveLe(r1, xanLinDiff(loId, hiId), "vec-sub lo <= hi")),
-              r3(xanVcProveLe(r2, xanLinDiff(hiId, lid), "vec-sub hi <= len"))
+              r3(xanVcProveLe(r2, xanLinDiff(hiId, lid), "vec-sub hi <= len")),
+              r4(xanT21cCheckUnparamEmptyRes(sym("vec-sub"), vk, expK, r3, resLen))
             ),
             (() => {
-              const ar = xanStApp(r3, ("vsub:" + al_str(fam)), cons(sym("vsub"), fam), [vId, loId, hiId], rk);
+              const ar = xanStApp(r4, ("vsub:" + al_str(fam)), cons(sym("vsub"), fam), [vId, loId, hiId], rk);
               const nid = head(ar);
               const nlr = xanStVlen(tail(ar), nid);
-              const s4 = xanStAddEqInt(tail(nlr), xanLinSub(xanLinVar(head(nlr)), xanLinDiff(hiId, loId)));
+              const s4 = xanStAddEqInt(tail(nlr), xanLinSub(xanLinVar(head(nlr)), resLen));
               return cons(true, [nid, rk, s4]);
             })()
           );
@@ -963,22 +995,25 @@ function xanT21cSubOne(vId: unknown, loId: unknown, hiId: unknown, vk: unknown, 
 // local
 function xanT21cTakedropOne(op: unknown, vId: unknown, kId: unknown, vk: unknown, kk: unknown, st: unknown, expK: unknown): unknown {
   return xanLetOk(
-    (fv(xanT21cVecFam(vk, expK, op)))(),
+    (fv(xanT21cVecFam(vId, vk, st, expK, op, null)))(),
     (
       (!al_truthy(xanT21cIntKP(kk)))
         ? cons(null, (al_str(op) + " requires int count, got " + al_str(kk)))
         : (() => {
           const fam = al_at(fv, 0n);
           const rk = al_at(fv, 2n);
-          const lv = xanT21cVlenOf(st, vId, vk);
+          const lv = xanT21cVlenOf(al_at(fv, 5n), vId, vk);
           const lid = head(lv);
+          const lenRhs = (al_eq(op, sym("vec-take")) ? xanLinVar(kId) : xanLinDiff(lid, kId));
           return xanLetOk(
-            (r1(xanVcProveLe(tail(lv), xanLinVarC(kId, -1n), (al_str(op) + " k >= 0"))))(r2(xanVcProveLe(r1, xanLinDiff(kId, lid), (al_str(op) + " k <= len")))),
+            (r1(xanVcProveLe(tail(lv), xanLinVarC(kId, -1n), (al_str(op) + " k >= 0"))))(
+              r2(xanVcProveLe(r1, xanLinDiff(kId, lid), (al_str(op) + " k <= len"))),
+              r3(xanT21cCheckUnparamEmptyRes(op, vk, expK, r2, lenRhs))
+            ),
             (() => {
-              const ar = xanStApp(r2, (al_str(op) + ":" + al_str(fam)), cons(op, fam), [vId, kId], rk);
+              const ar = xanStApp(r3, (al_str(op) + ":" + al_str(fam)), cons(op, fam), [vId, kId], rk);
               const nid = head(ar);
               const nlr = xanStVlen(tail(ar), nid);
-              const lenRhs = (al_eq(op, sym("vec-take")) ? xanLinVar(kId) : xanLinDiff(lid, kId));
               const s3 = xanStAddEqInt(tail(nlr), xanLinSub(xanLinVar(head(nlr)), lenRhs));
               return cons(true, [nid, rk, s3]);
             })()
@@ -992,22 +1027,20 @@ function xanT21cTakedropOne(op: unknown, vId: unknown, kId: unknown, vk: unknown
 // local
 function xanT21cTailOne(vId: unknown, vk: unknown, st: unknown, expK: unknown): unknown {
   return xanLetOk(
-    (fv(xanT21cVecFam(vk, expK, sym("vec-tail"))))(),
+    (fv(xanT21cVecFam(vId, vk, st, expK, sym("vec-tail"), null)))(),
     (() => {
       const fam = al_at(fv, 0n);
       const rk = al_at(fv, 2n);
-      const lv = xanT21cVlenOf(st, vId, vk);
+      const lv = xanT21cVlenOf(al_at(fv, 5n), vId, vk);
       const lid = head(lv);
+      const resLen = xanLinAdd(xanLinVar(lid), xanLinConst(-1n));
       return xanLetOk(
-        (r1(xanVcProveLe(tail(lv), xanLinAdd(xanLinVarC(lid, -1n), xanLinConst(1n)), "vec-tail len >= 1")))(),
+        (r1(xanVcProveLe(tail(lv), xanLinAdd(xanLinVarC(lid, -1n), xanLinConst(1n)), "vec-tail len >= 1")))(r2(xanT21cCheckUnparamEmptyRes(sym("vec-tail"), vk, expK, r1, resLen))),
         (() => {
-          const ar = xanStApp(r1, ("vtail:" + al_str(fam)), cons(sym("vtail"), fam), [vId], rk);
+          const ar = xanStApp(r2, ("vtail:" + al_str(fam)), cons(sym("vtail"), fam), [vId], rk);
           const nid = head(ar);
           const nlr = xanStVlen(tail(ar), nid);
-          const s2 = xanStAddEqInt(
-            tail(nlr),
-            xanLinSub(xanLinVar(head(nlr)), xanLinAdd(xanLinVar(lid), xanLinConst(-1n)))
-          );
+          const s2 = xanStAddEqInt(tail(nlr), xanLinSub(xanLinVar(head(nlr)), resLen));
           return cons(true, [nid, rk, s2]);
         })()
       );

@@ -1272,7 +1272,8 @@ xaf_collect_imports_pass2_in(Items, Mmods, Bmap, InMod) ->
 xaf_collect_imports_pass2(Items, Mmods, Bmap) ->
     xaf_collect_imports_pass2_in(Items, Mmods, Bmap, nil).
 
-%% Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+%% Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+%% resolution), and nominal `struct`/`data` declarations in one scope.
 xaf_collect_scope_types(Items, Owner, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> Acc;
@@ -1282,7 +1283,10 @@ xaf_collect_scope_types(Items, Owner, Acc) ->
                 true ->
                     Xs = al_at(Nd, 1),
                     Hn = xaf_sym_low(xaf_item_node(al_car(Xs))),
-                    case ((Hn =:= "type") andalso (xaf_list_len(Xs) =:= 3)) of
+                    case (((Hn =:= "type") andalso (xaf_list_len(Xs) =:= 3)) orelse
+                        (((Hn =:= "newtype") orelse (Hn =:= "macros/newtype")) andalso
+                            (xaf_list_len(Xs) >= 3) andalso
+                            (xaf_list_len(Xs) =< 4))) of
                         true -> HdrNd = xaf_item_node(al_car(al_cdr(Xs))),
                         Tname = xaf_type_hdr_name(HdrNd),
                         xaf_collect_scope_types(
@@ -1293,7 +1297,7 @@ xaf_collect_scope_types(Items, Owner, Acc) ->
                                 false -> al_put(Acc, Tname, al_vec([xaf_type_hdr_tparams(HdrNd), xaf_item_node(al_nth(2, Xs)), Owner, Tname]))
                             end
                         );
-                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "newtype")) andalso
+                        false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) andalso
                             al_pairp(al_cdr(Xs))) of
                             true -> HdrNd_1 = xaf_item_node(al_car(al_cdr(Xs))),
                             Sname = xaf_type_hdr_name(HdrNd_1),
@@ -1497,6 +1501,7 @@ xaf_collect_evars_items(Items, Acc) ->
                                     (Hn =:= "defstruct") orelse
                                     (Hn =:= "data") orelse
                                     (Hn =:= "newtype") orelse
+                                    (Hn =:= "macros/newtype") orelse
                                     (Hn =:= "def") orelse
                                     (Hn =:= "def-") orelse
                                     (Hn =:= "defun") orelse

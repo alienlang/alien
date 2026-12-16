@@ -97,6 +97,11 @@ func xanStT21cGood() any {
 		"(def c5 ((a (i64-vec (+ 2 3)))) -> i64 (ensures (= result 5)) (i64-vec-len a))",
 		"(def (lin2 M N) ((a (i64-vec M)) (b (i64-vec N)) (c (i64-vec (+ (* 2 M) N)))) -> i64 (ensures (= result (+ (* 2 (i64-vec-len a)) (i64-vec-len b)))) (i64-vec-len c))",
 		"(def (my-tail N) ((v (i64-vec N))) -> (i64-vec (- N 1)) (vec-tail v)) (def use-tail ((v (i64-vec 4))) -> i64 (ensures (= result 3)) (i64-vec-len (my-tail v)))",
+		alCat(port, " (def take0 ((v vec)) -> (vec Port) (vec-take v 0))"),
+		alCat(port, " (def sub0 ((v vec)) -> (vec Port) (vec-sub v 0 0))"),
+		alCat(port, " (def drop-all ((v vec)) -> (vec Port) (vec-drop v (vec-len v)))"),
+		alCat(port, " (def tail1 ((v vec)) -> (vec Port) (requires (= (vec-len v) 1)) (vec-tail v))"),
+		alCat(port, " (def push0 ((v vec)) -> (vec Port) (requires (= (vec-len v) 0)) (vec-push v 80))"),
 	}
 }
 
@@ -128,6 +133,14 @@ func xanStT21cBadDefinedness() any {
 		alCons("(def bad ((v (i64-vec 0))) -> i64 (i64-vec-len (vec-tail v)))", "vec-tail len >= 1"),
 		alCons("(def (my-tail N) ((v (i64-vec N))) -> (i64-vec (- N 1)) (vec-tail v)) (def bad ((v (i64-vec 0))) -> i64 (i64-vec-len (my-tail v)))", "requires"),
 		alCons("(def (bad N) ((v (i64-vec N))) -> (i64-vec (+ N 2)) (requires (< (i64-vec-len v) 33554432)) (vec-push v 1))", "ensures"),
+		alCons(alCat(port, " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (vec-tail v))"), "cannot promote non-empty unparameterized vec"),
+		alCons(alCat(port, " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 1)) (vec-take v 1))"), "cannot promote non-empty unparameterized vec"),
+		alCons(alCat(port, " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (vec-drop v 1))"), "cannot promote non-empty unparameterized vec"),
+		alCons(alCat(port, " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (vec-sub v 0 1))"), "cannot promote non-empty unparameterized vec"),
+		alCons(alCat(port, " (def bad ((v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (let ((w (vec-tail v))) w))"), "requires a modelled vector family"),
+		alCons(alCat(port, " (def bad ((c bool) (v vec)) -> (vec Port) (requires (>= (vec-len v) 2)) (if c (vec-tail v) (vec 80)))"), "cannot promote non-empty unparameterized vec"),
+		alCons(alCat(port, " (def bad ((v vec) (p (vec Port))) -> (vec Port) (requires (<= (+ (vec-len v) (vec-len p)) 100)) (vec-append v p))"), "cannot promote non-empty unparameterized vec"),
+		alCons("(def bad ((v vec)) -> (vec i64) (requires (< (vec-len v) 10)) (vec-push v 1))", "cannot promote non-empty unparameterized vec"),
 	}
 }
 

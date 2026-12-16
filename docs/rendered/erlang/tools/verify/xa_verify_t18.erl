@@ -670,16 +670,37 @@ xan_t18_eval_vec_make_brs(Brs, ExpK, Genv, Acc) ->
                                     end
                                 );
                             false ->
-                                Ek = case ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= vec)) of
+                                HasExp = ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= vec)),
+                                Ek = case al_truthy(HasExp) of
                                     true -> al_cdr(ExpK);
                                     false -> xan_strip_utd(Vk)
                                 end,
                                 Rk = al_cons(vec, Ek),
-                                S2 = xan_t18_mark_utd_elem(s1, Vid, Vk),
-                                Ar_1 = xan_st_app(S2, "vec-make", 'vec-make', [Nid, Vid], Rk),
-                                Lr_1 = xan_st_vlen(al_cdr(Ar_1), al_car(Ar_1)),
-                                S3_1 = xan_st_add_eq_int(al_cdr(Lr_1), xan_lin_sub(xan_lin_var(al_car(Lr_1)), xan_lin_var(Nid))),
-                                xan_t18_eval_vec_make_brs(al_cdr(Brs), ExpK, Genv, al_cons(al_vec([al_car(Ar_1), Rk, S3_1]), Acc))
+                                case (al_truthy(HasExp) andalso (not al_truthy(xan_kind_guard_compat_p(Vk, Ek, true)))) of
+                                    true -> al_cons(nil, ("vec-make element type mismatch: expected " ++ al_str(Ek) ++ ", got " ++ al_str(Vk)));
+                                    false ->
+                                        xan_let_ok(
+                                            (s1b(
+                                                case (((Vk =:= int) andalso
+                                                        ((not al_truthy(HasExp)) orelse
+                                                            (Ek =:= int) orelse
+                                                            al_truthy(xan_kind_opt_or_union_has_int_p(Ek)))) orelse
+                                                    ((Vk =:= exint) andalso
+                                                        al_truthy(HasExp) andalso
+                                                        ((Ek =:= int) orelse al_truthy(xan_kind_opt_or_union_has_int_p(Ek))))) of
+                                                    true -> xan_vc_prove_range(s1, Vid, xan_fx_min(), xan_fx_max(), "vec-make i64 fix61");
+                                                    false -> al_cons(true, s1)
+                                                end
+                                            ))(),
+                                            begin
+                                                S2 = xan_t18_mark_utd_elem(s1b, Vid, Vk),
+                                                Ar_1 = xan_st_app(S2, "vec-make", 'vec-make', [Nid, Vid], Rk),
+                                                Lr_1 = xan_st_vlen(al_cdr(Ar_1), al_car(Ar_1)),
+                                                S3_1 = xan_st_add_eq_int(al_cdr(Lr_1), xan_lin_sub(xan_lin_var(al_car(Lr_1)), xan_lin_var(Nid))),
+                                                xan_t18_eval_vec_make_brs(al_cdr(Brs), ExpK, Genv, al_cons(al_vec([al_car(Ar_1), Rk, S3_1]), Acc))
+                                            end
+                                        )
+                                end
                         end
                     )
             end
@@ -1552,9 +1573,12 @@ xan_t18_eval_op(Hd, Args, Alen, Env, St, Genv, ExpK) ->
                         true -> xan_t18_ref_container_elem_ref(ExpK);
                         false -> nil
                     end,
-                    Ek = case (RefK =:= nil orelse RefK =:= []) of
-                        true -> nil;
-                        false -> xan_t12_ref_k_base(RefK)
+                    Ek = case (not (RefK =:= nil orelse RefK =:= [])) of
+                        true -> xan_t12_ref_k_base(RefK);
+                        false -> case ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= vec)) of
+                            true -> al_cdr(ExpK);
+                            false -> nil
+                        end
                     end,
                     xan_let_ok(
                         (ar(xan_vc_eval_args_typed(Args, [int, Ek], Env, St, Genv)))(),

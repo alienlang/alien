@@ -1426,7 +1426,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
         const auto sn = xaf_type_hdr_name(hdr_nd);
         const auto t2 = al_if(al_is_null(sn), [&]() { return topdefs; }, [&]() { return xaf_add_struct_form_defs(sn, hdr_nd, al_tail(al_tail(xs)), topdefs); });
         return xaf_collect_scope_defs(al_tail(items), t2, mcnts);
-      } else if (al_equal(hn, "newtype") && al_is_pair(al_tail(xs))) {
+      } else if ((al_equal(hn, "newtype") || al_equal(hn, "macros/newtype")) && al_is_pair(al_tail(xs))) {
         const auto sn = xaf_type_hdr_name(xaf_item_node(al_head(al_tail(xs))));
         const auto t2 = al_if(al_is_null(sn), [&]() { return topdefs; }, [&]() { return xaf_t21a_add_newtype_defs(sn, al_tail(al_tail(xs)), topdefs); });
         return xaf_collect_scope_defs(al_tail(items), t2, mcnts);

@@ -3965,7 +3965,8 @@ function xalVecKnownLenRange(vexpr, vt) {
       } else if ((((al_eq(hd, sym("i64-vec-set")) ||
             al_eq(hd, sym("i32-vec-set")) ||
             al_eq(hd, sym("u8-vec-set")) ||
-            al_eq(hd, sym("f32-vec-set"))) &&
+            al_eq(hd, sym("f32-vec-set")) ||
+            al_eq(hd, sym("put"))) &&
           (alen === 4n)) ||
         (al_eq(hd, sym("f32-vec-scale")) && (alen === 3n)))) {
         return xalVecKnownLenRange(nth(1n, vexpr), vt);
@@ -4083,12 +4084,22 @@ function xalVecSameLenP(va, vb, vt) {
 
 /** Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable. */
 function xalVtBindI64vecInfoIn(vt, sym_2, valExpr, evVt, boundSet) {
+  const vk = xalT21cAuditVecKind(valExpr, evVt);
+  const vt0 = (
+    (al_eq(vk, sym("i64vec")) ||
+      al_eq(vk, sym("i32vec")) ||
+      al_eq(vk, sym("u8vec")) ||
+      al_eq(vk, sym("f32vec")) ||
+      al_eq(vk, sym("f64vec")))
+      ? mapPut(vt, sym_2, vk)
+      : vt
+  );
   const rg = xalVecKnownLenRange(valExpr, evVt);
   const ml = head(rg);
   const ex = tail(rg);
   const bs = xalVecBaseSym(valExpr, evVt);
   const lsym = xalVecExprLenSym(valExpr, evVt);
-  const vt1 = ((ml > 0n) ? xalVtMarkVlenMin(vt, sym_2, ml) : vt);
+  const vt1 = ((ml > 0n) ? xalVtMarkVlenMin(vt0, sym_2, ml) : vt0);
   const vt2 = ((!(ex === null)) ? xalVtMarkVlenExact(vt1, sym_2, ex) : vt1);
   const vt3 = (
     ((!(bs === null)) && (!(al_eq(bs, sym_2))) && ((boundSet === null) || (!boundSet.has(bs))))

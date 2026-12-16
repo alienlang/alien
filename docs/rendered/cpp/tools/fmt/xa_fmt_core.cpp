@@ -2720,7 +2720,8 @@ template <typename A = AlVal>
   return xaf_collect_imports_pass2_in(items, mmods, bmap, false);
 }
 
-/// Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+/// Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+/// resolution), and nominal `struct`/`data` declarations in one scope.
 [[nodiscard]] AlVal xaf_collect_scope_types(auto items, auto owner, auto acc) {
   if (al_is_null(items)) {
     return acc;
@@ -2729,7 +2730,10 @@ template <typename A = AlVal>
     if (al_eq(al_at_c<0>(nd), al_sym("list")) && al_is_pair(al_at_c<1>(nd))) {
       const auto xs = al_at_c<1>(nd);
       const auto hn = xaf_sym_low(xaf_item_node(al_head(xs)));
-      if (al_equal(hn, "type") && (xaf_list_len(xs) == int64_t{3})) {
+      if ((al_equal(hn, "type") && (xaf_list_len(xs) == int64_t{3})) ||
+        ((al_equal(hn, "newtype") || al_equal(hn, "macros/newtype")) &&
+          (xaf_list_len(xs) >= int64_t{3}) &&
+          (xaf_list_len(xs) <= int64_t{4}))) {
         const auto hdr_nd = xaf_item_node(al_head(al_tail(xs)));
         const auto tname = xaf_type_hdr_name(hdr_nd);
         return xaf_collect_scope_types(
@@ -2748,10 +2752,7 @@ template <typename A = AlVal>
             }
           }()
         );
-      } else if ((al_equal(hn, "struct") ||
-          al_equal(hn, "defstruct") ||
-          al_equal(hn, "data") ||
-          al_equal(hn, "newtype")) &&
+      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data")) &&
         al_is_pair(al_tail(xs))) {
         const auto hdr_nd = xaf_item_node(al_head(al_tail(xs)));
         const auto sname = xaf_type_hdr_name(hdr_nd);
@@ -2965,6 +2966,7 @@ template <typename A = AlVal>
           al_equal(hn, "defstruct") ||
           al_equal(hn, "data") ||
           al_equal(hn, "newtype") ||
+          al_equal(hn, "macros/newtype") ||
           al_equal(hn, "def") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun") ||
