@@ -2408,6 +2408,31 @@
          "\"c11_model\":{\"model_and_proofs_lean_loc\":" (str c-loc) ",\"total_hypotheses_7_theorems\":" (str c-hyp) "}},"
          "\"static_verification_surface\":" surf "}")))
 
+;; Skips ASCII whitespace starting at i in txt.
+(def- skip-json-ws ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((c (at txt i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+    (skip-json-ws txt (fx+ i 1) n)
+    i))
+
+;; Advances past a JSON numeric token (digits, signs, decimal point, exponent) starting at i in txt.
+(def- skip-json-num ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((c (at txt i)))
+             (or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46) (fx= c 69) (fx= c 101))))
+    (skip-json-num txt (fx+ i 1) n)
+    i))
+
+;; Replaces the numeric value of the first occurrence of key in JSON text txt with repl (empty string if missing).
+(def- replace-first-json-num ((txt str) (key str) (repl str)) -> str
+  (let* ((needle (cat "\"" key "\":"))
+         (pos (s/index-of txt needle)))
+    (if (fx< pos 0)
+      ""
+      (let* ((n (len txt))
+             (v0 (skip-json-ws txt (fx+ pos (len needle)) n))
+             (v1 (skip-json-num txt v0 n)))
+        (if (fx<= v1 v0) "" (cat (sub txt 0 v0) repl (sub txt v1 n)))))))
+
 ;; Verify gen_stdlib_verif_charts CLI/validation/vmax hardening and update-bench-docs partial stdlib/verif fail-closed checks.
 (def- run-stdlib-verif-chart-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
   (let* ((gen (list alien-run "--lib-dir" "lib" "bench/gen_stdlib_verif_charts.aln"))
@@ -2446,7 +2471,9 @@
          (r-pchk (sh/exec-env env-base (append gen (list "--root" d "--check")) ""))
          (lean-svg (read-file (sh/path-join d "docs/assets/bench/lang-verif-lean-light.svg")))
          (haz-svg (read-file (sh/path-join d "docs/assets/bench/lang-verif-hazards-light.svg")))
-         (_wbig (write-file sp (s/replace-all (read-file "bench/stdlib_summary.json") "\"suite_geomean\": 1.457" "\"suite_geomean\": 1.0e20")))
+         (sp-orig (read-file "bench/stdlib_summary.json"))
+         (sp-big (replace-first-json-num sp-orig "suite_geomean" "1.0e20"))
+         (_wbig (write-file sp sp-big))
          (r-big (sh/exec-env env-base (append gen (list "--root" d)) ""))
          (_fifo (sh/exec-cmd (list "/bin/sh" "-c" "rm -f \"$1\" && mkfifo \"$1\"" "sh" sp) ""))
          (r-fifo (sh/exec-env env-base (append gen (list "--root" d)) ""))
@@ -2478,6 +2505,7 @@
                        (fx= (at r-bi1 0) 1) (s/contains (at r-bi1 2) "non-integer hazard count: mut_bindings") (not (s/contains (at r-bi1 2) "LispError"))
                        (fx= (at r-bi2 0) 1) (s/contains (at r-bi2 2) "non-integer hazard count: mut_bindings") (not (s/contains (at r-bi2 2) "LispError"))
                        (fx= (at r-ovh 0) 1) (s/contains (at r-ovh 2) "oversized hazard count: mut_bindings") (not (s/contains (at r-ovh 2) "LispError"))
+                       (fx> (len sp-big) 0) (not (equal sp-big sp-orig))
                        (fx= (at r-big 0) 1) (s/contains (at r-big 2) "invalid numeric field: suite_geomean") (not (s/contains (at r-big 2) "LispError"))
                        (fx= (at r-fifo 0) 1) (not (s/contains (at r-fifo 2) "LispError"))
                        (fx= (at r-prop 0) 0) (fx= (at r-pchk 0) 0)
