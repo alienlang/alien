@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2622,75 +2622,81 @@ function xaAirOptHMvNoHeavyP(blocks: unknown, b: bigint, nb: bigint): boolean {
   }
 }
 
-/**
- * Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
- * (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
- * impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
- */
+/** Core body of `xa-air-opt-h-inline-callee-ok-p` shared by single-candidate and pre-packed batched callers. */
+// local
+function xaAirOptHInlineCalleeOkCore(fn: unknown, dkFn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const valtbl = xaAirFnValtbl(fn);
+  const nrets = xaListLen(xaAirFnRets(fn));
+  const pureP = al_equal(xaAirFnCaps(fn), 0n);
+  const compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
+  const sizeP = (al_truthy(compactP) ? compactP : xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size"));
+  const mvFast = (al_truthy(pureP) ? ((nrets > 1n) ? xaAirOptHMvNoHeavyP(blocks, 0n, nb) : null) : null);
+  const maxInsts = (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? ((nrets > 1n) ? (al_truthy(mvFast) ? 96n : 64n) : 720n) : ((nrets > 1n) ? 160n : 180n))));
+  if ((nb === 1n)) {
+    const blk0 = al_vec_ref(blocks, 0n);
+    const insts = xaAirBlkInsts(blk0);
+    const term = xaAirBlkTerm(blk0);
+    return (
+      (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler"))))
+        ? (
+          (al_len(insts) <= (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? 120n : 40n))))
+            ? (
+              al_truthy(xaAirOptHInlineTermOkP(term, nrets, dkFn, null, xaAirFnName(fn)))
+                ? (
+                  (xaListLen(xaAirBlkParams(blk0)) === xaListLen(xaAirFnParams(fn)))
+                    ? (
+                      al_truthy(xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl))
+                        ? xaAirOptHInlineInstsOkP(insts, 0n, al_len(insts), valtbl, dkFn, null, xaAirFnName(fn))
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
+    (nb >= 2n) &&
+    (nrets <= 4n) &&
+    al_truthy((al_truthy(compactP) ? al_bool((nb <= 3n)) : (al_truthy(pureP) ? al_bool((nb <= ((nrets > 1n) ? (al_truthy(mvFast) ? 28n : 12n) : 360n))) : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))))))) {
+    const blk0 = al_vec_ref(blocks, 0n);
+    const blkidx = xaAirFnBlkidx(fn);
+    return (
+      (xaListLen(xaAirBlkParams(blk0)) === xaListLen(xaAirFnParams(fn)))
+        ? (
+          al_truthy(xaAirOptHInlineMultiBlksOkP(blocks, 0n, nb, nrets, valtbl, blkidx, dkFn, 0n, 0n, maxInsts, xaAirFnName(fn)))
+            ? xaAirOptHInlineAcyclicP(blocks, blkidx)
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Classifies a single inline candidate directly without allocating a 6-slot `dk-pack` vector. */
 export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unknown {
   if (al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) {
     return null;
   } else {
-    const blocks = xaAirFnBlocks(fn);
-    const nb = al_len(blocks);
-    const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
-    const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
-    const sizeP = (al_truthy(compactP) ? compactP : xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size"));
-    const mvFast = (al_truthy(pureP) ? ((nrets > 1n) ? xaAirOptHMvNoHeavyP(blocks, 0n, nb) : null) : null);
-    const maxInsts = (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? ((nrets > 1n) ? (al_truthy(mvFast) ? 96n : 64n) : 720n) : ((nrets > 1n) ? 160n : 180n))));
-    const dkFn = (() => {
-      const d0 = xaAirOptSroaInlKinds(fn, dataKinds);
-      if ((nrets > 1n)) {
-        return mapPut(d0, sym("mv-rt"), true);
-      } else {
-        return d0;
-      }
-    })();
-    if ((nb === 1n)) {
-      const blk0 = al_vec_ref(blocks, 0n);
-      const insts = xaAirBlkInsts(blk0);
-      const term = xaAirBlkTerm(blk0);
-      return (
-        (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler"))))
-          ? (
-            (al_len(insts) <= (al_truthy(compactP) ? 10n : (al_truthy(sizeP) ? 12n : (al_truthy(pureP) ? 120n : 40n))))
-              ? (
-                al_truthy(xaAirOptHInlineTermOkP(term, nrets, dkFn, null, xaAirFnName(fn)))
-                  ? (
-                    (xaListLen(xaAirBlkParams(blk0)) === xaListLen(xaAirFnParams(fn)))
-                      ? (
-                        al_truthy(xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl))
-                          ? xaAirOptHInlineInstsOkP(insts, 0n, al_len(insts), valtbl, dkFn, null, xaAirFnName(fn))
-                          : null
-                      )
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      );
-    } else if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
-      (nb >= 2n) &&
-      (nrets <= 4n) &&
-      al_truthy((al_truthy(compactP) ? al_bool((nb <= 3n)) : (al_truthy(pureP) ? al_bool((nb <= ((nrets > 1n) ? (al_truthy(mvFast) ? 28n : 12n) : 360n))) : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))))))) {
-      const blk0 = al_vec_ref(blocks, 0n);
-      const blkidx = xaAirFnBlkidx(fn);
-      return (
-        (xaListLen(xaAirBlkParams(blk0)) === xaListLen(xaAirFnParams(fn)))
-          ? (
-            al_truthy(xaAirOptHInlineMultiBlksOkP(blocks, 0n, nb, nrets, valtbl, blkidx, dkFn, 0n, 0n, maxInsts, xaAirFnName(fn)))
-              ? xaAirOptHInlineAcyclicP(blocks, blkidx)
-              : null
-          )
-          : null
-      );
-    } else {
-      return null;
-    }
+    const d0 = xaAirOptSroaInlKinds(fn, dataKinds);
+    const dkFn = ((nrets > 1n) ? mapPut(d0, sym("mv-rt"), true) : d0);
+    return xaAirOptHInlineCalleeOkCore(fn, dkFn);
+  }
+}
+
+/** Packed-`dk-pack` twin of `xa-air-opt-h-inline-callee-ok-p` avoiding per-function `data-kinds` HAMT path copies. */
+export function xaAirOptHInlineCalleeOkPackP(fn: unknown, dkPack: unknown): unknown {
+  if (al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) {
+    return null;
+  } else {
+    return xaAirOptHInlineCalleeOkCore(fn, xaAirOptSroaInlKindsFast(fn, dkPack, al_bool((xaListLen(xaAirFnRets(fn)) > 1n))));
   }
 }
 
@@ -2739,26 +2745,40 @@ function xaAirOptHInlineTcRetsMatchP(blocks: unknown, b: unknown, nb: unknown, f
   }
 }
 
-/** Accumulates inline-eligible module callees whose tailcalls match their own return signature. */
-export function xaAirOptHInlineBuildCandsLoop(fns: unknown, dataKinds: unknown, retsMap: unknown, acc: unknown): unknown {
+/** Internal loop accumulating inline-eligible callees using a pre-computed `dk-pack` vector. */
+// local
+function xaAirOptHInlineBuildCandsPackLoop(fns: unknown, dkPack: unknown, retsMap: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
     const fn = head(fns);
     const blks = xaAirFnBlocks(fn);
     const ok = (
-      al_truthy(xaAirOptHInlineCalleeOkP(fn, dataKinds))
+      al_truthy(xaAirOptHInlineCalleeOkPackP(fn, dkPack))
         ? xaAirOptHInlineTcRetsMatchP(blks, 0n, al_len(blks), xaAirFnRets(fn), retsMap)
         : null
     );
     const nacc = (al_truthy(ok) ? mapPut(acc, xaAirFnName(fn), fn) : acc);
-    return xaAirOptHInlineBuildCandsLoop(tail(fns), dataKinds, retsMap, nacc);
+    return xaAirOptHInlineBuildCandsPackLoop(tail(fns), dkPack, retsMap, nacc);
+  }
+}
+
+/** Accumulates inline-eligible module callees whose tailcalls match their own return signature. */
+export function xaAirOptHInlineBuildCandsLoop(fns: unknown, dataKinds: unknown, retsMap: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirOptHInlineBuildCandsPackLoop(fns, xaAirOptSroaInlKindsPack(dataKinds), retsMap, acc);
   }
 }
 
 /** Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map. */
 export function xaAirOptHInlineBuildCands(fns: unknown, dataKinds: unknown, acc: unknown): unknown {
-  return xaAirOptHInlineBuildCandsLoop(fns, dataKinds, xaAirOptHInlineBuildRetsMap(fns, new Map()), acc);
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAirOptHInlineBuildCandsPackLoop(fns, xaAirOptSroaInlKindsPack(dataKinds), xaAirOptHInlineBuildRetsMap(fns, new Map()), acc);
+  }
 }
 
 /** Verifies that call-site argument count and SSA types exactly match the callee's entry parameters. */
@@ -4207,7 +4227,7 @@ export function xaAirOptHKnownCloLocal(funcs: unknown): unknown {
 
 /** Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round. */
 // local
-function xaAirOptHInlineMvCands(fns: unknown, dataKinds: unknown, retsMap: unknown, acc: unknown): unknown {
+function xaAirOptHInlineMvCands(fns: unknown, dkPack: unknown, retsMap: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return acc;
   } else {
@@ -4219,7 +4239,7 @@ function xaAirOptHInlineMvCands(fns: unknown, dataKinds: unknown, retsMap: unkno
         ? (
           (nr <= 4n)
             ? (
-              al_truthy(xaAirOptHInlineCalleeOkP(fn, dataKinds))
+              al_truthy(xaAirOptHInlineCalleeOkPackP(fn, dkPack))
                 ? xaAirOptHInlineTcRetsMatchP(blks, 0n, al_len(blks), xaAirFnRets(fn), retsMap)
                 : null
             )
@@ -4227,7 +4247,7 @@ function xaAirOptHInlineMvCands(fns: unknown, dataKinds: unknown, retsMap: unkno
         )
         : null
     );
-    return xaAirOptHInlineMvCands(tail(fns), dataKinds, retsMap, (al_truthy(ok) ? mapPut(acc, xaAirFnName(fn), fn) : acc));
+    return xaAirOptHInlineMvCands(tail(fns), dkPack, retsMap, (al_truthy(ok) ? mapPut(acc, xaAirFnName(fn), fn) : acc));
   }
 }
 
@@ -4242,7 +4262,7 @@ function xaAirOptHInlineMvPostFns(funcs: unknown, dataKinds: unknown): unknown {
   } else {
     const dk = mapPut(dataKinds, sym("keep-frames"), true);
     const retsMap = xaAirOptHInlineBuildRetsMap(funcs, new Map());
-    const candMap = xaAirOptHInlineMvCands(funcs, dk, retsMap, new Map());
+    const candMap = xaAirOptHInlineMvCands(funcs, xaAirOptSroaInlKindsPack(dk), retsMap, new Map());
     if ((al_len(candMap) === 0n)) {
       return funcs;
     } else {

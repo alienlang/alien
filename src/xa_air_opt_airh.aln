@@ -1631,18 +1631,14 @@
       (and (xa-air-opt-h-mv-no-heavy-insts-p is 0 (vec-len is))
            (xa-air-opt-h-mv-no-heavy-p blocks (fx+ b 1) nb)))))
 
-;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. Pure
-;; (`caps == 0`) fast multi-value (`2..4` returns) DAGs get `<= 96` insts / `<= 28` blocks (other pure MV: `64` / `12`;
-;; impure MV: `160` / `28`), keeping `--opt-size`, `--wasm-compact`, and code size tightly bounded.
-(def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
-  (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn) nil
-    (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (valtbl (xa-air-fn-valtbl fn))
-           (nrets (xa-list-len (xa-air-fn-rets fn))) (pure-p (equal (xa-air-fn-caps fn) 0))
-           (compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
-           (size-p (or compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")))
-           (mv-fast (and pure-p (fx> nrets 1) (xa-air-opt-h-mv-no-heavy-p blocks 0 nb)))
-           (max-insts (cond (compact-p 10) (size-p 12) (pure-p (if (fx> nrets 1) (if mv-fast 96 64) 720)) ((fx> nrets 1) 160) (t 180)))
-           (dk-fn (let ((d0 (xa-air-opt-sroa-inl-kinds fn data-kinds))) (if (fx> nrets 1) (put d0 'mv-rt t) d0))))
+;; Core body of `xa-air-opt-h-inline-callee-ok-p` shared by single-candidate and pre-packed batched callers.
+(def- xa-air-opt-h-inline-callee-ok-core (fn dk-fn)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (valtbl (xa-air-fn-valtbl fn))
+         (nrets (xa-list-len (xa-air-fn-rets fn))) (pure-p (equal (xa-air-fn-caps fn) 0))
+         (compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
+         (size-p (or compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")))
+         (mv-fast (and pure-p (fx> nrets 1) (xa-air-opt-h-mv-no-heavy-p blocks 0 nb)))
+         (max-insts (cond (compact-p 10) (size-p 12) (pure-p (if (fx> nrets 1) (if mv-fast 96 64) 720)) ((fx> nrets 1) 160) (t 180))))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0)) (insts (xa-air-blk-insts blk0)) (term (xa-air-blk-term blk0)))
@@ -1659,7 +1655,21 @@
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx dk-fn 0 0 max-insts (xa-air-fn-name fn))
                 (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
-        (t nil)))))
+        (t nil))))
+
+;; Classifies a single inline candidate directly without allocating a 6-slot `dk-pack` vector.
+(def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
+  (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn) nil
+    (let* ((nrets (xa-list-len (xa-air-fn-rets fn)))
+           (d0 (xa-air-opt-sroa-inl-kinds fn data-kinds))
+           (dk-fn (if (fx> nrets 1) (put d0 'mv-rt t) d0)))
+      (xa-air-opt-h-inline-callee-ok-core fn dk-fn))))
+
+;; Packed-`dk-pack` twin of `xa-air-opt-h-inline-callee-ok-p` avoiding per-function `data-kinds` HAMT path copies.
+(def xa-air-opt-h-inline-callee-ok-pack-p (fn dk-pack)
+  (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn) nil
+    (xa-air-opt-h-inline-callee-ok-core fn
+      (xa-air-opt-sroa-inl-kinds-fast fn dk-pack (fx> (xa-list-len (xa-air-fn-rets fn)) 1)))))
 
 ;; Indexes each module function name to its declared AIR return-type list.
 (def- xa-air-opt-h-inline-build-rets-map (fns acc)
@@ -1684,19 +1694,26 @@
                 nil))
             (xa-air-opt-h-inline-tc-rets-match-p blocks (fx+ b 1) nb fn-rets rets-map)))))))
 
-;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
-(def xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
+;; Internal loop accumulating inline-eligible callees using a pre-computed `dk-pack` vector.
+(def- xa-air-opt-h-inline-build-cands-pack-loop (fns dk-pack rets-map acc)
   (if (null fns) acc
     (let* ((fn (car fns))
            (blks (xa-air-fn-blocks fn))
-           (ok (and (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
+           (ok (and (xa-air-opt-h-inline-callee-ok-pack-p fn dk-pack)
                     (xa-air-opt-h-inline-tc-rets-match-p blks 0 (vec-len blks) (xa-air-fn-rets fn) rets-map)))
            (nacc (if ok (put acc (xa-air-fn-name fn) fn) acc)))
-      (xa-air-opt-h-inline-build-cands-loop (cdr fns) data-kinds rets-map nacc))))
+      (xa-air-opt-h-inline-build-cands-pack-loop (cdr fns) dk-pack rets-map nacc))))
+
+;; Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+(def xa-air-opt-h-inline-build-cands-loop (fns data-kinds rets-map acc)
+  (if (null fns) acc
+    (xa-air-opt-h-inline-build-cands-pack-loop fns (xa-air-opt-sroa-inl-kinds-pack data-kinds) rets-map acc)))
 
 ;; Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
 (def xa-air-opt-h-inline-build-cands (fns data-kinds acc)
-  (xa-air-opt-h-inline-build-cands-loop fns data-kinds (xa-air-opt-h-inline-build-rets-map fns (map)) acc))
+  (if (null fns) acc
+    (xa-air-opt-h-inline-build-cands-pack-loop fns (xa-air-opt-sroa-inl-kinds-pack data-kinds)
+      (xa-air-opt-h-inline-build-rets-map fns (map)) acc)))
 
 ;; Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
 (def xa-air-opt-h-inline-args-match-p (cargs cparams valtbl)
@@ -2677,19 +2694,19 @@
       (xa-air-opt-par-known-clo-fns funcs targets))))
 
 ;; Collects 2..4-return multi-value inline candidates for the post-IPA-ret-SROA inlining round.
-(def- xa-air-opt-h-inline-mv-cands (fns data-kinds rets-map acc)
+(def- xa-air-opt-h-inline-mv-cands (fns dk-pack rets-map acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nr (xa-list-len (xa-air-fn-rets fn))) (blks (xa-air-fn-blocks fn))
-           (ok (and (fx>= nr 2) (fx<= nr 4) (xa-air-opt-h-inline-callee-ok-p fn data-kinds)
+           (ok (and (fx>= nr 2) (fx<= nr 4) (xa-air-opt-h-inline-callee-ok-pack-p fn dk-pack)
                     (xa-air-opt-h-inline-tc-rets-match-p blks 0 (vec-len blks) (xa-air-fn-rets fn) rets-map))))
-      (xa-air-opt-h-inline-mv-cands (cdr fns) data-kinds rets-map (if ok (put acc (xa-air-fn-name fn) fn) acc)))))
+      (xa-air-opt-h-inline-mv-cands (cdr fns) dk-pack rets-map (if ok (put acc (xa-air-fn-name fn) fn) acc)))))
 
 ;; Post-IPA-ret-SROA `-O2` pass: inlines newly created/eligible 2..4-return multi-value helpers before ABI promotion,
 ;; under `keep-frames` (a ret-SROA clone calling its recursive owner must keep that frame in runtime backtraces).
 (def- xa-air-opt-h-inline-mv-post-fns (funcs data-kinds)
   (if (not (xa-air-opt-par-any-loop-opt-p funcs)) funcs
     (let* ((dk (put data-kinds 'keep-frames t)) (rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
-           (cand-map (xa-air-opt-h-inline-mv-cands funcs dk rets-map (map))))
+           (cand-map (xa-air-opt-h-inline-mv-cands funcs (xa-air-opt-sroa-inl-kinds-pack dk) rets-map (map))))
       (if (fx= (map-len cand-map) 0) funcs
         (xa-air-opt-h-inline-pass-loop funcs dk rets-map cand-map 2)))))
 

@@ -677,16 +677,15 @@ func xaAirOptPmapInterDelta(k1s XaAirOptStrList, k2 any, seen map[any]any, m1 ma
 		if ((!(alTruthy(xaAirOptLcaHasP(k, k2)))) || alHas(seen, k)) {
 			return xaAirOptPmapInterDelta(alTail(k1s), k2, seen, m1, m2, acc)
 		} else {
-			h1 := xaSbGet(k, m1)
-			h2 := xaSbGet(k, m2)
-			if ((!(h1 == nil)) && (!(h2 == nil)) && alEqual(alTail(h1), alTail(h2))) {
+			v1 := alGet(m1, k)
+			if alEqual(v1, alGet(m2, k)) {
 				return xaAirOptPmapInterDelta(
 					alTail(k1s),
 					k2,
 					alPut(seen, k, true),
 					m1,
 					m2,
-					xaAirOptPmapPut(acc, k, alTail(h1)),
+					xaAirOptPmapPut(acc, k, v1),
 				)
 			} else {
 				return xaAirOptPmapInterDelta(alTail(k1s), k2, alPut(seen, k, true), m1, m2, acc)

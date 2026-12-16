@@ -478,16 +478,15 @@ fun xaAirOptPmapInterDelta(k1s: XaAirOptStrList, k2: Any?, seen: Map<Any?, Any?>
         if (!(xaAirOptLcaHasP(k, k2)) || seen.containsKey(k)) {
             return xaAirOptPmapInterDelta(k1s.second, k2, seen, m1, m2, acc)
         } else {
-            val h1 = xaSbGet(k, m1)
-            val h2 = xaSbGet(k, m2)
-            if (h1 != null && h2 != null && h1.second == h2.second) {
+            val v1 = m1[k]
+            if (v1 == m2[k]) {
                 return xaAirOptPmapInterDelta(
                     k1s.second,
                     k2,
                     (seen + (k to true)),
                     m1,
                     m2,
-                    xaAirOptPmapPut(acc, k, h1.second)
+                    xaAirOptPmapPut(acc, k, v1)
                 )
             } else {
                 return xaAirOptPmapInterDelta(k1s.second, k2, (seen + (k to true)), m1, m2, acc)

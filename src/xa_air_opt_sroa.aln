@@ -1851,29 +1851,75 @@
 (def xa-air-opt-sroa-fn (fn)
   (xa-air-opt-sroa-fn-dk fn nil))
 
-;; Data-kind table for a multi-block inline candidate. An `-O2` (`loop-opt`) user callee is marked `rt-ok`, admitting
-;; the boxing and checked-read slow paths of its inlined struct reads (`xa-air-opt-sroa-inl-rt-p`). It is also marked
-;; `trap-ok`, so the AIR-H inliner clones its `trap` exits as the x86-64 M4b inliner does, when those exits are all
-;; `cold` (typed-parameter unboxing), the callee returns a record it allocates (a constructor or wrapper whose record
-;; SROA can then replace in the caller), or it is tiny (at most 40 instructions: a guarded struct consumer such as a
-;; point sum). Larger callees with error exits stay out of line, so hot callers keep their inline budget. Generated
-;; struct accessors and updaters (`__xa_sv` first parameter) keep their out-of-line cold error path, and runtime
-;; routines (no `loop-opt`) keep the stricter rule.
+;; True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
+(def- xa-air-sroa-bytes-rt-name-p (rn)
+  (or (xa-word-rt-f64-p rn) (equal rn "rt_b_bytes_u64_at") (equal rn "rt_b_bytes_i64_at")))
+
+;; True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+(def- xa-air-sroa-insts-bytes-rt-p ((insts vec) (i i64) (n i64))
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0))))
+      (if (and (equal op "call.rt") (xa-air-sroa-bytes-rt-name-p (xa-air-v-callee-name (xa-air-inst-args ins))))
+        t
+        (xa-air-sroa-insts-bytes-rt-p insts (fx+ i 1) n)))))
+
+;; True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
+(def- xa-air-sroa-has-bytes-rt-p ((blocks vec) (b i64) (nb i64))
+  (if (fx>= b nb) nil
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-sroa-insts-bytes-rt-p iv 0 (vec-len iv)) t
+        (xa-air-sroa-has-bytes-rt-p blocks (fx+ b 1) nb)))))
+
+;; Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
+(def xa-air-opt-sroa-inl-kinds-pack (data-kinds)
+  (let* ((d1 (put data-kinds 'rt-ok t))
+         (d2 (put d1 'trap-ok t))
+         (d3 (put data-kinds 'mv-rt t))
+         (d4 (put d1 'mv-rt t))
+         (d5 (put d2 'mv-rt t)))
+    (vec data-kinds d1 d2 d3 d4 d5)))
+
+;; Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
+;; O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
+(def xa-air-opt-sroa-inl-kinds-fast (fn dk-pack mv-p)
+  (let* ((off (if mv-p 3 0))
+         (p0 (car (xa-air-fn-params fn)))
+         (attrs (xa-air-fn-attrs fn))
+         (blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks)))
+    (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
+            (and (pairp p0) (equal (let ((pn (xa-air-v-param-name p0))) (if (stringp pn) pn (str pn))) "__xa_sv")))
+      (vec-ref dk-pack off)
+      (let* ((sz-ok (and (fx<= nb 7)
+                         (not (xa-air-v-has-attr-p attrs "opt-size"))
+                         (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+             (ni (if sz-ok (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) -1))
+             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-p blocks 0 nb)))
+             (trap-p (or (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
+                         (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
+             (base (vec-ref dk-pack (fx+ off (if trap-p 2 1)))))
+        (if has-b (put base 'bytes-rt-ok t) base)))))
+
+;; Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
 (def xa-air-opt-sroa-inl-kinds (fn data-kinds)
   (let* ((p0 (car (xa-air-fn-params fn)))
          (attrs (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks))
-         (sz-p (or (xa-air-v-has-attr-p attrs "opt-size") (xa-air-v-has-attr-p attrs "wasm-compact"))))
+         (nb (vec-len blocks)))
     (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
-            (and (pairp p0) (equal (str (xa-air-v-param-name p0)) "__xa_sv")))
+            (and (pairp p0) (equal (let ((pn (xa-air-v-param-name p0))) (if (stringp pn) pn (str pn))) "__xa_sv")))
       data-kinds
-      (let* ((ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0))
+      (let* ((sz-ok (and (fx<= nb 7)
+                         (not (xa-air-v-has-attr-p attrs "opt-size"))
+                         (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+             (ni (if sz-ok (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) -1))
+             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-p blocks 0 nb)))
+             (trap-p (or (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
+                         (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
              (d1 (put data-kinds 'rt-ok t))
-             (d2 (if (and (not sz-p) (fx<= nb 7) (fx<= ni 75)) (put d1 'bytes-rt-ok t) d1)))
-        (if (or (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb) (fx<= ni 40))
-          (put d2 'trap-ok t)
-          d2)))))
+             (d2 (if trap-p (put d1 'trap-ok t) d1)))
+        (if has-b (put d2 'bytes-rt-ok t) d2)))))
 
 ;; True when every block ending in `trap` is marked `cold`.
 (def xa-air-sroa-traps-cold-p (blocks b nb)
@@ -1913,7 +1959,7 @@
 (def xa-air-opt-sroa-inl-rt-p (rt-name data-kinds)
   (or (xa-air-opt-h-inline-leaf-rt-p rt-name)
       (and (not (null (get data-kinds 'bytes-rt-ok)))
-           (or (xa-word-rt-f64-p rt-name) (equal rt-name "rt_b_bytes_u64_at") (equal rt-name "rt_b_bytes_i64_at")))
+           (xa-air-sroa-bytes-rt-name-p rt-name))
       (and (not (null (get data-kinds 'rt-ok)))
            (or (xa-word-rt-bitop-p rt-name) (xa-word-rt-fix-p rt-name) (xa-word-u64-rt-p rt-name) (equal rt-name "rt_val_to_raw_i64") (equal rt-name "rt_i64_to_val") (equal rt-name "rt_b_vec_ref") (equal rt-name "rt_b_f64") (equal rt-name "rt_b_f64_i64") (equal rt-name "rt_f64_from_i64_u") (equal rt-name "rt_b_f64_add") (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_f64_mul") (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_lt") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_sqrt") (equal rt-name "rt_b_f64_floor") (equal rt-name "rt_b_f64_ceil") (equal rt-name "rt_b_f64_trunc") (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_bits") (equal rt-name "rt_b_bits_to_f64") (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_i64_vec_ref") (equal rt-name "rt_b_i32_vec_ref") (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_fbip_i64_vec_set") (equal rt-name "rt_fbip_f64_vec_set") (equal rt-name "rt_fbip_i32_vec_set") (equal rt-name "rt_fbip_f32_vec_set") (equal rt-name "rt_fbip_u8_vec_set")))))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3621,33 +3621,75 @@ pub fn xa_be_a64_leaf_clone(ir: Val, flbl: Val, c_sym: Val, fixr: Val, nargs: Va
     xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, nargs, 0, ret_ty)
 }
 
+/// Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+/// into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+// local
+fn xa_be_a64_leaf_chk_or_grp(ps: Val, i: Val, ptr56_p: Val, first: Val, slow: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        if first.is_none() {
+            acc
+        } else if numberp(first) {
+            cons(
+                vec![sym("cbnz"), 9, slow],
+                cons(vec![sym("ubfm"), 9, first, (if al_truthy(&(ptr56_p)) { 56 } else { 60 }), 63], acc)
+            )
+        } else {
+            cons(
+                vec![sym("cbnz"), 9, slow],
+                cons(vec![sym("ubfm"), 9, 9, (if al_truthy(&(ptr56_p)) { 56 } else { 60 }), 63], acc)
+            )
+        }
+    } else {
+        let fty = xa_be_x64_param_fty(head(ps));
+        if (fty == "f64") {
+            xa_be_a64_leaf_chk_or_grp(tail(ps), i, ptr56_p, first, slow, acc)
+        } else {
+            let hit = if al_truthy(&(ptr56_p)) {
+                ((fty == "leaf-ptr56") || (fty == "leaf-rawptr56"))
+            } else {
+                ((fty == "u64") || (fty == "c-ptr"))
+            };
+            if (!al_truthy(&(hit))) {
+                xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, first, slow, acc)
+            } else {
+                if first.is_none() {
+                    xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, i, slow, acc)
+                } else if numberp(first) {
+                    xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons(vec![sym("orr-r"), 9, first, i], acc))
+                } else {
+                    xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons(vec![sym("orr-r"), 9, 9, i], acc))
+                }
+            }
+        }
+    }
+}
+
 /// Reject out-of-range integer/pointer args before touching any incoming C
 /// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 pub fn xa_be_a64_leaf_check_args(ps: Val, i: Val, slow: Val, acc: Val) -> Val {
+    let a0 = xa_be_a64_leaf_chk_or_grp(ps, i, true, None, slow, acc);
+    let a1 = xa_be_a64_leaf_chk_or_grp(ps, i, None, None, slow, a0);
+    xa_be_a64_leaf_check_i64(ps, i, slow, a1)
+}
+
+// local
+fn xa_be_a64_leaf_check_i64(ps: Val, i: Val, slow: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(ps));
         if (fty == "f64") {
-            xa_be_a64_leaf_check_args(tail(ps), i, slow, acc)
+            xa_be_a64_leaf_check_i64(tail(ps), i, slow, acc)
         } else {
-            let a = (if ((fty == "i64") || (fty == "int")) { cons(
-                vec![sym("bcond"), "ne", slow],
-                cons(vec![sym("cmp-r"), i, 9], cons(vec![sym("sbfm"), 9, i, 0, 60], acc))
-            ) } else { (if ((fty == "u64") || (fty == "c-ptr") || (fty == "leaf-ptr56") || (fty == "leaf-rawptr56")) { cons(
-                vec![sym("cbnz"), 9, slow],
+            let a = if ((fty == "i64") || (fty == "int")) {
                 cons(
-                    vec![
-                        sym("ubfm"),
-                        9,
-                        i,
-                        (if ((fty == "leaf-ptr56") || (fty == "leaf-rawptr56")) { 56 } else { 60 }),
-                        63
-                    ],
-                    acc
+                    vec![sym("bcond"), "ne", slow],
+                    cons(vec![sym("cmp-r"), i, 9], cons(vec![sym("sbfm"), 9, i, 0, 60], acc))
                 )
-            ) } else { acc }) });
-            xa_be_a64_leaf_check_args(tail(ps), al_wrap((i + 1)), slow, a)
+            } else {
+                acc
+            };
+            xa_be_a64_leaf_check_i64(tail(ps), al_wrap((i + 1)), slow, a)
         }
     }
 }

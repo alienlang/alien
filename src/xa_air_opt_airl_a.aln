@@ -937,7 +937,8 @@
   (let* ((ok2 (and (pairp args) (pairp (cdr args)) (null (cddr args)) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (src-op (if ok2 (nth 1 args) nil))
          (s-var (if (and ok2 (eq (xa-air-v-op-tag src-op) 'var)) (xa-air-v-op-arg1 src-op) nil))
-         (s-ty (if (null s-var) "" (str (xa-air-v-op-type src-op valtbl))))
+         (s-ty0 (if (null s-var) "" (xa-air-v-op-type src-op valtbl)))
+         (s-ty (if (stringp s-ty0) s-ty0 (str s-ty0)))
          (sd (if (null s-var) nil (get def-m s-var)))
          (ci (if (and ok2 (equal dty "f64")) (xa-air-opt-l-op-const-i64 src-op ci64-m) nil)))
     (cond
@@ -1748,7 +1749,7 @@
 
 ;; Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
 ;; `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
-(def xa-air-m4b-wproof-route (cmod top-fn prof chk)
+(def xa-air-m4b-wproof-route (cmod top-fn prof chk) (!fs-ro !try)
   (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
          (hd (xa-air-m4b-lower-defs-par (nth 1 (cdr sr)) sigs top-fn (xa-air-l-cmod-pure-clo-p cmod t)))

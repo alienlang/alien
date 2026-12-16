@@ -1898,9 +1898,9 @@ function xaBeLeafIvRoLoad(st, env, cfg, op, dty, as) {
     } else if ((al_eq(k, sym("vec")) &&
       al_equal(dty, "val") &&
       (off >= 11n) &&
-      ((al_wrap((off - 11n)) & 7n) === 0n) &&
-      ((al_wrap((off - 11n)) >> 3n) < nth(1n, re)))) {
-      return xaBeLeafIvConst((8n * nth((al_wrap((off - 11n)) >> 3n), nth(4n, re))));
+      (off < (11n + (8n * nth(1n, re)))) &&
+      (((off - 11n) & 7n) === 0n))) {
+      return xaBeLeafIvConst((8n * nth(((off - 11n) >> 3n), nth(4n, re))));
     } else {
       return null;
     }

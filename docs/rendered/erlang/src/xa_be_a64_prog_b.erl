@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 142 fns, 0 structs | 8 effectful]
 -module(alien_mod).
 -export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_init_qval_cont/4, xa_be_a64_init_qval_eval/6, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_rt_data_keep_lbl_p/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_add_bclo_flbls/3, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_tramp_shared_helpers_os/3, xa_be_a64_tramp_shared_helpers_o2/3, xa_be_a64_emit_c_tramp_core_lse_err_opt/9, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_first_lbl/1, xa_be_a64_leaf_index/3, xa_be_a64_leaf_clone_try_tags/3, xa_be_a64_leaf_clone_try/3, xa_be_a64_leaf_tramp_td/5, xa_a64_media_leaf_ir/2]).
 
@@ -4054,36 +4054,95 @@ xa_be_a64_leaf_clone_fp(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy) ->
 xa_be_a64_leaf_clone(Ir, Flbl, CSym, Fixr, Nargs, RetTy) ->
     xa_be_a64_leaf_clone_fp(Ir, Flbl, CSym, Fixr, Nargs, 0, RetTy).
 
-%% Reject out-of-range integer/pointer args before touching any incoming C
-%% register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
-xa_be_a64_leaf_check_args(Ps, I, Slow, Acc) ->
+%% Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+%% into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+% local
+xa_be_a64_leaf_chk_or_grp(Ps, I, Ptr56P, First, Slow, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false ->
-            Fty = xa_be_x64_param_fty(al_car(Ps)),
-            case (Fty =:= "f64") of
-                true -> xa_be_a64_leaf_check_args(al_cdr(Ps), I, Slow, Acc);
-                false ->
-                    A = case ((Fty =:= "i64") orelse (Fty =:= "int")) of
-                        true -> [[bcond, "ne", Slow] | [['cmp-r', I, 9] | al_cons([sbfm, 9, I, 0, 60], Acc)]];
-                        false -> case ((Fty =:= "u64") orelse
-                            (Fty =:= "c-ptr") orelse
-                            (Fty =:= "leaf-ptr56") orelse
-                            (Fty =:= "leaf-rawptr56")) of
-                            true -> [[cbnz, 9, Slow] | al_cons([
+        true ->
+            case (First =:= nil orelse First =:= []) of
+                true -> Acc;
+                false -> case is_number(First) of
+                    true -> [[cbnz, 9, Slow] | al_cons([
     ubfm,
     9,
-    I,
-    case ((Fty =:= "leaf-ptr56") orelse (Fty =:= "leaf-rawptr56")) of
+    First,
+    case al_truthy(Ptr56P) of
         true -> 56;
         false -> 60
     end,
     63
 ], Acc)];
-                            false -> Acc
-                        end
+                    false -> [[cbnz, 9, Slow] | al_cons([
+    ubfm,
+    9,
+    9,
+    case al_truthy(Ptr56P) of
+        true -> 56;
+        false -> 60
+    end,
+    63
+], Acc)]
+                end
+            end;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Ps)),
+            case (Fty =:= "f64") of
+                true -> xa_be_a64_leaf_chk_or_grp(al_cdr(Ps), I, Ptr56P, First, Slow, Acc);
+                false ->
+                    Hit = case al_truthy(Ptr56P) of
+                        true -> ((Fty =:= "leaf-ptr56") orelse (Fty =:= "leaf-rawptr56"));
+                        false -> ((Fty =:= "u64") orelse (Fty =:= "c-ptr"))
                     end,
-                    xa_be_a64_leaf_check_args(al_cdr(Ps), al_wrap((I + 1)), Slow, A)
+                    case (not al_truthy(Hit)) of
+                        true -> xa_be_a64_leaf_chk_or_grp(al_cdr(Ps), al_wrap((I + 1)), Ptr56P, First, Slow, Acc);
+                        false ->
+                            case (First =:= nil orelse First =:= []) of
+                                true -> xa_be_a64_leaf_chk_or_grp(al_cdr(Ps), al_wrap((I + 1)), Ptr56P, I, Slow, Acc);
+                                false -> case is_number(First) of
+                                    true -> xa_be_a64_leaf_chk_or_grp(
+                                        al_cdr(Ps),
+                                        al_wrap((I + 1)),
+                                        Ptr56P,
+                                        many,
+                                        Slow,
+                                        al_cons(['orr-r', 9, First, I], Acc)
+                                    );
+                                    false -> xa_be_a64_leaf_chk_or_grp(
+                                        al_cdr(Ps),
+                                        al_wrap((I + 1)),
+                                        Ptr56P,
+                                        many,
+                                        Slow,
+                                        al_cons(['orr-r', 9, 9, I], Acc)
+                                    )
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Reject out-of-range integer/pointer args before touching any incoming C
+%% register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
+xa_be_a64_leaf_check_args(Ps, I, Slow, Acc) ->
+    A0 = xa_be_a64_leaf_chk_or_grp(Ps, I, true, nil, Slow, Acc),
+    A1 = xa_be_a64_leaf_chk_or_grp(Ps, I, nil, nil, Slow, A0),
+    xa_be_a64_leaf_check_i64(Ps, I, Slow, A1).
+
+% local
+xa_be_a64_leaf_check_i64(Ps, I, Slow, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Ps)),
+            case (Fty =:= "f64") of
+                true -> xa_be_a64_leaf_check_i64(al_cdr(Ps), I, Slow, Acc);
+                false ->
+                    A = case ((Fty =:= "i64") orelse (Fty =:= "int")) of
+                        true -> [[bcond, "ne", Slow] | [['cmp-r', I, 9] | al_cons([sbfm, 9, I, 0, 60], Acc)]];
+                        false -> Acc
+                    end,
+                    xa_be_a64_leaf_check_i64(al_cdr(Ps), al_wrap((I + 1)), Slow, A)
             end
     end.
 

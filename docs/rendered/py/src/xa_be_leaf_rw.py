@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 199 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1879,7 +1879,13 @@ def xa_be_leaf_rw_r10m(ref, pn):
             tb1 = xa_be_leaf_rw_blk(r1, tgt)
             mb = xa_be_leaf_rb_mk(pn, xa_be_leaf_rb_params(pb1), xa_append_fast(xa_be_leaf_rb_insts(pb1), xa_be_leaf_rb_insts(tb1)), xa_be_leaf_rb_term(tb1), xa_be_leaf_rb_attrs(pb1))
             r2 = map_put(xa_be_leaf_rw_put_blk(xa_be_leaf_rw_del_blk(r1, tgt), mb), "order", xa_be_leaf_rw_list_rm(r1.get("order"), tgt))
-            return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r2, [sym("r10m"), pn, tgt]))
+            ex = r1.get("r8ncro-excl")
+            r3 = (
+                map_put(r2, "r8ncro-excl", map_put(map_put(ex, tgt, None), pn, True))
+                if (mapp(ex) and al_truthy(ex.get(tgt)))
+                else r2
+            )
+            return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r3, [sym("r10m"), pn, tgt]))
 
 # True when every operand in os is a `(var nm)`.
 def xa_be_leaf_rw_all_vars_p(os):
@@ -2235,6 +2241,165 @@ def xa_be_leaf_rw_r8e(ref, bn):
             else:
                 return xa_be_leaf_rw_dirty(map_put(r2, "ro-err-blks", map_put(r2.get("ro-err-blks"), bn, True)))
 
+# True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
+# remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
+def xa_be_leaf_rw_scalar_ffi_fb_p(rs):
+    return (
+        al_bool((al_len(rs) > 11)) and
+        (
+            al_equal(rs, "rt_ffi_read_u8") or
+            (
+                al_equal(rs, "rt_ffi_read_i32") or
+                (
+                    al_equal(rs, "rt_ffi_read_u32") or
+                    (
+                        al_equal(rs, "rt_ffi_read_u32_be") or
+                        (
+                            al_equal(rs, "rt_ffi_read_i64") or
+                            (
+                                al_equal(rs, "rt_ffi_read_i64_fx") or
+                                (
+                                    al_equal(rs, "rt_ffi_read_u64_be") or
+                                    (
+                                        al_equal(rs, "rt_ffi_read_f32") or
+                                        (
+                                            al_equal(rs, "rt_ffi_read_f64") or
+                                            (
+                                                al_equal(rs, "rt_ffi_write_u8") or
+                                                (
+                                                    al_equal(rs, "rt_ffi_write_i32") or
+                                                    (
+                                                        al_equal(rs, "rt_ffi_write_u32_be") or
+                                                        (
+                                                            al_equal(rs, "rt_ffi_write_i64") or
+                                                            (
+                                                                al_equal(rs, "rt_ffi_write_u64_be") or
+                                                                (
+                                                                    al_equal(rs, "rt_ffi_write_f32") or
+                                                                    (al_equal(rs, "rt_ffi_write_f64") or al_equal(rs, "rt_ffi_ptr_add"))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
+def xa_be_leaf_rw_excl_rt_p(rs):
+    return (
+        (True if al_equal(rs, "rt_div_zero") else xa_be_leaf_rw_scalar_ffi_fb_p(rs))
+        if stringp(rs)
+        else None
+    )
+
+# True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
+def xa_be_leaf_rw_has_excl_call_p(is_):
+    if (is_ is None):
+        return None
+    elif (al_equal(xa_be_leaf_rw_op(head(is_)), "call.rt") and
+        al_truthy(xa_be_leaf_rw_excl_rt_p(xa_air_v_callee_name(xa_air_inst_args(head(is_)))))):
+        return True
+    else:
+        return xa_be_leaf_rw_has_excl_call_p(tail(is_))
+
+# True when terminator `tm` is an `R8ncro`-excluded `"div0"` trap or `tailcall.rt` targeting `rt_div_zero`/scalar FFI.
+def xa_be_leaf_rw_excl_term_p(tm):
+    return (
+        True
+        if al_equal(xa_be_leaf_rw_trap_kind(tm), "div0")
+        else (
+            xa_be_leaf_rw_excl_rt_p(xa_air_v_callee_name(xa_air_term_args(tm)))
+            if al_equal(str(xa_air_term_op(tm)), "tailcall.rt")
+            else None
+        )
+    )
+
+# True when block `b` carries an `R8ncro`-excluded `div0` trap, `rt_div_zero`, or scalar FFI fallback call/tailcall.
+def xa_be_leaf_rw_r8ncro_excl_blk_p(b):
+    return (
+        al_or(
+            xa_be_leaf_rw_excl_term_p(xa_be_leaf_rb_term(b)),
+            lambda: xa_be_leaf_rw_has_excl_call_p(xa_be_leaf_rb_insts(b))
+        )
+        if al_truthy(b)
+        else None
+    )
+
+# Collect into `acc` (`bn -> t`) every block in `order` carrying an `R8ncro`-excluded `div0`/scalar-FFI site.
+def xa_be_leaf_rw_excl_blks(ref, order, acc):
+    if (order is None):
+        return acc
+    else:
+        bn = head(order)
+        b = xa_be_leaf_rw_blk(ref, bn)
+        return xa_be_leaf_rw_excl_blks(ref, tail(order), (map_put(acc, bn, True) if al_truthy(xa_be_leaf_rw_r8ncro_excl_blk_p(b)) else acc))
+
+# Propagate `"r8ncro-excl"` across a block split (`bn` -> prefix `bn` + continuation `cn` in `R9g`/`R5aloop`/`R17`).
+def xa_be_leaf_rw_excl_split(ref, bn, cn):
+    ex = ref.get("r8ncro-excl")
+    if (not (mapp(ex) and al_truthy(ex.get(bn)))):
+        return ref
+    else:
+        bk = xa_be_leaf_rw_r8ncro_excl_blk_p(xa_be_leaf_rw_blk(ref, bn))
+        ck = xa_be_leaf_rw_r8ncro_excl_blk_p(xa_be_leaf_rw_blk(ref, cn))
+        return map_put(ref, "r8ncro-excl", map_put(map_put(ex, bn, (True if al_truthy(bk) else None)), cn, (True if (al_truthy(ck) or (not al_truthy(bk))) else None)))
+
+# True when any active block name in `ex` (`bn -> t`) has been deleted from `ref`.
+def xa_be_leaf_rw_excl_missing_p(ref, ex):
+    if (not mapp(ex)):
+        return None
+    else:
+        return xa_be_leaf_rw_excl_missing_ks(ref, ex, map_keys(ex))
+
+def xa_be_leaf_rw_excl_missing_ks(ref, ex, ks):
+    if (ks is None):
+        return None
+    elif (al_truthy(ex.get(head(ks))) and (xa_be_leaf_rw_blk(ref, head(ks)) is None)):
+        return True
+    else:
+        return xa_be_leaf_rw_excl_missing_ks(ref, ex, tail(ks))
+
+# (R8ncro) Read-only general cold-arm bailout: rewrites a non-entry block `bn` with `wr-touched[bn] == false`
+# (only pure ALU, constant-offset private stack scratch, and read-only GPR integer loads may precede `bn`; zero
+# foreign stores, `l.memcpy`, FP ops, `l.popcnt`, unwitnessed divisions, or calls) to `(trap "leaf_bail")` and
+# records `bn` in `"ro-err-blks"` for per-exit AIR and dual-label MIR 3-state lattice verification. Unconditionally
+# refuses any block (or pruned dominated subgraph) containing `"div0"`, `rt_div_zero`, or a scalar FFI fallback,
+# and unions all live excluded block names into `"r8ncro-excl"` so downstream replay/shared-prefix steps reject
+# any transitive pruning of excluded blocks across resumed rounds.
+def xa_be_leaf_rw_r8nc_ro(ref, bn):
+    ord = ref.get("order")
+    b = (xa_be_leaf_rw_blk(ref, bn) if (pairp(ord) and (not al_equal(bn, head(ord)))) else None)
+    tm = (xa_be_leaf_rb_term(b) if al_truthy(b) else None)
+    if ((b is None) or
+        al_truthy(xa_be_leaf_rw_bail_term_p(tm)) or
+        al_truthy(xa_be_leaf_rw_r8ncro_excl_blk_p(b))):
+        return sym("fail")
+    else:
+        rt = xa_be_leaf_rw_touched_core(ref, True)
+        ref1 = head(rt)
+        wt = tail(rt)
+        if (bn in wt):
+            return sym("fail")
+        else:
+            ex0 = ref1.get("r8ncro-excl")
+            ex1 = xa_be_leaf_rw_excl_blks(ref1, ref1.get("order"), (ex0 if mapp(ex0) else {}))
+            r2 = xa_be_leaf_rw_prune(xa_be_leaf_rw_log(xa_be_leaf_rw_put_blk(ref1, xa_be_leaf_rb_mk(bn, xa_be_leaf_rb_params(b), None, xa_be_leaf_rw_bail_term(), xa_be_leaf_rb_attrs(b))), [sym("r8"), bn]))
+            if ((not al_truthy(xa_be_leaf_rw_has_ret_p(r2))) or
+                al_truthy(xa_be_leaf_rw_excl_missing_p(r2, ex1))):
+                return sym("fail")
+            else:
+                return xa_be_leaf_rw_dirty(map_put(map_put(r2, "ro-err-blks", map_put(r2.get("ro-err-blks"), bn, True)), "r8ncro-excl", ex1))
+
 # Exact Castagnoli (0x82F63B78 = 2197175160) 256-entry CRC32C table as an immutable `.rodata` `'i32v` entry.
 def xa_be_leaf_crc32c_loop(i, c, k, acc):
     if (k > 0):
@@ -2465,7 +2630,7 @@ def xa_be_leaf_rw_r17_commit(ref, bn, b, pre, post, dn, pre_is, pre_tm, new_blks
     r1 = xa_be_leaf_rw_put_blk(ref, xa_be_leaf_rb_mk(bn, xa_be_leaf_rb_params(b), xa_append_fast(pre, pre_is), pre_tm, xa_be_leaf_rb_attrs(b)))
     pb = xa_be_leaf_rw_r17_put_bs(r1, new_blks, None, None)
     r3 = xa_be_leaf_rw_put_blk(nth(0, pb), xa_be_leaf_rb_mk(jn, [[dn, jty, None]], post, xa_be_leaf_rb_term(b), None))
-    r4 = map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), bn, xa_append_fast(cons(bn, nth(1, pb)), [jn])))
+    r4 = xa_be_leaf_rw_excl_split(map_put(r3, "order", xa_be_leaf_rw_splice(r3.get("order"), bn, xa_append_fast(cons(bn, nth(1, pb)), [jn]))), bn, jn)
     return xa_be_leaf_rw_dirty(xa_be_leaf_rw_log(r4, [sym("r17"), bn, jn, dn, xa_be_leaf_rw_r17_is_effs(pre_is, None), nth(2, pb), bail]))
 
 def xa_be_leaf_rw_r17_put_bs(ref, bs, nms, effs):

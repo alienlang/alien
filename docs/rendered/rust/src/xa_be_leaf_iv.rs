@@ -1865,9 +1865,9 @@ pub fn xa_be_leaf_iv_ro_load(st: Val, env: Val, cfg: Val, op: Val, dty: Val, as_
         } else if (al_eq(k, sym("vec")) &&
             (dty == "val") &&
             (off >= 11) &&
-            ((al_wrap((off - 11)) & 7) == 0) &&
-            ((al_wrap((off - 11)) >> 3) < nth(1, re))) {
-            xa_be_leaf_iv_const((8 * nth((al_wrap((off - 11)) >> 3), nth(4, re))))
+            (off < (11 + (8 * nth(1, re)))) &&
+            (((off - 11) & 7) == 0)) {
+            xa_be_leaf_iv_const((8 * nth(((off - 11) >> 3), nth(4, re))))
         } else {
             None
         }

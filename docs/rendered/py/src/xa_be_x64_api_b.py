@@ -1522,11 +1522,15 @@ def xa_be_x64_r1w_blk_guard(blk, blocks, blkidx, pm0, ucm, vmap, loc_map):
 
 # Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
 # local
-def xa_be_x64_r1w_all_guards(blocks, b, nb, blkidx, pm0, ucm, vmap, loc_map, acc):
+def xa_be_x64_r1w_all_guards(blocks, b, nb, blkidx, pm0, ucm, vmap, loc_map, acc, has_g):
     if (b >= nb):
-        return xa_air_list_to_vec(reverse(acc))
+        if al_truthy(has_g):
+            return xa_air_list_to_vec(reverse(acc))
+        else:
+            return None
     else:
-        return xa_be_x64_r1w_all_guards(blocks, al_wrap((b + 1)), nb, blkidx, pm0, ucm, vmap, loc_map, cons(xa_be_x64_r1w_blk_guard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, loc_map), acc))
+        g = xa_be_x64_r1w_blk_guard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, loc_map)
+        return xa_be_x64_r1w_all_guards(blocks, al_wrap((b + 1)), nb, blkidx, pm0, ucm, vmap, loc_map, cons(g, acc), (has_g if al_truthy(has_g) else al_bool((not (g is None)))))
 
 # Intersect map `m1` (whose keys are `ks`) with map `m2`.
 # local
@@ -1541,13 +1545,16 @@ def xa_be_x64_r1w_map_inter(ks, m1, m2, acc):
 # Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 # local
 def xa_be_x64_r1w_edge_guards(src, dst, g_in, guards):
-    gb0 = g_in.get(src)
-    gb = ({} if (gb0 is None) else gb0)
-    gd = al_vec_ref(guards, src)
-    if ((not (gd is None)) and al_num_eq(dst, head(gd))):
-        return xa_obj_x64_str_set(tail(gd), gb)
+    if (guards is None):
+        return {}
     else:
-        return gb
+        gb0 = g_in.get(src)
+        gb = ({} if (gb0 is None) else gb0)
+        gd = al_vec_ref(guards, src)
+        if ((not (gd is None)) and al_num_eq(dst, head(gd))):
+            return xa_obj_x64_str_set(tail(gd), gb)
+        else:
+            return gb
 
 # Propagate guard facts from block `b` across its terminator target operands `ops` into `g-in`, returning `(g-in . chg)`.
 # local
@@ -1612,7 +1619,10 @@ def xa_be_x64_r1w_gf_seed_handlers(blocks, b, nb, m):
 # Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 # local
 def xa_be_x64_r1w_guard_flow(blocks, nb, blkidx, guards):
-    return xa_be_x64_r1w_guard_flow_loop(blocks, nb, blkidx, guards, xa_be_x64_r1w_gf_seed_handlers(blocks, 0, nb, map_put({}, 0, {})))
+    if (guards is None):
+        return {}
+    else:
+        return xa_be_x64_r1w_guard_flow_loop(blocks, nb, blkidx, guards, xa_be_x64_r1w_gf_seed_handlers(blocks, 0, nb, map_put({}, 0, {})))
 
 # True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
 # local
@@ -2352,11 +2362,11 @@ def xa_be_x64_r1w_pt_fix(blocks, nb, fn, vtm, tm):
 def xa_be_x64_r1w_param_ra_fn(fn, mfn, vmap, ra, fn_lbl_map, ipra_m):
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
-    if (al_num_eq(nb, 0) or (not al_truthy(xa_be_x64_r1w_pneed_p(blocks, 0, nb, 0)))):
+    if al_num_eq(nb, 0):
         return None
     else:
         pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(fn), {})
-        if al_num_eq(al_len(pm0), 0):
+        if (al_num_eq(al_len(pm0), 0) or (not al_truthy(xa_be_x64_r1w_pneed_p(blocks, 0, nb, 0)))):
             return None
         else:
             tm0 = xa_be_x64_r1w_pt_fix(blocks, nb, fn, pm0, {})
@@ -2370,7 +2380,7 @@ def xa_be_x64_r1w_param_ra_fn(fn, mfn, vmap, ra, fn_lbl_map, ipra_m):
                 fn_lbl = xa_be_x64_fn_lbl(str(xa_air_fn_name(fn)), fn_lbl_map)
                 inc_m = xa_be_x64_r1w_self_tc_edges(blocks, 0, nb, fn_lbl, xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(fn), None), fn_lbl_map, xa_air_blk_name(blocks[0]), xa_be_x64_r1w_inc_edges(blocks, 0, nb, {}))
                 imm_pm0 = (pm0 if (inc_m.get(xa_air_blk_name(blocks[0])) is None) else {})
-                guards = xa_be_x64_r1w_all_guards(blocks, 0, nb, blkidx, imm_pm0, ucm, vmap, loc_map, None)
+                guards = xa_be_x64_r1w_all_guards(blocks, 0, nb, blkidx, imm_pm0, ucm, vmap, loc_map, None, None)
                 g_in = xa_be_x64_r1w_guard_flow(blocks, nb, blkidx, guards)
                 ok_v0 = xa_be_x64_r1w_entry_vk1_vals(xa_air_fn_params(fn), 0, {})
                 seed = xa_be_x64_r1w_vk1_seed_blks(blocks, 0, nb, vmap, loc_map, ipra_m, ok_v0, {})

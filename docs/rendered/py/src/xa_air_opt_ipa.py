@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 217 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1126,6 +1126,25 @@ def xa_air_ipa_spec_hof(funcs, data_kinds):
         )
         return xa_air_ipa_mark_sv_nomv(out)
 
+# Internal loop re-screening only changed functions against a pre-packed `dk-pack` without per-fn HAMT or map allocs.
+# local
+def xa_air_opt_h_inline_update_cands_pack(old, new, dk_pack, rets_map, cands):
+    if ((old is None) or (new is None)):
+        return cands
+    elif al_eq(head(old), head(new)):
+        return xa_air_opt_h_inline_update_cands_pack(tail(old), tail(new), dk_pack, rets_map, cands)
+    else:
+        fn = head(new)
+        nm = xa_air_fn_name(fn)
+        blks = xa_air_fn_blocks(fn)
+        ok = (
+            xa_air_opt_h_inline_tc_rets_match_p(blks, 0, al_len(blks), xa_air_fn_rets(fn), rets_map)
+            if al_truthy(xa_air_opt_h_inline_callee_ok_pack_p(fn, dk_pack))
+            else None
+        )
+        nc = (map_put(cands, nm, fn) if al_truthy(ok) else (map_del(cands, nm) if (nm in cands) else cands))
+        return xa_air_opt_h_inline_update_cands_pack(tail(old), tail(new), dk_pack, rets_map, nc)
+
 # The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 # same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
 # `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
@@ -1136,11 +1155,7 @@ def xa_air_opt_h_inline_update_cands(old, new, data_kinds, rets_map, cands):
     elif al_eq(head(old), head(new)):
         return xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, cands)
     else:
-        fn = head(new)
-        nm = xa_air_fn_name(fn)
-        r = xa_air_opt_h_inline_build_cands_loop([fn], data_kinds, rets_map, {})
-        nc = (map_put(cands, nm, r.get(nm)) if (nm in r) else (map_del(cands, nm) if (nm in cands) else cands))
-        return xa_air_opt_h_inline_update_cands(tail(old), tail(new), data_kinds, rets_map, nc)
+        return xa_air_opt_h_inline_update_cands_pack(old, new, xa_air_opt_sroa_inl_kinds_pack(data_kinds), rets_map, cands)
 
 # True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
 # xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.
@@ -3549,8 +3564,56 @@ def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, defs, reg_m, slot_m, acc, chg)
             return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, {}, cons(ins, acc), chg)
 
 # Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+# Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+def xa_be_x64_xs_post_mask(xs, m: int) -> int:
+    if ((xs is None) or al_num_eq(m, 3)):
+        return m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        m1 = (
+            (m | 1)
+            if (al_num_eq((m & 1), 0) and
+                al_num_eq(op, 5) and
+                al_equal(nth(1, ins), "b") and
+                pairp(r1) and
+                al_num_eq(head(head(r1)), 5) and
+                al_equal(nth(1, head(r1)), "e"))
+            else m
+        )
+        m2 = (
+            (m1 | 2)
+            if (al_num_eq((m1 & 2), 0) and
+                (al_num_eq(op, 92) or al_num_eq(op, 90) or al_num_eq(op, 116) or al_num_eq(op, 117)))
+            else m1
+        )
+        return xa_be_x64_xs_post_mask(r1, m2)
+
+# Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+# overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+# local
+def xa_be_x64_ovf_has_cand_p(xs) -> bool:
+    if ((xs is None) or (tail(xs) is None)):
+        return None
+    else:
+        ins = head(xs)
+        if (al_num_eq(head(ins), 2) and
+            al_num_eq(nth(1, ins), 11) and
+            al_num_eq(nth(2, ins), 5) and
+            al_truthy((
+                lambda nx:
+                    (
+                        al_bool(al_num_eq(head(nx), 71)) and
+                        (al_bool((nth(1, nx) >= 512)) and al_bool(al_num_eq(nth(2, nx), 11)))
+                    )
+            )(head(tail(xs))))):
+            return True
+        else:
+            return xa_be_x64_ovf_has_cand_p(tail(xs))
+
 def xa_be_x64_fwd_imm_ovf_stores(ir, safe_slot_min):
-    if ((ir is None) or (safe_slot_min >= 0)):
+    if ((ir is None) or (safe_slot_min >= 0) or (not al_truthy(xa_be_x64_ovf_has_cand_p(ir)))):
         return ir
     else:
         defs = xa_be_x64_ovf_collect_defs(ir, {})

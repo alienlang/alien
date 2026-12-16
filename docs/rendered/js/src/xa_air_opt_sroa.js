@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 297 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3842,33 +3842,145 @@ function xaAirOptSroaFn(fn) {
   return xaAirOptSroaFnDk(fn, null);
 }
 
+/** True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining. */
+// local
+function xaAirSroaBytesRtNameP(rn) {
+  return al_or(
+    xaWordRtF64P(rn),
+    () => (al_equal(rn, "rt_b_bytes_u64_at") || al_equal(rn, "rt_b_bytes_i64_at"))
+  );
+}
+
+/** True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirSroaInstsBytesRtP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    if ((al_equal(op, "call.rt") &&
+      al_truthy(xaAirSroaBytesRtNameP(xaAirVCalleeName(xaAirInstArgs(ins)))))) {
+      return true;
+    } else {
+      return xaAirSroaInstsBytesRtP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirSroaHasBytesRtP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const iv = xaAirBlkInsts(al_vec_ref(blocks, b));
+    if (al_truthy(xaAirSroaInstsBytesRtP(iv, 0n, al_len(iv)))) {
+      return true;
+    } else {
+      return xaAirSroaHasBytesRtP(blocks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
+/** Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies. */
+function xaAirOptSroaInlKindsPack(dataKinds) {
+  const d1 = mapPut(dataKinds, sym("rt-ok"), true);
+  const d2 = mapPut(d1, sym("trap-ok"), true);
+  const d3 = mapPut(dataKinds, sym("mv-rt"), true);
+  const d4 = mapPut(d1, sym("mv-rt"), true);
+  const d5 = mapPut(d2, sym("mv-rt"), true);
+  return [dataKinds, d1, d2, d3, d4, d5];
+}
+
 /**
- * Data-kind table for a multi-block inline candidate. An `-O2` (`loop-opt`) user callee is marked `rt-ok`, admitting
- * the boxing and checked-read slow paths of its inlined struct reads (`xa-air-opt-sroa-inl-rt-p`). It is also marked
- * `trap-ok`, so the AIR-H inliner clones its `trap` exits as the x86-64 M4b inliner does, when those exits are all
- * `cold` (typed-parameter unboxing), the callee returns a record it allocates (a constructor or wrapper whose record
- * SROA can then replace in the caller), or it is tiny (at most 40 instructions: a guarded struct consumer such as a
- * point sum). Larger callees with error exits stay out of line, so hot callers keep their inline budget. Generated
- * struct accessors and updaters (`__xa_sv` first parameter) keep their out-of-line cold error path, and runtime
- * routines (no `loop-opt`) keep the stricter rule.
+ * Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
+ * O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
  */
+function xaAirOptSroaInlKindsFast(fn, dkPack, mvP) {
+  const off = (al_truthy(mvP) ? 3n : 0n);
+  const p0 = head(xaAirFnParams(fn));
+  const attrs = xaAirFnAttrs(fn);
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  if (((!(al_truthy(xaAirOptLicmTagP(attrs, "loop-opt")))) ||
+    (pairp(p0) &&
+      al_equal((() => {
+        const pn = xaAirVParamName(p0);
+        if (stringp(pn)) {
+          return pn;
+        } else {
+          return al_str(pn);
+        }
+      })(), "__xa_sv")))) {
+    return al_vec_ref(dkPack, off);
+  } else {
+    const szOk = (
+      al_bool((nb <= 7n)) &&
+      (
+        al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "opt-size"))))) &&
+        al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "wasm-compact")))))
+      )
+    );
+    const ni = (al_truthy(szOk) ? xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n) : -1n);
+    const hasB = (al_truthy(szOk) ? ((ni <= 75n) ? xaAirSroaHasBytesRtP(blocks, 0n, nb) : null) : null);
+    const trapP = al_or(
+      xaAirSroaTrapsColdP(blocks, 0n, nb),
+      () => al_or(
+        xaAirSroaReturnsFreshP(blocks, 0n, nb),
+        () => al_bool((((ni >= 0n) ? ni : xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n)) <= 40n))
+      )
+    );
+    const base = al_vec_ref(dkPack, al_wrap((off + (al_truthy(trapP) ? 2n : 1n))));
+    if (al_truthy(hasB)) {
+      return mapPut(base, sym("bytes-rt-ok"), true);
+    } else {
+      return base;
+    }
+  }
+}
+
+/** Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening). */
 function xaAirOptSroaInlKinds(fn, dataKinds) {
   const p0 = head(xaAirFnParams(fn));
   const attrs = xaAirFnAttrs(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
-  const szP = al_or(xaAirVHasAttrP(attrs, "opt-size"), () => xaAirVHasAttrP(attrs, "wasm-compact"));
   if (((!(al_truthy(xaAirOptLicmTagP(attrs, "loop-opt")))) ||
-    (pairp(p0) && al_equal(al_str(xaAirVParamName(p0)), "__xa_sv")))) {
+    (pairp(p0) &&
+      al_equal((() => {
+        const pn = xaAirVParamName(p0);
+        if (stringp(pn)) {
+          return pn;
+        } else {
+          return al_str(pn);
+        }
+      })(), "__xa_sv")))) {
     return dataKinds;
   } else {
-    const ni = xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n);
+    const szOk = (
+      al_bool((nb <= 7n)) &&
+      (
+        al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "opt-size"))))) &&
+        al_bool((!(al_truthy(xaAirVHasAttrP(attrs, "wasm-compact")))))
+      )
+    );
+    const ni = (al_truthy(szOk) ? xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n) : -1n);
+    const hasB = (al_truthy(szOk) ? ((ni <= 75n) ? xaAirSroaHasBytesRtP(blocks, 0n, nb) : null) : null);
+    const trapP = al_or(
+      xaAirSroaTrapsColdP(blocks, 0n, nb),
+      () => al_or(
+        xaAirSroaReturnsFreshP(blocks, 0n, nb),
+        () => al_bool((((ni >= 0n) ? ni : xaAirOptHInlineCountInstsBlks(blocks, 0n, nb, 0n)) <= 40n))
+      )
+    );
     const d1 = mapPut(dataKinds, sym("rt-ok"), true);
-    const d2 = (((!al_truthy(szP)) && (nb <= 7n) && (ni <= 75n)) ? mapPut(d1, sym("bytes-rt-ok"), true) : d1);
-    if ((al_truthy(xaAirSroaTrapsColdP(blocks, 0n, nb)) ||
-      al_truthy(xaAirSroaReturnsFreshP(blocks, 0n, nb)) ||
-      (ni <= 40n))) {
-      return mapPut(d2, sym("trap-ok"), true);
+    const d2 = (al_truthy(trapP) ? mapPut(d1, sym("trap-ok"), true) : d1);
+    if (al_truthy(hasB)) {
+      return mapPut(d2, sym("bytes-rt-ok"), true);
     } else {
       return d2;
     }
@@ -3935,10 +4047,7 @@ function xaAirOptSroaInlRtP(rtName, dataKinds) {
     () => al_or(
       (
         (!((dataKinds.get(sym("bytes-rt-ok")) ?? null) === null))
-          ? al_or(
-            xaWordRtF64P(rtName),
-            () => (al_equal(rtName, "rt_b_bytes_u64_at") || al_equal(rtName, "rt_b_bytes_i64_at"))
-          )
+          ? xaAirSroaBytesRtNameP(rtName)
           : null
       ),
       () => (

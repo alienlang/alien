@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -239,6 +239,8 @@ func xaBeLeafUbStep(ref any, step any) any {
 		return xaBeLeafRwR8nc(ref0, a)
 	} else if alEq(rule, alSym("r8e")) {
 		return xaBeLeafRwR8e(ref0, a)
+	} else if alEq(rule, alSym("r8ncro")) {
+		return xaBeLeafRwR8ncRo(ref0, a)
 	} else if alEq(rule, alSym("r9g")) {
 		return xaBeLeafRwR9g(ref0, a)
 	} else if alEq(rule, alSym("r9")) {
@@ -1958,6 +1960,8 @@ func xaBeLeafUbPtrP(ref any, o any) any {
 }
 
 // True when every site in `ss` is a proven in-bounds read-only load on immutable `.rodata` entry `re` via `(var nm)`.
+// Byte-buffer LUTs (`'str`, `'u8v`) admit `i8`/`i16`/`i32`/`i64` loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-i64-at`,
+// `bytes-u64-at`), and all LUT kinds admit constant base offsets `disp >= base` (`C + idx`) proven strictly in `[0, n*eb)`.
 func xaBeLeafUbRoSitesOkP(an any, nm any, re any, ss any) any {
 	if (ss == nil) {
 		return true
@@ -1989,26 +1993,66 @@ func xaBeLeafUbRoSitesOkP(an any, nm any, re any, ss any) any {
 		eb := nth(1, md)
 		loOff := nth(2, md)
 		base := nth(3, md)
+		byteP := (alEq(k, alSym("str")) || alEq(k, alSym("u8v")))
+		aw := func() any {
+			if alEqual(ty, ety) {
+				return eb
+			} else if alTruthy(byteP) {
+				if alEqual(ty, "i16") {
+					return 2
+				} else if alEqual(ty, "i32") {
+					return 4
+				} else if alEqual(ty, "i64") {
+					return 8
+				} else {
+					return 0
+				}
+			} else {
+				return 0
+			}
+		}()
 		ok := func() any {
 			if (alEqual(op, "l.load") &&
 				(na == 3) &&
 				alTruthy(xaBeLeafRwVarP(nth(1, as), nm)) &&
 				pairp(nth(2, as)) &&
-				alEq(alHead(nth(2, as)), alSym("imm-i"))) {
+				alEq(alHead(nth(2, as)), alSym("imm-i")) &&
+				numberp(nth(1, nth(2, as))) &&
+				(!(f64p(nth(1, nth(2, as)))))) {
 				off := nth(1, nth(2, as))
-				return ((alEqual(ty, "i64") && (off == loOff)) ||
-					(alEqual(ty, ety) &&
-						(off >= base) &&
-						((alWrap((off - base)) & alWrap((eb - 1))) == 0) &&
-						(alWrap((off - base)) < alWrap((n * eb)))))
+				return alOr(
+					(alEqual(ty, "i64") && (off == loOff)),
+					func() any {
+						return alAnd(
+							(aw > 0),
+							func() any {
+								return alAnd(
+									(off >= base),
+									func() any {
+										return alAnd(
+											(((off - base) + aw) <= (n * eb)),
+											func() any {
+												return alOr(byteP, func() any { return (((off - base) & alWrap((eb - 1))) == 0) })
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
 			} else if (alEqual(op, "l.loadx") &&
 				(na == 5) &&
 				alTruthy(xaBeLeafRwVarP(nth(1, as), nm)) &&
-				alEqual(ty, ety) &&
+				(aw > 0) &&
 				pairp(nth(3, as)) &&
 				alEq(alHead(nth(3, as)), alSym("imm-i")) &&
+				numberp(nth(1, nth(3, as))) &&
+				(!(f64p(nth(1, nth(3, as))))) &&
 				pairp(nth(4, as)) &&
-				alEq(alHead(nth(4, as)), alSym("imm-i"))) {
+				alEq(alHead(nth(4, as)), alSym("imm-i")) &&
+				numberp(nth(1, nth(4, as))) &&
+				(!(f64p(nth(1, nth(4, as)))))) {
 				sc := nth(1, nth(3, as))
 				disp := nth(1, nth(4, as))
 				av := func() any { if alEq(an, alSym("fail")) { return nil }; return xaBeLeafRwAv(an, bn, nth(2, as)) }()
@@ -2016,29 +2060,50 @@ func xaBeLeafUbRoSitesOkP(an any, nm any, re any, ss any) any {
 					vecp(av),
 					func() any {
 						return alAnd(
-							(xaBeLeafIvLo(av) >= 0),
+							(disp >= base),
 							func() any {
-								return alAnd(
-									(disp == base),
-									func() any {
-										return alOr(
-											((sc == eb) && (xaBeLeafIvHi(av) < n)),
+								return func() any {
+									if alTruthy(byteP) {
+										return (((sc == 1) || (sc == 2) || (sc == 4) || (sc == 8)) &&
+											(((sc * xaBeLeafIvLo(av)) + (disp - base)) >= 0) &&
+											((((sc * xaBeLeafIvHi(av)) + (disp - base)) + aw) <= n))
+									} else {
+										return alAnd(
+											((disp - base) <= (n * eb)),
 											func() any {
 												return alAnd(
-													(eb == 8),
+													(((disp - base) & alWrap((eb - 1))) == 0),
 													func() any {
-														return alAnd(
-															(sc == 1),
+														return alOr(
+															((sc == eb) &&
+																(((sc * xaBeLeafIvLo(av)) + (disp - base)) >= 0) &&
+																((((sc * xaBeLeafIvHi(av)) + (disp - base)) + eb) <= (n * eb))),
 															func() any {
-																return alAnd(xaBeLeafIvZ(av), func() any { return (xaBeLeafIvHi(av) <= (8 * (n - 1))) })
+																return alAnd(
+																	(eb == 8),
+																	func() any {
+																		return alAnd(
+																			(sc == 1),
+																			func() any {
+																				return alAnd(
+																					xaBeLeafIvZ(av),
+																					func() any {
+																						return (((xaBeLeafIvLo(av) + (disp - base)) >= 0) &&
+																							(((xaBeLeafIvHi(av) + (disp - base)) + 8) <= (n * 8)))
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
 															},
 														)
 													},
 												)
 											},
 										)
-									},
-								)
+									}
+								}()
 							},
 						)
 					},
@@ -3027,9 +3092,12 @@ func xaBeLeafUbExitsBlks(bs any, i any, lm any, mm any, rm any, r0s any, r8m any
 	}
 }
 
-// Replay script steps from ref, returning the final ref or 'fail at the first step that fails to re-prove.
+// Replay script steps from ref, returning the final ref or 'fail at the first step that fails to re-prove or
+// transitively prunes an `R8ncro`-excluded `div0`/scalar-FFI block tracked in `(get ref "r8ncro-excl")`.
 func xaBeLeafUbReplay(ref any, steps any) any {
-	if (steps == nil) {
+	if alTruthy(xaBeLeafRwExclMissingP(ref, alGet(ref, "r8ncro-excl"))) {
+		return alSym("fail")
+	} else if (steps == nil) {
 		return ref
 	} else {
 		r := xaBeLeafUbStep(ref, alHead(steps))
@@ -3092,7 +3160,7 @@ func xaBeLeafModBigs(ds any, m any) any {
 	}
 }
 
-// Collect read-only LUT entries (`string`/`bytes` <= 4096 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
+// Collect read-only LUT entries (`string`/`bytes` <= 16384 B; all-fixnum `vec`, `u8-vec`/`i32-vec`/`i64-vec` <= 1024 elems).
 // Skips internal data (`rt_*`, `xbx_*`, `m4b_*`, `__leaf_*`) and checks `vec-len <= 1024` BEFORE list conversion (O(1)).
 func xaBeLeafModRo(ds any, m any) any {
 	if (ds == nil) {
@@ -3117,7 +3185,7 @@ func xaBeLeafModRo(ds any, m any) any {
 					alTruthy(xaBeLeafMdPrefixP(lbl, "m4b_")) ||
 					alTruthy(xaBeLeafMdPrefixP(lbl, "__leaf_"))) {
 					return nil
-				} else if (alTruthy(sP) && stringp(pl) && (alLen(pl) >= 1) && (alLen(pl) <= 4096)) {
+				} else if (alTruthy(sP) && stringp(pl) && (alLen(pl) >= 1) && (alLen(pl) <= 16384)) {
 					return []any{alSym("str"), alLen(pl), pl}
 				} else if (alTruthy(vP) && ((vecp(pl) && (alLen(pl) >= 1) && (alLen(pl) <= 1024)) || pairp(pl))) {
 					xs := xaBeX64VecToList(pl)
@@ -3852,16 +3920,18 @@ func xaBeLeafUbHasR8eTrapP(ref any, ns any) any {
 	}
 }
 
-// Late `R8nc`/`R8e` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible ops
-// or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
-// (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`, BEFORE `r8nc-dom`/`idom`),
-// (3) `R8nc` dominator/deferred fallback blocks (falling through cleanly if a higher-priority batch makes no progress).
+// Late `R8nc`/`R8e`/`R8ncro` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
+// ops or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
+// (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`), (3) direct `wr-touched == false` non-deferred
+// `R8ncro` (so cold arms after a hot load bail directly without bailing any hot dominating load block),
+// (4) strict `touched == false` `R8nc` dominator/deferred fallback, (5) direct deferred `wr-touched == false` `R8ncro`
+// (never runs `dom-scan`, so hot dominating load blocks are not selected solely for dominating an irreducible block).
 func xaBeLeafUbR8ncPhase(s any, r any, cap_2 any, fuel any, usedP any) any {
 	ref := nth(0, s)
 	ord0 := alGet(ref, "order")
 	if ((fuel <= 0) ||
 		(nth(3, s) <= 0) ||
-		(xaListLen(ord0) > 320) ||
+		(xaListLen(ord0) > xaBeLeafUbPreMaxBlks()) ||
 		(alTruthy(xaBeLeafUbInstsOkP(ref, ord0)) && (!(alTruthy(xaBeLeafUbHasR8eTrapP(ref, ord0)))))) {
 		return []any{s, r, usedP}
 	} else {
@@ -3879,35 +3949,93 @@ func xaBeLeafUbR8ncPhase(s any, r any, cap_2 any, fuel any, usedP any) any {
 			s0 := func() any { if alTruthy(t1) { return t1 }; return []any{ref0, nth(1, s), nil, nth(3, s)} }()
 			re := xaBeLeafRwTouchedCore(nth(0, s0), true)
 			rref := alHead(re)
+			wt := alTail(re)
 			rord := alGet(rref, "order")
-			es := func() any { if pairp(rord) { return xaBeLeafUbR8eScan(rref, alTail(rord), alTail(re), nil) }; return nil }()
+			es := func() any { if pairp(rord) { return xaBeLeafUbR8eScan(rref, alTail(rord), wt, nil) }; return nil }()
 			t2 := func() any { if pairp(es) { return xaBeLeafUbTryEach([]any{rref, nth(1, s0), nil, nth(3, s0)}, alWrap((r0 + 1)), alSym("r8e"), es) }; return nil }()
 			if (alTruthy(t2) && alTruthy(nth(2, t2))) {
 				return xaBeLeafUbR8ncStep(t2, alWrap((r0 + 1)), cap_2, fuel)
 			} else {
 				r1 := func() any { if alTruthy(t2) { return alWrap((r0 + 1)) }; return r0 }()
 				s1 := func() any { if alTruthy(t2) { return t2 }; return []any{rref, nth(1, s0), nil, nth(3, s0)} }()
-				rc := xaBeLeafUbR8ncCands(nth(0, s1))
-				cs := alTail(rc)
+				re1 := xaBeLeafRwTouchedCore(nth(0, s1), true)
+				rref1 := alHead(re1)
+				wt1 := alTail(re1)
+				ro1 := alGet(rref1, "order")
+				dr0 := func() any { if pairp(ro1) { return xaBeLeafUbR8ncScan(rref1, alTail(ro1), wt1, nil) }; return nil }()
+				ndr := xaBeLeafUbR8ncNondef(rref1, dr0, nil)
 				t3 := func() any {
-					if pairp(cs) {
+					if pairp(ndr) {
 						return xaBeLeafUbTryEach(
-							[]any{alHead(rc), nth(1, s1), nil, nth(3, s1)},
+							[]any{rref1, nth(1, s1), nil, nth(3, s1)},
 							alWrap((r1 + 1)),
-							alSym("r8nc"),
-							cs,
+							alSym("r8ncro"),
+							ndr,
 						)
 					} else {
 						return nil
 					}
 				}()
 				if (alTruthy(t3) && alTruthy(nth(2, t3))) {
-					return xaBeLeafUbR8ncStep(t3, alWrap((r1 + 1)), cap_2, fuel)
+					res3 := xaBeLeafUbR8ncStepRo(t3, alWrap((r1 + 1)), cap_2, fuel)
+					if alTruthy(res3) {
+						return res3
+					} else {
+						return []any{s1, r1, usedP}
+					}
 				} else {
-					return []any{
-						func() any { if alTruthy(t3) { return t3 }; return []any{alHead(rc), nth(1, s1), nil, nth(3, s1)} }(),
-						func() any { if alTruthy(t3) { return alWrap((r1 + 1)) }; return r1 }(),
-						usedP,
+					r2 := func() any { if alTruthy(t3) { return alWrap((r1 + 1)) }; return r1 }()
+					s2 := func() any { if alTruthy(t3) { return t3 }; return []any{rref1, nth(1, s1), nil, nth(3, s1)} }()
+					rc := xaBeLeafUbR8ncCands(nth(0, s2))
+					cs := alTail(rc)
+					t4 := func() any {
+						if pairp(cs) {
+							return xaBeLeafUbTryEach(
+								[]any{alHead(rc), nth(1, s2), nil, nth(3, s2)},
+								alWrap((r2 + 1)),
+								alSym("r8nc"),
+								cs,
+							)
+						} else {
+							return nil
+						}
+					}()
+					if (alTruthy(t4) && alTruthy(nth(2, t4))) {
+						return xaBeLeafUbR8ncStep(t4, alWrap((r2 + 1)), cap_2, fuel)
+					} else {
+						r3 := func() any { if alTruthy(t4) { return alWrap((r2 + 1)) }; return r2 }()
+						s3 := func() any { if alTruthy(t4) { return t4 }; return []any{alHead(rc), nth(1, s2), nil, nth(3, s2)} }()
+						re2 := xaBeLeafRwTouchedCore(nth(0, s3), true)
+						rref2 := alHead(re2)
+						wt2 := alTail(re2)
+						ro2 := alGet(rref2, "order")
+						cs2 := func() any { if pairp(ro2) { return xaBeLeafUbR8ncScan(rref2, alTail(ro2), wt2, nil) }; return nil }()
+						t5 := func() any {
+							if pairp(cs2) {
+								return xaBeLeafUbTryEach(
+									[]any{rref2, nth(1, s3), nil, nth(3, s3)},
+									alWrap((r3 + 1)),
+									alSym("r8ncro"),
+									cs2,
+								)
+							} else {
+								return nil
+							}
+						}()
+						if (alTruthy(t5) && alTruthy(nth(2, t5))) {
+							res5 := xaBeLeafUbR8ncStepRo(t5, alWrap((r3 + 1)), cap_2, fuel)
+							if alTruthy(res5) {
+								return res5
+							} else {
+								return []any{s3, r3, usedP}
+							}
+						} else {
+							return []any{
+								func() any { if alTruthy(t5) { return t5 }; return []any{rref2, nth(1, s3), nil, nth(3, s3)} }(),
+								func() any { if alTruthy(t5) { return alWrap((r3 + 1)) }; return r3 }(),
+								usedP,
+							}
+						}
 					}
 				}
 			}
@@ -3921,11 +4049,28 @@ func xaBeLeafUbR8ncStep(s1 any, r1 any, cap_2 any, fuel any) any {
 	return xaBeLeafUbR8ncPhase(alHead(rr), alTail(rr), cap_2, alWrap((fuel - 1)), true)
 }
 
+// Same as `xa-be-leaf-ub-r8nc-step` for `R8ncro`, verifying across resumed rounds AND subsequent late steps that no
+// excluded `div0`/`rt_div_zero`/scalar-FFI block recorded in `"r8ncro-excl"` was transitively pruned.
+func xaBeLeafUbR8ncStepRo(s1 any, r1 any, cap_2 any, fuel any) any {
+	rr := xaBeLeafUbRounds(s1, alWrap((r1 + 1)), alWrap((r1 + 16)), xaBeLeafUbIrredCount(nth(0, s1)))
+	s2 := alHead(rr)
+	if alTruthy(xaBeLeafRwExclMissingP(nth(0, s2), alGet(nth(0, s2), "r8ncro-excl"))) {
+		return nil
+	} else {
+		res := xaBeLeafUbR8ncPhase(s2, alTail(rr), cap_2, alWrap((fuel - 1)), true)
+		if alTruthy(xaBeLeafRwExclMissingP(nth(0, nth(0, res)), alGet(nth(0, nth(0, res)), "r8ncro-excl"))) {
+			return nil
+		} else {
+			return res
+		}
+	}
+}
+
 // Search-only profitability gate for `R8nc`-assisted clones: rejects degenerate error-only stubs that ONLY return
-// negative error constants/phis with zero foreign memory ops and zero non-negative fast-path returns.
+// negative error constants/phis with zero return-reaching foreign memory ops and zero non-negative fast-path returns.
 func xaBeLeafUbR8ncProfitableP(ref any) any {
 	return alOr(
-		xaBeLeafUbHasMemOpP(ref, alGet(ref, "order")),
+		xaBeLeafUbHasRetMemOpP(ref, alGet(ref, "order")),
 		func() any {
 			return func() any {
 				ra := xaBeLeafRwAn(ref)
@@ -3939,6 +4084,52 @@ func xaBeLeafUbR8ncProfitableP(ref any) any {
 			}()
 		},
 	)
+}
+
+// True when at least one `ret` block is reachable in the CFG from block `bn` (rejects dead-load-then-always-bail stubs).
+func xaBeLeafUbCanRetP(ref any, bn any) any {
+	return xaBeLeafUbCanRetWl(ref, []any{bn}, alPut(map[any]any{}, bn, true))
+}
+
+func xaBeLeafUbCanRetWl(ref any, wl any, vis any) any {
+	if (wl == nil) {
+		return nil
+	} else {
+		bn := alHead(wl)
+		b := xaBeLeafRwBlk(ref, bn)
+		if (b == nil) {
+			return xaBeLeafUbCanRetWl(ref, alTail(wl), vis)
+		} else if alEqual(xaBeLeafRwTop(b), "ret") {
+			return true
+		} else {
+			nx := xaBeLeafUbCanRetEnq(xaBeLeafIvTermRefs(xaBeLeafRbTerm(b)), alTail(wl), vis)
+			return xaBeLeafUbCanRetWl(ref, alHead(nx), alTail(nx))
+		}
+	}
+}
+
+func xaBeLeafUbCanRetEnq(rs any, wl any, vis any) any {
+	if (rs == nil) {
+		return alCons(wl, vis)
+	} else {
+		t1 := nth(1, alHead(rs))
+		return xaBeLeafUbCanRetEnq(
+			alTail(rs),
+			func() any { if alHas(vis, t1) { return wl }; return alCons(t1, wl) }(),
+			alPut(vis, t1, true),
+		)
+	}
+}
+
+func xaBeLeafUbHasRetMemOpP(ref any, ns any) any {
+	if (ns == nil) {
+		return nil
+	} else if (alTruthy(xaBeLeafUbIsMemP(xaBeLeafRbInsts(xaBeLeafRwBlk(ref, alHead(ns))))) &&
+		alTruthy(xaBeLeafUbCanRetP(ref, alHead(ns)))) {
+		return true
+	} else {
+		return xaBeLeafUbHasRetMemOpP(ref, alTail(ns))
+	}
 }
 
 func xaBeLeafUbHasMemOpP(ref any, ns any) any {
@@ -4142,9 +4333,11 @@ func xaBeLeafUbCommonLen(a any, b any, k any) any {
 	}
 }
 
-// Replay the first n steps of steps on ref: the resulting ref, or 'fail.
+// Replay the first n steps of steps on ref: the resulting ref, or 'fail (enforcing `"r8ncro-excl"` across prefixes).
 func xaBeLeafUbReplayN(ref any, steps any, n any) any {
-	if ((n <= 0) || (steps == nil)) {
+	if alTruthy(xaBeLeafRwExclMissingP(ref, alGet(ref, "r8ncro-excl"))) {
+		return alSym("fail")
+	} else if ((n <= 0) || (steps == nil)) {
 		return ref
 	} else {
 		r := xaBeLeafUbStep(ref, alHead(steps))

@@ -484,11 +484,8 @@ xa_air_opt_pmap_inter_delta(K1s, K2, Seen, M1, M2, Acc) ->
             case ((not al_truthy(xa_air_opt_lca_has_p(K, K2))) orelse maps:is_key(K, Seen)) of
                 true -> xa_air_opt_pmap_inter_delta(al_cdr(K1s), K2, Seen, M1, M2, Acc);
                 false ->
-                    H1 = xa_sb_get(K, M1),
-                    H2 = xa_sb_get(K, M2),
-                    case ((not (H1 =:= nil orelse H1 =:= [])) andalso
-                        (not (H2 =:= nil orelse H2 =:= [])) andalso
-                        (al_cdr(H1) =:= al_cdr(H2))) of
+                    V1 = maps:get(K, M1, nil),
+                    case (V1 =:= maps:get(K, M2, nil)) of
                         true ->
                             xa_air_opt_pmap_inter_delta(
                                 al_cdr(K1s),
@@ -496,7 +493,7 @@ xa_air_opt_pmap_inter_delta(K1s, K2, Seen, M1, M2, Acc) ->
                                 al_put(Seen, K, true),
                                 M1,
                                 M2,
-                                xa_air_opt_pmap_put(Acc, K, al_cdr(H1))
+                                xa_air_opt_pmap_put(Acc, K, V1)
                             );
                         false -> xa_air_opt_pmap_inter_delta(al_cdr(K1s), K2, al_put(Seen, K, true), M1, M2, Acc)
                     end

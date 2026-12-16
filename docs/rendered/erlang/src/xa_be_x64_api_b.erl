@@ -1711,10 +1711,15 @@ end);
 
 %% Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
 % local
-xa_be_x64_r1w_all_guards(Blocks, B, Nb, Blkidx, Pm0, Ucm, Vmap, LocMap, Acc) ->
+xa_be_x64_r1w_all_guards(Blocks, B, Nb, Blkidx, Pm0, Ucm, Vmap, LocMap, Acc, HasG) ->
     case (B >= Nb) of
-        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        true ->
+            case al_truthy(HasG) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
         false ->
+            G = xa_be_x64_r1w_blk_guard(al_at(Blocks, B), Blocks, Blkidx, Pm0, Ucm, Vmap, LocMap),
             xa_be_x64_r1w_all_guards(
                 Blocks,
                 al_wrap((B + 1)),
@@ -1724,7 +1729,12 @@ xa_be_x64_r1w_all_guards(Blocks, B, Nb, Blkidx, Pm0, Ucm, Vmap, LocMap, Acc) ->
                 Ucm,
                 Vmap,
                 LocMap,
-                al_cons(xa_be_x64_r1w_blk_guard(al_at(Blocks, B), Blocks, Blkidx, Pm0, Ucm, Vmap, LocMap), Acc)
+                al_cons(G, Acc),
+                case HasG of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not (G =:= nil orelse G =:= []))
+                end
             )
     end.
 
@@ -1742,15 +1752,19 @@ xa_be_x64_r1w_map_inter(Ks, M1, M2, Acc) ->
 %% Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 % local
 xa_be_x64_r1w_edge_guards(Src, Dst, GIn, Guards) ->
-    Gb0 = maps:get(Src, GIn, nil),
-    Gb = case (Gb0 =:= nil orelse Gb0 =:= []) of
+    case (Guards =:= nil orelse Guards =:= []) of
         true -> #{};
-        false -> Gb0
-    end,
-    Gd = al_at(Guards, Src),
-    case ((not (Gd =:= nil orelse Gd =:= [])) andalso (Dst =:= al_car(Gd))) of
-        true -> xa_obj_x64_str_set(al_cdr(Gd), Gb);
-        false -> Gb
+        false ->
+            Gb0 = maps:get(Src, GIn, nil),
+            Gb = case (Gb0 =:= nil orelse Gb0 =:= []) of
+                true -> #{};
+                false -> Gb0
+            end,
+            Gd = al_at(Guards, Src),
+            case ((not (Gd =:= nil orelse Gd =:= [])) andalso (Dst =:= al_car(Gd))) of
+                true -> xa_obj_x64_str_set(al_cdr(Gd), Gb);
+                false -> Gb
+            end
     end.
 
 %% Propagate guard facts from block `b` across its terminator target operands `ops` into `g-in`, returning `(g-in . chg)`.
@@ -1831,13 +1845,17 @@ xa_be_x64_r1w_gf_seed_handlers(Blocks, B, Nb, M) ->
 %% Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 % local
 xa_be_x64_r1w_guard_flow(Blocks, Nb, Blkidx, Guards) ->
-    xa_be_x64_r1w_guard_flow_loop(
-        Blocks,
-        Nb,
-        Blkidx,
-        Guards,
-        xa_be_x64_r1w_gf_seed_handlers(Blocks, 0, Nb, al_put(#{}, 0, #{}))
-    ).
+    case (Guards =:= nil orelse Guards =:= []) of
+        true -> #{};
+        false ->
+            xa_be_x64_r1w_guard_flow_loop(
+                Blocks,
+                Nb,
+                Blkidx,
+                Guards,
+                xa_be_x64_r1w_gf_seed_handlers(Blocks, 0, Nb, al_put(#{}, 0, #{}))
+            )
+    end.
 
 %% True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
 % local
@@ -2833,11 +2851,11 @@ xa_be_x64_r1w_pt_fix(Blocks, Nb, Fn, Vtm, Tm) ->
 xa_be_x64_r1w_param_ra_fn(Fn, Mfn, Vmap, Ra, FnLblMap, IpraM) ->
     Blocks = xa_air_fn_blocks(Fn),
     Nb = xa_air_v_nblks(Blocks),
-    case ((Nb =:= 0) orelse (not al_truthy(xa_be_x64_r1w_pneed_p(Blocks, 0, Nb, 0)))) of
+    case (Nb =:= 0) of
         true -> nil;
         false ->
             Pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(Fn), #{}),
-            case (al_len(Pm0) =:= 0) of
+            case ((al_len(Pm0) =:= 0) orelse (not al_truthy(xa_be_x64_r1w_pneed_p(Blocks, 0, Nb, 0)))) of
                 true -> nil;
                 false ->
                     Tm0 = xa_be_x64_r1w_pt_fix(Blocks, Nb, Fn, Pm0, #{}),
@@ -2863,7 +2881,7 @@ xa_be_x64_r1w_param_ra_fn(Fn, Mfn, Vmap, Ra, FnLblMap, IpraM) ->
                                 true -> Pm0;
                                 false -> #{}
                             end,
-                            Guards = xa_be_x64_r1w_all_guards(Blocks, 0, Nb, Blkidx, ImmPm0, Ucm, Vmap, LocMap, nil),
+                            Guards = xa_be_x64_r1w_all_guards(Blocks, 0, Nb, Blkidx, ImmPm0, Ucm, Vmap, LocMap, nil, nil),
                             GIn = xa_be_x64_r1w_guard_flow(Blocks, Nb, Blkidx, Guards),
                             OkV0 = xa_be_x64_r1w_entry_vk1_vals(xa_air_fn_params(Fn), 0, #{}),
                             Seed = xa_be_x64_r1w_vk1_seed_blks(Blocks, 0, Nb, Vmap, LocMap, IpraM, OkV0, #{}),
