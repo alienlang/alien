@@ -354,7 +354,7 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
                 return 6L
             }
         }
-        163L -> {
+        56L, 163L -> {
             if (nth(1L, ins) >= 8L || nth(2L, ins) >= 8L) {
                 return 3L
             } else {
@@ -368,7 +368,7 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
                 return 2L
             }
         }
-        1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 55L, 56L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 182L, 244L -> {
+        1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 55L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 182L, 244L -> {
             return 3L
         }
         else -> {
@@ -1883,11 +1883,16 @@ fun xaEncJccRaw(cc: Any?, lbl: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
     return xaEncJccDst(cc, lbl, xaLookupLabel(lbl, lbls), vaddr, acc)
 }
 
-// Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 fun xaEncMovrr32Raw(dst: Any?, src: Any?, acc: Any?): Any? {
-    val rex = xaRex(0L, xaRegHi(src), 0L, xaRegHi(dst))
+    val r = xaRegHi(src)
+    val b = xaRegHi(dst)
     val mrm = xaModrm(3L, xaRegLo(src), xaRegLo(dst))
-    return Pair(xaPk3(rex, 137L, mrm), acc)
+    if ((r or b) == 0L) {
+        return Pair(xaPk2(137L, mrm), acc)
+    } else {
+        return Pair(xaPk3(xaRex(0L, r, 0L, b), 137L, mrm), acc)
+    }
 }
 
 // Emit a 32-bit XOR with only the REX bits needed to address extended registers.

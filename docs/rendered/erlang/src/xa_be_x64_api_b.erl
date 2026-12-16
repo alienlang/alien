@@ -671,15 +671,16 @@ xa_be_x64_ipra_ins_mask(Ins, Own, LblM) ->
         AlCase_2 when AlCase_2 =:= 7; AlCase_2 =:= 8 -> xa_be_x64_ipra_tgt_mask(al_nth(1, Ins), Own, LblM);
         AlCase_3 when AlCase_3 =:= 20; AlCase_3 =:= 21; AlCase_3 =:= 75 -> 0;
         AlCase_4 when AlCase_4 =:= 18; AlCase_4 =:= 19; AlCase_4 =:= 57 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
-        AlCase_5 when AlCase_5 =:= 79; AlCase_5 =:= 92 -> -1;
+        AlCase_5 when AlCase_5 =:= 81; AlCase_5 =:= 151; AlCase_5 =:= 210; AlCase_5 =:= 211 -> (65536 bor xa_be_x64_lv_straight_rw_mask(Ins));
+        168 -> 65536;
+        AlCase_6 when AlCase_6 =:= 79; AlCase_6 =:= 92 -> -1;
         _ -> xa_be_x64_ccw_ins_gpr_mask(Ins)
     end.
 
-%% Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-%% every function's own frame), or -1 as soon as one instruction is unknown.
+%% Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 xa_be_x64_ipra_ir_mask(Ir, Own, LblM, Acc) ->
     case (Ir =:= nil orelse Ir =:= []) of
-        true -> (Acc band 4039);
+        true -> (Acc band 69575);
         false ->
             M = xa_be_x64_ipra_ins_mask(al_car(Ir), Own, LblM),
             case (M < 0) of
@@ -772,6 +773,7 @@ xa_be_x64_ipra_apply_insts(Insts, J, N, Minsts, IpraM, Valtbl) ->
                 N,
                 case (Mask >= 0) of
                     true ->
+                        Gprs = xa_be_x64_ipra_mask_names([0, 1, 2, 6, 7, 8, 9, 10], Mask, nil),
                         vec_set(
                             Minsts,
                             J,
@@ -779,7 +781,31 @@ xa_be_x64_ipra_apply_insts(Insts, J, N, Minsts, IpraM, Valtbl) ->
                                 al_at(Mi, 0),
                                 al_at(Mi, 1),
                                 al_at(Mi, 2),
-                                al_cons("flags", xa_be_x64_ipra_mask_names([0, 1, 2, 6, 7, 8, 9, 10], Mask, nil)),
+                                al_cons("flags", case ((Mask band 65536) =:= 0) of
+                                    true -> Gprs;
+                                    false ->
+                                        xa_append_fast(
+                                            Gprs,
+                                            [
+                                                "xmm0",
+                                                "xmm1",
+                                                "xmm2",
+                                                "xmm3",
+                                                "xmm4",
+                                                "xmm5",
+                                                "xmm6",
+                                                "xmm7",
+                                                "xmm8",
+                                                "xmm9",
+                                                "xmm10",
+                                                "xmm11",
+                                                "xmm12",
+                                                "xmm13",
+                                                "xmm14",
+                                                "xmm15"
+                                            ]
+                                        )
+                                end),
                                 0
                             )
                         );
@@ -3559,7 +3585,7 @@ xa_be_x64_compile_fn_legalized_b(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                     UseCntM = xa_be_x64_count_fn_uses(Blks, Nblks, Vmap, al_len(xa_air_ra_mfn_vregs(Mfn))),
                     BjoinM = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(Blks, 0, Nblks, UseCntM, #{})),
                     EmitOrd0 = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(RaRes), Blks, BjoinM, nil, nil),
-                    EmitOrd = xa_be_x64_r3_latch_fallthrough(EmitOrd0, Blks, AirLFn),
+                    EmitOrd = xa_be_x64_r3_latch_fallthrough(xa_be_x64_order_shallow_dag(EmitOrd0, Blks, AirLFn), Blks, AirLFn),
                     LeafPlan = xa_be_leaf_c_abi_plan(DataMap),
                     Xcands = case ((not (Td =:= nil orelse Td =:= [])) andalso
                         al_truthy(xa_tgt_win64_abi_p(Td)) andalso

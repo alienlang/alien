@@ -235,10 +235,12 @@ export function xaBeA64NormQval(x: unknown): unknown {
 /** Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>". */
 export function xaBeA64FnLbl(fname: unknown, fnLblMap: unknown): unknown {
   const h = ((fnLblMap === null) ? null : (fnLblMap.get(fname) ?? null));
-  if ((h === null)) {
-    return ("xfn_" + fname);
-  } else {
+  if ((!(h === null))) {
     return nth(0n, h);
+  } else if ((stringp(fname) && (al_len(fname) >= 4n) && al_truthy(stringEqAt(fname, 0n, "xfn_")))) {
+    return fname;
+  } else {
+    return ("xfn_" + fname);
   }
 }
 

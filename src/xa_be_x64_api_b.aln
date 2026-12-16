@@ -417,15 +417,17 @@
       ((7 8) (xa-be-x64-ipra-tgt-mask (nth 1 ins) own lbl-m))
       ((20 21 75) 0)
       ((18 19 57) (fxshl 1 (nth 1 ins)))
+      ;; SSE2 vector loads/stores/pxor preserve GPRs outside their address regs while clobbering XMM (tracked in bit 16).
+      ((81 151 210 211) (fxor 65536 (xa-be-x64-lv-straight-rw-mask ins)))
+      (168 65536)
       ;; movq xmm, r / cvtsi2sd xmm, r write an XMM register, which the GPR table does not track.
       ((79 92) -1)
       (else (xa-be-x64-ccw-ins-gpr-mask ins)))))
 
-;; Union of the instruction masks of `ir` restricted to the caller-saved GPRs (callee-saved ones are restored by
-;; every function's own frame), or -1 as soon as one instruction is unknown.
+;; Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
 (def xa-be-x64-ipra-ir-mask (ir own lbl-m acc)
   (if (null ir)
-    (fxand acc 4039)
+    (fxand acc 69575)
     (let ((m (xa-be-x64-ipra-ins-mask (car ir) own lbl-m)))
       (if (fx< m 0) -1 (xa-be-x64-ipra-ir-mask (cdr ir) own lbl-m (fxor acc m))))))
 
@@ -472,9 +474,13 @@
            (mask (xa-be-x64-ipra-site-mask (xa-air-v-inst-at insts j) mi ipra-m valtbl)))
       (xa-be-x64-ipra-apply-insts insts (fx+ j 1) n
         (if (fx>= mask 0)
-          (vec-set minsts j
-            (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2)
-              (cons "flags" (xa-be-x64-ipra-mask-names '(0 1 2 6 7 8 9 10) mask nil)) 0))
+          (let ((gprs (xa-be-x64-ipra-mask-names '(0 1 2 6 7 8 9 10) mask nil)))
+            (vec-set minsts j
+              (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2)
+                (cons "flags"
+                  (if (fx= (fxand mask 65536) 0) gprs
+                    (xa-append-fast gprs '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15"))))
+                0)))
           minsts)
         ipra-m valtbl))))
 
@@ -1802,7 +1808,7 @@
              (use-cnt-m (xa-be-x64-count-fn-uses blks nblks vmap (vec-len (xa-air-ra-mfn-vregs mfn))))
              (bjoin-m (xa-be-x64-map-or-nil (xa-be-x64-build-bool-joins blks 0 nblks use-cnt-m (map))))
              (emit-ord0 (xa-be-x64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))
-             (emit-ord (xa-be-x64-r3-latch-fallthrough emit-ord0 blks air-l-fn))
+             (emit-ord (xa-be-x64-r3-latch-fallthrough (xa-be-x64-order-shallow-dag emit-ord0 blks air-l-fn) blks air-l-fn))
              (leaf-plan (xa-be-leaf-c-abi-plan data-map))
              (xcands (if (and (not (null td)) (xa-tgt-win64-abi-p td) (not (null (xa-be-leaf-ctx-of data-map)))) '(5 4 3 2 1 0) nil))
              (fmode0 (if (not (null leaf-plan)) 'force-frame 'try-frameless))

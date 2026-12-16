@@ -525,14 +525,14 @@ func xaAirOptLCmpResultP(op any, valtbl any) any {
 
 // Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 // including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+// Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 func xaAirOptLUnmaskShiftCount(op any, valtbl any, blocks any) any {
 	if (!(alEq(xaAirVOpTag(op), alSym("var")))) {
 		return op
 	} else {
 		ent := xaAirVValEntry(xaAirVOpArg1(op), valtbl)
-		if (!(alEqual(alStr(nth(5, ent)), "l.and"))) {
-			return op
-		} else {
+		dop := alStr(nth(5, ent))
+		if alEqual(dop, "l.and") {
 			blk := xaAirVBlkAt(blocks, nth(3, ent))
 			ins := xaAirVInstAt(xaAirBlkInsts(blk), nth(4, ent))
 			args := xaAirInstArgs(ins)
@@ -545,6 +545,28 @@ func xaAirOptLUnmaskShiftCount(op any, valtbl any, blocks any) any {
 			} else {
 				return op
 			}
+		} else if (alEqual(dop, "l.add") || alEqual(dop, "l.sub")) {
+			blk := xaAirVBlkAt(blocks, nth(3, ent))
+			ins := xaAirVInstAt(xaAirBlkInsts(blk), nth(4, ent))
+			args := xaAirInstArgs(ins)
+			a := nth(0, args)
+			b := nth(1, args)
+			if (alEq(xaAirVOpTag(b), alSym("imm-i")) &&
+				numberp(xaAirVOpArg1(b)) &&
+				(!f64p(xaAirVOpArg1(b))) &&
+				(alMod(xaAirVOpArg1(b), 64) == 0)) {
+				return a
+			} else if (alEqual(dop, "l.add") &&
+				alEq(xaAirVOpTag(a), alSym("imm-i")) &&
+				numberp(xaAirVOpArg1(a)) &&
+				(!f64p(xaAirVOpArg1(a))) &&
+				(alMod(xaAirVOpArg1(a), 64) == 0)) {
+				return b
+			} else {
+				return op
+			}
+		} else {
+			return op
 		}
 	}
 }
@@ -1771,6 +1793,36 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					fit61M,
 					allocM,
 					fstore1,
+				)
+			} else if ((c2 == 116) &&
+				alEqual(opstr, "l.trunc") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
+				alHas(defM, xaAirVOpArg1(nth(1, args))) &&
+				alTruthy(func() any {
+					zd := alGet(defM, xaAirVOpArg1(nth(1, args)))
+					return (pairp(zd) &&
+						alEq(alHead(zd), alSym("zext-narrow")) &&
+						alEqual(nth(1, zd), alStr(xaAirVParamType(alHead(dsts)))))
+				}())) {
+				orig_2 := nth(2, alGet(defM, xaAirVOpArg1(nth(1, args))))
+				return xaAirOptLSrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					blocks,
+					tag0M,
+					ci64M,
+					cb1M,
+					notB1M,
+					defM,
+					alPut(subst, d0, orig_2),
+					ext1,
+					tmpId,
+					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
+					true,
 				)
 			} else if ((olen == 5) &&
 				alTruthy(isI64) &&
@@ -3814,7 +3866,16 @@ func xaAirOptLSrZext(insts []any, i int64, n int64, valtbl any, blocks any, tag0
 		sty := func() any { if (sOp == nil) { return nil }; return alStr(xaAirVOpType(sOp, valtbl)) }()
 		isSmall := (alEqual(sty, "b1") || alEqual(sty, "i8") || alEqual(sty, "i16") || alEqual(sty, "i32"))
 		nfit := func() any { if alTruthy(isSmall) { return alPut(fit61M, d0, true) }; return fit61M }()
-		ndef := func() any { if (alEqual(sty, "b1") && alEq(xaAirVOpTag(sOp), alSym("var"))) { return alPut(defM, d0, []any{alSym("zext-b1"), sOp}) }; return defM }()
+		ndef := func() any {
+			if (alEqual(sty, "b1") && alEq(xaAirVOpTag(sOp), alSym("var"))) {
+				return alPut(defM, d0, []any{alSym("zext-b1"), sOp})
+			} else if ((alEqual(sty, "i8") || alEqual(sty, "i16") || alEqual(sty, "i32")) &&
+				alEq(xaAirVOpTag(sOp), alSym("var"))) {
+				return alPut(defM, d0, []any{alSym("zext-narrow"), sty, sOp})
+			} else {
+				return defM
+			}
+		}()
 		next := func() any { if alEq(nfit, fit61M) { return ext1 }; return []any{nfit, allocM, fstore1} }()
 		return xaAirOptLSrInsts(
 			insts,

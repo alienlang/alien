@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 188 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 190 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_h_fix2_cmp_p/1, xa_air_opt_h_both_fix_attrs_loop/2, xa_air_opt_h_both_fix_attrs_p/1, xa_air_opt_gvn_neg_key/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_arith_op_p/1, xa_air_opt_gvn_arith_opnd_key/1, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_fxcmp_key/3, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/5, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_entry_safe_across_call_p/1, xa_air_opt_gvn_filter_map/1, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_of/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_barrier_safe_key_p/1, xa_air_opt_gvn_arith_key_p/1, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_add/3, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_no_succ_p/1, xa_air_opt_gvn_no_blkref_p/1, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_jt_pure_insts_p/4, xa_air_opt_jt_cand/3, xa_air_opt_jt_find_cands/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_inst_defs_map/3, xa_air_opt_jt_rename_params/6, xa_air_opt_jt_sig_args/3, xa_air_opt_jt_lift_ok_p/11, xa_air_opt_jt_valid_loop/12, xa_air_opt_jt_lift_tgts_map/3, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/7, xa_air_opt_jt/5, xa_air_opt_h_pre_op_p/1, xa_air_opt_h_pre_classify/14, xa_air_opt_h_pre_preds_ok_p/3, xa_air_opt_h_pre_hit_reps/3, xa_air_opt_h_pre_scan/12, xa_air_opt_h_pre_apply/7, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/13, xa_air_opt_l_sc_find_elim/11, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_br/3, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_has_cand_p/4, xa_air_opt_l_fd_use_ops_wl/4, xa_air_opt_l_fd_use_ops/3, xa_air_opt_l_fd_scan_eq/4, xa_air_opt_l_fd_add_want/4, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_analyze1/6, xa_air_opt_l_fd_collect_want/8, xa_air_opt_l_fd_count_want_insts/5, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_blk_uses/2, xa_air_opt_l_fd_split_j1/9, xa_air_opt_l_fd_append_vec/5, xa_air_opt_l_fd_append_list/3, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_same_cond_p/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fd_param_fusable_p/1, xa_air_opt_l_fd_params_fusable_p/1, xa_air_opt_l_fd_kills_carried_p/1, xa_air_opt_l_fd_kills_carried_insts_p/3, xa_air_opt_l_fd_arms_kill_p/2, xa_air_opt_l_fd_fuse_from/12, xa_air_opt_l_fd_loop/10, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_kgf_hdr_base/1, xa_air_opt_l_kgf_contra_p/3, xa_air_opt_l_kgf_cond/3, xa_air_opt_l_kgf_scan/5, xa_air_opt_l_kgf_rebuild/5, xa_air_opt_l_kind_guard_fold/1, xa_air_opt_l_fn_pre/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_fold_storex_inst/5, xa_air_opt_l_sr_void_inst/25]).
 
@@ -5558,7 +5558,9 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
 %% straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 %% FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 %% W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-xa_air_opt_l_fn_pre(Fn0) ->
+%% First stage of `xa-air-opt-l-fn` (`allow-ml-p` controls 16B SIMD memloop, disabled on GPR-only freestanding modules).
+% local
+xa_air_opt_l_fn_pre_ex(Fn0, AllowMlP) ->
     WasmP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn0), "tgt-wasm"),
     F0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(Fn0)))))))))),
     F1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(F0)),
@@ -5570,15 +5572,22 @@ xa_air_opt_l_fn_pre(Fn0) ->
         true -> xa_air_opt_l_fn_core(F1);
         false -> F1
     end,
+    F2m = case al_truthy(AllowMlP) of
+        true -> xa_air_opt_r8_memloop_fn(F2);
+        false -> F2
+    end,
     F3 = case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F2), "opt-size")) of
         true -> xa_air_opt_l_o2_pre(F2);
-        false -> xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2))))
+        false -> xa_air_opt_r8_fold_idx_mem_fn(xa_air_opt_r8_ifconv_inc_fn(xa_air_opt_r8_cold_ret_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(xa_air_opt_r8_sink_extract_fn(F2m))))))))
     end,
     F4 = xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(F3)),
     case al_truthy(WasmP) of
         true -> F4;
         false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F4))
     end.
+
+xa_air_opt_l_fn_pre(Fn0) ->
+    xa_air_opt_l_fn_pre_ex(Fn0, true).
 
 %% Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 xa_air_opt_l_fn(Fn0) ->
@@ -5809,13 +5818,39 @@ xa_air_opt_l_fns_loop(Fns, Acc) ->
         false -> xa_air_opt_l_fns_loop(al_cdr(Fns), al_cons(xa_air_opt_l_fn(al_car(Fns)), Acc))
     end.
 
+%% Applies `xa-air-opt-l-fn-pre-ex` across a module's function list.
+% local
+xa_air_opt_l_fns_pre_loop_ex(Fns, AllowMlP, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_opt_l_fns_pre_loop_ex(
+                al_cdr(Fns),
+                AllowMlP,
+                al_cons(xa_air_opt_l_fn_pre_ex(al_car(Fns), AllowMlP), Acc)
+            )
+    end.
+
 %% Public AIR-L module optimizer entry point: optimizes all functions and recomputes effect fixpoints.
 xa_air_opt_l_mod(Lmod) ->
     case (not ((is_list(Lmod) andalso Lmod =/= []) andalso (al_car(Lmod) =:= 'air-mod'))) of
         true -> xa_air_err("xa-air-opt-l-mod: expected air-mod record");
         false ->
+            FsP = (al_str(xa_air_mod_name(Lmod)) =:= "freestanding"),
             Fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(Lmod), xa_air_mod_data(Lmod)),
-            Fns0b = xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(Fns0, nil), xa_air_mod_data(Lmod)),
+            CpIdx = case al_truthy(FsP) of
+                true -> nil;
+                false -> xa_air_opt_r8_constprop_index(Fns0)
+            end,
+            Fns0p = case al_truthy(FsP) of
+                true -> xa_air_opt_l_fns_pre_loop_ex(Fns0, nil, nil);
+                false -> xa_air_opt_l_fns_pre_loop(Fns0, nil)
+            end,
+            Fns0a = case al_truthy(FsP) of
+                true -> Fns0p;
+                false -> xa_air_opt_r8_constprop_mod(Fns0p, CpIdx)
+            end,
+            Fns0b = xa_air_ptw_mod_pass_safe(Fns0a, xa_air_mod_data(Lmod)),
             Fns1 = xa_air_ptw_post_fns_data(Fns0b, xa_air_mod_data(Lmod)),
             PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Lmod), "privileged"),
             Fns = xa_air_l_fix_effects_opts(Fns1, PrivP),

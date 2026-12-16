@@ -2601,7 +2601,18 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
                     sr0
                 }
             }
-            xaBeX64PpR2PassEx4(irClean0, sr, (!(hasSw != null) && noEh != null), o2Reloc)
+            val irPp = xaBeX64PpR2PassEx5(
+                irClean0,
+                sr,
+                (!(hasSw != null) && noEh != null),
+                o2Reloc,
+                (noguardP != null && (xaBeX64FnHasVolP(blks, 0L, xaAirVNblks(blks))) != null)
+            )
+            if (noguardP != null && !((xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")) != null)) {
+                xaBeX64AlignBackedgeLoops(xaBeX64TailMergeMovTramp(xaBeX64StripDeadPushPop(irPp)))
+            } else {
+                irPp
+            }
         }
     }
     return xaDwsX64FinishFn(

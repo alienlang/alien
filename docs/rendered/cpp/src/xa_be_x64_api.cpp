@@ -3771,12 +3771,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return sr0;
         }
       }();
-      return xa_be_x64_pp_r2_pass_ex4(
+      const auto ir_pp = xa_be_x64_pp_r2_pass_ex5(
         ir_clean0,
         sr,
         al_and((!al_truthy(has_sw)), [&]() -> AlVal { return no_eh; }),
-        o2_reloc
+        o2_reloc,
+        al_and(
+          noguard_p,
+          [&]() -> AlVal {
+            return xa_be_x64_fn_has_vol_p(blks, int64_t{0}, xa_air_v_nblks(blks));
+          }
+        )
       );
+      if (al_truthy(noguard_p) &&
+        (!(al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size"))))) {
+        return xa_be_x64_align_backedge_loops(xa_be_x64_tail_merge_mov_tramp(xa_be_x64_strip_dead_push_pop(ir_pp)));
+      } else {
+        return ir_pp;
+      }
     }
   }();
   return xa_dws_x64_finish_fn(

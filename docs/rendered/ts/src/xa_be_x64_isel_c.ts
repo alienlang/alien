@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 70 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29,6 +29,13 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
@@ -2279,5 +2286,718 @@ function xaBeX64St512Seq(start: bigint, cnt: bigint, acc: unknown): unknown {
   } else {
     return xaBeX64St512Seq(al_wrap((start + 1n)), al_wrap((cnt - 1n)), cons(start, acc));
   }
+}
+
+/**
+ * Match 3-instruction 64-bit bit-test `(l.shr M idx) + (l.and _ 1) + (l.eq/ne _ 0)` or
+ * `(l.shl 1 idx) + (l.and M _) + (l.eq/ne _ 0)` into `(list cc mask-op idx-op)` for `bt r64, r64`, or nil.
+ */
+export function xaBeX64BtTestInfo(prev2: unknown, prev1: unknown, lastIns: unknown, useCntM: unknown, locMap: unknown, vmap: unknown, fr: unknown): unknown {
+  const lop = al_str(xaAirInstOp(lastIns));
+  const p1op = al_str(xaAirInstOp(prev1));
+  const p2op = al_str(xaAirInstOp(prev2));
+  if ((!((al_equal(lop, "l.eq") || al_equal(lop, "l.ne")) &&
+    al_equal(p1op, "l.and") &&
+    (al_equal(p2op, "l.shr") || al_equal(p2op, "l.shl")) &&
+    (!(fr === null))))) {
+    return null;
+  } else {
+    const la = xaAirInstArgs(lastIns);
+    const tname = ((al_eq(xaAirVOpTag(nth(0n, la)), sym("var")) && al_equal(nth(1n, la), [sym("imm-i"), 0n])) ? xaAirVOpArg1(nth(0n, la)) : ((al_eq(xaAirVOpTag(nth(1n, la)), sym("var")) && al_equal(nth(0n, la), [sym("imm-i"), 0n])) ? xaAirVOpArg1(nth(1n, la)) : null));
+    const p1d = xaAirInstDsts(prev1);
+    const p2d = xaAirInstDsts(prev2);
+    if (((tname === null) ||
+      (!(al_equal(xaBeX64UseCnt(useCntM, tname), 1n))) ||
+      (!(pairp(p1d) &&
+        (tail(p1d) === null) &&
+        al_equal(xaAirVDstName(head(p1d)), tname) &&
+        al_truthy(xaBeX64W64P(al_str(xaAirVParamType(head(p1d))))))) ||
+      (!(pairp(p2d) &&
+        (tail(p2d) === null) &&
+        al_truthy(xaBeX64W64P(al_str(xaAirVParamType(head(p2d))))))))) {
+      return null;
+    } else {
+      const sn = xaAirVDstName(head(p2d));
+      const p1a = xaAirInstArgs(prev1);
+      const p2a = xaAirInstArgs(prev2);
+      const mi = (
+        (!(al_equal(xaBeX64UseCnt(useCntM, sn), 1n)))
+          ? null
+          : ((al_equal(p2op, "l.shr") &&
+            ((al_eq(xaAirVOpTag(nth(0n, p1a)), sym("var")) &&
+                al_equal(xaAirVOpArg1(nth(0n, p1a)), sn) &&
+                al_equal(nth(1n, p1a), [sym("imm-i"), 1n])) ||
+              (al_eq(xaAirVOpTag(nth(1n, p1a)), sym("var")) &&
+                al_equal(xaAirVOpArg1(nth(1n, p1a)), sn) &&
+                al_equal(nth(0n, p1a), [sym("imm-i"), 1n])))) ? cons(nth(0n, p2a), nth(1n, p2a)) : ((al_equal(p2op, "l.shl") &&
+            al_equal(nth(0n, p2a), [sym("imm-i"), 1n]) &&
+            al_eq(xaAirVOpTag(nth(0n, p1a)), sym("var")) &&
+            al_equal(xaAirVOpArg1(nth(0n, p1a)), sn)) ? cons(nth(1n, p1a), nth(1n, p2a)) : ((al_equal(p2op, "l.shl") &&
+            al_equal(nth(0n, p2a), [sym("imm-i"), 1n]) &&
+            al_eq(xaAirVOpTag(nth(1n, p1a)), sym("var")) &&
+            al_equal(xaAirVOpArg1(nth(1n, p1a)), sn)) ? cons(nth(0n, p1a), nth(1n, p2a)) : null)))
+      );
+      if (((mi === null) || (!(al_eq(xaAirVOpTag(tail(mi)), sym("var")))))) {
+        return null;
+      } else {
+        const mop = head(mi);
+        const iop = tail(mi);
+        const mg = (
+          al_eq(xaAirVOpTag(mop), sym("var"))
+            ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(mop), locMap, vmap, fr))
+            : -1n
+        );
+        const ig = xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(iop), locMap, vmap, fr));
+        const mok = (
+          al_bool((mg >= 0n)) &&
+          (al_bool((!(mg === 4n))) && (al_bool((!(mg === 5n))) && al_bool((!(mg === 11n)))))
+        );
+        const iok = (
+          al_bool((ig >= 0n)) &&
+          (al_bool((!(ig === 4n))) && (al_bool((!(ig === 5n))) && al_bool((!(ig === 11n)))))
+        );
+        if ((al_truthy(mok) || al_truthy(iok))) {
+          return [
+            (al_equal(lop, "l.eq") ? "ae" : "b"),
+            mop,
+            iop,
+            (al_truthy(mok) ? mg : -1n),
+            (al_truthy(iok) ? ig : -1n)
+          ];
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Scan final x86-64 IR for dead callee-saved `push`/`pop` pairs in call-free, `rsp`/`rbp`-free compact leaves.
+ * Returns `(cons push-mask used-body-mask)` or nil when the function has calls, frame setup, or `rsp` references.
+ */
+// local
+function xaBeX64DeadPpScan(xs: unknown, pmask: unknown, umask: unknown): unknown {
+  if ((xs === null)) {
+    return cons(pmask, umask);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 9n) || (op === 59n) || (op === 20n) || (op === 53n) || (op === 60n))) {
+      return null;
+    } else if (((op === 18n) && (nth(1n, ins) === 5n))) {
+      return null;
+    } else if (((op === 18n) || (op === 19n))) {
+      const r = nth(1n, ins);
+      if (((r === 3n) || ((r >= 12n) && (r <= 15n)))) {
+        return xaBeX64DeadPpScan(tail(xs), ((op === 18n) ? (pmask | al_wrap((1n << (r & 63n)))) : pmask), umask);
+      } else {
+        return null;
+      }
+    } else {
+      const rm = xaBeX64DeadPpRegs(ins);
+      if (((rm < 0n) || (!((rm & 16n) === 0n)))) {
+        return null;
+      } else {
+        return xaBeX64DeadPpScan(tail(xs), pmask, (umask | rm));
+      }
+    }
+  }
+}
+
+/**
+ * Conservative bitmask of all GPRs (0..15) touched by non-push/pop instruction `ins` (`-1` if unsafe/unknown).
+ * Delegates to audited `xa-be-x64-lv-straight-rw-mask` plus pure control-flow, XMM-only, and CL-shift opcodes.
+ */
+// local
+function xaBeX64DeadPpRegs(ins: unknown): unknown {
+  const op = head(ins);
+  const sm = xaBeX64LvStraightRwMask(ins);
+  if ((sm >= 0n)) {
+    return sm;
+  } else {
+    switch (op) {
+      case 0n:
+      case 5n:
+      case 6n:
+      case 7n:
+      case 21n:
+      case 50n:
+      case 51n:
+      case 75n:
+      case 105n:
+      case 186n:
+      case 191n:
+      case 267n:
+      {
+        return 0n;
+      }
+      case 17n:
+      {
+        if ((pairp(tail(tail(ins))) && numberp(nth(2n, ins)))) {
+          return al_wrap((1n << (nth(2n, ins) & 63n)));
+        } else {
+          return -1n;
+        }
+      }
+      case 57n:
+      case 58n:
+      case 67n:
+      {
+        if ((pairp(tail(ins)) && numberp(nth(1n, ins)))) {
+          return (2n | al_wrap((1n << (nth(1n, ins) & 63n))));
+        } else {
+          return -1n;
+        }
+      }
+      case 82n:
+      case 83n:
+      case 85n:
+      case 86n:
+      case 87n:
+      case 88n:
+      case 89n:
+      case 90n:
+      case 91n:
+      case 94n:
+      case 99n:
+      case 100n:
+      case 101n:
+      case 102n:
+      case 108n:
+      case 109n:
+      case 110n:
+      case 112n:
+      case 113n:
+      case 116n:
+      case 117n:
+      case 118n:
+      case 119n:
+      case 123n:
+      case 124n:
+      case 125n:
+      case 129n:
+      case 130n:
+      case 131n:
+      case 133n:
+      case 152n:
+      case 153n:
+      case 154n:
+      case 155n:
+      case 156n:
+      case 157n:
+      case 161n:
+      case 162n:
+      case 164n:
+      case 165n:
+      case 166n:
+      case 167n:
+      case 168n:
+      case 169n:
+      case 170n:
+      case 172n:
+      case 173n:
+      case 174n:
+      case 175n:
+      case 176n:
+      case 179n:
+      case 180n:
+      case 181n:
+      case 184n:
+      case 185n:
+      case 192n:
+      case 193n:
+      case 194n:
+      case 195n:
+      case 198n:
+      case 199n:
+      case 200n:
+      case 201n:
+      case 202n:
+      case 203n:
+      case 204n:
+      case 205n:
+      case 206n:
+      case 212n:
+      case 213n:
+      case 214n:
+      case 215n:
+      case 216n:
+      case 249n:
+      case 250n:
+      case 251n:
+      case 252n:
+      case 253n:
+      case 254n:
+      case 255n:
+      case 256n:
+      case 257n:
+      case 258n:
+      case 264n:
+      case 265n:
+      {
+        return 0n;
+      }
+      default:
+      {
+        return -1n;
+      }
+    }
+  }
+}
+
+/** Filter out `(18 r)` and `(19 r)` instructions whose register bit is set in `dead-mask`. */
+// local
+function xaBeX64DeadPpDrop(xs: unknown, deadMask: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((((op === 18n) || (op === 19n)) &&
+      (!((deadMask & al_wrap((1n << (nth(1n, ins) & 63n)))) === 0n)))) {
+      return xaBeX64DeadPpDrop(tail(xs), deadMask, acc);
+    } else {
+      return xaBeX64DeadPpDrop(tail(xs), deadMask, cons(ins, acc));
+    }
+  }
+}
+
+/** Scan IR recording positions of all local labels `(0 L)` and collecting targets of compact conditional backward jumps (`<= 32` insts). */
+// local
+function xaBeX64BkTgtScan(xs: unknown, pos: bigint, lpos: unknown, bkM: unknown): unknown {
+  if ((xs === null)) {
+    return bkM;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      return xaBeX64BkTgtScan(tail(xs), al_wrap((pos + 1n)), mapPut(lpos, nth(1n, ins), pos), bkM);
+    } else if (((op === 5n) || (op === 6n))) {
+      const tgt = nth(2n, ins);
+      const tp = (lpos.has(tgt) ? (lpos.get(tgt) ?? null) : -1n);
+      return xaBeX64BkTgtScan(tail(xs), al_wrap((pos + 1n)), lpos, (((tp >= 0n) && (al_wrap((pos - tp)) <= 32n)) ? mapPut(bkM, tgt, true) : bkM));
+    } else {
+      return xaBeX64BkTgtScan(tail(xs), al_wrap((pos + 1n)), lpos, bkM);
+    }
+  }
+}
+
+/**
+ * Collect single-mov trampoline stubs `(0 L_stub) (1 d s) (7|8 L_join)` preceded by a non-fallthrough terminator
+ * (`7|8|21`, never `75` `pause` which falls through) and not self-looping (`L_stub != L_join`).
+ */
+// local
+function xaBeX64TmScan(xs: unknown, prevTerm: unknown, m: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null) || (tail(tail(xs)) === null))) {
+    return m;
+  } else if ((al_truthy(prevTerm) &&
+    (head(nth(0n, xs)) === 0n) &&
+    numberp(nth(1n, nth(0n, xs))) &&
+    (head(nth(1n, xs)) === 1n) &&
+    ((head(nth(2n, xs)) === 7n) || (head(nth(2n, xs)) === 8n)) &&
+    numberp(nth(1n, nth(2n, xs))) &&
+    (!(al_equal(nth(1n, nth(0n, xs)), nth(1n, nth(2n, xs))))) &&
+    (!(m.has(nth(1n, nth(2n, xs))))))) {
+    return xaBeX64TmScan(tail(tail(tail(xs))), true, mapPut(m, nth(1n, nth(2n, xs)), [nth(1n, nth(0n, xs)), nth(1n, nth(1n, xs)), nth(2n, nth(1n, xs))]));
+  } else {
+    const op = head(head(xs));
+    return xaBeX64TmScan(tail(xs), (al_bool((op === 7n)) || (al_bool((op === 8n)) || al_bool((op === 21n)))), m);
+  }
+}
+
+/**
+ * Find all `(L_stub -> t)` entries in `tm-m` whose target `L_join` is immediately preceded by identical `(1 d s)`,
+ * and hoist `(0 L_stub)` right before that `(1 d s)` while dropping the dead stub `(0 L_stub) (1 d s) (7|8 L_join)`.
+ */
+// local
+function xaBeX64TmFindHits(xs: unknown, tmM: unknown, hits: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null))) {
+    return hits;
+  } else if (((head(nth(0n, xs)) === 1n) && (head(nth(1n, xs)) === 0n) && tmM.has(nth(1n, nth(1n, xs))))) {
+    const e = (tmM.get(nth(1n, nth(1n, xs))) ?? null);
+    if (((nth(1n, nth(0n, xs)) === nth(1n, e)) && (nth(2n, nth(0n, xs)) === nth(2n, e)))) {
+      return xaBeX64TmFindHits(tail(xs), tmM, mapPut(hits, nth(1n, nth(1n, xs)), nth(0n, e)));
+    } else {
+      return xaBeX64TmFindHits(tail(xs), tmM, hits);
+    }
+  } else {
+    return xaBeX64TmFindHits(tail(xs), tmM, hits);
+  }
+}
+
+/** Rewrite IR applying `hits` (`{L_join -> L_stub}`): hoist `(0 L_stub)` before `(1 d s) (0 L_join)` and drop the stub. */
+// local
+function xaBeX64TmApply(xs: unknown, hits: unknown, dropM: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (((head(head(xs)) === 0n) &&
+    dropM.has(nth(1n, head(xs))) &&
+    pairp(tail(xs)) &&
+    pairp(tail(tail(xs))))) {
+    return xaBeX64TmApply(tail(tail(tail(xs))), hits, dropM, acc);
+  } else if (((head(head(xs)) === 1n) &&
+    pairp(tail(xs)) &&
+    (head(head(tail(xs))) === 0n) &&
+    hits.has(nth(1n, head(tail(xs)))))) {
+    return xaBeX64TmApply(tail(xs), hits, dropM, cons(head(xs), cons([0n, (hits.get(nth(1n, head(tail(xs)))) ?? null)], acc)));
+  } else {
+    return xaBeX64TmApply(tail(xs), hits, dropM, cons(head(xs), acc));
+  }
+}
+
+/** Invert `{L_join -> L_stub}` into `{L_stub -> t}` set for stub dropping. */
+// local
+function xaBeX64TmDropSet(ks: unknown, hits: unknown, m: unknown): unknown {
+  if ((ks === null)) {
+    return m;
+  } else {
+    return xaBeX64TmDropSet(tail(ks), hits, mapPut(m, (hits.get(head(ks)) ?? null), true));
+  }
+}
+
+/** Tail-merge single-copy trampolines `(0 L_stub) (1 d s) (7 L_join)` into identical `(1 d s) (0 L_join)` fallthroughs. */
+export function xaBeX64TailMergeMovTramp(ir: unknown): unknown {
+  const tmM = xaBeX64TmScan(ir, null, new Map());
+  if ((al_len(tmM) === 0n)) {
+    return ir;
+  } else {
+    const hits = xaBeX64TmFindHits(ir, tmM, new Map());
+    if ((al_len(hits) === 0n)) {
+      return ir;
+    } else {
+      return xaBeX64TmApply(ir, hits, xaBeX64TmDropSet(mapKeys(hits), hits, new Map()), null);
+    }
+  }
+}
+
+/** Insert `(51)` (`align16`) right before any unaligned compact backward-jump target label in `bk-m`. */
+// local
+function xaBeX64AlignBkLoop(xs: unknown, bkM: unknown, prevAl: unknown, acc: unknown, chg: unknown): unknown {
+  if ((xs === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const isAl = (
+      al_bool((op === 50n)) ||
+      (al_bool((op === 51n)) || (al_bool((op === 191n)) || al_bool((op === 267n))))
+    );
+    if (((op === 0n) && (!al_truthy(prevAl)) && bkM.has(nth(1n, ins)))) {
+      return xaBeX64AlignBkLoop(tail(xs), bkM, true, cons(ins, cons([51n], acc)), true);
+    } else {
+      return xaBeX64AlignBkLoop(tail(xs), bkM, isAl, cons(ins, acc), chg);
+    }
+  }
+}
+
+/**
+ * Extract a compact loop-latch body (`<= 6` non-call insts ending in `(5|6 cc L1) (7|8 L2)`) from `xs`, skipping
+ * intermediate local labels `(0 L)` (never copied into duplicated sites), or nil.
+ */
+// local
+function xaBeX64TdlBody(xs: unknown, cnt: bigint, acc: unknown): unknown {
+  if (((xs === null) || (cnt > 6n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) && numberp(nth(1n, ins)))) {
+      return xaBeX64TdlBody(tail(xs), cnt, acc);
+    } else if (((op === 0n) ||
+      (op === 20n) ||
+      (op === 50n) ||
+      (op === 51n) ||
+      (op === 191n) ||
+      (op === 267n) ||
+      (op === 75n) ||
+      (op === 21n))) {
+      return null;
+    } else if (((op === 5n) || (op === 6n))) {
+      if ((pairp(tail(xs)) && ((head(head(tail(xs))) === 7n) || (head(head(tail(xs))) === 8n)))) {
+        return reverse(cons(head(tail(xs)), cons(ins, acc)));
+      } else {
+        return null;
+      }
+    } else if (((op === 7n) || (op === 8n))) {
+      return null;
+    } else {
+      return xaBeX64TdlBody(tail(xs), al_wrap((cnt + 1n)), cons(ins, acc));
+    }
+  }
+}
+
+/** Collect map `{L_latch -> body-list}` for compact loop latches whose backedge targets an earlier label in `lpos`. */
+// local
+function xaBeX64TdlScan(xs: unknown, pos: bigint, lpos: unknown, m: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) && numberp(nth(1n, ins)))) {
+      const lbl = nth(1n, ins);
+      const lpos1 = mapPut(lpos, lbl, pos);
+      const bd = xaBeX64TdlBody(tail(xs), 0n, null);
+      const ok = (
+        (!(bd === null))
+          ? (() => {
+            const rev = reverse(bd);
+            const jcc = head(tail(rev));
+            const tgt = nth(2n, jcc);
+            return (al_bool(lpos1.has(tgt)) && al_bool(((lpos1.get(tgt) ?? null) <= pos)));
+          })()
+          : null
+      );
+      return xaBeX64TdlScan(tail(xs), al_wrap((pos + 1n)), lpos1, (al_truthy(ok) ? mapPut(m, lbl, bd) : m));
+    } else {
+      return xaBeX64TdlScan(tail(xs), al_wrap((pos + 1n)), lpos, m);
+    }
+  }
+}
+
+/** Count unconditional jumps `(7|8 L)` targeting each latch in `tdl-m`. */
+// local
+function xaBeX64TdlJcnt(xs: unknown, tdlM: unknown, cm: unknown): unknown {
+  if ((xs === null)) {
+    return cm;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((((op === 7n) || (op === 8n)) && tdlM.has(nth(1n, ins)))) {
+      const l = nth(1n, ins);
+      return xaBeX64TdlJcnt(tail(xs), tdlM, mapPut(cm, l, al_wrap(((cm.has(l) ? (cm.get(l) ?? null) : 0n) + 1n))));
+    } else {
+      return xaBeX64TdlJcnt(tail(xs), tdlM, cm);
+    }
+  }
+}
+
+/** Replace `(7|8 L)` with the compact latch body whenever `L` has `<= 4` unconditional jump sites. */
+// local
+function xaBeX64TdlApply(xs: unknown, tdlM: unknown, cm: unknown, acc: unknown, chg: unknown): unknown {
+  if ((xs === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((((op === 7n) || (op === 8n)) &&
+      tdlM.has(nth(1n, ins)) &&
+      ((cm.get(nth(1n, ins)) ?? null) <= 4n))) {
+      return xaBeX64TdlApply(tail(xs), tdlM, cm, xaRevPrepend((tdlM.get(nth(1n, ins)) ?? null), acc), true);
+    } else {
+      return xaBeX64TdlApply(tail(xs), tdlM, cm, cons(ins, acc), chg);
+    }
+  }
+}
+
+/** Tail-duplicate compact loop latches (`<= 6` insts) into unconditional `jmp L_latch` sites (`<= 4` copies per latch). */
+// local
+function xaBeX64TailDupLatch(ir: unknown): unknown {
+  const tdlM = xaBeX64TdlScan(ir, 0n, new Map(), new Map());
+  if ((al_len(tdlM) === 0n)) {
+    return ir;
+  } else {
+    const cm = xaBeX64TdlJcnt(ir, tdlM, new Map());
+    const out = xaBeX64TdlApply(ir, tdlM, cm, null, null);
+    if ((out === null)) {
+      return ir;
+    } else {
+      return out;
+    }
+  }
+}
+
+/** Align compact conditional backward-jump loop headers (`<= 32` insts) to 16B and tail-dup compact latches in noguard leaves. */
+export function xaBeX64AlignBackedgeLoops(ir0: unknown): unknown {
+  const ir = xaBeX64TailDupLatch(ir0);
+  const bkM = xaBeX64BkTgtScan(ir, 0n, new Map(), new Map());
+  if ((al_len(bkM) === 0n)) {
+    return ir;
+  } else {
+    const out = xaBeX64AlignBkLoop(ir, bkM, true, null, null);
+    if ((out === null)) {
+      return ir;
+    } else {
+      return out;
+    }
+  }
+}
+
+/** True when no block in `blks[i..n)` is a `loop-header`, `handler`, or ends in `switch`. */
+// local
+function xaBeX64DagOkP(blks: unknown, i: bigint, n: bigint): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const b = xaAirVBlkAt(blks, i);
+    const at = xaAirBlkAttrs(b);
+    const tm = xaAirBlkTerm(b);
+    if ((al_truthy(xaAirVHasAttrP(at, "loop-header")) ||
+      al_truthy(xaAirVHasAttrP(at, "handler")) ||
+      ((!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "switch")))) {
+      return null;
+    } else {
+      return xaBeX64DagOkP(blks, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Push immediate CFG successor block IDs of `targs` onto BFS queue `q` with distance `d1`. */
+// local
+function xaBeX64BfsPush(targs: unknown, bidx: unknown, d1: bigint, distM: unknown, q: unknown): unknown {
+  if ((targs === null)) {
+    return cons(distM, q);
+  } else {
+    const a = head(targs);
+    if ((pairp(a) && al_eq(xaAirVOpTag(a), sym("blk-ref")))) {
+      const sid = (bidx.get(xaAirVOpArg1(a)) ?? null);
+      if (((!(sid === null)) && (!distM.has(sid)))) {
+        return xaBeX64BfsPush(tail(targs), bidx, d1, mapPut(distM, sid, d1), cons(sid, q));
+      } else {
+        return xaBeX64BfsPush(tail(targs), bidx, d1, distM, q);
+      }
+    } else {
+      return xaBeX64BfsPush(tail(targs), bidx, d1, distM, q);
+    }
+  }
+}
+
+/** Compute shortest hop distance from entry block 0 for every reachable block in `blks` (two-stack BFS queue). */
+// local
+function xaBeX64BfsDist(blks: unknown, bidx: unknown, front: unknown, back: unknown, distM: unknown): unknown {
+  if ((front === null)) {
+    if ((back === null)) {
+      return distM;
+    } else {
+      return xaBeX64BfsDist(blks, bidx, reverse(back), null, distM);
+    }
+  } else {
+    const bid = head(front);
+    const d = (distM.get(bid) ?? null);
+    const tm = xaAirBlkTerm(xaAirVBlkAt(blks, bid));
+    const r = (
+      (tm === null)
+        ? cons(distM, back)
+        : xaBeX64BfsPush(xaAirTermArgs(tm), bidx, al_wrap((d + 1n)), distM, back)
+    );
+    return xaBeX64BfsDist(blks, bidx, tail(front), tail(r), head(r));
+  }
+}
+
+/** Partition `ord` into shallow (`dist <= 4`), deep (`dist > 4`), and cold blocks for large loop-free classifiers. */
+// local
+function xaBeX64DagPart(ord: unknown, blks: unknown, distM: unknown, sh: unknown, dp: unknown, cd: unknown): unknown {
+  if ((ord === null)) {
+    return xaAppendFast(reverse(sh), xaAppendFast(reverse(dp), reverse(cd)));
+  } else {
+    const bid = head(ord);
+    const b = xaAirVBlkAt(blks, bid);
+    const d = (distM.has(bid) ? (distM.get(bid) ?? null) : 99n);
+    if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "cold"))) {
+      return xaBeX64DagPart(tail(ord), blks, distM, sh, dp, cons(bid, cd));
+    } else if ((d <= 4n)) {
+      return xaBeX64DagPart(tail(ord), blks, distM, cons(bid, sh), dp, cd);
+    } else {
+      return xaBeX64DagPart(tail(ord), blks, distM, sh, cons(bid, dp), cd);
+    }
+  }
+}
+
+/** Reorder large loop-free `noguard` DAGs (`nb >= 80`) so shallow fast-path blocks (`dist <= 4`) sit contiguously near entry. */
+export function xaBeX64OrderShallowDag(ord: unknown, blks: unknown, airFn: unknown): unknown {
+  const nb = xaAirVNblks(blks);
+  if (((nb < 80n) ||
+    (xaAirFnBlkidx(airFn) === null) ||
+    (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard")))) ||
+    (!(al_truthy(xaBeX64DagOkP(blks, 0n, nb)))))) {
+    return ord;
+  } else {
+    const dm = xaBeX64BfsDist(blks, xaAirFnBlkidx(airFn), [0n], null, mapPut(new Map(), 0n, 0n));
+    return xaBeX64DagPart(ord, blks, dm, null, null, null);
+  }
+}
+
+/** True when any instruction in `insts[i..n)` is a volatile memory op (`l.load.vol`, `l.store.vol`, or `"volatile"` attr). */
+// local
+function xaBeX64BlkHasVolP(insts: unknown, i: bigint, n: bigint): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    if ((al_equal(op, "l.load.vol") ||
+      al_equal(op, "l.store.vol") ||
+      al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "volatile")))) {
+      return true;
+    } else {
+      return xaBeX64BlkHasVolP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when any block in `blks[i..n)` contains a volatile MMIO load or store (disables MIR store-to-load forwarding). */
+export function xaBeX64FnHasVolP(blks: unknown, i: bigint, n: bigint): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, i));
+    if (al_truthy(xaBeX64BlkHasVolP(insts, 0n, xaAirVNinsts(insts)))) {
+      return true;
+    } else {
+      return xaBeX64FnHasVolP(blks, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Strip dead callee-saved `push`/`pop` pairs left behind after post-compact peephole optimization in call-free leaves. */
+export function xaBeX64StripDeadPushPop(ir: unknown): unknown {
+  const sc = xaBeX64DeadPpScan(ir, 0n, 0n);
+  if ((sc === null)) {
+    return ir;
+  } else {
+    const dead = (head(sc) & (tail(sc) ^ -1n));
+    if ((dead === 0n)) {
+      return ir;
+    } else {
+      return xaBeX64DeadPpDrop(ir, dead, null);
+    }
+  }
+}
+
+/** Lower a fused 3-instruction 64-bit bit-test + `br` directly into x86-64 `bt r64, r64` + `jb`/`jae`. */
+export function xaBeX64LowerFusedBtBr(bid: unknown, prev2: unknown, prev1: unknown, lastIns: unknown, term: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
+  const targs = xaAirTermArgs(term);
+  const cname = xaAirVOpArg1(head(targs));
+  const tbref = xaBeX64BrefSubst(cname, 1n, nth(1n, targs));
+  const fbref = xaBeX64BrefSubst(cname, 0n, nth(2n, targs));
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const info = xaBeX64BtTestInfo(prev2, prev1, lastIns, al_at(ctx, 8n), locMap, vmap, fr);
+  const cc = nth(0n, info);
+  const mop = nth(1n, info);
+  const iop = nth(2n, info);
+  const mg = nth(3n, info);
+  const ig = nth(4n, info);
+  const st1 = (((mg >= 0n) && (ig >= 0n)) ? xaBeX64Emit([263n, mg, ig], st) : ((mg >= 0n) ? (() => {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(iop, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeX64Emit([263n, mg, 11n], __th_2);
+  })() : (() => {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(mop, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeX64Emit([263n, 11n, ig], __th_2);
+  })()));
+  return xaBeX64EmitCcBr(cc, bid, tbref, fbref, nextBid, airFn, ctx, st1);
 }
 

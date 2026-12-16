@@ -2655,12 +2655,22 @@ end, al_nth(1, ColdFirst), true);
                 true -> sr1;
                 false -> Sr0
             end,
-            xa_be_x64_pp_r2_pass_ex4(
+            IrPp = xa_be_x64_pp_r2_pass_ex5(
                 IrClean0,
                 Sr,
                 case (not al_truthy(HasSw)) of true -> NoEh; false -> nil end,
-                O2Reloc
-            )
+                O2Reloc,
+                case al_truthy(NoguardP) of
+                    true ->
+                        xa_be_x64_fn_has_vol_p(Blks, 0, xa_air_v_nblks(Blks));
+                    false -> nil
+                end
+            ),
+            case (al_truthy(NoguardP) andalso
+                (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "opt-size")))) of
+                true -> xa_be_x64_align_backedge_loops(xa_be_x64_tail_merge_mov_tramp(xa_be_x64_strip_dead_push_pop(IrPp)));
+                false -> IrPp
+            end
     end,
     xa_dws_x64_finish_fn(
         xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)),

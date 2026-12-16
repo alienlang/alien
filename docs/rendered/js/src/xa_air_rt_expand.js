@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 246 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -401,9 +401,9 @@ function xaAirRtSElimMmioAlign(fs, lenNm) {
   return xaAirRtSElimOnes(fs, [("xa-s-al4-" + lenNm), ("xa-s-al8-" + lenNm)]);
 }
 
-/** Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts. */
+/** Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts. */
 function xaAirRtSElim(fs, x) {
-  const fs1 = xaAirRtSElimOne(fs, x);
+  const fs1 = xaAirRtSElimOne(xaAirRtSElimSums(fs, x), x);
   if (((al_len(x) >= 9n) && al_equal(al_sub(x, 0n, 9n), "xa-s-len-"))) {
     return xaAirRtSElimMmioAlign(xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, null), x, null)), x);
   } else {
@@ -858,9 +858,12 @@ function xaAirRtSRelP(a, env) {
         al_equal(a, xaAirRtSZero())
           ? true
           : (
-            ((al_len(a) >= 9n) && al_equal(al_sub(a, 0n, 9n), "xa-s-len-"))
+            ((al_len(a) >= 9n) &&
+              (al_equal(al_sub(a, 0n, 9n), "xa-s-len-") ||
+                al_equal(al_sub(a, 0n, 9n), "xa-s-sar-") ||
+                al_equal(al_sub(a, 0n, 9n), "xa-s-sum|")))
               ? true
-              : (((al_len(a) >= 9n) && al_equal(al_sub(a, 0n, 9n), "xa-s-sar-")) ? true : xaSbHasP(a, rel))
+              : xaSbHasP(a, rel)
           )
       )
   );
@@ -959,7 +962,7 @@ function xaAirRtSLinAtom(x, env) {
       return null;
     }
   } else {
-    return null;
+    return xaAirRtSLinSumAtom(x, env);
   }
 }
 
@@ -1054,32 +1057,20 @@ function xaAirRtSCmpFactsLin(op, a, b, pol, env, fs) {
   const la = xaAirRtSRelLin(a, env, fs_2);
   const lb = xaAirRtSRelLin(b, env, fs_2);
   const z = cons(xaAirRtSZero(), 0n);
-  if (al_eq(op, sym("<"))) {
-    if (al_truthy(pol)) {
-      return xaAirRtSFactLin(fs_2, la, lb, -1n);
-    } else {
-      return xaAirRtSFactLin(fs_2, lb, la, 0n);
-    }
-  } else if (al_eq(op, sym("<="))) {
-    if (al_truthy(pol)) {
-      return xaAirRtSFactLin(fs_2, la, lb, 0n);
-    } else {
-      return xaAirRtSFactLin(fs_2, lb, la, -1n);
-    }
-  } else if (((al_eq(op, sym("=")) && al_truthy(pol)) || (al_eq(op, sym("!=")) && (!al_truthy(pol))))) {
-    return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, la, lb, 0n), lb, la, 0n);
-  } else if ((al_eq(op, sym("u<")) || al_eq(op, sym("u<=")))) {
-    const strict = (al_eq(op, sym("u<")) ? -1n : 0n);
-    if ((al_truthy(pol) && al_truthy(xaAirRtSNonnegP(fs_2, lb)))) {
-      return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0n), la, lb, strict);
-    } else if (((!al_truthy(pol)) && al_truthy(xaAirRtSNonnegP(fs_2, la)))) {
-      return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, lb, 0n), lb, la, (-1n - strict));
-    } else {
-      return fs_2;
-    }
-  } else {
-    return fs_2;
-  }
+  return xaAirRtSPostCmpSums(
+    la,
+    lb,
+    (al_eq(op, sym("<")) ? (al_truthy(pol) ? xaAirRtSFactLin(fs_2, la, lb, -1n) : xaAirRtSFactLin(fs_2, lb, la, 0n)) : (al_eq(op, sym("<=")) ? (al_truthy(pol) ? xaAirRtSFactLin(fs_2, la, lb, 0n) : xaAirRtSFactLin(fs_2, lb, la, -1n)) : (((al_eq(op, sym("=")) && al_truthy(pol)) || (al_eq(op, sym("!=")) && (!al_truthy(pol)))) ? xaAirRtSFactLin(xaAirRtSFactLin(fs_2, la, lb, 0n), lb, la, 0n) : ((al_eq(op, sym("u<")) || al_eq(op, sym("u<="))) ? (() => {
+      const strict = (al_eq(op, sym("u<")) ? -1n : 0n);
+      if ((al_truthy(pol) && al_truthy(xaAirRtSNonnegP(fs_2, lb)))) {
+        return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0n), la, lb, strict);
+      } else if (((!al_truthy(pol)) && al_truthy(xaAirRtSNonnegP(fs_2, la)))) {
+        return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, lb, 0n), lb, la, (-1n - strict));
+      } else {
+        return fs_2;
+      }
+    })() : fs_2))))
+  );
 }
 
 /** Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order). */
@@ -1413,7 +1404,11 @@ function xaAirRtSAssign(fs, x, e, env) {
     const l = xaAirRtSRelLin(e, env, fs);
     const sbs = ((l === null) ? xaAirRtSSarBounds(fs, e, env) : null);
     const next = xaAirRtSSarAddBounds(xaAirRtSAssignLin(fs, x, l), x, sbs);
-    const hi = ((l === null) ? xaAirRtSUnsignedUpper(e, env, fs) : null);
+    const hi = (
+      ((l === null) || al_truthy(xaAirRtSSumAtomP(head(l))))
+        ? xaAirRtSUnsignedUpper(e, env, fs)
+        : null
+    );
     if ((hi === null)) {
       return next;
     } else {
@@ -1424,10 +1419,10 @@ function xaAirRtSAssign(fs, x, e, env) {
 
 /** Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil). */
 function xaAirRtSAssignLin(fs, x, l) {
-  if ((l === null)) {
+  if (((l === null) || al_truthy(xaAirRtSSumHasP(head(l), x)))) {
     return xaAirRtSElim(fs, x);
   } else if (al_equal(head(l), x)) {
-    return xaAirRtSShift(fs, x, tail(l), null);
+    return xaAirRtSShift(xaAirRtSElimSums(fs, x), x, tail(l), null);
   } else {
     const fs1 = xaAirRtSElim(fs, x);
     return xaAirRtSFactAdd(xaAirRtSFactAdd(fs1, x, head(l), tail(l)), head(l), x, (0n - tail(l)));
@@ -1440,7 +1435,9 @@ function xaAirRtSCheckMode(idx, sl, w, env, fs) {
   const n = symbolToString(nth(1n, sl));
   const lo = xaAirRtSNonnegP(fs, l);
   const hi = ((!(l === null)) ? xaAirRtSProve(fs, head(l), n, (0n - (tail(l) + w))) : null);
-  if (((al_truthy(lo) && al_truthy(hi)) || al_truthy(xaAirRtSScaledInboundsP(idx, n, w, env, fs)))) {
+  if (((al_truthy(lo) && al_truthy(hi)) ||
+    al_truthy(xaAirRtSScaledInboundsP(idx, n, w, env, fs)) ||
+    al_truthy(xaAirRtSSumInboundsP(idx, n, w, env, fs)))) {
     return sym("none");
   } else if (al_truthy(hi)) {
     return sym("neg");
@@ -1464,13 +1461,16 @@ function xaAirRtSSmallTopP(fs, l, w) {
   return (al_bool((!(u === null))) && al_bool(((u + (tail(l) + w)) <= 4611686018427387904n)));
 }
 
-/** Keeps the facts of cands that still follow from fs. */
+/** Keeps the facts of cands that still follow from fs, weakening failing strict bounds (k < 0) to 0 when provable. */
 function xaAirRtSProvable(fs, cands, acc) {
   if ((cands === null)) {
     return reverse(acc);
   } else {
     const c = head(cands);
-    return xaAirRtSProvable(fs, tail(cands), (al_truthy(xaAirRtSProve(fs, nth(0n, c), nth(1n, c), nth(2n, c))) ? cons(c, acc) : acc));
+    const a = nth(0n, c);
+    const b = nth(1n, c);
+    const k = nth(2n, c);
+    return xaAirRtSProvable(fs, tail(cands), (al_truthy(xaAirRtSProve(fs, a, b, k)) ? cons(c, acc) : (((k < 0n) && al_truthy(xaAirRtSProve(fs, a, b, 0n))) ? cons([a, b, 0n], acc) : acc)));
   }
 }
 
@@ -2211,7 +2211,22 @@ function xaAirRtSStmts(xs, env, fs, brk, acc, exits) {
   } else {
     const ys = xaAirRtSBlRetPair(xs, env);
     const r = xaAirRtSStmt(head(ys), env, fs, brk);
-    return xaAirRtSStmts(tail(ys), env, (al_truthy(nth(2n, r)) ? fs : nth(1n, r)), nth(3n, r), cons(nth(0n, r), acc), (al_truthy(exits) ? exits : nth(2n, r)));
+    if (((!(al_truthy(nth(2n, r)))) &&
+      pairp(head(ys)) &&
+      al_eq(head(head(ys)), sym("while")) &&
+      pairp(tail(ys)) &&
+      pairp(head(tail(ys))) &&
+      al_eq(head(head(tail(ys))), sym("if")))) {
+      const r2 = xaAirRtSStmt(head(tail(ys)), env, nth(1n, r), nth(3n, r));
+      const fs2 = (
+        al_truthy(nth(2n, r2))
+          ? nth(1n, r)
+          : xaAirRtSWhileNonzeroTrip(head(ys), head(tail(ys)), fs, nth(1n, r2))
+      );
+      return xaAirRtSStmts(tail(tail(ys)), env, fs2, nth(3n, r2), cons(nth(0n, r2), cons(nth(0n, r), acc)), (al_truthy(exits) ? exits : nth(2n, r2)));
+    } else {
+      return xaAirRtSStmts(tail(ys), env, (al_truthy(nth(2n, r)) ? fs : nth(1n, r)), nth(3n, r), cons(nth(0n, r), acc), (al_truthy(exits) ? exits : nth(2n, r)));
+    }
   }
 }
 
@@ -2283,7 +2298,6 @@ function xaAirRtSMatchAddCmp(c, env, assigned) {
 }
 
 /** Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps. */
-// local
 function xaAirRtSRewriteAddCmp(c, env, fs, assigned) {
   const m = xaAirRtSMatchAddCmp(c, env, assigned);
   if (((!(m === null)) &&
@@ -2292,25 +2306,6 @@ function xaAirRtSRewriteAddCmp(c, env, fs, assigned) {
     return [head(c), nth(0n, m), [sym("-"), nth(2n, m), nth(1n, m)]];
   } else {
     return c;
-  }
-}
-
-/** Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded. */
-function xaAirRtSWhileFix(x, env, base, cands, brk, assigned) {
-  const head_2 = xaAirRtSFactAddAll(base, cands);
-  const c0 = xaAirRtSRewriteAddCmp(xaAirRtSFoldAnd(nth(1n, x), env, head_2), env, head_2, assigned);
-  const c = xaAirRtSExpr(c0, sym("bool"), env, head_2);
-  const r = xaAirRtSStmts(tail(tail(x)), env, xaAirRtSCondFacts(nth(1n, x), true, env, head_2), null, null, null);
-  const kept = (al_truthy(nth(2n, r)) ? cands : xaAirRtSProvable(nth(1n, r), cands, null));
-  if ((xaListLen(kept) < xaListLen(cands))) {
-    return xaAirRtSWhileFix(x, env, base, kept, brk, assigned);
-  } else {
-    return [
-      cons(sym("while"), cons(c, nth(0n, r))),
-      xaAirRtSJoinAll(nth(3n, r), xaAirRtSCondFacts(nth(1n, x), null, env, head_2)),
-      null,
-      brk
-    ];
   }
 }
 
@@ -3842,7 +3837,14 @@ function xaAirRtSU2Build(iSym, k, bForm, bAtom, brkStep, env2, fs, assigned, dep
   const u2Body = xaAppendFast(brkStep, xaAppendFast(step1, [[sym("set!"), iSym, [sym("+"), iSym, k2]]]));
   const xU2 = cons(sym("while"), cons([sym("<="), iSym, [sym("-"), bForm, k2]], u2Body));
   const fsU2 = xaAirRtSFactAdd(fs, xaAirRtSZero(), bAtom, (0n - k2));
-  const rU2 = xaAirRtSWhileFix(xU2, env2, xaAirRtSElimAll(fsU2, assigned), xaAirRtSLoopCands(assigned, fsU2, assigned, null), null, assigned);
+  const rU2 = xaAirRtSWhileFix(
+    xU2,
+    env2,
+    xaAirRtSElimAll(fsU2, assigned),
+    xaAirRtSLoopCands(assigned, fsU2, assigned, null),
+    null,
+    assigned
+  );
   if ((!(xaAirRtSGuardCount([head(rU2)], 0n) === 0n))) {
     return null;
   } else {
@@ -4092,7 +4094,14 @@ function xaAirRtSTryZeroSlowIv(x, env, fs, ivs, r2, depth, assigned, brk) {
 /** Tries one versioning fact set `fs-cand` for loop `x`; returns `(list r-cand guard-count)`. */
 // local
 function xaAirRtSTryVer(x, env2, fsCand, assigned, brk) {
-  const rc = xaAirRtSWhileFix(x, env2, xaAirRtSElimAll(fsCand, assigned), xaAirRtSLoopCands(assigned, fsCand, assigned, null), brk, assigned);
+  const rc = xaAirRtSWhileFix(
+    x,
+    env2,
+    xaAirRtSElimAll(fsCand, assigned),
+    xaAirRtSLoopCands(assigned, fsCand, assigned, null),
+    brk,
+    assigned
+  );
   return [rc, xaAirRtSGuardCount([head(rc)], 0n)];
 }
 
@@ -4234,7 +4243,14 @@ function xaAirRtSWhile(x, env, fs, brk) {
     const d0 = xaSbGetVal("xa-s-depth", env);
     const depth = ((d0 === null) ? 0n : d0);
     const env2 = xaSbPut("xa-s-depth", al_wrap((depth + 1n)), xaSbPut("xa-s-nover", true, env));
-    const r1 = xaAirRtSWhileFix(x, env2, xaAirRtSElimAll(fs, assigned), xaAirRtSLoopCands(assigned, fs, assigned, null), brk, assigned);
+    const r1 = xaAirRtSWhileFix(
+      x,
+      env2,
+      xaAirRtSElimAll(fs, assigned),
+      xaAirRtSLoopCands(assigned, fs, assigned, null),
+      brk,
+      assigned
+    );
     const g1 = xaAirRtSGuardCount([head(r1)], 0n);
     const u2g0 = ((g1 === 0n) ? xaAirRtSTryUnroll2xG0(x, env, env2, fs, assigned, depth, r1) : null);
     if ((!(u2g0 === null))) {
@@ -4247,12 +4263,18 @@ function xaAirRtSWhile(x, env, fs, brk) {
       if (((lens === null) && (ivs === null))) {
         return [
           xaAirRtSHoistAndInvert(head(r1), nth(1n, x), env, fs, assigned, depth),
-          nth(1n, r1),
+          xaAirRtSSum3AfterWhile(nth(1n, x), tail(tail(x)), assigned, fs, nth(1n, r1)),
           nth(2n, r1),
           nth(3n, r1)
         ];
       } else {
-        return xaAirRtSWhileVersion(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs);
+        const vr = xaAirRtSWhileVersion(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs);
+        return [
+          nth(0n, vr),
+          xaAirRtSSum3AfterWhile(nth(1n, x), tail(tail(x)), assigned, fs, nth(1n, vr)),
+          nth(2n, vr),
+          nth(3n, vr)
+        ];
       }
     }
   }

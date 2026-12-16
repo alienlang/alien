@@ -1234,6 +1234,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return int64_t{6};
         }
       }
+      case int64_t{56}:
       case int64_t{163}:
       {
         if ((al_nth(int64_t{1}, ins) >= int64_t{8}) || (al_nth(int64_t{2}, ins) >= int64_t{8})) {
@@ -1261,7 +1262,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{29}:
       case int64_t{30}:
       case int64_t{55}:
-      case int64_t{56}:
       case int64_t{57}:
       case int64_t{58}:
       case int64_t{61}:
@@ -3844,11 +3844,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_enc_jcc_dst(cc, lbl, xa_lookup_label(lbl, lbls), vaddr, acc);
 }
 
-/// Encode a 32-bit zero-extending mov r32, r32 (REX 0x89 ModRM).
+/// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 [[nodiscard]] AlVal xa_enc_movrr32_raw(auto dst, auto src, auto acc) {
-  const auto rex = xa_rex(int64_t{0}, xa_reg_hi(src), int64_t{0}, xa_reg_hi(dst));
+  const auto r = xa_reg_hi(src);
+  const auto b = xa_reg_hi(dst);
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(src), xa_reg_lo(dst));
-  return al_cons(xa_pk3(rex, int64_t{137}, mrm), acc);
+  if ((r | b) == int64_t{0}) {
+    return al_cons(xa_pk2(int64_t{137}, mrm), acc);
+  } else {
+    return al_cons(xa_pk3(xa_rex(int64_t{0}, r, int64_t{0}, b), int64_t{137}, mrm), acc);
+  }
 }
 
 /// Emit a 32-bit XOR with only the REX bits needed to address extended registers.
