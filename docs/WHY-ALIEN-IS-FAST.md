@@ -521,7 +521,8 @@ A rigorous performance survey distinguishes deliberate safety/determinism or ven
   - **Active WIP (Hopper `sm_90a` & 4xA100 live serving):**
     - Hopper `sm_90a` trailing cells in `bench/ml/results_msl_2xh100_sm90a_oss.json` (`0.898x-0.967x` FA3/grouped-GEMM/RMSNorm) remain open optimization targets.
     - 4xA100 `http_c32_saturated` ITL p99 (`107.66` vs SGLang `77.79 ms` `0.72x` on 70B; `109.88` vs `75.35 ms` `0.69x` on 235B) trades higher ITL p99 for `25.5x`/`14.9x` better `req_max_itl_p50` and `63x`/`36x` lower p99.9.
-    - A100 standalone pure-Alien Split-K Flash-Decoding (`bench/ml/results_a100_m41_flash_decode.json`) wins **8/8 matched dense** (**1.02x-1.60x** CG / **1.05x-3.22x** Eager, up to `1,447.2 GB/s`) plus **3/3 paged-KV** vs dense PyTorch 2.8 FA2 SDPA (**1.02x-1.45x** CG).
+  - **Resolved (A100 Split-K Flash-Decoding, [`results_a100_m41_flash_decode.json`](../bench/ml/results_a100_m41_flash_decode.json)):**
+    - **1.07x-1.94x** faster than PyTorch 2.8 FA2 SDPA CUDA Graph (**1.10x-3.17x** Eager, up to `1,497.8 GB/s`) across all **8/8** matched dense shapes, plus **1.07x-1.79x** CG across all **3/3** paged-KV shapes (`0` ties).
   - **Vendor & boundary ceilings:** Large `> 512 KB` collectives dispatch to NCCL on both stacks (`0.96x-1.06x`), `.xao` separate-compilation boundaries disable whole-program `raw-f64-v2`/`raw-mv` specialization, and preemptive `--acr` loop polls disable writable-versioned in-place SIMD map loops.
 - **Hardware and audit milestones still pending:**
   - Physical SPI-NOR, discrete hardware TPM 2.0, Cortex-M33, physical-device mobile ML (`ml_mobile` AMPK) comparisons against `llama.cpp`/MLX, multi-node IB RDMA, and independent external cryptographic/FIPS audits remain open workstreams.
