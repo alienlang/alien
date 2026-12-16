@@ -91,57 +91,57 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (4.39M-node corpus):** Alien `-O2` beats `rustc -O` by **2.1x–5.1x** (**31.4 ms** vs 160.8 ms on `parallel-batch`), `gcc -O2` by **1.3x–2.3x**, and Go by **1.3x–2.9x**.
-- **Managed & dynamic rivals:** Beats Node.js by **2.2x–8.7x**, Erlang/BEAM by **8.2x–16.3x**, and Python by **16.5x–38.0x** across steady-state workloads.
-- **Cold compile speed:** Compiles **5.0x–40.8x faster** than C `-O2` / Rust `-O`, **1.3x faster** than Go (`-O1`), and **5.8x–15.6x faster** than Erlang `erlc`.
+- **Compiled rivals (4.40M-node corpus):** Alien `-O2` beats `rustc -O` by **2.2x–5.9x** (**28.3 ms** vs 166.4 ms on `parallel-batch`), `gcc -O2` by **1.3x–2.8x**, and Go by **1.2x–3.2x**.
+- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.2x**, Erlang/BEAM by **7.9x–17.0x**, and Python by **16.3x–43.1x** across steady-state workloads.
+- **Cold compile speed:** Compiles **4.9x–43.5x faster** than C `-O2` / Rust `-O`, **1.1x faster** than Go (`-O1`), and **5.8x–16.1x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <details>
 <summary>Full 7-language steady-state runtime table</summary>
 
 <!-- BENCH:STEADY_TABLE:START -->
-- **`parse-audit` (`4,393,027` nodes):**
-  - **Alien `-O2`:** **244.78 ms**
-  - **Alien `-O1`:** 453.61 ms
-  - **C `-O2`:** 312.50 ms
-  - **Go (`go1.27.3`):** 309.24 ms
-  - **Rust `-O`:** 685.74 ms
-  - **Node.js (v24):** 535.04 ms
-  - **Erlang (BEAM OTP 26):** 2,018.91 ms
-  - **Python (CPython 3.14):** 4,034.80 ms
-  - **C `-O0` / Rust `-O0`:** 755.8 / 2,798.1 ms
+- **`parse-audit` (`4,398,221` nodes):**
+  - **Alien `-O2`:** **260.98 ms**
+  - **Alien `-O1`:** 495.97 ms
+  - **C `-O2`:** 343.77 ms
+  - **Go (`go1.27.3`):** 303.62 ms
+  - **Rust `-O`:** 690.91 ms
+  - **Node.js (v24):** 567.28 ms
+  - **Erlang (BEAM OTP 26):** 2,064.61 ms
+  - **Python (CPython 3.14):** 4,254.49 ms
+  - **C `-O0` / Rust `-O0`:** 785.6 / 2,886.4 ms
 - **`eval-symbolic` (`50k` TCO + HAMT):**
-  - **Alien `-O2`:** **10.92 ms**
-  - **Alien `-O1`:** 12.25 ms
-  - **C `-O2`:** 16.97 ms
-  - **Go (`go1.27.3`):** 26.79 ms
-  - **Rust `-O`:** 23.22 ms
-  - **Node.js (v24):** 95.37 ms
-  - **Erlang (BEAM OTP 26):** 178.10 ms
-  - **Python (CPython 3.14):** 377.04 ms
-  - **C `-O0` / Rust `-O0`:** 29.2 / 84.0 ms
+  - **Alien `-O2`:** **10.68 ms**
+  - **Alien `-O1`:** 11.93 ms
+  - **C `-O2`:** 16.65 ms
+  - **Go (`go1.27.3`):** 27.31 ms
+  - **Rust `-O`:** 23.34 ms
+  - **Node.js (v24):** 96.58 ms
+  - **Erlang (BEAM OTP 26):** 177.39 ms
+  - **Python (CPython 3.14):** 383.62 ms
+  - **C `-O0` / Rust `-O0`:** 28.3 / 84.8 ms
 - **`parallel-batch` (`72` files, `6,126,716` nodes, 4c):**
-  - **Alien `-O2`:** **31.35 ms**
-  - **Alien `-O1`:** 33.81 ms
-  - **C `-O2`:** 73.63 ms
-  - **Go (`go1.27.3`):** 92.46 ms
-  - **Rust `-O`:** 160.83 ms
-  - **Node.js (v24):** 259.70 ms
-  - **Erlang (BEAM OTP 26):** 479.72 ms
-  - **Python (CPython 3.14):** 1,191.19 ms
-  - **C `-O0` / Rust `-O0`:** 226.6 / 592.6 ms
+  - **Alien `-O2`:** **28.34 ms**
+  - **Alien `-O1`:** 34.53 ms
+  - **C `-O2`:** 79.95 ms
+  - **Go (`go1.27.3`):** 90.52 ms
+  - **Rust `-O`:** 166.45 ms
+  - **Node.js (v24):** 259.52 ms
+  - **Erlang (BEAM OTP 26):** 482.01 ms
+  - **Python (CPython 3.14):** 1,222.37 ms
+  - **C `-O0` / Rust `-O0`:** 232.4 / 608.0 ms
 - **`live-codegen` (`20` fns x `50k`)<sup>1</sup>:**
-  - **Alien `-O1`:** **43.57 ms** *(1-shot 58.31)*
-  - **C `-O2`:** 770.99 ms
-  - **Go (`go1.27.3`):** 7,113.67 ms
-  - **Rust `-O`:** 3,412.41 ms
-  - **Node.js (v24):** 48.52 ms
-  - **Erlang (BEAM OTP 26):** 303.53 ms
-  - **Python (CPython 3.14):** 156.57 ms
-  - **C `-O0` / Rust `-O0`:** 745.2 / 3,369.0 ms
+  - **Alien `-O1`:** **45.02 ms** *(1-shot 58.18)*
+  - **C `-O2`:** 752.08 ms
+  - **Go (`go1.27.3`):** 7,131.28 ms
+  - **Rust `-O`:** 3,389.66 ms
+  - **Node.js (v24):** 49.18 ms
+  - **Erlang (BEAM OTP 26):** 302.37 ms
+  - **Python (CPython 3.14):** 156.12 ms
+  - **C `-O0` / Rust `-O0`:** 738.0 / 3,445.3 ms
 
 Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
-- `parse-audit`: `AUDIT defuns=30552 forms=30655 nodes=4393027 issues=76040`
+- `parse-audit`: `AUDIT defuns=31215 forms=31318 nodes=4398221 issues=77924`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
 - `parallel-batch`: `PAR files=72 defuns=47828 forms=48888 nodes=6126716`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
@@ -1060,16 +1060,16 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - Selective dirty-page warm reset: **203.5 us** to banner, **221.2 us** to `ps`, **78.3 us** restore-only.
     - Full warm reset: **761.5 us**; cold KVM boot: **1.67 ms**.
   - **SMP + `virtio-net`:** **7/7** direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)).
-  - **AlienNet (`-O2` + Typed Alien-S S2 leaves vs matched `gcc -O3 -march=native` and `rustc -C opt-level=3 -C target-cpu=native`, 9/9 exact unique ID + per-round checksum parity on the shared fixtures, 8/9 #1 vs Rust and 5/9 #1 vs C11 with remaining 4 S2 leaves at 0.91x-1.00x WIP [0.02-13.92 ns], x86-64 + AArch64 `--strict-unpriv` MIR PASS, 3-round pinned runs with 9/9 matched warmup counts `2000/2000/1000/1000/2000/500/500/2000/100`; single-run pure `-O2` shadow timings for the 6 S2 rows are recorded separately in `pure_o2_p50_ns`):**
-    - `os-net-zone-v4` (S2 leaf): **2.96 ns** p50 (`4.81 ns` p99) vs C11 `3.06 ns` (**1.03x**) and Rust `3.17 ns` (**1.07x**; target `< 10 ns`).
-    - `os-net-zone-v6` (S2 leaf): **2.88 ns** p50 (`7.07 ns` p99) vs C11 `3.06 ns` (**1.06x**) and Rust `2.73 ns` (`0.95x`, WIP; target `< 20 ns`).
-    - `os-net-tx-chunk-ok` (S2 leaf): `6.61 ns` p50 (`10.98 ns` p99) vs C11 `6.48 ns` (`0.98x`, WIP) and Rust `7.16 ns` (**1.08x**; target `< 30 ns`).
-    - `os-net-dial-allowed-core` (S2 leaf): `10.47 ns` p50 (`23.98 ns` p99) vs C11 `10.45 ns` (`1.00x`, WIP) and Rust `13.36 ns` (**1.28x**; target `< 60 ns`).
-    - `l2l3-eth-build-pad` (50 B to 60 B caller-owned general loop, S2 leaf): `8.77 ns` p50 (`13.44 ns` p99) vs C11 `8.21 ns` (`0.94x`, WIP) and Rust `10.78 ns` (**1.23x**).
-    - `os-net-url-parse` (`-O2`, alternating 2 HTTPS fixture URLs incl. fragment): **102.37 ns** p50 (`227.04 ns` p99) vs C11 `279.74 ns` (**2.73x**) and Rust `276.60 ns` (**2.70x**).
-    - `os-net-policy-validate` (matched S2/C11/Rust wire validator on 364 B `t2h` host-mode `AOSN1` v3 fixture with DoH resolver `/dns-query`, `/v1/photos`, and empty interface/host-map tables; single-run pure `-O2` struct validator in `pure_o2_p50_ns`): `147.58 ns` p50 (`272.29 ns` p99) vs C11 `133.66 ns` (`0.91x`, WIP) and Rust `181.59 ns` (**1.23x**).
-    - `os-net-http1-resp-feed` (200 OK 3-header head + body, `-O2`): **126.53 ns** p50 (`184.38 ns` p99) vs C11 `219.87 ns` (**1.74x**) and Rust `399.36 ns` (**3.16x**).
-    - `net-broker-admit` (`S0..S1` O(1) hash-map request and name-gate admission, `-O2`): **804.91 ns** p50 (`1,047.97 ns` p99) vs C11 `849.59 ns` (**1.06x**) and structural-sharing `Rc<HashMap>` Rust `1,045.67 ns` (**1.30x**).
+  - **AlienNet (`-O2` + Typed Alien-S S2 leaves vs matched `gcc -O3 -march=native` and `rustc -C opt-level=3 -C target-cpu=native`, 9/9 exact unique ID + per-round checksum parity on the shared fixtures, 8/9 #1 vs Rust and 7/9 #1 vs C11 with 0 rows `> 3%` behind, x86-64 + AArch64 `--strict-unpriv` MIR PASS, pinned runs with 9/9 matched warmup counts `2000/2000/1000/1000/2000/500/500/2000/100`; single-run pure `-O2` shadow timings for the 6 S2 rows are recorded separately in `pure_o2_p50_ns`):**
+    - `os-net-zone-v4` (S2 leaf): **2.97 ns** p50 (`5.36 ns` p99) vs C11 `3.06 ns` (**1.03x**) and Rust `2.98 ns` (`1.00x`, near-tie; target `< 10 ns`).
+    - `os-net-zone-v6` (S2 leaf): **2.63 ns** p50 (`4.65 ns` p99) vs C11 `3.06 ns` (**1.16x**) and Rust `2.73 ns` (**1.04x**; target `< 20 ns`).
+    - `os-net-tx-chunk-ok` (S2 leaf): `6.62 ns` p50 (`11.99 ns` p99) vs C11 `6.48 ns` (`0.98x`, `+2.2%` near-tie) and Rust `7.16 ns` (**1.08x**; target `< 30 ns`).
+    - `os-net-dial-allowed-core` (S2 leaf): **10.38 ns** p50 (`20.94 ns` p99) vs C11 `10.45 ns` (**1.01x**) and Rust `13.47 ns` (**1.30x**; target `< 60 ns`).
+    - `l2l3-eth-build-pad` (50 B to 60 B caller-owned general loop, S2 leaf): **7.45 ns** p50 (`27.92 ns` p99) vs C11 `8.21 ns` (**1.10x**) and Rust `7.87 ns` (**1.06x**).
+    - `os-net-url-parse` (`-O2`, alternating 2 HTTPS fixture URLs incl. fragment): **99.89 ns** p50 (`158.96 ns` p99) vs C11 `275.70 ns` (**2.76x**) and Rust `281.67 ns` (**2.82x**).
+    - `os-net-policy-validate` (matched S2/C11/Rust wire validator on 364 B `t2h` host-mode `AOSN1` v3 fixture with DoH resolver `/dns-query`, `/v1/photos`, and empty interface/host-map tables; single-run pure `-O2` struct validator in `pure_o2_p50_ns`): `137.15 ns` p50 (`221.61 ns` p99) vs C11 `136.05 ns` (`0.99x`, `+0.8%` near-tie) and Rust `175.59 ns` (**1.28x**).
+    - `os-net-http1-resp-feed` (200 OK 3-header head + body, `-O2`): **129.30 ns** p50 (`191.39 ns` p99) vs C11 `222.05 ns` (**1.72x**) and Rust `387.57 ns` (**3.00x**).
+    - `net-broker-admit` (`S0..S1` O(1) hash-map request and name-gate admission, `-O2`): **798.00 ns** p50 (`1,017.94 ns` p99) vs C11 `828.25 ns` (**1.04x**) and structural-sharing `Rc<HashMap>` Rust `1,043.88 ns` (**1.31x**).
     - Comparative AlienNet v3 suites (fail-closed 3-round median pinned runs; [`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md)):
       - IPv4/TCP userspace ring on dual-stack stacks **3.94M / 3.99M seg/s** (`0.180 / 0.200 us` p50, **4,647.8 MiB/s** at 1,220 B, live authority refresh + non-fragmented IPv4 src/dst IP + port + RFC 5961 + RX payload copy + full 40 B IPv4+TCP ACK on pre-accepted `WireRing` slot), beating custom-pbuf C11 `lwIP 2.2.0` (`3.06M / 2.80M seg/s`, matched RX copy + `tcp_ack_now`, `tx_pkts = 5301`, **1.29x / 1.43x**) and Rust `smoltcp 0.12.0` (`2.51M / 2.32M seg/s`, `set_ack_delay(None)`, `tx_pkts = 5301`, **1.57x / 1.72x**).
       - In-broker provenance loopback (`SINK=8`, identical `key56` steady-state fast path + payload copy across Alien, C11, and Rust) `8.01M / 7.98M msg/s` (`0.070 / 0.080 us` p50, **9,282.7 MiB/s** at 1,220 B), beating Rust `-O3` on 1,220 B (`7.41M`, **1.08x**) while trailing C11 `-O3` (`11.84M / 10.98M`, `0.68x / 0.73x`, WIP) and Rust `-O3` on 64 B (`10.02M`, `0.80x`, WIP).
@@ -1079,7 +1079,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       - Standalone HTTP/3 + static non-Huffman QPACK `196.8k ops/s` (`3,074.5 MiB/s`, `4.997 us` p50; unranked reference vs C11 `ls-qpack` Huffman+history `138.3k` / `2,160.3 MiB/s` / `6.911 us`).
       - Matched 16 KiB TLS 1.3 record seal-only **4,903.2 MiB/s** (`2.904 us` p50, **1.09x** faster than OpenSSL 3.5.9 BIO `4,479.2 MiB/s` / `3.154 us`; wrapper `0.080 us`) and bidirectional 16 KiB seal+open `2,184.7 MiB/s` (faster `6.540` vs `7.301 us` p50, `0.98x` wall MiB/s vs OpenSSL 3.5.9 BIO `2,224.8 MiB/s`, WIP).
       - Matched live pure sans-I/O QUIC v1 1-RTT 1,200 B payload client-seal + advancing 4 B PN + AES-128-ECB HP apply/remove + server-open (`acr_quic_sansio` cached per-epoch `SecretSlot`, programmatic exact-token full-packet SHA-256 + RX HP unmask `--verify-vec` parity PASS vs OpenSSL `3.5.9`) `739.1k ops/s` (`845.8 MiB/s`, `1.282 us` p50 vs OpenSSL 3.5.9 EVP `871.5k ops/s` / `997.3 MiB/s` / `1.082 us`, `0.85x`, WIP); `T2-quic-h3` `13.09 MiB` stripped; `T3-Wasm` + JS bridge bundles **148.1-154.9 KiB** gzipped.
-    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `4,109.6 KiB` (`4,208,222 B`) `.text` / `620.0 KiB` (`566,576 B` `.data` + `68,256 B` `.bss`, `4,843,054 B` total; includes the full static Alien runtime, broker, FS store, and demo, which grew alongside recent runtime/broker capabilities).
+    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `1,698.4 KiB` (`1,739,210 B`) `.text` / `127.0 KiB` (`129,552 B` `.data` + `544 B` `.bss`, `1,869,306 B` total; includes the full static Alien runtime, broker, FS store, and demo).
     - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && ALIEN_BENCH_CPU=0 taskset -c 0 /tmp/aliennet_bench_O2 --write`.
     - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json), [`bench/alien_os/aliennet_s2_leaves.aln`](../bench/alien_os/aliennet_s2_leaves.aln).
   - **Capstone 4-vCPU KVM vertical slice (`CAP-B1..CAP-B4`, `CAPSTONE_PQ_STAGE1=0` + interleaved `CAP-B4 PQ`, `fsync_medium = tmpfs`, pinned CPUs `72,73,74,75`, `loadavg 46.72 -> 44.62`, `quiet_window = false`, `tsc_khz = 1,198,200`, `max_vcpu_tsc_skew_us = 0 us`, `tsc_skew_rtt_us = 0 us`; [Capstone benchmarks](../bench/alien_os/capstone/README.md), [`results.json`](../bench/alien_os/capstone/results.json), [chart](assets/bench-os-capstone-light.svg)):**
@@ -1469,64 +1469,64 @@ Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather 
 
 <!-- BENCH:CODE_TABLE:START -->
 - **Alien (`-O1`):**
-  - **Compile (med):** **61.78 ms**
-  - **Compile (min):** 60.13 ms
-  - **Binary / Bytecode:** **303.3 KB**
+  - **Compile (med):** **60.63 ms**
+  - **Compile (min):** 60.33 ms
+  - **Binary / Bytecode:** **307.3 KB**
   - **Deps / Runtime:** **static (0 libc)**
   - **Source LOC:** **1,334**
   - **Source Bytes:** **52.7 KB**
   - **Est. LLM Tokens:** **~13,184**
 - **Alien (`-O2`):**
-  - **Compile (med):** **166.98 ms**
-  - **Compile (min):** 161.71 ms
-  - **Binary / Bytecode:** **316.0 KB**
+  - **Compile (med):** **166.85 ms**
+  - **Compile (min):** 163.35 ms
+  - **Binary / Bytecode:** **315.9 KB**
   - **Deps / Runtime:** **static (0 libc)**
   - **Source LOC:** **1,334**
   - **Source Bytes:** **52.7 KB**
   - **Est. LLM Tokens:** **~13,184**
 - **Go (`go1.27.3`):**
-  - **Compile (med):** 79.03 ms
-  - **Compile (min):** 70.36 ms
+  - **Compile (med):** 65.75 ms
+  - **Compile (min):** 61.03 ms
   - **Binary / Bytecode:** 5.65 MB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 3,182
   - **Source Bytes:** 76.1 KB
   - **Est. LLM Tokens:** ~19,025
 - **Erlang (`erlc`, BEAM OTP 26):**
-  - **Compile (med):** 962.28 ms
-  - **Compile (min):** 932.01 ms
+  - **Compile (med):** 974.80 ms
+  - **Compile (min):** 958.90 ms
   - **Binary / Bytecode:** 38.0 KB (.beam)
   - **Deps / Runtime:** BEAM OTP 26 (VM required)
   - **Source LOC:** 1,642
   - **Source Bytes:** 65.3 KB
   - **Est. LLM Tokens:** ~16,336
 - **C11 (`gcc -O0`):**
-  - **Compile (med):** 193.54 ms
-  - **Compile (min):** 183.41 ms
+  - **Compile (med):** 174.84 ms
+  - **Compile (min):** 172.43 ms
   - **Binary / Bytecode:** 71.9 KB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 2,839
   - **Source Bytes:** 94.2 KB
   - **Est. LLM Tokens:** ~23,562
 - **C11 (`gcc -O2`):**
-  - **Compile (med):** 832.24 ms
-  - **Compile (min):** 829.21 ms
+  - **Compile (med):** 823.36 ms
+  - **Compile (min):** 820.76 ms
   - **Binary / Bytecode:** 65.7 KB
   - **Deps / Runtime:** dynamic (1 libs)
   - **Source LOC:** 2,839
   - **Source Bytes:** 94.2 KB
   - **Est. LLM Tokens:** ~23,562
 - **Rust (`rustc -O0`):**
-  - **Compile (med):** 598.47 ms
-  - **Compile (min):** 582.55 ms
+  - **Compile (med):** 645.60 ms
+  - **Compile (min):** 596.90 ms
   - **Binary / Bytecode:** 11.22 MB
   - **Deps / Runtime:** dynamic (2 libs)
   - **Source LOC:** 2,458
   - **Source Bytes:** 90.3 KB
   - **Est. LLM Tokens:** ~22,587
 - **Rust (`rustc -O`):**
-  - **Compile (med):** 2,522.30 ms
-  - **Compile (min):** 2,518.47 ms
+  - **Compile (med):** 2,635.15 ms
+  - **Compile (min):** 2,615.27 ms
   - **Binary / Bytecode:** 10.78 MB
   - **Deps / Runtime:** dynamic (2 libs)
   - **Source LOC:** 2,458
