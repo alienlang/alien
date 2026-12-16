@@ -2102,8 +2102,8 @@
       (xa-air-rt-w1d-beam-search-routines)
       (xa-air-rt-w1d-code-scan-routines))))
 
-;; Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
-(def- xa-air-rt-w1d-routines-with (bytes-rs)
+;; Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
+(def- xa-air-rt-w1d-routines-with (bytes-rs aead-rs)
   (->> (xa-air-rt-w1d-helper-routines)
     (xa-append-fast (xa-air-rt-w1d-map-routines))
     (xa-append-fast (xa-air-rt-w1d-slice-routines))
@@ -2118,7 +2118,7 @@
     (xa-append-fast (xa-air-rt-w1d-rng))
     (xa-append-fast (xa-air-rt-w1d-crypto-routines))
     (xa-append-fast (xa-air-rt-w1d-poly-routines))
-    (xa-append-fast (xa-air-rt-w1d-aead-routines))
+    (xa-append-fast aead-rs)
     (xa-append-fast (xa-append-fast (xa-air-rt-w1d-blake2b-routines)
       (xa-append-fast (xa-air-rt-tmpl-s4
                         '(($@ $x0) ($@ $x1) ($@ $x2) ($@ $x3))
@@ -2128,8 +2128,8 @@
 
 ;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 (def xa-air-rt-w1d-routines ()
-  (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-bytes-routines)))
+  (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-bytes-routines) (xa-air-rt-w1d-aead-routines)))
 
-;; Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+;; Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
 (def xa-air-rt-w1d-routines-lazy ()
-  (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-bytes-routines-lazy)))
+  (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-bytes-routines-lazy) (xa-air-rt-w1d-aead-routines-lazy)))

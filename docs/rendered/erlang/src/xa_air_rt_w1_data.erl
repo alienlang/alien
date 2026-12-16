@@ -5057,9 +5057,9 @@ xa_air_rt_w1d_beam() ->
         ]
     ).
 
-%% Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+%% Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
 % local
-xa_air_rt_w1d_routines_with(BytesRs) ->
+xa_air_rt_w1d_routines_with(BytesRs, AeadRs) ->
     _Th1 = xa_air_rt_w1d_helper_routines(),
     _Th2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _Th1),
     _Th3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _Th2),
@@ -5074,7 +5074,7 @@ xa_air_rt_w1d_routines_with(BytesRs) ->
     _Th12 = xa_append_fast(xa_air_rt_w1d_rng(), _Th11),
     _Th13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th12),
     _Th14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th13),
-    _Th15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), _Th14),
+    _Th15 = xa_append_fast(AeadRs, _Th14),
     xa_append_fast(
         xa_append_fast(
             xa_air_rt_w1d_blake2b_routines(),
@@ -5095,11 +5095,11 @@ xa_air_rt_w1d_routines_with(BytesRs) ->
 
 %% Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 xa_air_rt_w1d_routines() ->
-    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines()).
+    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines(), xa_air_rt_w1d_aead_routines()).
 
-%% Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+%% Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
 xa_air_rt_w1d_routines_lazy() ->
-    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy()).
+    xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy(), xa_air_rt_w1d_aead_routines_lazy()).
 
 %% Alien semantics helpers
 

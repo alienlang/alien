@@ -85,8 +85,8 @@ fun xaAirRtFullDataFormsPal(pal: Any?): Any? {
     )
 }
 
-// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy).
-private fun xaAirRtFullMergedFormsWith(w1nRs: Any?, w1dRs: Any?, w2sRs: Any?, w2pRs: Any?): Any? {
+// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
+private fun xaAirRtFullMergedFormsWith(w1nRs: Any?, w1dRs: Any?, w2sRs: Any?, w2pRs: Any?, palRs: Any?): Any? {
     val dlist = xaAirRtFullDataForms()
     val routineLists = listOf(
         xaAirRtCoreRoutines(),
@@ -97,7 +97,7 @@ private fun xaAirRtFullMergedFormsWith(w1nRs: Any?, w1dRs: Any?, w2sRs: Any?, w2
         xaAirRtW1uRoutines(),
         w2sRs,
         w2pRs,
-        xaAirRtPalRoutines()
+        palRs
     )
     val routines = xaAirRtMergeRoutineGroups(routineLists, null)
     return xaAppendFast(dlist, routines)
@@ -109,17 +109,19 @@ fun xaAirRtFullMergedForms(): Any? {
         xaAirRtW1nRoutines(),
         xaAirRtW1dRoutines(),
         xaAirRtW2sRoutines(),
-        xaAirRtW2pRoutines()
+        xaAirRtW2pRoutines(),
+        xaAirRtPalRoutines()
     )
 }
 
-// Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable.
+// Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 fun xaAirRtFullMergedFormsLazy(): Any? {
     return xaAirRtFullMergedFormsWith(
         xaAirRtW1nRoutinesLazy(),
         xaAirRtW1dRoutinesLazy(),
         xaAirRtW2sRoutinesLazy(),
-        xaAirRtW2pRoutinesLazy()
+        xaAirRtW2pRoutinesLazy(),
+        xaAirRtPalRoutinesLazy()
     )
 }
 
@@ -190,7 +192,7 @@ private fun xaAirRtFullMergedFormsForOpt(target: Any?, lazyP: Any?): Any? {
                 xaAirRtW1uRoutines(),
                 if (lazyP != null) xaAirRtW2sRoutinesLazy() else xaAirRtW2sRoutines(),
                 if (lazyP != null) xaAirRtW2pRoutinesLazy() else xaAirRtW2pRoutines(),
-                xaAirRtPalRoutines(),
+                if (lazyP != null) xaAirRtPalRoutinesLazy() else xaAirRtPalRoutines(),
                 xaAirRtPalFfiBmi2Nonx64Stubs(),
                 xaAirRtPalWinRoutines()
             )
