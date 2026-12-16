@@ -1063,6 +1063,11 @@ def xav_a64_csp_rt_nogc_names() -> list[Any]:
         "rt_ffi_write_i64",
         "rt_ffi_write_f64",
         "rt_ffi_write_f32",
+        "rt_ffi_read_f64_u",
+        "rt_ffi_read_f32_u",
+        "rt_ffi_write_f64_u",
+        "rt_ffi_write_f32_u",
+        "rt_ffi_err_int_ovf",
         "rt_ffi_read_u32_be",
         "rt_ffi_write_u32_be",
         "rt_ffi_write_u64_be",
@@ -3617,7 +3622,25 @@ def xav_a64_gc_rt_fix_ret_p(tgt: str) -> bool:
                                                                                                                                                                             al_equal(tgt, "rt_b_fx_sub") or
                                                                                                                                                                             (
                                                                                                                                                                                 al_equal(tgt, "rt_b_fx_sub_v") or
-                                                                                                                                                                                (al_equal(tgt, "rt_b_fx_mul") or (al_equal(tgt, "rt_b_fx_div") or al_equal(tgt, "rt_b_fx_mod")))
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(tgt, "rt_b_fx_mul") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(tgt, "rt_b_fx_div") or
+                                                                                                                                                                                        (
+                                                                                                                                                                                            al_equal(tgt, "rt_b_fx_mod") or
+                                                                                                                                                                                            (
+                                                                                                                                                                                                al_equal(tgt, "rt_ffi_read_i64_fx") or
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    al_equal(tgt, "rt_ffi_read_u8") or
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        al_equal(tgt, "rt_ffi_read_i32") or
+                                                                                                                                                                                                        (al_equal(tgt, "rt_ffi_read_u32") or al_equal(tgt, "rt_ffi_read_u32_be"))
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
                                                                                                                                                                             )
                                                                                                                                                                         )
                                                                                                                                                                     )

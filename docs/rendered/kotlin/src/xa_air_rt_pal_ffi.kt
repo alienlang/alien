@@ -1873,74 +1873,190 @@ fun xaAirRtPalFfiExpand(forms: Any?): Any? {
     }
 }
 
-// Build scalar FFI read/write routines from a quoted spec table `((r|w name sz fast slow) ...)`.
+// Build scalar FFI read/write routines from a quoted spec table `((r|w|ru|wu name sz fast slow) ...)`.
 private fun xaAirRtPalFfiScalarList(specs: Any?, acc: Any?): Any? {
     if (specs == null) {
         return reverse(acc)
     } else {
         val sp = specs.first
+        val kd = sp.first
         val tmpl = run {
-            if (sp.first == "r") {
-                listOf(
-                    "routine",
-                    "__nm__",
-                    listOf(listOf("pv", "val"), listOf("offv", "val")),
-                    "->",
-                    listOf("val"),
-                    listOf("attrs", "noguard"),
-                    "__sb__",
+            when {
+                kd == "r" -> {
                     listOf(
-                        "let",
+                        "routine",
+                        "__nm__",
+                        listOf(listOf("pv", "val"), listOf("offv", "val")),
+                        "->",
+                        listOf("val"),
+                        listOf("attrs", "noguard"),
+                        "__sb__",
                         listOf(
-                            listOf("wp", "i64", listOf("val->i64", "pv")),
-                            listOf("wo", "i64", listOf("val->i64", "offv"))
-                        ),
-                        listOf(
-                            "if",
+                            "let",
                             listOf(
-                                "and",
-                                listOf("==", listOf("and", listOf("or", "wp", "wo"), 7L), 0L),
-                                listOf(">", "wp", 0L)
+                                listOf("wp", "i64", listOf("val->i64", "pv")),
+                                listOf("wo", "i64", listOf("val->i64", "offv"))
                             ),
                             listOf(
-                                "let",
-                                listOf(listOf("sum", "i64", listOf("+", "wp", "wo"))),
+                                "if",
                                 listOf(
-                                    "if",
+                                    "and",
+                                    listOf("==", listOf("and", listOf("or", "wp", "wo"), 7L), 0L),
+                                    listOf(">", "wp", 0L)
+                                ),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("sum", "i64", listOf("+", "wp", "wo"))),
                                     listOf(
-                                        "and",
-                                        listOf(">", "sum", 0L),
-                                        listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp"))
-                                    ),
-                                    "__fast__"
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf(">", "sum", 0L),
+                                            listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp"))
+                                        ),
+                                        "__fast__"
+                                    )
                                 )
                             )
-                        )
-                    ),
-                    listOf(
-                        "let*",
-                        listOf(
-                            listOf("p", "i64", listOf("call", "rt_ffi_val_to_u64", "pv")),
-                            listOf("off", "i64", listOf("call", "rt_ffi_val_to_i64", "offv")),
-                            listOf("addr", "i64", listOf("call", "rt_ffi_ptr_add_raw", "p", "off"))
                         ),
-                        listOf("if", listOf("==", "addr", 0L), "__nul__"),
-                        listOf("call", "rt_ffi_ptr_add_raw", "addr", "__sz__"),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("p", "i64", listOf("call", "rt_ffi_val_to_u64", "pv")),
+                                listOf("off", "i64", listOf("call", "rt_ffi_val_to_i64", "offv")),
+                                listOf("addr", "i64", listOf("call", "rt_ffi_ptr_add_raw", "p", "off"))
+                            ),
+                            listOf("if", listOf("==", "addr", 0L), "__nul__"),
+                            listOf("call", "rt_ffi_ptr_add_raw", "addr", "__sz__"),
+                            "__slow__"
+                        )
+                    )
+                }
+                kd == "ru" -> {
+                    listOf(
+                        "routine",
+                        "__nm__",
+                        listOf(listOf("pv", "val"), listOf("offv", "val")),
+                        "->",
+                        listOf("f64"),
+                        listOf("attrs", "noguard"),
+                        listOf(
+                            "if",
+                            listOf("==", listOf("tc-load", "sandbox"), 2L),
+                            listOf("progn", listOf("call-void", "rt_ffi_sb_cap_val"), listOf("ret", listOf("f", 0.0)))
+                        ),
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf("wp", "i64", listOf("val->i64", "pv")),
+                                listOf("wo", "i64", listOf("val->i64", "offv"))
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("==", listOf("and", listOf("or", "wp", "wo"), 7L), 0L),
+                                    listOf(">", "wp", 0L)
+                                ),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("sum", "i64", listOf("+", "wp", "wo"))),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf(">", "sum", 0L),
+                                            listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp"))
+                                        ),
+                                        "__fast__"
+                                    )
+                                )
+                            )
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("p", "i64", listOf("call", "rt_ffi_val_to_u64", "pv")),
+                                listOf("off", "i64", listOf("call", "rt_ffi_val_to_i64", "offv")),
+                                listOf("addr", "i64", listOf("call", "rt_ffi_ptr_add_raw", "p", "off"))
+                            ),
+                            listOf(
+                                "if",
+                                listOf("==", "addr", 0L),
+                                listOf(
+                                    "progn",
+                                    listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_null_ptr")),
+                                    listOf("ret", listOf("f", 0.0))
+                                )
+                            ),
+                            listOf("call", "rt_ffi_ptr_add_raw", "addr", "__sz__"),
+                            "__slow__"
+                        )
+                    )
+                }
+                kd == "wu" -> {
+                    listOf(
+                        "routine",
+                        "__nm__",
+                        listOf(listOf("pv", "val"), listOf("offv", "val"), listOf("x", "f64")),
+                        "->",
+                        listOf("val"),
+                        listOf("attrs", "noguard"),
+                        "__sb__",
+                        listOf(
+                            "let",
+                            listOf(
+                                listOf("wp", "i64", listOf("val->i64", "pv")),
+                                listOf("wo", "i64", listOf("val->i64", "offv"))
+                            ),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf("==", listOf("and", listOf("or", "wp", "wo"), 7L), 0L),
+                                    listOf(">", "wp", 0L)
+                                ),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("sum", "i64", listOf("+", "wp", "wo"))),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf(">", "sum", 0L),
+                                            listOf("if", listOf(">=", "wo", 0L), listOf(">=", "sum", "wp"), listOf("<=", "sum", "wp"))
+                                        ),
+                                        "__fast__"
+                                    )
+                                )
+                            )
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("p", "i64", listOf("call", "rt_ffi_val_to_u64", "pv")),
+                                listOf("off", "i64", listOf("call", "rt_ffi_val_to_i64", "offv")),
+                                listOf("addr", "i64", listOf("call", "rt_ffi_ptr_add_raw", "p", "off"))
+                            ),
+                            listOf("if", listOf("==", "addr", 0L), "__nul__"),
+                            listOf("call", "rt_ffi_ptr_add_raw", "addr", "__sz__"),
+                            "__slow__"
+                        )
+                    )
+                }
+                else -> {
+                    listOf(
+                        "routine",
+                        "__nm__",
+                        listOf(listOf("pv", "val"), listOf("offv", "val"), listOf("v", "val")),
+                        "->",
+                        listOf("val"),
+                        listOf("attrs", "noguard"),
+                        "__sb__",
+                        "__fast__",
                         "__slow__"
                     )
-                )
-            } else {
-                listOf(
-                    "routine",
-                    "__nm__",
-                    listOf(listOf("pv", "val"), listOf("offv", "val"), listOf("v", "val")),
-                    "->",
-                    listOf("val"),
-                    listOf("attrs", "noguard"),
-                    "__sb__",
-                    "__fast__",
-                    "__slow__"
-                )
+                }
             }
         }
         val r = xaAirRtPalFfiSub(
@@ -2169,18 +2285,25 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
             )
         ),
         listOf(
-            "r",
-            "rt_ffi_read_f64",
+            "ru",
+            "rt_ffi_read_f64_u",
+            8L,
+            listOf("ret", listOf("load", "f64", listOf("i64->ptr", listOf("sar", "sum", 3L)), 0L)),
+            listOf("ret", listOf("load", "f64", listOf("i64->ptr", "addr"), 0L))
+        ),
+        listOf(
+            "wu",
+            "rt_ffi_write_f64_u",
             8L,
             listOf(
-                "tailcall",
-                "rt_f64_box",
-                listOf("load", "f64", listOf("i64->ptr", listOf("sar", "sum", 3L)), 0L)
+                "progn",
+                listOf("store", "f64", listOf("i64->ptr", listOf("sar", "sum", 3L)), 0L, "x"),
+                listOf("ret", listOf(null))
             ),
             listOf(
-                "let",
-                listOf(listOf("x", "f64", listOf("load", "f64", listOf("i64->ptr", "addr"), 0L))),
-                listOf("tailcall", "rt_f64_box", "x")
+                "progn",
+                listOf("store", "f64", listOf("i64->ptr", "addr"), 0L, "x"),
+                listOf("ret", listOf(null))
             )
         ),
         listOf(
@@ -2450,7 +2573,27 @@ private fun xaAirRtPalFfiWideScalars(): Any? {
                 listOf("ret", listOf(null))
             )
         )
-    ), null)
+    ), listOf(
+        listOf(
+            "routine",
+            "rt_ffi_read_f64",
+            listOf(listOf("pv", "val"), listOf("offv", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("tailcall", "rt_f64_box", listOf("call", "rt_ffi_read_f64_u", "pv", "offv"))
+        ),
+        listOf(
+            "routine",
+            "rt_ffi_err_int_ovf",
+            null,
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_int_ovf")),
+            listOf("ret", listOf(null))
+        )
+    ))
 }
 
 // Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
@@ -8078,18 +8221,34 @@ private fun xaAirRtPalFfiWriteI64DecRoutines(): Any? {
 private fun xaAirRtPalFfiBeF32Routines(): Any? {
     return xaAirRtPalFfiScalarList(listOf(
         listOf(
-            "r",
-            "rt_ffi_read_f32",
+            "ru",
+            "rt_ffi_read_f32_u",
             4L,
             listOf(
-                "tailcall",
-                "rt_f64_box",
+                "ret",
                 listOf("f32->f64", listOf("load", "f32", listOf("i64->ptr", listOf("sar", "sum", 3L)), 0L))
             ),
+            listOf("ret", listOf("f32->f64", listOf("load", "f32", listOf("i64->ptr", "addr"), 0L)))
+        ),
+        listOf(
+            "wu",
+            "rt_ffi_write_f32_u",
+            4L,
             listOf(
-                "tailcall",
-                "rt_f64_box",
-                listOf("f32->f64", listOf("load", "f32", listOf("i64->ptr", "addr"), 0L))
+                "progn",
+                listOf(
+                    "store",
+                    "f32",
+                    listOf("i64->ptr", listOf("sar", "sum", 3L)),
+                    0L,
+                    listOf("f64->f32", "x")
+                ),
+                listOf("ret", listOf(null))
+            ),
+            listOf(
+                "progn",
+                listOf("store", "f32", listOf("i64->ptr", "addr"), 0L, listOf("f64->f32", "x")),
+                listOf("ret", listOf(null))
             )
         ),
         listOf(
@@ -8328,7 +8487,17 @@ private fun xaAirRtPalFfiBeF32Routines(): Any? {
                 listOf("ret", listOf(null))
             )
         )
-    ), null)
+    ), listOf(
+        listOf(
+            "routine",
+            "rt_ffi_read_f32",
+            listOf(listOf("pv", "val"), listOf("offv", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf("tailcall", "rt_f64_box", listOf("call", "rt_ffi_read_f32_u", "pv", "offv"))
+        )
+    ))
 }
 
 // Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.

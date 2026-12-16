@@ -1140,7 +1140,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_equal(rt_name, "rt_b_i32_vec_make") ||
           al_equal(rt_name, "rt_b_i64_vec_make") ||
           al_equal(rt_name, "rt_ffi_handle_set") ||
-          al_equal(rt_name, "rt_ffi_handle_put")) {
+          al_equal(rt_name, "rt_ffi_handle_put") ||
+          al_equal(rt_name, "rt_ffi_read_f64_u") ||
+          al_equal(rt_name, "rt_ffi_read_f32_u")) {
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_b_f64_vec_axpy") ||
           al_equal(rt_name, "rt_b_node_connect") ||
@@ -1152,7 +1154,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
       case int64_t{18}:
       {
-        if (al_equal(rt_name, "rt_b_print_err_str") ||
+        if (al_equal(rt_name, "rt_ffi_err_int_ovf")) {
+          return int64_t{0};
+        } else if (al_equal(rt_name, "rt_b_print_err_str") ||
           al_equal(rt_name, "rt_b_recv_deadline") ||
           al_equal(rt_name, "rt_b_recv_mbox_raw") ||
           al_equal(rt_name, "rt_b_string_length") ||
@@ -1165,7 +1169,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_equal(rt_name, "rt_b_f32_vec_scale") ||
           al_equal(rt_name, "rt_b_f64_vec_scale") ||
           al_equal(rt_name, "rt_b_write_elf_raw") ||
-          al_equal(rt_name, "rt_b_f64_vec_dot_u")) {
+          al_equal(rt_name, "rt_b_f64_vec_dot_u") ||
+          al_equal(rt_name, "rt_ffi_write_f64_u") ||
+          al_equal(rt_name, "rt_ffi_write_f32_u")) {
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_b_shm_ring_call")) {
           return int64_t{3};

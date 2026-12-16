@@ -2045,6 +2045,12 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
         "vec"
     } else if (op == "h.f64.box") {
         "f64"
+    } else if ((!xa_air_h2l_gen_f64_lop(op).is_none()) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_truthy(&(xa_air_h2l_op_is_kind_p(nth(0, args), kind_map, "f64"))) &&
+        al_truthy(&(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f64")))) {
+        "f64"
     } else if ((op == "h.map.put") || (op == "h.map.put.reuse")) {
         "map"
     } else if ((al_truthy(&(string_eq_at(op, 0, "h.fx."))) &&
@@ -2270,8 +2276,9 @@ pub fn xa_air_h2l_emit_is(kind: Val, x_op: Val, dst_opt: Val, st: Val) -> Val {
                 xa_air_h2l_emit_dst(dst_opt, "b1", "l.eq", vec![vec![sym("imm-i"), 0], vec![sym("imm-i"), 1]], None, st)
             )
         }
-    } else if (al_eq(head(spec), sym("number")) &&
-        ((known == "fix") || (known == "bigint") || (known == "f64") || (known == "number"))) {
+    } else if ((known == kind) ||
+        (al_eq(head(spec), sym("number")) &&
+            ((known == "fix") || (known == "bigint") || (known == "f64") || (known == "number")))) {
         if dst_opt.is_none() {
             xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("imm-i"), 0], vec![sym("imm-i"), 0]], st)
         } else {

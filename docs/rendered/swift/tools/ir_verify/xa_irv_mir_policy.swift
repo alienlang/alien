@@ -637,7 +637,7 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_crc32c" ||
                 lbl == "rt_ffi_cstr_to_val")
         case 101:
-            return lbl == "rt_ffi_ext_bytes_wrap"
+            return (lbl == "rt_ffi_err_int_ovf" || lbl == "rt_ffi_ext_bytes_wrap")
         case 102:
             return (lbl == "rt_ffi_f64_dot_norm_ptr" ||
                 lbl == "rt_ffi_f64_dot_ptr" ||
@@ -670,7 +670,9 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
                 lbl == "rt_ffi_read_bytes_into" ||
                 lbl == "rt_ffi_read_cstr" ||
                 lbl == "rt_ffi_read_f32" ||
+                lbl == "rt_ffi_read_f32_u" ||
                 lbl == "rt_ffi_read_f64" ||
+                lbl == "rt_ffi_read_f64_u" ||
                 lbl == "rt_ffi_read_f64_vec" ||
                 lbl == "rt_ffi_read_f64_vec_into" ||
                 lbl == "rt_ffi_read_i32" ||
@@ -712,7 +714,9 @@ private func xavAmirRtFfiAllowP(_ lbl: String) -> Bool {
         case 119:
             return (lbl == "rt_ffi_write_bytes" ||
                 lbl == "rt_ffi_write_f32" ||
+                lbl == "rt_ffi_write_f32_u" ||
                 lbl == "rt_ffi_write_f64" ||
+                lbl == "rt_ffi_write_f64_u" ||
                 lbl == "rt_ffi_write_f64_vec" ||
                 lbl == "rt_ffi_write_i32" ||
                 lbl == "rt_ffi_write_i32_vec" ||
@@ -1749,7 +1753,9 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 return -1
             }
         case 101:
-            if nm == "rt_ffi_ext_bytes_wrap" {
+            if nm == "rt_ffi_err_int_ovf" {
+                return 0
+            } else if nm == "rt_ffi_ext_bytes_wrap" {
                 return 1
             } else {
                 return -1
@@ -1820,7 +1826,9 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
             if (nm == "rt_ffi_read_bytes" ||
                 nm == "rt_ffi_read_cstr" ||
                 nm == "rt_ffi_read_f32" ||
+                nm == "rt_ffi_read_f32_u" ||
                 nm == "rt_ffi_read_f64" ||
+                nm == "rt_ffi_read_f64_u" ||
                 nm == "rt_ffi_read_f64_vec" ||
                 nm == "rt_ffi_read_i32" ||
                 nm == "rt_ffi_read_i32_vec" ||
@@ -1880,7 +1888,9 @@ private func xavAmirRtArityFfi(_ nm: String) -> Int64 {
                 return -1
             }
         case 119:
-            if (nm == "rt_ffi_write_bytes" ||
+            if (nm == "rt_ffi_write_f32_u" || nm == "rt_ffi_write_f64_u") {
+                return 2
+            } else if (nm == "rt_ffi_write_bytes" ||
                 nm == "rt_ffi_write_f32" ||
                 nm == "rt_ffi_write_f64" ||
                 nm == "rt_ffi_write_f64_vec" ||

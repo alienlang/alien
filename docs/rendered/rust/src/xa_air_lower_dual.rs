@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -523,30 +523,31 @@ pub fn xa_air_l_rcc_attach_direct(names: Val, pm: Val, rset: Val, fn_sigs: Val) 
     }
 }
 
-/// True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+/// True when dual entries may be built: not for an `.xao` unit (other units call its names directly),
 /// the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+/// `--lib` and `--lib --lib-prefix` compile one closed unit with local `xfn_*` workers while preserving boxed wrappers.
 pub fn xa_air_l_dual_on_p(cmod: Val) -> Val {
     let op = xa_cmod_xcmobjpfx(cmod);
-    let lp = xa_cmod_lib_prefix(cmod);
     (
         (op.is_none() || (op.len() == 0)) &&
         (
-            (lp.is_none() || (lp.len() == 0)) &&
-            (
-                xa_cmod_xcmprof(cmod).is_none() &&
-                ((!al_truthy(&(xa_cmod_sandbox_p(cmod)))) && (!al_truthy(&(xa_cmod_contracts_p(cmod)))))
-            )
+            xa_cmod_xcmprof(cmod).is_none() &&
+            ((!al_truthy(&(xa_cmod_sandbox_p(cmod)))) && (!al_truthy(&(xa_cmod_contracts_p(cmod)))))
         )
     )
 }
 
-/// True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+/// True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
 /// JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
 pub fn xa_air_w13b_mode_on_p(cmod: Val) -> Val {
+    let lp = xa_cmod_lib_prefix(cmod);
     if al_truthy(&(xa_air_l_dual_on_p(cmod))) {
         (
-            xa_cmod_trace_fn(cmod).is_none() &&
-            ((!al_truthy(&(xa_cmod_no_typecheck_p(cmod)))) && (!al_truthy(&(xa_air_m4b_pre_jit_p(cmod)))))
+            (lp.is_none() || (lp.len() == 0)) &&
+            (
+                xa_cmod_trace_fn(cmod).is_none() &&
+                ((!al_truthy(&(xa_cmod_no_typecheck_p(cmod)))) && (!al_truthy(&(xa_air_m4b_pre_jit_p(cmod)))))
+            )
         )
     } else {
         None
@@ -1147,10 +1148,65 @@ fn xa_air_l_dual_syms(names: Val, acc: Val) -> Val {
 /// classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
 // local
 fn xa_air_l_dual_shared_set(defs: Val) -> Val {
-    let dn = xa_air_l_dual_def_set(defs, HashMap::new());
+    let dn0 = xa_air_l_dual_def_set(defs, HashMap::new());
+    let dn = xa_air_l_dual_mark_safe_defs(defs, dn0, HashMap::new(), dn0);
     let lk = xa_air_l_dual_leak_map(defs, dn, HashMap::new());
     let cls = xa_air_l_dual_class_fix(defs, dn, lk, HashMap::new(), al_wrap((al_wrap((2 * xa_list_len(defs))) + 4)));
     xa_air_l_dual_filter(map_keys(cls), cls, true, HashMap::new())
+}
+
+/// Collect parameter indices of `names` as a hash set (`idx -> t`) whose every occurrence in `body` is a direct unboxed
+/// `f64` builtin operand (`occ == safe`, zero escapes, zero tail returns), in a single O(|names| + |body|) pass.
+// local
+fn xa_air_l_dual_pure_f64_params(names: Val, body: Val, dn0: Val) -> Val {
+    let tmap = xa_air_l_dual_name_set(names, HashMap::new());
+    if (tmap.len() == 0) {
+        None
+    } else {
+        let cs = xa_air_l_dual_count_all(body, tmap, dn0, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        let m = xa_air_l_dual_pure_f64_pick(names, head(cs), tail(cs), 0, HashMap::new());
+        if (m.len() > 0) {
+            m
+        } else {
+            None
+        }
+    }
+}
+
+/// Pick indices `i` of `names` with `occ[pn] > 0` and `occ[pn] == safe[pn]` into hash map `acc`.
+// local
+fn xa_air_l_dual_pure_f64_pick(names: Val, occ: Val, safe: Val, i: Val, acc: Val) -> Val {
+    if (!pairp(names)) {
+        acc
+    } else {
+        let pn = head(names);
+        let o = (if stringp(pn) { xa_air_l_dual_cnt_get(occ, pn) } else { 0 });
+        let s = (if stringp(pn) { xa_air_l_dual_cnt_get(safe, pn) } else { 0 });
+        xa_air_l_dual_pure_f64_pick(tail(names), occ, safe, al_wrap((i + 1)), (if ((o > 0) && (o == s)) { map_put(acc, i, true) } else { acc }))
+    }
+}
+
+/// Enrich `dn` (`name -> t`) with `name -> safe-param-index-map` for unique pure/`!ffi` non-shadowed definitions that
+/// consume those parameters strictly via direct unboxed `f64` builtins (so calls like `(fin? x)` never escape `x`).
+// local
+fn xa_air_l_dual_mark_safe_defs(defs: Val, dn0: Val, seen: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        acc
+    } else {
+        let d = head(defs);
+        let nm = nth(0, d);
+        if (!stringp(nm)) {
+            xa_air_l_dual_mark_safe_defs(tail(defs), dn0, seen, acc)
+        } else if al_truthy(&(xa_sb_has_p(nm, seen))) {
+            xa_air_l_dual_mark_safe_defs(tail(defs), dn0, seen, xa_sb_put(nm, true, acc))
+        } else if (((nth(3, d) == 0) || (nth(3, d) == xa_air_cap_bit("ffi"))) &&
+            (!al_truthy(&(xa_air_l_dual_shadow_p(d))))) {
+            let ps = xa_air_l_dual_pure_f64_params(nth(9, d), (if pairp(nth(4, d)) { nth(4, d) } else { None }), dn0);
+            xa_air_l_dual_mark_safe_defs(tail(defs), dn0, xa_sb_put(nm, true, seen), (if mapp(ps) { xa_sb_put(nm, ps, acc) } else { acc }))
+        } else {
+            xa_air_l_dual_mark_safe_defs(tail(defs), dn0, xa_sb_put(nm, true, seen), acc)
+        }
+    }
 }
 
 /// The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
@@ -1262,7 +1318,8 @@ fn xa_air_l_dual_class_round(defs: Val, dn: Val, lk: Val, cls: Val, changed: Val
         let d = head(defs);
         let nm = nth(0, d);
         let old = (if stringp(nm) { xa_sb_get_val(nm, cls) } else { None });
-        let new = (if ((!stringp(nm)) || al_eq(old, sym("all"))) { old } else { (if ((!(nth(3, d) == 0)) || al_truthy(&(xa_air_l_dual_shadow_p(d)))) { sym("all") } else { xa_air_l_dual_unleaked(xa_air_l_dual_class_p(xa_air_l_dual_tail_items(d), dn, cls, old), xa_sb_get_val(nm, lk)) }) });
+        let new = (if ((!stringp(nm)) || al_eq(old, sym("all"))) { old } else { (if ((!((nth(3, d) == 0) || (nth(3, d) == xa_air_cap_bit("ffi")))) ||
+            al_truthy(&(xa_air_l_dual_shadow_p(d)))) { sym("all") } else { xa_air_l_dual_unleaked(xa_air_l_dual_class_p(xa_air_l_dual_tail_items(d), dn, cls, old), xa_sb_get_val(nm, lk)) }) });
         let grew = (!(new == old));
         xa_air_l_dual_class_round(tail(defs), dn, lk, (if al_truthy(&(grew)) { xa_sb_put(nm, new, cls) } else { cls }), (if al_truthy(&(changed)) { changed } else { grew }))
     }
@@ -1311,26 +1368,42 @@ fn xa_air_l_dual_leak_map(defs: Val, dn: Val, acc: Val) -> Val {
     }
 }
 
-/// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+/// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`,
+/// computing `occ`, `safe`, `tailc`, and `tailargs` for all parameters in O(|names| + |body|).
 // local
 fn xa_air_l_dual_leaky(names: Val, body: Val, dn: Val, i: Val, acc: Val) -> Val {
-    if (!pairp(names)) {
+    let tmap = xa_air_l_dual_name_set(names, HashMap::new());
+    if (tmap.len() == 0) {
         acc
     } else {
-        xa_air_l_dual_leaky(tail(names), body, dn, al_wrap((i + 1)), if (stringp(head(names)) &&
-                (!(xa_air_l_dual_occ(body, head(names), 0) == al_wrap((xa_air_l_dual_safe(body, head(names), dn, 0) + al_wrap((xa_air_l_dual_tailc(xa_air_l_dual_push_last(body, None), head(names), 0) + xa_air_l_dual_tailargs(xa_air_l_dual_push_last(body, None), head(names), dn, 0)))))))) {
-            cons(i, acc)
-        } else {
-            acc
-        })
+        let rb = xa_air_l_dual_collect_binders(body, HashMap::new());
+        let cs = xa_air_l_dual_count_all(body, tmap, dn, tmap, rb, HashMap::new(), HashMap::new());
+        let tl = xa_air_l_dual_push_last(body, None);
+        let tc = xa_air_l_dual_count_tailc(tl, tmap, HashMap::new());
+        let ta = xa_air_l_dual_count_tailargs(tl, tmap, dn, HashMap::new());
+        xa_air_l_dual_leaky_pick(names, head(cs), tail(cs), tc, ta, i, acc)
     }
 }
 
-/// Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
-/// that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
-/// the argument back only as its callee's class says.
+/// Collect indices from `i` where `occ[nm] != safe[nm] + tailc[nm] + tailargs[nm]`.
 // local
-fn xa_air_l_dual_tailargs(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
+fn xa_air_l_dual_leaky_pick(names: Val, occ: Val, safe: Val, tc: Val, ta: Val, i: Val, acc: Val) -> Val {
+    if (!pairp(names)) {
+        acc
+    } else {
+        let nm = head(names);
+        let leak = (
+            stringp(nm) &&
+            (!(xa_air_l_dual_cnt_get(occ, nm) == al_wrap((xa_air_l_dual_cnt_get(safe, nm) + al_wrap((xa_air_l_dual_cnt_get(tc, nm) + xa_air_l_dual_cnt_get(ta, nm)))))))
+        );
+        xa_air_l_dual_leaky_pick(tail(names), occ, safe, tc, ta, al_wrap((i + 1)), (if al_truthy(&(leak)) { cons(i, acc) } else { acc }))
+    }
+}
+
+/// Single-pass O(|tail|) counter for arguments in `targets` of calls to definitions of `dn` in the tail positions of
+/// worklist `stk` that end the function (not a `cond` test or an `and`/`or` operand before the last), onto map `acc`.
+// local
+fn xa_air_l_dual_count_tailargs(stk: Val, targets: Val, dn: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -1343,23 +1416,23 @@ fn xa_air_l_dual_tailargs(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
         };
         let args = (if pairp(e) { tail(e) } else { None });
         if (!pairp(e)) {
-            xa_air_l_dual_tailargs(rem, n, dn, acc)
+            xa_air_l_dual_count_tailargs(rem, targets, dn, acc)
         } else if (h == "if") {
-            xa_air_l_dual_tailargs(xa_air_l_rcc_push_all((if pairp(args) { tail(args) } else { None }), rem), n, dn, acc)
+            xa_air_l_dual_count_tailargs(xa_air_l_rcc_push_all((if pairp(args) { tail(args) } else { None }), rem), targets, dn, acc)
         } else if (h == "cond") {
-            xa_air_l_dual_tailargs(xa_air_l_dual_body_lasts(args, rem), n, dn, acc)
+            xa_air_l_dual_count_tailargs(xa_air_l_dual_body_lasts(args, rem), targets, dn, acc)
         } else if (h == "case") {
-            xa_air_l_dual_tailargs(xa_air_l_dual_body_lasts((if pairp(args) { tail(args) } else { None }), rem), n, dn, acc)
+            xa_air_l_dual_count_tailargs(xa_air_l_dual_body_lasts((if pairp(args) { tail(args) } else { None }), rem), targets, dn, acc)
         } else if ((h == "progn") || (h == "and") || (h == "or")) {
-            xa_air_l_dual_tailargs(xa_air_l_dual_push_last(args, rem), n, dn, acc)
+            xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last(args, rem), targets, dn, acc)
         } else if ((h == "when") || (h == "unless") || (h == "let") || (h == "let*")) {
-            xa_air_l_dual_tailargs(xa_air_l_dual_push_last((if pairp(args) { tail(args) } else { None }), rem), n, dn, acc)
+            xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last((if pairp(args) { tail(args) } else { None }), rem), targets, dn, acc)
         } else if ((h == "mv-let") || (h == "bind")) {
-            xa_air_l_dual_tailargs(xa_air_l_dual_push_last((if (pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None }), rem), n, dn, acc)
+            xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last((if (pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None }), rem), targets, dn, acc)
         } else if al_truthy(&(xa_sb_has_p(h, dn))) {
-            xa_air_l_dual_tailargs(rem, n, dn, xa_air_l_dual_occ_args(args, n, acc))
+            xa_air_l_dual_count_tailargs(rem, targets, dn, xa_air_l_dual_count_all_args(args, targets, acc))
         } else {
-            xa_air_l_dual_tailargs(rem, n, dn, acc)
+            xa_air_l_dual_count_tailargs(rem, targets, dn, acc)
         }
     }
 }
@@ -1535,38 +1608,44 @@ fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
                         (
                             (bn == "f64sqrt") ||
                             (
-                                (bn == "f64-floor") ||
+                                (bn == "f64-fma") ||
                                 (
-                                    (bn == "f64-ceil") ||
+                                    (bn == "f32-fma") ||
                                     (
-                                        (bn == "f64-trunc") ||
+                                        (bn == "f64-floor") ||
                                         (
-                                            (bn == "f64-vec-ref") ||
+                                            (bn == "f64-ceil") ||
                                             (
-                                                (bn == "f32-vec-ref") ||
+                                                (bn == "f64-trunc") ||
                                                 (
-                                                    (bn == "f64-vec-dot") ||
+                                                    (bn == "f64-vec-ref") ||
                                                     (
-                                                        (bn == "f32-vec-dot") ||
+                                                        (bn == "f32-vec-ref") ||
                                                         (
-                                                            (bn == "f32-vec-dot-at") ||
+                                                            (bn == "f64-vec-dot") ||
                                                             (
-                                                                (bn == "f64-vec-sum") ||
+                                                                (bn == "f32-vec-dot") ||
                                                                 (
-                                                                    (bn == "f32-vec-sum") ||
+                                                                    (bn == "f32-vec-dot-at") ||
                                                                     (
-                                                                        (bn == "ext-bytes-f32-dot-at") ||
+                                                                        (bn == "f64-vec-sum") ||
                                                                         (
-                                                                            (bn == "ext-bytes-f32-l2-at") ||
+                                                                            (bn == "f32-vec-sum") ||
                                                                             (
-                                                                                (bn == "__xa_raw_f64_ref") ||
+                                                                                (bn == "ext-bytes-f32-dot-at") ||
                                                                                 (
-                                                                                    (bn == "bits->f64") ||
+                                                                                    (bn == "ext-bytes-f32-l2-at") ||
                                                                                     (
-                                                                                        (bn == "bytes-f64-at") ||
+                                                                                        (bn == "__xa_raw_f64_ref") ||
                                                                                         (
-                                                                                            (bn == "ffi-read-f64") ||
-                                                                                            ((bn == "ffi-read-f32") || ((bn == "ffi-f64-dot-ptr") || (bn == "error")))
+                                                                                            (bn == "bits->f64") ||
+                                                                                            (
+                                                                                                (bn == "bytes-f64-at") ||
+                                                                                                (
+                                                                                                    (bn == "ffi-read-f64") ||
+                                                                                                    ((bn == "ffi-read-f32") || ((bn == "ffi-f64-dot-ptr") || (bn == "error")))
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )
@@ -1688,22 +1767,70 @@ fn xa_air_l_dual_let_binds(bs: Val, body: Val, star: Val, bd0: Val, bd: Val, dn:
     if (!pairp(bs)) {
         bd
     } else {
+        let tmap = xa_air_l_dual_let_tmap(bs, HashMap::new());
+        let rb = xa_air_l_dual_collect_binders(xa_append_fast(bs, body), tmap);
+        let cs0 = xa_air_l_dual_count_all(body, tmap, dn, bd, rb, HashMap::new(), HashMap::new());
+        let tc0 = xa_air_l_dual_count_tailc(xa_air_l_dual_push_last(body, None), tmap, HashMap::new());
+        let clrs = xa_air_l_dual_let_clear_rev(reverse(bs), tmap, dn, bd, rb, head(cs0), tail(cs0), tc0, None);
+        xa_air_l_dual_let_bind_apply(bs, clrs, star, bd0, bd)
+    }
+}
+
+/// Hash set of binder names introduced by `let`/`let*` bindings `bs`.
+// local
+fn xa_air_l_dual_let_tmap(bs: Val, acc: Val) -> Val {
+    if (!pairp(bs)) {
+        acc
+    } else {
+        let n = xa_air_l_dual_binder_name(head(bs));
+        xa_air_l_dual_let_tmap(tail(bs), (if stringp(n) { xa_sb_put(n, true, acc) } else { acc }))
+    }
+}
+
+/// Walk reversed `let`/`let*` bindings right-to-left in one O(|bs| + |body|) pass, returning per-binder clear flags.
+// local
+fn xa_air_l_dual_let_clear_rev(rbs: Val, tmap: Val, dn: Val, bd: Val, rb: Val, occ: Val, safe: Val, tc: Val, acc: Val) -> Val {
+    if (!pairp(rbs)) {
+        acc
+    } else {
+        let b = head(rbs);
+        let n = xa_air_l_dual_binder_name(b);
+        let clr = (
+            stringp(n) &&
+            (
+                pairp(b) &&
+                (
+                    pairp(tail(b)) &&
+                    (
+                        tail(tail(b)).is_none() &&
+                        (xa_air_l_dual_cnt_get(occ, n) == al_wrap((xa_air_l_dual_cnt_get(safe, n) + xa_air_l_dual_cnt_get(tc, n))))
+                    )
+                )
+            )
+        );
+        let cs1 = xa_air_l_dual_count_all(vec![b], tmap, dn, bd, rb, occ, safe);
+        xa_air_l_dual_let_clear_rev(tail(rbs), tmap, dn, bd, rb, head(cs1), tail(cs1), tc, cons(clr, acc))
+    }
+}
+
+/// Apply precomputed per-binder clear flags onto `bd` in original left-to-right binding order.
+// local
+fn xa_air_l_dual_let_bind_apply(bs: Val, clrs: Val, star: Val, bd0: Val, bd: Val) -> Val {
+    if (!pairp(bs)) {
+        bd
+    } else {
         let b = head(bs);
         let n = xa_air_l_dual_binder_name(b);
-        let v = if (stringp(n) &&
-                pairp(b) &&
-                pairp(tail(b)) &&
-                tail(tail(b)).is_none() &&
-                al_truthy(&(xa_air_l_dual_clear_p(n, xa_append_fast(tail(bs), body), body, dn)))) {
+        let v = if al_truthy(&(head(clrs))) {
             cons(sym("let"), cons(nth(1, b), (if al_truthy(&(star)) { bd } else { bd0 })))
         } else {
             true
         };
-        xa_air_l_dual_let_binds(tail(bs), body, star, bd0, (if stringp(n) { xa_sb_put(n, v, bd) } else { bd }), dn)
+        xa_air_l_dual_let_bind_apply(tail(bs), tail(clrs), star, bd0, (if stringp(n) { xa_sb_put(n, v, bd) } else { bd }))
     }
 }
 
-/// Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil.
+/// Name a binder (`name`, `(name init)` or `((name type) init)` ) introduces, or nil.
 pub fn xa_air_l_dual_binder_name(b: Val) -> Val {
     if stringp(b) {
         b
@@ -1716,70 +1843,47 @@ pub fn xa_air_l_dual_binder_name(b: Val) -> Val {
     }
 }
 
-/// True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
-/// tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
-/// other use, a rebinding included, counts against it.
+/// Single-pass O(|stk|) counter for all symbol names in `targets`, returning `(occ-map . safe-map)` where `safe-map`
+/// counts direct unboxed `f64` builtin operands and non-escaping `dn` helper arguments (using O(1) shadow/rebind maps).
 // local
-fn xa_air_l_dual_clear_p(n: Val, scope: Val, body: Val, dn: Val) -> Val {
-    (xa_air_l_dual_occ(scope, n, 0) == al_wrap((xa_air_l_dual_safe(scope, n, dn, 0) + xa_air_l_dual_tailc(xa_air_l_dual_push_last(body, None), n, 0))))
-}
-
-/// Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-// local
-fn xa_air_l_dual_occ(stk: Val, n: Val, acc: Val) -> Val {
+fn xa_air_l_dual_count_all(stk: Val, targets: Val, dn: Val, bd: Val, rb: Val, occ: Val, safe: Val) -> Val {
     if stk.is_none() {
-        acc
-    } else if pairp(head(stk)) {
-        xa_air_l_dual_occ(xa_air_l_rcc_push_all(head(stk), tail(stk)), n, acc)
-    } else if al_truthy(&(xa_air_l_dual_sym_is_p(head(stk), n))) {
-        xa_air_l_dual_occ(tail(stk), n, al_wrap((acc + 1)))
-    } else {
-        xa_air_l_dual_occ(tail(stk), n, acc)
-    }
-}
-
-/// Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
-/// unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-// local
-fn xa_air_l_dual_safe(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
-    if stk.is_none() {
-        acc
+        cons(occ, safe)
     } else if (!pairp(head(stk))) {
-        xa_air_l_dual_safe(tail(stk), n, dn, acc)
+        let s = head(stk);
+        let nm = (if (symbolp(s) && (!s.is_none())) { symbol_to_string(s) } else { None });
+        xa_air_l_dual_count_all(tail(stk), targets, dn, bd, rb, if (stringp(nm) && al_truthy(&(xa_sb_has_p(nm, targets)))) {
+            xa_air_l_dual_cnt_inc(occ, nm)
+        } else {
+            occ
+        }, safe)
     } else {
         let e = head(stk);
         let hd = (if (symbolp(head(e)) && (!head(e).is_none())) { symbol_to_string(head(e)) } else { None });
-        let k = if (stringp(hd) &&
-                (!(al_truthy(&(xa_sb_has_p(hd, dn))))) &&
-                (xa_air_l_rcc_f64_op_class(xa_bi_name(hd), None) > 0)) {
-            xa_air_l_dual_occ_args(tail(e), n, 0)
-        } else {
-            0
-        };
-        xa_air_l_dual_safe(xa_air_l_rcc_push_all(e, tail(stk)), n, dn, al_wrap((acc + k)))
+        let dv = (if stringp(hd) { xa_sb_get_val(hd, dn) } else { None });
+        let bn = (if (stringp(hd) && dv.is_none()) { xa_bi_name(hd) } else { None });
+        let nsafe = (if (mapp(dv) && (!(al_truthy(&(xa_sb_has_p(hd, bd))))) && (!(al_truthy(&(xa_sb_has_p(hd, rb)))))) { xa_air_l_dual_count_safe_args(tail(e), targets, dv, 0, safe) } else { (if bn.is_none() { safe } else { (if (xa_air_l_rcc_f64_op_class(bn, None) > 0) { xa_air_l_dual_count_all_args(tail(e), targets, safe) } else { (if (((bn == "ffi-write-f64") ||
+                (bn == "ffi-write-f32") ||
+                (bn == "f64-vec-set") ||
+                (bn == "f32-vec-set")) &&
+            (xa_list_len(e) == 4) &&
+            symbolp(nth(3, e)) &&
+            (!((nth(3, e)).is_none()))) { {
+            let an = symbol_to_string(nth(3, e));
+            if al_truthy(&(xa_sb_has_p(an, targets))) {
+                xa_air_l_dual_cnt_inc(safe, an)
+            } else {
+                safe
+            }
+        } } else { safe }) }) }) });
+        xa_air_l_dual_count_all(xa_air_l_rcc_push_all(e, tail(stk)), targets, dn, bd, rb, occ, nsafe)
     }
 }
 
-/// Elements of `xs` that are the symbol named `n`, onto `acc`.
+/// Single-pass O(|tail|) counter for tail results of worklist `stk` matching symbols in `targets`, onto map `acc`
+/// (exact tail positions of xa-air-l-dual-tails, including `cond`/`case` test-only clauses, `and`/`or` operands, and `->>`).
 // local
-fn xa_air_l_dual_occ_args(xs: Val, n: Val, acc: Val) -> Val {
-    if (!pairp(xs)) {
-        acc
-    } else {
-        xa_air_l_dual_occ_args(tail(xs), n, (if al_truthy(&(xa_air_l_dual_sym_is_p(head(xs), n))) { al_wrap((acc + 1)) } else { acc }))
-    }
-}
-
-/// True when `x` is the symbol named `n`.
-// local
-fn xa_air_l_dual_sym_is_p(x: Val, n: Val) -> Val {
-    (symbolp(x) && ((!x.is_none()) && (symbol_to_string(x) == n)))
-}
-
-/// Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
-/// xa-air-l-dual-tails).
-// local
-fn xa_air_l_dual_tailc(stk: Val, n: Val, acc: Val) -> Val {
+fn xa_air_l_dual_count_tailc(stk: Val, targets: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -1792,25 +1896,30 @@ fn xa_air_l_dual_tailc(stk: Val, n: Val, acc: Val) -> Val {
         };
         let args = (if pairp(e) { tail(e) } else { None });
         if (!pairp(e)) {
-            xa_air_l_dual_tailc(rem, n, (if al_truthy(&(xa_air_l_dual_sym_is_p(e, n))) { al_wrap((acc + 1)) } else { acc }))
+            let nm = (if (symbolp(e) && (!e.is_none())) { symbol_to_string(e) } else { None });
+            xa_air_l_dual_count_tailc(rem, targets, if (stringp(nm) && al_truthy(&(xa_sb_has_p(nm, targets)))) {
+                xa_air_l_dual_cnt_inc(acc, nm)
+            } else {
+                acc
+            })
         } else if (h == "if") {
-            xa_air_l_dual_tailc(xa_air_l_rcc_push_all((if pairp(args) { tail(args) } else { None }), rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_rcc_push_all((if pairp(args) { tail(args) } else { None }), rem), targets, acc)
         } else if (h == "cond") {
-            xa_air_l_dual_tailc(xa_air_l_dual_clause_lasts(args, rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_dual_clause_lasts(args, rem), targets, acc)
         } else if (h == "case") {
-            xa_air_l_dual_tailc(xa_air_l_dual_clause_lasts((if pairp(args) { tail(args) } else { None }), rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_dual_clause_lasts((if pairp(args) { tail(args) } else { None }), rem), targets, acc)
         } else if (h == "progn") {
-            xa_air_l_dual_tailc(xa_air_l_dual_push_last(args, rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_dual_push_last(args, rem), targets, acc)
         } else if ((h == "when") || (h == "unless") || (h == "let") || (h == "let*")) {
-            xa_air_l_dual_tailc(xa_air_l_dual_push_last((if pairp(args) { tail(args) } else { None }), rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_dual_push_last((if pairp(args) { tail(args) } else { None }), rem), targets, acc)
         } else if ((h == "mv-let") || (h == "bind")) {
-            xa_air_l_dual_tailc(xa_air_l_dual_push_last((if (pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None }), rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_dual_push_last((if (pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None }), rem), targets, acc)
         } else if ((h == "and") || (h == "or")) {
-            xa_air_l_dual_tailc(xa_air_l_rcc_push_all(args, rem), n, acc)
+            xa_air_l_dual_count_tailc(xa_air_l_rcc_push_all(args, rem), targets, acc)
         } else if ((h == "->>") && pairp(args) && tail(args).is_none()) {
-            xa_air_l_dual_tailc(cons(head(args), rem), n, acc)
+            xa_air_l_dual_count_tailc(cons(head(args), rem), targets, acc)
         } else {
-            xa_air_l_dual_tailc(rem, n, acc)
+            xa_air_l_dual_count_tailc(rem, targets, acc)
         }
     }
 }

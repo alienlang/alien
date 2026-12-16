@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3894,4 +3894,90 @@ def xa_air_lower_mod_forms_ext(mod_name, forms0, top_fn_name, pure_clo_verified,
                 fns = xa_air_l_fix_effects_opts(fns0, None)
                 mattrs = ["target-independent"]
                 return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
+
+# Build hash set of all string names in `names` in O(|names|).
+def xa_air_l_dual_name_set(names, acc):
+    if (not pairp(names)):
+        return acc
+    else:
+        return xa_air_l_dual_name_set(tail(names), (xa_sb_put(head(names), True, acc) if stringp(head(names)) else acc))
+
+# Read integer counter for key `k` from map `m` (0 when absent).
+def xa_air_l_dual_cnt_get(m, k):
+    v = xa_sb_get_val(k, m)
+    if (v is None):
+        return 0
+    else:
+        return v
+
+# Increment integer counter for key `k` in map `m` by 1.
+def xa_air_l_dual_cnt_inc(m, k):
+    return xa_sb_put(k, al_wrap((xa_air_l_dual_cnt_get(m, k) + 1)), m)
+
+# Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg).
+def xa_air_l_dual_count_safe_args(xs, targets, ps, i, safe):
+    if (not pairp(xs)):
+        return safe
+    else:
+        a = head(xs)
+        nm = (symbol_to_string(a) if (symbolp(a) and (not (a is None))) else None)
+        ns = (
+            xa_air_l_dual_cnt_inc(safe, nm)
+            if (stringp(nm) and al_truthy(xa_sb_has_p(nm, targets)) and (i in ps))
+            else safe
+        )
+        return xa_air_l_dual_count_safe_args(tail(xs), targets, ps, al_wrap((i + 1)), ns)
+
+# Increment `m` counters for every argument in `xs` that is a symbol in `targets`.
+def xa_air_l_dual_count_all_args(xs, targets, m):
+    if (not pairp(xs)):
+        return m
+    else:
+        a = head(xs)
+        nm = (symbol_to_string(a) if (symbolp(a) and (not (a is None))) else None)
+        return xa_air_l_dual_count_all_args(tail(xs), targets, (xa_air_l_dual_cnt_inc(m, nm) if (stringp(nm) and al_truthy(xa_sb_has_p(nm, targets))) else m))
+
+# Collect pattern variable names from `match` clauses `cs` into `acc`.
+# local
+def xa_air_l_dual_match_binders(cs, acc):
+    if (not pairp(cs)):
+        return acc
+    else:
+        c = head(cs)
+        return xa_air_l_dual_match_binders(tail(cs), (xa_air_l_dual_pat_binders([head(c)], acc) if pairp(c) else acc))
+
+# Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`.
+# local
+def xa_air_l_dual_pat_binders(stk, acc):
+    if (stk is None):
+        return acc
+    elif pairp(head(stk)):
+        p = head(stk)
+        return xa_air_l_dual_pat_binders((
+            tail(stk)
+            if (symbolp(head(p)) and al_equal(symbol_to_string(head(p)), "quote"))
+            else xa_air_l_rcc_push_all(tail(p), tail(stk))
+        ), acc)
+    elif (symbolp(head(stk)) and (not (head(stk) is None))):
+        s = symbol_to_string(head(stk))
+        return xa_air_l_dual_pat_binders(tail(stk), (acc if al_equal(s, "_") else xa_sb_put(s, True, acc)))
+    else:
+        return xa_air_l_dual_pat_binders(tail(stk), acc)
+
+# Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|).
+def xa_air_l_dual_collect_binders(stk, acc):
+    if (stk is None):
+        return acc
+    elif (not pairp(head(stk))):
+        return xa_air_l_dual_collect_binders(tail(stk), acc)
+    else:
+        e = head(stk)
+        h = (symbol_to_string(head(e)) if (symbolp(head(e)) and (not (head(e) is None))) else "")
+        acc1 = (xa_air_l_dual_bind_names(nth(1, e), acc) if ((al_equal(h, "let") or
+                al_equal(h, "let*") or
+                al_equal(h, "mv-let") or
+                al_equal(h, "bind") or
+                al_equal(h, "lambda")) and
+            pairp(tail(e))) else (xa_air_l_dual_match_binders(tail(tail(e)), acc) if (al_equal(h, "match") and pairp(tail(e))) else acc))
+        return xa_air_l_dual_collect_binders(xa_air_l_rcc_push_all(e, tail(stk)), acc1)
 

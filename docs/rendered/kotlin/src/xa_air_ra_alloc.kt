@@ -1106,13 +1106,15 @@ private fun xaAirRaLxFitsClassP(occ: Any?, rs: Any?, s: Any?, cls: Any?): Any? {
     }
 }
 
-// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+// True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+// (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 private fun xaAirRaLxCopyFitsP(occ: Any?, iv: Any?, rs: Any?, s: Any?): Any? {
     val r = xaAirRaIvCroot(iv)
+    val xp = xaAirRaIvXp(iv)
     return (r != null &&
         iv[4] == null &&
-        !(xaAirRaIvXp(iv) == "csp") &&
+        !(xp == "csp") &&
+        !pairp(xp) &&
         (xaAirRaLxFitsClassP(occ, rs, s, r)) != null)
 }
 
@@ -1355,15 +1357,20 @@ private fun xaAirRaSbAlloc(bk: Any?, iv: Any?, rs: Any?, s: Long, e: Long, gcP: 
 }
 
 // Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+// (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+// `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+// a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 private fun xaAirRaSpillCcKey(iv: Any?, allowGcP: Any?): Any? {
     val rk = xaAirRaRepKind(iv[1])
+    val xp = xaAirRaIvXp(iv)
     when {
         (rk == "simd" || iv.size < 6L) -> {
             return null
         }
-        (iv[4] != null || xaAirRaIvXp(iv) == "csp") -> {
+        (iv[4] != null || xp == "csp" || pairp(xp)) -> {
+            return null
+        }
+        (allowGcP != null && rk == "val" && iv.size > 8L && iv[8] != null) -> {
             return null
         }
         else -> {

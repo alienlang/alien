@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 197 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6876,6 +6876,110 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       }
     } else {
       return nullptr;
+    }
+  }
+}
+
+/// Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+/// also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_bind_set_loop(auto params, auto eargs, auto old_s, auto cur_s, auto fix_fact_p) {
+  if (al_is_null(params)) {
+    return cur_s;
+  } else {
+    const auto p = al_head(params);
+    const auto pn = xa_air_v_param_name(p);
+    const auto pt = xa_air_v_param_type(p);
+    const auto ok = al_or(
+      al_and(
+        fix_fact_p,
+        [&]() -> AlVal {
+          return xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix");
+        }
+      ),
+      [&]() -> AlVal {
+        return xa_air_opt_l_sbpos_op_is_fix_p(al_head(eargs), pt, old_s);
+      }
+    );
+    const auto ns = al_if(al_truthy(ok), [&]() { return xa_air_opt_l_sbpos_set_put(cur_s, pn); }, [&]() { return xa_air_opt_l_sbpos_set_del(cur_s, pn); });
+    return xa_air_opt_l_sbpos_bind_set_loop(al_tail(params), al_tail(eargs), old_s, ns, fix_fact_p);
+  }
+}
+
+/// Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot state `st`.
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_with_edge_params(auto st, auto bparams, auto eargs) {
+  if (al_is_null(bparams)) {
+    return st;
+  } else {
+    const auto same = (xa_list_len(bparams) == xa_list_len(eargs));
+    const auto o4 = al_nth(int64_t{4}, st);
+    const auto o5 = al_nth(int64_t{5}, st);
+    const auto o6 = al_nth(int64_t{6}, st);
+    const auto n4 = al_if(al_truthy(same), [&]() { return xa_air_opt_l_sbpos_bind_set_loop(bparams, eargs, o4, o4, true); }, [&]() { return xa_air_opt_l_sbpos_del_params(bparams, o4); });
+    const auto n5 = al_if(al_truthy(same), [&]() { return xa_air_opt_l_sbpos_bind_set_loop(bparams, eargs, o5, o5, true); }, [&]() { return xa_air_opt_l_sbpos_del_params(bparams, o5); });
+    const auto n6 = al_if(al_truthy(same), [&]() { return xa_air_opt_l_sbpos_bind_set_loop(bparams, eargs, o6, o6, nullptr); }, [&]() { return xa_air_opt_l_sbpos_del_params(bparams, o6); });
+    return al_list(
+      al_nth(int64_t{0}, st),
+      al_nth(int64_t{1}, st),
+      al_nth(int64_t{2}, st),
+      al_nth(int64_t{3}, st),
+      n4,
+      n5,
+      n6
+    );
+  }
+}
+
+/// Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+/// `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_br_arm_state(auto out_pair, auto c_op, auto is_true_p, auto bt, auto bf, auto info) {
+  const auto st = al_head(out_pair);
+  const auto sb_eq2s = al_tail(out_pair);
+  if ((!(al_eq(xa_air_v_op_tag(c_op), al_sym("var")))) ||
+    al_is_null(bt) ||
+    al_is_null(bf) ||
+    (bt == bf)) {
+    return st;
+  } else {
+    const auto cn = xa_air_v_op_arg1(c_op);
+    const auto sb = al_nth(int64_t{0}, st);
+    const auto pos_m = al_nth(int64_t{1}, st);
+    const auto pos_v = al_nth(int64_t{2}, st);
+    const auto nz_v = al_nth(int64_t{3}, st);
+    const auto fix_v = al_nth(int64_t{4}, st);
+    const auto int_v = al_nth(int64_t{5}, st);
+    const auto bg_v = al_nth(int64_t{6}, st);
+    const auto vb_m = al_nth(int64_t{2}, info);
+    const auto fix_m = al_nth(int64_t{3}, info);
+    const auto nfix_m = al_nth(int64_t{4}, info);
+    const auto gt0_m = al_nth(int64_t{5}, info);
+    const auto bg_m = al_nth(int64_t{7}, info);
+    if (!al_truthy(is_true_p)) {
+      const auto sb1 = al_if(al_has(sb_eq2s, cn), [&]() { return true; }, [&]() { return sb; });
+      const auto fp = al_get(fix_m, cn);
+      const auto nfp = al_get(nfix_m, cn);
+      const auto fx1 = al_if(al_is_null(nfp), [&]() { return fix_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(fix_v, nfp); });
+      const auto in1 = al_if(al_is_null(nfp), [&]() { return int_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(int_v, nfp); });
+      const auto bg1 = al_if(((!al_is_null(fp)) && al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v, fp))), [&]() { return xa_air_opt_l_sbpos_set_put(bg_v, fp); }, [&]() { return bg_v; });
+      if (al_eq(sb1, sb) && al_eq(fx1, fix_v) && al_eq(in1, int_v) && al_eq(bg1, bg_v)) {
+        return st;
+      } else {
+        return al_list(sb1, pos_m, pos_v, nz_v, fx1, in1, bg1);
+      }
+    } else {
+      const auto gv = al_get(gt0_m, cn);
+      const auto gp = al_if(al_is_null(gv), [&]() { return nullptr; }, [&]() { return al_get(vb_m, gv); });
+      const auto pos1 = al_if(al_is_null(gv), [&]() { return pos_m; }, [&]() { return xa_air_opt_l_sbpos_set_put(pos_m, gv); });
+      const auto pv1 = al_if(al_is_null(gp), [&]() { return pos_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(pos_v, gp); });
+      const auto nz1 = al_if(al_is_null(gp), [&]() { return nz_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(nz_v, gp); });
+      const auto fp = al_get(fix_m, cn);
+      const auto bp = al_get(bg_m, cn);
+      const auto nfp = al_get(nfix_m, cn);
+      const auto fx1 = al_if(al_is_null(fp), [&]() { return fix_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(fix_v, fp); });
+      const auto in0 = al_if(al_is_null(fp), [&]() { return int_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(int_v, fp); });
+      const auto in1 = al_if(al_is_null(bp), [&]() { return in0; }, [&]() { return xa_air_opt_l_sbpos_set_put(in0, bp); });
+      const auto bg0 = al_if(al_is_null(bp), [&]() { return bg_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(bg_v, bp); });
+      const auto bg1 = al_if(((!al_is_null(nfp)) && al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v, nfp))), [&]() { return xa_air_opt_l_sbpos_set_put(bg0, nfp); }, [&]() { return bg0; });
+      return al_list(sb, pos1, pv1, nz1, fx1, in1, bg1);
     }
   }
 }

@@ -1904,23 +1904,27 @@
 ;; Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
 ;; so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 (def xav-rt-fx-ret-p (tgt) -> bool
-  (if (not (and (stringp tgt) (fx>= (len tgt) 8) (string-eq-at tgt 0 "rt_b_")))
-    nil
-    (case (at tgt 5)
-      (99 (equal tgt "rt_b_char_code_at"))
-      (102 (or (equal tgt "rt_b_f64_vec_len") (equal tgt "rt_b_f32_vec_len")
-               (equal tgt "rt_b_fx_add") (equal tgt "rt_b_fx_sub") (equal tgt "rt_b_fx_mul")
-               (equal tgt "rt_b_fx_div") (equal tgt "rt_b_fx_mod") (equal tgt "rt_b_fxand")
-               (equal tgt "rt_b_fxor") (equal tgt "rt_b_fxxor") (equal tgt "rt_b_fxshl")
-               (equal tgt "rt_b_fxshr")))
-      (105 (or (equal tgt "rt_b_i64_vec_len") (equal tgt "rt_b_i32_vec_len") (equal tgt "rt_b_i32_vec_ref")))
-      (108 (or (equal tgt "rt_b_len") (equal tgt "rt_b_length")))
-      (109 (equal tgt "rt_b_map_len"))
-      (112 (equal tgt "rt_b_pvec_len"))
-      (115 (or (equal tgt "rt_b_string_length") (equal tgt "rt_b_slice_len") (equal tgt "rt_b_slice_ref")))
-      (117 (or (equal tgt "rt_b_u8_vec_len") (equal tgt "rt_b_u8_vec_ref")))
-      (118 (equal tgt "rt_b_vec_len"))
-      (else nil))))
+  (cond
+    ((not (and (stringp tgt) (fx>= (len tgt) 8))) nil)
+    ((string-eq-at tgt 0 "rt_ffi_")
+     (or (equal tgt "rt_ffi_read_i64_fx") (equal tgt "rt_ffi_read_u8") (equal tgt "rt_ffi_read_i32")
+         (equal tgt "rt_ffi_read_u32") (equal tgt "rt_ffi_read_u32_be")))
+    ((not (string-eq-at tgt 0 "rt_b_")) nil)
+    (t (case (at tgt 5)
+         (99 (equal tgt "rt_b_char_code_at"))
+         (102 (or (equal tgt "rt_b_f64_vec_len") (equal tgt "rt_b_f32_vec_len")
+                  (equal tgt "rt_b_fx_add") (equal tgt "rt_b_fx_sub") (equal tgt "rt_b_fx_mul")
+                  (equal tgt "rt_b_fx_div") (equal tgt "rt_b_fx_mod") (equal tgt "rt_b_fxand")
+                  (equal tgt "rt_b_fxor") (equal tgt "rt_b_fxxor") (equal tgt "rt_b_fxshl")
+                  (equal tgt "rt_b_fxshr")))
+         (105 (or (equal tgt "rt_b_i64_vec_len") (equal tgt "rt_b_i32_vec_len") (equal tgt "rt_b_i32_vec_ref")))
+         (108 (or (equal tgt "rt_b_len") (equal tgt "rt_b_length")))
+         (109 (equal tgt "rt_b_map_len"))
+         (112 (equal tgt "rt_b_pvec_len"))
+         (115 (or (equal tgt "rt_b_string_length") (equal tgt "rt_b_slice_len") (equal tgt "rt_b_slice_ref")))
+         (117 (or (equal tgt "rt_b_u8_vec_len") (equal tgt "rt_b_u8_vec_ref")))
+         (118 (equal tgt "rt_b_vec_len"))
+         (else nil)))))
 
 ;; Destination register of an xav-amir-raw-load-p load: cmpxchg (74) leaves the old value in rax.
 (def xav-amir-load-dst ((ins list)) -> i64

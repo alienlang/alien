@@ -2076,6 +2076,13 @@ fun xaAirH2lInstKind(op: Any?, args: Any?, facts: Any?, kindMap: Any?, dataMap: 
         op == "h.f64.box" -> {
             return "f64"
         }
+        (xaAirH2lGenF64Lop(op) != null &&
+            pairp(args) &&
+            pairp(args.second) &&
+            (xaAirH2lOpIsKindP(nth(0L, args), kindMap, "f64")) != null &&
+            (xaAirH2lOpIsKindP(nth(1L, args), kindMap, "f64")) != null) -> {
+            return "f64"
+        }
         (op == "h.map.put" || op == "h.map.put.reuse") -> {
             return "map"
         }
@@ -2342,8 +2349,9 @@ fun xaAirH2lEmitIs(kind: Any?, xOp: Any?, dstOpt: Any?, st: Any?): Any? {
                 ))
             }
         }
-        (spec.first == "number" &&
-            (known == "fix" || known == "bigint" || known == "f64" || known == "number")) -> {
+        (known == kind ||
+            (spec.first == "number" &&
+                (known == "fix" || known == "bigint" || known == "f64" || known == "number"))) -> {
             if (dstOpt == null) {
                 return xaAirH2lEmitFresh("b1", "l.eq", listOf(listOf("imm-i", 0L), listOf("imm-i", 0L)), st)
             } else {

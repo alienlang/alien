@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 233 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6535,34 +6535,62 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+/// Validate numeric local label `n` lies inside `[0, lim)` for `x64-hw-leaf` `fname` and shift by `base`.
 // local
-[[nodiscard]] AlVal xa_md_rebase_lbls(auto ir, auto base, auto acc) {
+[[nodiscard]] AlVal xa_md_rebase_num(auto n, auto base, auto lim, auto fname) {
+  if ((n < int64_t{0}) || (n >= lim)) {
+    throw std::runtime_error(al_str(al_cat("xa-x64-compile-media-leaf: label ", al_cat(al_str(n), al_cat(" out of reserved range in ", fname)))));
+  } else {
+    return al_fx_add(base, n);
+  }
+}
+
+/// Shift every numeric local label (0=label, 5=jcc, 6=jcc-s, 7=jmp, 8=jmp-s, 9=call) in a media leaf IR by `base`,
+/// rejecting out-of-range numeric labels (`[0, lim)`) and duplicate label definitions inside the leaf.
+[[nodiscard]] AlVal xa_md_rebase_lbls(auto ir, auto base, auto lim, auto fname, auto seen, auto acc) {
   if (al_is_null(ir)) {
     return al_reverse(acc);
   } else {
     const auto ins = al_head(ir);
     const auto op = al_head(ins);
+    const auto seen1 = [&]() -> AlVal {
+      if (op == int64_t{0}) {
+        const auto lbl = al_nth(int64_t{1}, ins);
+        if ((!al_is_null(seen)) && al_has(seen, lbl)) {
+          throw std::runtime_error(al_str(al_cat("xa-x64-compile-media-leaf: duplicate label ", al_cat(al_str(lbl), al_cat(" in ", fname)))));
+        } else {
+          return al_put(al_if(al_is_null(seen), [&]() { return AlMap{}; }, [&]() { return seen; }), lbl, true);
+        }
+      } else {
+        return seen;
+      }
+    }();
     const auto ni = [&]() -> AlVal {
-      if (((op == int64_t{0}) || (op == int64_t{7})) && al_is_int(al_nth(int64_t{1}, ins))) {
-        return al_list(op, al_fx_add(base, al_nth(int64_t{1}, ins)));
-      } else if ((op == int64_t{5}) && al_is_int(al_nth(int64_t{2}, ins))) {
-        return al_list(op, al_nth(int64_t{1}, ins), al_fx_add(base, al_nth(int64_t{2}, ins)));
+      if (((op == int64_t{0}) || (op == int64_t{7}) || (op == int64_t{8}) || (op == int64_t{9})) &&
+        al_is_int(al_nth(int64_t{1}, ins))) {
+        return al_list(op, xa_md_rebase_num(al_nth(int64_t{1}, ins), base, lim, fname));
+      } else if (((op == int64_t{5}) || (op == int64_t{6})) && al_is_int(al_nth(int64_t{2}, ins))) {
+        return al_list(
+          op,
+          al_nth(int64_t{1}, ins),
+          xa_md_rebase_num(al_nth(int64_t{2}, ins), base, lim, fname)
+        );
       } else {
         return ins;
       }
     }();
-    return xa_md_rebase_lbls(al_tail(ir), base, al_cons(ni, acc));
+    return xa_md_rebase_lbls(al_tail(ir), base, lim, fname, seen1, al_cons(ni, acc));
   }
 }
 
 /// Compile one `x64-hw-leaf` media routine, reserving 2048 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 [[nodiscard]] AlVal xa_x64_compile_media_leaf(auto fname, auto cmod) {
-  const auto bl = xa_be_x64_reserve_blk_lbls(int64_t{2048}, cmod);
+  const auto lim = int64_t{2048};
+  const auto bl = xa_be_x64_reserve_blk_lbls(lim, cmod);
   const auto base = al_head(bl);
   const auto cmod2 = al_tail(bl);
   const auto cmod3 = al_if(al_equal(fname, "rt_r5_vp8_lpf_hw"), [&]() { return xa_r5x_vp8_p4_shuf_data(cmod2); }, [&]() { return cmod2; });
-  const auto ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, nullptr);
+  const auto ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, lim, fname, AlMap{}, nullptr);
   return xa_air_ok(
     al_list(
       ir,

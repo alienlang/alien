@@ -2978,7 +2978,7 @@ fun xaPass1Loop(insts: Any?, pos: Any?, vbase: Any?, tbl: Any?): Any? {
         val op = ins.first
         when (op) {
             0L -> {
-                return xaPass1Loop(rest, pos, vbase, xaLblPut(ins.second.first, vbase + pos, tbl))
+                return xaPass1Loop(rest, pos, vbase, xaLblPutStrict(ins.second.first, vbase + pos, tbl))
             }
             46L, 47L -> {
                 return xaPass1Loop(rest, pos + 8L, vbase, tbl)
@@ -3193,7 +3193,7 @@ private fun xaPass1AlignLoop(insts: Any?, pos: Any?, vbase: Any?, acnt: Any?, tb
                 pos,
                 vbase,
                 acnt,
-                xaLblPut(nth(1L, ins), Pair(vbase + pos, acnt), tbl)
+                xaLblPutStrict(nth(1L, ins), Pair(vbase + pos, acnt), tbl)
             )
         } else {
             val sz = xaInstSize(ins, pos)
@@ -3246,7 +3246,7 @@ private fun xaRelaxPass1Loop(insts: Any?, oldp: Any?, newp: Any?, vbase: Any?, a
                     vbase,
                     acnt,
                     tbla,
-                    xaLblPut(nth(1L, ins), vbase + newp, tbl1),
+                    xaLblPutStrict(nth(1L, ins), vbase + newp, tbl1),
                     Pair(ins, acc)
                 )
             }
@@ -3732,21 +3732,9 @@ fun xaApplyEvtsNobr(fevts: Any?, vbase: Any?, usemap: Any?, gtbl: Any?, ltbl: An
             val pos = if (pairp(pa)) pa.first else pa shr 20L
             val addr = vbase + pos
             if (numberp(lbl)) {
-                return xaApplyEvtsNobr(
-                    fevts.second,
-                    vbase,
-                    usemap,
-                    gtbl,
-                    if (usemap != null) (ltbl + (lbl to addr)) else Pair(Pair(lbl, addr), ltbl)
-                )
+                return xaApplyEvtsNobr(fevts.second, vbase, usemap, gtbl, xaLblLocalPutStrict(lbl, addr, usemap, ltbl))
             } else {
-                return xaApplyEvtsNobr(
-                    fevts.second,
-                    vbase,
-                    usemap,
-                    ((if (gtbl == null) emptyMap() else gtbl) + (lbl to addr)),
-                    ltbl
-                )
+                return xaApplyEvtsNobr(fevts.second, vbase, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl)
             }
         } else {
             return xaApplyEvtsNobr(fevts.second, vbase, usemap, gtbl, ltbl)
@@ -3785,20 +3773,11 @@ fun xaRelaxFnEvents(evts: Any?, newp: Any?, vbase: Any?, tbla: Any?, usemap: Any
                             tbla,
                             usemap,
                             gtbl,
-                            if (usemap != null) (ltbl + (lbl to addr)) else Pair(Pair(lbl, addr), ltbl),
+                            xaLblLocalPutStrict(lbl, addr, usemap, ltbl),
                             brflags
                         )
                     } else {
-                        return xaRelaxFnEvents(
-                            rest,
-                            p0,
-                            vbase,
-                            tbla,
-                            usemap,
-                            ((if (gtbl == null) emptyMap() else gtbl) + (lbl to addr)),
-                            ltbl,
-                            brflags
-                        )
+                        return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl, brflags)
                     }
                 }
                 5L -> {

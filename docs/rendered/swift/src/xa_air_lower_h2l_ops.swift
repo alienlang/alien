@@ -493,8 +493,8 @@ private func xaAirH2lEmitFfiF64Read(_ f32P: Any?, _ args: Any?, _ origArgs: Any?
     let s1 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(join.0, [fr.0], src), fr.1)
     let s2 = xaAirH2lOpenBlk(fail, nil, ["cold"], s1)
     let cattrs = (attrs == nil ? [["cap", "ffi"]] : attrs)
-    let cv = xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s2)
-    let uv = xaAirH2lEmitFresh("f64", "call.rt", [["imm-sym", "rt_f64_unbox"], ["var", cv.0]], cv.1)
+    let uargs = (["imm-sym", (f32P != nil ? "rt_ffi_read_f32_u" : "rt_ffi_read_f64_u")], args.1)
+    let uv = xaAirH2lEmitFreshAttrs("f64", "call.rt", uargs, cattrs, s2)
     let s3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(join.0, [uv.0], src), uv.1)
     let fvr = xaAirH2lFreshVal(s3)
     let s4 = xaAirH2lOpenBlk(join.0, [[fvr.0, "f64", nil]], nil, fvr.1)
@@ -506,8 +506,11 @@ private func xaAirH2lEmitFfiF64Read(_ f32P: Any?, _ args: Any?, _ origArgs: Any?
 private func xaAirH2lEmitFfiF64Write(_ f32P: Any?, _ args: Any?, _ origArgs: Any?, _ valtbl: Any?, _ blocks: Any?, _ kmap: Any?, _ dst: Any?, _ attrs: Any?, _ st0: Any?) -> Any? {
     let xOp = nth(3, args)
     let uvX = xaAirH2lLookupUnboxedF64(xOp, st0)
+    let kx = (uvX != nil || (xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64")) != nil)
     let src = xaAirH2lStSrc(st0)
-    let slow = xaAirH2lFreshBlk(st0)
+    let preFr = ((kx != nil && uvX == nil) ? xaAirH2lUnboxF64Chk(xOp, true, nil, src, st0) : (uvX, st0))
+    let fval = preFr.0
+    let slow = xaAirH2lFreshBlk(preFr.1)
     let fail = slow.0
     let join = xaAirH2lFreshBlk(slow.1)
     let sbm = xaAirH2lEmitFresh("i64", "l.tc.load", [["imm-type", "i64"], ["imm-sym", "sandbox"]], join.1)
@@ -521,8 +524,7 @@ private func xaAirH2lEmitFfiF64Write(_ f32P: Any?, _ args: Any?, _ origArgs: Any
     let kp = xaAirH2lArgFixP(1, nil, origArgs, args, kmap, valtbl, blocks)
     let koff = xaAirH2lArgFixP(2, nil, origArgs, args, kmap, valtbl, blocks)
     let bo = xaAirH2lEmitFfiBaseOff(nth(1, args), nth(2, args), kp, koff, fail, src, s0)
-    let kx = (uvX != nil || (xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64")) != nil)
-    let fr = xaAirH2lUnboxF64Chk(xOp, kx, fail, src, nth(2, bo))
+    let fr = (fval != nil ? (fval, nth(2, bo)) : xaAirH2lUnboxF64Chk(xOp, nil, fail, src, nth(2, bo)))
     let lane = (f32P != nil ? xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", [["var", fr.0]], fr.1) : fr)
     let mty = (f32P != nil ? "f32" : "f64")
     let s1 = xaAirH2lEmitFacts(
@@ -545,14 +547,18 @@ private func xaAirH2lEmitFfiF64Write(_ f32P: Any?, _ args: Any?, _ origArgs: Any
     let s3 = xaAirH2lOpenBlk(fail, nil, ["cold"], s2)
     let cattrs = (attrs == nil ? [["cap", "ffi"]] : attrs)
     let ret = ({
-        if uvX != nil {
-            let bx = xaAirH2lBoxF64To(uvX, nil, nil, nil, s3)
+        if fval != nil {
             return xaAirH2lEmitFreshAttrs(
                 "val",
                 "call.rt",
-                [nth(0, args), nth(1, args), nth(2, args), ["var", bx.0]],
+                [
+                    ["imm-sym", (f32P != nil ? "rt_ffi_write_f32_u" : "rt_ffi_write_f64_u")],
+                    nth(1, args),
+                    nth(2, args),
+                    ["var", fval]
+                ],
                 cattrs,
-                bx.1
+                s3
             )
         } else {
             return xaAirH2lEmitFreshAttrs("val", "call.rt", args, cattrs, s3)
@@ -4033,9 +4039,35 @@ private func xaAirH2lLowerRtCall(_ ins: Any?, _ dsts: Any?, _ origArgs: Any?, _ 
 /// Specialize arithmetic and comparisons, or emit the runtime or unchanged instruction fallback.
 private func xaAirH2lLowerArithOrRt(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _ args: Any?, _ facts: Any?, _ src: Any?, _ attrs: Any?, _ valtbl: Any?, _ blocks: Any?, _ st0: Any?, _ kmap: Any?, _ dst: Any?, _ hasA0: Any?, _ hasA1: Any?, _ ak0: Any?, _ ak1: Any?) -> Any? {
     let fxP = stringEqAt(op, 0, "h.fx.")
+    let gfl = (fxP != nil ? nil : xaAirH2lGenF64Lop(op))
+    let gfc = (fxP != nil ? nil : xaAirH2lGenF64Cpred(op))
     let gai = (fxP != nil ? nil : xaAirH2lGenArithInfoAttrs(op, attrs))
     let gci = (fxP != nil ? nil : xaAirH2lGenCmpInfo(op))
-    if ((fxP != nil &&
+    if ((gfl != nil || gfc != nil) &&
+        hasA0 != nil &&
+        hasA1 != nil &&
+        dst != nil &&
+        ((xaAirH2lLookupUnboxedF64(nth(0, args), st0)) != nil ||
+            (xaAirH2lArgKindP(0, ak0, origArgs, args, kmap, "f64")) != nil) &&
+        ((xaAirH2lLookupUnboxedF64(nth(1, args), st0)) != nil ||
+            (xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "f64")) != nil)) {
+        if gfl != nil {
+            return xaAirH2lEmitF64Bin(
+                gfl,
+                xaAirH2lGenF64Rt(op),
+                nth(0, args),
+                nth(1, args),
+                true,
+                true,
+                dst,
+                facts,
+                nil,
+                st0
+            )
+        } else {
+            return xaAirH2lEmitGenF64Cmp(gfc, nth(0, args), nth(1, args), dst, st0)
+        }
+    } else if ((fxP != nil &&
             (xaAirH2lFxBinLOp(op) != nil ||
                 xaAirH2lFxCmpLOp(op) != nil ||
                 op == "h.fx.mul" ||
@@ -4137,7 +4169,8 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
         return xaAirH2lLowerMapGetOp(origArgs, args, valtbl, blocks, st0, kmap, dst, hasA1, ak1)
     } else if (op == "h.f64.box" &&
         xaListLen(args) == 1 &&
-        xaAirVOpType(nth(0, args), valtbl) == "f64" &&
+        (xaAirVOpType(nth(0, args), valtbl) == "f64" ||
+            (pairp(origArgs) && xaAirVOpType(nth(0, origArgs), valtbl) == "f64")) &&
         (d0ty == nil || d0ty == "val")) {
         return xaAirH2lLowerF64BoxOp(dsts, args, facts, attrs, st0, dst)
     } else if (op == "h.f64.unbox" &&

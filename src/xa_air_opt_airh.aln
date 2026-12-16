@@ -320,21 +320,26 @@
         fm2a))
     fm))
 
-;; Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
-(def- xa-air-opt-h-facts-result (single-dst opstr args cint-m shr1-m)
+;; Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+;; and fixnum add/sub when range evidence rules out overflow.
+(def- xa-air-opt-h-facts-result (single-dst opstr args cint-m shr1-m fm)
   (let ((pf0 (if single-dst (xa-air-opt-h-def-proven-fact opstr args) nil)))
-    (if (and (null pf0) single-dst
-             (or (equal opstr "h.add") (equal opstr "h.sub"))
-             (pairp args) (pairp (cdr args)))
-      (let ((a0 (nth 0 args))
-            (a1 (nth 1 args)))
-        (if (or (and (xa-air-opt-h-op-small-const-p a0 cint-m)
-                     (xa-air-opt-h-op-shr1-p a1 shr1-m))
-                (and (xa-air-opt-h-op-small-const-p a1 cint-m)
-                     (xa-air-opt-h-op-shr1-p a0 shr1-m)))
-          "fix"
-          nil))
-      pf0)))
+    (cond
+      ((or (not (null pf0)) (not single-dst) (not (pairp args)) (not (pairp (cdr args)))) pf0)
+      ((and (not (null (xa-air-h2l-gen-f64-lop opstr)))
+            (xa-air-opt-h-facts-satisfy-p (xa-air-opt-h-op-facts (nth 0 args) fm) "f64")
+            (xa-air-opt-h-facts-satisfy-p (xa-air-opt-h-op-facts (nth 1 args) fm) "f64"))
+       (list "kind" "f64"))
+      ((or (equal opstr "h.add") (equal opstr "h.sub"))
+       (let ((a0 (nth 0 args))
+             (a1 (nth 1 args)))
+         (if (or (and (xa-air-opt-h-op-small-const-p a0 cint-m)
+                      (xa-air-opt-h-op-shr1-p a1 shr1-m))
+                 (and (xa-air-opt-h-op-small-const-p a1 cint-m)
+                      (xa-air-opt-h-op-shr1-p a0 shr1-m)))
+           "fix"
+           nil)))
+      (t nil))))
 
 ;; Extends the fact map with result and successful-consumer evidence, then copies source facts through h.refine.
 (def- xa-air-opt-h-facts-def-map (opstr d0 args nfacts post-fact carcdr-m fm)
@@ -487,7 +492,7 @@
 
         (t
          (let* ((single-dst (and (pairp dsts) (null (cdr dsts))))
-                (pf (xa-air-opt-h-facts-result single-dst opstr args cint-m shr1-m))
+                (pf (xa-air-opt-h-facts-result single-dst opstr args cint-m shr1-m fm))
                 (nfacts (if (null pf) facts0 (xa-air-opt-facts-add facts0 pf)))
                 (er (xa-air-opt-h-enrich-consumer opstr args attrs fm))
                 (nattrs (if (null er) attrs (car er)))

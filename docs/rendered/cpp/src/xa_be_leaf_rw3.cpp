@@ -618,7 +618,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto ci = al_if((al_truthy(cb) && al_truthy(xa_be_leaf_rw_cold_p(cb))), [&]() { return xa_be_leaf_rb_insts(cb); }, [&]() { return nullptr; });
   if (al_is_pair(ci) &&
     al_is_null(al_tail(ci)) &&
-    (xa_list_len(xa_air_inst_args(al_head(ci))) == int64_t{3})) {
+    ((xa_list_len(xa_air_inst_args(al_head(ci))) == int64_t{3}) ||
+      ((xa_list_len(xa_air_inst_args(al_head(ci))) == int64_t{2}) &&
+        al_equal(xa_be_leaf_rw_rt_sym(al_head(ci)), "rt_i64_to_val")))) {
     return al_head(ci);
   } else if (al_is_pair(ci) && al_is_pair(al_tail(ci)) && al_is_null(al_tail(al_tail(ci)))) {
     const auto c0 = al_head(ci);
@@ -729,7 +731,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }();
   if (al_truthy(ln) &&
     al_truthy(call) &&
-    (al_equal(sym, "rt_ffi_read_i64") || al_equal(sym, "rt_ffi_read_u64_be")) &&
+    (al_equal(sym, "rt_ffi_read_i64") ||
+      al_equal(sym, "rt_ffi_read_u64_be") ||
+      al_equal(sym, "rt_i64_to_val")) &&
     al_truthy(xa_be_leaf_rw_single_entry_p(ref, on, ln, int64_t{1})) &&
     al_truthy(xa_be_leaf_rw_single_entry_p(ref, cn, ln, int64_t{2})) &&
     al_equal(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(cb), xa_be_leaf_rw_d0(call)), jn)) {
@@ -741,7 +745,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 [[nodiscard]] AlVal xa_be_leaf_rw_r3_match_load(auto ref, auto jn, auto ln, auto on, auto cn, auto sym, auto call) {
-  const auto signed_p = al_equal(sym, "rt_ffi_read_i64");
+  const auto box_p = al_equal(sym, "rt_i64_to_val");
+  const auto signed_p = al_or(box_p, [&]() -> AlVal { return al_equal(sym, "rt_ffi_read_i64"); });
   const auto lb = xa_be_leaf_rw_blk(ref, ln);
   const auto lta = xa_air_term_args(xa_be_leaf_rb_term(lb));
   const auto fits = al_if(al_equal(xa_be_leaf_rw_top(lb), "br"), [&]() { return xa_be_leaf_rw_vname(al_head(lta)); }, [&]() { return nullptr; });
@@ -775,6 +780,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     }
   }();
+  const auto box_ok = al_or(
+    (!al_truthy(box_p)),
+    [&]() -> AlVal {
+      return al_and(
+        w,
+        [&]() -> AlVal {
+          return xa_be_leaf_rw_var_p(xa_be_leaf_rw_arg(call, int64_t{1}), w);
+        }
+      );
+    }
+  );
   const auto u64_arm_ok = al_or(
     signed_p,
     [&]() -> AlVal {
@@ -789,6 +805,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if (al_truthy(x) &&
     al_truthy(w) &&
     al_truthy(ld) &&
+    al_truthy(box_ok) &&
     al_truthy(u64_arm_ok) &&
     al_truthy(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(ob), x)) &&
     al_equal(xa_be_leaf_rw_jump_tgt(xa_be_leaf_rb_term(ob), x), jn) &&
@@ -798,12 +815,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ln,
       on,
       cn,
-      sym,
+      al_if(al_truthy(box_p), [&]() { return "rt_ffi_read_i64"; }, [&]() { return sym; }),
       w,
       ld,
       fits,
-      xa_be_leaf_rw_arg(call, int64_t{1}),
-      xa_be_leaf_rw_arg(call, int64_t{2})
+      al_if(al_truthy(box_p), [&]() { return al_sym("raw-box"); }, [&]() { return xa_be_leaf_rw_arg(call, int64_t{1}); }),
+      al_if(al_truthy(box_p), [&]() { return nullptr; }, [&]() { return xa_be_leaf_rw_arg(call, int64_t{2}); })
     );
   } else {
     return nullptr;
@@ -1082,18 +1099,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+/// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+/// `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+/// FFI load provenance is sufficient.
 [[nodiscard]] AlVal xa_be_leaf_rw_r3_safe_p(auto ref, auto an, auto m) {
   const auto ld = al_nth(int64_t{5}, m);
-  const auto lbn = al_head(xa_be_leaf_rw_def(ref, ld));
-  return xa_be_leaf_rw_addr_safe_p(
-    ref,
-    an,
-    lbn,
-    xa_be_leaf_rw_load_addr(ref, ld),
-    al_nth(int64_t{7}, m),
-    al_nth(int64_t{8}, m)
-  );
+  const auto ad = xa_be_leaf_rw_load_addr(ref, ld);
+  if (al_eq(al_nth(int64_t{7}, m), al_sym("raw-box"))) {
+    return (!al_is_null(ad));
+  } else {
+    const auto lbn = al_head(xa_be_leaf_rw_def(ref, ld));
+    return xa_be_leaf_rw_addr_safe_p(
+      ref,
+      an,
+      lbn,
+      ad,
+      al_nth(int64_t{7}, m),
+      al_nth(int64_t{8}, m)
+    );
+  }
 }
 
 /// True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the

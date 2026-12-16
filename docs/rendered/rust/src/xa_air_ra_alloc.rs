@@ -965,15 +965,16 @@ fn xa_air_ra_lx_fits_class_p(occ: Val, rs: Val, s: Val, cls: Val) -> Val {
     }
 }
 
-/// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-/// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+/// True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+/// (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 // local
 fn xa_air_ra_lx_copy_fits_p(occ: Val, iv: Val, rs: Val, s: Val) -> Val {
     let r = xa_air_ra_iv_croot(iv);
+    let xp = xa_air_ra_iv_xp(iv);
     if (!r.is_none()) {
         if iv[4].is_none() {
-            if (!(al_eq(xa_air_ra_iv_xp(iv), sym("csp")))) {
-                xa_air_ra_lx_fits_class_p(occ, rs, s, r)
+            if (!(al_eq(xp, sym("csp")))) {
+                (if (!pairp(xp)) { xa_air_ra_lx_fits_class_p(occ, rs, s, r) } else { None })
             } else {
                 None
             }
@@ -1226,14 +1227,18 @@ fn xa_air_ra_sb_alloc(bk: Val, iv: Val, rs: Val, s: i64, e: i64, gc_p: Val, locs
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-/// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+/// (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+/// `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+/// a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 // local
 fn xa_air_ra_spill_cc_key(iv: Val, allow_gc_p: Val) -> Val {
     let rk = xa_air_ra_rep_kind(iv[1]);
+    let xp = xa_air_ra_iv_xp(iv);
     if (al_eq(rk, sym("simd")) || (iv.len() < 6)) {
         None
-    } else if (al_truthy(&(iv[4])) || al_eq(xa_air_ra_iv_xp(iv), sym("csp"))) {
+    } else if (al_truthy(&(iv[4])) || al_eq(xp, sym("csp")) || pairp(xp)) {
+        None
+    } else if (al_truthy(&(allow_gc_p)) && al_eq(rk, sym("val")) && (iv.len() > 8) && (!iv[8].is_none())) {
         None
     } else {
         cons(

@@ -103,6 +103,7 @@ function xaBeX64LeafFlagsMayWriteP(ins) {
         case 246n:
         case 247n:
         case 248n:
+        case 261n:
         {
           return true;
         }
@@ -1238,7 +1239,7 @@ function xaBeLeafX64RbpMem(ins) {
   const op = (pairp(ins) ? head(ins) : null);
   if ((!numberp(op))) {
     return null;
-  } else if ((al_truthy(xaBeX64LeafInP(op, [2n, 38n, 95n, 114n, 135n, 143n, 245n])) &&
+  } else if ((al_truthy(xaBeX64LeafInP(op, [2n, 38n, 95n, 114n, 135n, 143n, 245n, 261n])) &&
     al_equal(nth(2n, ins), 5n))) {
     return cons(sym("load"), nth(3n, ins));
   } else if ((al_truthy(xaBeX64LeafInP(op, [3n, 39n, 96n, 115n, 136n, 142n, 144n])) &&
@@ -2113,6 +2114,7 @@ function xaBeLeafPreProvMemP(ins, isa, pt) {
                   case 135n:
                   case 143n:
                   case 245n:
+                  case 261n:
                   {
                     const a = (pt.get(nth(2n, ins)) ?? null);
                     return (pairp(a) && al_eq(head(a), sym("al")));
@@ -2263,6 +2265,7 @@ function xaBeLeafPreRoLoadP(ins, isa) {
                       case 245n:
                       case 246n:
                       case 247n:
+                      case 261n:
                       {
                         return true;
                       }
@@ -2777,6 +2780,7 @@ function xaBeX64LeafWritesP(ins, r) {
       case 245n:
       case 246n:
       case 247n:
+      case 261n:
       case 266n:
       {
         return al_equal(nth(1n, ins), r);
@@ -3744,7 +3748,7 @@ function xaBeX64LeafRdxKillP(ins) {
     return al_equal(nth(1n, ins), 2n);
   } else if (al_truthy(xaBeX64LeafInP(op, [24n, 27n, 163n]))) {
     return (al_equal(nth(1n, ins), 2n) && al_equal(nth(2n, ins), 2n));
-  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 2n, 14n, 38n, 56n, 69n, 77n, 135n, 143n, 245n]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 2n, 14n, 38n, 56n, 69n, 77n, 135n, 143n, 245n, 261n]))) {
     return (al_equal(nth(1n, ins), 2n) && al_bool((!(al_equal(nth(2n, ins), 2n)))));
   } else if (al_truthy(xaBeX64LeafInP(op, [40n, 42n, 44n, 120n, 148n, 187n, 246n, 247n]))) {
     return (

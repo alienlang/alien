@@ -3687,7 +3687,7 @@ function xaPass1Loop(insts, pos, vbase, tbl) {
     switch (op) {
       case 0n:
       {
-        return xaPass1Loop(rest, pos, vbase, xaLblPut(head(tail(ins)), al_wrap((vbase + pos)), tbl));
+        return xaPass1Loop(rest, pos, vbase, xaLblPutStrict(head(tail(ins)), al_wrap((vbase + pos)), tbl));
       }
       case 46n:
       case 47n:
@@ -3912,7 +3912,7 @@ function xaPass1AlignLoop(insts, pos, vbase, acnt, tbl) {
     const ins = head(insts);
     const op = head(ins);
     if ((op === 0n)) {
-      return xaPass1AlignLoop(tail(insts), pos, vbase, acnt, xaLblPut(nth(1n, ins), cons(al_wrap((vbase + pos)), acnt), tbl));
+      return xaPass1AlignLoop(tail(insts), pos, vbase, acnt, xaLblPutStrict(nth(1n, ins), cons(al_wrap((vbase + pos)), acnt), tbl));
     } else {
       const sz = xaInstSize(ins, pos);
       if (((op === 51n) || (op === 50n))) {
@@ -3960,7 +3960,7 @@ function xaRelaxPass1Loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
     const ins = head(insts);
     const op = head(ins);
     if ((op === 0n)) {
-      return xaRelaxPass1Loop(tail(insts), oldp, newp, vbase, acnt, tbla, xaLblPut(nth(1n, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc));
+      return xaRelaxPass1Loop(tail(insts), oldp, newp, vbase, acnt, tbla, xaLblPutStrict(nth(1n, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc));
     } else if ((op === 51n)) {
       return xaRelaxP1Align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc);
     } else if ((op === 50n)) {
@@ -4413,9 +4413,9 @@ function xaApplyEvtsNobr(fevts, vbase, usemap, gtbl, ltbl) {
       const pos = (pairp(pa) ? head(pa) : (pa >> 20n));
       const addr = al_wrap((vbase + pos));
       if (numberp(lbl)) {
-        return xaApplyEvtsNobr(tail(fevts), vbase, usemap, gtbl, (al_truthy(usemap) ? mapPut(ltbl, lbl, addr) : cons(cons(lbl, addr), ltbl)));
+        return xaApplyEvtsNobr(tail(fevts), vbase, usemap, gtbl, xaLblLocalPutStrict(lbl, addr, usemap, ltbl));
       } else {
-        return xaApplyEvtsNobr(tail(fevts), vbase, usemap, mapPut(((gtbl === null) ? new Map() : gtbl), lbl, addr), ltbl);
+        return xaApplyEvtsNobr(tail(fevts), vbase, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl);
       }
     } else {
       return xaApplyEvtsNobr(tail(fevts), vbase, usemap, gtbl, ltbl);
@@ -4450,9 +4450,9 @@ function xaRelaxFnEvents(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags) {
         {
           const addr = al_wrap((vbase + p0));
           if (numberp(lbl)) {
-            return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, gtbl, (al_truthy(usemap) ? mapPut(ltbl, lbl, addr) : cons(cons(lbl, addr), ltbl)), brflags);
+            return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, gtbl, xaLblLocalPutStrict(lbl, addr, usemap, ltbl), brflags);
           } else {
-            return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, mapPut(((gtbl === null) ? new Map() : gtbl), lbl, addr), ltbl, brflags);
+            return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, xaLblPutStrict(lbl, addr, gtbl), ltbl, brflags);
           }
         }
         case 5n:

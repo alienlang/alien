@@ -4633,7 +4633,15 @@ template <typename V = AlVal>
 /// Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
 /// so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 [[nodiscard]] bool xav_rt_fx_ret_p(auto tgt) {
-  if (!(al_is_str(tgt) && (al_len(tgt) >= int64_t{8}) && al_string_eq_at(tgt, int64_t{0}, "rt_b_"))) {
+  if (!(al_is_str(tgt) && (al_len(tgt) >= int64_t{8}))) {
+    return false;
+  } else if (al_string_eq_at(tgt, int64_t{0}, "rt_ffi_")) {
+    return (al_equal(tgt, "rt_ffi_read_i64_fx") ||
+      al_equal(tgt, "rt_ffi_read_u8") ||
+      al_equal(tgt, "rt_ffi_read_i32") ||
+      al_equal(tgt, "rt_ffi_read_u32") ||
+      al_equal(tgt, "rt_ffi_read_u32_be"));
+  } else if (!(al_string_eq_at(tgt, int64_t{0}, "rt_b_"))) {
     return false;
   } else {
     const auto xar_case_k = al_at_c<5>(tgt);

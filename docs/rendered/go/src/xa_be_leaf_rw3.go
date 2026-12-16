@@ -187,7 +187,11 @@ func xaBeLeafRwAv(an any, bn any, o any) any {
 // or `l.fix.word w`), or 2 cold-sunk ops (`l.add/l.sub w (i 8*d)` + `l.fix.word`) used solely as the call's arg 2.
 func xaBeLeafRwR3ColdCall(ref any, cb any) any {
 	ci := func() any { if (alTruthy(cb) && alTruthy(xaBeLeafRwColdP(cb))) { return xaBeLeafRbInsts(cb) }; return nil }()
-	if (pairp(ci) && (alTail(ci) == nil) && (xaListLen(xaAirInstArgs(alHead(ci))) == 3)) {
+	if (pairp(ci) &&
+		(alTail(ci) == nil) &&
+		((xaListLen(xaAirInstArgs(alHead(ci))) == 3) ||
+			((xaListLen(xaAirInstArgs(alHead(ci))) == 2) &&
+				alEqual(xaBeLeafRwRtSym(alHead(ci)), "rt_i64_to_val")))) {
 		return alHead(ci)
 	} else if (pairp(ci) && pairp(alTail(ci)) && (alTail(alTail(ci)) == nil)) {
 		c0 := alHead(ci)
@@ -285,7 +289,9 @@ func xaBeLeafRwR3Match(ref any, jn any) any {
 	ln := func() any { if (pairp(crs) && (alTail(crs) == nil) && (nth(1, alHead(crs)) == 2)) { return nth(0, alHead(crs)) }; return nil }()
 	if (alTruthy(ln) &&
 		alTruthy(call) &&
-		(alEqual(sym, "rt_ffi_read_i64") || alEqual(sym, "rt_ffi_read_u64_be")) &&
+		(alEqual(sym, "rt_ffi_read_i64") ||
+			alEqual(sym, "rt_ffi_read_u64_be") ||
+			alEqual(sym, "rt_i64_to_val")) &&
 		alTruthy(xaBeLeafRwSingleEntryP(ref, on, ln, 1)) &&
 		alTruthy(xaBeLeafRwSingleEntryP(ref, cn, ln, 2)) &&
 		alEqual(xaBeLeafRwJumpTgt(xaBeLeafRbTerm(cb), xaBeLeafRwD0(call)), jn)) {
@@ -297,7 +303,8 @@ func xaBeLeafRwR3Match(ref any, jn any) any {
 
 // Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 func xaBeLeafRwR3MatchLoad(ref any, jn any, ln any, on any, cn any, sym any, call any) any {
-	signedP := alEqual(sym, "rt_ffi_read_i64")
+	boxP := alEqual(sym, "rt_i64_to_val")
+	signedP := alOr(boxP, func() any { return alEqual(sym, "rt_ffi_read_i64") })
 	lb := xaBeLeafRwBlk(ref, ln)
 	lta := xaAirTermArgs(xaBeLeafRbTerm(lb))
 	fits := func() any { if alEqual(xaBeLeafRwTop(lb), "br") { return xaBeLeafRwVname(alHead(lta)) }; return nil }()
@@ -331,6 +338,12 @@ func xaBeLeafRwR3MatchLoad(ref any, jn any, ln any, on any, cn any, sym any, cal
 			}
 		}
 	}()
+	boxOk := alOr(
+		(!alTruthy(boxP)),
+		func() any {
+			return alAnd(w, func() any { return xaBeLeafRwVarP(xaBeLeafRwArg(call, 1), w) })
+		},
+	)
 	u64ArmOk := alOr(
 		signedP,
 		func() any {
@@ -340,12 +353,23 @@ func xaBeLeafRwR3MatchLoad(ref any, jn any, ln any, on any, cn any, sym any, cal
 	if (alTruthy(x) &&
 		alTruthy(w) &&
 		alTruthy(ld) &&
+		alTruthy(boxOk) &&
 		alTruthy(u64ArmOk) &&
 		alTruthy(xaBeLeafRwJumpTgt(xaBeLeafRbTerm(ob), x)) &&
 		alEqual(xaBeLeafRwJumpTgt(xaBeLeafRbTerm(ob), x), jn) &&
 		(nth(2, nth(1, lta)) == nil) &&
 		(nth(2, nth(2, lta)) == nil)) {
-		return []any{ln, on, cn, sym, w, ld, fits, xaBeLeafRwArg(call, 1), xaBeLeafRwArg(call, 2)}
+		return []any{
+			ln,
+			on,
+			cn,
+			func() any { if alTruthy(boxP) { return "rt_ffi_read_i64" }; return sym }(),
+			w,
+			ld,
+			fits,
+			func() any { if alTruthy(boxP) { return alSym("raw-box") }; return xaBeLeafRwArg(call, 1) }(),
+			func() any { if alTruthy(boxP) { return nil }; return xaBeLeafRwArg(call, 2) }(),
+		}
 	} else {
 		return nil
 	}
@@ -566,11 +590,18 @@ func xaBeLeafRwAddrSafeP(ref any, an any, lbn any, ad any, pv any, ov any) any {
 	)
 }
 
-// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+// `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+// FFI load provenance is sufficient.
 func xaBeLeafRwR3SafeP(ref any, an any, m any) any {
 	ld := nth(5, m)
-	lbn := alHead(xaBeLeafRwDef(ref, ld))
-	return xaBeLeafRwAddrSafeP(ref, an, lbn, xaBeLeafRwLoadAddr(ref, ld), nth(7, m), nth(8, m))
+	ad := xaBeLeafRwLoadAddr(ref, ld)
+	if alEq(nth(7, m), alSym("raw-box")) {
+		return (!(ad == nil))
+	} else {
+		lbn := alHead(xaBeLeafRwDef(ref, ld))
+		return xaBeLeafRwAddrSafeP(ref, an, lbn, ad, nth(7, m), nth(8, m))
+	}
 }
 
 // True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the

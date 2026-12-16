@@ -763,24 +763,31 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                 true -> xa_be_a64_imm_f_bits(A1);
                 false -> A1
             end,
-            xa_be_x64_emit_f64_bits_xmm(Bits, xa_be_x64_op_xmm_id(D0Xloc), St);
+            Dx = xa_be_x64_op_xmm_id(D0Xloc),
+            case ((not (Bits =:= 0)) andalso is_map(DataMap) andalso maps:is_key('xa-leaf-clone-ctx', DataMap)) of
+                true ->
+                    _Th1 = St,
+                    _Th2 = xa_be_x64_emit([4, 11, Bits], _Th1),
+                    xa_be_x64_emit([79, Dx, 11], _Th2);
+                false -> xa_be_x64_emit_f64_bits_xmm(Bits, Dx, St)
+            end;
             false -> case ((Dty =:= "f32") andalso (xa_air_v_op_tag(SrcOp) =:= 'imm-f')) of
-                true -> Dx = xa_be_x64_op_xmm_id(D0Xloc),
-                Tx = case (Dx >= 0) of
-                    true -> Dx;
+                true -> Dx_1 = xa_be_x64_op_xmm_id(D0Xloc),
+                Tx = case (Dx_1 >= 0) of
+                    true -> Dx_1;
                     false -> xa_be_x64_pick_xmm_temp(Fr, nil)
                 end,
                 Tmp0 = xa_be_x64_fr_tmp0(Fr),
-                S0 = case (Dx < 0) of
+                S0 = case (Dx_1 < 0) of
                     true -> xa_be_x64_emit_xmm_tmp_save(Fr, 5, Tmp0, Tx, St);
                     false -> St
                 end,
                 S1 = begin
-                    _Th1 = S0,
-                    _Th2 = xa_be_x64_load_op_xmm_typed(SrcOp, "f32", Tx, LocMap, Vmap, Fr, DataMap, _Th1),
-                    xa_be_x64_store_xmm(D0Xloc, Tx, Fr, _Th2)
+                    _Th1_1 = S0,
+                    _Th2_1 = xa_be_x64_load_op_xmm_typed(SrcOp, "f32", Tx, LocMap, Vmap, Fr, DataMap, _Th1_1),
+                    xa_be_x64_store_xmm(D0Xloc, Tx, Fr, _Th2_1)
                 end,
-                case (Dx < 0) of
+                case (Dx_1 < 0) of
                     true -> xa_be_x64_emit_xmm_tmp_rest(Fr, Tx, 5, Tmp0, S1);
                     false -> S1
                 end;
@@ -790,9 +797,9 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                     case (Dg >= 0) of
                         true -> xa_be_x64_wrap_reg_width(Dg, "i32", true, S1_1);
                         false ->
-                            _Th1_1 = S1_1,
-                            _Th2_1 = xa_be_x64_load_gpr(D0Xloc, 11, _Th1_1),
-                            _Th3 = xa_be_x64_wrap_reg_width(11, "i32", true, _Th2_1),
+                            _Th1_2 = S1_1,
+                            _Th2_2 = xa_be_x64_load_gpr(D0Xloc, 11, _Th1_2),
+                            _Th3 = xa_be_x64_wrap_reg_width(11, "i32", true, _Th2_2),
                             xa_be_x64_store_gpr(D0Xloc, 11, _Th3)
                     end;
                     false -> xa_be_x64_move_op_to_xloc(D0Xloc, SrcOp, LocMap, Vmap, Fr, nil, DataMap, St)
@@ -806,26 +813,26 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
             end,
             Dty_1 = al_str(D0Ty),
             case (Dty_1 =:= "i8") of
-                true -> _Th1_2 = St,
-                _Th2_2 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
-                _Th3_1 = xa_be_x64_wrap_reg_width(RD, "i8", true, _Th2_2),
+                true -> _Th1_3 = St,
+                _Th2_3 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                _Th3_1 = xa_be_x64_wrap_reg_width(RD, "i8", true, _Th2_3),
                 xa_be_x64_store_gpr(D0Xloc, RD, _Th3_1);
                 false -> case (Dty_1 =:= "i16") of
-                    true -> _Th1_3 = St,
-                    _Th2_3 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
-                    _Th3_2 = xa_be_x64_emit([138, RD], _Th2_3),
+                    true -> _Th1_4 = St,
+                    _Th2_4 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_4),
+                    _Th3_2 = xa_be_x64_emit([138, RD], _Th2_4),
                     _Th4 = xa_be_x64_emit([35, RD, 16], _Th3_2),
                     _Th5 = xa_be_x64_wrap_reg_width(RD, "i16", true, _Th4),
                     xa_be_x64_store_gpr(D0Xloc, RD, _Th5);
                     false -> case (Dty_1 =:= "i32") of
-                        true -> _Th1_4 = St,
-                        _Th2_4 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_4),
-                        _Th3_3 = xa_be_x64_emit([138, RD], _Th2_4),
+                        true -> _Th1_5 = St,
+                        _Th2_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
+                        _Th3_3 = xa_be_x64_emit([138, RD], _Th2_5),
                         _Th4_1 = xa_be_x64_wrap_reg_width(RD, "i32", true, _Th3_3),
                         xa_be_x64_store_gpr(D0Xloc, RD, _Th4_1);
-                        false -> _Th1_5 = St,
-                        _Th2_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
-                        _Th3_4 = xa_be_x64_emit([207, RD], _Th2_5),
+                        false -> _Th1_6 = St,
+                        _Th2_6 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_6),
+                        _Th3_4 = xa_be_x64_emit([207, RD], _Th2_6),
                         xa_be_x64_store_gpr(D0Xloc, RD, _Th3_4)
                     end
                 end
@@ -3036,29 +3043,28 @@ xa_be_x64_bt_test_info(Prev2, Prev1, LastIns, UseCntM, LocMap, Vmap, Fr) ->
                     P2a = xa_air_inst_args(Prev2),
                     Mi = case (not (xa_be_x64_use_cnt(UseCntM, Sn) =:= 1)) of
                         true -> nil;
-                        false ->
-                            case ((P2op =:= "l.shr") andalso
-                                (((xa_air_v_op_tag(al_nth(0, P1a)) =:= var) andalso
-                                        (xa_air_v_op_arg1(al_nth(0, P1a)) =:= Sn) andalso
-                                        (al_nth(1, P1a) =:= ['imm-i', 1])) orelse
-                                    ((xa_air_v_op_tag(al_nth(1, P1a)) =:= var) andalso
-                                        (xa_air_v_op_arg1(al_nth(1, P1a)) =:= Sn) andalso
-                                        (al_nth(0, P1a) =:= ['imm-i', 1])))) of
-                                true -> al_cons(al_nth(0, P2a), al_nth(1, P2a));
+                        false -> case ((P2op =:= "l.shr") andalso
+                            (((xa_air_v_op_tag(al_nth(0, P1a)) =:= var) andalso
+                                    (xa_air_v_op_arg1(al_nth(0, P1a)) =:= Sn) andalso
+                                    (al_nth(1, P1a) =:= ['imm-i', 1])) orelse
+                                ((xa_air_v_op_tag(al_nth(1, P1a)) =:= var) andalso
+                                    (xa_air_v_op_arg1(al_nth(1, P1a)) =:= Sn) andalso
+                                    (al_nth(0, P1a) =:= ['imm-i', 1])))) of
+                            true -> al_cons(al_nth(0, P2a), al_nth(1, P2a));
+                            false -> case ((P2op =:= "l.shl") andalso
+                                (al_nth(0, P2a) =:= ['imm-i', 1]) andalso
+                                (xa_air_v_op_tag(al_nth(0, P1a)) =:= var) andalso
+                                (xa_air_v_op_arg1(al_nth(0, P1a)) =:= Sn)) of
+                                true -> al_cons(al_nth(1, P1a), al_nth(1, P2a));
                                 false -> case ((P2op =:= "l.shl") andalso
                                     (al_nth(0, P2a) =:= ['imm-i', 1]) andalso
-                                    (xa_air_v_op_tag(al_nth(0, P1a)) =:= var) andalso
-                                    (xa_air_v_op_arg1(al_nth(0, P1a)) =:= Sn)) of
-                                    true -> al_cons(al_nth(1, P1a), al_nth(1, P2a));
-                                    false -> case ((P2op =:= "l.shl") andalso
-                                        (al_nth(0, P2a) =:= ['imm-i', 1]) andalso
-                                        (xa_air_v_op_tag(al_nth(1, P1a)) =:= var) andalso
-                                        (xa_air_v_op_arg1(al_nth(1, P1a)) =:= Sn)) of
-                                        true -> al_cons(al_nth(0, P1a), al_nth(1, P2a));
-                                        false -> nil
-                                    end
+                                    (xa_air_v_op_tag(al_nth(1, P1a)) =:= var) andalso
+                                    (xa_air_v_op_arg1(al_nth(1, P1a)) =:= Sn)) of
+                                    true -> al_cons(al_nth(0, P1a), al_nth(1, P2a));
+                                    false -> nil
                                 end
                             end
+                        end
                     end,
                     case ((Mi =:= nil orelse Mi =:= []) orelse (not (xa_air_v_op_tag(al_cdr(Mi)) =:= var))) of
                         true -> nil;

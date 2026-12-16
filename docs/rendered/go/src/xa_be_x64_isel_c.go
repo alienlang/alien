@@ -898,7 +898,14 @@ func xaBeX64LowerInstOpLb(ins any, ipos any, airFn any, ctx any, st any, opstr a
 			(alEq(xaAirVOpTag(srcOp), alSym("imm-i")) || alEq(xaAirVOpTag(srcOp), alSym("imm-f")))) {
 			a1 := xaAirVOpArg1(srcOp)
 			bits := func() any { if alEq(xaAirVOpTag(srcOp), alSym("imm-f")) { return xaBeA64ImmFBits(a1) }; return a1 }()
-			return xaBeX64EmitF64BitsXmm(bits, xaBeX64OpXmmId(d0Xloc), st)
+			dx := xaBeX64OpXmmId(d0Xloc)
+			if ((!(alEqual(bits, 0))) && mapp(dataMap) && alHas(dataMap, alSym("xa-leaf-clone-ctx"))) {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{4, 11, bits}, __th_1)
+				return xaBeX64Emit([]any{79, dx, 11}, __th_2)
+			} else {
+				return xaBeX64EmitF64BitsXmm(bits, dx, st)
+			}
 		} else if (alEqual(dty, "f32") && alEq(xaAirVOpTag(srcOp), alSym("imm-f"))) {
 			dx := xaBeX64OpXmmId(d0Xloc)
 			tx := func() any { if (dx >= 0) { return dx }; return xaBeX64PickXmmTemp(fr, nil) }()
@@ -2767,28 +2774,26 @@ func xaBeX64BtTestInfo(prev2 any, prev1 any, lastIns any, useCntM any, locMap an
 			mi := func() any {
 				if (!(alEqual(xaBeX64UseCnt(useCntM, sn), 1))) {
 					return nil
+				} else if (alEqual(p2op, "l.shr") &&
+					((alEq(xaAirVOpTag(nth(0, p1a)), alSym("var")) &&
+							alEqual(xaAirVOpArg1(nth(0, p1a)), sn) &&
+							alEqual(nth(1, p1a), []any{alSym("imm-i"), 1})) ||
+						(alEq(xaAirVOpTag(nth(1, p1a)), alSym("var")) &&
+							alEqual(xaAirVOpArg1(nth(1, p1a)), sn) &&
+							alEqual(nth(0, p1a), []any{alSym("imm-i"), 1})))) {
+					return alCons(nth(0, p2a), nth(1, p2a))
+				} else if (alEqual(p2op, "l.shl") &&
+					alEqual(nth(0, p2a), []any{alSym("imm-i"), 1}) &&
+					alEq(xaAirVOpTag(nth(0, p1a)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(0, p1a)), sn)) {
+					return alCons(nth(1, p1a), nth(1, p2a))
+				} else if (alEqual(p2op, "l.shl") &&
+					alEqual(nth(0, p2a), []any{alSym("imm-i"), 1}) &&
+					alEq(xaAirVOpTag(nth(1, p1a)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(1, p1a)), sn)) {
+					return alCons(nth(0, p1a), nth(1, p2a))
 				} else {
-					if (alEqual(p2op, "l.shr") &&
-						((alEq(xaAirVOpTag(nth(0, p1a)), alSym("var")) &&
-								alEqual(xaAirVOpArg1(nth(0, p1a)), sn) &&
-								alEqual(nth(1, p1a), []any{alSym("imm-i"), 1})) ||
-							(alEq(xaAirVOpTag(nth(1, p1a)), alSym("var")) &&
-								alEqual(xaAirVOpArg1(nth(1, p1a)), sn) &&
-								alEqual(nth(0, p1a), []any{alSym("imm-i"), 1})))) {
-						return alCons(nth(0, p2a), nth(1, p2a))
-					} else if (alEqual(p2op, "l.shl") &&
-						alEqual(nth(0, p2a), []any{alSym("imm-i"), 1}) &&
-						alEq(xaAirVOpTag(nth(0, p1a)), alSym("var")) &&
-						alEqual(xaAirVOpArg1(nth(0, p1a)), sn)) {
-						return alCons(nth(1, p1a), nth(1, p2a))
-					} else if (alEqual(p2op, "l.shl") &&
-						alEqual(nth(0, p2a), []any{alSym("imm-i"), 1}) &&
-						alEq(xaAirVOpTag(nth(1, p1a)), alSym("var")) &&
-						alEqual(xaAirVOpArg1(nth(1, p1a)), sn)) {
-						return alCons(nth(0, p1a), nth(1, p2a))
-					} else {
-						return nil
-					}
+					return nil
 				}
 			}()
 			if ((mi == nil) || (!(alEq(xaAirVOpTag(alTail(mi)), alSym("var"))))) {

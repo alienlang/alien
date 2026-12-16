@@ -1759,6 +1759,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
     "rt_ffi_write_i64",
     "rt_ffi_write_f64",
     "rt_ffi_write_f32",
+    "rt_ffi_read_f64_u",
+    "rt_ffi_read_f32_u",
+    "rt_ffi_write_f64_u",
+    "rt_ffi_write_f32_u",
+    "rt_ffi_err_int_ovf",
     "rt_ffi_read_u32_be",
     "rt_ffi_write_u32_be",
     "rt_ffi_write_u64_be",
@@ -5141,7 +5146,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(tgt, "rt_b_fx_sub_v") ||
     al_equal(tgt, "rt_b_fx_mul") ||
     al_equal(tgt, "rt_b_fx_div") ||
-    al_equal(tgt, "rt_b_fx_mod"));
+    al_equal(tgt, "rt_b_fx_mod") ||
+    al_equal(tgt, "rt_ffi_read_i64_fx") ||
+    al_equal(tgt, "rt_ffi_read_u8") ||
+    al_equal(tgt, "rt_ffi_read_i32") ||
+    al_equal(tgt, "rt_ffi_read_u32") ||
+    al_equal(tgt, "rt_ffi_read_u32_be"));
 }
 
 /// Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.

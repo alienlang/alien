@@ -9,7 +9,7 @@ fun xaBeX64LeafFlagsMayWriteP(ins: Any?): Any? {
     return !(numberp(op) &&
         (run {
             when (op) {
-                1L, 2L, 3L, 4L, 14L, 15L, 16L, 38L, 39L, 40L, 41L, 42L, 43L, 44L, 45L, 51L, 52L, 56L, 62L, 76L, 79L, 80L, 94L, 95L, 96L, 114L, 115L, 120L, 135L, 136L, 138L, 140L, 141L, 142L, 143L, 144L, 145L, 148L, 187L, 188L, 196L, 197L, 207L, 245L, 246L, 247L, 248L -> {
+                1L, 2L, 3L, 4L, 14L, 15L, 16L, 38L, 39L, 40L, 41L, 42L, 43L, 44L, 45L, 51L, 52L, 56L, 62L, 76L, 79L, 80L, 94L, 95L, 96L, 114L, 115L, 120L, 135L, 136L, 138L, 140L, 141L, 142L, 143L, 144L, 145L, 148L, 187L, 188L, 196L, 197L, 207L, 245L, 246L, 247L, 248L, 261L -> {
                     true
                 }
                 else -> {
@@ -534,7 +534,7 @@ fun xaBeLeafX64RbpMem(ins: Any?): Any? {
         !numberp(op) -> {
             return null
         }
-        ((xaBeX64LeafInP(op, listOf(2L, 38L, 95L, 114L, 135L, 143L, 245L))) != null &&
+        ((xaBeX64LeafInP(op, listOf(2L, 38L, 95L, 114L, 135L, 143L, 245L, 261L))) != null &&
             nth(2L, ins) == 5L) -> {
             return Pair("load", nth(3L, ins))
         }
@@ -1153,7 +1153,7 @@ fun xaBeLeafPreProvMemP(ins: Any?, isa: Any?, pt: Any?): Any? {
                 !(xaBeLeafX64TouchesFpSpP(ins) != null) &&
                 (run {
                     when (op) {
-                        2L, 38L, 135L, 143L, 245L -> {
+                        2L, 38L, 135L, 143L, 245L, 261L -> {
                             val a = pt[nth(2L, ins)]
                             (pairp(a) && a.first == "al")
                         }
@@ -1216,7 +1216,7 @@ fun xaBeLeafPreRoLoadP(ins: Any?, isa: Any?): Any? {
                     !(xaBeLeafX64TouchesFpSpP(ins) != null) &&
                     (run {
                         when (ins.first) {
-                            2L, 38L, 40L, 42L, 44L, 120L, 135L, 143L, 187L, 245L, 246L, 247L -> {
+                            2L, 38L, 40L, 42L, 44L, 120L, 135L, 143L, 187L, 245L, 246L, 247L, 261L -> {
                                 true
                             }
                             else -> {
@@ -1524,7 +1524,7 @@ fun xaBeX64LeafWritesP(ins: Any?, r: Any?): Any? {
             76L, 140L, 145L -> {
                 return nth(2L, ins) == r
             }
-            1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 77L, 78L, 80L, 120L, 135L, 137L, 138L, 139L, 141L, 143L, 148L, 163L, 183L, 187L, 189L, 207L, 245L, 246L, 247L, 266L -> {
+            1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 77L, 78L, 80L, 120L, 135L, 137L, 138L, 139L, 141L, 143L, 148L, 163L, 183L, 187L, 189L, 207L, 245L, 246L, 247L, 261L, 266L -> {
                 return nth(1L, ins) == r
             }
             else -> {
@@ -2609,7 +2609,7 @@ fun xaBeX64LeafRdxKillP(ins: Any?): Any? {
         (xaBeX64LeafInP(op, listOf(24L, 27L, 163L))) != null -> {
             return (nth(1L, ins) == 2L && nth(2L, ins) == 2L)
         }
-        (xaBeX64LeafInP(op, listOf(1L, 2L, 14L, 38L, 56L, 69L, 77L, 135L, 143L, 245L))) != null -> {
+        (xaBeX64LeafInP(op, listOf(1L, 2L, 14L, 38L, 56L, 69L, 77L, 135L, 143L, 245L, 261L))) != null -> {
             return (nth(1L, ins) == 2L && !(nth(2L, ins) == 2L))
         }
         (xaBeX64LeafInP(op, listOf(40L, 42L, 44L, 120L, 148L, 187L, 246L, 247L))) != null -> {
